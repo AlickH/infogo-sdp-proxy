@@ -203,6 +203,8 @@ enum SudokuASCIIMode {
 
 final class SudokuTable {
     private(set) var encodeTable: [[[UInt8]]]
+    /// 将每个 4 字节 puzzle 打包成 UInt32，消除编码热路径内层 `[UInt8]` 堆指针间接访问。
+    private var flatPuzzles: [[UInt32]] = []
     let paddingPool: [UInt8]
     let isASCII: Bool
     let layout: SudokuLayout
@@ -290,7 +292,16 @@ final class SudokuTable {
                 table.encodeTable[byteVal].append(wire)
             }
         }
+        table.buildFlatPuzzles()
         return table
+    }
+
+    private func buildFlatPuzzles() {
+        flatPuzzles = encodeTable.map { list in
+            list.map { w in
+                UInt32(w[0]) | (UInt32(w[1]) << 8) | (UInt32(w[2]) << 16) | (UInt32(w[3]) << 24)
+            }
+        }
     }
 
     private init(encodeTable: [[[UInt8]]], paddingPool: [UInt8], isASCII: Bool,
@@ -335,14 +346,16 @@ final class SudokuTable {
         return [a, c, d, e]
     }
 
-    /// 零堆分配版本：直接返回 4 字节元组，消除编码热路径上每字节一次 `[UInt8]` 分配。
+    /// 零堆分配版本：直接从扁平 UInt32 表解包 4 字节元组，消除内层 `[UInt8]` 堆寻址。
     @inline(__always)
     func pickPuzzle4(_ b: UInt8, draw: UInt64) -> (UInt8, UInt8, UInt8, UInt8) {
-        let puzzles = encodeTable[Int(b)]
-        let puzzle = puzzles[Int((draw >> 32) * UInt64(puzzles.count) >> 32)]
-        let perm = sudokuPermShifts[Int((draw & 0xffff_ffff) * 24 >> 32)]
-        return (puzzle[Int(perm[0])], puzzle[Int(perm[1])],
-                puzzle[Int(perm[2])], puzzle[Int(perm[3])])
+        let puzzles = flatPuzzles[Int(b)]
+        let packed = puzzles[Int((draw >> 32) * UInt64(puzzles.count) >> 32)]
+        let perm = sudokuPermShifts4[Int((draw & 0xffff_ffff) * 24 >> 32)]
+        return (UInt8(truncatingIfNeeded: packed >> perm.0),
+                UInt8(truncatingIfNeeded: packed >> perm.1),
+                UInt8(truncatingIfNeeded: packed >> perm.2),
+                UInt8(truncatingIfNeeded: packed >> perm.3))
     }
 
     private static func resolveLayout(preference: String, customPattern: String) throws -> SudokuLayout {
@@ -581,11 +594,12 @@ final class SudokuTable {
     }
 }
 
-private let sudokuPermShifts: [[UInt8]] = {
-    var shifts: [[UInt8]] = []
+private let sudokuPermShifts4: [(UInt32, UInt32, UInt32, UInt32)] = {
+    var shifts: [(UInt32, UInt32, UInt32, UInt32)] = []
+    shifts.reserveCapacity(24)
     for a in 0..<4 { for b in 0..<4 { for c in 0..<4 { for d in 0..<4 {
         if a == b || a == c || a == d || b == c || b == d || c == d { continue }
-        shifts.append([UInt8(a), UInt8(b), UInt8(c), UInt8(d)])
+        shifts.append((UInt32(a * 8), UInt32(b * 8), UInt32(c * 8), UInt32(d * 8)))
     }}}}
     return shifts
 }()
@@ -661,7 +675,28 @@ struct SudokuPureEncoder {
         let expansion = threshold == 0 ? 4 : 9
         var out: [UInt8] = []
         out.reserveCapacity(p.count * expansion + 16)
-        appendPayload(&out, p[...])
+        p.withUnsafeBufferPointer { buf in
+            appendPayloadBuffer(&out, buf)
+        }
+        if threshold != 0 {
+            let draw = rng.next()
+            if UInt64(UInt32(truncatingIfNeeded: draw)) < threshold {
+                let pool = table.paddingPool
+                out.append(pool[Int((draw >> 32) * UInt64(pool.count) >> 32)])
+            }
+        }
+        return Data(out)
+    }
+
+    /// 直接从 `Data` 编码，避免调用方先做 `[UInt8](data)` 整包拷贝。
+    mutating func encodeAll(_ p: Data) -> Data {
+        guard !p.isEmpty else { return Data() }
+        let expansion = threshold == 0 ? 4 : 9
+        var out: [UInt8] = []
+        out.reserveCapacity(p.count * expansion + 16)
+        p.withUnsafeBytes { raw in
+            appendPayloadBuffer(&out, raw.bindMemory(to: UInt8.self))
+        }
         if threshold != 0 {
             let draw = rng.next()
             if UInt64(UInt32(truncatingIfNeeded: draw)) < threshold {
@@ -673,6 +708,12 @@ struct SudokuPureEncoder {
     }
 
     private mutating func appendPayload(_ out: inout [UInt8], _ p: ArraySlice<UInt8>) {
+        p.withUnsafeBufferPointer { buf in
+            appendPayloadBuffer(&out, buf)
+        }
+    }
+
+    private mutating func appendPayloadBuffer(_ out: inout [UInt8], _ p: UnsafeBufferPointer<UInt8>) {
         let pool = table.paddingPool
         let poolCount = UInt64(pool.count)
         let thresh = threshold
@@ -921,6 +962,11 @@ final class SudokuRecordLayer {
     private var recvEpoch: UInt32 = 0
     private var recvSeq: UInt64 = 0
     private var recvInitialized = false
+    /// 按 epoch 缓存派生好的 SymmetricKey（每 32MiB 才轮换一次），消除每帧 HMAC-SHA256 与密钥分配。
+    private var cachedSendEpoch: UInt32?
+    private var cachedSendKey: SymmetricKey?
+    private var cachedRecvEpoch: UInt32?
+    private var cachedRecvKey: SymmetricKey?
 
     static let headerSize = 12
     static let maxBody = 65535
@@ -939,6 +985,8 @@ final class SudokuRecordLayer {
         sendSeq = Self.randomNonZero64()
         sendBytes = 0
         sendEpochUpdates = 0
+        cachedSendEpoch = nil
+        cachedSendKey = nil
     }
 
     func rekey(baseSend: Data, baseRecv: Data) {
@@ -948,6 +996,30 @@ final class SudokuRecordLayer {
         recvEpoch = 0
         recvSeq = 0
         recvInitialized = false
+        cachedRecvEpoch = nil
+        cachedRecvKey = nil
+    }
+
+    private func symmetricKey(forSendEpoch epoch: UInt32) -> SymmetricKey {
+        if cachedSendEpoch == epoch, let key = cachedSendKey { return key }
+        let raw = SudokuCrypto.epochKey(base: baseSend, epoch: epoch, method: method.rawValue)
+        let key = method == .aes128gcm
+            ? SymmetricKey(data: raw.prefix(16))
+            : SymmetricKey(data: raw)
+        cachedSendEpoch = epoch
+        cachedSendKey = key
+        return key
+    }
+
+    private func symmetricKey(forRecvEpoch epoch: UInt32) -> SymmetricKey {
+        if cachedRecvEpoch == epoch, let key = cachedRecvKey { return key }
+        let raw = SudokuCrypto.epochKey(base: baseRecv, epoch: epoch, method: method.rawValue)
+        let key = method == .aes128gcm
+            ? SymmetricKey(data: raw.prefix(16))
+            : SymmetricKey(data: raw)
+        cachedRecvEpoch = epoch
+        cachedRecvKey = key
+        return key
     }
 
     private static func randomNonZero32() -> UInt32 {
@@ -964,26 +1036,49 @@ final class SudokuRecordLayer {
 
     func frame(_ plain: Data) throws -> Data {
         if method == .none { return plain }
-        var out = Data()
-        var offset = 0
         let maxPlain = Self.maxBody - Self.headerSize - method.overhead
+        let frameCount = max(1, (plain.count + maxPlain - 1) / maxPlain)
+        var out = Data(capacity: plain.count + frameCount * (2 + Self.headerSize + method.overhead))
+        let baseIdx = plain.startIndex
+        var offset = 0
         while offset < plain.count {
             let n = min(maxPlain, plain.count - offset)
-            let chunk = plain.subdata(in: offset..<(offset + n))
-            var header = Data()
-            var e = sendEpoch.bigEndian
-            var s = sendSeq.bigEndian
-            withUnsafeBytes(of: &e) { header.append(contentsOf: $0) }
-            withUnsafeBytes(of: &s) { header.append(contentsOf: $0) }
+            let slice = plain[(baseIdx + offset)..<(baseIdx + offset + n)]
+            let curEpoch = sendEpoch
+            let curSeq = sendSeq
             sendSeq &+= 1
-            let sealed = try seal(chunk, header: header, epoch: sendEpoch, base: baseSend)
-            let bodyLen = Self.headerSize + sealed.count
-            var frame = Data()
-            frame.append(UInt8((bodyLen >> 8) & 0xff))
-            frame.append(UInt8(bodyLen & 0xff))
-            frame.append(header)
-            frame.append(sealed)
-            out.append(frame)
+            let key = symmetricKey(forSendEpoch: curEpoch)
+            let bodyLen = Self.headerSize + n + method.overhead
+            var prefix14: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                           UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+                UInt8((bodyLen >> 8) & 0xff), UInt8(bodyLen & 0xff),
+                UInt8((curEpoch >> 24) & 0xff), UInt8((curEpoch >> 16) & 0xff),
+                UInt8((curEpoch >> 8) & 0xff), UInt8(curEpoch & 0xff),
+                UInt8((curSeq >> 56) & 0xff), UInt8((curSeq >> 48) & 0xff),
+                UInt8((curSeq >> 40) & 0xff), UInt8((curSeq >> 32) & 0xff),
+                UInt8((curSeq >> 24) & 0xff), UInt8((curSeq >> 16) & 0xff),
+                UInt8((curSeq >> 8) & 0xff), UInt8(curSeq & 0xff)
+            )
+            try withUnsafeBytes(of: &prefix14) { raw in
+                out.append(contentsOf: raw)
+                let hdrSlice = UnsafeRawBufferPointer(rebasing: raw[2..<14])
+                switch method {
+                case .none:
+                    out.append(slice)
+                case .aes128gcm:
+                    let box = try AES.GCM.seal(slice, using: key,
+                                               nonce: try AES.GCM.Nonce(data: hdrSlice),
+                                               authenticating: hdrSlice)
+                    out.append(box.ciphertext)
+                    out.append(box.tag)
+                case .chacha20poly1305:
+                    let box = try ChaChaPoly.seal(slice, using: key,
+                                                  nonce: try ChaChaPoly.Nonce(data: hdrSlice),
+                                                  authenticating: hdrSlice)
+                    out.append(box.ciphertext)
+                    out.append(box.tag)
+                }
+            }
             offset += n
 
             sendBytes += Int64(n)
@@ -997,22 +1092,6 @@ final class SudokuRecordLayer {
         return out
     }
 
-    private func seal(_ plain: Data, header: Data, epoch: UInt32, base: Data) throws -> Data {
-        let key = SudokuCrypto.epochKey(base: base, epoch: epoch, method: method.rawValue)
-        switch method {
-        case .none:
-            return plain
-        case .aes128gcm:
-            let box = try AES.GCM.seal(plain, using: SymmetricKey(data: key.prefix(16)),
-                                       nonce: try AES.GCM.Nonce(data: header), authenticating: header)
-            return box.ciphertext + box.tag
-        case .chacha20poly1305:
-            let box = try ChaChaPoly.seal(plain, using: SymmetricKey(data: key),
-                                          nonce: try ChaChaPoly.Nonce(data: header), authenticating: header)
-            return box.ciphertext + box.tag
-        }
-    }
-
     func open(_ body: Data) throws -> Data {
         if method == .none {
             return body
@@ -1020,10 +1099,16 @@ final class SudokuRecordLayer {
         guard body.count >= Self.headerSize + 16 else {
             throw SudokuCoreError.message("short record body \(body.count)")
         }
-        let header = body.prefix(Self.headerSize)
-        let cipher = body.subdata(in: Self.headerSize..<body.count)
-        let epoch = header.prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-        let seq = header.subdata(in: 4..<12).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        let base = body.startIndex
+        let hdrEnd = base + Self.headerSize
+        let tagStart = body.endIndex - 16
+        let header = body[base..<hdrEnd]
+        let epoch = (UInt32(body[base]) << 24) | (UInt32(body[base + 1]) << 16)
+            | (UInt32(body[base + 2]) << 8) | UInt32(body[base + 3])
+        let seq = (UInt64(body[base + 4]) << 56) | (UInt64(body[base + 5]) << 48)
+            | (UInt64(body[base + 6]) << 40) | (UInt64(body[base + 7]) << 32)
+            | (UInt64(body[base + 8]) << 24) | (UInt64(body[base + 9]) << 16)
+            | (UInt64(body[base + 10]) << 8) | UInt64(body[base + 11])
         if recvInitialized {
             if epoch < recvEpoch { throw SudokuCoreError.message("replayed epoch") }
             if epoch == recvEpoch && seq != recvSeq {
@@ -1033,23 +1118,23 @@ final class SudokuRecordLayer {
                 throw SudokuCoreError.message("epoch jump too large")
             }
         }
-        let key = SudokuCrypto.epochKey(base: baseRecv, epoch: epoch, method: method.rawValue)
+        let key = symmetricKey(forRecvEpoch: epoch)
+        let cipherSlice = body[hdrEnd..<tagStart]
+        let tagSlice = body[tagStart..<body.endIndex]
         let plain: Data
         switch method {
         case .none:
             plain = body
         case .aes128gcm:
             let box = try AES.GCM.SealedBox(nonce: try AES.GCM.Nonce(data: header),
-                                            ciphertext: cipher.prefix(cipher.count - 16),
-                                            tag: cipher.suffix(16))
-            plain = try AES.GCM.open(box, using: SymmetricKey(data: key.prefix(16)),
-                                     authenticating: header)
+                                            ciphertext: cipherSlice,
+                                            tag: tagSlice)
+            plain = try AES.GCM.open(box, using: key, authenticating: header)
         case .chacha20poly1305:
             let box = try ChaChaPoly.SealedBox(nonce: try ChaChaPoly.Nonce(data: header),
-                                               ciphertext: cipher.prefix(cipher.count - 16),
-                                               tag: cipher.suffix(16))
-            plain = try ChaChaPoly.open(box, using: SymmetricKey(data: key),
-                                        authenticating: header)
+                                               ciphertext: cipherSlice,
+                                               tag: tagSlice)
+            plain = try ChaChaPoly.open(box, using: key, authenticating: header)
         }
         recvEpoch = epoch
         recvSeq = seq &+ 1
@@ -1355,14 +1440,20 @@ final class SudokuSession: @unchecked Sendable {
         self.decoder = decoder
     }
 
-    /// 应用数据 → record 分帧 → obfs 编码 → 单次 TCP 发送
-    func writeApp(_ data: [UInt8]) throws {
+    /// 应用数据 → record 分帧 → obfs 编码 → 单次 TCP 发送（Data 直通路径，零中间 `[UInt8]` 拷贝）。
+    func writeApp(_ data: Data) throws {
         guard !data.isEmpty else { return }
-        let framed = try record.frame(Data(data))
-        let encoded = encoder.encodeAll([UInt8](framed))
+        let framed = try record.frame(data)
+        let encoded = encoder.encodeAll(framed)
         if !encoded.isEmpty {
             try transport.send(encoded)
         }
+    }
+
+    /// 应用数据 → record 分帧 → obfs 编码 → 单次 TCP 发送
+    func writeApp(_ data: [UInt8]) throws {
+        guard !data.isEmpty else { return }
+        try writeApp(Data(data))
     }
 
     /// TCP → obfs 解码；返回最多 max 字节的 record 流
@@ -1938,10 +2029,9 @@ final class SudokuProxyStream: ProxyStream, @unchecked Sendable {
     }
 
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
-        let bytes = [UInt8](data)
         sendQueue.async { [self] in
             do {
-                try session.writeApp(bytes)
+                try session.writeApp(data)
                 queue.async { completion(nil) }
             } catch {
                 queue.async { completion(error) }

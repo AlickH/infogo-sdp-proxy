@@ -620,18 +620,35 @@ struct MieruPacketHeader {
 
 /// stateless 的每报文 AEAD：metadata 加密时生成 nonce（含用户提示位），
 /// payload 复用同一 nonce 再加密一次，与上游 `aeadBlockCipher` 行为一致。
+/// 同一数据报的 metadata 与 payload 共享同一个 HChaCha20 子密钥，只派生一次。
 struct MieruPacketCipher {
     let key: Data
     let userName: Data
 
-    func sealMetadata(_ metadata: [UInt8]) -> Data {
+    func sealDatagram(metadata: [UInt8], prefix: [UInt8],
+                      payload: Data, suffix: [UInt8]) -> Data {
         precondition(metadata.count == MieruPacketSession.metadataLen)
         var nonce = mieruRandomBytes(MieruPacketSession.nonceLen)
         mieruApplyUserHint(&nonce, userName: userName)
-        let nonceData = Data(nonce)
-        var out = nonceData
-        out.append(MieruCrypto.xSeal(key: key, nonce24: nonceData, plaintext: Data(metadata)))
+        let payloadWireLen = payload.isEmpty ? 0 : payload.count + MieruPacketSession.tagLen
+        var out = Data(capacity: MieruPacketSession.fixedOverhead + prefix.count + payloadWireLen + suffix.count)
+        out.append(contentsOf: nonce)
+        nonce.withUnsafeBufferPointer { nBuf in
+            let nPtr = nBuf.baseAddress!
+            let subkey = MieruCrypto.hchaCha20Key(key: key, noncePrefix16: nPtr)
+            let tail8 = nPtr.advanced(by: 16)
+            MieruCrypto.xSealInto(subkey: subkey, nonceTail8: tail8, plaintext: metadata, into: &out)
+            if !prefix.isEmpty { out.append(contentsOf: prefix) }
+            if !payload.isEmpty {
+                MieruCrypto.xSealInto(subkey: subkey, nonceTail8: tail8, plaintext: payload, into: &out)
+            }
+            if !suffix.isEmpty { out.append(contentsOf: suffix) }
+        }
         return out
+    }
+
+    func sealMetadata(_ metadata: [UInt8]) -> Data {
+        sealDatagram(metadata: metadata, prefix: [], payload: Data(), suffix: [])
     }
 
     func sealPayload(_ payload: Data, nonce: Data) -> Data {
@@ -641,8 +658,9 @@ struct MieruPacketCipher {
     func openMetadata(_ encrypted: Data) -> (metadata: [UInt8], nonce: Data)? {
         guard encrypted.count == MieruPacketSession.fixedOverhead else { return nil }
         let nonce = Data(encrypted.prefix(MieruPacketSession.nonceLen))
+        let ctStart = encrypted.startIndex + MieruPacketSession.nonceLen
         guard let plain = MieruCrypto.xOpen(key: key, nonce24: nonce,
-                                            ciphertext: Data(encrypted.dropFirst(MieruPacketSession.nonceLen))),
+                                            ciphertext: encrypted[ctStart..<encrypted.endIndex]),
               plain.count == MieruPacketSession.metadataLen else { return nil }
         return ([UInt8](plain), nonce)
     }
@@ -663,18 +681,18 @@ enum MieruPacketCodec {
         var header = header
         let payloadWireLen = payload.isEmpty ? 0 : payload.count + MieruPacketSession.tagLen
         let base = MieruPacketSession.fixedOverhead + payloadWireLen
-        var prefix = Data()
-        var suffix = Data()
+        var prefix: [UInt8] = []
+        var suffix: [UInt8] = []
         if let padding {
             let available = max(0, mtu - base)
             if MieruProtocol.isSession(header.protocolType) {
                 let limit = min(available, padding.maxEndPaddingLen)
-                if limit > 0 { suffix = Data(MieruTrafficPattern.makePadding(maxLen: limit)) }
+                if limit > 0 { suffix = MieruTrafficPattern.makePadding(maxLen: limit) }
             } else if MieruProtocol.isDataAck(header.protocolType) {
                 let middleLimit = min(available, padding.maxMiddlePaddingLen)
-                if middleLimit > 0 { prefix = Data(MieruTrafficPattern.makePadding(maxLen: middleLimit)) }
+                if middleLimit > 0 { prefix = MieruTrafficPattern.makePadding(maxLen: middleLimit) }
                 let endLimit = min(available - prefix.count, padding.maxEndPaddingLen)
-                if endLimit > 0 { suffix = Data(MieruTrafficPattern.makePadding(maxLen: endLimit)) }
+                if endLimit > 0 { suffix = MieruTrafficPattern.makePadding(maxLen: endLimit) }
             }
         }
         header.prefixLen = UInt8(prefix.count)
@@ -682,16 +700,8 @@ enum MieruPacketCodec {
         header.payloadLen = payload.isEmpty ? 0 : UInt16(payload.count)
 
         let metadata = metadataBytes(header)
-        let nonceAndMetadata = cipher.sealMetadata(metadata)
-        let nonce = Data(nonceAndMetadata.prefix(MieruPacketSession.nonceLen))
-        var out = Data()
-        out.reserveCapacity(nonceAndMetadata.count + prefix.count + payloadWireLen + suffix.count)
-        out.append(nonceAndMetadata)
-        out.append(prefix)
-        if !payload.isEmpty {
-            out.append(cipher.sealPayload(payload, nonce: nonce))
-        }
-        out.append(suffix)
+        let out = cipher.sealDatagram(metadata: metadata, prefix: prefix,
+                                      payload: payload, suffix: suffix)
         guard out.count <= mtu else {
             throw MieruError.message("mieru UDP 数据报 \(out.count)B 超过 MTU \(mtu)")
         }
@@ -700,64 +710,73 @@ enum MieruPacketCodec {
 
     static func decode(_ datagram: Data, cipher: MieruPacketCipher) -> Decoded? {
         guard datagram.count >= MieruPacketSession.fixedOverhead else { return nil }
-        let encryptedMetadata = Data(datagram.prefix(MieruPacketSession.fixedOverhead))
-        guard let opened = cipher.openMetadata(encryptedMetadata) else { return nil }
-        let metadataBytes = opened.metadata
-        let nonce = opened.nonce
+        let base = datagram.startIndex
+        let metaCipherSlice = datagram[(base + MieruPacketSession.nonceLen)..<(base + MieruPacketSession.fixedOverhead)]
+        return datagram.withUnsafeBytes { raw -> Decoded? in
+            guard let nPtr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            let subkey = MieruCrypto.hchaCha20Key(key: cipher.key, noncePrefix16: nPtr)
+            let tail8 = nPtr.advanced(by: 16)
+            guard let metaPlain = MieruCrypto.xOpen(subkey: subkey, nonceTail8: tail8,
+                                                    ciphertext: metaCipherSlice),
+                  metaPlain.count == MieruPacketSession.metadataLen else { return nil }
+            let metadataBytes = [UInt8](metaPlain)
 
-        // metadata.go：timestamp 是「分钟」，接收侧容忍 ±1 分钟。
-        let timestamp = beUInt32(metadataBytes, 2)
-        let current = UInt32(Date().timeIntervalSince1970 / 60)
-        guard abs(Int64(current) - Int64(timestamp)) <= 1 else { return nil }
+            // metadata.go：timestamp 是「分钟」，接收侧容忍 ±1 分钟。
+            let timestamp = beUInt32(metadataBytes, 2)
+            let current = UInt32(Date().timeIntervalSince1970 / 60)
+            guard abs(Int64(current) - Int64(timestamp)) <= 1 else { return nil }
 
-        var metadata = MieruMetadata()
-        metadata.data = metadataBytes
-        var header = MieruPacketHeader(protocolType: metadata.protocolType,
-                                       sessionID: metadata.sessionID,
-                                       seq: metadata.seq)
-        if MieruProtocol.isSession(header.protocolType) {
-            header.status = metadata.status
-            header.payloadLen = metadata.payloadLen
-            header.suffixLen = metadata.sessionSuffixLen
+            var metadata = MieruMetadata()
+            metadata.data = metadataBytes
+            var header = MieruPacketHeader(protocolType: metadata.protocolType,
+                                           sessionID: metadata.sessionID,
+                                           seq: metadata.seq)
+            if MieruProtocol.isSession(header.protocolType) {
+                header.status = metadata.status
+                header.payloadLen = metadata.payloadLen
+                header.suffixLen = metadata.sessionSuffixLen
+                let payloadWireLen = header.payloadLen == 0
+                    ? 0 : Int(header.payloadLen) + MieruPacketSession.tagLen
+                guard datagram.count == MieruPacketSession.fixedOverhead
+                        + payloadWireLen + Int(header.suffixLen) else { return nil }
+                var payload = Data()
+                if header.payloadLen > 0 {
+                    let start = base + MieruPacketSession.fixedOverhead
+                    let end = start + Int(header.payloadLen) + MieruPacketSession.tagLen
+                    guard let plain = MieruCrypto.xOpen(subkey: subkey, nonceTail8: tail8,
+                                                        ciphertext: datagram[start..<end]) else {
+                        return nil
+                    }
+                    payload = plain
+                }
+                return Decoded(header: header, payload: payload)
+            }
+
+            guard MieruProtocol.isDataAck(header.protocolType) else { return nil }
+            // 低熵编码只在 traffic-pattern 开启低熵时出现；本实现的 UDP 配置直接拒绝该组合。
+            guard !MieruProtocol.isLowEntropy(header.protocolType) else { return nil }
+            header.unAckSeq = metadata.unAckSeq
+            header.windowSize = metadata.windowSize
+            header.prefixLen = metadata.prefixLen
+            header.payloadLen = metadata.dataPayloadLen
+            header.suffixLen = metadata.suffixLen
+            let prefixLen = Int(header.prefixLen)
             let payloadWireLen = header.payloadLen == 0
                 ? 0 : Int(header.payloadLen) + MieruPacketSession.tagLen
             guard datagram.count == MieruPacketSession.fixedOverhead
-                    + payloadWireLen + Int(header.suffixLen) else { return nil }
+                    + prefixLen + payloadWireLen + Int(header.suffixLen) else { return nil }
             var payload = Data()
             if header.payloadLen > 0 {
-                let start = MieruPacketSession.fixedOverhead
+                let start = base + MieruPacketSession.fixedOverhead + prefixLen
                 let end = start + Int(header.payloadLen) + MieruPacketSession.tagLen
-                guard let plain = cipher.openPayload(Data(datagram[start..<end]), nonce: nonce) else {
+                guard let plain = MieruCrypto.xOpen(subkey: subkey, nonceTail8: tail8,
+                                                    ciphertext: datagram[start..<end]) else {
                     return nil
                 }
                 payload = plain
             }
             return Decoded(header: header, payload: payload)
         }
-
-        guard MieruProtocol.isDataAck(header.protocolType) else { return nil }
-        // 低熵编码只在 traffic-pattern 开启低熵时出现；本实现的 UDP 配置直接拒绝该组合。
-        guard !MieruProtocol.isLowEntropy(header.protocolType) else { return nil }
-        header.unAckSeq = metadata.unAckSeq
-        header.windowSize = metadata.windowSize
-        header.prefixLen = metadata.prefixLen
-        header.payloadLen = metadata.dataPayloadLen
-        header.suffixLen = metadata.suffixLen
-        let prefixLen = Int(header.prefixLen)
-        let payloadWireLen = header.payloadLen == 0
-            ? 0 : Int(header.payloadLen) + MieruPacketSession.tagLen
-        guard datagram.count == MieruPacketSession.fixedOverhead
-                + prefixLen + payloadWireLen + Int(header.suffixLen) else { return nil }
-        var payload = Data()
-        if header.payloadLen > 0 {
-            let start = MieruPacketSession.fixedOverhead + prefixLen
-            let end = start + Int(header.payloadLen) + MieruPacketSession.tagLen
-            guard let plain = cipher.openPayload(Data(datagram[start..<end]), nonce: nonce) else {
-                return nil
-            }
-            payload = plain
-        }
-        return Decoded(header: header, payload: payload)
     }
 
     private static func metadataBytes(_ header: MieruPacketHeader) -> [UInt8] {
@@ -859,6 +878,12 @@ enum MieruPacketClient {
             if fd < 0 {
                 lastError = "socket errno=\(errno)"
             } else if Darwin.connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 {
+                // 调大内核 UDP 收发缓冲（尽力而为），吸收突发包。
+                var sockBuf: Int32 = 2 * 1024 * 1024
+                _ = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sockBuf,
+                               socklen_t(MemoryLayout<Int32>.size))
+                _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sockBuf,
+                               socklen_t(MemoryLayout<Int32>.size))
                 // 100ms 接收超时：接收线程借此轮询关闭标志；发送超时避免持锁阻塞。
                 var recvTimeout = timeval(tv_sec: 0, tv_usec: 100_000)
                 setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout,

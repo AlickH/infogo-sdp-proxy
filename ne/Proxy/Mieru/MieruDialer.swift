@@ -41,95 +41,179 @@ enum MieruCrypto {
     }
 
     /// XChaCha20 = HChaCha20(key, nonce[0..16]) + ChaCha20-Poly1305(00 00 00 00 || nonce[16..24])
-    static func hchaCha20(key: Data, nonce: Data) -> Data {
-        var state = [UInt32](repeating: 0, count: 16)
-        state[0] = 0x6170_7865
-        state[1] = 0x3320_646e
-        state[2] = 0x7962_2d32
-        state[3] = 0x6b20_6574
-        let kb = [UInt8](key)
-        let nb = [UInt8](nonce)
-        for i in 0..<8 { state[4 + i] = le32(kb, i * 4) }
-        for i in 0..<4 { state[12 + i] = le32(nb, i * 4) }
-
-        func qr(_ a: Int, _ b: Int, _ c: Int, _ d: Int) {
-            state[a] &+= state[b]; state[d] ^= state[a]; state[d] = rotl(state[d], 16)
-            state[c] &+= state[d]; state[b] ^= state[c]; state[b] = rotl(state[b], 12)
-            state[a] &+= state[b]; state[d] ^= state[a]; state[d] = rotl(state[d], 8)
-            state[c] &+= state[d]; state[b] ^= state[c]; state[b] = rotl(state[b], 7)
+    /// 纯寄存器/栈上 HChaCha20，消除 state/kb/nb/out 4 次堆数组分配。
+    @inline(__always)
+    private static func hchaCha20Words(key: UnsafePointer<UInt8>,
+                                       nonce16: UnsafePointer<UInt8>)
+        -> (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32) {
+        @inline(__always)
+        func le32(_ p: UnsafePointer<UInt8>, _ off: Int) -> UInt32 {
+            UInt32(p[off]) | (UInt32(p[off + 1]) << 8)
+                | (UInt32(p[off + 2]) << 16) | (UInt32(p[off + 3]) << 24)
         }
+        @inline(__always)
+        func rotl(_ x: UInt32, _ n: UInt32) -> UInt32 { (x << n) | (x >> (32 - n)) }
+        @inline(__always)
+        func qr(_ a: inout UInt32, _ b: inout UInt32, _ c: inout UInt32, _ d: inout UInt32) {
+            a &+= b; d ^= a; d = rotl(d, 16)
+            c &+= d; b ^= c; b = rotl(b, 12)
+            a &+= b; d ^= a; d = rotl(d, 8)
+            c &+= d; b ^= c; b = rotl(b, 7)
+        }
+        var x0: UInt32 = 0x6170_7865
+        var x1: UInt32 = 0x3320_646e
+        var x2: UInt32 = 0x7962_2d32
+        var x3: UInt32 = 0x6b20_6574
+        var x4 = le32(key, 0);   var x5 = le32(key, 4)
+        var x6 = le32(key, 8);   var x7 = le32(key, 12)
+        var x8 = le32(key, 16);  var x9 = le32(key, 20)
+        var x10 = le32(key, 24); var x11 = le32(key, 28)
+        var x12 = le32(nonce16, 0);  var x13 = le32(nonce16, 4)
+        var x14 = le32(nonce16, 8);  var x15 = le32(nonce16, 12)
         for _ in 0..<10 {
-            qr(0, 4, 8, 12); qr(1, 5, 9, 13); qr(2, 6, 10, 14); qr(3, 7, 11, 15)
-            qr(0, 5, 10, 15); qr(1, 6, 11, 12); qr(2, 7, 8, 13); qr(3, 4, 9, 14)
+            qr(&x0, &x4, &x8, &x12);  qr(&x1, &x5, &x9, &x13)
+            qr(&x2, &x6, &x10, &x14); qr(&x3, &x7, &x11, &x15)
+            qr(&x0, &x5, &x10, &x15); qr(&x1, &x6, &x11, &x12)
+            qr(&x2, &x7, &x8, &x13);  qr(&x3, &x4, &x9, &x14)
         }
-        var out: [UInt8] = []
-        for i in 0..<4 { appendLE(&out, state[i]) }
-        for i in 0..<4 { appendLE(&out, state[12 + i]) }
-        return Data(out)
+        return (x0.littleEndian, x1.littleEndian, x2.littleEndian, x3.littleEndian,
+                x12.littleEndian, x13.littleEndian, x14.littleEndian, x15.littleEndian)
     }
 
-    private static func rotl(_ x: UInt32, _ n: UInt32) -> UInt32 {
-        (x << n) | (x >> (32 - n))
+    static func hchaCha20(key: Data, nonce: Data) -> Data {
+        key.withUnsafeBytes { kRaw in
+            nonce.withUnsafeBytes { nRaw in
+                var words = hchaCha20Words(
+                    key: kRaw.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                    nonce16: nRaw.baseAddress!.assumingMemoryBound(to: UInt8.self))
+                return withUnsafeBytes(of: &words) { Data($0) }
+            }
+        }
     }
 
-    private static func le32(_ b: [UInt8], _ off: Int) -> UInt32 {
-        UInt32(b[off]) | UInt32(b[off + 1]) << 8 | UInt32(b[off + 2]) << 16 | UInt32(b[off + 3]) << 24
+    static func hchaCha20Key(key: Data, noncePrefix16: UnsafePointer<UInt8>) -> SymmetricKey {
+        key.withUnsafeBytes { kRaw in
+            var words = hchaCha20Words(
+                key: kRaw.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                nonce16: noncePrefix16)
+            return withUnsafeBytes(of: &words) { SymmetricKey(data: $0) }
+        }
     }
 
-    private static func appendLE(_ out: inout [UInt8], _ v: UInt32) {
-        out.append(UInt8(v & 0xff))
-        out.append(UInt8((v >> 8) & 0xff))
-        out.append(UInt8((v >> 16) & 0xff))
-        out.append(UInt8((v >> 24) & 0xff))
-    }
-
-    static func xSeal(key: Data, nonce24: Data, plaintext: Data) -> Data {
-        let subkey = hchaCha20(key: key, nonce: nonce24.prefix(16))
-        var nonce12 = Data(repeating: 0, count: 4)
-        nonce12.append(nonce24.suffix(8))
+    static func xSealInto<D: DataProtocol>(subkey: SymmetricKey,
+                                           nonceTail8: UnsafePointer<UInt8>,
+                                           plaintext: D,
+                                           into out: inout Data) {
+        var n12: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                  UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            0, 0, 0, 0,
+            nonceTail8[0], nonceTail8[1], nonceTail8[2], nonceTail8[3],
+            nonceTail8[4], nonceTail8[5], nonceTail8[6], nonceTail8[7]
+        )
         do {
-            let box = try ChaChaPoly.seal(plaintext, using: SymmetricKey(data: subkey),
-                                          nonce: try ChaChaPoly.Nonce(data: nonce12))
-            return box.ciphertext + box.tag
+            let box = try withUnsafeBytes(of: &n12) { raw in
+                try ChaChaPoly.seal(plaintext, using: subkey,
+                                    nonce: try ChaChaPoly.Nonce(data: raw))
+            }
+            out.append(box.ciphertext)
+            out.append(box.tag)
         } catch {
             fatalError("mieru XChaCha20 seal failed: \(error)")
         }
     }
 
+    static func xOpen(subkey: SymmetricKey,
+                      nonceTail8: UnsafePointer<UInt8>,
+                      ciphertext: Data) -> Data? {
+        guard ciphertext.count >= 16 else { return nil }
+        let split = ciphertext.endIndex - 16
+        let body = ciphertext[ciphertext.startIndex..<split]
+        let tag = ciphertext[split..<ciphertext.endIndex]
+        var n12: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                  UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            0, 0, 0, 0,
+            nonceTail8[0], nonceTail8[1], nonceTail8[2], nonceTail8[3],
+            nonceTail8[4], nonceTail8[5], nonceTail8[6], nonceTail8[7]
+        )
+        return withUnsafeBytes(of: &n12) { raw -> Data? in
+            guard let nonce = try? ChaChaPoly.Nonce(data: raw),
+                  let box = try? ChaChaPoly.SealedBox(nonce: nonce, ciphertext: body, tag: tag) else {
+                return nil
+            }
+            return try? ChaChaPoly.open(box, using: subkey)
+        }
+    }
+
+    static func xSeal(key: Data, nonce24: Data, plaintext: Data) -> Data {
+        var out = Data(capacity: plaintext.count + 16)
+        nonce24.withUnsafeBytes { nRaw in
+            let nPtr = nRaw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            let subkey = hchaCha20Key(key: key, noncePrefix16: nPtr)
+            xSealInto(subkey: subkey, nonceTail8: nPtr.advanced(by: 16), plaintext: plaintext, into: &out)
+        }
+        return out
+    }
+
     static func xOpen(key: Data, nonce24: Data, ciphertext: Data) -> Data? {
-        let subkey = hchaCha20(key: key, nonce: nonce24.prefix(16))
-        var nonce12 = Data(repeating: 0, count: 4)
-        nonce12.append(nonce24.suffix(8))
-        guard let box = try? ChaChaPoly.SealedBox(nonce: try ChaChaPoly.Nonce(data: nonce12),
-                                                  ciphertext: ciphertext.prefix(ciphertext.count - 16),
-                                                  tag: ciphertext.suffix(16)) else { return nil }
-        return try? ChaChaPoly.open(box, using: SymmetricKey(data: subkey))
+        guard nonce24.count >= 24 else { return nil }
+        return nonce24.withUnsafeBytes { nRaw in
+            let nPtr = nRaw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            let subkey = hchaCha20Key(key: key, noncePrefix16: nPtr)
+            return xOpen(subkey: subkey, nonceTail8: nPtr.advanced(by: 16), ciphertext: ciphertext)
+        }
     }
 }
 
 /// mieru 的有状态 XChaCha20-Poly1305：首次收发带 24 字节 nonce，
 /// 之后 nonce 按大端 +1，不再出现在线上。
+/// 缓存 `nonce[0..<16]` 派生的 HChaCha20 子密钥（仅当后 8 字节溢出回绕时刷新），
+/// 消除每帧重复执行 HChaCha20 与 SymmetricKey 分配。
 struct MieruCipher {
     let key: Data
     let userName: Data
     private var nonce: [UInt8]?
+    private var cachedSubkey: SymmetricKey?
 
     init(key: Data, userName: String) {
         self.key = key
         self.userName = Data(userName.utf8)
     }
 
-    mutating func encrypt(_ plaintext: Data) -> Data {
+    private mutating func ensureSubkey(for n: [UInt8], prefixChanged: Bool) -> SymmetricKey {
+        if !prefixChanged, let existing = cachedSubkey { return existing }
+        let subkey = n.withUnsafeBufferPointer { buf in
+            MieruCrypto.hchaCha20Key(key: key, noncePrefix16: buf.baseAddress!)
+        }
+        cachedSubkey = subkey
+        return subkey
+    }
+
+    mutating func encryptInto<D: DataProtocol>(_ plaintext: D, into out: inout Data) {
         if nonce == nil {
             var n = mieruRandomBytes(24)
             mieruApplyUserHint(&n, userName: userName)
             nonce = n
-            var out = Data(n)
-            out.append(MieruCrypto.xSeal(key: key, nonce24: Data(n), plaintext: plaintext))
-            return out
+            out.append(contentsOf: n)
+            let subkey = ensureSubkey(for: n, prefixChanged: true)
+            n.withUnsafeBufferPointer { buf in
+                MieruCrypto.xSealInto(subkey: subkey, nonceTail8: buf.baseAddress!.advanced(by: 16),
+                                      plaintext: plaintext, into: &out)
+            }
+            return
         }
-        mieruIncrementNonce(&nonce!)
-        return MieruCrypto.xSeal(key: key, nonce24: Data(nonce!), plaintext: plaintext)
+        let carryIntoPrefix = mieruIncrementNonce(&nonce!)
+        let n = nonce!
+        let subkey = ensureSubkey(for: n, prefixChanged: carryIntoPrefix)
+        n.withUnsafeBufferPointer { buf in
+            MieruCrypto.xSealInto(subkey: subkey, nonceTail8: buf.baseAddress!.advanced(by: 16),
+                                  plaintext: plaintext, into: &out)
+        }
+    }
+
+    mutating func encrypt(_ plaintext: Data) -> Data {
+        var out = Data(capacity: (nonce == nil ? 24 : 0) + plaintext.count + 16)
+        encryptInto(plaintext, into: &out)
+        return out
     }
 
     mutating func decrypt(_ ciphertext: Data) -> Data? {
@@ -137,11 +221,20 @@ struct MieruCipher {
             guard ciphertext.count >= 24 + 16 else { return nil }
             let n = [UInt8](ciphertext.prefix(24))
             nonce = n
-            return MieruCrypto.xOpen(key: key, nonce24: Data(n),
-                                     ciphertext: Data(ciphertext.dropFirst(24)))
+            let subkey = ensureSubkey(for: n, prefixChanged: true)
+            let bodyStart = ciphertext.startIndex + 24
+            return n.withUnsafeBufferPointer { buf in
+                MieruCrypto.xOpen(subkey: subkey, nonceTail8: buf.baseAddress!.advanced(by: 16),
+                                  ciphertext: ciphertext[bodyStart..<ciphertext.endIndex])
+            }
         }
-        mieruIncrementNonce(&nonce!)
-        return MieruCrypto.xOpen(key: key, nonce24: Data(nonce!), ciphertext: ciphertext)
+        let carryIntoPrefix = mieruIncrementNonce(&nonce!)
+        let n = nonce!
+        let subkey = ensureSubkey(for: n, prefixChanged: carryIntoPrefix)
+        return n.withUnsafeBufferPointer { buf in
+            MieruCrypto.xOpen(subkey: subkey, nonceTail8: buf.baseAddress!.advanced(by: 16),
+                              ciphertext: ciphertext)
+        }
     }
 }
 
@@ -153,13 +246,15 @@ func mieruApplyUserHint(_ nonce: inout [UInt8], userName: Data) {
     nonce[(nonce.count - 4)..<nonce.count] = Array(digest.prefix(4))[...]
 }
 
-private func mieruIncrementNonce(_ nonce: inout [UInt8]) {
+@discardableResult
+private func mieruIncrementNonce(_ nonce: inout [UInt8]) -> Bool {
     var i = nonce.count - 1
     while i >= 0 {
         nonce[i] = nonce[i] &+ 1
-        if nonce[i] != 0 { break }
+        if nonce[i] != 0 { return i < 16 }
         i -= 1
     }
+    return true
 }
 
 func mieruRandomBytes(_ n: Int) -> [UInt8] {
@@ -378,10 +473,10 @@ final class MieruSession: MieruAppSession, @unchecked Sendable {
                                               payloadLen: UInt16(n),
                                               suffixLen: UInt8(suffix.count))
                 sendSeq &+= 1
-                batch.append(sendCipher.encrypt(Data(meta.data)))
-                batch.append(contentsOf: prefix)
-                batch.append(sendCipher.encrypt(chunk))
-                batch.append(contentsOf: suffix)
+                sendCipher.encryptInto(meta.data, into: &batch)
+                if !prefix.isEmpty { batch.append(contentsOf: prefix) }
+                sendCipher.encryptInto(data[start..<(start + n)], into: &batch)
+                if !suffix.isEmpty { batch.append(contentsOf: suffix) }
             }
         }
         try tcp.send(batch)
@@ -390,11 +485,16 @@ final class MieruSession: MieruAppSession, @unchecked Sendable {
     private func consumeReadBuffer(max: Int) -> Data {
         let avail = readBuffer.count - readBufferOffset
         let n = min(max, avail)
+        if readBufferOffset == 0 && n == readBuffer.count {
+            let whole = readBuffer
+            readBuffer = Data()
+            return whole
+        }
         let start = readBuffer.startIndex + readBufferOffset
         let out = Data(readBuffer[start..<(start + n)])
         readBufferOffset += n
         if readBufferOffset == readBuffer.count {
-            readBuffer.removeAll(keepingCapacity: true)
+            readBuffer = Data()
             readBufferOffset = 0
         } else if readBufferOffset >= 65536 && readBufferOffset * 2 >= readBuffer.count {
             readBuffer.removeFirst(readBufferOffset)
@@ -413,10 +513,11 @@ final class MieruSession: MieruAppSession, @unchecked Sendable {
             case MieruProtocol.dataServerToClient, MieruProtocol.dataServerToClientLowEntropy:
                 if !seg.payload.isEmpty {
                     if readBufferOffset == readBuffer.count {
-                        readBuffer.removeAll(keepingCapacity: true)
+                        readBuffer = seg.payload
                         readBufferOffset = 0
+                    } else {
+                        readBuffer.append(seg.payload)
                     }
-                    readBuffer.append(seg.payload)
                     return consumeReadBuffer(max: max)
                 }
             case MieruProtocol.closeSessionRequest:

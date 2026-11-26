@@ -92,21 +92,23 @@ private enum SnellAEAD {
     }
 
     func seal(_ plaintext: Data, nonce: [UInt8]) throws -> Data {
+        var out = Data(capacity: plaintext.count + 16)
+        try sealInto(plaintext, nonce: nonce, into: &out)
+        return out
+    }
+
+    func sealInto<D: DataProtocol>(_ plaintext: D, nonce: [UInt8], into out: inout Data) throws {
         switch self {
         case .aes(let key):
             let box = try AES.GCM.seal(plaintext, using: key,
                                        nonce: try AES.GCM.Nonce(data: nonce))
-            var out = Data(capacity: box.ciphertext.count + box.tag.count)
             out.append(box.ciphertext)
             out.append(box.tag)
-            return out
         case .chacha(let key):
             let box = try ChaChaPoly.seal(plaintext, using: key,
                                           nonce: try ChaChaPoly.Nonce(data: nonce))
-            var out = Data(capacity: box.ciphertext.count + box.tag.count)
             out.append(box.ciphertext)
             out.append(box.tag)
-            return out
         }
     }
 
@@ -823,13 +825,21 @@ final class SnellConnection: @unchecked Sendable {
 
     private func v4Frame(payload: Data, padding: Int, includeSalt: Bool) throws -> Data {
         guard let aead = sendAEAD else { throw SnellError.transport("尚未初始化发送密钥") }
-        var header = [UInt8](repeating: 0, count: 7)
-        header[0] = 4
-        header[3] = UInt8((padding >> 8) & 0xff)
-        header[4] = UInt8(padding & 0xff)
-        header[5] = UInt8((payload.count >> 8) & 0xff)
-        header[6] = UInt8(payload.count & 0xff)
-        let headerCipher = try aead.seal(Data(header), nonce: sendNonce)
+        if padding == 0 && !includeSalt {
+            var body = Data(capacity: 23 + (payload.isEmpty ? 0 : payload.count + 16))
+            try appendV4FrameUnpadded(payload: payload, aead: aead, into: &body)
+            return body
+        }
+        var hdr: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            4, 0, 0,
+            UInt8((padding >> 8) & 0xff), UInt8(padding & 0xff),
+            UInt8((payload.count >> 8) & 0xff), UInt8(payload.count & 0xff)
+        )
+        let headerCipher: Data = try withUnsafeBytes(of: &hdr) { raw in
+            var tmp = Data(capacity: 23)
+            try aead.sealInto(raw, nonce: sendNonce, into: &tmp)
+            return tmp
+        }
         snellIncrementNonce(&sendNonce)
 
         var payloadCipher = Data()
@@ -852,6 +862,22 @@ final class SnellConnection: @unchecked Sendable {
         return body
     }
 
+    /// 无 padding 数据帧快路径：栈上 7B 帧头 + 直接写入目标缓冲，零中间 Data 拷贝。
+    private func appendV4FrameUnpadded(payload: Data, aead: SnellAEAD, into out: inout Data) throws {
+        var hdr: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            4, 0, 0, 0, 0,
+            UInt8((payload.count >> 8) & 0xff), UInt8(payload.count & 0xff)
+        )
+        try withUnsafeBytes(of: &hdr) { raw in
+            try aead.sealInto(raw, nonce: sendNonce, into: &out)
+        }
+        snellIncrementNonce(&sendNonce)
+        if !payload.isEmpty {
+            try aead.sealInto(payload, nonce: sendNonce, into: &out)
+            snellIncrementNonce(&sendNonce)
+        }
+    }
+
     private func legacySealed(_ payload: Data) throws -> Data {
         guard !payload.isEmpty else { return Data() }
         guard let aead = sendAEAD else { throw SnellError.transport("尚未初始化发送密钥") }
@@ -860,12 +886,14 @@ final class SnellConnection: @unchecked Sendable {
         var offset = 0
         while offset < payload.count {
             let take = min(payload.count - offset, 0x3fff)
-            let length = Data([UInt8((take >> 8) & 0xff), UInt8(take & 0xff)])
-            out.append(try aead.seal(length, nonce: sendNonce))
+            var len2: (UInt8, UInt8) = (UInt8((take >> 8) & 0xff), UInt8(take & 0xff))
+            try withUnsafeBytes(of: &len2) { raw in
+                try aead.sealInto(raw, nonce: sendNonce, into: &out)
+            }
             snellIncrementNonce(&sendNonce)
             let start = payload.startIndex + offset
             let slice = payload[start..<(start + take)]
-            out.append(try aead.seal(slice, nonce: sendNonce))
+            try aead.sealInto(slice, nonce: sendNonce, into: &out)
             snellIncrementNonce(&sendNonce)
             offset += take
         }
@@ -881,16 +909,16 @@ final class SnellConnection: @unchecked Sendable {
                 if config.legacy {
                     try sendRaw(legacySealed(payload))
                 } else {
+                    guard let aead = sendAEAD else { throw SnellError.transport("尚未初始化发送密钥") }
                     var offset = 0
                     let chunkLimit = config.unshaped ? 0xffff : 0x3fff
                     let frames = (payload.count + chunkLimit - 1) / chunkLimit
-                    var out = Data()
-                    out.reserveCapacity(payload.count + frames * 40)
+                    var out = Data(capacity: payload.count + frames * 39)
                     while offset < payload.count {
                         let take = min(payload.count - offset, chunkLimit)
                         let start = payload.startIndex + offset
                         let slice = payload[start..<(start + take)]
-                        out.append(try v4Frame(payload: slice, padding: 0, includeSalt: false))
+                        try appendV4FrameUnpadded(payload: slice, aead: aead, into: &out)
                         offset += take
                     }
                     try sendRaw(out)
@@ -943,16 +971,7 @@ final class SnellConnection: @unchecked Sendable {
         }
     }
 
-    private func receiveExactly(_ count: Int) throws -> Data {
-        if let obfs {
-            var out = Data()
-            while out.count < count {
-                let chunk = try obfs.read(max: count - out.count)
-                if chunk.isEmpty { throw SnellError.eof }
-                out.append(chunk)
-            }
-            return out
-        }
+    private func fillRawRx(atLeast count: Int) throws {
         while rawRx.count - rawRxOffset < count {
             if rawRxEOF { throw SnellError.eof }
             let need = count - (rawRx.count - rawRxOffset)
@@ -966,10 +985,11 @@ final class SnellConnection: @unchecked Sendable {
             let (data, complete, error) = box.value
             if let data, !data.isEmpty {
                 if rawRxOffset == rawRx.count {
-                    rawRx.removeAll(keepingCapacity: true)
+                    rawRx = data
                     rawRxOffset = 0
+                } else {
+                    rawRx.append(data)
                 }
-                rawRx.append(data)
             }
             if complete {
                 rawRxEOF = true
@@ -982,17 +1002,46 @@ final class SnellConnection: @unchecked Sendable {
                 throw SnellError.eof
             }
         }
-        let start = rawRx.startIndex + rawRxOffset
-        let end = start + count
-        let result = Data(rawRx[start..<end])
+    }
+
+    private func advanceRawRx(_ count: Int) {
         rawRxOffset += count
         if rawRxOffset == rawRx.count {
-            rawRx.removeAll(keepingCapacity: true)
+            rawRx = Data()
             rawRxOffset = 0
         } else if rawRxOffset >= 65536 && rawRxOffset * 2 >= rawRx.count {
             rawRx.removeFirst(rawRxOffset)
             rawRxOffset = 0
         }
+    }
+
+    /// 零拷贝消费 `count` 字节原始密文并交由闭包即时解密（obfs 模式回退到 receiveExactly）。
+    private func withRawSlice<T>(_ count: Int, _ body: (Data) throws -> T) throws -> T {
+        if obfs != nil {
+            return try body(try receiveExactly(count))
+        }
+        try fillRawRx(atLeast: count)
+        let start = rawRx.startIndex + rawRxOffset
+        let slice = rawRx[start..<(start + count)]
+        let value = try body(slice)
+        advanceRawRx(count)
+        return value
+    }
+
+    private func receiveExactly(_ count: Int) throws -> Data {
+        if let obfs {
+            var out = Data(capacity: count)
+            while out.count < count {
+                let chunk = try obfs.read(max: count - out.count)
+                if chunk.isEmpty { throw SnellError.eof }
+                out.append(chunk)
+            }
+            return out
+        }
+        try fillRawRx(atLeast: count)
+        let start = rawRx.startIndex + rawRxOffset
+        let result = Data(rawRx[start..<(start + count)])
+        advanceRawRx(count)
         return result
     }
 
@@ -1001,8 +1050,9 @@ final class SnellConnection: @unchecked Sendable {
         let aead = try SnellAEAD.make(config: config, salt: [UInt8](salt))
         recvAEAD = aead
         while true {
-            let headerCipher = try receiveExactly(23)
-            let header = try aead.open(headerCipher, nonce: recvNonce)
+            let header = try withRawSlice(23) { slice in
+                try aead.open(slice, nonce: recvNonce)
+            }
             snellIncrementNonce(&recvNonce)
             guard header.count == 7, header[header.startIndex] == 4 else {
                 throw SnellError.protocolError("v4 帧头无效")
@@ -1026,14 +1076,18 @@ final class SnellConnection: @unchecked Sendable {
             if config.unshaped && padding != 0 {
                 throw SnellError.protocolError("v6 unshaped 帧不允许 padding")
             }
-            var rest = try receiveExactly(padding + length + 16)
-            if padding > 0 {
+            let payload: Data
+            if padding == 0 {
+                payload = try withRawSlice(length + 16) { slice in
+                    try aead.open(slice, nonce: recvNonce)
+                }
+            } else {
+                let rest = try receiveExactly(padding + length + 16)
                 var pad = Data(rest.prefix(padding))
                 var payloadCipher = Data(rest.dropFirst(padding))
                 snellSwapPadding(&pad, &payloadCipher)
-                rest = payloadCipher
+                payload = try aead.open(payloadCipher, nonce: recvNonce)
             }
-            let payload = try aead.open(rest, nonce: recvNonce)
             snellIncrementNonce(&recvNonce)
             if datagramMode {
                 deliverDatagram(payload)
@@ -1048,8 +1102,9 @@ final class SnellConnection: @unchecked Sendable {
         let aead = try SnellAEAD.make(config: config, salt: [UInt8](salt))
         recvAEAD = aead
         while true {
-            let lengthCipher = try receiveExactly(18)
-            let lengthPlain = try aead.open(lengthCipher, nonce: recvNonce)
+            let lengthPlain = try withRawSlice(18) { slice in
+                try aead.open(slice, nonce: recvNonce)
+            }
             snellIncrementNonce(&recvNonce)
             guard lengthPlain.count == 2 else {
                 throw SnellError.protocolError("长度块无效")
@@ -1060,8 +1115,9 @@ final class SnellConnection: @unchecked Sendable {
             guard length <= 0x3fff else {
                 throw SnellError.protocolError("legacy 帧过大")
             }
-            let payloadCipher = try receiveExactly(length + 16)
-            let payload = try aead.open(payloadCipher, nonce: recvNonce)
+            let payload = try withRawSlice(length + 16) { slice in
+                try aead.open(slice, nonce: recvNonce)
+            }
             snellIncrementNonce(&recvNonce)
             if datagramMode {
                 deliverDatagram(payload)
@@ -1104,10 +1160,11 @@ final class SnellConnection: @unchecked Sendable {
         if body.isEmpty { return }
         lock.lock()
         if rxOffset == rx.count {
-            rx.removeAll(keepingCapacity: true)
+            rx = body
             rxOffset = 0
+        } else {
+            rx.append(body)
         }
-        rx.append(body)
         takePendingReadLocked()
         lock.unlock()
     }
@@ -1117,11 +1174,16 @@ final class SnellConnection: @unchecked Sendable {
     private func consumeRxLocked(maximumLength: Int) -> (Data, Bool) {
         let avail = rx.count - rxOffset
         let take = min(maximumLength, avail)
+        if rxOffset == 0 && take == rx.count {
+            let whole = rx
+            rx = Data()
+            return (whole, eof)
+        }
         let start = rx.startIndex + rxOffset
         let data = Data(rx[start..<(start + take)])
         rxOffset += take
         if rxOffset == rx.count {
-            rx.removeAll(keepingCapacity: true)
+            rx = Data()
             rxOffset = 0
         } else if rxOffset >= 65536 && rxOffset * 2 >= rx.count {
             rx.removeFirst(rxOffset)
