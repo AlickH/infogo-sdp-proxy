@@ -80,6 +80,24 @@ FOUNDATION_EXPORT int QUICProtectionHeaderMask(
     const uint8_t * _Nonnull sample16,
     uint8_t * _Nonnull outMask5);
 
+/// 批量非阻塞接收已连接 UDP socket 的数据报（macOS 上优先走 recvmsg_x 单次 syscall 收多包，
+/// 不支持时自动退化为 recv 循环）。buf 为连续 slab（maxCount * stride 字节），返回实际包数。
+FOUNDATION_EXPORT int QUICUDPRecvBatch(
+    int fd,
+    uint8_t * _Nonnull buf,
+    size_t stride,
+    uint32_t * _Nonnull outLens,
+    int maxCount);
+
+/// 批量非阻塞发送已连接 UDP socket 的数据报（macOS 上优先走 sendmsg_x 单次 syscall 发多包，
+/// 单包直接走 send，不支持时自动退化为 send 循环）。返回实际发出包数。
+FOUNDATION_EXPORT int QUICUDPSendBatch(
+    int fd,
+    const uint8_t * _Nonnull buf,
+    size_t stride,
+    const uint32_t * _Nonnull lens,
+    int count);
+
 /// AES-256-GCM，nonce 长度任意（ShadowQUIC JLS 直接拿 32 字节 SHA-256 当 nonce）。
 /// 返回 ciphertext||tag；认证失败返回 nil。
 FOUNDATION_EXPORT NSData * _Nullable QUICGCMSeal(NSData *key, NSData *nonce,

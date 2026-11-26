@@ -158,9 +158,19 @@ struct QUICWriter {
 
     var count: Int { bytes.count }
 
+    mutating func reserveCapacity(_ minimumCapacity: Int) {
+        bytes.reserveCapacity(minimumCapacity)
+    }
+
+    mutating func reset() {
+        bytes.removeAll(keepingCapacity: true)
+    }
+
     mutating func append(_ byte: UInt8) { bytes.append(byte) }
 
     mutating func append(_ data: [UInt8]) { bytes.append(contentsOf: data) }
+
+    mutating func append(_ slice: ArraySlice<UInt8>) { bytes.append(contentsOf: slice) }
 
     mutating func append(_ data: Data) { bytes.append(contentsOf: data) }
 

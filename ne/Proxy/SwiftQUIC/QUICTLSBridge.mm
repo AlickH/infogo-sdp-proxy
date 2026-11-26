@@ -30,6 +30,12 @@
 
 #import <Security/Security.h>
 
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+
 #include <string>
 #include <vector>
 
@@ -396,6 +402,117 @@ int QUICProtectionHeaderMask(
     AES_encrypt(sample16, blockOut, &ctx->hpAesKey);
     memcpy(outMask5, blockOut, 5);
     return 1;
+}
+
+// MARK: - 批量 UDP 收发（macOS recvmsg_x / sendmsg_x）
+
+struct QUICMsghdrX {
+    void            *msg_name;
+    socklen_t        msg_namelen;
+    struct iovec    *msg_iov;
+    int              msg_iovlen;
+    void            *msg_control;
+    socklen_t        msg_controllen;
+    int              msg_flags;
+    size_t           msg_datalen;
+};
+
+typedef ssize_t (*QUICRecvmsgXFn)(int, const struct QUICMsghdrX *, unsigned int, int);
+typedef ssize_t (*QUICSendmsgXFn)(int, const struct QUICMsghdrX *, unsigned int, int);
+
+static QUICRecvmsgXFn gQUICRecvmsgX = NULL;
+static QUICSendmsgXFn gQUICSendmsgX = NULL;
+
+static void QUICResolveBatchUDP(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        gQUICRecvmsgX = (QUICRecvmsgXFn)dlsym(RTLD_DEFAULT, "recvmsg_x");
+        gQUICSendmsgX = (QUICSendmsgXFn)dlsym(RTLD_DEFAULT, "sendmsg_x");
+    });
+}
+
+int QUICUDPRecvBatch(
+    int fd,
+    uint8_t *buf,
+    size_t stride,
+    uint32_t *outLens,
+    int maxCount) {
+    if (fd < 0 || buf == NULL || outLens == NULL || stride == 0 || maxCount <= 0) {
+        return 0;
+    }
+    if (maxCount > 64) { maxCount = 64; }
+    QUICResolveBatchUDP();
+    if (gQUICRecvmsgX != NULL) {
+        struct iovec iovs[64];
+        struct QUICMsghdrX msgs[64];
+        memset(msgs, 0, (size_t)maxCount * sizeof(struct QUICMsghdrX));
+        for (int i = 0; i < maxCount; ++i) {
+            iovs[i].iov_base = buf + (size_t)i * stride;
+            iovs[i].iov_len = stride;
+            msgs[i].msg_iov = &iovs[i];
+            msgs[i].msg_iovlen = 1;
+        }
+        ssize_t n = gQUICRecvmsgX(fd, msgs, (unsigned int)maxCount, MSG_DONTWAIT);
+        if (n > 0) {
+            for (ssize_t i = 0; i < n; ++i) {
+                outLens[i] = (uint32_t)msgs[i].msg_datalen;
+            }
+            return (int)n;
+        }
+        if (n == 0 || errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+            return 0;
+        }
+        return -1;
+    }
+    int count = 0;
+    for (; count < maxCount; ++count) {
+        ssize_t n = recv(fd, buf + (size_t)count * stride, stride, MSG_DONTWAIT);
+        if (n > 0) {
+            outLens[count] = (uint32_t)n;
+        } else {
+            if (count == 0 && n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                return -1;
+            }
+            break;
+        }
+    }
+    return count;
+}
+
+int QUICUDPSendBatch(
+    int fd,
+    const uint8_t *buf,
+    size_t stride,
+    const uint32_t *lens,
+    int count) {
+    if (fd < 0 || buf == NULL || lens == NULL || stride == 0 || count <= 0) {
+        return 0;
+    }
+    if (count == 1) {
+        ssize_t n = send(fd, buf, (size_t)lens[0], MSG_DONTWAIT);
+        return n >= 0 ? 1 : 0;
+    }
+    if (count > 64) { count = 64; }
+    QUICResolveBatchUDP();
+    if (gQUICSendmsgX != NULL) {
+        struct iovec iovs[64];
+        struct QUICMsghdrX msgs[64];
+        memset(msgs, 0, (size_t)count * sizeof(struct QUICMsghdrX));
+        for (int i = 0; i < count; ++i) {
+            iovs[i].iov_base = (void *)(buf + (size_t)i * stride);
+            iovs[i].iov_len = (size_t)lens[i];
+            msgs[i].msg_iov = &iovs[i];
+            msgs[i].msg_iovlen = 1;
+        }
+        ssize_t sent = gQUICSendmsgX(fd, msgs, (unsigned int)count, MSG_DONTWAIT);
+        return sent > 0 ? (int)sent : 0;
+    }
+    int sent = 0;
+    for (; sent < count; ++sent) {
+        ssize_t n = send(fd, buf + (size_t)sent * stride, (size_t)lens[sent], MSG_DONTWAIT);
+        if (n < 0) { break; }
+    }
+    return sent;
 }
 
 NSData *QUICGCMSeal(NSData *key, NSData *nonce, NSData *plaintext) {

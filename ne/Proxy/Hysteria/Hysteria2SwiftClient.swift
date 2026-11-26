@@ -168,7 +168,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
             config.brutalTXRate = upBps * 8
             config.brutalRXRate = downBps * 8
         } else {
-            config.congestionControl = .bbr
+            config.congestionControl = .cubic
         }
         if !obfsType.isEmpty {
             // 复用 HysteriaQUICC.mm 的 HQObfsCodec（包连接层）。
@@ -303,8 +303,8 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         }
         let ccDesc: String
         if ccRxAuto || upBps == 0 {
-            connection?.switchCongestionControl(to: .bbr)
-            ccDesc = "bbr"
+            connection?.switchCongestionControl(to: .cubic)
+            ccDesc = "cubic"
         } else {
             let actualTx = serverRx > 0 ? min(upBps, serverRx) : upBps
             connection?.switchCongestionControl(to: .brutal, brutalTXBitsPerSecond: actualTx * 8)

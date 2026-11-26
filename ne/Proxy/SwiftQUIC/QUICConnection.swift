@@ -350,13 +350,17 @@ final class SwiftQUICConnection: @unchecked Sendable {
     /// 最近一次发出 ack-eliciting 包的时间；keep-alive 用它判断空闲。
     private var lastAckElicitingSentAt = 0.0
     private var timer: DispatchSourceTimer?
+    private var scheduledTimerDeadline: Double = .infinity
     private let queueKey = DispatchSpecificKey<UInt8>()
     private var stats = QUICStats()
     private let qlog: QUICQLog?
     private let debug = ProcessInfo.processInfo.environment["SWIFT_QUIC_DEBUG"] != nil
-    /// 预分配的可复用加解密与收发暂存缓冲（仅在内部串行 queue 上访问，消除每包堆分配）。
+    /// 预分配的可复用加解密与批量收发缓冲（仅在内部串行 queue 上访问，消除每包堆分配与单包 syscall）。
+    private static let udpBatchSize = 64
     private let rxPlaintextBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: 65536)
-    private let txPacketBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+    private let txBatchStride: Int
+    private let txBatchBuf: UnsafeMutablePointer<UInt8>
+    private let txBatchLens = UnsafeMutablePointer<UInt32>.allocate(capacity: 64)
     /// 累计已发流字节数（用于连接级流控 O(1) 计算，避免每包遍历所有流求和）。
     private var connectionSentTotal: UInt64 = 0
     /// 批量接收期间有新数据到达、待批次结束时合并投递的流。
@@ -370,6 +374,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
         self.queue = queue ?? DispatchQueue(label: "swift-quic.connection")
         self.qlog = configuration.qlogPath.flatMap { QUICQLog(path: $0) }
         self.keepAliveInterval = configuration.keepAliveInterval
+        let stride = max(2048, configuration.maxDatagramSize + 128)
+        self.txBatchStride = stride
+        self.txBatchBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: Self.udpBatchSize * stride)
         self.queue.setSpecific(key: queueKey, value: 1)
     }
 
@@ -384,7 +391,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
         pendingRebind?.path.cancel()
         staleRebindPath?.cancel()
         rxPlaintextBuf.deallocate()
-        txPacketBuf.deallocate()
+        txBatchBuf.deallocate()
+        txBatchLens.deallocate()
     }
 
     // MARK: - 公开 API
@@ -831,7 +839,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private func start(path: QUICPath, isInitial: Bool) {
         if path.posixFD >= 0 {
             let fd = path.posixFD
-            let recvBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: 65536)
+            let rxBatchSize = Self.udpBatchSize
+            let rxStride = max(2048, configuration.maxDatagramSize + 128)
+            let recvBatchBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: rxBatchSize * rxStride)
+            let recvBatchLens = UnsafeMutablePointer<UInt32>.allocate(capacity: rxBatchSize)
             let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
             src.setEventHandler { [weak self, weak path] in
                 guard let self, let path, !path.cancelled else { return }
@@ -841,28 +852,35 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 }
                 let codec = self.configuration.packetTransform
                 var drained = 0
-                while drained < 128 {
-                    let n = Darwin.recv(fd, recvBuf, 65536, MSG_DONTWAIT)
-                    guard n > 0 else { break }
-                    self.log("udp received \(n)")
-                    if let codec {
-                        let raw = Data(bytes: recvBuf, count: n)
-                        if let decoded = codec.decode(raw), !decoded.isEmpty {
-                            self.receiveDatagram([UInt8](decoded), from: path, deferSend: true)
-                        }
-                    } else if self.connectedOnce, self.qlog == nil,
-                              n > 21, (recvBuf[0] & 0x80) == 0 {
-                        if !self.receiveShortDatagramFast(base: recvBuf, count: n, from: path) {
-                            let pkt = Array(UnsafeBufferPointer(start: recvBuf, count: n))
+                var closedNow = false
+                while drained < 256 && !closedNow {
+                    let got = Int(QUICUDPRecvBatch(fd, recvBatchBuf, rxStride, recvBatchLens, Int32(rxBatchSize)))
+                    guard got > 0 else { break }
+                    for i in 0..<got {
+                        let n = Int(recvBatchLens[i])
+                        guard n > 0 else { continue }
+                        let pktBase = recvBatchBuf.advanced(by: i * rxStride)
+                        self.log("udp received \(n)")
+                        if let codec {
+                            let raw = Data(bytes: pktBase, count: n)
+                            if let decoded = codec.decode(raw), !decoded.isEmpty {
+                                self.receiveDatagram([UInt8](decoded), from: path, deferSend: true)
+                            }
+                        } else if self.connectedOnce, self.qlog == nil,
+                                  n > 21, (pktBase[0] & 0x80) == 0 {
+                            if !self.receiveShortDatagramFast(base: pktBase, count: n, from: path) {
+                                let pkt = Array(UnsafeBufferPointer(start: pktBase, count: n))
+                                self.receiveDatagram(pkt, from: path, deferSend: true)
+                            }
+                        } else {
+                            let pkt = Array(UnsafeBufferPointer(start: pktBase, count: n))
                             self.receiveDatagram(pkt, from: path, deferSend: true)
                         }
-                    } else {
-                        let pkt = Array(UnsafeBufferPointer(start: recvBuf, count: n))
-                        self.receiveDatagram(pkt, from: path, deferSend: true)
+                        drained += 1
+                        if case .closed = self.state { closedNow = true; break }
+                        if case .closing = self.state { closedNow = true; break }
                     }
-                    drained += 1
-                    if case .closed = self.state { break }
-                    if case .closing = self.state { break }
+                    if got < rxBatchSize { break }
                 }
                 if drained > 0 {
                     if !self.dirtyReceiveStreams.isEmpty {
@@ -878,7 +896,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 }
             }
             src.setCancelHandler {
-                recvBuf.deallocate()
+                recvBatchBuf.deallocate()
+                recvBatchLens.deallocate()
                 Darwin.close(fd)
             }
             path.readSource = src
@@ -3269,10 +3288,19 @@ final class SwiftQUICConnection: @unchecked Sendable {
         let usePosixFast = posixFastFD >= 0 && configuration.packetTransform == nil && !write.isPlaintext && qlog == nil
         var sentAnyAckEliciting = false
         var needTimer = false
+        var writer = QUICWriter()
+        writer.reserveCapacity(payloadLimit + 64)
+        var txBatchCount = 0
+        func flushTXBatch() {
+            guard txBatchCount > 0 else { return }
+            _ = QUICUDPSendBatch(posixFastFD, txBatchBuf, txBatchStride, txBatchLens, Int32(txBatchCount))
+            txBatchCount = 0
+        }
         while true {
             let now = SwiftQUICConnection.now()
-            var writer = QUICWriter()
+            writer.reset()
             var sentFrames: [QUICSentFrame] = []
+            sentFrames.reserveCapacity(2)
             var ackEliciting = false
             // 仅当 ACK 已达阈值/到期，或者本次有业务帧可顺带捎带时才写 ACK。
             let hasOutgoingWork = !pendingReliableControls.isEmpty
@@ -3320,15 +3348,12 @@ final class SwiftQUICConnection: @unchecked Sendable {
                        !sentFrames.isEmpty {
                         break
                     }
-                    guard let chunk = nextStreamChunk(
-                        maxBytes: payloadLimit - writer.count) else {
+                    guard let frameMeta = appendNextStreamFrame(
+                        to: &writer, maxBytes: payloadLimit - writer.count) else {
                         break
                     }
-                    QUICFrame.stream(streamID: chunk.streamID, offset: chunk.offset,
-                                     fin: chunk.fin, data: chunk.data)
-                        .append(to: &writer)
-                    sentFrames.append(.stream(id: chunk.streamID, offset: chunk.offset,
-                                              length: chunk.data.count, fin: chunk.fin))
+                    sentFrames.append(.stream(id: frameMeta.streamID, offset: frameMeta.offset,
+                                              length: frameMeta.length, fin: frameMeta.fin))
                     ackEliciting = true
                 }
             }
@@ -3338,48 +3363,55 @@ final class SwiftQUICConnection: @unchecked Sendable {
             }
             let number = nextPacketNumber[space] ?? 0
             nextPacketNumber[space] = number + 1
-            if usePosixFast, 1 + destination.count + 4 + writer.count + 16 <= 4096 {
-                // 零分配发送快路径：直接在 txPacketBuf 中组短包头、原地 AEAD 加密、原地加头保护并 send。
+            if usePosixFast, 1 + destination.count + 4 + writer.count + 16 <= txBatchStride {
+                // 零分配批量发送快路径：直接在 txBatchBuf 槽位中组短包头、原地 AEAD 加密、原地加头保护，
+                // 满批（64 包）或循环结束时经 sendmsg_x 一次 syscall 发出。
+                let slotPtr = txBatchBuf.advanced(by: txBatchCount * txBatchStride)
                 let dcidLen = destination.count
                 let pnOffset = 1 + dcidLen
                 let headerLen = pnOffset + 4
-                txPacketBuf[0] = 0x40 | (applicationWritePhase << 2) | 0x03
+                slotPtr[0] = 0x40 | (applicationWritePhase << 2) | 0x03
                 if dcidLen > 0 {
                     destination.withUnsafeBufferPointer { dcidBuf in
                         if let dcidBase = dcidBuf.baseAddress {
-                            txPacketBuf.advanced(by: 1).initialize(from: dcidBase, count: dcidLen)
+                            slotPtr.advanced(by: 1).initialize(from: dcidBase, count: dcidLen)
                         }
                     }
                 }
                 let pn32 = UInt32(truncatingIfNeeded: number)
-                txPacketBuf[pnOffset] = UInt8(pn32 >> 24)
-                txPacketBuf[pnOffset + 1] = UInt8((pn32 >> 16) & 0xff)
-                txPacketBuf[pnOffset + 2] = UInt8((pn32 >> 8) & 0xff)
-                txPacketBuf[pnOffset + 3] = UInt8(pn32 & 0xff)
+                slotPtr[pnOffset] = UInt8(pn32 >> 24)
+                slotPtr[pnOffset + 1] = UInt8((pn32 >> 16) & 0xff)
+                slotPtr[pnOffset + 2] = UInt8((pn32 >> 8) & 0xff)
+                slotPtr[pnOffset + 3] = UInt8(pn32 & 0xff)
                 let sealedLen: Int? = writer.bytes.withUnsafeBufferPointer { ptBuf in
                     write.sealRaw(packetNumber: number,
-                                  aad: txPacketBuf, aadLen: headerLen,
+                                  aad: slotPtr, aadLen: headerLen,
                                   plaintext: ptBuf.baseAddress, plaintextLen: ptBuf.count,
-                                  outCiphertext: txPacketBuf.advanced(by: headerLen))
+                                  outCiphertext: slotPtr.advanced(by: headerLen))
                 }
                 guard let sealedLen else { fatalError("QUIC AEAD 加密失败") }
                 let totalLen = headerLen + sealedLen
                 let sampleOffset = pnOffset + 4
                 guard sampleOffset + 16 <= totalLen,
-                      let mask = write.headerMaskRaw(sample: txPacketBuf.advanced(by: sampleOffset)) else {
+                      let mask = write.headerMaskRaw(sample: slotPtr.advanced(by: sampleOffset)) else {
                     fatalError("QUIC 数据包太短，无法做头保护")
                 }
-                txPacketBuf[0] ^= mask.0 & 0x1f
-                txPacketBuf[pnOffset] ^= mask.1
-                txPacketBuf[pnOffset + 1] ^= mask.2
-                txPacketBuf[pnOffset + 2] ^= mask.3
-                txPacketBuf[pnOffset + 3] ^= mask.4
+                slotPtr[0] ^= mask.0 & 0x1f
+                slotPtr[pnOffset] ^= mask.1
+                slotPtr[pnOffset + 1] ^= mask.2
+                slotPtr[pnOffset + 2] ^= mask.3
+                slotPtr[pnOffset + 3] ^= mask.4
                 stats.bytesSent += totalLen
-                _ = Darwin.send(posixFastFD, txPacketBuf, totalLen, MSG_DONTWAIT)
+                txBatchLens[txBatchCount] = UInt32(totalLen)
+                txBatchCount += 1
+                if txBatchCount >= Self.udpBatchSize {
+                    flushTXBatch()
+                }
                 recordSentMetadata(packetSize: totalLen, space: space, number: number,
                                    frames: sentFrames, ackEliciting: ackEliciting,
                                    now: now, deferTimer: true)
             } else {
+                flushTXBatch()
                 let bytes = QUICPacketCodec.buildShort(
                     destinationConnectionID: destination, packetNumber: number,
                     frames: writer.bytes, keys: write,
@@ -3397,6 +3429,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             }
             if bytesInFlight >= congestionControl.congestionWindow { break }
         }
+        flushTXBatch()
         if sentAnyAckEliciting || needTimer {
             scheduleTimer()
         }
@@ -3500,6 +3533,90 @@ final class SwiftQUICConnection: @unchecked Sendable {
         let offset: UInt64
         let data: [UInt8]
         let fin: Bool
+    }
+
+    /// 零拷贝发送路径：直接把下一段 STREAM 帧头与切片写入 `writer`，省去每包临时 `[UInt8]` 堆分配。
+    private func appendNextStreamFrame(
+        to writer: inout QUICWriter, maxBytes: Int
+    ) -> (streamID: UInt64, offset: UInt64, length: Int, fin: Bool)? {
+        guard maxBytes > 12 else { return nil }
+        let connectionSent = connectionSentTotal
+        let orderedIDs: [UInt64]
+        if streams.count <= 1 {
+            orderedIDs = Array(streams.keys)
+        } else {
+            orderedIDs = streams.keys.sorted()
+        }
+        for id in orderedIDs {
+            guard let stream = streams[id], !stream.cancelled, !stream.sendStopped else {
+                continue
+            }
+            if !stream.peerInitiated {
+                let streamIndex = id / 4
+                let limit = stream.unidirectional ? peerMaxStreamsUni : peerMaxStreamsBidi
+                if streamIndex >= limit {
+                    if stream.unidirectional {
+                        if streamsBlockedUniSentAt != limit {
+                            streamsBlockedUniSentAt = limit
+                            pendingControlFrames.append(.streamsBlocked(bidirectional: false, maximum: limit))
+                        }
+                    } else {
+                        if streamsBlockedBidiSentAt != limit {
+                            streamsBlockedBidiSentAt = limit
+                            pendingControlFrames.append(.streamsBlocked(bidirectional: true, maximum: limit))
+                        }
+                    }
+                    continue
+                }
+            }
+            if let chunk = retransmitStreamChunk(stream: stream, maxBytes: maxBytes) {
+                QUICFrame.stream(streamID: chunk.streamID, offset: chunk.offset,
+                                 fin: chunk.fin, data: chunk.data).append(to: &writer)
+                return (chunk.streamID, chunk.offset, chunk.data.count, chunk.fin)
+            }
+            if stream.finQueued && !stream.finSent && stream.sentOffset == stream.sendEndOffset {
+                stream.finSent = true
+                writer.appendVarint(0x08 | 0x04 | 0x02 | 0x01)
+                writer.appendVarint(id)
+                writer.appendVarint(stream.sentOffset)
+                writer.appendVarint(0)
+                return (id, stream.sentOffset, 0, true)
+            }
+            guard stream.sentOffset < stream.sendEndOffset else { continue }
+            let streamRoom = stream.maxStreamData > stream.sentOffset
+                ? stream.maxStreamData - stream.sentOffset : 0
+            let connectionRoom = peerMaxData > connectionSent
+                ? peerMaxData - connectionSent : 0
+            let allowed = min(streamRoom, connectionRoom, UInt64(maxBytes))
+            guard allowed > 0 else {
+                if streamRoom == 0, stream.streamDataBlockedSentAt != stream.maxStreamData {
+                    stream.streamDataBlockedSentAt = stream.maxStreamData
+                    pendingControlFrames.append(.streamDataBlocked(
+                        streamID: id, maximum: stream.maxStreamData))
+                }
+                continue
+            }
+            let available = stream.sendEndOffset - stream.sentOffset
+            let count = Int(min(allowed, available))
+            let offset = stream.sentOffset
+            let relative = Int(offset - stream.sendBaseOffset)
+            let index = stream.sendDataStart + relative
+            guard relative >= 0, index + count <= stream.sendData.count else { continue }
+            stream.sentOffset += UInt64(count)
+            connectionSentTotal += UInt64(count)
+            var fin = false
+            if stream.finQueued && stream.sentOffset == stream.sendEndOffset && !stream.finSent {
+                stream.finSent = true
+                fin = true
+            }
+            writer.appendVarint(0x08 | 0x04 | 0x02 | (fin ? 0x01 : 0x00))
+            writer.appendVarint(id)
+            writer.appendVarint(offset)
+            writer.appendVarint(UInt64(count))
+            writer.append(stream.sendData[index..<index + count])
+            return (id, offset, count, fin)
+        }
+        return nil
     }
 
     private func nextStreamChunk(maxBytes: Int) -> StreamChunk? {
@@ -3695,9 +3812,20 @@ final class SwiftQUICConnection: @unchecked Sendable {
         guard deadline.isFinite else {
             timer?.cancel()
             timer = nil
+            scheduledTimerDeadline = .infinity
+            return
+        }
+        // 定时器合并：已调度触发点在 [deadline - 25ms, deadline + 1ms] 且尚未过期时，
+        // 跳过重复的 DispatchSourceTimer.schedule（kevent_qos）系统调用。
+        if timer != nil,
+           scheduledTimerDeadline.isFinite,
+           scheduledTimerDeadline > now,
+           scheduledTimerDeadline <= deadline + 0.001,
+           deadline - scheduledTimerDeadline <= 0.025 {
             return
         }
         let delay = max(deadline - now, 0.001)
+        scheduledTimerDeadline = now + delay
         if let existing = timer {
             existing.schedule(deadline: .now() + delay)
         } else {
@@ -3712,6 +3840,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
     }
 
     private func handleTimer() {
+        scheduledTimerDeadline = .infinity
         let now = SwiftQUICConnection.now()
         if debug {
             let sinfo = streams.values.map { s in
@@ -4023,6 +4152,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         state = .closed
         timer?.cancel()
         timer = nil
+        scheduledTimerDeadline = .infinity
         let pending = startCompletion
         startCompletion = nil
         pending?(.failure(error))
@@ -4268,7 +4398,8 @@ final class QUICAckState {
         largestReceived = max(largestReceived ?? 0, packetNumber)
         if ackEliciting {
             ackElicitingCount += 1
-            if delay == nil || ackElicitingCount >= 4 || outOfOrder {
+            let threshold = (largestReceived ?? 0) < 64 ? 2 : 16
+            if delay == nil || ackElicitingCount >= threshold || outOfOrder {
                 pending = true
             } else if ackDeadline == nil, let delay {
                 ackDeadline = now + delay
