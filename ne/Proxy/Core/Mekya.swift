@@ -524,11 +524,12 @@ final class MekyaConnection: @unchecked Sendable {
 
     private func input(packet: Data) {
         guard !finished else { return }
-        var bytes = [UInt8](packet)
         let headerSize = options.header.size
-        guard bytes.count > headerSize else { return }
-        if headerSize > 0 { bytes.removeFirst(headerSize) }
-        guard let plain = try? security.open(Data(bytes)), !plain.isEmpty else { return }
+        guard packet.count > headerSize else { return }
+        let cipher = headerSize > 0
+            ? Data(packet[(packet.startIndex + headerSize)..<packet.endIndex])
+            : packet
+        guard let plain = try? security.open(cipher), !plain.isEmpty else { return }
         let segments = MKCPSegmentCodec.parse([UInt8](plain))
         guard !segments.isEmpty else { return }
         input(segments)
@@ -1021,6 +1022,7 @@ final class MekyaHTTPSession: @unchecked Sendable {
     private var failed = false
     private var ready = false
     private var outQueue: [Data] = []
+    private var outQueueHead = 0
     private var inFlight = 0
     private var batchWork: DispatchWorkItem?
     private var idleWork: DispatchWorkItem?
@@ -1033,6 +1035,7 @@ final class MekyaHTTPSession: @unchecked Sendable {
 
     private struct TaskState {
         var buffer = Data()
+        var offset = 0
         var status: Int?
     }
     private var tasks: [Int: TaskState] = [:]
@@ -1135,20 +1138,27 @@ final class MekyaHTTPSession: @unchecked Sendable {
         guard !cancelled, !failed, session != nil else { return }
         var body = Data()
         var packetCount = 0
-        while !outQueue.isEmpty {
-            let packet = outQueue[0]
+        while outQueueHead < outQueue.count {
+            let packet = outQueue[outQueueHead]
             let size = MekyaBundle.overhead + packet.count
             if options.maxRequestSize > 0,
                packetCount > 0,
                body.count + size > options.maxRequestSize {
                 break
             }
-            outQueue.removeFirst()
+            outQueueHead += 1
             MekyaBundle.append(packet, to: &body)
             packetCount += 1
         }
+        if outQueueHead == outQueue.count {
+            outQueue.removeAll(keepingCapacity: true)
+            outQueueHead = 0
+        } else if outQueueHead >= 64 && outQueueHead * 2 >= outQueue.count {
+            outQueue.removeFirst(outQueueHead)
+            outQueueHead = 0
+        }
         post(body: body)
-        if !outQueue.isEmpty {
+        if outQueueHead < outQueue.count {
             // 还有积压：立刻继续切下一批，不额外等 max-write-delay。
             scheduleBatch(after: 0)
         } else {
@@ -1163,7 +1173,7 @@ final class MekyaHTTPSession: @unchecked Sendable {
             self.idleWork = nil
             guard !self.cancelled, !self.failed else { return }
             if self.inFlight < Self.maxIdleInFlight,
-               self.outQueue.isEmpty, self.batchWork == nil {
+               self.outQueueHead >= self.outQueue.count, self.batchWork == nil {
                 self.post(body: Data())
             }
             self.scheduleIdle()
@@ -1218,24 +1228,36 @@ final class MekyaHTTPSession: @unchecked Sendable {
     fileprivate func handle(data: Data, taskID: Int) {
         guard !cancelled, !failed, var state = tasks[taskID] else { return }
         if state.status != nil, state.status != 200 { return }
-        state.buffer.append(data)
-        let bytes = [UInt8](state.buffer)
-        var offset = 0
-        while bytes.count - offset >= MekyaBundle.overhead {
-            let length = Int(mkcpReadU16BE(bytes, at: offset))
+        if !data.isEmpty {
+            if state.offset == state.buffer.count {
+                state.buffer = data
+                state.offset = 0
+            } else {
+                state.buffer.append(data)
+            }
+        }
+        while state.buffer.count - state.offset >= MekyaBundle.overhead {
+            let base = state.buffer.startIndex + state.offset
+            let length = (Int(state.buffer[base]) << 8) | Int(state.buffer[base + 1])
             guard length <= Self.maxBundleSize else {
                 fail(MekyaError.transport(
                     "mekya 服务端返回的 bundle 长度 \(length) 超过上限"
                         + " \(Self.maxBundleSize)（\(urlText) 不是 mihomo mekya 服务端？）"))
                 return
             }
-            guard bytes.count - offset - MekyaBundle.overhead >= length else { break }
-            let start = offset + MekyaBundle.overhead
-            let packet = Data(bytes[start..<(start + length)])
-            offset = start + length
+            guard state.buffer.count - state.offset - MekyaBundle.overhead >= length else { break }
+            let start = base + MekyaBundle.overhead
+            let packet = length > 0 ? Data(state.buffer[start..<(start + length)]) : Data()
+            state.offset += MekyaBundle.overhead + length
             if !packet.isEmpty { onPacket?(packet) }
         }
-        state.buffer = Data(bytes[offset...])
+        if state.offset == state.buffer.count {
+            state.buffer = Data()
+            state.offset = 0
+        } else if state.offset >= 65_536 && state.offset * 2 >= state.buffer.count {
+            state.buffer.removeFirst(state.offset)
+            state.offset = 0
+        }
         tasks[taskID] = state
     }
 
@@ -1382,9 +1404,11 @@ final class MekyaStream: ProxyStream, @unchecked Sendable {
     private let queue: DispatchQueue
 
     private var inbound = Data()
+    private var inboundOffset = 0
     private var pendingReceive: ((Data?, Bool, Error?) -> Void)?
     private var pendingMaximum = 0
     private var pendingWrites: [PendingWrite] = []
+    private var pendingWriteHead = 0
     private var failure: Error?
     private var closed = false
     private var sendClosed = false
@@ -1401,7 +1425,20 @@ final class MekyaStream: ProxyStream, @unchecked Sendable {
     // MARK: 连接回调（连接保证在 queue 上调用）
 
     fileprivate func ingest(_ payload: Data) {
-        if !payload.isEmpty { inbound.append(payload) }
+        if !payload.isEmpty {
+            if inboundOffset == inbound.count {
+                if let completion = pendingReceive, payload.count <= max(1, pendingMaximum) {
+                    pendingReceive = nil
+                    pendingMaximum = 0
+                    completion(payload, false, nil)
+                    return
+                }
+                inbound = payload
+                inboundOffset = 0
+            } else {
+                inbound.append(payload)
+            }
+        }
         deliverReceive()
     }
 
@@ -1415,8 +1452,11 @@ final class MekyaStream: ProxyStream, @unchecked Sendable {
         let pending = pendingReceive
         pendingReceive = nil
         pendingMaximum = 0
-        let writes = pendingWrites
-        pendingWrites = []
+        let writes = pendingWriteHead < pendingWrites.count
+            ? Array(pendingWrites[pendingWriteHead...])
+            : []
+        pendingWrites.removeAll()
+        pendingWriteHead = 0
         for write in writes { write.completion(error) }
         pending?(nil, false, error)
         onFailure?(error)
@@ -1426,25 +1466,37 @@ final class MekyaStream: ProxyStream, @unchecked Sendable {
         guard failure == nil, !closed else { return }
         if connection.isClosed {
             let error = MekyaError.closed("mekya 连接已关闭")
-            let writes = pendingWrites
-            pendingWrites = []
+            let writes = pendingWriteHead < pendingWrites.count
+                ? Array(pendingWrites[pendingWriteHead...])
+                : []
+            pendingWrites.removeAll()
+            pendingWriteHead = 0
             for write in writes { write.completion(error) }
             return
         }
-        while var write = pendingWrites.first {
+        while pendingWriteHead < pendingWrites.count {
+            var write = pendingWrites[pendingWriteHead]
             let available = write.data.count - write.offset
             let count = min(kcp.mss, available)
-            let chunk = write.data.subdata(in: write.offset..<(write.offset + count))
+            let s = write.data.startIndex + write.offset
+            let chunk = Data(write.data[s..<(s + count)])
             guard connection.push(chunk) else { return }
             write.offset += count
             if write.offset == write.data.count {
-                pendingWrites.removeFirst()
+                pendingWriteHead += 1
                 write.completion(nil)
             } else {
-                pendingWrites[0] = write
+                pendingWrites[pendingWriteHead] = write
             }
         }
-        if finishRequested, pendingWrites.isEmpty {
+        if pendingWriteHead == pendingWrites.count {
+            pendingWrites.removeAll(keepingCapacity: true)
+            pendingWriteHead = 0
+        } else if pendingWriteHead >= 64 && pendingWriteHead * 2 >= pendingWrites.count {
+            pendingWrites.removeFirst(pendingWriteHead)
+            pendingWriteHead = 0
+        }
+        if finishRequested, pendingWriteHead >= pendingWrites.count {
             finishRequested = false
             sendClosed = true
         }
@@ -1479,10 +1531,8 @@ final class MekyaStream: ProxyStream, @unchecked Sendable {
                 completion(nil, false, failure)
                 return
             }
-            if !inbound.isEmpty {
-                let count = min(max(1, maximumLength), inbound.count)
-                let chunk = Data(inbound.prefix(count))
-                inbound.removeFirst(count)
+            if inbound.count > inboundOffset {
+                let chunk = takeInbound(maxLen: max(1, maximumLength))
                 completion(chunk, false, nil)
                 return
             }
@@ -1501,7 +1551,7 @@ final class MekyaStream: ProxyStream, @unchecked Sendable {
     func finishSend() {
         queue.async { [self] in
             guard !sendClosed, !closed else { return }
-            if pendingWrites.isEmpty {
+            if pendingWriteHead >= pendingWrites.count {
                 sendClosed = true
             } else {
                 finishRequested = true
@@ -1518,20 +1568,44 @@ final class MekyaStream: ProxyStream, @unchecked Sendable {
             let pending = pendingReceive
             pendingReceive = nil
             pendingMaximum = 0
-            let writes = pendingWrites
-            pendingWrites = []
+            let writes = pendingWriteHead < pendingWrites.count
+                ? Array(pendingWrites[pendingWriteHead...])
+                : []
+            pendingWrites.removeAll()
+            pendingWriteHead = 0
+            inbound = Data()
+            inboundOffset = 0
             connection.cancel()
             for write in writes { write.completion(error) }
             pending?(nil, false, error)
         }
     }
 
+    private func takeInbound(maxLen: Int) -> Data {
+        let avail = inbound.count - inboundOffset
+        if avail <= maxLen && inboundOffset == 0 {
+            let out = inbound
+            inbound = Data()
+            return out
+        }
+        let count = min(avail, maxLen)
+        let s = inbound.startIndex + inboundOffset
+        let chunk = Data(inbound[s..<(s + count)])
+        inboundOffset += count
+        if inboundOffset == inbound.count {
+            inbound = Data()
+            inboundOffset = 0
+        } else if inboundOffset >= 65_536 && inboundOffset * 2 >= inbound.count {
+            inbound.removeFirst(inboundOffset)
+            inboundOffset = 0
+        }
+        return chunk
+    }
+
     private func deliverReceive() {
         guard let completion = pendingReceive else { return }
-        if !inbound.isEmpty {
-            let count = min(max(1, pendingMaximum), inbound.count)
-            let chunk = Data(inbound.prefix(count))
-            inbound.removeFirst(count)
+        if inbound.count > inboundOffset {
+            let chunk = takeInbound(maxLen: max(1, pendingMaximum))
             pendingReceive = nil
             pendingMaximum = 0
             completion(chunk, false, nil)

@@ -594,8 +594,13 @@ final class GostRelayConnectStream: ProxyStream, @unchecked Sendable {
     private let writeQueue = DispatchQueue(label: "gost.relay.connect.write")
     private var pendingRequest: Data?
     private var responseChecked = false
+    /// 请求头已完全写出且过渡写队列已排空：稳态写直通底层 `base.send`。
+    private var steadyWrite = false
+    /// 响应头已校验完成：稳态读直通底层 `base.receive`。
+    private var steadyRead = false
     private var failure: Error?
     private var pendingWrites: [(Data?, ((Error?) -> Void)?)] = []
+    private var pendingWriteHead = 0
     private var writing = false
 
     var onFailure: ((Error) -> Void)?
@@ -609,6 +614,19 @@ final class GostRelayConnectStream: ProxyStream, @unchecked Sendable {
     }
 
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        lock.lock()
+        if let failure {
+            lock.unlock()
+            completion(failure)
+            return
+        }
+        if steadyWrite {
+            lock.unlock()
+            base.send(data, completion: completion)
+            return
+        }
+        lock.unlock()
+
         writeQueue.async { [weak self] in
             guard let self else {
                 completion(DialerError.transport("gost-relay 流已释放"))
@@ -619,7 +637,8 @@ final class GostRelayConnectStream: ProxyStream, @unchecked Sendable {
                 return
             }
             if let request = self.takeRequest() {
-                var combined = request
+                var combined = Data(capacity: request.count + data.count)
+                combined.append(request)
                 combined.append(data)
                 self.enqueueWrite(combined, completion: completion)
             } else {
@@ -630,6 +649,19 @@ final class GostRelayConnectStream: ProxyStream, @unchecked Sendable {
 
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
+        lock.lock()
+        if let failure {
+            lock.unlock()
+            completion(nil, true, failure)
+            return
+        }
+        if steadyRead {
+            lock.unlock()
+            base.receive(maximumLength: maximumLength, completion: completion)
+            return
+        }
+        lock.unlock()
+
         writeQueue.async { [weak self] in
             guard let self else {
                 completion(nil, true, DialerError.transport("gost-relay 流已释放"))
@@ -663,6 +695,13 @@ final class GostRelayConnectStream: ProxyStream, @unchecked Sendable {
     }
 
     func finishSend() {
+        lock.lock()
+        let direct = steadyWrite
+        lock.unlock()
+        if direct {
+            base.finishSend()
+            return
+        }
         writeQueue.async { [weak self] in
             guard let self else { return }
             if let request = self.takeRequest() {
@@ -682,12 +721,25 @@ final class GostRelayConnectStream: ProxyStream, @unchecked Sendable {
     }
 
     private func drainWrites() {
-        guard !pendingWrites.isEmpty else {
+        guard pendingWriteHead < pendingWrites.count else {
+            pendingWrites.removeAll(keepingCapacity: true)
+            pendingWriteHead = 0
             writing = false
+            lock.lock()
+            if pendingRequest == nil { steadyWrite = true }
+            lock.unlock()
             return
         }
         writing = true
-        let (data, completion) = pendingWrites.removeFirst()
+        let (data, completion) = pendingWrites[pendingWriteHead]
+        pendingWriteHead += 1
+        if pendingWriteHead == pendingWrites.count {
+            pendingWrites.removeAll(keepingCapacity: true)
+            pendingWriteHead = 0
+        } else if pendingWriteHead >= 64 && pendingWriteHead * 2 >= pendingWrites.count {
+            pendingWrites.removeFirst(pendingWriteHead)
+            pendingWriteHead = 0
+        }
         if let data {
             base.send(data) { [weak self] error in
                 completion?(error)
@@ -737,6 +789,9 @@ final class GostRelayConnectStream: ProxyStream, @unchecked Sendable {
                 box.value(nil, true, error)
                 return
             }
+            self.lock.lock()
+            self.steadyRead = true
+            self.lock.unlock()
             self.base.receive(maximumLength: maximumLength, completion: box.value)
         }
     }
