@@ -203,8 +203,8 @@ final class DialerRegistry: @unchecked Sendable {
     /// 必须让整条隧道启动失败并给出原因（mihomo 也是加载期报错）。
     private var chainRejections: [String: String] = [:]
 
-    /// 已注册的实现。新增协议在这里补一行。
-    private static let implementations: [ProxyDialer.Type] = [
+    /// 已注册的实现（只读元类型表）。新增协议在这里补一行。
+    private nonisolated(unsafe) static let implementations: [ProxyDialer.Type] = [
         SOCKS5Dialer.self,
         HTTPProxyDialer.self,
         TrojanDialer.self,
@@ -227,7 +227,7 @@ final class DialerRegistry: @unchecked Sendable {
         TrustTunnelDialer.self,
     ]
 
-    private static let byType: [String: ProxyDialer.Type] = {
+    private nonisolated(unsafe) static let byType: [String: ProxyDialer.Type] = {
         var m: [String: ProxyDialer.Type] = [:]
         for impl in implementations {
             for t in impl.types { m[t] = impl }

@@ -77,19 +77,28 @@ enum ProxyProviderLoader {
 
     private static func fetch(_ url: String) -> String? {
         guard let u = URL(string: url) else { return nil }
-        var result: String?
+        final class TextBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var value: String?
+            func set(_ v: String?) { lock.lock(); value = v; lock.unlock() }
+            func get() -> String? { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let box = TextBox()
         let sem = DispatchSemaphore(value: 0)
         // 机场订阅常见要求 UA 是 Clash，否则可能返回 HTML 或空
         var req = URLRequest(url: u)
         req.setValue("clash.meta", forHTTPHeaderField: "User-Agent")
         req.timeoutInterval = 20
-        URLSession.shared.dataTask(with: req) { data, _, error in
+        let task = URLSession.shared.dataTask(with: req) { data, _, error in
             defer { sem.signal() }
             guard error == nil, let data else { return }
-            result = String(data: data, encoding: .utf8)
-        }.resume()
-        _ = sem.wait(timeout: .now() + 25)
-        return result
+            box.set(String(data: data, encoding: .utf8))
+        }
+        task.resume()
+        if sem.wait(timeout: .now() + 25) == .timedOut {
+            task.cancel()
+        }
+        return box.get()
     }
 
     /// 解析 provider 内容。兼容两种常见形态：

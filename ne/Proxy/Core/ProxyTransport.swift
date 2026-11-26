@@ -731,15 +731,16 @@ enum ProxyTransport {
     /// 不能丢——那可能已经是目标端发来的数据。
     static func readUntil(_ conn: NWConnection, marker: Data, limit: Int,
                           completion: @escaping @Sendable (Result<(Data, Data), Error>) -> Void) {
-        var buffer = Data()
-        func step() {
-            if let range = buffer.range(of: marker) {
-                let head = buffer[..<range.upperBound]
-                let tail = buffer[range.upperBound...]
+        final class BufBox: @unchecked Sendable { var buffer = Data() }
+        let box = BufBox()
+        @Sendable func step() {
+            if let range = box.buffer.range(of: marker) {
+                let head = box.buffer[..<range.upperBound]
+                let tail = box.buffer[range.upperBound...]
                 completion(.success((Data(head), Data(tail))))
                 return
             }
-            if buffer.count > limit {
+            if box.buffer.count > limit {
                 completion(.failure(DialerError.transport("响应头过长")))
                 return
             }
@@ -749,7 +750,7 @@ enum ProxyTransport {
                     return
                 }
                 if let data, !data.isEmpty {
-                    buffer.append(data)
+                    box.buffer.append(data)
                     step()
                 } else if isDone {
                     completion(.failure(DialerError.transport("连接在响应头之前关闭")))
@@ -769,13 +770,14 @@ enum StreamRead {
     static func exactly(_ conn: NWConnection, _ n: Int, queue: DispatchQueue,
                         completion: @escaping @Sendable (Result<Data?, Error>) -> Void) {
         guard n > 0 else { completion(.success(Data())); return }
-        var buffer = Data()
-        func step() {
-            let want = n - buffer.count
+        final class BufBox: @unchecked Sendable { var buffer = Data() }
+        let box = BufBox()
+        @Sendable func step() {
+            let want = n - box.buffer.count
             conn.receive(minimumIncompleteLength: want, maximumLength: want) {
                 data, _, isDone, err in
                 if let err {
-                    if buffer.isEmpty && isPeerClosed(err) {
+                    if box.buffer.isEmpty && isPeerClosed(err) {
                         completion(.success(nil))
                     } else {
                         completion(.failure(DialerError.transport("\(err)")))
@@ -783,14 +785,14 @@ enum StreamRead {
                     return
                 }
                 if let data, !data.isEmpty {
-                    buffer.append(data)
-                    if buffer.count >= n {
-                        completion(.success(buffer))
+                    box.buffer.append(data)
+                    if box.buffer.count >= n {
+                        completion(.success(box.buffer))
                     } else {
                         step()
                     }
                 } else if isDone {
-                    if buffer.isEmpty {
+                    if box.buffer.isEmpty {
                         completion(.success(nil))
                     } else {
                         completion(.failure(DialerError.transport("帧被截断")))

@@ -131,15 +131,18 @@ enum TLSHTTP {
     }
 
     private static func recvAll(_ conn: NWConnection) async throws -> Data {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+        final class RecvBox: @unchecked Sendable {
             var buf = Data()
-            func loop() {
+        }
+        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+            let box = RecvBox()
+            @Sendable func loop() {
                 conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, err in
-                    if let data = data { buf.append(data) }
+                    if let data = data { box.buf.append(data) }
                     if let err = err {
                         cont.resume(throwing: HTTPError.recv(err.localizedDescription)); return
                     }
-                    if isComplete { cont.resume(returning: buf); return }
+                    if isComplete { cont.resume(returning: box.buf); return }
                     loop()
                 }
             }

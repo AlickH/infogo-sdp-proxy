@@ -10,7 +10,7 @@ final class ProxyStreamRelay: @unchecked Sendable {
     private static let chunk = 64 * 1024
     private static let maxInFlight = 384 * 1024
 
-    private final class Direction {
+    private final class Direction: @unchecked Sendable {
         let from: ProxyStream
         let to: ProxyStream
         var inFlight = 0
@@ -30,7 +30,7 @@ final class ProxyStreamRelay: @unchecked Sendable {
     private let ba: Direction
     private let queue: DispatchQueue
     private var closed = false
-    private var onComplete: (() -> Void)?
+    private var onComplete: (@Sendable () -> Void)?
 
     init(_ a: ProxyStream, _ b: ProxyStream,
          queue: DispatchQueue = DispatchQueue(label: "com.alick.flame.stream.relay",
@@ -55,14 +55,16 @@ final class ProxyStreamRelay: @unchecked Sendable {
         }
     }
 
-    func start(onComplete: @escaping () -> Void) {
-        queue.async {
+    func start(onComplete: @escaping @Sendable () -> Void) {
+        queue.async { [self] in
             self.onComplete = onComplete
             self.a.onFailure = { [weak self] _ in
-                self?.queue.async { self?.close() }
+                guard let relay = self else { return }
+                relay.queue.async { relay.close() }
             }
             self.b.onFailure = { [weak self] _ in
-                self?.queue.async { self?.close() }
+                guard let relay = self else { return }
+                relay.queue.async { relay.close() }
             }
             self.pumpReceive(self.ab)
             self.pumpReceive(self.ba)
@@ -72,40 +74,40 @@ final class ProxyStreamRelay: @unchecked Sendable {
     private func pumpReceive(_ dir: Direction) {
         guard !closed, !dir.receivePaused, !dir.eof else { return }
         dir.from.receive(maximumLength: Self.chunk) { [weak self] data, isDone, err in
-            guard let self else { return }
-            self.queue.async {
-                guard !self.closed else { return }
+            guard let relay = self else { return }
+            relay.queue.async {
+                guard !relay.closed else { return }
                 if err != nil {
-                    self.close()
+                    relay.close()
                     return
                 }
                 if let data, !data.isEmpty {
                     let len = data.count
                     dir.inFlight += len
-                    dir.to.send(data) { [weak self] sendErr in
-                        guard let self else { return }
-                        self.queue.async {
-                            guard !self.closed else { return }
+                    dir.to.send(data) { [weak relay] sendErr in
+                        guard let relay else { return }
+                        relay.queue.async {
+                            guard !relay.closed else { return }
                             dir.inFlight -= len
                             if sendErr != nil {
-                                self.close()
+                                relay.close()
                                 return
                             }
                             if dir.receivePaused && !dir.eof && dir.inFlight < Self.maxInFlight / 2 {
                                 dir.receivePaused = false
-                                self.pumpReceive(dir)
+                                relay.pumpReceive(dir)
                             }
-                            self.maybeFinishDirection(dir)
+                            relay.maybeFinishDirection(dir)
                         }
                     }
                 }
                 if isDone {
                     dir.eof = true
-                    self.maybeFinishDirection(dir)
+                    relay.maybeFinishDirection(dir)
                 } else if dir.inFlight >= Self.maxInFlight {
                     dir.receivePaused = true
                 } else {
-                    self.pumpReceive(dir)
+                    relay.pumpReceive(dir)
                 }
             }
         }

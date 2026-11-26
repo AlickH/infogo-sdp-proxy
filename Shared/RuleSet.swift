@@ -128,16 +128,24 @@ enum RuleSetLoader {
     private static func fetch(_ source: String) -> String? {
         if source.hasPrefix("http://") || source.hasPrefix("https://") {
             guard let url = URL(string: source) else { return nil }
-            var result: String?
+            final class TextBox: @unchecked Sendable {
+                private let lock = NSLock()
+                var value: String?
+                func set(_ v: String?) { lock.lock(); value = v; lock.unlock() }
+                func get() -> String? { lock.lock(); defer { lock.unlock() }; return value }
+            }
+            let box = TextBox()
             let sem = DispatchSemaphore(value: 0)
             let task = URLSession.shared.dataTask(with: url) { data, _, error in
                 defer { sem.signal() }
                 guard error == nil, let data, let s = String(data: data, encoding: .utf8) else { return }
-                result = s
+                box.set(s)
             }
             task.resume()
-            _ = sem.wait(timeout: .now() + 15)
-            return result
+            if sem.wait(timeout: .now() + 15) == .timedOut {
+                task.cancel()
+            }
+            return box.get()
         }
         // 本地路径
         return try? String(contentsOfFile: source, encoding: .utf8)

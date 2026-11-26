@@ -169,21 +169,39 @@ final class GeoIPRefresher: @unchecked Sendable {
     }
 
     private static func get(_ url: URL) throws -> Data {
+        final class FetchBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var payload: Data?
+            var failure: Error?
+            func set(payload: Data?, failure: Error?) {
+                lock.lock()
+                self.payload = payload
+                self.failure = failure
+                lock.unlock()
+            }
+            func get() -> (Data?, Error?) {
+                lock.lock(); defer { lock.unlock() }
+                return (payload, failure)
+            }
+        }
         var req = URLRequest(url: url)
         req.timeoutInterval = 120
         let sem = DispatchSemaphore(value: 0)
-        var payload: Data?
-        var failure: Error?
-        URLSession.shared.dataTask(with: req) { data, resp, err in
+        let box = FetchBox()
+        let task = URLSession.shared.dataTask(with: req) { data, resp, err in
             defer { sem.signal() }
-            if let err { failure = err; return }
+            if let err { box.set(payload: nil, failure: err); return }
             if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                failure = GeoIPRefreshError.http(http.statusCode)
+                box.set(payload: nil, failure: GeoIPRefreshError.http(http.statusCode))
                 return
             }
-            payload = data
-        }.resume()
-        _ = sem.wait(timeout: .now() + 130)
+            box.set(payload: data, failure: nil)
+        }
+        task.resume()
+        if sem.wait(timeout: .now() + 130) == .timedOut {
+            task.cancel()
+        }
+        let (payload, failure) = box.get()
         if let failure { throw failure }
         guard let data = payload, !data.isEmpty else { throw GeoIPRefreshError.empty }
         return data
