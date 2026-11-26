@@ -292,11 +292,10 @@ enum HTTP1Engine {
             return
         }
 
-        // 4. 转发请求头；紧跟头部的 body 字节（同一次 receive 里到的）不能丢。
-        var earlyBody = Data()
-        if buffer.count > head.headLength {
-            earlyBody = buffer.subdata(in: head.headLength..<buffer.count)
-        }
+        // 4. 转发请求头；紧跟头部的 body 字节（同一次 receive 里到的）不能丢（零拷贝切片）。
+        var earlyBody: Data = buffer.count > head.headLength
+            ? buffer[buffer.index(buffer.startIndex, offsetBy: head.headLength)...]
+            : Data()
         // 请求体替换：必须在把请求头发给上游之前读完原 body，否则
         // Content-Length 与 body 对不上。只在长度已知、≤4MiB、未压缩、
         // 替换内容能读到时做；否则原样走下面的流式转发。
@@ -308,7 +307,7 @@ enum HTTP1Engine {
             // Expect: 100-continue 时客户端在等我们的 100 才发 body；
             // 既然 body 由我们接管，就直接回 100，再把 Expect 从上游请求里去掉。
             if (requestHead.value("Expect") ?? "").lowercased().contains("100-continue") {
-                try? await client.send(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8))
+                try? await client.send(Self.http100Continue)
             }
             let (original, complete) = await readExactly(
                 client, count: declared, prefix: earlyBody, label: "请求体",
@@ -528,8 +527,8 @@ enum HTTP1Engine {
                     }
                     continue
                 }
-                let bodyPrefix = buffer.count > head.headLength
-                    ? buffer.subdata(in: head.headLength..<buffer.count)
+                let bodyPrefix: Data = buffer.count > head.headLength
+                    ? buffer[buffer.index(buffer.startIndex, offsetBy: head.headLength)...]
                     : Data()
 
                 // 响应头改写：改了头就必须重新编码，不能再转发原始字节。
@@ -639,6 +638,7 @@ enum HTTP1Engine {
     /// 响应的缓冲上限。超过就继续流式转发，不改写——与 Anywhere 的
     /// 「超过上限降级为透传」同一取舍，避免慢 peer 把内存堆在中间。
     static let bodyRewriteLimit = 4 * 1024 * 1024
+    private static let http100Continue = Data("HTTP/1.1 100 Continue\r\n\r\n".utf8)
 
     /// 从上游读满 `count` 字节（`prefix` 是响应头同包读到的部分）。
     /// 失败/提前 EOF 返回已读部分与 `complete=false`。
@@ -1037,20 +1037,55 @@ extension HTTP1Request {
     /// **升级请求（WebSocket 等）例外**：它必须保留客户端原始的
     /// `Connection: Upgrade` + `Upgrade:` 头，否则上游不会切协议（nginx 这类
     /// 严格实现直接忽略 Upgrade）。
-    func serializedWithConnectionClose() -> Data {
-        let isUpgrade = headers.contains {
-            $0.name.lowercased() == "upgrade" && !$0.value.isEmpty
+    @inline(__always)
+    private static func asciiEqualsLower(_ s: String, _ lowerLiteral: String) -> Bool {
+        let a = s.utf8
+        let b = lowerLiteral.utf8
+        guard a.count == b.count else { return false }
+        var ia = a.startIndex
+        var ib = b.startIndex
+        while ia < a.endIndex {
+            let c = a[ia]
+            let lc = (c >= 65 && c <= 90) ? (c &+ 32) : c
+            if lc != b[ib] { return false }
+            ia = a.index(after: ia)
+            ib = b.index(after: ib)
         }
-        var out = "\(method) \(target) \(version)\r\n"
+        return true
+    }
+
+    func serializedWithConnectionClose() -> Data {
+        var isUpgrade = false
+        var estimated = method.utf8.count + target.utf8.count + version.utf8.count + 24
         for field in headers {
-            let name = field.name.lowercased()
-            if !isUpgrade, name == "connection" || name == "keep-alive" { continue }
-            out += "\(field.name): \(field.value)\r\n"
+            estimated += field.name.utf8.count + field.value.utf8.count + 4
+            if !isUpgrade && !field.value.isEmpty && Self.asciiEqualsLower(field.name, "upgrade") {
+                isUpgrade = true
+            }
+        }
+        var out = Data(capacity: estimated)
+        out.append(contentsOf: method.utf8)
+        out.append(0x20)
+        out.append(contentsOf: target.utf8)
+        out.append(0x20)
+        out.append(contentsOf: version.utf8)
+        out.append(0x0D); out.append(0x0A)
+        for field in headers {
+            if !isUpgrade {
+                if Self.asciiEqualsLower(field.name, "connection")
+                    || Self.asciiEqualsLower(field.name, "keep-alive") {
+                    continue
+                }
+            }
+            out.append(contentsOf: field.name.utf8)
+            out.append(0x3A); out.append(0x20)
+            out.append(contentsOf: field.value.utf8)
+            out.append(0x0D); out.append(0x0A)
         }
         if !isUpgrade {
-            out += "Connection: close\r\n"
+            out.append(contentsOf: "Connection: close\r\n".utf8)
         }
-        out += "\r\n"
-        return Data(out.utf8)
+        out.append(0x0D); out.append(0x0A)
+        return out
     }
 }

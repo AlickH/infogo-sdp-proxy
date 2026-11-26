@@ -18,13 +18,13 @@ final class LatencyStore: @unchecked Sendable {
 
     private struct Sample {
         let rtt: Double
-        let at: Date
+        let atNs: UInt64
     }
 
     private var samples: [String: Sample] = [:]
-    /// 最近一次拨号失败的节点与时间。自动选择组要跳过这些成员，
+    /// 最近一次拨号失败的节点与时间（单调时钟纳秒）。自动选择组要跳过这些成员，
     /// 否则冷启动选中一个挂掉的节点后，后续请求会一直撞同一个。
-    private var failures: [String: Date] = [:]
+    private var failures: [String: UInt64] = [:]
     /// 最近一次真实拨号成功的时间。Smart 组用它区分「样本旧了但一直能用」
     /// 和「从未成功过」的节点。
     private var lastSuccess: [String: Date] = [:]
@@ -32,17 +32,20 @@ final class LatencyStore: @unchecked Sendable {
 
     /// 失败标记的有效期：网络恢复后应尽快让节点重新参与选择。
     static let failureInterval: TimeInterval = 45
+    private static let failureIntervalNs: UInt64 = 45_000_000_000
 
     /// 样本超过这个时间就不再可信（网络状况会变）
     static let staleInterval: TimeInterval = 120
+    private static let staleIntervalNs: UInt64 = 120_000_000_000
 
     private init() {}
 
     /// 取某引擎的延迟。过期或未测过返回 nil。
     func latency(for engine: String) -> Double? {
+        let now = DispatchTime.now().uptimeNanoseconds
         lock.lock(); defer { lock.unlock() }
         guard let s = samples[engine] else { return nil }
-        if Date().timeIntervalSince(s.at) > Self.staleInterval { return nil }
+        if now &- s.atNs > Self.staleIntervalNs { return nil }
         return s.rtt
     }
 
@@ -56,24 +59,27 @@ final class LatencyStore: @unchecked Sendable {
     /// 真正「节点挂了」由 health() 判断，不由测速失败推断。
     func report(engine: String, rtt: Double?) {
         guard let rtt else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
         lock.lock(); defer { lock.unlock() }
-        samples[engine] = Sample(rtt: rtt, at: Date())
+        samples[engine] = Sample(rtt: rtt, atNs: now)
         failures.removeValue(forKey: engine)
     }
 
     /// 拨号失败时记一笔，供自动选择组跳过。
     func recordFailure(_ engine: String) {
         guard !engine.isEmpty else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
         lock.lock(); defer { lock.unlock() }
-        failures[engine] = Date()
+        failures[engine] = now
     }
 
     /// 拨号成功时清掉失败标记（真实流量通了，比测速更有说服力）。
     func recordSuccess(_ engine: String) {
         guard !engine.isEmpty else { return }
+        let now = Date()
         lock.lock(); defer { lock.unlock() }
         failures.removeValue(forKey: engine)
-        lastSuccess[engine] = Date()
+        lastSuccess[engine] = now
     }
 
     /// 最近一次真实拨号成功的时间；nil 表示从未成功过。
@@ -84,10 +90,11 @@ final class LatencyStore: @unchecked Sendable {
 
     /// 当前所有未过期样本的快照（策略名 → 秒）。
     func snapshot() -> [String: Double] {
+        let now = DispatchTime.now().uptimeNanoseconds
         lock.lock(); defer { lock.unlock() }
-        let now = Date()
         var out: [String: Double] = [:]
-        for (k, v) in samples where now.timeIntervalSince(v.at) <= Self.staleInterval {
+        out.reserveCapacity(samples.count)
+        for (k, v) in samples where now &- v.atNs <= Self.staleIntervalNs {
             out[k] = v.rtt
         }
         return out
@@ -95,9 +102,10 @@ final class LatencyStore: @unchecked Sendable {
 
     /// 该节点是否在失败冷却期内。
     func isFailing(_ engine: String) -> Bool {
+        let now = DispatchTime.now().uptimeNanoseconds
         lock.lock(); defer { lock.unlock() }
         guard let at = failures[engine] else { return false }
-        return Date().timeIntervalSince(at) < Self.failureInterval
+        return now &- at < Self.failureIntervalNs
     }
 
     /// 引擎被移除时清掉它的样本

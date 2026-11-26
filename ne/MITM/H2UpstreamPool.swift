@@ -106,6 +106,7 @@ actor H2UpstreamPool {
         guard let entry = entries[key], entry.refs == 0,
               generations[key] == generation else { return }
         entries.removeValue(forKey: key)
+        generations.removeValue(forKey: key)
         entry.idleTask?.cancel()
         entry.client.close()
     }
@@ -114,8 +115,10 @@ actor H2UpstreamPool {
     func invalidate(_ client: HTTP2Client) {
         for (key, entry) in entries where entry.client === client {
             entries.removeValue(forKey: key)
+            generations.removeValue(forKey: key)
             entry.idleTask?.cancel()
             entry.client.close()
+            break
         }
     }
 
@@ -125,6 +128,7 @@ actor H2UpstreamPool {
             entry.client.close()
         }
         entries.removeAll()
+        generations.removeAll()
     }
 
     /// 测试用：当前池里的连接数。

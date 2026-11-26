@@ -25,24 +25,27 @@ import Foundation
 final class RuleHitStore: @unchecked Sendable {
     static let shared = RuleHitStore()
 
-    /// 单条连接的存活上限。TCP 正常结束会由 FIN/RST 主动摘除，这个超时
+    /// 单条连接的存活上限（300 秒）。TCP 正常结束会由 FIN/RST 主动摘除，这个超时
     /// 只兜住异常断开（拔网线、对端消失）留下的残表。
-    private static let connectionIdleTimeout: TimeInterval = 300
+    private static let connectionIdleTimeoutNs: UInt64 = 300_000_000_000
+    private static let sweepIntervalNs: UInt64 = 30_000_000_000
+    /// 同一连接 1 秒内重复包跳过 lastSeen 写回，减少热路径字典写入。
+    private static let touchGranularityNs: UInt64 = 1_000_000_000
     /// 表的上限。正常用户远达不到；达到后按最旧优先淘汰，防止异常流量
     /// （端口扫描、UDP 泛洪）把内存吃光。
     private static let maxConnections = 20_000
 
     private struct Connection {
         let rule: String
-        var lastSeen: Date
+        var lastSeenNs: UInt64
     }
 
     /// 规则原文 → 命中连接数
     private var counts: [String: UInt64] = [:]
-    /// 五元组 → 该连接首次命中时套用的规则与最近活跃时间
+    /// 五元组 → 该连接首次命中时套用的规则与最近活跃时间（单调时钟纳秒）
     private var connections: [ConnKey: Connection] = [:]
     /// 最近一次清理时间，避免每个包都做一次全表扫描。
-    private var lastSweep = Date()
+    private var lastSweepNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     private let lock = NSLock()
 
     private init() {}
@@ -65,17 +68,20 @@ final class RuleHitStore: @unchecked Sendable {
     /// 返回 true 表示这是一条新连接（用于调用方决定是否打日志）。
     @discardableResult
     func noteConnection(_ key: ConnKey, rule: String) -> Bool {
+        let now = DispatchTime.now().uptimeNanoseconds
         lock.lock(); defer { lock.unlock() }
 
         if var existing = connections[key] {
-            existing.lastSeen = Date()
-            connections[key] = existing
+            if now &- existing.lastSeenNs >= Self.touchGranularityNs {
+                existing.lastSeenNs = now
+                connections[key] = existing
+            }
             return false
         }
 
-        connections[key] = Connection(rule: rule, lastSeen: Date())
+        connections[key] = Connection(rule: rule, lastSeenNs: now)
         counts[rule, default: 0] &+= 1
-        sweepIfNeededLocked()
+        sweepIfNeededLocked(now: now)
         return true
     }
 
@@ -114,19 +120,22 @@ final class RuleHitStore: @unchecked Sendable {
     /// 每 30 秒最多扫一次，且只在表明显变大时才扫。
     ///
     /// 放在加锁区内调用（`sweepIfNeededLocked`），调用方已持锁。
-    private func sweepIfNeededLocked() {
-        let now = Date()
-        guard now.timeIntervalSince(lastSweep) >= 30 else { return }
-        lastSweep = now
+    private func sweepIfNeededLocked(now: UInt64) {
+        guard now &- lastSweepNs >= Self.sweepIntervalNs else { return }
+        lastSweepNs = now
+        guard !connections.isEmpty else { return }
 
-        connections = connections.filter {
-            now.timeIntervalSince($0.value.lastSeen) < Self.connectionIdleTimeout
+        // 就地摘除过期项：无过期连接时零字典重建。
+        var expired: [ConnKey] = []
+        for (k, v) in connections where now &- v.lastSeenNs >= Self.connectionIdleTimeoutNs {
+            expired.append(k)
         }
+        for k in expired { connections.removeValue(forKey: k) }
 
         if connections.count > Self.maxConnections {
             // 超限时按最近活跃时间淘汰最旧的一批。
             let keep = connections
-                .sorted { $0.value.lastSeen > $1.value.lastSeen }
+                .sorted { $0.value.lastSeenNs > $1.value.lastSeenNs }
                 .prefix(Self.maxConnections / 2)
             connections = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
         }
