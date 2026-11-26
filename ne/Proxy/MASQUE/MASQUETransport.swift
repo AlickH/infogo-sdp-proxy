@@ -34,6 +34,7 @@ protocol MASQUETransportRequest: AnyObject {
 
     func sendBody(_ data: Data, completion: @escaping (Error?) -> Void)
     func sendPayload(_ payload: Data, completion: @escaping (Error?) -> Void)
+    func sendPayloads(_ payloads: [Data])
     func finishSend()
     func cancel()
 
@@ -42,6 +43,14 @@ protocol MASQUETransportRequest: AnyObject {
                  onDatagram: @escaping (Data) -> Void,
                  onFailure: @escaping (Error) -> Void,
                  onFinish: @escaping () -> Void)
+}
+
+extension MASQUETransportRequest {
+    func sendPayloads(_ payloads: [Data]) {
+        for payload in payloads {
+            sendPayload(payload) { _ in }
+        }
+    }
 }
 
 protocol MASQUETransport: AnyObject {
@@ -500,13 +509,15 @@ final class MASQUEH3RequestTransport: MASQUETransportRequest, @unchecked Sendabl
     }
 
     func receiveDatagram(_ payload: Data) {
-        var data = payload
+        let data: Data
         if kind == .ip {
             // RFC 9484 §6：H3 datagram 载荷 = Context ID(varint) + IP 包；
             // 只有 Context ID 0 是 IP 载荷，其它 ID 本实现没有注册。
             guard let (contextID, used) = MASQUEVarint.read(payload, at: 0),
                   contextID == 0 else { return }
-            data = payload.subdata(in: used..<payload.count)
+            data = Data(payload.dropFirst(used))
+        } else {
+            data = payload.startIndex == 0 ? payload : Data(payload)
         }
         if installed {
             onDatagram?(data)
@@ -595,10 +606,7 @@ final class MASQUEH3RequestTransport: MASQUETransportRequest, @unchecked Sendabl
                                        "CONNECT-IP 未协商到 HTTP/3 datagram"))
                 return
             }
-            var framed = Data(capacity: 1 + payload.count)
-            framed.append(0)  // Context ID 0 = IP 载荷
-            framed.append(payload)
-            request.trySendDatagram(framed) { delivered in
+            request.trySendIPDatagram(payload) { delivered in
                 if delivered {
                     completion(nil)
                 } else {
@@ -621,6 +629,16 @@ final class MASQUEH3RequestTransport: MASQUETransportRequest, @unchecked Sendabl
             } else {
                 sendCapsule(payload, completion: completion)
             }
+        }
+    }
+
+    func sendPayloads(_ payloads: [Data]) {
+        if kind == .ip, request.maxDatagramPayload > 0 {
+            request.trySendIPDatagrams(payloads)
+            return
+        }
+        for payload in payloads {
+            sendPayload(payload) { _ in }
         }
     }
 

@@ -962,6 +962,9 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
     private let queue: DispatchQueue
     private let request: MASQUETransportRequest
     private let base: MASQUEFlowBase
+    private let packetLock = NSLock()
+    private var fastClosedError: Error?
+    private var fastPacketHandler: ((Data) -> Void)?
     private var capsuleBuffer = Data()
     private var pendingPackets: [Data] = []
     private var packetHandler: ((Data) -> Void)?
@@ -1010,53 +1013,91 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
     }
 
     func receiveDatagram(_ packet: Data) {
+        // 零队列跳转 RX 快路径：packetHandler 已安装时直接在 QUIC 队列同步交付给 MASQUEEngine，
+        // 避免每包多一次 masque.core queue.async 调度。
+        packetLock.lock()
+        let handler = fastPacketHandler
+        let closed = fastClosedError != nil
+        packetLock.unlock()
+        if closed { return }
+        if let handler {
+            handler(packet)
+            return
+        }
         queue.async { self.deliverPacket(packet) }
     }
 
     func receiveFinish() {
-        queue.async {
-            self.base.fail(masqueError(.connectionClosed,
-                                        "CONNECT-IP 流已关闭"))
-        }
+        let err = masqueError(.connectionClosed, "CONNECT-IP 流已关闭")
+        packetLock.lock()
+        if fastClosedError == nil { fastClosedError = err }
+        packetLock.unlock()
+        queue.async { self.base.fail(err) }
     }
 
     func fail(_ error: Error) {
+        packetLock.lock()
+        if fastClosedError == nil { fastClosedError = error }
+        packetLock.unlock()
         queue.async { self.base.fail(error) }
     }
 
     func sendPacket(_ packet: Data,
                     completion: @escaping @Sendable ((any Error)?) -> Void) {
-        queue.async {
-            guard !self.base.detached, !self.base.failed else {
-                completion(self.base.lastFailure
-                    ?? masqueError(.canceled, "流已关闭"))
-                return
+        // 零冗余跳 TX 快路径：直接在调用线程校验状态与递减 TTL/HopLimit，
+        // 跳过 masque.core 串行队列往返，直接交给底层传输（QUIC 队列一次入队）。
+        packetLock.lock()
+        let closedErr = fastClosedError
+        packetLock.unlock()
+        if let closedErr {
+            completion(closedErr)
+            return
+        }
+        guard !packet.isEmpty else {
+            completion(nil)
+            return
+        }
+        if request.transportKind == .h3 && request.maxDatagramPayload == 0 {
+            completion(masqueError(
+                .protocol, "CONNECT-IP 未协商到 HTTP/3 datagram"))
+            return
+        }
+        if request.maxDatagramPayload > 0,
+           packet.count > request.maxDatagramPayload {
+            completion(masqueError(
+                .protocol,
+                "IP 包 \(packet.count) 字节超过 QUIC DATAGRAM 上限"
+                + " \(request.maxDatagramPayload)"))
+            return
+        }
+        guard let forwarded = Self.decrementHopLimit(packet) else {
+            completion(nil)
+            return
+        }
+        request.sendPayload(forwarded, completion: completion)
+    }
+
+    func sendPackets(_ packets: [Data]) {
+        guard !packets.isEmpty else { return }
+        packetLock.lock()
+        let closed = fastClosedError != nil
+        packetLock.unlock()
+        guard !closed else { return }
+        if request.transportKind == .h3 && request.maxDatagramPayload == 0 {
+            return
+        }
+        let limit = request.maxDatagramPayload
+        var batch: [Data] = []
+        batch.reserveCapacity(packets.count)
+        for packet in packets {
+            guard !packet.isEmpty else { continue }
+            if limit > 0 && packet.count > limit { continue }
+            if let forwarded = Self.decrementHopLimit(packet) {
+                batch.append(forwarded)
             }
-            guard !packet.isEmpty else {
-                completion(nil)
-                return
-            }
-            if self.request.transportKind == .h3
-                && self.request.maxDatagramPayload == 0 {
-                completion(masqueError(
-                    .protocol, "CONNECT-IP 未协商到 HTTP/3 datagram"))
-                return
-            }
-            if self.request.maxDatagramPayload > 0,
-               packet.count > self.request.maxDatagramPayload {
-                completion(masqueError(
-                    .protocol,
-                    "IP 包 \(packet.count) 字节超过 QUIC DATAGRAM 上限"
-                    + " \(self.request.maxDatagramPayload)"))
-                return
-            }
-            guard let forwarded = Self.decrementHopLimit(packet) else {
-                completion(nil)
-                return
-            }
-            self.request.sendPayload(forwarded) { error in
-                self.queue.async { completion(error) }
-            }
+        }
+        if !batch.isEmpty {
+            request.sendPayloads(batch)
         }
     }
 
@@ -1110,6 +1151,9 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
         queue.async {
             self.packetHandler = handler
             if !self.base.failed { self.deliverPendingPackets() }
+            self.packetLock.lock()
+            self.fastPacketHandler = self.base.detached ? nil : handler
+            self.packetLock.unlock()
         }
     }
 
@@ -1126,6 +1170,12 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
     }
 
     func cancel() {
+        packetLock.lock()
+        if fastClosedError == nil {
+            fastClosedError = masqueError(.canceled, "流已关闭")
+        }
+        fastPacketHandler = nil
+        packetLock.unlock()
         queue.async {
             guard !self.base.detached else { return }
             self.base.detached = true

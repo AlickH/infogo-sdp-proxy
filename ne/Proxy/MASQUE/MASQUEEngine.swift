@@ -274,6 +274,45 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
 
     // MARK: - 数据面
 
+    var supportsBatchedDeliver: Bool { true }
+
+    func deliverBatch(_ packets: [Data]) {
+        guard !packets.isEmpty else { return }
+        var totalBytes: UInt64 = 0
+        for p in packets { totalBytes += UInt64(p.count) }
+        lock.lock()
+        let flow = self.flow
+        let active = running
+        let mtu = self.mtu
+        let pathLimit = flow.map { Int($0.maxPacketSize) } ?? 1200
+        let innerMTU = max(576, min(mtu, pathLimit))
+        if active {
+            txPackets += UInt64(packets.count)
+            txBytes += totalBytes
+            lastPacketAt = Date()
+        }
+        lock.unlock()
+        guard active, let flow else { return }
+
+        var batch: [Data] = []
+        batch.reserveCapacity(packets.count)
+        for packet in packets {
+            let outgoing = Self.clampTCPMSS(packet, mtu: innerMTU)
+            let version = (outgoing.first ?? 0) >> 4
+            if version == 4 && outgoing.count > innerMTU {
+                let fragments = Self.ipv4Fragments(outgoing, mtu: innerMTU)
+                batch.append(contentsOf: fragments)
+            } else if version == 6 && outgoing.count > innerMTU {
+                logOversizeIPv6(outgoing.count)
+            } else {
+                batch.append(outgoing)
+            }
+        }
+        if !batch.isEmpty {
+            flow.sendPackets(batch)
+        }
+    }
+
     func deliver(_ packet: Data, domain: String?, policy: String?) {
         lock.lock()
         let flow = self.flow

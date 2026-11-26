@@ -30,9 +30,17 @@ final class SwiftQUICDatagramTransport: @unchecked Sendable {
             completion(QUICError.closed("连接已释放"))
             return
         }
-        connection.queue.async {
+        connection.runOnQueue {
             connection.datagramSend(state: self.state, data: data,
                                     completion: completion)
+        }
+    }
+
+    /// 批量发送多个 DATAGRAM（单次入队与 flush）。
+    func sendBatch(_ payloads: [Data]) {
+        guard let connection, !payloads.isEmpty else { return }
+        connection.runOnQueue {
+            connection.datagramSendBatch(state: self.state, payloads: payloads)
         }
     }
 
@@ -43,15 +51,25 @@ final class SwiftQUICDatagramTransport: @unchecked Sendable {
             completion(nil, QUICError.closed("连接已释放"))
             return
         }
-        connection.queue.async {
+        connection.runOnQueue {
             connection.datagramReceive(state: self.state, completion: completion)
+        }
+    }
+
+    /// 安装直接推送回调（在连接队列上同步触发，消除高频 DATAGRAM 场景的每包闭包分配与 queue.async）。
+    func setHandler(onDatagram: ((Data) -> Void)?, onError: ((Error) -> Void)?) {
+        guard let connection else { return }
+        connection.runOnQueue {
+            connection.datagramSetHandler(state: self.state,
+                                          onDatagram: onDatagram,
+                                          onError: onError)
         }
     }
 
     /// 关闭这个 DATAGRAM 端点（不影响连接与流）。
     func close() {
         guard let connection else { return }
-        connection.queue.async {
+        connection.runOnQueue {
             connection.datagramClose(state: self.state)
         }
     }
@@ -60,6 +78,8 @@ final class SwiftQUICDatagramTransport: @unchecked Sendable {
 /// 一个 DATAGRAM 端点的接收状态。Connection 只在内部队列上访问。
 final class QUICDatagramState: @unchecked Sendable {
     var pendingReceive: ((Data?, Error?) -> Void)?
+    var onDatagram: ((Data) -> Void)?
+    var onError: ((Error) -> Void)?
     var queued: [Data] = []
     var closed = false
     /// 端点创建时连接已经终结的原因。非 nil 时所有收发都按它失败，

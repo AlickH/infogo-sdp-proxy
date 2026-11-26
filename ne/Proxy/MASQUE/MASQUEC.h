@@ -174,6 +174,9 @@ typedef void (^MASQUEReadCompletion)(NSData * _Nullable data, BOOL eof,
 /// 发送一个完整 IP 包（IPv4 或 IPv6）。
 - (void)sendPacket:(NSData *)packet completion:(MASQUECompletion)completion;
 
+/// 批量发送多个完整 IP 包（配合底层 sendmsg_x 单次批量入队发送）。
+- (void)sendPackets:(NSArray<NSData *> *)packets;
+
 /// 收到一个完整 IP 包（Context ID=0）时回调（内部队列）。
 @property (nonatomic, copy, nullable) void (^packetHandler)(NSData *packet);
 

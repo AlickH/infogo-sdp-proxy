@@ -40,6 +40,7 @@ typedef void (^MQCoreReadCompletion)(NSData * _Nullable data, BOOL eof,
 /// 内层 IP 包上限（字节）。
 @property (nonatomic, readonly) NSUInteger maxPacketSize;
 - (void)sendPacket:(NSData *)packet completion:(MQCoreCompletion)completion;
+- (void)sendPackets:(NSArray<NSData *> *)packets;
 - (void)setPacketHandler:(void (^ _Nullable)(NSData *packet))handler;
 /// addresses/routes 是全量替换语义；addressesAssigned / routesAdvertised
 /// 表示这次回调里对应字段是否收到过服务端 capsule。

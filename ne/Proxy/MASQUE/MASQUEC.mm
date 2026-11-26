@@ -303,6 +303,10 @@ NSErrorDomain const MASQUEErrorDomain = @"MASQUEErrorDomain";
     [_core sendPacket:packet completion:completion];
 }
 
+- (void)sendPackets:(NSArray<NSData *> *)packets {
+    [_core sendPackets:packets];
+}
+
 - (void)setPacketHandler:(void (^)(NSData *))packetHandler {
     _packetHandler = [packetHandler copy];
     [_core setPacketHandler:packetHandler];

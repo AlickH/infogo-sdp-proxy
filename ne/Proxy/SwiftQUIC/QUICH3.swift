@@ -310,6 +310,38 @@ final class HTTP3Request: @unchecked Sendable {
         }
     }
 
+    /// CONNECT-IP 专用单次封装发送路径：将 Quarter Stream ID + Context ID(0) + IP 包
+    /// 合并到一次 Data 分配中直接入队发送，消除额外中间缓冲拷贝。
+    func trySendIPDatagram(_ ipPacket: Data,
+                           completion: @escaping (Bool) -> Void) {
+        queue.async {
+            guard !self.cancelled, self.maxDatagramPayload > 0,
+                  !ipPacket.isEmpty,
+                  ipPacket.count + 1 <= self.maxDatagramPayload,
+                  let client = self.client,
+                  client.sendIPDatagramOnQueue(streamID: self.streamID,
+                                               ipPacket: ipPacket,
+                                               overhead: self.datagramOverhead)
+            else {
+                completion(false)
+                return
+            }
+            completion(true)
+        }
+    }
+
+    /// CONNECT-IP 批量发送：单次 queue.async 将整批 IP 包封装并交由 QUIC 批量发包（sendmsg_x）。
+    func trySendIPDatagrams(_ ipPackets: [Data]) {
+        guard !ipPackets.isEmpty else { return }
+        queue.async {
+            guard !self.cancelled, self.maxDatagramPayload > 0,
+                  let client = self.client else { return }
+            client.sendIPDatagramsOnQueue(streamID: self.streamID,
+                                          ipPackets: ipPackets,
+                                          overhead: self.datagramOverhead)
+        }
+    }
+
     func finishSend() {
         queue.async {
             guard !self.sendFinished, !self.cancelled else { return }
@@ -535,9 +567,9 @@ final class HTTP3Client: @unchecked Sendable {
         min(connection.datagramPayloadLimit, HTTP3Client.maxFramedDatagramSize)
     }
 
-    /// RFC 9297 的 H3 datagram 不能分片；MASQUE 的典型路径 MTU 是 1280，
-    /// 整帧限制在 1200 以内，超过的载荷走 capsule。
-    private static let maxFramedDatagramSize = 1200
+    /// RFC 9297 的 H3 datagram 不能分片；外层 maxDatagramSize=1420 时
+    /// datagramPayloadLimit 为 1320B，可单帧直出完整 1280B IPv4/IPv6 包。
+    private static let maxFramedDatagramSize = 1320
 
     init(connection: SwiftQUICConnection) {
         self.connection = connection
@@ -780,27 +812,63 @@ final class HTTP3Client: @unchecked Sendable {
         guard payload.count + overhead <= datagramPayloadLimit else {
             return false
         }
-        var frame = Data()
+        var frame = Data(capacity: overhead + payload.count)
         http3AppendVarint(streamID / 4, to: &frame)
         frame.append(payload)
         datagram.send(frame) { _ in }
         return true
     }
 
+    /// 在连接队列上直接封装 Quarter Stream ID + Context ID(0) + IP 包并发送。
+    fileprivate func sendIPDatagramOnQueue(streamID: UInt64, ipPacket: Data,
+                                           overhead: Int) -> Bool {
+        guard supportsH3Datagram, let datagram else { return false }
+        guard ipPacket.count + 1 + overhead <= datagramPayloadLimit else {
+            return false
+        }
+        var frame = Data(capacity: overhead + 1 + ipPacket.count)
+        http3AppendVarint(streamID / 4, to: &frame)
+        frame.append(0)
+        frame.append(ipPacket)
+        datagram.send(frame) { _ in }
+        return true
+    }
+
+    /// 批量封装并发送 CONNECT-IP datagram，整批只触发一次 QUIC sendPending() / sendmsg_x。
+    fileprivate func sendIPDatagramsOnQueue(streamID: UInt64, ipPackets: [Data],
+                                            overhead: Int) {
+        guard supportsH3Datagram, let datagram else { return }
+        let limit = datagramPayloadLimit
+        var qsidBytes: [UInt8] = []
+        QUICVarint.append(streamID / 4, to: &qsidBytes)
+        qsidBytes.append(0)  // Context ID 0 = IP 载荷
+        let prefixLen = qsidBytes.count
+        var frames: [Data] = []
+        frames.reserveCapacity(ipPackets.count)
+        for ipPacket in ipPackets {
+            guard !ipPacket.isEmpty, ipPacket.count + prefixLen <= limit else { continue }
+            var frame = Data(capacity: prefixLen + ipPacket.count)
+            frame.append(contentsOf: qsidBytes)
+            frame.append(ipPacket)
+            frames.append(frame)
+        }
+        if !frames.isEmpty {
+            datagram.sendBatch(frames)
+        }
+    }
+
     private func pumpDatagrams() {
         guard let datagram, !closing else { return }
-        datagram.receive { [weak self] data, error in
-            guard let self else { return }
-            if let error {
+        datagram.setHandler(
+            onDatagram: { [weak self] data in
+                guard let self, !self.closing else { return }
+                self.handleDatagram(data)
+            },
+            onError: { [weak self] error in
+                guard let self else { return }
                 if case QUICError.closed = error { return }
-                self.queue.async { self.failOnQueue(error) }
-                return
-            }
-            self.queue.async {
-                if let data { self.handleDatagram(data) }
-                self.pumpDatagrams()
-            }
-        }
+                self.failOnQueue(error)
+            })
     }
 
     private func handleDatagram(_ data: Data) {
@@ -808,7 +876,7 @@ final class HTTP3Client: @unchecked Sendable {
             return
         }
         guard let request = requests[qsid * 4] else { return }
-        request.deliverDatagram(data.subdata(in: used..<data.count))
+        request.deliverDatagram(data.dropFirst(used))
     }
 
     fileprivate func removeRequest(_ request: HTTP3Request) {

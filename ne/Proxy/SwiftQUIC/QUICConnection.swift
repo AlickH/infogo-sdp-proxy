@@ -338,7 +338,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private var lastKeyUpdateTime = 0.0
 
     // DATAGRAM（RFC 9221）：不重传、不参与流控。
-    private var pendingDatagrams: [[UInt8]] = []
+    private var pendingDatagrams: [Data] = []
+    private var pendingDatagramsHead: Int = 0
     private var datagramStates: [QUICDatagramState] = []
     /// 对端 transport parameter 里的 max_datagram_frame_size；0 表示不支持。
     private var peerMaxDatagramFrameSize: UInt64 = 0
@@ -752,6 +753,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
     }
 
     // MARK: - 队列工具
+
+    func runOnQueue(_ body: @escaping () -> Void) {
+        onQueue(body)
+    }
 
     private func onQueue(_ body: @escaping () -> Void) {
         if DispatchQueue.getSpecific(key: queueKey) != nil {
@@ -3037,9 +3042,25 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 "DATAGRAM 载荷 \(data.count) 字节，超过上限 \(limit)"))
             return
         }
-        pendingDatagrams.append([UInt8](data))
+        pendingDatagrams.append(data)
         completion(nil)
         sendPending()
+    }
+
+    /// 批量发送 DATAGRAM（MASQUE CONNECT-IP 批处理快路径）：整批入队后只触发一次 sendPending()，
+    /// 让 sendApplicationIfNeeded() 通过单次 sendmsg_x 把整批 UDP 包发出去。
+    func datagramSendBatch(state: QUICDatagramState, payloads: [Data]) {
+        guard state.failure == nil, !state.closed, connectedOnce else { return }
+        let limit = datagramPayloadLimitOnQueue
+        guard limit > 0 else { return }
+        var added = 0
+        for data in payloads where !data.isEmpty && data.count <= limit {
+            pendingDatagrams.append(data)
+            added += 1
+        }
+        if added > 0 {
+            sendPending()
+        }
     }
 
     func datagramReceive(state: QUICDatagramState,
@@ -3063,11 +3084,42 @@ final class SwiftQUICConnection: @unchecked Sendable {
         state.pendingReceive = completion
     }
 
+    func datagramSetHandler(state: QUICDatagramState,
+                            onDatagram: ((Data) -> Void)?,
+                            onError: ((Error) -> Void)?) {
+        if let failure = state.failure {
+            onError?(failure)
+            return
+        }
+        if state.closed {
+            onError?(QUICError.closed("DATAGRAM 端点已关闭"))
+            return
+        }
+        state.onDatagram = onDatagram
+        state.onError = onError
+        if let onDatagram, !state.queued.isEmpty {
+            let buffered = state.queued
+            state.queued.removeAll(keepingCapacity: true)
+            for item in buffered {
+                if state.closed { break }
+                onDatagram(item)
+            }
+        }
+    }
+
     func datagramClose(state: QUICDatagramState) {
         state.closed = true
+        let closeError = QUICError.closed("DATAGRAM 端点已关闭")
         if let pending = state.pendingReceive {
             state.pendingReceive = nil
-            pending(nil, QUICError.closed("DATAGRAM 端点已关闭"))
+            pending(nil, closeError)
+        }
+        if let onError = state.onError {
+            state.onError = nil
+            state.onDatagram = nil
+            onError(closeError)
+        } else {
+            state.onDatagram = nil
         }
         state.queued.removeAll()
         datagramStates.removeAll { $0 === state }
@@ -3091,6 +3143,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
         stats.datagramsReceived += 1
         qlog?.event("transport:datagram_received", ["size": payload.count])
         for state in datagramStates where !state.closed {
+            if let onDatagram = state.onDatagram {
+                onDatagram(payload)
+                return
+            }
             if let pending = state.pendingReceive {
                 state.pendingReceive = nil
                 pending(payload, nil)
@@ -3110,11 +3166,19 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     private func failDatagramStates(_ error: Error) {
         pendingDatagrams.removeAll()
+        pendingDatagramsHead = 0
         for state in datagramStates {
             state.closed = true
             if let pending = state.pendingReceive {
                 state.pendingReceive = nil
                 pending(nil, error)
+            }
+            if let onError = state.onError {
+                state.onError = nil
+                state.onDatagram = nil
+                onError(error)
+            } else {
+                state.onDatagram = nil
             }
         }
         datagramStates.removeAll()
@@ -3306,7 +3370,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             let hasOutgoingWork = !pendingReliableControls.isEmpty
                 || !pendingControlFrames.isEmpty
                 || flowControlDirty
-                || !pendingDatagrams.isEmpty
+                || pendingDatagramsHead < pendingDatagrams.count
                 || streams.values.contains { $0.canSend && (!$0.retransmit.isEmpty || $0.sentOffset < $0.sendEndOffset || ($0.finQueued && !$0.finSent)) }
             if let ack = ackStates[space]?.frameForSending(
                 now: now, forceIfAny: hasOutgoingWork) {
@@ -3327,7 +3391,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
             sendBlockedByPacing = paced
             let window = congestionControl.congestionWindow
             if !paced {
-                while let datagram = pendingDatagrams.first {
+                while pendingDatagramsHead < pendingDatagrams.count {
+                    let datagram = pendingDatagrams[pendingDatagramsHead]
                     let frameSize = 1 + QUICVarint.length(UInt64(datagram.count))
                         + datagram.count
                     if writer.count + frameSize > payloadLimit { break }
@@ -3336,8 +3401,17 @@ final class SwiftQUICConnection: @unchecked Sendable {
                        !sentFrames.isEmpty {
                         break
                     }
-                    pendingDatagrams.removeFirst()
-                    QUICFrame.datagram(datagram).append(to: &writer)
+                    pendingDatagramsHead += 1
+                    if pendingDatagramsHead == pendingDatagrams.count {
+                        pendingDatagrams.removeAll(keepingCapacity: true)
+                        pendingDatagramsHead = 0
+                    } else if pendingDatagramsHead >= 64 && pendingDatagramsHead * 2 >= pendingDatagrams.count {
+                        pendingDatagrams.removeFirst(pendingDatagramsHead)
+                        pendingDatagramsHead = 0
+                    }
+                    writer.appendVarint(0x31)
+                    writer.appendVarint(UInt64(datagram.count))
+                    writer.append(datagram)
                     sentFrames.append(.datagram(datagram.count))
                     ackEliciting = true
                     stats.datagramsSent += 1
