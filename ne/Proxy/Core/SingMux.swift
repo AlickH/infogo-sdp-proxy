@@ -234,17 +234,24 @@ final class SmuxSession: @unchecked Sendable {
     private var nextStreamID: UInt32 = 1
     private var closed = false
     private var closeError: Error?
+    private static let rxReadSize = 262_144
+    private static let maxCoalesceWriteBytes = 262_144
+
     private var pendingWrites: [(Data, ((Error?) -> Void)?)] = []
-    /// 已经从待写队列取出、正在 transport 上发的帧的 completion。
+    private var pendingWriteHead = 0
+    /// 已经从待写队列取出、正在 transport 上发的批次 completion 列表。
     /// 会话关闭 / 底层取消时 transport 的 send completion 不保证回调
     /// （NWConnection 取消后常见），必须由 close 显式失败，否则调用方的
     /// send 永远挂住。
-    private var inFlightWrite: ((Error?) -> Void)?
-    /// 是否有帧正在 transport 上发（与 inFlightWrite 是否为空无关：中间帧
-    /// 的 completion 是 nil）。
+    private var inFlightCompletions: [(Error?) -> Void] = []
+    /// 是否有帧正在 transport 上发（与 inFlightCompletions 是否为空无关）。
     private var writeInFlight = false
     private var writing = false
     private var keepAlive: DispatchSourceTimer?
+
+    /// 读循环独占缓冲（单在途 receive 链串行访问，无需持锁）。
+    private var rxBuffer = Data()
+    private var rxOffset = 0
 
     /// 会话死掉时回调（池据此清掉缓存的会话）。在会话内部队列上调用。
     var onClose: ((Error) -> Void)?
@@ -332,7 +339,7 @@ final class SmuxSession: @unchecked Sendable {
         } else {
             pendingWrites.append((data, completion))
         }
-        let start = !writing && !pendingWrites.isEmpty
+        let start = !writing && pendingWriteHead < pendingWrites.count
         if start { writing = true }
         lock.unlock()
         if let failure {
@@ -344,53 +351,100 @@ final class SmuxSession: @unchecked Sendable {
 
     private func pumpWrites() {
         lock.lock()
-        if closed || pendingWrites.isEmpty {
+        if closed || pendingWriteHead >= pendingWrites.count {
+            pendingWrites.removeAll(keepingCapacity: true)
+            pendingWriteHead = 0
             writing = false
             lock.unlock()
             return
         }
-        let (data, completion) = pendingWrites.removeFirst()
-        inFlightWrite = completion
+        let (firstData, firstComp) = pendingWrites[pendingWriteHead]
+        pendingWriteHead += 1
+        inFlightCompletions.removeAll(keepingCapacity: true)
+        if let firstComp { inFlightCompletions.append(firstComp) }
+
+        var batch = firstData
+        if pendingWriteHead < pendingWrites.count && batch.count < Self.maxCoalesceWriteBytes {
+            var total = batch.count
+            var endIndex = pendingWriteHead
+            while endIndex < pendingWrites.count {
+                let nextCount = pendingWrites[endIndex].0.count
+                if total + nextCount > Self.maxCoalesceWriteBytes { break }
+                total += nextCount
+                endIndex += 1
+            }
+            if endIndex > pendingWriteHead {
+                var merged = Data(capacity: total)
+                merged.append(batch)
+                for i in pendingWriteHead..<endIndex {
+                    merged.append(pendingWrites[i].0)
+                    if let comp = pendingWrites[i].1 { inFlightCompletions.append(comp) }
+                }
+                pendingWriteHead = endIndex
+                batch = merged
+            }
+        }
+        if pendingWriteHead == pendingWrites.count {
+            pendingWrites.removeAll(keepingCapacity: true)
+            pendingWriteHead = 0
+        } else if pendingWriteHead >= 64 && pendingWriteHead * 2 >= pendingWrites.count {
+            pendingWrites.removeFirst(pendingWriteHead)
+            pendingWriteHead = 0
+        }
         writeInFlight = true
         lock.unlock()
-        transport.send(data) { [weak self] error in
+
+        transport.send(batch) { [weak self] error in
             guard let self else {
-                completion?(error)
+                firstComp?(error)
                 return
             }
             self.lock.lock()
-            // close() 已经处理过这一帧（writeInFlight=false），不能重复回调，
+            // close() 已经处理过这一批（writeInFlight=false），不能重复回调，
             // 也不能再拉起 pump。
             guard self.writeInFlight else {
                 self.lock.unlock()
                 return
             }
             self.writeInFlight = false
-            let current = self.inFlightWrite
-            self.inFlightWrite = nil
+            let completions = self.inFlightCompletions
+            self.inFlightCompletions.removeAll(keepingCapacity: true)
+            let hasMore = !self.closed && self.pendingWriteHead < self.pendingWrites.count
+            if !hasMore { self.writing = false }
             self.lock.unlock()
             if let error {
-                current?(error)
+                for comp in completions { comp(error) }
                 self.close(with: error)
                 return
             }
-            current?(nil)
-            self.writeQueue.async { self.pumpWrites() }
+            for comp in completions { comp(nil) }
+            if hasMore {
+                self.writeQueue.async { self.pumpWrites() }
+            }
         }
     }
 
     fileprivate static func frame(_ command: Command, sid: UInt32, payload: Data?) -> Data {
         let length = payload?.count ?? 0
-        var out = Data(capacity: headerSize + length)
-        out.append(protocolVersion)
-        out.append(command.rawValue)
-        out.append(UInt8(length & 0xff))
-        out.append(UInt8((length >> 8) & 0xff))
-        out.append(UInt8(sid & 0xff))
-        out.append(UInt8((sid >> 8) & 0xff))
-        out.append(UInt8((sid >> 16) & 0xff))
-        out.append(UInt8((sid >> 24) & 0xff))
-        if let payload { out.append(payload) }
+        var out = Data(count: headerSize + length)
+        out.withUnsafeMutableBytes { dstRaw in
+            guard let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            dst[0] = protocolVersion
+            dst[1] = command.rawValue
+            dst[2] = UInt8(length & 0xff)
+            dst[3] = UInt8((length >> 8) & 0xff)
+            dst[4] = UInt8(sid & 0xff)
+            dst[5] = UInt8((sid >> 8) & 0xff)
+            dst[6] = UInt8((sid >> 16) & 0xff)
+            dst[7] = UInt8((sid >> 24) & 0xff)
+            if let payload, length > 0 {
+                payload.withUnsafeBytes { srcRaw in
+                    if let src = srcRaw.baseAddress {
+                        memcpy(dst + headerSize, src, length)
+                    }
+                }
+            }
+        }
         return out
     }
 
@@ -398,78 +452,110 @@ final class SmuxSession: @unchecked Sendable {
 
     private func readNext() {
         if isClosed { return }
-        StreamRead.exactly(stream: transport, Self.headerSize) { [weak self] result in
+        transport.receive(maximumLength: Self.rxReadSize) { [weak self] data, done, error in
             guard let self else { return }
-            switch result {
-            case .failure(let error):
+            if self.isClosed { return }
+            if let error {
                 self.close(with: DialerError.transport(
                     "\(self.label) 读失败：\(self.errorText(error))"))
-            case .success(nil):
-                self.close(with: DialerError.transport("\(self.label) 会话被对端关闭"))
-            case .success(let data?):
-                self.handleHeader([UInt8](data))
+                return
             }
+            if let data, !data.isEmpty {
+                if self.rxOffset == self.rxBuffer.count {
+                    self.rxBuffer = data
+                    self.rxOffset = 0
+                } else {
+                    self.rxBuffer.append(data)
+                }
+                if !self.drainRXBuffer() { return }
+            }
+            if done {
+                let remaining = self.rxBuffer.count - self.rxOffset
+                if remaining > 0 {
+                    self.close(with: DialerError.transport("\(self.label) 载荷被截断"))
+                } else {
+                    self.close(with: DialerError.transport("\(self.label) 会话被对端关闭"))
+                }
+                return
+            }
+            self.readNext()
         }
     }
 
-    private func handleHeader(_ header: [UInt8]) {
-        guard header[0] == Self.protocolVersion else {
-            close(with: DialerError.transport(
-                "\(label) 版本不一致：服务端发 0x\(String(format: "%02x", header[0]))，"
-                + "客户端是 v\(Self.protocolVersion)（sing-mux 只支持 smux v1）"))
-            return
-        }
-        let command = Command(rawValue: header[1])
-        let length = Int(header[2]) | Int(header[3]) << 8
-        let sid = UInt32(header[4]) | UInt32(header[5]) << 8
-            | UInt32(header[6]) << 16 | UInt32(header[7]) << 24
+    /// 解析 rxBuffer 中所有完整帧。返回 false 表示会话已因协议错误关闭。
+    private func drainRXBuffer() -> Bool {
+        while true {
+            let available = rxBuffer.count - rxOffset
+            guard available >= Self.headerSize else { break }
+            let base = rxBuffer.startIndex + rxOffset
+            let ver = rxBuffer[base]
+            guard ver == Self.protocolVersion else {
+                close(with: DialerError.transport(
+                    "\(label) 版本不一致：服务端发 0x\(String(format: "%02x", ver))，"
+                    + "客户端是 v\(Self.protocolVersion)（sing-mux 只支持 smux v1）"))
+                return false
+            }
+            let cmdByte = rxBuffer[base + 1]
+            let command = Command(rawValue: cmdByte)
+            let length = Int(rxBuffer[base + 2]) | Int(rxBuffer[base + 3]) << 8
+            let sid = UInt32(rxBuffer[base + 4])
+                | (UInt32(rxBuffer[base + 5]) << 8)
+                | (UInt32(rxBuffer[base + 6]) << 16)
+                | (UInt32(rxBuffer[base + 7]) << 24)
 
-        switch command {
-        case .nop:
-            guard length == 0 else {
-                close(with: DialerError.transport("\(label) NOP 帧带载荷"))
-                return
-            }
-            readNext()
-        case .syn:
-            // sing-mux 服务端只接受客户端开的流（反向 BIND 不在协议里）。
-            // 明确按协议错误关掉，不静默忽略半支持的形态。
-            close(with: DialerError.transport("\(label) 服务端发起了流（本实现只做客户端开流）"))
-        case .fin:
-            guard length == 0 else {
-                close(with: DialerError.transport("\(label) FIN 帧带载荷"))
-                return
-            }
-            lock.lock()
-            let target = streams[sid]
-            lock.unlock()
-            target?.remoteFIN()
-            readNext()
-        case .psh:
-            if length == 0 {
-                // smux 的 recvLoop 对空 PSH 直接跳过；保持同样语义。
-                readNext()
-                return
-            }
-            StreamRead.exactly(stream: transport, length) { [weak self] result in
-                guard let self else { return }
-                switch result {
-                case .failure(let error):
-                    self.close(with: DialerError.transport(
-                        "\(self.label) 读载荷失败：\(self.errorText(error))"))
-                case .success(nil):
-                    self.close(with: DialerError.transport("\(self.label) 载荷被截断"))
-                case .success(let data?):
-                    self.lock.lock()
-                    let target = self.streams[sid]
-                    self.lock.unlock()
-                    target?.append(data)
-                    self.readNext()
+            switch command {
+            case .nop:
+                guard length == 0 else {
+                    close(with: DialerError.transport("\(label) NOP 帧带载荷"))
+                    return false
                 }
+                rxOffset += Self.headerSize
+            case .syn:
+                close(with: DialerError.transport("\(label) 服务端发起了流（本实现只做客户端开流）"))
+                return false
+            case .fin:
+                guard length == 0 else {
+                    close(with: DialerError.transport("\(label) FIN 帧带载荷"))
+                    return false
+                }
+                rxOffset += Self.headerSize
+                lock.lock()
+                let target = streams[sid]
+                lock.unlock()
+                target?.remoteFIN()
+            case .psh:
+                if length == 0 {
+                    rxOffset += Self.headerSize
+                    continue
+                }
+                guard available >= Self.headerSize + length else {
+                    compactRXBufferIfNeeded()
+                    return true
+                }
+                let payloadStart = base + Self.headerSize
+                let payload = Data(rxBuffer[payloadStart..<(payloadStart + length)])
+                rxOffset += Self.headerSize + length
+                lock.lock()
+                let target = streams[sid]
+                lock.unlock()
+                target?.append(payload)
+            case nil:
+                close(with: DialerError.transport(
+                    "\(label) 未知命令 0x\(String(format: "%02x", cmdByte))"))
+                return false
             }
-        case nil:
-            close(with: DialerError.transport(
-                "\(label) 未知命令 0x\(String(format: "%02x", header[1]))"))
+        }
+        compactRXBufferIfNeeded()
+        return true
+    }
+
+    private func compactRXBufferIfNeeded() {
+        if rxOffset == rxBuffer.count {
+            rxBuffer = Data()
+            rxOffset = 0
+        } else if rxOffset >= 65_536 && rxOffset * 2 >= rxBuffer.count {
+            rxBuffer.removeFirst(rxOffset)
+            rxOffset = 0
         }
     }
 
@@ -498,18 +584,21 @@ final class SmuxSession: @unchecked Sendable {
         closeError = error
         let victims = streams
         streams.removeAll()
-        let writers = pendingWrites
+        let writers = pendingWriteHead < pendingWrites.count
+            ? Array(pendingWrites[pendingWriteHead...])
+            : []
         pendingWrites.removeAll()
-        let inFlight = writeInFlight ? (inFlightWrite ?? { _ in }) : nil
+        pendingWriteHead = 0
+        let inFlight = writeInFlight ? inFlightCompletions : []
         writeInFlight = false
-        inFlightWrite = nil
+        inFlightCompletions.removeAll()
         writing = false
         lock.unlock()
 
         keepAlive?.cancel()
         keepAlive = nil
         transport.cancel()
-        inFlight?(error)
+        for comp in inFlight { comp(error) }
         for (_, completion) in writers { completion?(error) }
         for (_, victim) in victims { victim.fail(error) }
         queue.async { [weak self] in
@@ -525,6 +614,7 @@ final class SmuxStream: ProxyStream, @unchecked Sendable {
 
     private let lock = NSLock()
     private var buffer = Data()
+    private var bufferOffset = 0
     private var pendingReceive: ((Int, (Data?, Bool, Error?) -> Void))?
     private var eof = false
     private var failed: Error?
@@ -557,17 +647,7 @@ final class SmuxStream: ProxyStream, @unchecked Sendable {
             completion(nil)
             return
         }
-        var offset = 0
-        let total = data.count
-        let chunkSize = SmuxSession.maxFrameSize
-        while offset < total {
-            let end = min(offset + chunkSize, total)
-            let chunk = data.subdata(in: offset..<end)
-            let isLast = end == total
-            session.enqueue(SmuxSession.dataFrame(id: id, payload: chunk),
-                            completion: isLast ? completion : nil)
-            offset = end
-        }
+        session.enqueue(SmuxSession.packedDataFrames(id: id, payload: data), completion: completion)
     }
 
     func receive(maximumLength: Int,
@@ -578,10 +658,9 @@ final class SmuxStream: ProxyStream, @unchecked Sendable {
             completion(nil, true, failed)
             return
         }
-        if !buffer.isEmpty {
-            let n = min(maximumLength, buffer.count)
-            let chunk = Data(buffer.prefix(n))
-            buffer.removeFirst(n)
+        let buffered = buffer.count - bufferOffset
+        if buffered > 0 {
+            let chunk = takeBufferedLocked(maxLen: max(1, maximumLength))
             lock.unlock()
             completion(chunk, false, nil)
             return
@@ -597,7 +676,7 @@ final class SmuxStream: ProxyStream, @unchecked Sendable {
                 "\(session.label) 流同时有两个 receive 在途"))
             return
         }
-        pendingReceive = (maximumLength, completion)
+        pendingReceive = (max(1, maximumLength), completion)
         lock.unlock()
     }
 
@@ -615,6 +694,8 @@ final class SmuxStream: ProxyStream, @unchecked Sendable {
         cancelled = true
         let pending = pendingReceive
         pendingReceive = nil
+        buffer = Data()
+        bufferOffset = 0
         let hadSentFIN = localFIN
         localFIN = true
         lock.unlock()
@@ -634,13 +715,22 @@ final class SmuxStream: ProxyStream, @unchecked Sendable {
             lock.unlock()
             return
         }
-        buffer.append(data)
-        if let pending = pendingReceive {
-            let n = min(pending.0, buffer.count)
-            let chunk = Data(buffer.prefix(n))
-            buffer.removeFirst(n)
+        let buffered = buffer.count - bufferOffset
+        if buffered == 0, let pending = pendingReceive, data.count <= pending.0 {
             pendingReceive = nil
-            deliver = (pending, chunk)
+            deliver = (pending, data)
+        } else {
+            if buffered == 0 {
+                buffer = data
+                bufferOffset = 0
+            } else {
+                buffer.append(data)
+            }
+            if let pending = pendingReceive {
+                let chunk = takeBufferedLocked(maxLen: pending.0)
+                pendingReceive = nil
+                deliver = (pending, chunk)
+            }
         }
         lock.unlock()
         if let deliver {
@@ -648,11 +738,32 @@ final class SmuxStream: ProxyStream, @unchecked Sendable {
         }
     }
 
+    private func takeBufferedLocked(maxLen: Int) -> Data {
+        let buffered = buffer.count - bufferOffset
+        if buffered <= maxLen && bufferOffset == 0 {
+            let out = buffer
+            buffer = Data()
+            return out
+        }
+        let n = min(maxLen, buffered)
+        let start = buffer.startIndex + bufferOffset
+        let chunk = Data(buffer[start..<(start + n)])
+        bufferOffset += n
+        if bufferOffset == buffer.count {
+            buffer = Data()
+            bufferOffset = 0
+        } else if bufferOffset >= 65_536 && bufferOffset * 2 >= buffer.count {
+            buffer.removeFirst(bufferOffset)
+            bufferOffset = 0
+        }
+        return chunk
+    }
+
     fileprivate func remoteFIN() {
         var deliver: (Int, (Data?, Bool, Error?) -> Void)?
         lock.lock()
         eof = true
-        if buffer.isEmpty, let pending = pendingReceive {
+        if buffer.count == bufferOffset, let pending = pendingReceive {
             pendingReceive = nil
             deliver = pending
         }
@@ -681,30 +792,56 @@ final class SmuxStream: ProxyStream, @unchecked Sendable {
 }
 
 extension SmuxSession {
-    fileprivate static func dataFrame(id: UInt32, payload: Data) -> Data {
-        var out = Data(capacity: headerSize + payload.count)
-        out.append(protocolVersion)
-        out.append(Command.psh.rawValue)
-        let length = payload.count
-        out.append(UInt8(length & 0xff))
-        out.append(UInt8((length >> 8) & 0xff))
-        out.append(UInt8(id & 0xff))
-        out.append(UInt8((id >> 8) & 0xff))
-        out.append(UInt8((id >> 16) & 0xff))
-        out.append(UInt8((id >> 24) & 0xff))
-        out.append(payload)
+    /// 将一段载荷按 maxFrameSize(32768) 切分为连续的 smux v1 PSH 帧，单次分配打包。
+    fileprivate static func packedDataFrames(id: UInt32, payload: Data) -> Data {
+        let total = payload.count
+        let chunkSize = maxFrameSize
+        let frameCount = (total + chunkSize - 1) / chunkSize
+        var out = Data(count: total + frameCount * headerSize)
+        let id0 = UInt8(id & 0xff)
+        let id1 = UInt8((id >> 8) & 0xff)
+        let id2 = UInt8((id >> 16) & 0xff)
+        let id3 = UInt8((id >> 24) & 0xff)
+        payload.withUnsafeBytes { srcRaw in
+            out.withUnsafeMutableBytes { dstRaw in
+                guard let src = srcRaw.baseAddress,
+                      let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    return
+                }
+                var srcOff = 0
+                var dstOff = 0
+                while srcOff < total {
+                    let len = min(chunkSize, total - srcOff)
+                    dst[dstOff] = protocolVersion
+                    dst[dstOff + 1] = Command.psh.rawValue
+                    dst[dstOff + 2] = UInt8(len & 0xff)
+                    dst[dstOff + 3] = UInt8((len >> 8) & 0xff)
+                    dst[dstOff + 4] = id0
+                    dst[dstOff + 5] = id1
+                    dst[dstOff + 6] = id2
+                    dst[dstOff + 7] = id3
+                    memcpy(dst + dstOff + headerSize, src + srcOff, len)
+                    srcOff += len
+                    dstOff += headerSize + len
+                }
+            }
+        }
         return out
     }
 
     fileprivate static func finFrame(id: UInt32) -> Data {
-        var out = Data(capacity: headerSize)
-        out.append(protocolVersion)
-        out.append(Command.fin.rawValue)
-        out.append(contentsOf: [0, 0])
-        out.append(UInt8(id & 0xff))
-        out.append(UInt8((id >> 8) & 0xff))
-        out.append(UInt8((id >> 16) & 0xff))
-        out.append(UInt8((id >> 24) & 0xff))
+        var out = Data(count: headerSize)
+        out.withUnsafeMutableBytes { dstRaw in
+            guard let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            dst[0] = protocolVersion
+            dst[1] = Command.fin.rawValue
+            dst[2] = 0
+            dst[3] = 0
+            dst[4] = UInt8(id & 0xff)
+            dst[5] = UInt8((id >> 8) & 0xff)
+            dst[6] = UInt8((id >> 16) & 0xff)
+            dst[7] = UInt8((id >> 24) & 0xff)
+        }
         return out
     }
 }
@@ -724,6 +861,7 @@ final class SingMuxPaddingStream: ProxyStream, @unchecked Sendable {
 
     // 写
     private var writeQueueItems: [(Data, (Error?) -> Void)] = []
+    private var writeQueueHead = 0
     private var writing = false
     private var writeFrames = 0
 
@@ -732,6 +870,7 @@ final class SingMuxPaddingStream: ProxyStream, @unchecked Sendable {
     private var reading = false
     private var readFrames = 0
     private var readBuffer = Data()
+    private var readBufferOffset = 0
     private var frameRemaining = 0
     private var paddingRemaining = 0
     private var eof = false
@@ -766,6 +905,12 @@ final class SingMuxPaddingStream: ProxyStream, @unchecked Sendable {
             completion(failed)
             return
         }
+        // 前 16 帧写完且队列清空后，退化为裸字节流直通，免去排队与线程切换。
+        if writeFrames >= Self.paddedFrameCount && !writing && writeQueueHead >= writeQueueItems.count {
+            lock.unlock()
+            inner.send(data, completion: completion)
+            return
+        }
         writeQueueItems.append((data, completion))
         let start = !writing
         if start { writing = true }
@@ -777,40 +922,63 @@ final class SingMuxPaddingStream: ProxyStream, @unchecked Sendable {
         lock.lock()
         if failed != nil {
             writing = false
-            let items = writeQueueItems
+            let items = writeQueueHead < writeQueueItems.count
+                ? Array(writeQueueItems[writeQueueHead...])
+                : []
             writeQueueItems.removeAll()
+            writeQueueHead = 0
             let error = failed
             lock.unlock()
             for (_, completion) in items { completion(error) }
             return
         }
-        guard !writeQueueItems.isEmpty else {
+        guard writeQueueHead < writeQueueItems.count else {
+            writeQueueItems.removeAll(keepingCapacity: true)
+            writeQueueHead = 0
             writing = false
             lock.unlock()
             return
         }
-        let (data, completion) = writeQueueItems.removeFirst()
+        let (data, completion) = writeQueueItems[writeQueueHead]
+        writeQueueHead += 1
         var payload = data
         var pieceCompletion: ((Error?) -> Void)? = completion
         if writeFrames < Self.paddedFrameCount {
             writeFrames += 1
             let chunk: Data
             if data.count > 65535 {
-                chunk = Data(data.prefix(65535))
-                writeQueueItems.insert((Data(data.dropFirst(65535)), completion), at: 0)
+                let split = data.startIndex + 65535
+                chunk = Data(data[data.startIndex..<split])
+                writeQueueHead -= 1
+                writeQueueItems[writeQueueHead] = (Data(data[split..<data.endIndex]), completion)
                 pieceCompletion = nil
             } else {
                 chunk = data
             }
-            var framed = Data(capacity: 4 + chunk.count + 1024)
             let paddingLength = 256 + Int.random(in: 0..<512)
-            framed.append(UInt8((chunk.count >> 8) & 0xff))
-            framed.append(UInt8(chunk.count & 0xff))
-            framed.append(UInt8((paddingLength >> 8) & 0xff))
-            framed.append(UInt8(paddingLength & 0xff))
-            framed.append(chunk)
-            framed.append(Data(count: paddingLength))
+            var framed = Data(count: 4 + chunk.count + paddingLength)
+            framed.withUnsafeMutableBytes { dstRaw in
+                guard let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                dst[0] = UInt8((chunk.count >> 8) & 0xff)
+                dst[1] = UInt8(chunk.count & 0xff)
+                dst[2] = UInt8((paddingLength >> 8) & 0xff)
+                dst[3] = UInt8(paddingLength & 0xff)
+                if !chunk.isEmpty {
+                    chunk.withUnsafeBytes { srcRaw in
+                        if let src = srcRaw.baseAddress {
+                            memcpy(dst + 4, src, chunk.count)
+                        }
+                    }
+                }
+            }
             payload = framed
+        }
+        if writeQueueHead == writeQueueItems.count {
+            writeQueueItems.removeAll(keepingCapacity: true)
+            writeQueueHead = 0
+        } else if writeQueueHead >= 64 && writeQueueHead * 2 >= writeQueueItems.count {
+            writeQueueItems.removeFirst(writeQueueHead)
+            writeQueueHead = 0
         }
         lock.unlock()
         inner.send(payload) { [weak self] error in
@@ -838,10 +1006,8 @@ final class SingMuxPaddingStream: ProxyStream, @unchecked Sendable {
             completion(nil, true, failed)
             return
         }
-        if !readBuffer.isEmpty {
-            let n = min(max(1, maximumLength), readBuffer.count)
-            let chunk = Data(readBuffer.prefix(n))
-            readBuffer.removeFirst(n)
+        if readBuffer.count > readBufferOffset {
+            let chunk = takeReadBufferLocked(maxLen: max(1, maximumLength))
             lock.unlock()
             completion(chunk, false, nil)
             return
@@ -857,10 +1023,41 @@ final class SingMuxPaddingStream: ProxyStream, @unchecked Sendable {
                 "sing-mux padding 流同时有两个 receive 在途"))
             return
         }
+        // 前 16 帧已读完且无残留：退化为裸字节流直通。
+        if readFrames >= Self.paddedFrameCount && frameRemaining == 0 && paddingRemaining == 0 {
+            lock.unlock()
+            inner.receive(maximumLength: max(1, maximumLength)) { [weak self] data, done, error in
+                if let error { self?.fail(error); return }
+                if done { self?.finishEOF() }
+                completion(data, done, error)
+            }
+            return
+        }
         pendingRead = (max(1, maximumLength), completion)
         reading = true
         lock.unlock()
         pumpRead()
+    }
+
+    private func takeReadBufferLocked(maxLen: Int) -> Data {
+        let avail = readBuffer.count - readBufferOffset
+        if avail <= maxLen && readBufferOffset == 0 {
+            let out = readBuffer
+            readBuffer = Data()
+            return out
+        }
+        let n = min(maxLen, avail)
+        let start = readBuffer.startIndex + readBufferOffset
+        let chunk = Data(readBuffer[start..<(start + n)])
+        readBufferOffset += n
+        if readBufferOffset == readBuffer.count {
+            readBuffer = Data()
+            readBufferOffset = 0
+        } else if readBufferOffset >= 65_536 && readBufferOffset * 2 >= readBuffer.count {
+            readBuffer.removeFirst(readBufferOffset)
+            readBufferOffset = 0
+        }
+        return chunk
     }
 
     private func pumpRead() {
@@ -870,11 +1067,9 @@ final class SingMuxPaddingStream: ProxyStream, @unchecked Sendable {
             lock.unlock()
             return
         }
-        if !readBuffer.isEmpty {
+        if readBuffer.count > readBufferOffset {
             let pending = pendingRead!
-            let n = min(pending.0, readBuffer.count)
-            let chunk = Data(readBuffer.prefix(n))
-            readBuffer.removeFirst(n)
+            let chunk = takeReadBufferLocked(maxLen: pending.0)
             pendingRead = nil
             reading = false
             lock.unlock()
@@ -901,7 +1096,12 @@ final class SingMuxPaddingStream: ProxyStream, @unchecked Sendable {
                 if let data, !data.isEmpty {
                     self.lock.lock()
                     self.frameRemaining -= data.count
-                    self.readBuffer.append(data)
+                    if self.readBuffer.count == self.readBufferOffset {
+                        self.readBuffer = data
+                        self.readBufferOffset = 0
+                    } else {
+                        self.readBuffer.append(data)
+                    }
                     self.lock.unlock()
                     self.readQueue { self.pumpRead() }
                 } else if done {
@@ -953,9 +1153,9 @@ final class SingMuxPaddingStream: ProxyStream, @unchecked Sendable {
             case .success(nil):
                 self.finishEOF()
             case .success(let data?):
-                let bytes = [UInt8](data)
-                let dataLength = Int(bytes[0]) << 8 | Int(bytes[1])
-                let paddingLength = Int(bytes[2]) << 8 | Int(bytes[3])
+                let s = data.startIndex
+                let dataLength = Int(data[s]) << 8 | Int(data[s + 1])
+                let paddingLength = Int(data[s + 2]) << 8 | Int(data[s + 3])
                 self.lock.lock()
                 self.readFrames += 1
                 self.frameRemaining = dataLength
@@ -992,8 +1192,11 @@ final class SingMuxPaddingStream: ProxyStream, @unchecked Sendable {
         pendingRead = nil
         reading = false
         let handler = onFailureStorage
-        let items = writeQueueItems
+        let items = writeQueueHead < writeQueueItems.count
+            ? Array(writeQueueItems[writeQueueHead...])
+            : []
         writeQueueItems.removeAll()
+        writeQueueHead = 0
         writing = false
         lock.unlock()
         pending?.1(nil, true, error)
@@ -1018,8 +1221,11 @@ final class SingMuxPaddingStream: ProxyStream, @unchecked Sendable {
         let pending = pendingRead
         pendingRead = nil
         reading = false
-        let items = writeQueueItems
+        let items = writeQueueHead < writeQueueItems.count
+            ? Array(writeQueueItems[writeQueueHead...])
+            : []
         writeQueueItems.removeAll()
+        writeQueueHead = 0
         writing = false
         lock.unlock()
         pending?.1(nil, true, error)
@@ -1103,6 +1309,7 @@ final class SingMuxStream: ProxyStream, @unchecked Sendable {
     private var responseRead = false
     private var failed: Error?
     private var sendQueue: [(Data, (Error?) -> Void)] = []
+    private var sendQueueHead = 0
     private var sending = false
     private var pendingReceive: ((Int, (Data?, Bool, Error?) -> Void))?
     private var onFailureStorage: ((Error) -> Void)?
@@ -1136,6 +1343,13 @@ final class SingMuxStream: ProxyStream, @unchecked Sendable {
             completion(failed)
             return
         }
+        // StreamRequest 首包已发出且队列已排空：直接透传，免去排队与全局队列跳转。
+        if requestWritten && !sending && sendQueueHead >= sendQueue.count {
+            lock.unlock()
+            guard !data.isEmpty else { completion(nil); return }
+            inner.send(data, completion: completion)
+            return
+        }
         sendQueue.append((data, completion))
         let start = !sending
         if start { sending = true }
@@ -1147,19 +1361,32 @@ final class SingMuxStream: ProxyStream, @unchecked Sendable {
         lock.lock()
         if failed != nil {
             sending = false
-            let items = sendQueue
+            let items = sendQueueHead < sendQueue.count
+                ? Array(sendQueue[sendQueueHead...])
+                : []
             sendQueue.removeAll()
+            sendQueueHead = 0
             let error = failed
             lock.unlock()
             for (_, completion) in items { completion(error) }
             return
         }
-        guard !sendQueue.isEmpty else {
+        guard sendQueueHead < sendQueue.count else {
+            sendQueue.removeAll(keepingCapacity: true)
+            sendQueueHead = 0
             sending = false
             lock.unlock()
             return
         }
-        let (data, completion) = sendQueue.removeFirst()
+        let (data, completion) = sendQueue[sendQueueHead]
+        sendQueueHead += 1
+        if sendQueueHead == sendQueue.count {
+            sendQueue.removeAll(keepingCapacity: true)
+            sendQueueHead = 0
+        } else if sendQueueHead >= 64 && sendQueueHead * 2 >= sendQueue.count {
+            sendQueue.removeFirst(sendQueueHead)
+            sendQueueHead = 0
+        }
         var payload = data
         if !requestWritten {
             guard let address = SOCKS5Address.encode(host: host, port: port) else {
@@ -1302,8 +1529,11 @@ final class SingMuxStream: ProxyStream, @unchecked Sendable {
         let pending = pendingReceive
         pendingReceive = nil
         let handler = onFailureStorage
-        let items = sendQueue
+        let items = sendQueueHead < sendQueue.count
+            ? Array(sendQueue[sendQueueHead...])
+            : []
         sendQueue.removeAll()
+        sendQueueHead = 0
         sending = false
         lock.unlock()
         pending?.1(nil, true, error)
@@ -1330,8 +1560,11 @@ final class SingMuxStream: ProxyStream, @unchecked Sendable {
         failed = error
         let pending = pendingReceive
         pendingReceive = nil
-        let items = sendQueue
+        let items = sendQueueHead < sendQueue.count
+            ? Array(sendQueue[sendQueueHead...])
+            : []
         sendQueue.removeAll()
+        sendQueueHead = 0
         sending = false
         lock.unlock()
         pending?.1(nil, true, error)

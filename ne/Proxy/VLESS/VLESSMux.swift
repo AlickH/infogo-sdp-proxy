@@ -118,6 +118,41 @@ enum VLESSMuxFrame {
         return frames
     }
 
+    /// 将一段载荷按 `maxPayload`(8192) 切分为连续的 mux.cool Keep+Data 帧，单次分配打包。
+    static func packedDataFrames(sessionID: UInt16, payload: Data) -> Data {
+        let total = payload.count
+        guard total > 0 else { return Data() }
+        let frameCount = (total + maxPayload - 1) / maxPayload
+        var out = Data(count: total + frameCount * 8)
+        let sidHi = UInt8(sessionID >> 8)
+        let sidLo = UInt8(sessionID & 0xff)
+        payload.withUnsafeBytes { srcRaw in
+            out.withUnsafeMutableBytes { dstRaw in
+                guard let src = srcRaw.baseAddress,
+                      let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    return
+                }
+                var srcOff = 0
+                var dstOff = 0
+                while srcOff < total {
+                    let len = min(maxPayload, total - srcOff)
+                    dst[dstOff] = 0
+                    dst[dstOff + 1] = 4 // metaLen = 4
+                    dst[dstOff + 2] = sidHi
+                    dst[dstOff + 3] = sidLo
+                    dst[dstOff + 4] = Status.keep.rawValue
+                    dst[dstOff + 5] = optionData
+                    dst[dstOff + 6] = UInt8(len >> 8)
+                    dst[dstOff + 7] = UInt8(len & 0xff)
+                    memcpy(dst + dstOff + 8, src + srcOff, len)
+                    srcOff += len
+                    dstOff += 8 + len
+                }
+            }
+        }
+        return out
+    }
+
     static func end(sessionID: UInt16, error: Bool = false) -> Data? {
         frame(Metadata(sessionID: sessionID, status: .end,
                        option: error ? optionError : 0))
@@ -181,13 +216,21 @@ final class VLESSMuxSession: @unchecked Sendable {
     /// 在会话队列上回调；池子用它把这条连接摘掉。
     var onClosed: ((VLESSMuxSession) -> Void)?
 
+    private static let rxReadSize = 262_144
+    private static let maxCoalesceWriteBytes = 262_144
+
     // 写侧：帧按顺序排队，底层同时只有一个 send 在途。
     private struct PendingWrite: @unchecked Sendable {
         let data: Data
         let completion: ((Error?) -> Void)?
     }
     private var pendingWrites: [PendingWrite] = []
+    private var pendingWriteHead = 0
     private var sending = false
+
+    // 读侧：256 KiB 批量读 + O(1) 游标解帧（仅在 queue 上访问）。
+    private var rxBuffer = Data()
+    private var rxOffset = 0
 
     init(inner: ProxyStream, queue: DispatchQueue,
          maxConcurrency: Int, idleTimeout: TimeInterval) {
@@ -218,7 +261,7 @@ final class VLESSMuxSession: @unchecked Sendable {
                 guard let self else { return }
                 queue.async { self.fail(error) }
             }
-            self?.readMetaLength()
+            self?.readLoop()
         }
     }
 
@@ -302,14 +345,59 @@ final class VLESSMuxSession: @unchecked Sendable {
     }
 
     private func pumpWrites() {
-        guard !sending, !closed, !pendingWrites.isEmpty else { return }
-        let item = pendingWrites.removeFirst()
+        guard !sending, !closed else { return }
+        guard pendingWriteHead < pendingWrites.count else {
+            pendingWrites.removeAll(keepingCapacity: true)
+            pendingWriteHead = 0
+            return
+        }
+        let first = pendingWrites[pendingWriteHead]
+        pendingWriteHead += 1
+        var batch = first.data
+        var singleCompletion = first.completion
+        var batchCompletions: [(Error?) -> Void]? = nil
+
+        if pendingWriteHead < pendingWrites.count && batch.count < Self.maxCoalesceWriteBytes {
+            var total = batch.count
+            var endIndex = pendingWriteHead
+            while endIndex < pendingWrites.count {
+                let nextCount = pendingWrites[endIndex].data.count
+                if total + nextCount > Self.maxCoalesceWriteBytes { break }
+                total += nextCount
+                endIndex += 1
+            }
+            if endIndex > pendingWriteHead {
+                var merged = Data(capacity: total)
+                merged.append(batch)
+                var comps: [(Error?) -> Void] = []
+                if let firstComp = singleCompletion { comps.append(firstComp) }
+                singleCompletion = nil
+                for i in pendingWriteHead..<endIndex {
+                    merged.append(pendingWrites[i].data)
+                    if let comp = pendingWrites[i].completion { comps.append(comp) }
+                }
+                pendingWriteHead = endIndex
+                batch = merged
+                batchCompletions = comps
+            }
+        }
+        if pendingWriteHead == pendingWrites.count {
+            pendingWrites.removeAll(keepingCapacity: true)
+            pendingWriteHead = 0
+        } else if pendingWriteHead >= 64 && pendingWriteHead * 2 >= pendingWrites.count {
+            pendingWrites.removeFirst(pendingWriteHead)
+            pendingWriteHead = 0
+        }
         sending = true
-        inner.send(item.data) { [weak self] error in
+        inner.send(batch) { [weak self] error in
             guard let self else { return }
             self.queue.async {
                 self.sending = false
-                item.completion?(error)
+                if let batchCompletions {
+                    for comp in batchCompletions { comp(error) }
+                } else {
+                    singleCompletion?(error)
+                }
                 if let error {
                     self.fail(error)
                     return
@@ -321,104 +409,99 @@ final class VLESSMuxSession: @unchecked Sendable {
 
     // MARK: - 读
 
-    private func readMetaLength() {
+    private func readLoop() {
         guard !closed else { return }
-        StreamRead.exactly(stream: inner, 2) { [weak self] result in
+        inner.receive(maximumLength: Self.rxReadSize) { [weak self] data, done, error in
             guard let self else { return }
-            self.queue.async { self.handleMetaLength(result) }
+            self.queue.async {
+                self.handleReceive(data: data, done: done, error: error)
+            }
         }
     }
 
-    private func handleMetaLength(_ result: Result<Data?, Error>) {
+    private func handleReceive(data: Data?, done: Bool, error: Error?) {
         guard !closed else { return }
-        switch result {
-        case .failure(let error):
+        if let error {
             fail(error)
-        case .success(.none):
-            fail(DialerError.transport("mux 连接被对端关闭"))
-        case .success(.some(let data)):
-            guard data.count == 2 else {
-                fail(DialerError.transport("mux 元数据长度不完整"))
-                return
+            return
+        }
+        if let data, !data.isEmpty {
+            if rxOffset == rxBuffer.count {
+                rxBuffer = data
+                rxOffset = 0
+            } else {
+                rxBuffer.append(data)
             }
-            let length = Int(data[data.startIndex]) << 8 | Int(data[data.startIndex + 1])
+            drainRXBuffer()
+            if closed { return }
+        }
+        if done {
+            if rxOffset < rxBuffer.count {
+                fail(DialerError.transport("mux 载荷被截断"))
+            } else {
+                fail(DialerError.transport("mux 连接被对端关闭"))
+            }
+            return
+        }
+        readLoop()
+    }
+
+    private func drainRXBuffer() {
+        while !closed {
+            let avail = rxBuffer.count - rxOffset
+            guard avail >= 2 else { break }
+            let base = rxBuffer.startIndex + rxOffset
+            let metaLen = Int(rxBuffer[base]) << 8 | Int(rxBuffer[base + 1])
             // xray 的 Unmarshal 也按 512 拒绝：超长只可能是协议错位。
-            guard length >= 4, length <= 512 else {
-                fail(DialerError.transport("mux 元数据长度非法：\(length)"))
+            guard metaLen >= 4, metaLen <= 512 else {
+                fail(DialerError.transport("mux 元数据长度非法：\(metaLen)"))
                 return
             }
-            readMetadata(length)
-        }
-    }
+            guard avail >= 2 + metaLen else { break }
 
-    private func readMetadata(_ length: Int) {
-        StreamRead.exactly(stream: inner, length) { [weak self] result in
-            guard let self else { return }
-            self.queue.async {
-                guard !self.closed else { return }
-                switch result {
-                case .failure(let error):
-                    self.fail(error)
-                case .success(.none):
-                    self.fail(DialerError.transport("mux 元数据被截断"))
-                case .success(.some(let data)):
-                    guard let meta = VLESSMuxFrame.decodeMetadata([UInt8](data)) else {
-                        self.fail(DialerError.transport("mux 元数据解码失败"))
-                        return
-                    }
-                    if meta.option & VLESSMuxFrame.optionData != 0 {
-                        self.readPayloadLength(meta)
-                    } else {
-                        self.handle(meta, payload: nil)
-                        self.readMetaLength()
-                    }
+            let meta: VLESSMuxFrame.Metadata
+            if metaLen == 4 {
+                let sid = UInt16(rxBuffer[base + 2]) << 8 | UInt16(rxBuffer[base + 3])
+                guard let status = VLESSMuxFrame.Status(rawValue: rxBuffer[base + 4]),
+                      status != .new else {
+                    fail(DialerError.transport("mux 元数据解码失败"))
+                    return
                 }
+                meta = VLESSMuxFrame.Metadata(sessionID: sid, status: status, option: rxBuffer[base + 5])
+            } else {
+                let metaBytes = [UInt8](rxBuffer[(base + 2)..<(base + 2 + metaLen)])
+                guard let decoded = VLESSMuxFrame.decodeMetadata(metaBytes) else {
+                    fail(DialerError.transport("mux 元数据解码失败"))
+                    return
+                }
+                meta = decoded
+            }
+
+            if meta.option & VLESSMuxFrame.optionData != 0 {
+                guard avail >= 2 + metaLen + 2 else { break }
+                let payloadLenOff = base + 2 + metaLen
+                let payloadLen = Int(rxBuffer[payloadLenOff]) << 8 | Int(rxBuffer[payloadLenOff + 1])
+                guard avail >= 4 + metaLen + payloadLen else { break }
+                let payload: Data
+                if payloadLen == 0 {
+                    payload = Data()
+                } else {
+                    let pStart = payloadLenOff + 2
+                    payload = Data(rxBuffer[pStart..<(pStart + payloadLen)])
+                }
+                rxOffset += 4 + metaLen + payloadLen
+                handle(meta, payload: payload)
+            } else {
+                rxOffset += 2 + metaLen
+                handle(meta, payload: nil)
             }
         }
-    }
-
-    private func readPayloadLength(_ meta: VLESSMuxFrame.Metadata) {
-        StreamRead.exactly(stream: inner, 2) { [weak self] result in
-            guard let self else { return }
-            self.queue.async {
-                guard !self.closed else { return }
-                switch result {
-                case .failure(let error):
-                    self.fail(error)
-                case .success(.none):
-                    self.fail(DialerError.transport("mux 载荷长度被截断"))
-                case .success(.some(let data)):
-                    guard data.count == 2 else {
-                        self.fail(DialerError.transport("mux 载荷长度不完整"))
-                        return
-                    }
-                    let length = Int(data[data.startIndex]) << 8 | Int(data[data.startIndex + 1])
-                    // 入站载荷长度放开至 UInt16.max（65535），兼容服务端大于 8192B 的 mux 帧。
-                    guard length <= Int(UInt16.max) else {
-                        self.fail(DialerError.transport("mux 载荷过长：\(length)"))
-                        return
-                    }
-                    self.readPayload(meta, length: length)
-                }
-            }
-        }
-    }
-
-    private func readPayload(_ meta: VLESSMuxFrame.Metadata, length: Int) {
-        StreamRead.exactly(stream: inner, length) { [weak self] result in
-            guard let self else { return }
-            self.queue.async {
-                guard !self.closed else { return }
-                switch result {
-                case .failure(let error):
-                    self.fail(error)
-                case .success(.none):
-                    self.fail(DialerError.transport("mux 载荷被截断"))
-                case .success(.some(let data)):
-                    self.handle(meta, payload: data)
-                    self.readMetaLength()
-                }
-            }
+        if rxOffset == rxBuffer.count {
+            rxBuffer = Data()
+            rxOffset = 0
+        } else if rxOffset >= 65_536 && rxOffset * 2 >= rxBuffer.count {
+            rxBuffer.removeFirst(rxOffset)
+            rxOffset = 0
         }
     }
 
@@ -501,8 +584,13 @@ final class VLESSMuxSession: @unchecked Sendable {
         guard !closed else { return }
         closed = true
         cancelIdle()
-        let pending = pendingWrites
+        let pending = pendingWriteHead < pendingWrites.count
+            ? Array(pendingWrites[pendingWriteHead...])
+            : []
         pendingWrites.removeAll()
+        pendingWriteHead = 0
+        rxBuffer = Data()
+        rxOffset = 0
         for item in pending { item.completion?(error) }
         inner.cancel()
         let openConsumers = consumers
@@ -525,6 +613,7 @@ final class VLESSMuxStream: ProxyStream, VLESSMuxConsumer, @unchecked Sendable {
     private let queue: DispatchQueue
 
     private var inbound = Data()
+    private var inboundOffset = 0
     private var eof = false
     private var failure: Error?
     private var pendingReceive: ((Data?, Bool, Error?) -> Void)?
@@ -557,13 +646,8 @@ final class VLESSMuxStream: ProxyStream, VLESSMuxConsumer, @unchecked Sendable {
                 return
             }
             guard !data.isEmpty else { completion(nil); return }
-            let frames = VLESSMuxFrame.dataFrames(sessionID: self.sessionID,
-                                                  payload: [UInt8](data))
-            guard !frames.isEmpty else {
-                completion(DialerError.transport("mux 流分帧失败"))
-                return
-            }
-            session.write(frames: frames, completion: completion)
+            let packed = VLESSMuxFrame.packedDataFrames(sessionID: self.sessionID, payload: data)
+            session.write(packed, completion: completion)
         }
     }
 
@@ -578,10 +662,8 @@ final class VLESSMuxStream: ProxyStream, VLESSMuxConsumer, @unchecked Sendable {
                 completion(nil, true, DialerError.transport("mux 并发读取"))
                 return
             }
-            if !self.inbound.isEmpty {
-                let count = min(self.inbound.count, max(1, maximumLength))
-                let chunk = Data(self.inbound.prefix(count))
-                self.inbound.removeFirst(count)
+            if self.inbound.count > self.inboundOffset {
+                let chunk = self.takeInbound(maxLen: max(1, maximumLength))
                 completion(chunk, false, nil)
                 return
             }
@@ -590,7 +672,7 @@ final class VLESSMuxStream: ProxyStream, VLESSMuxConsumer, @unchecked Sendable {
                 return
             }
             self.pendingReceive = completion
-            self.pendingMax = maximumLength
+            self.pendingMax = max(1, maximumLength)
         }
     }
 
@@ -612,6 +694,7 @@ final class VLESSMuxStream: ProxyStream, VLESSMuxConsumer, @unchecked Sendable {
             }
             self.session?.removeConsumer(self.sessionID)
             self.inbound = Data()
+            self.inboundOffset = 0
             if let completion = self.pendingReceive {
                 self.pendingReceive = nil
                 self.pendingMax = 0
@@ -624,8 +707,20 @@ final class VLESSMuxStream: ProxyStream, VLESSMuxConsumer, @unchecked Sendable {
 
     func deliverMuxPayload(_ payload: Data, dest: String?) {
         guard !eof, !cancelled, failure == nil else { return }
-        inbound.append(payload)
-        if inbound.count > Self.maxBuffered {
+        let buffered = inbound.count - inboundOffset
+        if buffered == 0, let completion = pendingReceive, payload.count <= pendingMax {
+            pendingReceive = nil
+            pendingMax = 0
+            completion(payload, false, nil)
+            return
+        }
+        if buffered == 0 {
+            inbound = payload
+            inboundOffset = 0
+        } else {
+            inbound.append(payload)
+        }
+        if inbound.count - inboundOffset > Self.maxBuffered {
             failLocally(DialerError.transport("mux 流缓冲超限"))
             return
         }
@@ -651,12 +746,31 @@ final class VLESSMuxStream: ProxyStream, VLESSMuxConsumer, @unchecked Sendable {
         }
     }
 
+    private func takeInbound(maxLen: Int) -> Data {
+        let avail = inbound.count - inboundOffset
+        if avail <= maxLen && inboundOffset == 0 {
+            let out = inbound
+            inbound = Data()
+            return out
+        }
+        let count = min(avail, maxLen)
+        let start = inbound.startIndex + inboundOffset
+        let chunk = Data(inbound[start..<(start + count)])
+        inboundOffset += count
+        if inboundOffset == inbound.count {
+            inbound = Data()
+            inboundOffset = 0
+        } else if inboundOffset >= 65_536 && inboundOffset * 2 >= inbound.count {
+            inbound.removeFirst(inboundOffset)
+            inboundOffset = 0
+        }
+        return chunk
+    }
+
     private func deliverPending() {
         guard let completion = pendingReceive else { return }
-        if !inbound.isEmpty {
-            let count = min(inbound.count, max(1, pendingMax))
-            let chunk = Data(inbound.prefix(count))
-            inbound.removeFirst(count)
+        if inbound.count > inboundOffset {
+            let chunk = takeInbound(maxLen: max(1, pendingMax))
             pendingReceive = nil
             pendingMax = 0
             completion(chunk, false, nil)
@@ -676,6 +790,7 @@ final class VLESSMuxStream: ProxyStream, VLESSMuxConsumer, @unchecked Sendable {
         session?.sendEnd(sessionID: sessionID)
         session?.removeConsumer(sessionID)
         inbound = Data()
+        inboundOffset = 0
         let completion = pendingReceive
         pendingReceive = nil
         pendingMax = 0
@@ -704,6 +819,7 @@ final class VLESSXUDPTransport: UDPFlowTransport, VLESSMuxConsumer, @unchecked S
 
     private let lock = NSLock()
     private var replies: [(payload: Data, address: String)] = []
+    private var repliesHead = 0
     private let semaphore = DispatchSemaphore(value: 0)
 
     // 以下只在 session.queue 上访问
@@ -767,8 +883,21 @@ final class VLESSXUDPTransport: UDPFlowTransport, VLESSMuxConsumer, @unchecked S
         semaphore.wait()
         lock.lock()
         defer { lock.unlock() }
-        guard !replies.isEmpty else { return nil }
-        return replies.removeFirst()
+        guard repliesHead < replies.count else {
+            replies.removeAll(keepingCapacity: true)
+            repliesHead = 0
+            return nil
+        }
+        let item = replies[repliesHead]
+        repliesHead += 1
+        if repliesHead == replies.count {
+            replies.removeAll(keepingCapacity: true)
+            repliesHead = 0
+        } else if repliesHead >= 64 && repliesHead * 2 >= replies.count {
+            replies.removeFirst(repliesHead)
+            repliesHead = 0
+        }
+        return item
     }
 
     func close() {
@@ -843,6 +972,7 @@ final class VLESSMuxPool: @unchecked Sendable {
 
     private var sessions: [VLESSMuxSession] = []
     private var waiting: [Waiter] = []
+    private var waitingHead = 0
     private var dialing = false
 
     private let statsLock = NSLock()
@@ -906,8 +1036,9 @@ final class VLESSMuxPool: @unchecked Sendable {
 
     private func pump() {
         // 先塞进已有连接；都满了才需要再拨一条。
-        while !waiting.isEmpty, let session = sessions.first(where: { $0.hasCapacity() }) {
-            let waiter = waiting.removeFirst()
+        while waitingHead < waiting.count, let session = sessions.first(where: { $0.hasCapacity() }) {
+            let waiter = waiting[waitingHead]
+            waitingHead += 1
             guard let opened = open(waiter.kind, on: session,
                                     host: waiter.host, port: waiter.port) else {
                 waiter.callerQueue.async {
@@ -917,7 +1048,14 @@ final class VLESSMuxPool: @unchecked Sendable {
             }
             waiter.callerQueue.async { waiter.completion(.success(opened)) }
         }
-        guard !waiting.isEmpty, !dialing else { return }
+        if waitingHead == waiting.count {
+            waiting.removeAll(keepingCapacity: true)
+            waitingHead = 0
+        } else if waitingHead >= 64 && waitingHead * 2 >= waiting.count {
+            waiting.removeFirst(waitingHead)
+            waitingHead = 0
+        }
+        guard waitingHead < waiting.count, !dialing else { return }
         dialing = true
         dial(queue) { result in
             self.queue.async {
@@ -939,8 +1077,11 @@ final class VLESSMuxPool: @unchecked Sendable {
                     session.start()
                     self.pump()
                 case .failure(let error):
-                    let waiters = self.waiting
+                    let waiters = self.waitingHead < self.waiting.count
+                        ? Array(self.waiting[self.waitingHead...])
+                        : []
                     self.waiting.removeAll()
+                    self.waitingHead = 0
                     for waiter in waiters {
                         waiter.callerQueue.async { waiter.completion(.failure(error)) }
                     }
