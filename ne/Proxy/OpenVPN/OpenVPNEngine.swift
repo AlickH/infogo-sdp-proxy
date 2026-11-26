@@ -526,7 +526,8 @@ final class OVPNTransport: @unchecked Sendable {
     private var ready = false
     private var failure: Error?
     private var closed = false
-    private var tcpBuffer: [UInt8] = []
+    private var tcpBuffer = Data()
+    private var tcpOffset = 0
     private var udpSendErrors = 0
     /// NWConnection 进入 waiting 时的原因。waitReady 超时后用它给出具体失败
     /// 原因（例如绑定网卡后目标不可达时是 "Network is down"），而不是只报
@@ -654,7 +655,9 @@ final class OVPNTransport: @unchecked Sendable {
                 Diag.log("openvpn", "TCP 帧过大 \(packet.count)B，丢弃")
                 return
             }
-            var prefix = Data([UInt8((packet.count >> 8) & 0xFF), UInt8(packet.count & 0xFF)])
+            var prefix = Data(capacity: 2 + packet.count)
+            var lenHdr: (UInt8, UInt8) = (UInt8((packet.count >> 8) & 0xFF), UInt8(packet.count & 0xFF))
+            withUnsafeBytes(of: &lenHdr) { prefix.append(contentsOf: $0) }
             prefix.append(packet)
             framed = prefix
         }
@@ -707,10 +710,15 @@ final class OVPNTransport: @unchecked Sendable {
         condition.unlock()
         guard let conn, !closed else { return }
         if isTCP {
-            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, error in
                 guard let self else { return }
                 if let data, !data.isEmpty {
-                    self.tcpBuffer.append(contentsOf: data)
+                    if self.tcpOffset == self.tcpBuffer.count {
+                        self.tcpBuffer = data
+                        self.tcpOffset = 0
+                    } else {
+                        self.tcpBuffer.append(data)
+                    }
                     self.drainTCPFrames()
                 }
                 if let error {
@@ -739,16 +747,26 @@ final class OVPNTransport: @unchecked Sendable {
     }
 
     private func drainTCPFrames() {
-        while tcpBuffer.count >= 2 {
-            let size = Int(tcpBuffer[0]) << 8 | Int(tcpBuffer[1])
+        while tcpBuffer.count - tcpOffset >= 2 {
+            let base = tcpBuffer.startIndex + tcpOffset
+            let size = Int(tcpBuffer[base]) << 8 | Int(tcpBuffer[base + 1])
             guard size > 0 else {
                 setFailure(OVPNError.protocolViolation("OpenVPN TCP 帧长度为 0"))
                 return
             }
-            guard tcpBuffer.count >= 2 + size else { return }
-            let packet = Data(tcpBuffer[2..<(2 + size)])
-            tcpBuffer.removeFirst(2 + size)
+            guard tcpBuffer.count - tcpOffset >= 2 + size else { break }
+            let packet = Data(tcpBuffer[(base + 2)..<(base + 2 + size)])
+            tcpOffset += 2 + size
             onPacket?(packet)
+        }
+        if tcpOffset == tcpBuffer.count {
+            if !tcpBuffer.isEmpty {
+                tcpBuffer = Data()
+                tcpOffset = 0
+            }
+        } else if tcpOffset >= 65_536 && tcpOffset * 2 >= tcpBuffer.count {
+            tcpBuffer.removeFirst(tcpOffset)
+            tcpOffset = 0
         }
     }
 }
@@ -2012,7 +2030,7 @@ final class OVPNClient: @unchecked Sendable {
 
     private func handleRawPacket(_ raw: Data, control: OVPNControlChannel) {
         guard !raw.isEmpty else { return }
-        let (opcode, _) = OVPN.parseOpcode(raw[0])
+        let (opcode, _) = OVPN.parseOpcode(raw[raw.startIndex])
         if opcode == .dataV1 || opcode == .dataV2 {
             guard let decoded = channels.decrypt([UInt8](raw)) else { return }
             stateLock.lock()
@@ -2022,8 +2040,9 @@ final class OVPNClient: @unchecked Sendable {
             lastReceiveAt = Date()
             stateLock.unlock()
             if decoded.plain == OVPN.pingPayload { return }
-            if OVPNProbe.shared.handleReply(Data(decoded.plain), engine: engineName) { return }
-            onPacket?(Data(decoded.plain))
+            let plainData = Data(decoded.plain)
+            if OVPNProbe.shared.handleReply(plainData, engine: engineName) { return }
+            onPacket?(plainData)
         } else {
             control.enqueue(raw)
         }

@@ -75,9 +75,12 @@ final class MieruPacketSession: MieruAppSession, @unchecked Sendable {
     private var nextSend: UInt32 = 0
     private var nextRecv: UInt32 = 0
     private var sendQueue: [Pending] = []
+    private var sendQueueHead = 0
     private var sendBuf: [UInt32: Pending] = [:]
     private var recvBuf: [UInt32: Incoming] = [:]
     private var appBuffer = Data()
+    private var appBufferOffset = 0
+    private var appBufferAvailable: Int { appBuffer.count - appBufferOffset }
     private var remoteWindow = 16
     private var lastSendTime: TimeInterval = 0
 
@@ -215,10 +218,11 @@ final class MieruPacketSession: MieruAppSession, @unchecked Sendable {
         defer { lock.unlock() }
         try ensureOpenLocked()
 
+        let base = data.startIndex
         var offset = 0
         while offset < data.count {
             let n = min(fragmentSize, data.count - offset)
-            let chunk = data.subdata(in: offset..<(offset + n))
+            let chunk = Data(data[(base + offset)..<(base + offset + n)])
             offset += n
             var header = MieruPacketHeader(protocolType: MieruProtocol.dataClientToServer,
                                            sessionID: sessionID, seq: nextSend)
@@ -230,7 +234,7 @@ final class MieruPacketSession: MieruAppSession, @unchecked Sendable {
 
         try flushLocked()
         // 按对端窗口施加背压：sendQueue 全部进入 sendBuf 才能返回。
-        while !sendQueue.isEmpty && !closed {
+        while sendQueueHead < sendQueue.count && !closed {
             lock.wait(until: Date(timeIntervalSinceNow: 0.2))
             try ensureOpenLocked()
             try flushLocked()
@@ -242,7 +246,7 @@ final class MieruPacketSession: MieruAppSession, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         while true {
-            if !appBuffer.isEmpty {
+            if appBufferAvailable > 0 {
                 return takeAppDataLocked(max: max)
             }
             if closed {
@@ -258,7 +262,7 @@ final class MieruPacketSession: MieruAppSession, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         while true {
-            if !appBuffer.isEmpty {
+            if appBufferAvailable > 0 {
                 return takeAppDataLocked(max: max)
             }
             if closed {
@@ -276,16 +280,41 @@ final class MieruPacketSession: MieruAppSession, @unchecked Sendable {
     func prependAppData(_ data: Data) {
         guard !data.isEmpty else { return }
         lock.lock()
-        appBuffer = data + appBuffer
+        if appBufferAvailable == 0 {
+            appBuffer = data
+            appBufferOffset = 0
+        } else {
+            var combined = Data(capacity: data.count + appBufferAvailable)
+            combined.append(data)
+            let s = appBuffer.startIndex + appBufferOffset
+            combined.append(appBuffer[s..<appBuffer.endIndex])
+            appBuffer = combined
+            appBufferOffset = 0
+        }
         lock.unlock()
     }
 
     private func takeAppDataLocked(max: Int) -> Data {
-        let n = min(max, appBuffer.count)
-        let out = appBuffer.prefix(n)
-        appBuffer.removeFirst(n)
+        let avail = appBufferAvailable
+        let n = min(Swift.max(1, max), avail)
+        let out: Data
+        if appBufferOffset == 0 && n == appBuffer.count {
+            out = appBuffer
+            appBuffer = Data()
+        } else {
+            let s = appBuffer.startIndex + appBufferOffset
+            out = Data(appBuffer[s..<(s + n)])
+            appBufferOffset += n
+            if appBufferOffset == appBuffer.count {
+                appBuffer = Data()
+                appBufferOffset = 0
+            } else if appBufferOffset >= 65_536 && appBufferOffset * 2 >= appBuffer.count {
+                appBuffer.removeFirst(appBufferOffset)
+                appBufferOffset = 0
+            }
+        }
         // 缓冲回落到低水位后立即补发一个带窗口的 ACK，让服务端恢复发送。
-        if advertisedWindowZero && appBuffer.count <= MieruPacketSession.appBufferLowWater {
+        if advertisedWindowZero && appBufferAvailable <= MieruPacketSession.appBufferLowWater {
             try? sendAckLocked()
         }
         return out
@@ -293,7 +322,7 @@ final class MieruPacketSession: MieruAppSession, @unchecked Sendable {
 
     /// 通告给对端的接收窗口：应用缓冲过深时通告 0 做背压（与上游 recvQueue 窗口同义）。
     private func receiveWindowLocked() -> UInt16 {
-        let window: UInt16 = appBuffer.count > MieruPacketSession.appBufferHighWater
+        let window: UInt16 = appBufferAvailable > MieruPacketSession.appBufferHighWater
             ? 0 : MieruPacketSession.receiveWindowSize
         advertisedWindowZero = window == 0
         return window
@@ -310,10 +339,19 @@ final class MieruPacketSession: MieruAppSession, @unchecked Sendable {
 
     /// 把 sendQueue 里能塞进窗口的 segment 发出并移入 sendBuf。
     private func flushLocked() throws {
-        while !closed && !sendQueue.isEmpty {
+        while !closed && sendQueueHead < sendQueue.count {
             let window = min(remoteWindow, MieruPacketSession.maxSendWindow)
             if window <= 0 || sendBuf.count >= window { return }
-            var pending = sendQueue.removeFirst()
+            var pending = sendQueue[sendQueueHead]
+            sendQueue[sendQueueHead].payload = Data()
+            sendQueueHead += 1
+            if sendQueueHead == sendQueue.count {
+                sendQueue.removeAll(keepingCapacity: true)
+                sendQueueHead = 0
+            } else if sendQueueHead >= 64 && sendQueueHead * 2 >= sendQueue.count {
+                sendQueue.removeFirst(sendQueueHead)
+                sendQueueHead = 0
+            }
             pending.txCount = 1
             pending.txTime = MieruPacketSession.now()
             pending.timeout = MieruPacketSession.initialRTO
@@ -460,26 +498,38 @@ final class MieruPacketSession: MieruAppSession, @unchecked Sendable {
 
     /// 按 seq 连续交付 recvBuf 中的 segment；openSessionResponse 在此推进状态。
     private func drainLocked() {
+        var woke = false
         while let incoming = recvBuf.removeValue(forKey: nextRecv) {
             if incoming.protocolType == MieruProtocol.openSessionResponse {
                 established = true
                 if !incoming.payload.isEmpty {
-                    appBuffer.append(incoming.payload)
+                    if appBufferOffset == appBuffer.count {
+                        appBuffer = incoming.payload
+                        appBufferOffset = 0
+                    } else {
+                        appBuffer.append(incoming.payload)
+                    }
                 }
-                lock.broadcast()
+                woke = true
             } else if incoming.protocolType == MieruProtocol.dataServerToClient {
                 if !incoming.payload.isEmpty {
-                    appBuffer.append(incoming.payload)
+                    if appBufferOffset == appBuffer.count {
+                        appBuffer = incoming.payload
+                        appBufferOffset = 0
+                    } else {
+                        appBuffer.append(incoming.payload)
+                    }
                 }
-                lock.broadcast()
+                woke = true
             }
             nextRecv &+= 1
         }
+        if woke { lock.broadcast() }
     }
 
     private func handleAckLocked(_ header: MieruPacketHeader) throws {
         let unAckSeq = header.unAckSeq
-        if !sendBuf.isEmpty {
+        if !sendBuf.isEmpty && sendBuf.keys.contains(where: { $0 < unAckSeq }) {
             sendBuf = sendBuf.filter { $0.key >= unAckSeq }
         }
         remoteWindow = Int(header.windowSize)
