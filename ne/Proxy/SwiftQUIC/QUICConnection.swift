@@ -313,7 +313,11 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private var streamsBlockedUniSentAt: UInt64?
     private var flowControlDirty = false
     private var pendingControlFrames: [QUICFrame] = []
+    private var pendingControlFramesHead: Int = 0
     private var pendingReliableControls: [QUICFrame] = []
+    private var pendingReliableControlsHead: Int = 0
+    private var hasPendingControlFrames: Bool { pendingControlFramesHead < pendingControlFrames.count }
+    private var hasPendingReliableControls: Bool { pendingReliableControlsHead < pendingReliableControls.count }
 
     // 0-RTT / 会话恢复
     private struct SessionCacheKey {
@@ -1458,6 +1462,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             stream.sentOffset = stream.sendBaseOffset
             connectionSentTotal += stream.sentOffset
             stream.retransmit.removeAll()
+            stream.retransmitHead = 0
             stream.finSent = false
             stream.streamDataBlockedSentAt = nil
         }
@@ -2914,7 +2919,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             localMaxData = consumedDataTotal + connWindow
             enqueueReliableControl(.maxData(localMaxData))
         }
-        if !deferSend, (!pendingReliableControls.isEmpty || !pendingControlFrames.isEmpty) {
+        if !deferSend, (hasPendingReliableControls || hasPendingControlFrames) {
             sendPending()
         }
     }
@@ -3073,8 +3078,17 @@ final class SwiftQUICConnection: @unchecked Sendable {
             completion(nil, QUICError.closed("DATAGRAM 端点已关闭"))
             return
         }
-        if !state.queued.isEmpty {
-            completion(state.queued.removeFirst(), nil)
+        if state.queuedHead < state.queued.count {
+            let item = state.queued[state.queuedHead]
+            state.queuedHead += 1
+            if state.queuedHead == state.queued.count {
+                state.queued.removeAll(keepingCapacity: true)
+                state.queuedHead = 0
+            } else if state.queuedHead >= 64 && state.queuedHead * 2 >= state.queued.count {
+                state.queued.removeFirst(state.queuedHead)
+                state.queuedHead = 0
+            }
+            completion(item, nil)
             return
         }
         guard state.pendingReceive == nil else {
@@ -3097,9 +3111,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
         state.onDatagram = onDatagram
         state.onError = onError
-        if let onDatagram, !state.queued.isEmpty {
-            let buffered = state.queued
+        if let onDatagram, state.queuedHead < state.queued.count {
+            let buffered = Array(state.queued[state.queuedHead...])
             state.queued.removeAll(keepingCapacity: true)
+            state.queuedHead = 0
             for item in buffered {
                 if state.closed { break }
                 onDatagram(item)
@@ -3122,6 +3137,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             state.onDatagram = nil
         }
         state.queued.removeAll()
+        state.queuedHead = 0
         datagramStates.removeAll { $0 === state }
     }
 
@@ -3153,11 +3169,15 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 return
             }
         }
-        // 没有等待者时缓存最近的数据报；512 槽位可吸收 L3 突发，超限时丢旧保新。
+        // 没有等待者时缓存最近的数据报；512 槽位可吸收 L3 突发，超限时丢旧保新（O(1) 游标）。
         for state in datagramStates where !state.closed {
             state.queued.append(payload)
-            if state.queued.count > 512 {
-                state.queued.removeFirst()
+            if state.queued.count - state.queuedHead > 512 {
+                state.queuedHead += 1
+                if state.queuedHead >= 256 && state.queuedHead * 2 >= state.queued.count {
+                    state.queued.removeFirst(state.queuedHead)
+                    state.queuedHead = 0
+                }
                 stats.datagramsDropped += 1
             }
             return
@@ -3367,11 +3387,11 @@ final class SwiftQUICConnection: @unchecked Sendable {
             sentFrames.reserveCapacity(2)
             var ackEliciting = false
             // 仅当 ACK 已达阈值/到期，或者本次有业务帧可顺带捎带时才写 ACK。
-            let hasOutgoingWork = !pendingReliableControls.isEmpty
-                || !pendingControlFrames.isEmpty
+            let hasOutgoingWork = hasPendingReliableControls
+                || hasPendingControlFrames
                 || flowControlDirty
                 || pendingDatagramsHead < pendingDatagrams.count
-                || streams.values.contains { $0.canSend && (!$0.retransmit.isEmpty || $0.sentOffset < $0.sendEndOffset || ($0.finQueued && !$0.finSent)) }
+                || streams.values.contains { $0.canSend && ($0.hasRetransmit || $0.sentOffset < $0.sendEndOffset || ($0.finQueued && !$0.finSent)) }
             if let ack = ackStates[space]?.frameForSending(
                 now: now, forceIfAny: hasOutgoingWork) {
                 QUICFrame.ack(ack).append(to: &writer)
@@ -3588,11 +3608,29 @@ final class SwiftQUICConnection: @unchecked Sendable {
     }
 
     private func takePendingControlFrame() -> (frame: QUICFrame, reliable: Bool)? {
-        if !pendingReliableControls.isEmpty {
-            return (pendingReliableControls.removeFirst(), true)
+        if pendingReliableControlsHead < pendingReliableControls.count {
+            let frame = pendingReliableControls[pendingReliableControlsHead]
+            pendingReliableControlsHead += 1
+            if pendingReliableControlsHead == pendingReliableControls.count {
+                pendingReliableControls.removeAll(keepingCapacity: true)
+                pendingReliableControlsHead = 0
+            } else if pendingReliableControlsHead >= 64 && pendingReliableControlsHead * 2 >= pendingReliableControls.count {
+                pendingReliableControls.removeFirst(pendingReliableControlsHead)
+                pendingReliableControlsHead = 0
+            }
+            return (frame, true)
         }
-        if !pendingControlFrames.isEmpty {
-            return (pendingControlFrames.removeFirst(), false)
+        if pendingControlFramesHead < pendingControlFrames.count {
+            let frame = pendingControlFrames[pendingControlFramesHead]
+            pendingControlFramesHead += 1
+            if pendingControlFramesHead == pendingControlFrames.count {
+                pendingControlFrames.removeAll(keepingCapacity: true)
+                pendingControlFramesHead = 0
+            } else if pendingControlFramesHead >= 64 && pendingControlFramesHead * 2 >= pendingControlFrames.count {
+                pendingControlFrames.removeFirst(pendingControlFramesHead)
+                pendingControlFramesHead = 0
+            }
+            return (frame, false)
         }
         if flowControlDirty {
             flowControlDirty = false
@@ -3768,25 +3806,26 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     private func retransmitStreamChunk(stream: QUICStreamState,
                                        maxBytes: Int) -> StreamChunk? {
-        while let range = stream.retransmit.first {
+        while stream.retransmitHead < stream.retransmit.count {
+            let range = stream.retransmit[stream.retransmitHead]
             let end = range.upperBound
             // 跳过已确认前缀、并在下一个已确认位置截断：都按区间边界跳，
             // 不再逐字节调用 contains（丢包恢复时这是最热的循环之一）。
             let start = stream.acked.nextMissing(from: range.lowerBound)
             if start >= end {
-                stream.retransmit.removeFirst()
+                stream.popRetransmitHead()
                 continue
             }
             let cursor = min(end, stream.acked.nextAcked(from: start),
                              start + UInt64(maxBytes))
             if cursor <= start {
-                stream.retransmit.removeFirst()
+                stream.popRetransmitHead()
                 continue
             }
             if cursor >= end {
-                stream.retransmit.removeFirst()
+                stream.popRetransmitHead()
             } else {
-                stream.retransmit[0] = cursor..<end
+                stream.retransmit[stream.retransmitHead] = cursor..<end
             }
             let relative = Int(start - stream.sendBaseOffset)
             let index = stream.sendDataStart + relative
@@ -3806,20 +3845,20 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     private func nextCryptoChunk(stream: QUICCryptoStream,
                                  maxBytes: Int) -> (offset: UInt64, data: [UInt8])? {
-        while let range = stream.retransmit.first {
+        while stream.retransmitHead < stream.retransmit.count {
+            let range = stream.retransmit[stream.retransmitHead]
             var start = range.lowerBound
             let end = range.upperBound
             while start < end && stream.acked.contains(start) { start += 1 }
             if start >= end {
-                stream.retransmit.removeFirst()
+                stream.popRetransmitHead()
                 continue
             }
-            var cursor = start
-            while cursor < end, cursor - start < UInt64(maxBytes) { cursor += 1 }
+            let cursor = min(end, start + UInt64(maxBytes))
             if cursor >= end {
-                stream.retransmit.removeFirst()
+                stream.popRetransmitHead()
             } else {
-                stream.retransmit[0] = cursor..<end
+                stream.retransmit[stream.retransmitHead] = cursor..<end
             }
             let index = Int(start)
             let count = Int(cursor - start)
@@ -3834,7 +3873,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
     }
 
     private func nextCryptoChunkPeek(stream: QUICCryptoStream) -> Bool {
-        stream.sentOffset < stream.data.count || !stream.retransmit.isEmpty
+        stream.sentOffset < stream.data.count || stream.hasRetransmit
     }
 
     // MARK: - 定时器
@@ -3920,7 +3959,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             let sinfo = streams.values.map { s in
                 "\(s.id):r=\(s.receiveBuffer.readOffset)/m=\(s.maxReceivedOffset)/l=\(s.recvLimit)/seg=\(s.receiveBuffer.segmentCount)"
             }.joined(separator: ",")
-            log("timer rxPkt=\(stats.packetsReceived) txPkt=\(stats.packetsSent) rxData=\(receivedDataTotal) cons=\(consumedDataTotal) maxData=\(localMaxData) inFlight=\(bytesInFlight) pendCtrl=\(pendingReliableControls.count) s=[\(sinfo)]")
+            log("timer rxPkt=\(stats.packetsReceived) txPkt=\(stats.packetsSent) rxData=\(receivedDataTotal) cons=\(consumedDataTotal) maxData=\(localMaxData) inFlight=\(bytesInFlight) pendCtrl=\(pendingReliableControls.count - pendingReliableControlsHead) s=[\(sinfo)]")
         }
         if now >= idleDeadline {
             let error = connectedOnce ? QUICError.closed("空闲超时") : QUICError.timeout
@@ -4455,6 +4494,19 @@ final class QUICCryptoStream {
     var sentOffset: Int = 0
     var acked = QUICRangeSet()
     var retransmit: [Range<UInt64>] = []
+    var retransmitHead: Int = 0
+    var hasRetransmit: Bool { retransmitHead < retransmit.count }
+
+    func popRetransmitHead() {
+        retransmitHead += 1
+        if retransmitHead == retransmit.count {
+            retransmit.removeAll(keepingCapacity: true)
+            retransmitHead = 0
+        } else if retransmitHead >= 64 && retransmitHead * 2 >= retransmit.count {
+            retransmit.removeFirst(retransmitHead)
+            retransmitHead = 0
+        }
+    }
 }
 
 final class QUICAckState {
@@ -4532,6 +4584,8 @@ struct QUICSentPacket {
 struct QUICReceiveBuffer {
     private(set) var readOffset: UInt64 = 0
     private var segments: [(offset: UInt64, bytes: [UInt8])] = []
+    /// 复用已消费完毕的段缓冲（上限 1 MiB），避免稳态顺序流反复分配 64 KiB+ 堆数组。
+    private var spareSegment: [UInt8] = []
     /// segments[0].bytes 中尚未被消费的起始下标（O(1) 消费，避免每次 read 触发 O(N) removeFirst 搬移）。
     private var headOffset: Int = 0
     private(set) var finOffset: UInt64?
@@ -4565,8 +4619,16 @@ struct QUICReceiveBuffer {
             start = readOffset
         }
         if segments.isEmpty {
-            var buf = [UInt8]()
-            buf.reserveCapacity(max(len, 65536))
+            var buf: [UInt8]
+            if spareSegment.capacity > 0 {
+                buf = spareSegment
+                spareSegment = []
+                buf.removeAll(keepingCapacity: true)
+                if buf.capacity < len { buf.reserveCapacity(len) }
+            } else {
+                buf = [UInt8]()
+                buf.reserveCapacity(max(len, 65536))
+            }
             buf.append(contentsOf: UnsafeBufferPointer(start: ptr, count: len))
             segments.append((start, buf))
             headOffset = 0
@@ -4662,8 +4724,12 @@ struct QUICReceiveBuffer {
             return Data(bytes: base.advanced(by: headOffset), count: count)
         }
         if count == available {
-            segments.removeFirst()
+            var finished = segments.removeFirst().bytes
             headOffset = 0
+            if finished.capacity > spareSegment.capacity && finished.capacity <= 1024 * 1024 {
+                finished.removeAll(keepingCapacity: true)
+                spareSegment = finished
+            }
         } else {
             headOffset += count
             compactHeadIfNeeded(force: false)
@@ -4690,6 +4756,19 @@ final class QUICStreamState: @unchecked Sendable {
     var sendEndOffset: UInt64 { sendBaseOffset + UInt64(sendData.count - sendDataStart) }
     var acked = QUICRangeSet()
     var retransmit: [Range<UInt64>] = []
+    var retransmitHead: Int = 0
+    var hasRetransmit: Bool { retransmitHead < retransmit.count }
+
+    func popRetransmitHead() {
+        retransmitHead += 1
+        if retransmitHead == retransmit.count {
+            retransmit.removeAll(keepingCapacity: true)
+            retransmitHead = 0
+        } else if retransmitHead >= 64 && retransmitHead * 2 >= retransmit.count {
+            retransmit.removeFirst(retransmitHead)
+            retransmitHead = 0
+        }
+    }
     var finQueued = false
     var finSent = false
     var finAcked = false
