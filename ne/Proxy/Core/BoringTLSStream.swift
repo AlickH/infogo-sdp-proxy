@@ -18,6 +18,9 @@ import Foundation
 ///   - 底层一次只挂一个 receive / 一个 send，避免乱序。
 final class BoringTLSStream: ProxyStream, @unchecked Sendable {
     private static let handshakeTimeout: TimeInterval = 12
+    /// 密文发送缓冲上限：超过后暂停消费 writeQueue，把底层 TCP 背压真实传导给上层
+    /// （避免发送回调提前完成导致 outbox 无限膨胀、触发内存拷贝退化或 NE 内存超限）。
+    private static let maxOutboxBytes = 256 * 1024
 
     private let base: ProxyStream
     private let client: BoringTLSClient
@@ -37,6 +40,7 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
     private var pendingRead: ((Data?, Bool, Error?) -> Void)?
     private var pendingReadMax = 0
     private var writeQueue: [(data: Data, completion: (Error?) -> Void)] = []
+    private var writeQueueHead = 0
     private var writing = false
     private var closeNotifyRequested = false
     private var closeNotifySent = false
@@ -164,15 +168,20 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
     private func drainOutput() {
         while let out = client.takeOutput() {
             if out.isEmpty { break }
-            outbox.append(out)
+            if outbox.isEmpty {
+                outbox = out
+            } else {
+                outbox.append(out)
+            }
         }
     }
 
     private func flushOutbox() {
         guard !finished, failure == nil else { return }
         if !sendingBase, !outbox.isEmpty {
+            // 直接移交 outbox 所有权，避免 removeAll(keepingCapacity: true) 触发 Data CoW 拷贝。
             let chunk = outbox
-            outbox.removeAll(keepingCapacity: true)
+            outbox = Data()
             sendingBase = true
             base.send(chunk) { [weak self] error in
                 guard let self else { return }
@@ -203,7 +212,8 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
         }
         guard !readingBase else { return }
         readingBase = true
-        base.receive(maximumLength: 16 * 1024) { [weak self] data, isDone, error in
+        // 每次从底层 TCP 最多读 64 KiB（≈ 4 个 TLS 记录），减少队列切换与 BIO_write 频次。
+        base.receive(maximumLength: 64 * 1024) { [weak self] data, isDone, error in
             guard let self else { return }
             self.work.async {
                 self.readingBase = false
@@ -256,59 +266,86 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
 
     // MARK: - 明文写
 
+    private var hasPendingWrites: Bool { writeQueueHead < writeQueue.count }
+
+    private func popWriteHead() {
+        writeQueueHead += 1
+        if writeQueueHead >= writeQueue.count {
+            writeQueue.removeAll(keepingCapacity: true)
+            writeQueueHead = 0
+        } else if writeQueueHead >= 64 && writeQueueHead * 2 >= writeQueue.count {
+            writeQueue.removeFirst(writeQueueHead)
+            writeQueueHead = 0
+        }
+    }
+
+    private func drainPendingWrites() -> [(data: Data, completion: (Error?) -> Void)] {
+        guard writeQueueHead < writeQueue.count else {
+            writeQueue.removeAll()
+            writeQueueHead = 0
+            return []
+        }
+        let remaining = Array(writeQueue[writeQueueHead...])
+        writeQueue.removeAll()
+        writeQueueHead = 0
+        return remaining
+    }
+
     private func processWrites() {
-        guard handshakeDone, !writing, let item = writeQueue.first else { return }
+        guard handshakeDone, !writing else { return }
         writing = true
-        var consumed: UInt = 0
-        var error: NSError?
-        let status = client.write(item.data, consumed: &consumed, error: &error)
-        drainOutput()
-        switch status {
-        case .OK:
-            if consumed >= UInt(item.data.count) {
-                writeQueue.removeFirst()
-                writing = false
-                let completion = item.completion
-                queue.async { completion(nil) }
-                processWrites()
-            } else {
-                writeQueue[0] = (Data(item.data.dropFirst(Int(consumed))), item.completion)
-                writing = false
-                processWrites()
-            }
-        case .wantRead:
-            if consumed > 0 {
+        defer { writing = false }
+        while writeQueueHead < writeQueue.count && outbox.count < Self.maxOutboxBytes {
+            let item = writeQueue[writeQueueHead]
+            var consumed: UInt = 0
+            var error: NSError?
+            let status = client.write(item.data, consumed: &consumed, error: &error)
+            drainOutput()
+            switch status {
+            case .OK:
                 if consumed >= UInt(item.data.count) {
-                    writeQueue.removeFirst()
+                    popWriteHead()
                     let completion = item.completion
                     queue.async { completion(nil) }
                 } else {
-                    writeQueue[0] = (Data(item.data.dropFirst(Int(consumed))), item.completion)
+                    writeQueue[writeQueueHead] = (Data(item.data.dropFirst(Int(consumed))), item.completion)
                 }
-            }
-            writing = false
-            requestInput()
-            pumpFinishSend()
-        case .wantWrite:
-            if consumed > 0 {
-                if consumed >= UInt(item.data.count) {
-                    writeQueue.removeFirst()
-                    let completion = item.completion
-                    queue.async { completion(nil) }
-                } else {
-                    writeQueue[0] = (Data(item.data.dropFirst(Int(consumed))), item.completion)
+            case .wantRead:
+                if consumed > 0 {
+                    if consumed >= UInt(item.data.count) {
+                        popWriteHead()
+                        let completion = item.completion
+                        queue.async { completion(nil) }
+                    } else {
+                        writeQueue[writeQueueHead] = (Data(item.data.dropFirst(Int(consumed))), item.completion)
+                    }
                 }
+                requestInput()
+                pumpFinishSend()
+                return
+            case .wantWrite:
+                if consumed > 0 {
+                    if consumed >= UInt(item.data.count) {
+                        popWriteHead()
+                        let completion = item.completion
+                        queue.async { completion(nil) }
+                    } else {
+                        writeQueue[writeQueueHead] = (Data(item.data.dropFirst(Int(consumed))), item.completion)
+                    }
+                }
+                flushOutbox()
+                pumpFinishSend()
+                return
+            case .closed:
+                fail(DialerError.transport("TLS 写入时对端关闭了连接"))
+                return
+            case .error:
+                fail(Self.tlsError(error, phase: "TLS 写入"))
+                return
+            @unknown default:
+                fail(DialerError.transport("TLS 写入状态未知"))
+                return
             }
-            writing = false
-            flushOutbox()
-            pumpFinishSend()
-        case .closed:
-            writing = false
-            fail(DialerError.transport("TLS 写入时对端关闭了连接"))
-        case .error:
-            fail(Self.tlsError(error, phase: "TLS 写入"))
-        @unknown default:
-            fail(DialerError.transport("TLS 写入状态未知"))
         }
     }
 
@@ -317,7 +354,7 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
     private func pumpFinishSend() {
         guard handshakeDone, !finished else { return }
         if closeNotifyRequested, !closeNotifySent, outbox.isEmpty,
-           !sendingBase, !writing, writeQueue.isEmpty {
+           !sendingBase, !writing, !hasPendingWrites {
             _ = client.sendCloseNotify(nil)
             closeNotifySent = true
             drainOutput()
@@ -379,8 +416,7 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
             self.pendingRead = nil
             let handshake = self.handshakeCompletion
             self.handshakeCompletion = nil
-            let writes = self.writeQueue
-            self.writeQueue.removeAll()
+            let writes = self.drainPendingWrites()
             self.base.cancel()
             self.queue.async {
                 if let handshake {
@@ -406,8 +442,7 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
         handshakeCompletion = nil
         let pending = pendingRead
         pendingRead = nil
-        let writes = writeQueue
-        writeQueue.removeAll()
+        let writes = drainPendingWrites()
         base.cancel()
         queue.async {
             if let handshake {

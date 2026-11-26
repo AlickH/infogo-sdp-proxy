@@ -550,18 +550,27 @@ static int BTLAcceptAllVerifyCallback(int preverifyOK, X509_STORE_CTX *ctx) {
 
 - (void)drainOutput {
     if (_wbio == NULL) { return; }
-    uint8_t buf[16384];
-    for (;;) {
-        int n = BIO_read(_wbio, buf, (int)sizeof(buf));
+    size_t pending = BIO_ctrl_pending(_wbio);
+    if (pending == 0) { return; }
+    NSUInteger oldLen = _pendingOutput.length;
+    [_pendingOutput setLength:oldLen + pending];
+    uint8_t *dst = (uint8_t *)_pendingOutput.mutableBytes + oldLen;
+    size_t got = 0;
+    while (got < pending) {
+        int n = BIO_read(_wbio, dst + got, (int)(pending - got));
         if (n <= 0) { break; }
-        [_pendingOutput appendBytes:buf length:(NSUInteger)n];
+        got += (size_t)n;
+    }
+    if (got < pending) {
+        [_pendingOutput setLength:oldLen + got];
     }
 }
 
 - (NSData *)takeOutput {
     if (_pendingOutput.length == 0) { return nil; }
-    NSData *out = [NSData dataWithData:_pendingOutput];
-    [_pendingOutput setLength:0];
+    // 直接移交 _pendingOutput 所有权，省掉整块密文拷贝。
+    NSData *out = _pendingOutput;
+    _pendingOutput = [NSMutableData data];
     return out;
 }
 
@@ -724,14 +733,29 @@ static int BTLAcceptAllVerifyCallback(int preverifyOK, X509_STORE_CTX *ctx) {
         *data = [NSData data];
         return BoringTLSStatusOK;
     }
-    uint8_t buf[16384];
+    // 单次最多批量排空 64 KiB（最多 4 个 16 KiB TLS 记录），直接解密进
+    // NSMutableData 避免栈缓冲二次拷贝，同时把上层队列切换频次降为 1/4。
+    NSUInteger targetCap = MIN(maxLength, (NSUInteger)65536);
+    NSMutableData *out = [NSMutableData dataWithLength:targetCap];
+    uint8_t *dst = (uint8_t *)out.mutableBytes;
+    NSUInteger total = 0;
     for (;;) {
-        NSUInteger capacity = MIN(maxLength, sizeof(buf));
         ERR_clear_error();
-        int ret = SSL_read(_ssl, buf, (int)capacity);
-        [self drainOutput];
+        int ret = SSL_read(_ssl, dst + total, (int)(targetCap - total));
         if (ret > 0) {
-            *data = [NSData dataWithBytes:buf length:(NSUInteger)ret];
+            total += (NSUInteger)ret;
+            if (total >= targetCap) {
+                [self drainOutput];
+                *data = out;
+                return BoringTLSStatusOK;
+            }
+            continue;
+        }
+        [self drainOutput];
+        if (total > 0) {
+            // 已经解出部分明文：立即返回给上层，下一次 readMax 再处理 WANT_READ/EOF/错误。
+            [out setLength:total];
+            *data = out;
             return BoringTLSStatusOK;
         }
         int sslError = SSL_get_error(_ssl, ret);
