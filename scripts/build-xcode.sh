@@ -29,7 +29,7 @@ if ! xcodebuild build \
   -configuration Release \
   -derivedDataPath "$DD" \
   2>&1 | tee "$BUILD_LOG" | tail -5; then
-    echo "构建失败，完整日志见: $BUILD_LOG（以下为末尾 40 行）" >&2
+    echo "构建失败，完整日志见: ${BUILD_LOG}（以下为末尾 40 行）" >&2
     tail -40 "$BUILD_LOG" >&2
     exit 1
 fi

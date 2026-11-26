@@ -583,7 +583,6 @@ final class LatencyStore: @unchecked Sendable {
                 if udpNodeStats[node] == nil { udpNodeStats[node] = metric }
             }
         }
-        dirty = false
     }
 
     /// 将 Smart 统计快照低频落盘到 App Group（仅在有变更时写入）。

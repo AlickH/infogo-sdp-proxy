@@ -1293,4 +1293,40 @@ final class RuleEngine {
                  merged.map(\.source).joined(separator: " | "))
         return RuleEngine(rules: merged, defaultOutbound: defaultOutbound)
     }
+
+    /// 从规则原文提取策略名（兼容 `FINAL`/`MATCH`、`AND/OR/NOT` 括号逗号及尾部 `no-resolve` 标志）。
+    ///
+    /// 放在 `RuleEngine` 中供 TUN 与本地代理共用，避免 `LocalProxyServer` 反向依赖 `StreamProxyEngine`。
+    static func groupName(fromRule rule: String?) -> String? {
+        guard let rule else { return nil }
+        // 按顶层逗号切分（忽略括号内的逗号，兼容 AND/OR/NOT 逻辑规则）
+        var parts: [String] = []
+        var depth = 0
+        var start = rule.startIndex
+        var i = start
+        while i < rule.endIndex {
+            let ch = rule[i]
+            if ch == "(" { depth += 1 }
+            else if ch == ")" { depth = max(0, depth - 1) }
+            else if ch == "," && depth == 0 {
+                parts.append(rule[start..<i].trimmingCharacters(in: .whitespaces))
+                start = rule.index(after: i)
+            }
+            i = rule.index(after: i)
+        }
+        parts.append(rule[start..<rule.endIndex].trimmingCharacters(in: .whitespaces))
+        guard let head = parts.first?.uppercased(), !head.isEmpty else { return nil }
+        // FINAL,PROXY 或 MATCH,PROXY（2 段式终局规则）
+        if head == "FINAL" || head == "MATCH" {
+            return parts.count >= 2 && !parts[1].isEmpty ? parts[1] : nil
+        }
+        // 规则可能带有尾部选项（如 `no-resolve`），从后往前跳过已知标志取真正的策略名
+        let flags: Set<String> = ["no-resolve", "src"]
+        var idx = parts.count - 1
+        while idx >= 2, flags.contains(parts[idx].lowercased()) {
+            idx -= 1
+        }
+        guard idx >= 2, !parts[idx].isEmpty else { return nil }
+        return parts[idx]
+    }
 }

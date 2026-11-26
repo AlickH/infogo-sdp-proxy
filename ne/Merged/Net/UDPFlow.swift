@@ -263,6 +263,8 @@ final class UDPFlow: @unchecked Sendable {
     var onClose: (() -> Void)?
     /// 收到首个上游回包时触发一次（用于 Smart 组记录真实 UDP 首包 RTT）。
     var onFirstReply: (() -> Void)?
+    /// 首包发出后超时仍未收到任何上游回包时触发一次（用于识别 UDP 黑洞节点）。
+    var onFirstReplyTimeout: (() -> Void)?
 
     private let transport: UDPFlowTransport
     private let targetHost: String
@@ -275,6 +277,7 @@ final class UDPFlow: @unchecked Sendable {
     private let lock = NSLock()
     private var closed = false
     private var repliedOnce = false
+    private var firstReplyTimer: DispatchWorkItem?
     private var _lastActivity = Date()
 
     var lastActivity: Date {
@@ -298,6 +301,28 @@ final class UDPFlow: @unchecked Sendable {
     }
 
     func start() {
+        if onFirstReplyTimeout != nil {
+            let timer = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                var fireTimeout: (() -> Void)?
+                self.lock.lock()
+                if !self.closed && !self.repliedOnce {
+                    fireTimeout = self.onFirstReplyTimeout
+                    self.onFirstReplyTimeout = nil
+                }
+                self.firstReplyTimer = nil
+                self.lock.unlock()
+                fireTimeout?()
+            }
+            lock.lock()
+            if !closed && !repliedOnce {
+                firstReplyTimer = timer
+                lock.unlock()
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5.0, execute: timer)
+            } else {
+                lock.unlock()
+            }
+        }
         readQueue.async { [weak self] in self?.receiveLoop() }
     }
 
@@ -321,12 +346,18 @@ final class UDPFlow: @unchecked Sendable {
             guard let reply = transport.receive() else { break }
             touch()
             var fireFirst: (() -> Void)?
+            var timerToCancel: DispatchWorkItem?
             lock.lock()
             if !repliedOnce {
                 repliedOnce = true
                 fireFirst = onFirstReply
+                onFirstReply = nil
+                onFirstReplyTimeout = nil
+                timerToCancel = firstReplyTimer
+                firstReplyTimer = nil
             }
             lock.unlock()
+            timerToCancel?.cancel()
             fireFirst?()
             guard let packet = UDPPacket.build(
                 source: targetIP, sourcePort: targetPort,
@@ -342,7 +373,12 @@ final class UDPFlow: @unchecked Sendable {
         lock.lock()
         if closed { lock.unlock(); return }
         closed = true
+        let timerToCancel = firstReplyTimer
+        firstReplyTimer = nil
+        onFirstReply = nil
+        onFirstReplyTimeout = nil
         lock.unlock()
+        timerToCancel?.cancel()
         transport.close()
         onClose?()
     }

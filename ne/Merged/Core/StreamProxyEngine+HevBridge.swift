@@ -401,7 +401,7 @@ extension StreamProxyEngine {
             }
             let reqID = RequestLog.shared.begin(
                 host: target, port: port, rule: h?.rule,
-                group: Self.groupName(fromRule: h?.rule),
+                group: RuleEngine.groupName(fromRule: h?.rule),
                 policy: Self.directPolicy, kind: "direct")
             // MITM 判定阶段可能已经回过 SOCKS 成功；闭包里只能捕获 let。
             let alreadySent = socksSuccessSent
@@ -477,9 +477,6 @@ extension StreamProxyEngine {
                 return
             }
             let engineName = name
-            let log: @Sendable (String) -> Void = { m in
-                Diag.log("proxy", "\(engineName) \(m)")
-            }
             let initialBytes = sniffed
             let alreadyReplied = replied
             // 请求记录：在这里落一条，把「目标 / 命中规则 / 最终节点」一次写全。
@@ -488,7 +485,7 @@ extension StreamProxyEngine {
             let reqID = RequestLog.shared.begin(
                 host: target, port: port,
                 rule: h?.rule,
-                group: Self.groupName(fromRule: h?.rule),
+                group: RuleEngine.groupName(fromRule: h?.rule),
                 policy: h?.policy,
                 kind: "stream",
                 localAddress: Self.localAddressText(client),
@@ -496,7 +493,7 @@ extension StreamProxyEngine {
                 country: Self.countryText(for: h?.realIP ?? dialHost))
 
             let initialPolicy = h?.policy ?? ""
-            let groupName = Self.groupName(fromRule: h?.rule)
+            let groupName = RuleEngine.groupName(fromRule: h?.rule)
             let realIPU32 = IPPrefix.parseIP(h?.realIP ?? dialHost)
             let targetASN: UInt64? = realIPU32
                 .flatMap { GeoIPStore.shared.autonomousSystem(of: $0)?.number }
@@ -564,10 +561,14 @@ extension StreamProxyEngine {
 
                 func launch(policyName: String, dialer: any ProxyDialer, isPrimary: Bool) {
                     let attemptStart = Date()
-                    lock.lock()
-                    tried.insert(policyName)
-                    inFlight += 1
-                    lock.unlock()
+                    let shouldStart: Bool = {
+                        lock.lock(); defer { lock.unlock() }
+                        guard !settled else { return false }
+                        tried.insert(policyName)
+                        inFlight += 1
+                        return true
+                    }()
+                    guard shouldStart else { return }
 
                     // 慢握手保护：仅对主尝试启用（4 秒内未连上且存在健康备选节点时，并行拉起次优节点）。
                     if isPrimary, canFailover, let groupName, let failover {
@@ -576,7 +577,6 @@ extension StreamProxyEngine {
                             let excluding: Set<String>? = {
                                 self.lock.lock(); defer { self.lock.unlock() }
                                 guard !self.settled, self.retriesUsed < self.maxRetries else { return nil }
-                                self.retriesUsed += 1
                                 return self.tried
                             }()
                             guard let excluding,
@@ -585,6 +585,14 @@ extension StreamProxyEngine {
                                   let nextDialer = DialerRegistry.shared.dialer(for: nextPolicy) else {
                                 return
                             }
+                            // 确认存在可用备选节点后才消耗重试配额，并复核未 settle。
+                            let reserved: Bool = {
+                                self.lock.lock(); defer { self.lock.unlock() }
+                                guard !self.settled, self.retriesUsed < self.maxRetries else { return false }
+                                self.retriesUsed += 1
+                                return true
+                            }()
+                            guard reserved else { return }
                             Diag.log("proxy", "\(self.engineName) smart 慢握手切换 \(self.target):\(self.port) \(policyName) → \(nextPolicy)")
                             self.launch(policyName: nextPolicy, dialer: nextDialer, isPrimary: false)
                         }
@@ -689,14 +697,18 @@ extension StreamProxyEngine {
                                     RequestLog.shared.finish(self.reqID, bytesIn: 0, bytesOut: 0,
                                                              error: e.localizedDescription)
                                     Diag.log("proxy", "\(self.engineName) 原生拨号失败 \(self.target):\(self.port) \(e.localizedDescription)")
-                                    _ = send(self.relayFD, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                                    if !self.alreadyReplied {
+                                        _ = send(self.relayFD, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                                    }
                                     close(self.relayFD)
                                 }
                             case .giveUp:
                                 RequestLog.shared.finish(self.reqID, bytesIn: 0, bytesOut: 0,
                                                          error: e.localizedDescription)
                                 Diag.log("proxy", "\(self.engineName) 原生拨号失败 \(self.target):\(self.port) \(e.localizedDescription)")
-                                _ = send(self.relayFD, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                                if !self.alreadyReplied {
+                                    _ = send(self.relayFD, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                                }
                                 close(self.relayFD)
                             case .waitOthers, .ignore:
                                 break

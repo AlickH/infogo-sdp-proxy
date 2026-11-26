@@ -475,23 +475,6 @@ final class StreamProxyEngine: TunnelEngine {
         return GeoIPStore.shared.country(of: ip)
     }
 
-    /// 从规则原文取第三段作为策略组名。
-    ///
-    /// 规则形如 `DOMAIN-SUFFIX,google.com,PROXY`，第三段既可能是策略组，
-    /// 也可能是具体节点名或内置策略（DIRECT/REJECT）。不在这里区分——
-    /// 界面要展示的是「规则写了什么」，与最终节点是否相同由 policy 字段体现。
-    static func groupName(fromRule rule: String?) -> String? {
-        guard let rule else { return nil }
-        let parts = rule.split(separator: ",").map {
-            $0.trimmingCharacters(in: .whitespaces)
-        }
-        // FINAL 只有两段：FINAL,PROXY
-        if parts.first?.uppercased() == "FINAL" {
-            return parts.count >= 2 ? parts[1] : nil
-        }
-        return parts.count >= 3 ? parts[2] : nil
-    }
-
     /// 从 IP 包的目的地址与端口登记域名提示
     func noteHint(packet: Data, domain: String?, policy: String?,
                           rule: String?, realIP: String?) {

@@ -53,8 +53,8 @@ extension StreamProxyEngine {
         }
 
         let isProxyPolicy = (policy != Self.directPolicy)
-        let targetASN: UInt64? = (realIP ?? destination)
-            .flatMap { IPPrefix.parseIP($0) }
+        let asnHost = realIP ?? destination
+        let targetASN: UInt64? = IPPrefix.parseIP(asnHost)
             .flatMap { GeoIPStore.shared.autonomousSystem(of: $0)?.number }
         let flowStart = Date()
 
@@ -93,6 +93,10 @@ extension StreamProxyEngine {
                 let rttMs = max(1, Int(Date().timeIntervalSince(flowStart) * 1000))
                 LatencyStore.shared.recordSuccess(
                     policy, firstByteMs: rttMs, host: targetHost, asn: targetASN, isUDP: true)
+            }
+            created.onFirstReplyTimeout = {
+                LatencyStore.shared.recordFailure(
+                    policy, host: targetHost, asn: targetASN, isUDP: true)
             }
         }
 

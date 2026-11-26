@@ -340,10 +340,10 @@ extension LocalProxyServer {
         guard let matched = engine.matchedRule(for: ctx) else {
             // 未命中任何规则 → FINAL（带上下文以支持 smart 组）
             guard let final = engine.finalOutbound(for: ctx) else { return .direct }
-            let group = StreamProxyEngine.groupName(fromRule: engine.finalRuleSource)
+            let group = RuleEngine.groupName(fromRule: engine.finalRuleSource)
             return try Self.plan(for: final, group: group, ip: ip)
         }
-        let group = matched.policy ?? StreamProxyEngine.groupName(fromRule: matched.source)
+        let group = matched.policy ?? RuleEngine.groupName(fromRule: matched.source)
         return try Self.plan(for: engine.outbound(for: matched, context: ctx), group: group, ip: ip)
     }
 
