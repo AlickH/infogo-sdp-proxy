@@ -619,8 +619,8 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
     private var closed = false
     private var reading = false
 
-    private static let highWatermark = 256 * 1024
-    private static let readChunk = 64 * 1024
+    private static let highWatermark = 1024 * 1024
+    private static let readChunk = 256 * 1024
     private static let maxFrameChunk = 32 * 1024
 
     var onFailure: ((Error) -> Void)?
@@ -1010,6 +1010,7 @@ final class HTTPUpgradeRawStream: ProxyStream, @unchecked Sendable {
     private let inner: ProxyStream
     private let lock = NSLock()
     private var prefix: Data
+    private var prefixOffset = 0
 
     var onFailure: ((Error) -> Void)? {
         get { inner.onFailure }
@@ -1028,10 +1029,22 @@ final class HTTPUpgradeRawStream: ProxyStream, @unchecked Sendable {
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
         lock.lock()
-        if !prefix.isEmpty {
-            let n = min(prefix.count, max(1, maximumLength))
-            let chunk = Data(prefix.prefix(n))
-            prefix.removeFirst(n)
+        let avail = prefix.count - prefixOffset
+        if avail > 0 {
+            let chunk: Data
+            if prefixOffset == 0 && avail <= max(1, maximumLength) {
+                chunk = prefix
+                prefix = Data()
+            } else {
+                let n = min(avail, max(1, maximumLength))
+                let s = prefix.startIndex + prefixOffset
+                chunk = Data(prefix[s..<(s + n)])
+                prefixOffset += n
+                if prefixOffset == prefix.count {
+                    prefix = Data()
+                    prefixOffset = 0
+                }
+            }
             lock.unlock()
             completion(chunk, false, nil)
             return
@@ -1055,6 +1068,7 @@ final class HTTPUpgradeFastOpenStream: ProxyStream, @unchecked Sendable {
     private var responseValidated = false
     private var validatingResponse = false
     private var prefix = Data()
+    private var prefixOffset = 0
     private var pendingReceives: [(Int, (Data?, Bool, Error?) -> Void)] = []
     private var closed = false
     private var failure: Error?
@@ -1156,6 +1170,7 @@ final class HTTPUpgradeFastOpenStream: ProxyStream, @unchecked Sendable {
                         try WebSocket.validateHTTPUpgradeHandshake(head: head)
                         self.responseValidated = true
                         self.prefix = leftover
+                        self.prefixOffset = 0
                         let queued = self.pendingReceives
                         self.pendingReceives.removeAll()
                         for (maxLen, cb) in queued {
@@ -1171,10 +1186,22 @@ final class HTTPUpgradeFastOpenStream: ProxyStream, @unchecked Sendable {
 
     private func deliverOrForward(maximumLength: Int,
                                   completion: @escaping (Data?, Bool, Error?) -> Void) {
-        if !prefix.isEmpty {
-            let n = min(prefix.count, max(1, maximumLength))
-            let chunk = Data(prefix.prefix(n))
-            prefix.removeFirst(n)
+        let avail = prefix.count - prefixOffset
+        if avail > 0 {
+            let chunk: Data
+            if prefixOffset == 0 && avail <= max(1, maximumLength) {
+                chunk = prefix
+                prefix = Data()
+            } else {
+                let n = min(avail, max(1, maximumLength))
+                let s = prefix.startIndex + prefixOffset
+                chunk = Data(prefix[s..<(s + n)])
+                prefixOffset += n
+                if prefixOffset == prefix.count {
+                    prefix = Data()
+                    prefixOffset = 0
+                }
+            }
             completion(chunk, false, nil)
             return
         }

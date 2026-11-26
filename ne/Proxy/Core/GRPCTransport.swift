@@ -73,12 +73,12 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
     private var lastInboundAt = Date()
     private static let defaultPingTimeout: TimeInterval = 15
 
-    private static let highWatermark = 256 * 1024
+    private static let highWatermark = 1024 * 1024
     private static let maxSendChunk = 16000
     private static let streamInitialWindow: UInt32 = 4 * 1024 * 1024
     private static let connectionWindowIncrement = 8 * 1024 * 1024
     private static let windowUpdateThreshold = 256 * 1024
-    private static let readChunk = 64 * 1024
+    private static let readChunk = 256 * 1024
 
     var onFailure: ((Error) -> Void)? {
         get { failureHandlerLock.lock(); defer { failureHandlerLock.unlock() }; return _onFailure }
@@ -484,7 +484,12 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
             case .grpc:
                 appendGRPCMessages(body)
             case .raw:
-                inbound.append(body)
+                if inboundAvailable == 0 {
+                    inbound = body
+                    inboundOffset = 0
+                } else {
+                    inbound.append(body)
+                }
                 deliver()
             }
             if flags & 0x1 != 0 {   // END_STREAM
@@ -2042,7 +2047,7 @@ final class GRPCPoolConnection: @unchecked Sendable {
     }
 
     private static let maxSendChunk = 16000
-    private static let readChunk = 64 * 1024
+    private static let readChunk = 256 * 1024
     private static let streamInitialWindow: UInt32 = 4 * 1024 * 1024
     private static let connectionWindowIncrement = 8 * 1024 * 1024
     private static let windowUpdateThreshold = 256 * 1024
@@ -2068,6 +2073,7 @@ final class GRPCPool: @unchecked Sendable {
     private var creating = 0
     private var pending: [(queue: DispatchQueue,
                            completion: @Sendable (Result<ProxyStream, Error>) -> Void)] = []
+    private var pendingHead = 0
     private var closed = false
     private var connSeq = 0
     private var idleTimer: DispatchSourceTimer?
@@ -2109,8 +2115,11 @@ final class GRPCPool: @unchecked Sendable {
             self.closed = true
             self.idleTimer?.cancel()
             self.idleTimer = nil
-            let waiting = self.pending
+            let waiting = self.pendingHead < self.pending.count
+                ? Array(self.pending[self.pendingHead...])
+                : []
             self.pending = []
+            self.pendingHead = 0
             for item in waiting {
                 item.queue.async {
                     item.completion(.failure(DialerError.transport("gRPC 连接池已关闭")))
@@ -2122,11 +2131,24 @@ final class GRPCPool: @unchecked Sendable {
         }
     }
 
+    private func popPending() -> (queue: DispatchQueue, completion: @Sendable (Result<ProxyStream, Error>) -> Void) {
+        let request = pending[pendingHead]
+        pendingHead += 1
+        if pendingHead == pending.count {
+            pending.removeAll(keepingCapacity: true)
+            pendingHead = 0
+        } else if pendingHead >= 64 && pendingHead * 2 >= pending.count {
+            pending.removeFirst(pendingHead)
+            pendingHead = 0
+        }
+        return request
+    }
+
     // MARK: - 调度
 
     private func pump() {
         guard !closed else { return }
-        while !pending.isEmpty {
+        while pendingHead < pending.count {
             let alive = connections.filter { !$0.isClosed }
             let poolFull = maxConnections > 0 && (alive.count + creating) >= maxConnections
             if let best = alive.min(by: { $0.activeStreams < $1.activeStreams }) {
@@ -2135,7 +2157,7 @@ final class GRPCPool: @unchecked Sendable {
                     || poolFull
                     || (maxStreams > 0 && best.activeStreams < maxStreams)
                 if reuse {
-                    let request = pending.removeFirst()
+                    let request = popPending()
                     best.idleSince = nil
                     best.openStream(callerQueue: request.queue, completion: request.completion)
                     continue
@@ -2145,7 +2167,7 @@ final class GRPCPool: @unchecked Sendable {
                 return
             }
             // 需要新连接。
-            let request = pending.removeFirst()
+            let request = popPending()
             creating += 1
             factory.open(connectionQueue()) { [weak self] result in
                 guard let self else { return }

@@ -20,7 +20,14 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
     private static let handshakeTimeout: TimeInterval = 12
     /// 密文发送缓冲上限：超过后暂停消费 writeQueue，把底层 TCP 背压真实传导给上层
     /// （避免发送回调提前完成导致 outbox 无限膨胀、触发内存拷贝退化或 NE 内存超限）。
-    private static let maxOutboxBytes = 256 * 1024
+    private static let maxOutboxBytes = 512 * 1024
+    private static let readChunkSize = 262_144
+
+    private struct PendingWrite {
+        let data: Data
+        var offset: Int = 0
+        let completion: (Error?) -> Void
+    }
 
     private let base: ProxyStream
     private let client: BoringTLSClient
@@ -39,7 +46,7 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
     private var outbox = Data()
     private var pendingRead: ((Data?, Bool, Error?) -> Void)?
     private var pendingReadMax = 0
-    private var writeQueue: [(data: Data, completion: (Error?) -> Void)] = []
+    private var writeQueue: [PendingWrite] = []
     private var writeQueueHead = 0
     private var writing = false
     private var closeNotifyRequested = false
@@ -212,8 +219,8 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
         }
         guard !readingBase else { return }
         readingBase = true
-        // 每次从底层 TCP 最多读 64 KiB（≈ 4 个 TLS 记录），减少队列切换与 BIO_write 频次。
-        base.receive(maximumLength: 64 * 1024) { [weak self] data, isDone, error in
+        // 每次从底层 TCP 最多读 256 KiB，减少队列切换与 BIO_write 频次。
+        base.receive(maximumLength: Self.readChunkSize) { [weak self] data, isDone, error in
             guard let self else { return }
             self.work.async {
                 self.readingBase = false
@@ -279,7 +286,7 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
         }
     }
 
-    private func drainPendingWrites() -> [(data: Data, completion: (Error?) -> Void)] {
+    private func drainPendingWrites() -> [PendingWrite] {
         guard writeQueueHead < writeQueue.count else {
             writeQueue.removeAll()
             writeQueueHead = 0
@@ -297,40 +304,45 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
         defer { writing = false }
         while writeQueueHead < writeQueue.count && outbox.count < Self.maxOutboxBytes {
             let item = writeQueue[writeQueueHead]
+            let remaining = item.data.count - item.offset
+            let slice: Data = item.offset == 0
+                ? item.data
+                : item.data[(item.data.startIndex + item.offset)..<item.data.endIndex]
             var consumed: UInt = 0
             var error: NSError?
-            let status = client.write(item.data, consumed: &consumed, error: &error)
+            let status = client.write(slice, consumed: &consumed, error: &error)
             drainOutput()
+            let advance = Int(consumed)
             switch status {
             case .OK:
-                if consumed >= UInt(item.data.count) {
+                if advance >= remaining {
                     popWriteHead()
                     let completion = item.completion
                     queue.async { completion(nil) }
                 } else {
-                    writeQueue[writeQueueHead] = (Data(item.data.dropFirst(Int(consumed))), item.completion)
+                    writeQueue[writeQueueHead].offset += advance
                 }
             case .wantRead:
-                if consumed > 0 {
-                    if consumed >= UInt(item.data.count) {
+                if advance > 0 {
+                    if advance >= remaining {
                         popWriteHead()
                         let completion = item.completion
                         queue.async { completion(nil) }
                     } else {
-                        writeQueue[writeQueueHead] = (Data(item.data.dropFirst(Int(consumed))), item.completion)
+                        writeQueue[writeQueueHead].offset += advance
                     }
                 }
                 requestInput()
                 pumpFinishSend()
                 return
             case .wantWrite:
-                if consumed > 0 {
-                    if consumed >= UInt(item.data.count) {
+                if advance > 0 {
+                    if advance >= remaining {
                         popWriteHead()
                         let completion = item.completion
                         queue.async { completion(nil) }
                     } else {
-                        writeQueue[writeQueueHead] = (Data(item.data.dropFirst(Int(consumed))), item.completion)
+                        writeQueue[writeQueueHead].offset += advance
                     }
                 }
                 flushOutbox()
@@ -380,7 +392,7 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
                 self.queue.async { completion(DialerError.transport("TLS 尚未完成握手")) }
                 return
             }
-            self.writeQueue.append((data, completion))
+            self.writeQueue.append(PendingWrite(data: data, completion: completion))
             self.pump()
         }
     }
