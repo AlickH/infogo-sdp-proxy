@@ -928,6 +928,7 @@ final class NWConnectionStream: ProxyStream, @unchecked Sendable {
     private let conn: NWConnection
     /// 握手时多读到的字节（HTTP 代理响应之后的早期数据）
     private var prefix: Data
+    private var prefixOffset = 0
     var onFailure: ((Error) -> Void)?
 
     private let lock = NSLock()
@@ -1006,11 +1007,26 @@ final class NWConnectionStream: ProxyStream, @unchecked Sendable {
 
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
-        if !prefix.isEmpty {
-            let n = min(prefix.count, maximumLength)
-            let chunk = prefix.prefix(n)
-            prefix.removeFirst(n)
-            completion(Data(chunk), false, nil)
+        let prefixAvailable = prefix.count - prefixOffset
+        if prefixAvailable > 0 {
+            let n = min(prefixAvailable, max(1, maximumLength))
+            if prefixOffset == 0 && n == prefix.count {
+                let whole = prefix
+                prefix = Data()
+                completion(whole, false, nil)
+                return
+            }
+            let start = prefix.startIndex + prefixOffset
+            let chunk = Data(prefix[start..<(start + n)])
+            prefixOffset += n
+            if prefixOffset == prefix.count {
+                prefix = Data()
+                prefixOffset = 0
+            } else if prefixOffset >= 65_536 && prefixOffset * 2 >= prefix.count {
+                prefix.removeFirst(prefixOffset)
+                prefixOffset = 0
+            }
+            completion(chunk, false, nil)
             return
         }
         lock.lock()
@@ -1130,6 +1146,7 @@ final class QUICProxyStream: ProxyStream, @unchecked Sendable {
     private let sendContinuation: AsyncStream<Outgoing>.Continuation
 
     private var inbound = Data()
+    private var inboundOffset = 0
     private var eof = false
     private var failure: Error?
     private var pendingReceive: ((Data?, Bool, Error?) -> Void)?
@@ -1180,13 +1197,32 @@ final class QUICProxyStream: ProxyStream, @unchecked Sendable {
         sendContinuation.yield(.data(data, completion))
     }
 
+    private func consumeInbound(maximumLength: Int) -> Data? {
+        let available = inbound.count - inboundOffset
+        guard available > 0 else { return nil }
+        let n = min(available, max(1, maximumLength))
+        if inboundOffset == 0 && n == inbound.count {
+            let whole = inbound
+            inbound = Data()
+            return whole
+        }
+        let start = inbound.startIndex + inboundOffset
+        let chunk = Data(inbound[start..<(start + n)])
+        inboundOffset += n
+        if inboundOffset == inbound.count {
+            inbound = Data()
+            inboundOffset = 0
+        } else if inboundOffset >= 65_536 && inboundOffset * 2 >= inbound.count {
+            inbound.removeFirst(inboundOffset)
+            inboundOffset = 0
+        }
+        return chunk
+    }
+
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
         if let failure { completion(nil, false, failure); return }
-        if !inbound.isEmpty {
-            let n = min(inbound.count, maximumLength)
-            let chunk = Data(inbound.prefix(n))
-            inbound.removeFirst(n)
+        if let chunk = consumeInbound(maximumLength: maximumLength) {
             completion(chunk, false, nil)
             return
         }
@@ -1217,12 +1253,19 @@ final class QUICProxyStream: ProxyStream, @unchecked Sendable {
         Task { [weak self] in
             guard let self else { return }
             do {
-                let message = try await self.stream.receive(atLeast: 1, atMost: 64 * 1024)
+                let message = try await self.stream.receive(atLeast: 1, atMost: 256 * 1024)
                 let data = message.content
                 let ended = message.metadata.endOfStream
                 self.queue.async {
                     self.pulling = false
-                    self.inbound.append(data)
+                    if !data.isEmpty {
+                        if self.inboundOffset == self.inbound.count {
+                            self.inbound = data
+                            self.inboundOffset = 0
+                        } else {
+                            self.inbound.append(data)
+                        }
+                    }
                     if ended { self.eof = true }
                     self.deliver()
                 }
@@ -1237,10 +1280,7 @@ final class QUICProxyStream: ProxyStream, @unchecked Sendable {
 
     private func deliver() {
         guard let completion = pendingReceive else { return }
-        if !inbound.isEmpty {
-            let n = min(inbound.count, max(1, pendingMaximum))
-            let chunk = Data(inbound.prefix(n))
-            inbound.removeFirst(n)
+        if let chunk = consumeInbound(maximumLength: pendingMaximum) {
             pendingReceive = nil
             completion(chunk, false, nil)
         } else if eof {
@@ -1523,7 +1563,7 @@ private final class TLSBridge: @unchecked Sendable {
     }
 
     private func readConn() {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) {
             [weak self] data, _, complete, error in
             guard let self else { return }
             if let error { self.fail(error); return }
@@ -1541,7 +1581,7 @@ private final class TLSBridge: @unchecked Sendable {
     }
 
     private func readBase() {
-        base.receive(maximumLength: 64 * 1024) { [weak self] data, complete, error in
+        base.receive(maximumLength: 256 * 1024) { [weak self] data, complete, error in
             guard let self else { return }
             if let error { self.fail(error); return }
             if let data, !data.isEmpty {

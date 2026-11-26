@@ -284,27 +284,60 @@ struct TLSMirrorAEAD {
         self.nonceMask = [UInt8](nonceMask)
     }
 
-    /// 8 字节计数器 -> 完整 12 字节 nonce。
-    private func nonce(_ counter: Data) -> AES.GCM.Nonce? {
-        var mask = nonceMask
-        let bytes = [UInt8](counter)
-        guard bytes.count == 8 else { return nil }
-        for i in 0..<8 { mask[4 + i] ^= bytes[i] }
-        return try? AES.GCM.Nonce(data: Data(mask))
+    /// 8 字节计数器 -> 栈上 12 字节 GCM nonce（零堆分配）。
+    @inline(__always)
+    private func makeNonce(_ counter: Data) -> AES.GCM.Nonce? {
+        guard counter.count == 8 else { return nil }
+        let b = counter.startIndex
+        let m = nonceMask
+        var raw: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                  UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            m[0], m[1], m[2], m[3],
+            m[4] ^ counter[b],
+            m[5] ^ counter[b + 1],
+            m[6] ^ counter[b + 2],
+            m[7] ^ counter[b + 3],
+            m[8] ^ counter[b + 4],
+            m[9] ^ counter[b + 5],
+            m[10] ^ counter[b + 6],
+            m[11] ^ counter[b + 7]
+        )
+        return withUnsafeBytes(of: &raw) { try? AES.GCM.Nonce(data: $0) }
     }
 
     func seal(_ plaintext: Data, counter: Data) -> Data? {
-        guard let nonce = nonce(counter),
+        guard let nonce = makeNonce(counter),
               let box = try? AES.GCM.seal(plaintext, using: key, nonce: nonce) else {
             return nil
         }
-        return box.ciphertext + box.tag
+        var out = Data(capacity: box.ciphertext.count + box.tag.count)
+        out.append(box.ciphertext)
+        out.append(box.tag)
+        return out
+    }
+
+    /// 零拷贝切片加密并直接追加密文与 tag 到输出缓冲。
+    @inline(__always)
+    func seal<P: DataProtocol>(_ plaintext: P, counter: Data, into out: inout Data) -> Bool {
+        guard let nonce = makeNonce(counter),
+              let box = try? AES.GCM.seal(plaintext, using: key, nonce: nonce) else {
+            return false
+        }
+        out.append(box.ciphertext)
+        out.append(box.tag)
+        return true
     }
 
     func open(_ ciphertext: Data, counter: Data) -> Data? {
-        guard ciphertext.count >= 16, let nonce = nonce(counter) else { return nil }
-        let body = ciphertext.prefix(ciphertext.count - 16)
-        let tag = ciphertext.suffix(16)
+        openSlice(ciphertext[ciphertext.startIndex..<ciphertext.endIndex], counter: counter)
+    }
+
+    @inline(__always)
+    func openSlice(_ ciphertext: Data.SubSequence, counter: Data) -> Data? {
+        guard ciphertext.count >= 16, let nonce = makeNonce(counter) else { return nil }
+        let tagStart = ciphertext.endIndex - 16
+        let body = ciphertext[ciphertext.startIndex..<tagStart]
+        let tag = ciphertext[tagStart..<ciphertext.endIndex]
         guard let box = try? AES.GCM.SealedBox(nonce: nonce,
                                                ciphertext: body,
                                                tag: tag),
@@ -328,6 +361,11 @@ struct TLSMirrorEncryptor {
     mutating func seal(_ plaintext: Data) -> Data? {
         aead.seal(plaintext, counter: counter.nextBytes())
     }
+
+    @inline(__always)
+    mutating func seal<P: DataProtocol>(_ plaintext: P, into out: inout Data) -> Bool {
+        aead.seal(plaintext, counter: counter.nextBytes(), into: &out)
+    }
 }
 
 /// hidden 读方向的解密器（与 Go `decryptor` 一致）。
@@ -348,13 +386,18 @@ struct TLSMirrorDecryptor {
     }
 
     mutating func open(_ ciphertext: Data) -> Data? {
+        openSlice(ciphertext[ciphertext.startIndex..<ciphertext.endIndex])
+    }
+
+    @inline(__always)
+    mutating func openSlice(_ ciphertext: Data.SubSequence) -> Data? {
         let nonce: Data
         if let pendingNonce {
             nonce = pendingNonce
         } else {
             nonce = counter.nextBytes()
         }
-        guard let plain = aead.open(ciphertext, counter: nonce) else {
+        guard let plain = aead.openSlice(ciphertext, counter: nonce) else {
             pendingNonce = nonce
             return nil
         }
@@ -369,22 +412,26 @@ struct TLSMirrorDecryptor {
 /// unpack 失败（长度字段越过数据）返回 nil，调用方丢弃这条 hidden 记录。
 enum TLSMirrorPadding {
     static func pack(_ data: Data) -> Data {
-        var out = data
+        var out = Data(capacity: data.count + 4)
+        out.append(data)
         let length = UInt32(data.count)
-        out.append(UInt8((length >> 24) & 0xff))
-        out.append(UInt8((length >> 16) & 0xff))
-        out.append(UInt8((length >> 8) & 0xff))
-        out.append(UInt8(length & 0xff))
+        var lenBytes: (UInt8, UInt8, UInt8, UInt8) = (
+            UInt8((length >> 24) & 0xff),
+            UInt8((length >> 16) & 0xff),
+            UInt8((length >> 8) & 0xff),
+            UInt8(length & 0xff)
+        )
+        withUnsafeBytes(of: &lenBytes) { out.append(contentsOf: $0) }
         return out
     }
 
     static func unpack(_ data: Data) -> Data? {
         guard data.count >= 4 else { return nil }
-        let bytes = [UInt8](data.suffix(4))
-        let payloadLength = (Int(bytes[0]) << 24) | (Int(bytes[1]) << 16)
-            | (Int(bytes[2]) << 8) | Int(bytes[3])
+        let end = data.endIndex
+        let payloadLength = (Int(data[end - 4]) << 24) | (Int(data[end - 3]) << 16)
+            | (Int(data[end - 2]) << 8) | Int(data[end - 1])
         guard payloadLength <= data.count - 4 else { return nil }
-        return data.prefix(payloadLength)
+        return Data(data[data.startIndex..<(data.startIndex + payloadLength)])
     }
 }
 
@@ -506,7 +553,9 @@ final class TLSMirrorStream: ProxyStream, @unchecked Sendable {
 
     // 以下状态只在 work 队列上访问。
     private var inbound = Data()
+    private var inboundOffset = 0
     private var carrierOutCarry = Data()
+    private var carrierOutOffset = 0
     private var clientRandom: [UInt8]?
     private var serverRandom: [UInt8]?
     private var recordVersion: [UInt8] = [0x03, 0x03]
@@ -521,13 +570,15 @@ final class TLSMirrorStream: ProxyStream, @unchecked Sendable {
     private var readLoopRunning = false
 
     private struct OutItem {
-        let data: Data
-        let completion: ((Error?) -> Void)?
+        var data: Data
+        var completion: ((Error?) -> Void)?
     }
     private var outQueue: [OutItem] = []
+    private var outQueueHead = 0
     private var outSending = false
 
     private var hiddenBuffer = Data()
+    private var hiddenBufferOffset = 0
     private var pendingRead: ((Data?, Bool, Error?) -> Void)?
     private var pendingReadMax = 0
 
@@ -580,6 +631,28 @@ final class TLSMirrorStream: ProxyStream, @unchecked Sendable {
         }
     }
 
+    private func consumeHiddenBuffer(maximumLength: Int) -> Data? {
+        let available = hiddenBuffer.count - hiddenBufferOffset
+        guard available > 0 else { return nil }
+        let n = min(max(1, maximumLength), available)
+        if hiddenBufferOffset == 0 && n == hiddenBuffer.count {
+            let whole = hiddenBuffer
+            hiddenBuffer = Data()
+            return whole
+        }
+        let start = hiddenBuffer.startIndex + hiddenBufferOffset
+        let chunk = Data(hiddenBuffer[start..<(start + n)])
+        hiddenBufferOffset += n
+        if hiddenBufferOffset == hiddenBuffer.count {
+            hiddenBuffer = Data()
+            hiddenBufferOffset = 0
+        } else if hiddenBufferOffset >= 65_536 && hiddenBufferOffset * 2 >= hiddenBuffer.count {
+            hiddenBuffer.removeFirst(hiddenBufferOffset)
+            hiddenBufferOffset = 0
+        }
+        return chunk
+    }
+
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
         work.async {
@@ -587,10 +660,7 @@ final class TLSMirrorStream: ProxyStream, @unchecked Sendable {
                 self.deliverRead(completion, nil, false, failure)
                 return
             }
-            if !self.hiddenBuffer.isEmpty {
-                let n = min(maximumLength, self.hiddenBuffer.count)
-                let chunk = Data(self.hiddenBuffer.prefix(n))
-                self.hiddenBuffer.removeFirst(n)
+            if let chunk = self.consumeHiddenBuffer(maximumLength: maximumLength) {
                 self.deliverRead(completion, chunk, false, nil)
                 return
             }
@@ -689,19 +759,24 @@ final class TLSMirrorStream: ProxyStream, @unchecked Sendable {
     /// 把 BoringTLS 产出的载体记录按 record 切开发送；CH 里取 clientRandom。
     private func drainCarrierOutput() {
         while let out = client.takeOutput(), !out.isEmpty {
-            carrierOutCarry.append(out)
-            while let record = nextCompleteRecord(&carrierOutCarry) {
+            if carrierOutOffset == carrierOutCarry.count {
+                carrierOutCarry = out
+                carrierOutOffset = 0
+            } else {
+                carrierOutCarry.append(out)
+            }
+            while let record = nextCompleteRecord(&carrierOutCarry, offset: &carrierOutOffset) {
                 processCarrierOutboundRecord(record)
             }
         }
     }
 
     private func processCarrierOutboundRecord(_ record: Data) {
-        let bytes = [UInt8](record)
-        guard bytes.count >= 5 else { return }
-        let type = bytes[0]
-        let fragment = Array(bytes[5...])
+        guard record.count >= 5 else { return }
+        let base = record.startIndex
+        let type = record[base]
         if clientRandom == nil {
+            let fragment = Array(record[(base + 5)..<record.endIndex])
             guard type == 22, let random = parseClientRandom(fragment) else {
                 fail(DialerError.transport(
                     "tlsmirror 载体 TLS 的第一条记录不是 ClientHello"))
@@ -718,7 +793,7 @@ final class TLSMirrorStream: ProxyStream, @unchecked Sendable {
     private func pumpRead() {
         guard !cancelled, failure == nil, !peerEOF, !readLoopRunning else { return }
         readLoopRunning = true
-        base.receive(maximumLength: 65536) { [weak self] data, isDone, error in
+        base.receive(maximumLength: 262_144) { [weak self] data, isDone, error in
             guard let self else { return }
             self.work.async {
                 self.readLoopRunning = false
@@ -735,7 +810,12 @@ final class TLSMirrorStream: ProxyStream, @unchecked Sendable {
             return
         }
         if let data, !data.isEmpty {
-            inbound.append(data)
+            if inboundOffset == inbound.count {
+                inbound = data
+                inboundOffset = 0
+            } else {
+                inbound.append(data)
+            }
             processInboundRecords()
             if failure != nil || cancelled { return }
         }
@@ -748,65 +828,82 @@ final class TLSMirrorStream: ProxyStream, @unchecked Sendable {
 
     private func processInboundRecords() {
         while failure == nil, !cancelled {
-            guard inbound.count >= 5 else { return }
-            let header = [UInt8](inbound.prefix(5))
-            let length = Int(header[3]) << 8 | Int(header[4])
+            let available = inbound.count - inboundOffset
+            guard available >= 5 else { break }
+            let base = inbound.startIndex + inboundOffset
+            let length = Int(inbound[base + 3]) << 8 | Int(inbound[base + 4])
             if length > Self.maxTLSRecordPayload {
                 fail(DialerError.transport("tlsmirror：收到超长 TLS 记录"))
                 return
             }
             let total = 5 + length
-            guard inbound.count >= total else { return }
-            let record = Data(inbound.prefix(total))
-            inbound.removeFirst(total)
-            processInboundRecord(record)
+            guard available >= total else { break }
+            let recordSlice = inbound[base..<(base + total)]
+            inboundOffset += total
+            processInboundRecord(recordSlice)
+        }
+        if inboundOffset == inbound.count {
+            if !inbound.isEmpty {
+                inbound = Data()
+                inboundOffset = 0
+            }
+        } else if inboundOffset >= 65_536 && inboundOffset * 2 >= inbound.count {
+            inbound.removeFirst(inboundOffset)
+            inboundOffset = 0
         }
     }
 
-    private func processInboundRecord(_ record: Data) {
-        let bytes = [UInt8](record)
-        guard bytes.count >= 5 else { return }
-        let type = bytes[0]
-        let version = [bytes[1], bytes[2]]
-        let fragment = Array(bytes[5...])
+    private func processInboundRecord(_ record: Data.SubSequence) {
+        guard record.count >= 5 else { return }
+        let base = record.startIndex
+        let type = record[base]
+        let ver0 = record[base + 1]
+        let ver1 = record[base + 2]
+        let fragmentSlice = record[(base + 5)..<record.endIndex]
 
         if type == 22 {
-            if serverRandom == nil, let random = parseServerHelloRandom(fragment) {
+            if serverRandom == nil,
+               let random = parseServerHelloRandom(Array(fragmentSlice)) {
                 serverRandom = random
             }
-            feedCarrier(record)
+            feedCarrier(Data(record))
             return
         }
 
         if type == 23 {
             // mihomo：hidden 层用「第一条 applicationData 记录的 version」
             // 作为插入记录的 record version。
-            recordVersion = version
-            switch takeHiddenPayload(fragment) {
+            recordVersion = [ver0, ver1]
+            switch takeHiddenPayload(fragmentSlice) {
             case .carrier:
-                feedCarrier(record)
+                feedCarrier(Data(record))
             case .hidden(let payload):
                 if let payload, !payload.isEmpty {
-                    hiddenBuffer.append(payload)
+                    if hiddenBufferOffset == hiddenBuffer.count {
+                        hiddenBuffer = payload
+                        hiddenBufferOffset = 0
+                    } else {
+                        hiddenBuffer.append(payload)
+                    }
                     flushPendingRead()
                 }
             }
             return
         }
 
-        feedCarrier(record)
+        feedCarrier(Data(record))
     }
 
-    /// 尝试把一条 applicationData 记录解成 hidden 记录。
+    /// 尝试把一条 applicationData 记录解成 hidden 记录（零拷贝切片解密）。
     ///
     /// 解密失败返回 `.carrier`（真实载体记录，继续喂给载体 TLS）；成功返回
     /// `.hidden(payload)`。padding 解包失败时 mihomo 也会丢弃该记录
     /// （`unpackPadding` 返回 nil -> drop），对应 `.hidden(nil)`。
-    private func takeHiddenPayload(_ fragment: [UInt8]) -> InboundOutcome {
+    private func takeHiddenPayload(_ fragment: Data.SubSequence) -> InboundOutcome {
         guard let decryptor else { return .carrier }
         guard fragment.count >= TLSMirrorDecryptor.nonceSize else { return .carrier }
         var decryptorCopy = decryptor
-        guard let plain = decryptorCopy.open(Data(fragment)) else {
+        guard let plain = decryptorCopy.openSlice(fragment) else {
             // 失败不消耗 nonce：把带 pendingNonce 的副本写回。
             self.decryptor = decryptorCopy
             return .carrier
@@ -829,7 +926,7 @@ final class TLSMirrorStream: ProxyStream, @unchecked Sendable {
     }
 
     private func handlePeerEOF() {
-        if !inbound.isEmpty {
+        if inboundOffset < inbound.count {
             fail(DialerError.transport("tlsmirror 对端在 TLS 记录中途关闭连接"))
             return
         }
@@ -891,56 +988,63 @@ final class TLSMirrorStream: ProxyStream, @unchecked Sendable {
             deliver(completion, DialerError.transport("tlsmirror hidden 记录开销非法"))
             return
         }
+        guard !data.isEmpty else {
+            deliver(completion, nil)
+            return
+        }
         let base = data.startIndex
+        let recordCount = (data.count + maxPlaintext - 1) / maxPlaintext
+        var combined = Data(capacity: data.count + recordCount * (5 + Self.aeadOverhead + paddingOverhead))
+        let ver0: UInt8 = recordVersion.count >= 1 ? recordVersion[0] : 0x03
+        let ver1: UInt8 = recordVersion.count >= 2 ? recordVersion[1] : 0x03
         var offset = 0
-        var records: [Data] = []
         while offset < data.count {
             let end = min(offset + maxPlaintext, data.count)
-            var plain = Data(data[(base + offset)..<(base + end)])
+            let chunkLen = end - offset
+            let fragLen = chunkLen + paddingOverhead + Self.aeadOverhead
+            var hdr: (UInt8, UInt8, UInt8, UInt8, UInt8) = (
+                0x17, ver0, ver1,
+                UInt8((fragLen >> 8) & 0xff),
+                UInt8(fragLen & 0xff)
+            )
+            withUnsafeBytes(of: &hdr) { combined.append(contentsOf: $0) }
+            let ok: Bool
             if options.transportLayerPadding {
-                plain = TLSMirrorPadding.pack(plain)
+                let padded = TLSMirrorPadding.pack(Data(data[(base + offset)..<(base + end)]))
+                ok = encryptor.seal(padded, into: &combined)
+            } else {
+                ok = encryptor.seal(data[(base + offset)..<(base + end)], into: &combined)
             }
-            guard let sealed = encryptor.seal(plain) else {
+            guard ok else {
                 fail(DialerError.transport("tlsmirror hidden 加密失败"))
                 deliver(completion, DialerError.transport("tlsmirror hidden 加密失败"))
                 return
             }
-            records.append(makeRecord(type: 0x17, version: recordVersion,
-                                      fragment: sealed))
             offset = end
         }
         self.encryptor = encryptor
-        guard !records.isEmpty else {
-            deliver(completion, nil)
-            return
-        }
-        for (index, record) in records.enumerated() {
-            outQueue.append(OutItem(
-                data: record,
-                completion: index == records.count - 1 ? { [weak self] error in
-                    guard let self else { return }
-                    self.deliver(completion, error)
-                } : nil))
-        }
-    }
-
-    private func makeRecord(type: UInt8, version: [UInt8], fragment: Data) -> Data {
-        var record = Data(capacity: 5 + fragment.count)
-        record.append(type)
-        record.append(version.count >= 1 ? version[0] : 0x03)
-        record.append(version.count >= 2 ? version[1] : 0x03)
-        let length = UInt16(fragment.count)
-        record.append(UInt8((length >> 8) & 0xff))
-        record.append(UInt8(length & 0xff))
-        record.append(fragment)
-        return record
+        outQueue.append(OutItem(
+            data: combined,
+            completion: { [weak self] error in
+                guard let self else { return }
+                self.deliver(completion, error)
+            }))
     }
 
     // MARK: - 单一 writer（保证载体/hidden 记录不交错在一半）
 
     private func pumpWriter() {
-        guard !outSending, !outQueue.isEmpty, !cancelled else { return }
-        let item = outQueue.removeFirst()
+        guard !outSending, outQueueHead < outQueue.count, !cancelled else { return }
+        let item = outQueue[outQueueHead]
+        outQueue[outQueueHead] = OutItem(data: Data(), completion: nil)
+        outQueueHead += 1
+        if outQueueHead == outQueue.count {
+            outQueue.removeAll(keepingCapacity: true)
+            outQueueHead = 0
+        } else if outQueueHead >= 64 && outQueueHead * 2 >= outQueue.count {
+            outQueue.removeFirst(outQueueHead)
+            outQueueHead = 0
+        }
         outSending = true
         base.send(item.data) { [weak self] error in
             guard let self else { return }
@@ -964,10 +1068,7 @@ final class TLSMirrorStream: ProxyStream, @unchecked Sendable {
     private func flushPendingRead() {
         guard let completion = pendingRead else { return }
         pendingRead = nil
-        if !hiddenBuffer.isEmpty {
-            let n = min(pendingReadMax, hiddenBuffer.count)
-            let chunk = Data(hiddenBuffer.prefix(n))
-            hiddenBuffer.removeFirst(n)
+        if let chunk = consumeHiddenBuffer(maximumLength: pendingReadMax) {
             deliverRead(completion, chunk, false, nil)
             return
         }
@@ -1012,10 +1113,13 @@ final class TLSMirrorStream: ProxyStream, @unchecked Sendable {
             deliver(completion, error)
         }
         var completions: [(Error?) -> Void] = []
-        for item in outQueue {
-            if let completion = item.completion { completions.append(completion) }
+        if outQueueHead < outQueue.count {
+            for item in outQueue[outQueueHead...] {
+                if let completion = item.completion { completions.append(completion) }
+            }
         }
         outQueue.removeAll(keepingCapacity: true)
+        outQueueHead = 0
         for completion in completions {
             deliver(completion, error)
         }
@@ -1040,18 +1144,35 @@ final class TLSMirrorStream: ProxyStream, @unchecked Sendable {
 
     // MARK: - TLS record 解析
 
-    /// 从缓冲区切出一条完整 TLS 记录（5 字节头 + fragment）。
-    private func nextCompleteRecord(_ buffer: inout Data) -> Data? {
-        guard buffer.count >= 5 else { return nil }
-        let bytes = [UInt8](buffer.prefix(5))
-        let length = Int(bytes[3]) << 8 | Int(bytes[4])
+    /// 从缓冲区切出一条完整 TLS 记录（5 字节头 + fragment，O(1) 游标）。
+    private func nextCompleteRecord(_ buffer: inout Data, offset: inout Int) -> Data? {
+        let available = buffer.count - offset
+        guard available >= 5 else { return nil }
+        let base = buffer.startIndex + offset
+        let length = Int(buffer[base + 3]) << 8 | Int(buffer[base + 4])
         guard length <= Self.maxTLSRecordPayload else {
-            buffer.removeAll()
+            buffer = Data()
+            offset = 0
             return nil
         }
-        guard buffer.count >= 5 + length else { return nil }
-        let record = Data(buffer.prefix(5 + length))
-        buffer.removeFirst(5 + length)
+        let total = 5 + length
+        guard available >= total else { return nil }
+        let record: Data
+        if offset == 0 && total == buffer.count {
+            record = buffer
+            buffer = Data()
+            offset = 0
+            return record
+        }
+        record = Data(buffer[base..<(base + total)])
+        offset += total
+        if offset == buffer.count {
+            buffer = Data()
+            offset = 0
+        } else if offset >= 65_536 && offset * 2 >= buffer.count {
+            buffer.removeFirst(offset)
+            offset = 0
+        }
         return record
     }
 

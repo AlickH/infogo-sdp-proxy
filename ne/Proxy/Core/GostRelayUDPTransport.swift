@@ -41,6 +41,9 @@ final class GostRelayUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private var pendingRequest: Data?
     private var readStarted = false
     private var replies: [(Data, String)] = []
+    private var repliesHead = 0
+    private var rxBuffer = Data()
+    private var rxOffset = 0
     private var closed = false
     private var failure: Error?
     private let semaphore = DispatchSemaphore(value: 0)
@@ -73,9 +76,6 @@ final class GostRelayUDPTransport: UDPFlowTransport, @unchecked Sendable {
         guard payload.count <= 0xFFFF else {
             return DialerError.badConfig("gost-relay UDP 数据报过大：\(payload.count)B")
         }
-        var frame = Data([UInt8((payload.count >> 8) & 0xff),
-                          UInt8(payload.count & 0xff)])
-        frame.append(payload)
 
         writeLock.lock()
         lock.lock()
@@ -84,19 +84,26 @@ final class GostRelayUDPTransport: UDPFlowTransport, @unchecked Sendable {
             writeLock.unlock()
             return nil
         }
-        var out = frame
-        var isFirst = false
+        let firstRequest = pendingRequest
+        if firstRequest != nil { pendingRequest = nil }
+        lock.unlock()
+
+        let isFirst = firstRequest != nil
+        let prefixLen = firstRequest?.count ?? 0
+        var out = Data(capacity: prefixLen + 2 + payload.count)
+        if let request = firstRequest {
+            out.append(request)
+        }
+        var lenHdr: (UInt8, UInt8) = (
+            UInt8((payload.count >> 8) & 0xff),
+            UInt8(payload.count & 0xff)
+        )
+        withUnsafeBytes(of: &lenHdr) { out.append(contentsOf: $0) }
+        out.append(payload)
+
         // 首个数据报与请求头合成一次写；后续数据报就是单纯的长度帧。
         // 这里的拼接和 `stream.send` 都在 writeLock 内，避免两个 send 调用
         // 并发时数据帧越过请求头（跨线程 send 顺序无保证）。
-        if let request = pendingRequest {
-            pendingRequest = nil
-            isFirst = true
-            var combined = request
-            combined.append(frame)
-            out = combined
-        }
-        lock.unlock()
         stream.send(out) { [weak self] error in
             guard let self else { return }
             if let error {
@@ -112,8 +119,18 @@ final class GostRelayUDPTransport: UDPFlowTransport, @unchecked Sendable {
     func receive() -> (payload: Data, address: String)? {
         semaphore.wait()
         lock.lock(); defer { lock.unlock() }
-        guard !replies.isEmpty else { return nil }
-        return replies.removeFirst()
+        guard repliesHead < replies.count else { return nil }
+        let item = replies[repliesHead]
+        replies[repliesHead] = (Data(), "")
+        repliesHead += 1
+        if repliesHead == replies.count {
+            replies.removeAll(keepingCapacity: true)
+            repliesHead = 0
+        } else if repliesHead >= 64 && repliesHead * 2 >= replies.count {
+            replies.removeFirst(repliesHead)
+            repliesHead = 0
+        }
+        return item
     }
 
     func close() {
@@ -146,54 +163,63 @@ final class GostRelayUDPTransport: UDPFlowTransport, @unchecked Sendable {
                 self.close(with: error)
                 return
             }
-            self.readFrame()
+            self.readChunk()
         }
     }
 
-    private func readFrame() {
+    private func readChunk() {
         if isClosed { return }
-        StreamRead.exactly(stream: stream, 2) { [weak self] result in
+        stream.receive(maximumLength: 262_144) { [weak self] data, isDone, error in
             guard let self else { return }
-            switch result {
-            case .failure(let error):
+            if let error {
                 self.close(with: DialerError.transport(
-                    "gost-relay UDP 读长度失败：\(gostRelayErrorText(error))"))
-            case .success(nil):
-                self.close(with: DialerError.transport("gost-relay UDP 关联被对端关闭"))
-            case .success(let data?):
-                let header = [UInt8](data)
-                let length = Int(header[0]) << 8 | Int(header[1])
-                if length == 0 {
-                    self.deliver(Data())
-                    self.readFrame()
+                    "gost-relay UDP 读失败：\(gostRelayErrorText(error))"))
+                return
+            }
+            if let data, !data.isEmpty {
+                var decodedCount = 0
+                self.lock.lock()
+                if self.closed {
+                    self.lock.unlock()
                     return
                 }
-                StreamRead.exactly(stream: self.stream, length) { [weak self] result in
-                    guard let self else { return }
-                    switch result {
-                    case .failure(let error):
-                        self.close(with: DialerError.transport(
-                            "gost-relay UDP 读载荷失败：\(gostRelayErrorText(error))"))
-                    case .success(nil):
-                        self.close(with: DialerError.transport("gost-relay UDP 载荷被截断"))
-                    case .success(let payload?):
-                        self.deliver(payload)
-                        self.readFrame()
+                if self.rxOffset == self.rxBuffer.count {
+                    self.rxBuffer = data
+                    self.rxOffset = 0
+                } else {
+                    self.rxBuffer.append(data)
+                }
+                while self.rxBuffer.count - self.rxOffset >= 2 {
+                    let base = self.rxBuffer.startIndex + self.rxOffset
+                    let length = Int(self.rxBuffer[base]) << 8 | Int(self.rxBuffer[base + 1])
+                    guard self.rxBuffer.count - self.rxOffset >= 2 + length else { break }
+                    let payload: Data = length == 0
+                        ? Data()
+                        : Data(self.rxBuffer[(base + 2)..<(base + 2 + length)])
+                    self.rxOffset += 2 + length
+                    self.replies.append((payload, self.address))
+                    decodedCount += 1
+                }
+                if self.rxOffset == self.rxBuffer.count {
+                    if !self.rxBuffer.isEmpty {
+                        self.rxBuffer = Data()
+                        self.rxOffset = 0
                     }
+                } else if self.rxOffset >= 65_536 && self.rxOffset * 2 >= self.rxBuffer.count {
+                    self.rxBuffer.removeFirst(self.rxOffset)
+                    self.rxOffset = 0
+                }
+                self.lock.unlock()
+                for _ in 0..<decodedCount {
+                    self.semaphore.signal()
                 }
             }
+            if isDone {
+                self.close(with: DialerError.transport("gost-relay UDP 关联被对端关闭"))
+                return
+            }
+            self.readChunk()
         }
-    }
-
-    private func deliver(_ payload: Data) {
-        lock.lock()
-        if closed {
-            lock.unlock()
-            return
-        }
-        replies.append((payload, address))
-        lock.unlock()
-        semaphore.signal()
     }
 
     private var isClosed: Bool {
@@ -210,6 +236,8 @@ final class GostRelayUDPTransport: UDPFlowTransport, @unchecked Sendable {
         closed = true
         failure = error
         pendingRequest = nil
+        rxBuffer = Data()
+        rxOffset = 0
         lock.unlock()
         stream.cancel()
         semaphore.signal()
