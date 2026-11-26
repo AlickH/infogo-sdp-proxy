@@ -11,47 +11,44 @@ enum RejectResponder {
     /// （比如包太短、不是 TCP/UDP、IPv6 带扩展头）。
     static func response(for packet: Data) -> Data? {
         guard packet.count >= 20 else { return nil }
-        switch packet[0] >> 4 {
-        case 4:  return response4(for: packet)
-        case 6:  return response6(for: packet)
-        default: return nil
+        return packet.withUnsafeBytes { raw -> Data? in
+            guard let b = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            switch b[0] >> 4 {
+            case 4:  return response4(b, count: raw.count)
+            case 6:  return response6(b, count: raw.count)
+            default: return nil
+            }
         }
     }
 
     // MARK: - IPv4
 
-    private static func response4(for packet: Data) -> Data? {
-        guard (packet[0] >> 4) == 4 else { return nil }
-        let ihl = Int(packet[0] & 0x0F) * 4
-        guard packet.count >= ihl else { return nil }
+    private static func response4(_ b: UnsafePointer<UInt8>, count: Int) -> Data? {
+        guard (b[0] >> 4) == 4 else { return nil }
+        let ihl = Int(b[0] & 0x0F) * 4
+        guard ihl >= 20, count >= ihl else { return nil }
 
-        switch packet[9] {
-        case 6:  return tcpReset(packet, ihl: ihl)
-        case 17: return icmpPortUnreachable(packet, ihl: ihl)
+        switch b[9] {
+        case 6:  return tcpReset(b, count: count, ihl: ihl)
+        case 17: return icmpPortUnreachable(b, count: count, ihl: ihl)
         default: return nil
         }
     }
 
     // MARK: - TCP RST
 
-    /// 构造 TCP RST。
-    ///
-    /// 序列号取「对端下一个期望的序号」：
-    /// - 若原包带 ACK，取其 ack 字段（对端已确认到哪里）
-    /// - 否则取 seq + payload 长度（对端期望从这里开始收）
-    /// 这是 RFC 793 推荐的做法，客户端收到后才会立刻认定连接已断，
-    /// 而不是当成乱序包丢掉。
-    private static func tcpReset(_ packet: Data, ihl: Int) -> Data? {
-        guard packet.count >= ihl + 20 else { return nil }
+    /// 构造 TCP RST（单次 Data(count: 40) 就地写入，零中间数组分配）。
+    private static func tcpReset(_ b: UnsafePointer<UInt8>, count: Int, ihl: Int) -> Data? {
+        guard count >= ihl + 20 else { return nil }
         let tcp = ihl
 
-        let srcPort = (UInt16(packet[tcp]) << 8) | UInt16(packet[tcp + 1])
-        let dstPort = (UInt16(packet[tcp + 2]) << 8) | UInt16(packet[tcp + 3])
-        let seq = be32(packet, tcp + 4)
-        let ack = be32(packet, tcp + 8)
-        let dataOffset = Int(packet[tcp + 12] >> 4) * 4
-        let flags = packet[tcp + 13]
-        let payloadLen = packet.count - ihl - max(dataOffset, 20)
+        let srcPort0 = b[tcp], srcPort1 = b[tcp + 1]
+        let dstPort0 = b[tcp + 2], dstPort1 = b[tcp + 3]
+        let seq = be32(b, tcp + 4)
+        let ack = be32(b, tcp + 8)
+        let dataOffset = Int(b[tcp + 12] >> 4) * 4
+        let flags = b[tcp + 13]
+        let payloadLen = count - ihl - max(dataOffset, 20)
 
         let hasAck = (flags & 0x10) != 0
         // RFC 793：有 ACK 的包，RST 从 ACK 字段取序号，不置 ACK 标志；
@@ -64,152 +61,127 @@ enum RejectResponder {
         let rstSeq = hasAck ? ack : 0
         let rstAck = hasAck ? 0 : seq &+ segmentLength
 
-        // IP 头：交换源/目的
-        let srcIP = Array(packet[12..<16])
-        let dstIP = Array(packet[16..<20])
+        let totalLen = 40
+        var out = Data(count: totalLen)
+        out.withUnsafeMutableBytes { raw in
+            guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            // IPv4 头：源/目的对调
+            p[0] = 0x45
+            p[1] = 0x00
+            p[2] = 0x00; p[3] = 40
+            p[4] = 0x00; p[5] = 0x00
+            p[6] = 0x40; p[7] = 0x00   // DF
+            p[8] = 64
+            p[9] = 6                   // TCP
+            p[10] = 0x00; p[11] = 0x00
+            // 源 IP = 原目的 IP (16..19)，目的 IP = 原源 IP (12..15)
+            p[12] = b[16]; p[13] = b[17]; p[14] = b[18]; p[15] = b[19]
+            p[16] = b[12]; p[17] = b[13]; p[18] = b[14]; p[19] = b[15]
 
-        var out: [UInt8] = []
-        let totalLen = 20 + 20
-        out.reserveCapacity(totalLen)
-        out.append(0x45)
-        out.append(0x00)
-        out.append(contentsOf: [UInt8(totalLen >> 8), UInt8(totalLen & 0xFF)])
-        out.append(contentsOf: [0x00, 0x00])
-        out.append(contentsOf: [0x40, 0x00])   // DF
-        out.append(64)
-        out.append(6)                          // TCP
-        out.append(contentsOf: [0x00, 0x00])   // checksum 占位
-        out.append(contentsOf: dstIP)          // 源 = 原目的
-        out.append(contentsOf: srcIP)          // 目的 = 原源
+            // TCP 头：源/目的端口对调
+            p[20] = dstPort0; p[21] = dstPort1
+            p[22] = srcPort0; p[23] = srcPort1
+            writeBE32(p, 24, rstSeq)
+            writeBE32(p, 28, rstAck)
+            p[32] = 0x50               // data offset = 5 (20 字节)
+            p[33] = hasAck ? 0x04 : 0x14
+            p[34] = 0x00; p[35] = 0x00 // window
+            p[36] = 0x00; p[37] = 0x00 // checksum
+            p[38] = 0x00; p[39] = 0x00 // urgent
 
-        // TCP 头：源/目的端口对调
-        out.append(contentsOf: [UInt8(dstPort >> 8), UInt8(dstPort & 0xFF)])
-        out.append(contentsOf: [UInt8(srcPort >> 8), UInt8(srcPort & 0xFF)])
-        appendBE32(&out, rstSeq)
-        appendBE32(&out, rstAck)
-        out.append(0x50)                       // data offset = 5 (20 字节)
-        // 已建立连接回纯 RST；SYN 回 RST|ACK（ack=seq+1）。
-        out.append(hasAck ? 0x04 : 0x14)
-        out.append(contentsOf: [0x00, 0x00])   // window
-        out.append(contentsOf: [0x00, 0x00])   // checksum 占位
-        out.append(contentsOf: [0x00, 0x00])   // urgent
+            // IP 校验和
+            let ipCk = checksum(p, offset: 0, length: 20)
+            p[10] = UInt8(ipCk >> 8)
+            p[11] = UInt8(ipCk & 0xFF)
 
-        // IP 校验和
-        var ipSum: UInt32 = 0
-        for i in stride(from: 0, to: 20, by: 2) {
-            ipSum += UInt32(out[i]) << 8 | UInt32(out[i + 1])
+            // TCP 校验和（伪首部 + 20 字节 TCP 头，零分配）
+            var tcpSum: UInt32 = 0
+            tcpSum &+= (UInt32(p[12]) << 8) | UInt32(p[13])
+            tcpSum &+= (UInt32(p[14]) << 8) | UInt32(p[15])
+            tcpSum &+= (UInt32(p[16]) << 8) | UInt32(p[17])
+            tcpSum &+= (UInt32(p[18]) << 8) | UInt32(p[19])
+            tcpSum &+= 6               // proto TCP
+            tcpSum &+= 20              // TCP length
+            var i = 20
+            while i < 40 {
+                tcpSum &+= (UInt32(p[i]) << 8) | UInt32(p[i + 1])
+                i += 2
+            }
+            while tcpSum >> 16 != 0 { tcpSum = (tcpSum & 0xFFFF) &+ (tcpSum >> 16) }
+            let tcpCk = UInt16(~tcpSum & 0xFFFF)
+            p[36] = UInt8(tcpCk >> 8)
+            p[37] = UInt8(tcpCk & 0xFF)
         }
-        while ipSum >> 16 != 0 { ipSum = (ipSum & 0xFFFF) + (ipSum >> 16) }
-        let ipCk = UInt16(~ipSum & 0xFFFF)
-        out[10] = UInt8(ipCk >> 8)
-        out[11] = UInt8(ipCk & 0xFF)
-
-        // TCP 校验和（含伪首部）
-        var tcpSum: UInt32 = 0
-        // 伪首部：源 IP、目的 IP、0、协议、TCP 长度
-        let pseudo = dstIP + srcIP + [0, 6, 0, 20]
-        for i in stride(from: 0, to: pseudo.count, by: 2) {
-            tcpSum += UInt32(pseudo[i]) << 8 | UInt32(pseudo[i + 1])
-        }
-        for i in stride(from: 20, to: totalLen, by: 2) {
-            tcpSum += UInt32(out[i]) << 8 | UInt32(out[i + 1])
-        }
-        while tcpSum >> 16 != 0 { tcpSum = (tcpSum & 0xFFFF) + (tcpSum >> 16) }
-        let tcpCk = UInt16(~tcpSum & 0xFFFF)
-        out[36] = UInt8(tcpCk >> 8)
-        out[37] = UInt8(tcpCk & 0xFF)
-
-        return Data(out)
+        return out
     }
 
     // MARK: - ICMP
 
-    /// UDP 目标不可达：回 ICMP port unreachable，让发送方立刻知道失败。
-    ///
-    /// ICMP 需要携带原始 IP 头 + 至少 8 字节负载（RFC 792）。
-    private static func icmpPortUnreachable(_ packet: Data, ihl: Int) -> Data? {
+    /// UDP 目标不可达：回 ICMP port unreachable（单次 Data(count:) 就地构造）。
+    private static func icmpPortUnreachable(_ b: UnsafePointer<UInt8>, count: Int, ihl: Int) -> Data? {
         // 取原始 IP 头 + 前 8 字节负载
-        let quoteLen = min(packet.count, ihl + 8)
+        let quoteLen = min(count, ihl + 8)
         guard quoteLen >= ihl, quoteLen >= 20 + 4 else { return nil }
 
-        let srcIP = Array(packet[12..<16])
-        let dstIP = Array(packet[16..<20])
+        let icmpLen = 8 + quoteLen
+        let totalLen = 20 + icmpLen
+        var out = Data(count: totalLen)
+        out.withUnsafeMutableBytes { raw in
+            guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            p[0] = 0x45
+            p[1] = 0x00
+            p[2] = UInt8(totalLen >> 8); p[3] = UInt8(totalLen & 0xFF)
+            p[4] = 0x00; p[5] = 0x00
+            p[6] = 0x00; p[7] = 0x00
+            p[8] = 64
+            p[9] = 1                   // ICMP
+            p[10] = 0x00; p[11] = 0x00
+            p[12] = b[16]; p[13] = b[17]; p[14] = b[18]; p[15] = b[19]
+            p[16] = b[12]; p[17] = b[13]; p[18] = b[14]; p[19] = b[15]
 
-        var body: [UInt8] = []
-        body.append(3)            // type = destination unreachable
-        body.append(3)            // code = port unreachable
-        body.append(contentsOf: [0x00, 0x00])   // checksum 占位
-        body.append(contentsOf: [0x00, 0x00, 0x00, 0x00])  // 未使用（必须为 0）
-        body.append(contentsOf: packet[0..<quoteLen])
+            // ICMP 头 + 原包引用
+            p[20] = 3                  // type = destination unreachable
+            p[21] = 3                  // code = port unreachable
+            p[22] = 0x00; p[23] = 0x00 // checksum
+            p[24] = 0x00; p[25] = 0x00; p[26] = 0x00; p[27] = 0x00
+            memcpy(p.advanced(by: 28), b, quoteLen)
 
-        var sum: UInt32 = 0
-        for i in stride(from: 0, to: body.count, by: 2) {
-            let hi = UInt32(body[i])
-            let lo = i + 1 < body.count ? UInt32(body[i + 1]) : 0
-            sum += hi << 8 | lo
+            let icmpCk = checksum(p, offset: 20, length: icmpLen)
+            p[22] = UInt8(icmpCk >> 8)
+            p[23] = UInt8(icmpCk & 0xFF)
+
+            let ipCk = checksum(p, offset: 0, length: 20)
+            p[10] = UInt8(ipCk >> 8)
+            p[11] = UInt8(ipCk & 0xFF)
         }
-        while sum >> 16 != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
-        let ck = UInt16(~sum & 0xFFFF)
-        body[2] = UInt8(ck >> 8)
-        body[3] = UInt8(ck & 0xFF)
-
-        let totalLen = 20 + body.count
-        var out: [UInt8] = []
-        out.append(0x45)
-        out.append(0x00)
-        out.append(contentsOf: [UInt8(totalLen >> 8), UInt8(totalLen & 0xFF)])
-        out.append(contentsOf: [0x00, 0x00])
-        out.append(contentsOf: [0x00, 0x00])
-        out.append(64)
-        out.append(1)                          // ICMP
-        out.append(contentsOf: [0x00, 0x00])
-        out.append(contentsOf: dstIP)
-        out.append(contentsOf: srcIP)
-        out.append(contentsOf: body)
-
-        var ipSum: UInt32 = 0
-        for i in stride(from: 0, to: 20, by: 2) {
-            ipSum += UInt32(out[i]) << 8 | UInt32(out[i + 1])
-        }
-        while ipSum >> 16 != 0 { ipSum = (ipSum & 0xFFFF) + (ipSum >> 16) }
-        let ipCk = UInt16(~ipSum & 0xFFFF)
-        out[10] = UInt8(ipCk >> 8)
-        out[11] = UInt8(ipCk & 0xFF)
-
-        return Data(out)
+        return out
     }
 
     // MARK: - IPv6
 
-    /// IPv6 版本。
-    ///
-    /// 只处理「下一个头就是 TCP/UDP」的包：扩展头会移动传输层偏移，
-    /// 当前按固定偏移取会读到错误端口，因此明确返回 nil（与
-    /// `IPv6Prefix.destinationPort` 的口径一致），而不是猜。
-    private static func response6(for packet: Data) -> Data? {
-        guard packet.count >= 48, (packet[0] >> 4) == 6 else { return nil }
-        let payloadLength = Int(packet[4]) << 8 | Int(packet[5])
+    /// IPv6 版本：只处理「下一个头就是 TCP/UDP」的包。
+    private static func response6(_ b: UnsafePointer<UInt8>, count: Int) -> Data? {
+        guard count >= 48, (b[0] >> 4) == 6 else { return nil }
+        let payloadLength = Int(b[4]) << 8 | Int(b[5])
         guard payloadLength >= 8 else { return nil }
-        // 以 IPv6 头声明的长度为准：抓包/回注的 Data 可能带 padding。
-        let total = min(packet.count, 40 + payloadLength)
+        let total = min(count, 40 + payloadLength)
         guard total >= 48 else { return nil }
-        switch packet[6] {
-        case 6:  return tcpReset6(packet, total: total)
-        case 17: return icmp6PortUnreachable(packet, total: total)
+        switch b[6] {
+        case 6:  return tcpReset6(b, total: total)
+        case 17: return icmp6PortUnreachable(b, total: total)
         default: return nil
         }
     }
 
-    private static func tcpReset6(_ packet: Data, total: Int) -> Data? {
-        let src = Array(packet[8..<24])
-        let dst = Array(packet[24..<40])
+    private static func tcpReset6(_ b: UnsafePointer<UInt8>, total: Int) -> Data? {
         let t = 40
-        let srcPort = (UInt16(packet[t]) << 8) | UInt16(packet[t + 1])
-        let dstPort = (UInt16(packet[t + 2]) << 8) | UInt16(packet[t + 3])
-        let seq = be32(packet, t + 4)
-        let ack = be32(packet, t + 8)
-        let dataOffset = Int(packet[t + 12] >> 4) * 4
-        let flags = packet[t + 13]
+        guard total >= t + 20 else { return nil }
+        let srcPort0 = b[t], srcPort1 = b[t + 1]
+        let dstPort0 = b[t + 2], dstPort1 = b[t + 3]
+        let seq = be32(b, t + 4)
+        let ack = be32(b, t + 8)
+        let dataOffset = Int(b[t + 12] >> 4) * 4
+        let flags = b[t + 13]
         let payloadLen = total - t - max(dataOffset, 20)
 
         let hasAck = (flags & 0x10) != 0
@@ -220,100 +192,118 @@ enum RejectResponder {
         let rstSeq = hasAck ? ack : 0
         let rstAck = hasAck ? 0 : seq &+ segmentLength
 
-        var seg: [UInt8] = []
-        seg.append(contentsOf: [UInt8(dstPort >> 8), UInt8(dstPort & 0xFF)])
-        seg.append(contentsOf: [UInt8(srcPort >> 8), UInt8(srcPort & 0xFF)])
-        appendBE32(&seg, rstSeq)
-        appendBE32(&seg, rstAck)
-        seg.append(0x50)                       // data offset = 5 (20 字节)
-        seg.append(hasAck ? 0x04 : 0x14)       // 已建立连接纯 RST；SYN 回 RST|ACK
-        seg.append(contentsOf: [0x00, 0x00])   // window
-        seg.append(contentsOf: [0x00, 0x00])   // checksum 占位
-        seg.append(contentsOf: [0x00, 0x00])   // urgent
-        let ck = transportChecksum6(src: dst, dst: src, next: 6, payload: seg)
-        seg[16] = UInt8(ck >> 8)
-        seg[17] = UInt8(ck & 0xFF)
+        var out = Data(count: 60)
+        out.withUnsafeMutableBytes { raw in
+            guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            p[0] = 0x60; p[1] = 0x00; p[2] = 0x00; p[3] = 0x00
+            p[4] = 0x00; p[5] = 20     // payload length = 20
+            p[6] = 6                   // TCP
+            p[7] = 64                  // hop limit
+            // 源 = 原目的 (24..39)，目的 = 原源 (8..23)
+            memcpy(p.advanced(by: 8), b.advanced(by: 24), 16)
+            memcpy(p.advanced(by: 24), b.advanced(by: 8), 16)
 
-        return ipv6Packet(src: dst, dst: src, next: 6, payload: seg)
+            p[40] = dstPort0; p[41] = dstPort1
+            p[42] = srcPort0; p[43] = srcPort1
+            writeBE32(p, 44, rstSeq)
+            writeBE32(p, 48, rstAck)
+            p[52] = 0x50
+            p[53] = hasAck ? 0x04 : 0x14
+            p[54] = 0x00; p[55] = 0x00
+            p[56] = 0x00; p[57] = 0x00
+            p[58] = 0x00; p[59] = 0x00
+
+            let ck = transportChecksum6(p, next: 6, payloadLen: 20)
+            p[56] = UInt8(ck >> 8)
+            p[57] = UInt8(ck & 0xFF)
+        }
+        return out
     }
 
-    /// UDP 目标不可达：ICMPv6 type=1 (destination unreachable) code=4
-    /// (port unreachable)，并尽量多地带回原包（RFC 4443）。
-    private static func icmp6PortUnreachable(_ packet: Data, total: Int) -> Data? {
-        let src = Array(packet[8..<24])
-        let dst = Array(packet[24..<40])
-
-        // 报文总长不得超过 IPv6 最小 MTU 1280，否则中间设备会丢。
+    /// UDP 目标不可达：ICMPv6 type=1 code=4（单次 Data(count:) 就地构造）。
+    private static func icmp6PortUnreachable(_ b: UnsafePointer<UInt8>, total: Int) -> Data? {
         let maxQuote = 1280 - 40 - 8
         let quoteLen = min(total, maxQuote)
         guard quoteLen >= 40 else { return nil }
 
-        var msg: [UInt8] = []
-        msg.append(1)                          // type = destination unreachable
-        msg.append(4)                          // code = port unreachable
-        msg.append(contentsOf: [0x00, 0x00])   // checksum 占位
-        msg.append(contentsOf: [0x00, 0x00, 0x00, 0x00])  // unused
-        msg.append(contentsOf: packet[0..<quoteLen])
+        let msgLen = 8 + quoteLen
+        var out = Data(count: 40 + msgLen)
+        out.withUnsafeMutableBytes { raw in
+            guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            p[0] = 0x60; p[1] = 0x00; p[2] = 0x00; p[3] = 0x00
+            p[4] = UInt8((msgLen >> 8) & 0xFF); p[5] = UInt8(msgLen & 0xFF)
+            p[6] = 58                  // ICMPv6
+            p[7] = 64
+            memcpy(p.advanced(by: 8), b.advanced(by: 24), 16)
+            memcpy(p.advanced(by: 24), b.advanced(by: 8), 16)
 
-        let ck = transportChecksum6(src: dst, dst: src, next: 58, payload: msg)
-        msg[2] = UInt8(ck >> 8)
-        msg[3] = UInt8(ck & 0xFF)
+            p[40] = 1                  // type = destination unreachable
+            p[41] = 4                  // code = port unreachable
+            p[42] = 0x00; p[43] = 0x00 // checksum
+            p[44] = 0x00; p[45] = 0x00; p[46] = 0x00; p[47] = 0x00
+            memcpy(p.advanced(by: 48), b, quoteLen)
 
-        return ipv6Packet(src: dst, dst: src, next: 58, payload: msg)
-    }
-
-    private static func ipv6Packet(src: [UInt8], dst: [UInt8],
-                                   next: UInt8, payload: [UInt8]) -> Data {
-        var out: [UInt8] = []
-        out.reserveCapacity(40 + payload.count)
-        out.append(0x60)                       // version 6, TC 0, flow 0
-        out.append(contentsOf: [0x00, 0x00, 0x00])
-        let len = payload.count
-        out.append(contentsOf: [UInt8((len >> 8) & 0xFF), UInt8(len & 0xFF)])
-        out.append(next)
-        out.append(64)                         // hop limit
-        out.append(contentsOf: src)
-        out.append(contentsOf: dst)
-        out.append(contentsOf: payload)
-        return Data(out)
-    }
-
-    /// IPv6 伪首部 + 传输层载荷的校验和（RFC 8200 §8.1）。
-    private static func transportChecksum6(src: [UInt8], dst: [UInt8],
-                                           next: UInt8,
-                                           payload: [UInt8]) -> UInt16 {
-        var sum: UInt32 = 0
-        func add(_ bytes: [UInt8]) {
-            var i = 0
-            while i + 1 < bytes.count {
-                sum += UInt32(bytes[i]) << 8 | UInt32(bytes[i + 1])
-                i += 2
-            }
-            if i < bytes.count { sum += UInt32(bytes[i]) << 8 }
+            let ck = transportChecksum6(p, next: 58, payloadLen: msgLen)
+            p[42] = UInt8(ck >> 8)
+            p[43] = UInt8(ck & 0xFF)
         }
-        add(src)
-        add(dst)
-        let len = UInt32(payload.count)
-        sum += len >> 16
-        sum += len & 0xFFFF
-        sum += UInt32(next)                    // 3 个零字节 + next header
-        add(payload)
-        while sum >> 16 != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
+        return out
+    }
+
+    /// IPv6 伪首部 + 传输层载荷的就地校验和（p 指向完整 IPv6 包起点）。
+    @inline(__always)
+    private static func transportChecksum6(_ p: UnsafePointer<UInt8>,
+                                           next: UInt8,
+                                           payloadLen: Int) -> UInt16 {
+        var sum: UInt32 = 0
+        // src(8..23) + dst(24..39)
+        var i = 8
+        while i < 40 {
+            sum &+= (UInt32(p[i]) << 8) | UInt32(p[i + 1])
+            i += 2
+        }
+        let len = UInt32(payloadLen)
+        sum &+= len >> 16
+        sum &+= len & 0xFFFF
+        sum &+= UInt32(next)
+        i = 40
+        let end = 40 + payloadLen
+        while i + 1 < end {
+            sum &+= (UInt32(p[i]) << 8) | UInt32(p[i + 1])
+            i += 2
+        }
+        if i < end { sum &+= UInt32(p[i]) << 8 }
+        while sum >> 16 != 0 { sum = (sum & 0xFFFF) &+ (sum >> 16) }
         return UInt16(~sum & 0xFFFF)
     }
 
     // MARK: - 工具
 
-    private static func be32(_ d: Data, _ i: Int) -> UInt32 {
-        guard i + 3 < d.count else { return 0 }
-        return (UInt32(d[i]) << 24) | (UInt32(d[i+1]) << 16)
-             | (UInt32(d[i+2]) << 8) | UInt32(d[i+3])
+    @inline(__always)
+    private static func checksum(_ p: UnsafePointer<UInt8>, offset: Int, length: Int) -> UInt16 {
+        var sum: UInt32 = 0
+        var i = offset
+        let end = offset + length
+        while i + 1 < end {
+            sum &+= (UInt32(p[i]) << 8) | UInt32(p[i + 1])
+            i += 2
+        }
+        if i < end { sum &+= UInt32(p[i]) << 8 }
+        while sum >> 16 != 0 { sum = (sum & 0xFFFF) &+ (sum >> 16) }
+        return UInt16(~sum & 0xFFFF)
     }
 
-    private static func appendBE32(_ out: inout [UInt8], _ v: UInt32) {
-        out.append(UInt8(v >> 24))
-        out.append(UInt8((v >> 16) & 0xFF))
-        out.append(UInt8((v >> 8) & 0xFF))
-        out.append(UInt8(v & 0xFF))
+    @inline(__always)
+    private static func be32(_ p: UnsafePointer<UInt8>, _ i: Int) -> UInt32 {
+        (UInt32(p[i]) << 24) | (UInt32(p[i + 1]) << 16)
+            | (UInt32(p[i + 2]) << 8) | UInt32(p[i + 3])
+    }
+
+    @inline(__always)
+    private static func writeBE32(_ p: UnsafeMutablePointer<UInt8>, _ i: Int, _ v: UInt32) {
+        p[i] = UInt8(v >> 24)
+        p[i + 1] = UInt8((v >> 16) & 0xFF)
+        p[i + 2] = UInt8((v >> 8) & 0xFF)
+        p[i + 3] = UInt8(v & 0xFF)
     }
 }

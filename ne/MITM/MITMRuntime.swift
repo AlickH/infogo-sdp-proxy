@@ -299,10 +299,10 @@ final class MITMRuntime: @unchecked Sendable {
     func decideInterception(clientFD: Int32, host: String, port: UInt16,
                             timeout: TimeInterval = 0.5) -> Decision {
         guard tlsServer != nil else { return .passthrough("MITM 未启用") }
-        guard let data = Self.peekPrefix(clientFD: clientFD, timeout: timeout) else {
+        guard let parsed = Self.peekClientHello(clientFD: clientFD, timeout: timeout) else {
             return .passthrough("未收到 ClientHello")
         }
-        switch ClientHelloParser.parse(data) {
+        switch parsed {
         case .hello(let hello):
             if hello.hasECH {
                 // ECH 隐藏真实 SNI，无法为未知域名签证书。
@@ -334,31 +334,37 @@ final class MITMRuntime: @unchecked Sendable {
         }
     }
 
-    /// 用 `MSG_PEEK` 读连接开头的字节，读完不消费。
+    /// 用 `MSG_PEEK` 读连接开头的字节并直接返回解析结果，读完不消费。
     ///
-    /// 只读到能判断出结果为止；上限 16 KiB（SNI/ALPN 在 ClientHello 前部，
-    /// 后量子 key share 会把整体撑大，但扩展区仍在前面）。
-    private static func peekPrefix(clientFD: Int32, timeout: TimeInterval) -> Data? {
+    /// 复用单个 16 KiB 缓冲避免 EAGAIN / 分片重试时重复分配清零，
+    /// 同时消除 `decideInterception` 二次解析 ClientHello 的开销。
+    private static func peekClientHello(clientFD: Int32,
+                                        timeout: TimeInterval) -> ClientHelloParser.Result? {
         let deadline = Date().addingTimeInterval(timeout)
         let bufferSize = 16 * 1024
+        var buffer = [UInt8](repeating: 0, count: bufferSize)
+        var lastResult: ClientHelloParser.Result?
         while true {
-            var buffer = [UInt8](repeating: 0, count: bufferSize)
-            let count = recv(clientFD, &buffer, buffer.count, MSG_PEEK | MSG_DONTWAIT)
+            let count = recv(clientFD, &buffer, bufferSize, MSG_PEEK | MSG_DONTWAIT)
             if count > 0 {
-                let data = Data(buffer[0..<count])
-                // 已经有结论（或明显不够）就返回；needMore 继续等更多字节。
-                switch ClientHelloParser.parse(data) {
+                let parsed = buffer.withUnsafeBufferPointer { buf in
+                    let view = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: buf.baseAddress!),
+                                    count: count, deallocator: .none)
+                    return ClientHelloParser.parse(view)
+                }
+                switch parsed {
                 case .needMore:
-                    if data.count >= bufferSize { return data }
+                    lastResult = parsed
+                    if count >= bufferSize { return parsed }
                 default:
-                    return data
+                    return parsed
                 }
             } else if count == 0 {
                 return nil       // 对端已关闭
             }
             let remaining = deadline.timeIntervalSinceNow
             if remaining <= 0 {
-                return count > 0 ? Data(buffer[0..<count]) : nil
+                return lastResult
             }
             var descriptor = pollfd(fd: clientFD, events: Int16(POLLIN), revents: 0)
             let ready = poll(&descriptor, 1, Int32(remaining * 1000))

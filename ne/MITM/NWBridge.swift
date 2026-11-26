@@ -32,6 +32,8 @@ final class NWConnectionFD: @unchecked Sendable {
     private let lock = NSLock()
     private var closed = false
     private let pumpQueue = DispatchQueue(label: "mitm.nwfd.pump", qos: .userInitiated)
+    /// 复用背压信号量，避免每个 64 KiB 块重新分配 DispatchSemaphore。
+    private let sendSemaphore = DispatchSemaphore(value: 0)
 
     init?(_ conn: NWConnection) {
         var fds: [Int32] = [-1, -1]
@@ -124,7 +126,10 @@ final class NWConnectionFD: @unchecked Sendable {
         while !isClosed {
             let count = recv(peerFD, &buffer, buffer.count, 0)
             if count > 0 {
-                sendToConn(Data(buffer[0..<count]))
+                let chunk = buffer.withUnsafeBytes { raw in
+                    Data(bytes: raw.baseAddress!, count: count)
+                }
+                sendToConn(chunk)
                 continue
             }
             if count == 0 {
@@ -143,11 +148,11 @@ final class NWConnectionFD: @unchecked Sendable {
         }
     }
 
-    /// 同步等待 `NWConnection.send` 完成，形成背压。
+    /// 同步等待 `NWConnection.send` 完成，形成背压（单线程 pumpFDToConn 串行复用信号量）。
     private func sendToConn(_ data: Data) {
-        let semaphore = DispatchSemaphore(value: 0)
-        conn.send(content: data, completion: .contentProcessed { _ in semaphore.signal() })
-        semaphore.wait()
+        let sem = sendSemaphore
+        conn.send(content: data, completion: .contentProcessed { _ in sem.signal() })
+        sem.wait()
     }
 }
 
@@ -199,11 +204,15 @@ final class FDByteStream: ByteStream, @unchecked Sendable {
     func receive(max: Int = 65536) async throws -> Data? {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data?, Error>) in
             queue.async { [fd] in
-                var buffer = [UInt8](repeating: 0, count: max)
+                var data = Data(count: max)
                 while true {
-                    let count = recv(fd, &buffer, buffer.count, 0)
+                    let count: Int = data.withUnsafeMutableBytes { raw in
+                        guard let base = raw.baseAddress else { return -1 }
+                        return recv(fd, base, max, 0)
+                    }
                     if count > 0 {
-                        continuation.resume(returning: Data(buffer[0..<count]))
+                        if count < max { data.count = count }
+                        continuation.resume(returning: data)
                         return
                     }
                     if count == 0 {

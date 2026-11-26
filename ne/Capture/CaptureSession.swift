@@ -286,6 +286,41 @@ final class CaptureRecorder: @unchecked Sendable {
         return dict
     }
 
+    /// 零 formatter 分配的线程安全 UTC ISO-8601 格式化（YYYY-MM-DDTHH:MM:SSZ）。
+    private static func formatISO8601(_ date: Date) -> String {
+        var sec = time_t(floor(date.timeIntervalSince1970))
+        var utc = tm()
+        gmtime_r(&sec, &utc)
+        let y = Int(utc.tm_year) + 1900
+        let m = Int(utc.tm_mon) + 1
+        let d = Int(utc.tm_mday)
+        let H = Int(utc.tm_hour)
+        let M = Int(utc.tm_min)
+        let S = Int(utc.tm_sec)
+        var buf = [UInt8](repeating: 0, count: 20)
+        buf[0] = UInt8(48 + (y / 1000) % 10)
+        buf[1] = UInt8(48 + (y / 100) % 10)
+        buf[2] = UInt8(48 + (y / 10) % 10)
+        buf[3] = UInt8(48 + y % 10)
+        buf[4] = 45 // '-'
+        buf[5] = UInt8(48 + m / 10)
+        buf[6] = UInt8(48 + m % 10)
+        buf[7] = 45 // '-'
+        buf[8] = UInt8(48 + d / 10)
+        buf[9] = UInt8(48 + d % 10)
+        buf[10] = 84 // 'T'
+        buf[11] = UInt8(48 + H / 10)
+        buf[12] = UInt8(48 + H % 10)
+        buf[13] = 58 // ':'
+        buf[14] = UInt8(48 + M / 10)
+        buf[15] = UInt8(48 + M % 10)
+        buf[16] = 58 // ':'
+        buf[17] = UInt8(48 + S / 10)
+        buf[18] = UInt8(48 + S % 10)
+        buf[19] = 90 // 'Z'
+        return String(decoding: buf, as: UTF8.self)
+    }
+
     private static func record(_ transaction: HTTPTransaction,
                                sequence: Int) -> [String: Any] {
         var record: [String: Any] = [
@@ -295,7 +330,7 @@ final class CaptureRecorder: @unchecked Sendable {
             "host": transaction.request.host,
             "port": Int(transaction.request.port),
             "path": transaction.request.path,
-            "startedAt": ISO8601DateFormatter().string(from: transaction.startedAt),
+            "startedAt": Self.formatISO8601(transaction.startedAt),
             "bytesUp": Int(transaction.bytesUp),
             "bytesDown": Int(transaction.bytesDown),
         ]

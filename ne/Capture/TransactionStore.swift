@@ -30,6 +30,7 @@ final class TransactionStore: @unchecked Sendable {
     init(capacity: Int = TransactionStore.defaultCapacity) {
         self.capacity = max(1, capacity)
         self.ring = Array(repeating: nil, count: self.capacity)
+        self.index.reserveCapacity(self.capacity)
     }
 
     // MARK: - 写入
@@ -72,18 +73,20 @@ final class TransactionStore: @unchecked Sendable {
 
     /// 标记响应到达（首字节时刻）。
     func markFirstByte(_ id: UUID) {
-        update(id) { if $0.firstByteAt == nil { $0.firstByteAt = Date() } }
+        let now = Date()
+        update(id) { if $0.firstByteAt == nil { $0.firstByteAt = now } }
     }
 
     /// 结束事务。
     func finish(_ id: UUID, response: HTTPTransaction.Response?,
                 bytesUp: UInt64, bytesDown: UInt64, error: String? = nil) {
+        let now = Date()
         update(id) {
             if let response { $0.response = response }
             $0.bytesUp = bytesUp
             $0.bytesDown = bytesDown
             $0.error = error
-            $0.endedAt = Date()
+            $0.endedAt = now
         }
     }
 
@@ -107,9 +110,16 @@ final class TransactionStore: @unchecked Sendable {
         return out
     }
 
-    /// 只取进行中的（未结束）事务。
+    /// 只取进行中的（未结束）事务（直接在锁内筛选，避免拷贝整个环形数组）。
     func active() -> [HTTPTransaction] {
-        all().filter { !$0.isComplete }
+        lock.lock(); defer { lock.unlock() }
+        var out: [HTTPTransaction] = []
+        for i in 0..<count {
+            if let transaction = ring[(head + i) % capacity], !transaction.isComplete {
+                out.append(transaction)
+            }
+        }
+        return out
     }
 
     /// 按 id 取一条事务。抓包落盘时要把「已完成」的事务交给 CaptureRecorder，
@@ -123,9 +133,25 @@ final class TransactionStore: @unchecked Sendable {
     func reset() {
         lock.lock(); defer { lock.unlock() }
         ring = Array(repeating: nil, count: capacity)
-        index.removeAll()
+        index.removeAll(keepingCapacity: true)
         head = 0
         count = 0
+    }
+
+    /// 按时间顺序只取最近 `limit` 条事务，避免 UI 快照拷贝整张 1000 条环形表。
+    private func recent(limit: Int) -> [HTTPTransaction] {
+        let takeLimit = max(1, limit)
+        lock.lock(); defer { lock.unlock() }
+        let take = min(count, takeLimit)
+        let startOffset = count - take
+        var out: [HTTPTransaction] = []
+        out.reserveCapacity(take)
+        for i in startOffset..<count {
+            if let transaction = ring[(head + i) % capacity] {
+                out.append(transaction)
+            }
+        }
+        return out
     }
 
     // MARK: - 交给界面的字典形式
@@ -135,7 +161,7 @@ final class TransactionStore: @unchecked Sendable {
     /// 时间统一用 Unix 秒（Double），而不是格式化字符串：界面需要自己算
     /// 「距今多久」，字符串要么重复解析、要么时区出错。
     func snapshot(limit: Int = 300) -> [[String: Any]] {
-        let transactions = all().suffix(max(1, limit))
+        let transactions = recent(limit: limit)
         return transactions.map { transaction in
             var dict: [String: Any] = [
                 "id": transaction.id.uuidString,
