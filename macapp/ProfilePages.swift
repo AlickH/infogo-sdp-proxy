@@ -12,6 +12,8 @@ enum ProfileRoute: Hashable {
     case dns
     /// GeoIP 数据库设置：更新、自定义来源、自动刷新。
     case geoip
+    /// HTTPS 解密（MITM）二级设置页。
+    case mitm
     /// 解密抓包：浏览 MITM 落盘会话、导出 HAR。
     case capture
 }

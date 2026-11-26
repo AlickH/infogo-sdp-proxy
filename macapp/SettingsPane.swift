@@ -10,31 +10,10 @@ struct SettingsPane: View {
     @ObservedObject var store = ProfileStore.shared
     @ObservedObject var nav: Navigation
     @ObservedObject private var tour = SnapshotTour.shared
-    /// MITM 根证书状态。默认按「未生成」显示，出现时再刷新。
+    /// 供 MITM 入口行展示摘要（返回设置页时刷新）。
     @State private var caStatus: MITMCA.Status = .notGenerated
-    @State private var caBusy = false
-    @State private var caError: String?
-    @State private var caNotice: String?
     @State private var mitmEnabled = MITMSettings.isEnabled
-    @State private var mitmSkipServerCertVerify = MITMSettings.skipServerCertVerify
-    @State private var mitmH2 = MITMSettings.isH2Enabled
-    @State private var mitmAutoQUICBlock = MITMSettings.isAutoQUICBlockEnabled
-    @State private var mitmServerCerts = MITMSettings.serverCertificates
-    @State private var mitmHosts = MITMSettings.hostnameText
-    @State private var mitmCapture = MITMSettings.isCaptureEnabled
-    @State private var rewriteText = MITMSettings.rewriteText
-    @State private var rewriteError: String?
-    @State private var upstreamCAPath = MITMSettings.upstreamCAPath
-    @State private var mitmScriptRequest = MITMSettings.scriptRequestText
-    @State private var mitmScriptResponse = MITMSettings.scriptResponseText
-    @State private var showP12Export = false
-    @State private var p12Password = ""
-    @State private var p12Busy = false
-    @State private var showAddServerCert = false
-    @State private var newCertHost = ""
-    @State private var newCertPEM = ""
-    @State private var newKeyPEM = ""
-    @State private var newCertError: String?
+    @State private var mitmHostCount = MITMSettings.hostnames.count
     @State private var localHTTPPort = String(MergedTunnel.shared.localProxyConfig.httpPort)
     @State private var localSOCKSPort = String(MergedTunnel.shared.localProxyConfig.socksPort)
     @State private var localAllowLAN = MergedTunnel.shared.localProxyConfig.allowLAN
@@ -72,62 +51,39 @@ struct SettingsPane: View {
             }
 
             Section {
-                HStack(spacing: 12) {
-                    Image(systemName: caStatus.isTrusted
-                            ? "checkmark.seal.fill" : "exclamationmark.shield")
-                        .frame(width: 20)
-                        .foregroundStyle(caStatus.isTrusted ? Color.green : Color.orange)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("MITM 根证书")
-                            .font(.system(size: 12))
-                        Text(caStatus.title)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
+                Button {
+                    nav.push(.mitm)
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: caStatus.isTrusted
+                                ? "checkmark.seal.fill" : "lock.shield")
+                            .frame(width: 20)
+                            .foregroundStyle(mitmEnabled && caStatus.isTrusted
+                                             ? Color.green : Color.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("HTTPS 解密（MITM）")
+                                .font(.system(size: 12))
+                            Text(mitmSummary)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
                     }
-                    Spacer()
-                    if caStatus.isTrusted {
-                        Button("移除信任") { removeTrust() }
-                            .disabled(caBusy)
-                    } else {
-                        Button("安装证书") { installCertificate() }
-                            .disabled(caBusy || caStatus == .notGenerated)
-                    }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .onAppear {
                     caStatus = MITMCA.status()
                     mitmEnabled = MITMSettings.isEnabled
-                    mitmSkipServerCertVerify = MITMSettings.skipServerCertVerify
-                    mitmH2 = MITMSettings.isH2Enabled
-                    mitmAutoQUICBlock = MITMSettings.isAutoQUICBlockEnabled
-                    mitmServerCerts = MITMSettings.serverCertificates
-                    mitmHosts = MITMSettings.hostnameText
-                    mitmCapture = MITMSettings.isCaptureEnabled
-                    rewriteText = MITMSettings.rewriteText
-                    upstreamCAPath = MITMSettings.upstreamCAPath
-                    mitmScriptRequest = MITMSettings.scriptRequestText
-                    mitmScriptResponse = MITMSettings.scriptResponseText
-                }
-                Button("将证书导出至 .crt 文件") { exportCRT() }
-                    .disabled(caStatus == .notGenerated)
-                Button(p12Busy ? "正在导出 .p12…" : "将证书导出至 .p12 文件") {
-                    p12Password = ""
-                    showP12Export = true
-                }
-                .disabled(caStatus == .notGenerated || p12Busy)
-                if let caNotice {
-                    Text(caNotice)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-                if let caError {
-                    Text(caError)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.red)
+                    mitmHostCount = MITMSettings.hostnames.count
                 }
             } header: {
                 Text("HTTPS 解密（MITM）")
             } footer: {
-                Text("只有装了根证书，配置里 hostname 命中的 HTTPS 才能被解密（抓包、URL 改写、USER-AGENT 规则）。不装不会影响正常上网，MITM 只是不生效。证书由 NE 在启用 MITM 后生成。")
+                Text("管理 CA 证书信任与导出、HTTP/2 解密、QUIC 屏蔽、解密名单、自定义服务器证书、改写规则与脚本。")
             }
 
             Section {
@@ -192,142 +148,6 @@ struct SettingsPane: View {
                 .buttonStyle(.plain)
             } header: {
                 Text("抓包记录")
-            }
-
-            Section {
-                Toggle("启用 HTTPS 解密", isOn: $mitmEnabled)
-                Toggle("跳过服务端证书验证", isOn: $mitmSkipServerCertVerify)
-                VStack(alignment: .leading, spacing: 2) {
-                    Toggle("MitM over HTTP/2", isOn: $mitmH2)
-                    Text("使用 HTTP/2 协议进行 MITM 解密，可在高并发下优化性能。")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Toggle("自动屏蔽 QUIC", isOn: $mitmAutoQUICBlock)
-                    Text("当 QUIC 连接（即 HTTP/3）命中 MITM 主机名列表时，自动阻止该 QUIC 连接，使得连接回退至 HTTP/2 或 HTTP/1.1，以使得其可被 MITM。")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("解密名单")
-                        .font(.system(size: 11))
-                    TextEditor(text: $mitmHosts)
-                        .font(.system(size: 11, design: .monospaced))
-                        .frame(minHeight: 80)
-                        .overlay(RoundedRectangle(cornerRadius: 6)
-                            .stroke(Color.secondary.opacity(0.25)))
-                    Text("一行一个：域名、* 通配符、减号前缀表示排除、冒号后缀指定端口。")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-                Toggle("落盘保存请求/响应内容", isOn: $mitmCapture)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("上游信任根（PEM 文件路径，可留空）")
-                        .font(.system(size: 11))
-                    TextField("/path/to/upstream-ca.pem", text: $upstreamCAPath)
-                        .font(.system(size: 10, design: .monospaced))
-                    Text("上游是自签/内网证书时可显式指定信任根，或开启上方「跳过服务端证书验证」。")
-                        .font(.system(size: 9))
-                        .foregroundStyle(.secondary)
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("服务器证书")
-                            .font(.system(size: 11))
-                        Spacer()
-                        Button("添加服务器证书…") {
-                            newCertHost = ""
-                            newCertPEM = ""
-                            newKeyPEM = ""
-                            newCertError = nil
-                            showAddServerCert = true
-                        }
-                    }
-                    if mitmServerCerts.isEmpty {
-                        Text("未配置自定义服务器证书")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(mitmServerCerts) { cert in
-                            HStack(spacing: 8) {
-                                Text(cert.hostname)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .lineLimit(1)
-                                Spacer()
-                                Button {
-                                    mitmServerCerts.removeAll { $0.id == cert.id }
-                                    applyMITMSettings()
-                                } label: {
-                                    Image(systemName: "minus.circle.fill")
-                                        .foregroundStyle(.red)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                    Text("为匹配的主机名出示你自己的证书，而不是由 CA 签发的证书，例如用于调试固定了证书的应用。使用第一个匹配的条目，且主机名也必须在 MitM 主机名列表中。")
-                        .font(.system(size: 9))
-                        .foregroundStyle(.secondary)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("改写规则（JSON 数组）")
-                        .font(.system(size: 11))
-                    TextEditor(text: $rewriteText)
-                        .font(.system(size: 10, design: .monospaced))
-                        .frame(minHeight: 96)
-                        .overlay(RoundedRectangle(cornerRadius: 6)
-                            .stroke(Color.secondary.opacity(0.25)))
-                    Text(#"[{"type":"url","match":"^https://a\.com/x$","replace":"https://b.com/y","hosts":["a.com"]}]"#)
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    Text(#"删除头：{"type":"header-request","match":"^https://a\.com/","replace":"User-Agent:"}"#)
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    Text(#"替换响应体：{"type":"body-response","match":"^https://a\.com/api$","replace":"inline:{\"ok\":true}"}"#)
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    Text(#"替换请求体：{"type":"body-request","match":"^https://a\.com/upload$","replace":"inline:REPLACED"}"#)
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    if let rewriteError {
-                        Text(rewriteError)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.red)
-                    }
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("请求脚本（QuickJS）")
-                        .font(.system(size: 11))
-                    TextEditor(text: $mitmScriptRequest)
-                        .font(.system(size: 10, design: .monospaced))
-                        .frame(minHeight: 72)
-                        .overlay(RoundedRectangle(cornerRadius: 6)
-                            .stroke(Color.secondary.opacity(0.25)))
-                    Text(#"function processRequest(ctx) { ctx.headers["X-Foo"]="1"; return ctx; }"#)
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("响应脚本（QuickJS）")
-                        .font(.system(size: 11))
-                    TextEditor(text: $mitmScriptResponse)
-                        .font(.system(size: 10, design: .monospaced))
-                        .frame(minHeight: 72)
-                        .overlay(RoundedRectangle(cornerRadius: 6)
-                            .stroke(Color.secondary.opacity(0.25)))
-                    Text(#"function processResponse(ctx) { ctx.status=201; return ctx; }"#)
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    Text("脚本只能改 URL/方法/请求头/状态码/响应头；body 暂不进入脚本。脚本有 8MiB 内存与 100ms/次 CPU 上限。")
-                        .font(.system(size: 9))
-                        .foregroundStyle(.secondary)
-                }
-                Button("应用 MITM 设置") { applyMITMSettings() }
-            } header: {
-                Text("解密范围")
-            } footer: {
-                Text("只解密名单命中的站点。抓包默认关闭：关闭时只在内存里保留最近请求，不写磁盘。")
             }
 
             Section {
@@ -415,12 +235,18 @@ struct SettingsPane: View {
             }
         }
         .formStyle(.grouped)
-        .sheet(isPresented: $showP12Export) { p12ExportSheet }
-        .sheet(isPresented: $showAddServerCert) { addServerCertSheet }
         // 调试快照：由 SnapshotTour 打开配置列表
         .onReceive(tour.$showProfileList) { want in
             if want { nav.push(.list) }
         }
+    }
+
+    private var mitmSummary: String {
+        var parts = [mitmEnabled ? "已启用" : "未启用", "证书\(caStatus.title)"]
+        if mitmEnabled {
+            parts.append("\(mitmHostCount) 条规则")
+        }
+        return parts.joined(separator: " · ")
     }
 
     /// GeoIP 入口行的副标题：来源 + 更新时间。让不点进去也能看出数据是否新鲜。
@@ -453,8 +279,270 @@ struct SettingsPane: View {
             username: user, password: localPass))
     }
 
+    private var dnsSummary: String {
+        let mode = MergedTunnel.shared.dnsMode
+        let count = MergedTunnel.shared.dnsServers.count
+            + MergedTunnel.shared.dnsEncryptedServers.count
+        switch mode {
+        case "system": return "使用系统 DNS"
+        case "mixed": return "系统 + 自定义 · \(count) 个"
+        default: return count == 0 ? "自定义 DNS" : "自定义 · \(count) 个"
+        }
+    }
+
+    private var activeName: String {
+        store.entries.first { $0.id == store.activeID }?.name ?? "默认配置"
+    }
+}
+
+
+/// HTTPS 解密（MITM）二级设置页。
+struct MITMSettingsPage: View {
+    @ObservedObject var nav: Navigation
+
+    @State private var caStatus: MITMCA.Status = .notGenerated
+    @State private var caBusy = false
+    @State private var caError: String?
+    @State private var caNotice: String?
+    @State private var mitmEnabled = MITMSettings.isEnabled
+    @State private var mitmSkipServerCertVerify = MITMSettings.skipServerCertVerify
+    @State private var mitmH2 = MITMSettings.isH2Enabled
+    @State private var mitmAutoQUICBlock = MITMSettings.isAutoQUICBlockEnabled
+    @State private var mitmServerCerts = MITMSettings.serverCertificates
+    @State private var mitmHosts = MITMSettings.hostnameText
+    @State private var mitmCapture = MITMSettings.isCaptureEnabled
+    @State private var rewriteText = MITMSettings.rewriteText
+    @State private var rewriteError: String?
+    @State private var upstreamCAPath = MITMSettings.upstreamCAPath
+    @State private var mitmScriptRequest = MITMSettings.scriptRequestText
+    @State private var mitmScriptResponse = MITMSettings.scriptResponseText
+    @State private var showP12Export = false
+    @State private var p12Password = ""
+    @State private var p12Busy = false
+    @State private var showAddServerCert = false
+    @State private var newCertHost = ""
+    @State private var newCertPEM = ""
+    @State private var newKeyPEM = ""
+    @State private var newCertError: String?
+
+    var body: some View {
+        Form {
+            Section {
+                HStack(spacing: 12) {
+                    Image(systemName: caStatus.isTrusted
+                            ? "checkmark.seal.fill" : "exclamationmark.shield")
+                        .frame(width: 20)
+                        .foregroundStyle(caStatus.isTrusted ? Color.green : Color.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("MITM 根证书")
+                            .font(.system(size: 12))
+                        Text(caStatus.title)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if caStatus.isTrusted {
+                        Button("移除信任") { removeTrust() }
+                            .disabled(caBusy)
+                    } else {
+                        Button("安装证书") { installCertificate() }
+                            .disabled(caBusy || caStatus == .notGenerated)
+                    }
+                }
+                Button("将证书导出至 .crt 文件") { exportCRT() }
+                    .disabled(caStatus == .notGenerated)
+                Button(p12Busy ? "正在导出 .p12…" : "将证书导出至 .p12 文件") {
+                    p12Password = ""
+                    showP12Export = true
+                }
+                .disabled(caStatus == .notGenerated || p12Busy)
+                if let caNotice {
+                    Text(caNotice)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                if let caError {
+                    Text(caError)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.red)
+                }
+            } header: {
+                Text("CA 证书")
+            } footer: {
+                Text(caStatus.isTrusted
+                     ? "CA 证书已安装且已被信任，不需要再次进行安装。"
+                     : "只有装了根证书，配置里 hostname 命中的 HTTPS 才能被解密（抓包、URL 改写、USER-AGENT 规则）。证书由 NE 在启用 MITM 后生成。")
+            }
+
+            Section {
+                Toggle("启用 HTTPS 解密", isOn: $mitmEnabled)
+                Toggle("跳过服务端证书验证", isOn: $mitmSkipServerCertVerify)
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("MitM over HTTP/2", isOn: $mitmH2)
+                    Text("使用 HTTP/2 协议进行 MITM 解密，可在高并发下优化性能。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("自动屏蔽 QUIC", isOn: $mitmAutoQUICBlock)
+                    Text("当 QUIC 连接（即 HTTP/3）命中 MITM 主机名列表时，自动阻止该 QUIC 连接，使得连接回退至 HTTP/2 或 HTTP/1.1，以使得其可被 MITM。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                Toggle("落盘保存请求/响应内容", isOn: $mitmCapture)
+            } header: {
+                Text("选项")
+            }
+
+            Section {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("解密名单")
+                        .font(.system(size: 11))
+                    TextEditor(text: $mitmHosts)
+                        .font(.system(size: 11, design: .monospaced))
+                        .frame(minHeight: 80)
+                        .overlay(RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.secondary.opacity(0.25)))
+                    Text("一行一个：域名、* 通配符、减号前缀表示排除、冒号后缀指定端口。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("上游信任根（PEM 文件路径，可留空）")
+                        .font(.system(size: 11))
+                    TextField("/path/to/upstream-ca.pem", text: $upstreamCAPath)
+                        .font(.system(size: 10, design: .monospaced))
+                    Text("上游是自签/内网证书时可显式指定信任根，或开启上方「跳过服务端证书验证」。")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("解密范围")
+            } footer: {
+                Text("只解密名单命中的站点。抓包默认关闭：关闭时只在内存里保留最近请求，不写磁盘。")
+            }
+
+            Section {
+                if mitmServerCerts.isEmpty {
+                    Text("未配置自定义服务器证书")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(mitmServerCerts) { cert in
+                        HStack(spacing: 8) {
+                            Text(cert.hostname)
+                                .font(.system(size: 11, design: .monospaced))
+                                .lineLimit(1)
+                            Spacer()
+                            Button {
+                                mitmServerCerts.removeAll { $0.id == cert.id }
+                                applyMITMSettings()
+                            } label: {
+                                Image(systemName: "minus.circle.fill")
+                                    .foregroundStyle(.red)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                Button("添加服务器证书…") {
+                    newCertHost = ""
+                    newCertPEM = ""
+                    newKeyPEM = ""
+                    newCertError = nil
+                    showAddServerCert = true
+                }
+            } header: {
+                Text("服务器证书")
+            } footer: {
+                Text("为匹配的主机名出示你自己的证书，而不是由 CA 签发的证书，例如用于调试固定了证书的应用。使用第一个匹配的条目，且主机名也必须在 MitM 主机名列表中。")
+            }
+
+            Section {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("改写规则（JSON 数组）")
+                        .font(.system(size: 11))
+                    TextEditor(text: $rewriteText)
+                        .font(.system(size: 10, design: .monospaced))
+                        .frame(minHeight: 96)
+                        .overlay(RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.secondary.opacity(0.25)))
+                    Text(#"[{"type":"url","match":"^https://a\.com/x$","replace":"https://b.com/y","hosts":["a.com"]}]"#)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Text(#"删除头：{"type":"header-request","match":"^https://a\.com/","replace":"User-Agent:"}"#)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Text(#"替换响应体：{"type":"body-response","match":"^https://a\.com/api$","replace":"inline:{\"ok\":true}"}"#)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Text(#"替换请求体：{"type":"body-request","match":"^https://a\.com/upload$","replace":"inline:REPLACED"}"#)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    if let rewriteError {
+                        Text(rewriteError)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.red)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("请求脚本（QuickJS）")
+                        .font(.system(size: 11))
+                    TextEditor(text: $mitmScriptRequest)
+                        .font(.system(size: 10, design: .monospaced))
+                        .frame(minHeight: 72)
+                        .overlay(RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.secondary.opacity(0.25)))
+                    Text(#"function processRequest(ctx) { ctx.headers["X-Foo"]="1"; return ctx; }"#)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("响应脚本（QuickJS）")
+                        .font(.system(size: 11))
+                    TextEditor(text: $mitmScriptResponse)
+                        .font(.system(size: 10, design: .monospaced))
+                        .frame(minHeight: 72)
+                        .overlay(RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.secondary.opacity(0.25)))
+                    Text(#"function processResponse(ctx) { ctx.status=201; return ctx; }"#)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Text("脚本只能改 URL/方法/请求头/状态码/响应头；body 暂不进入脚本。脚本有 8MiB 内存与 100ms/次 CPU 上限。")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("改写与脚本")
+            }
+
+            Section {
+                Button("应用 MITM 设置") { applyMITMSettings() }
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("HTTPS 解密（MITM）")
+        .onAppear { reloadState() }
+        .sheet(isPresented: $showP12Export) { p12ExportSheet }
+        .sheet(isPresented: $showAddServerCert) { addServerCertSheet }
+    }
+
+    private func reloadState() {
+        caStatus = MITMCA.status()
+        mitmEnabled = MITMSettings.isEnabled
+        mitmSkipServerCertVerify = MITMSettings.skipServerCertVerify
+        mitmH2 = MITMSettings.isH2Enabled
+        mitmAutoQUICBlock = MITMSettings.isAutoQUICBlockEnabled
+        mitmServerCerts = MITMSettings.serverCertificates
+        mitmHosts = MITMSettings.hostnameText
+        mitmCapture = MITMSettings.isCaptureEnabled
+        rewriteText = MITMSettings.rewriteText
+        upstreamCAPath = MITMSettings.upstreamCAPath
+        mitmScriptRequest = MITMSettings.scriptRequestText
+        mitmScriptResponse = MITMSettings.scriptResponseText
+    }
+
     private func applyMITMSettings() {
-        // 改写规则是 JSON：语法错了就不下发（否则会出现「配了但没生效」）。
         let parsed = MITMSettings.parseRewrites()
         if let error = parsed.error {
             rewriteError = error
@@ -470,7 +558,6 @@ struct SettingsPane: View {
                           h2: mitmH2,
                           autoQUICBlock: mitmAutoQUICBlock,
                           serverCertificates: mitmServerCerts)
-        // 写 ne-config.json：NE 热更新会重建 MITM 运行时，不必重连隧道。
         MergedTunnel.shared.refreshMITMConfig()
         caStatus = MITMCA.status()
     }
@@ -654,26 +741,6 @@ struct SettingsPane: View {
             }
         }
     }
-
-    private var dnsSummary: String {
-        let mode = MergedTunnel.shared.dnsMode
-        let count = MergedTunnel.shared.dnsServers.count
-            + MergedTunnel.shared.dnsEncryptedServers.count
-        switch mode {
-        case "system": return "使用系统 DNS"
-        case "mixed": return "系统 + 自定义 · \(count) 个"
-        default: return count == 0 ? "自定义 DNS" : "自定义 · \(count) 个"
-        }
-    }
-
-    // MARK: - GeoIP 数据库
-
-
-
-    private var activeName: String {
-        store.entries.first { $0.id == store.activeID }?.name ?? "默认配置"
-    }
-
 }
 
 

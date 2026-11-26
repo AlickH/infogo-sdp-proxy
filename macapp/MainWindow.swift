@@ -162,6 +162,8 @@ struct MainWindowView: View {
                     DnsSettingsPage(nav: nav)
                 case .geoip:
                     GeoIPSettingsPage(nav: nav)
+                case .mitm:
+                    MITMSettingsPage(nav: nav)
                 case .capture:
                     CapturePane()
                 }
