@@ -14,7 +14,12 @@ struct SettingsPane: View {
     @State private var caStatus: MITMCA.Status = .notGenerated
     @State private var caBusy = false
     @State private var caError: String?
+    @State private var caNotice: String?
     @State private var mitmEnabled = MITMSettings.isEnabled
+    @State private var mitmSkipServerCertVerify = MITMSettings.skipServerCertVerify
+    @State private var mitmH2 = MITMSettings.isH2Enabled
+    @State private var mitmAutoQUICBlock = MITMSettings.isAutoQUICBlockEnabled
+    @State private var mitmServerCerts = MITMSettings.serverCertificates
     @State private var mitmHosts = MITMSettings.hostnameText
     @State private var mitmCapture = MITMSettings.isCaptureEnabled
     @State private var rewriteText = MITMSettings.rewriteText
@@ -22,6 +27,14 @@ struct SettingsPane: View {
     @State private var upstreamCAPath = MITMSettings.upstreamCAPath
     @State private var mitmScriptRequest = MITMSettings.scriptRequestText
     @State private var mitmScriptResponse = MITMSettings.scriptResponseText
+    @State private var showP12Export = false
+    @State private var p12Password = ""
+    @State private var p12Busy = false
+    @State private var showAddServerCert = false
+    @State private var newCertHost = ""
+    @State private var newCertPEM = ""
+    @State private var newKeyPEM = ""
+    @State private var newCertError: String?
     @State private var localHTTPPort = String(MergedTunnel.shared.localProxyConfig.httpPort)
     @State private var localSOCKSPort = String(MergedTunnel.shared.localProxyConfig.socksPort)
     @State private var localAllowLAN = MergedTunnel.shared.localProxyConfig.allowLAN
@@ -83,12 +96,28 @@ struct SettingsPane: View {
                 .onAppear {
                     caStatus = MITMCA.status()
                     mitmEnabled = MITMSettings.isEnabled
+                    mitmSkipServerCertVerify = MITMSettings.skipServerCertVerify
+                    mitmH2 = MITMSettings.isH2Enabled
+                    mitmAutoQUICBlock = MITMSettings.isAutoQUICBlockEnabled
+                    mitmServerCerts = MITMSettings.serverCertificates
                     mitmHosts = MITMSettings.hostnameText
                     mitmCapture = MITMSettings.isCaptureEnabled
                     rewriteText = MITMSettings.rewriteText
                     upstreamCAPath = MITMSettings.upstreamCAPath
                     mitmScriptRequest = MITMSettings.scriptRequestText
                     mitmScriptResponse = MITMSettings.scriptResponseText
+                }
+                Button("将证书导出至 .crt 文件") { exportCRT() }
+                    .disabled(caStatus == .notGenerated)
+                Button(p12Busy ? "正在导出 .p12…" : "将证书导出至 .p12 文件") {
+                    p12Password = ""
+                    showP12Export = true
+                }
+                .disabled(caStatus == .notGenerated || p12Busy)
+                if let caNotice {
+                    Text(caNotice)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
                 }
                 if let caError {
                     Text(caError)
@@ -167,6 +196,19 @@ struct SettingsPane: View {
 
             Section {
                 Toggle("启用 HTTPS 解密", isOn: $mitmEnabled)
+                Toggle("跳过服务端证书验证", isOn: $mitmSkipServerCertVerify)
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("MitM over HTTP/2", isOn: $mitmH2)
+                    Text("使用 HTTP/2 协议进行 MITM 解密，可在高并发下优化性能。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("自动屏蔽 QUIC", isOn: $mitmAutoQUICBlock)
+                    Text("当 QUIC 连接（即 HTTP/3）命中 MITM 主机名列表时，自动阻止该 QUIC 连接，使得连接回退至 HTTP/2 或 HTTP/1.1，以使得其可被 MITM。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
                 VStack(alignment: .leading, spacing: 4) {
                     Text("解密名单")
                         .font(.system(size: 11))
@@ -185,7 +227,46 @@ struct SettingsPane: View {
                         .font(.system(size: 11))
                     TextField("/path/to/upstream-ca.pem", text: $upstreamCAPath)
                         .font(.system(size: 10, design: .monospaced))
-                    Text("上游是自签/内网证书时显式信任它的根；不提供「跳过校验」。")
+                    Text("上游是自签/内网证书时可显式指定信任根，或开启上方「跳过服务端证书验证」。")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("服务器证书")
+                            .font(.system(size: 11))
+                        Spacer()
+                        Button("添加服务器证书…") {
+                            newCertHost = ""
+                            newCertPEM = ""
+                            newKeyPEM = ""
+                            newCertError = nil
+                            showAddServerCert = true
+                        }
+                    }
+                    if mitmServerCerts.isEmpty {
+                        Text("未配置自定义服务器证书")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(mitmServerCerts) { cert in
+                            HStack(spacing: 8) {
+                                Text(cert.hostname)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .lineLimit(1)
+                                Spacer()
+                                Button {
+                                    mitmServerCerts.removeAll { $0.id == cert.id }
+                                    applyMITMSettings()
+                                } label: {
+                                    Image(systemName: "minus.circle.fill")
+                                        .foregroundStyle(.red)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    Text("为匹配的主机名出示你自己的证书，而不是由 CA 签发的证书，例如用于调试固定了证书的应用。使用第一个匹配的条目，且主机名也必须在 MitM 主机名列表中。")
                         .font(.system(size: 9))
                         .foregroundStyle(.secondary)
                 }
@@ -334,6 +415,8 @@ struct SettingsPane: View {
             }
         }
         .formStyle(.grouped)
+        .sheet(isPresented: $showP12Export) { p12ExportSheet }
+        .sheet(isPresented: $showAddServerCert) { addServerCertSheet }
         // 调试快照：由 SnapshotTour 打开配置列表
         .onReceive(tour.$showProfileList) { want in
             if want { nav.push(.list) }
@@ -382,10 +465,157 @@ struct SettingsPane: View {
                           capture: mitmCapture, rewriteText: rewriteText,
                           upstreamCAPath: upstreamCAPath,
                           scriptRequest: mitmScriptRequest,
-                          scriptResponse: mitmScriptResponse)
+                          scriptResponse: mitmScriptResponse,
+                          skipServerCertVerify: mitmSkipServerCertVerify,
+                          h2: mitmH2,
+                          autoQUICBlock: mitmAutoQUICBlock,
+                          serverCertificates: mitmServerCerts)
         // 写 ne-config.json：NE 热更新会重建 MITM 运行时，不必重连隧道。
         MergedTunnel.shared.refreshMITMConfig()
         caStatus = MITMCA.status()
+    }
+
+    private func exportCRT() {
+        caError = nil
+        caNotice = nil
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Flame-MITM-CA.crt"
+        panel.allowedContentTypes = []
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try MITMCA.exportCRT(to: url)
+            caNotice = "已导出 .crt：\(url.lastPathComponent)"
+        } catch {
+            caError = "导出 .crt 失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func runExportP12() {
+        let password = p12Password
+        showP12Export = false
+        caError = nil
+        caNotice = nil
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Flame-MITM-CA.p12"
+        panel.allowedContentTypes = []
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        p12Busy = true
+        MergedTunnel.exportMITMPKCS12(password: password) { result in
+            p12Busy = false
+            switch result {
+            case .success(let data):
+                do {
+                    try data.write(to: url, options: .atomic)
+                    caNotice = "已导出 .p12：\(url.lastPathComponent)"
+                } catch {
+                    caError = "写入 .p12 失败：\(error.localizedDescription)"
+                }
+            case .failure(let error):
+                caError = "导出 .p12 失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private var p12ExportSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("导出 .p12 证书")
+                .font(.headline)
+            Text("请输入 .p12 导出密码（可留空），随后选择保存路径。需要隧道处于连接状态以读取 CA 私钥。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            SecureField("导出密码（可选）", text: $p12Password)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Spacer()
+                Button("取消") { showP12Export = false }
+                Button("下一步…") { runExportP12() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(18)
+        .frame(width: 360)
+    }
+
+    private var addServerCertSheet: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("添加服务器证书")
+                .font(.headline)
+            TextField("主机名（如 api.example.com 或 *.example.com）", text: $newCertHost)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11, design: .monospaced))
+            HStack {
+                Text("证书（PEM）").font(.system(size: 11))
+                Spacer()
+                Button("从文件导入…") {
+                    if let text = pickPEMFile(title: "选择服务器证书（.crt / .pem）") {
+                        newCertPEM = text
+                    }
+                }
+            }
+            TextEditor(text: $newCertPEM)
+                .font(.system(size: 10, design: .monospaced))
+                .frame(minHeight: 80)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
+            HStack {
+                Text("私钥（PEM）").font(.system(size: 11))
+                Spacer()
+                Button("从文件导入…") {
+                    if let text = pickPEMFile(title: "选择服务器私钥（.key / .pem）") {
+                        newKeyPEM = text
+                    }
+                }
+            }
+            TextEditor(text: $newKeyPEM)
+                .font(.system(size: 10, design: .monospaced))
+                .frame(minHeight: 80)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
+            if let newCertError {
+                Text(newCertError)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("取消") { showAddServerCert = false }
+                Button("添加") { saveNewServerCert() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(18)
+        .frame(width: 480)
+    }
+
+    private func pickPEMFile(title: String) -> String? {
+        let panel = NSOpenPanel()
+        panel.title = title
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        return try? String(contentsOf: url, encoding: .utf8)
+    }
+
+    private func saveNewServerCert() {
+        let host = newCertHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cert = newCertPEM.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = newKeyPEM.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty else {
+            newCertError = "请填写主机名"
+            return
+        }
+        guard cert.contains("BEGIN CERTIFICATE") else {
+            newCertError = "证书内容不是有效的 PEM（缺少 BEGIN CERTIFICATE）"
+            return
+        }
+        guard key.contains("PRIVATE KEY") else {
+            newCertError = "私钥内容不是有效的 PEM（缺少 PRIVATE KEY）"
+            return
+        }
+        newCertError = nil
+        mitmServerCerts.append(.init(hostname: host, certPEM: cert, keyPEM: key))
+        showAddServerCert = false
+        applyMITMSettings()
     }
 
     /// 安装/移除根证书都在后台跑：`security` 会弹系统确认，阻塞主线程会卡住界面。

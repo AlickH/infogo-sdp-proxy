@@ -304,11 +304,19 @@ extension MergedProvider {
                                         dispatcher: PacketDispatcher) {
         guard runtime.mitm.enabled else {
             dispatcher.setECHStripPredicate(nil)
+            dispatcher.setQUICBlockPredicate(nil)
             return
         }
         let hosts = runtime.mitm.hostList
         dispatcher.setECHStripPredicate { host in
             hosts.shouldIntercept(host: host, port: 443)
+        }
+        if runtime.mitm.autoQUICBlock {
+            dispatcher.setQUICBlockPredicate { host, port in
+                hosts.shouldIntercept(host: host, port: port)
+            }
+        } else {
+            dispatcher.setQUICBlockPredicate(nil)
         }
     }
 

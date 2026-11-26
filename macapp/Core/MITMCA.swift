@@ -114,6 +114,15 @@ enum MITMCA {
         }
     }
 
+    /// 将 CA 证书导出为 `.crt`（PEM）文件。
+    static func exportCRT(to destination: URL) throws {
+        guard let url = certificateURL, FileManager.default.fileExists(atPath: url.path) else {
+            throw MITMCAError.notGenerated
+        }
+        let data = try Data(contentsOf: url)
+        try data.write(to: destination, options: .atomic)
+    }
+
     // MARK: - 内部
 
     private static func runSecurity(_ arguments: [String]) throws {

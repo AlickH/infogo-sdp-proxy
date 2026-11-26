@@ -32,15 +32,23 @@ struct ConfigIssue: Equatable, CustomStringConvertible {
 /// 里的 MITM 段展开成 `ne-config.json`，NE 只读 JSON。这样 NE 不需要理解
 /// YAML，也不会因为配置格式演进跟着改解析器——与现有 `cfg` 的用法一致。
 struct MITMConfig: Equatable {
+    /// 自定义服务器证书条目：命中主机名时出示用户自己的证书而非 CA 动态签发。
+    struct CustomServerCertificate: Equatable, Sendable {
+        let hostname: String
+        let certPEM: String
+        let keyPEM: String
+    }
+
     /// 总开关。关掉时即使 hostname 非空也不解密。
     var enabled = false
     /// 解密范围（Surge host list 语义，顺序敏感，`-` 排除）。
     var hostname: [String] = []
-    /// 是否用 HTTP/2 做 MITM。首期实现只支持 h1.1；打开它不会报错，
-    /// 但也暂不生效（见 docs/MITM.md 的阶段划分）。
-    var h2 = false
+    /// 是否用 HTTP/2 做 MITM（默认开启；关闭时强制 HTTP/1.1）。
+    var h2 = true
     /// 命中解密名单的 QUIC 连接是否阻断（迫使客户端回落 TCP/TLS）。
     var autoQUICBlock = true
+    /// 是否跳过上游服务端证书验证（默认关闭）。
+    var skipServerCertVerify = false
     /// 抓包会话期间额外解密的 host。会话结束即失效。
     var captureOverrideHosts: [String] = []
     /// CA 证书 PEM 文件路径（主 App 写入共享容器）。
@@ -49,6 +57,8 @@ struct MITMConfig: Equatable {
     var caKeyPath: String?
     /// 上游信任根（PEM 文件路径）。上游是内网/自签证书时用它，而不是跳过校验。
     var upstreamCAPath: String?
+    /// 自定义服务器证书列表（按顺序首条命中生效，且主机名也需在解密名单中）。
+    var serverCertificates: [CustomServerCertificate] = []
     /// MITM 脚本（QuickJS）：请求/响应各一段源码。空表示不启用。
     var scriptRequest: String = ""
     var scriptResponse: String = ""
@@ -73,10 +83,13 @@ struct MITMConfig: Equatable {
         config.enabled = ConfigValue.bool(raw, "enabled", path: "mitm.enabled",
                                           fallback: false, issues: &issues)
         config.h2 = ConfigValue.bool(raw, "h2", path: "mitm.h2",
-                                     fallback: false, issues: &issues)
+                                     fallback: true, issues: &issues)
         config.autoQUICBlock = ConfigValue.bool(raw, "auto-quic-block",
                                                 path: "mitm.auto-quic-block",
                                                 fallback: true, issues: &issues)
+        config.skipServerCertVerify = ConfigValue.bool(raw, "skip-server-cert-verify",
+                                                       path: "mitm.skip-server-cert-verify",
+                                                       fallback: false, issues: &issues)
         config.hostname = ConfigValue.stringList(raw, "hostname",
                                                  path: "mitm.hostname", issues: &issues)
         config.captureOverrideHosts = ConfigValue.stringList(
@@ -90,6 +103,19 @@ struct MITMConfig: Equatable {
         config.upstreamCAPath = ConfigValue.string(raw, "upstream-ca-path",
                                                    path: "mitm.upstream-ca-path",
                                                    issues: &issues)
+        if let rawCerts = raw["server-certs"] as? [[String: Any]] {
+            for (index, item) in rawCerts.enumerated() {
+                let host = (item["hostname"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let cert = (item["cert-pem"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let key = (item["key-pem"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !host.isEmpty, !cert.isEmpty, !key.isEmpty else {
+                    issues.append(.error("mitm.server-certs[\(index)]",
+                                         "自定义服务器证书缺少 hostname / cert-pem / key-pem"))
+                    continue
+                }
+                config.serverCertificates.append(.init(hostname: host, certPEM: cert, keyPEM: key))
+            }
+        }
         config.scriptRequest = ConfigValue.string(raw, "script-request",
                                                   path: "mitm.script-request",
                                                   issues: &issues) ?? ""
@@ -106,10 +132,6 @@ struct MITMConfig: Equatable {
         for (index, bad) in config.hostList.invalid.enumerated() {
             issues.append(.error("mitm.hostname[bad\(index)]",
                                  "无法解析的 host 条目「\(bad)」"))
-        }
-        if config.enabled, config.h2 {
-            issues.append(.warning("mitm.h2",
-                                   "MITM over HTTP/2 尚未实现，当前按 HTTP/1.1 处理"))
         }
         return (config, issues)
     }

@@ -11,6 +11,14 @@ import Foundation
 /// 主 App 只负责存这两个开关并把它们写进 `ne-config.json`；
 /// 证书生成在 NE、信任安装在主 App（见 `MITMCA`）。
 enum MITMSettings {
+    /// 自定义服务器证书条目：命中主机名时出示用户自有证书而非 CA 动态签发。
+    struct ServerCertificate: Codable, Equatable, Identifiable, Sendable {
+        var id: String = UUID().uuidString
+        var hostname: String
+        var certPEM: String
+        var keyPEM: String
+    }
+
     private enum Key {
         static let enabled = "mitm.enabled"
         static let hostnames = "mitm.hostnames"
@@ -19,11 +27,43 @@ enum MITMSettings {
         static let upstreamCAPath = "mitm.upstreamCAPath"
         static let scriptRequest = "mitm.scriptRequest"
         static let scriptResponse = "mitm.scriptResponse"
+        static let skipServerCertVerify = "mitm.skipServerCertVerify"
+        static let h2 = "mitm.h2"
+        static let autoQUICBlock = "mitm.autoQUICBlock"
+        static let serverCerts = "mitm.serverCerts"
     }
 
     /// 是否启用 HTTPS 解密。默认关闭——解密是侵入性能力，必须显式打开。
     static var isEnabled: Bool {
         UserDefaults.standard.bool(forKey: Key.enabled)
+    }
+
+    /// 是否跳过上游服务端证书验证（默认关闭）。
+    static var skipServerCertVerify: Bool {
+        UserDefaults.standard.bool(forKey: Key.skipServerCertVerify)
+    }
+
+    /// 是否使用 HTTP/2 进行 MITM 解密（默认开启）。
+    static var isH2Enabled: Bool {
+        UserDefaults.standard.object(forKey: Key.h2) == nil
+            ? true
+            : UserDefaults.standard.bool(forKey: Key.h2)
+    }
+
+    /// 命中 MITM 主机名列表时是否自动屏蔽 QUIC（默认开启）。
+    static var isAutoQUICBlockEnabled: Bool {
+        UserDefaults.standard.object(forKey: Key.autoQUICBlock) == nil
+            ? true
+            : UserDefaults.standard.bool(forKey: Key.autoQUICBlock)
+    }
+
+    /// 用户配置的自定义服务器证书列表（按顺序首条命中生效）。
+    static var serverCertificates: [ServerCertificate] {
+        guard let data = UserDefaults.standard.data(forKey: Key.serverCerts),
+              let decoded = try? JSONDecoder().decode([ServerCertificate].self, from: data) else {
+            return []
+        }
+        return decoded
     }
 
     /// 解密名单的原始文本：一行一个 Surge 风格 host 模式。
@@ -63,9 +103,6 @@ enum MITMSettings {
     }
 
     /// 上游信任根（PEM 文件路径）。留空表示用系统信任库。
-    ///
-    /// 上游是自签/内网证书时用它——不提供「跳过校验」开关：显式信任一个根，
-    /// 链校验与主机名校验仍然照常做。
     static var upstreamCAPath: String {
         UserDefaults.standard.string(forKey: Key.upstreamCAPath) ?? ""
     }
@@ -102,7 +139,11 @@ enum MITMSettings {
 
     static func save(enabled: Bool, hostnameText: String, capture: Bool,
                      rewriteText: String, upstreamCAPath: String,
-                     scriptRequest: String = "", scriptResponse: String = "") {
+                     scriptRequest: String = "", scriptResponse: String = "",
+                     skipServerCertVerify: Bool = MITMSettings.skipServerCertVerify,
+                     h2: Bool = MITMSettings.isH2Enabled,
+                     autoQUICBlock: Bool = MITMSettings.isAutoQUICBlockEnabled,
+                     serverCertificates: [ServerCertificate] = MITMSettings.serverCertificates) {
         let defaults = UserDefaults.standard
         defaults.set(enabled, forKey: Key.enabled)
         defaults.set(hostnameText, forKey: Key.hostnames)
@@ -111,5 +152,11 @@ enum MITMSettings {
         defaults.set(upstreamCAPath, forKey: Key.upstreamCAPath)
         defaults.set(scriptRequest, forKey: Key.scriptRequest)
         defaults.set(scriptResponse, forKey: Key.scriptResponse)
+        defaults.set(skipServerCertVerify, forKey: Key.skipServerCertVerify)
+        defaults.set(h2, forKey: Key.h2)
+        defaults.set(autoQUICBlock, forKey: Key.autoQUICBlock)
+        if let data = try? JSONEncoder().encode(serverCertificates) {
+            defaults.set(data, forKey: Key.serverCerts)
+        }
     }
 }

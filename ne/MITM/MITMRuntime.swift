@@ -129,6 +129,22 @@ final class MITMRuntime: @unchecked Sendable {
                                      "MITM 已启用但既没有 CA 路径也没有可用目录；MITM 不会生效"))
             }
         }
+        if let server {
+            MITMTLSSetEnableH2(server, mitm.h2)
+            for (index, custom) in mitm.serverCertificates.enumerated() {
+                var certError: NSError?
+                let ok = MITMTLSAddCustomCertificatePEM(
+                    server,
+                    custom.hostname,
+                    Data(custom.certPEM.utf8),
+                    Data(custom.keyPEM.utf8),
+                    &certError)
+                if !ok {
+                    issues.append(.error("mitm.server-certs[\(index)]",
+                                         "自定义服务器证书（\(custom.hostname)）加载失败：\(certError?.localizedDescription ?? "unknown")"))
+                }
+            }
+        }
         self.tlsServer = server
         self.caCertificatePath = caPathUsed
 
@@ -140,7 +156,7 @@ final class MITMRuntime: @unchecked Sendable {
         self.activeCaptureName = nil
         self.bodyStore = nil
         self.headerStore = nil
-        self.skipUpstreamVerify = skipUpstreamVerify
+        self.skipUpstreamVerify = skipUpstreamVerify || mitm.skipServerCertVerify
         // 上游信任根：显式信任指定 CA，而不是 skip-verify。
         var rootCA: Data?
         if let path = mitm.upstreamCAPath {
@@ -278,6 +294,12 @@ final class MITMRuntime: @unchecked Sendable {
         return mitm.shouldIntercept(host: host, port: port)
     }
 
+    /// 命中解密名单且开启自动屏蔽 QUIC 时，阻断 UDP/QUIC 迫使客户端回退 HTTP/2 或 HTTP/1.1。
+    func shouldBlockQUIC(host: String, port: UInt16 = 443) -> Bool {
+        guard isActive, mitm.autoQUICBlock else { return false }
+        return mitm.shouldIntercept(host: host, port: port)
+    }
+
     /// 接管前的最终裁决。
     ///
     /// `shouldIntercept` 只看目标域名（来自 fake-IP 反查）。真正的 TLS 能力
@@ -316,9 +338,9 @@ final class MITMRuntime: @unchecked Sendable {
             guard mitm.hostList.shouldIntercept(host: sni, port: port) else {
                 return .passthrough("SNI \(sni) 不在解密名单")
             }
-            // h2 与 http/1.1 都支持（h2 走 HTTP2MITM，h1 走 HTTP1Engine）。
+            // 按 mitm.h2 开关决定是否接受 h2（开启时支持 h2 + http/1.1，关闭时仅支持 http/1.1）。
             let supported = hello.alpn.isEmpty
-                || hello.alpn.contains("h2")
+                || (mitm.h2 && hello.alpn.contains("h2"))
                 || hello.alpn.contains("http/1.1")
             guard supported else {
                 let alpn = hello.alpn.joined(separator: ",")
@@ -397,8 +419,59 @@ final class MITMRuntime: @unchecked Sendable {
             rules: httpRules,
             dialUpstream: dialUpstream,
             skipUpstreamVerify: skipUpstreamVerify,
+            enableH2: mitm.h2,
             log: { [log] message in log(message) })
         return await MITMInterceptor.run(clientFD: clientFD, context: context)
+    }
+
+    /// 导出当前 CA 为 PKCS#12（.p12）字节；优先使用显式配置路径，否则从共享容器证书 + Keychain 私钥打包。
+    func exportPKCS12(password: String) -> Result<Data, Error> {
+        if let certPath = mitm.caCertificatePath, let keyPath = mitm.caKeyPath {
+            return Self.exportCAPKCS12(certURL: URL(fileURLWithPath: certPath),
+                                       keyURL: URL(fileURLWithPath: keyPath),
+                                       password: password)
+        }
+        guard let certPath = caCertificatePath else {
+            return .failure(NSError(
+                domain: MITMTLSErrorDomain, code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "尚未生成 MITM CA 证书"]))
+        }
+        return Self.exportCAPKCS12(certURL: URL(fileURLWithPath: certPath),
+                                   keyURL: nil,
+                                   password: password)
+    }
+
+    /// 从指定证书路径（+ 可选私钥文件路径或 Keychain）打包 .p12。
+    static func exportCAPKCS12(certURL: URL,
+                               keyURL: URL? = nil,
+                               password: String) -> Result<Data, Error> {
+        guard let certPEM = try? Data(contentsOf: certURL), !certPEM.isEmpty else {
+            return .failure(NSError(
+                domain: MITMTLSErrorDomain, code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "尚未生成 MITM CA 证书"]))
+        }
+        let keyPEM: Data
+        if let keyURL, let fileKey = try? Data(contentsOf: keyURL), !fileKey.isEmpty {
+            keyPEM = fileKey
+        } else {
+            let account = MITMRuntimeCAKeychain.account(forCertificate: certURL)
+            switch MITMRuntimeCAKeychain.load(account: account) {
+            case .success(let data?): keyPEM = data
+            case .success(nil):
+                return .failure(NSError(
+                    domain: MITMTLSErrorDomain, code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "未在 Keychain 找到 CA 私钥"]))
+            case .failure(let error):
+                return .failure(error)
+            }
+        }
+        var error: NSError?
+        guard let p12 = MITMTLSExportPKCS12(certPEM, keyPEM, password, "Flame MITM CA", &error) else {
+            return .failure(error ?? NSError(
+                domain: MITMTLSErrorDomain, code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "生成 .p12 失败"]))
+        }
+        return .success(p12)
     }
 
     // MARK: - CA 加载

@@ -199,10 +199,19 @@ final class MergedTunnel: @unchecked Sendable {
         var mitmPayload: [String: Any] = [
             "enabled": MITMSettings.isEnabled,
             "hostname": MITMSettings.hostnames,
+            "h2": MITMSettings.isH2Enabled,
+            "auto-quic-block": MITMSettings.isAutoQUICBlockEnabled,
+            "skip-server-cert-verify": MITMSettings.skipServerCertVerify,
         ]
         let upstreamCA = MITMSettings.upstreamCAPath.trimmingCharacters(in: .whitespaces)
         if !upstreamCA.isEmpty {
             mitmPayload["upstream-ca-path"] = upstreamCA
+        }
+        let serverCerts = MITMSettings.serverCertificates
+        if !serverCerts.isEmpty {
+            mitmPayload["server-certs"] = serverCerts.map {
+                ["hostname": $0.hostname, "cert-pem": $0.certPEM, "key-pem": $0.keyPEM]
+            }
         }
         let scriptRequest = MITMSettings.scriptRequestText
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -609,6 +618,31 @@ final class MergedTunnel: @unchecked Sendable {
                 let text = data.flatMap { String(data: $0, encoding: .utf8) }
                 DispatchQueue.main.async { reply(text) }
             }
+        }
+    }
+
+    /// 向 NE 请求导出加密的 MITM CA `.p12` 字节（私钥位于 NE 的 Keychain）。
+    static func exportMITMPKCS12(password: String,
+                                 completion: @escaping (Result<Data, Error>) -> Void) {
+        captureCommand("mitm-export-p12:\(password)") { text in
+            let makeError = { (msg: String) -> Error in
+                NSError(domain: "MITMExport", code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: msg])
+            }
+            guard let text, let data = text.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                completion(.failure(makeError("无法联系隧道扩展，请先连接隧道后再导出 .p12")))
+                return
+            }
+            if let err = obj["error"] as? String, !err.isEmpty {
+                completion(.failure(makeError(err)))
+                return
+            }
+            guard let b64 = obj["p12"] as? String, let p12 = Data(base64Encoded: b64) else {
+                completion(.failure(makeError("返回的 .p12 数据无效")))
+                return
+            }
+            completion(.success(p12))
         }
     }
 

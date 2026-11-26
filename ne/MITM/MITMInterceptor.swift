@@ -52,9 +52,10 @@ enum MITMInterceptor {
         /// 上游拨号。第三个参数是请求级出口覆盖（规则命中的策略），nil = 连接默认。
         let dialUpstream: @Sendable (_ host: String, _ port: UInt16,
                                      _ egressOverride: String?) async throws -> ProxyStream
-        /// 上游 TLS 是否跳过证书校验。**默认必须为 false**；测试自签源站时
-        /// 才开，生产路径不该暴露这个开关。
+        /// 上游 TLS 是否跳过证书校验（默认 false，可在设置中显式开启）。
         let skipUpstreamVerify: Bool
+        /// 是否允许使用 HTTP/2 进行 MITM（默认 true；关闭时强制 HTTP/1.1）。
+        var enableH2: Bool = true
         let log: @Sendable (String) -> Void
     }
 
@@ -103,6 +104,7 @@ enum MITMInterceptor {
         let port = context.port
         let dial = context.dialUpstream
         let skipVerify = context.skipUpstreamVerify
+        let enableH2 = context.enableH2
         let log = context.log
         let upstream: HTTP1Engine.UpstreamFactory = { upstreamHost, upstreamPort,
                                                       egressOverride in
@@ -131,7 +133,7 @@ enum MITMInterceptor {
             }
 
             // 池命中就完全跳过 TCP+TLS：这是连续请求不再重握手的关键。
-            if let hit = await H2UpstreamPool.shared.checkoutIfPresent(poolKey) {
+            if enableH2, let hit = await H2UpstreamPool.shared.checkoutIfPresent(poolKey) {
                 log("上游 \(upstreamHost):\(upstreamPort) 复用 h2 连接")
                 return makeShim(hit.client, hit.release)
             }
@@ -141,8 +143,8 @@ enum MITMInterceptor {
             options.serverName = upstreamHost
             options.skipVerify = skipVerify
             options.rootCADER = context.upstreamRootCA
-            // 先问服务端要 h2；不支持 h2 的站会回落到 http/1.1，行为不变。
-            options.alpn = ["h2", "http/1.1"]
+            // 开启 h2 时先问服务端要 h2；关闭 h2 时强制 http/1.1。
+            options.alpn = enableH2 ? ["h2", "http/1.1"] : ["http/1.1"]
             let tls = try await withCheckedThrowingContinuation {
                 (continuation: CheckedContinuation<BoringTLSStream, Error>) in
                 BoringTLSStream.connect(base: base, options: options,

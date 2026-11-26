@@ -38,6 +38,7 @@ extension PacketDispatcher {
             let rules = self.ruleEngine
             let defaultOut = self.defaultOutbound
             let directEngine = self.directEngine
+            let quicBlock = self.quicBlockPredicate
             self.lock.unlock()
             // 同引擎批量投递：一次 readPackets 回调里的包按引擎攒起来，
             // 回调结束前每个引擎投一次，把逐包跨语言调用摊薄。只有 L3 透传
@@ -329,21 +330,24 @@ extension PacketDispatcher {
                         rule: ruleSource)
                 }
 
-                // 代理域的 QUIC（UDP 443）直接回 ICMP unreachable。
-                //
-                // 浏览器拿到 A/AAAA + alt-svc 后会先试 HTTP/3；QUIC 走 UDP，
-                // 经代理的 UDP 转发一旦慢/不可用，页面就要等 QUIC 超时才
-                // 回退 TCP，表现就是预览图、元素卡几秒。Surge 默认 block
-                // QUIC，让客户端立刻走 TCP。这里对 stream 出口做同样的事；
-                // DIRECT 的 QUIC 不受影响。
-                if case .stream = outbound,
-                   hdr.proto == 17,
-                   hdr.dstPort == 443 {
-                    if let reply = RejectResponder.response(for: outgoing) {
-                        self.writeToFlow(reply)
+                // QUIC 阻断：代理域的 UDP 443 始终回 ICMP unreachable；若开启 MITM
+                // 自动屏蔽 QUIC，命中 MITM 主机名列表的 UDP 443/目标端口（含 DIRECT）
+                // 也同样阻断，迫使客户端回退 HTTP/2 或 HTTP/1.1 以被 MITM 解密。
+                if hdr.proto == 17, let dp = hdr.dstPort {
+                    if case .stream = outbound, dp == 443 {
+                        if let reply = RejectResponder.response(for: outgoing) {
+                            self.writeToFlow(reply)
+                        }
+                        Diag.log("quic", "阻断代理域 QUIC \(IPPrefix.string(dst)):443")
+                        continue
                     }
-                    Diag.log("quic", "阻断代理域 QUIC \(IPPrefix.string(dst)):443")
-                    continue
+                    if let host = domain, let quicBlock, quicBlock(host, dp) {
+                        if let reply = RejectResponder.response(for: outgoing) {
+                            self.writeToFlow(reply)
+                        }
+                        Diag.log("quic", "阻断 MITM 命中域 QUIC \(host):\(dp)")
+                        continue
+                    }
                 }
 
                 // DIRECT / REJECT 不走引擎：它们直接决定这个包的归宿。

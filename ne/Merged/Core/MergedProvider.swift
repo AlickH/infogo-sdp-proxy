@@ -471,6 +471,28 @@ final class MergedProvider: NEPacketTunnelProvider {
                 completionHandler?(Self.jsonReply(["file": pcapSink.currentFile ?? ""]))
                 return
             default:
+                if text.hasPrefix("mitm-export-p12:") {
+                    let password = String(text.dropFirst("mitm-export-p12:".count))
+                    let result: Result<Data, Error>
+                    if let runtime = mitmRuntime, runtime.caCertificatePath != nil {
+                        result = runtime.exportPKCS12(password: password)
+                    } else if let certURL = SharedStore.dataDirectory?
+                        .appendingPathComponent("mitm", isDirectory: true)
+                        .appendingPathComponent("ca-cert.pem") {
+                        result = MITMRuntime.exportCAPKCS12(certURL: certURL, password: password)
+                    } else {
+                        result = .failure(NSError(
+                            domain: MITMTLSErrorDomain, code: 1,
+                            userInfo: [NSLocalizedDescriptionKey: "尚未生成 MITM CA 证书"]))
+                    }
+                    switch result {
+                    case .success(let p12):
+                        completionHandler?(Self.jsonReply(["p12": p12.base64EncodedString()]))
+                    case .failure(let error):
+                        completionHandler?(Self.jsonReply(["error": error.localizedDescription]))
+                    }
+                    return
+                }
                 break
             }
         }

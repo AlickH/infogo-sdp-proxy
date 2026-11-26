@@ -52,6 +52,8 @@ final class PacketDispatcher {
     /// MITM 解密名单判定。DNS 代理可能在它之前创建，所以这里先存一份，
     /// startDNS 建好代理后立即下发。
     var echStripPredicate: ((String) -> Bool)?
+    /// MITM 命中域 QUIC 自动屏蔽判定（含直连流量），迫使客户端回退 HTTP/2 或 HTTP/1.1。
+    var quicBlockPredicate: ((String, UInt16) -> Bool)?
     /// 域名分流 DNS；同样可能在 DNS 代理创建前就下发。
     var dnsPolicy: DNSPolicy?
     /// fallback 上游与污染过滤；同样可能在 DNS 代理创建前下发。
@@ -764,6 +766,14 @@ final class PacketDispatcher {
         let proxy = dnsProxy
         lock.unlock()
         proxy?.setECHStripPredicate(predicate)
+    }
+
+    /// 由 MergedProvider 在 MITM 运行时创建/热更新后下发：命中解密名单且开启
+    /// 自动屏蔽 QUIC 时阻断 UDP QUIC，迫使客户端回退 TCP 以接受 MITM。
+    func setQUICBlockPredicate(_ predicate: ((String, UInt16) -> Bool)?) {
+        lock.lock()
+        quicBlockPredicate = predicate
+        lock.unlock()
     }
 
     /// 给一个引擎安装统一的出向 handler：地址还原 → fake NAT → 写回 flow。

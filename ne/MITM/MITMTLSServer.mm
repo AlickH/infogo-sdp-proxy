@@ -6,6 +6,7 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/pkcs12.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -329,10 +330,40 @@ NSDictionary * _Nullable MITMTLSGenerateCA(NSError **error) {
 
 // MARK: - 服务端上下文
 
+/// 通配符主机名匹配（不区分大小写，支持 * 与 ?；*.example.com 匹配子域但不匹配裸域）。
+static bool MITMHostPatternMatches(const std::string &pattern, const std::string &host) {
+    size_t p = 0, h = 0;
+    size_t starIdx = std::string::npos;
+    size_t matchIdx = 0;
+    while (h < host.size()) {
+        if (p < pattern.size() && (pattern[p] == '?' || pattern[p] == host[h])) {
+            ++p; ++h;
+        } else if (p < pattern.size() && pattern[p] == '*') {
+            starIdx = p++;
+            matchIdx = h;
+        } else if (starIdx != std::string::npos) {
+            p = starIdx + 1;
+            h = ++matchIdx;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern.size() && pattern[p] == '*') { ++p; }
+    return p == pattern.size();
+}
+
+struct MITMCustomCert {
+    std::string pattern;
+    X509 *cert = nullptr;
+    std::vector<X509 *> chain;
+    EVP_PKEY *key = nullptr;
+};
+
 struct MITMServer {
     SSL_CTX *ctx = nullptr;
     X509 *caCert = nullptr;
     EVP_PKEY *caKey = nullptr;
+    bool enableH2 = true;
 
     /// 叶子私钥全局只有一把，证书按域名缓存。
     ///
@@ -342,6 +373,8 @@ struct MITMServer {
     EVP_PKEY *leafKey = nullptr;
     /// 预计算 CA 的 AuthorityKeyIdentifier DER，避免每次签叶子证书重算 SHA-1。
     std::vector<unsigned char> caAKIDER;
+    /// 自定义服务器证书表（仅在初始化阶段写入，握手时只读，按注册顺序首条命中）。
+    std::vector<MITMCustomCert> customCerts;
 
     static constexpr size_t kMaxLeafCacheEntries = 2048;
     std::mutex lock;
@@ -349,6 +382,12 @@ struct MITMServer {
     std::deque<std::string> leafOrder;
 
     ~MITMServer() {
+        for (auto &c : customCerts) {
+            if (c.cert) { X509_free(c.cert); }
+            for (X509 *extra : c.chain) { X509_free(extra); }
+            if (c.key) { EVP_PKEY_free(c.key); }
+        }
+        customCerts.clear();
         for (auto &entry : leafCache) { X509_free(entry.second); }
         leafCache.clear();
         leafOrder.clear();
@@ -449,6 +488,21 @@ static int MITMServerNameCallback(SSL *ssl, int *alert, void *arg) {
     for (auto &c : host) { c = (char)tolower((unsigned char)c); }
     if (host.size() > 253) { return SSL_TLSEXT_ERR_ALERT_FATAL; }
 
+    // 优先匹配用户配置的自定义服务器证书（按配置顺序使用第一条匹配项）。
+    for (const auto &custom : server->customCerts) {
+        if (!MITMHostPatternMatches(custom.pattern, host)) { continue; }
+        if (SSL_use_certificate(ssl, custom.cert) != 1 ||
+            SSL_use_PrivateKey(ssl, custom.key) != 1) {
+            NSLog(@"MITM: 安装 %s 的自定义证书失败：%@", host.c_str(), MITMLastSSLError());
+            return SSL_TLSEXT_ERR_ALERT_FATAL;
+        }
+        SSL_clear_chain_certs(ssl);
+        for (X509 *extra : custom.chain) {
+            SSL_add1_chain_cert(ssl, extra);
+        }
+        return SSL_TLSEXT_ERR_OK;
+    }
+
     X509 *cert = server->leafRetained(host);
     if (cert == nullptr) { return SSL_TLSEXT_ERR_ALERT_FATAL; }
     int ok = (SSL_use_certificate(ssl, cert) == 1 && SSL_use_PrivateKey(ssl, server->leafKey) == 1);
@@ -460,28 +514,34 @@ static int MITMServerNameCallback(SSL *ssl, int *alert, void *arg) {
     return SSL_TLSEXT_ERR_OK;
 }
 
-/// 用 CSSL 的 ALPN 选择回调决定协议。
+/// 用 BoringSSL 的 ALPN 选择回调决定协议。
 ///
-/// 支持 `h2` 与 `http/1.1`：`SSL_select_next_proto` 会按**客户端偏好顺序**
-/// 在我们支持的列表里选，浏览器把 h2 排在前面，所以 h2 客户端会拿到 h2。
+/// 开启 h2 时支持 `h2` 与 `http/1.1`；关闭 h2 时仅接受 `http/1.1`。
 /// 两者都不支持时握手失败，让上层回落成透传——不假装能处理。
 static int MITMALPNCallback(SSL *ssl, const unsigned char **out,
                             unsigned char *outLen,
                             const unsigned char *in, unsigned int inLen,
                             void *arg) {
     (void)ssl;
-    (void)arg;
+    auto *server = static_cast<MITMServer *>(arg);
+    const bool allowH2 = (server == nullptr) ? true : server->enableH2;
     // ALPN/NPN 的列表是「长度前缀」的线格式，不是裸字符串。
-    static const unsigned char kSupportedWire[] = {
+    static const unsigned char kSupportedH2Wire[] = {
         2, 'h', '2',
         8, 'h', 't', 't', 'p', '/', '1', '.', '1',
     };
+    static const unsigned char kSupportedH1Wire[] = {
+        8, 'h', 't', 't', 'p', '/', '1', '.', '1',
+    };
+    const unsigned char *wire = allowH2 ? kSupportedH2Wire : kSupportedH1Wire;
+    unsigned int wireLen = allowH2 ? (unsigned int)sizeof(kSupportedH2Wire)
+                                   : (unsigned int)sizeof(kSupportedH1Wire);
     const unsigned char *selected = nullptr;
     unsigned char selectedLen = 0;
     // peer = 客户端提供的列表，supported = 我们支持的列表。
     if (SSL_select_next_proto((unsigned char **)&selected, &selectedLen,
                               in, inLen,
-                              kSupportedWire, (unsigned int)sizeof(kSupportedWire)) != OPENSSL_NPN_NEGOTIATED) {
+                              wire, wireLen) != OPENSSL_NPN_NEGOTIATED) {
         return SSL_TLSEXT_ERR_ALERT_FATAL;
     }
     *out = selected;
@@ -544,8 +604,137 @@ void * MITMTLSCreateServer(NSData *caCertDER, NSData *caKeyDER, NSError **error)
 
     SSL_CTX_set_tlsext_servername_callback(ctx, MITMServerNameCallback);
     SSL_CTX_set_tlsext_servername_arg(ctx, server);
-    SSL_CTX_set_alpn_select_cb(ctx, MITMALPNCallback, nullptr);
+    SSL_CTX_set_alpn_select_cb(ctx, MITMALPNCallback, server);
     return server;
+}
+
+void MITMTLSSetEnableH2(void *raw, BOOL enable) {
+    if (raw == nullptr) { return; }
+    static_cast<MITMServer *>(raw)->enableH2 = (enable == YES);
+}
+
+BOOL MITMTLSAddCustomCertificatePEM(void *raw,
+                                    NSString *hostPattern,
+                                    NSData *certPEM,
+                                    NSData *keyPEM,
+                                    NSError **error) {
+    auto *server = static_cast<MITMServer *>(raw);
+    if (server == nullptr || hostPattern.length == 0 || certPEM.length == 0 || keyPEM.length == 0) {
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"自定义证书参数无效"); }
+        return NO;
+    }
+    BIO *certBIO = BIO_new_mem_buf(certPEM.bytes, (int)certPEM.length);
+    BIO *keyBIO = BIO_new_mem_buf(keyPEM.bytes, (int)keyPEM.length);
+    if (certBIO == nullptr || keyBIO == nullptr) {
+        if (certBIO) { BIO_free(certBIO); }
+        if (keyBIO) { BIO_free(keyBIO); }
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"BIO 创建失败"); }
+        return NO;
+    }
+    X509 *leaf = PEM_read_bio_X509(certBIO, nullptr, nullptr, nullptr);
+    std::vector<X509 *> chain;
+    if (leaf != nullptr) {
+        while (X509 *extra = PEM_read_bio_X509(certBIO, nullptr, nullptr, nullptr)) {
+            chain.push_back(extra);
+        }
+        ERR_clear_error();
+    }
+    EVP_PKEY *key = PEM_read_bio_PrivateKey(keyBIO, nullptr, nullptr, nullptr);
+    BIO_free(certBIO);
+    BIO_free(keyBIO);
+    if (leaf == nullptr || key == nullptr) {
+        if (leaf) { X509_free(leaf); }
+        for (X509 *extra : chain) { X509_free(extra); }
+        if (key) { EVP_PKEY_free(key); }
+        if (error) {
+            *error = MITMError(MITMTLSErrorCertificate,
+                               [NSString stringWithFormat:@"自定义证书或私钥 PEM 解析失败：%@", MITMLastSSLError()]);
+        }
+        return NO;
+    }
+    if (X509_check_private_key(leaf, key) != 1) {
+        X509_free(leaf);
+        for (X509 *extra : chain) { X509_free(extra); }
+        EVP_PKEY_free(key);
+        if (error) {
+            *error = MITMError(MITMTLSErrorCertificate, @"自定义服务器证书与私钥不匹配");
+        }
+        return NO;
+    }
+    std::string pattern(hostPattern.UTF8String ?: "");
+    for (auto &c : pattern) { c = (char)tolower((unsigned char)c); }
+    MITMCustomCert entry;
+    entry.pattern = std::move(pattern);
+    entry.cert = leaf;
+    entry.chain = std::move(chain);
+    entry.key = key;
+    server->customCerts.push_back(std::move(entry));
+    return YES;
+}
+
+NSData * MITMTLSExportPKCS12(NSData *certPEM,
+                             NSData *keyPEM,
+                             NSString *password,
+                             NSString * _Nullable friendlyName,
+                             NSError **error) {
+    if (certPEM.length == 0 || keyPEM.length == 0) {
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"CA 证书或私钥为空"); }
+        return nil;
+    }
+    BIO *certBIO = BIO_new_mem_buf(certPEM.bytes, (int)certPEM.length);
+    BIO *keyBIO = BIO_new_mem_buf(keyPEM.bytes, (int)keyPEM.length);
+    if (certBIO == nullptr || keyBIO == nullptr) {
+        if (certBIO) { BIO_free(certBIO); }
+        if (keyBIO) { BIO_free(keyBIO); }
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"BIO 创建失败"); }
+        return nil;
+    }
+    X509 *cert = PEM_read_bio_X509(certBIO, nullptr, nullptr, nullptr);
+    EVP_PKEY *key = PEM_read_bio_PrivateKey(keyBIO, nullptr, nullptr, nullptr);
+    BIO_free(certBIO);
+    BIO_free(keyBIO);
+    if (cert == nullptr || key == nullptr) {
+        if (cert) { X509_free(cert); }
+        if (key) { EVP_PKEY_free(key); }
+        if (error) {
+            *error = MITMError(MITMTLSErrorCertificate,
+                               [NSString stringWithFormat:@"CA PEM 解析失败：%@", MITMLastSSLError()]);
+        }
+        return nil;
+    }
+    const char *pass = password.UTF8String ?: "";
+    const char *name = friendlyName.UTF8String ?: "Flame MITM CA";
+    PKCS12 *p12 = PKCS12_create(pass, name, key, cert, nullptr, 0, 0, 0, 0, 0);
+    X509_free(cert);
+    EVP_PKEY_free(key);
+    if (p12 == nullptr) {
+        if (error) {
+            *error = MITMError(MITMTLSErrorCertificate,
+                               [NSString stringWithFormat:@"生成 PKCS#12 失败：%@", MITMLastSSLError()]);
+        }
+        return nil;
+    }
+    BIO *outBIO = BIO_new(BIO_s_mem());
+    if (outBIO == nullptr) {
+        PKCS12_free(p12);
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"输出 BIO 创建失败"); }
+        return nil;
+    }
+    NSData *result = nil;
+    if (i2d_PKCS12_bio(outBIO, p12) == 1) {
+        char *ptr = nullptr;
+        long size = BIO_get_mem_data(outBIO, &ptr);
+        if (size > 0 && ptr != nullptr) {
+            result = [NSData dataWithBytes:ptr length:(NSUInteger)size];
+        }
+    }
+    BIO_free(outBIO);
+    PKCS12_free(p12);
+    if (result == nil && error) {
+        *error = MITMError(MITMTLSErrorCertificate,
+                           [NSString stringWithFormat:@"序列化 PKCS#12 失败：%@", MITMLastSSLError()]);
+    }
+    return result;
 }
 
 NSData * MITMTLSCertificateDERFromPEM(NSData *pem, NSError **error) {

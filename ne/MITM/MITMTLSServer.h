@@ -44,6 +44,24 @@ FOUNDATION_EXPORT void * _Nullable MITMTLSCreateServerFromPEM(NSData *caCertPEM,
 FOUNDATION_EXPORT NSData * _Nullable MITMTLSCertificateDERFromPEM(NSData *pem,
                                                                   NSError **error);
 
+/// 将 PEM 证书与私钥打包为 PKCS#12（.p12）字节，供用户导出到其它设备。
+FOUNDATION_EXPORT NSData * _Nullable MITMTLSExportPKCS12(NSData *certPEM,
+                                                         NSData *keyPEM,
+                                                         NSString *password,
+                                                         NSString * _Nullable friendlyName,
+                                                         NSError **error);
+
+/// 控制服务端 ALPN 是否允许协商 HTTP/2（h2）。默认 YES。
+FOUNDATION_EXPORT void MITMTLSSetEnableH2(void *server, BOOL enable);
+
+/// 为匹配的主机名模式注册自定义服务器证书（支持精确域名、*.example.com、* 通配）。
+/// 握手时按注册顺序使用第一条匹配项，替代 CA 动态签发。
+FOUNDATION_EXPORT BOOL MITMTLSAddCustomCertificatePEM(void *server,
+                                                      NSString *hostPattern,
+                                                      NSData *certPEM,
+                                                      NSData *keyPEM,
+                                                      NSError **error);
+
 FOUNDATION_EXPORT void MITMTLSFreeServer(void *server);
 
 /// 握手/读写进度。非阻塞接口用它告诉调用方接下来等哪一侧。
