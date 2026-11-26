@@ -287,14 +287,15 @@ struct TUICDefragTable {
 
     /// 喂入一条完整 TUIC v5 Packet（0x05 0x02 ...），若已凑齐则返回 (assocID, payload, address)。
     mutating func ingest(_ data: Data, now: Date = Date()) -> (assoc: UInt16, payload: Data, address: String)? {
-        if data == Data([0x05, 0x04]) { return nil }
-        guard data.count >= 10, data[0] == 0x05, data[1] == 0x02 else { return nil }
+        let b = data.startIndex
+        if data.count == 2 && data[b] == 0x05 && data[b + 1] == 0x04 { return nil }
+        guard data.count >= 10, data[b] == 0x05, data[b + 1] == 0x02 else { return nil }
         var offset = 2
-        let assoc = UInt16(data[offset]) << 8 | UInt16(data[offset + 1]); offset += 2
-        let pkt = UInt16(data[offset]) << 8 | UInt16(data[offset + 1]); offset += 2
-        let total = data[offset]; offset += 1
-        let frag = data[offset]; offset += 1
-        let size = UInt16(data[offset]) << 8 | UInt16(data[offset + 1]); offset += 2
+        let assoc = UInt16(data[b + 2]) << 8 | UInt16(data[b + 3]); offset += 2
+        let pkt = UInt16(data[b + 4]) << 8 | UInt16(data[b + 5]); offset += 2
+        let total = data[b + 6]; offset += 1
+        let frag = data[b + 7]; offset += 1
+        let size = UInt16(data[b + 8]) << 8 | UInt16(data[b + 9]); offset += 2
         guard total > 0, frag < total else { return nil }
 
         let decodedAddress: String?
@@ -303,23 +304,24 @@ struct TUICDefragTable {
             decodedAddress = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
         } else {
             // 非首片：只写一个 AtypNone(255)
-            guard offset < data.count, data[offset] == 255 else { return nil }
+            guard offset < data.count, data[b + offset] == 255 else { return nil }
             offset += 1
             decodedAddress = nil
         }
         guard offset + Int(size) <= data.count else { return nil }
-        let payload = data.subdata(in: offset..<(offset + Int(size)))
+        let payload = Data(data[(b + offset)..<(b + offset + Int(size))])
         if total == 1 {
             guard let address = decodedAddress else { return nil }
             return (assoc, payload, address)
         }
 
-        prune(now: now)
         let key = UInt32(assoc) << 16 | UInt32(pkt)
         var entry: TUICDefragEntry
-        if let existing = entries[key], existing.total == total {
+        if let existing = entries[key], existing.total == total,
+           now.timeIntervalSince(existing.createdAt) <= Self.ttl {
             entry = existing
         } else {
+            if !entries.isEmpty { prune(now: now) }
             if entries.count >= Self.maxEntries,
                let oldest = entries.min(by: { $0.value.createdAt < $1.value.createdAt })?.key {
                 entries.removeValue(forKey: oldest)
@@ -332,13 +334,17 @@ struct TUICDefragTable {
         entry.parts[frag] = payload
 
         if entry.parts.count >= Int(total), let finalAddr = entry.address {
-            var joined = Data()
+            var totalLen = 0
             for i in 0..<total {
                 guard let part = entry.parts[i] else {
                     entries[key] = entry
                     return nil
                 }
-                joined.append(part)
+                totalLen += part.count
+            }
+            var joined = Data(capacity: totalLen)
+            for i in 0..<total {
+                joined.append(entry.parts[i]!)
             }
             entries.removeValue(forKey: key)
             return (assoc, joined, finalAddr)
@@ -470,12 +476,15 @@ actor TUICSwiftCore: TUICCoreHandle {
                 throw DialerError.transport("tuic UDP 载荷过大")
             }
             let pktID = UInt16.random(in: .min ... .max)
-            var packet = Data([0x05, 0x02])
-            packet.append(contentsOf: [UInt8(assocID >> 8), UInt8(assocID & 0xff)])
-            packet.append(contentsOf: [UInt8(pktID >> 8), UInt8(pktID & 0xff)])
-            packet.append(1) // total
-            packet.append(0) // frag
-            packet.append(contentsOf: [UInt8(payload.count >> 8), UInt8(payload.count & 0xff)])
+            var packet = Data(capacity: 10 + address.count + payload.count)
+            var hdr: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+                0x05, 0x02,
+                UInt8(assocID >> 8), UInt8(assocID & 0xff),
+                UInt8(pktID >> 8), UInt8(pktID & 0xff),
+                1, 0,
+                UInt8((payload.count >> 8) & 0xff), UInt8(payload.count & 0xff)
+            )
+            withUnsafeBytes(of: &hdr) { packet.append(contentsOf: $0) }
             packet.append(address)
             packet.append(payload)
             let stream = conn.openUnidirectionalStream()
@@ -504,17 +513,23 @@ actor TUICSwiftCore: TUICCoreHandle {
         for i in 0..<total {
             let start = i * maxPayload
             let end = min(payload.count, start + maxPayload)
-            let chunk = payload.subdata(in: start..<end)
-            var packet = Data([0x05, 0x02])
-            packet.append(contentsOf: [UInt8(assocID >> 8), UInt8(assocID & 0xff)])
-            packet.append(contentsOf: [UInt8(pktID >> 8), UInt8(pktID & 0xff)])
-            packet.append(UInt8(total))
-            packet.append(UInt8(i))
-            packet.append(contentsOf: [UInt8(chunk.count >> 8), UInt8(chunk.count & 0xff)])
+            let chunkLen = end - start
+            var packet = Data(capacity: 10 + (i == 0 ? address.count : 1) + chunkLen)
+            var hdr: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+                0x05, 0x02,
+                UInt8(assocID >> 8), UInt8(assocID & 0xff),
+                UInt8(pktID >> 8), UInt8(pktID & 0xff),
+                UInt8(total), UInt8(i),
+                UInt8((chunkLen >> 8) & 0xff), UInt8(chunkLen & 0xff)
+            )
+            withUnsafeBytes(of: &hdr) { packet.append(contentsOf: $0) }
             // TUIC v5：只有首片携带地址，后续片写 AtypNone=255。
             // 地址重复写在后续片会被服务端当成 payload/解析失败。
             if i == 0 { packet.append(address) } else { packet.append(255) }
-            packet.append(chunk)
+            if chunkLen > 0 {
+                let s = payload.startIndex + start
+                packet.append(payload[s..<(s + chunkLen)])
+            }
             guard packet.count <= usableDatagram else {
                 throw DialerError.transport("tuic UDP 分片过大")
             }
@@ -881,17 +896,23 @@ actor TUICNetworkCore: TUICCoreHandle {
         for i in 0..<total {
             let start = i * maxPayload
             let end = min(payload.count, start + maxPayload)
-            let chunk = payload.subdata(in: start..<end)
-            var packet = Data([0x05, 0x02])
-            packet.append(contentsOf: [UInt8(assocID >> 8), UInt8(assocID & 0xff)])
-            packet.append(contentsOf: [UInt8(pktID >> 8), UInt8(pktID & 0xff)])
-            packet.append(UInt8(total))
-            packet.append(UInt8(i))
-            packet.append(contentsOf: [UInt8(chunk.count >> 8), UInt8(chunk.count & 0xff)])
+            let chunkLen = end - start
+            var packet = Data(capacity: 10 + (i == 0 ? address.count : 1) + chunkLen)
+            var hdr: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+                0x05, 0x02,
+                UInt8(assocID >> 8), UInt8(assocID & 0xff),
+                UInt8(pktID >> 8), UInt8(pktID & 0xff),
+                UInt8(total), UInt8(i),
+                UInt8((chunkLen >> 8) & 0xff), UInt8(chunkLen & 0xff)
+            )
+            withUnsafeBytes(of: &hdr) { packet.append(contentsOf: $0) }
             // TUIC v5：只有首片携带地址，后续片写 AtypNone=255。
             // 地址重复写在后续片会被服务端当成 payload/解析失败。
             if i == 0 { packet.append(address) } else { packet.append(255) }
-            packet.append(chunk)
+            if chunkLen > 0 {
+                let s = payload.startIndex + start
+                packet.append(payload[s..<(s + chunkLen)])
+            }
             guard packet.count <= usableDatagram else {
                 throw DialerError.transport("tuic UDP 分片过大")
             }
@@ -1058,6 +1079,7 @@ final class TUICUDPFlow: UDPFlowTransport, @unchecked Sendable {
     private weak var backend: (any TUICUDPBackend)?
     private let lock = NSCondition()
     private var queue: [(payload: Data, address: String)] = []
+    private var queueHead = 0
     private var closed = false
 
     init(backend: any TUICUDPBackend, assocID: UInt16) {
@@ -1089,9 +1111,19 @@ final class TUICUDPFlow: UDPFlowTransport, @unchecked Sendable {
     func receive() -> (payload: Data, address: String)? {
         lock.lock()
         defer { lock.unlock() }
-        while queue.isEmpty && !closed { lock.wait() }
-        if queue.isEmpty { return nil }
-        return queue.removeFirst()
+        while queueHead >= queue.count && !closed { lock.wait() }
+        guard queueHead < queue.count else { return nil }
+        let item = queue[queueHead]
+        queue[queueHead] = (Data(), "")
+        queueHead += 1
+        if queueHead == queue.count {
+            queue.removeAll(keepingCapacity: true)
+            queueHead = 0
+        } else if queueHead >= 64 && queueHead * 2 >= queue.count {
+            queue.removeFirst(queueHead)
+            queueHead = 0
+        }
+        return item
     }
 
     func close() {
@@ -1114,8 +1146,18 @@ final class TUICUDPFlow: UDPFlowTransport, @unchecked Sendable {
 
     func deliver(_ payload: Data, address: String) {
         lock.lock()
-        queue.append((payload, address))
-        lock.broadcast()
+        if !closed {
+            if queue.count - queueHead >= 1024 {
+                queue[queueHead] = (Data(), "")
+                queueHead += 1
+                if queueHead >= 64 && queueHead * 2 >= queue.count {
+                    queue.removeFirst(queueHead)
+                    queueHead = 0
+                }
+            }
+            queue.append((payload, address))
+            lock.signal()
+        }
         lock.unlock()
     }
 
@@ -1239,45 +1281,50 @@ private enum TUICUOT {
         return out
     }
 
-    static func decodePacket(_ data: inout Data) -> (payload: Data, address: String)? {
-        let bytes = [UInt8](data)
-        var offset = 0
-        guard offset < bytes.count else { return nil }
-        let family = bytes[offset]; offset += 1
+    /// 零拷贝游标解码：直接从 Data[offset...] 读取，消除每包 [UInt8](data) 与尾部重建。
+    static func decodePacket(_ data: Data, offset: inout Int) -> (payload: Data, address: String)? {
+        let total = data.count
+        guard offset < total else { return nil }
+        let base = data.startIndex
+        var cursor = offset
+        let family = data[base + cursor]; cursor += 1
         let host: String
         switch family {
         case 0x00:
-            guard offset + 4 <= bytes.count else { return nil }
-            host = "\(bytes[offset]).\(bytes[offset+1]).\(bytes[offset+2]).\(bytes[offset+3])"
-            offset += 4
+            guard cursor + 4 <= total else { return nil }
+            let i = base + cursor
+            host = "\(data[i]).\(data[i + 1]).\(data[i + 2]).\(data[i + 3])"
+            cursor += 4
         case 0x01:
-            guard offset + 16 <= bytes.count else { return nil }
+            guard cursor + 16 <= total else { return nil }
             var addr = in6_addr()
-            withUnsafeMutableBytes(of: &addr) { dst in
-                for i in 0..<16 { dst[i] = bytes[offset+i] }
+            let cur = cursor
+            data.withUnsafeBytes { raw in
+                guard let src = raw.baseAddress else { return }
+                _ = withUnsafeMutableBytes(of: &addr) { dst in
+                    memcpy(dst.baseAddress!, src.advanced(by: cur), 16)
+                }
             }
             var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
             inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN))
             host = String(cString: buf)
-            offset += 16
+            cursor += 16
         case 0x02:
-            guard offset < bytes.count else { return nil }
-            let length = Int(bytes[offset]); offset += 1
-            guard offset + length <= bytes.count else { return nil }
-            host = String(decoding: bytes[offset..<(offset + length)], as: UTF8.self)
-            offset += length
+            guard cursor < total else { return nil }
+            let length = Int(data[base + cursor]); cursor += 1
+            guard cursor + length <= total else { return nil }
+            host = String(decoding: data[(base + cursor)..<(base + cursor + length)], as: UTF8.self)
+            cursor += length
         default:
             return nil
         }
-        guard offset + 2 <= bytes.count else { return nil }
-        let port = UInt16(bytes[offset]) << 8 | UInt16(bytes[offset+1])
-        offset += 2
-        guard offset + 2 <= bytes.count else { return nil }
-        let length = Int(bytes[offset]) << 8 | Int(bytes[offset+1])
-        offset += 2
-        guard offset + length <= bytes.count else { return nil }
-        let payload = Data(bytes[offset..<(offset+length)])
-        data = Data(bytes[(offset+length)...])
+        guard cursor + 4 <= total else { return nil }
+        let port = UInt16(data[base + cursor]) << 8 | UInt16(data[base + cursor + 1])
+        let length = Int(data[base + cursor + 2]) << 8 | Int(data[base + cursor + 3])
+        cursor += 4
+        guard cursor + length <= total else { return nil }
+        let payload = Data(data[(base + cursor)..<(base + cursor + length)])
+        offset = cursor + length
         let address = host.contains(":") && !host.hasPrefix("[")
             ? "[\(host)]:\(port)" : "\(host):\(port)"
         return (payload, address)
@@ -1292,7 +1339,9 @@ private final class TUICUOTTransport: UDPFlowTransport, @unchecked Sendable {
     private let lock = NSLock()
     private let semaphore = DispatchSemaphore(value: 0)
     private var replies: [(Data, String)] = []
+    private var repliesHead = 0
     private var buffer = Data()
+    private var bufferOffset = 0
     private var requestSent = false
     private var closed = false
     private var reading = false
@@ -1312,7 +1361,7 @@ private final class TUICUOTTransport: UDPFlowTransport, @unchecked Sendable {
         }
         guard let address = TUICUOT.encodePacketAddress(host: host, port: port)
         else { return DialerError.badConfig("tuic UOT 目标地址过长") }
-        var frame = Data()
+        var initialHeader: [UInt8]?
         lock.lock()
         if closed { lock.unlock(); return DialerError.transport("tuic UOT 已关闭") }
         if version >= 2 && !requestSent {
@@ -1322,13 +1371,18 @@ private final class TUICUOTTransport: UDPFlowTransport, @unchecked Sendable {
                 return DialerError.badConfig("tuic UOT 初始目标地址无效")
             }
             requestSent = true
+            initialHeader = initial
+        }
+        lock.unlock()
+        let prefixLen = initialHeader.map { 1 + $0.count } ?? 0
+        var frame = Data(capacity: prefixLen + address.count + 2 + payload.count)
+        if let initial = initialHeader {
             frame.append(0) // isConnect = false，每条 packet 带目标地址
             frame.append(contentsOf: initial)
         }
-        lock.unlock()
         frame.append(address)
-        frame.append(UInt8(payload.count >> 8))
-        frame.append(UInt8(payload.count & 0xff))
+        var lenBytes: (UInt8, UInt8) = (UInt8(payload.count >> 8), UInt8(payload.count & 0xff))
+        withUnsafeBytes(of: &lenBytes) { frame.append(contentsOf: $0) }
         frame.append(payload)
         stream.send(frame) { [weak self] error in
             if error != nil { self?.close() }
@@ -1348,8 +1402,18 @@ private final class TUICUOTTransport: UDPFlowTransport, @unchecked Sendable {
     func receive() -> (payload: Data, address: String)? {
         semaphore.wait()
         lock.lock(); defer { lock.unlock() }
-        guard !replies.isEmpty else { return nil }
-        return replies.removeFirst()
+        guard repliesHead < replies.count else { return nil }
+        let item = replies[repliesHead]
+        replies[repliesHead] = (Data(), "")
+        repliesHead += 1
+        if repliesHead == replies.count {
+            replies.removeAll(keepingCapacity: true)
+            repliesHead = 0
+        } else if repliesHead >= 64 && repliesHead * 2 >= replies.count {
+            replies.removeFirst(repliesHead)
+            repliesHead = 0
+        }
+        return item
     }
 
     func close() {
@@ -1365,16 +1429,34 @@ private final class TUICUOTTransport: UDPFlowTransport, @unchecked Sendable {
         lock.lock()
         if closed { lock.unlock(); return }
         lock.unlock()
-        stream.receive(maximumLength: 65535) { [weak self] data, done, error in
+        stream.receive(maximumLength: 262_144) { [weak self] data, done, error in
             guard let self else { return }
             if let data, !data.isEmpty {
+                var decodedCount = 0
                 self.lock.lock()
-                self.buffer.append(data)
-                while let packet = TUICUOT.decodePacket(&self.buffer) {
+                if self.bufferOffset == self.buffer.count {
+                    self.buffer = data
+                    self.bufferOffset = 0
+                } else {
+                    self.buffer.append(data)
+                }
+                while let packet = TUICUOT.decodePacket(self.buffer, offset: &self.bufferOffset) {
                     self.replies.append((packet.payload, packet.address))
-                    self.semaphore.signal()
+                    decodedCount += 1
+                }
+                if self.bufferOffset == self.buffer.count {
+                    if !self.buffer.isEmpty {
+                        self.buffer = Data()
+                        self.bufferOffset = 0
+                    }
+                } else if self.bufferOffset >= 65_536 && self.bufferOffset * 2 >= self.buffer.count {
+                    self.buffer.removeFirst(self.bufferOffset)
+                    self.bufferOffset = 0
                 }
                 self.lock.unlock()
+                for _ in 0..<decodedCount {
+                    self.semaphore.signal()
+                }
             }
             if error != nil || done {
                 self.close()
@@ -1403,36 +1485,33 @@ enum TUICAddress {
 
     /// 解析 Packet 里的地址：0x00 域名 / 0x01 IPv4 / 0x02 IPv6 + 端口 u16。
     static func decode(_ data: Data, offset: inout Int) -> (String, UInt16)? {
+        let base = data.startIndex
         guard offset < data.count else { return nil }
-        let type = data[offset]; offset += 1
+        let type = data[base + offset]; offset += 1
         var host: String
         switch type {
         case 0x00:
             guard offset < data.count else { return nil }
-            let length = Int(data[offset]); offset += 1
+            let length = Int(data[base + offset]); offset += 1
             guard offset + length <= data.count,
-                  let name = String(data: data[offset..<offset + length], encoding: .utf8) else {
+                  let name = String(data: data[(base + offset)..<(base + offset + length)], encoding: .utf8) else {
                 return nil
             }
             host = name; offset += length
         case 0x01:
             guard offset + 4 <= data.count else { return nil }
-            var addr = in_addr()
-            let bytes = [UInt8](data[offset..<offset + 4])
-            withUnsafeMutableBytes(of: &addr) { raw in
-                bytes.withUnsafeBytes { raw.copyMemory(from: $0) }
-            }
-            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            guard inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else {
-                return nil
-            }
-            host = String(cString: buf); offset += 4
+            let i = base + offset
+            host = "\(data[i]).\(data[i + 1]).\(data[i + 2]).\(data[i + 3])"
+            offset += 4
         case 0x02:
             guard offset + 16 <= data.count else { return nil }
             var addr = in6_addr()
-            let bytes = [UInt8](data[offset..<offset + 16])
-            withUnsafeMutableBytes(of: &addr) { raw in
-                bytes.withUnsafeBytes { raw.copyMemory(from: $0) }
+            let curOffset = offset
+            data.withUnsafeBytes { raw in
+                guard let src = raw.baseAddress else { return }
+                _ = withUnsafeMutableBytes(of: &addr) { dst in
+                    memcpy(dst.baseAddress!, src.advanced(by: curOffset), 16)
+                }
             }
             var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
             guard inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil else {
@@ -1443,7 +1522,7 @@ enum TUICAddress {
             return nil
         }
         guard offset + 2 <= data.count else { return nil }
-        let port = UInt16(data[offset]) << 8 | UInt16(data[offset + 1]); offset += 2
+        let port = UInt16(data[base + offset]) << 8 | UInt16(data[base + offset + 1]); offset += 2
         return (host, port)
     }
 

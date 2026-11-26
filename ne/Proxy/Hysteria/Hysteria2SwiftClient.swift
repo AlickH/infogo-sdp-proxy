@@ -433,10 +433,11 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
               let addrLength = readVarint(data, &offset),
               addrLength <= 2048,
               offset + Int(addrLength) <= data.count else { return }
-        let address = String(data: data[offset..<offset + Int(addrLength)],
-                             encoding: .utf8) ?? ""
+        let addrStart = data.startIndex + offset
+        let addrEnd = addrStart + Int(addrLength)
+        let address = String(decoding: data[addrStart..<addrEnd], as: UTF8.self)
         offset += Int(addrLength)
-        let payload = data.subdata(in: offset..<data.count)
+        let payload = Data(data[addrEnd..<data.endIndex])
         guard let session = sessions[sessionID] else { return }
         session.deliver(packetID: packetID, fragID: fragID, fragCount: fragCount,
                         address: address, payload: payload)
@@ -465,8 +466,10 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
                 return
             }
             let address = Hysteria2SwiftClient.address(host, port)
-            let headerSize = 8 + QUICVarint.length(UInt64(address.utf8.count))
-                + address.utf8.count
+            let addrUTF8 = address.utf8
+            let addrCount = addrUTF8.count
+            let addrLenVarintLen = http3VarintLength(UInt64(addrCount))
+            let headerSize = 8 + addrLenVarintLen + addrCount
             guard headerSize + 1 <= limit else {
                 completion(DialerError.badConfig("UDP 目标地址过长"))
                 return
@@ -478,20 +481,45 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
                 return
             }
             let packetID = UInt16.random(in: 1...UInt16.max)
+
+            @inline(__always)
+            func buildFragment(index: Int, start: Int, end: Int) -> Data {
+                let chunkLen = end - start
+                var message = Data(capacity: headerSize + chunkLen)
+                var hdr: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+                    UInt8((sessionID >> 24) & 0xff),
+                    UInt8((sessionID >> 16) & 0xff),
+                    UInt8((sessionID >> 8) & 0xff),
+                    UInt8(sessionID & 0xff),
+                    UInt8((packetID >> 8) & 0xff),
+                    UInt8(packetID & 0xff),
+                    UInt8(index),
+                    UInt8(fragments)
+                )
+                withUnsafeBytes(of: &hdr) { message.append(contentsOf: $0) }
+                http3AppendVarint(UInt64(addrCount), to: &message)
+                message.append(contentsOf: addrUTF8)
+                if chunkLen > 0 {
+                    let s = payload.startIndex + start
+                    message.append(payload[s..<(s + chunkLen)])
+                }
+                return message
+            }
+
+            // 单片快速路径（绝大多数 UDP 报文）：省略 NSLock / DispatchGroup 与额外队列切换。
+            if fragments == 1 {
+                let message = buildFragment(index: 0, start: 0, end: payload.count)
+                datagrams.send(message, completion: completion)
+                return
+            }
+
             let errorLock = NSLock()
             var firstError: Error?
             let group = DispatchGroup()
             for index in 0..<fragments {
                 let start = index * maxPayload
                 let end = min(payload.count, start + maxPayload)
-                var message = Data()
-                Hysteria2SwiftClient.appendU32(sessionID, to: &message)
-                Hysteria2SwiftClient.appendU16(packetID, to: &message)
-                message.append(UInt8(index))
-                message.append(UInt8(fragments))
-                message.append(contentsOf: QUICVarint.encode(UInt64(address.utf8.count)))
-                message.append(contentsOf: Array(address.utf8))
-                message.append(payload.subdata(in: start..<end))
+                let message = buildFragment(index: index, start: start, end: end)
                 group.enter()
                 datagrams.send(message) { error in
                     if let error {
@@ -584,31 +612,35 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
 
     private func readU8(_ data: Data, _ offset: inout Int) -> UInt8? {
         guard offset < data.count else { return nil }
-        defer { offset += 1 }
-        return data[offset]
+        let v = data[data.startIndex + offset]
+        offset += 1
+        return v
     }
 
     private func readU16(_ data: Data, _ offset: inout Int) -> UInt16? {
         guard offset + 2 <= data.count else { return nil }
-        defer { offset += 2 }
-        return UInt16(data[offset]) << 8 | UInt16(data[offset + 1])
+        let b = data.startIndex + offset
+        offset += 2
+        return UInt16(data[b]) << 8 | UInt16(data[b + 1])
     }
 
     private func readU32(_ data: Data, _ offset: inout Int) -> UInt32? {
         guard offset + 4 <= data.count else { return nil }
-        defer { offset += 4 }
-        return UInt32(data[offset]) << 24 | UInt32(data[offset + 1]) << 16
-            | UInt32(data[offset + 2]) << 8 | UInt32(data[offset + 3])
+        let b = data.startIndex + offset
+        offset += 4
+        return UInt32(data[b]) << 24 | UInt32(data[b + 1]) << 16
+            | UInt32(data[b + 2]) << 8 | UInt32(data[b + 3])
     }
 
     private func readVarint(_ data: Data, _ offset: inout Int) -> UInt64? {
         guard offset < data.count else { return nil }
-        let first = data[offset]
+        let b = data.startIndex + offset
+        let first = data[b]
         let length = 1 << Int(first >> 6)
         guard offset + length <= data.count else { return nil }
         var value = UInt64(first & 0x3f)
         for index in 1..<length {
-            value = value << 8 | UInt64(data[offset + index])
+            value = value << 8 | UInt64(data[b + index])
         }
         offset += length
         return value
@@ -654,6 +686,7 @@ final class Hysteria2SwiftStreamHandle: Hysteria2StreamHandle, @unchecked Sendab
     private var responseParsed = false
     private var responseBuffer = Data()
     private var pendingPayload = Data()
+    private var pendingPayloadOffset = 0
     private var failed = false
     private var failure: Error?
 
@@ -749,7 +782,13 @@ final class Hysteria2SwiftStreamHandle: Hysteria2StreamHandle, @unchecked Sendab
             fail(DialerError.rejected("Hysteria2 服务端拒绝：\(message)"))
             return true
         }
-        pendingPayload = responseBuffer.subdata(in: offset..<responseBuffer.count)
+        if offset < responseBuffer.count {
+            pendingPayload = Data(responseBuffer[(responseBuffer.startIndex + offset)..<responseBuffer.endIndex])
+            pendingPayloadOffset = 0
+        } else {
+            pendingPayload = Data()
+            pendingPayloadOffset = 0
+        }
         responseBuffer = Data()
         Hysteria2SwiftLog.log("stream \(raw.id) TCPResponse 就绪 payload=\(pendingPayload.count)")
         return true
@@ -757,11 +796,26 @@ final class Hysteria2SwiftStreamHandle: Hysteria2StreamHandle, @unchecked Sendab
 
     private func deliverOrRead(maximumLength: Int,
                                completion: @escaping (Data?, Bool, Error?) -> Void) {
-        if !pendingPayload.isEmpty {
-            let take = min(maximumLength, pendingPayload.count)
-            let data = pendingPayload.prefix(take)
-            pendingPayload.removeFirst(take)
-            completion(Data(data), false, nil)
+        let available = pendingPayload.count - pendingPayloadOffset
+        if available > 0 {
+            let take = min(max(1, maximumLength), available)
+            if pendingPayloadOffset == 0 && take == pendingPayload.count {
+                let whole = pendingPayload
+                pendingPayload = Data()
+                completion(whole, false, nil)
+                return
+            }
+            let start = pendingPayload.startIndex + pendingPayloadOffset
+            let chunk = Data(pendingPayload[start..<(start + take)])
+            pendingPayloadOffset += take
+            if pendingPayloadOffset == pendingPayload.count {
+                pendingPayload = Data()
+                pendingPayloadOffset = 0
+            } else if pendingPayloadOffset >= 65536 && pendingPayloadOffset * 2 >= pendingPayload.count {
+                pendingPayload.removeFirst(pendingPayloadOffset)
+                pendingPayloadOffset = 0
+            }
+            completion(chunk, false, nil)
             return
         }
         raw.receive(maximumLength: maximumLength) { data, eof, error in
@@ -834,6 +888,7 @@ final class Hysteria2SwiftUDPSession: Hysteria2UDPHandle, @unchecked Sendable {
     private weak var client: Hysteria2SwiftClient?
     private let lock = NSCondition()
     private var queue: [(payload: Data, address: String)] = []
+    private var queueHead = 0
     private var closed = false
     private var defrag: [UInt16: (count: UInt8, address: String?, parts: [UInt8: Data], createdAt: Date)] = [:]
 
@@ -862,9 +917,19 @@ final class Hysteria2SwiftUDPSession: Hysteria2UDPHandle, @unchecked Sendable {
     func receive() -> (payload: Data, address: String)? {
         lock.lock()
         defer { lock.unlock() }
-        while queue.isEmpty && !closed { lock.wait() }
-        if queue.isEmpty { return nil }
-        return queue.removeFirst()
+        while queueHead >= queue.count && !closed { lock.wait() }
+        guard queueHead < queue.count else { return nil }
+        let item = queue[queueHead]
+        queue[queueHead] = (Data(), "")
+        queueHead += 1
+        if queueHead == queue.count {
+            queue.removeAll(keepingCapacity: true)
+            queueHead = 0
+        } else if queueHead >= 64 && queueHead * 2 >= queue.count {
+            queue.removeFirst(queueHead)
+            queueHead = 0
+        }
+        return item
     }
 
     func close() {
@@ -891,11 +956,14 @@ final class Hysteria2SwiftUDPSession: Hysteria2UDPHandle, @unchecked Sendable {
         }
         guard fragID < fragCount else { return }
         let now = Date()
-        defrag = defrag.filter { now.timeIntervalSince($0.value.createdAt) <= 10 }
         var entry: (count: UInt8, address: String?, parts: [UInt8: Data], createdAt: Date)
-        if let existing = defrag[packetID], existing.count == fragCount {
+        if let existing = defrag[packetID], existing.count == fragCount,
+           now.timeIntervalSince(existing.createdAt) <= 10 {
             entry = existing
         } else {
+            if !defrag.isEmpty {
+                defrag = defrag.filter { now.timeIntervalSince($0.value.createdAt) <= 10 }
+            }
             if defrag.count >= 256,
                let oldest = defrag.min(by: { $0.value.createdAt < $1.value.createdAt })?.key {
                 defrag.removeValue(forKey: oldest)
@@ -907,13 +975,17 @@ final class Hysteria2SwiftUDPSession: Hysteria2UDPHandle, @unchecked Sendable {
         }
         entry.parts[fragID] = payload
         if entry.parts.count >= Int(fragCount) {
-            var joined = Data()
+            var totalLen = 0
             for index in 0..<fragCount {
                 guard let part = entry.parts[index] else {
                     defrag[packetID] = entry
                     return
                 }
-                joined.append(part)
+                totalLen += part.count
+            }
+            var joined = Data(capacity: totalLen)
+            for index in 0..<fragCount {
+                joined.append(entry.parts[index]!)
             }
             let finalAddress = entry.address ?? address
             defrag.removeValue(forKey: packetID)
@@ -926,9 +998,16 @@ final class Hysteria2SwiftUDPSession: Hysteria2UDPHandle, @unchecked Sendable {
     private func enqueue(_ payload: Data, _ address: String) {
         lock.lock()
         if !closed {
-            if queue.count >= 1024 { queue.removeFirst() }
+            if queue.count - queueHead >= 1024 {
+                queue[queueHead] = (Data(), "")
+                queueHead += 1
+                if queueHead >= 64 && queueHead * 2 >= queue.count {
+                    queue.removeFirst(queueHead)
+                    queueHead = 0
+                }
+            }
             queue.append((payload, address))
-            lock.broadcast()
+            lock.signal()
         }
         lock.unlock()
     }

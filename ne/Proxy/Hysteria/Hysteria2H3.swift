@@ -225,16 +225,19 @@ enum Hysteria2QPACK {
 
 enum Hysteria2H3 {
     static func frame(type: UInt64, payload: Data) -> Data {
-        var out = Data(QUICVarint.encode(type))
-        out.append(contentsOf: QUICVarint.encode(UInt64(payload.count)))
+        var out = Data(capacity: http3VarintLength(type) + http3VarintLength(UInt64(payload.count)) + payload.count)
+        http3AppendVarint(type, to: &out)
+        http3AppendVarint(UInt64(payload.count), to: &out)
         out.append(payload)
         return out
     }
 
     /// 控制流开头：stream type 0x00 + 空 SETTINGS（QPACK 动态表容量保持 0）。
     static func controlStreamPrefix() -> Data {
-        var out = Data([0x00])
-        out.append(frame(type: 0x04, payload: Data()))
+        var out = Data(capacity: 3)
+        out.append(0x00)
+        http3AppendVarint(0x04, to: &out)
+        http3AppendVarint(0, to: &out)
         return out
     }
 
@@ -246,33 +249,58 @@ enum Hysteria2H3 {
     /// 数据不够时返回 nil。
     final class ResponseReader {
         private var buffer = Data()
+        private var offset = 0
 
         func feed(_ data: Data) throws -> [(String, String)]? {
-            buffer.append(data)
-            var offset = 0
-            while true {
+            if !data.isEmpty {
+                if offset == buffer.count {
+                    buffer = data
+                    offset = 0
+                } else {
+                    buffer.append(data)
+                }
+            }
+            while offset < buffer.count {
                 // 帧头不完整时必须保留整个头部（type 已读出的字节也不能丢），
                 // 否则下次会把 length 的字节当成新的 type。
                 let frameStart = offset
-                guard let type = Hysteria2H3.readVarint(buffer, offset: &offset),
-                      let length = Hysteria2H3.readVarint(buffer, offset: &offset) else {
-                    buffer = buffer.subdata(in: frameStart..<buffer.count)
+                var cursor = offset
+                guard let type = Hysteria2H3.readVarint(buffer, offset: &cursor),
+                      let length = Hysteria2H3.readVarint(buffer, offset: &cursor) else {
+                    compact()
                     return nil
                 }
                 guard length <= 1 << 20 else {
                     throw Hysteria2H3Error.protocolError("帧长度 \(length) 过大")
                 }
-                guard offset + Int(length) <= buffer.count else {
-                    buffer = buffer.subdata(in: frameStart..<buffer.count)
+                guard cursor + Int(length) <= buffer.count else {
+                    offset = frameStart
+                    compact()
                     return nil
                 }
-                let payload = buffer.subdata(in: offset..<offset + Int(length))
-                offset += Int(length)
+                let payloadStart = buffer.startIndex + cursor
+                let payloadEnd = payloadStart + Int(length)
+                offset = cursor + Int(length)
                 if type == 0x01 {
-                    buffer = buffer.subdata(in: offset..<buffer.count)
+                    let payload = Data(buffer[payloadStart..<payloadEnd])
+                    compact()
                     return try Hysteria2QPACK.decodeHeaderBlock(payload)
                 }
                 // DATA(0x00)/未知帧：认证响应不需要，直接跳过。
+            }
+            compact()
+            return nil
+        }
+
+        private func compact() {
+            if offset == buffer.count {
+                if !buffer.isEmpty {
+                    buffer = Data()
+                    offset = 0
+                }
+            } else if offset >= 65536 && offset * 2 >= buffer.count {
+                buffer.removeFirst(offset)
+                offset = 0
             }
         }
     }
@@ -280,12 +308,13 @@ enum Hysteria2H3 {
     private static func readVarint(_ data: Data,
                                    offset: inout Int) -> UInt64? {
         guard offset < data.count else { return nil }
-        let first = data[offset]
+        let base = data.startIndex + offset
+        let first = data[base]
         let length = 1 << Int(first >> 6)
         guard offset + length <= data.count else { return nil }
         var value = UInt64(first & 0x3f)
         for index in 1..<length {
-            value = value << 8 | UInt64(data[offset + index])
+            value = value << 8 | UInt64(data[base + index])
         }
         offset += length
         return value
