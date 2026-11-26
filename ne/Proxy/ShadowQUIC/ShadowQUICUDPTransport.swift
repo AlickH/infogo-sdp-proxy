@@ -142,6 +142,7 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
 
     private let state = NSCondition()
     private var replies: [(payload: Data, address: String)] = []
+    private var repliesHead = 0
     private var closed = false
     /// 支持多条并发入站单向流（不同目标各自对应一条下行流），单条流 EOF 不拆整条 UDP 关联。
     private var incomingStreams: [UInt64: SwiftQUICStream] = [:]
@@ -248,9 +249,9 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
             return DialerError.badConfig("shadowquic UDP 载荷过大（\(payload.count)B）")
         }
         if isClosed { return nil }
-        var frame = Data()
-        frame.append(UInt8((payload.count >> 8) & 0xFF))
-        frame.append(UInt8(payload.count & 0xFF))
+        var frame = Data(capacity: 2 + payload.count)
+        var lenHdr: (UInt8, UInt8) = (UInt8((payload.count >> 8) & 0xFF), UInt8(payload.count & 0xFF))
+        withUnsafeBytes(of: &lenHdr) { frame.append(contentsOf: $0) }
         frame.append(payload)
         sendLock.lock()
         defer { sendLock.unlock() }
@@ -287,14 +288,23 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
 
     func receive() -> (payload: Data, address: String)? {
         state.lock()
-        while replies.isEmpty && !closed {
+        while repliesHead >= replies.count && !closed {
             state.wait()
         }
-        if replies.isEmpty {
+        guard repliesHead < replies.count else {
             state.unlock()
             return nil
         }
-        let item = replies.removeFirst()
+        let item = replies[repliesHead]
+        replies[repliesHead] = (Data(), "")
+        repliesHead += 1
+        if repliesHead == replies.count {
+            replies.removeAll(keepingCapacity: true)
+            repliesHead = 0
+        } else if repliesHead >= 64 && repliesHead * 2 >= replies.count {
+            replies.removeFirst(repliesHead)
+            repliesHead = 0
+        }
         state.unlock()
         return item
     }
@@ -340,20 +350,68 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
     }
 
     private func readLoop(_ stream: SwiftQUICStream, key: UInt64, serverID: UInt16) {
+        var rxBuf = Data()
+        var rxOffset = 0
         while true {
-            guard let lengthBytes = SQStreamIO.readExactly(stream, 2) else { break }
-            let length = Int(lengthBytes[lengthBytes.startIndex]) << 8
-                | Int(lengthBytes[lengthBytes.startIndex + 1])
-            guard let payload = SQStreamIO.readExactly(stream, length) else { break }
-            state.lock()
-            if closed {
-                state.unlock()
-                return
+            let sem = DispatchSemaphore(value: 0)
+            let box = SQStreamBox<(Data?, Bool, Error?)>((nil, false, nil))
+            stream.receive(maximumLength: 262_144) { data, eof, error in
+                box.set((data, eof, error))
+                sem.signal()
             }
-            let addr = serverAddresses[serverID] ?? defaultAddress
-            replies.append((payload, addr))
-            state.broadcast()
-            state.unlock()
+            sem.wait()
+            let (data, eof, error) = box.get
+            if error != nil { break }
+            if let data, !data.isEmpty {
+                if rxOffset == rxBuf.count {
+                    rxBuf = data
+                    rxOffset = 0
+                } else {
+                    rxBuf.append(data)
+                }
+                var batch: [Data] = []
+                while rxBuf.count - rxOffset >= 2 {
+                    let base = rxBuf.startIndex + rxOffset
+                    let length = Int(rxBuf[base]) << 8 | Int(rxBuf[base + 1])
+                    guard rxBuf.count - rxOffset >= 2 + length else { break }
+                    let payload: Data = length == 0
+                        ? Data()
+                        : Data(rxBuf[(base + 2)..<(base + 2 + length)])
+                    rxOffset += 2 + length
+                    batch.append(payload)
+                }
+                if rxOffset == rxBuf.count {
+                    if !rxBuf.isEmpty {
+                        rxBuf = Data()
+                        rxOffset = 0
+                    }
+                } else if rxOffset >= 65_536 && rxOffset * 2 >= rxBuf.count {
+                    rxBuf.removeFirst(rxOffset)
+                    rxOffset = 0
+                }
+                if !batch.isEmpty {
+                    state.lock()
+                    if closed {
+                        state.unlock()
+                        return
+                    }
+                    let addr = serverAddresses[serverID] ?? defaultAddress
+                    for payload in batch {
+                        if replies.count - repliesHead >= 1024 {
+                            replies[repliesHead] = (Data(), "")
+                            repliesHead += 1
+                            if repliesHead >= 64 && repliesHead * 2 >= replies.count {
+                                replies.removeFirst(repliesHead)
+                                repliesHead = 0
+                            }
+                        }
+                        replies.append((payload, addr))
+                    }
+                    state.signal()
+                    state.unlock()
+                }
+            }
+            if eof { break }
         }
         // 单条入站单向流 EOF 仅清理该流，不拆整条 UDP 关联。
         state.lock()
@@ -395,6 +453,7 @@ final class ShadowQUICDatagramTransport: UDPFlowTransport, @unchecked Sendable {
 
     private let state = NSCondition()
     private var replies: [(payload: Data, address: String)] = []
+    private var repliesHead = 0
     private var closed = false
     /// 服务端分配的回包 id（控制流上通告），关闭时全部注销。
     private var routeIDs: Set<UInt16> = []
@@ -521,14 +580,23 @@ final class ShadowQUICDatagramTransport: UDPFlowTransport, @unchecked Sendable {
 
     func receive() -> (payload: Data, address: String)? {
         state.lock()
-        while replies.isEmpty && !closed {
+        while repliesHead >= replies.count && !closed {
             state.wait()
         }
-        if replies.isEmpty {
+        guard repliesHead < replies.count else {
             state.unlock()
             return nil
         }
-        let item = replies.removeFirst()
+        let item = replies[repliesHead]
+        replies[repliesHead] = (Data(), "")
+        repliesHead += 1
+        if repliesHead == replies.count {
+            replies.removeAll(keepingCapacity: true)
+            repliesHead = 0
+        } else if repliesHead >= 64 && repliesHead * 2 >= replies.count {
+            replies.removeFirst(repliesHead)
+            repliesHead = 0
+        }
         state.unlock()
         return item
     }
@@ -594,8 +662,16 @@ final class ShadowQUICDatagramTransport: UDPFlowTransport, @unchecked Sendable {
             state.unlock()
             return
         }
+        if replies.count - repliesHead >= 1024 {
+            replies[repliesHead] = (Data(), "")
+            repliesHead += 1
+            if repliesHead >= 64 && repliesHead * 2 >= replies.count {
+                replies.removeFirst(repliesHead)
+                repliesHead = 0
+            }
+        }
         replies.append((payload, address))
-        state.broadcast()
+        state.signal()
         state.unlock()
     }
 

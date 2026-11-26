@@ -104,19 +104,57 @@ enum TrustTunnelProtocol {
     static func encodeUDP(payload: Data, destinationHost: String,
                           destinationPort: UInt16,
                           appName: String) -> Data? {
-        guard let address = ipv4OrIPv6Bytes(destinationHost) else { return nil }
-        var app = Array(appName.utf8)
-        if app.count > 255 { app = Array(app.prefix(255)) }
-        let bodyLength = 16 + 2 + 16 + 2 + 1 + app.count + payload.count
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        let isV4 = inet_pton(AF_INET, destinationHost, &v4) == 1
+        let isV6 = !isV4 && inet_pton(AF_INET6, destinationHost, &v6) == 1
+        guard isV4 || isV6 else { return nil }
+
+        let appUTF8 = appName.utf8
+        let appLen = min(appUTF8.count, 255)
+        let bodyLength = 16 + 2 + 16 + 2 + 1 + appLen + payload.count
         guard bodyLength <= Int(UInt32.max) else { return nil }
-        var out = Data(capacity: 4 + bodyLength)
-        out.appendTTBigEndian(UInt32(bodyLength))
-        out.append(contentsOf: [UInt8](repeating: 0, count: 18))
-        out.append(contentsOf: address)
-        out.appendTTBigEndian(destinationPort)
-        out.append(UInt8(app.count))
-        out.append(contentsOf: app)
-        out.append(payload)
+
+        var out = Data(count: 4 + bodyLength)
+        out.withUnsafeMutableBytes { raw in
+            guard let dst = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            let len32 = UInt32(bodyLength)
+            dst[0] = UInt8((len32 >> 24) & 0xFF)
+            dst[1] = UInt8((len32 >> 16) & 0xFF)
+            dst[2] = UInt8((len32 >> 8) & 0xFF)
+            dst[3] = UInt8(len32 & 0xFF)
+            // source ip(16) + source port(2) = 18 zero bytes (Data(count:) is already zero-initialized)
+            if isV4 {
+                // dst[22..<34] already 0; copy 4-byte IPv4 at dst[34..<38]
+                _ = withUnsafeBytes(of: &v4.s_addr) { src in
+                    memcpy(dst.advanced(by: 34), src.baseAddress!, 4)
+                }
+            } else {
+                _ = withUnsafeBytes(of: &v6) { src in
+                    memcpy(dst.advanced(by: 22), src.baseAddress!, 16)
+                }
+            }
+            dst[38] = UInt8(destinationPort >> 8)
+            dst[39] = UInt8(destinationPort & 0xFF)
+            dst[40] = UInt8(appLen)
+            var pos = 41
+            if appLen > 0 {
+                var copied = 0
+                for b in appUTF8 {
+                    if copied >= appLen { break }
+                    dst[pos] = b
+                    pos += 1
+                    copied += 1
+                }
+            }
+            if !payload.isEmpty {
+                payload.withUnsafeBytes { src in
+                    if let base = src.baseAddress {
+                        memcpy(dst.advanced(by: pos), base, payload.count)
+                    }
+                }
+            }
+        }
         return out
     }
 
@@ -126,22 +164,44 @@ enum TrustTunnelProtocol {
         case malformed(String)
     }
 
-    /// 服务端 → 客户端 UDP 帧（区分半帧与坏帧，length < 36 返回 `.malformed` 不卡死流）。
-    static func decodeUDPResult(from buffer: inout Data) -> UDPDecodeResult {
-        guard buffer.count >= 4 else { return .needMore }
-        let length = Int(buffer.readBigEndianUInt32(at: 0))
+    /// 零拷贝游标解码：直接从 `buffer[offset...]` 解析完整一帧并推进 `offset`，
+    /// 消除每帧 `buffer.removeFirst` 与 16 字节地址数组堆分配。
+    static func decodeUDPResult(from buffer: Data, offset: inout Int) -> UDPDecodeResult {
+        let available = buffer.count - offset
+        guard available >= 4 else { return .needMore }
+        let start = buffer.startIndex + offset
+        let length = Int((UInt32(buffer[start]) << 24)
+            | (UInt32(buffer[start + 1]) << 16)
+            | (UInt32(buffer[start + 2]) << 8)
+            | UInt32(buffer[start + 3]))
         // 固定头 = 16 + 2 + 16 + 2；短于它一定是坏帧。
         guard length >= 36 else {
             return .malformed("TrustTunnel UDP 帧长度非法：\(length) < 36")
         }
-        guard buffer.count >= 4 + length else { return .needMore }
-        let start = buffer.startIndex
-        let source = Array(buffer[(start + 4)..<(start + 20)])
+        guard available >= 4 + length else { return .needMore }
         let sourcePort = UInt16(buffer[start + 20]) << 8 | UInt16(buffer[start + 21])
+        let addr = addressString(buffer, at: offset + 4)
         let payloadStart = start + 4 + 36
-        let payload = Data(buffer[payloadStart..<(start + 4 + length)])
-        buffer.removeFirst(4 + length)
-        return .frame(payload: payload, address: addressString(source), port: sourcePort)
+        let payloadEnd = start + 4 + length
+        let payload: Data = payloadStart == payloadEnd
+            ? Data()
+            : Data(buffer[payloadStart..<payloadEnd])
+        offset += 4 + length
+        return .frame(payload: payload, address: addr, port: sourcePort)
+    }
+
+    /// 服务端 → 客户端 UDP 帧（区分半帧与坏帧，length < 36 返回 `.malformed` 不卡死流）。
+    static func decodeUDPResult(from buffer: inout Data) -> UDPDecodeResult {
+        var offset = 0
+        let result = decodeUDPResult(from: buffer, offset: &offset)
+        if offset > 0 {
+            if offset == buffer.count {
+                buffer.removeAll(keepingCapacity: true)
+            } else {
+                buffer.removeFirst(offset)
+            }
+        }
+        return result
     }
 
     /// 服务端 → 客户端 UDP 帧。成功时从 `buffer` 消费完整一帧。
@@ -166,6 +226,29 @@ enum TrustTunnelProtocol {
             return withUnsafeBytes(of: v6) { Array($0) }
         }
         return nil
+    }
+
+    /// 从 Data[offset..<(offset+16)] 直接格式化 IPv4/IPv6 地址（零数组堆分配）。
+    private static func addressString(_ data: Data, at offset: Int) -> String {
+        guard offset + 16 <= data.count else { return "?" }
+        let b = data.startIndex + offset
+        var prefixZero = true
+        for i in 0..<12 {
+            if data[b + i] != 0 { prefixZero = false; break }
+        }
+        if prefixZero && !(data[b + 12] == 0 && data[b + 13] == 0 && data[b + 14] == 0 && data[b + 15] == 1) {
+            return "\(data[b + 12]).\(data[b + 13]).\(data[b + 14]).\(data[b + 15])"
+        }
+        var addr = in6_addr()
+        data.withUnsafeBytes { raw in
+            guard let src = raw.baseAddress else { return }
+            _ = withUnsafeMutableBytes(of: &addr) { dst in
+                memcpy(dst.baseAddress!, src.advanced(by: offset), 16)
+            }
+        }
+        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN))
+        return String(cString: buf)
     }
 
     /// TrustTunnel 用 16 字节承载 IPv4/IPv6；IPv4 是前 12 字节 0 的映射形式。

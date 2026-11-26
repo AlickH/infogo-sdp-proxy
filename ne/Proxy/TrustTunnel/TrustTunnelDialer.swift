@@ -812,6 +812,7 @@ private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
     private let queue: DispatchQueue
     private let lock = NSLock()
     private var buffer = Data()
+    private var bufferOffset = 0
     private var finished = false
     private var failure: Error?
     private var opened = false
@@ -919,12 +920,23 @@ private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
                     waiting(data, false, nil)
                 } else {
                     let head = Data(data.prefix(maxLen))
-                    self.buffer.append(data.dropFirst(maxLen))
+                    let tail = Data(data.dropFirst(maxLen))
+                    if self.bufferOffset == self.buffer.count {
+                        self.buffer = tail
+                        self.bufferOffset = 0
+                    } else {
+                        self.buffer.append(tail)
+                    }
                     self.lock.unlock()
                     waiting(head, false, nil)
                 }
             } else {
-                self.buffer.append(data)
+                if self.bufferOffset == self.buffer.count {
+                    self.buffer = data
+                    self.bufferOffset = 0
+                } else {
+                    self.buffer.append(data)
+                }
                 self.lock.unlock()
             }
         }
@@ -976,12 +988,27 @@ private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
         lock.lock()
-        if !buffer.isEmpty {
-            let count = min(maximumLength, buffer.count)
-            let data = buffer.prefix(count)
-            buffer.removeFirst(count)
+        let available = buffer.count - bufferOffset
+        if available > 0 {
+            let count = min(max(1, maximumLength), available)
+            let chunk: Data
+            if bufferOffset == 0 && count == buffer.count {
+                chunk = buffer
+                buffer = Data()
+            } else {
+                let start = buffer.startIndex + bufferOffset
+                chunk = Data(buffer[start..<(start + count)])
+                bufferOffset += count
+                if bufferOffset == buffer.count {
+                    buffer = Data()
+                    bufferOffset = 0
+                } else if bufferOffset >= 65_536 && bufferOffset * 2 >= buffer.count {
+                    buffer.removeFirst(bufferOffset)
+                    bufferOffset = 0
+                }
+            }
             lock.unlock()
-            completion(Data(data), false, nil)
+            completion(chunk, false, nil)
             return
         }
         if let failure {
@@ -1042,7 +1069,9 @@ private final class TrustTunnelUDPTransport: UDPFlowTransport, @unchecked Sendab
     private let lock = NSLock()
     private let semaphore = DispatchSemaphore(value: 0)
     private var replies: [(Data, String)] = []
+    private var repliesHead = 0
     private var buffer = Data()
+    private var bufferOffset = 0
     private var closed = false
 
     init(stream: ProxyStream, queue: DispatchQueue) {
@@ -1069,14 +1098,26 @@ private final class TrustTunnelUDPTransport: UDPFlowTransport, @unchecked Sendab
     func receive() -> (payload: Data, address: String)? {
         semaphore.wait()
         lock.lock(); defer { lock.unlock() }
-        guard !replies.isEmpty else { return nil }
-        return replies.removeFirst()
+        guard repliesHead < replies.count else { return nil }
+        let item = replies[repliesHead]
+        replies[repliesHead] = (Data(), "")
+        repliesHead += 1
+        if repliesHead == replies.count {
+            replies.removeAll(keepingCapacity: true)
+            repliesHead = 0
+        } else if repliesHead >= 64 && repliesHead * 2 >= replies.count {
+            replies.removeFirst(repliesHead)
+            repliesHead = 0
+        }
+        return item
     }
 
     func close() {
         lock.lock()
         if closed { lock.unlock(); return }
         closed = true
+        buffer = Data()
+        bufferOffset = 0
         lock.unlock()
         stream.cancel()
         semaphore.signal()
@@ -1089,24 +1130,30 @@ private final class TrustTunnelUDPTransport: UDPFlowTransport, @unchecked Sendab
 
     private func readNext() {
         if isClosed { return }
-        stream.receive(maximumLength: 64 * 1024) { [weak self] data, isDone, error in
+        stream.receive(maximumLength: 256 * 1024) { [weak self] data, isDone, error in
             guard let self else { return }
             if error != nil || isDone {
                 self.close()
                 return
             }
             if let data, !data.isEmpty {
-                self.lock.lock()
-                self.buffer.append(data)
+                var decodedCount = 0
                 var malformed = false
+                self.lock.lock()
+                if self.bufferOffset == self.buffer.count {
+                    self.buffer = data
+                    self.bufferOffset = 0
+                } else {
+                    self.buffer.append(data)
+                }
                 decodeLoop: while true {
-                    switch TrustTunnelProtocol.decodeUDPResult(from: &self.buffer) {
+                    switch TrustTunnelProtocol.decodeUDPResult(from: self.buffer, offset: &self.bufferOffset) {
                     case .frame(let payload, let addr, let port):
                         let address = addr.contains(":")
                             ? "[\(addr)]:\(port)"
                             : "\(addr):\(port)"
                         self.replies.append((payload, address))
-                        self.semaphore.signal()
+                        decodedCount += 1
                     case .needMore:
                         break decodeLoop
                     case .malformed(let reason):
@@ -1115,7 +1162,19 @@ private final class TrustTunnelUDPTransport: UDPFlowTransport, @unchecked Sendab
                         break decodeLoop
                     }
                 }
+                if self.bufferOffset == self.buffer.count {
+                    if !self.buffer.isEmpty {
+                        self.buffer = Data()
+                        self.bufferOffset = 0
+                    }
+                } else if self.bufferOffset >= 65_536 && self.bufferOffset * 2 >= self.buffer.count {
+                    self.buffer.removeFirst(self.bufferOffset)
+                    self.bufferOffset = 0
+                }
                 self.lock.unlock()
+                for _ in 0..<decodedCount {
+                    self.semaphore.signal()
+                }
                 if malformed {
                     self.close()
                     return
