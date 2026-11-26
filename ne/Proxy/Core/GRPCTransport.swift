@@ -33,12 +33,14 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
     private let framing: Framing
     private let streamID: UInt32 = 1
 
-    // 发送
+    // 发送（O(1) 队列游标 + 单项偏移，避免 removeFirst 触发 O(N) memmove）
     private struct PendingSend {
-        var data: Data
+        let data: Data
+        var offset: Int = 0
         let completion: (Error?) -> Void
     }
     private var sendQueue: [PendingSend] = []
+    private var sendQueueHead = 0
     private var connWindow = 65535
     private var streamWindow = 65535
     private var peerInitialWindow = 65535
@@ -49,10 +51,15 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
     private var failed: Error?
     private var closed = false
 
-    // 接收
+    // 接收（全部 O(1) 读游标 + 合并 WINDOW_UPDATE，消除逐帧 2×13B 发送与 O(N) memmove）
     private var raw = Data()
+    private var rawOffset = 0
     private var grpcBuffer = Data()
+    private var grpcOffset = 0
     private var inbound = Data()
+    private var inboundOffset = 0
+    private var pendingConnWindowUpdate = 0
+    private var pendingStreamWindowUpdate = 0
     private var pendingReceive: ((Data?, Bool, Error?) -> Void)?
     private var pendingMaximum = 0
     private var reading = false
@@ -68,7 +75,9 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
 
     private static let highWatermark = 256 * 1024
     private static let maxSendChunk = 16000
+    private static let streamInitialWindow: UInt32 = 4 * 1024 * 1024
     private static let connectionWindowIncrement = 8 * 1024 * 1024
+    private static let windowUpdateThreshold = 256 * 1024
     private static let readChunk = 64 * 1024
 
     var onFailure: ((Error) -> Void)? {
@@ -118,9 +127,9 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
 
     private static func settingsPayload() -> Data {
         var payload = Data()
-        // INITIAL_WINDOW_SIZE = 1MB
+        // INITIAL_WINDOW_SIZE = 4MB（匹配高带宽链路 BDP，减少 WINDOW_UPDATE 频次）
         payload.append(contentsOf: [0, 4])
-        Self.appendUInt32BE(&payload, 1024 * 1024)
+        Self.appendUInt32BE(&payload, Self.streamInitialWindow)
         // ENABLE_PUSH = 0
         payload.append(contentsOf: [0, 2])
         Self.appendUInt32BE(&payload, 0)
@@ -185,14 +194,82 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
         }
     }
 
+    private var rawAvailable: Int { raw.count - rawOffset }
+    private var grpcAvailable: Int { grpcBuffer.count - grpcOffset }
+    private var inboundAvailable: Int { inbound.count - inboundOffset }
+    private var hasPendingSends: Bool { sendQueueHead < sendQueue.count }
+
+    private func popSendHead() {
+        sendQueueHead += 1
+        if sendQueueHead >= sendQueue.count {
+            sendQueue.removeAll(keepingCapacity: true)
+            sendQueueHead = 0
+        } else if sendQueueHead >= 64 && sendQueueHead * 2 >= sendQueue.count {
+            sendQueue.removeFirst(sendQueueHead)
+            sendQueueHead = 0
+        }
+    }
+
+    private func drainPendingSends() -> [PendingSend] {
+        guard sendQueueHead < sendQueue.count else {
+            sendQueue.removeAll()
+            sendQueueHead = 0
+            return []
+        }
+        let rem = Array(sendQueue[sendQueueHead...])
+        sendQueue.removeAll()
+        sendQueueHead = 0
+        return rem
+    }
+
+    private func takeInbound(maxLength: Int) -> Data {
+        let avail = inboundAvailable
+        let n = min(avail, max(1, maxLength))
+        if inboundOffset == 0 && n == inbound.count {
+            let out = inbound
+            inbound = Data()
+            return out
+        }
+        let base = inbound.startIndex + inboundOffset
+        let out = Data(inbound[base..<(base + n)])
+        inboundOffset += n
+        if inboundOffset >= inbound.count {
+            inbound = Data()
+            inboundOffset = 0
+        } else if inboundOffset >= 64 * 1024 && inboundOffset * 2 >= inbound.count {
+            inbound = Data(inbound[(inbound.startIndex + inboundOffset)...])
+            inboundOffset = 0
+        }
+        return out
+    }
+
+    private func flushWindowUpdatesIfNeeded(force: Bool = false) {
+        guard !closed, failed == nil else { return }
+        let threshold = force ? 1 : Self.windowUpdateThreshold
+        let needConn = pendingConnWindowUpdate >= threshold
+        let needStream = pendingStreamWindowUpdate >= threshold
+        guard needConn || needStream else { return }
+        var batch = Data(capacity: 26)
+        if pendingConnWindowUpdate > 0 {
+            Self.appendWindowUpdate(streamID: 0, increment: pendingConnWindowUpdate, to: &batch)
+            pendingConnWindowUpdate = 0
+        }
+        if pendingStreamWindowUpdate > 0 {
+            Self.appendWindowUpdate(streamID: streamID, increment: pendingStreamWindowUpdate, to: &batch)
+            pendingStreamWindowUpdate = 0
+        }
+        if !batch.isEmpty {
+            inner.send(batch) { _ in }
+        }
+    }
+
     func cancel() {
         work.async {
             self.stopPingTimer()
             guard !self.closed else { return }
             self.closed = true
             let error = DialerError.transport("gRPC 流已取消")
-            let queued = self.sendQueue
-            self.sendQueue.removeAll()
+            let queued = self.drainPendingSends()
             let receive = self.pendingReceive
             self.pendingReceive = nil
             self.inner.cancel()
@@ -203,61 +280,75 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
 
     private func flushSend() {
         guard failed == nil, !closed, !endStreamSent else { return }
-        sendLoop: while !sendQueue.isEmpty {
-            var head = sendQueue[0]
+        // 把本轮能发出的所有 HTTP/2 DATA 帧合并进单块 outBatch，1 次 inner.send 发出，
+        // 同时消除 proto/message/frame 三重中间拷贝与 head.data.removeFirst O(N) 搬移。
+        var outBatch = Data()
+        var completed: [(Error?) -> Void] = []
+        sendLoop: while sendQueueHead < sendQueue.count {
+            let item = sendQueue[sendQueueHead]
+            let remaining = item.data.count - item.offset
+            if remaining <= 0 {
+                popSendHead()
+                completed.append(item.completion)
+                continue
+            }
             let avail = min(connWindow, streamWindow)
-            let body: Data
             let n: Int
+            let framePayloadLen: Int
             switch framing {
             case .grpc:
                 let maxChunk = max(1, min(maxFrameSize - 10, Self.maxSendChunk))
-                var candidate = min(head.data.count, maxChunk)
+                var candidate = min(remaining, maxChunk)
                 if avail <= 10 {
-                    // 尝试检查最小封装是否能装下
                     guard avail >= 8 else { break sendLoop }
                     candidate = min(candidate, avail - 7)
                 } else {
                     candidate = min(candidate, avail - 10)
                 }
                 guard candidate > 0 else { break sendLoop }
-                // gRPC 消息体是 protobuf Hunk{ data: bytes }：0x0A + varint 长度 + 数据
-                var proto = Data([0x0A])
-                Self.appendVarint(&proto, candidate)
-                proto.append(head.data.prefix(candidate))
-                var message = Data([0x00])
-                Self.appendUInt32BE(&message, UInt32(proto.count))
-                message.append(proto)
-                guard connWindow >= message.count, streamWindow >= message.count else { break sendLoop }
+                let varintLen = Self.varintSize(candidate)
+                let protoLen = 1 + varintLen + candidate
+                let msgLen = 5 + protoLen
+                guard connWindow >= msgLen, streamWindow >= msgLen else { break sendLoop }
                 n = candidate
-                body = message
+                framePayloadLen = msgLen
+                Self.appendFrameHeader(length: msgLen, type: 0x0, flags: 0, streamID: streamID, to: &outBatch)
+                outBatch.append(0x00)
+                Self.appendUInt32BE(&outBatch, UInt32(protoLen))
+                outBatch.append(0x0A)
+                Self.appendVarint(&outBatch, candidate)
+                let s = item.data.startIndex + item.offset
+                outBatch.append(item.data[s..<(s + n)])
             case .raw:
                 let maxChunk = max(1, min(maxFrameSize, Self.maxSendChunk))
-                let candidate = min(head.data.count, min(maxChunk, avail))
+                let candidate = min(remaining, min(maxChunk, avail))
                 guard candidate > 0 else { break sendLoop }
                 n = candidate
-                body = Data(head.data.prefix(n))
+                framePayloadLen = n
+                Self.appendFrameHeader(length: n, type: 0x0, flags: 0, streamID: streamID, to: &outBatch)
+                let s = item.data.startIndex + item.offset
+                outBatch.append(item.data[s..<(s + n)])
             }
-            let frame = Self.frame(type: 0x0, flags: 0, streamID: streamID, payload: body)
-            connWindow -= body.count
-            streamWindow -= body.count
-            inner.send(frame) { [weak self] err in
+            connWindow -= framePayloadLen
+            streamWindow -= framePayloadLen
+            if item.offset + n >= item.data.count {
+                popSendHead()
+                completed.append(item.completion)
+            } else {
+                sendQueue[sendQueueHead].offset += n
+            }
+        }
+        if sendEof && !hasPendingSends && !endStreamSent {
+            endStreamSent = true
+            Self.appendFrameHeader(length: 0, type: 0x0, flags: 0x1, streamID: streamID, to: &outBatch)
+        }
+        if !outBatch.isEmpty {
+            inner.send(outBatch) { [weak self] err in
                 guard let self, let err else { return }
                 self.work.async { self.fail(DialerError.transport("gRPC 发送失败：\(err)")) }
             }
-            head.data.removeFirst(n)
-            if head.data.isEmpty {
-                sendQueue.removeFirst()
-                head.completion(nil)
-            } else {
-                sendQueue[0] = head
-            }
         }
-        if sendEof && sendQueue.isEmpty && !endStreamSent {
-            endStreamSent = true
-            // 空 DATA + END_STREAM 表示半关闭
-            let frame = Self.frame(type: 0x0, flags: 0x1, streamID: streamID, payload: Data())
-            inner.send(frame) { _ in }
-        }
+        for cb in completed { cb(nil) }
     }
 
     // MARK: - ProxyStream 接收
@@ -266,10 +357,8 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
         work.async {
             if let failed = self.failed { completion(nil, false, failed); return }
-            if !self.inbound.isEmpty {
-                let n = min(self.inbound.count, max(1, maximumLength))
-                let chunk = Data(self.inbound.prefix(n))
-                self.inbound.removeFirst(n)
+            if self.inboundAvailable > 0 {
+                let chunk = self.takeInbound(maxLength: maximumLength)
                 completion(chunk, false, nil)
                 self.pump()
                 return
@@ -286,7 +375,7 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
 
     private func pump() {
         guard !closed, failed == nil, !eof, !reading else { return }
-        if pendingReceive == nil && inbound.count >= Self.highWatermark { return }
+        if pendingReceive == nil && inboundAvailable >= Self.highWatermark { return }
         reading = true
         readMoreIfNeeded()
     }
@@ -304,7 +393,12 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
                     return
                 }
                 if let data, !data.isEmpty {
-                    self.raw.append(data)
+                    if self.rawAvailable == 0 {
+                        self.raw = data
+                        self.rawOffset = 0
+                    } else {
+                        self.raw.append(data)
+                    }
                     self.readMoreIfNeeded()
                     return
                 }
@@ -325,8 +419,12 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
                 reading = false
                 return
             }
-            guard raw.count >= 9 else { return }
-            let start = raw.startIndex
+            let avail = rawAvailable
+            guard avail >= 9 else {
+                flushWindowUpdatesIfNeeded(force: pendingConnWindowUpdate >= 64 * 1024)
+                return
+            }
+            let start = raw.startIndex + rawOffset
             let length = Int(raw[start]) << 16 | Int(raw[start + 1]) << 8 | Int(raw[start + 2])
             let type = raw[start + 3]
             let flags = raw[start + 4]
@@ -338,16 +436,27 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
                 fail(DialerError.transport("gRPC 帧过大：\(length)"))
                 return
             }
-            guard raw.count >= 9 + length else { return }
-            let payload = Data(raw[(start + 9)..<(start + 9 + length)])
-            raw.removeFirst(9 + length)
+            guard avail >= 9 + length else {
+                flushWindowUpdatesIfNeeded(force: pendingConnWindowUpdate >= 64 * 1024)
+                return
+            }
+            let payload = raw[(start + 9)..<(start + 9 + length)]
+            rawOffset += 9 + length
+            if rawOffset >= raw.count {
+                raw = Data()
+                rawOffset = 0
+            } else if rawOffset >= 64 * 1024 && rawOffset * 2 >= raw.count {
+                raw = Data(raw[(raw.startIndex + rawOffset)...])
+                rawOffset = 0
+            }
             handleFrame(type: type, flags: flags, stream: stream,
                         length: length, payload: payload)
             if failed != nil || eof {
                 reading = false
                 return
             }
-            if pendingReceive == nil && inbound.count >= Self.highWatermark {
+            if pendingReceive == nil && inboundAvailable >= Self.highWatermark {
+                flushWindowUpdatesIfNeeded(force: pendingConnWindowUpdate >= 64 * 1024)
                 reading = false
                 return
             }
@@ -360,8 +469,9 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
         switch type {
         case 0x0:   // DATA
             if length > 0 {
-                sendWindowUpdate(streamID: 0, increment: length)
-                sendWindowUpdate(streamID: streamID, increment: length)
+                pendingConnWindowUpdate += length
+                pendingStreamWindowUpdate += length
+                flushWindowUpdatesIfNeeded()
             }
             var body = payload
             if flags & 0x8 != 0, !body.isEmpty {   // PADDED
@@ -451,9 +561,14 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
     }
 
     private func appendGRPCMessages(_ data: Data) {
-        grpcBuffer.append(data)
-        while grpcBuffer.count >= 5 {
-            let start = grpcBuffer.startIndex
+        if grpcAvailable == 0 {
+            grpcBuffer = data
+            grpcOffset = 0
+        } else {
+            grpcBuffer.append(data)
+        }
+        while grpcAvailable >= 5 {
+            let start = grpcBuffer.startIndex + grpcOffset
             let compressed = grpcBuffer[start]
             let length = Int(grpcBuffer[start + 1]) << 24
                 | Int(grpcBuffer[start + 2]) << 16
@@ -467,12 +582,24 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
                 fail(DialerError.transport("gRPC 消息过大：\(length)"))
                 return
             }
-            guard grpcBuffer.count >= 5 + length else { return }
-            let body = Data(grpcBuffer[(start + 5)..<(start + 5 + length)])
-            if let hunk = Self.hunkData(body) {
-                inbound.append(hunk)
+            guard grpcAvailable >= 5 + length else { break }
+            let bodySlice = grpcBuffer[(start + 5)..<(start + 5 + length)]
+            if let hunk = Self.hunkData(bodySlice) {
+                if inboundAvailable == 0 {
+                    inbound = hunk
+                    inboundOffset = 0
+                } else {
+                    inbound.append(hunk)
+                }
             }
-            grpcBuffer.removeFirst(5 + length)
+            grpcOffset += 5 + length
+            if grpcOffset >= grpcBuffer.count {
+                grpcBuffer = Data()
+                grpcOffset = 0
+            } else if grpcOffset >= 64 * 1024 && grpcOffset * 2 >= grpcBuffer.count {
+                grpcBuffer = Data(grpcBuffer[(grpcBuffer.startIndex + grpcOffset)...])
+                grpcOffset = 0
+            }
         }
         deliver()
     }
@@ -627,7 +754,7 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
     }
 
     private func finishReceive() {
-        if framing == .grpc, !grpcBuffer.isEmpty {
+        if framing == .grpc, grpcAvailable > 0 {
             fail(DialerError.transport("gRPC 消息被截断"))
             return
         }
@@ -638,10 +765,8 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
 
     private func deliver() {
         guard let completion = pendingReceive else { return }
-        if !inbound.isEmpty {
-            let n = min(inbound.count, max(1, pendingMaximum))
-            let chunk = Data(inbound.prefix(n))
-            inbound.removeFirst(n)
+        if inboundAvailable > 0 {
+            let chunk = takeInbound(maxLength: pendingMaximum)
             pendingReceive = nil
             completion(chunk, false, nil)
         } else if eof {
@@ -658,8 +783,7 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
         let pending = pendingReceive
         pendingReceive = nil
         pending?(nil, false, error)
-        for item in sendQueue { item.completion(error) }
-        sendQueue.removeAll()
+        for item in drainPendingSends() { item.completion(error) }
         onFailure?(error)
     }
 
@@ -725,23 +849,47 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
         return payload
     }
 
+    @inline(__always)
+    private static func varintSize(_ value: Int) -> Int {
+        var v = UInt64(value)
+        var count = 1
+        while v >= 0x80 { v >>= 7; count += 1 }
+        return count
+    }
+
+    @inline(__always)
     private static func appendUInt32BE(_ data: inout Data, _ value: UInt32) {
-        data.append(contentsOf: [UInt8(value >> 24), UInt8((value >> 16) & 0xff),
-                                 UInt8((value >> 8) & 0xff), UInt8(value & 0xff)])
+        var be = value.bigEndian
+        withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+    }
+
+    @inline(__always)
+    private static func appendFrameHeader(length: Int, type: UInt8, flags: UInt8,
+                                          streamID: UInt32, to out: inout Data) {
+        let hdr: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            UInt8((length >> 16) & 0xff),
+            UInt8((length >> 8) & 0xff),
+            UInt8(length & 0xff),
+            type,
+            flags,
+            UInt8((streamID >> 24) & 0x7f),
+            UInt8((streamID >> 16) & 0xff),
+            UInt8((streamID >> 8) & 0xff),
+            UInt8(streamID & 0xff)
+        )
+        withUnsafeBytes(of: hdr) { out.append(contentsOf: $0) }
+    }
+
+    @inline(__always)
+    private static func appendWindowUpdate(streamID: UInt32, increment: Int, to out: inout Data) {
+        appendFrameHeader(length: 4, type: 0x8, flags: 0, streamID: streamID, to: &out)
+        appendUInt32BE(&out, UInt32(increment) & 0x7fff_ffff)
     }
 
     private static func frame(type: UInt8, flags: UInt8, streamID: UInt32,
                               payload: Data) -> Data {
         var out = Data(capacity: 9 + payload.count)
-        out.append(UInt8((payload.count >> 16) & 0xff))
-        out.append(UInt8((payload.count >> 8) & 0xff))
-        out.append(UInt8(payload.count & 0xff))
-        out.append(type)
-        out.append(flags)
-        out.append(UInt8((streamID >> 24) & 0x7f))
-        out.append(UInt8((streamID >> 16) & 0xff))
-        out.append(UInt8((streamID >> 8) & 0xff))
-        out.append(UInt8(streamID & 0xff))
+        appendFrameHeader(length: payload.count, type: type, flags: flags, streamID: streamID, to: &out)
         out.append(payload)
         return out
     }
@@ -970,9 +1118,18 @@ final class GRPCStreamPooled: ProxyStream, @unchecked Sendable {
     private weak var connection: GRPCPoolConnection?
     let callerQueue: DispatchQueue
 
-    // 以下状态只在 connection.queue 上访问
+    struct PooledSend {
+        let data: Data
+        var offset: Int = 0
+        let completion: (Error?) -> Void
+    }
+
+    // 以下状态只在 connection.queue 上访问（全部 O(1) 游标，消除 removeFirst O(N) memmove）
     var inbound = Data()
+    var inboundOffset = 0
     var grpcBuffer = Data()
+    var grpcOffset = 0
+    var pendingWindowUpdate = 0
     var pendingReceive: ((Data?, Bool, Error?) -> Void)?
     var pendingMaximum = 0
     var eof = false
@@ -983,8 +1140,13 @@ final class GRPCStreamPooled: ProxyStream, @unchecked Sendable {
     var writeFinished = false
     var responseHeadersSeen = false
     var sendWindow = 65535
-    var sendQueue: [(Data, (Error?) -> Void)] = []
+    var sendQueue: [PooledSend] = []
+    var sendQueueHead = 0
     var onFailureStorage: ((Error) -> Void)?
+
+    var inboundAvailable: Int { inbound.count - inboundOffset }
+    var grpcAvailable: Int { grpcBuffer.count - grpcOffset }
+    var hasPendingSends: Bool { sendQueueHead < sendQueue.count }
 
     var onFailure: ((Error) -> Void)? {
         get { onFailureStorage }
@@ -997,6 +1159,50 @@ final class GRPCStreamPooled: ProxyStream, @unchecked Sendable {
         self.connection = connection
         self.callerQueue = callerQueue
         self.sendWindow = initialWindow
+    }
+
+    func popSendHead() {
+        sendQueueHead += 1
+        if sendQueueHead >= sendQueue.count {
+            sendQueue.removeAll(keepingCapacity: true)
+            sendQueueHead = 0
+        } else if sendQueueHead >= 64 && sendQueueHead * 2 >= sendQueue.count {
+            sendQueue.removeFirst(sendQueueHead)
+            sendQueueHead = 0
+        }
+    }
+
+    func drainPendingSends() -> [PooledSend] {
+        guard sendQueueHead < sendQueue.count else {
+            sendQueue.removeAll()
+            sendQueueHead = 0
+            return []
+        }
+        let rem = Array(sendQueue[sendQueueHead...])
+        sendQueue.removeAll()
+        sendQueueHead = 0
+        return rem
+    }
+
+    private func takeInbound(maxLength: Int) -> Data {
+        let avail = inboundAvailable
+        let n = min(avail, max(1, maxLength))
+        if inboundOffset == 0 && n == inbound.count {
+            let out = inbound
+            inbound = Data()
+            return out
+        }
+        let base = inbound.startIndex + inboundOffset
+        let out = Data(inbound[base..<(base + n)])
+        inboundOffset += n
+        if inboundOffset >= inbound.count {
+            inbound = Data()
+            inboundOffset = 0
+        } else if inboundOffset >= 64 * 1024 && inboundOffset * 2 >= inbound.count {
+            inbound = Data(inbound[(inbound.startIndex + inboundOffset)...])
+            inboundOffset = 0
+        }
+        return out
     }
 
     // MARK: - ProxyStream（调用方线程 → 连接串行队列）
@@ -1013,7 +1219,7 @@ final class GRPCStreamPooled: ProxyStream, @unchecked Sendable {
                 box.value(DialerError.transport("gRPC 流已关闭")); return
             }
             guard !data.isEmpty else { box.value(nil); return }
-            self.sendQueue.append((data, box.value))
+            self.sendQueue.append(PooledSend(data: data, completion: box.value))
             connection.flushStream(self)
         }
     }
@@ -1027,10 +1233,8 @@ final class GRPCStreamPooled: ProxyStream, @unchecked Sendable {
                 box.value(nil, false, DialerError.transport("gRPC stream 已释放")); return
             }
             if let failure = self.failure { box.value(nil, false, failure); return }
-            if !self.inbound.isEmpty {
-                let n = min(self.inbound.count, maximumLength)
-                let chunk = Data(self.inbound.prefix(n))
-                self.inbound.removeFirst(n)
+            if self.inboundAvailable > 0 {
+                let chunk = self.takeInbound(maxLength: maximumLength)
                 box.value(chunk, false, nil)
                 return
             }
@@ -1058,13 +1262,12 @@ final class GRPCStreamPooled: ProxyStream, @unchecked Sendable {
             let error = DialerError.transport("gRPC 流已取消")
             let pending = self.pendingReceive
             self.pendingReceive = nil
-            let queued = self.sendQueue
-            self.sendQueue.removeAll()
+            let queued = self.drainPendingSends()
             let queue = self.callerQueue
             connection.cancelStream(self)
             queue.async {
                 pending?(nil, false, error)
-                for item in queued { item.1(error) }
+                for item in queued { item.completion(error) }
             }
         }
     }
@@ -1074,9 +1277,14 @@ final class GRPCStreamPooled: ProxyStream, @unchecked Sendable {
     var id: UInt32 { streamID }
 
     func deliver(_ data: Data) {
-        grpcBuffer.append(data)
-        while grpcBuffer.count >= 5 {
-            let start = grpcBuffer.startIndex
+        if grpcAvailable == 0 {
+            grpcBuffer = data
+            grpcOffset = 0
+        } else {
+            grpcBuffer.append(data)
+        }
+        while grpcAvailable >= 5 {
+            let start = grpcBuffer.startIndex + grpcOffset
             let compressed = grpcBuffer[start]
             let length = Int(grpcBuffer[start + 1]) << 24
                 | Int(grpcBuffer[start + 2]) << 16
@@ -1090,11 +1298,23 @@ final class GRPCStreamPooled: ProxyStream, @unchecked Sendable {
                 fail(DialerError.transport("gRPC 消息过大：\(length)"))
                 return
             }
-            guard grpcBuffer.count >= 5 + length else { return }
-            let body = Data(grpcBuffer[(start + 5)..<(start + 5 + length)])
-            grpcBuffer.removeFirst(5 + length)
-            if let hunk = Self.hunkData(body) {
-                inbound.append(hunk)
+            guard grpcAvailable >= 5 + length else { break }
+            let bodySlice = grpcBuffer[(start + 5)..<(start + 5 + length)]
+            if let hunk = Self.hunkData(bodySlice) {
+                if inboundAvailable == 0 {
+                    inbound = hunk
+                    inboundOffset = 0
+                } else {
+                    inbound.append(hunk)
+                }
+            }
+            grpcOffset += 5 + length
+            if grpcOffset >= grpcBuffer.count {
+                grpcBuffer = Data()
+                grpcOffset = 0
+            } else if grpcOffset >= 64 * 1024 && grpcOffset * 2 >= grpcBuffer.count {
+                grpcBuffer = Data(grpcBuffer[(grpcBuffer.startIndex + grpcOffset)...])
+                grpcOffset = 0
             }
         }
         deliverToReader()
@@ -1102,7 +1322,7 @@ final class GRPCStreamPooled: ProxyStream, @unchecked Sendable {
 
     func remoteEnd() {
         guard !eof, !closed else { return }
-        if !grpcBuffer.isEmpty {
+        if grpcAvailable > 0 {
             fail(DialerError.transport("gRPC 消息被截断"))
             return
         }
@@ -1115,23 +1335,20 @@ final class GRPCStreamPooled: ProxyStream, @unchecked Sendable {
         failure = error
         let pending = pendingReceive
         pendingReceive = nil
-        let queued = sendQueue
-        sendQueue.removeAll()
+        let queued = drainPendingSends()
         let handler = onFailureStorage
         let queue = callerQueue
         queue.async {
             pending?(nil, false, error)
-            for item in queued { item.1(error) }
+            for item in queued { item.completion(error) }
             handler?(error)
         }
     }
 
     private func deliverToReader() {
         guard let completion = pendingReceive else { return }
-        if !inbound.isEmpty {
-            let n = min(inbound.count, max(1, pendingMaximum))
-            let chunk = Data(inbound.prefix(n))
-            inbound.removeFirst(n)
+        if inboundAvailable > 0 {
+            let chunk = takeInbound(maxLength: pendingMaximum)
             pendingReceive = nil
             let queue = callerQueue
             queue.async { completion(chunk, false, nil) }
@@ -1209,6 +1426,8 @@ final class GRPCPoolConnection: @unchecked Sendable {
     private var peerInitialWindow = 65535
     private var maxFrameSize = 16384
     private var raw = Data()
+    private var rawOffset = 0
+    private var pendingConnWindowUpdate = 0
     private var reading = false
     private var closed = false
     private var failed: Error?
@@ -1319,20 +1538,65 @@ final class GRPCPoolConnection: @unchecked Sendable {
     /// 每条 stream 的 :path，由池在创建连接时统一设定（同节点的 service 固定）。
     var path: String = "/GunService/Tun"
 
+    private var rawAvailable: Int { raw.count - rawOffset }
+
+    private func flushWindowUpdatesIfNeeded(stream: GRPCStreamPooled?, force: Bool = false) {
+        guard !closed, failed == nil else { return }
+        let threshold = force ? 1 : Self.windowUpdateThreshold
+        let needConn = pendingConnWindowUpdate >= threshold
+        let needStream = (stream?.pendingWindowUpdate ?? 0) >= threshold
+        guard needConn || needStream else { return }
+        var batch = Data(capacity: 26)
+        if pendingConnWindowUpdate > 0 {
+            Self.appendWindowUpdate(streamID: 0, increment: pendingConnWindowUpdate, to: &batch)
+            pendingConnWindowUpdate = 0
+        }
+        if let stream, stream.pendingWindowUpdate > 0 {
+            Self.appendWindowUpdate(streamID: stream.id, increment: stream.pendingWindowUpdate, to: &batch)
+            stream.pendingWindowUpdate = 0
+        }
+        if !batch.isEmpty {
+            inner.send(batch) { [weak self] error in
+                guard let self, let error else { return }
+                self.enqueue { self.failConnection(DialerError.transport("HTTP/2 发送失败：\(error)")) }
+            }
+        }
+    }
+
+    private func flushPendingWindowUpdatesEndOfBatch() {
+        guard !closed, failed == nil else { return }
+        var batch = Data()
+        if pendingConnWindowUpdate >= 64 * 1024 {
+            Self.appendWindowUpdate(streamID: 0, increment: pendingConnWindowUpdate, to: &batch)
+            pendingConnWindowUpdate = 0
+        }
+        for stream in streams.values where stream.pendingWindowUpdate >= 64 * 1024 {
+            Self.appendWindowUpdate(streamID: stream.id, increment: stream.pendingWindowUpdate, to: &batch)
+            stream.pendingWindowUpdate = 0
+        }
+        if !batch.isEmpty {
+            inner.send(batch) { [weak self] error in
+                guard let self, let error else { return }
+                self.enqueue { self.failConnection(DialerError.transport("HTTP/2 发送失败：\(error)")) }
+            }
+        }
+    }
+
     func flushStream(_ stream: GRPCStreamPooled) {
         guard stream.failure == nil, !stream.closed else { return }
-        while !stream.sendQueue.isEmpty, !stream.endStreamSent {
-            var head = stream.sendQueue[0]
-            guard !head.0.isEmpty else {
-                stream.sendQueue.removeFirst()
-                let completion = head.1
-                let queue = DispatchQueue.global()
-                queue.async { completion(nil) }
+        var outBatch = Data()
+        var completed: [(Error?) -> Void] = []
+        while stream.sendQueueHead < stream.sendQueue.count, !stream.endStreamSent {
+            let item = stream.sendQueue[stream.sendQueueHead]
+            let remaining = item.data.count - item.offset
+            if remaining <= 0 {
+                stream.popSendHead()
+                completed.append(item.completion)
                 continue
             }
             let maxChunk = max(1, min(maxFrameSize - 10, Self.maxSendChunk))
             let avail = min(connSendWindow, stream.sendWindow)
-            var wanted = min(head.0.count, maxChunk)
+            var wanted = min(remaining, maxChunk)
             if avail <= 10 {
                 guard avail >= 8 else { break }
                 wanted = min(wanted, avail - 7)
@@ -1340,30 +1604,40 @@ final class GRPCPoolConnection: @unchecked Sendable {
                 wanted = min(wanted, avail - 10)
             }
             guard wanted > 0 else { break }
-            var proto = Data([0x0A])
-            Self.appendVarint(&proto, wanted)
-            proto.append(head.0.prefix(wanted))
-            var message = Data([0x00])
-            Self.appendUInt32BE(&message, UInt32(proto.count))
-            message.append(proto)
-            let payloadLength = message.count
-            guard connSendWindow >= payloadLength,
-                  stream.sendWindow >= payloadLength else { break }
-            connSendWindow -= payloadLength
-            stream.sendWindow -= payloadLength
-            writeFrame(type: 0x0, flags: 0, streamID: stream.id, payload: message)
-            head.0.removeFirst(wanted)
-            if head.0.isEmpty {
-                stream.sendQueue.removeFirst()
-                let completion = head.1
-                stream.callerQueue.async { completion(nil) }
+            let varintLen = Self.varintSize(wanted)
+            let protoLen = 1 + varintLen + wanted
+            let msgLen = 5 + protoLen
+            guard connSendWindow >= msgLen, stream.sendWindow >= msgLen else { break }
+            connSendWindow -= msgLen
+            stream.sendWindow -= msgLen
+            Self.appendFrameHeader(length: msgLen, type: 0x0, flags: 0, streamID: stream.id, to: &outBatch)
+            outBatch.append(0x00)
+            Self.appendUInt32BE(&outBatch, UInt32(protoLen))
+            outBatch.append(0x0A)
+            Self.appendVarint(&outBatch, wanted)
+            let s = item.data.startIndex + item.offset
+            outBatch.append(item.data[s..<(s + wanted)])
+            if item.offset + wanted >= item.data.count {
+                stream.popSendHead()
+                completed.append(item.completion)
             } else {
-                stream.sendQueue[0] = head
+                stream.sendQueue[stream.sendQueueHead].offset += wanted
             }
         }
-        if stream.sendEof, stream.sendQueue.isEmpty, !stream.endStreamSent {
+        if stream.sendEof, !stream.hasPendingSends, !stream.endStreamSent {
             stream.endStreamSent = true
-            writeFrame(type: 0x0, flags: 0x1, streamID: stream.id, payload: Data())
+            Self.appendFrameHeader(length: 0, type: 0x0, flags: 0x1, streamID: stream.id, to: &outBatch)
+        }
+        if !outBatch.isEmpty {
+            inner.send(outBatch) { [weak self] error in
+                guard let self, let error else { return }
+                self.enqueue { self.failConnection(DialerError.transport("HTTP/2 发送失败：\(error)")) }
+            }
+        }
+        if !completed.isEmpty {
+            stream.callerQueue.async {
+                for cb in completed { cb(nil) }
+            }
         }
         if stream.endStreamSent, stream.writeFinished == false {
             stream.writeFinished = true
@@ -1442,7 +1716,12 @@ final class GRPCPoolConnection: @unchecked Sendable {
                     return
                 }
                 if let data, !data.isEmpty {
-                    self.raw.append(data)
+                    if self.rawAvailable == 0 {
+                        self.raw = data
+                        self.rawOffset = 0
+                    } else {
+                        self.raw.append(data)
+                    }
                     self.parseFrames()
                     self.continueReading()
                     return
@@ -1459,8 +1738,12 @@ final class GRPCPoolConnection: @unchecked Sendable {
     private func parseFrames() {
         while true {
             guard !closed, failed == nil else { reading = false; return }
-            guard raw.count >= 9 else { return }
-            let start = raw.startIndex
+            let avail = rawAvailable
+            guard avail >= 9 else {
+                flushPendingWindowUpdatesEndOfBatch()
+                return
+            }
+            let start = raw.startIndex + rawOffset
             let length = Int(raw[start]) << 16 | Int(raw[start + 1]) << 8 | Int(raw[start + 2])
             let type = raw[start + 3]
             let flags = raw[start + 4]
@@ -1472,9 +1755,19 @@ final class GRPCPoolConnection: @unchecked Sendable {
                 failConnection(DialerError.transport("HTTP/2 帧过大：\(length)"))
                 return
             }
-            guard raw.count >= 9 + length else { return }
-            let payload = Data(raw[(start + 9)..<(start + 9 + length)])
-            raw.removeFirst(9 + length)
+            guard avail >= 9 + length else {
+                flushPendingWindowUpdatesEndOfBatch()
+                return
+            }
+            let payload = raw[(start + 9)..<(start + 9 + length)]
+            rawOffset += 9 + length
+            if rawOffset >= raw.count {
+                raw = Data()
+                rawOffset = 0
+            } else if rawOffset >= 64 * 1024 && rawOffset * 2 >= raw.count {
+                raw = Data(raw[(raw.startIndex + rawOffset)...])
+                rawOffset = 0
+            }
             handleFrame(type: type, flags: flags, stream: stream,
                         length: length, payload: payload)
             if closed || failed != nil { reading = false; return }
@@ -1487,10 +1780,13 @@ final class GRPCPoolConnection: @unchecked Sendable {
         switch type {
         case 0x0:   // DATA
             if length > 0 {
-                writeFrame(type: 0x8, flags: 0, streamID: 0,
-                           payload: Self.windowUpdatePayload(length))
-                writeFrame(type: 0x8, flags: 0, streamID: stream,
-                           payload: Self.windowUpdatePayload(length))
+                pendingConnWindowUpdate += length
+                if let item = streams[stream] {
+                    item.pendingWindowUpdate += length
+                    flushWindowUpdatesIfNeeded(stream: item)
+                } else {
+                    flushWindowUpdatesIfNeeded(stream: nil)
+                }
             }
             var body = payload
             if flags & 0x8 != 0, !body.isEmpty {   // PADDED
@@ -1666,7 +1962,7 @@ final class GRPCPoolConnection: @unchecked Sendable {
     private static func settingsPayload() -> Data {
         var payload = Data()
         payload.append(contentsOf: [0, 4])
-        appendUInt32BE(&payload, 1024 * 1024)
+        appendUInt32BE(&payload, streamInitialWindow)
         payload.append(contentsOf: [0, 2])
         appendUInt32BE(&payload, 0)
         return payload
@@ -1690,6 +1986,14 @@ final class GRPCPoolConnection: @unchecked Sendable {
         return payload
     }
 
+    @inline(__always)
+    private static func varintSize(_ value: Int) -> Int {
+        var v = UInt64(value)
+        var count = 1
+        while v >= 0x80 { v >>= 7; count += 1 }
+        return count
+    }
+
     private static func appendVarint(_ data: inout Data, _ value: Int) {
         var v = UInt64(value)
         repeat {
@@ -1700,30 +2004,48 @@ final class GRPCPoolConnection: @unchecked Sendable {
         } while v != 0
     }
 
+    @inline(__always)
     private static func appendUInt32BE(_ data: inout Data, _ value: UInt32) {
-        data.append(contentsOf: [UInt8(value >> 24), UInt8((value >> 16) & 0xff),
-                                 UInt8((value >> 8) & 0xff), UInt8(value & 0xff)])
+        var be = value.bigEndian
+        withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+    }
+
+    @inline(__always)
+    private static func appendFrameHeader(length: Int, type: UInt8, flags: UInt8,
+                                          streamID: UInt32, to out: inout Data) {
+        let hdr: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            UInt8((length >> 16) & 0xff),
+            UInt8((length >> 8) & 0xff),
+            UInt8(length & 0xff),
+            type,
+            flags,
+            UInt8((streamID >> 24) & 0x7f),
+            UInt8((streamID >> 16) & 0xff),
+            UInt8((streamID >> 8) & 0xff),
+            UInt8(streamID & 0xff)
+        )
+        withUnsafeBytes(of: hdr) { out.append(contentsOf: $0) }
+    }
+
+    @inline(__always)
+    private static func appendWindowUpdate(streamID: UInt32, increment: Int, to out: inout Data) {
+        appendFrameHeader(length: 4, type: 0x8, flags: 0, streamID: streamID, to: &out)
+        appendUInt32BE(&out, UInt32(increment) & 0x7fff_ffff)
     }
 
     private static func frame(type: UInt8, flags: UInt8, streamID: UInt32,
                               payload: Data) -> Data {
         var out = Data(capacity: 9 + payload.count)
-        out.append(UInt8((payload.count >> 16) & 0xff))
-        out.append(UInt8((payload.count >> 8) & 0xff))
-        out.append(UInt8(payload.count & 0xff))
-        out.append(type)
-        out.append(flags)
-        out.append(UInt8((streamID >> 24) & 0x7f))
-        out.append(UInt8((streamID >> 16) & 0xff))
-        out.append(UInt8((streamID >> 8) & 0xff))
-        out.append(UInt8(streamID & 0xff))
+        appendFrameHeader(length: payload.count, type: type, flags: flags, streamID: streamID, to: &out)
         out.append(payload)
         return out
     }
 
     private static let maxSendChunk = 16000
     private static let readChunk = 64 * 1024
+    private static let streamInitialWindow: UInt32 = 4 * 1024 * 1024
     private static let connectionWindowIncrement = 8 * 1024 * 1024
+    private static let windowUpdateThreshold = 256 * 1024
 }
 
 /// 一个节点的 gun 连接池。
