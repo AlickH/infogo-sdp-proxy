@@ -12,12 +12,16 @@ import Foundation
 final class GeoSiteStore: @unchecked Sendable {
     static let shared = GeoSiteStore()
 
-    private struct GeoSite {
+    private final class GeoSite: @unchecked Sendable {
         var full: Set<String> = []
-        var suffixes: [String] = []
+        /// 后缀域名集合（已归一化为小写、无首尾点、非空）。
+        /// 查询时按域名标签逐级剥离 O(labels) 查哈希表，替代 O(N) 线性扫描。
+        var suffixSet: Set<String> = []
         var plains: [String] = []
         var regexes: [NSRegularExpression] = []
     }
+
+    private static let dotCharacterSet = CharacterSet(charactersIn: ".")
 
     private var sites: [String: GeoSite] = [:]
     private let lock = NSLock()
@@ -27,26 +31,70 @@ final class GeoSiteStore: @unchecked Sendable {
     private init() {}
 
     func has(_ code: String) -> Bool {
+        let key = Self.normalizeCode(code)
         lock.lock(); defer { lock.unlock() }
-        return sites[code.lowercased()] != nil
+        return sites[key] != nil
     }
 
     func matches(_ code: String, domain: String) -> Bool {
+        let key = Self.normalizeCode(code)
         lock.lock()
-        let site = sites[code.lowercased()]
+        let site = sites[key]
         lock.unlock()
         guard let site else { return false }
-        let name = domain.lowercased()
-            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let name = Self.normalizeDomain(domain)
         if site.full.contains(name) { return true }
-        if site.suffixes.contains(where: { name == $0 || name.hasSuffix("." + $0) }) {
+        if !site.suffixSet.isEmpty, !name.isEmpty {
+            if site.suffixSet.contains(name) { return true }
+            let utf8 = name.utf8
+            var idx = utf8.startIndex
+            let end = utf8.endIndex
+            while idx < end {
+                if utf8[idx] == 0x2E { // '.'
+                    let next = utf8.index(after: idx)
+                    if next < end, site.suffixSet.contains(String(name[next...])) {
+                        return true
+                    }
+                }
+                idx = utf8.index(after: idx)
+            }
+        }
+        if !site.plains.isEmpty, site.plains.contains(where: name.contains) {
             return true
         }
-        if site.plains.contains(where: name.contains) { return true }
-        let range = NSRange(name.startIndex..<name.endIndex, in: name)
-        return site.regexes.contains {
-            $0.firstMatch(in: name, options: [], range: range) != nil
+        if !site.regexes.isEmpty {
+            let range = NSRange(name.startIndex..<name.endIndex, in: name)
+            return site.regexes.contains {
+                $0.firstMatch(in: name, options: [], range: range) != nil
+            }
         }
+        return false
+    }
+
+    /// 常见热路径（全小写 ASCII 且无首尾点）零分配直出。
+    private static func normalizeDomain(_ domain: String) -> String {
+        let utf8 = domain.utf8
+        guard let first = utf8.first, let last = utf8.last else { return domain }
+        if first != 0x2E && last != 0x2E {
+            var clean = true
+            for b in utf8 {
+                if b >= 0x80 || (b >= 0x41 && b <= 0x5A) {
+                    clean = false
+                    break
+                }
+            }
+            if clean { return domain }
+        }
+        return domain.lowercased().trimmingCharacters(in: dotCharacterSet)
+    }
+
+    private static func normalizeCode(_ code: String) -> String {
+        for b in code.utf8 {
+            if b >= 0x80 || (b >= 0x41 && b <= 0x5A) {
+                return code.lowercased()
+            }
+        }
+        return code
     }
 
     /// 载入 geosite.dat。返回是否成功（文件不存在返回 false，保持空表）。
@@ -86,7 +134,7 @@ final class GeoSiteStore: @unchecked Sendable {
     private static func parseGeoSite(_ data: Data,
                                      invalidRegex: inout Int) -> (String, GeoSite)? {
         var code: String?
-        var site = GeoSite()
+        let site = GeoSite()
         var offset = 0
         while offset < data.count {
             guard let (key, value) = readField(data, &offset) else { break }
@@ -96,18 +144,20 @@ final class GeoSiteStore: @unchecked Sendable {
             case (2, 2, .bytes(let bytes)?):
                 guard let domain = parseDomain(bytes, invalidRegex: &invalidRegex)
                 else { continue }
-                let normalized = domain.value
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                let normalized = domain.value.trimmingCharacters(in: dotCharacterSet)
                 switch domain.type {
-                case 0: site.plains.append(normalized)
+                case 0:
+                    if !normalized.isEmpty { site.plains.append(normalized) }
                 case 1:
                     if let regex = try? NSRegularExpression(pattern: domain.value) {
                         site.regexes.append(regex)
                     } else {
                         invalidRegex += 1
                     }
-                case 2: site.suffixes.append(normalized)
-                case 3: site.full.insert(normalized)
+                case 2:
+                    if !normalized.isEmpty { site.suffixSet.insert(normalized) }
+                case 3:
+                    site.full.insert(normalized)
                 default: break
                 }
             default: break
@@ -156,9 +206,9 @@ final class GeoSiteStore: @unchecked Sendable {
             else { return nil }
             let n = Int(len)
             let start = offset + data.startIndex
-            let bytes = data[start..<(start + n)]
+            let slice = data[start..<(start + n)]
             offset += n
-            return ((field, wire), .bytes(Data(bytes)))
+            return ((field, wire), .bytes(slice))
         default:
             // 不关心 fixed32/fixed64；跳过。
             let skip = wire == 5 ? 4 : (wire == 1 ? 8 : 0)

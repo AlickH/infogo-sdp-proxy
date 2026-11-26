@@ -78,7 +78,21 @@ final class GeoIPStore: @unchecked Sendable {
 
     func contains(_ code: String, ip: UInt32) -> Bool {
         lock.lock(); let db = countryDB; lock.unlock()
-        guard let db else { return false }
-        return db.countryCode(ipv4: ip) == code.uppercased()
+        guard let db, let actual = db.countryCode(ipv4: ip) else { return false }
+        let a = actual.utf8
+        let b = code.utf8
+        guard a.count == b.count else { return false }
+        var ia = a.startIndex
+        var ib = b.startIndex
+        while ia < a.endIndex {
+            var ca = a[ia]
+            var cb = b[ib]
+            if ca >= 0x61 && ca <= 0x7A { ca &-= 32 }
+            if cb >= 0x61 && cb <= 0x7A { cb &-= 32 }
+            if ca != cb { return false }
+            ia = a.index(after: ia)
+            ib = b.index(after: ib)
+        }
+        return true
     }
 }

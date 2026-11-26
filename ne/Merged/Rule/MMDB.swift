@@ -81,45 +81,372 @@ final class MMDBReader: @unchecked Sendable {
 
     // MARK: - 查询
 
+    private static let keyCountry: [UInt8] = Array("country".utf8)
+    private static let keyIsoCode: [UInt8] = Array("iso_code".utf8)
+    private static let keyNames: [UInt8] = Array("names".utf8)
+    private static let keyEn: [UInt8] = Array("en".utf8)
+    private static let keyAsnNumber: [UInt8] = Array("autonomous_system_number".utf8)
+    private static let keyAsnOrg: [UInt8] = Array("autonomous_system_organization".utf8)
+
+    /// 沿搜索树查 IPv4 对应的数据段偏移（无数据时返回 nil）。
+    private func lookupDataOffset(ipv4: UInt32) -> Int? {
+        let count = nodeCount
+        var node = ipv4StartNode
+        bytes.withUnsafeBufferPointer { buf in
+            guard let basePtr = buf.baseAddress else { node = count; return }
+            switch recordSize {
+            case 24:
+                var shift = 31
+                while shift >= 0, node >= 0, node < count {
+                    let bit = Int((ipv4 >> UInt32(shift)) & 1)
+                    let o = node * 6 + bit * 3
+                    node = Int(basePtr[o]) << 16 | Int(basePtr[o + 1]) << 8 | Int(basePtr[o + 2])
+                    shift -= 1
+                }
+            case 28:
+                var shift = 31
+                while shift >= 0, node >= 0, node < count {
+                    let right = ((ipv4 >> UInt32(shift)) & 1) != 0
+                    let base = node * 7
+                    let mid = basePtr[base + 3]
+                    if right {
+                        node = Int(mid & 0x0F) << 24 | Int(basePtr[base + 4]) << 16
+                            | Int(basePtr[base + 5]) << 8 | Int(basePtr[base + 6])
+                    } else {
+                        node = Int(mid & 0xF0) << 20 | Int(basePtr[base]) << 16
+                            | Int(basePtr[base + 1]) << 8 | Int(basePtr[base + 2])
+                    }
+                    shift -= 1
+                }
+            case 32:
+                var shift = 31
+                while shift >= 0, node >= 0, node < count {
+                    let bit = Int((ipv4 >> UInt32(shift)) & 1)
+                    let o = node * 8 + bit * 4
+                    node = Int(basePtr[o]) << 24 | Int(basePtr[o + 1]) << 16
+                        | Int(basePtr[o + 2]) << 8 | Int(basePtr[o + 3])
+                    shift -= 1
+                }
+            default:
+                node = count
+            }
+        }
+        guard node > count else { return nil }
+        return searchTreeSize + (node - count)
+    }
+
     /// 查一个 IPv4 地址，返回整条记录（原始 map）。
     func lookup(ipv4: UInt32) -> [String: Any]? {
-        var node = ipv4StartNode
-        var shift = 31
-        while shift >= 0 {
-            if node >= nodeCount { break }
-            let bit = (ipv4 >> UInt32(shift)) & 1
-            node = Self.record(in: bytes, node: node, right: bit == 1,
-                               recordSize: recordSize)
-            shift -= 1
-        }
-        guard node > nodeCount else { return nil }
-        let offset = searchTreeSize + (node - nodeCount)
+        guard let offset = lookupDataOffset(ipv4: ipv4) else { return nil }
         return decodeMap(at: offset)
     }
 
     /// 国家代码（ISO 3166-1 alpha-2）。GeoIP2/GeoLite2-Country 用这个路径。
+    /// 定向解码 `country.iso_code`，跳过 continent / 多语言 names 等无关子树，避免整棵 map 堆分配。
     func countryCode(ipv4: UInt32) -> String? {
-        guard let rec = lookup(ipv4: ipv4),
-              let country = rec["country"] as? [String: Any],
-              let code = country["iso_code"] as? String, !code.isEmpty else { return nil }
-        return code
+        guard let offset = lookupDataOffset(ipv4: ipv4) else { return nil }
+        return bytes.withUnsafeBufferPointer { buf in
+            guard let countryOff = Self.findMapValueOffset(
+                buf: buf, mapOffset: offset, keyUTF8: Self.keyCountry,
+                dataSectionStart: dataSectionStart),
+                  let isoOff = Self.findMapValueOffset(
+                buf: buf, mapOffset: countryOff, keyUTF8: Self.keyIsoCode,
+                dataSectionStart: dataSectionStart),
+                  let code = Self.decodeUTF8String(
+                buf: buf, offset: isoOff, dataSectionStart: dataSectionStart),
+                  !code.isEmpty else { return nil }
+            return code
+        }
     }
 
     /// 国家名（英文）。用于界面展示。
     func countryName(ipv4: UInt32) -> String? {
-        guard let rec = lookup(ipv4: ipv4),
-              let country = rec["country"] as? [String: Any],
-              let names = country["names"] as? [String: Any],
-              let name = names["en"] as? String, !name.isEmpty else { return nil }
-        return name
+        guard let offset = lookupDataOffset(ipv4: ipv4) else { return nil }
+        return bytes.withUnsafeBufferPointer { buf in
+            guard let countryOff = Self.findMapValueOffset(
+                buf: buf, mapOffset: offset, keyUTF8: Self.keyCountry,
+                dataSectionStart: dataSectionStart),
+                  let namesOff = Self.findMapValueOffset(
+                buf: buf, mapOffset: countryOff, keyUTF8: Self.keyNames,
+                dataSectionStart: dataSectionStart),
+                  let enOff = Self.findMapValueOffset(
+                buf: buf, mapOffset: namesOff, keyUTF8: Self.keyEn,
+                dataSectionStart: dataSectionStart),
+                  let name = Self.decodeUTF8String(
+                buf: buf, offset: enOff, dataSectionStart: dataSectionStart),
+                  !name.isEmpty else { return nil }
+            return name
+        }
     }
 
     /// ASN 与所属组织（GeoLite2-ASN 用这个路径）。
     func autonomousSystem(ipv4: UInt32) -> (number: UInt64, org: String?)? {
-        guard let rec = lookup(ipv4: ipv4), let n = rec["autonomous_system_number"] as? UInt64 else {
-            return nil
+        guard let offset = lookupDataOffset(ipv4: ipv4) else { return nil }
+        return bytes.withUnsafeBufferPointer { buf in
+            guard let (pairCount, firstPairOff) = Self.openMap(
+                buf: buf, offset: offset, dataSectionStart: dataSectionStart) else { return nil }
+            var p = firstPairOff
+            var number: UInt64?
+            var org: String?
+            for _ in 0..<pairCount {
+                guard let (matchKind, afterKey) = Self.matchASNKey(
+                    buf: buf, offset: p, dataSectionStart: dataSectionStart) else { break }
+                p = afterKey
+                if matchKind == 1 {
+                    number = Self.decodeUInt64(buf: buf, offset: p, dataSectionStart: dataSectionStart)
+                } else if matchKind == 2 {
+                    org = Self.decodeUTF8String(buf: buf, offset: p, dataSectionStart: dataSectionStart)
+                }
+                if number != nil && org != nil { break }
+                p = Self.skipValue(buf: buf, offset: p, dataSectionStart: dataSectionStart)
+            }
+            guard let n = number else { return nil }
+            return (n, org)
         }
-        return (n, rec["autonomous_system_organization"] as? String)
+    }
+
+    // MARK: - 定向零分配解码辅助
+
+    /// 解析指针：若是指针返回 (目标 offset, 指针后偏移)，否则返回 nil。
+    @inline(__always)
+    private static func readPointer(buf: UnsafeBufferPointer<UInt8>, offset: Int,
+                                    dataSectionStart: Int) -> (target: Int, next: Int)? {
+        guard offset < buf.count else { return nil }
+        let ctrl = buf[offset]
+        guard (ctrl >> 5) == 1 else { return nil }
+        let selector = (ctrl >> 3) & 0x3
+        var p = offset + 1
+        let value: Int
+        switch selector {
+        case 0:
+            guard p < buf.count else { return nil }
+            value = Int(ctrl & 0x7) << 8 | Int(buf[p]); p += 1
+        case 1:
+            guard p + 1 < buf.count else { return nil }
+            value = (Int(ctrl & 0x7) << 16 | Int(buf[p]) << 8 | Int(buf[p + 1])) + 2048
+            p += 2
+        case 2:
+            guard p + 2 < buf.count else { return nil }
+            value = (Int(ctrl & 0x7) << 24 | Int(buf[p]) << 16
+                     | Int(buf[p + 1]) << 8 | Int(buf[p + 2])) + 526336
+            p += 3
+        default:
+            guard p + 3 < buf.count else { return nil }
+            value = Int(buf[p]) << 24 | Int(buf[p + 1]) << 16
+                | Int(buf[p + 2]) << 8 | Int(buf[p + 3])
+            p += 4
+        }
+        guard value >= 0, dataSectionStart + value < buf.count else { return nil }
+        return (dataSectionStart + value, p)
+    }
+
+    /// 解析非指针节点的 (type, size, payloadOffset)。
+    @inline(__always)
+    private static func readTypeAndSize(buf: UnsafeBufferPointer<UInt8>, offset: Int)
+        -> (type: Int, size: Int, payload: Int)? {
+        guard offset < buf.count else { return nil }
+        let ctrl = buf[offset]
+        var p = offset + 1
+        var type = Int(ctrl >> 5)
+        if type == 0 {
+            guard p < buf.count else { return nil }
+            type = 7 + Int(buf[p])
+            p += 1
+        }
+        var size = Int(ctrl & 0x1F)
+        switch size {
+        case 29:
+            guard p < buf.count else { return nil }
+            size = 29 + Int(buf[p]); p += 1
+        case 30:
+            guard p + 1 < buf.count else { return nil }
+            size = 285 + (Int(buf[p]) << 8 | Int(buf[p + 1])); p += 2
+        case 31:
+            guard p + 2 < buf.count else { return nil }
+            size = 65821 + (Int(buf[p]) << 16 | Int(buf[p + 1]) << 8 | Int(buf[p + 2]))
+            p += 3
+        default:
+            break
+        }
+        return (type, size, p)
+    }
+
+    /// 跟随指针链（最多 16 跳），到达真实值节点。
+    @inline(__always)
+    private static func deref(buf: UnsafeBufferPointer<UInt8>, offset: Int,
+                              dataSectionStart: Int) -> Int? {
+        var cur = offset
+        var hops = 0
+        while cur < buf.count && (buf[cur] >> 5) == 1 {
+            guard hops < 16,
+                  let ptr = readPointer(buf: buf, offset: cur, dataSectionStart: dataSectionStart)
+            else { return nil }
+            cur = ptr.target
+            hops += 1
+        }
+        return cur < buf.count ? cur : nil
+    }
+
+    /// 打开一个 map 节点，返回 (键值对数, 第一个键的偏移)。
+    private static func openMap(buf: UnsafeBufferPointer<UInt8>, offset: Int,
+                                dataSectionStart: Int) -> (count: Int, firstKeyOffset: Int)? {
+        guard let real = deref(buf: buf, offset: offset, dataSectionStart: dataSectionStart),
+              let header = readTypeAndSize(buf: buf, offset: real),
+              header.type == 7, header.size <= buf.count else { return nil }
+        return (header.size, header.payload)
+    }
+
+    /// 零分配判断 offset 处的字符串键（支持指针）是否等于 `keyUTF8`，并返回键之后的偏移。
+    @inline(__always)
+    private static func matchStringKey(buf: UnsafeBufferPointer<UInt8>, offset: Int,
+                                       keyUTF8: [UInt8], dataSectionStart: Int)
+        -> (matched: Bool, next: Int)? {
+        let strOff: Int
+        let nextOff: Int
+        if let ptr = readPointer(buf: buf, offset: offset, dataSectionStart: dataSectionStart) {
+            guard let real = deref(buf: buf, offset: ptr.target, dataSectionStart: dataSectionStart)
+            else { return nil }
+            strOff = real
+            nextOff = ptr.next
+        } else {
+            guard let header = readTypeAndSize(buf: buf, offset: offset) else { return nil }
+            if header.type != 2 {
+                let end = skipValue(buf: buf, offset: offset, dataSectionStart: dataSectionStart)
+                return (false, end)
+            }
+            let end = header.payload + header.size
+            guard end <= buf.count else { return nil }
+            return (bytesEqual(buf: buf, start: header.payload, length: header.size, expected: keyUTF8), end)
+        }
+        guard let header = readTypeAndSize(buf: buf, offset: strOff),
+              header.type == 2, header.payload + header.size <= buf.count else {
+            return (false, nextOff)
+        }
+        return (bytesEqual(buf: buf, start: header.payload, length: header.size, expected: keyUTF8), nextOff)
+    }
+
+    /// ASN 专用双键匹配：1 = autonomous_system_number，2 = autonomous_system_organization，0 = 其它。
+    private static func matchASNKey(buf: UnsafeBufferPointer<UInt8>, offset: Int,
+                                    dataSectionStart: Int) -> (kind: Int, next: Int)? {
+        let strOff: Int
+        let nextOff: Int
+        if let ptr = readPointer(buf: buf, offset: offset, dataSectionStart: dataSectionStart) {
+            guard let real = deref(buf: buf, offset: ptr.target, dataSectionStart: dataSectionStart)
+            else { return nil }
+            strOff = real
+            nextOff = ptr.next
+        } else {
+            guard let header = readTypeAndSize(buf: buf, offset: offset) else { return nil }
+            if header.type != 2 {
+                return (0, skipValue(buf: buf, offset: offset, dataSectionStart: dataSectionStart))
+            }
+            let end = header.payload + header.size
+            guard end <= buf.count else { return nil }
+            if bytesEqual(buf: buf, start: header.payload, length: header.size, expected: keyAsnNumber) {
+                return (1, end)
+            }
+            if bytesEqual(buf: buf, start: header.payload, length: header.size, expected: keyAsnOrg) {
+                return (2, end)
+            }
+            return (0, end)
+        }
+        guard let header = readTypeAndSize(buf: buf, offset: strOff),
+              header.type == 2, header.payload + header.size <= buf.count else {
+            return (0, nextOff)
+        }
+        if bytesEqual(buf: buf, start: header.payload, length: header.size, expected: keyAsnNumber) {
+            return (1, nextOff)
+        }
+        if bytesEqual(buf: buf, start: header.payload, length: header.size, expected: keyAsnOrg) {
+            return (2, nextOff)
+        }
+        return (0, nextOff)
+    }
+
+    @inline(__always)
+    private static func bytesEqual(buf: UnsafeBufferPointer<UInt8>, start: Int,
+                                   length: Int, expected: [UInt8]) -> Bool {
+        guard length == expected.count else { return false }
+        for i in 0..<length {
+            if buf[start + i] != expected[i] { return false }
+        }
+        return true
+    }
+
+    /// 在 map 中定向查找指定键，返回对应值的偏移（未找到返回 nil）。
+    private static func findMapValueOffset(buf: UnsafeBufferPointer<UInt8>, mapOffset: Int,
+                                           keyUTF8: [UInt8], dataSectionStart: Int) -> Int? {
+        guard let (pairCount, firstKeyOff) = openMap(
+            buf: buf, offset: mapOffset, dataSectionStart: dataSectionStart) else { return nil }
+        var p = firstKeyOff
+        for _ in 0..<pairCount {
+            guard let (matched, afterKey) = matchStringKey(
+                buf: buf, offset: p, keyUTF8: keyUTF8,
+                dataSectionStart: dataSectionStart) else { return nil }
+            if matched { return afterKey }
+            p = skipValue(buf: buf, offset: afterKey, dataSectionStart: dataSectionStart)
+        }
+        return nil
+    }
+
+    /// 跳过当前值节点（零分配），返回紧随其后的偏移。
+    private static func skipValue(buf: UnsafeBufferPointer<UInt8>, offset: Int,
+                                  dataSectionStart: Int) -> Int {
+        guard offset < buf.count else { return offset }
+        if let ptr = readPointer(buf: buf, offset: offset, dataSectionStart: dataSectionStart) {
+            return ptr.next
+        }
+        guard let header = readTypeAndSize(buf: buf, offset: offset) else { return buf.count }
+        var p = header.payload
+        switch header.type {
+        case 2, 4, 5, 6, 8, 9, 10: // string / bytes / uint* / int32
+            return min(p + header.size, buf.count)
+        case 3: // double
+            return min(p + 8, buf.count)
+        case 15: // float
+            return min(p + 4, buf.count)
+        case 14: // boolean (size 即值，无 payload 字节)
+            return p
+        case 7: // map
+            for _ in 0..<header.size {
+                if p >= buf.count { break }
+                p = skipValue(buf: buf, offset: p, dataSectionStart: dataSectionStart)
+                p = skipValue(buf: buf, offset: p, dataSectionStart: dataSectionStart)
+            }
+            return p
+        case 11: // array
+            for _ in 0..<header.size {
+                if p >= buf.count { break }
+                p = skipValue(buf: buf, offset: p, dataSectionStart: dataSectionStart)
+            }
+            return p
+        default:
+            return min(p + header.size, buf.count)
+        }
+    }
+
+    private static func decodeUTF8String(buf: UnsafeBufferPointer<UInt8>, offset: Int,
+                                         dataSectionStart: Int) -> String? {
+        guard let real = deref(buf: buf, offset: offset, dataSectionStart: dataSectionStart),
+              let header = readTypeAndSize(buf: buf, offset: real),
+              header.type == 2,
+              header.payload + header.size <= buf.count else { return nil }
+        let slice = UnsafeBufferPointer(
+            rebasing: buf[header.payload..<(header.payload + header.size)])
+        return String(decoding: slice, as: UTF8.self)
+    }
+
+    private static func decodeUInt64(buf: UnsafeBufferPointer<UInt8>, offset: Int,
+                                     dataSectionStart: Int) -> UInt64? {
+        guard let real = deref(buf: buf, offset: offset, dataSectionStart: dataSectionStart),
+              let header = readTypeAndSize(buf: buf, offset: real),
+              (header.type == 5 || header.type == 6 || header.type == 9),
+              header.payload + header.size <= buf.count else { return nil }
+        var v: UInt64 = 0
+        for i in 0..<header.size {
+            v = (v << 8) | UInt64(buf[header.payload + i])
+        }
+        return v
     }
 
     // MARK: - 搜索树

@@ -307,6 +307,10 @@ struct RoutingRule {
     /// 第三段写的策略名。DIRECT/REJECT 不需要重解析；策略组需要在每次
     /// 命中时重新解析，才能让成员状态、故障冷却立刻生效。
     let policy: String?
+    /// 预计算的小写策略键，避免热路径 `resolved()` 每次 `lowercased()` 分配。
+    let policyKey: String?
+    /// DIRECT / REJECT 静态策略标记：命中时直接零锁返回 `outbound`。
+    let isStaticDirectOrReject: Bool
     /// 该规则的目标是 rematch 出站时非 nil：命中后不建连，只更新匹配上下文
     /// 并让规则列表**从头重新匹配**（mihomo tunnel.go 的 match 循环）。
     /// 此时 `outbound` 只是占位，永远不会被投递。
@@ -318,6 +322,9 @@ struct RoutingRule {
         self.outbound = outbound
         self.source = source
         self.policy = policy
+        let key = policy?.lowercased()
+        self.policyKey = key
+        self.isStaticDirectOrReject = (key == "direct" || key == "reject")
         self.rematch = rematch
     }
 
@@ -325,6 +332,63 @@ struct RoutingRule {
 }
 
 extension RoutingRule.Match {
+    /// 零分配判断 `host` 是否等于 `suffix` 或以 `.` + `suffix` 结尾。
+    @inline(__always)
+    static func domainHasSuffix(_ host: String, suffix: String) -> Bool {
+        let h = host.utf8
+        let s = suffix.utf8
+        let hCount = h.count
+        let sCount = s.count
+        guard hCount >= sCount else { return false }
+        var hi = h.endIndex
+        var si = s.endIndex
+        while si > s.startIndex {
+            hi = h.index(before: hi)
+            si = s.index(before: si)
+            if h[hi] != s[si] { return false }
+        }
+        if hCount == sCount { return true }
+        return h[h.index(before: hi)] == 0x2E // '.'
+    }
+
+    /// 零分配 ASCII 大小写不敏感比较（`upper` 须已是大写 ASCII）。
+    @inline(__always)
+    private static func asciiEqualsUpper(_ raw: String, _ upper: String) -> Bool {
+        let a = raw.utf8
+        let b = upper.utf8
+        guard a.count == b.count else { return false }
+        var ia = a.startIndex
+        var ib = b.startIndex
+        while ia < a.endIndex {
+            var ca = a[ia]
+            if ca >= 0x61 && ca <= 0x7A { ca &-= 32 }
+            if ca != b[ib] { return false }
+            ia = a.index(after: ia)
+            ib = b.index(after: ib)
+        }
+        return true
+    }
+
+    /// 零分配 ASCII 大小写不敏感相等比较。
+    @inline(__always)
+    private static func asciiCaseInsensitiveEquals(_ lhs: String, _ rhs: String) -> Bool {
+        let a = lhs.utf8
+        let b = rhs.utf8
+        guard a.count == b.count else { return false }
+        var ia = a.startIndex
+        var ib = b.startIndex
+        while ia < a.endIndex {
+            var ca = a[ia]
+            var cb = b[ib]
+            if ca >= 0x61 && ca <= 0x7A { ca &-= 32 }
+            if cb >= 0x61 && cb <= 0x7A { cb &-= 32 }
+            if ca != cb { return false }
+            ia = a.index(after: ia)
+            ib = b.index(after: ib)
+        }
+        return true
+    }
+
     /// 单个匹配条件的求值。抽成 `Match` 的方法，逻辑规则（AND/OR/NOT）
     /// 才能递归求值子条件；`RoutingRule` 只做一层转发。
     func matches(_ ctx: MatchContext) -> Bool {
@@ -339,7 +403,7 @@ extension RoutingRule.Match {
             guard let host = ctx.domain else { return false }
             // 后缀匹配必须落在标签边界上：`evilgoogle.com` 不该命中
             // `google.com`。所以要求完全相等，或前面紧邻一个点。
-            return host == suffix || host.hasSuffix("." + suffix)
+            return Self.domainHasSuffix(host, suffix: suffix)
         case .domainKeyword(let keyword):
             guard let host = ctx.domain else { return false }
             // 关键字是**故意**不做边界约束的：它的用途就是模糊匹配
@@ -368,49 +432,51 @@ extension RoutingRule.Match {
             let range = NSRange(host.startIndex..<host.endIndex, in: host)
             return regex.firstMatch(in: host, options: [], range: range) != nil
         case .protocol(let name):
-            guard let actual = ctx.protocolName?.uppercased() else { return false }
-            let want = name.uppercased()
+            guard let actual = ctx.protocolName else { return false }
             // 与 Surge 一致的总括语义：TCP 覆盖所有跑在 TCP 上的协议，
             // UDP 覆盖 QUIC / STUN 等 UDP 承载的协议。没有这层，用户写
             // 一条 `PROTOCOL,TCP` 反而漏掉最该抓的 HTTPS。
-            switch want {
-            case "TCP":
-                return ["TCP", "HTTP", "HTTPS", "DNS"].contains(actual)
-            case "UDP":
-                return ["UDP", "QUIC", "STUN", "DNS"].contains(actual)
-            default:
-                return actual == want
+            if Self.asciiEqualsUpper(name, "TCP") {
+                return Self.asciiEqualsUpper(actual, "TCP")
+                    || Self.asciiEqualsUpper(actual, "HTTP")
+                    || Self.asciiEqualsUpper(actual, "HTTPS")
+                    || Self.asciiEqualsUpper(actual, "DNS")
             }
+            if Self.asciiEqualsUpper(name, "UDP") {
+                return Self.asciiEqualsUpper(actual, "UDP")
+                    || Self.asciiEqualsUpper(actual, "QUIC")
+                    || Self.asciiEqualsUpper(actual, "STUN")
+                    || Self.asciiEqualsUpper(actual, "DNS")
+            }
+            return Self.asciiCaseInsensitiveEquals(actual, name)
         case .rematchName(let names):
             guard let current = ctx.rematchName else { return false }
             // mihomo 是精确字符串比较（RematchName == name），不做大小写归一。
             return names.contains(current)
         case .network(let name):
             guard let proto = ctx.ipProtocol else { return false }
-            switch name.uppercased() {
-            case "TCP": return proto == 6
-            case "UDP": return proto == 17
-            default: return false
-            }
+            if Self.asciiEqualsUpper(name, "TCP") { return proto == 6 }
+            if Self.asciiEqualsUpper(name, "UDP") { return proto == 17 }
+            return false
         case .ipSuffix(let suffix):
             let ip = ctx.realIP ?? ctx.destination
             guard ip != 0 else { return false }
             // parseIP / 包解析都是网络字节序；用 IPPrefix.string 转点分，
             // 不能直接移位（小端机上会读反）。
             let text = IPPrefix.string(ip)
-            let want = suffix.lowercased()
-            return text == want || text.hasSuffix("." + want)
+            return Self.domainHasSuffix(text, suffix: suffix)
         case .sourceCIDR(let prefix):
             return ctx.source != 0 && prefix.contains(ctx.source)
         case .sourceCIDR6(let prefix):
             guard let v6 = ctx.source6 else { return false }
             return prefix.contains(v6)
         case .inType(let want):
-            guard let actual = ctx.inType?.uppercased() else { return false }
-            let want = want.uppercased()
+            guard let actual = ctx.inType else { return false }
             // SOCKS 是 SOCKS5 的常见别名；HTTP 不区分 CONNECT/明文。
-            if want == "SOCKS" { return actual == "SOCKS5" }
-            return actual == want
+            if Self.asciiEqualsUpper(want, "SOCKS") {
+                return Self.asciiEqualsUpper(actual, "SOCKS5")
+            }
+            return Self.asciiCaseInsensitiveEquals(actual, want)
         case .inPort(let cond):
             return cond.matches(ctx.inPort)
         case .logical(let op, let children):
@@ -436,24 +502,36 @@ extension RoutingRule.Match {
 /// 顺序语义与 Surge 一致：**从上到下，第一条命中即生效**。
 /// 因此 `final` 必须放最后；构造时会确保它在末尾。
 ///
-/// 为什么不用前缀树：规则要按用户书写的顺序生效（例如「先拒绝
-/// 10.0.0.0/8 里的某段，再让整段走隧道」），前缀树按最长前缀匹配，
-/// 无法表达这种顺序语义。规则数量通常在几十到几百，线性扫描足够，
-/// 且可以按首次命中提前退出。
+/// 连续的纯域名规则（`DOMAIN` / `DOMAIN-SUFFIX`，尤其是 RULE-SET 展开后的数千条规则）
+/// 在初始化时按区间建立「域名/后缀 → 最小规则索引」哈希索引，查询时 O(labels) 找出
+/// 段内最靠前的命中项，严格保持「从上到下首条命中」语义不变。
 final class RuleEngine {
     /// 一张规则列表。主 rules 与每张 sub-rules 表各是一个实例：
     /// mihomo 的 MATCH 是**列表内部**的最后一条规则，不是引擎全局状态，
     /// 所以子规则列表必须有自己的兜底（没有兜底时该列表耗尽即直连）。
     private struct RuleList {
+        /// 将规则列表切分为有序段：连续 >= 4 条纯域名/后缀规则建哈希索引段，其余保持线性段。
+        /// 段与段之间严格按原始顺序执行，段内取最小规则索引，与逐条线性扫描 100% 等价。
+        private enum Segment {
+            case domainBlock(exact: [String: Int], suffix: [String: Int])
+            case linear(Range<Int>)
+        }
+
         /// 子规则表的名字；nil 表示主规则列表
         let name: String?
         let rules: [RoutingRule]
         let finalRule: RoutingRule?
+        /// 预计算：该列表里是否有需要真实 IP 的规则（IP-CIDR / GEOIP / IP-ASN / IP-SUFFIX）。
+        let needsResolvedIP: Bool
+        private let segments: [Segment]
 
         var isSubRule: Bool { name != nil }
 
-        /// 该列表里是否有需要真实 IP 的规则（IP-CIDR / GEOIP）。
-        var needsResolvedIP: Bool {
+        init(name: String?, rules: [RoutingRule], finalRule: RoutingRule?) {
+            self.name = name
+            self.rules = rules
+            self.finalRule = finalRule
+
             func needs(_ match: RoutingRule.Match) -> Bool {
                 switch match {
                 case .ipCIDR, .geoip, .ipASN, .ipSuffix:
@@ -464,8 +542,86 @@ final class RuleEngine {
                     return false
                 }
             }
-            return rules.contains { needs($0.match) }
+            self.needsResolvedIP = rules.contains { needs($0.match) }
                 || (finalRule.map { needs($0.match) } ?? false)
+            self.segments = Self.compileSegments(rules)
+        }
+
+        private static func isIndexableDomainRule(_ match: RoutingRule.Match) -> Bool {
+            switch match {
+            case .domain, .domainSuffix: return true
+            default: return false
+            }
+        }
+
+        private static func compileSegments(_ rules: [RoutingRule]) -> [Segment] {
+            var segs: [Segment] = []
+            let n = rules.count
+            var i = 0
+            while i < n {
+                if isIndexableDomainRule(rules[i].match) {
+                    var j = i + 1
+                    while j < n && isIndexableDomainRule(rules[j].match) { j += 1 }
+                    if j - i >= 4 {
+                        var exact: [String: Int] = [:]
+                        var suffix: [String: Int] = [:]
+                        for k in i..<j {
+                            switch rules[k].match {
+                            case .domain(let d):
+                                if exact[d] == nil { exact[d] = k }
+                            case .domainSuffix(let s):
+                                if suffix[s] == nil { suffix[s] = k }
+                            default:
+                                break
+                            }
+                        }
+                        segs.append(.domainBlock(exact: exact, suffix: suffix))
+                    } else {
+                        segs.append(.linear(i..<j))
+                    }
+                    i = j
+                } else {
+                    var j = i + 1
+                    while j < n && !isIndexableDomainRule(rules[j].match) { j += 1 }
+                    segs.append(.linear(i..<j))
+                    i = j
+                }
+            }
+            return segs
+        }
+
+        /// 按段查找首条命中的规则，严格等价于 `rules.first { $0.matches(ctx) }`。
+        func firstMatch(for ctx: MatchContext) -> RoutingRule? {
+            for seg in segments {
+                switch seg {
+                case .linear(let range):
+                    for idx in range {
+                        if rules[idx].matches(ctx) { return rules[idx] }
+                    }
+                case .domainBlock(let exact, let suffix):
+                    guard let host = ctx.domain else { continue }
+                    var best = exact[host] ?? Int.max
+                    if !suffix.isEmpty {
+                        if let idx = suffix[host], idx < best { best = idx }
+                        let utf8 = host.utf8
+                        var pos = utf8.startIndex
+                        let end = utf8.endIndex
+                        while pos < end {
+                            if utf8[pos] == 0x2E { // '.'
+                                let next = utf8.index(after: pos)
+                                if next < end,
+                                   let idx = suffix[String(host[next...])],
+                                   idx < best {
+                                    best = idx
+                                }
+                            }
+                            pos = utf8.index(after: pos)
+                        }
+                    }
+                    if best != Int.max { return rules[best] }
+                }
+            }
+            return nil
         }
     }
 
@@ -476,6 +632,9 @@ final class RuleEngine {
     private let rematchTargets: [String: RematchTarget]
     /// 没有 final 规则时的默认出站
     private let defaultOutbound: Outbound?
+    /// 规则里是否有需要真实 IP 的类型（IP-CIDR / GEOIP）。
+    /// 本地代理入口没有假 IP；只有确实存在这类规则时才值得做一次 DNS。
+    let needsResolvedIP: Bool
 
     /// 策略名 → 出站。每次命中重新解析，让策略组的成员变化/故障冷却生效。
     private let resolvePolicy: (String) -> Outbound?
@@ -495,7 +654,7 @@ final class RuleEngine {
          rematchTargets: [String: RematchTarget] = [:],
          resolvePolicy: @escaping (String) -> Outbound? = { _ in nil },
          dynamicPolicies: Set<String> = []) {
-        self.mainList = RuleList(
+        let main = RuleList(
             name: nil,
             rules: rules.filter { if case .final = $0.match { return false } else { return true } },
             finalRule: rules.first { if case .final = $0.match { return true } else { return false } })
@@ -504,9 +663,12 @@ final class RuleEngine {
             tables[name] = RuleList(name: name, rules: list,
                                     finalRule: subRuleFinals[name])
         }
+        self.mainList = main
         self.subRuleTables = tables
         self.rematchTargets = rematchTargets
         self.defaultOutbound = defaultOutbound
+        self.needsResolvedIP = main.needsResolvedIP
+            || tables.values.contains(where: { $0.needsResolvedIP })
         self.resolvePolicy = resolvePolicy
         self.dynamicPolicies = dynamicPolicies
     }
@@ -514,18 +676,10 @@ final class RuleEngine {
     /// 主规则列表的 FINAL 规则（可能为 nil，表示用户没配）。
     private var finalRule: RoutingRule? { mainList.finalRule }
 
-    /// 规则里是否有需要真实 IP 的类型（IP-CIDR / GEOIP）。
-    /// 本地代理入口没有假 IP；只有确实存在这类规则时才值得做一次 DNS。
-    var needsResolvedIP: Bool {
-        mainList.needsResolvedIP
-            || subRuleTables.values.contains(where: { $0.needsResolvedIP })
-    }
-
     /// 命中规则后按策略名重新解析；解析不到就退回构建时的结果。
     private func resolved(_ rule: RoutingRule) -> Outbound {
-        guard let policy = rule.policy else { return rule.outbound }
-        let key = policy.lowercased()
-        if key == "direct" || key == "reject" { return rule.outbound }
+        if rule.isStaticDirectOrReject { return rule.outbound }
+        guard let policy = rule.policy, let key = rule.policyKey else { return rule.outbound }
         if dynamicPolicies.contains(key) {
             return resolvePolicy(policy) ?? rule.outbound
         }
@@ -565,13 +719,24 @@ final class RuleEngine {
     /// 计数必须按连接而不是按包，「哪条连接」只有调用方知道，所以这里
     /// 只负责匹配，命中记在哪条规则由调用方拿去 `RuleHitStore` 记账。
     func matchedRule(for ctx: MatchContext) -> RoutingRule? {
+        // 常见快路径：未指定 sub-rule 且首轮未命中 rematch 时零额外状态直接返回。
+        if ctx.specialRules == nil {
+            if let first = mainList.firstMatch(for: ctx) {
+                if first.rematch == nil { return first }
+            } else if let final = mainList.finalRule, final.rematch != nil {
+                // FINAL 自己就是 rematch：落入下方完整 rematch 循环。
+            } else {
+                return nil
+            }
+        }
+
         var context = ctx
         var chain: [String] = []
         /// rematch 链在日志里显示配置原名（键是小写名）。
         var displayNames: [String: String] = [:]
         while true {
             let list = ruleList(for: context.specialRules)
-            let first = list.rules.first { $0.matches(context) }
+            let first = list.firstMatch(for: context)
             // 普通 FINAL 在「没经过 rematch 的主列表」里不在这里判定：
             // 调用方的兜底顺序（如 IPv6 路径里引擎路由先于 FINAL）要保持。
             let finalCandidate: RoutingRule?

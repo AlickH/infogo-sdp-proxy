@@ -72,38 +72,6 @@ enum UserAgentRules {
     /// 区分大小写），`*` 与 `?` 是唯一支持的元字符。
     /// 不用正则：UA 规则通常只有一两条，逐字符比对足够且没有编译开销。
     static func wildcardMatch(pattern: String, text: String) -> Bool {
-        match(Array(pattern), 0, Array(text), 0)
-    }
-
-    private static func match(_ p: [Character], _ pi: Int,
-                              _ t: [Character], _ ti: Int) -> Bool {
-        var pi = pi, ti = ti
-        // 回溯点：记住最后一个 * 的位置，失配时回到那里让 * 多吃一个字符
-        var starIndex = -1, starMatch = 0
-
-        while ti < t.count {
-            if pi < p.count, p[pi] == "*" {
-                starIndex = pi
-                starMatch = ti
-                pi += 1
-                continue
-            }
-            if pi < p.count, p[pi] == "?" || p[pi] == t[ti] {
-                pi += 1
-                ti += 1
-                continue
-            }
-            if starIndex >= 0 {
-                // 让上一个 * 多覆盖一个字符再试
-                pi = starIndex + 1
-                starMatch += 1
-                ti = starMatch
-                continue
-            }
-            return false
-        }
-        // 文本走完，模式里剩下的必须全是 *
-        while pi < p.count, p[pi] == "*" { pi += 1 }
-        return pi == p.count
+        WildcardMatch.matches(pattern, text, caseSensitive: true)
     }
 }

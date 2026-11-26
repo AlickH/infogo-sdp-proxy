@@ -78,63 +78,127 @@ final class ProtocolSniffer: @unchecked Sendable {
 
     /// 协议识别本体。只看 payload 前缀，不做深解析。
     static func sniff(payload: Data, isTCP: Bool, port: UInt16) -> String? {
-        // 统一先归一到零基：外部若传切片，按固定偏移读会读到原包偏移。
-        // ProtocolSniffer 的自测都传零基 Data，但真实调用链上宁可多一次
-        // 拷贝也不能崩——扩展一崩整条隧道就断。
-        let payload = payload.startIndex == 0 ? payload : Data(payload)
-
-        if isTCP {
-            // TLS：握手记录，0x16 = handshake，随后两字节是版本 0x03 0x0x。
-            // HTTPS 就是跑在 TLS 上的 HTTP，流量层只能识别到 TLS。
-            if payload.count >= 3, payload[0] == 0x16, payload[1] == 0x03 {
-                // TLS 里承载的可能是 HTTP/2、gRPC 等，但用户关心的是
-                // 「这是不是 HTTPS」，所以统一报 HTTPS。
-                return "HTTPS"
+        payload.withUnsafeBytes { buf in
+            if isTCP {
+                // TLS：握手记录，0x16 = handshake，随后两字节是版本 0x03 0x0x。
+                // HTTPS 就是跑在 TLS 上的 HTTP，流量层只能识别到 TLS。
+                if buf.count >= 3, buf[0] == 0x16, buf[1] == 0x03 {
+                    // TLS 里承载的可能是 HTTP/2、gRPC 等，但用户关心的是
+                    // 「这是不是 HTTPS」，所以统一报 HTTPS。
+                    return "HTTPS"
+                }
+                if looksLikeHTTP1(buf) { return "HTTP" }
+                return "TCP"
             }
-            if looksLikeHTTP1(payload) { return "HTTP" }
-            return "TCP"
-        }
 
-        // UDP
-        if port == 53 { return "DNS" }
-        if looksLikeSTUN(payload) { return "STUN" }
-        if looksLikeQUIC(payload) { return "QUIC" }
-        return "UDP"
+            // UDP
+            if port == 53 { return "DNS" }
+            if looksLikeSTUN(buf) { return "STUN" }
+            if looksLikeQUIC(buf) { return "QUIC" }
+            return "UDP"
+        }
     }
 
-    /// 从 TCP 首包恢复域名：HTTP/1.x 的 Host 或 TLS ClientHello 的 SNI。
+    /// 从 TCP 首包恢复域名：TLS ClientHello 的 SNI 或 HTTP/1.x 的 Host。
     /// 解析失败返回 nil，绝不影响转发。
     static func sniffHost(payload: Data, isTCP: Bool) -> String? {
-        guard isTCP else { return nil }
-        let p = payload.startIndex == 0 ? payload : Data(payload)
-        guard p.count >= 8 else { return nil }
-        if let host = httpHost(p) { return host }
-        return tlsSNI(p)
+        guard isTCP, payload.count >= 8 else { return nil }
+        return payload.withUnsafeBytes { buf in
+            // 绝大多数流量是 TLS：优先按首字节判断，避免对二进制 ClientHello 做 HTTP 解析。
+            if buf[0] == 0x16 && buf[1] == 0x03 {
+                return tlsSNI(buf)
+            }
+            return httpHost(buf)
+        }
     }
 
-    private static func httpHost(_ p: Data) -> String? {
-        guard let text = String(data: p.prefix(16 * 1024), encoding: .utf8) else { return nil }
-        let head = text.components(separatedBy: "\r\n")
-        guard let first = head.first, first.contains(" HTTP/1.") else { return nil }
-        for line in head.dropFirst() where line.lowercased().hasPrefix("host:") {
-            var h = String(line.dropFirst("host:".count))
-                .trimmingCharacters(in: .whitespaces)
-                .lowercased()
-            // IPv6 字面量形如 [::1]:8080，端口分隔在 "]" 之后。
-            if h.hasPrefix("[") {
-                guard let close = h.firstIndex(of: "]") else { return nil }
-                let inner = String(h[h.index(after: h.startIndex)..<close])
-                return inner.isEmpty ? nil : inner
+    private static let http1Marker: [UInt8] = Array(" HTTP/1.".utf8)
+    private static let httpMethodPrefixes: [[UInt8]] = [
+        Array("GET ".utf8), Array("POST ".utf8), Array("HEAD ".utf8),
+        Array("PUT ".utf8), Array("DELETE ".utf8), Array("OPTIONS ".utf8),
+        Array("PATCH ".utf8), Array("CONNECT ".utf8), Array("TRACE ".utf8),
+    ]
+
+    private static func containsBytes(_ buf: UnsafeRawBufferPointer,
+                                      start: Int, end: Int,
+                                      needle: [UInt8]) -> Bool {
+        let n = needle.count
+        guard n > 0, end - start >= n else { return false }
+        let limit = end - n
+        let first = needle[0]
+        var i = start
+        while i <= limit {
+            if buf[i] == first {
+                var matched = true
+                for j in 1..<n {
+                    if buf[i + j] != needle[j] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched { return true }
             }
-            if let colon = h.lastIndex(of: ":"), h.filter({ $0 == ":" }).count == 1 {
-                h = String(h[..<colon])
+            i += 1
+        }
+        return false
+    }
+
+    private static func httpHost(_ buf: UnsafeRawBufferPointer) -> String? {
+        let limit = min(buf.count, 16 * 1024)
+        // 找首行结束 (\r\n)
+        var lineEnd = 0
+        while lineEnd + 1 < limit {
+            if buf[lineEnd] == 0x0D && buf[lineEnd + 1] == 0x0A { break }
+            lineEnd += 1
+        }
+        guard lineEnd > 0,
+              containsBytes(buf, start: 0, end: lineEnd, needle: http1Marker) else {
+            return nil
+        }
+
+        // 逐行扫描头字段，只对 `host:` 行的取值做 String 构造，零整包解码与数组拆分。
+        var lineStart = lineEnd + 2
+        while lineStart < limit {
+            var nextEnd = lineStart
+            while nextEnd + 1 < limit {
+                if buf[nextEnd] == 0x0D && buf[nextEnd + 1] == 0x0A { break }
+                nextEnd += 1
             }
-            return sanitizeHost(h)
+            // 空行标志着 HTTP 头部结束
+            if nextEnd == lineStart { break }
+            let actualEnd = (nextEnd + 1 < limit && buf[nextEnd] == 0x0D && buf[nextEnd + 1] == 0x0A)
+                ? nextEnd : limit
+            if actualEnd - lineStart >= 5,
+               (buf[lineStart] | 0x20) == 0x68,     // 'h'
+               (buf[lineStart + 1] | 0x20) == 0x6F, // 'o'
+               (buf[lineStart + 2] | 0x20) == 0x73, // 's'
+               (buf[lineStart + 3] | 0x20) == 0x74, // 't'
+               buf[lineStart + 4] == 0x3A {         // ':'
+                var vs = lineStart + 5
+                var ve = actualEnd
+                while vs < ve && (buf[vs] == 0x20 || buf[vs] == 0x09) { vs += 1 }
+                while ve > vs && (buf[ve - 1] == 0x20 || buf[ve - 1] == 0x09) { ve -= 1 }
+                guard vs < ve else { return nil }
+                let slice = UnsafeRawBufferPointer(rebasing: buf[vs..<ve])
+                var h = String(decoding: slice, as: UTF8.self).lowercased()
+                // IPv6 字面量形如 [::1]:8080，端口分隔在 "]" 之后。
+                if h.hasPrefix("[") {
+                    guard let close = h.firstIndex(of: "]") else { return nil }
+                    let inner = String(h[h.index(after: h.startIndex)..<close])
+                    return inner.isEmpty ? nil : inner
+                }
+                if let colon = h.lastIndex(of: ":"), h.filter({ $0 == ":" }).count == 1 {
+                    h = String(h[..<colon])
+                }
+                return sanitizeHost(h)
+            }
+            if actualEnd == limit { break }
+            lineStart = actualEnd + 2
         }
         return nil
     }
 
-    private static func tlsSNI(_ p: Data) -> String? {
+    private static func tlsSNI(_ p: UnsafeRawBufferPointer) -> String? {
         guard p.count >= 5, p[0] == 0x16, p[1] == 0x03 else { return nil }
         let recLen = Int(p[3]) << 8 | Int(p[4])
         guard recLen > 0, 5 + recLen <= p.count else { return nil }
@@ -170,8 +234,8 @@ final class ProtocolSniffer: @unchecked Sendable {
                     j += 3
                     guard j + nameLen <= listEnd else { return nil }
                     if nameType == 0 {
-                        let data = p[j..<j + nameLen]
-                        return sanitizeHost(String(decoding: data, as: UTF8.self))
+                        let slice = UnsafeRawBufferPointer(rebasing: p[j..<(j + nameLen)])
+                        return sanitizeHost(String(decoding: slice, as: UTF8.self))
                     }
                     j += nameLen
                 }
@@ -195,22 +259,29 @@ final class ProtocolSniffer: @unchecked Sendable {
     /// 只认标准方法 + 空格 + 路径 + 空格 + `HTTP/1.`。宁可漏判（退回 TCP，
     /// 规则仍能按 TCP 命中），也不要误判——误判会让 `PROTOCOL,HTTP` 抓到
     /// 不该抓的流量。
-    private static func looksLikeHTTP1(_ p: Data) -> Bool {
+    private static func looksLikeHTTP1(_ p: UnsafeRawBufferPointer) -> Bool {
         guard p.count >= 16 else { return false }
-        let methods = ["GET ", "POST ", "HEAD ", "PUT ", "DELETE ",
-                       "OPTIONS ", "PATCH ", "CONNECT ", "TRACE "]
-        guard let head = String(bytes: p.prefix(16), encoding: .utf8),
-              methods.contains(where: { head.hasPrefix($0) }) else { return false }
+        var methodMatched = false
+        for prefix in httpMethodPrefixes {
+            let n = prefix.count
+            if p.count >= n {
+                var ok = true
+                for i in 0..<n {
+                    if p[i] != prefix[i] { ok = false; break }
+                }
+                if ok { methodMatched = true; break }
+            }
+        }
+        guard methodMatched else { return false }
         // 请求行里应当出现 " HTTP/1."
-        guard let text = String(bytes: p.prefix(128), encoding: .utf8) else { return false }
-        return text.contains(" HTTP/1.")
+        return containsBytes(p, start: 0, end: min(p.count, 128), needle: http1Marker)
     }
 
     /// STUN：RFC 5389 固定头部。
     ///
     /// - 前两位必须为 0（消息类型的高 2 位）
     /// - 字节 4...7 是 magic cookie 0x2112A442
-    private static func looksLikeSTUN(_ p: Data) -> Bool {
+    private static func looksLikeSTUN(_ p: UnsafeRawBufferPointer) -> Bool {
         guard p.count >= 20 else { return false }
         guard p[0] & 0xC0 == 0 else { return false }
         return p[4] == 0x21 && p[5] == 0x12 && p[6] == 0xA4 && p[7] == 0x42
@@ -220,7 +291,7 @@ final class ProtocolSniffer: @unchecked Sendable {
     ///
     /// 首位 bit7 = 1 表示长首部，bit6-5 是类型，随后 4 字节版本号。
     /// 版本 0 是 Version Negotiation，不算有效连接。
-    private static func looksLikeQUIC(_ p: Data) -> Bool {
+    private static func looksLikeQUIC(_ p: UnsafeRawBufferPointer) -> Bool {
         guard p.count >= 5 else { return false }
         guard p[0] & 0x80 != 0 else { return false }
         // 长首部要求首字节低 4 位的包号长度 ≤ 4，实际实现里是 1...4
