@@ -2269,7 +2269,7 @@ final class SSRUDPTransport: UDPFlowTransport, @unchecked Sendable {
             return DialerError.badConfig("ssr UDP 目标地址过长")
         }
         var plain = Data(capacity: address.count + payload.count)
-        plain.append(address)
+        plain.append(contentsOf: address)
         plain.append(payload)
         do {
             let framed = try codec.encode(plain)

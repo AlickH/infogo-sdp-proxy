@@ -15,7 +15,7 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
     private let headerCipher: AESECBCipher?
     private let method: Shadowsocks2022Method
     private let sessionID: Data
-    private let sendSubkey: Data
+    private let sendSubkey: SymmetricKey
     private let lock = NSLock()
     private let semaphore = DispatchSemaphore(value: 0)
     private var replies: [(Data, String)] = []
@@ -25,7 +25,7 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
     private var remoteSession: Data?
     private var lastRemoteSession: Data?
     private var cachedRemoteSession: Data?
-    private var cachedRemoteSubkey: Data?
+    private var cachedRemoteSubkey: SymmetricKey?
     private var remoteMaxPacketID: UInt64 = 0
     private var remoteReplayWindow: UInt64 = 0
     private static let timestampTolerance: Int64 = 30
@@ -180,7 +180,7 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
         }
     }
 
-    private func remoteSubkey(for serverSession: Data) -> Data {
+    private func remoteSubkey(for serverSession: Data) -> SymmetricKey {
         lock.lock()
         if cachedRemoteSession == serverSession, let cached = cachedRemoteSubkey {
             lock.unlock()

@@ -41,7 +41,7 @@ final class ShadowsocksUDPTransport: UDPFlowTransport, @unchecked Sendable {
         let subkey = ShadowsocksStream.subkey(master: masterKey, salt: salt,
                                               length: method.keyLength)
         var plain = Data(capacity: address.count + payload.count)
-        plain.append(address)
+        plain.append(contentsOf: address)
         plain.append(payload)
         do {
             let sealed = try method.cipher.seal(key: subkey, nonce: Self.zeroNonce, plaintext: plain)
