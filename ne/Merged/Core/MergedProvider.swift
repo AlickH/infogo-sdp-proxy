@@ -121,6 +121,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 直连出口/DNS 上游要绑物理网卡。必须在建隧道之前解析：
         // 隧道一起来，全局 IPv4 主接口可能就变成 utun 了。
         PhysicalPath.shared.start()
+        if let smartURL = SharedStore.dataDirectory?.appendingPathComponent("smart-stats.json") {
+            LatencyStore.shared.loadSmartSnapshot(from: smartURL)
+        }
         // 优先读 UI 写下的共享配置：这样改功能/策略不需要动 VPN 配置，
         // 也就不会触发 NetworkExtension 重建会话。
         let cfg = SharedStore.readConfig()
@@ -358,6 +361,10 @@ final class MergedProvider: NEPacketTunnelProvider {
             // 流式上游在这一层探测：它们共用一个引擎，延迟按策略名记
             if self.probeTick % 20 == 0 {
                 self.streamEngine?.probeAll(autoGroupMembers: self.autoGroupMembers)
+            }
+            if self.probeTick % 150 == 0,
+               let smartURL = SharedStore.dataDirectory?.appendingPathComponent("smart-stats.json") {
+                LatencyStore.shared.saveSmartSnapshot(to: smartURL)
             }
             self.refreshRuleTable()
             self.dispatcher?.sweepFakeIPs()
@@ -757,6 +764,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         diag?.cancel()
         if let obs { NotificationCenter.default.removeObserver(obs) }
 
+        if let smartURL = SharedStore.dataDirectory?.appendingPathComponent("smart-stats.json") {
+            LatencyStore.shared.saveSmartSnapshot(to: smartURL)
+        }
         dispatcher?.stopDNS()
         Diag.log("merged", "停止 reason=\(String(describing: reason))")
         Diag.flush()

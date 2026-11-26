@@ -21,22 +21,105 @@ final class LatencyStore: @unchecked Sendable {
         let atNs: UInt64
     }
 
+    private struct FailureState {
+        var consecutive: Int
+        var atNs: UInt64
+        var cooldownNs: UInt64
+    }
+
+    /// 单节点 / 站点 / ASN 维度的真实流量 EWMA 统计（可持久化）。
+    struct SmartMetric: Codable, Equatable, Sendable {
+        /// 真实连接/首字节延迟 EWMA（秒）；nil 表示尚无延迟样本。
+        var ewmaLatency: Double?
+        /// 近期成功率 EWMA（0...1）。
+        var successRate: Double
+        /// 吞吐与稳定性加分（0...0.08 秒等值减免）。
+        var throughputBonus: Double
+        var samples: Int
+        var updatedAt: TimeInterval
+
+        init(ewmaLatency: Double? = nil,
+             successRate: Double = 1.0,
+             throughputBonus: Double = 0,
+             samples: Int = 0,
+             updatedAt: TimeInterval = Date().timeIntervalSince1970) {
+            self.ewmaLatency = ewmaLatency
+            self.successRate = successRate
+            self.throughputBonus = throughputBonus
+            self.samples = samples
+            self.updatedAt = updatedAt
+        }
+    }
+
+    private struct SiteNodeKey: Hashable, Codable {
+        let site: String
+        let node: String
+    }
+
+    private struct ASNNodeKey: Hashable, Codable {
+        let asn: UInt64
+        let node: String
+    }
+
+    private struct StickySelection {
+        let member: String
+        let updatedAt: TimeInterval
+    }
+
+    private struct PersistedSnapshot: Codable {
+        let version: Int
+        let savedAt: TimeInterval
+        let nodeStats: [String: SmartMetric]
+        let siteStats: [PersistedSiteEntry]
+        let asnStats: [PersistedASNEntry]
+
+        struct PersistedSiteEntry: Codable {
+            let site: String
+            let node: String
+            let metric: SmartMetric
+        }
+
+        struct PersistedASNEntry: Codable {
+            let asn: UInt64
+            let node: String
+            let metric: SmartMetric
+        }
+    }
+
     private var samples: [String: Sample] = [:]
-    /// 最近一次拨号失败的节点与时间（单调时钟纳秒）。自动选择组要跳过这些成员，
-    /// 否则冷启动选中一个挂掉的节点后，后续请求会一直撞同一个。
-    private var failures: [String: UInt64] = [:]
+    /// 最近一次拨号失败的节点与分阶段退避状态（单调时钟纳秒）。
+    private var failures: [String: FailureState] = [:]
     /// 最近一次真实拨号成功的时间。Smart 组用它区分「样本旧了但一直能用」
     /// 和「从未成功过」的节点。
     private var lastSuccess: [String: Date] = [:]
+    /// 真实流量多维 EWMA 统计：全局节点 / 站点(eTLD+1) / 目标 ASN。
+    private var nodeStats: [String: SmartMetric] = [:]
+    private var siteStats: [SiteNodeKey: SmartMetric] = [:]
+    private var asnStats: [ASNNodeKey: SmartMetric] = [:]
+    /// 跨规则表重建保留的 Smart 粘性选中记录（key = group|site/asn）。
+    private var stickySelections: [String: StickySelection] = [:]
+    private var dirty = false
     private let lock = NSLock()
 
-    /// 失败标记的有效期：网络恢复后应尽快让节点重新参与选择。
+    /// 首次失败冷却期（秒）；连续失败按分阶段指数退避：45s → 120s → 300s → 600s → 1800s。
     static let failureInterval: TimeInterval = 45
-    private static let failureIntervalNs: UInt64 = 45_000_000_000
+    private static let failureStagesNs: [UInt64] = [
+        45_000_000_000,
+        120_000_000_000,
+        300_000_000_000,
+        600_000_000_000,
+        1_800_000_000_000,
+    ]
 
     /// 样本超过这个时间就不再可信（网络状况会变）
     static let staleInterval: TimeInterval = 120
     private static let staleIntervalNs: UInt64 = 120_000_000_000
+
+    /// 持久化保留期（14 天，对齐 vernesong/mihomo）。
+    static let retentionInterval: TimeInterval = 14 * 24 * 3600
+    private static let maxSiteEntries = 2048
+    private static let maxASNEntries = 1024
+    private static let maxStickyEntries = 4096
 
     private init() {}
 
@@ -65,21 +148,124 @@ final class LatencyStore: @unchecked Sendable {
         failures.removeValue(forKey: engine)
     }
 
-    /// 拨号失败时记一笔，供自动选择组跳过。
-    func recordFailure(_ engine: String) {
+    /// 拨号失败时记一笔，连续失败按分阶段指数拉长冷却期，同时拉低节点与站点/ASN 成功率。
+    func recordFailure(_ engine: String, host: String? = nil, asn: UInt64? = nil) {
         guard !engine.isEmpty else { return }
-        let now = DispatchTime.now().uptimeNanoseconds
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let nowTs = Date().timeIntervalSince1970
+        let site = SmartGroupRanking.siteKey(for: host)
         lock.lock(); defer { lock.unlock() }
-        failures[engine] = now
+        let prevCount: Int
+        if let prev = failures[engine], nowNs &- prev.atNs < prev.cooldownNs &* 2 {
+            prevCount = prev.consecutive
+        } else {
+            prevCount = 0
+        }
+        let nextCount = prevCount + 1
+        let stageIdx = min(nextCount - 1, Self.failureStagesNs.count - 1)
+        failures[engine] = FailureState(
+            consecutive: nextCount,
+            atNs: nowNs,
+            cooldownNs: Self.failureStagesNs[stageIdx])
+        Self.applyFailureLocked(to: &nodeStats[engine], nowTs: nowTs)
+        if let site {
+            let key = SiteNodeKey(site: site, node: engine)
+            Self.applyFailureLocked(to: &siteStats[key], nowTs: nowTs)
+            Self.trimIfNeeded(&siteStats, limit: Self.maxSiteEntries)
+        }
+        if let asn, asn > 0 {
+            let key = ASNNodeKey(asn: asn, node: engine)
+            Self.applyFailureLocked(to: &asnStats[key], nowTs: nowTs)
+            Self.trimIfNeeded(&asnStats, limit: Self.maxASNEntries)
+        }
+        dirty = true
     }
 
-    /// 拨号成功时清掉失败标记（真实流量通了，比测速更有说服力）。
-    func recordSuccess(_ engine: String) {
+    /// 拨号成功时清掉失败冷却并更新真实连接延迟与成功率 EWMA。
+    func recordSuccess(_ engine: String,
+                       connectMs: Int? = nil,
+                       firstByteMs: Int? = nil,
+                       host: String? = nil,
+                       asn: UInt64? = nil) {
         guard !engine.isEmpty else { return }
         let now = Date()
+        let nowTs = now.timeIntervalSince1970
+        let observedSec: Double? = {
+            if let fb = firstByteMs, fb > 0 { return min(Double(fb) / 1000.0, 10.0) }
+            if let cm = connectMs, cm > 0 { return min(Double(cm) / 1000.0, 10.0) }
+            return nil
+        }()
+        let site = SmartGroupRanking.siteKey(for: host)
         lock.lock(); defer { lock.unlock() }
         failures.removeValue(forKey: engine)
         lastSuccess[engine] = now
+        Self.applySuccessLocked(to: &nodeStats[engine], latencySec: observedSec, nowTs: nowTs)
+        if let site {
+            let key = SiteNodeKey(site: site, node: engine)
+            Self.applySuccessLocked(to: &siteStats[key], latencySec: observedSec, nowTs: nowTs)
+            Self.trimIfNeeded(&siteStats, limit: Self.maxSiteEntries)
+        }
+        if let asn, asn > 0 {
+            let key = ASNNodeKey(asn: asn, node: engine)
+            Self.applySuccessLocked(to: &asnStats[key], latencySec: observedSec, nowTs: nowTs)
+            Self.trimIfNeeded(&asnStats, limit: Self.maxASNEntries)
+        }
+        dirty = true
+    }
+
+    /// 收到首字节时补充更贴近实际体验的 TTFB 延迟信号。
+    func recordFirstByte(_ engine: String, firstByteMs: Int, host: String? = nil, asn: UInt64? = nil) {
+        guard !engine.isEmpty, firstByteMs > 0 else { return }
+        let sec = min(Double(firstByteMs) / 1000.0, 10.0)
+        let nowTs = Date().timeIntervalSince1970
+        let site = SmartGroupRanking.siteKey(for: host)
+        lock.lock(); defer { lock.unlock() }
+        Self.blendLatencyLocked(to: &nodeStats[engine], latencySec: sec, nowTs: nowTs)
+        if let site {
+            let key = SiteNodeKey(site: site, node: engine)
+            Self.blendLatencyLocked(to: &siteStats[key], latencySec: sec, nowTs: nowTs)
+            Self.trimIfNeeded(&siteStats, limit: Self.maxSiteEntries)
+        }
+        if let asn, asn > 0 {
+            let key = ASNNodeKey(asn: asn, node: engine)
+            Self.blendLatencyLocked(to: &asnStats[key], latencySec: sec, nowTs: nowTs)
+            Self.trimIfNeeded(&asnStats, limit: Self.maxASNEntries)
+        }
+        dirty = true
+    }
+
+    /// 连接结束时回喂吞吐与稳定性信号：大流量稳定传输给予小幅奖励，0 字节瞬断轻度降分。
+    func recordTransfer(_ engine: String,
+                        bytesIn: UInt64,
+                        bytesOut: UInt64,
+                        durationSec: Double,
+                        host: String? = nil,
+                        asn: UInt64? = nil) {
+        guard !engine.isEmpty else { return }
+        let total = bytesIn &+ bytesOut
+        let nowTs = Date().timeIntervalSince1970
+        let site = SmartGroupRanking.siteKey(for: host)
+        // 计算本次传输的吞吐奖励（0...0.08s）：>= 512KB/s 或稳定传输 >= 64KB 获得加成。
+        let bonus: Double
+        if total >= 64 * 1024 && durationSec > 0.05 {
+            let kbps = Double(total) / durationSec / 1024.0
+            bonus = min(0.08, max(0.01, (kbps / 1024.0) * 0.04))
+        } else if total == 0 && durationSec < 1.0 {
+            bonus = -0.02
+        } else {
+            return
+        }
+        lock.lock(); defer { lock.unlock() }
+        Self.blendThroughputLocked(to: &nodeStats[engine], bonus: bonus, nowTs: nowTs)
+        if let site {
+            let key = SiteNodeKey(site: site, node: engine)
+            Self.blendThroughputLocked(to: &siteStats[key], bonus: bonus, nowTs: nowTs)
+        }
+        if let asn, asn > 0 {
+            let key = ASNNodeKey(asn: asn, node: engine)
+            Self.blendThroughputLocked(to: &asnStats[key], bonus: bonus, nowTs: nowTs)
+        }
+        dirty = true
     }
 
     /// 最近一次真实拨号成功的时间；nil 表示从未成功过。
@@ -104,25 +290,251 @@ final class LatencyStore: @unchecked Sendable {
     func isFailing(_ engine: String) -> Bool {
         let now = DispatchTime.now().uptimeNanoseconds
         lock.lock(); defer { lock.unlock() }
-        guard let at = failures[engine] else { return false }
-        return now &- at < Self.failureIntervalNs
+        guard let st = failures[engine] else { return false }
+        return now &- st.atNs < st.cooldownNs
     }
 
-    /// 引擎被移除时清掉它的样本
+    /// 当前连续失败次数（未处于失败状态返回 0）。
+    func consecutiveFailures(for engine: String) -> Int {
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock(); defer { lock.unlock() }
+        guard let st = failures[engine], now &- st.atNs < st.cooldownNs else { return 0 }
+        return st.consecutive
+    }
+
+    /// 计算 Smart 组中某节点针对特定（站点、ASN）的综合评分（越小越好）。
+    func smartScore(for engine: String,
+                    site: String?,
+                    asn: UInt64?,
+                    preferASN: Bool,
+                    priorityFactor: Double = 1.0,
+                    now: Date = Date()) -> Double {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        let probe: Double?
+        if let s = samples[engine], nowNs &- s.atNs <= Self.staleIntervalNs {
+            probe = s.rtt
+        } else {
+            probe = nil
+        }
+        let lastOk = lastSuccess[engine]
+        let globalM = nodeStats[engine]
+        let siteM = site.flatMap { siteStats[SiteNodeKey(site: $0, node: engine)] }
+        let asnM = (asn ?? 0) > 0 ? asnStats[ASNNodeKey(asn: asn!, node: engine)] : nil
+        lock.unlock()
+        return SmartGroupRanking.compositeScore(
+            probeLatency: probe,
+            lastSuccess: lastOk,
+            nodeMetric: globalM,
+            siteMetric: siteM,
+            asnMetric: asnM,
+            preferASN: preferASN,
+            priorityFactor: priorityFactor,
+            now: now)
+    }
+
+    /// 读取跨规则表重建保留的 Smart 粘性选中节点。
+    func smartSelectedMember(for key: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return stickySelections[key]?.member
+    }
+
+    /// 记录 Smart 粘性选中节点（带容量上限）。
+    func setSmartSelectedMember(_ member: String, for key: String) {
+        let nowTs = Date().timeIntervalSince1970
+        lock.lock(); defer { lock.unlock() }
+        stickySelections[key] = StickySelection(member: member, updatedAt: nowTs)
+        if stickySelections.count > Self.maxStickyEntries {
+            let cutoff = nowTs - 1800
+            stickySelections = stickySelections.filter { $0.value.updatedAt >= cutoff }
+            if stickySelections.count > Self.maxStickyEntries {
+                let keep = stickySelections.sorted { $0.value.updatedAt > $1.value.updatedAt }
+                    .prefix(Self.maxStickyEntries / 2)
+                stickySelections = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+            }
+        }
+    }
+
+    /// 从 App Group 持久化文件加载历史 Smart 统计（丢弃超过 14 天的过期条目）。
+    func loadSmartSnapshot(from url: URL) {
+        guard let data = try? Data(contentsOf: url),
+              let snap = try? JSONDecoder().decode(PersistedSnapshot.self, from: data),
+              snap.version == 1 else { return }
+        let cutoff = Date().timeIntervalSince1970 - Self.retentionInterval
+        lock.lock(); defer { lock.unlock() }
+        for (node, metric) in snap.nodeStats where metric.updatedAt >= cutoff {
+            if nodeStats[node] == nil { nodeStats[node] = metric }
+        }
+        for entry in snap.siteStats where entry.metric.updatedAt >= cutoff {
+            let key = SiteNodeKey(site: entry.site, node: entry.node)
+            if siteStats[key] == nil { siteStats[key] = entry.metric }
+        }
+        for entry in snap.asnStats where entry.metric.updatedAt >= cutoff {
+            let key = ASNNodeKey(asn: entry.asn, node: entry.node)
+            if asnStats[key] == nil { asnStats[key] = entry.metric }
+        }
+        dirty = false
+    }
+
+    /// 将 Smart 统计快照低频落盘到 App Group（仅在有变更时写入）。
+    @discardableResult
+    func saveSmartSnapshot(to url: URL, force: Bool = false) -> Bool {
+        let nowTs = Date().timeIntervalSince1970
+        let cutoff = nowTs - Self.retentionInterval
+        lock.lock()
+        guard force || dirty else {
+            lock.unlock()
+            return false
+        }
+        let nodes = nodeStats.filter { $0.value.updatedAt >= cutoff }
+        let sites = siteStats
+            .filter { $0.value.updatedAt >= cutoff }
+            .sorted { $0.value.updatedAt > $1.value.updatedAt }
+            .prefix(512)
+            .map { PersistedSnapshot.PersistedSiteEntry(site: $0.key.site, node: $0.key.node, metric: $0.value) }
+        let asns = asnStats
+            .filter { $0.value.updatedAt >= cutoff }
+            .sorted { $0.value.updatedAt > $1.value.updatedAt }
+            .prefix(256)
+            .map { PersistedSnapshot.PersistedASNEntry(asn: $0.key.asn, node: $0.key.node, metric: $0.value) }
+        dirty = false
+        lock.unlock()
+
+        let snap = PersistedSnapshot(
+            version: 1,
+            savedAt: nowTs,
+            nodeStats: nodes,
+            siteStats: Array(sites),
+            asnStats: Array(asns))
+        guard let data = try? JSONEncoder().encode(snap) else { return false }
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true)
+        return (try? data.write(to: url, options: .atomic)) != nil
+    }
+
+    /// 引擎被移除时清掉它的样本与历史统计。
     func forget(engine: String) {
         lock.lock(); defer { lock.unlock() }
         samples.removeValue(forKey: engine)
         failures.removeValue(forKey: engine)
         lastSuccess.removeValue(forKey: engine)
+        nodeStats.removeValue(forKey: engine)
+        siteStats = siteStats.filter { $0.key.node != engine }
+        asnStats = asnStats.filter { $0.key.node != engine }
+        stickySelections = stickySelections.filter { $0.value.member != engine }
+        dirty = true
+    }
+
+    // MARK: - EWMA 更新辅助（持锁调用）
+
+    private static func applySuccessLocked(to metric: inout SmartMetric?,
+                                           latencySec: Double?,
+                                           nowTs: TimeInterval) {
+        var m = metric ?? SmartMetric(updatedAt: nowTs)
+        let alpha = 0.3
+        m.successRate = m.samples == 0 ? 1.0 : (m.successRate * (1 - alpha) + alpha)
+        if let lat = latencySec {
+            m.ewmaLatency = m.ewmaLatency.map { $0 * (1 - alpha) + lat * alpha } ?? lat
+        }
+        m.samples = min(m.samples + 1, 100_000)
+        m.updatedAt = nowTs
+        metric = m
+    }
+
+    private static func applyFailureLocked(to metric: inout SmartMetric?,
+                                           nowTs: TimeInterval) {
+        var m = metric ?? SmartMetric(successRate: 0.5, updatedAt: nowTs)
+        // 近期失败权重更高（0.4），让连续故障迅速拉低得分。
+        let alpha = 0.4
+        m.successRate = m.samples == 0 ? 0.4 : (m.successRate * (1 - alpha))
+        m.throughputBonus = max(0, m.throughputBonus * 0.5)
+        m.samples = min(m.samples + 1, 100_000)
+        m.updatedAt = nowTs
+        metric = m
+    }
+
+    private static func blendLatencyLocked(to metric: inout SmartMetric?,
+                                           latencySec: Double,
+                                           nowTs: TimeInterval) {
+        var m = metric ?? SmartMetric(updatedAt: nowTs)
+        let alpha = 0.25
+        m.ewmaLatency = m.ewmaLatency.map { $0 * (1 - alpha) + latencySec * alpha } ?? latencySec
+        m.updatedAt = nowTs
+        metric = m
+    }
+
+    private static func blendThroughputLocked(to metric: inout SmartMetric?,
+                                              bonus: Double,
+                                              nowTs: TimeInterval) {
+        var m = metric ?? SmartMetric(updatedAt: nowTs)
+        let alpha = 0.2
+        m.throughputBonus = min(0.08, max(-0.04, m.throughputBonus * (1 - alpha) + bonus * alpha))
+        m.updatedAt = nowTs
+        metric = m
+    }
+
+    private static func trimIfNeeded<K: Hashable>(_ dict: inout [K: SmartMetric], limit: Int) {
+        guard dict.count > limit else { return }
+        let keep = dict.sorted { $0.value.updatedAt > $1.value.updatedAt }.prefix(limit * 3 / 4)
+        dict = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+    }
+}
+
+/// 解析与评估 Smart 策略组的 `policy-priority`（如 `"HK:0.8;JP:0.9;US:1.3"`）。
+///
+/// 语义对齐 vernesong/mihomo：`< 1` 提高优先级（降低评分），`> 1` 降低优先级（提高评分）。
+struct SmartPriority: Sendable {
+    private struct Rule: @unchecked Sendable {
+        let regex: NSRegularExpression
+        let factor: Double
+    }
+
+    private let rules: [Rule]
+
+    var isEmpty: Bool { rules.isEmpty }
+
+    init(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            self.rules = []
+            return
+        }
+        var compiled: [Rule] = []
+        for entry in trimmed.split(separator: ";") {
+            let item = entry.trimmingCharacters(in: .whitespaces)
+            guard let colon = item.lastIndex(of: ":") else { continue }
+            let pattern = String(item[..<colon]).trimmingCharacters(in: .whitespaces)
+            let factorText = String(item[item.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            guard !pattern.isEmpty,
+                  let factor = Double(factorText),
+                  factor.isFinite, factor > 0,
+                  let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+                continue
+            }
+            compiled.append(Rule(regex: regex, factor: min(max(factor, 0.1), 10.0)))
+        }
+        self.rules = compiled
+    }
+
+    /// 返回首个命中的系数；无命中返回 1.0。
+    func multiplier(for nodeName: String) -> Double {
+        guard !rules.isEmpty else { return 1.0 }
+        let range = NSRange(nodeName.startIndex..<nodeName.endIndex, in: nodeName)
+        for rule in rules {
+            if rule.regex.firstMatch(in: nodeName, options: [], range: range) != nil {
+                return rule.factor
+            }
+        }
+        return 1.0
     }
 }
 
 /// Smart 策略组的打分与防抖。
 ///
-/// 与 url-test 的区别：url-test 只在「有样本且健康」的成员里取最低延迟，
-/// 没样本的成员永远选不上；Smart 给没样本/从未成功/很久没成功的成员加
-/// 惩罚后再排序，并用防抖避免延迟抖动导致来回切。这把「最近真实拨号
-/// 是否成功」也纳入了选择——拨号失败节点已经在 `LatencyStore` 里冷却。
+/// 参考 vernesong/mihomo Smart Core 的分层思路，结合「主域名 → 目标 ASN → 全局节点」
+/// 三级真实流量 EWMA、时间衰减、成功率惩罚、吞吐奖励与 `policy-priority` 加权，
+/// 并用防抖避免延迟抖动导致来回切换。
 enum SmartGroupRanking {
     /// 没有任何延迟样本时的默认值（秒）。比正常节点差，但保留参与排序的
     /// 资格，否则新节点/懒测速的节点永远没机会。
@@ -133,7 +545,31 @@ enum SmartGroupRanking {
     static let staleSuccessInterval: TimeInterval = 300
     static let stalePenalty: Double = 0.1
 
-    /// 越小越好。`lastSuccess` 为 nil 表示从未成功。
+    private static let twoLabelSuffixes: Set<String> = [
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+        "co.uk", "org.uk", "ac.uk",
+        "co.jp", "ne.jp", "or.jp",
+        "com.hk", "com.tw", "com.au", "com.sg", "co.kr",
+    ]
+
+    /// 将域名归一化为站点级键（eTLD+1），IP 字面量或非法输入返回 nil。
+    static func siteKey(for rawHost: String?) -> String? {
+        guard let rawHost else { return nil }
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while host.hasSuffix(".") { host.removeLast() }
+        guard !host.isEmpty, !host.contains(":") else { return nil }
+        // 跳过 IPv4 字面量
+        if host.allSatisfy({ $0.isNumber || $0 == "." }) { return nil }
+        let labels = host.split(separator: ".")
+        guard labels.count >= 2 else { return host }
+        let lastTwo = "\(labels[labels.count - 2]).\(labels[labels.count - 1])"
+        if labels.count >= 3, twoLabelSuffixes.contains(lastTwo) {
+            return "\(labels[labels.count - 3]).\(lastTwo)"
+        }
+        return lastTwo
+    }
+
+    /// 兼容旧版基础评分（越小越好）。`lastSuccess` 为 nil 表示从未成功。
     static func score(latency: Double?, lastSuccess: Date?, now: Date) -> Double {
         var score = latency ?? untestedLatency
         if let lastSuccess {
@@ -146,8 +582,75 @@ enum SmartGroupRanking {
         return score
     }
 
-    /// 防抖：新候选要比当前快 15%，且至少快 10ms，两个条件都满足才切换。
-    static func shouldSwitch(current: Double, candidate: Double) -> Bool {
-        candidate < current * 0.85 && candidate < current - 0.01
+    /// 三级综合评分（越小越好）：主域名 > 目标 ASN > 节点全局 + 探针 RTT + 成功率 + 时间衰减 + 策略优先级。
+    static func compositeScore(probeLatency: Double?,
+                               lastSuccess: Date?,
+                               nodeMetric: LatencyStore.SmartMetric?,
+                               siteMetric: LatencyStore.SmartMetric?,
+                               asnMetric: LatencyStore.SmartMetric?,
+                               preferASN: Bool = false,
+                               priorityFactor: Double = 1.0,
+                               now: Date = Date()) -> Double {
+        let nowTs = now.timeIntervalSince1970
+
+        // 1. 选出最具体且新鲜的局部指标（主域名优先，其次 ASN；preferASN 开启时提升 ASN 权重）
+        let primaryMetric: LatencyStore.SmartMetric?
+        if preferASN, let asnM = asnMetric, asnM.samples > 0 {
+            primaryMetric = asnM
+        } else if let siteM = siteMetric, siteM.samples > 0 {
+            primaryMetric = siteM
+        } else if let asnM = asnMetric, asnM.samples > 0 {
+            primaryMetric = asnM
+        } else {
+            primaryMetric = nodeMetric
+        }
+
+        // 2. 延迟基准：融合真实流 EWMA 与探针 RTT
+        let realLatency = primaryMetric?.ewmaLatency ?? nodeMetric?.ewmaLatency
+        var baseLatency: Double
+        switch (realLatency, probeLatency) {
+        case (let real?, let probe?):
+            baseLatency = real * 0.65 + probe * 0.35
+        case (let real?, nil):
+            baseLatency = real
+        case (nil, let probe?):
+            baseLatency = probe
+        case (nil, nil):
+            baseLatency = untestedLatency
+        }
+
+        // 3. 成功率惩罚（成功率越低惩罚越大，最高 +0.60s）
+        let sr = primaryMetric?.successRate ?? nodeMetric?.successRate ?? 1.0
+        if sr < 0.99 {
+            baseLatency += (1.0 - max(0, min(1, sr))) * 0.60
+        }
+
+        // 4. 吞吐稳定性奖励（最多减免 80ms）
+        let bonus = primaryMetric?.throughputBonus ?? nodeMetric?.throughputBonus ?? 0
+        baseLatency = max(0.005, baseLatency - bonus)
+
+        // 5. 时间衰减与历史成功检查
+        let latestActivity = max(lastSuccess?.timeIntervalSince1970 ?? 0,
+                                 primaryMetric?.updatedAt ?? 0,
+                                 nodeMetric?.updatedAt ?? 0)
+        if latestActivity > 0 {
+            let age = nowTs - latestActivity
+            if age > staleSuccessInterval {
+                // 随闲置时间温和衰减，封顶 +0.18s
+                baseLatency += min(0.18, stalePenalty + (age - staleSuccessInterval) / 3600.0 * 0.02)
+            }
+        } else {
+            baseLatency += neverSucceededPenalty
+        }
+
+        // 6. 应用 policy-priority 系数（<1 提高优先级，>1 降低优先级）
+        return max(0.001, baseLatency * priorityFactor)
+    }
+
+    /// 防抖：新候选要比当前快 15%，且至少快 toleranceSec（默认 10ms），两个条件都满足才切换。
+    static func shouldSwitch(current: Double, candidate: Double,
+                             toleranceSec: Double = 0.01) -> Bool {
+        let minDelta = max(0.01, toleranceSec)
+        return candidate < current * 0.85 && candidate < current - minDelta
     }
 }

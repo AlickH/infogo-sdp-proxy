@@ -582,13 +582,27 @@ enum ProfileYAML {
                 ?? 5
             let underlying = (item["underlying-proxy"] as? String) ?? ""
             let dialer = (item["dialer-proxy"] as? String) ?? ""
+            let policyPriority = (item["policy-priority"] as? String) ?? ""
+            let preferASN: Bool = {
+                if let b = item["prefer-asn"] as? Bool { return b }
+                if let s = item["prefer-asn"] as? String {
+                    return ["true", "yes", "1", "on"].contains(s.trimmingCharacters(in: .whitespaces).lowercased())
+                }
+                return false
+            }()
+            let tolerance = (item["tolerance"] as? Int)
+                ?? (item["tolerance"] as? String).flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+                ?? 0
             profile.proxyGroups.append(.init(name: name, type: type,
                                              proxies: list, use: use,
                                              filter: filter, excludeFilter: exclude,
                                              testURL: testURL,
                                              interval: interval, timeout: timeout,
                                              underlyingProxy: underlying,
-                                             dialerProxy: dialer))
+                                             dialerProxy: dialer,
+                                             policyPriority: policyPriority,
+                                             preferASN: preferASN,
+                                             tolerance: max(0, tolerance)))
         default:
             break
         }
@@ -883,6 +897,15 @@ enum ProfileYAML {
             }
             if !g.dialerProxy.isEmpty {
                 out.append("    dialer-proxy: \(quoted(g.dialerProxy))")
+            }
+            if !g.policyPriority.isEmpty {
+                out.append("    policy-priority: \(quoted(g.policyPriority))")
+            }
+            if g.preferASN {
+                out.append("    prefer-asn: true")
+            }
+            if g.tolerance > 0 {
+                out.append("    tolerance: \(g.tolerance)")
             }
             out.append("    interval: \(g.interval)")
             out.append("    timeout: \(g.timeout)")

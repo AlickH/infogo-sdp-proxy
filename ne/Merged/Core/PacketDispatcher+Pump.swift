@@ -242,10 +242,10 @@ extension PacketDispatcher {
                     )
                     let matched = rules?.matchedRule(for: ctx)
                     if let matched, let engine = rules {
-                        resolvedOutbound = engine.outbound(for: matched)
+                        resolvedOutbound = engine.outbound(for: matched, context: ctx)
                         matchedRuleSource = matched.source
                     } else if let finalSource = rules?.finalRuleSource,
-                              let final = rules?.finalOutbound {
+                              let final = rules?.finalOutbound(for: ctx) {
                         resolvedOutbound = final
                         matchedRuleSource = finalSource
                     } else if let engine = table?.match(dst)?.engine {

@@ -769,22 +769,24 @@ struct Profile: Equatable {
         /// 见 `adapter/outboundgroup/parser.go`）；这里是本项目的兼容扩展，
         /// 语义与 underlying-proxy 的组级继承一致：成员自己配了就以成员为准。
         var dialerProxy: String = ""
+        /// Smart 组策略优先级（mihomo/vernesong 语法：`HK:0.8;JP:0.9;US:1.3`，<1 提高优先级，>1 降低优先级）。
+        var policyPriority: String = ""
+        /// Smart 组是否倾向按目标 ASN 匹配历史表现（mihomo `prefer-asn`）。
+        var preferASN: Bool = false
+        /// 自动切换防抖容差（毫秒；0 表示使用默认阈值）。
+        var tolerance: Int = 0
         var id: String { name }
 
-        /// smart 是动态评分组：延迟 + 最近真实拨号成功 + 防抖，见
-        /// `SmartGroupRanking`。它不再是 url-test 的别名。
+        /// smart 是动态评分组：域名/ASN/全局三级 EWMA + 真实流量反馈 + 指数退避 + 防抖，
+        /// 见 `SmartGroupRanking`。
         var isAutoSelect: Bool {
             let t = type.lowercased()
             return t == "url-test" || t == "smart"
         }
 
         /// 界面上显示的组类型标签。
-        ///
-        /// `smart` 标注真实行为：不是 vernesong 分支的 LightGBM 模型，而是
-        /// 「延迟 + 最近拨号成功 + 防抖」的轻量评分；界面上直说，避免用户
-        /// 以为有更复杂的选路逻辑。
         var typeLabel: String {
-            type.lowercased() == "smart" ? "SMART(动态评分)" : type.uppercased()
+            type.lowercased() == "smart" ? "SMART(智能选优)" : type.uppercased()
         }
     }
 }

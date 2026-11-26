@@ -23,24 +23,40 @@ extension MergedProvider {
                              engines: [TunnelEngine],
                              selections: [String: String],
                              stream: StreamProxyEngine?) -> (String) -> Outbound? {
+        let ctxResolver = makeContextResolver(profile: profile, engines: engines,
+                                              selections: selections, stream: stream)
+        return { policy in ctxResolver(policy, nil) }
+    }
+
+    /// 带连接上下文的策略解析器：支持 smart 组按「主域名 → 目标 ASN → 全局节点」三级评分选点。
+    static func makeContextResolver(profile: Profile,
+                                    engines: [TunnelEngine],
+                                    selections: [String: String],
+                                    stream: StreamProxyEngine?) -> (String, MatchContext?) -> Outbound? {
         var byName: [String: TunnelEngine] = [:]
         for e in engines { byName[e.name.lowercased()] = e }
 
         var groups: [String: Profile.ProxyGroup] = [:]
-        for g in profile.proxyGroups { groups[g.name.lowercased()] = g }
+        var smartPriorities: [String: SmartPriority] = [:]
+        for g in profile.proxyGroups {
+            let key = g.name.lowercased()
+            groups[key] = g
+            if g.type.lowercased() == "smart", !g.policyPriority.isEmpty {
+                smartPriorities[key] = SmartPriority(g.policyPriority)
+            }
+        }
 
         // 流式上游的名字集合：它们不各自成引擎，统一由 stream 承载
         let streamNames = Set(profile.proxies.filter { isStreamProxy($0) }.map(\.name))
         let lbLock = NSLock()
         var lbCursor = 0
-        /// Smart 组上一次选中的成员：用于防抖，避免延迟抖动导致来回切。
-        var smartSelection: [String: String] = [:]
 
         // 策略解析只有一条规则：从被引用的策略一路递归到最终出站。
         // 组可以选择另一个组，组也可以选择具体节点；不再在解析失败时
         // 悄悄回退到“组里第一个成员”——那会让用户强制选择的节点被忽略。
         func resolveMember(_ rawPolicy: String,
-                           _ visited: inout Set<String>) -> Outbound? {
+                           _ visited: inout Set<String>,
+                           _ ctx: MatchContext?) -> Outbound? {
             let raw = rawPolicy.trimmingCharacters(in: .whitespaces)
             guard !raw.isEmpty else { return nil }
             let key = raw.lowercased()
@@ -51,7 +67,7 @@ extension MergedProvider {
                 return .stream(st, policy: raw)
             }
             guard let group = groups[key] else { return nil }
-            return resolveGroup(group, &visited)
+            return resolveGroup(group, &visited, ctx)
         }
 
         func policyName(of out: Outbound) -> String? {
@@ -73,7 +89,8 @@ extension MergedProvider {
         }
 
         func resolveGroup(_ group: Profile.ProxyGroup,
-                          _ visited: inout Set<String>) -> Outbound? {
+                          _ visited: inout Set<String>,
+                          _ ctx: MatchContext?) -> Outbound? {
             let key = group.name.lowercased()
             guard !visited.contains(key) else {
                 Diag.log("rule", "策略组循环引用：\(group.name)")
@@ -86,7 +103,7 @@ extension MergedProvider {
             // 不回退到组内其它成员，否则用户看到的选择和实际出口不一致。
             if let picked = selections[key]?.trimmingCharacters(in: .whitespaces),
                !picked.isEmpty {
-                if let out = resolveMember(picked, &path) {
+                if let out = resolveMember(picked, &path, ctx) {
                     Diag.log("rule", "组「\(group.name)」强制 →「\(picked)」")
                     return out
                 }
@@ -101,11 +118,11 @@ extension MergedProvider {
                 let persistedKey = "sdp.merged.persistent." + key
                 let defaults = UserDefaults(suiteName: "KLU8GF65GP.com.alick.flame")
                 if let saved = defaults?.string(forKey: persistedKey),
-                   let out = resolveMember(saved, &path) {
+                   let out = resolveMember(saved, &path, ctx) {
                     return out
                 }
                 for member in members {
-                    if let out = resolveMember(member, &path) {
+                    if let out = resolveMember(member, &path, ctx) {
                         defaults?.set(member, forKey: persistedKey)
                         Diag.log("rule", "persistent「\(group.name)」→「\(member)」")
                         return out
@@ -117,13 +134,13 @@ extension MergedProvider {
             case "load-balance":
                 var candidates: [(String, Outbound)] = []
                 for member in members {
-                    if let out = resolveMember(member, &path), isHealthy(out) {
+                    if let out = resolveMember(member, &path, ctx), isHealthy(out) {
                         candidates.append((member, out))
                     }
                 }
                 if candidates.isEmpty {
                     for member in members {
-                        if let out = resolveMember(member, &path) {
+                        if let out = resolveMember(member, &path, ctx) {
                             candidates.append((member, out))
                         }
                     }
@@ -141,7 +158,7 @@ extension MergedProvider {
 
             case "fallback":
                 for member in members {
-                    if let out = resolveMember(member, &path), isHealthy(out) {
+                    if let out = resolveMember(member, &path, ctx), isHealthy(out) {
                         return out
                     }
                 }
@@ -149,19 +166,28 @@ extension MergedProvider {
                 return nil
 
             case "smart":
+                let site = SmartGroupRanking.siteKey(for: ctx?.domain)
+                let targetIP = ctx?.realIP ?? (ctx.flatMap { $0.destination != 0 ? $0.destination : nil })
+                let asn = targetIP.flatMap { GeoIPStore.shared.autonomousSystem(of: $0)?.number }
+                let priority = smartPriorities[key]
+                let now = Date()
                 var ranked: [(member: String, out: Outbound, score: Double)] = []
                 var fallback: (String, Outbound)?
                 for member in members {
-                    guard let out = resolveMember(member, &path) else { continue }
+                    guard let out = resolveMember(member, &path, ctx) else { continue }
                     if fallback == nil { fallback = (member, out) }
                     // Smart 组只允许代理成员（与服务端语义一致）：DIRECT/
                     // REJECT 没有可比较的延迟与失败状态。
                     guard let name = policyName(of: out) else { continue }
                     guard !LatencyStore.shared.isFailing(name) else { continue }
-                    let score = SmartGroupRanking.score(
-                        latency: LatencyStore.shared.latency(for: name),
-                        lastSuccess: LatencyStore.shared.lastSuccess(for: name),
-                        now: Date())
+                    let factor = priority?.multiplier(for: member) ?? 1.0
+                    let score = LatencyStore.shared.smartScore(
+                        for: name,
+                        site: site,
+                        asn: asn,
+                        preferASN: group.preferASN,
+                        priorityFactor: factor,
+                        now: now)
                     ranked.append((member, out, score))
                 }
                 guard let best = ranked.min(by: { $0.score < $1.score }) else {
@@ -172,26 +198,30 @@ extension MergedProvider {
                     Diag.log("rule", "smart「\(group.name)」没有可用成员")
                     return nil
                 }
-                lbLock.lock()
-                let previous = smartSelection[key]
-                lbLock.unlock()
+                let scopeKey = site ?? (asn.map { "as\($0)" } ?? "*")
+                let stickyKey = "\(key)|\(scopeKey)"
+                let previous = LatencyStore.shared.smartSelectedMember(for: stickyKey)
+                let toleranceSec = group.tolerance > 0 ? Double(group.tolerance) / 1000.0 : 0.01
                 var chosen = best
                 if let previous,
                    let current = ranked.first(where: { $0.member == previous }),
                    !SmartGroupRanking.shouldSwitch(current: current.score,
-                                                   candidate: best.score) {
+                                                   candidate: best.score,
+                                                   toleranceSec: toleranceSec) {
                     chosen = current
                 }
-                lbLock.lock(); smartSelection[key] = chosen.member; lbLock.unlock()
-                Diag.log("rule", "smart「\(group.name)」→「\(chosen.member)」"
-                         + " 分数 \(String(format: "%.0f", chosen.score * 1000))ms")
+                if previous != chosen.member {
+                    LatencyStore.shared.setSmartSelectedMember(chosen.member, for: stickyKey)
+                    Diag.log("rule", "smart「\(group.name)」[\(scopeKey)]→「\(chosen.member)」"
+                             + " 分数 \(String(format: "%.0f", chosen.score * 1000))ms")
+                }
                 return chosen.out
 
             case "url-test":
                 var best: (String, Outbound, Double)?
                 var first: (String, Outbound)?
                 for member in members {
-                    guard let out = resolveMember(member, &path) else { continue }
+                    guard let out = resolveMember(member, &path, ctx) else { continue }
                     if first == nil { first = (member, out) }
                     guard let name = policyName(of: out),
                           let rtt = LatencyStore.shared.latency(for: name) else { continue }
@@ -207,16 +237,16 @@ extension MergedProvider {
 
             default: // select
                 for member in members {
-                    if let out = resolveMember(member, &path) { return out }
+                    if let out = resolveMember(member, &path, ctx) { return out }
                 }
                 Diag.log("rule", "select「\(group.name)」没有可用成员")
                 return nil
             }
         }
 
-        return { policy in
+        return { policy, ctx in
             var visited = Set<String>()
-            if let out = resolveMember(policy, &visited) { return out }
+            if let out = resolveMember(policy, &visited, ctx) { return out }
             return nil
         }
     }
@@ -272,8 +302,9 @@ extension MergedProvider {
         var selections: [String: String] = [:]
         for (key, value) in rawSelections { selections[key.lowercased()] = value }
 
-        let resolve = Self.makeResolver(profile: profile, engines: engines,
-                                        selections: selections, stream: stream)
+        let resolveCtx = Self.makeContextResolver(profile: profile, engines: engines,
+                                                  selections: selections, stream: stream)
+        let resolve: (String) -> Outbound? = { resolveCtx($0, nil) }
 
         // 流式节点自带的网段也要成为规则：SDP 的企业内网由 SDP 节点访问，
         // 但流式引擎没有「按网段转发」的 L3 路由表。生成
@@ -286,13 +317,14 @@ extension MergedProvider {
             Diag.log("rule", "配置里的代理: \(names)")
         }
         let dynamicPolicies = Set(profile.proxyGroups
-            .filter { $0.type.lowercased() == "load-balance" }
+            .filter { let t = $0.type.lowercased(); return t == "load-balance" || t == "smart" }
             .map { $0.name.lowercased() })
         return RuleEngine.build(ruleLines: lines, engines: engines,
                                 providers: profile.ruleProviders,
                                 subRules: profile.subRules,
                                 rematchProxies: RematchTarget.table(from: profile.proxies),
                                 resolvePolicy: resolve,
+                                resolvePolicyWithContext: { resolveCtx($0, $1) },
                                 dynamicPolicies: dynamicPolicies)
     }
 
@@ -547,18 +579,21 @@ extension MergedProvider {
 
         // 组选择随配置下发（ne-config.json 的 selections 字段）
         let selections = (cfg["selections"] as? [String: String]) ?? [:]
-        let resolve = Self.makeResolver(profile: profile, engines: engineList,
-                                        selections: selections, stream: streamEngine)
+        let resolveCtx = Self.makeContextResolver(profile: profile, engines: engineList,
+                                                  selections: selections, stream: streamEngine)
+        let resolve: (String) -> Outbound? = { resolveCtx($0, nil) }
         let lines = Self.ruleLines(profile: profile, cfg: cfg)
-        let dynamicPolicies = Set(Self.loadProfile().proxyGroups
-            .filter { $0.type.lowercased() == "load-balance" }
+        let dynamicPolicies = Set(profile.proxyGroups
+            .filter { let t = $0.type.lowercased(); return t == "load-balance" || t == "smart" }
             .map { $0.name.lowercased() })
         guard let rebuilt = RuleEngine.build(ruleLines: lines, engines: engineList,
                                              providers: profile.ruleProviders,
                                              subRules: profile.subRules,
                                              rematchProxies: RematchTarget.table(
                                                  from: profile.proxies),
-                                             resolvePolicy: resolve) else { return }
+                                             resolvePolicy: resolve,
+                                             resolvePolicyWithContext: { resolveCtx($0, $1) },
+                                             dynamicPolicies: dynamicPolicies) else { return }
         // 与当前生效的规则表比较，变了才替换
         let signature = rebuilt.signature()
         if signature != d.currentRuleSignature() {

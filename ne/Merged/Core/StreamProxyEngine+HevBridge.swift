@@ -495,6 +495,11 @@ extension StreamProxyEngine {
                 remoteAddress: h?.realIP ?? dialHost,
                 country: Self.countryText(for: h?.realIP ?? dialHost))
 
+            let policyName = h?.policy ?? ""
+            let targetASN: UInt64? = (h?.realIP ?? dialHost)
+                .flatMap { IPPrefix.parseIP($0) }
+                .flatMap { GeoIPStore.shared.autonomousSystem(of: $0)?.number }
+
             native.connectTimed(host: dialHost, port: port, queue: connQueue,
                                 timing: { ms in
                 RequestLog.shared.markProxyReady(reqID, milliseconds: ms)
@@ -504,6 +509,8 @@ extension StreamProxyEngine {
                 case .success(let stream):
                     let connectMs = Int(Date().timeIntervalSince(requestStart) * 1000)
                     RequestLog.shared.markConnected(reqID, milliseconds: connectMs)
+                    LatencyStore.shared.recordSuccess(
+                        policyName, connectMs: connectMs, host: target, asn: targetASN)
                     Diag.log("timing", "\(target):\(port) 节点=\(h?.policy ?? "?") connect=\(connectMs)ms")
                     if !alreadyReplied {
                         _ = send(relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
@@ -513,6 +520,8 @@ extension StreamProxyEngine {
                     relay.onFirstByte = {
                         let ms = Int(Date().timeIntervalSince(requestStart) * 1000)
                         RequestLog.shared.markFirstByte(reqID, milliseconds: ms)
+                        LatencyStore.shared.recordFirstByte(
+                            policyName, firstByteMs: ms, host: target, asn: targetASN)
                         Diag.log("timing", "\(target):\(port) 首字节=\(ms)ms")
                     }
                     // 连接结束时补流量并标记完成；存活期间周期性上报进度，
@@ -520,6 +529,10 @@ extension StreamProxyEngine {
                     relay.onFinish = { down, up in
                         RequestLog.shared.finish(reqID, bytesIn: down,
                                                  bytesOut: up, error: nil)
+                        LatencyStore.shared.recordTransfer(
+                            policyName, bytesIn: down, bytesOut: up,
+                            durationSec: Date().timeIntervalSince(requestStart),
+                            host: target, asn: targetASN)
                     }
                     relay.onTraffic = { down, up in
                         RequestLog.shared.updateTraffic(reqID, bytesIn: down,
@@ -533,7 +546,7 @@ extension StreamProxyEngine {
                 case .failure(let e):
                     RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0,
                                              error: e.localizedDescription)
-                    LatencyStore.shared.recordFailure(h?.policy ?? "")
+                    LatencyStore.shared.recordFailure(policyName, host: target, asn: targetASN)
                     log("原生拨号失败 \(target):\(port) \(e.localizedDescription)")
                     _ = send(relayFD, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
                     close(relayFD)

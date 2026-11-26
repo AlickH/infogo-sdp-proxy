@@ -638,8 +638,10 @@ final class RuleEngine {
 
     /// 策略名 → 出站。每次命中重新解析，让策略组的成员变化/故障冷却生效。
     private let resolvePolicy: (String) -> Outbound?
-    /// 这些策略每次命中都重新解析，不走 3 秒短缓存（load-balance 需要
-    /// 每条新连接轮询；连接内的包已由 PacketDispatcher 的五元组钉住）。
+    /// 带连接上下文的动态策略解析（供 smart 组按目标域名/ASN 选点）。
+    private let resolvePolicyWithContext: ((String, MatchContext) -> Outbound?)?
+    /// 这些策略每次命中都重新解析，不走 3 秒短缓存（load-balance / smart 需要
+    /// 按连接独立选点；连接内的包已由 PacketDispatcher 的五元组钉住）。
     private let dynamicPolicies: Set<String>
     /// 解析结果短缓存：包级热路径上不必每包都遍历策略组。
     private let resolveLock = NSLock()
@@ -653,6 +655,7 @@ final class RuleEngine {
          subRuleFinals: [String: RoutingRule] = [:],
          rematchTargets: [String: RematchTarget] = [:],
          resolvePolicy: @escaping (String) -> Outbound? = { _ in nil },
+         resolvePolicyWithContext: ((String, MatchContext) -> Outbound?)? = nil,
          dynamicPolicies: Set<String> = []) {
         let main = RuleList(
             name: nil,
@@ -670,6 +673,7 @@ final class RuleEngine {
         self.needsResolvedIP = main.needsResolvedIP
             || tables.values.contains(where: { $0.needsResolvedIP })
         self.resolvePolicy = resolvePolicy
+        self.resolvePolicyWithContext = resolvePolicyWithContext
         self.dynamicPolicies = dynamicPolicies
     }
 
@@ -677,10 +681,13 @@ final class RuleEngine {
     private var finalRule: RoutingRule? { mainList.finalRule }
 
     /// 命中规则后按策略名重新解析；解析不到就退回构建时的结果。
-    private func resolved(_ rule: RoutingRule) -> Outbound {
+    private func resolved(_ rule: RoutingRule, context: MatchContext? = nil) -> Outbound {
         if rule.isStaticDirectOrReject { return rule.outbound }
         guard let policy = rule.policy, let key = rule.policyKey else { return rule.outbound }
         if dynamicPolicies.contains(key) {
+            if let context, let fn = resolvePolicyWithContext, let out = fn(policy, context) {
+                return out
+            }
             return resolvePolicy(policy) ?? rule.outbound
         }
 
@@ -791,7 +798,7 @@ final class RuleEngine {
     /// 兼容旧调用：只要出站，不要命中信息。
     func outbound(for ctx: MatchContext) -> Outbound? {
         guard let rule = matchedRule(for: ctx) else { return defaultOutbound }
-        return resolved(rule)
+        return resolved(rule, context: ctx)
     }
 
     /// FINAL 规则本体（可能为 nil，表示用户没配）。
@@ -803,10 +810,21 @@ final class RuleEngine {
         return resolved(finalRule)
     }
 
+    /// 带连接上下文解析 FINAL 的出站（供 MATCH 指向 smart 组时按域名/ASN 选点）。
+    func finalOutbound(for ctx: MatchContext) -> Outbound? {
+        guard let finalRule else { return nil }
+        return resolved(finalRule, context: ctx)
+    }
+
     /// 某条命中规则对应的出站（含策略组重解析）。
     /// 供调用方「先拿到是哪条规则命中、再取出站」时用。
     func outbound(for rule: RoutingRule) -> Outbound {
         resolved(rule)
+    }
+
+    /// 带连接上下文解析命中规则对应的出站（供 smart 组按目标域名/ASN 选点）。
+    func outbound(for rule: RoutingRule, context: MatchContext) -> Outbound {
+        resolved(rule, context: context)
     }
 
     var hasFinal: Bool { finalRule != nil }
@@ -858,6 +876,7 @@ final class RuleEngine {
                       subRules: [String: [String]] = [:],
                       rematchProxies: [String: RematchTarget] = [:],
                       resolvePolicy: @escaping (String) -> Outbound?,
+                      resolvePolicyWithContext: ((String, MatchContext) -> Outbound?)? = nil,
                       dynamicPolicies: Set<String> = []) -> RuleEngine? {
         let main = buildList(name: nil, lines: ruleLines, engines: engines,
                              providers: providers, rematchProxies: rematchProxies,
@@ -895,6 +914,7 @@ final class RuleEngine {
                           subRules: subTables, subRuleFinals: subFinals,
                           rematchTargets: rematchProxies,
                           resolvePolicy: resolvePolicy,
+                          resolvePolicyWithContext: resolvePolicyWithContext,
                           dynamicPolicies: dynamicPolicies)
     }
 

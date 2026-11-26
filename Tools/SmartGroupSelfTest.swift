@@ -58,9 +58,53 @@ struct SmartGroupSelfTest {
               !SmartGroupRanking.shouldSwitch(current: 0.10, candidate: 0.09))
         check("明显领先才切换",
               SmartGroupRanking.shouldSwitch(current: 0.10, candidate: 0.08))
+        check("自定义 tolerance 生效",
+              !SmartGroupRanking.shouldSwitch(current: 0.20, candidate: 0.16, toleranceSec: 0.05)
+              && SmartGroupRanking.shouldSwitch(current: 0.20, candidate: 0.14, toleranceSec: 0.05))
+
+        // 连续失败指数退避计数 & 成功后清零
+        store.recordFailure("node-backoff")
+        store.recordFailure("node-backoff")
+        check("连续失败计数递增", store.consecutiveFailures(for: "node-backoff") == 2)
+        store.recordSuccess("node-backoff", connectMs: 40, host: "api.github.com", asn: 36459)
+        check("成功后连续失败清零", store.consecutiveFailures(for: "node-backoff") == 0)
+
+        // 站点归一化 eTLD+1
+        check("常规子域归一", SmartGroupRanking.siteKey(for: "API.GitHub.COM.") == "github.com")
+        check("二级后缀归一", SmartGroupRanking.siteKey(for: "www.bbc.co.uk") == "bbc.co.uk")
+        check("IP 字面量返回 nil", SmartGroupRanking.siteKey(for: "1.1.1.1") == nil)
+
+        // policy-priority 正则加权
+        let prio = SmartPriority("HK:0.8;US:1.4")
+        check("priority <1 提高优先级", abs(prio.multiplier(for: "HK-01") - 0.8) < 0.001)
+        check("priority >1 降低优先级", abs(prio.multiplier(for: "US-West") - 1.4) < 0.001)
+        check("priority 未命中为 1.0", abs(prio.multiplier(for: "JP-01") - 1.0) < 0.001)
+
+        // 三级评分：同一站点下实测更快的节点胜出，即使全局探针略慢
+        store.report(engine: "node-a", rtt: 0.12)
+        store.report(engine: "node-b", rtt: 0.10)
+        store.recordSuccess("node-a", connectMs: 40, firstByteMs: 50, host: "www.youtube.com", asn: 15169)
+        store.recordSuccess("node-b", connectMs: 280, firstByteMs: 320, host: "www.youtube.com", asn: 15169)
+        let scoreA = store.smartScore(for: "node-a", site: "youtube.com", asn: 15169, preferASN: false)
+        let scoreB = store.smartScore(for: "node-b", site: "youtube.com", asn: 15169, preferASN: false)
+        check("站点级真实延迟优先于全局探针", scoreA < scoreB, "\(scoreA) vs \(scoreB)")
+
+        // 快照落盘与加载往返
+        let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("smart-selftest-\(UUID().uuidString).json")
+        let saved = store.saveSmartSnapshot(to: tmp, force: true)
+        check("快照写入成功", saved)
+        store.forget(engine: "node-a")
+        store.loadSmartSnapshot(from: tmp)
+        let restoredA = store.smartScore(for: "node-a", site: "youtube.com", asn: 15169, preferASN: false)
+        check("重启加载快照后保留站点优势", restoredA < scoreB, "\(restoredA) vs \(scoreB)")
+        try? FileManager.default.removeItem(at: tmp)
 
         // 清理，避免污染同进程的其它用例
         store.forget(engine: "node-fail")
+        store.forget(engine: "node-backoff")
+        store.forget(engine: "node-a")
+        store.forget(engine: "node-b")
 
         print("  \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
