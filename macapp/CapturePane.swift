@@ -25,6 +25,16 @@ struct CapturePane: View {
     @State private var captureBusy = false
     @State private var pcapActive = false
     @State private var pcapBusy = false
+    @State private var exportingHAR = false
+    @State private var sessionsGeneration = 0
+    @State private var recordsGeneration = 0
+    @State private var detailGeneration = 0
+
+    private static let sessionTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd HH:mm:ss"
+        return formatter
+    }()
 
     private var root: URL? {
         SharedStore.dataDirectory?.appendingPathComponent("mitm-capture", isDirectory: true)
@@ -88,8 +98,8 @@ struct CapturePane: View {
             Button("刷新") { reloadSessions() }
             Button("打开目录") { openSessionDirectory() }
                 .disabled(sessionDirectory == nil)
-            Button("导出 HAR") { exportHAR() }
-                .disabled(records.isEmpty)
+            Button(exportingHAR ? "导出中…" : "导出 HAR") { exportHAR() }
+                .disabled(records.isEmpty || exportingHAR)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -284,9 +294,7 @@ struct CapturePane: View {
             if start {
                 if let name = Self.sessionName(from: text), !name.isEmpty {
                     capturing = true
-                    reloadSessions()
-                    sessionName = name
-                    loadRecords()
+                    reloadSessions(selecting: name)
                     notice = "正在抓包：\(name)"
                 } else {
                     capturing = false
@@ -354,38 +362,83 @@ struct CapturePane: View {
         return name
     }
 
-    private func reloadSessions() {
+    private func reloadSessions(selecting preferred: String? = nil) {
+        sessionsGeneration += 1
+        let gen = sessionsGeneration
         guard let root else {
             sessions = []
-            return
-        }
-        sessions = CaptureReader.sessions(root: root)
-        if !sessions.contains(where: { $0.name == sessionName }) {
-            sessionName = sessions.first?.name ?? ""
-        }
-        loadRecords()
-    }
-
-    private func loadRecords() {
-        guard let sessionDirectory else {
+            sessionName = ""
             records = []
             selection = nil
             detail = nil
             return
         }
-        records = CaptureReader.records(in: sessionDirectory)
-            .sorted { $0.sequence < $1.sequence }
-        selection = records.first?.sequence
-        loadDetail()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let loaded = CaptureReader.sessions(root: root)
+            DispatchQueue.main.async {
+                guard gen == sessionsGeneration else { return }
+                sessions = loaded
+                let targetName: String
+                if let preferred, !preferred.isEmpty {
+                    targetName = preferred
+                } else if loaded.contains(where: { $0.name == sessionName }) {
+                    targetName = sessionName
+                } else {
+                    targetName = loaded.first?.name ?? ""
+                }
+                if sessionName != targetName {
+                    sessionName = targetName
+                } else {
+                    loadRecords()
+                }
+            }
+        }
+    }
+
+    private func loadRecords() {
+        recordsGeneration += 1
+        let gen = recordsGeneration
+        guard let dir = sessionDirectory else {
+            records = []
+            selection = nil
+            detail = nil
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let loaded = CaptureReader.records(in: dir)
+            DispatchQueue.main.async {
+                guard gen == recordsGeneration else { return }
+                records = loaded
+                let nextSelection: Int?
+                if let current = selection, loaded.contains(where: { $0.sequence == current }) {
+                    nextSelection = current
+                } else {
+                    nextSelection = loaded.first?.sequence
+                }
+                if selection != nextSelection {
+                    selection = nextSelection
+                } else {
+                    loadDetail()
+                }
+            }
+        }
     }
 
     private func loadDetail() {
-        guard let sessionDirectory, let selection,
+        detailGeneration += 1
+        let gen = detailGeneration
+        guard let dir = sessionDirectory, let selection,
               let record = records.first(where: { $0.sequence == selection }) else {
             detail = nil
             return
         }
-        detail = CaptureReader.detail(of: record, in: sessionDirectory)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let loaded = CaptureReader.detail(of: record, in: dir)
+            DispatchQueue.main.async {
+                guard gen == detailGeneration else { return }
+                detail = loaded
+            }
+        }
     }
 
     private func openSessionDirectory() {
@@ -394,27 +447,39 @@ struct CapturePane: View {
     }
 
     private func exportHAR() {
-        guard let sessionDirectory, !records.isEmpty else { return }
+        guard !exportingHAR, let dir = sessionDirectory, !records.isEmpty else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "sdp-capture-\(sessionName).har"
         panel.allowedContentTypes = []
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let details = CaptureReader.details(in: sessionDirectory)
-        do {
-            try HARExport.export(details: details).write(to: url)
-            notice = "已导出 \(details.count) 条"
-        } catch {
-            notice = "导出失败：\(error.localizedDescription)"
+        exportingHAR = true
+        notice = "正在导出 HAR…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let details = CaptureReader.details(in: dir)
+            let result: Result<Int, Error>
+            do {
+                try HARExport.export(details: details).write(to: url)
+                result = .success(details.count)
+            } catch {
+                result = .failure(error)
+            }
+            DispatchQueue.main.async {
+                exportingHAR = false
+                switch result {
+                case .success(let count):
+                    notice = "已导出 \(count) 条"
+                case .failure(let error):
+                    notice = "导出失败：\(error.localizedDescription)"
+                }
+            }
         }
     }
 
     // MARK: - 格式化
 
     private func label(for session: CaptureSessionSummary) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "MM-dd HH:mm:ss"
-        let time = formatter.string(from: session.startedAt)
+        let time = Self.sessionTimeFormatter.string(from: session.startedAt)
         return "\(time) · \(session.requestCount) 条"
     }
 

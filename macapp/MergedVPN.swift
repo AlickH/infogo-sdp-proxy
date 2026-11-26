@@ -56,6 +56,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     /// 所有 saveToPreferences 串行执行：两次并发保存会让后一次基于
     /// 旧的内存状态覆盖前一次。
     private let neSaveQueue = DispatchQueue(label: "com.alick.sdp.vpn.save")
+    private let logQueue = DispatchQueue(label: "com.alick.sdp.vpn.log", qos: .utility)
     private var onDemandSaveGeneration = 0
     private var wantedSaveGeneration = 0
     /// 关闭代理接管会重启一次隧道；这个 token 用来取消过期的重启，
@@ -769,13 +770,29 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     /// 供其它 Manager 写同一条日志线
     func noteExternal(_ text: String) { note(text) }
 
+    private static func iso8601Now() -> String {
+        var t = time(nil)
+        var cal = tm()
+        gmtime_r(&t, &cal)
+        return String(
+            format: "%04d-%02d-%02dT%02d:%02d:%02dZ",
+            cal.tm_year + 1900, cal.tm_mon + 1, cal.tm_mday,
+            cal.tm_hour, cal.tm_min, cal.tm_sec
+        )
+    }
+
     private func note(_ text: String) {
-        let line = "\(ISO8601DateFormatter().string(from: Date())) \(text)\n"
+        let line = "\(Self.iso8601Now()) \(text)\n"
         let path = SharedStore.vpnLogPath
-        if let h = FileHandle(forWritingAtPath: path) {
-            h.seekToEndOfFile(); h.write(Data(line.utf8)); h.closeFile()
-        } else {
-            try? Data(line.utf8).write(to: URL(fileURLWithPath: path))
+        logQueue.async {
+            let data = Data(line.utf8)
+            if let h = FileHandle(forWritingAtPath: path) {
+                h.seekToEndOfFile()
+                h.write(data)
+                h.closeFile()
+            } else {
+                try? data.write(to: URL(fileURLWithPath: path))
+            }
         }
     }
 }

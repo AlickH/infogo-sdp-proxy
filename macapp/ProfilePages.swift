@@ -177,10 +177,14 @@ struct ProfileListView: View {
         }
     }
 
-    private func subtitle(_ e: ProfileEntry) -> String {
+    private static let updatedAtFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd HH:mm"
-        var parts = [f.string(from: e.updatedAt)]
+        return f
+    }()
+
+    private func subtitle(_ e: ProfileEntry) -> String {
+        var parts = [Self.updatedAtFormatter.string(from: e.updatedAt)]
         if e.mode == .subscription, !e.url.isEmpty { parts.append("订阅源") }
         if e.id == store.activeID { parts.append("当前生效") }
         return parts.joined(separator: " · ")

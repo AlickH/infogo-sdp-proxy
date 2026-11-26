@@ -156,8 +156,13 @@ extension GeoIPUpdater {
               let date = attrs[.modificationDate] as? Date else {
             return "未下载（当前仅能匹配内置 CN 段）"
         }
-        let f = DateFormatter()
-        f.dateFormat = "yyyy/MM/dd HH:mm"
-        return f.string(from: date)
+        var t = time_t(date.timeIntervalSince1970)
+        var cal = tm()
+        localtime_r(&t, &cal)
+        return String(
+            format: "%04d/%02d/%02d %02d:%02d",
+            cal.tm_year + 1900, cal.tm_mon + 1, cal.tm_mday,
+            cal.tm_hour, cal.tm_min
+        )
     }
 }

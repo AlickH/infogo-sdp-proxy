@@ -34,8 +34,10 @@ struct RequestsPane: View {
     }
 
     var body: some View {
+        let items = filtered
+        let counts = scopeCounts
         Group {
-            if filtered.isEmpty {
+            if items.isEmpty {
                 emptyState
             } else {
                 Form {
@@ -43,14 +45,14 @@ struct RequestsPane: View {
                     Section {
                         Picker("", selection: $scope) {
                             ForEach(Scope.allCases, id: \.self) { s in
-                                Text("\(s.rawValue) (\(count(for: s)))").tag(s)
+                                Text("\(s.rawValue) (\(counts.value(for: s)))").tag(s)
                             }
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
                     }
                     Section {
-                        ForEach(Array(filtered.enumerated()), id: \.offset) { _, r in
+                        ForEach(Array(items.enumerated()), id: \.offset) { _, r in
                             card(r)
                         }
                     }
@@ -82,12 +84,26 @@ struct RequestsPane: View {
 
     // MARK: - 顶部
 
-    private func count(for scope: Scope) -> Int {
-        switch scope {
-        case .active: return requests.filter { $0["endedAt"] == nil }.count
-        case .completed: return requests.filter { $0["endedAt"] != nil }.count
-        case .all: return requests.count
+    private struct ScopeCounts {
+        let active: Int
+        let completed: Int
+        let all: Int
+
+        func value(for scope: Scope) -> Int {
+            switch scope {
+            case .active: return active
+            case .completed: return completed
+            case .all: return all
+            }
         }
+    }
+
+    private var scopeCounts: ScopeCounts {
+        var active = 0
+        for r in requests where r["endedAt"] == nil {
+            active += 1
+        }
+        return ScopeCounts(active: active, completed: requests.count - active, all: requests.count)
     }
 
     // MARK: - 卡片
@@ -487,6 +503,8 @@ struct DiagnosticsPane: View {
 
     private static func loadCacheRows() -> [CacheRow] {
         guard let base = SharedStore.dataDirectory else { return [] }
+        let fmt = DateFormatter()
+        fmt.dateFormat = "MM-dd HH:mm"
         var rows: [CacheRow] = []
         for (dir, kind, ext) in [("providers", "订阅", "yaml"), ("rulesets", "规则集", "txt")] {
             let folder = base.appendingPathComponent(dir, isDirectory: true)
@@ -499,7 +517,6 @@ struct DiagnosticsPane: View {
                       let meta = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
                 else { continue }
                 let ts = (meta["updatedAt"] as? Double) ?? 0
-                let fmt = DateFormatter(); fmt.dateFormat = "MM-dd HH:mm"
                 let updated = ts > 0 ? fmt.string(from: Date(timeIntervalSince1970: ts)) : "-"
                 rows.append(CacheRow(kind: kind,
                                      source: (meta["source"] as? String) ?? file.lastPathComponent,
