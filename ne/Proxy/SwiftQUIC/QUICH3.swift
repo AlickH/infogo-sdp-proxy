@@ -46,11 +46,46 @@ enum HTTP3SettingsID: UInt64 {
     case h3Datagram = 0x33
 }
 
-/// QUIC varint 写进 Data（QUICVarint 的 API 是 [UInt8]）。
+@inline(__always)
+func http3VarintLength(_ value: UInt64) -> Int {
+    if value < (1 << 6) { return 1 }
+    if value < (1 << 14) { return 2 }
+    if value < (1 << 30) { return 4 }
+    return 8
+}
+
+/// QUIC varint 无分配写入 Data。
+@inline(__always)
 func http3AppendVarint(_ value: UInt64, to data: inout Data) {
-    var bytes: [UInt8] = []
-    QUICVarint.append(value, to: &bytes)
-    data.append(contentsOf: bytes)
+    if value < (1 << 6) {
+        data.append(UInt8(value))
+    } else if value < (1 << 14) {
+        var buf: (UInt8, UInt8) = (
+            0x40 | UInt8(value >> 8),
+            UInt8(value & 0xff)
+        )
+        withUnsafeBytes(of: &buf) { data.append(contentsOf: $0) }
+    } else if value < (1 << 30) {
+        var buf: (UInt8, UInt8, UInt8, UInt8) = (
+            0x80 | UInt8(value >> 24),
+            UInt8((value >> 16) & 0xff),
+            UInt8((value >> 8) & 0xff),
+            UInt8(value & 0xff)
+        )
+        withUnsafeBytes(of: &buf) { data.append(contentsOf: $0) }
+    } else {
+        var buf: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            0xc0 | UInt8((value >> 56) & 0x3f),
+            UInt8((value >> 48) & 0xff),
+            UInt8((value >> 40) & 0xff),
+            UInt8((value >> 32) & 0xff),
+            UInt8((value >> 24) & 0xff),
+            UInt8((value >> 16) & 0xff),
+            UInt8((value >> 8) & 0xff),
+            UInt8(value & 0xff)
+        )
+        withUnsafeBytes(of: &buf) { data.append(contentsOf: $0) }
+    }
 }
 
 enum HTTP3UnidirectionalStreamType: UInt64 {
@@ -80,7 +115,13 @@ struct HTTP3FrameParser {
     private var collected = Data()
 
     mutating func append(_ data: Data) {
-        buffer.append(data)
+        guard !data.isEmpty else { return }
+        if offset == buffer.count {
+            buffer = data
+            offset = 0
+        } else {
+            buffer.append(data)
+        }
     }
 
     mutating func next() throws -> Event? {
@@ -110,12 +151,18 @@ struct HTTP3FrameParser {
                 if available == 0 { compact(); return nil }
                 let take = min(available, Int(clamping: currentRemaining))
                 if type == HTTP3FrameType.data.rawValue {
+                    if offset == 0 && take == buffer.count {
+                        let whole = buffer
+                        buffer = Data()
+                        currentRemaining -= UInt64(take)
+                        return .data(whole)
+                    }
                     let start = buffer.startIndex + offset
-                    let chunk = buffer[start..<(start + take)]
+                    let chunk = Data(buffer[start..<(start + take)])
                     offset += take
                     currentRemaining -= UInt64(take)
                     compact()
-                    return .data(Data(chunk))
+                    return .data(chunk)
                 }
                 let start = buffer.startIndex + offset
                 collected.append(buffer[start..<(start + take)])
@@ -143,9 +190,11 @@ struct HTTP3FrameParser {
 
     private mutating func compact() {
         if offset == buffer.count {
-            buffer.removeAll(keepingCapacity: true)
-            offset = 0
-        } else if offset >= 65536 {
+            if !buffer.isEmpty {
+                buffer = Data()
+                offset = 0
+            }
+        } else if offset >= 65536 && offset * 2 >= buffer.count {
             buffer.removeFirst(offset)
             offset = 0
         }
@@ -278,7 +327,7 @@ final class HTTP3Request: @unchecked Sendable {
                 completion(nil)
                 return
             }
-            var frame = Data()
+            var frame = Data(capacity: 1 + http3VarintLength(UInt64(data.count)) + data.count)
             http3AppendVarint(HTTP3FrameType.data.rawValue, to: &frame)
             http3AppendVarint(UInt64(data.count), to: &frame)
             frame.append(data)
@@ -382,7 +431,7 @@ final class HTTP3Request: @unchecked Sendable {
     private func pumpReceive() {
         guard !cancelled, !completed, !receivePending else { return }
         receivePending = true
-        stream.receive(maximumLength: 65536) { [weak self] data, eof, error in
+        stream.receive(maximumLength: 262_144) { [weak self] data, eof, error in
             guard let self else { return }
             self.queue.async {
                 self.receivePending = false

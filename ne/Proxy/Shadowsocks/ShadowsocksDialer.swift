@@ -1286,6 +1286,7 @@ private final class SimpleObfsHTTPStream: ProxyStream, @unchecked Sendable {
     private var firstSend = true
     private var firstReceive = true
     private var prefix = Data()
+    private var prefixOffset = 0
     private var failure: Error?
     private var closed = false
     private var _onFailure: ((Error) -> Void)?
@@ -1339,13 +1340,32 @@ private final class SimpleObfsHTTPStream: ProxyStream, @unchecked Sendable {
         }
     }
 
+    private func consumePrefixLocked(maximumLength: Int) -> Data? {
+        let available = prefix.count - prefixOffset
+        guard available > 0 else { return nil }
+        let n = min(max(1, maximumLength), available)
+        if prefixOffset == 0 && n == prefix.count {
+            let whole = prefix
+            prefix = Data()
+            return whole
+        }
+        let start = prefix.startIndex + prefixOffset
+        let chunk = Data(prefix[start..<(start + n)])
+        prefixOffset += n
+        if prefixOffset == prefix.count {
+            prefix = Data()
+            prefixOffset = 0
+        } else if prefixOffset >= 65536 && prefixOffset * 2 >= prefix.count {
+            prefix.removeFirst(prefixOffset)
+            prefixOffset = 0
+        }
+        return chunk
+    }
+
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
         lock.lock()
-        if !prefix.isEmpty {
-            let n = min(max(1, maximumLength), prefix.count)
-            let chunk = Data(prefix.prefix(n))
-            prefix.removeFirst(n)
+        if let chunk = consumePrefixLocked(maximumLength: maximumLength) {
             lock.unlock()
             completion(chunk, false, nil)
             return
@@ -1370,6 +1390,7 @@ private final class SimpleObfsHTTPStream: ProxyStream, @unchecked Sendable {
                     // 兼容 200 OK 与 101 Switching Protocols。
                     self.lock.lock()
                     self.prefix = leftover
+                    self.prefixOffset = 0
                     self.lock.unlock()
                     self.deliver(maximumLength: maximumLength, box: box)
                 }
@@ -1381,10 +1402,7 @@ private final class SimpleObfsHTTPStream: ProxyStream, @unchecked Sendable {
 
     private func deliver(maximumLength: Int, box: ReceiveBox) {
         lock.lock()
-        if !prefix.isEmpty {
-            let n = min(max(1, maximumLength), prefix.count)
-            let chunk = Data(prefix.prefix(n))
-            prefix.removeFirst(n)
+        if let chunk = consumePrefixLocked(maximumLength: maximumLength) {
             lock.unlock()
             box.call(chunk, false, nil)
         } else {
@@ -1435,6 +1453,7 @@ private final class SimpleObfsTLSStream: ProxyStream, @unchecked Sendable {
     private var firstSend = true
     private var firstReceive = true
     private var prefix = Data()
+    private var prefixOffset = 0
     private var failure: Error?
     private var closed = false
     private var _onFailure: ((Error) -> Void)?
@@ -1474,33 +1493,45 @@ private final class SimpleObfsTLSStream: ProxyStream, @unchecked Sendable {
         if first {
             let firstLength = min(Self.chunkSize, data.count)
             var output = Self.clientHello(Data(data.prefix(firstLength)), server: server)
-            var offset = firstLength
-            while offset < data.count {
-                let end = min(offset + Self.chunkSize, data.count)
-                output.append(Self.applicationRecord(Data(data[offset..<end])))
-                offset = end
+            if firstLength < data.count {
+                Self.appendApplicationRecords(from: data, startOffset: firstLength, into: &output)
             }
             inner.send(output, completion: completion)
+        } else if data.isEmpty {
+            inner.send(Self.applicationRecord(data), completion: completion)
         } else {
             var output = Data()
-            var offset = 0
-            while offset < data.count {
-                let end = min(offset + Self.chunkSize, data.count)
-                output.append(Self.applicationRecord(Data(data[offset..<end])))
-                offset = end
-            }
-            if output.isEmpty { output = Self.applicationRecord(data) }
+            Self.appendApplicationRecords(from: data, startOffset: 0, into: &output)
             inner.send(output, completion: completion)
         }
+    }
+
+    private func consumePrefixLocked(maximumLength: Int) -> Data? {
+        let available = prefix.count - prefixOffset
+        guard available > 0 else { return nil }
+        let n = min(max(1, maximumLength), available)
+        if prefixOffset == 0 && n == prefix.count {
+            let whole = prefix
+            prefix = Data()
+            return whole
+        }
+        let start = prefix.startIndex + prefixOffset
+        let chunk = Data(prefix[start..<(start + n)])
+        prefixOffset += n
+        if prefixOffset == prefix.count {
+            prefix = Data()
+            prefixOffset = 0
+        } else if prefixOffset >= 65536 && prefixOffset * 2 >= prefix.count {
+            prefix.removeFirst(prefixOffset)
+            prefixOffset = 0
+        }
+        return chunk
     }
 
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
         lock.lock()
-        if !prefix.isEmpty {
-            let n = min(max(1, maximumLength), prefix.count)
-            let chunk = Data(prefix.prefix(n))
-            prefix.removeFirst(n)
+        if let chunk = consumePrefixLocked(maximumLength: maximumLength) {
             lock.unlock()
             completion(chunk, false, nil)
             return
@@ -1599,6 +1630,7 @@ private final class SimpleObfsTLSStream: ProxyStream, @unchecked Sendable {
         } else {
             lock.lock()
             prefix = Data(data.dropFirst(maximumLength))
+            prefixOffset = 0
             lock.unlock()
             box.call(Data(data.prefix(maximumLength)), false, nil)
         }
@@ -1623,10 +1655,34 @@ private final class SimpleObfsTLSStream: ProxyStream, @unchecked Sendable {
         handler?(error)
     }
 
+    private static func appendApplicationRecords(from data: Data, startOffset: Int, into output: inout Data) {
+        let remaining = data.count - startOffset
+        guard remaining > 0 else { return }
+        let chunks = (remaining + chunkSize - 1) / chunkSize
+        output.reserveCapacity(output.count + remaining + chunks * 5)
+        var offset = startOffset
+        while offset < data.count {
+            let len = min(chunkSize, data.count - offset)
+            var hdr: (UInt8, UInt8, UInt8, UInt8, UInt8) = (
+                0x17, 0x03, 0x03,
+                UInt8((len >> 8) & 0xFF),
+                UInt8(len & 0xFF)
+            )
+            withUnsafeBytes(of: &hdr) { output.append(contentsOf: $0) }
+            let start = data.startIndex + offset
+            output.append(data[start..<(start + len)])
+            offset += len
+        }
+    }
+
     private static func applicationRecord(_ data: Data) -> Data {
-        var out = Data([0x17, 0x03, 0x03])
-        out.append(UInt8((data.count >> 8) & 0xFF))
-        out.append(UInt8(data.count & 0xFF))
+        var out = Data(capacity: 5 + data.count)
+        var hdr: (UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            0x17, 0x03, 0x03,
+            UInt8((data.count >> 8) & 0xFF),
+            UInt8(data.count & 0xFF)
+        )
+        withUnsafeBytes(of: &hdr) { out.append(contentsOf: $0) }
         out.append(data)
         return out
     }
@@ -1719,6 +1775,7 @@ private final class V2rayMuxStream: ProxyStream, @unchecked Sendable {
     private let lock = NSLock()
     private var firstSend = true
     private var buffer = Data()
+    private var bufferOffset = 0
     private var closed = false
     private var failure: Error?
     private var _onFailure: ((Error) -> Void)?
@@ -1750,26 +1807,56 @@ private final class V2rayMuxStream: ProxyStream, @unchecked Sendable {
         let first = firstSend
         if first { firstSend = false }
         lock.unlock()
-        var out = Data()
+        let chunkSize = 16 * 1024
+        let chunks = max(1, (data.count + chunkSize - 1) / chunkSize)
+        var out = Data(capacity: (first ? 14 : 0) + chunks * 8 + data.count)
         if first { out.append(Self.newFrame()) }
         // mux 数据帧的 dataLen 是 uint16；VLESS/SS 一次可能给 64KB+，
         // 必须拆成 <= 16KB 的帧，否则长度会被截断。
         var offset = 0
         repeat {
-            let end = min(offset + 16 * 1024, data.count)
-            out.append(Self.keepFrame(Data(data[offset..<end])))
-            offset = end
+            let len = min(chunkSize, data.count - offset)
+            var hdr: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+                0x00, 0x04,
+                0x00, 0x00, 0x02, 0x01,
+                UInt8((len >> 8) & 0xFF), UInt8(len & 0xFF)
+            )
+            withUnsafeBytes(of: &hdr) { out.append(contentsOf: $0) }
+            if len > 0 {
+                let start = data.startIndex + offset
+                out.append(data[start..<(start + len)])
+            }
+            offset += len
         } while offset < data.count
         inner.send(out, completion: completion)
+    }
+
+    private func consumeBufferLocked(maximumLength: Int) -> Data? {
+        let available = buffer.count - bufferOffset
+        guard available > 0 else { return nil }
+        let n = min(max(1, maximumLength), available)
+        if bufferOffset == 0 && n == buffer.count {
+            let whole = buffer
+            buffer = Data()
+            return whole
+        }
+        let start = buffer.startIndex + bufferOffset
+        let chunk = Data(buffer[start..<(start + n)])
+        bufferOffset += n
+        if bufferOffset == buffer.count {
+            buffer = Data()
+            bufferOffset = 0
+        } else if bufferOffset >= 65536 && bufferOffset * 2 >= buffer.count {
+            buffer.removeFirst(bufferOffset)
+            bufferOffset = 0
+        }
+        return chunk
     }
 
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
         lock.lock()
-        if !buffer.isEmpty {
-            let n = min(max(1, maximumLength), buffer.count)
-            let chunk = Data(buffer.prefix(n))
-            buffer.removeFirst(n)
+        if let chunk = consumeBufferLocked(maximumLength: maximumLength) {
             lock.unlock()
             completion(chunk, false, nil)
             return
@@ -1878,6 +1965,7 @@ private final class V2rayMuxStream: ProxyStream, @unchecked Sendable {
         } else {
             lock.lock()
             buffer = Data(data.dropFirst(maximumLength))
+            bufferOffset = 0
             lock.unlock()
             box.call(Data(data.prefix(maximumLength)), false, nil)
         }

@@ -128,6 +128,7 @@ final class HTTP2Request: @unchecked Sendable {
     private var closed = false
     private var pending: [(data: Data, offset: Int,
                           completion: ((Error?) -> Void)?)] = []
+    private var pendingHead = 0
     private(set) var streamSendWindow: Int
     private var maxFrameSize = 16384
 
@@ -218,8 +219,9 @@ final class HTTP2Request: @unchecked Sendable {
             guard !self.closed else { return }
             self.closed = true
             let error = HTTP2Error.streamClosed("请求已取消")
-            let queued = self.pending
+            let queued = Array(self.pending[self.pendingHead...])
             self.pending.removeAll()
+            self.pendingHead = 0
             for chunk in queued { chunk.completion?(error) }
             self.client?.cancelRequest(self.streamID)
             self.client?.forgetRequest(self.streamID)
@@ -228,15 +230,20 @@ final class HTTP2Request: @unchecked Sendable {
 
     fileprivate func flush() {
         guard let client, !closed else { return }
-        while !pending.isEmpty {
-            var chunk = pending[0]
+        while pendingHead < pending.count {
+            var chunk = pending[pendingHead]
             let alreadyConsumed = Int(client.connectionSendWindow)
             let allowance = min(chunk.data.count - chunk.offset,
                                 min(streamSendWindow, alreadyConsumed))
             let limit = min(maxFrameSize, allowance)
             if limit <= 0 { return }
-            let start = chunk.data.startIndex + chunk.offset
-            let slice = chunk.data[start..<(start + limit)]
+            let payload: Data
+            if chunk.offset == 0 && limit == chunk.data.count {
+                payload = chunk.data
+            } else {
+                let start = chunk.data.startIndex + chunk.offset
+                payload = Data(chunk.data[start..<(start + limit)])
+            }
             chunk.offset += limit
             streamSendWindow -= limit
             client.consumeConnectionWindow(limit)
@@ -246,16 +253,26 @@ final class HTTP2Request: @unchecked Sendable {
                 flags |= HTTP2Flag.endStream
                 endStreamQueued = true
             }
-            client.sendDataFrame(streamID: self.streamID, payload: Data(slice),
+            client.sendDataFrame(streamID: self.streamID, payload: payload,
                                  flags: flags)
             if last {
-                pending.removeFirst()
-                chunk.completion?(nil)
+                let completion = chunk.completion
+                pending[pendingHead].data = Data()
+                pending[pendingHead].completion = nil
+                pendingHead += 1
+                if pendingHead == pending.count {
+                    pending.removeAll(keepingCapacity: true)
+                    pendingHead = 0
+                } else if pendingHead >= 64 && pendingHead * 2 >= pending.count {
+                    pending.removeFirst(pendingHead)
+                    pendingHead = 0
+                }
+                completion?(nil)
             } else {
-                pending[0] = chunk
+                pending[pendingHead] = chunk
             }
         }
-        if sendFinished && pending.isEmpty && !endStreamQueued {
+        if sendFinished && pendingHead == pending.count && !endStreamQueued {
             endStreamQueued = true
             client.sendDataFrame(streamID: self.streamID, payload: Data(),
                                  flags: HTTP2Flag.endStream)
@@ -318,6 +335,9 @@ final class HTTP2Client: @unchecked Sendable {
     fileprivate var connectionSendWindow = 65535
     private var decoder = HPACKDecoder()
     private var incoming = Data()
+    private var incomingOffset = 0
+    private var pendingWindowUpdates: [Int: Int] = [:]
+    private var pendingConnectionWindowUpdate = 0
     private var pendingHeadersBlock: [UInt8] = []
     private var pendingHeadersStream: Int = 0
     private var pendingHeadersEndStream = false
@@ -659,15 +679,28 @@ final class HTTP2Client: @unchecked Sendable {
 
     private func frame(type: HTTP2FrameType, flags: UInt8, streamID: Int,
                        payload: Data) -> Data {
-        var out = Data()
         let length = payload.count
-        out.append(UInt8((length >> 16) & 0xff))
-        out.append(UInt8((length >> 8) & 0xff))
-        out.append(UInt8(length & 0xff))
-        out.append(type.rawValue)
-        out.append(flags)
-        out.appendBigEndian(UInt32(streamID) & 0x7fffffff)
-        out.append(payload)
+        var out = Data(count: 9 + length)
+        out.withUnsafeMutableBytes { dstRaw in
+            guard let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            dst[0] = UInt8((length >> 16) & 0xff)
+            dst[1] = UInt8((length >> 8) & 0xff)
+            dst[2] = UInt8(length & 0xff)
+            dst[3] = type.rawValue
+            dst[4] = flags
+            let sid = UInt32(streamID) & 0x7fffffff
+            dst[5] = UInt8((sid >> 24) & 0xff)
+            dst[6] = UInt8((sid >> 16) & 0xff)
+            dst[7] = UInt8((sid >> 8) & 0xff)
+            dst[8] = UInt8(sid & 0xff)
+            if length > 0 {
+                payload.withUnsafeBytes { srcRaw in
+                    if let src = srcRaw.baseAddress {
+                        memcpy(dst.advanced(by: 9), src, length)
+                    }
+                }
+            }
+        }
         return out
     }
 
@@ -680,28 +713,35 @@ final class HTTP2Client: @unchecked Sendable {
     // MARK: 接收
 
     private func receive(_ data: Data) {
-        incoming.append(data)
-        while true {
-            guard incoming.count >= 9 else { return }
-            let header = incoming
-            let length = Int(header[header.startIndex]) << 16
-                | Int(header[header.startIndex + 1]) << 8
-                | Int(header[header.startIndex + 2])
-            let typeValue = header[header.startIndex + 3]
-            let flags = header[header.startIndex + 4]
-            let streamID = Int(UInt32(header[header.startIndex + 5]) << 24
-                | UInt32(header[header.startIndex + 6]) << 16
-                | UInt32(header[header.startIndex + 7]) << 8
-                | UInt32(header[header.startIndex + 8])) & 0x7fffffff
+        if !data.isEmpty {
+            if incomingOffset == incoming.count {
+                incoming = data
+                incomingOffset = 0
+            } else {
+                incoming.append(data)
+            }
+        }
+        while incoming.count - incomingOffset >= 9 {
+            let base = incoming.startIndex + incomingOffset
+            let length = Int(incoming[base]) << 16
+                | Int(incoming[base + 1]) << 8
+                | Int(incoming[base + 2])
+            let typeValue = incoming[base + 3]
+            let flags = incoming[base + 4]
+            let streamID = Int(UInt32(incoming[base + 5]) << 24
+                | UInt32(incoming[base + 6]) << 16
+                | UInt32(incoming[base + 7]) << 8
+                | UInt32(incoming[base + 8])) & 0x7fffffff
             guard length <= 16 * 1024 * 1024 else {
                 fail(HTTP2Error.protocolViolation("帧长度 \(length) 过大"))
                 return
             }
-            guard incoming.count >= 9 + length else { return }
-            let payload = incoming.subdata(
-                in: (incoming.startIndex + 9)..<(incoming.startIndex + 9 + length))
-            let frameEnd = incoming.startIndex + 9 + length
-            incoming.removeSubrange(incoming.startIndex..<frameEnd)
+            guard incoming.count - incomingOffset >= 9 + length else { break }
+            let payloadStart = base + 9
+            let payload: Data = length == 0
+                ? Data()
+                : Data(incoming[payloadStart..<(payloadStart + length)])
+            incomingOffset += 9 + length
             guard let type = HTTP2FrameType(rawValue: typeValue) else {
                 // 未知帧按 RFC 9113 §4.1 忽略。
                 continue
@@ -709,6 +749,20 @@ final class HTTP2Client: @unchecked Sendable {
             handleFrame(type: type, flags: flags, streamID: streamID,
                         payload: payload)
             if failed != nil || closing { return }
+        }
+        flushPendingWindowUpdates()
+        compactIncoming()
+    }
+
+    private func compactIncoming() {
+        if incomingOffset == incoming.count {
+            if !incoming.isEmpty {
+                incoming = Data()
+                incomingOffset = 0
+            }
+        } else if incomingOffset >= 65_536 && incomingOffset * 2 >= incoming.count {
+            incoming.removeFirst(incomingOffset)
+            incomingOffset = 0
         }
     }
 
@@ -718,10 +772,7 @@ final class HTTP2Client: @unchecked Sendable {
         case .data:
             guard let request = requests[streamID] else {
                 if !payload.isEmpty {
-                    var wu = Data()
-                    wu.appendBigEndian(UInt32(payload.count))
-                    sendFrame(type: .windowUpdate, flags: 0, streamID: 0,
-                              payload: wu)
+                    pendingConnectionWindowUpdate += payload.count
                 }
                 return
             }
@@ -907,12 +958,51 @@ final class HTTP2Client: @unchecked Sendable {
 
     private func updateReceiveWindow(streamID: Int, count: Int) {
         guard count > 0 else { return }
-        var payload = Data()
-        payload.appendBigEndian(UInt32(count))
-        sendFrame(type: .windowUpdate, flags: 0, streamID: streamID,
-                  payload: payload)
-        sendFrame(type: .windowUpdate, flags: 0, streamID: 0,
-                  payload: payload)
+        pendingWindowUpdates[streamID, default: 0] += count
+        pendingConnectionWindowUpdate += count
+    }
+
+    private func flushPendingWindowUpdates() {
+        guard pendingConnectionWindowUpdate > 0 || !pendingWindowUpdates.isEmpty,
+              !closing, failed == nil else {
+            pendingConnectionWindowUpdate = 0
+            pendingWindowUpdates.removeAll(keepingCapacity: true)
+            return
+        }
+        let frameCount = (pendingConnectionWindowUpdate > 0 ? 1 : 0) + pendingWindowUpdates.count
+        var out = Data(count: frameCount * 13)
+        out.withUnsafeMutableBytes { raw in
+            guard let dst = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            var pos = 0
+            @inline(__always)
+            func writeWU(streamID: Int, increment: Int) {
+                dst[pos] = 0
+                dst[pos + 1] = 0
+                dst[pos + 2] = 4
+                dst[pos + 3] = HTTP2FrameType.windowUpdate.rawValue
+                dst[pos + 4] = 0
+                let sid = UInt32(streamID) & 0x7fffffff
+                dst[pos + 5] = UInt8((sid >> 24) & 0xff)
+                dst[pos + 6] = UInt8((sid >> 16) & 0xff)
+                dst[pos + 7] = UInt8((sid >> 8) & 0xff)
+                dst[pos + 8] = UInt8(sid & 0xff)
+                let inc = UInt32(increment) & 0x7fffffff
+                dst[pos + 9] = UInt8((inc >> 24) & 0xff)
+                dst[pos + 10] = UInt8((inc >> 16) & 0xff)
+                dst[pos + 11] = UInt8((inc >> 8) & 0xff)
+                dst[pos + 12] = UInt8(inc & 0xff)
+                pos += 13
+            }
+            for (sid, inc) in pendingWindowUpdates where inc > 0 {
+                writeWU(streamID: sid, increment: inc)
+            }
+            if pendingConnectionWindowUpdate > 0 {
+                writeWU(streamID: 0, increment: pendingConnectionWindowUpdate)
+            }
+        }
+        pendingConnectionWindowUpdate = 0
+        pendingWindowUpdates.removeAll(keepingCapacity: true)
+        bridge.write(out) { _ in }
     }
 
     private func flushAll() {
