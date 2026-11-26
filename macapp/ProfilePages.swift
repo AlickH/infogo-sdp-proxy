@@ -64,6 +64,7 @@ struct ProfileListView: View {
     /// 显式传入：`navigationDestination` 里拿不到外层挂的
     /// EnvironmentObject（实测会崩在 `EnvironmentObject.error()`）
     @ObservedObject var nav: Navigation
+    @ObservedObject private var icloudSync = ICloudProfileSync.shared
 
     @State private var renaming: String?
     @State private var renameText = ""
@@ -86,6 +87,17 @@ struct ProfileListView: View {
         .formStyle(.grouped)
         .navigationTitle("配置列表")
         .toolbar {
+            if icloudSync.isEnabled {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        icloudSync.syncNow()
+                    } label: {
+                        Image(systemName: "arrow.triangle.2.circlepath.icloud")
+                    }
+                    .help("立即同步 iCloud Drive 配置（\(icloudSync.status.summary)）")
+                    .disabled(icloudSync.status == .syncing)
+                }
+            }
             ToolbarItem(placement: .primaryAction) {
                 Menu {
                     Button("新建配置", systemImage: "plus") {

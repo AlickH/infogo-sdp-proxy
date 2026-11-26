@@ -31,5 +31,18 @@
 	     否则导入只读可用，但导出 .crt / .p12 / HAR / YAML 会被沙箱拒绝写入。 -->
 	<key>com.apple.security.files.user-selected.read-write</key>
 	<true/>
+	<!-- iCloud Drive 原生配置同步容器（对应 Finder 中的 iCloud Drive/Flame） -->
+	<key>com.apple.developer.icloud-container-identifiers</key>
+	<array>
+		<string>iCloud.com.alick.flame</string>
+	</array>
+	<key>com.apple.developer.icloud-services</key>
+	<array>
+		<string>CloudDocuments</string>
+	</array>
+	<key>com.apple.developer.ubiquity-container-identifiers</key>
+	<array>
+		<string>iCloud.com.alick.flame</string>
+	</array>
 </dict>
 </plist>

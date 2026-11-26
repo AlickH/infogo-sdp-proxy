@@ -328,7 +328,11 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         syncSurgeSettingsIfPresent(parsed)
         rebuildEffective()
         persist(newText)
+        let syncedEntry = entries.first { $0.id == activeID }
         lock.unlock()
+        if let syncedEntry {
+            ICloudProfileSync.shared.push(entry: syncedEntry, text: newText)
+        }
         return !parsed.rules.isEmpty
     }
 
@@ -539,14 +543,19 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     @discardableResult
     func createProfile(name: String, mode: ProfileEntry.Mode = .text,
                        url: String = "", content: String? = nil) -> ProfileEntry? {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         let id = ProfileCatalog.newID(basedOn: name, existing: entries)
         let body = content ?? (mode == .subscription ? "proxies:\nrules:\n  - MATCH,DIRECT\n"
                                                      : ProfileCatalog.blankTemplate)
-        guard ProfileCatalog.write(id, text: body) else { return nil }
+        guard ProfileCatalog.write(id, text: body) else {
+            lock.unlock()
+            return nil
+        }
         let entry = ProfileEntry(id: id, name: name, mode: mode, url: url, updatedAt: Date())
         entries.append(entry)
         ProfileCatalog.saveIndex(.init(entries: entries, activeID: activeID))
+        lock.unlock()
+        ICloudProfileSync.shared.push(entry: entry, text: body)
         return entry
     }
 
@@ -559,17 +568,30 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
 
     func renameProfile(_ id: String, to name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty, let i = entries.firstIndex(where: { $0.id == id }) else { return }
-        lock.lock(); defer { lock.unlock() }
+        guard !trimmed.isEmpty else { return }
+        lock.lock()
+        guard let i = entries.firstIndex(where: { $0.id == id }) else {
+            lock.unlock()
+            return
+        }
         entries[i].name = trimmed
+        entries[i].updatedAt = Date()
+        let updated = entries[i]
         ProfileCatalog.saveIndex(.init(entries: entries, activeID: activeID))
+        let body = (id == activeID) ? text : (ProfileCatalog.read(id) ?? "")
+        lock.unlock()
+        if !body.isEmpty {
+            ICloudProfileSync.shared.push(entry: updated, text: body)
+        }
     }
 
     /// 删除。删掉当前生效的那份时自动切到剩下第一条；全删光则重建默认。
     func deleteProfile(_ id: String) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        let deleted = entries.first { $0.id == id }
         entries.removeAll { $0.id == id }
         ProfileCatalog.remove(id)
+        var recreated: ProfileEntry?
         if entries.isEmpty {
             let entry = ProfileEntry(id: "default", name: "默认配置", mode: .text,
                                      url: "", updatedAt: Date())
@@ -577,6 +599,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             entries = [entry]
             activeID = "default"
             apply(raw: ProfileCatalog.blankTemplate)
+            recreated = entry
         } else if activeID == id {
             activeID = entries[0].id
             if let raw = ProfileCatalog.read(activeID) {
@@ -584,9 +607,16 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             }
         }
         ProfileCatalog.saveIndex(.init(entries: entries, activeID: activeID))
+        lock.unlock()
+        if let deleted {
+            ICloudProfileSync.shared.delete(entry: deleted)
+        }
+        if let recreated {
+            ICloudProfileSync.shared.push(entry: recreated, text: ProfileCatalog.blankTemplate)
+        }
     }
 
-    /// 导入：整份 YAML 文本成为一份新配置
+    /// 导入：整份配置文本（Surge .conf 或 Clash YAML）成为一份新配置
     @discardableResult
     func importProfile(text raw: String, name: String) -> ProfileEntry? {
         createProfile(name: name, mode: .text, content: raw)
@@ -596,18 +626,59 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     @discardableResult
     func replace(text newText: String, profileID id: String) -> Bool {
         let parsed = ProfileCodec.parse(newText)
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         // 档案原文保留完整字段（用户编辑的就是它）；扩展读的 profile.yaml
         // 由 persistMerged 统一脱敏后写，不能再直接写 newText。
         ProfileCatalog.write(id, text: newText)
         touchEntry(id)
-        guard id == activeID else { return !parsed.rules.isEmpty }
-        text = newText
-        profile = parsed
-        syncSurgeSettingsIfPresent(parsed)
-        rebuildEffective()
-        persistMerged()
+        let syncedEntry = entries.first { $0.id == id }
+        if id == activeID {
+            text = newText
+            profile = parsed
+            syncSurgeSettingsIfPresent(parsed)
+            rebuildEffective()
+            persistMerged()
+        }
+        lock.unlock()
+        if let syncedEntry {
+            ICloudProfileSync.shared.push(entry: syncedEntry, text: newText)
+        }
         return !parsed.rules.isEmpty
+    }
+
+    /// 合入从 iCloud Drive 拉取的远端配置。返回当前生效配置是否发生变化（用于通知 NE 热加载）。
+    @discardableResult
+    func applySyncedProfiles(_ remotes: [ICloudProfileSyncEngine.RemoteProfile]) -> Bool {
+        guard !remotes.isEmpty else { return false }
+        lock.lock(); defer { lock.unlock() }
+        var activeChanged = false
+        var indexDirty = false
+        for remote in remotes {
+            guard ProfileCatalog.write(remote.id, text: remote.content) else { continue }
+            if let i = entries.firstIndex(where: { $0.id == remote.id }) {
+                entries[i].name = remote.name
+                entries[i].mode = remote.mode
+                entries[i].url = remote.url
+                entries[i].updatedAt = remote.updatedAt
+            } else {
+                entries.append(ProfileEntry(
+                    id: remote.id,
+                    name: remote.name,
+                    mode: remote.mode,
+                    url: remote.url,
+                    updatedAt: remote.updatedAt
+                ))
+            }
+            indexDirty = true
+            if remote.id == activeID {
+                apply(raw: remote.content)
+                activeChanged = true
+            }
+        }
+        if indexDirty {
+            ProfileCatalog.saveIndex(.init(entries: entries, activeID: activeID))
+        }
+        return activeChanged
     }
 
     /// 启动时：当前配置是订阅且已过期，就在后台更新一次
@@ -664,12 +735,16 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             self.subscribedNamesByProfile = names
             ProfileCatalog.write(id, text: raw)
             self.touchEntry(id)
+            let syncedEntry = self.entries.first { $0.id == id }
             if id == self.activeID {
                 // profile.yaml 由 apply → persistMerged 脱敏后写；不要在这里
                 // 直接写订阅原文，否则 password / token 会落进扩展读的文件。
                 self.apply(raw: raw)
             }
             self.lock.unlock()
+            if let syncedEntry {
+                ICloudProfileSync.shared.push(entry: syncedEntry, text: raw)
+            }
 
             NSLog("[profile] %@", "订阅 \(id) 已更新：\(parsed.proxies.count) 个节点")
             if let completion { DispatchQueue.main.async { MainActor.assumeIsolated { completion(true) } } }

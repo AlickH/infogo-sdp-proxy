@@ -32,5 +32,18 @@
 	</dict>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<!-- 让 iCloud.com.alick.flame 容器在 Finder 的 iCloud Drive 中显示为「Flame」文件夹 -->
+	<key>NSUbiquitousContainers</key>
+	<dict>
+		<key>iCloud.com.alick.flame</key>
+		<dict>
+			<key>NSUbiquitousContainerIsDocumentScopePublic</key>
+			<true/>
+			<key>NSUbiquitousContainerName</key>
+			<string>Flame</string>
+			<key>NSUbiquitousContainerSupportedFolderLevels</key>
+			<string>Any</string>
+		</dict>
+	</dict>
 </dict>
 </plist>

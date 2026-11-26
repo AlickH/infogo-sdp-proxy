@@ -258,6 +258,8 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         // 配置档案：规则与代理的唯一来源。先于扩展启动载入，
         // 保证容器里的 profile.yaml 已是最新。
         ProfileStore.shared.load()
+        // 若用户开启了 iCloud Drive 同步，启动容器监听并执行一次双向合并。
+        ICloudProfileSync.shared.startIfEnabled()
         // 订阅源（proxy-providers）由 App 负责拉取并缓存：扩展启动时隧道
         // 还没就绪、DNS 接管正在初始化，那时拉订阅会全部超时。缓存就绪后
         // 扩展只读缓存，启动也快。

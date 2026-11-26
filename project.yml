@@ -79,6 +79,7 @@ targets:
       - path: "macapp/PolicyPane.swift"
       # 接管模式枚举：App 与 NE 共用同一份定义。
       - path: "macapp/Core/ProfileCatalog.swift"
+      - path: "macapp/Core/ICloudProfileSync.swift"
       - path: "macapp/ProfilePages.swift"
       - path: "macapp/Core/ProfileStore.swift"
       - path: "macapp/ProxiesPane.swift"

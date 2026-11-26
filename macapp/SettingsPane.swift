@@ -10,6 +10,7 @@ struct SettingsPane: View {
     @ObservedObject var store = ProfileStore.shared
     @ObservedObject var nav: Navigation
     @ObservedObject private var tour = SnapshotTour.shared
+    @ObservedObject private var icloudSync = ICloudProfileSync.shared
     /// 供 MITM 入口行展示摘要（返回设置页时刷新）。
     @State private var caStatus: MITMCA.Status = .notGenerated
     @State private var mitmEnabled = MITMSettings.isEnabled
@@ -44,10 +45,42 @@ struct SettingsPane: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+
+                Toggle(isOn: Binding(
+                    get: { icloudSync.isEnabled },
+                    set: { icloudSync.setEnabled($0) }
+                )) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "icloud")
+                            .frame(width: 20)
+                            .foregroundStyle(icloudSync.isEnabled ? Color.accentColor : Color.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("iCloud Drive 同步配置").font(.system(size: 12))
+                            Text(icloudSync.status.summary)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                if icloudSync.isEnabled {
+                    HStack(spacing: 10) {
+                        Button("立即同步") {
+                            icloudSync.syncNow()
+                        }
+                        .disabled(icloudSync.status == .syncing)
+                        Button("在 Finder 中打开") {
+                            icloudSync.openInFinder()
+                        }
+                        .disabled(icloudSync.folderURL == nil)
+                        Spacer()
+                    }
+                    .padding(.leading, 32)
+                }
             } header: {
                 Text("配置")
             } footer: {
-                Text("每份配置是一套完整的代理、策略组与规则。切换后立即生效。")
+                Text("每份配置是一套完整的代理、策略组与规则。开启 iCloud Drive 后，完整配置原文将自动同步至「iCloud Drive / Flame」，也可直接在 Finder 中放入或编辑 .conf / .yaml 文件。")
             }
 
             Section {
