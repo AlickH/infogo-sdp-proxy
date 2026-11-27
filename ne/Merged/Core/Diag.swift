@@ -97,6 +97,15 @@ enum Diag {
     /// 只出现在日志里的结论；生产路径不设置，等于零开销。
     nonisolated(unsafe) static var sink: (@Sendable (String, String) -> Void)?
 
+    /// 外部控制面 `/logs` WebSocket 实时日志订阅回调（无订阅者时为 nil，零开销）。
+    nonisolated(unsafe) private static var _streamHandler: (@Sendable (Level, String, String) -> Void)?
+
+    static func setStreamHandler(_ handler: (@Sendable (Level, String, String) -> Void)?) {
+        levelLock.lock()
+        _streamHandler = handler
+        levelLock.unlock()
+    }
+
     /// App Group 容器内的日志文件；容器不可用时退回统一日志。
     static var path: String? {
         guard let base = FileManager.default
@@ -122,6 +131,10 @@ enum Diag {
                type: osType, message)
         // 自检探针：同步投递一份原文（生产为 nil）。
         if let sink { sink(tag, message) }
+        levelLock.lock()
+        let streamHandler = _streamHandler
+        levelLock.unlock()
+        if let streamHandler { streamHandler(level, tag, message) }
 
         queue.async {
             let line = "\(formatter.string(from: Date())) [\(tag)] \(message)\n"

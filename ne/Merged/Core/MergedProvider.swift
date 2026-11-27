@@ -323,6 +323,10 @@ final class MergedProvider: NEPacketTunnelProvider {
         for issue in localProxy.issues { Diag.log("proxy", issue) }
         LocalProxyServer.shared.setLocalProxySettings(localProxy.settings)
         LocalProxyServer.shared.start()
+        ExternalController.shared.configure(
+            address: cfg["externalController"] as? String,
+            secret: cfg["externalControllerSecret"] as? String,
+            backend: self)
         // 四个定时刷新器统一交给 RefresherScheduler：注册与启停只有一个入口，
         // 重复调用幂等（不会出现双份 timer），stop 时统一取消。
         //
@@ -828,6 +832,10 @@ final class MergedProvider: NEPacketTunnelProvider {
             excludeSimpleHostnames: surge.excludeSimpleHostnames,
             udpNotSupportedBehaviour: surge.udpPolicyNotSupportedBehaviour,
             resolveDirect: { [weak d] host in d?.resolveDirectIPv4(host) })
+        ExternalController.shared.configure(
+            address: cfg["externalController"] as? String,
+            secret: cfg["externalControllerSecret"] as? String,
+            backend: self)
 
         // 移除的引擎不立刻 stop：它可能还在承载已建立的连接。
         // 先摘出路由表/规则表，让新连接不再进来，30 秒后统一释放。
@@ -949,6 +957,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         LocalProxyServer.shared.setMITMRuntime(nil)
         LocalProxyServer.shared.setSmartFailoverResolver(nil)
         LocalProxyServer.shared.stop()
+        ExternalController.shared.stop()
         streamEngine?.setMITMRuntime(nil)
         streamEngine?.setSmartFailoverResolver(nil)
         mitmRuntime = nil
@@ -1069,6 +1078,240 @@ final class MergedProvider: NEPacketTunnelProvider {
             case .invalidRematch(let reason):
                 return "rematch 配置无效：\(reason)"
             }
+        }
+    }
+}
+
+// MARK: - ExternalControllerBackend (P4)
+
+extension MergedProvider: ExternalControllerBackend {
+    func getConfigs() -> [String: Any] {
+        let cfg = SharedStore.readConfig() ?? [:]
+        let lp = LocalProxyServer.shared.currentSettings
+        let takeover = Self.takeoverMode(cfg)
+        return [
+            "port": Int(lp.httpPort),
+            "socks-port": Int(lp.socksPort),
+            "allow-lan": lp.allowLAN,
+            "mode": (cfg["mode"] as? String) ?? "rule",
+            "log-level": String(describing: Diag.currentLogLevel),
+            "takeover": takeover.rawValue,
+            "fake-ip6": (dispatcher?.fakeIPv6Enabled == true),
+        ]
+    }
+
+    func patchConfigs(_ patch: [String: Any]) -> String? {
+        var cfg = SharedStore.readConfig() ?? [:]
+        var changed = false
+        if let level = patch["log-level"] as? String {
+            guard let normalized = Profile.GeneralSettings.normalizeLogLevel(level) else {
+                return "Invalid log-level: \(level)"
+            }
+            cfg["logLevel"] = normalized
+            Diag.setLogLevel(normalized)
+            changed = true
+        }
+        if let mode = patch["mode"] as? String {
+            let lower = mode.lowercased()
+            guard lower == "rule" || lower == "global" || lower == "direct" else {
+                return "Invalid mode: \(mode)"
+            }
+            cfg["mode"] = lower
+            changed = true
+        }
+        if let fake6 = patch["fake-ip6"] as? Bool {
+            cfg["fakeIPv6"] = fake6
+            dispatcher?.setFakeIPv6Enabled(fake6)
+            changed = true
+        }
+        if let takeover = patch["takeover"] as? String {
+            cfg["takeover"] = takeover
+            changed = true
+        }
+        if changed {
+            SharedStore.writeConfig(cfg)
+            if let data = try? JSONSerialization.data(withJSONObject: cfg),
+               let json = String(data: data, encoding: .utf8) {
+                applyConfiguration(json) { _ in }
+            }
+        }
+        return nil
+    }
+
+    func getProxies() -> [String: Any] {
+        let profile = Self.loadProfile()
+        let cfg = SharedStore.readConfig() ?? [:]
+        let selections = (cfg["selections"] as? [String: String]) ?? lastSelections
+        let latencies = LatencyStore.shared.snapshot()
+        let nowISO = ISO8601DateFormatter().string(from: Date())
+        var out: [String: Any] = [
+            "DIRECT": ["name": "DIRECT", "type": "Direct", "history": [], "udp": true],
+            "REJECT": ["name": "REJECT", "type": "Reject", "history": [], "udp": true],
+        ]
+        for p in profile.proxies {
+            var history: [[String: Any]] = []
+            if let rtt = latencies[p.name] {
+                history.append(["time": nowISO, "delay": Int((rtt * 1000).rounded())])
+            }
+            out[p.name] = [
+                "name": p.name,
+                "type": p.type,
+                "history": history,
+                "udp": true,
+            ]
+        }
+        for g in profile.proxyGroups {
+            let selected = selections[g.name] ?? g.proxies.first ?? ""
+            out[g.name] = [
+                "name": g.name,
+                "type": Self.clashGroupType(g.type),
+                "all": g.proxies,
+                "now": selected,
+                "history": [],
+                "udp": true,
+            ]
+        }
+        return out
+    }
+
+    func getProxy(named name: String) -> [String: Any]? {
+        getProxies()[name] as? [String: Any]
+    }
+
+    func selectProxy(group: String, member: String) -> (status: Int, error: String?) {
+        let profile = Self.loadProfile()
+        guard let g = profile.proxyGroups.first(where: { $0.name == group }) else {
+            return (404, "Group not found: \(group)")
+        }
+        guard g.type.lowercased() == "select" else {
+            return (400, "Group \(group) is not a select group")
+        }
+        guard g.proxies.contains(member) else {
+            return (400, "Proxy \(member) not in group \(group)")
+        }
+        var cfg = SharedStore.readConfig() ?? [:]
+        var selections = (cfg["selections"] as? [String: String]) ?? lastSelections
+        selections[group] = member
+        cfg["selections"] = selections
+        SharedStore.writeConfig(cfg)
+        lastSelections = selections
+        lastRuleInputs = ""
+        refreshRuleTable()
+        let disconnect = (cfg["disconnectOnPolicyChange"] as? Bool) ?? true
+        if disconnect {
+            let groups: Set<String> = [group]
+            dispatcher?.clearPinnedFlows()
+            let t1 = NativeRelay.cancelRelays(inGroups: groups)
+            let t2 = ProxyStreamRelay.cancelRelays(inGroups: groups)
+            let u = streamEngine?.closeUDPFlows(inGroups: groups) ?? 0
+            Diag.log("controller", "切换策略组 \(group) → \(member)（断开旧连接 tcp=\(t1 + t2) udp=\(u)）")
+        }
+        return (204, nil)
+    }
+
+    func testProxyDelay(name: String, url: String, timeoutMs: Int,
+                        completion: @escaping @Sendable (Result<Int, Error>) -> Void) {
+        let parsed = URL(string: url)
+        let host = (parsed?.host?.isEmpty == false) ? parsed!.host! : "www.gstatic.com"
+        let port = UInt16(parsed?.port ?? (parsed?.scheme?.lowercased() == "https" ? 443 : 80))
+        let timeout = TimeInterval(timeoutMs) / 1000.0
+        let started = DialerRegistry.shared.probe(policy: name, host: host, port: port, timeout: timeout) { ms in
+            LatencyStore.shared.report(engine: name, rtt: ms.map { $0 / 1000.0 })
+            if let ms {
+                completion(.success(Int(ms.rounded())))
+            } else {
+                completion(.failure(NSError(domain: "ExternalController", code: 504,
+                                            userInfo: [NSLocalizedDescriptionKey: "Probe timeout or failed"])))
+            }
+        }
+        if !started {
+            completion(.failure(NSError(domain: "ExternalController", code: 404,
+                                        userInfo: [NSLocalizedDescriptionKey: "Proxy not found or not probeable"])))
+        }
+    }
+
+    func getRules() -> [[String: Any]] {
+        let profile = Self.loadProfile()
+        let cfg = SharedStore.readConfig() ?? [:]
+        let lines = Self.ruleLines(profile: profile, cfg: cfg)
+        let hits = RuleHitStore.shared.snapshot()
+        var out: [[String: Any]] = []
+        out.reserveCapacity(lines.count)
+        for line in lines {
+            guard let parsed = ProfileRule.parse(line) else { continue }
+            out.append([
+                "type": parsed.kind.rawValue,
+                "payload": parsed.value,
+                "proxy": parsed.policy,
+                "hits": Int(hits[line] ?? 0),
+            ])
+        }
+        return out
+    }
+
+    func getConnections() -> [String: Any] {
+        let iso = ISO8601DateFormatter()
+        var conns: [[String: Any]] = []
+        for r in NativeRelay.activeSnapshots() {
+            conns.append([
+                "id": r.id,
+                "metadata": [
+                    "network": "tcp",
+                    "type": "TUN",
+                    "host": r.host,
+                    "destinationPort": "\(r.port)",
+                ],
+                "upload": Int(r.upload),
+                "download": Int(r.download),
+                "start": iso.string(from: r.startedAt),
+                "chains": r.chains,
+                "rule": r.rule,
+            ])
+        }
+        for r in ProxyStreamRelay.activeSnapshots() {
+            conns.append([
+                "id": r.id,
+                "metadata": [
+                    "network": "tcp",
+                    "type": "HTTP/SOCKS5",
+                ],
+                "upload": Int(r.upload),
+                "download": Int(r.download),
+                "start": iso.string(from: r.startedAt),
+                "chains": r.chains,
+                "rule": "",
+            ])
+        }
+        let totals = currentTrafficBytes()
+        return [
+            "downloadTotal": Int(totals.down),
+            "uploadTotal": Int(totals.up),
+            "connections": conns,
+        ]
+    }
+
+    func closeAllConnections() {
+        _ = NativeRelay.cancelAllRelays()
+        _ = ProxyStreamRelay.cancelAllRelays()
+    }
+
+    func closeConnection(id: String) -> Bool {
+        NativeRelay.cancelRelay(id: id) || ProxyStreamRelay.cancelRelay(id: id)
+    }
+
+    func currentTrafficBytes() -> (up: UInt64, down: UInt64) {
+        let a = NativeRelay.totalTrafficBytes()
+        let b = ProxyStreamRelay.totalTrafficBytes()
+        return (a.up &+ b.up, a.down &+ b.down)
+    }
+
+    private static func clashGroupType(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "select": return "Selector"
+        case "url-test": return "URLTest"
+        case "fallback": return "Fallback"
+        case "smart": return "Smart"
+        default: return raw
         }
     }
 }

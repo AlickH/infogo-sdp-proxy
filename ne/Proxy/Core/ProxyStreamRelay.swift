@@ -31,12 +31,76 @@ final class ProxyStreamRelay: @unchecked Sendable {
     private let queue: DispatchQueue
     private var closed = false
     private var onComplete: (@Sendable () -> Void)?
+    let id = UUID()
+    let startedAt = Date()
     let isProxy: Bool
     let groupName: String?
     let policyName: String?
+    private(set) var bytesUp: UInt64 = 0
+    private(set) var bytesDown: UInt64 = 0
 
     nonisolated(unsafe) private static var active: [ObjectIdentifier: ProxyStreamRelay] = [:]
     private static let activeLock = NSLock()
+    nonisolated(unsafe) private static var completedBytesUp: UInt64 = 0
+    nonisolated(unsafe) private static var completedBytesDown: UInt64 = 0
+
+    struct ActiveSnapshot: Sendable {
+        let id: String
+        let chains: [String]
+        let upload: UInt64
+        let download: UInt64
+        let startedAt: Date
+    }
+
+    static func activeSnapshots() -> [ActiveSnapshot] {
+        activeLock.lock()
+        let list = Array(active.values)
+        activeLock.unlock()
+        return list.map { r in
+            var chains: [String] = []
+            if let p = r.policyName, !p.isEmpty { chains.append(p) }
+            if let g = r.groupName, !g.isEmpty, g != r.policyName { chains.append(g) }
+            if chains.isEmpty { chains.append(r.isProxy ? "PROXY" : "DIRECT") }
+            return ActiveSnapshot(
+                id: r.id.uuidString,
+                chains: chains,
+                upload: r.bytesUp,
+                download: r.bytesDown,
+                startedAt: r.startedAt
+            )
+        }
+    }
+
+    static func totalTrafficBytes() -> (up: UInt64, down: UInt64) {
+        activeLock.lock()
+        var up = completedBytesUp
+        var down = completedBytesDown
+        for r in active.values {
+            up &+= r.bytesUp
+            down &+= r.bytesDown
+        }
+        activeLock.unlock()
+        return (up, down)
+    }
+
+    @discardableResult
+    static func cancelRelay(id: String) -> Bool {
+        activeLock.lock()
+        let target = active.values.first { $0.id.uuidString.caseInsensitiveCompare(id) == .orderedSame }
+        activeLock.unlock()
+        guard let target else { return false }
+        target.cancel()
+        return true
+    }
+
+    @discardableResult
+    static func cancelAllRelays() -> Int {
+        activeLock.lock()
+        let victims = Array(active.values)
+        activeLock.unlock()
+        for r in victims { r.cancel() }
+        return victims.count
+    }
 
     init(_ a: ProxyStream, _ b: ProxyStream,
          isProxy: Bool = true, groupName: String? = nil, policyName: String? = nil,
@@ -123,6 +187,11 @@ final class ProxyStreamRelay: @unchecked Sendable {
                     return
                 }
                 if let data, !data.isEmpty {
+                    if dir === relay.ab {
+                        relay.bytesUp &+= UInt64(data.count)
+                    } else {
+                        relay.bytesDown &+= UInt64(data.count)
+                    }
                     relay.sendChunk(data, on: dir)
                 }
                 if isDone {
@@ -166,6 +235,8 @@ final class ProxyStreamRelay: @unchecked Sendable {
             // 两端均已收到 EOF 且在途数据全部送出：立刻结束 await，给最后一个 FIN 50ms 排空窗口再 cancel。
             closed = true
             Self.activeLock.lock()
+            Self.completedBytesUp &+= bytesUp
+            Self.completedBytesDown &+= bytesDown
             Self.active.removeValue(forKey: ObjectIdentifier(self))
             Self.activeLock.unlock()
             a.onFailure = nil
@@ -185,6 +256,8 @@ final class ProxyStreamRelay: @unchecked Sendable {
         guard !closed else { return }
         closed = true
         Self.activeLock.lock()
+        Self.completedBytesUp &+= bytesUp
+        Self.completedBytesDown &+= bytesDown
         Self.active.removeValue(forKey: ObjectIdentifier(self))
         Self.activeLock.unlock()
         a.onFailure = nil

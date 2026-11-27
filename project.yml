@@ -235,6 +235,7 @@ targets:
       - path: "ne/Proxy/Sudoku/SudokuDialer.swift"
       - path: "ne/Merged/Rule/UserAgentRules.swift"
       - path: "ne/Merged/Net/LocalProxyServer.swift"
+      - path: "ne/Merged/Net/ExternalController.swift"
       - path: "ne/Merged/Net/LocalProxyServer+SOCKS5.swift"
       - path: "ne/Merged/Net/LocalProxyServer+Routing.swift"
       - path: "ne/Merged/Rule/ProtocolSniffer.swift"

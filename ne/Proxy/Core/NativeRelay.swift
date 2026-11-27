@@ -39,9 +39,14 @@ final class NativeRelay: @unchecked Sendable {
 
     private var receivePaused = false
     private var closed = false
+    let id = UUID()
+    let startedAt = Date()
     let isProxy: Bool
     let groupName: String?
     let policyName: String?
+    let targetHost: String
+    let targetPort: UInt16
+    let ruleSource: String?
     private let activityLock = NSLock()
     private var lastActivityNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     private var markedEvicted = false
@@ -74,13 +79,17 @@ final class NativeRelay: @unchecked Sendable {
     private var readBuf = [UInt8](repeating: 0, count: NativeRelay.chunk)
 
     init(fd: Int32, stream: ProxyStream, queue: DispatchQueue,
-         isProxy: Bool = true, groupName: String? = nil, policyName: String? = nil) {
+         isProxy: Bool = true, groupName: String? = nil, policyName: String? = nil,
+         targetHost: String = "", targetPort: UInt16 = 0, ruleSource: String? = nil) {
         self.fd = fd
         self.stream = stream
         self.queue = queue
         self.isProxy = isProxy
         self.groupName = groupName
         self.policyName = policyName
+        self.targetHost = targetHost
+        self.targetPort = targetPort
+        self.ruleSource = ruleSource
     }
 
     var idleSeconds: TimeInterval {
@@ -358,9 +367,75 @@ final class NativeRelay: @unchecked Sendable {
 
     // MARK: - 收尾
 
+    struct ActiveSnapshot: Sendable {
+        let id: String
+        let host: String
+        let port: UInt16
+        let rule: String
+        let chains: [String]
+        let upload: UInt64
+        let download: UInt64
+        let startedAt: Date
+    }
+
     // 活跃转发表：Swift 侧没有别的强引用，不持有会立刻被释放
     nonisolated(unsafe) private static var active: [ObjectIdentifier: NativeRelay] = [:]
     private static let activeLock = NSLock()
+    nonisolated(unsafe) private static var completedBytesUp: UInt64 = 0
+    nonisolated(unsafe) private static var completedBytesDown: UInt64 = 0
+
+    static func activeSnapshots() -> [ActiveSnapshot] {
+        activeLock.lock()
+        let list = Array(active.values)
+        activeLock.unlock()
+        return list.map { r in
+            var chains: [String] = []
+            if let p = r.policyName, !p.isEmpty { chains.append(p) }
+            if let g = r.groupName, !g.isEmpty, g != r.policyName { chains.append(g) }
+            if chains.isEmpty { chains.append(r.isProxy ? "PROXY" : "DIRECT") }
+            return ActiveSnapshot(
+                id: r.id.uuidString,
+                host: r.targetHost,
+                port: r.targetPort,
+                rule: r.ruleSource ?? "",
+                chains: chains,
+                upload: r.bytesUp,
+                download: r.bytesDown,
+                startedAt: r.startedAt
+            )
+        }
+    }
+
+    static func totalTrafficBytes() -> (up: UInt64, down: UInt64) {
+        activeLock.lock()
+        var up = completedBytesUp
+        var down = completedBytesDown
+        for r in active.values {
+            up &+= r.bytesUp
+            down &+= r.bytesDown
+        }
+        activeLock.unlock()
+        return (up, down)
+    }
+
+    @discardableResult
+    static func cancelRelay(id: String) -> Bool {
+        activeLock.lock()
+        let target = active.values.first { $0.id.uuidString.caseInsensitiveCompare(id) == .orderedSame }
+        activeLock.unlock()
+        guard let target else { return false }
+        target.cancel()
+        return true
+    }
+
+    @discardableResult
+    static func cancelAllRelays() -> Int {
+        activeLock.lock()
+        let victims = Array(active.values)
+        activeLock.unlock()
+        for r in victims { r.cancel() }
+        return victims.count
+    }
 
     static func retain(_ relay: NativeRelay) {
         activeLock.lock()
@@ -457,6 +532,10 @@ final class NativeRelay: @unchecked Sendable {
         guard !closed else { return }
         closed = true
         let down = bytesDown, up = bytesUp
+        Self.activeLock.lock()
+        Self.completedBytesUp &+= up
+        Self.completedBytesDown &+= down
+        Self.activeLock.unlock()
         if let cb = onFinish {
             onFinish = nil
             cb(down, up)

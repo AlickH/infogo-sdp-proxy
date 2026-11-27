@@ -408,7 +408,9 @@ extension StreamProxyEngine {
                         _ = send(relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
                     }
                     let relay = NativeRelay(fd: relayFD, stream: stream,
-                                            queue: connQueue, isProxy: false)
+                                            queue: connQueue, isProxy: false,
+                                            targetHost: target, targetPort: port,
+                                            ruleSource: h?.rule)
                     // **连接真正结束时**才补流量并标记完成。之前在这里就
                     // finish，等于每条连接刚建立就算「已完成」、流量永远 0，
                     // 界面上看不出连接是否真在传数据。
@@ -633,7 +635,9 @@ extension StreamProxyEngine {
                                                     queue: self.connQueue,
                                                     isProxy: true,
                                                     groupName: self.groupName,
-                                                    policyName: policyName)
+                                                    policyName: policyName,
+                                                    targetHost: self.target, targetPort: self.port,
+                                                    ruleSource: nil)
                             let target = self.target
                             let port = self.port
                             let reqID = self.reqID
