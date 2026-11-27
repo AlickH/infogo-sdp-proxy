@@ -632,7 +632,6 @@ final class MergedProvider: NEPacketTunnelProvider {
     }
 
     override func sleep(completionHandler: @escaping () -> Void) {
-        resetNetworkState(reason: "sleep", triggerProbe: false)
         completionHandler()
     }
 

@@ -4,7 +4,7 @@
 > 本文部分历史段落（“仍走 Go”等）是旧状态，当前架构以 `docs/ARCHITECTURE.md`
 > 与 `docs/LICENSE-AUDIT.md` 为准。
 
-> 截至提交 `b91be87`（`build: lite Developer ID 签名/安装脚本；公证受 ASC 团队协议阻塞`）。
+> 截至提交 `1e04f86`（`docs: record macOS VM E2E verification metrics for W1-W8`）。
 
 > **范围排除（2026-11-23，用户明确）**：Windows 旧 Go CLI、iOS/tvOS 端口
 > 不在本轮审查修复范围内，不再投入（iOS/tvOS 仅保留在计划中）；本文/README
@@ -45,7 +45,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `b91be87` |
+| 最新提交 | `1e04f86` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -66,7 +66,6 @@
 | `7655e58` | W3 UDP Endpoint-Independent NAT（Full Cone）+ 512 LRU `peerMap` + `startReceiving` 推送式回程（覆盖 DIRECT/SS/Trojan/HY2/HY1/TUIC/SOCKS5/VLESS XUDP）（`HY2UDPFlowSelfTest` 34/34 + `TrojanUDPFrameSelfTest` 21/21 PASS；macOS VM 实测 DIRECT STUN 双服务器同映射端口 `9120`，SOCKS5 代理双目标复用 1 个 `UDP ASSOCIATE`） |
 | `2d8764f` | W7 UDP 分级空闲超时（DNS/NTP 10s、QUIC/443 120s、默认 60s，10s 扫描）（`UDPTimeoutSelfTest` 10/10 PASS） |
 | `0af6a04` | W1 UDP 流异步建立（`PendingUDPFlow` 16 包 / 64 KiB 缓冲 + `udpSetupQueue`，消除 TUN `pump` 阻塞）（`UDPPendingSelfTest` 7/7 PASS） |
-|---|---|
 | `a04a2ad` | lite/full Release 最新重建（含 EasyTier UDP/Snell v6） |
 | `b91be87` | lite Developer ID 签名并安装；公证受 ASC 团队协议阻塞 |
 | `8c3f637` | TUIC v5 UDP native datagram（代码 + 自检；QUIC 待 Surge off 验证） |

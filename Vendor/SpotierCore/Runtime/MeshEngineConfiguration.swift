@@ -47,6 +47,14 @@ struct MeshEngineConfiguration: Equatable {
     var disableKCPInput: Bool
     /// 官方 `--disable-relay-kcp`：不替其它节点转发 KCP 段。
     var disableRelayKCP: Bool
+    /// 官方 `-d` / `--dhcp`：未指定虚拟 IPv4 时按全网对齐网段并避冲突分配。
+    var dhcp: Bool
+    /// 官方 `--latency-first`：按全网延迟选择最优路径而非最少跳数。
+    var latencyFirst: Bool
+    /// 官方 `--encryption-algorithm`：`aes-gcm` / `aes-256-gcm` / `chacha20` / `none`。
+    var encryptionAlgorithm: String
+    /// 官方 `--disable-encryption`：关闭 legacy 数据面加密。
+    var disableEncryption: Bool
 
     init(
         networkName: String,
@@ -71,7 +79,11 @@ struct MeshEngineConfiguration: Equatable {
         secureModePrivateKey: String? = nil,
         enableKCPProxy: Bool = false,
         disableKCPInput: Bool = false,
-        disableRelayKCP: Bool = false
+        disableRelayKCP: Bool = false,
+        dhcp: Bool = false,
+        latencyFirst: Bool = false,
+        encryptionAlgorithm: String = "aes-gcm",
+        disableEncryption: Bool = false
     ) {
         self.networkName = networkName
         self.networkSecret = networkSecret
@@ -96,6 +108,10 @@ struct MeshEngineConfiguration: Equatable {
         self.enableKCPProxy = enableKCPProxy
         self.disableKCPInput = disableKCPInput
         self.disableRelayKCP = disableRelayKCP
+        self.dhcp = dhcp
+        self.latencyFirst = latencyFirst
+        self.encryptionAlgorithm = encryptionAlgorithm
+        self.disableEncryption = disableEncryption
     }
 
     func validate() throws {

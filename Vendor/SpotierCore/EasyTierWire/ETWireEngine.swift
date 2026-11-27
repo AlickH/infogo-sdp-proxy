@@ -44,6 +44,10 @@ final class ETWireEngine: @unchecked Sendable {
         var kcpInput = false
         /// 官方 `PeerFeatureFlag.no_relay_kcp`：对端是否禁止转发别人的 KCP。
         var noRelayKCP = false
+        /// 官方 `PeerFeatureFlag.is_public_server`：公共中继节点。
+        var isPublicServer = false
+        /// 官方 `PeerFeatureFlag.avoid_relay_data`：尽量避免经该节点中继数据。
+        var avoidRelayData = false
     }
 
     // MARK: - 公开状态
@@ -58,8 +62,9 @@ final class ETWireEngine: @unchecked Sendable {
     /// 官方 `--secure-mode`：Noise_XX 握手 + peer session 加密。
     private(set) var secureModeEnabled = false
     private(set) var secureKeyPair = ETNoiseKeyPair.generate()
-    /// 与官方默认一致；secure session 用它协商收发算法。
-    let encryptionAlgorithm = "aes-gcm"
+    /// 当前生效的加密算法（`aes-gcm` / `aes-256-gcm` / `chacha20` / `none`）。
+    private(set) var encryptionAlgorithm = "aes-gcm"
+    private(set) var disableEncryption = false
     private let outboundContinuation: AsyncStream<PacketTunnelPacket>.Continuation
 
     /// 内核 → 上层（utun）的同步回调；EasyTierEngine 用它替代 AsyncStream 消费。
@@ -79,6 +84,11 @@ final class ETWireEngine: @unchecked Sendable {
     private var routes: [UInt32: RouteInfo] = [:]
     private var directPeers: Set<UInt32> = []
     private var announcedPeers: [UInt32: Set<UInt32>] = [:]
+    private var peerAdjacency: [UInt32: Set<UInt32>] = [:]
+    private var nextHopTable: [UInt32: ETRouteGraph.NextHopEntry] = [:]
+    private var latencyFirstEnabled = false
+    private var dhcpEnabled = false
+    private var p2pOnlyEnabled = false
     private var instanceID = ETProto.UUIDParts(
         part1: UInt32.random(in: 1...UInt32.max),
         part2: UInt32.random(in: 1...UInt32.max),
@@ -156,8 +166,17 @@ final class ETWireEngine: @unchecked Sendable {
         networkName = name
         networkSecret = secret
         secretDigest = ETNetworkSecrets.digest(networkName: name, networkSecret: secret)
-        crypto = ETNetworkCrypto(networkSecret: secret)
+        let algo = ETEncryptionAlgorithm.parse(
+            configuration.encryptionAlgorithm,
+            disableEncryption: configuration.disableEncryption
+        )
+        encryptionAlgorithm = algo.canonicalName
+        disableEncryption = (algo == .none)
+        crypto = ETNetworkCrypto(networkSecret: secret, algorithm: algo)
         secureModeEnabled = configuration.secureMode
+        latencyFirstEnabled = configuration.latencyFirst
+        dhcpEnabled = configuration.dhcp
+        p2pOnlyEnabled = configuration.p2pOnly
         if let privateKey = configuration.secureModePrivateKey,
            let pair = ETNoiseKeyPair(base64PrivateKey: privateKey) {
             secureKeyPair = pair
@@ -166,6 +185,9 @@ final class ETWireEngine: @unchecked Sendable {
         }
         self.configuration = configuration
         hostname = Self.sanitizeHostname(configuration.instanceName ?? Host.current().localizedName ?? "spoter")
+        localIPv4 = "127.0.0.1"
+        virtualIPv4NetworkLength = 24
+        virtualIPv4 = nil
         if let raw = configuration.virtualIPv4 {
             let parts = raw.split(separator: "/", maxSplits: 1).map(String.init)
             if let address = parts.first, Self.isIPv4(address) {
@@ -173,11 +195,12 @@ final class ETWireEngine: @unchecked Sendable {
                 if parts.count == 2, let length = Int(parts[1]) {
                     virtualIPv4NetworkLength = length
                 }
+                virtualIPv4 = "\(localIPv4)/\(virtualIPv4NetworkLength)"
             }
-        } else {
+        } else if !dhcpEnabled {
             localIPv4 = Self.defaultIPv4(seed: name + secret, deviceSeed: Data("\(localPeerID)".utf8))
+            virtualIPv4 = "\(localIPv4)/\(virtualIPv4NetworkLength)"
         }
-        virtualIPv4 = "\(localIPv4)/\(virtualIPv4NetworkLength)"
         advertisedRoutes = configuration.advertisedRoutes
             .compactMap(Self.normalizedCIDR)
         exitNodes = configuration.exitNodes
@@ -266,11 +289,15 @@ final class ETWireEngine: @unchecked Sendable {
 
         var routeRows: [[String: Any]] = []
         for route in routesSnapshot.sorted(by: { $0.peerID < $1.peerID }) {
+            let hopEntry = withStateLock { nextHopTable[route.peerID] }
+            let resolvedHop = hopEntry?.nextHop ?? nextHopPeerID(for: route.peerID) ?? route.peerID
+            let resolvedCost = hopEntry?.pathLen ?? Int(route.cost)
+            let resolvedLatency = Int(hopEntry?.pathLatencyMs ?? 0)
             var row: [String: Any] = [
                 "peer_id": Int(route.peerID),
-                "next_hop_peer_id": Int(nextHopPeerID(for: route.peerID) ?? route.peerID),
-                "cost": Int(route.cost),
-                "path_latency": 0,
+                "next_hop_peer_id": Int(resolvedHop),
+                "cost": resolvedCost,
+                "path_latency": resolvedLatency,
                 "proxy_cidrs": route.proxyCIDRs,
                 "hostname": route.hostname,
                 "inst_id": "",
@@ -400,6 +427,10 @@ final class ETWireEngine: @unchecked Sendable {
               destinationPeer != localPeerID else {
             return
         }
+        if p2pOnlyEnabled {
+            let hasDirect = withStateLock { links[destinationPeer] != nil }
+            guard hasDirect else { return }
+        }
         guard let link = nextHopLink(for: destinationPeer) else {
             log("无可用链路，丢弃发往 \(destination) 的包")
             return
@@ -419,9 +450,11 @@ final class ETWireEngine: @unchecked Sendable {
             links.removeValue(forKey: link.remotePeerID)
             directPeers.remove(link.remotePeerID)
             announcedPeers[link.remotePeerID] = nil
+            peerAdjacency[localPeerID]?.remove(link.remotePeerID)
         }
         p2pStates[link.remotePeerID] = nil
         stateLock.unlock()
+        rebuildNextHopTable()
         log("链路断开 peer=\(link.remotePeerID)")
         routesChanged?()
     }
@@ -438,9 +471,13 @@ final class ETWireEngine: @unchecked Sendable {
         let previous = links[link.remotePeerID]
         links[link.remotePeerID] = link
         directPeers.insert(link.remotePeerID)
+        peerAdjacency[localPeerID, default: []].insert(link.remotePeerID)
         p2pStates[link.remotePeerID] = nil
         if routes[link.remotePeerID] != nil {
             routes[link.remotePeerID]?.cost = 1
+            if link.isForeignRelay {
+                routes[link.remotePeerID]?.isPublicServer = true
+            }
         } else {
             routes[link.remotePeerID] = RouteInfo(
                 peerID: link.remotePeerID,
@@ -454,11 +491,13 @@ final class ETWireEngine: @unchecked Sendable {
                 cost: 1,
                 agentVersion: "",
                 udpNATType: 0,
-                lastSeen: Date()
+                lastSeen: Date(),
+                isPublicServer: link.isForeignRelay
             )
         }
         stateLock.unlock()
         previous?.close()
+        rebuildNextHopTable()
         log("链路建立 peer=\(link.remotePeerID) \(link.remoteDescription)")
         routesChanged?()
         // 立即同步一次路由，让对端尽快知道我们。
@@ -620,12 +659,16 @@ final class ETWireEngine: @unchecked Sendable {
         do {
             let syncRequest = try ETProto.SyncRouteRequest.decode(request)
             changed = applyPeerInfos(syncRequest.peerInfos, from: peerID)
+            if let bitmap = syncRequest.connections {
+                applyConnBitmap(bitmap)
+            }
             if syncRequest.isInitiator, links[peerID] != nil {
                 stateLock.lock()
                 announcedPeers[peerID, default: []].formUnion(peerIDSet(syncRequest.peerInfos))
                 announcedPeers[peerID, default: []].insert(syncRequest.myPeerID)
                 stateLock.unlock()
             }
+            rebuildNextHopTable()
         } catch {
             log("SyncRouteInfo 解析失败：\(error.localizedDescription) len=\(request.count)")
         }
@@ -773,7 +816,9 @@ final class ETWireEngine: @unchecked Sendable {
                 lastSeen: Date(),
                 noiseStaticPublicKey: info.noiseStaticPublicKey,
                 kcpInput: info.featureFlag.kcpInput,
-                noRelayKCP: info.featureFlag.noRelayKCP
+                noRelayKCP: info.featureFlag.noRelayKCP,
+                isPublicServer: info.featureFlag.isPublicServer || (links[info.peerID]?.isForeignRelay == true),
+                avoidRelayData: info.featureFlag.avoidRelayData
             )
             if existing != route {
                 routes[info.peerID] = route
@@ -781,7 +826,119 @@ final class ETWireEngine: @unchecked Sendable {
             }
         }
         stateLock.unlock()
-        if changed { routesChanged?() }
+        if dhcpEnabled {
+            if reconcileDHCP() {
+                changed = true
+            }
+        }
+        if changed {
+            rebuildNextHopTable()
+            routesChanged?()
+        }
+        return changed
+    }
+
+    private func applyConnBitmap(_ bitmap: ETProto.ConnBitmap) {
+        let count = bitmap.entries.count
+        guard count > 0, bitmap.bitmap.count * 8 >= count * count else { return }
+        stateLock.lock()
+        for (row, entry) in bitmap.entries.enumerated() {
+            guard entry.peerID != 0, entry.peerID != localPeerID else { continue }
+            var neighbors: Set<UInt32> = []
+            for (col, neighbor) in bitmap.entries.enumerated() {
+                let bit = row * count + col
+                let byte = bitmap.bitmap[bit / 8]
+                if ((byte >> (bit % 8)) & 1) == 1, neighbor.peerID != 0 {
+                    neighbors.insert(neighbor.peerID)
+                }
+            }
+            peerAdjacency[entry.peerID] = neighbors
+        }
+        stateLock.unlock()
+    }
+
+    func onPeerCenterMapUpdated() {
+        rebuildNextHopTable()
+    }
+
+    private func rebuildNextHopTable() {
+        let centerMap = peerCenter?.snapshotMap() ?? [:]
+        stateLock.lock()
+        var adj = peerAdjacency
+        adj[localPeerID] = Set(links.keys)
+        var avoidPeers: Set<UInt32> = []
+        for (pid, info) in routes where info.avoidRelayData {
+            avoidPeers.insert(pid)
+        }
+        let linkLatencies: [UInt32: Int32] = links.mapValues {
+            Int32(max(1, $0.latencyMicroseconds / 1000))
+        }
+        let useLatencyFirst = latencyFirstEnabled
+        let myID = localPeerID
+        stateLock.unlock()
+
+        let table = ETRouteGraph.computeNextHops(
+            localPeerID: myID,
+            adjacency: adj,
+            avoidRelayPeers: avoidPeers,
+            latencyMs: { src, dst in
+                if src == myID, let direct = linkLatencies[dst] { return direct }
+                if dst == myID, let direct = linkLatencies[src] { return direct }
+                return centerMap[src]?[dst] ?? centerMap[dst]?[src]
+            },
+            latencyFirst: useLatencyFirst
+        )
+
+        stateLock.lock()
+        nextHopTable = table
+        for (pid, entry) in table where pid != myID {
+            if routes[pid] != nil {
+                routes[pid]?.cost = UInt32(max(1, entry.pathLen))
+            }
+        }
+        stateLock.unlock()
+    }
+
+    @discardableResult
+    private func reconcileDHCP() -> Bool {
+        stateLock.lock()
+        let peerIPs: [(peerID: UInt32, ip: String, prefixLength: Int)] = routes.values
+            .filter { $0.peerID != localPeerID && !$0.isPublicServer }
+            .compactMap { route in
+                guard let ip = route.ipv4, Self.isIPv4(ip) else { return nil }
+                return (route.peerID, ip, route.networkLength)
+            }
+        let currentIP = virtualIPv4 != nil ? localIPv4 : nil
+        let currentLen = virtualIPv4NetworkLength
+        let myID = localPeerID
+        stateLock.unlock()
+
+        guard let resolved = ETDHCPAllocator.resolveIP(
+            localPeerID: myID,
+            currentIP: currentIP,
+            currentPrefixLength: currentLen,
+            peerIPs: peerIPs
+        ) else {
+            return false
+        }
+
+        let newCIDR = "\(resolved.ip)/\(resolved.prefixLength)"
+        stateLock.lock()
+        let changed = (virtualIPv4 != newCIDR)
+        if changed {
+            localIPv4 = resolved.ip
+            virtualIPv4NetworkLength = resolved.prefixLength
+            virtualIPv4 = newCIDR
+            selfRouteVersion &+= 1
+        }
+        stateLock.unlock()
+
+        if changed {
+            seedSelfRoute()
+            log("DHCP 分配虚拟 IP：\(newCIDR)")
+            routesChanged?()
+            sendSyncToAll(force: true)
+        }
         return changed
     }
 
@@ -794,18 +951,17 @@ final class ETWireEngine: @unchecked Sendable {
     private func resetRoutesForStart() {
         stateLock.lock()
         routes.removeAll()
+        peerAdjacency.removeAll()
+        nextHopTable.removeAll()
         stateLock.unlock()
     }
 
     private func seedSelfRoute() {
-        var proxies: [String] = advertisedRoutes
-        if let virtualIPv4, !proxies.contains(virtualIPv4) {
-            // 自己的虚拟地址由 ipv4 字段表达，不重复放进 proxy_cidrs。
-        }
+        let proxies: [String] = advertisedRoutes
         let selfInfo = RouteInfo(
             peerID: localPeerID,
             instanceID: instanceID,
-            ipv4: localIPv4,
+            ipv4: virtualIPv4 != nil ? localIPv4 : nil,
             networkLength: virtualIPv4NetworkLength,
             proxyCIDRs: proxies,
             hostname: hostname,
@@ -829,7 +985,9 @@ final class ETWireEngine: @unchecked Sendable {
             peerID: localPeerID,
             instanceID: instanceID,
             cost: 1,
-            ipv4: ETProto.IPv4Inet(address: localIPv4, networkLength: virtualIPv4NetworkLength),
+            ipv4: virtualIPv4 != nil
+                ? ETProto.IPv4Inet(address: localIPv4, networkLength: virtualIPv4NetworkLength)
+                : nil,
             proxyCIDRs: advertisedRoutes,
             hostname: hostname,
             udpNATType: UInt32(natInfo?.type.rawValue ?? 0),
@@ -916,21 +1074,21 @@ final class ETWireEngine: @unchecked Sendable {
     private func nextHopPeerID(for peerID: UInt32) -> UInt32? {
         stateLock.lock()
         defer { stateLock.unlock() }
-        if links[peerID] != nil { return peerID }
-        for (linkID, peers) in announcedPeers where links[linkID] != nil {
-            if peers.contains(peerID) { return linkID }
-        }
-        return links.keys.min()
+        return nextHopPeerIDLocked(for: peerID)
     }
 
     private func nextHopLink(for peerID: UInt32) -> ETPeerLink? {
         stateLock.lock()
         defer { stateLock.unlock() }
-        if let direct = links[peerID] { return direct }
-        for (linkID, peers) in announcedPeers where peers.contains(peerID) {
-            if let link = links[linkID] { return link }
-        }
-        return links.values.min { $0.remotePeerID < $1.remotePeerID }
+        guard let hop = nextHopPeerIDLocked(for: peerID) else { return nil }
+        return links[hop]
+    }
+
+    func isPublicServer(_ peerID: UInt32) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if links[peerID]?.isForeignRelay == true { return true }
+        return routes[peerID]?.isPublicServer == true
     }
 
     func routePeerID(forIPv4 address: String) -> UInt32? {
@@ -1154,6 +1312,7 @@ final class ETWireEngine: @unchecked Sendable {
     func allowsKCPTo(peerID: UInt32) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
+        if p2pOnlyEnabled && links[peerID] == nil { return false }
         guard let destination = routes[peerID], destination.kcpInput else { return false }
         if links[peerID] != nil { return true }
         guard let nextHop = nextHopPeerIDLocked(for: peerID) else { return false }
@@ -1163,6 +1322,9 @@ final class ETWireEngine: @unchecked Sendable {
 
     /// 已持 stateLock 时使用的 nextHop 查找。
     private func nextHopPeerIDLocked(for peerID: UInt32) -> UInt32? {
+        if let planned = nextHopTable[peerID]?.nextHop, links[planned] != nil {
+            return planned
+        }
         if links[peerID] != nil { return peerID }
         for (linkID, peers) in announcedPeers where links[linkID] != nil {
             if peers.contains(peerID) { return linkID }
@@ -1527,6 +1689,9 @@ final class ETWireEngine: @unchecked Sendable {
         }
         if tickCount % 5 == 0 {
             scheduleP2P()
+            if dhcpEnabled {
+                _ = reconcileDHCP()
+            }
         }
         peerCenter?.tick()
         // OSPF 同步：每 2 秒一次；路由变化时另有立即同步。
@@ -1641,7 +1806,7 @@ final class ETWireEngine: @unchecked Sendable {
         stateLock.lock()
         defer { stateLock.unlock() }
         return routes.values
-            .filter { $0.peerID != localPeerID && $0.version > 0 }
+            .filter { $0.peerID != localPeerID && $0.version > 0 && !$0.isPublicServer }
             .map { ($0.peerID, UdpNATType(rawValue: UInt8(truncatingIfNeeded: $0.udpNATType)) ?? .unknown) }
     }
 
@@ -1683,7 +1848,7 @@ final class ETWireEngine: @unchecked Sendable {
         stateLock.lock()
         let now = Date()
         var targets: [UInt32] = []
-        for route in routes.values where route.peerID != localPeerID && route.version > 0 {
+        for route in routes.values where route.peerID != localPeerID && route.version > 0 && !route.isPublicServer {
             if links[route.peerID] != nil { continue }
             if let state = p2pStates[route.peerID], state.inFlight || state.nextAttempt > now {
                 continue
@@ -1837,5 +2002,179 @@ final class ETWireEngine: @unchecked Sendable {
         if length == 0 { return true }
         let mask: UInt32 = 0xFFFF_FFFF << (32 - UInt32(length))
         return (network & mask) == (target & mask)
+    }
+}
+
+// MARK: - ET1: OSPF Dijkstra / Latency-First 路由图算法
+
+enum ETRouteGraph {
+    static let avoidRelayCost: Int = Int(Int32.max)
+
+    struct NextHopEntry: Equatable {
+        let nextHop: UInt32
+        let pathLen: Int
+        let pathLatencyMs: Int32
+    }
+
+    /// 对齐官方 `peer_ospf_route.rs`：
+    /// - `latencyFirst == true`：单次 Dijkstra 按延迟边权选最优路径。
+    /// - `latencyFirst == false`（默认最少跳数）：先求最短跳数子图，再在子图上按延迟选路。
+    /// - 经由 `avoidRelayPeers` 中转的边叠加 `avoidRelayCost` 惩罚（仅作兜底）。
+    static func computeNextHops(
+        localPeerID: UInt32,
+        adjacency: [UInt32: Set<UInt32>],
+        avoidRelayPeers: Set<UInt32> = [],
+        latencyMs: (UInt32, UInt32) -> Int32? = { _, _ in nil },
+        latencyFirst: Bool = false
+    ) -> [UInt32: NextHopEntry] {
+        var nodes = Set<UInt32>([localPeerID])
+        for (u, nbrs) in adjacency {
+            nodes.insert(u)
+            nodes.formUnion(nbrs)
+        }
+        guard nodes.count > 1 else { return [:] }
+
+        func edgeLatencyWeight(_ u: UInt32, _ v: UInt32) -> Int {
+            let base = max(1, Int(latencyMs(u, v) ?? 500))
+            if u != localPeerID && avoidRelayPeers.contains(u) {
+                return avoidRelayCost &+ base
+            }
+            return base
+        }
+
+        func hopWeight(_ u: UInt32, _ v: UInt32) -> Int {
+            if u != localPeerID && avoidRelayPeers.contains(u) {
+                return avoidRelayCost &+ 1
+            }
+            return 1
+        }
+
+        func runDijkstra(
+            allowedEdge: ((UInt32, UInt32) -> Bool)?,
+            weight: (UInt32, UInt32) -> Int
+        ) -> (dist: [UInt32: Int], firstHop: [UInt32: UInt32], hops: [UInt32: Int]) {
+            var dist: [UInt32: Int] = [localPeerID: 0]
+            var firstHop: [UInt32: UInt32] = [:]
+            var hops: [UInt32: Int] = [localPeerID: 0]
+            var visited: Set<UInt32> = []
+
+            while visited.count < nodes.count {
+                var uOpt: UInt32?
+                var bestD = Int.max
+                for (n, d) in dist where !visited.contains(n) {
+                    if d < bestD || (d == bestD && (uOpt == nil || n < uOpt!)) {
+                        bestD = d
+                        uOpt = n
+                    }
+                }
+                guard let u = uOpt else { break }
+                visited.insert(u)
+
+                let nbrs = (adjacency[u] ?? []).sorted()
+                for v in nbrs where v != u {
+                    if let allowedEdge, !allowedEdge(u, v) { continue }
+                    let w = weight(u, v)
+                    let nd = bestD.addingReportingOverflow(w).partialValue
+                    let curD = dist[v] ?? Int.max
+                    if nd < curD {
+                        dist[v] = nd
+                        firstHop[v] = (u == localPeerID) ? v : firstHop[u]
+                        hops[v] = (hops[u] ?? 0) + 1
+                    }
+                }
+            }
+            return (dist, firstHop, hops)
+        }
+
+        let finalResult: (dist: [UInt32: Int], firstHop: [UInt32: UInt32], hops: [UInt32: Int])
+        if latencyFirst {
+            finalResult = runDijkstra(allowedEdge: nil, weight: edgeLatencyWeight)
+        } else {
+            let hopResult = runDijkstra(allowedEdge: nil, weight: hopWeight)
+            finalResult = runDijkstra(
+                allowedEdge: { u, v in
+                    guard let du = hopResult.dist[u], let dv = hopResult.dist[v] else { return false }
+                    return du.addingReportingOverflow(hopWeight(u, v)).partialValue == dv
+                },
+                weight: edgeLatencyWeight
+            )
+        }
+
+        var out: [UInt32: NextHopEntry] = [:]
+        for (dst, hop) in finalResult.firstHop where dst != localPeerID {
+            let cost = finalResult.dist[dst] ?? 0
+            let len = finalResult.hops[dst] ?? 1
+            let lat = Int32(clamping: cost % avoidRelayCost)
+            out[dst] = NextHopEntry(nextHop: hop, pathLen: len, pathLatencyMs: lat)
+        }
+        return out
+    }
+}
+
+// MARK: - ET3: DHCP 动态 IPv4 分配与冲突避让
+
+enum ETDHCPAllocator {
+    static let defaultSubnetBase: UInt32 = 0x0A7E_7E00 // 10.126.126.0
+    static let defaultPrefixLength: Int = 24
+
+    static func resolveIP(
+        localPeerID: UInt32,
+        currentIP: String?,
+        currentPrefixLength: Int,
+        peerIPs: [(peerID: UInt32, ip: String, prefixLength: Int)]
+    ) -> (ip: String, prefixLength: Int)? {
+        guard !peerIPs.isEmpty else { return nil }
+
+        let sortedPeers = peerIPs.sorted { $0.peerID < $1.peerID }
+        var targetNet = defaultSubnetBase
+        var targetPrefix = defaultPrefixLength
+        var foundPeerSubnet = false
+
+        for peer in sortedPeers {
+            if let v = ETIPv4.value(peer.ip), (1...30).contains(peer.prefixLength) {
+                let mask: UInt32 = 0xFFFF_FFFF << (32 - UInt32(peer.prefixLength))
+                targetNet = v & mask
+                targetPrefix = peer.prefixLength
+                foundPeerSubnet = true
+                break
+            }
+        }
+        if !foundPeerSubnet {
+            targetNet = defaultSubnetBase
+            targetPrefix = defaultPrefixLength
+        }
+
+        let mask: UInt32 = 0xFFFF_FFFF << (32 - UInt32(targetPrefix))
+        let broadcast = targetNet | ~mask
+        var used = Set<UInt32>()
+        var lowerPeerConflicts = false
+        let currentVal = currentIP.flatMap(ETIPv4.value)
+
+        for peer in sortedPeers {
+            guard let v = ETIPv4.value(peer.ip) else { continue }
+            used.insert(v)
+            if let cur = currentVal, v == cur, peer.peerID < localPeerID {
+                lowerPeerConflicts = true
+            }
+        }
+
+        if let cur = currentVal,
+           currentPrefixLength == targetPrefix,
+           (cur & mask) == targetNet,
+           cur > targetNet,
+           cur < broadcast,
+           !used.contains(cur),
+           !lowerPeerConflicts {
+            return (ETIPv4.string(cur), targetPrefix)
+        }
+
+        var candidate = targetNet &+ 1
+        while candidate < broadcast {
+            if !used.contains(candidate) {
+                return (ETIPv4.string(candidate), targetPrefix)
+            }
+            candidate &+= 1
+        }
+        return nil
     }
 }

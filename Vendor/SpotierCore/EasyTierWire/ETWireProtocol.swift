@@ -196,44 +196,131 @@ enum ETNetworkSecrets {
         hasher.write(key)
         return key
     }
+
+    /// 官方 `GlobalCtx::get_256_key`：加盐 `"easytier-256bit-key"` 派生 32 字节密钥。
+    static func key256(networkSecret: String) -> Data {
+        var hasher = ETSipHash13()
+        hasher.write(Data(networkSecret.utf8))
+        hasher.write(Data("easytier-256bit-key".utf8))
+        var key = Data()
+        key.reserveCapacity(32)
+        for i in 0..<4 {
+            if !key.isEmpty {
+                hasher.write(key)
+            }
+            hasher.write([UInt8(i)])
+            key.append(be64(hasher.finish()))
+        }
+        return key
+    }
 }
 
-// MARK: - 网络级 AES-GCM
+// MARK: - 网络级数据面加密（AES-128-GCM / AES-256-GCM / ChaCha20-Poly1305 / None）
 
-/// 官方 `PeerManager` 层的数据面加密（`--disable-encryption=false`，默认）。
+enum ETEncryptionAlgorithm: Equatable, Sendable {
+    case aesGcm
+    case aes256Gcm
+    case chacha20
+    case none
+
+    static func parse(_ raw: String, disableEncryption: Bool = false) -> ETEncryptionAlgorithm {
+        if disableEncryption { return .none }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "", "aes-gcm", "aes-128-gcm", "aes128":
+            return .aesGcm
+        case "aes-256-gcm", "aes256":
+            return .aes256Gcm
+        case "chacha20", "chacha20-poly1305":
+            return .chacha20
+        case "none", "null", "off", "disabled":
+            return .none
+        default:
+            return .aesGcm
+        }
+    }
+
+    var canonicalName: String {
+        switch self {
+        case .aesGcm: return "aes-gcm"
+        case .aes256Gcm: return "aes-256-gcm"
+        case .chacha20: return "chacha20"
+        case .none: return "none"
+        }
+    }
+}
+
+/// 官方 `PeerManager` 层的数据面加密（`--disable-encryption` / `--encryption-algorithm`）。
 final class ETNetworkCrypto {
+    let algorithm: ETEncryptionAlgorithm
+    var isEnabled: Bool { algorithm != .none }
     private let key: SymmetricKey
 
-    init(networkSecret: String) {
-        key = SymmetricKey(data: ETNetworkSecrets.key128(networkSecret: networkSecret))
+    init(networkSecret: String, algorithm: ETEncryptionAlgorithm = .aesGcm) {
+        self.algorithm = algorithm
+        switch algorithm {
+        case .aesGcm:
+            self.key = SymmetricKey(data: ETNetworkSecrets.key128(networkSecret: networkSecret))
+        case .aes256Gcm, .chacha20:
+            self.key = SymmetricKey(data: ETNetworkSecrets.key256(networkSecret: networkSecret))
+        case .none:
+            self.key = SymmetricKey(size: .bits128)
+        }
     }
 
     /// `ciphertext || tag(16) || nonce(12)`，与官方 `StandardAeadTail` 一致。
     func encrypt(_ plaintext: Data) -> Data {
+        guard algorithm != .none else { return plaintext }
         let nonceBytes = Data((0..<12).map { _ in UInt8.random(in: 0...255) })
-        guard let nonce = try? AES.GCM.Nonce(data: nonceBytes),
-              let sealed = try? AES.GCM.seal(plaintext, using: key, nonce: nonce) else {
+        switch algorithm {
+        case .aesGcm, .aes256Gcm:
+            guard let nonce = try? AES.GCM.Nonce(data: nonceBytes),
+                  let sealed = try? AES.GCM.seal(plaintext, using: key, nonce: nonce) else {
+                return plaintext
+            }
+            var output = Data(capacity: plaintext.count + 28)
+            output.append(sealed.ciphertext)
+            output.append(sealed.tag)
+            output.append(nonceBytes)
+            return output
+        case .chacha20:
+            guard let nonce = try? ChaChaPoly.Nonce(data: nonceBytes),
+                  let sealed = try? ChaChaPoly.seal(plaintext, using: key, nonce: nonce) else {
+                return plaintext
+            }
+            var output = Data(capacity: plaintext.count + 28)
+            output.append(sealed.ciphertext)
+            output.append(sealed.tag)
+            output.append(nonceBytes)
+            return output
+        case .none:
             return plaintext
         }
-        var output = sealed.ciphertext
-        output.append(sealed.tag)
-        output.append(nonceBytes)
-        return output
     }
 
     func decrypt(_ ciphertext: Data) throws -> Data {
+        guard algorithm != .none else { return ciphertext }
         guard ciphertext.count >= 28 else {
             throw ETWireError.malformedPacket("AEAD 载荷过短")
         }
+        let base = ciphertext.startIndex
         let textEnd = ciphertext.count - 12
         let tagStart = textEnd - 16
-        let cipher = ciphertext.subdata(in: 0..<tagStart)
-        let tag = ciphertext.subdata(in: tagStart..<textEnd)
-        let nonceBytes = ciphertext.subdata(in: textEnd..<ciphertext.count)
+        let cipher = ciphertext[base..<(base + tagStart)]
+        let tag = ciphertext[(base + tagStart)..<(base + textEnd)]
+        let nonceBytes = ciphertext[(base + textEnd)..<(base + ciphertext.count)]
         do {
-            let nonce = try AES.GCM.Nonce(data: nonceBytes)
-            let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: cipher, tag: tag)
-            return try AES.GCM.open(box, using: key)
+            switch algorithm {
+            case .aesGcm, .aes256Gcm:
+                let nonce = try AES.GCM.Nonce(data: nonceBytes)
+                let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: cipher, tag: tag)
+                return try AES.GCM.open(box, using: key)
+            case .chacha20:
+                let nonce = try ChaChaPoly.Nonce(data: nonceBytes)
+                let box = try ChaChaPoly.SealedBox(nonce: nonce, ciphertext: cipher, tag: tag)
+                return try ChaChaPoly.open(box, using: key)
+            case .none:
+                return ciphertext
+            }
         } catch {
             throw ETWireError.malformedPacket("AEAD 解密失败")
         }
@@ -578,16 +665,21 @@ enum ETProto {
         }
     }
 
-    /// 官方 `common.PeerFeatureFlag`（只实现 KCP 相关字段；其余保持 false）。
+    /// 官方 `common.PeerFeatureFlag`。
     ///
     /// 源节点在截获 TCP SYN 前查目的 peer 的 `kcp_input`，以及下一跳的
     /// `no_relay_kcp`；任一不支持就走普通 TCP（回退路径）。
+    /// `is_public_server` / `avoid_relay_data` 用于公共中继识别与选路惩罚。
     struct PeerFeatureFlag: Equatable {
+        var isPublicServer = false
+        var avoidRelayData = false
         var kcpInput = false
         var noRelayKCP = false
 
         func encode() -> Data {
             var writer = PBWriter()
+            if isPublicServer { writer.field(1, varint: 1) }
+            if avoidRelayData { writer.field(2, varint: 1) }
             if kcpInput { writer.field(3, varint: 1) }
             if noRelayKCP { writer.field(4, varint: 1) }
             return writer.data
@@ -596,6 +688,8 @@ enum ETProto {
         static func decode(_ data: Data) -> PeerFeatureFlag {
             var flag = PeerFeatureFlag()
             guard let fields = try? PBReader.parse(data) else { return flag }
+            flag.isPublicServer = (PBReader.varint(fields, 1) ?? 0) != 0
+            flag.avoidRelayData = (PBReader.varint(fields, 2) ?? 0) != 0
             flag.kcpInput = (PBReader.varint(fields, 3) ?? 0) != 0
             flag.noRelayKCP = (PBReader.varint(fields, 4) ?? 0) != 0
             return flag
@@ -638,9 +732,9 @@ enum ETProto {
             }
             writer.field(9, varint: UInt64(version))
             writer.field(10, string: easytierVersion)
-            writer.message(11) { flag in
-                if self.featureFlag.kcpInput { flag.field(3, varint: 1) }
-                if self.featureFlag.noRelayKCP { flag.field(4, varint: 1) }
+            let flagBytes = featureFlag.encode()
+            if !flagBytes.isEmpty {
+                writer.field(11, bytes: flagBytes)
             }
             writer.field(12, varint: peerRouteID)
             writer.field(13, varint: UInt64(networkLength))

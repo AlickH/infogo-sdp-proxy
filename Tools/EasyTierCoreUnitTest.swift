@@ -26,6 +26,10 @@ struct EasyTierCoreUnitTest {
         routeAdvertisementWire()
         magicDNS()
         punchProtocol()
+        ospfDijkstraRouting()
+        encryptionAndP2POnly()
+        dhcpAllocation()
+        foreignRelayProtocol()
 
         print("通过 \(passed) 项，失败 \(failed) 项")
         exit(failed == 0 ? 0 : 1)
@@ -250,4 +254,253 @@ struct EasyTierCoreUnitTest {
         check("STUN 成功响应解析（XOR-MAPPED-ADDRESS）",
               mapped?.host == "203.0.113.9" && mapped?.port == 40000)
     }
+
+    // MARK: - ET1: OSPF Dijkstra & Latency-First
+
+    static func ospfDijkstraRouting() {
+        // 拓扑：
+        // 1 -> 2 -> 4 (2跳，总延迟 10+10=20ms)
+        // 1 -> 3 -> 4 (2跳，总延迟 80+20=100ms)
+        // 1 -> 4      (1跳，直连延迟 200ms)
+        let adj: [UInt32: Set<UInt32>] = [
+            1: [2, 3, 4],
+            2: [1, 4],
+            3: [1, 4],
+            4: [1, 2, 3],
+        ]
+        let lat: (UInt32, UInt32) -> Int32? = { u, v in
+            switch (min(u, v), max(u, v)) {
+            case (1, 2): return 10
+            case (2, 4): return 10
+            case (1, 3): return 80
+            case (3, 4): return 20
+            case (1, 4): return 200
+            default: return 500
+            }
+        }
+
+        let leastHop = ETRouteGraph.computeNextHops(
+            localPeerID: 1, adjacency: adj, avoidRelayPeers: [], latencyMs: lat, latencyFirst: false
+        )
+        check("最少跳数模式优先走直连 1跳", leastHop[4]?.nextHop == 4 && leastHop[4]?.pathLen == 1)
+
+        // 去掉 1->4 直连，剩两条 2 跳路径：1->2->4 (20ms) vs 1->3->4 (100ms)
+        let adj2: [UInt32: Set<UInt32>] = [1: [2, 3], 2: [1, 4], 3: [1, 4], 4: [2, 3]]
+        let tieBreak = ETRouteGraph.computeNextHops(
+            localPeerID: 1, adjacency: adj2, avoidRelayPeers: [], latencyMs: lat, latencyFirst: false
+        )
+        check("同跳数按更低延迟选 1->2->4", tieBreak[4]?.nextHop == 2 && tieBreak[4]?.pathLen == 2)
+
+        // latencyFirst: 1->2->4 (20ms) 优于 1->4 (200ms)
+        let latFirst = ETRouteGraph.computeNextHops(
+            localPeerID: 1, adjacency: adj, avoidRelayPeers: [], latencyMs: lat, latencyFirst: true
+        )
+        check("latencyFirst 选 2跳低延迟 1->2->4", latFirst[4]?.nextHop == 2 && latFirst[4]?.pathLatencyMs == 20)
+
+        // avoid_relay_data: 若 2 声明 avoid_relay_data，则 1->3->4 胜出
+        let avoid = ETRouteGraph.computeNextHops(
+            localPeerID: 1, adjacency: adj2, avoidRelayPeers: [2], latencyMs: lat, latencyFirst: true
+        )
+        check("avoid_relay_data 避开节点2选 1->3->4", avoid[4]?.nextHop == 3)
+
+        // 仅 2 一条路径时仍能兜底
+        let onlyAvoid = ETRouteGraph.computeNextHops(
+            localPeerID: 1, adjacency: [1: [2], 2: [1, 4], 4: [2]],
+            avoidRelayPeers: [2], latencyMs: lat, latencyFirst: false
+        )
+        check("唯一路径为 avoid_relay 时仍兜底可达", onlyAvoid[4]?.nextHop == 2)
+    }
+
+    // MARK: - ET2: 多算法加密与 p2pOnly
+
+    static func encryptionAndP2POnly() {
+        let k128 = ETNetworkSecrets.key128(networkSecret: "sec-test")
+        let k256a = ETNetworkSecrets.key256(networkSecret: "sec-test")
+        let k256b = ETNetworkSecrets.key256(networkSecret: "sec-test")
+        check("key256 长度为 32B 且确定性一致", k256a.count == 32 && k256a == k256b && !k256a.starts(with: k128))
+
+        let sample = Data("easytier-payload-1234567890".utf8)
+        for algo in [ETEncryptionAlgorithm.aesGcm, .aes256Gcm, .chacha20, .none] {
+            let c1 = ETNetworkCrypto(networkSecret: "net-pw", algorithm: algo)
+            let c2 = ETNetworkCrypto(networkSecret: "net-pw", algorithm: algo)
+            let sealed = c1.encrypt(sample)
+            let opened = try? c2.decrypt(sealed)
+            check("\(algo.canonicalName) 加解密往返一致", opened == sample)
+            if algo != .none {
+                let wrong = ETNetworkCrypto(networkSecret: "wrong-pw", algorithm: algo)
+                let shouldFail = (try? wrong.decrypt(sealed)) == nil
+                check("\(algo.canonicalName) 错密钥解密失败", shouldFail)
+            }
+        }
+
+        // p2pOnly=true 时无直连链路不走中继
+        let engine = ETWireEngine(deviceSeed: Data(repeating: 0x22, count: 32))
+        let sem = DispatchSemaphore(value: 0)
+        Task {
+            try? await engine.start(configuration: MeshEngineConfiguration(
+                networkName: "p2p-only-test",
+                networkSecret: "sec",
+                virtualIPv4: "10.144.9.2/24",
+                p2pOnly: true
+            ))
+            sem.signal()
+        }
+        sem.wait()
+        // 构造一条发往同网段未知/非直连 peer 的包，应被 p2pOnly 安全丢弃而不报错崩溃
+        var pkt = Data(repeating: 0, count: 20)
+        pkt[0] = 0x45
+        pkt[16] = 10; pkt[17] = 144; pkt[18] = 9; pkt[19] = 99
+        engine.receivePacketSync(PacketTunnelPacket(data: pkt, protocolFamily: AF_INET))
+        check("ETWireEngine p2pOnly 配置启动成功", engine.status == .running && !engine.disableEncryption)
+        let stopSem = DispatchSemaphore(value: 0)
+        Task { await engine.stop(); stopSem.signal() }
+        stopSem.wait()
+    }
+
+    // MARK: - ET3: DHCP 分配与冲突避让
+
+    static func dhcpAllocation() {
+        let none = ETDHCPAllocator.resolveIP(
+            localPeerID: 100, currentIP: nil, currentPrefixLength: 24, peerIPs: []
+        )
+        check("无 peer 时 DHCP 暂不分配", none == nil)
+
+        let fallback = ETDHCPAllocator.resolveIP(
+            localPeerID: 100, currentIP: nil, currentPrefixLength: 24,
+            peerIPs: [(peerID: 10, ip: "invalid", prefixLength: 24)]
+        )
+        check("无有效网段时回退 10.126.126.1/24",
+              fallback?.ip == "10.126.126.1" && fallback?.prefixLength == 24)
+
+        let joinNet = ETDHCPAllocator.resolveIP(
+            localPeerID: 100, currentIP: nil, currentPrefixLength: 24,
+            peerIPs: [
+                (peerID: 10, ip: "10.10.20.1", prefixLength: 24),
+                (peerID: 20, ip: "10.10.20.2", prefixLength: 24),
+            ]
+        )
+        check("对齐对端 10.10.20.0/24 并跳过已占地址",
+              joinNet?.ip == "10.10.20.3" && joinNet?.prefixLength == 24)
+
+        let stable = ETDHCPAllocator.resolveIP(
+            localPeerID: 100, currentIP: "10.10.20.8", currentPrefixLength: 24,
+            peerIPs: [(peerID: 10, ip: "10.10.20.1", prefixLength: 24)]
+        )
+        check("无冲突时保持现有 DHCP IP 稳定", stable?.ip == "10.10.20.8")
+
+        let conflict = ETDHCPAllocator.resolveIP(
+            localPeerID: 100, currentIP: "10.10.20.2", currentPrefixLength: 24,
+            peerIPs: [
+                (peerID: 10, ip: "10.10.20.1", prefixLength: 24),
+                (peerID: 50, ip: "10.10.20.2", prefixLength: 24),
+            ]
+        )
+        check("发生冲突且对端 peerID 更小时自动避让",
+              conflict?.ip == "10.10.20.3")
+    }
+
+    // MARK: - ET4: Foreign Network 公共中继协议
+
+    static func foreignRelayProtocol() {
+        let flag = ETProto.PeerFeatureFlag(
+            isPublicServer: true, avoidRelayData: true, kcpInput: true, noRelayKCP: false
+        )
+        let decodedFlag = ETProto.PeerFeatureFlag.decode(flag.encode())
+        check("PeerFeatureFlag 4字段编解码往返一致", decodedFlag == flag)
+
+        // 本机回环模拟 Foreign Network 公共中继服务端
+        let listenFD = socket(AF_INET, SOCK_STREAM, 0)
+        guard listenFD >= 0 else {
+            check("Foreign Relay 回环测试 socket 创建", false)
+            return
+        }
+        defer { close(listenFD) }
+        var one: Int32 = 1
+        setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, listen(listenFD, 4) == 0 else {
+            check("Foreign Relay 回环监听", false)
+            return
+        }
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                _ = getsockname(listenFD, $0, &len)
+            }
+        }
+        let port = UInt16(bigEndian: addr.sin_port)
+
+        let rpcWasPlaintext = LockedBool(false)
+        let serverDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            let clientFD = accept(listenFD, nil, nil)
+            defer {
+                if clientFD >= 0 { close(clientFD) }
+                serverDone.signal()
+            }
+            guard clientFD >= 0 else { return }
+            let sock = ETTCPSocket(descriptor: clientFD)
+            guard let reqPkt = try? sock.readPacket(),
+                  reqPkt.header.type == ETPacketType.handshake.rawValue else { return }
+            let rsp = ETProto.HandshakeRequest(
+                myPeerID: 9999,
+                networkName: "public-relay-net",
+                networkSecretDigest: Data(repeating: 0xAA, count: 32)
+            )
+            let rspPayload = rsp.encode()
+            try? sock.writePacket(ETPacket(
+                header: ETPeerHeader(from: 9999, to: 0, type: ETPacketType.handshake.rawValue, length: UInt32(rspPayload.count)),
+                payload: rspPayload
+            ))
+            // 读取客户端发来的首个 RPC 包（SyncRoute），验证 flags==0（明文）
+            for _ in 0..<5 {
+                guard let pkt = try? sock.readPacket() else { break }
+                if pkt.header.type == ETPacketType.rpcRequest.rawValue {
+                    if !pkt.header.isEncrypted { rpcWasPlaintext.set(true) }
+                    break
+                }
+            }
+        }
+
+        let engine = ETWireEngine(deviceSeed: Data(repeating: 0x33, count: 32))
+        let startSem = DispatchSemaphore(value: 0)
+        Task {
+            try? await engine.start(configuration: MeshEngineConfiguration(
+                networkName: "my-private-net",
+                networkSecret: "my-secret",
+                virtualIPv4: "10.144.8.2/24"
+            ))
+            startSem.signal()
+        }
+        startSem.wait()
+
+        let link = try? ETPeerLink.connect(engine: engine, host: "127.0.0.1", port: port, timeout: 3)
+        check("接入异网公共中继握手成功且标记 isForeignRelay", link?.isForeignRelay == true)
+        if let link {
+            engine.addLink(link)
+            check("引擎识别公共中继 isPublicServer == true", engine.isPublicServer(9999))
+        }
+        _ = serverDone.wait(timeout: .now() + 3)
+        check("发往公共中继的 RPC 为明文（flags=0）", rpcWasPlaintext.get())
+
+        let stopSem = DispatchSemaphore(value: 0)
+        Task { await engine.stop(); stopSem.signal() }
+        stopSem.wait()
+    }
+}
+
+private final class LockedBool: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Bool
+    init(_ value: Bool) { self.value = value }
+    func set(_ v: Bool) { lock.lock(); value = v; lock.unlock() }
+    func get() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
 }

@@ -151,6 +151,7 @@ final class ETPeerCenter: @unchecked Sendable {
                 }
                 digest = response.digest ?? responseDigest(globalMap)
             }
+            engine.onPeerCenterMapUpdated()
             engine.log(
                 "PeerCenter：从 center=\(center) 更新直连表 "
                     + response.entries.map { "\($0.peerID)->\($0.info.directPeers.count)" }
@@ -183,6 +184,18 @@ final class ETPeerCenter: @unchecked Sendable {
         }
         digest = responseDigest(globalMap)
         lock.unlock()
+    }
+
+    func latencyMs(from src: UInt32, to dst: UInt32) -> Int32? {
+        lock.lock()
+        defer { lock.unlock() }
+        return globalMap[src]?[dst] ?? globalMap[dst]?[src]
+    }
+
+    func snapshotMap() -> [UInt32: [UInt32: Int32]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return globalMap
     }
 
     func handleGetGlobalPeerMap(

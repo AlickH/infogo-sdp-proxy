@@ -501,3 +501,5 @@ HTTP/SOCKS 入口时需要 TUN 负责）。映射逻辑集中在
 [MITM.md](MITM.md)（设计稿，尚未实现）。
 
 代理数据面改造计划（对标 Surge / mihomo / sing-box）见 [PROXY-ARCH-REMEDIATION.md](PROXY-ARCH-REMEDIATION.md)。
+
+二期架构优化与 EasyTier 进阶改造计划（ET5–ET9 / P1–P4）见 [ROADMAP-PHASE2-REMEDIATION.md](ROADMAP-PHASE2-REMEDIATION.md)。

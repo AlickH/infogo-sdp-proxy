@@ -55,9 +55,11 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
     private var lastConfig: [String: Any] = [:]
     private var lastKernelConfiguration: MeshEngineConfiguration?
     private var runtimeRoutes: [String] = []
-    private var inbound: AsyncStream<Data>.Continuation?
+    private let txQueue = DispatchQueue(label: "com.alick.flame.easytier.tx", qos: .userInitiated)
     private var tasks: [Task<Void, Never>] = []
     private var loggedDeliveries = 0
+
+    var supportsBatchedDeliver: Bool { true }
 
     /// 官方 `default_stun_servers` 里常用的几个。前两个做 NAT 类型的主探测，
     /// 第三个只用于「额外映射探测」（区分端口步长可预测的对称 NAT）。
@@ -123,14 +125,6 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
         lastKernelConfiguration = configuration
 
         let finish = EasyTierCompletion(completion)
-        let (stream, continuation) = AsyncStream.makeStream(of: Data.self)
-        inbound = continuation
-        tasks.append(Task { [weak self] in
-            for await packet in stream {
-                guard let self else { return }
-                await self.engine.receivePacket(Self.packet(from: packet))
-            }
-        })
         engine.outboundHandler = { [weak self] data in
             self?.outbound?(data)
         }
@@ -175,8 +169,6 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
     }
 
     func stop() {
-        inbound?.finish()
-        inbound = nil
         for task in tasks { task.cancel() }
         tasks.removeAll()
         let engine = self.engine
@@ -184,10 +176,20 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
     }
 
     func deliver(_ packet: Data, domain: String?, policy: String?) {
-        inbound?.yield(packet)
-        loggedDeliveries &+= 1
-        if loggedDeliveries <= 8 || loggedDeliveries % 2000 == 0 {
-            Diag.log("easytier", "deliver #\(loggedDeliveries) \(packet.count)B")
+        deliverBatch([packet])
+    }
+
+    func deliverBatch(_ packets: [Data]) {
+        guard !packets.isEmpty else { return }
+        txQueue.async { [weak self] in
+            guard let self else { return }
+            for packet in packets {
+                self.engine.receivePacketSync(Self.packet(from: packet))
+            }
+        }
+        loggedDeliveries &+= packets.count
+        if loggedDeliveries <= 8 || loggedDeliveries % 2000 < packets.count {
+            Diag.log("easytier", "deliverBatch #\(loggedDeliveries) count=\(packets.count)")
         }
     }
 
@@ -228,8 +230,22 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
         let networkSecret = Self.string(config, "networkSecret", "network-secret") ?? ""
         guard !networkName.isEmpty else { return nil }
 
+        let dhcp = Self.bool(config, "dhcp")
+        let latencyFirst = Self.bool(config, "latencyFirst", "latency-first")
+        let encryptionAlgorithm = Self.string(config, "encryptionAlgorithm", "encryption-algorithm") ?? "aes-gcm"
+        let disableEncryption = Self.bool(config, "disableEncryption", "disable-encryption")
+        let enableExitNode = Self.bool(config, "enableExitNode", "enable-exit-node")
+        let virtualIPv6 = Self.string(config, "virtualIPv6", "virtual-ipv6")
+
+        if enableExitNode {
+            Diag.log("easytier", "客户端模式不支持作为出口节点提供方（enable-exit-node 已忽略）")
+        }
+        if virtualIPv6 != nil {
+            Diag.log("easytier", "客户端模式暂不支持虚拟 IPv6（virtual-ipv6 已忽略）")
+        }
+
         var virtualIPv4 = Self.string(config, "virtualIPv4", "virtual-ipv4", "ipv4")
-        if virtualIPv4 == nil {
+        if virtualIPv4 == nil && !dhcp {
             virtualIPv4 = Self.defaultVirtualIPv4(seed: networkName + networkSecret,
                                                   deviceSeed: deviceSeed)
         }
@@ -246,13 +262,13 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
             instanceName: Self.string(config, "instanceName", "instance-name")
                 ?? Self.defaultInstanceName(),
             virtualIPv4: virtualIPv4,
-            virtualIPv6: Self.string(config, "virtualIPv6", "virtual-ipv6"),
+            virtualIPv6: virtualIPv6,
             peers: Self.stringList(config, "peers"),
             listeners: listeners,
             mappedListeners: Self.stringList(config, "mappedListeners", "mapped-listeners"),
             advertisedRoutes: Self.stringList(config, "advertisedRoutes", "advertised-routes", "proxy-networks"),
             exitNodes: Self.stringList(config, "exitNodes", "exit-nodes"),
-            enableExitNode: Self.bool(config, "enableExitNode", "enable-exit-node"),
+            enableExitNode: enableExitNode,
             mtu: Self.int(config, "mtu") ?? 1380,
             disableP2P: Self.bool(config, "disableP2P", "disable-p2p"),
             p2pOnly: Self.bool(config, "p2pOnly", "p2p-only"),
@@ -269,7 +285,11 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
                                               "secure-mode-private-key", "local-private-key"),
             enableKCPProxy: Self.bool(config, "enableKCPProxy", "enable-kcp-proxy"),
             disableKCPInput: Self.bool(config, "disableKCPInput", "disable-kcp-input"),
-            disableRelayKCP: Self.bool(config, "disableRelayKCP", "disable-relay-kcp")
+            disableRelayKCP: Self.bool(config, "disableRelayKCP", "disable-relay-kcp"),
+            dhcp: dhcp,
+            latencyFirst: latencyFirst,
+            encryptionAlgorithm: encryptionAlgorithm,
+            disableEncryption: disableEncryption
         )
     }
 

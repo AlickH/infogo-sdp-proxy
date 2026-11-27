@@ -552,6 +552,7 @@ final class StreamProxyEngine: TunnelEngine {
         let tcpLocal = ProxyStreamRelay.cancelAllProxyRelays()
         let udpClosed = closeAllUDPFlows()
         DialerRegistry.shared.resetAllPooledConnections()
+        TransportLayer.closeAllGRPCPools()
         Task { await H2UpstreamPool.shared.closeAll() }
         return (tcpNative + tcpLocal, udpClosed)
     }

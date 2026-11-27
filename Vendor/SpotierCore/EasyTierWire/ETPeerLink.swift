@@ -13,6 +13,7 @@ import Foundation
 final class ETPeerLink: @unchecked Sendable {
     let remotePeerID: UInt32
     let isClient: Bool
+    let isForeignRelay: Bool
     let remoteDescription: String
     let tunnelType: String
     /// 对端在 secure mode 下的 X25519 静态公钥（legacy 连接为 nil）。
@@ -38,6 +39,7 @@ final class ETPeerLink: @unchecked Sendable {
         tunnel: ETWireTunnel,
         remotePeerID: UInt32,
         isClient: Bool,
+        isForeignRelay: Bool = false,
         remoteDescription: String,
         engine: ETWireEngine,
         secureSession: ETSecureSession? = nil,
@@ -46,6 +48,7 @@ final class ETPeerLink: @unchecked Sendable {
         self.tunnel = tunnel
         self.remotePeerID = remotePeerID
         self.isClient = isClient
+        self.isForeignRelay = isForeignRelay
         self.remoteDescription = remoteDescription
         self.tunnelType = tunnel.tunnelType
         self.engine = engine
@@ -130,18 +133,24 @@ final class ETPeerLink: @unchecked Sendable {
                     )
                 }
                 let decoded = try ETProto.HandshakeRequest.decode(response.payload)
-                guard decoded.networkName == engine.networkName else {
-                    throw ETWireError.handshakeRejected(
-                        "network name 不匹配：\(decoded.networkName) != \(engine.networkName)"
-                    )
+                guard decoded.myPeerID != engine.localPeerID else {
+                    throw ETWireError.handshakeRejected("peer id 冲突")
                 }
-                guard decoded.networkSecretDigest == engine.secretDigest else {
-                    throw ETWireError.handshakeRejected("network secret digest 不匹配")
+                let isForeignRelay = decoded.networkName != engine.networkName
+                if isForeignRelay {
+                    engine.log(
+                        "接入公共中继 peer=\(decoded.myPeerID) foreign_network=\(decoded.networkName)"
+                    )
+                } else {
+                    guard decoded.networkSecretDigest == engine.secretDigest else {
+                        throw ETWireError.handshakeRejected("network secret digest 不匹配")
+                    }
                 }
                 link = ETPeerLink(
                     tunnel: tunnel,
                     remotePeerID: decoded.myPeerID,
                     isClient: true,
+                    isForeignRelay: isForeignRelay,
                     remoteDescription: remoteDescription,
                     engine: engine
                 )
@@ -329,6 +338,13 @@ final class ETPeerLink: @unchecked Sendable {
             guard packet.header.isEncrypted else { return packet.payload }
             return engine.openSecure(packet)
         }
+        if !engine.crypto.isEnabled {
+            if packet.header.isEncrypted {
+                engine.log("已关闭加密但收到加密包 type=\(packet.header.type)，丢弃")
+                return nil
+            }
+            return packet.payload
+        }
         guard packet.header.isEncrypted else { return packet.payload }
         do {
             return try engine.crypto.decrypt(packet.payload)
@@ -360,10 +376,18 @@ final class ETPeerLink: @unchecked Sendable {
     }
 
     func sendRPC(_ rpc: ETProto.RpcPacket) throws {
+        if let engine, engine.isPublicServer(rpc.to) {
+            try sendRaw(type: ETPacketType.rpcRequest.rawValue, to: rpc.to, payload: rpc.encode(), flags: 0)
+            return
+        }
         try sendEncrypted(type: ETPacketType.rpcRequest.rawValue, to: rpc.to, payload: rpc.encode())
     }
 
     func sendRPCResponse(_ rpc: ETProto.RpcPacket) throws {
+        if let engine, engine.isPublicServer(rpc.to) {
+            try sendRaw(type: ETPacketType.rpcResponse.rawValue, to: rpc.to, payload: rpc.encode(), flags: 0)
+            return
+        }
         try sendEncrypted(type: ETPacketType.rpcResponse.rawValue, to: rpc.to, payload: rpc.encode())
     }
 
@@ -380,6 +404,10 @@ final class ETPeerLink: @unchecked Sendable {
                 payload: ciphertext,
                 flags: ETPeerHeader.encryptedFlag
             )
+            return
+        }
+        if !engine.crypto.isEnabled {
+            try sendRaw(type: type, to: to, payload: payload, flags: 0)
             return
         }
         let ciphertext = engine.crypto.encrypt(payload)

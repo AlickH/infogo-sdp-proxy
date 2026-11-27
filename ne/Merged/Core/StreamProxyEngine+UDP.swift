@@ -26,12 +26,6 @@ extension StreamProxyEngine {
         }
     }
 
-    /// 静态表：已知支持 Endpoint-Independent Mapping（逐包寻址）的策略类型，与 Dialer.supportsEndpointIndependentUDP 对齐。
-    static let endpointIndependentTypes: Set<String> = [
-        "__direct__", "ss", "shadowsocks", "trojan", "tuic",
-        "hysteria", "hysteria2", "hy2", "socks5", "socks5-tls", "socks",
-    ]
-
     private func isEndpointIndependentPolicy(_ policy: String, destinationPort: UInt16) -> Bool {
         // DNS over UDP/53 保持 5-tuple 隔离，不走 EI 合并。
         guard destinationPort != 53 else { return false }

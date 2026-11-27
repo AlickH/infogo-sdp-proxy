@@ -48,6 +48,11 @@ settings:
     # Release（Developer ID 分发）：不注入 get-task-allow，否则产物可被调试且无法公证
     Release:
       CODE_SIGN_INJECT_BASE_ENTITLEMENTS: "NO"
+      DEPLOYMENT_POSTPROCESSING: "YES"
+      STRIP_INSTALLED_PRODUCT: "YES"
+      STRIP_STYLE: non-global
+      STRIP_SWIFT_SYMBOLS: "YES"
+      COPY_PHASE_STRIP: "NO"
 
 targets:
   # ---------------------------------------------------------------------------
@@ -130,6 +135,9 @@ targets:
           - "-framework Security"
           - "-framework CryptoKit"
           - "-framework NetworkExtension"
+      configs:
+        Release:
+          SWIFT_OPTIMIZATION_LEVEL: "-Osize"
     # 合并后只有一个 tunnel provider：三个功能由 providerConfiguration["features"] 控制。
     # 用普通 app extension（.appex）而不是 SystemExtension —— 后者会在
     # 「系统设置 > 登录项与扩展」按 bundle ID 永久留一个开关，还要求用户批准/重启。

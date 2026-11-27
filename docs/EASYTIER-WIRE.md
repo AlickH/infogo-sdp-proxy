@@ -6,6 +6,8 @@
 
 目标对端：官方 **v2.6.4**（GitHub 最新 release，`easytier-core 2.6.4-8428a89d`）。
 源码对照：`github.com/EasyTier/EasyTier` 标签 `v2.6.4`。
+客户端能力补齐改造（ET1–ET4）见 [EASYTIER-CLIENT-REMEDIATION.md](EASYTIER-CLIENT-REMEDIATION.md)。
+二期进阶计划（切网复位、KCP Window Scale、QUIC P2P、Secure Mode 补齐、TCP 打洞 / UPnP）见 [ROADMAP-PHASE2-REMEDIATION.md](ROADMAP-PHASE2-REMEDIATION.md)。
 
 ## 1. 对齐的 wire 细节
 
@@ -418,7 +420,8 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
   - 官方 `--disable-udp-hole-punching` 等开关只映射了 `disableP2P` /
     `disableUDPHolePunching`，`lazy-p2p` / `need-p2p` 的流量触发策略未实现
     （有路由就会尝试直连）。
-- **子网代理内核 NAT / 出口节点 / IPv6 / 多网络实例**：未实现。
+- **子网代理内核 NAT / 出口节点 / IPv6 / 多网络实例**：未实现（客户端模式不支持 `enable-exit-node` / `virtual-ipv6`，配置时显式记录日志）。
+- **已于 2026-11-27 补齐（ET1–ET4）**：OSPF 两阶段最少跳数 Dijkstra 与 `--latency-first` 选路（含 `avoid_relay_data` 权重惩罚）、legacy 数据面多算法（`aes-gcm` / `aes-256-gcm` / `chacha20` / `disable-encryption`）、`p2p-only` 拦截、`EasyTierEngine` 批量投递、`--dhcp` 动态 IPv4 分配与冲突避让、以及 Foreign Network 公共中继客户端接入（`is_public_server` 明文 RPC）。
 - `running_info` 只输出 App 需要的字段（虚拟 IP、routes、peers.latency），不是
   官方完整字段集。
 - App 内的 `xcodebuild ... -allowProvisioningUpdates` 需要 Xcode 已登录开发者
