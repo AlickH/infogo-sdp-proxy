@@ -383,3 +383,44 @@ final class UDPFlow: @unchecked Sendable {
         onClose?()
     }
 }
+
+/// 异步建流期间的待发送 UDP 队列：防止新流握手阻塞 TUN readPackets 回调。
+final class PendingUDPFlow {
+    struct QueuedPacket {
+        let packet: Data
+        let udp: UDPPacket.Parsed
+        let domain: String?
+        let realIP: String?
+        let rule: String?
+
+        init(packet: Data, udp: UDPPacket.Parsed,
+             domain: String?, realIP: String?, rule: String? = nil) {
+            self.packet = packet
+            self.udp = udp
+            self.domain = domain
+            self.realIP = realIP
+            self.rule = rule
+        }
+    }
+
+    static let maxPackets = 16
+    static let maxBytes = 65_536
+
+    private(set) var queued: [QueuedPacket] = []
+    private(set) var queuedBytes = 0
+    let createdAt = Date()
+
+    /// 入队一个报文；超限（16 包或 64 KiB）时丢弃最旧报文，返回本次丢弃包数。
+    @discardableResult
+    func enqueue(_ item: QueuedPacket) -> Int {
+        queued.append(item)
+        queuedBytes += item.udp.payload.count
+        var dropped = 0
+        while queued.count > Self.maxPackets || (queuedBytes > Self.maxBytes && queued.count > 1) {
+            let removed = queued.removeFirst()
+            queuedBytes -= removed.udp.payload.count
+            dropped += 1
+        }
+        return dropped
+    }
+}

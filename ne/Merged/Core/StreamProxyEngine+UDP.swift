@@ -26,22 +26,14 @@ extension StreamProxyEngine {
         }
     }
 
-    /// 处理一条 SOCKS5 连接：握手 → 拿目标 → 用代理拨号 → 双向转发
+    /// UDP 快路径：查表命中直接发送，新流登记 pending 后立即返回，transport 在后台并发建立。
     func deliverUDP(_ packet: Data, _ udp: UDPPacket.Parsed,
                             domain: String?,
                             policy: String, realIP: String?) {
+        guard !stopped else { return }
         let source = udp.sourceString
         let destination = udp.destinationString
         let key = "\(policy)|\(source):\(udp.sourcePort)|\(destination):\(udp.destinationPort)"
-        // 直连必须用真实 IP：域名会被系统解析器再查一次，而系统解析器
-        // 此刻指向我们自己的 DNS 代理——绕一圈又回到 utun。
-        // 代理优先用域名，交给代理端解析。
-        let targetHost: String
-        if policy == Self.directPolicy {
-            targetHost = realIP ?? destination
-        } else {
-            targetHost = domain ?? realIP ?? destination
-        }
 
         udpLock.lock()
         if let existing = udpFlows[key] {
@@ -49,9 +41,13 @@ extension StreamProxyEngine {
             _ = existing.send(udp.payload)
             return
         }
-        // 预留一个槽位。transport 的创建在锁外（可能要建 QUIC 会话），
-        // 没有预留计数时并发首包会各自认为「还没满」，一起越过上限。
-        guard udpFlows.count + pendingUDPFlows < Self.maxUDPFlows else {
+        if let pending = pendingUDP[key] {
+            droppedPendingUDPPackets += pending.enqueue(
+                PendingUDPFlow.QueuedPacket(packet: packet, udp: udp, domain: domain, realIP: realIP))
+            udpLock.unlock()
+            return
+        }
+        guard udpFlows.count + pendingUDP.count < Self.maxUDPFlows else {
             rejectedUDPFlows += 1
             let total = rejectedUDPFlows
             let shouldLog = Date().timeIntervalSince(lastUDPOverloadLog) >= 5
@@ -67,13 +63,36 @@ extension StreamProxyEngine {
             }
             return
         }
-        pendingUDPFlows += 1
+        let pending = PendingUDPFlow()
+        _ = pending.enqueue(
+            PendingUDPFlow.QueuedPacket(packet: packet, udp: udp, domain: domain, realIP: realIP))
+        pendingUDP[key] = pending
         udpLock.unlock()
-        // 无论是成功插入、提前返回还是创建失败，预留都要归还。
-        defer {
+
+        Self.udpSetupQueue.async { [weak self] in
+            self?.establishUDP(key: key, firstPacket: packet, firstUDP: udp,
+                               domain: domain, policy: policy, realIP: realIP)
+        }
+    }
+
+    private func establishUDP(key: String, firstPacket: Data, firstUDP: UDPPacket.Parsed,
+                              domain: String?, policy: String, realIP: String?) {
+        if stopped {
             udpLock.lock()
-            pendingUDPFlows -= 1
+            pendingUDP.removeValue(forKey: key)
             udpLock.unlock()
+            return
+        }
+
+        let destination = firstUDP.destinationString
+        // 直连必须用真实 IP：域名会被系统解析器再查一次，而系统解析器
+        // 此刻指向我们自己的 DNS 代理——绕一圈又回到 utun。
+        // 代理优先用域名，交给代理端解析。
+        let targetHost: String
+        if policy == Self.directPolicy {
+            targetHost = realIP ?? destination
+        } else {
+            targetHost = domain ?? realIP ?? destination
         }
 
         var effectiveIsProxy = (policy != Self.directPolicy)
@@ -84,10 +103,10 @@ extension StreamProxyEngine {
 
         let transport: UDPFlowTransport?
         if policy == Self.directPolicy {
-            transport = DirectUDPTransport(host: targetHost, port: udp.destinationPort)
+            transport = DirectUDPTransport(host: targetHost, port: firstUDP.destinationPort)
         } else if let dialer = DialerRegistry.shared.dialer(for: policy) {
             if let udpT = dialer.udpTransport(host: targetHost,
-                                              port: udp.destinationPort,
+                                              port: firstUDP.destinationPort,
                                               queue: Self.udpTransportQueue) {
                 transport = udpT
             } else {
@@ -97,9 +116,9 @@ extension StreamProxyEngine {
                     destination: destination
                 ) {
                 case .direct(let directHost):
-                    transport = DirectUDPTransport(host: directHost, port: udp.destinationPort)
+                    transport = DirectUDPTransport(host: directHost, port: firstUDP.destinationPort)
                     effectiveIsProxy = false
-                    Diag.log("proxy", "UDP 策略 \(policy) 不支持 UDP，按配置 DIRECT 直连 \(directHost):\(udp.destinationPort)")
+                    Diag.log("proxy", "UDP 策略 \(policy) 不支持 UDP，按配置 DIRECT 直连 \(directHost):\(firstUDP.destinationPort)")
                 case .reject:
                     transport = nil
                 }
@@ -107,23 +126,32 @@ extension StreamProxyEngine {
         } else {
             transport = nil
         }
-        guard let transport else {
+
+        func failSetup() {
             if effectiveIsProxy {
                 LatencyStore.shared.recordFailure(policy, host: targetHost, asn: targetASN, isUDP: true)
             }
-            Diag.log("proxy", "UDP 无可用 transport \(targetHost):\(udp.destinationPort)")
+            udpLock.lock()
+            pendingUDP.removeValue(forKey: key)
+            udpLock.unlock()
+            if let reply = RejectResponder.response(for: firstPacket) {
+                outbound?(reply)
+            }
+        }
+
+        guard let transport else {
+            Diag.log("proxy", "UDP 无可用 transport \(targetHost):\(firstUDP.destinationPort)")
+            failSetup()
             return
         }
         guard let created = UDPFlow(
             key: key, transport: transport, targetHost: targetHost,
-            targetPort: udp.destinationPort, targetIP: udp.destination,
-            clientIP: udp.source, clientPort: udp.sourcePort,
+            targetPort: firstUDP.destinationPort, targetIP: firstUDP.destination,
+            clientIP: firstUDP.source, clientPort: firstUDP.sourcePort,
             outbound: { [weak self] reply in self?.outbound?(reply) }
         ) else {
             transport.close()
-            if effectiveIsProxy {
-                LatencyStore.shared.recordFailure(policy, host: targetHost, asn: targetASN, isUDP: true)
-            }
+            failSetup()
             return
         }
 
@@ -140,27 +168,32 @@ extension StreamProxyEngine {
         }
 
         udpLock.lock()
-        if let raced = udpFlows[key] {
+        let pending = pendingUDP.removeValue(forKey: key)
+        if stopped || pending == nil || udpFlows[key] != nil {
             udpLock.unlock()
             transport.close()
-            _ = raced.send(udp.payload)
             return
         }
         created.onClose = { [weak self] in
             self?.udpLock.lock()
-            self?.udpFlows.removeValue(forKey: key)
+            if self?.udpFlows[key] === created {
+                self?.udpFlows.removeValue(forKey: key)
+            }
             self?.udpLock.unlock()
         }
         udpFlows[key] = created
         udpLock.unlock()
-        created.start()
 
-        if let error = created.send(udp.payload) {
-            if effectiveIsProxy {
-                LatencyStore.shared.recordFailure(policy, host: targetHost, asn: targetASN, isUDP: true)
+        created.start()
+        for item in pending?.queued ?? [] {
+            if let error = created.send(item.udp.payload) {
+                if effectiveIsProxy {
+                    LatencyStore.shared.recordFailure(policy, host: targetHost, asn: targetASN, isUDP: true)
+                }
+                Diag.log("proxy", "UDP 发送失败 \(key): \(error.localizedDescription)")
+                created.close()
+                break
             }
-            Diag.log("proxy", "UDP 发送失败 \(key): \(error.localizedDescription)")
-            created.close()
         }
     }
 
@@ -182,6 +215,10 @@ extension StreamProxyEngine {
         where now.timeIntervalSince(flow.lastActivity) > 60 {
             stale.append(flow)
             udpFlows.removeValue(forKey: key)
+        }
+        for (key, pending) in pendingUDP
+        where now.timeIntervalSince(pending.createdAt) > 35 {
+            pendingUDP.removeValue(forKey: key)
         }
         udpLock.unlock()
         for flow in stale { flow.close() }

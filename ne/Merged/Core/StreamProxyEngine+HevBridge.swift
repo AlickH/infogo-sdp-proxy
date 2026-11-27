@@ -125,12 +125,16 @@ extension StreamProxyEngine {
         lock.unlock()
         udpLock.lock()
         let udp = udpFlows.count
+        let pendingUDPCount = pendingUDP.count
+        let droppedPending = droppedPendingUDPPackets
         let rejectedUDP = rejectedUDPFlows
         udpLock.unlock()
         return ["activeTcpConnections": tcp,
                 "maxTcpConnections": Self.maxConcurrentStreams,
                 "rejectedTcpConnections": rejected,
                 "activeUDPFlows": udp,
+                "pendingUDPFlows": pendingUDPCount,
+                "droppedPendingUDPPackets": droppedPending,
                 "maxUDPFlows": Self.maxUDPFlows,
                 "rejectedUDPFlows": rejectedUDP,
                 "socksPort": socksPort]

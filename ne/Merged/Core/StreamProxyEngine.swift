@@ -71,15 +71,18 @@ final class StreamProxyEngine: TunnelEngine {
     /// 只拦**新流**，已有流不受影响；被拦的包回 ICMP unreachable，让发送方
     /// 立刻失败而不是等自己的超时。
     static let maxUDPFlows = 256
-    /// 已预留但尚未插入 `udpFlows` 的新流。创建 transport 在锁外，没有这个
-    /// 计数时并发首包会同时看到「未满」并各自建一条流，上限形同虚设。
-    var pendingUDPFlows = 0
+    /// 异步建流中的 UDP 会话表（受 `udpLock` 保护，key 与 `udpFlows` 相同）。
+    var pendingUDP: [String: PendingUDPFlow] = [:]
+    var droppedPendingUDPPackets = 0
     var rejectedUDPFlows = 0
     var lastUDPOverloadLog = Date.distantPast
 
     var udpSweep: DispatchSourceTimer?
     static let udpTransportQueue = DispatchQueue(
         label: "sdp.udp.transport", qos: .utility)
+    /// 并发建流队列：各协议 `udpTransport` 可能阻塞等待握手，不能占用串行的 `udpTransportQueue`。
+    static let udpSetupQueue = DispatchQueue(
+        label: "sdp.udp.setup", qos: .utility, attributes: .concurrent)
     var outbound: ((Data) -> Void)?
     var outboundBatch: (([Data]) -> Void)?
     let lock = NSLock()
@@ -377,6 +380,7 @@ final class StreamProxyEngine: TunnelEngine {
         udpLock.lock()
         let flows = Array(udpFlows.values)
         udpFlows.removeAll()
+        pendingUDP.removeAll()
         udpLock.unlock()
         for flow in flows { flow.close() }
         if hevFD >= 0 { close(hevFD); hevFD = -1 }
