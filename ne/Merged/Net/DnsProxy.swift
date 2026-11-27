@@ -19,124 +19,206 @@ final class FakeIPPool: @unchecked Sendable {
     /// .2（DNS 自己）。可用空间 198.18.3.0 ~ 198.18.255.255。
     private static let baseOffset: UInt32 = 0x0300
     static let capacity: UInt32 = 0x10000 - baseOffset
+    /// 池满时从链表尾向前扫描的最大步数（跳过活跃连接占用的假 IP）。
+    private static let maxEvictScanSteps = 64
 
+    private final class FakeIPNode {
+        var domain: String
+        let ip: String
+        let ipU32: UInt32
+        var realIPs: [String]
+        var firstRealU32: UInt32?
+        var expires: Date
+        var lastUsedAt: TimeInterval
+        var prev: FakeIPNode?
+        weak var next: FakeIPNode?
+
+        init(domain: String, ip: String, ipU32: UInt32, realIPs: [String],
+             firstRealU32: UInt32?, expires: Date, lastUsedAt: TimeInterval) {
+            self.domain = domain
+            self.ip = ip
+            self.ipU32 = ipU32
+            self.realIPs = realIPs
+            self.firstRealU32 = firstRealU32
+            self.expires = expires
+            self.lastUsedAt = lastUsedAt
+        }
+    }
+
+    let poolCapacity: UInt32
     private let lock = NSLock()
-    /// 域名 → 假 IP
-    private var byDomain: [String: String] = [:]
-    /// 假 IP → (域名, 真实 IP)。真实 IP 可能为空（还没拿到上游响应）
-    private var byFakeIP: [String: (domain: String, realIPs: [String], expires: Date)] = [:]
-    /// 网络字节序 IPv4 → (域名, 真实 IP 列表, 首个预解析真实 IPv4)：供 TUN 热路径零字符串分配反查。
-    private var byFakeIPv4: [UInt32: (domain: String, realIPs: [String], firstRealU32: UInt32?)] = [:]
+    /// 域名 → 假 IP 节点
+    private var byDomain: [String: FakeIPNode] = [:]
+    /// 假 IP → 假 IP 节点
+    private var byFakeIP: [String: FakeIPNode] = [:]
+    /// 网络字节序 IPv4 → 假 IP 节点：供 TUN 热路径零字符串分配反查。
+    private var byFakeIPv4: [UInt32: FakeIPNode] = [:]
+    private var head: FakeIPNode?
+    private var tail: FakeIPNode?
+    private var evictions: Int = 0
+
+    /// 可选活跃连接检查回调：返回 true 表示该网络序 IPv4 正被活跃流钉住，淘汰时跳过。
+    var isIPInUse: ((UInt32) -> Bool)?
 
     /// 分配游标。用「下一个未占用」而非自增计数：扩容与回收后
     /// 不会因为归零而把仍在用的地址分给别人。
     private var cursor: UInt32 = 0
 
-    /// 地址有效期。只作为诊断/持久化字段保留；**不再按 TTL 回收**。
-    /// 长连接（IMAP/WebSocket）可能空闲几十分钟，应用还会缓存 A 记录；
-    /// 过期就删会让域名规则失效、回程源地址无法还原。
+    /// 地址有效期。只作为诊断/持久化字段保留。
     private let ttl: TimeInterval = 300
 
     /// 持久化文件：扩展重启后仍能识别应用缓存的假 IP。
-    private let fileURL: URL? = SharedStore.dataDirectory?
-        .appendingPathComponent("fakeip.json")
+    private let fileURL: URL?
     private let saveQueue = DispatchQueue(label: "com.alick.sdp.fakeip.save")
     private var saveScheduled = false
     private var dirty = false
     /// 用量告警只记一次，避免池接近满时每条查询都写盘。
     private var warnedUsage = false
 
-    init() {
+    init(capacity: UInt32 = FakeIPPool.capacity,
+         fileURL: URL? = SharedStore.dataDirectory?.appendingPathComponent("fakeip.json")) {
+        self.poolCapacity = max(1, min(capacity, Self.capacity))
+        self.fileURL = fileURL
         loadFromDisk()
+    }
+
+    // MARK: - 双向链表（持 lock 调用，O(1) 零分配）
+
+    @inline(__always)
+    private func insertAtHeadLocked(_ node: FakeIPNode) {
+        node.prev = nil
+        node.next = head
+        head?.prev = node
+        head = node
+        if tail == nil { tail = node }
+    }
+
+    @inline(__always)
+    private func removeNodeLocked(_ node: FakeIPNode) {
+        let p = node.prev
+        let n = node.next
+        if let p { p.next = n } else { head = n }
+        if let n { n.prev = p } else { tail = p }
+        node.prev = nil
+        node.next = nil
+    }
+
+    @inline(__always)
+    private func moveToHeadLocked(_ node: FakeIPNode) {
+        guard head !== node else { return }
+        removeNodeLocked(node)
+        insertAtHeadLocked(node)
     }
 
     // MARK: - 分配
 
     /// 为域名分配（或复用）假 IP。
     ///
-    /// 分配策略是「找第一个未被占用的地址」，而不是自增计数。
-    /// 自增计数在扩展重启后会归零，把仍在用的地址重新分给别的域名；
-    /// 此时应用侧的 DNS 缓存还记着旧映射，连过去就落到错误目标上。
-    ///
-    /// 池满时返回 nil，由 DnsProxy 回 SERVFAIL。**不回收仍可能被
-    /// 长连接使用的旧地址**——那会把活跃连接的回程改到别的域名。
+    /// 未满时顺序分配未占用槽位；池满时从 LRU 链表尾向前扫描（最多 64 步），
+    /// 跳过活跃流占用的假 IP，淘汰最久未用的空闲地址复用，防止 65k 耗尽后永久 SERVFAIL。
     func allocate(domain: String) -> String? {
         let key = domain.lowercased()
         lock.lock(); defer { lock.unlock() }
 
-        if let existing = byDomain[key] { return existing }
+        let now = Date()
+        let nowTS = now.timeIntervalSince1970
+        if let existing = byDomain[key] {
+            existing.lastUsedAt = nowTS
+            moveToHeadLocked(existing)
+            return existing.ip
+        }
 
-        let base = Self.baseOffset
-        let capacity = Self.capacity
-        var assignedU32: UInt32?
-        var assigned: String?
-        for i in 0..<capacity {
-            let idx = (cursor &+ i) % capacity
-            let ipLow16 = base &+ idx
-            let netOrder = (0xC612_0000 | ipLow16).bigEndian
-            if byFakeIPv4[netOrder] == nil {
-                cursor = (idx &+ 1) % capacity
-                assignedU32 = netOrder
-                assigned = "198.18.\((ipLow16 >> 8) & 0xFF).\(ipLow16 & 0xFF)"
-                break
+        if byFakeIP.count < Int(poolCapacity) {
+            let base = Self.baseOffset
+            let cap = poolCapacity
+            var assignedU32: UInt32?
+            var assigned: String?
+            for i in 0..<cap {
+                let idx = (cursor &+ i) % cap
+                let ipLow16 = base &+ idx
+                let netOrder = (0xC612_0000 | ipLow16).bigEndian
+                if byFakeIPv4[netOrder] == nil {
+                    cursor = (idx &+ 1) % cap
+                    assignedU32 = netOrder
+                    assigned = "198.18.\((ipLow16 >> 8) & 0xFF).\(ipLow16 & 0xFF)"
+                    break
+                }
+            }
+            if let assigned, let assignedU32 {
+                let node = FakeIPNode(
+                    domain: key, ip: assigned, ipU32: assignedU32,
+                    realIPs: [], firstRealU32: nil,
+                    expires: now.addingTimeInterval(ttl), lastUsedAt: nowTS
+                )
+                byDomain[key] = node
+                byFakeIP[assigned] = node
+                byFakeIPv4[assignedU32] = node
+                insertAtHeadLocked(node)
+                if !warnedUsage, byFakeIP.count * 5 >= Int(poolCapacity) * 4 {
+                    warnedUsage = true
+                    let used = byFakeIP.count
+                    Diag.log("dns", "假 IP 池用量 \(used)/\(poolCapacity)（≥80%）；池满后将启用 O(1) LRU 淘汰")
+                }
+                markDirtyLocked()
+                return assigned
             }
         }
-        guard let assigned, let assignedU32 else {
-            Diag.log("dns", "假 IP 池已满，拒绝为 \(key) 分配（不回收活跃地址）")
-            return nil
+
+        // 池满：从 LRU 尾部向前扫描最多 64 步，淘汰首个非活跃节点并复用其假 IP。
+        var scan = tail
+        var steps = 0
+        while let candidate = scan, steps < Self.maxEvictScanSteps {
+            steps += 1
+            if let inUse = isIPInUse, inUse(candidate.ipU32) {
+                scan = candidate.prev
+                continue
+            }
+            // 摘除旧域名映射，复用原 IP 与节点槽位
+            byDomain.removeValue(forKey: candidate.domain)
+            byFakeIP.removeValue(forKey: candidate.ip)
+            byFakeIPv4.removeValue(forKey: candidate.ipU32)
+            removeNodeLocked(candidate)
+
+            let reused = FakeIPNode(
+                domain: key, ip: candidate.ip, ipU32: candidate.ipU32,
+                realIPs: [], firstRealU32: nil,
+                expires: now.addingTimeInterval(ttl), lastUsedAt: nowTS
+            )
+            byDomain[key] = reused
+            byFakeIP[reused.ip] = reused
+            byFakeIPv4[reused.ipU32] = reused
+            insertAtHeadLocked(reused)
+            evictions += 1
+            markDirtyLocked()
+            return reused.ip
         }
 
-        byDomain[key] = assigned
-        byFakeIP[assigned] = (key, [], Date().addingTimeInterval(ttl))
-        byFakeIPv4[assignedU32] = (key, [], nil)
-        // 80% 时提前告警：池满后新域名只能 SERVFAIL，用户会看到「部分站点
-        // 打不开」，日志里必须有一条可追溯的记录。
-        if !warnedUsage, byFakeIP.count * 5 >= Int(Self.capacity) * 4 {
-            warnedUsage = true
-            let used = byFakeIP.count
-            Diag.log("dns", "假 IP 池用量 \(used)/\(Self.capacity)（≥80%）；"
-                     + "池满后新域名会返回 SERVFAIL，已分配的映射不会回收")
-        }
-        markDirtyLocked()
-        return assigned
+        Diag.log("dns", "假 IP 池已满且尾部 \(steps) 个地址均在活跃使用，拒绝为 \(key) 分配")
+        return nil
     }
 
     /// 记录假 IP 对应的真实 IP（拿到上游响应后调用）。
     func setRealIPs(domain: String, ips: [String]) {
         let key = domain.lowercased()
         lock.lock(); defer { lock.unlock() }
-        guard let fake = byDomain[key], var entry = byFakeIP[fake] else { return }
-        entry.realIPs = ips
-        byFakeIP[fake] = entry
-        if let u32 = IPPrefix.parseIP(fake) {
-            let firstRealU32 = ips.first.flatMap { IPPrefix.parseIP($0) }
-            byFakeIPv4[u32] = (entry.domain, ips, firstRealU32)
-        }
+        guard let node = byDomain[key] else { return }
+        node.realIPs = ips
+        node.firstRealU32 = ips.first.flatMap { IPPrefix.parseIP($0) }
         markDirtyLocked()
     }
 
     // MARK: - 反查
 
-    /// 分类器用：给定目的 IP，返回域名与真实 IP。
-    /// 非假 IP 段返回 nil（调用方按普通 IP 处理）。
-    ///
-    /// **不检查 TTL**。TTL 的含义是「这个假地址可以回收给别的域名了」，
-    /// 与「现存连接还能不能识别」是两件事：应用拿到 A 记录后会缓存，
-    /// 长连接（IMAP、WebSocket）能活几十分钟。到期就查不到域名，会让
-    /// 域名规则全部失效、流量退化成按 IP 匹配假地址，最终落到 FINAL——
-    /// 表现就是「明明配了规则，某些站点却走了兜底策略」。
-    ///
-    /// 当前**不做任何回收**：池满时 `allocate` 返回 nil（DNS 回 SERVFAIL），
-    /// 也不会把旧地址分给新域名。这是刻意取舍——64k 地址正常使用到不了满，
-    /// 而错误回收会直接破坏活跃连接。`evictExpired` 只保留为诊断入口。
+    /// 分类器用：给定目的 IP，返回域名与真实 IP；命中时 O(1) 移至 LRU 头部（锁内不调 Date()）。
     func lookup(fakeIP: String) -> (domain: String, realIPs: [String])? {
         guard fakeIP.hasPrefix(Self.networkPrefix) else { return nil }
         lock.lock(); defer { lock.unlock() }
-        guard let entry = byFakeIP[fakeIP] else { return nil }
-        return (entry.domain, entry.realIPs)
+        guard let node = byFakeIP[fakeIP] else { return nil }
+        moveToHeadLocked(node)
+        return (node.domain, node.realIPs)
     }
 
-    /// 热路径零分配反查：输入网络字节序 IPv4；非 198.18.0.0/16 直接返回 nil（不加锁、不分配 String）。
+    /// 热路径零分配反查：输入网络字节序 IPv4；非 198.18.0.0/16 直接返回 nil（不加锁、不分配 String、不调 Date()）。
     @inline(__always)
     static func isFakeIPv4(_ netOrder: UInt32) -> Bool {
         (UInt32(bigEndian: netOrder) >> 16) == 0xC612
@@ -145,7 +227,9 @@ final class FakeIPPool: @unchecked Sendable {
     func lookup(fakeIPv4 netOrder: UInt32) -> (domain: String, realIPs: [String], firstRealU32: UInt32?)? {
         guard Self.isFakeIPv4(netOrder) else { return nil }
         lock.lock(); defer { lock.unlock() }
-        return byFakeIPv4[netOrder]
+        guard let node = byFakeIPv4[netOrder] else { return nil }
+        moveToHeadLocked(node)
+        return (node.domain, node.realIPs, node.firstRealU32)
     }
 
     /// 是否为假 IP 段
@@ -153,45 +237,53 @@ final class FakeIPPool: @unchecked Sendable {
 
     // MARK: - 回收
 
-    /// 清理过期表项。
-    ///
-    /// **只在表接近容量上限时才真正执行**。过期只说明「这个地址可以让位给
-    /// 新域名了」，不说明「现存连接不再需要识别」——应用会缓存 A 记录，
-    /// 长连接能活几十分钟。定时无条件清理会让这些连接的域名查不到，规则
-    /// 随之失效（见 lookup 的注释）。
-    ///
-    /// 池子有 65532 个地址，正常使用远达不到；留 1/8 余量作为触发阈值。
-    func evictExpired() {
-        // 故意不做 TTL 回收：池子是 64768 个地址，正常使用到不了满；
-        // 一旦按 TTL 删除，空闲的 IMAP/WebSocket 长连接会失去反查，
-        // 应用缓存的假 IP 也没有回程还原。池满时 allocate 返回 nil，
-        // 由 DNS 层回 SERVFAIL，而不是牺牲已有连接。
+    /// 保留诊断入口；实际淘汰在池满时按 LRU 即时发生，不按 TTL 误杀空闲长连接。
+    func evictExpired() {}
+
+    private func snapshotEntriesLocked() -> [[String: Any]] {
+        // 按链表顺序（head=最新 → tail=最旧）赋予递增顺序，确保重载后保留精确 LRU 序。
+        var out: [[String: Any]] = []
+        out.reserveCapacity(byFakeIP.count)
+        var node = head
+        var order = Double(byFakeIP.count)
+        while let cur = node {
+            out.append([
+                "domain": cur.domain,
+                "fake": cur.ip,
+                "realIPs": cur.realIPs,
+                "expires": cur.expires.timeIntervalSince1970,
+                "lastUsed": max(cur.lastUsedAt, order),
+                "lruRank": order,
+            ])
+            order -= 1
+            node = cur.next
+        }
+        return out
     }
 
     private func markDirtyLocked() {
         dirty = true
         guard !saveScheduled else { return }
         saveScheduled = true
-        // 每次都写整张表：1 秒防抖在连续浏览时等于每秒重写几 MB。10 秒把
-        // 写放大压下去，代价是最多丢 10 秒的新映射（应用侧 DNS 缓存本来
-        // 也有 TTL，重启后丢少量映射是可接受的）。
         saveQueue.asyncAfter(deadline: .now() + 10) { [weak self] in
             guard let self else { return }
             self.lock.lock()
             self.saveScheduled = false
             guard self.dirty else { self.lock.unlock(); return }
             self.dirty = false
-            let entries: [[String: Any]] = self.byFakeIP.map { fake, value in
-                [
-                    "domain": value.domain,
-                    "fake": fake,
-                    "realIPs": value.realIPs,
-                    "expires": value.expires.timeIntervalSince1970,
-                ]
-            }
+            let entries = self.snapshotEntriesLocked()
             self.lock.unlock()
             self.writeToDisk(entries)
         }
+    }
+
+    /// 同步落盘（供单元测试验证持久化与 LRU 顺序恢复）。
+    func flushToDiskForTesting() {
+        lock.lock()
+        dirty = false
+        let entries = snapshotEntriesLocked()
+        lock.unlock()
+        writeToDisk(entries)
     }
 
     private func writeToDisk(_ entries: [[String: Any]]) {
@@ -211,25 +303,36 @@ final class FakeIPPool: @unchecked Sendable {
               let data = try? Data(contentsOf: fileURL),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let entries = obj["entries"] as? [[String: Any]] else { return }
+        // 兼容旧文件（无 lastUsed / lruRank 时按加载顺序）；按活跃度从旧到新依次插头，最新在 head。
+        let indexed = entries.enumerated().map { idx, e -> (rank: Double, entry: [String: Any]) in
+            let rank = (e["lruRank"] as? Double) ?? (e["lastUsed"] as? Double) ?? Double(idx)
+            return (rank, e)
+        }.sorted { $0.rank < $1.rank }
+
         var loaded = 0
-        for e in entries {
-            // 文件是持久化输入：损坏/手工放大的条目不能把内存撑过池容量。
-            if byFakeIP.count >= Int(Self.capacity) {
-                Diag.log("dns", "fake-ip 文件条目超过池容量 \(Self.capacity)，"
-                         + "只载入前 \(byFakeIP.count) 条")
+        for item in indexed {
+            if byFakeIP.count >= Int(poolCapacity) {
+                Diag.log("dns", "fake-ip 文件条目超过池容量 \(poolCapacity)，只载入前 \(byFakeIP.count) 条")
                 break
             }
+            let e = item.entry
             guard let domain = e["domain"] as? String, !domain.isEmpty,
                   let fake = e["fake"] as? String, fake.hasPrefix(Self.networkPrefix),
+                  let u32 = IPPrefix.parseIP(fake),
                   let realIPs = e["realIPs"] as? [String] else { continue }
             let expires = (e["expires"] as? Double).map(Date.init(timeIntervalSince1970:))
                 ?? Date().addingTimeInterval(ttl)
-            byDomain[domain] = fake
-            byFakeIP[fake] = (domain, realIPs, expires)
-            if let u32 = IPPrefix.parseIP(fake) {
-                let firstRealU32 = realIPs.first.flatMap { IPPrefix.parseIP($0) }
-                byFakeIPv4[u32] = (domain, realIPs, firstRealU32)
-            }
+            let lastUsed = (e["lastUsed"] as? Double) ?? item.rank
+            let firstRealU32 = realIPs.first.flatMap { IPPrefix.parseIP($0) }
+            let node = FakeIPNode(
+                domain: domain, ip: fake, ipU32: u32,
+                realIPs: realIPs, firstRealU32: firstRealU32,
+                expires: expires, lastUsedAt: lastUsed
+            )
+            byDomain[domain] = node
+            byFakeIP[fake] = node
+            byFakeIPv4[u32] = node
+            insertAtHeadLocked(node)
             loaded += 1
         }
         if loaded > 0 {
@@ -241,6 +344,11 @@ final class FakeIPPool: @unchecked Sendable {
     var count: Int {
         lock.lock(); defer { lock.unlock() }
         return byFakeIP.count
+    }
+
+    var evictionCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return evictions
     }
 }
 
@@ -961,7 +1069,9 @@ final class DnsProxy: @unchecked Sendable {
         return ["upstreams": all, "healthy": healthy,
                 "checkedAt": checked, "refreshing": refreshing,
                 "fakeIPCount": pool.count,
-                "fakeIPCapacity": FakeIPPool.capacity,
+                "fakeIPUsed": pool.count,
+                "fakeIPCapacity": pool.poolCapacity,
+                "fakeIPEvictions": pool.evictionCount,
                 "cooling": cooling,
                 "cacheHits": cacheStats.hits,
                 "cacheMisses": cacheStats.misses,

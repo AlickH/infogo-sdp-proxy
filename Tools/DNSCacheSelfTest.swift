@@ -204,6 +204,46 @@ struct DNSCacheSelfTest {
         _ = hitSem.wait(timeout: .now() + 2)
         check(hitOK && upstreamCalls == 1, "subsequent query served from cache without upstream call")
 
+        // 7. P1: FakeIPPool O(1) LRU eviction, active-IP skip, and persistence round-trip
+        let tmpFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fakeip-lru-test-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmpFile) }
+        let smallPool = FakeIPPool(capacity: 4, fileURL: tmpFile)
+        let ip1 = smallPool.allocate(domain: "d1.test")!
+        let ip2 = smallPool.allocate(domain: "d2.test")!
+        let ip3 = smallPool.allocate(domain: "d3.test")!
+        let ip4 = smallPool.allocate(domain: "d4.test")!
+        check(smallPool.count == 4 && smallPool.evictionCount == 0, "FakeIPPool filled to capacity 4")
+        // Touch d1 via fast-path IPv4 lookup so d2 becomes the LRU tail
+        let ip1U32 = IPPrefix.parseIP(ip1)!
+        check(smallPool.lookup(fakeIPv4: ip1U32)?.domain == "d1.test", "touch d1 via lookup(fakeIPv4:)")
+        // Allocate d5 -> should evict d2 and reuse ip2
+        let ip5 = smallPool.allocate(domain: "d5.test")
+        check(ip5 == ip2 && smallPool.evictionCount == 1, "LRU evicted d2 and reused \(ip2)")
+        check(smallPool.lookup(fakeIP: ip1)?.domain == "d1.test", "d1 preserved after touch")
+        check(smallPool.lookup(fakeIP: ip2)?.domain == "d5.test", "ip2 now maps to d5.test")
+
+        // Mark d3 (now oldest) as active -> allocating d6 should skip d3 and evict d4
+        let ip3U32 = IPPrefix.parseIP(ip3)!
+        smallPool.isIPInUse = { $0 == ip3U32 }
+        let ip6 = smallPool.allocate(domain: "d6.test")
+        check(ip6 == ip4 && smallPool.evictionCount == 2, "isIPInUse skipped active d3 and evicted d4")
+        check(smallPool.lookup(fakeIP: ip3)?.domain == "d3.test", "active d3 remained intact")
+
+        // All active -> allocate returns nil (SERVFAIL)
+        smallPool.isIPInUse = { _ in true }
+        check(smallPool.allocate(domain: "d7.test") == nil, "all-active full pool returns nil")
+        smallPool.isIPInUse = nil
+
+        // Persistence round-trip preserves mappings and LRU order
+        smallPool.setRealIPs(domain: "d5.test", ips: ["1.2.3.4"])
+        smallPool.flushToDiskForTesting()
+        let reloaded = FakeIPPool(capacity: 4, fileURL: tmpFile)
+        check(reloaded.count == 4, "reloaded pool has 4 entries")
+        check(reloaded.lookup(fakeIP: ip2)?.domain == "d5.test"
+              && reloaded.lookup(fakeIP: ip2)?.realIPs == ["1.2.3.4"],
+              "reloaded pool preserved mapping and realIPs")
+
         print("ALL DNS CACHE TESTS PASSED")
     }
 }
