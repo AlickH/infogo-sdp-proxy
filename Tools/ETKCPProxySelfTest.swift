@@ -262,12 +262,83 @@ struct ETKCPProxySelfTest {
         rig.destination.stop()
     }
 
+    // MARK: - 用例 4：ET6 RFC 7323 Window Scale
+
+    static func windowScaleNegotiation() {
+        let clientIP = ETIPv4.value("10.144.144.2")!
+        let serverIP = ETIPv4.value("10.144.144.3")!
+
+        // 1. 解析带 MSS + NOP + WScale(7) 的 SYN
+        let synWithWS = ETKCPIPv4TCP.build(
+            src: clientIP, dst: serverIP, srcPort: 50001, dstPort: 8080,
+            seq: 1000, ack: 0, flags: ETKCPTCPFlags.syn, window: 65535,
+            payload: Data(), mss: 1460, windowScale: 7
+        )
+        let parsedSyn = ETKCPIPv4TCP.parse(synWithWS)
+        check("ET6 解析 MSS+NOP+WScale(7) SYN",
+              parsedSyn?.segment.windowScale == 7 && synWithWS.count == 48)
+
+        // 2. 构造 SYN-ACK 带 mss: 1200, windowScale: 6 -> TCP 头 28 字节、校验和合法、往返一致
+        let synAck = ETKCPIPv4TCP.build(
+            src: serverIP, dst: clientIP, srcPort: 8080, dstPort: 50001,
+            seq: 2000, ack: 1001, flags: ETKCPTCPFlags.syn | ETKCPTCPFlags.ack,
+            window: 65535, payload: Data(), mss: 1200, windowScale: 6
+        )
+        let tcpDataOffset = Int(synAck[20 + 12] >> 4) * 4
+        let parsedSynAck = ETKCPIPv4TCP.parse(synAck)
+        check("ET6 SYN-ACK 带 MSS+WScale(6) 头长 28B 且往返一致",
+              tcpDataOffset == 28 && parsedSynAck?.segment.windowScale == 6)
+
+        // 3. 客户端不带 WScale 时，ETKCPProxyFlow 发出的 SYN-ACK 不携带 WScale
+        let keyNoWS = ETKCPProxyFlow.Key(srcIP: clientIP, srcPort: 50002, dstIP: serverIP, dstPort: 8080)
+        var capturedNoWS: Data?
+        let flowNoWS = ETKCPProxyFlow(
+            key: keyNoWS, clientSequence: 100, clientWindow: 4096,
+            clientWindowScale: nil, connData: Data(), log: { _ in }
+        )
+        flowNoWS.emit = { capturedNoWS = $0 }
+        flowNoWS.handle(ETKCPIPv4TCP.Segment(
+            srcPort: 50002, dstPort: 8080, seq: 100, ack: 0,
+            flags: ETKCPTCPFlags.syn, window: 4096, payload: Data(), windowScale: nil
+        ))
+        let parsedNoWS = capturedNoWS.flatMap { ETKCPIPv4TCP.parse($0) }
+        check("ET6 客户端无 WScale 时 SYN-ACK 不带 WScale",
+              parsedNoWS != nil && parsedNoWS?.segment.windowScale == nil)
+        flowNoWS.close()
+
+        // 4. 客户端带 WScale(7) 时，SYN 本身不缩放，后续 ACK 按 shift=7 缩放突破 65535
+        let keyWS = ETKCPProxyFlow.Key(srcIP: clientIP, srcPort: 50003, dstIP: serverIP, dstPort: 8080)
+        var capturedWS: Data?
+        let flowWS = ETKCPProxyFlow(
+            key: keyWS, clientSequence: 500, clientWindow: 4096,
+            clientWindowScale: 7, connData: Data(), log: { _ in }
+        )
+        flowWS.emit = { capturedWS = $0 }
+        check("ET6 SYN 初始 appWindow 不缩放", flowWS.effectiveAppWindow == 4096)
+        flowWS.handle(ETKCPIPv4TCP.Segment(
+            srcPort: 50003, dstPort: 8080, seq: 500, ack: 0,
+            flags: ETKCPTCPFlags.syn, window: 4096, payload: Data(), windowScale: 7
+        ))
+        let parsedWSSynAck = capturedWS.flatMap { ETKCPIPv4TCP.parse($0) }
+        check("ET6 客户端带 WScale 时 SYN-ACK 回传 WScale(6)",
+              parsedWSSynAck?.segment.windowScale == 6)
+        // 非 SYN ACK：window=4096, shift=7 -> 524288 (> 65535)
+        flowWS.handle(ETKCPIPv4TCP.Segment(
+            srcPort: 50003, dstPort: 8080, seq: 501, ack: (parsedWSSynAck?.segment.seq ?? 0) &+ 1,
+            flags: ETKCPTCPFlags.ack, window: 4096, payload: Data(), windowScale: nil
+        ))
+        check("ET6 非 SYN ACK 窗口缩放突破 65535（4096<<7 == 524288）",
+              flowWS.effectiveAppWindow == 524_288)
+        flowWS.close()
+    }
+
     static func main() {
         setvbuf(stdout, nil, _IONBF, 0)
         print("=== KCP 代理自检 ===")
         endpointHandshake()
         proxyRoundTrip()
         fallbackWhenPeerLacksKCP()
+        windowScaleNegotiation()
         print("通过 \(passed) 项，失败 \(failed) 项")
         exit(failed == 0 ? 0 : 1)
     }

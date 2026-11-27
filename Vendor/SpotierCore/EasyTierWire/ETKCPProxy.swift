@@ -72,6 +72,8 @@ enum ETKCPIPv4TCP {
         var flags: UInt8
         var window: UInt16
         var payload: Data
+        /// RFC 7323 TCP Window Scale shift count (0...14)，仅在 SYN 段存在该选项时非 nil。
+        var windowScale: UInt8? = nil
     }
 
     static func u32(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
@@ -111,14 +113,33 @@ enum ETKCPIPv4TCP {
         guard bytes.count >= tcpStart + 20 else { return nil }
         let dataOffset = Int(bytes[tcpStart + 12] >> 4) * 4
         guard dataOffset >= 20, tcpStart + dataOffset <= totalLength else { return nil }
+        let flags = bytes[tcpStart + 13]
+        var windowScale: UInt8? = nil
+        if (flags & ETKCPTCPFlags.syn) != 0 && dataOffset > 20 {
+            var i = tcpStart + 20
+            let optEnd = tcpStart + dataOffset
+            while i < optEnd {
+                let kind = bytes[i]
+                if kind == 0 { break } // EOL
+                if kind == 1 { i += 1; continue } // NOP
+                guard i + 1 < optEnd else { break }
+                let len = Int(bytes[i + 1])
+                guard len >= 2, i + len <= optEnd else { break }
+                if kind == 3 && len == 3 {
+                    windowScale = min(bytes[i + 2], 14)
+                }
+                i += len
+            }
+        }
         let segment = Segment(
             srcPort: u16(bytes, tcpStart),
             dstPort: u16(bytes, tcpStart + 2),
             seq: u32(bytes, tcpStart + 4),
             ack: u32(bytes, tcpStart + 8),
-            flags: bytes[tcpStart + 13],
+            flags: flags,
             window: u16(bytes, tcpStart + 14),
-            payload: Data(bytes[(tcpStart + dataOffset)..<totalLength])
+            payload: Data(bytes[(tcpStart + dataOffset)..<totalLength]),
+            windowScale: windowScale
         )
         return (src, dst, segment)
     }
@@ -139,7 +160,7 @@ enum ETKCPIPv4TCP {
         return UInt16(~sum & 0xFFFF)
     }
 
-    /// 构造 IPv4+TCP 包；`mss` 非 nil 时在 SYN 段里带 MSS 选项。
+    /// 构造 IPv4+TCP 包；`mss` / `windowScale` 非 nil 时在 SYN/SYN-ACK 段中写入对应选项。
     static func build(
         src: UInt32,
         dst: UInt32,
@@ -150,9 +171,20 @@ enum ETKCPIPv4TCP {
         flags: UInt8,
         window: UInt16,
         payload: Data,
-        mss: UInt16? = nil
+        mss: UInt16? = nil,
+        windowScale: UInt8? = nil
     ) -> Data {
-        let tcpHeaderLength = mss == nil ? 20 : 24
+        var options: [UInt8] = []
+        if let mss {
+            options.append(contentsOf: [0x02, 0x04, UInt8((mss >> 8) & 0xFF), UInt8(mss & 0xFF)])
+        }
+        if let windowScale {
+            options.append(contentsOf: [0x01, 0x03, 0x03, min(windowScale, 14)])
+        }
+        while options.count % 4 != 0 {
+            options.append(0x00)
+        }
+        let tcpHeaderLength = 20 + options.count
         let tcpLength = tcpHeaderLength + payload.count
         let totalLength = 20 + tcpLength
 
@@ -177,10 +209,8 @@ enum ETKCPIPv4TCP {
         bytes[base + 12] = UInt8(tcpHeaderLength / 4) << 4
         bytes[base + 13] = flags
         put16(window, into: &bytes, at: base + 14)
-        if let mss {
-            bytes[base + 20] = 2
-            bytes[base + 21] = 4
-            put16(mss, into: &bytes, at: base + 22)
+        if !options.isEmpty {
+            bytes.replaceSubrange((base + 20)..<(base + tcpHeaderLength), with: options)
         }
         if !payload.isEmpty {
             bytes.replaceSubrange((base + tcpHeaderLength)..<totalLength, with: payload)
@@ -374,13 +404,18 @@ final class ETKCPProxyFlow: @unchecked Sendable {
     private let lock = NSCondition()
     private let mss: UInt16
     private let serverISN: UInt32
+    /// RFC 7323 对端窗口缩放位移（客户端 SYN 未携带 WScale 时为 0）。
+    private let peerWindowScale: UInt8
+    /// RFC 7323 本端接收窗口缩放位移（客户端支持 WScale 时为 6，对应 1 MiB 接收缓冲）。
+    private let localWindowScale: UInt8
+    private let localReceiveWindow: Int
 
     private var state: State = .connecting
     private var conn: ETKCPConnection?
     private var sendUna: UInt32
     private var sendNxt: UInt32
     private var rcvNxt: UInt32
-    private var appWindow: UInt16
+    private var appWindow: UInt32
     private var outQueue: [OutSegment] = []
     private var inbound: [Data] = []
     private var inboundBytes = 0
@@ -405,14 +440,18 @@ final class ETKCPProxyFlow: @unchecked Sendable {
     var onClosed: ((Key) -> Void)?
     var log: (String) -> Void
 
-    /// 接收窗口：没有窗口缩放，16 位上限 64KB。
+    /// 未协商窗口缩放时的 16 位接收窗口上限（64 KiB）。
     static let receiveWindow: UInt16 = 65535
+    /// 协商窗口缩放后的本端接收窗口上限（1 MiB，配合 shift=6）。
+    static let scaledReceiveWindow: Int = 1 * 1024 * 1024
+    static let defaultLocalWindowScale: UInt8 = 6
     static let mssValue: UInt16 = 1200
 
     init(
         key: Key,
         clientSequence: UInt32,
         clientWindow: UInt16,
+        clientWindowScale: UInt8? = nil,
         connData: Data,
         log: @escaping (String) -> Void
     ) {
@@ -421,11 +460,27 @@ final class ETKCPProxyFlow: @unchecked Sendable {
         self.log = log
         self.mss = Self.mssValue
         self.serverISN = UInt32.random(in: 1...UInt32.max)
+        if let clientWindowScale {
+            self.peerWindowScale = min(clientWindowScale, 14)
+            self.localWindowScale = Self.defaultLocalWindowScale
+            self.localReceiveWindow = Self.scaledReceiveWindow
+        } else {
+            self.peerWindowScale = 0
+            self.localWindowScale = 0
+            self.localReceiveWindow = Int(Self.receiveWindow)
+        }
         // SYN 消耗一个序号：SYN-ACK 的 seq=serverISN，之后数据从 serverISN+1 开始。
         self.sendUna = serverISN
         self.sendNxt = serverISN &+ 1
         self.rcvNxt = clientSequence &+ 1
-        self.appWindow = clientWindow == 0 ? Self.receiveWindow : clientWindow
+        // RFC 7323 §2.2：SYN 段本身的 window 字段绝不左移缩放。
+        self.appWindow = UInt32(clientWindow == 0 ? Self.receiveWindow : clientWindow)
+    }
+
+    var effectiveAppWindow: UInt32 {
+        lock.lock()
+        defer { lock.unlock() }
+        return appWindow
     }
 
     var isFinished: Bool {
@@ -515,7 +570,12 @@ final class ETKCPProxyFlow: @unchecked Sendable {
         }
         if segment.flags & ETKCPTCPFlags.ack != 0 {
             acknowledge(segment.ack)
-            appWindow = segment.window
+            // RFC 7323 §2.2：仅非 SYN 段的 window 才应用缩放位移。
+            if (segment.flags & ETKCPTCPFlags.syn) == 0 {
+                appWindow = UInt32(segment.window) << UInt32(peerWindowScale)
+            } else {
+                appWindow = UInt32(segment.window)
+            }
         }
         if segment.flags & ETKCPTCPFlags.syn != 0 {
             if state == .connecting {
@@ -565,6 +625,7 @@ final class ETKCPProxyFlow: @unchecked Sendable {
 
     private func emitSynAck() {
         let ack = rcvNxt
+        // RFC 7323 §2.2：SYN-ACK 本身的 window 字段不缩放；仅客户端支持 WScale 时回传 WScale 选项。
         let packet = ETKCPIPv4TCP.build(
             src: key.dstIP,
             dst: key.srcIP,
@@ -573,9 +634,10 @@ final class ETKCPProxyFlow: @unchecked Sendable {
             seq: serverISN,
             ack: ack,
             flags: ETKCPTCPFlags.syn | ETKCPTCPFlags.ack,
-            window: Self.receiveWindow,
+            window: UInt16(min(localReceiveWindow, 65535)),
             payload: Data(),
-            mss: mss
+            mss: mss,
+            windowScale: localWindowScale > 0 ? localWindowScale : nil
         )
         emit?(packet)
     }
@@ -603,8 +665,9 @@ final class ETKCPProxyFlow: @unchecked Sendable {
     }
 
     private func availableWindowLocked() -> UInt16 {
-        let used = min(max(inboundBytes, 0), Int(Self.receiveWindow))
-        return UInt16(Int(Self.receiveWindow) - used)
+        let used = min(max(inboundBytes, 0), localReceiveWindow)
+        let free = max(0, localReceiveWindow - used)
+        return UInt16(min(free >> Int(localWindowScale), 65535))
     }
 
     private func acknowledge(_ ack: UInt32) {
@@ -954,6 +1017,7 @@ final class ETKCPProxySource: @unchecked Sendable {
             key: key,
             clientSequence: parsed.segment.seq,
             clientWindow: parsed.segment.window,
+            clientWindowScale: parsed.segment.windowScale,
             connData: connData,
             log: { [weak self] message in self?.log(message) }
         )
