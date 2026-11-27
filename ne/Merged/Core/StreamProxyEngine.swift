@@ -48,6 +48,8 @@ final class StreamProxyEngine: TunnelEngine {
     var activeConnections = 0
     /// 因并发上限被拒绝的连接数（自进程启动起累计，metric 用）。
     var rejectedConnections = 0
+    /// 因并发上限驱逐最空闲代理连接的次数（metric 用）。
+    var evictedTcpConnections = 0
     /// 超限日志限频：连接风暴时不能每条拒绝都写一次盘。
     var lastOverloadLog = Date.distantPast
 
@@ -61,7 +63,11 @@ final class StreamProxyEngine: TunnelEngine {
     ///
     /// 256 与 `LocalProxyServer` 的入口上限一致。超限时关闭内部 SOCKS 连接，
     /// hev 会把应用侧连接重置——客户端立刻失败，不会排队等到超时。
+    #if os(macOS)
+    static let maxConcurrentStreams = 1024
+    #else
     static let maxConcurrentStreams = 256
+    #endif
 
     /// 同时活跃的 UDP 5-tuple 会话上限。
     ///
@@ -70,7 +76,11 @@ final class StreamProxyEngine: TunnelEngine {
     /// 贵得多。不设限时一个 UDP 扫描/视频客户端就能把 fd 和内存吃光。
     /// 只拦**新流**，已有流不受影响；被拦的包回 ICMP unreachable，让发送方
     /// 立刻失败而不是等自己的超时。
+    #if os(macOS)
+    static let maxUDPFlows = 1024
+    #else
     static let maxUDPFlows = 256
+    #endif
     /// 异步建流中的 UDP 会话表（受 `udpLock` 保护，key 与 `udpFlows` 相同）。
     var pendingUDP: [String: PendingUDPFlow] = [:]
     var droppedPendingUDPPackets = 0

@@ -122,6 +122,7 @@ extension StreamProxyEngine {
         lock.lock()
         let tcp = activeConnections
         let rejected = rejectedConnections
+        let evicted = evictedTcpConnections
         lock.unlock()
         udpLock.lock()
         let udp = udpFlows.count
@@ -132,6 +133,7 @@ extension StreamProxyEngine {
         return ["activeTcpConnections": tcp,
                 "maxTcpConnections": Self.maxConcurrentStreams,
                 "rejectedTcpConnections": rejected,
+                "evictedTcpConnections": evicted,
                 "activeUDPFlows": udp,
                 "pendingUDPFlows": pendingUDPCount,
                 "droppedPendingUDPPackets": droppedPending,
@@ -149,6 +151,17 @@ extension StreamProxyEngine {
         lock.lock()
         if activeConnections < Self.maxConcurrentStreams {
             activeConnections += 1
+            lock.unlock()
+            return true
+        }
+        lock.unlock()
+
+        // 在锁外尝试驱逐最空闲的代理连接（避免与 NativeRelay.poolLock 死锁）。
+        let evicted = NativeRelay.evictMostIdle(minIdleSeconds: 10)
+        lock.lock()
+        if evicted || activeConnections < Self.maxConcurrentStreams {
+            activeConnections += 1
+            if evicted { evictedTcpConnections += 1 }
             lock.unlock()
             return true
         }
@@ -187,7 +200,7 @@ extension StreamProxyEngine {
                     bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
-            guard rc == 0, listen(fd, 64) == 0 else { close(fd); return }
+            guard rc == 0, listen(fd, SOMAXCONN) == 0 else { close(fd); return }
 
             DiagLog("SOCKS 监听 \(port)")
             while running {
@@ -215,9 +228,25 @@ extension StreamProxyEngine {
 
     func handleSocks(_ client: Int32) {
         let requestStart = Date()
+        final class OnceFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            func testAndSet() -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                if done { return false }
+                done = true
+                return true
+            }
+        }
+        let slotOnce = OnceFlag()
+        nonisolated(unsafe) weak var weakEngine = self
+        let releaseSlot: @Sendable () -> Void = {
+            if slotOnce.testAndSet() { weakEngine?.releaseStream() }
+        }
+        var handedOff = false
         defer {
             close(client)
-            releaseStream()
+            if !handedOff { releaseSlot() }
         }
 
         /// 握手阶段的总预算。没有它，一个本地进程开满上限个连接、每次只发
@@ -409,6 +438,7 @@ extension StreamProxyEngine {
                 policy: Self.directPolicy, kind: "direct")
             // MITM 判定阶段可能已经回过 SOCKS 成功；闭包里只能捕获 let。
             let alreadySent = socksSuccessSent
+            handedOff = true
             DirectEgress.dial(host: directHost, port: port, queue: connQueue,
                               net: directNetOptions) { result in
                 switch result {
@@ -419,13 +449,14 @@ extension StreamProxyEngine {
                         _ = send(relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
                     }
                     let relay = NativeRelay(fd: relayFD, stream: stream,
-                                            queue: connQueue)
+                                            queue: connQueue, isProxy: false)
                     // **连接真正结束时**才补流量并标记完成。之前在这里就
                     // finish，等于每条连接刚建立就算「已完成」、流量永远 0，
                     // 界面上看不出连接是否真在传数据。
                     relay.onFinish = { down, up in
                         RequestLog.shared.finish(reqID, bytesIn: down,
                                                  bytesOut: up, error: nil)
+                        releaseSlot()
                     }
                     relay.onTraffic = { down, up in
                         RequestLog.shared.updateTraffic(reqID, bytesIn: down,
@@ -439,6 +470,7 @@ extension StreamProxyEngine {
                     log("直连失败 \(directHost):\(port) \(e.localizedDescription)")
                     _ = send(relayFD, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
                     close(relayFD)
+                    releaseSlot()
                 }
             }
             return
@@ -530,13 +562,15 @@ extension StreamProxyEngine {
                 let initialBytes: Data
                 let engineName: String
                 let failover: (@Sendable (String, String?, UInt32?, Set<String>) -> String?)?
+                let releaseSlot: @Sendable () -> Void
 
                 init(reqID: UUID, requestStart: Date, relayFD: Int32,
                      connQueue: DispatchQueue, target: String, dialHost: String, port: UInt16,
                      domainHint: String?, realIPU32: UInt32?, targetASN: UInt64?,
                      groupName: String?, canFailover: Bool, alreadyReplied: Bool,
                      initialBytes: Data, engineName: String,
-                     failover: (@Sendable (String, String?, UInt32?, Set<String>) -> String?)?) {
+                     failover: (@Sendable (String, String?, UInt32?, Set<String>) -> String?)?,
+                     releaseSlot: @escaping @Sendable () -> Void) {
                     self.reqID = reqID
                     self.requestStart = requestStart
                     self.relayFD = relayFD
@@ -553,6 +587,7 @@ extension StreamProxyEngine {
                     self.initialBytes = initialBytes
                     self.engineName = engineName
                     self.failover = failover
+                    self.releaseSlot = releaseSlot
                 }
 
                 private func cancelSlowTimer() {
@@ -636,11 +671,15 @@ extension StreamProxyEngine {
                                 _ = send(self.relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
                             }
                             let relay = NativeRelay(fd: self.relayFD, stream: stream,
-                                                    queue: self.connQueue)
+                                                    queue: self.connQueue,
+                                                    isProxy: true,
+                                                    groupName: self.groupName,
+                                                    policyName: policyName)
                             let target = self.target
                             let port = self.port
                             let reqID = self.reqID
                             let targetASN = self.targetASN
+                            let releaseSlot = self.releaseSlot
                             relay.onFirstByte = {
                                 let ms = Int(Date().timeIntervalSince(attemptStart) * 1000)
                                 RequestLog.shared.markFirstByte(reqID, milliseconds: ms)
@@ -655,6 +694,7 @@ extension StreamProxyEngine {
                                     policyName, bytesIn: down, bytesOut: up,
                                     durationSec: Date().timeIntervalSince(attemptStart),
                                     host: target, asn: targetASN)
+                                releaseSlot()
                             }
                             relay.onTraffic = { down, up in
                                 RequestLog.shared.updateTraffic(reqID, bytesIn: down,
@@ -705,6 +745,7 @@ extension StreamProxyEngine {
                                         _ = send(self.relayFD, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
                                     }
                                     close(self.relayFD)
+                                    self.releaseSlot()
                                 }
                             case .giveUp:
                                 RequestLog.shared.finish(self.reqID, bytesIn: 0, bytesOut: 0,
@@ -714,6 +755,7 @@ extension StreamProxyEngine {
                                     _ = send(self.relayFD, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
                                 }
                                 close(self.relayFD)
+                                self.releaseSlot()
                             case .waitOthers, .ignore:
                                 break
                             }
@@ -722,13 +764,15 @@ extension StreamProxyEngine {
                 }
             }
 
+            handedOff = true
             let coordinator = SmartDialCoordinator(
                 reqID: reqID, requestStart: requestStart, relayFD: relayFD,
                 connQueue: connQueue, target: target, dialHost: dialHost, port: port,
                 domainHint: h?.domain, realIPU32: realIPU32, targetASN: targetASN,
                 groupName: groupName, canFailover: canFailover,
                 alreadyReplied: alreadyReplied, initialBytes: initialBytes,
-                engineName: engineName, failover: failoverFn)
+                engineName: engineName, failover: failoverFn,
+                releaseSlot: releaseSlot)
             coordinator.launch(policyName: initialPolicy, dialer: native, isPrimary: true)
             return
     }

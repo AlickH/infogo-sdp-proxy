@@ -39,6 +39,12 @@ final class NativeRelay: @unchecked Sendable {
 
     private var receivePaused = false
     private var closed = false
+    let isProxy: Bool
+    let groupName: String?
+    let policyName: String?
+    private let activityLock = NSLock()
+    private var lastActivityNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    private var markedEvicted = false
 
     /// 累计字节数：`down` 是上游 → 本地，`up` 是本地 → 上游。
     ///
@@ -67,10 +73,33 @@ final class NativeRelay: @unchecked Sendable {
 
     private var readBuf = [UInt8](repeating: 0, count: NativeRelay.chunk)
 
-    init(fd: Int32, stream: ProxyStream, queue: DispatchQueue) {
+    init(fd: Int32, stream: ProxyStream, queue: DispatchQueue,
+         isProxy: Bool = true, groupName: String? = nil, policyName: String? = nil) {
         self.fd = fd
         self.stream = stream
         self.queue = queue
+        self.isProxy = isProxy
+        self.groupName = groupName
+        self.policyName = policyName
+    }
+
+    var idleSeconds: TimeInterval {
+        let now = DispatchTime.now().uptimeNanoseconds
+        activityLock.lock()
+        let elapsed = now >= lastActivityNs ? (now - lastActivityNs) : 0
+        activityLock.unlock()
+        return Double(elapsed) / 1_000_000_000.0
+    }
+
+    private func touchActivity() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        activityLock.lock()
+        lastActivityNs = now
+        activityLock.unlock()
+    }
+
+    func cancel() {
+        queue.async { [weak self] in self?.close() }
     }
 
     func start() {
@@ -105,6 +134,7 @@ final class NativeRelay: @unchecked Sendable {
             while toConnAvailable < Self.highWatermark {
                 let n = readBuf.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
                 if n > 0 {
+                    touchActivity()
                     bytesUp &+= UInt64(n)
                     reportTraffic()
                     if toConnAvailable == 0 && inFlightBytes < Self.maxInFlight {
@@ -209,6 +239,7 @@ final class NativeRelay: @unchecked Sendable {
                     return
                 }
                 if let data, !data.isEmpty {
+                    self.touchActivity()
                     self.bytesDown &+= UInt64(data.count)
                     if !self.firstByteReported {
                         self.firstByteReported = true
@@ -341,6 +372,66 @@ final class NativeRelay: @unchecked Sendable {
         activeLock.lock()
         active.removeValue(forKey: ObjectIdentifier(relay))
         activeLock.unlock()
+    }
+
+    /// 驱逐空闲时间最长且达到 `minIdleSeconds` 的活跃中继（异步投递 cancel 到其队列）。
+    static func evictMostIdle(minIdleSeconds: TimeInterval = 10) -> Bool {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let minIdleNs = UInt64(max(0, minIdleSeconds) * 1_000_000_000.0)
+        var candidate: NativeRelay?
+        var maxIdle: UInt64 = 0
+        activeLock.lock()
+        for relay in active.values {
+            relay.activityLock.lock()
+            let evicted = relay.markedEvicted
+            let last = relay.lastActivityNs
+            relay.activityLock.unlock()
+            if evicted { continue }
+            let idle = now >= last ? (now - last) : 0
+            if idle >= minIdleNs && idle >= maxIdle {
+                maxIdle = idle
+                candidate = relay
+            }
+        }
+        if let victim = candidate {
+            victim.activityLock.lock()
+            if victim.markedEvicted {
+                victim.activityLock.unlock()
+                candidate = nil
+            } else {
+                victim.markedEvicted = true
+                victim.activityLock.unlock()
+            }
+        }
+        activeLock.unlock()
+        guard let victim = candidate else { return false }
+        victim.cancel()
+        return true
+    }
+
+    /// 取消全部走代理的活跃中继（网络切换 / 唤醒复位用）。
+    @discardableResult
+    static func cancelAllProxyRelays() -> Int {
+        activeLock.lock()
+        let victims = active.values.filter { $0.isProxy }
+        activeLock.unlock()
+        for relay in victims { relay.cancel() }
+        return victims.count
+    }
+
+    /// 取消属于指定策略组的活跃中继（策略切换断开旧连接用）。
+    @discardableResult
+    static func cancelRelays(inGroups groups: Set<String>) -> Int {
+        guard !groups.isEmpty else { return 0 }
+        let lower = Set(groups.map { $0.lowercased() })
+        activeLock.lock()
+        let victims = active.values.filter {
+            guard let g = $0.groupName?.lowercased() else { return false }
+            return lower.contains(g)
+        }
+        activeLock.unlock()
+        for relay in victims { relay.cancel() }
+        return victims.count
     }
 
     /// 两个方向都已收尾且缓冲清空才真正拆除。

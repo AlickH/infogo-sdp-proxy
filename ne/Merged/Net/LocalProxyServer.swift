@@ -119,7 +119,11 @@ final class LocalProxyServer: @unchecked Sendable {
     let lock = NSLock()
     let connQueue = DispatchQueue(label: "com.alick.sdp.proxy.connections")
     var activeConnections = 0
+    #if os(macOS)
+    static let maxConnections = 1024
+    #else
     static let maxConnections = 256
+    #endif
     static let headerTimeout: TimeInterval = 10
 
     /// 规则引擎与 UA 规则由 `MergedProvider` 注入：它们在启动隧道时才有，
@@ -368,10 +372,11 @@ final class LocalProxyServer: @unchecked Sendable {
                         conn.cancel(); return
                     }
                     let ua = Self.userAgent(from: lines)
-                    let upstream = try await openUpstream(host: req.host, port: req.port,
-                                                          userAgent: ua,
-                                                          inType: "HTTP",
-                                                          inPort: inbound.httpPort)
+                    let meta = try await openUpstreamWithMeta(host: req.host, port: req.port,
+                                                              userAgent: ua,
+                                                              inType: "HTTP",
+                                                              inPort: inbound.httpPort)
+                    let upstream = meta.stream
                     let head = Self.rewriteHTTPHead(lines: lines, path: req.path,
                                                     authority: req.authority)
                     guard !head.isEmpty else {
@@ -383,7 +388,10 @@ final class LocalProxyServer: @unchecked Sendable {
                         try await upstream.send(earlyBody)
                     }
                     Diag.log("proxy", "[HTTP] \(method) \(req.authority)\(req.path) UA=\(ua ?? "-")")
-                    await relayStreams(client, upstream)
+                    await relayStreams(client, upstream,
+                                       isProxy: meta.isProxy,
+                                       groupName: meta.group,
+                                       policyName: meta.policy)
                     return
                 }
 
@@ -455,14 +463,18 @@ final class LocalProxyServer: @unchecked Sendable {
                     return
                 }
 
-                let upstream = try await openUpstream(host: host, port: port, userAgent: ua,
-                                                      inType: "HTTP",
-                                                      inPort: inbound.httpPort)
+                let meta = try await openUpstreamWithMeta(host: host, port: port, userAgent: ua,
+                                                          inType: "HTTP",
+                                                          inPort: inbound.httpPort)
+                let upstream = meta.stream
                 try await client.send(Self.http200Established)
                 if !earlyBody.isEmpty {
                     try await upstream.send(earlyBody)
                 }
-                await relayStreams(client, upstream)
+                await relayStreams(client, upstream,
+                                   isProxy: meta.isProxy,
+                                   groupName: meta.group,
+                                   policyName: meta.policy)
             } catch {
                 let rejected = (error as? LocalProxyError) == .rejected
                 let needsTunnel = (error as? LocalProxyError) == .needsTunnel
@@ -486,14 +498,15 @@ enum LocalProxyError: Error {
 
 /// 握手完成后的统一数据面转发：优先解包成原生 `ProxyStream` 走回调驱动的
 /// `ProxyStreamRelay`（零每块 Task/Continuation 分配），其他流类型回退到 `relay`。
-func relayStreams(_ client: ByteStream, _ upstream: ByteStream) async {
+func relayStreams(_ client: ByteStream, _ upstream: ByteStream,
+                  isProxy: Bool = false, groupName: String? = nil, policyName: String? = nil) async {
     func unwrap(_ s: ByteStream) -> ProxyStream? {
         if let bridge = s as? ProxyStreamBridge { return bridge.rawStream }
         if let sock = s as? SocketStream { return NWConnectionStream(sock.conn) }
         return nil
     }
     if let a = unwrap(client), let b = unwrap(upstream) {
-        await ProxyStreamRelay.run(a, b)
+        await ProxyStreamRelay.run(a, b, isProxy: isProxy, groupName: groupName, policyName: policyName)
     } else {
         await relay(client, upstream)
     }

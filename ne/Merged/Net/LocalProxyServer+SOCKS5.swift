@@ -133,15 +133,19 @@ extension LocalProxyServer {
                 }
                 let pb = try await readExactly(client, 2)
                 let port = UInt16(pb[0]) << 8 | UInt16(pb[1])
-                let upstream = try await openUpstream(
+                let meta = try await openUpstreamWithMeta(
                     host: host, port: port,
                     inType: "SOCKS5",
                     inPort: settingsSnapshot().socksPort)
+                let upstream = meta.stream
                 try await client.send(Data([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
                 // 握手完成，后面的 relay 不再受 10 秒头超时约束。
                 timeout.cancel()
                 Diag.log("proxy", "[SOCKS5] \(host):\(port)")
-                await relayStreams(client, upstream)
+                await relayStreams(client, upstream,
+                                   isProxy: meta.isProxy,
+                                   groupName: meta.group,
+                                   policyName: meta.policy)
             } catch {
                 let rejected = (error as? LocalProxyError) == .rejected
                 let needsTunnel = (error as? LocalProxyError) == .needsTunnel

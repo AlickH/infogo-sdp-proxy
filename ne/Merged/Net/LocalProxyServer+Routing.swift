@@ -371,18 +371,29 @@ extension LocalProxyServer {
         }
     }
 
+    func openUpstreamWithMeta(host: String, port: UInt16,
+                              userAgent: String? = nil,
+                              inType: String? = nil,
+                              inPort: UInt16? = nil) async throws -> (stream: ByteStream, isProxy: Bool, group: String?, policy: String?) {
+        switch try await plan(host: host, port: port, userAgent: userAgent,
+                              inType: inType, inPort: inPort) {
+        case .direct:
+            return (try await direct(host: host, port: port), false, nil, nil)
+        case .stream(let policy, let group, let ip):
+            return (try await dialStream(policy: policy, host: host, port: port,
+                                         group: group, realIP: ip),
+                    true, group, policy)
+        }
+    }
+
     func openUpstream(host: String, port: UInt16,
                               userAgent: String? = nil,
                               inType: String? = nil,
                               inPort: UInt16? = nil) async throws -> ByteStream {
-        switch try await plan(host: host, port: port, userAgent: userAgent,
-                              inType: inType, inPort: inPort) {
-        case .direct:
-            return try await direct(host: host, port: port)
-        case .stream(let policy, let group, let ip):
-            return try await dialStream(policy: policy, host: host, port: port,
-                                        group: group, realIP: ip)
-        }
+        try await openUpstreamWithMeta(host: host, port: port,
+                                       userAgent: userAgent,
+                                       inType: inType,
+                                       inPort: inPort).stream
     }
 
     /// 与 `openUpstream` 同一判定，但直接返回 `ProxyStream`。

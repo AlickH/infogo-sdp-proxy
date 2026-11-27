@@ -31,20 +31,31 @@ final class ProxyStreamRelay: @unchecked Sendable {
     private let queue: DispatchQueue
     private var closed = false
     private var onComplete: (@Sendable () -> Void)?
+    let isProxy: Bool
+    let groupName: String?
+    let policyName: String?
+
+    nonisolated(unsafe) private static var active: [ObjectIdentifier: ProxyStreamRelay] = [:]
+    private static let activeLock = NSLock()
 
     init(_ a: ProxyStream, _ b: ProxyStream,
+         isProxy: Bool = true, groupName: String? = nil, policyName: String? = nil,
          queue: DispatchQueue = DispatchQueue(label: "com.alick.flame.stream.relay",
                                               qos: .userInitiated)) {
         self.a = a
         self.b = b
         self.ab = Direction(from: a, to: b)
         self.ba = Direction(from: b, to: a)
+        self.isProxy = isProxy
+        self.groupName = groupName
+        self.policyName = policyName
         self.queue = queue
     }
 
     /// 异步等待双向转发结束（两端正常半关闭或任一端出错）。
-    static func run(_ a: ProxyStream, _ b: ProxyStream) async {
-        let relay = ProxyStreamRelay(a, b)
+    static func run(_ a: ProxyStream, _ b: ProxyStream,
+                    isProxy: Bool = true, groupName: String? = nil, policyName: String? = nil) async {
+        let relay = ProxyStreamRelay(a, b, isProxy: isProxy, groupName: groupName, policyName: policyName)
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             let once = OnceFlag()
             relay.start {
@@ -55,7 +66,37 @@ final class ProxyStreamRelay: @unchecked Sendable {
         }
     }
 
+    func cancel() {
+        queue.async { [weak self] in self?.close() }
+    }
+
+    @discardableResult
+    static func cancelAllProxyRelays() -> Int {
+        activeLock.lock()
+        let victims = active.values.filter { $0.isProxy }
+        activeLock.unlock()
+        for r in victims { r.cancel() }
+        return victims.count
+    }
+
+    @discardableResult
+    static func cancelRelays(inGroups groups: Set<String>) -> Int {
+        guard !groups.isEmpty else { return 0 }
+        let lower = Set(groups.map { $0.lowercased() })
+        activeLock.lock()
+        let victims = active.values.filter {
+            guard let g = $0.groupName?.lowercased() else { return false }
+            return lower.contains(g)
+        }
+        activeLock.unlock()
+        for r in victims { r.cancel() }
+        return victims.count
+    }
+
     func start(onComplete: @escaping @Sendable () -> Void) {
+        Self.activeLock.lock()
+        Self.active[ObjectIdentifier(self)] = self
+        Self.activeLock.unlock()
         queue.async { [self] in
             self.onComplete = onComplete
             self.a.onFailure = { [weak self] _ in
@@ -124,6 +165,9 @@ final class ProxyStreamRelay: @unchecked Sendable {
         if ab.sendFinished && ba.sendFinished {
             // 两端均已收到 EOF 且在途数据全部送出：立刻结束 await，给最后一个 FIN 50ms 排空窗口再 cancel。
             closed = true
+            Self.activeLock.lock()
+            Self.active.removeValue(forKey: ObjectIdentifier(self))
+            Self.activeLock.unlock()
             a.onFailure = nil
             b.onFailure = nil
             let cb = onComplete
@@ -140,6 +184,9 @@ final class ProxyStreamRelay: @unchecked Sendable {
     private func close() {
         guard !closed else { return }
         closed = true
+        Self.activeLock.lock()
+        Self.active.removeValue(forKey: ObjectIdentifier(self))
+        Self.activeLock.unlock()
         a.onFailure = nil
         b.onFailure = nil
         a.cancel()
