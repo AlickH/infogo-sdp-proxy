@@ -4,7 +4,7 @@
 > 本文部分历史段落（“仍走 Go”等）是旧状态，当前架构以 `docs/ARCHITECTURE.md`
 > 与 `docs/LICENSE-AUDIT.md` 为准。
 
-> 截至提交 `5ddbd76`（二期改造 8/9 已完成：ET5–ET9 与 P1、P2、P4 均已合入并经宿主机双 Target 签名构建与全量自检 0 失败验证；仅 P3 触发第 3 节阻塞交回条件）。
+> 截至提交 `399b183`（二期改造 **9/9 全部完成**：ET5–ET9 与 P1–P4 均已合入，同源重编 `third_party/hev` + lwIP 头文件，所有工作包自检 0 失败、`FlameNE` 编译链接通过）。
 
 > **范围排除（2026-11-23，用户明确）**：Windows 旧 Go CLI、iOS/tvOS 端口
 > 不在本轮审查修复范围内，不再投入（iOS/tvOS 仅保留在计划中）；本文/README
@@ -45,7 +45,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `5ddbd76`（+ 文档更新提交） |
+| 最新提交 | `399b183`（+ 文档更新提交） |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -58,6 +58,8 @@
 
 | 提交 | 内容 |
 |---|---|
+| `399b183` | P3 零回环 lwIP 原生 raw TCP 桥接（`ne/lwip_bridge.h`/`.c` 单线程串行 raw API + `tcp_bind(pcb, NULL, 0)` 透明监听 + 250ms `tcp_tmr()`、`LwIPTCPStream` + `LwIPDirectBridge` + `ProxyStreamRelay` 直连、5-tuple 精确上下文、默认 `tcpStack="hev"` 灰度且进程级严格互斥、同步登记 `pbxproj` `-fno-modules` 与 `project.yml`）（`run-lwip-direct-selftest.sh` **29/29 PASS, 0 FAIL**，含 IPv4/IPv6 握手、10 MiB 双向 FNV-1a 校验、186 次 `tcp_sndbuf` 背压恢复、双向 FIN/RST、500 并发零泄漏；`FlameNE` 编译链接通过） |
+| `f4b0373` | 同源重编 `third_party/hev/lib/*`（`hev-socks5-tunnel d8a32b2` / `lwip 8115cd6`）并补齐 `third_party/hev/include/` 配套 lwIP 头文件与 `lwipopts.h`（解除 P3 阻塞） |
 | `5ddbd76` | ET9（完结）官方 v2.6.4 `TcpHolePunchRpc/ExchangeMappedAddr`（method 1、`TcpHolePunchRequest`/`TcpHolePunchResponse`、`SO_REUSEADDR`+`SO_REUSEPORT` TCP 同时打开、`peerID` 角色判定、`disableTCPHolePunching` 开关，接入 `ETWireEngine.attemptP2P`）（`EasyTierCoreUnitTest` 新增 5 项 ET9 TCP 打洞断言全过、`FlameNE` 编译通过；宿主机前序全量自检 `7/7` + `75/75` + `21/21` + `15/15` + `42/42` + `21/21` 与双 Target 签名 `xcodebuild` 均 0 失败通过） |
 | `99cc310` | ET9（端口映射）UPnP IGD (SSDP/SOAP) + NAT-PMP (RFC 6886) 自动端口映射与 30 分钟续期，写入 `ETWireEngine.configuredMappedListeners`（`EasyTierCoreUnitTest` 新增 11 项 ET9 断言全过、`FlameNE` 编译通过） |
 | `93287c9` | P4 Clash 兼容外部控制 API（`ExternalController.swift` REST + RFC 6455 WebSocket、Bearer/token 鉴权、非回环无 secret 强制回退回环、CORS、`/version`/`/configs`/`/proxies`/`/rules`/`/connections`/`/traffic`/`/logs`，同步登记 `pbxproj` 与 `project.yml`）（`ExternalControllerSelfTest` 21/21 PASS、`FlameNE` 编译通过、`SDP` Swift 编译 0 错） |

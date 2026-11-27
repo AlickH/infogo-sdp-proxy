@@ -1,6 +1,6 @@
 # 二期改造计划：EasyTier 进阶（ET5–ET9）与代理架构演进（P1–P4）
 
-> 状态：8/9 已完成（ET5–ET9、P1、P2、P4 全部合入），1 项触发第 3 节阻塞交回（P3 `liblwip.a` 缺 `lwipopts.h` 且未导出 `_sys_check_timeouts`） · 前置已完成：[PROXY-ARCH-REMEDIATION.md](PROXY-ARCH-REMEDIATION.md)（W1–W8）、[EASYTIER-CLIENT-REMEDIATION.md](EASYTIER-CLIENT-REMEDIATION.md)（ET1–ET4）
+> 状态：**9/9 全部已完成**（ET5–ET9 与 P1–P4 均已合入并通过各自检与构建验证） · 前置已完成：[PROXY-ARCH-REMEDIATION.md](PROXY-ARCH-REMEDIATION.md)（W1–W8）、[EASYTIER-CLIENT-REMEDIATION.md](EASYTIER-CLIENT-REMEDIATION.md)（ET1–ET4）
 >
 > 本文是**给实施 agent 的施工指南**。9 个工作包彼此边界清晰，每包自含现状证据、设计、改动点、验收、坑与交回条件。
 > 原则：不做代码风格与非必要的抽象重构；仅围绕具体缺陷与能力缺口做最小必要设计。
@@ -30,7 +30,7 @@
 | **ET9** | EasyTier | NAT 穿透增强（TCP 打洞 + UPnP / NAT-PMP） | P2 | — | ✅ 已完成 (`99cc310` UPnP/NAT-PMP + `5ddbd76` `TcpHolePunchRpc`) |
 | **P1** | 代理 DNS | Fake-IP 池 O(1) LRU 淘汰（防 65k 耗尽 SERVFAIL） | P0 | — | ✅ 已完成 (`1ba9f45`) |
 | **P2** | 代理 TUN/DNS | IPv6 Fake-IP（`fake-ip6`，`fdfe:dcba:9876::/64`） | P1 | P1 | ✅ 已完成 (`8a4a9ab`) |
-| **P3** | 代理 TCP 栈 | 去掉内部本地 SOCKS5 回环跳（lwIP raw API 直接交付流） | P1 | — | ⛔ 触发第 3 节交回（`liblwip.a` 无 `lwipopts.h` 且未导出 `_sys_check_timeouts`） |
+| **P3** | 代理 TCP 栈 | 去掉内部本地 SOCKS5 回环跳（lwIP raw API 直接交付流） | P1 | — | ✅ 已完成 (`399b183`，前置 `f4b0373`) |
 | **P4** | 控制面 | Clash 兼容外部控制 API（`external-controller` REST + WS） | P2 | — | ✅ 已完成 (`93287c9`) |
 
 **推荐并行分组**（按文件冲突划分，可开 5 个 agent 同时推进）：
