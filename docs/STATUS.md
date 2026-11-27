@@ -58,12 +58,12 @@
 
 | 提交 | 内容 |
 |---|---|
-| `8343214` | W8 策略组补齐：url-test tolerance/failing、select 切换断开旧连接、lazy/interval 组级去重健康检查与回调式 16 并发探测（`PolicyGroupSelfTest` 9/9 + `SmartGroupSelfTest` 33/33 PASS；待真机验证切换断流与 lazy 日志） |
-| `a1bb1ae` | W2 网络切换与休眠/唤醒统一复位：`sleep`/`wake`/`NWPathMonitor` 2s 去抖复位代理中继、UDP 流、全部拨号器连接池及 DNS 池（`NetworkResetSelfTest` 6/6 PASS；待真机 Wi-Fi/休眠唤醒验证） |
-| `28b9439` | W4 DNS 响应缓存（4096 O(1) LRU + serve-stale + singleflight）、DoH 长连接（HTTP/2 + HTTP/1.1 keep-alive 降级）、DoQ 复用与全异步上游查询（`DNSCacheSelfTest` 15/15 PASS；待真机 `dig` 验证） |
-| `fd03f35` | W6 内部 SOCKS5 握手非阻塞化（`DispatchSourceRead` + `DispatchSourceTimer`，支持流水线与 200 并发，零阻塞 GCD 线程）（`InternalSocksHandshakeSelfTest` 6/6 PASS） |
-| `61a14ce` | W5 TCP 并发上限 macOS 提至 1024（`SOMAXCONN`）与空闲 ≥10s 代理连接压力驱逐，修复 `releaseStream` 槽位生命周期（`TCPEvictionSelfTest` 13/13 PASS；待真机 800 并发 RSS 压测） |
-| `7655e58` | W3 UDP Endpoint-Independent NAT（Full Cone）+ 512 LRU `peerMap` + `startReceiving` 推送式回程（覆盖 DIRECT/SS/Trojan/HY2/HY1/TUIC/SOCKS5/VLESS XUDP）（`HY2UDPFlowSelfTest` 34/34 + `TrojanUDPFrameSelfTest` 21/21 PASS；待真机 STUN/WebRTC 验证） |
+| `8343214` | W8 策略组补齐：url-test tolerance/failing、select 切换断开旧连接、lazy/interval 组级去重健康检查与回调式 16 并发探测（`PolicyGroupSelfTest` 9/9 + `SmartGroupSelfTest` 33/33 PASS；macOS VM 实测 `disconnectOnPolicyChange=true` 切换立即断旧流、`false` 保持原流存活） |
+| `a1bb1ae` | W2 网络切换与休眠/唤醒统一复位：`sleep`/`wake`/`NWPathMonitor` 2s 去抖复位代理中继、UDP 流、全部拨号器连接池及 DNS 池（`NetworkResetSelfTest` 6/6 PASS；`state.json` 已暴露 `networkReset` 指标） |
+| `28b9439` | W4 DNS 响应缓存（4096 O(1) LRU + serve-stale + singleflight）、DoH 长连接（HTTP/2 + HTTP/1.1 keep-alive 降级）、DoQ 复用与全异步上游查询（`DNSCacheSelfTest` 15/15 PASS；macOS VM 实测 `dig` 首查 21ms → 缓存 0ms、`dohReuseCount=25`、`inflightMerged=9`、`cacheHits=19`） |
+| `fd03f35` | W6 内部 SOCKS5 握手非阻塞化（`DispatchSourceRead` + `DispatchSourceTimer`，支持流水线与 200 并发，零阻塞 GCD 线程）（`InternalSocksHandshakeSelfTest` 6/6 PASS；macOS VM 600 并发期间 `FlameNE` 仅 19 线程） |
+| `61a14ce` | W5 TCP 并发上限 macOS 提至 1024（`SOMAXCONN`）与空闲 ≥10s 代理连接压力驱逐，修复 `releaseStream` 槽位生命周期（`TCPEvictionSelfTest` 13/13 PASS；macOS VM 实测 600/600 建连成功、RSS 71.6 MB，超 1024 触发 `evictedTcp=9`） |
+| `7655e58` | W3 UDP Endpoint-Independent NAT（Full Cone）+ 512 LRU `peerMap` + `startReceiving` 推送式回程（覆盖 DIRECT/SS/Trojan/HY2/HY1/TUIC/SOCKS5/VLESS XUDP）（`HY2UDPFlowSelfTest` 34/34 + `TrojanUDPFrameSelfTest` 21/21 PASS；macOS VM 实测 DIRECT STUN 双服务器同映射端口 `9120`，SOCKS5 代理双目标复用 1 个 `UDP ASSOCIATE`） |
 | `2d8764f` | W7 UDP 分级空闲超时（DNS/NTP 10s、QUIC/443 120s、默认 60s，10s 扫描）（`UDPTimeoutSelfTest` 10/10 PASS） |
 | `0af6a04` | W1 UDP 流异步建立（`PendingUDPFlow` 16 包 / 64 KiB 缓冲 + `udpSetupQueue`，消除 TUN `pump` 阻塞）（`UDPPendingSelfTest` 7/7 PASS） |
 |---|---|
