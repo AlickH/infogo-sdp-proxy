@@ -216,110 +216,63 @@ extension StreamProxyEngine {
                     close(client)
                     continue
                 }
-                DispatchQueue.global().async { [weak self] in
-                    self?.handleSocks(client)
+                final class OnceFlag: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var done = false
+                    func testAndSet() -> Bool {
+                        lock.lock(); defer { lock.unlock() }
+                        if done { return false }
+                        done = true
+                        return true
+                    }
                 }
+                let slotOnce = OnceFlag()
+                nonisolated(unsafe) weak var weakEngine = self
+                let releaseSlot: @Sendable () -> Void = {
+                    if slotOnce.testAndSet() { weakEngine?.releaseStream() }
+                }
+                let requestStart = Date()
+                let hs = InternalSocksHandshake(
+                    fd: client,
+                    socksUser: socksUser,
+                    socksPass: socksPass,
+                    timeout: 15
+                ) { result in
+                    switch result {
+                    case .failure:
+                        releaseSlot()
+                    case .success(let target):
+                        let connQueue = DispatchQueue(label: "com.alick.sdp.proxy.conn.\(client)")
+                        connQueue.async {
+                            weakEngine?.continueAfterSocksHandshake(
+                                client: client,
+                                host: target.host,
+                                port: target.port,
+                                requestStart: requestStart,
+                                connQueue: connQueue,
+                                releaseSlot: releaseSlot
+                            )
+                        }
+                    }
+                }
+                hs.start()
             }
             close(fd)
         }
     }
 
-
-
-    func handleSocks(_ client: Int32) {
-        let requestStart = Date()
-        final class OnceFlag: @unchecked Sendable {
-            private let lock = NSLock()
-            private var done = false
-            func testAndSet() -> Bool {
-                lock.lock(); defer { lock.unlock() }
-                if done { return false }
-                done = true
-                return true
-            }
-        }
-        let slotOnce = OnceFlag()
-        nonisolated(unsafe) weak var weakEngine = self
-        let releaseSlot: @Sendable () -> Void = {
-            if slotOnce.testAndSet() { weakEngine?.releaseStream() }
-        }
+    func continueAfterSocksHandshake(client: Int32,
+                                     host: String,
+                                     port: UInt16,
+                                     requestStart: Date,
+                                     connQueue: DispatchQueue,
+                                     releaseSlot: @escaping @Sendable () -> Void) {
+        var closeClientInDefer = true
         var handedOff = false
         defer {
-            close(client)
+            if closeClientInDefer { close(client) }
             if !handedOff { releaseSlot() }
         }
-
-        /// 握手阶段的总预算。没有它，一个本地进程开满上限个连接、每次只发
-        /// 半个 SOCKS 问候，就能把 256 个槽位全部占死，正常流量被拒。
-        /// 握手完成后 relay 不受这个 deadline 影响（长连接可以空闲）。
-        let handshakeDeadline = requestStart.addingTimeInterval(15)
-
-        func readExactly(_ n: Int) -> Data? {
-            if n == 0 { return Data() }
-            var out = Data()
-            out.reserveCapacity(n)
-            var stackBuf = [UInt8](repeating: 0, count: min(n, 260))
-            while out.count < n {
-                let remaining = handshakeDeadline.timeIntervalSinceNow
-                guard remaining > 0 else { return nil }
-                var pfd = pollfd(fd: client, events: Int16(POLLIN), revents: 0)
-                let ready = poll(&pfd, 1, Int32(remaining * 1000))
-                if ready == 0 { return nil }
-                if ready < 0 {
-                    if errno == EINTR { continue }
-                    return nil
-                }
-                let want = min(n - out.count, stackBuf.count)
-                let got = recv(client, &stackBuf, want, 0)
-                guard got > 0 else { return nil }
-                out.append(contentsOf: stackBuf[0..<got])
-            }
-            return out
-        }
-
-        //  greeting: VER NMETHODS METHODS...
-        guard let g = readExactly(2), g[0] == 0x05 else { return }
-        guard let methods = readExactly(Int(g[1])) else { return }
-        guard methods.contains(0x02) else {
-            _ = send(client, [0x05, 0xFF] as [UInt8], 2, 0)
-            return
-        }
-        _ = send(client, [0x05, 0x02] as [UInt8], 2, 0)
-
-        // username/password 子协商：VER ULEN USER PLEN PASS
-        guard let v = readExactly(1), v[0] == 0x01 else { return }
-        guard let ul = readExactly(1), let userData = readExactly(Int(ul[0])) else { return }
-        guard let pl = readExactly(1), let passData = readExactly(Int(pl[0])) else { return }
-        guard String(data: userData, encoding: .utf8) == socksUser,
-              String(data: passData, encoding: .utf8) == socksPass else {
-            _ = send(client, [0x01, 0x01] as [UInt8], 2, 0)
-            return
-        }
-        _ = send(client, [0x01, 0x00] as [UInt8], 2, 0)
-
-        //  request: VER CMD RSV ATYP DST.ADDR DST.PORT
-        guard let req = readExactly(4) else { return }
-        var host = ""
-        switch req[3] {
-        case 0x01:
-            guard let ip = readExactly(4) else { return }
-            host = "\(ip[0]).\(ip[1]).\(ip[2]).\(ip[3])"
-        case 0x03:
-            guard let l = readExactly(1), let d = readExactly(Int(l[0])) else { return }
-            host = String(data: d, encoding: .utf8) ?? ""
-        case 0x04:
-            guard let ip = readExactly(16) else { return }
-            host = IPv6Prefix.string(Array(ip))
-        default:
-            return
-        }
-        guard let p = readExactly(2) else { return }
-        let port = UInt16(p[0]) << 8 | UInt16(p[1])
-
-        // 每条连接一个私有串行队列：所有连接共用同一个串行队列时，
-        // 一条大流量的读写会占满队列，别的连接全部排队——表现就是
-        // 「打开一个网页，其它连接被卡断」。
-        let connQueue = DispatchQueue(label: "com.alick.sdp.proxy.conn.\(client)")
 
         //  用哪个上游由随包下发的策略名决定；域名优先于 IP——交给代理
         //  去解析才能拿到就近节点，也让代理端能按域名做策略。
@@ -338,6 +291,9 @@ extension StreamProxyEngine {
         /// MITM 分支是否已经回过 SOCKS 成功。回过了，透传路径不能再回一次。
         var socksSuccessSent = false
         if let mitm = mitmRuntime, mitm.shouldIntercept(host: mitmHost, port: port) {
+            // MITM 路径（decideInterception / intercept）期望阻塞 socket
+            let flags = fcntl(client, F_GETFL, 0)
+            if flags >= 0 { _ = fcntl(client, F_SETFL, flags & ~O_NONBLOCK) }
             // **必须先回 SOCKS 成功**：hev 收到成功后才把客户端字节转给我们，
             // 否则下面的 MSG_PEEK 永远看不到 ClientHello（VM 里实测过：一直
             // 「未收到 ClientHello」，随后透传把 TLS 直连给上游）。
@@ -385,16 +341,19 @@ extension StreamProxyEngine {
                         }
                     }
                 }
-                let done = DispatchSemaphore(value: 0)
+                closeClientInDefer = false
+                handedOff = true
                 Task { [mitmHost] in
+                    defer {
+                        close(client)
+                        releaseSlot()
+                    }
                     let ok = await mitm.intercept(clientFD: client, host: mitmHost,
                                                   port: port, dialUpstream: dial)
                     if !ok {
                         Diag.log("mitm", "\(engineName) 接管失败 \(mitmHost):\(port)")
                     }
-                    done.signal()
                 }
-                done.wait()
                 return
             }
         }

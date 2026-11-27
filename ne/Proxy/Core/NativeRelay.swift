@@ -478,3 +478,250 @@ final class NativeRelay: @unchecked Sendable {
         queue.async { Darwin.close(self.fd) }
     }
 }
+
+/// 非阻塞内部 SOCKS5 握手状态机（`DispatchSourceRead` + `DispatchSourceTimer`），
+/// 避免突发建连时 `handleSocks` 在全局并发队列上同步阻塞 `poll`/`recv`。
+final class InternalSocksHandshake: @unchecked Sendable {
+    enum State {
+        case greeting
+        case auth
+        case request
+        case done
+    }
+
+    enum HandshakeError: Error {
+        case timeout
+        case eof
+        case protocolError(String)
+        case authFailed
+    }
+
+    static let sharedConcurrentQueue = DispatchQueue(
+        label: "com.alick.sdp.proxy.socks-handshake",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    nonisolated(unsafe) private static var active: [ObjectIdentifier: InternalSocksHandshake] = [:]
+    private static let activeLock = NSLock()
+
+    private let fd: Int32
+    private let socksUser: String
+    private let socksPass: String
+    private let timeout: TimeInterval
+    private let queue: DispatchQueue
+    private let onResult: @Sendable (Result<(host: String, port: UInt16), Error>) -> Void
+
+    private var state: State = .greeting
+    private var buf = Data()
+    private var bufOffset = 0
+    private var readSource: DispatchSourceRead?
+    private var timer: DispatchSourceTimer?
+    private var finished = false
+    private var readBuf = [UInt8](repeating: 0, count: 512)
+
+    init(fd: Int32,
+         socksUser: String,
+         socksPass: String,
+         timeout: TimeInterval = 15,
+         onResult: @escaping @Sendable (Result<(host: String, port: UInt16), Error>) -> Void) {
+        self.fd = fd
+        self.socksUser = socksUser
+        self.socksPass = socksPass
+        self.timeout = timeout
+        self.queue = DispatchQueue(label: "com.alick.sdp.proxy.socks-hs.\(fd)",
+                                   target: Self.sharedConcurrentQueue)
+        self.onResult = onResult
+    }
+
+    func start() {
+        Self.activeLock.lock()
+        Self.active[ObjectIdentifier(self)] = self
+        Self.activeLock.unlock()
+
+        queue.async { [self] in
+            guard !self.finished else { return }
+            var one: Int32 = 1
+            _ = setsockopt(self.fd, SOL_SOCKET, SO_NOSIGPIPE, &one,
+                           socklen_t(MemoryLayout<Int32>.size))
+            let flags = fcntl(self.fd, F_GETFL, 0)
+            if flags >= 0 {
+                _ = fcntl(self.fd, F_SETFL, flags | O_NONBLOCK)
+            }
+
+            let t = DispatchSource.makeTimerSource(queue: self.queue)
+            t.schedule(deadline: .now() + self.timeout)
+            t.setEventHandler { [weak self] in
+                self?.fail(HandshakeError.timeout)
+            }
+            self.timer = t
+            t.resume()
+
+            let rs = DispatchSource.makeReadSource(fileDescriptor: self.fd, queue: self.queue)
+            rs.setEventHandler { [weak self] in
+                self?.onReadable()
+            }
+            self.readSource = rs
+            rs.resume()
+        }
+    }
+
+    private var available: Int { buf.count - bufOffset }
+
+    private func byte(_ index: Int) -> UInt8 {
+        buf[buf.startIndex + bufOffset + index]
+    }
+
+    private func slice(_ offset: Int, _ count: Int) -> Data {
+        let start = buf.startIndex + bufOffset + offset
+        return Data(buf[start..<(start + count)])
+    }
+
+    private func consume(_ count: Int) {
+        bufOffset += count
+        if bufOffset >= buf.count {
+            buf = Data()
+            bufOffset = 0
+        }
+    }
+
+    private func onReadable() {
+        guard !finished else { return }
+        while !finished {
+            let n = readBuf.withUnsafeMutableBytes { raw in
+                recv(fd, raw.baseAddress, raw.count, 0)
+            }
+            if n > 0 {
+                buf.append(contentsOf: readBuf[0..<n])
+                advanceStateMachine()
+                if finished { return }
+            } else if n == 0 {
+                fail(HandshakeError.eof)
+                return
+            } else if errno == EINTR {
+                continue
+            } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                return
+            } else {
+                fail(HandshakeError.protocolError("recv errno=\(errno)"))
+                return
+            }
+        }
+    }
+
+    private func advanceStateMachine() {
+        while !finished && state != .done {
+            switch state {
+            case .greeting:
+                guard available >= 2 else { return }
+                guard byte(0) == 0x05 else {
+                    fail(HandshakeError.protocolError("bad socks version"))
+                    return
+                }
+                let nmethods = Int(byte(1))
+                guard available >= 2 + nmethods else { return }
+                var hasUserPass = false
+                for i in 0..<nmethods {
+                    if byte(2 + i) == 0x02 {
+                        hasUserPass = true
+                        break
+                    }
+                }
+                guard hasUserPass else {
+                    _ = send(fd, [0x05, 0xFF] as [UInt8], 2, 0)
+                    fail(HandshakeError.protocolError("no supported auth method"))
+                    return
+                }
+                _ = send(fd, [0x05, 0x02] as [UInt8], 2, 0)
+                consume(2 + nmethods)
+                state = .auth
+
+            case .auth:
+                guard available >= 2 else { return }
+                guard byte(0) == 0x01 else {
+                    fail(HandshakeError.protocolError("bad auth version"))
+                    return
+                }
+                let ulen = Int(byte(1))
+                guard available >= 2 + ulen + 1 else { return }
+                let plen = Int(byte(2 + ulen))
+                let total = 2 + ulen + 1 + plen
+                guard available >= total else { return }
+                let user = String(data: slice(2, ulen), encoding: .utf8)
+                let pass = String(data: slice(3 + ulen, plen), encoding: .utf8)
+                guard user == socksUser && pass == socksPass else {
+                    _ = send(fd, [0x01, 0x01] as [UInt8], 2, 0)
+                    fail(HandshakeError.authFailed)
+                    return
+                }
+                _ = send(fd, [0x01, 0x00] as [UInt8], 2, 0)
+                consume(total)
+                state = .request
+
+            case .request:
+                guard available >= 4 else { return }
+                let atyp = byte(3)
+                var host = ""
+                var headerLen = 4
+                switch atyp {
+                case 0x01:
+                    guard available >= 10 else { return }
+                    host = "\(byte(4)).\(byte(5)).\(byte(6)).\(byte(7))"
+                    headerLen = 8
+                case 0x03:
+                    guard available >= 5 else { return }
+                    let dlen = Int(byte(4))
+                    guard available >= 5 + dlen + 2 else { return }
+                    host = String(data: slice(5, dlen), encoding: .utf8) ?? ""
+                    headerLen = 5 + dlen
+                case 0x04:
+                    guard available >= 22 else { return }
+                    var addrBytes = [UInt8](repeating: 0, count: 16)
+                    for i in 0..<16 { addrBytes[i] = byte(4 + i) }
+                    var out = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                    let ok = addrBytes.withUnsafeBytes { raw in
+                        inet_ntop(AF_INET6, raw.baseAddress, &out, socklen_t(INET6_ADDRSTRLEN)) != nil
+                    }
+                    host = ok ? String(cString: out) : ""
+                    headerLen = 20
+                default:
+                    fail(HandshakeError.protocolError("unsupported atyp \(atyp)"))
+                    return
+                }
+                let port = (UInt16(byte(headerLen)) << 8) | UInt16(byte(headerLen + 1))
+                consume(headerLen + 2)
+                state = .done
+                succeed(host: host, port: port)
+
+            case .done:
+                return
+            }
+        }
+    }
+
+    private func cleanupSources() {
+        timer?.cancel()
+        timer = nil
+        readSource?.cancel()
+        readSource = nil
+        Self.activeLock.lock()
+        Self.active.removeValue(forKey: ObjectIdentifier(self))
+        Self.activeLock.unlock()
+    }
+
+    private func succeed(host: String, port: UInt16) {
+        guard !finished else { return }
+        finished = true
+        cleanupSources()
+        onResult(.success((host: host, port: port)))
+    }
+
+    private func fail(_ error: Error) {
+        guard !finished else { return }
+        finished = true
+        cleanupSources()
+        let fdToClose = fd
+        queue.async { Darwin.close(fdToClose) }
+        onResult(.failure(error))
+    }
+}
