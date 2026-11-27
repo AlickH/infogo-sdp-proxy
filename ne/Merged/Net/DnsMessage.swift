@@ -72,6 +72,17 @@ enum DnsMessage {
                 if type == 1, rdlen == 4 {  // A
                     let ip = "\(raw[offset]).\(raw[offset + 1]).\(raw[offset + 2]).\(raw[offset + 3])"
                     out.append(Answer(name: name, ip: ip, ttl: ttl))
+                } else if type == 28, rdlen == 16 {  // AAAA
+                    var addr = in6_addr()
+                    withUnsafeMutableBytes(of: &addr) { dst in
+                        if let base = raw.baseAddress {
+                            memcpy(dst.baseAddress, base.advanced(by: offset), 16)
+                        }
+                    }
+                    var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                    if inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                        out.append(Answer(name: name, ip: String(cString: buf), ttl: ttl))
+                    }
                 }
                 offset += rdlen
             }
@@ -159,6 +170,42 @@ enum DnsMessage {
         }
     }
 
+    /// 把响应改写为「指定 IPv6 的 AAAA 记录」（TYPE=28, CLASS=1, RDLENGTH=16, RDATA=16B）。
+    static func rewriteAAAARecord(_ query: Data, ip6: [UInt8], ttl: UInt32 = 60) -> Data? {
+        guard ip6.count == 16 else { return nil }
+        return query.withUnsafeBytes { raw -> Data? in
+            guard raw.count >= 12, be16Raw(raw, 4) == 1 else { return nil }
+            var offset = 12
+            guard skipNameRaw(raw, &offset), offset + 4 <= raw.count else { return nil }
+            let qEnd = offset + 4
+            let totalLen = qEnd + 28
+            var out = Data(count: totalLen)
+            out.withUnsafeMutableBytes { dstRaw in
+                guard let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let src = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                memcpy(dst, src, qEnd)
+                dst[2] = (dst[2] | 0x80) & 0xFB     // QR = 1, TC = 0
+                dst[3] = dst[3] & 0xF0              // RCODE = 0 (NOERROR)
+                dst[6] = 0x00; dst[7] = 0x01        // ANCOUNT = 1
+                dst[8] = 0; dst[9] = 0              // NSCOUNT = 0
+                dst[10] = 0; dst[11] = 0            // ARCOUNT = 0
+                // 答案：名字指针 0xC00C, TYPE=AAAA(28), CLASS=IN(1), TTL, RDLENGTH=16, RDATA=16B
+                dst[qEnd] = 0xC0; dst[qEnd + 1] = 0x0C
+                dst[qEnd + 2] = 0x00; dst[qEnd + 3] = 0x1C
+                dst[qEnd + 4] = 0x00; dst[qEnd + 5] = 0x01
+                dst[qEnd + 6] = UInt8((ttl >> 24) & 0xFF)
+                dst[qEnd + 7] = UInt8((ttl >> 16) & 0xFF)
+                dst[qEnd + 8] = UInt8((ttl >> 8) & 0xFF)
+                dst[qEnd + 9] = UInt8(ttl & 0xFF)
+                dst[qEnd + 10] = 0x00; dst[qEnd + 11] = 0x10
+                for i in 0..<16 {
+                    dst[qEnd + 12 + i] = ip6[i]
+                }
+            }
+            return out
+        }
+    }
+
     /// 构造一个 SERVFAIL 响应（上游查不到 / 超时时用）。
     ///
     /// 必须回一个明确的失败，而不是不发包：应用侧的超时通常在十几秒
@@ -189,8 +236,8 @@ enum DnsMessage {
         }
     }
 
-    /// 构造一个 A 查询报文
-    static func buildQuery(_ domain: String) -> Data {
+    /// 构造一个 DNS 查询报文（默认 A=1，可传 AAAA=28）
+    static func buildQuery(_ domain: String, qtype: UInt16 = 1) -> Data {
         var d = Data(capacity: 18 + domain.utf8.count)
         d.append(contentsOf: [0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
         for label in domain.split(separator: ".") {
@@ -198,7 +245,7 @@ enum DnsMessage {
             d.append(contentsOf: label.utf8)
         }
         d.append(0)
-        d.append(contentsOf: [0x00, 0x01, 0x00, 0x01])
+        d.append(contentsOf: [UInt8(qtype >> 8), UInt8(qtype & 0xFF), 0x00, 0x01])
         return d
     }
 

@@ -273,6 +273,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         d.setDNSPolicy((cfg["dnsPolicy"] as? [String]) ?? [])
         Self.applyDNSFallback(d, cfg: cfg)
         d.setDNSMode((cfg["dnsMode"] as? String) ?? (((cfg["dnsUpstreams"] as? [String]) ?? []).isEmpty ? "system" : "custom"))
+        d.setFakeIPv6Enabled((cfg["fakeIPv6"] as? Bool) == true)
         d.register(engineList)
         // 用户规则优先于引擎自带路由。
         // 明确记录「有没有规则」：规则为空和规则里带 FINAL→reject 是
@@ -769,6 +770,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         d.setDNSPolicy((cfg["dnsPolicy"] as? [String]) ?? [])
         Self.applyDNSFallback(d, cfg: cfg)
         d.setDNSMode((cfg["dnsMode"] as? String) ?? "system")
+        d.setFakeIPv6Enabled((cfg["fakeIPv6"] as? Bool) == true)
         let removed = d.swapEngines(next)
         engines = next
         syncTunnelStreamDialers(next)

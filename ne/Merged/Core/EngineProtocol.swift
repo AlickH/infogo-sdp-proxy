@@ -458,8 +458,12 @@ extension TunnelEngine {
 /// 放在这里是为了让「引擎集合 → 网络设置」这段纯逻辑能脱离
 /// NEPacketTunnelFlow / VPN 上下文单独自检（Tools/RouteTableSelfTest）。
 func makeIPv6Settings(engines: [TunnelEngine],
-                      extraExcludes: [String]) -> NEIPv6Settings? {
-    let addresses = engines.flatMap(\.addresses).filter { $0.contains(":") }
+                      extraExcludes: [String],
+                      fakeIPv6: Bool = false) -> NEIPv6Settings? {
+    var addresses = engines.flatMap(\.addresses).filter { $0.contains(":") }
+    if fakeIPv6, addresses.isEmpty {
+        addresses.append("fdfe:dcba:9876::1/64")
+    }
     guard !addresses.isEmpty else { return nil }
     func host(_ cidr: String) -> String {
         cidr.split(separator: "/").first.map(String.init) ?? cidr
@@ -478,6 +482,17 @@ func makeIPv6Settings(engines: [TunnelEngine],
             routes.append(NEIPv6Route(
                 destinationAddress: IPv6Prefix.string(prefix.address),
                 networkPrefixLength: NSNumber(value: prefix.prefixLength)))
+        }
+    }
+    if fakeIPv6, let fakePrefix = IPv6Prefix(cidr: "fdfe:dcba:9876::/64") {
+        let fakeAddr = IPv6Prefix.string(fakePrefix.address)
+        let alreadyIncluded = routes.contains {
+            $0.destinationAddress == fakeAddr && $0.destinationNetworkPrefixLength.intValue == 64
+        }
+        if !alreadyIncluded {
+            routes.append(NEIPv6Route(
+                destinationAddress: fakeAddr,
+                networkPrefixLength: NSNumber(value: 64)))
         }
     }
     settings.includedRoutes = routes

@@ -85,38 +85,44 @@ extension PacketDispatcher {
                 if (packet.first ?? 0) >> 4 == 6 {
                     guard let dst6 = IPv6Prefix.destination(of: packet) else { continue }
                     seq &+= 1
+                    let hit6 = self.fakeIPPool.lookup(fakeIPv6: dst6)
+                    let domain6 = hit6?.domain
+                    let realIP6String = hit6?.realIPs6.first
                     let outbound6: Outbound?
                     var wasPinned6 = false
+                    var matchedRuleSource6: String?
                     let connKey6 = self.flowKey6(packet)
                     if let connKey6, let pinned = self.pinnedOutbound(connKey6, now: batchNow) {
                         outbound6 = pinned
                         wasPinned6 = true
                     } else {
-                    // IPv6 也走用户规则：IP-CIDR6 / PROTOCOL 这类与地址族
-                    // 无关的规则必须能命中，否则它们等于永远不生效。
-                    //
-                    // 域名类规则在这里不可能命中——IPv6 没有假 IP 反查，
-                    // ctx.domain 始终为 nil。
-                    let ctx6 = MatchContext(
-                        destination: 0,
-                        destination6: dst6,
-                        port: IPv6Prefix.destinationPort(of: packet),
-                        domain: nil,
-                        ipProtocol: IPv6Prefix.ipProtocol(of: packet),
-                        source6: IPv6Prefix.source(of: packet),
-                        inType: "TUN"
-                    )
-                    if let matched = rules?.matchedRule(for: ctx6), let engine = rules {
-                        outbound6 = engine.outbound(for: matched)
-                    } else if let engine = table6?.match(dst6)?.engine {
-                        outbound6 = .tunnel(engine)
-                    } else if let final = rules?.finalOutbound {
-                        outbound6 = final
-                    } else if let d = defaultOut {
-                        outbound6 = d
-                    } else {
-                        outbound6 = .direct
-                    }
+                        // IPv6 走用户规则：若命中假 IPv6（fdfe:dcba:9876::/64），反查出的 domain
+                        // 填进 MatchContext，使 DOMAIN / DOMAIN-SUFFIX / RULE-SET 对 IPv6 生效。
+                        let ctx6 = MatchContext(
+                            destination: 0,
+                            destination6: dst6,
+                            port: IPv6Prefix.destinationPort(of: packet),
+                            domain: domain6,
+                            ipProtocol: IPv6Prefix.ipProtocol(of: packet),
+                            source6: IPv6Prefix.source(of: packet),
+                            inType: "TUN"
+                        )
+                        if let matched = rules?.matchedRule(for: ctx6), let engine = rules {
+                            outbound6 = engine.outbound(for: matched, context: ctx6)
+                            matchedRuleSource6 = matched.source
+                        } else if let engine = table6?.match(dst6)?.engine {
+                            outbound6 = .tunnel(engine)
+                        } else if let finalSource = rules?.finalRuleSource,
+                                  let final = rules?.finalOutbound(for: ctx6) {
+                            outbound6 = final
+                            matchedRuleSource6 = finalSource
+                        } else if let final = rules?.finalOutbound {
+                            outbound6 = final
+                        } else if let d = defaultOut {
+                            outbound6 = d
+                        } else {
+                            outbound6 = .direct
+                        }
                     }
                     if !wasPinned6, let connKey6, let outbound6 {
                         self.rememberFlow(connKey6, outbound6, now: batchNow)
@@ -125,7 +131,7 @@ extension PacketDispatcher {
                         let src = IPv6Prefix.source(of: packet).map(IPv6Prefix.string) ?? "?"
                         Diag.log("pump", "#\(seq) \(src) -> "
                             + "\(IPv6Prefix.string(dst6)) \(packet.count)B -> "
-                            + "\(outbound6?.displayName ?? "无出站,丢弃")")
+                            + "\(outbound6?.displayName ?? "无出站,丢弃") 域名=\(domain6 ?? "-")")
                     }
                     guard let outbound6 else { continue }
                     // 与 IPv4 同一条策略：代理域的 QUIC（UDP 443）回 ICMPv6
@@ -155,8 +161,10 @@ extension PacketDispatcher {
                                      + IPv6Prefix.string(dst6))
                             continue
                         }
-                        directEngine.deliver(packet, domain: nil,
-                                             policy: StreamProxyEngine.directPolicy)
+                        directEngine.deliver(packet, domain: domain6,
+                                             policy: StreamProxyEngine.directPolicy,
+                                             rule: matchedRuleSource6,
+                                             realIP: realIP6String)
                     case .tunnel(let engine), .stream(let engine, _):
                         let policyName = outbound6.policyName
                         if let tunnelAddr = engine.tunnelSourceAddress6 {
@@ -166,15 +174,15 @@ extension PacketDispatcher {
                             }
                             if let fixed = SourceRewriter.rewriteIPv6(packet,
                                                                       source: tunnelAddr) {
-                                deliverTo(engine, fixed, domain: nil, policy: policyName,
-                                          rule: nil, realIP: nil)
+                                deliverTo(engine, fixed, domain: domain6, policy: policyName,
+                                          rule: matchedRuleSource6, realIP: realIP6String)
                             } else {
-                                deliverTo(engine, packet, domain: nil, policy: policyName,
-                                          rule: nil, realIP: nil)
+                                deliverTo(engine, packet, domain: domain6, policy: policyName,
+                                          rule: matchedRuleSource6, realIP: realIP6String)
                             }
                         } else {
-                            deliverTo(engine, packet, domain: nil, policy: policyName,
-                                      rule: nil, realIP: nil)
+                            deliverTo(engine, packet, domain: domain6, policy: policyName,
+                                      rule: matchedRuleSource6, realIP: realIP6String)
                         }
                     }
                     continue

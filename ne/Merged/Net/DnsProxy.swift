@@ -13,12 +13,19 @@ final class FakeIPPool: @unchecked Sendable {
     /// 假 IP 段。用 198.18.0.0/16（RFC 2544 基准测试保留段）——
     /// Surge / Clash / mihomo 都用这里，是事实标准。
     static let networkPrefix = "198.18."
+    /// 假 IPv6 网段（与 mihomo / sing-box 一致的业界事实标准）。
+    static let fakeIPv6CIDR = "fdfe:dcba:9876::/64"
+    static let fakeIPv6LocalAddress = "fdfe:dcba:9876::1/64"
+    static let fakeIPv6PrefixBytes: [UInt8] = [0xFD, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x00, 0x00]
     /// DNS 服务器自己占用的地址，不参与分配
     static let dnsAddress = "198.18.0.2"
     /// 从 198.18.3.0 起分配，避开 .0（网络地址）、.1（网关占位）、
     /// .2（DNS 自己）。可用空间 198.18.3.0 ~ 198.18.255.255。
     private static let baseOffset: UInt32 = 0x0300
     static let capacity: UInt32 = 0x10000 - baseOffset
+    /// 假 IPv6 低 32 位偏移起点（跳过 ::0 与 ::1），默认容量 65,536。
+    private static let baseOffset6: UInt32 = 2
+    static let capacity6: UInt32 = 65_536
     /// 池满时从链表尾向前扫描的最大步数（跳过活跃连接占用的假 IP）。
     private static let maxEvictScanSteps = 64
 
@@ -45,7 +52,24 @@ final class FakeIPPool: @unchecked Sendable {
         }
     }
 
+    private final class FakeIPv6Node {
+        var domain: String
+        let offset: UInt32
+        let ip6: [UInt8]
+        var realIPs6: [String]
+        var prev: FakeIPv6Node?
+        weak var next: FakeIPv6Node?
+
+        init(domain: String, offset: UInt32, ip6: [UInt8], realIPs6: [String] = []) {
+            self.domain = domain
+            self.offset = offset
+            self.ip6 = ip6
+            self.realIPs6 = realIPs6
+        }
+    }
+
     let poolCapacity: UInt32
+    let poolCapacity6: UInt32
     private let lock = NSLock()
     /// 域名 → 假 IP 节点
     private var byDomain: [String: FakeIPNode] = [:]
@@ -57,8 +81,18 @@ final class FakeIPPool: @unchecked Sendable {
     private var tail: FakeIPNode?
     private var evictions: Int = 0
 
+    // IPv6 假 IP 池（独立 O(1) LRU，与 IPv4 同构）
+    private var byDomain6: [String: FakeIPv6Node] = [:]
+    private var byOffset6: [UInt32: FakeIPv6Node] = [:]
+    private var head6: FakeIPv6Node?
+    private var tail6: FakeIPv6Node?
+    private var cursor6: UInt32 = 0
+    private var evictions6: Int = 0
+
     /// 可选活跃连接检查回调：返回 true 表示该网络序 IPv4 正被活跃流钉住，淘汰时跳过。
     var isIPInUse: ((UInt32) -> Bool)?
+    /// 可选活跃 IPv6 连接检查回调：返回 true 表示该 16 字节假 IPv6 正被活跃流钉住，淘汰时跳过。
+    var isIPv6InUse: (([UInt8]) -> Bool)?
 
     /// 分配游标。用「下一个未占用」而非自增计数：扩容与回收后
     /// 不会因为归零而把仍在用的地址分给别人。
@@ -76,8 +110,10 @@ final class FakeIPPool: @unchecked Sendable {
     private var warnedUsage = false
 
     init(capacity: UInt32 = FakeIPPool.capacity,
+         capacity6: UInt32 = FakeIPPool.capacity6,
          fileURL: URL? = SharedStore.dataDirectory?.appendingPathComponent("fakeip.json")) {
         self.poolCapacity = max(1, min(capacity, Self.capacity))
+        self.poolCapacity6 = max(1, min(capacity6, Self.capacity6))
         self.fileURL = fileURL
         loadFromDisk()
     }
@@ -234,6 +270,139 @@ final class FakeIPPool: @unchecked Sendable {
 
     /// 是否为假 IP 段
     func isFake(_ ip: String) -> Bool { ip.hasPrefix(Self.networkPrefix) }
+
+    // MARK: - IPv6 假 IP 池（fdfe:dcba:9876::/64，O(1) LRU）
+
+    @inline(__always)
+    static func isFakeIPv6(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count == 16 else { return false }
+        return bytes[0] == 0xFD && bytes[1] == 0xFE
+            && bytes[2] == 0xDC && bytes[3] == 0xBA
+            && bytes[4] == 0x98 && bytes[5] == 0x76
+            && bytes[6] == 0x00 && bytes[7] == 0x00
+    }
+
+    static func isFakeIPv6String(_ s: String) -> Bool {
+        guard let bytes = IPv6Prefix.parseIP(s) else { return false }
+        return isFakeIPv6(bytes)
+    }
+
+    @inline(__always)
+    private static func makeFakeIPv6Bytes(offset: UInt32) -> [UInt8] {
+        [0xFD, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x00, 0x00,
+         0x00, 0x00, 0x00, 0x00,
+         UInt8((offset >> 24) & 0xFF), UInt8((offset >> 16) & 0xFF),
+         UInt8((offset >> 8) & 0xFF), UInt8(offset & 0xFF)]
+    }
+
+    @inline(__always)
+    private static func extractFakeIPv6Offset(_ bytes: [UInt8]) -> UInt32? {
+        guard isFakeIPv6(bytes),
+              bytes[8] == 0, bytes[9] == 0, bytes[10] == 0, bytes[11] == 0 else { return nil }
+        return (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16)
+            | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+    }
+
+    @inline(__always)
+    private func insertAtHead6Locked(_ node: FakeIPv6Node) {
+        node.prev = nil
+        node.next = head6
+        head6?.prev = node
+        head6 = node
+        if tail6 == nil { tail6 = node }
+    }
+
+    @inline(__always)
+    private func removeNode6Locked(_ node: FakeIPv6Node) {
+        let p = node.prev
+        let n = node.next
+        if let p { p.next = n } else { head6 = n }
+        if let n { n.prev = p } else { tail6 = p }
+        node.prev = nil
+        node.next = nil
+    }
+
+    @inline(__always)
+    private func moveToHead6Locked(_ node: FakeIPv6Node) {
+        guard head6 !== node else { return }
+        removeNode6Locked(node)
+        insertAtHead6Locked(node)
+    }
+
+    func allocateIPv6(domain: String) -> [UInt8]? {
+        let key = domain.lowercased()
+        lock.lock(); defer { lock.unlock() }
+
+        if let existing = byDomain6[key] {
+            moveToHead6Locked(existing)
+            return existing.ip6
+        }
+
+        if byOffset6.count < Int(poolCapacity6) {
+            let base = Self.baseOffset6
+            let cap = poolCapacity6
+            for i in 0..<cap {
+                let idx = (cursor6 &+ i) % cap
+                let offset = base &+ idx
+                if byOffset6[offset] == nil {
+                    cursor6 = (idx &+ 1) % cap
+                    let ip6 = Self.makeFakeIPv6Bytes(offset: offset)
+                    let node = FakeIPv6Node(domain: key, offset: offset, ip6: ip6)
+                    byDomain6[key] = node
+                    byOffset6[offset] = node
+                    insertAtHead6Locked(node)
+                    return ip6
+                }
+            }
+        }
+
+        var scan = tail6
+        var steps = 0
+        while let candidate = scan, steps < Self.maxEvictScanSteps {
+            steps += 1
+            if let inUse = isIPv6InUse, inUse(candidate.ip6) {
+                scan = candidate.prev
+                continue
+            }
+            byDomain6.removeValue(forKey: candidate.domain)
+            byOffset6.removeValue(forKey: candidate.offset)
+            removeNode6Locked(candidate)
+
+            let reused = FakeIPv6Node(domain: key, offset: candidate.offset, ip6: candidate.ip6)
+            byDomain6[key] = reused
+            byOffset6[reused.offset] = reused
+            insertAtHead6Locked(reused)
+            evictions6 += 1
+            return reused.ip6
+        }
+        Diag.log("dns", "假 IPv6 池已满且尾部 \(steps) 个地址均在活跃使用，拒绝为 \(key) 分配")
+        return nil
+    }
+
+    func lookup(fakeIPv6 bytes: [UInt8]) -> (domain: String, realIPs6: [String])? {
+        guard let offset = Self.extractFakeIPv6Offset(bytes) else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        guard let node = byOffset6[offset] else { return nil }
+        moveToHead6Locked(node)
+        return (node.domain, node.realIPs6)
+    }
+
+    func setRealIPv6s(domain: String, ips: [String]) {
+        let key = domain.lowercased()
+        lock.lock(); defer { lock.unlock() }
+        guard let node = byDomain6[key] else { return }
+        node.realIPs6 = ips
+    }
+
+    var count6: Int {
+        lock.lock(); defer { lock.unlock() }
+        return byOffset6.count
+    }
+
+    var evictionCount6: Int {
+        lock.lock(); defer { lock.unlock() }
+        return evictions6
+    }
 
     // MARK: - 回收
 
@@ -575,6 +744,21 @@ final class DnsProxy: @unchecked Sendable {
     private let inflightLock = NSLock()
     private var inflightMergedCount = 0
     var testUpstreamOverride: ((_ query: Data, _ domain: String, _ completion: @escaping @Sendable (Data?) -> Void) -> Void)?
+
+    /// 是否为代理域 AAAA 查询分配假 IPv6（fdfe:dcba:9876::/64）；默认关闭。
+    private var _fakeIPv6Enabled = false
+    private let fakeIPv6Lock = NSLock()
+
+    var isFakeIPv6Enabled: Bool {
+        fakeIPv6Lock.lock(); defer { fakeIPv6Lock.unlock() }
+        return _fakeIPv6Enabled
+    }
+
+    func setFakeIPv6Enabled(_ enabled: Bool) {
+        fakeIPv6Lock.lock()
+        _fakeIPv6Enabled = enabled
+        fakeIPv6Lock.unlock()
+    }
 
     func setServeStale(_ enabled: Bool) {
         responseCache.setServeStale(enabled)
@@ -919,11 +1103,23 @@ final class DnsProxy: @unchecked Sendable {
         // 代理域只有 IPv4 fake-IP。AAAA 若返回真实 IPv6，应用会优先走 v6，
         // 既绕过 fake-IP 规则，又可能在 TUN 里干等超时才回退 IPv4。
         // 直接返回 NODATA，让应用使用 A 记录。
-        if qtype == 28, decision == .proxy,
-           let nodata = DnsMessage.noDataResponse(query) {
-            Diag.log("dns", "\(domain) AAAA → NODATA（代理域仅 IPv4 fake-IP）")
-            completion(nodata)
-            return true
+        if qtype == 28, decision == .proxy {
+            if isFakeIPv6Enabled {
+                // 策略性伪造的 AAAA 响应不进入 DNSResponseCache。
+                guard let fake6 = pool.allocateIPv6(domain: domain),
+                      let fakeResp = DnsMessage.rewriteAAAARecord(query, ip6: fake6) else {
+                    completion(nil)
+                    return true
+                }
+                Diag.log("dns", "\(domain) AAAA ⇒ 假IPv6 \(IPv6Prefix.string(fake6))")
+                completion(fakeResp)
+                return true
+            }
+            if let nodata = DnsMessage.noDataResponse(query) {
+                Diag.log("dns", "\(domain) AAAA → NODATA（代理域仅 IPv4 fake-IP）")
+                completion(nodata)
+                return true
+            }
         }
         let wantsFake = (qtype == 1) && (decision == .proxy)
         // 直连域名拿到的地址必须是真的：假 IP 段里的地址是不可路由的本机
@@ -1072,6 +1268,9 @@ final class DnsProxy: @unchecked Sendable {
                 "fakeIPUsed": pool.count,
                 "fakeIPCapacity": pool.poolCapacity,
                 "fakeIPEvictions": pool.evictionCount,
+                "fakeIPv6Enabled": isFakeIPv6Enabled,
+                "fakeIPv6Count": pool.count6,
+                "fakeIPv6Evictions": pool.evictionCount6,
                 "cooling": cooling,
                 "cacheHits": cacheStats.hits,
                 "cacheMisses": cacheStats.misses,

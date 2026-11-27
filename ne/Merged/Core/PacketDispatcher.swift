@@ -75,6 +75,8 @@ final class PacketDispatcher: @unchecked Sendable {
     var excludeSimpleHostnames: Bool = false
     /// Surge `hijack-dns`。
     var hijackDNSFilter = HijackDNSFilter.empty
+    /// 是否启用 IPv6 Fake-IP（fdfe:dcba:9876::/64）；默认关闭。
+    var fakeIPv6Enabled: Bool = false
     /// 代理服务器自身域名：必须解析成真实 IP，绝不能分配 fake-IP。
     /// 否则 NWConnection 按系统 DNS 连到 198.18.x.x，被自己的 TUN 吞掉。
     var outboundDomains: Set<String> = []
@@ -359,6 +361,7 @@ final class PacketDispatcher: @unchecked Sendable {
         let l3MTUs = list.filter { !$0.terminatesFlows }.map(\.mtu)
         let chosenMTU = l3MTUs.min() ?? (list.map(\.mtu).max() ?? 1280)
         parts.append("t:" + String(chosenMTU))
+        parts.append("v6fake:" + (lock.withLock { fakeIPv6Enabled } ? "1" : "0"))
         return parts.joined(separator: "|")
     }
 
@@ -521,7 +524,8 @@ final class PacketDispatcher: @unchecked Sendable {
         // ROUTE_ADVERTISEMENT（区间已在 C 层展开成 CIDR）。汇编逻辑放在
         // EngineProtocol.makeIPv6Settings，便于不启 VPN 单独自检。
         if let ipv6 = makeIPv6Settings(engines: list,
-                                       extraExcludes: lock.withLock { extraExcludes }) {
+                                       extraExcludes: lock.withLock { extraExcludes },
+                                       fakeIPv6: lock.withLock { fakeIPv6Enabled }) {
             settings.ipv6Settings = ipv6
         }
 
@@ -625,9 +629,11 @@ final class PacketDispatcher: @unchecked Sendable {
             let fbServers = dnsFallbackServers
             let fbFilter = dnsFallbackFilter
             let fbGeo = dnsGeoIPCheck
+            let fakeV6 = fakeIPv6Enabled
             lock.unlock()
             proxy.setFallback(servers: fbServers, filter: fbFilter,
                               geoipIsCN: fbGeo)
+            proxy.setFakeIPv6Enabled(fakeV6)
             dnsProxy = proxy
             Diag.log("dns", "DNS 代理就绪 @ \(FakeIPPool.dnsAddress):53 上游=\(upstreams.joined(separator: ","))")
             // 自检：立刻解析一个域名，确认「假IP ↔ 真实IP」双向映射建立，
@@ -730,6 +736,14 @@ final class PacketDispatcher: @unchecked Sendable {
     func setDNSServeStale(_ enabled: Bool) {
         lock.lock(); let proxy = dnsProxy; lock.unlock()
         proxy?.setServeStale(enabled)
+    }
+
+    func setFakeIPv6Enabled(_ enabled: Bool) {
+        lock.lock()
+        fakeIPv6Enabled = enabled
+        let proxy = dnsProxy
+        lock.unlock()
+        proxy?.setFakeIPv6Enabled(enabled)
     }
 
     func resetDNSForNetworkChange() {

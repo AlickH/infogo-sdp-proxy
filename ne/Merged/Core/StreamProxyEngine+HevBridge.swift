@@ -374,7 +374,7 @@ extension StreamProxyEngine {
             let directHost: String
             if let h, let real = h.realIP {
                 directHost = real
-            } else if host.hasPrefix(FakeIPPool.networkPrefix) {
+            } else if host.hasPrefix(FakeIPPool.networkPrefix) || FakeIPPool.isFakeIPv6String(host) {
                 DiagLog("DIRECT 缺少真实 IP（假地址 \(host)）")
                 _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
                 return

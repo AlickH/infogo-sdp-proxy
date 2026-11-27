@@ -244,6 +244,76 @@ struct DNSCacheSelfTest {
               && reloaded.lookup(fakeIP: ip2)?.realIPs == ["1.2.3.4"],
               "reloaded pool preserved mapping and realIPs")
 
+        // 8. P2: IPv6 Fake-IP (rewriteAAAARecord, FakeIPPool IPv6 LRU, DnsProxy fakeIPv6, makeIPv6Settings)
+        let q6 = DnsMessage.buildQuery("ipv6.example.com", qtype: 28)
+        let sampleFake6: [UInt8] = [0xFD, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x00, 0x00,
+                                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02]
+        let aaaaResp = DnsMessage.rewriteAAAARecord(q6, ip6: sampleFake6, ttl: 60)
+        check(aaaaResp != nil, "P2: rewriteAAAARecord produces non-nil response")
+        let parsedAAAA = DnsMessage.parseAnswers(aaaaResp!)
+        check(parsedAAAA.count == 1 && parsedAAAA[0].ip == "fdfe:dcba:9876::2" && parsedAAAA[0].ttl == 60,
+              "P2: DnsMessage.parseAnswers decodes AAAA fdfe:dcba:9876::2 (got \(parsedAAAA.first?.ip ?? "nil"))")
+
+        // isFakeIPv6 boundary checks
+        check(FakeIPPool.isFakeIPv6(sampleFake6), "P2: isFakeIPv6 accepts fdfe:dcba:9876::2")
+        check(!FakeIPPool.isFakeIPv6([0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+              "P2: isFakeIPv6 rejects 2001:db8::1")
+        check(!FakeIPPool.isFakeIPv6([0xFD, 0xFE, 0xDC, 0xBA, 0x98, 0x77, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+              "P2: isFakeIPv6 rejects fdfe:dcba:9877::2")
+        check(!FakeIPPool.isFakeIPv6([0xFD, 0xFE]), "P2: isFakeIPv6 rejects short byte array")
+
+        // FakeIPPool IPv6 allocation, reverse lookup & O(1) LRU eviction
+        let v6Pool = FakeIPPool(capacity: 4, capacity6: 3, fileURL: nil)
+        let v6a = v6Pool.allocateIPv6(domain: "a.v6.test")!
+        let v6b = v6Pool.allocateIPv6(domain: "b.v6.test")!
+        _ = v6Pool.allocateIPv6(domain: "c.v6.test")!
+        check(IPv6Prefix.string(v6a) == "fdfe:dcba:9876::2", "P2: first fake IPv6 skips ::0 and ::1 -> ::2")
+        check(v6Pool.count6 == 3 && v6Pool.evictionCount6 == 0, "P2: IPv6 pool filled to capacity 3")
+        v6Pool.setRealIPv6s(domain: "a.v6.test", ips: ["2606:2800:220:1:248:1893:25c8:1946"])
+        let hitV6a = v6Pool.lookup(fakeIPv6: v6a)
+        check(hitV6a?.domain == "a.v6.test" && hitV6a?.realIPs6.first == "2606:2800:220:1:248:1893:25c8:1946",
+              "P2: lookup(fakeIPv6:) returns domain+realIPs6 and touches LRU")
+        let v6d = v6Pool.allocateIPv6(domain: "d.v6.test")
+        check(v6d == v6b && v6Pool.evictionCount6 == 1, "P2: IPv6 LRU evicted b.v6.test and reused its IP")
+        check(v6Pool.lookup(fakeIPv6: v6b)?.domain == "d.v6.test", "P2: reused IPv6 maps to d.v6.test")
+
+        // DnsProxy fakeIPv6 default OFF -> NODATA; ON -> fake AAAA and NOT cached in DNSResponseCache
+        let v6Proxy = DnsProxy(pool: FakeIPPool(capacity: 16, capacity6: 16, fileURL: nil), upstreams: ["1.1.1.1"])
+        v6Proxy.decide = { _, _ in .proxy }
+        check(!v6Proxy.isFakeIPv6Enabled, "P2: fakeIPv6 defaults to false")
+
+        let semOff = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var offResp: Data?
+        _ = v6Proxy.handle(query: q6) { resp in offResp = resp; semOff.signal() }
+        _ = semOff.wait(timeout: .now() + 2)
+        check(offResp != nil && DnsMessage.parseAnswers(offResp!).isEmpty && DnsMessage.responseCode(offResp!) == 0,
+              "P2: fakeIPv6=false returns NODATA for proxy AAAA")
+
+        v6Proxy.setFakeIPv6Enabled(true)
+        let cacheCountBefore = (v6Proxy.metrics()["cacheCount"] as? Int) ?? -1
+        let semOn = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var onResp: Data?
+        _ = v6Proxy.handle(query: q6) { resp in onResp = resp; semOn.signal() }
+        _ = semOn.wait(timeout: .now() + 2)
+        let onAns = onResp.map { DnsMessage.parseAnswers($0) } ?? []
+        let cacheCountAfter = (v6Proxy.metrics()["cacheCount"] as? Int) ?? -1
+        check(onAns.count == 1 && onAns[0].ip == "fdfe:dcba:9876::2",
+              "P2: fakeIPv6=true returns synthetic AAAA fdfe:dcba:9876::2")
+        check(cacheCountBefore == cacheCountAfter,
+              "P2: synthetic fake AAAA is NOT inserted into DNSResponseCache (\(cacheCountBefore) -> \(cacheCountAfter))")
+
+        // makeIPv6Settings with fakeIPv6 flag
+        let noV6 = makeIPv6Settings(engines: [], extraExcludes: [], fakeIPv6: false)
+        check(noV6 == nil, "P2: makeIPv6Settings returns nil when no v6 engines and fakeIPv6=false")
+        let withV6 = makeIPv6Settings(engines: [], extraExcludes: [], fakeIPv6: true)
+        check(withV6 != nil
+              && withV6?.addresses == ["fdfe:dcba:9876::1"]
+              && withV6?.includedRoutes?.contains(where: {
+                  $0.destinationAddress == "fdfe:dcba:9876::"
+                  && $0.destinationNetworkPrefixLength.intValue == 64
+              }) == true,
+              "P2: makeIPv6Settings(fakeIPv6: true) adds fdfe:dcba:9876::1/64 and fdfe:dcba:9876::/64 route")
+
         print("ALL DNS CACHE TESTS PASSED")
     }
 }
