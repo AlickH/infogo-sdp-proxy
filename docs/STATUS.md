@@ -4,7 +4,7 @@
 > 本文部分历史段落（“仍走 Go”等）是旧状态，当前架构以 `docs/ARCHITECTURE.md`
 > 与 `docs/LICENSE-AUDIT.md` 为准。
 
-> 截至提交 `1e04f86`（`docs: record macOS VM E2E verification metrics for W1-W8`）。
+> 截至提交 `99cc310`（二期改造 ET5–ET8、P1、P2、P4 与 ET9 UPnP/NAT-PMP 部分已完成；ET9 `TcpHolePunchRpc` 与 P3 触发第 3 节阻塞交回条件）。
 
 > **范围排除（2026-11-23，用户明确）**：Windows 旧 Go CLI、iOS/tvOS 端口
 > 不在本轮审查修复范围内，不再投入（iOS/tvOS 仅保留在计划中）；本文/README
@@ -45,7 +45,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `1e04f86` |
+| 最新提交 | `99cc310`（+ 文档更新提交） |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -58,6 +58,14 @@
 
 | 提交 | 内容 |
 |---|---|
+| `99cc310` | ET9（部分）UPnP IGD (SSDP/SOAP) + NAT-PMP (RFC 6886) 自动端口映射与 30 分钟续期，写入 `ETWireEngine.configuredMappedListeners`（`EasyTierCoreUnitTest` 新增 11 项 ET9 断言全过、`FlameNE` 编译通过；`TcpHolePunchRpc` 因沙箱无法拉取官方 v2.6.4 `peer_rpc.proto`/`tcp_hole_punch.rs` 触发第 3 节交回条件） |
+| `93287c9` | P4 Clash 兼容外部控制 API（`ExternalController.swift` REST + RFC 6455 WebSocket、Bearer/token 鉴权、非回环无 secret 强制回退回环、CORS、`/version`/`/configs`/`/proxies`/`/rules`/`/connections`/`/traffic`/`/logs`，同步登记 `pbxproj` 与 `project.yml`）（`ExternalControllerSelfTest` 21/21 PASS、`FlameNE` 编译通过、`SDP` Swift 编译 0 错） |
+| `8a4a9ab` | P2 可选 IPv6 Fake-IP（`fake-ip6`，`fdfe:dcba:9876::/64`，`fakeIPv6` 默认 `false`，合成 AAAA 不入 `DNSResponseCache`，补齐 `DnsMessage.rewriteAAAARecord`、`FakeIPPool` 65,536 O(1) LRU、TUN IPv6 路由与 `PacketDispatcher`/`StreamProxyEngine` 规范化 IPv6 hint）（`DNSCacheSelfTest` 42/42 PASS、`FlameNE` 编译通过） |
+| `76ff127` | ET8 EasyTier Secure Mode 补齐：Noise_XX 直连握手接入 `ETSecureSessionStore` Join/Sync/Create、30s 空闲非直连 relay session 清理、`trustedPeerPublicKeys` 公钥 Pin 与无 secret SharedNode/Credential 模式，修复 `SealedBox.ciphertext` 非零 `startIndex` 切片崩溃（`EasyTierCoreUnitTest` 新增 6 项 ET8 断言全过、`FlameNE` 编译通过） |
+| `1ba9f45` | P1 `FakeIPPool` O(1) 双向链表 LRU 淘汰（满池最多向前扫描 64 步跳过活跃流 IP、热路径锁内零 `Date()`、`fakeip.json` 向后兼容 `lastUsed`、`DnsProxy.metrics()` 暴露 `fakeIPEvictions`）（`DNSCacheSelfTest` 25/25 PASS、`FlameNE` 编译通过） |
+| `90d436b` | ET7 EasyTier P2P `DirectConnector` 补 `quic://` 直连拨号，候选排序 `udp > quic > wg > tcp > wss`（`EasyTierCoreUnitTest` 新增 3 项 ET7 断言全过、`FlameNE` 编译通过） |
+| `3e179e8` | ET6 EasyTier KCP 代理源侧 TCP 栈补 RFC 7323 Window Scale（SYN 解析 WScale、SYN-ACK 协商回复且 SYN/SYN-ACK 本身窗口不缩放、客户端支持时 1 MiB 接收窗与 `UInt32 appWindow` 突破 64 KB）（`EasyTierKCPUnitTest` 21/21 + `EasyTierKCPProxySelfTest` 6 项新增 ET6 断言全过、`FlameNE` 编译通过） |
+| `1a14551` | ET5 L3 引擎接入 W2 切网/唤醒统一复位：`TunnelEngine` 本体声明 `resetForNetworkChange()`、`MergedProvider.resetNetworkState` 遍历所有 L3 引擎、`ETWireEngine` 清空旧链路/NAT/P2P 退避并立刻重拨（`NetworkResetSelfTest` 7/7 + `EasyTierCoreUnitTest` 5 项新增 ET5 断言全过、`FlameNE` 编译通过） |
 | `8343214` | W8 策略组补齐：url-test tolerance/failing、select 切换断开旧连接、lazy/interval 组级去重健康检查与回调式 16 并发探测（`PolicyGroupSelfTest` 9/9 + `SmartGroupSelfTest` 33/33 PASS；macOS VM 实测 `disconnectOnPolicyChange=true` 切换立即断旧流、`false` 保持原流存活） |
 | `a1bb1ae` | W2 网络切换与休眠/唤醒统一复位：`sleep`/`wake`/`NWPathMonitor` 2s 去抖复位代理中继、UDP 流、全部拨号器连接池及 DNS 池（`NetworkResetSelfTest` 6/6 PASS；`state.json` 已暴露 `networkReset` 指标） |
 | `28b9439` | W4 DNS 响应缓存（4096 O(1) LRU + serve-stale + singleflight）、DoH 长连接（HTTP/2 + HTTP/1.1 keep-alive 降级）、DoQ 复用与全异步上游查询（`DNSCacheSelfTest` 15/15 PASS；macOS VM 实测 `dig` 首查 21ms → 缓存 0ms、`dohReuseCount=25`、`inflightMerged=9`、`cacheHits=19`） |

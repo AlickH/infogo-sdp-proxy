@@ -1,6 +1,6 @@
 # 二期改造计划：EasyTier 进阶（ET5–ET9）与代理架构演进（P1–P4）
 
-> 状态：待实施 · 前置已完成：[PROXY-ARCH-REMEDIATION.md](PROXY-ARCH-REMEDIATION.md)（W1–W8）、[EASYTIER-CLIENT-REMEDIATION.md](EASYTIER-CLIENT-REMEDIATION.md)（ET1–ET4）
+> 状态：7/9 已完成，1 项部分完成（ET9 UPnP/NAT-PMP 已合入，`TcpHolePunchRpc` 阻塞待核对官方 v2.6.4 源码），1 项触发第 3 节阻塞交回（P3 `liblwip.a` 缺 `lwipopts.h` 且未导出 `_sys_check_timeouts`） · 前置已完成：[PROXY-ARCH-REMEDIATION.md](PROXY-ARCH-REMEDIATION.md)（W1–W8）、[EASYTIER-CLIENT-REMEDIATION.md](EASYTIER-CLIENT-REMEDIATION.md)（ET1–ET4）
 >
 > 本文是**给实施 agent 的施工指南**。9 个工作包彼此边界清晰，每包自含现状证据、设计、改动点、验收、坑与交回条件。
 > 原则：不做代码风格与非必要的抽象重构；仅围绕具体缺陷与能力缺口做最小必要设计。
@@ -21,17 +21,17 @@
 
 ## 1. 总览与并行排期
 
-| ID | 模块 | 工作包 | 优先级 | 依赖 | 预估规模 |
+| ID | 模块 | 工作包 | 优先级 | 依赖 | 状态 / 提交 |
 |---|---|---|---|---|---|
-| **ET5** | EasyTier / L3 | L3 引擎接入 W2 切网/唤醒统一复位 | P0 | — | 小 |
-| **ET6** | EasyTier | KCP 代理源侧 TCP 栈补 Window Scale（RFC 7323） | P0 | — | 小 |
-| **ET7** | EasyTier | P2P `DirectConnector` 补 `quic://` 直连 | P1 | — | 极小 |
-| **ET8** | EasyTier | Secure Mode 补齐（Noise_XX Join/Sync、Relay 30s 清理、SharedNode/公钥 Pin） | P1 | — | 中 |
-| **ET9** | EasyTier | NAT 穿透增强（TCP 打洞 + UPnP / NAT-PMP） | P2 | — | 大 |
-| **P1** | 代理 DNS | Fake-IP 池 O(1) LRU 淘汰（防 65k 耗尽 SERVFAIL） | P0 | — | 小 |
-| **P2** | 代理 TUN/DNS | IPv6 Fake-IP（`fake-ip6`，`fdfe:dcba:9876::/64`） | P1 | P1 | 中 |
-| **P3** | 代理 TCP 栈 | 去掉内部本地 SOCKS5 回环跳（lwIP raw API 直接交付流） | P1 | — | 大 |
-| **P4** | 控制面 | Clash 兼容外部控制 API（`external-controller` REST + WS） | P2 | — | 中 |
+| **ET5** | EasyTier / L3 | L3 引擎接入 W2 切网/唤醒统一复位 | P0 | — | ✅ 已完成 (`1a14551`) |
+| **ET6** | EasyTier | KCP 代理源侧 TCP 栈补 Window Scale（RFC 7323） | P0 | — | ✅ 已完成 (`3e179e8`) |
+| **ET7** | EasyTier | P2P `DirectConnector` 补 `quic://` 直连 | P1 | — | ✅ 已完成 (`90d436b`) |
+| **ET8** | EasyTier | Secure Mode 补齐（Noise_XX Join/Sync、Relay 30s 清理、SharedNode/公钥 Pin） | P1 | — | ✅ 已完成 (`76ff127`) |
+| **ET9** | EasyTier | NAT 穿透增强（TCP 打洞 + UPnP / NAT-PMP） | P2 | — | 🟡 部分完成 (`99cc310` UPnP/NAT-PMP；`TcpHolePunchRpc` 阻塞待核对 v2.6.4 源码) |
+| **P1** | 代理 DNS | Fake-IP 池 O(1) LRU 淘汰（防 65k 耗尽 SERVFAIL） | P0 | — | ✅ 已完成 (`1ba9f45`) |
+| **P2** | 代理 TUN/DNS | IPv6 Fake-IP（`fake-ip6`，`fdfe:dcba:9876::/64`） | P1 | P1 | ✅ 已完成 (`8a4a9ab`) |
+| **P3** | 代理 TCP 栈 | 去掉内部本地 SOCKS5 回环跳（lwIP raw API 直接交付流） | P1 | — | ⛔ 触发第 3 节交回（`liblwip.a` 无 `lwipopts.h` 且未导出 `_sys_check_timeouts`） |
+| **P4** | 控制面 | Clash 兼容外部控制 API（`external-controller` REST + WS） | P2 | — | ✅ 已完成 (`93287c9`) |
 
 **推荐并行分组**（按文件冲突划分，可开 5 个 agent 同时推进）：
 - **组 1（EasyTier 数据面/复位）**：`ET5` → `ET6` → `ET7`（改动量小、可快速连续交付；1 个 agent）。

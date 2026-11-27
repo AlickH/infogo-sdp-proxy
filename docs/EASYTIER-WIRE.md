@@ -338,15 +338,12 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
 
 ## 4. 未实现 / 未验证
 
-- **secure mode 的 credential / 共享节点**：只实现“同 network name + network
-  secret”的 Admin↔Admin 路径；无 network secret、靠信任公钥列表鉴权的
-  Credential/SharedNode、静态公钥 pin（`peer_public_key`）未实现。
-- **secure mode 的会话 Join/Sync 只部分覆盖**：relay handshake 完整实现了
-  官方 `upsert_responder_session` / `apply_initiator_action` 的 Join/Sync/Create
-  语义；但 PeerConn 的 Noise_XX 直连握手仍沿用简化路径（server 总是回
-  Create + 新 root key），因此两端**同时互拨**、且同时在两条链路上完成握手时，
-  后完成的链路会覆盖 session，可能出现短暂解密失败，等下一轮握手恢复。
-  已验证的场景（单向拨号、经中继）不受影响。
+- **已于 2026-11-27 补齐（ET5–ET8 与 ET9 部分）**：
+  - **ET5 切网/唤醒统一复位**：`ETWireEngine.resetForNetworkChange()` 接入 `TunnelEngine` 协议并在 `MergedProvider.resetNetworkState` 中统一触发，关闭旧链路、清空 NAT 缓存与 P2P 退避并立刻重拨。
+  - **ET6 KCP 代理源侧 TCP Window Scale（RFC 7323）**：`ETKCPProxy` 解析 SYN WScale、SYN-ACK 协商回复（SYN/SYN-ACK 本身窗口不缩放），客户端支持时接收窗提至 1 MiB、`appWindow` 扩展为 `UInt32` 突破 64 KB 吞吐瓶颈。
+  - **ET7 `DirectConnector` 补 `quic://` 直连**：候选优先级 `udp > quic > wg > tcp > ws/wss`。
+  - **ET8 Secure Mode 补齐**：Noise_XX 直连握手接入 `ETSecureSessionStore` 的 Join/Sync/Create（双向同时互拨保持一致 generation 零解密失败）、`ETWireEngine.tick()` 每 10s 清理超过 30s 空闲的非直连 relay session、支持 `trustedPeerPublicKeys` 公钥 Pin 与无 secret 的 SharedNode/Credential 模式。
+  - **ET9（部分）UPnP IGD + NAT-PMP 端口映射**：`NATPortMapper` 实现 RFC 6886 NAT-PMP 与 UPnP IGD SSDP/SOAP，启动与切网后异步映射 UDP/TCP 监听端口并写入 `configuredMappedListeners`，每 30 分钟续期、停机 best-effort 释放。
 
 ### 传输支持范围
 
@@ -379,14 +376,11 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
   - 边界：未实现 QUIC Retry / 0-RTT / DATAGRAM / 连接迁移（官方 `quic://`
     也不用这些）；服务端一次只把对端发起的**双向流**交给上层的 EasyTier
     帧层（`tunnel/quic.rs` 每条连接只用一条 bidi 流）；P2P 的
-    `DirectConnector` 暂不尝试对端的 `quic://` listener（日志明确写
-    `暂不支持 ... 的直连` 并回退中继），官方节点反向拨我们的 `quic://`
-    listener 是支持的。
+    `DirectConnector` 已支持对端 `quic://` listener 直连（ET7）。
 - **KCP 代理的边界**：
-  - 源节点用一个**最小 TCP 终结栈**（20/24 字节头 + MSS 选项，无窗口缩放/
-    SACK/时间戳）代替官方的 smoltcp；MSS 固定 1200（虚拟 MTU 1380）。
-    顺序数据、ACK、窗口、FIN/RST、超时重传已覆盖，但没有拥塞控制、
-    keepalive、URG 等，超大窗口/高 BDP 场景会劣于真实 TCP。
+  - 源节点用一个**最小 TCP 终结栈**（20/24/28 字节头 + MSS 与 RFC 7323 Window Scale，无 SACK/时间戳）代替官方的 smoltcp；MSS 固定 1200（虚拟 MTU 1380）。
+    顺序数据、ACK、缩放窗口（1 MiB）、FIN/RST、超时重传已覆盖，但没有拥塞控制、
+    keepalive、URG 等。
   - 目的节点只把「目标 == 本机虚拟 IP」映射到 `127.0.0.1`；官方的
     `CidrSet` 子网映射（代理整个子网到真实地址）未实现，本项目的子网代理
     仍只做转发。
@@ -401,17 +395,15 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
   - 官方源侧 `--enable-kcp-proxy`（需要 TUN 触发）与 Swift 目的端的组合
     未端到端验证：本机无 root，无法创建 utun。
 - **relay 的失败/重试边界**：握手 3 次、每次 5 秒超时，失败后丢弃缓冲包；
-  双向同时发起时按 peer id 决胜（较小者当 initiator）。会话不做过期清理
-  （官方 30 秒 evict idle），长期运行会一直复用同一 session。
+  双向同时发起时按 peer id 决胜（较小者当 initiator）；非直连空闲会话已按
+  官方 30 秒 evict idle 清理（ET8）。
 - UDP 与官方一致，不做应用层分片；单包上限 2000 字节。MTU 1380 时
   IP 包 + EasyTier/隧道头仍在限制内。
 - **P2P 的边界**：
   - `DirectConnectorRpc` / `UdpHolePunchRpc` / `PeerCenterRpc` 的 wire 已按
     v2.6.4 对齐，失败会打印日志并回退中继；
-  - **TCP 打洞（`tcp_hole_punch.rs` / `TcpHolePunchRpc`）未实现**，只做 TCP
-    直连（对端 listener 可达时）；
-  - **UPnP/NAT-PMP 端口映射未实现**：打洞 listener 的 mapped 地址一律由
-    STUN 得到；没有 UPnP 时官方会退回 STUN，本实现行为一致；
+  - **TCP 打洞（`tcp_hole_punch.rs` / `TcpHolePunchRpc`）尚未实现**（待核对官方 v2.6.4 `peer_rpc.proto` 与 `tcp_hole_punch.rs` 精确线格式后补齐），当前只做 TCP 直连；
+  - **UPnP/NAT-PMP 端口映射已实现（ET9 部分）**：支持 NAT-PMP (RFC 6886) 与 UPnP IGD SSDP/SOAP，失败/超时（≤2s）静默退回 STUN；
   - **IPv6 打洞未实现**（`V6HolePunch`、public IPv6 候选都跳过）；
   - **对称 NAT 的 birthday attack 只做了实现级对齐，未在真实对称 NAT 下端到
     端验证**：`SendPunchPacketHardSym` / `SendPunchPacketEasySym` /

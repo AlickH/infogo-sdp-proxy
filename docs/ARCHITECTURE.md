@@ -20,7 +20,7 @@ NE（`FlameNE.appex`，Bundle ID `com.alick.flame.tunnel`，App Group `KLU8GF65G
 - **一条 utun，两个入口**：TUN 路径（`PacketDispatcher`）和 NE 内的 `LocalProxyServer`（11095 / 11096）。后者复用同一套 `RuleEngine`，握手完成后直接解包为原生 `ProxyStream` 走回调驱动的 `ProxyStreamRelay`（零每块 Task/Continuation 分配），与 TUN 侧 `NativeRelay` 共享一致的有界背压与半关闭语义。
 - **多引擎而不是单栈**：`TunnelEngine` 让 WG / TS / ZeroTier / EasyTier / OpenVPN / MASQUE 与共享流式引擎并存于同一条 utun；SDP 等流式协议由共享引擎承载。`RouteTable` 按引擎声明的网段做最长前缀兜底。
 - **流式代理多一跳**：TCP 由 hev/lwIP 终结后，经 socketpair（`deliver` 用零拷贝 `sendmsg`，回程复用 64 KiB 缓冲）和本地 SOCKS5（`InternalSocksHandshake` 基于 `DispatchSourceRead` + 15s `DispatchSourceTimer` 非阻塞状态机，不阻塞 GCD 线程池）回到 `StreamProxyEngine` 的拨号器。纯代理模式下 `utun` MTU 默认 `4064`（macOS `nesessionmanager` 上限，含 L3 隧道时自动按 L3 MTU 封顶）。并发流上限 macOS `1024` / iOS `256`（`listen(fd, SOMAXCONN)`）；达上限时先异步驱逐空闲 ≥ 10s 的最久未活跃中继（计入 `evictedTcpConnections`），仅当全忙时才拒绝并计入 `rejectedTcpConnections`。UDP 并发会话上限 macOS `1024` / iOS `256`（超限回 ICMP unreachable 并计入 `rejectedUDPFlows`）：异步建立流（`PendingUDPFlow` 暂存 ≤ 16 包 / 64 KiB + `udpSetupQueue`），支持 Endpoint-Independent NAT 的协议（DIRECT / SS / Trojan / HY2 / HY1 / TUIC / SOCKS5 / VLESS XUDP）按 `policy|srcIP:srcPort` 合并会话（DNS/53 除外）并通过 `startReceiving` 推送式回程，配合 512 项 LRU `peerMap` 还原应用视角源地址（含 Full Cone 新对端与假 IP 分配）；分级空闲超时（53/853/5353/123 为 10s，443 为 120s，其余 60s，10s 扫描）。没有原生 UDP 实现就没有回退，未支持的类型/变体在注册阶段明确失败。
-- **网络切换 / 休眠唤醒复位与策略组**：`MergedProvider.resetNetworkState(reason:)`（2s 去抖）统一覆盖 `sleep`、`wake` 与 `NWPathMonitor` 物理路径变化，取消活跃代理 TCP 中继与 UDP 流、调用 `DialerRegistry.shared.resetAllPooledConnections()` 及 `H2UpstreamPool.shared.closeAll()`，并清空 DNS 缓存与连接池。策略组支持 `url-test` 容差防抖（默认 50ms）与 `isFailing` 过滤、`disconnectOnPolicyChange`（默认 `true` 断开切换组旧连接），以及基于 `GroupProbeScheduler` 的组级 `interval` / `lazy` / 跨组去重与回调式 ≤ 16 并发健康探测。
+- **网络切换 / 休眠唤醒复位与策略组**：`MergedProvider.resetNetworkState(reason:)`（2s 去抖）统一覆盖 `sleep`、`wake` 与 `NWPathMonitor` 物理路径变化，取消活跃代理 TCP 中继与 UDP 流、调用 `DialerRegistry.shared.resetAllPooledConnections()` 及 `H2UpstreamPool.shared.closeAll()`，清空 DNS 缓存与连接池，并遍历通知所有 L3 `TunnelEngine.resetForNetworkChange()`（ET5：`EasyTierEngine` 清空旧链路/NAT/P2P 退避并立刻重拨）。策略组支持 `url-test` 容差防抖（默认 50ms）与 `isFailing` 过滤、`disconnectOnPolicyChange`（默认 `true` 断开切换组旧连接），以及基于 `GroupProbeScheduler` 的组级 `interval` / `lazy` / 跨组去重与回调式 ≤ 16 并发健康探测。
 - **假 IP 的去向**：流式 / DIRECT 出口**保留假 IP** 进入 hev，SOCKS 交接按假 IP 反查域名、策略和真实 IP；回程由 hev 直接以假 IP 作源地址，不需要反向 NAT。只有 L3 隧道在投递前还原真实 IP，并保留 `SourceRewriter` 与回程映射。
 - **决策输入**：假 IP 流量会把反查到的真实 IP 放进 `MatchContext.realIP`；`IP-CIDR` / `GEOIP` 用真实 IP 匹配，避免拿 198.18/16 去查。
 - **NE 自持**：token 续期、订阅刷新、企业资源表、GeoIP 更新都在 NE；主 App 只写配置，并通过统一后台观察器 `NEStateStore`（`stat()` 指纹 + `DispatchSourceFileSystemObject` 目录事件监听，按可见性引用计数启停）读取 `state.json`。
@@ -75,12 +75,12 @@ NE（`FlameNE.appex`，Bundle ID `com.alick.flame.tunnel`，App Group `KLU8GF65G
 ### DNS 分流
 
 - 默认上游：App 设置里的明文/加密 DNS（DoH / DoT / DoQ），全异步回调式查询（`askAsync`：UDP / TCP / `DoTConnectionPool` / `DoHConnectionPool` 复用 `HTTP2Client` h2 并支持 HTTP/1.1 keep-alive 池降级 / `DoQConnectionPool` 复用 `NWConnectionGroup` + bootstrap IP 缓存），带健康探测、失败冷却和可选的物理 DNS 回落。
-- 响应缓存与单飞：`DNSResponseCache`（4096 项 O(1) LRU）按 `qname|qtype|qclass` 缓存真实上游应答（命中时改写 txID 并按已过时间递减非 OPT RR TTL；NXDOMAIN/NODATA 按 SOA minimum ≤ 300s 负缓存）；支持 `serve-stale`（过期 ≤ 1h 返回 TTL=1 并后台刷新）与同 key 并发 `singleflight` 合并。策略性应答（fake-IP、AAAA→NODATA、HTTPS ECH 剥离、SERVFAIL、TC=1）不入缓存。
+- 响应缓存与单飞：`DNSResponseCache`（4096 项 O(1) LRU）按 `qname|qtype|qclass` 缓存真实上游应答（命中时改写 txID 并按已过时间递减非 OPT RR TTL；NXDOMAIN/NODATA 按 SOA minimum ≤ 300s 负缓存）；支持 `serve-stale`（过期 ≤ 1h 返回 TTL=1 并后台刷新）与同 key 并发 `singleflight` 合并。策略性应答（fake-IP / fake-IPv6、AAAA→NODATA、HTTPS ECH 剥离、SERVFAIL、TC=1）不入缓存。
+- **Fake-IP 池（P1 / P2）**：`FakeIPPool` 采用 O(1) 双向链表 LRU（热路径锁内零 `Date()`），IPv4 池（`198.18.3.0`–`198.18.255.255`，64,768 项）满时向前扫描最多 64 步跳过活跃流 IP 后淘汰复用；可选 IPv6 Fake-IP（`ne-config.json` 中 `fakeIPv6`，默认 `false`）使用 `fdfe:dcba:9876::/64`（65,536 项独立 O(1) LRU），开启时对代理域名 AAAA 返回合成假 IPv6 并注入 TUN IPv6 路由与规范化 IPv6 `domainHints`，关闭时保持回 NODATA。
 - `nameserver-policy`（轻量版）：设置页「域名分流 DNS」一行一条
   `<域名后缀> <上游[,上游]>`；最长后缀优先，命中的域名只问策略里的上游，
   不再混用默认列表。适合企业内网域名。不支持 geosite / fallback 过滤。
-- 代理域名的 AAAA 查询回 NODATA（只伪造 IPv4 fake-IP）；解密名单内的
-  HTTPS(65) 查询也回 NODATA，用于剥离 ECHConfig（见 `docs/MITM.md`）。
+- 解密名单内的 HTTPS(65) 查询回 NODATA，用于剥离 ECHConfig（见 `docs/MITM.md`）。
 ### DNS fallback / 污染过滤
 
 - 主上游应答像被污染时才问 `fallback` 上游；fallback 全失败保留主应答。
@@ -185,6 +185,7 @@ ne-config.json 让 NE 读。主 App 一退出链路就断：企业新增的内�
 | 分流规则与匹配 | `Merged/Core/RuleEngine` |
 | 各协议引擎 | `Proxy/<协议>/` |
 | 本地代理 | `Net/LocalProxyServer` |
+| 外部控制 API（Clash 兼容 REST + WS） | `Net/ExternalController`（默认关闭，非回环强制 secret） |
 | SDP token 续期 | `SDP/TokenRefresher` |
 | 企业资源表 | `SDP/PolicyRefresher` |
 | 订阅与规则集刷新 | `Core/ProviderRefresher` |
@@ -330,7 +331,7 @@ ne/Proxy/SudokuMieruDialers.swift  2650 行   Sudoku + Mieru（待继续拆）
 |---|---|
 | `Core/` | MergedProvider（+Policy / +Nodes）/ PacketDispatcher（+Pump）/ FlowWriteback / EngineProtocol / StreamProxyEngine（+HevBridge / +UDP）/ Diag / LatencyStore / RefresherScheduler |
 | `Rule/` | RuleEngine（分流判定）/ RuleHitStore（命中计数）/ UserAgentRules / GeoIP / ProtocolSniffer |
-| `Net/` | DnsProxy / DnsDoTConnection / DnsMessage / SystemDNS / EndpointResolver / DirectEgress / SourceRewriter / RejectResponder / UDPFlow / LocalProxyServer（+SOCKS5 / +Routing） |
+| `Net/` | DnsProxy / DnsDoTConnection / DnsMessage / SystemDNS / EndpointResolver / DirectEgress / SourceRewriter / RejectResponder / UDPFlow / LocalProxyServer（+SOCKS5 / +Routing） / ExternalController |
 
 ### App / NE 共享层（`Shared/`）与协议共用层（`ne/Proxy/Core/`）
 
