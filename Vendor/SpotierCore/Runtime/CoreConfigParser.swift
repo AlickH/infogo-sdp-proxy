@@ -92,6 +92,7 @@ enum CoreConfigParser {
         let disableP2P = boolValue(flags["disable_p2p"] ?? topLevel["disable_p2p"])
         let p2pOnly = boolValue(flags["p2p_only"] ?? topLevel["p2p_only"])
         let disableUDPHolePunching = boolValue(flags["disable_udp_hole_punching"] ?? topLevel["disable_udp_hole_punching"])
+        let disableTCPHolePunching = boolValue(flags["disable_tcp_hole_punching"] ?? topLevel["disable_tcp_hole_punching"])
         let hints = configHints(topLevel: topLevel, flags: flags, mtu: mtu, disableIPv6: disableIPv6)
 
         let configuration = MeshEngineConfiguration(
@@ -110,6 +111,7 @@ enum CoreConfigParser {
             disableP2P: disableP2P,
             p2pOnly: p2pOnly,
             disableUDPHolePunching: disableUDPHolePunching,
+            disableTCPHolePunching: disableTCPHolePunching,
             magicDNS: hints.magicDNS,
             magicDNSZone: hints.magicDNSZone,
             secureMode: boolValue(secureMode["enabled"] ?? ""),

@@ -1616,6 +1616,51 @@ enum ETProto {
         )
     }
 
+    struct TcpHolePunchRequest: Equatable {
+        var connectorMappedAddr: SocketAddr?
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            if let connectorMappedAddr {
+                writer.field(1, bytes: connectorMappedAddr.encode())
+            }
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> TcpHolePunchRequest {
+            let fields = try PBReader.parse(data)
+            let address = try PBReader.bytes(fields, 1).flatMap { try SocketAddr.decode($0) }
+            return TcpHolePunchRequest(connectorMappedAddr: address)
+        }
+    }
+
+    struct TcpHolePunchResponse: Equatable {
+        var listenerMappedAddr: SocketAddr?
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            if let listenerMappedAddr {
+                writer.field(1, bytes: listenerMappedAddr.encode())
+            }
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> TcpHolePunchResponse {
+            let fields = try PBReader.parse(data)
+            let address = try PBReader.bytes(fields, 1).flatMap { try SocketAddr.decode($0) }
+            return TcpHolePunchResponse(listenerMappedAddr: address)
+        }
+    }
+
+    static func tcpPunchDescriptor(networkName: String, method: UInt32 = 1) -> RpcDescriptor {
+        RpcDescriptor(
+            domain: networkName,
+            protoName: "TcpHolePunchRpc",
+            serviceName: "TcpHolePunchRpc",
+            methodIndex: method
+        )
+    }
+
     static func peerCenterDescriptor(networkName: String, method: UInt32) -> RpcDescriptor {
         RpcDescriptor(
             domain: networkName,

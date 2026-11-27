@@ -34,6 +34,7 @@ struct EasyTierCoreUnitTest {
         directConnectorQUICOrdering()
         secureModeEnhancements()
         natPortMappingProtocols()
+        tcpHolePunchProtocol()
 
         print("通过 \(passed) 项，失败 \(failed) 项")
         exit(failed == 0 ? 0 : 1)
@@ -816,6 +817,29 @@ struct EasyTierCoreUnitTest {
             lifetimeSeconds: 3600, source: "upnp", gateway: nil, controlURL: nil, serviceType: nil
         )
         check("ET9 NATPortMappingResult listenerURL 格式", mapping.listenerURL == "udp://198.51.100.7:11010")
+    }
+
+    // MARK: - ET9: TcpHolePunchRpc (v2.6.4 ExchangeMappedAddr) 与角色判定
+
+    static func tcpHolePunchProtocol() {
+        let desc = ETProto.tcpPunchDescriptor(networkName: "mesh-a", method: 1)
+        check("ET9 TcpHolePunchRpc descriptor 对齐官方 v2.6.4",
+              desc.domain == "mesh-a" && desc.protoName == "TcpHolePunchRpc" && desc.serviceName == "TcpHolePunchRpc" && desc.methodIndex == 1)
+
+        let req = ETProto.TcpHolePunchRequest(connectorMappedAddr: ETProto.SocketAddr(host: "203.0.113.10", port: 41234))
+        let decodedReq = try? ETProto.TcpHolePunchRequest.decode(req.encode())
+        check("ET9 TcpHolePunchRequest protobuf 往返一致", decodedReq == req)
+
+        let rsp = ETProto.TcpHolePunchResponse(listenerMappedAddr: ETProto.SocketAddr(host: "198.51.100.20", port: 52345))
+        let decodedRsp = try? ETProto.TcpHolePunchResponse.decode(rsp.encode())
+        check("ET9 TcpHolePunchResponse protobuf 往返一致", decodedRsp == rsp)
+
+        check("ET9 TCP 打洞 client/server 角色判定反对称且确定",
+              ETTCPHolePunch.shouldActAsClient(localPeerID: 100, remotePeerID: 200) == true
+                && ETTCPHolePunch.shouldActAsClient(localPeerID: 200, remotePeerID: 100) == false)
+
+        let cfg = MeshEngineConfiguration(networkName: "n", networkSecret: "s")
+        check("ET9 disableTCPHolePunching 默认关闭", cfg.disableTCPHolePunching == false)
     }
 }
 

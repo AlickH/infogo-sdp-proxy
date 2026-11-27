@@ -977,3 +977,254 @@ final class ETUDPSocketArray: @unchecked Sendable {
         transports.removeAll()
     }
 }
+
+// MARK: - ET9: TCP 打洞（官方 v2.6.4 TcpHolePunchRpc / ExchangeMappedAddr）
+
+enum ETTCPHolePunch {
+    /// 按 peerID 大小确定性区分客户端/服务端角色，避免双端同时当 client 握手卡死。
+    static func shouldActAsClient(localPeerID: UInt32, remotePeerID: UInt32) -> Bool {
+        localPeerID < remotePeerID
+    }
+
+    /// 绑定一个带 SO_REUSEADDR + SO_REUSEPORT 的本地 TCP 端口，返回实际本地端口。
+    static func bindReusableLocalPort() -> (fd: Int32, port: UInt16)? {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr.s_addr = INADDR_ANY
+        let ok = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard ok == 0 else {
+            close(fd)
+            return nil
+        }
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let got = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        guard got == 0 else {
+            close(fd)
+            return nil
+        }
+        return (fd, UInt16(bigEndian: bound.sin_port))
+    }
+
+    /// 从指定本地端口发起带 SO_REUSEADDR + SO_REUSEPORT 的 TCP 同时打开（3 次重试，每次 2s 超时）。
+    static func connectSimultaneous(
+        localPort: UInt16,
+        remoteHost: String,
+        remotePort: UInt16,
+        retries: Int = 3,
+        perAttemptTimeout: TimeInterval = 2.0
+    ) -> ETTCPSocket? {
+        for _ in 0..<max(1, retries) {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { continue }
+            var one: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+
+            var local = sockaddr_in()
+            local.sin_family = sa_family_t(AF_INET)
+            local.sin_port = localPort.bigEndian
+            local.sin_addr.s_addr = INADDR_ANY
+            let bound = withUnsafePointer(to: &local) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bound == 0 else {
+                close(fd)
+                continue
+            }
+
+            let flags = fcntl(fd, F_GETFL, 0)
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+
+            var remote = sockaddr_in()
+            remote.sin_family = sa_family_t(AF_INET)
+            remote.sin_port = remotePort.bigEndian
+            guard inet_pton(AF_INET, remoteHost, &remote.sin_addr) == 1 else {
+                close(fd)
+                return nil
+            }
+            let rc = withUnsafePointer(to: &remote) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if rc != 0 && errno != EINPROGRESS {
+                close(fd)
+                continue
+            }
+            if rc != 0 {
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                let ms = Int32(max(200, min(perAttemptTimeout * 1000, 5000)))
+                let ready = poll(&pfd, 1, ms)
+                var soErr: Int32 = 0
+                var errLen = socklen_t(MemoryLayout<Int32>.size)
+                getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &errLen)
+                guard ready > 0 && soErr == 0 else {
+                    close(fd)
+                    continue
+                }
+            }
+            _ = fcntl(fd, F_SETFL, flags)
+            return ETTCPSocket(descriptor: fd)
+        }
+        return nil
+    }
+
+    static func resolvePublicIPv4(engine: ETWireEngine) -> String? {
+        if let ip = engine.natInfo?.publicIPs.first, ETIPv4.value(ip) != nil {
+            return ip
+        }
+        for urlStr in engine.configuredMappedListeners {
+            if let url = URL(string: urlStr), let host = url.host, ETIPv4.value(host) != nil {
+                return host
+            }
+        }
+        return NATDetector.localIPv4()
+    }
+
+    static func establishLink(
+        engine: ETWireEngine,
+        peerID: UInt32,
+        socket: ETTCPSocket,
+        remote: ETProto.SocketAddr
+    ) -> Bool {
+        let desc = "tcp://\(remote.host):\(remote.port)"
+        do {
+            let link: ETPeerLink
+            if shouldActAsClient(localPeerID: engine.localPeerID, remotePeerID: peerID) {
+                link = try ETPeerLink.connect(engine: engine, tunnel: socket, remoteDescription: desc)
+            } else {
+                link = try ETPeerLink.accept(engine: engine, tunnel: socket, remoteDescription: desc)
+            }
+            guard link.remotePeerID == peerID else {
+                link.close()
+                return false
+            }
+            engine.addDirectLink(link)
+            engine.log("P2P：TCP 打洞成功 peer=\(peerID) via \(desc)")
+            return true
+        } catch {
+            socket.close()
+            engine.log("P2P：TCP 打洞握手失败 peer=\(peerID)：\(error.localizedDescription)")
+            return false
+        }
+    }
+}
+
+/// 官方 `TcpHolePunchRpc` 服务端（method 1: `ExchangeMappedAddr`）。
+final class ETTCPHolePunchServer: @unchecked Sendable {
+    private weak var engine: ETWireEngine?
+
+    init(engine: ETWireEngine) {
+        self.engine = engine
+    }
+
+    func handleExchangeMappedAddr(
+        from peerID: UInt32,
+        request: ETProto.TcpHolePunchRequest
+    ) throws -> ETProto.TcpHolePunchResponse {
+        guard let engine else { throw ETWireError.notRunning }
+        guard let remoteAddr = request.connectorMappedAddr,
+              ETIPv4.value(remoteAddr.host) != nil,
+              remoteAddr.port > 0 else {
+            throw ETWireError.socketFailure("TcpHolePunchRequest 缺少有效 connector_mapped_addr")
+        }
+        guard let publicIP = ETTCPHolePunch.resolvePublicIPv4(engine: engine) else {
+            throw ETWireError.socketFailure("无法获取本端公网 IPv4 用于 TCP 打洞")
+        }
+        guard let bound = ETTCPHolePunch.bindReusableLocalPort() else {
+            throw ETWireError.socketFailure("绑定 SO_REUSEPORT TCP socket 失败")
+        }
+        let localPort = bound.port
+        close(bound.fd)
+
+        DispatchQueue.global().async { [weak engine] in
+            guard let engine, !engine.hasDirectLink(peerID) else { return }
+            if let sock = ETTCPHolePunch.connectSimultaneous(
+                localPort: localPort,
+                remoteHost: remoteAddr.host,
+                remotePort: remoteAddr.port,
+                retries: 3,
+                perAttemptTimeout: 2.0
+            ) {
+                _ = ETTCPHolePunch.establishLink(
+                    engine: engine, peerID: peerID, socket: sock, remote: remoteAddr
+                )
+            }
+        }
+        return ETProto.TcpHolePunchResponse(
+            listenerMappedAddr: ETProto.SocketAddr(host: publicIP, port: localPort)
+        )
+    }
+}
+
+/// 官方 `TcpHolePunchRpc` 客户端（method 1: `ExchangeMappedAddr`）。
+enum ETTCPHolePunchClient {
+    static func attempt(engine: ETWireEngine, peerID: UInt32) async -> Bool {
+        guard !engine.hasDirectLink(peerID) else { return true }
+        guard let publicIP = ETTCPHolePunch.resolvePublicIPv4(engine: engine),
+              let bound = ETTCPHolePunch.bindReusableLocalPort() else {
+            return false
+        }
+        let localPort = bound.port
+        close(bound.fd)
+
+        let req = ETProto.TcpHolePunchRequest(
+            connectorMappedAddr: ETProto.SocketAddr(host: publicIP, port: localPort)
+        )
+        do {
+            let raw = try await ETDirectConnector.rpc(
+                engine: engine,
+                to: peerID,
+                descriptor: ETProto.tcpPunchDescriptor(networkName: engine.networkName, method: 1),
+                request: req.encode(),
+                timeout: 5
+            )
+            let rsp = try ETProto.TcpHolePunchResponse.decode(raw)
+            guard let remote = rsp.listenerMappedAddr,
+                  ETIPv4.value(remote.host) != nil,
+                  remote.port > 0 else {
+                return false
+            }
+            return await withCheckedContinuation { cont in
+                DispatchQueue.global().async {
+                    guard let sock = ETTCPHolePunch.connectSimultaneous(
+                        localPort: localPort,
+                        remoteHost: remote.host,
+                        remotePort: remote.port,
+                        retries: 3,
+                        perAttemptTimeout: 2.0
+                    ) else {
+                        cont.resume(returning: false)
+                        return
+                    }
+                    let ok = ETTCPHolePunch.establishLink(
+                        engine: engine, peerID: peerID, socket: sock, remote: remote
+                    )
+                    cont.resume(returning: ok)
+                }
+            }
+        } catch {
+            engine.log("P2P：TCP 打洞 peer=\(peerID) 失败：\(error.localizedDescription)")
+            return false
+        }
+    }
+}

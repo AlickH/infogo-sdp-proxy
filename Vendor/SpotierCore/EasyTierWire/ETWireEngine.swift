@@ -16,8 +16,8 @@ import Foundation
 ///
 /// 传输：TCP / UDP / WebSocket(ws,wss) / QUIC（官方 quinn-plaintext 0.3.0）/
 /// WireGuard（wg://，Noise IK + ChaCha20-Poly1305）。
-/// 端口映射：UPnP IGD (SSDP/SOAP) + NAT-PMP (RFC 6886) 自动映射监听端口并注入 mappedListeners。
-/// 未实现：KCP 传输、TCP 打洞、IPv6 打洞、
+/// 端口映射与穿透：UPnP IGD (SSDP/SOAP) + NAT-PMP (RFC 6886) 自动映射监听端口 + TCP 打洞（TcpHolePunchRpc）。
+/// 未实现：KCP 传输、IPv6 打洞、
 /// 子网代理的内核 NAT、出口节点。
 final class ETWireEngine: @unchecked Sendable {
     enum Status: Equatable {
@@ -132,6 +132,7 @@ final class ETWireEngine: @unchecked Sendable {
     private(set) var runningListenerURLs: [String] = []
 
     private(set) var holePunchServer: ETUDPHolePunchServer?
+    private(set) var tcpHolePunchServer: ETTCPHolePunchServer?
     private(set) var peerCenter: ETPeerCenter?
     /// secure mode 的 relay 数据面（端到端 session / Noise_IK）。
     let relayPeerMap = ETRelayPeerMap()
@@ -227,6 +228,7 @@ final class ETWireEngine: @unchecked Sendable {
         startKCPProxy(configuration)
         startListeners(configuration.listeners)
         holePunchServer = ETUDPHolePunchServer(engine: self)
+        tcpHolePunchServer = ETTCPHolePunchServer(engine: self)
         peerCenter = ETPeerCenter(engine: self)
         peerCenter?.start()
         startNATDetection()
@@ -309,6 +311,7 @@ final class ETWireEngine: @unchecked Sendable {
         portMappingTask = nil
         holePunchServer?.stop()
         holePunchServer = nil
+        tcpHolePunchServer = nil
         peerCenter?.stop()
         peerCenter = nil
         relayPeerMap.close()
@@ -691,6 +694,18 @@ final class ETWireEngine: @unchecked Sendable {
                 } catch {
                     respond(Data(), .execute(error.localizedDescription))
                 }
+            }
+        case ("TcpHolePunchRpc", 1):
+            guard let server = tcpHolePunchServer,
+                  let req = try? ETProto.TcpHolePunchRequest.decode(request) else {
+                respond(Data(), .execute("TcpHolePunchRequest 解析失败"))
+                return
+            }
+            do {
+                let response = try server.handleExchangeMappedAddr(from: peerID, request: req)
+                respond(response.encode(), nil)
+            } catch {
+                respond(Data(), .execute(error.localizedDescription))
             }
         case ("PeerCenterRpc", 1):
             guard let center = peerCenter,
@@ -2006,6 +2021,11 @@ final class ETWireEngine: @unchecked Sendable {
            let configuration,
            !configuration.disableUDPHolePunching {
             punched = await ETUDPHolePunchClient.attempt(engine: self, peerID: peerID)
+        }
+        if !directConnected && !punched,
+           let configuration,
+           !configuration.disableTCPHolePunching {
+            punched = await ETTCPHolePunchClient.attempt(engine: self, peerID: peerID)
         }
         let connected = withStateLock { links[peerID] != nil }
         if connected {

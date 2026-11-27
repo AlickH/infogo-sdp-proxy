@@ -32,6 +32,7 @@ struct MeshEngineConfiguration: Equatable {
     /// 只走 P2P，不使用出口节点。
     var p2pOnly: Bool
     var disableUDPHolePunching: Bool
+    var disableTCPHolePunching: Bool
     var magicDNS: Bool
     var magicDNSZone: String
     /// NAT 探测用的 STUN 服务器（`udp://host:port`）。空 = 不探测。
@@ -74,6 +75,7 @@ struct MeshEngineConfiguration: Equatable {
         disableP2P: Bool = false,
         p2pOnly: Bool = false,
         disableUDPHolePunching: Bool = false,
+        disableTCPHolePunching: Bool = false,
         magicDNS: Bool = false,
         magicDNSZone: String = "et.net",
         stunServers: [String] = [],
@@ -103,6 +105,7 @@ struct MeshEngineConfiguration: Equatable {
         self.disableP2P = disableP2P
         self.p2pOnly = p2pOnly
         self.disableUDPHolePunching = disableUDPHolePunching
+        self.disableTCPHolePunching = disableTCPHolePunching
         self.magicDNS = magicDNS
         self.magicDNSZone = magicDNSZone
         self.stunServers = stunServers
