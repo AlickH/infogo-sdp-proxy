@@ -31,6 +31,7 @@ struct EasyTierCoreUnitTest {
         dhcpAllocation()
         foreignRelayProtocol()
         networkChangeReset()
+        directConnectorQUICOrdering()
 
         print("通过 \(passed) 项，失败 \(failed) 项")
         exit(failed == 0 ? 0 : 1)
@@ -543,6 +544,39 @@ struct EasyTierCoreUnitTest {
         let stopSem = DispatchSemaphore(value: 0)
         Task { await engine.stop(); stopSem.signal() }
         stopSem.wait()
+    }
+
+    // MARK: - ET7: DirectConnector quic:// 优先级与主机展开
+
+    static func directConnectorQUICOrdering() {
+        let sorted = ETDirectConnector.sortListeners([
+            "wss://1.1.1.1:443",
+            "tcp://1.1.1.1:11010",
+            "wg://0.0.0.0:11011",
+            "quic://0.0.0.0:11012",
+            "udp://0.0.0.0:11010",
+        ])
+        check("ET7 DirectConnector 优先级顺序 udp > quic > wg > tcp > wss",
+              sorted == [
+                  "udp://0.0.0.0:11010",
+                  "quic://0.0.0.0:11012",
+                  "wg://0.0.0.0:11011",
+                  "tcp://1.1.1.1:11010",
+                  "wss://1.1.1.1:443",
+              ])
+        let expanded = ETDirectConnector.expandCandidateHosts(
+            host: "0.0.0.0",
+            publicHost: "203.0.113.5",
+            interfaceHosts: ["192.168.1.10", "203.0.113.5", "10.0.0.2"]
+        )
+        check("ET7 0.0.0.0 展开为 publicHost + 去重 interfaceHosts",
+              expanded == ["203.0.113.5", "192.168.1.10", "10.0.0.2"])
+        let explicit = ETDirectConnector.expandCandidateHosts(
+            host: "127.0.0.1",
+            publicHost: "203.0.113.5",
+            interfaceHosts: ["192.168.1.10"]
+        )
+        check("ET7 显式主机不展开", explicit == ["127.0.0.1"])
     }
 }
 

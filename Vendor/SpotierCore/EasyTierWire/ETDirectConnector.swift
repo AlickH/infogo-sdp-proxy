@@ -81,14 +81,7 @@ enum ETDirectConnector {
             return false
         }
 
-        var listeners = response.listeners.filter { !$0.isEmpty }
-        // UDP 优先（官方把 default_protocol 放最高，其次 udp）。
-        listeners.sort { lhs, rhs in
-            let lhsUDP = lhs.hasPrefix("udp://")
-            let rhsUDP = rhs.hasPrefix("udp://")
-            if lhsUDP != rhsUDP { return lhsUDP }
-            return lhs < rhs
-        }
+        let listeners = sortListeners(response.listeners)
         guard !listeners.isEmpty else {
             engine.log("P2P：peer=\(peerID) 没有可用的 listener（对端未监听）")
             return false
@@ -105,17 +98,21 @@ enum ETDirectConnector {
                   let host = url.host else { continue }
             switch scheme {
             case "udp":
-                var hosts: [String] = []
-                if host == "0.0.0.0" || host == "::" {
-                    if let publicHost { hosts.append(publicHost) }
-                    hosts.append(contentsOf: interfaceHosts)
-                } else {
-                    hosts.append(host)
-                }
-                var seen = Set<String>()
-                hosts = hosts.filter { seen.insert($0).inserted }
+                let hosts = expandCandidateHosts(host: host, publicHost: publicHost, interfaceHosts: interfaceHosts)
                 for candidate in hosts {
                     if await connectUDPLink(
+                        engine: engine,
+                        peerID: peerID,
+                        host: candidate,
+                        port: UInt16(port)
+                    ) {
+                        return true
+                    }
+                }
+            case "quic":
+                let hosts = expandCandidateHosts(host: host, publicHost: publicHost, interfaceHosts: interfaceHosts)
+                for candidate in hosts {
+                    if await connectQUICLink(
                         engine: engine,
                         peerID: peerID,
                         host: candidate,
@@ -145,15 +142,7 @@ enum ETDirectConnector {
                     return true
                 }
             case "wg":
-                var hosts: [String] = []
-                if host == "0.0.0.0" || host == "::" {
-                    if let publicHost { hosts.append(publicHost) }
-                    hosts.append(contentsOf: interfaceHosts)
-                } else {
-                    hosts.append(host)
-                }
-                var seenWG = Set<String>()
-                hosts = hosts.filter { seenWG.insert($0).inserted }
+                let hosts = expandCandidateHosts(host: host, publicHost: publicHost, interfaceHosts: interfaceHosts)
                 for candidate in hosts {
                     if await connectWGLink(
                         engine: engine,
@@ -320,6 +309,79 @@ enum ETDirectConnector {
             engine.log("P2P：wg 直连 wg://\(host):\(port) 失败：\(error.localizedDescription)")
             return false
         }
+    }
+
+    private static func connectQUICLink(
+        engine: ETWireEngine,
+        peerID: UInt32,
+        host: String,
+        port: UInt16
+    ) async -> Bool {
+        do {
+            let link = try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<ETPeerLink, Error>) in
+                DispatchQueue.global().async {
+                    do {
+                        let tunnel = try ETQUICTunnel.connect(
+                            host: host,
+                            port: port,
+                            timeout: 4
+                        )
+                        continuation.resume(returning: try ETPeerLink.connect(
+                            engine: engine,
+                            tunnel: tunnel,
+                            remoteDescription: "quic://\(host):\(port)"
+                        ))
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+            guard link.remotePeerID == peerID else {
+                link.close()
+                return false
+            }
+            engine.addDirectLink(link)
+            engine.log("P2P：quic 直连成功 peer=\(peerID) via quic://\(host):\(port)")
+            return true
+        } catch {
+            engine.log("P2P：quic 直连 quic://\(host):\(port) 失败：\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    /// 候选排序优先级：udp > quic > wg > tcp > ws/wss。
+    static func sortListeners(_ listeners: [String]) -> [String] {
+        func priority(_ s: String) -> Int {
+            if s.hasPrefix("udp://") { return 0 }
+            if s.hasPrefix("quic://") { return 1 }
+            if s.hasPrefix("wg://") { return 2 }
+            if s.hasPrefix("tcp://") { return 3 }
+            if s.hasPrefix("ws://") { return 4 }
+            if s.hasPrefix("wss://") { return 5 }
+            return 6
+        }
+        return listeners.filter { !$0.isEmpty }.sorted { lhs, rhs in
+            let pl = priority(lhs), pr = priority(rhs)
+            if pl != pr { return pl < pr }
+            return lhs < rhs
+        }
+    }
+
+    static func expandCandidateHosts(
+        host: String,
+        publicHost: String?,
+        interfaceHosts: [String]
+    ) -> [String] {
+        var hosts: [String] = []
+        if host == "0.0.0.0" || host == "::" {
+            if let publicHost { hosts.append(publicHost) }
+            hosts.append(contentsOf: interfaceHosts)
+        } else {
+            hosts.append(host)
+        }
+        var seen = Set<String>()
+        return hosts.filter { seen.insert($0).inserted }
     }
 
     private static func connectWebSocketLink(
