@@ -16,7 +16,8 @@ import Foundation
 ///
 /// 传输：TCP / UDP / WebSocket(ws,wss) / QUIC（官方 quinn-plaintext 0.3.0）/
 /// WireGuard（wg://，Noise IK + ChaCha20-Poly1305）。
-/// 未实现：KCP 传输、TCP 打洞、IPv6 打洞、UPnP/NAT-PMP、
+/// 端口映射：UPnP IGD (SSDP/SOAP) + NAT-PMP (RFC 6886) 自动映射监听端口并注入 mappedListeners。
+/// 未实现：KCP 传输、TCP 打洞、IPv6 打洞、
 /// 子网代理的内核 NAT、出口节点。
 final class ETWireEngine: @unchecked Sendable {
     enum Status: Equatable {
@@ -124,6 +125,9 @@ final class ETWireEngine: @unchecked Sendable {
     /// 本机 UDP NAT 探测结果（异步更新；为空表示尚未探测 / 未配置 STUN）。
     private(set) var natInfo: NATDetectionResult?
     private var natTask: Task<Void, Never>?
+    /// UPnP IGD / NAT-PMP 动态端口映射结果与续期任务（ET9）。
+    private var dynamicPortMappings: [NATPortMappingResult] = []
+    private var portMappingTask: Task<Void, Never>?
     /// 实际在跑的监听 URL（端口 0 会被替换成真实端口），供 GetIpList 交换。
     private(set) var runningListenerURLs: [String] = []
 
@@ -211,7 +215,10 @@ final class ETWireEngine: @unchecked Sendable {
         lastError = nil
         p2pStates.removeAll()
         natInfo = nil
-        withStateLock { runningListenerURLs.removeAll() }
+        withStateLock {
+            runningListenerURLs.removeAll()
+            dynamicPortMappings.removeAll()
+        }
         resetRoutesForStart()
 
         seedSelfRoute()
@@ -223,6 +230,7 @@ final class ETWireEngine: @unchecked Sendable {
         peerCenter = ETPeerCenter(engine: self)
         peerCenter?.start()
         startNATDetection()
+        startPortMapping()
         startDialTimer()
         startTickTimer()
 
@@ -244,8 +252,12 @@ final class ETWireEngine: @unchecked Sendable {
 
     /// 切网或系统唤醒时清空旧链路、NAT 缓存与 P2P 退避状态并立刻重拨。
     func resetForNetworkChange() {
+        portMappingTask?.cancel()
+        portMappingTask = nil
         stateLock.lock()
         let oldLinks = Array(links.values)
+        let oldMappings = dynamicPortMappings
+        dynamicPortMappings.removeAll()
         links.removeAll()
         directPeers.removeAll()
         announcedPeers.removeAll()
@@ -260,11 +272,17 @@ final class ETWireEngine: @unchecked Sendable {
         for link in oldLinks {
             link.close()
         }
+        if !oldMappings.isEmpty {
+            DispatchQueue.global().async {
+                for mapping in oldMappings { NATPortMapper.deleteMapping(mapping) }
+            }
+        }
         relayPeerMap.reset()
 
         log("网络变更复位：已关闭 \(oldLinks.count) 条旧链路，清空 P2P 退避与 NAT 缓存")
         if isRunning {
             startNATDetection()
+            startPortMapping()
             dialConfiguredPeers()
             routesChanged?()
         }
@@ -287,13 +305,16 @@ final class ETWireEngine: @unchecked Sendable {
         dialTimer = nil
         natTask?.cancel()
         natTask = nil
+        portMappingTask?.cancel()
+        portMappingTask = nil
         holePunchServer?.stop()
         holePunchServer = nil
         peerCenter?.stop()
         peerCenter = nil
         relayPeerMap.close()
         stateLock.lock()
-        defer { stateLock.unlock() }
+        let oldMappings = dynamicPortMappings
+        dynamicPortMappings.removeAll()
         let currentLinks = Array(links.values)
         links.removeAll()
         directPeers.removeAll()
@@ -311,6 +332,12 @@ final class ETWireEngine: @unchecked Sendable {
         let currentWGListeners = wireGuardListeners
         wireGuardListeners.removeAll()
         for listener in currentWGListeners { listener.close() }
+        stateLock.unlock()
+        if !oldMappings.isEmpty {
+            DispatchQueue.global().async {
+                for mapping in oldMappings { NATPortMapper.deleteMapping(mapping) }
+            }
+        }
         return (currentLinks, currentListeners, currentUDPListeners)
     }
 
@@ -1859,7 +1886,60 @@ final class ETWireEngine: @unchecked Sendable {
         addLink(link)
     }
 
-    var configuredMappedListeners: [String] { configuration?.mappedListeners ?? [] }
+    var configuredMappedListeners: [String] {
+        let configured = configuration?.mappedListeners ?? []
+        let dynamic = withStateLock { dynamicPortMappings.map(\.listenerURL) }
+        var seen = Set<String>()
+        var result: [String] = []
+        for item in configured + dynamic where !item.isEmpty {
+            if seen.insert(item).inserted {
+                result.append(item)
+            }
+        }
+        return result
+    }
+
+    /// 异步尝试为活跃 UDP/TCP 监听端口建立 NAT-PMP / UPnP IGD 映射，每 30 分钟续期。
+    func startPortMapping() {
+        let targets: [(proto: String, port: UInt16)] = withStateLock {
+            var list: [(String, UInt16)] = []
+            for l in udpListeners where l.localPort > 0 {
+                list.append(("udp", l.localPort))
+            }
+            for s in listenerSockets where s.localPort > 0 {
+                list.append(("tcp", s.localPort))
+            }
+            return list
+        }
+        guard !targets.isEmpty else { return }
+        portMappingTask?.cancel()
+        portMappingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                var refreshed: [NATPortMappingResult] = []
+                for target in targets {
+                    guard !Task.isCancelled else { return }
+                    if let mapped = await NATPortMapper.mapPort(
+                        proto: target.proto,
+                        internalPort: target.port,
+                        lifetime: 3600
+                    ) {
+                        refreshed.append(mapped)
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                let newlyAdded: [NATPortMappingResult] = self.withStateLock {
+                    let prevURLs = Set(self.dynamicPortMappings.map(\.listenerURL))
+                    self.dynamicPortMappings = refreshed
+                    return refreshed.filter { !prevURLs.contains($0.listenerURL) }
+                }
+                for item in newlyAdded {
+                    self.log("UPnP/NAT-PMP 映射成功 \(item.listenerURL) (\(item.source))")
+                }
+                try? await Task.sleep(nanoseconds: 1_800_000_000_000)
+            }
+        }
+    }
 
     func udpListenerPorts() -> [UInt16] {
         stateLock.lock()

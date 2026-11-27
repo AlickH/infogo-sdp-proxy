@@ -33,6 +33,7 @@ struct EasyTierCoreUnitTest {
         networkChangeReset()
         directConnectorQUICOrdering()
         secureModeEnhancements()
+        natPortMappingProtocols()
 
         print("通过 \(passed) 项，失败 \(failed) 项")
         exit(failed == 0 ? 0 : 1)
@@ -756,6 +757,65 @@ struct EasyTierCoreUnitTest {
         )
         _ = rejS
         check("ET8 公钥 Pin 不命中时拒绝握手", (try? rejC.get()) == nil)
+    }
+
+    // MARK: - ET9: NAT-PMP (RFC 6886) 与 UPnP IGD SSDP/SOAP 编解码
+
+    static func natPortMappingProtocols() {
+        let extReq = NATPortMapper.buildNATPMPExternalIPRequest()
+        check("ET9 NAT-PMP op=0 外网 IP 请求为 [0,0]", extReq == Data([0x00, 0x00]))
+
+        let extResp = Data([0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 203, 0, 113, 42])
+        check("ET9 NAT-PMP op=0 外网 IP 响应解析", NATPortMapper.parseNATPMPExternalIPResponse(extResp) == "203.0.113.42")
+
+        let mapReq = NATPortMapper.buildNATPMPMapRequest(proto: "udp", internalPort: 11010, externalPort: 11010, lifetime: 3600)
+        check("ET9 NAT-PMP op=1 UDP 映射请求 12 字节且端口/租期大端正确",
+              mapReq.count == 12 && mapReq[1] == 1 && mapReq[4] == 0x2B && mapReq[5] == 0x02 && mapReq[10] == 0x0E && mapReq[11] == 0x10)
+
+        let mapResp = Data([
+            0x00, 0x81, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x10,
+            0x2B, 0x02, 0x2B, 0x02,
+            0x00, 0x00, 0x0E, 0x10,
+        ])
+        let parsedMap = NATPortMapper.parseNATPMPMapResponse(mapResp, expectedProto: "udp")
+        check("ET9 NAT-PMP op=1 UDP 映射响应解析",
+              parsedMap?.internalPort == 11010 && parsedMap?.externalPort == 11010 && parsedMap?.lifetime == 3600)
+
+        check("ET9 私网 IP 推导默认网关",
+              NATPortMapper.inferGatewayIPv4(from: "192.168.50.12") == "192.168.50.1"
+                && NATPortMapper.inferGatewayIPv4(from: "8.8.8.8") == nil)
+
+        let ssdpSearch = NATPortMapper.buildSSDPSearch()
+        check("ET9 UPnP SSDP M-SEARCH 报文包含目标 ST",
+              String(data: ssdpSearch, encoding: .utf8)?.contains("InternetGatewayDevice:1") == true)
+
+        let locLine = "LOCATION: http://" + "192.168.1.1:5000/rootDesc.xml"
+        let ssdp = Data(("HTTP/1.1 200 OK\r\n" + locLine + "\r\n\r\n").utf8)
+        let loc = NATPortMapper.parseSSDPLocation(ssdp)
+        check("ET9 UPnP SSDP LOCATION 解析", loc?.port == 5000 && loc?.path == "/rootDesc.xml")
+
+        let st = "urn:schemas-upnp-org:service:WANIPConnection:1"
+        let deviceXML = "<root><device><serviceList><service><serviceType>\(st)</serviceType><controlURL>/ctl/IPConn</controlURL></service></serviceList></device></root>"
+        let ctrl = loc.flatMap { NATPortMapper.parseUPnPControlURL(deviceXML: deviceXML, baseURL: $0) }
+        check("ET9 UPnP controlURL 相对路径解析",
+              ctrl?.controlURL.path == "/ctl/IPConn" && ctrl?.serviceType == st)
+
+        let addXML = String(data: NATPortMapper.buildSOAPAddPortMapping(
+            serviceType: st, proto: "tcp", internalIP: "192.168.1.10",
+            internalPort: 11010, externalPort: 11010, lifetime: 3600
+        ), encoding: .utf8) ?? ""
+        check("ET9 UPnP SOAP AddPortMapping XML 字段完整",
+              addXML.contains("<NewProtocol>TCP</NewProtocol>") && addXML.contains("<NewInternalClient>192.168.1.10</NewInternalClient>"))
+
+        let extXML = "<resp><NewExternalIPAddress>198.51.100.7</NewExternalIPAddress></resp>"
+        check("ET9 UPnP SOAP 外网 IP 解析", NATPortMapper.parseSOAPExternalIP(extXML) == "198.51.100.7")
+
+        let mapping = NATPortMappingResult(
+            proto: "udp", publicIP: "198.51.100.7", externalPort: 11010, internalPort: 11010,
+            lifetimeSeconds: 3600, source: "upnp", gateway: nil, controlURL: nil, serviceType: nil
+        )
+        check("ET9 NATPortMappingResult listenerURL 格式", mapping.listenerURL == "udp://198.51.100.7:11010")
     }
 }
 

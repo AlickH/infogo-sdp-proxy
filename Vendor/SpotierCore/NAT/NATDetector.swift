@@ -349,3 +349,397 @@ final class NATDetector: @unchecked Sendable {
         return String(cString: buffer)
     }
 }
+
+// MARK: - NAT-PMP (RFC 6886) & UPnP IGD 端口映射（ET9）
+
+struct NATPortMappingResult: Equatable, Sendable {
+    let proto: String          // "udp" | "tcp"
+    let publicIP: String
+    let externalPort: UInt16
+    let internalPort: UInt16
+    let lifetimeSeconds: UInt32
+    let source: String         // "nat-pmp" | "upnp"
+    let gateway: String?
+    let controlURL: URL?
+    let serviceType: String?
+
+    var listenerURL: String {
+        "\(proto)://\(publicIP):\(externalPort)"
+    }
+}
+
+/// 纯 Swift 轻量 NAT 端口映射客户端（NAT-PMP RFC 6886 + UPnP IGD SSDP/SOAP）。
+/// 失败或超时（≤2s）静默返回 nil，绝不阻塞引擎启动。
+enum NATPortMapper {
+    // MARK: NAT-PMP (RFC 6886)
+
+    static let natPMPPort: UInt16 = 5351
+
+    static func buildNATPMPExternalIPRequest() -> Data {
+        Data([0x00, 0x00]) // version=0, op=0
+    }
+
+    static func parseNATPMPExternalIPResponse(_ data: Data) -> String? {
+        guard data.count >= 12 else { return nil }
+        let base = data.startIndex
+        guard data[base] == 0x00, data[base + 1] == 0x80 else { return nil }
+        let resultCode = (UInt16(data[base + 2]) << 8) | UInt16(data[base + 3])
+        guard resultCode == 0 else { return nil }
+        return "\(data[base + 8]).\(data[base + 9]).\(data[base + 10]).\(data[base + 11])"
+    }
+
+    static func buildNATPMPMapRequest(
+        proto: String,
+        internalPort: UInt16,
+        externalPort: UInt16,
+        lifetime: UInt32 = 3600
+    ) -> Data {
+        let op: UInt8 = proto.lowercased() == "tcp" ? 2 : 1
+        return Data([
+            0x00, op, 0x00, 0x00,
+            UInt8(internalPort >> 8), UInt8(internalPort & 0xFF),
+            UInt8(externalPort >> 8), UInt8(externalPort & 0xFF),
+            UInt8((lifetime >> 24) & 0xFF), UInt8((lifetime >> 16) & 0xFF),
+            UInt8((lifetime >> 8) & 0xFF), UInt8(lifetime & 0xFF),
+        ])
+    }
+
+    static func parseNATPMPMapResponse(
+        _ data: Data,
+        expectedProto: String
+    ) -> (internalPort: UInt16, externalPort: UInt16, lifetime: UInt32)? {
+        guard data.count >= 16 else { return nil }
+        let base = data.startIndex
+        let expectedOp: UInt8 = (expectedProto.lowercased() == "tcp" ? 2 : 1) | 0x80
+        guard data[base] == 0x00, data[base + 1] == expectedOp else { return nil }
+        let resultCode = (UInt16(data[base + 2]) << 8) | UInt16(data[base + 3])
+        guard resultCode == 0 else { return nil }
+        let intPort = (UInt16(data[base + 8]) << 8) | UInt16(data[base + 9])
+        let extPort = (UInt16(data[base + 10]) << 8) | UInt16(data[base + 11])
+        let life = (UInt32(data[base + 12]) << 24) | (UInt32(data[base + 13]) << 16)
+            | (UInt32(data[base + 14]) << 8) | UInt32(data[base + 15])
+        return (intPort, extPort, life)
+    }
+
+    /// 推导默认网关（家用私网 /24 取 .1；无法推导时返回 nil）。
+    static func inferGatewayIPv4(from localIP: String?) -> String? {
+        guard let localIP else { return nil }
+        let parts = localIP.split(separator: ".")
+        guard parts.count == 4,
+              let a = Int(parts[0]), let b = Int(parts[1]), let c = Int(parts[2]) else {
+            return nil
+        }
+        let isPrivate = (a == 10) || (a == 172 && (16...31).contains(b)) || (a == 192 && b == 168)
+        guard isPrivate else { return nil }
+        return "\(a).\(b).\(c).1"
+    }
+
+    static func mapViaNATPMP(
+        gateway: String,
+        proto: String,
+        internalPort: UInt16,
+        lifetime: UInt32 = 3600,
+        timeout: TimeInterval = 1.5
+    ) -> NATPortMappingResult? {
+        guard let extIPData = udpExchange(
+            host: gateway, port: natPMPPort,
+            payload: buildNATPMPExternalIPRequest(), timeout: timeout),
+              let publicIP = parseNATPMPExternalIPResponse(extIPData),
+              publicIP != "0.0.0.0" else {
+            return nil
+        }
+        guard let mapData = udpExchange(
+            host: gateway, port: natPMPPort,
+            payload: buildNATPMPMapRequest(
+                proto: proto, internalPort: internalPort,
+                externalPort: internalPort, lifetime: lifetime),
+            timeout: timeout),
+              let mapped = parseNATPMPMapResponse(mapData, expectedProto: proto),
+              mapped.externalPort > 0 else {
+            return nil
+        }
+        return NATPortMappingResult(
+            proto: proto.lowercased(),
+            publicIP: publicIP,
+            externalPort: mapped.externalPort,
+            internalPort: mapped.internalPort,
+            lifetimeSeconds: mapped.lifetime,
+            source: "nat-pmp",
+            gateway: gateway,
+            controlURL: nil,
+            serviceType: nil
+        )
+    }
+
+    // MARK: UPnP IGD (SSDP + SOAP)
+
+    static let ssdpHost = "239.255.255.250"
+    static let ssdpPort: UInt16 = 1900
+
+    static func buildSSDPSearch(
+        st: String = "urn:schemas-upnp-org:device:InternetGatewayDevice:1"
+    ) -> Data {
+        let text = "M-SEARCH * HTTP/1.1\r\n"
+            + "HOST: 239.255.255.250:1900\r\n"
+            + "MAN: \"ssdp:discover\"\r\n"
+            + "MX: 1\r\n"
+            + "ST: \(st)\r\n\r\n"
+        return Data(text.utf8)
+    }
+
+    static func parseSSDPLocation(_ response: Data) -> URL? {
+        guard let text = String(data: response, encoding: .utf8) else { return nil }
+        for line in text.components(separatedBy: "\r\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.lowercased().hasPrefix("location:"),
+               let colon = trimmed.firstIndex(of: ":") {
+                let value = trimmed[trimmed.index(after: colon)...]
+                    .trimmingCharacters(in: .whitespaces)
+                if let url = URL(string: value) { return url }
+            }
+        }
+        return nil
+    }
+
+    static func parseUPnPControlURL(
+        deviceXML: String,
+        baseURL: URL
+    ) -> (controlURL: URL, serviceType: String)? {
+        let targets = [
+            "urn:schemas-upnp-org:service:WANIPConnection:2",
+            "urn:schemas-upnp-org:service:WANIPConnection:1",
+            "urn:schemas-upnp-org:service:WANPPPConnection:1",
+        ]
+        let blocks = deviceXML.components(separatedBy: "<service>")
+        for block in blocks.dropFirst() {
+            let endBlock = block.components(separatedBy: "</service>").first ?? block
+            guard let st = extractXMLTag("serviceType", from: endBlock),
+                  targets.contains(st),
+                  let rawCtrl = extractXMLTag("controlURL", from: endBlock),
+                  !rawCtrl.isEmpty else {
+                continue
+            }
+            if let resolved = URL(string: rawCtrl, relativeTo: baseURL)?.absoluteURL {
+                return (resolved, st)
+            }
+        }
+        return nil
+    }
+
+    static func buildSOAPGetExternalIPAddress(serviceType: String) -> Data {
+        let xml = "<?xml version=\"1.0\"?>"
+            + "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+            + "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
+            + "<s:Body><u:GetExternalIPAddress xmlns:u=\"\(serviceType)\"/>"
+            + "</s:Body></s:Envelope>"
+        return Data(xml.utf8)
+    }
+
+    static func buildSOAPAddPortMapping(
+        serviceType: String,
+        proto: String,
+        internalIP: String,
+        internalPort: UInt16,
+        externalPort: UInt16,
+        lifetime: UInt32 = 3600
+    ) -> Data {
+        let upperProto = proto.uppercased() == "TCP" ? "TCP" : "UDP"
+        let xml = "<?xml version=\"1.0\"?>"
+            + "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+            + "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
+            + "<s:Body><u:AddPortMapping xmlns:u=\"\(serviceType)\">"
+            + "<NewRemoteHost></NewRemoteHost>"
+            + "<NewExternalPort>\(externalPort)</NewExternalPort>"
+            + "<NewProtocol>\(upperProto)</NewProtocol>"
+            + "<NewInternalPort>\(internalPort)</NewInternalPort>"
+            + "<NewInternalClient>\(internalIP)</NewInternalClient>"
+            + "<NewEnabled>1</NewEnabled>"
+            + "<NewPortMappingDescription>EasyTier</NewPortMappingDescription>"
+            + "<NewLeaseDuration>\(lifetime)</NewLeaseDuration>"
+            + "</u:AddPortMapping></s:Body></s:Envelope>"
+        return Data(xml.utf8)
+    }
+
+    static func buildSOAPDeletePortMapping(
+        serviceType: String,
+        proto: String,
+        externalPort: UInt16
+    ) -> Data {
+        let upperProto = proto.uppercased() == "TCP" ? "TCP" : "UDP"
+        let xml = "<?xml version=\"1.0\"?>"
+            + "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+            + "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
+            + "<s:Body><u:DeletePortMapping xmlns:u=\"\(serviceType)\">"
+            + "<NewRemoteHost></NewRemoteHost>"
+            + "<NewExternalPort>\(externalPort)</NewExternalPort>"
+            + "<NewProtocol>\(upperProto)</NewProtocol>"
+            + "</u:DeletePortMapping></s:Body></s:Envelope>"
+        return Data(xml.utf8)
+    }
+
+    static func parseSOAPExternalIP(_ xml: String) -> String? {
+        guard let ip = extractXMLTag("NewExternalIPAddress", from: xml),
+              !ip.isEmpty, ip != "0.0.0.0" else { return nil }
+        return ip
+    }
+
+    private static func extractXMLTag(_ tag: String, from xml: String) -> String? {
+        guard let open = xml.range(of: "<\(tag)>"),
+              let close = xml.range(of: "</\(tag)>", range: open.upperBound..<xml.endIndex) else {
+            return nil
+        }
+        return xml[open.upperBound..<close.lowerBound]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func mapViaUPnP(
+        proto: String,
+        internalIP: String,
+        internalPort: UInt16,
+        lifetime: UInt32 = 3600,
+        timeout: TimeInterval = 2.0
+    ) async -> NATPortMappingResult? {
+        guard let ssdpResp = udpExchange(
+            host: ssdpHost, port: ssdpPort,
+            payload: buildSSDPSearch(), timeout: min(timeout, 1.5)),
+              let locationURL = parseSSDPLocation(ssdpResp) else {
+            return nil
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = timeout
+        let session = URLSession(configuration: cfg)
+        defer { session.invalidateAndCancel() }
+
+        guard let (xmlData, _) = try? await session.data(from: locationURL),
+              let xmlStr = String(data: xmlData, encoding: .utf8),
+              let ctrl = parseUPnPControlURL(deviceXML: xmlStr, baseURL: locationURL) else {
+            return nil
+        }
+
+        var ipReq = URLRequest(url: ctrl.controlURL)
+        ipReq.httpMethod = "POST"
+        ipReq.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
+        ipReq.setValue("\"\(ctrl.serviceType)#GetExternalIPAddress\"", forHTTPHeaderField: "SOAPACTION")
+        ipReq.httpBody = buildSOAPGetExternalIPAddress(serviceType: ctrl.serviceType)
+        guard let (ipRespData, ipResp) = try? await session.data(for: ipReq),
+              (ipResp as? HTTPURLResponse)?.statusCode == 200,
+              let ipXML = String(data: ipRespData, encoding: .utf8),
+              let publicIP = parseSOAPExternalIP(ipXML) else {
+            return nil
+        }
+
+        var addReq = URLRequest(url: ctrl.controlURL)
+        addReq.httpMethod = "POST"
+        addReq.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
+        addReq.setValue("\"\(ctrl.serviceType)#AddPortMapping\"", forHTTPHeaderField: "SOAPACTION")
+        addReq.httpBody = buildSOAPAddPortMapping(
+            serviceType: ctrl.serviceType, proto: proto,
+            internalIP: internalIP, internalPort: internalPort,
+            externalPort: internalPort, lifetime: lifetime
+        )
+        guard let (addRespData, addResp) = try? await session.data(for: addReq),
+              (addResp as? HTTPURLResponse)?.statusCode == 200 else {
+            return nil
+        }
+        let addBody = String(data: addRespData, encoding: .utf8) ?? ""
+        if addBody.contains("<Fault>") || addBody.contains(":Fault>") { return nil }
+
+        return NATPortMappingResult(
+            proto: proto.lowercased(),
+            publicIP: publicIP,
+            externalPort: internalPort,
+            internalPort: internalPort,
+            lifetimeSeconds: lifetime,
+            source: "upnp",
+            gateway: nil,
+            controlURL: ctrl.controlURL,
+            serviceType: ctrl.serviceType
+        )
+    }
+
+    /// 优先尝试 NAT-PMP，失败后回退 UPnP IGD；全程 ≤2s，失败静默返回 nil。
+    static func mapPort(
+        proto: String,
+        internalPort: UInt16,
+        lifetime: UInt32 = 3600
+    ) async -> NATPortMappingResult? {
+        let localIP = NATDetector.localIPv4()
+        if let gw = inferGatewayIPv4(from: localIP),
+           let pmp = mapViaNATPMP(gateway: gw, proto: proto, internalPort: internalPort,
+                                  lifetime: lifetime, timeout: 1.0) {
+            return pmp
+        }
+        if let localIP {
+            return await mapViaUPnP(proto: proto, internalIP: localIP,
+                                    internalPort: internalPort, lifetime: lifetime, timeout: 1.8)
+        }
+        return nil
+    }
+
+    /// 停止引擎时 best-effort 释放映射。
+    static func deleteMapping(_ mapping: NATPortMappingResult) {
+        if mapping.source == "nat-pmp", let gw = mapping.gateway {
+            _ = udpExchange(
+                host: gw, port: natPMPPort,
+                payload: buildNATPMPMapRequest(
+                    proto: mapping.proto,
+                    internalPort: mapping.internalPort,
+                    externalPort: 0,
+                    lifetime: 0
+                ),
+                timeout: 0.5
+            )
+            return
+        }
+        if mapping.source == "upnp", let ctrlURL = mapping.controlURL, let st = mapping.serviceType {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 1.0
+            let session = URLSession(configuration: cfg)
+            var req = URLRequest(url: ctrlURL)
+            req.httpMethod = "POST"
+            req.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
+            req.setValue("\"\(st)#DeletePortMapping\"", forHTTPHeaderField: "SOAPACTION")
+            req.httpBody = buildSOAPDeletePortMapping(
+                serviceType: st, proto: mapping.proto, externalPort: mapping.externalPort)
+            session.dataTask(with: req) { _, _, _ in
+                session.finishTasksAndInvalidate()
+            }.resume()
+        }
+    }
+
+    private static func udpExchange(
+        host: String,
+        port: UInt16,
+        payload: Data,
+        timeout: TimeInterval
+    ) -> Data? {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else { return nil }
+
+        let sent = payload.withUnsafeBytes { raw in
+            withUnsafePointer(to: &addr) { aPtr in
+                aPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    sendto(fd, raw.baseAddress, raw.count, 0, sa,
+                           socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+        guard sent == payload.count else { return nil }
+
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        let ms = Int32(max(100, min(timeout * 1000, 3000)))
+        guard poll(&pfd, 1, ms) > 0 else { return nil }
+
+        var buf = [UInt8](repeating: 0, count: 2048)
+        let n = recv(fd, &buf, buf.count, 0)
+        guard n > 0 else { return nil }
+        return Data(buf[0..<n])
+    }
+}
