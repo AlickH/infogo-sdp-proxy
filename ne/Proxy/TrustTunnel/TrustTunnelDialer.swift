@@ -115,6 +115,10 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
     deinit {
         healthTimer?.cancel()
         healthTimer = nil
+        resetPooledConnections()
+    }
+
+    func resetPooledConnections() {
         lock.lock()
         let h2 = clients
         let h3 = h3Clients

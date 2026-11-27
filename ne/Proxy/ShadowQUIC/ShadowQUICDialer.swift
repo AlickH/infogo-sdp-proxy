@@ -483,6 +483,10 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         conn?.cancel()
     }
 
+    func resetPooledConnections() {
+        cancel()
+    }
+
     static func parseCongestionControl(_ raw: String) -> QUICCongestionControlKind? {
         switch raw.trimmingCharacters(in: .whitespaces).lowercased() {
         case "", "newreno", "new_reno":

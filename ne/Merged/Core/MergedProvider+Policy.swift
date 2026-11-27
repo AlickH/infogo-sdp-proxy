@@ -811,7 +811,7 @@ extension MergedProvider {
             excludes.append(cidr)
         }
         d.setExtraExcludes(excludes)
-        d.resetDNSUpstreamHealth()
+        resetNetworkState(reason: "path-change", triggerProbe: true)
         Diag.log("merged", "网络路径变化，重新解析外联排除")
         reapplySettings()
     }
@@ -825,6 +825,13 @@ extension MergedProvider {
                 "routes": e.routes.count,
             ])
         }
+        networkResetLock.lock()
+        let resetInfo: [String: Any] = [
+            "count": networkResetCount,
+            "lastReason": lastNetworkResetReason,
+            "lastAt": lastNetworkResetAt,
+        ]
+        networkResetLock.unlock()
         let payload: [String: Any] = [
             "running": true,
             "updatedAt": Date().timeIntervalSince1970,
@@ -842,6 +849,7 @@ extension MergedProvider {
             "dns": dispatcher?.dnsMetrics() ?? [:],
             "stream": streamEngine?.metrics() ?? [:],
             "networkGeneration": networkGeneration,
+            "networkReset": resetInfo,
             "proxyTakeoverApplied": runtimeProxyApplied,
             "providers": ProviderRefresher.shared.metrics(),
             "geoIP": GeoIPRefresher.shared.metrics(),

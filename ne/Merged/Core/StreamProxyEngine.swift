@@ -545,6 +545,17 @@ final class StreamProxyEngine: TunnelEngine {
 
     func health() -> Bool? { !registeredPolicies.isEmpty }
 
+    /// 网络切换或休眠唤醒复位：取消所有代理中继与 UDP 流，并清空各拨号器及 H2 连接池。
+    @discardableResult
+    func resetForNetworkChange() -> (tcpCancelled: Int, udpClosed: Int) {
+        let tcpNative = NativeRelay.cancelAllProxyRelays()
+        let tcpLocal = ProxyStreamRelay.cancelAllProxyRelays()
+        let udpClosed = closeAllUDPFlows()
+        DialerRegistry.shared.resetAllPooledConnections()
+        Task { await H2UpstreamPool.shared.closeAll() }
+        return (tcpNative + tcpLocal, udpClosed)
+    }
+
     /// 延迟探测：遍历所有已注册上游，各测一次拨号耗时。
     ///
     /// 结果写进 LatencyStore，键是**策略名**（不是引擎名）——一个引擎承载

@@ -1796,6 +1796,14 @@ final class SudokuDialer: ProxyDialer, @unchecked Sendable {
         muxSession?.close(with: nil)
     }
 
+    func resetPooledConnections() {
+        muxLock.lock()
+        let old = muxSession
+        muxSession = nil
+        muxLock.unlock()
+        old?.close(with: nil)
+    }
+
     /// 对齐 mihomo `ResolvePadding`：单边配置 padding-min 或 padding-max 时自动夹紧另一边。
     static func resolvePadding(_ config: [String: String]) -> (min: Int, max: Int)? {
         let rawMin = config["padding-min"]?.trimmingCharacters(in: .whitespaces)

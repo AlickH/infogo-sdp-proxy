@@ -1173,4 +1173,24 @@ final class VLESSMuxPool: @unchecked Sendable {
         pump()
     }
 
+    func closeAll() {
+        queue.async { [self] in
+            let current = self.sessions
+            self.sessions.removeAll()
+            self.statsLock.lock()
+            self.liveCount = 0
+            self.statsLock.unlock()
+            let err = DialerError.transport("network reset")
+            let waiters = self.waitingHead < self.waiting.count
+                ? Array(self.waiting[self.waitingHead...])
+                : []
+            self.waiting.removeAll()
+            self.waitingHead = 0
+            for waiter in waiters {
+                waiter.callerQueue.async { waiter.completion(.failure(err)) }
+            }
+            for s in current { s.close() }
+        }
+    }
+
 }

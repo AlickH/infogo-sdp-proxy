@@ -951,6 +951,20 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     /// sing-mux 连接池计数（自检/诊断用）。
     var smuxStats: SingMuxClient.Stats? { smuxClient?.stats() }
 
+    func resetPooledConnections() {
+        muxPoolLock.lock()
+        let pool = muxPoolStorage
+        muxPoolStorage = nil
+        muxPoolLock.unlock()
+        pool?.closeAll()
+
+        smuxClientLock.lock()
+        let smux = smuxClientStorage
+        smuxClientStorage = nil
+        smuxClientLock.unlock()
+        smux?.closeAll()
+    }
+
     /// xhttp 统计（自检/诊断用）。
     var xhttpStats: XHTTPStats? { xhttpStatsBox.snapshot() }
 

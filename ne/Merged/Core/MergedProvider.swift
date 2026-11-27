@@ -49,6 +49,11 @@ final class MergedProvider: NEPacketTunnelProvider {
     var runtimeProxyApplied = false
     /// 成功下发网络设置的次数，供 state.json 判断 generation。
     var networkGeneration = 0
+    let networkResetDebouncer = NetworkResetDebouncer(minInterval: 2.0)
+    let networkResetLock = NSLock()
+    var networkResetCount = 0
+    var lastNetworkResetReason = ""
+    var lastNetworkResetAt: TimeInterval = 0
     /// 诊断定时器计数，用于控制探测频率
     var probeTick = 0
     /// 自动选择组（url-test / fallback / smart）引用的节点名。
@@ -578,6 +583,44 @@ final class MergedProvider: NEPacketTunnelProvider {
 
     static let applyPrefix = "apply:"
     static let statusCommand = "tunnel-status"
+
+    func resetNetworkState(reason: String, triggerProbe: Bool = true) {
+        guard networkResetDebouncer.shouldTrigger() else {
+            Diag.log("merged", "网络复位去抖跳过（reason=\(reason)）")
+            return
+        }
+        let counts = streamEngine?.resetForNetworkChange() ?? (0, 0)
+        dispatcher?.resetDNSForNetworkChange()
+
+        networkResetLock.lock()
+        networkResetCount += 1
+        lastNetworkResetReason = reason
+        lastNetworkResetAt = Date().timeIntervalSince1970
+        let total = networkResetCount
+        networkResetLock.unlock()
+
+        Diag.log("merged", "网络状态复位（reason=\(reason), count=\(total), "
+                 + "tcp=\(counts.0), udp=\(counts.1)）")
+        if triggerProbe {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self else { return }
+                self.lifecycleLock.lock()
+                let stopped = self.isStopped
+                self.lifecycleLock.unlock()
+                guard !stopped else { return }
+                self.streamEngine?.probeAll(autoGroupMembers: self.autoGroupMembers)
+            }
+        }
+    }
+
+    override func sleep(completionHandler: @escaping () -> Void) {
+        resetNetworkState(reason: "sleep", triggerProbe: false)
+        completionHandler()
+    }
+
+    override func wake() {
+        resetNetworkState(reason: "wake", triggerProbe: true)
+    }
 
     static func jsonReply(_ dict: [String: Any]) -> Data {
         (try? JSONSerialization.data(withJSONObject: dict)) ?? Data("{}".utf8)

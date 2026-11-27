@@ -46,6 +46,14 @@ final class MASQUEDialer: ProxyDialer, @unchecked Sendable {
     private let lock = NSLock()
     private var connection: MASQUEConnection?
 
+    func resetPooledConnections() {
+        lock.lock()
+        let old = connection
+        connection = nil
+        lock.unlock()
+        old?.cancel()
+    }
+
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
         let server = (config["server"] ?? "").trimmingCharacters(in: .whitespaces)

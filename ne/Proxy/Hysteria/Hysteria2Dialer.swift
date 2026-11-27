@@ -162,6 +162,21 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         realmTunnel?.close()
     }
 
+    func resetPooledConnections() {
+        lock.lock()
+        let oldClient = client
+        client = nil
+        clientEndpoint = ""
+        lock.unlock()
+        oldClient?.cancel()
+
+        realmLock.lock()
+        let oldRealm = realmTunnel
+        realmTunnel = nil
+        realmLock.unlock()
+        oldRealm?.close()
+    }
+
     static func supports(config: [String: String],
                          maps: [String: [String: String]] = [:]) -> Bool {
         let server = trimmed(config["server"])

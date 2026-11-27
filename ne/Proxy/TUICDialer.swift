@@ -33,6 +33,11 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
     private let udpOverStream: Bool
     private let udpOverStreamVersion: Int
 
+    func resetPooledConnections() {
+        guard let core else { return }
+        Task { await core.resetConnection() }
+    }
+
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
         self.name = name
@@ -249,6 +254,7 @@ protocol TUICCoreHandle: TUICUDPBackend {
     /// 传入的 queue 上执行。
     func openTCP(address: Data, queue: DispatchQueue) async throws -> ProxyStream
     func openUDPFlow() async throws -> TUICUDPFlow
+    func resetConnection() async
 }
 
 /// UDP 会话的发送/关闭后端（SwiftQUIC 与 Network.framework 共用）。
@@ -554,6 +560,19 @@ actor TUICSwiftCore: TUICCoreHandle {
                         completion: { _ in })
             stream.finishSend()
         } catch {}
+    }
+
+    func resetConnection() async {
+        heartbeat?.cancel(); heartbeat = nil
+        datagramTask?.cancel(); datagramTask = nil
+        creating?.cancel(); creating = nil
+        authenticated = false
+        datagrams = nil
+        let flows = Array(udpFlows.values)
+        udpFlows.removeAll()
+        for f in flows { f.closeLocally() }
+        connection?.close()
+        connection = nil
     }
 
     private func handleDatagram(_ data: Data) {
@@ -938,6 +957,18 @@ actor TUICNetworkCore: TUICCoreHandle {
                 Data([0x05, 0x03, UInt8(assocID >> 8), UInt8(assocID & 0xff)]),
                 endOfStream: true)
         } catch {}
+    }
+
+    func resetConnection() async {
+        heartbeat?.cancel(); heartbeat = nil
+        datagramTask?.cancel(); datagramTask = nil
+        creating?.cancel(); creating = nil
+        authenticated = false
+        datagrams = nil
+        let flows = Array(udpFlows.values)
+        udpFlows.removeAll()
+        for f in flows { f.closeLocally() }
+        connection = nil
     }
 
     private func handleDatagram(_ data: Data) {

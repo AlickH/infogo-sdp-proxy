@@ -68,6 +68,9 @@ protocol ProxyDialer: AnyObject {
     /// 该拨号器产出的 `udpTransport` 是否支持 Endpoint-Independent Mapping（逐包寻址）。
     /// 必须声明为协议要求以确保 existential 派发到具体实现。
     var supportsEndpointIndependentUDP: Bool { get }
+
+    /// 网络切换或系统休眠/唤醒时关闭内部持有的复用会话/连接池，避免后续请求复用半死连接。
+    func resetPooledConnections()
 }
 
 extension ProxyDialer {
@@ -81,6 +84,8 @@ extension ProxyDialer {
                           queue: DispatchQueue) -> UDPFlowTransport? { nil }
 
     var supportsEndpointIndependentUDP: Bool { false }
+
+    func resetPooledConnections() {}
 
     /// 默认不支持链式；实现 connectOver 的协议在自己的文件里覆盖成 true。
     var supportsChaining: Bool { false }
@@ -479,6 +484,16 @@ final class DialerRegistry: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// 复位所有已注册拨号器的连接池（网络切换 / 休眠唤醒时调用）。
+    func resetAllPooledConnections() {
+        lock.lock()
+        let snapshot = Array(dialers.values)
+        lock.unlock()
+        for d in snapshot {
+            d.resetPooledConnections()
+        }
+    }
+
     /// 用原生拨号器测一次「连到 target」的耗时；没有该策略返回 false。
     /// 5 秒超时，超时/失败回调 nil。
     @discardableResult
@@ -623,6 +638,10 @@ final class ChainedProxyDialer: ProxyDialer, ChainableDialer, ChainProbeDialer,
     /// 本身还是会话层的协议拨号器，链式节点也可以再作为别人的前置。
     var supportsChaining: Bool { inner.supportsChaining }
     var supportsEndpointIndependentUDP: Bool { inner.supportsEndpointIndependentUDP }
+
+    func resetPooledConnections() {
+        inner.resetPooledConnections()
+    }
 
     func connectTimed(host: String, port: UInt16, queue: DispatchQueue,
                       timing: @escaping @Sendable (Int) -> Void,

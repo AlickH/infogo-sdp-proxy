@@ -41,6 +41,14 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
     private let lock = NSLock()
     private var client: Hysteria1SwiftClient?
 
+    func resetPooledConnections() {
+        lock.lock()
+        let old = client
+        client = nil
+        lock.unlock()
+        old?.cancel()
+    }
+
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
         let server = Hysteria2Dialer.trimmed(config["server"])

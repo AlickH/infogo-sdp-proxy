@@ -89,6 +89,14 @@ final class GostRelayDialer: ProxyDialer, @unchecked Sendable {
     var upstreamServer: (host: String, port: UInt16)? { (server, port) }
     var supportsChaining: Bool { configError == nil }
 
+    func resetPooledConnections() {
+        sessionLock.lock()
+        let old = muxSession
+        muxSession = nil
+        sessionLock.unlock()
+        old?.close()
+    }
+
     // MARK: - TCP
 
     func connect(host: String, port targetPort: UInt16,

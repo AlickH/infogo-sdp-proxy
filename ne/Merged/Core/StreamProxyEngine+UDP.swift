@@ -261,4 +261,15 @@ extension StreamProxyEngine {
         udpLock.unlock()
         for flow in stale { flow.close() }
     }
+
+    @discardableResult
+    func closeAllUDPFlows() -> Int {
+        udpLock.lock()
+        let all = Array(udpFlows.values)
+        udpFlows.removeAll()
+        pendingUDP.removeAll()
+        udpLock.unlock()
+        for flow in all { flow.close() }
+        return all.count
+    }
 }

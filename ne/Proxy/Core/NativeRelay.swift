@@ -725,3 +725,25 @@ final class InternalSocksHandshake: @unchecked Sendable {
         onResult(.failure(error))
     }
 }
+
+/// 网络切换 / 休眠唤醒去抖器：同一窗口内多次触发只放行一次，避免系统连续抛出多个
+/// `pathUpdateHandler` 或 `wake` 事件导致反复清空连接池。
+final class NetworkResetDebouncer: @unchecked Sendable {
+    private let lock = NSLock()
+    private let minInterval: TimeInterval
+    private var lastTriggerAt: TimeInterval?
+
+    init(minInterval: TimeInterval = 2.0) {
+        self.minInterval = minInterval
+    }
+
+    func shouldTrigger(now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if let last = lastTriggerAt, (now - last) < minInterval {
+            return false
+        }
+        lastTriggerAt = now
+        return true
+    }
+}

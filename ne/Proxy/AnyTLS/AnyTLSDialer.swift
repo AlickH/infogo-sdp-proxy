@@ -128,6 +128,10 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
     /// 在 init 里建好：lazy 初始化在多线程同时 connect 时不是线程安全的
     private let client: AnyTLSClient
 
+    func resetPooledConnections() {
+        client.closeAll()
+    }
+
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
         self.name = name
@@ -582,6 +586,14 @@ final class AnyTLSClient: @unchecked Sendable {
         let idle = sessions.filter { $0.shouldCloseIdle }
         lock.unlock()
         for session in idle { session.closeIdle() }
+    }
+
+    func closeAll() {
+        lock.lock()
+        let current = sessions
+        sessions.removeAll()
+        lock.unlock()
+        for session in current { session.closeIdle() }
     }
 }
 

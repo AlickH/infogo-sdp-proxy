@@ -1734,6 +1734,19 @@ final class SingMuxClient: @unchecked Sendable {
         }
         for waiter in pending { waiter(result) }
     }
+
+    func closeAll() {
+        lock.lock()
+        let current = sessions
+        sessions.removeAll()
+        creating = false
+        let pending = waiters
+        waiters.removeAll()
+        lock.unlock()
+        let err = DialerError.transport("network reset")
+        for w in pending { w(.failure(err)) }
+        for s in current { s.close() }
+    }
 }
 
 /// 读 sing-mux stream 失败响应（status=1）里的 `varint 长度 + 文本`。
