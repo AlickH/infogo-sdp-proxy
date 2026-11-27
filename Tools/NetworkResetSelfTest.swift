@@ -64,6 +64,30 @@ struct NetworkResetSelfTest {
         prD.cancel()
         q.sync {}
 
+        // 4. ET5: TunnelEngine existential dispatch for resetForNetworkChange()
+        final class MockL3Engine: TunnelEngine {
+            let name = "mock-l3"
+            let routes: [String] = []
+            let addresses: [String] = []
+            let dnsServers: [String] = []
+            let dnsMatchDomain = ""
+            let mtu = 1400
+            var resetCalls = 0
+            func prepare(config: [String: Any]) {}
+            func start(config: [String: Any], completion: @escaping (Error?) -> Void) { completion(nil) }
+            func stop() {}
+            func deliver(_ packet: Data, domain: String?, policy: String?) {}
+            func onOutbound(_ handler: @escaping (Data) -> Void) {}
+            func handleMessage(_ message: Data, completion: @escaping (Data?) -> Void) { completion(nil) }
+            func resetForNetworkChange() { resetCalls += 1 }
+        }
+        let customL3 = MockL3Engine()
+        let engines: [TunnelEngine] = [customL3]
+        for engine in engines {
+            engine.resetForNetworkChange()
+        }
+        check(customL3.resetCalls == 1, "TunnelEngine existential dispatches resetForNetworkChange to concrete L3 engine")
+
         print("ALL NETWORK RESET TESTS PASSED")
     }
 }

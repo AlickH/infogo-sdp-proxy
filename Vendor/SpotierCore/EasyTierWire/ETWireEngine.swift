@@ -240,6 +240,40 @@ final class ETWireEngine: @unchecked Sendable {
         for listener in currentUDPListeners { listener.close() }
     }
 
+    /// 切网或系统唤醒时清空旧链路、NAT 缓存与 P2P 退避状态并立刻重拨。
+    func resetForNetworkChange() {
+        stateLock.lock()
+        let oldLinks = Array(links.values)
+        links.removeAll()
+        directPeers.removeAll()
+        announcedPeers.removeAll()
+        peerAdjacency.removeAll()
+        nextHopTable.removeAll()
+        p2pStates.removeAll()
+        pendingDials.removeAll()
+        natInfo = nil
+        let isRunning = (status == .running)
+        stateLock.unlock()
+
+        for link in oldLinks {
+            link.close()
+        }
+        relayPeerMap.reset()
+
+        log("网络变更复位：已关闭 \(oldLinks.count) 条旧链路，清空 P2P 退避与 NAT 缓存")
+        if isRunning {
+            startNATDetection()
+            dialConfiguredPeers()
+            routesChanged?()
+        }
+    }
+
+    func p2pBackoffCount() -> Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return p2pStates.count
+    }
+
     /// 同步收尾，避免在 async 上下文里直接用 NSLock（Swift 6 会报错）。
     private func stopInternal() -> ([ETPeerLink], [ETTCPSocket], [ETUDPListener]) {
         status = .stopped

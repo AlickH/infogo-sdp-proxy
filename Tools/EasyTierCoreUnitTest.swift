@@ -30,6 +30,7 @@ struct EasyTierCoreUnitTest {
         encryptionAndP2POnly()
         dhcpAllocation()
         foreignRelayProtocol()
+        networkChangeReset()
 
         print("通过 \(passed) 项，失败 \(failed) 项")
         exit(failed == 0 ? 0 : 1)
@@ -490,6 +491,54 @@ struct EasyTierCoreUnitTest {
         }
         _ = serverDone.wait(timeout: .now() + 3)
         check("发往公共中继的 RPC 为明文（flags=0）", rpcWasPlaintext.get())
+
+        let stopSem = DispatchSemaphore(value: 0)
+        Task { await engine.stop(); stopSem.signal() }
+        stopSem.wait()
+    }
+
+    // MARK: - ET5: 切网/唤醒统一复位
+
+    static func networkChangeReset() {
+        final class MockWireTunnel: ETWireTunnel, @unchecked Sendable {
+            let tunnelType = "mock"
+            private let lock = NSLock()
+            private var _closed = false
+            var isClosed: Bool { lock.lock(); defer { lock.unlock() }; return _closed }
+            func readPacket() throws -> ETPacket { throw ETWireError.connectionClosed }
+            func writePacket(_ packet: ETPacket) throws {}
+            func close() { lock.lock(); _closed = true; lock.unlock() }
+        }
+
+        let engine = ETWireEngine(deviceSeed: Data(repeating: 0x55, count: 32))
+        let startSem = DispatchSemaphore(value: 0)
+        Task {
+            try? await engine.start(configuration: MeshEngineConfiguration(
+                networkName: "et5-reset-test",
+                networkSecret: "sec",
+                virtualIPv4: "10.144.55.2/24"
+            ))
+            startSem.signal()
+        }
+        startSem.wait()
+
+        let mockTunnel = MockWireTunnel()
+        let mockLink = ETPeerLink(
+            tunnel: mockTunnel,
+            remotePeerID: 7777,
+            isClient: true,
+            remoteDescription: "mock://127.0.0.1:1234",
+            engine: engine
+        )
+        engine.addLink(mockLink)
+        engine.configureP2PBackoff(peerID: 8888, delay: 60, error: "timeout")
+        check("ET5 复位前存在直连 peer 与 P2P 退避", engine.directPeerIDs() == [7777] && engine.p2pBackoffCount() == 1)
+
+        engine.resetForNetworkChange()
+        check("ET5 复位后旧链路与底层隧道已关闭", mockLink.closed && mockTunnel.isClosed)
+        check("ET5 复位后 directPeerIDs 清空", engine.directPeerIDs().isEmpty)
+        check("ET5 复位后 p2pStates 清空", engine.p2pBackoffCount() == 0)
+        check("ET5 复位后引擎保持 running", engine.status == .running)
 
         let stopSem = DispatchSemaphore(value: 0)
         Task { await engine.stop(); stopSem.signal() }

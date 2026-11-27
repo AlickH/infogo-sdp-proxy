@@ -393,6 +393,9 @@ protocol TunnelEngine: AnyObject {
     /// `100.64.0.254`；登录/连上之后才有真实 `100.x.y.z`，那时必须重建设置，
     /// 否则真实地址永远进不了 utun，回包会被内核丢掉。默认实现是空操作。
     func setNetworkChangeHandler(_ handler: @escaping () -> Void)
+
+    /// 网络切换或系统唤醒时复位旧连接/会话与退避状态（必须声明在 protocol 本体以确保 existential 派发）。
+    func resetForNetworkChange()
 }
 
 extension TunnelEngine {
@@ -441,6 +444,7 @@ extension TunnelEngine {
     var tunnelSourceAddress6: String? { nil }
     func setNetworkChangeHandler(_ handler: @escaping () -> Void) {}
     func logStatus(_ reason: String) {}
+    func resetForNetworkChange() {}
 }
 
 // MARK: - utun 的 IPv6 设置

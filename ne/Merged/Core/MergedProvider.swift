@@ -609,6 +609,12 @@ final class MergedProvider: NEPacketTunnelProvider {
         }
         let counts = streamEngine?.resetForNetworkChange() ?? (0, 0)
         dispatcher?.resetDNSForNetworkChange()
+        var l3ResetCount = 0
+        for engine in engines {
+            if let streamEngine, engine === streamEngine { continue }
+            engine.resetForNetworkChange()
+            l3ResetCount += 1
+        }
 
         networkResetLock.lock()
         networkResetCount += 1
@@ -618,7 +624,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         networkResetLock.unlock()
 
         Diag.log("merged", "网络状态复位（reason=\(reason), count=\(total), "
-                 + "tcp=\(counts.0), udp=\(counts.1)）")
+                 + "tcp=\(counts.0), udp=\(counts.1), l3=\(l3ResetCount)）")
         if triggerProbe {
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) { [weak self] in
                 guard let self else { return }

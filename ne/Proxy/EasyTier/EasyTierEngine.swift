@@ -175,6 +175,10 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
         Task { await engine.stop() }
     }
 
+    func resetForNetworkChange() {
+        engine.resetForNetworkChange()
+    }
+
     func deliver(_ packet: Data, domain: String?, policy: String?) {
         deliverBatch([packet])
     }
