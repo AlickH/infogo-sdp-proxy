@@ -62,6 +62,7 @@ extension MergedProvider {
         streamEngine = engine
         let surge = SurgeRuntimeConfig.resolve(cfg: cfg, profile: profile)
         engine.setUDPNotSupportedBehaviour(surge.udpPolicyNotSupportedBehaviour)
+        engine.setUDPTimeouts(UDPTimeoutConfig.parse(cfg["udpTimeouts"] as? [String: Any]))
         engine.clearProbeOverrides()
         engine.setDefaultProbeConfig(url: surge.proxyTestURL, timeout: surge.testTimeout)
         // 组级前置代理：组内所有流式成员都通过同一个前置代理。

@@ -77,6 +77,18 @@ final class StreamProxyEngine: TunnelEngine {
     var rejectedUDPFlows = 0
     var lastUDPOverloadLog = Date.distantPast
 
+    /// UDP 分级空闲超时配置（可通过 ne-config `udpTimeouts` 覆盖）。
+    private var _udpTimeouts = UDPTimeoutConfig()
+    var udpTimeouts: UDPTimeoutConfig {
+        udpLock.lock(); defer { udpLock.unlock() }
+        return _udpTimeouts
+    }
+    func setUDPTimeouts(_ config: UDPTimeoutConfig) {
+        udpLock.lock()
+        _udpTimeouts = config
+        udpLock.unlock()
+    }
+
     var udpSweep: DispatchSourceTimer?
     static let udpTransportQueue = DispatchQueue(
         label: "sdp.udp.transport", qos: .utility)

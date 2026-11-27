@@ -144,10 +144,12 @@ extension StreamProxyEngine {
             failSetup()
             return
         }
+        let flowIdleTimeout = udpTimeouts.timeout(forPort: firstUDP.destinationPort)
         guard let created = UDPFlow(
             key: key, transport: transport, targetHost: targetHost,
             targetPort: firstUDP.destinationPort, targetIP: firstUDP.destination,
             clientIP: firstUDP.source, clientPort: firstUDP.sourcePort,
+            idleTimeout: flowIdleTimeout,
             outbound: { [weak self] reply in self?.outbound?(reply) }
         ) else {
             transport.close()
@@ -201,7 +203,7 @@ extension StreamProxyEngine {
         guard udpSweep == nil else { return }
         let timer = DispatchSource.makeTimerSource(
             queue: DispatchQueue(label: "hy2.udp.sweep"))
-        timer.schedule(deadline: .now() + 30, repeating: 30)
+        timer.schedule(deadline: .now() + 10, repeating: 10)
         timer.setEventHandler { [weak self] in self?.sweepUDPFlows() }
         timer.resume()
         udpSweep = timer
@@ -212,7 +214,7 @@ extension StreamProxyEngine {
         var stale: [UDPFlow] = []
         udpLock.lock()
         for (key, flow) in udpFlows
-        where now.timeIntervalSince(flow.lastActivity) > 60 {
+        where now.timeIntervalSince(flow.lastActivity) > flow.idleTimeout {
             stale.append(flow)
             udpFlows.removeValue(forKey: key)
         }

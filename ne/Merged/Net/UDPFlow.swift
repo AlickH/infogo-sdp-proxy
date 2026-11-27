@@ -279,15 +279,28 @@ final class UDPFlow: @unchecked Sendable {
     private var repliedOnce = false
     private var firstReplyTimer: DispatchWorkItem?
     private var _lastActivity = Date()
+    private var _idleTimeout: TimeInterval
 
     var lastActivity: Date {
         lock.lock(); defer { lock.unlock() }
         return _lastActivity
     }
 
+    var idleTimeout: TimeInterval {
+        lock.lock(); defer { lock.unlock() }
+        return _idleTimeout
+    }
+
+    func updateIdleTimeout(_ candidate: TimeInterval) {
+        lock.lock()
+        if candidate > _idleTimeout { _idleTimeout = candidate }
+        lock.unlock()
+    }
+
     init?(key: String, transport: UDPFlowTransport, targetHost: String,
           targetPort: UInt16, targetIP: [UInt8], clientIP: [UInt8],
-          clientPort: UInt16, outbound: @escaping (Data) -> Void) {
+          clientPort: UInt16, idleTimeout: TimeInterval = 60,
+          outbound: @escaping (Data) -> Void) {
         guard targetIP.count == clientIP.count,
               targetIP.count == 4 || targetIP.count == 16 else { return nil }
         self.key = key
@@ -297,6 +310,7 @@ final class UDPFlow: @unchecked Sendable {
         self.targetIP = targetIP
         self.clientIP = clientIP
         self.clientPort = clientPort
+        self._idleTimeout = max(1, idleTimeout)
         self.outbound = outbound
     }
 
@@ -422,5 +436,53 @@ final class PendingUDPFlow {
             dropped += 1
         }
         return dropped
+    }
+}
+
+/// UDP 分级空闲超时配置：短交互（DNS/NTP）快速释放槽位，QUIC 长流延长保留。
+struct UDPTimeoutConfig: Sendable, Equatable {
+    var dns: TimeInterval = 10
+    var ntp: TimeInterval = 10
+    var quic: TimeInterval = 120
+    var defaultTimeout: TimeInterval = 60
+    var portOverrides: [UInt16: TimeInterval] = [:]
+
+    func timeout(forPort port: UInt16) -> TimeInterval {
+        if let custom = portOverrides[port], custom > 0 { return custom }
+        switch port {
+        case 53, 853, 5353: return dns
+        case 123: return ntp
+        case 443: return quic
+        default: return defaultTimeout
+        }
+    }
+
+    static func parse(_ raw: [String: Any]?) -> UDPTimeoutConfig {
+        var cfg = UDPTimeoutConfig()
+        guard let raw else { return cfg }
+        func positiveSeconds(_ v: Any) -> TimeInterval? {
+            if let n = v as? NSNumber {
+                let d = n.doubleValue
+                return d > 0 ? d : nil
+            }
+            if let s = v as? String, let d = Double(s.trimmingCharacters(in: .whitespaces)), d > 0 {
+                return d
+            }
+            return nil
+        }
+        for (k, v) in raw {
+            guard let sec = positiveSeconds(v) else { continue }
+            switch k.lowercased() {
+            case "dns": cfg.dns = sec
+            case "ntp": cfg.ntp = sec
+            case "quic": cfg.quic = sec
+            case "default": cfg.defaultTimeout = sec
+            default:
+                if let port = UInt16(k) {
+                    cfg.portOverrides[port] = sec
+                }
+            }
+        }
+        return cfg
     }
 }
