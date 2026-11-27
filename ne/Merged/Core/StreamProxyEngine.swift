@@ -177,9 +177,46 @@ final class StreamProxyEngine: TunnelEngine {
         }
     }
 
+    /// P3 lwip-direct 专用 5-tuple hint 表（精确匹配 srcIP:srcPort|dstIP:dstPort，避免同 dst:port 并发竞争）。
+    var fiveTupleHints: [String: Hint] = [:]
+
     func hint(host: String, port: UInt16) -> Hint? {
         hintLock.lock(); defer { hintLock.unlock() }
         return domainHints["\(host):\(port)"]
+    }
+
+    func noteFiveTupleHint(srcIP: String, srcPort: UInt16, dstIP: String, dstPort: UInt16,
+                           domain: String?, policy: String?, rule: String?, realIP: String?) {
+        guard domain != nil || policy != nil else { return }
+        hintLock.lock(); defer { hintLock.unlock() }
+        let key = "\(srcIP):\(srcPort)|\(dstIP):\(dstPort)"
+        let prev = fiveTupleHints[key]
+        fiveTupleHints[key] = Hint(
+            domain: domain ?? prev?.domain,
+            policy: policy ?? prev?.policy,
+            rule: rule ?? prev?.rule,
+            realIP: realIP ?? prev?.realIP,
+            at: Date()
+        )
+        if fiveTupleHints.count > 4096 {
+            let cutoff = Date().addingTimeInterval(-30)
+            fiveTupleHints = fiveTupleHints.filter { $0.value.at >= cutoff }
+            if fiveTupleHints.count > 4096 {
+                let overflow = fiveTupleHints.count - 2048
+                for (k, _) in fiveTupleHints.sorted(by: { $0.value.at < $1.value.at }).prefix(overflow) {
+                    fiveTupleHints.removeValue(forKey: k)
+                }
+            }
+        }
+    }
+
+    func takeFiveTupleHint(srcIP: String, srcPort: UInt16, dstIP: String, dstPort: UInt16) -> Hint? {
+        hintLock.lock(); defer { hintLock.unlock() }
+        let key = "\(srcIP):\(srcPort)|\(dstIP):\(dstPort)"
+        if let exact = fiveTupleHints.removeValue(forKey: key) {
+            return exact
+        }
+        return domainHints["\(dstIP):\(dstPort)"]
     }
 
     /// DIRECT 出口的网络选项。
@@ -246,8 +283,22 @@ final class StreamProxyEngine: TunnelEngine {
     /// 不能直接拿它当免费代理。
     var socksUser = ""
     var socksPass = ""
+    /// P3: 用户态 TCP 栈模式（默认 `hev` 灰度；可选 `lwip-direct` 零回环 SOCKS5 直连）。
+    enum TCPStackMode: String { case hev = "hev"; case lwipDirect = "lwip-direct" }
+    private static let tcpStackInitLock = NSLock()
+    /// 进程级全局互斥标记：严禁在同一进程内同时初始化 `hev` 与 `lwip-direct`（两者共享同一 `liblwip.a` 全局状态）。
+    nonisolated(unsafe) private static var processTCPStack: TCPStackMode?
+    private(set) var tcpStack: TCPStackMode = .hev
+
+    func setTCPStack(_ mode: String?) {
+        let desired: TCPStackMode = (mode?.lowercased() == TCPStackMode.lwipDirect.rawValue) ? .lwipDirect : .hev
+        hevLock.lock(); defer { hevLock.unlock() }
+        guard !hevStarting, !running else { return }
+        tcpStack = desired
+    }
+
     var running = false
-    /// hev 是否已经启动过（懒启动的一次性标记）
+    /// hev / lwip-direct 是否已经启动过（懒启动的一次性标记）
     var hevStarting = false
     let hevLock = NSLock()
 
@@ -401,6 +452,9 @@ final class StreamProxyEngine: TunnelEngine {
         _stopped = true
         lock.unlock()
         running = false
+        if tcpStack == .lwipDirect {
+            LwIPDirectBridge.shared.stop()
+        }
         bridgeSource?.cancel()
         bridgeSource = nil
         handleLock.lock()
@@ -436,13 +490,18 @@ final class StreamProxyEngine: TunnelEngine {
             return
         }
         if !running { ensureHevStarted() }
-        guard running, bridgeFD >= 0 else { return }
+        guard running else { return }
         // 仅在 TCP SYN（建连首包）或非 TCP 包时更新 domainHints，避免每个稳态 ACK/数据包
         // 都抢 hintLock + 构造 "ip:port" 字符串 + 分配 Date()。
         if Self.needsHintUpdate(packet) {
             noteHint(packet: packet, domain: domain, policy: policy,
                      rule: rule, realIP: realIP)
         }
+        if tcpStack == .lwipDirect {
+            LwIPDirectBridge.shared.input(packet)
+            return
+        }
+        guard bridgeFD >= 0 else { return }
         var type: UInt32 = (packet.first ?? 0) >> 4 == 6 ? UInt32(AF_INET6) : UInt32(AF_INET)
         type = type.bigEndian
         // 零拷贝 sendmsg（2 段 iovec：[4B AF 头, packet]），省去每包 Data 分配与整包拷贝。
@@ -516,19 +575,34 @@ final class StreamProxyEngine: TunnelEngine {
                           rule: String?, realIP: String?) {
         let host: String
         let port: UInt16
+        var srcHost: String?
+        var srcPort: UInt16?
         if (packet.first ?? 0) >> 4 == 6 {
             guard let dst = IPv6Prefix.destination(of: packet),
                   let p = IPv6Prefix.destinationPort(of: packet) else { return }
             host = IPv6Prefix.string(dst)
             port = p
+            if tcpStack == .lwipDirect, let src = IPv6Prefix.source(of: packet), packet.count >= 44 {
+                srcHost = IPv6Prefix.string(src)
+                srcPort = (UInt16(packet[40]) << 8) | UInt16(packet[41])
+            }
         } else {
             guard let dst = IPPrefix.destination(of: packet),
                   let p = IPPrefix.destinationPort(of: packet) else { return }
             host = IPPrefix.string(dst)
             port = p
+            if tcpStack == .lwipDirect, let src = IPPrefix.source(of: packet),
+               let sp = IPPrefix.sourcePort(of: packet) {
+                srcHost = IPPrefix.string(src)
+                srcPort = sp
+            }
         }
         noteHint(host: host, port: port, domain: domain, policy: policy,
                  rule: rule, realIP: realIP)
+        if let srcHost, let srcPort {
+            noteFiveTupleHint(srcIP: srcHost, srcPort: srcPort, dstIP: host, dstPort: port,
+                              domain: domain, policy: policy, rule: rule, realIP: realIP)
+        }
     }
 
     func onOutbound(_ handler: @escaping (Data) -> Void) {
@@ -776,13 +850,28 @@ final class StreamProxyEngine: TunnelEngine {
         lock.unlock()
     }
 
-    /// 首次投递时才建立 hev（lwIP 栈 + SOCKS 监听）。
-    /// 订阅里动辄上百个上游，启动阶段逐个建 hev 会耗尽资源。
+    /// 首次投递时才建立用户态 TCP 栈（hev 或 lwip-direct），并强制进程级互斥。
     func ensureHevStarted() {
         hevLock.lock(); defer { hevLock.unlock() }
         guard !hevStarting, !running else { return }
         hevStarting = true
-        startHevBridge()
+
+        let activeMode: TCPStackMode = Self.tcpStackInitLock.withLock {
+            if let existing = Self.processTCPStack {
+                if existing != tcpStack {
+                    Diag.log("proxy", "进程已初始化 TCP 栈 \(existing.rawValue)，禁止同时启动 \(tcpStack.rawValue)，保持 \(existing.rawValue)")
+                    tcpStack = existing
+                }
+                return existing
+            }
+            Self.processTCPStack = tcpStack
+            return tcpStack
+        }
+        if activeMode == .lwipDirect {
+            startLwIPDirectBridge()
+        } else {
+            startHevBridge()
+        }
     }
 
 }

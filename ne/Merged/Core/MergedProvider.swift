@@ -163,6 +163,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                  " pid=\(getpid())")
         var built = buildEngines(nodeSpecs)
         if let stream = registerStreamProxies(profile: profile, cfg: cfg) {
+            stream.setTCPStack(cfg["tcpStack"] as? String)
             built.append(stream)
         }
         // 链式配置（dialer-proxy / underlying-proxy）写错必须让启动失败并给出

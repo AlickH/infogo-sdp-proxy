@@ -377,6 +377,9 @@ targets:
       - path: "ne/Proxy/Snell/SnellCrypto.swift"
       - path: "ne/Proxy/Snell/SnellDialer.swift"
       - path: "ne/Merged/Net/SourceRewriter.swift"
+      - path: "ne/lwip_bridge.c"
+        compilerFlags:
+          - "-fno-modules"
       - path: "ne/Merged/Core/StreamProxyEngine.swift"
       - path: "ne/Merged/Core/StreamProxyEngine+HevBridge.swift"
       - path: "ne/Merged/Core/StreamProxyEngine+UDP.swift"
@@ -442,6 +445,7 @@ targets:
           - "ne"
           - "Vendor/QuickJS"
           - "third_party/hev/lib"
+          - "third_party/hev/include"
           - "Vendor/libssh2/include"
           - "Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework/Headers"
         LIBRARY_SEARCH_PATHS: ["third_party/hev/lib", "Vendor/libssh2/lib"]

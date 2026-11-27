@@ -139,7 +139,9 @@ extension StreamProxyEngine {
                 "droppedPendingUDPPackets": droppedPending,
                 "maxUDPFlows": Self.maxUDPFlows,
                 "rejectedUDPFlows": rejectedUDP,
-                "socksPort": socksPort]
+                "socksPort": socksPort,
+                "tcpStack": tcpStack.rawValue,
+                "lwipActiveConns": tcpStack == .lwipDirect ? Int(LwIPDirectBridge.shared.activeConnections()) : 0]
     }
 
     static let relayQueue = DispatchQueue(label: "com.alick.sdp.proxy.relay")
@@ -789,4 +791,467 @@ private extension StreamProxyEngine {
 /// 让 Diag.log 在这类里可用
 private extension StreamProxyEngine {
     func log(_ s: String) { Diag.log("proxy", s) }
+}
+
+// MARK: - P3: lwIP raw API 直连交付（零 socketpair / 零回环 SOCKS5）
+
+/// 基于 `lwip_bridge.c` 单线程 raw API 的 `ProxyStream` 实现。
+final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
+    let connID: UInt64
+    private let bridge: LwIPDirectBridge
+    private let lock = NSLock()
+
+    private var recvQueue: [Data] = []
+    private var recvOffset = 0
+    private var recvEOF = false
+    private var closed = false
+    private var terminalError: Error?
+
+    private var pendingReceive: (maxLen: Int, completion: (Data?, Bool, Error?) -> Void)?
+
+    private struct PendingSend {
+        let data: Data
+        var offset: Int
+        let completion: (Error?) -> Void
+    }
+    private var pendingSends: [PendingSend] = []
+    private var sendFinished = false
+    private var shutdownWriteIssued = false
+
+    var onFailure: ((Error) -> Void)?
+
+    init(connID: UInt64, bridge: LwIPDirectBridge) {
+        self.connID = connID
+        self.bridge = bridge
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        guard !data.isEmpty else { completion(nil); return }
+        lock.lock()
+        if closed || sendFinished {
+            let err = terminalError ?? DialerError.transport("lwIP stream closed")
+            lock.unlock()
+            completion(err)
+            return
+        }
+        pendingSends.append(PendingSend(data: data, offset: 0, completion: completion))
+        let needKick = (pendingSends.count == 1)
+        lock.unlock()
+        if needKick {
+            bridge.queue.async { [weak self] in self?.drainSendsOnLwIPQueue() }
+        }
+    }
+
+    func receive(maximumLength: Int, completion: @escaping (Data?, Bool, Error?) -> Void) {
+        let maxLen = max(1, maximumLength)
+        lock.lock()
+        if let chunk = popRecvLocked(maxLen: maxLen) {
+            lock.unlock()
+            let consumed = chunk.count
+            bridge.queue.async { [connID] in
+                lwip_bridge_recved(connID, UInt16(min(consumed, Int(UInt16.max))))
+            }
+            completion(chunk, false, nil)
+            return
+        }
+        if recvEOF {
+            lock.unlock()
+            completion(nil, true, nil)
+            return
+        }
+        if closed {
+            let err = terminalError
+            lock.unlock()
+            completion(nil, true, err)
+            return
+        }
+        pendingReceive = (maxLen, completion)
+        lock.unlock()
+    }
+
+    func finishSend() {
+        lock.lock()
+        guard !sendFinished && !closed else { lock.unlock(); return }
+        sendFinished = true
+        let idle = pendingSends.isEmpty
+        if idle { shutdownWriteIssued = true }
+        lock.unlock()
+        if idle {
+            bridge.queue.async { [connID] in lwip_bridge_shutdown_write(connID) }
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        closed = true
+        let err = terminalError ?? DialerError.transport("lwIP stream cancelled")
+        let rx = pendingReceive
+        pendingReceive = nil
+        let txs = pendingSends
+        pendingSends.removeAll()
+        let graceful = recvEOF && sendFinished
+        lock.unlock()
+
+        rx?.completion(nil, true, err)
+        for tx in txs { tx.completion(err) }
+        bridge.removeStream(connID: connID)
+        bridge.queue.async { [connID] in
+            if graceful {
+                lwip_bridge_close(connID)
+            } else {
+                lwip_bridge_abort(connID)
+            }
+        }
+    }
+
+    // MARK: - lwIP 串行队列回调
+
+    func handleRecvOnLwIPQueue(data: Data?, isEOF: Bool) {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        if let data, !data.isEmpty {
+            recvQueue.append(data)
+        }
+        if isEOF { recvEOF = true }
+        if let rx = pendingReceive {
+            if let chunk = popRecvLocked(maxLen: rx.maxLen) {
+                pendingReceive = nil
+                lock.unlock()
+                lwip_bridge_recved(connID, UInt16(min(chunk.count, Int(UInt16.max))))
+                rx.completion(chunk, false, nil)
+                return
+            } else if recvEOF {
+                pendingReceive = nil
+                lock.unlock()
+                rx.completion(nil, true, nil)
+                return
+            }
+        }
+        lock.unlock()
+    }
+
+    func handleSentOnLwIPQueue() {
+        drainSendsOnLwIPQueue()
+    }
+
+    func handleErrOnLwIPQueue(code: Int32) {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        closed = true
+        let err = DialerError.transport("lwIP TCP error \(code)")
+        terminalError = err
+        let rx = pendingReceive
+        pendingReceive = nil
+        let txs = pendingSends
+        pendingSends.removeAll()
+        let failCb = onFailure
+        onFailure = nil
+        lock.unlock()
+
+        bridge.removeStream(connID: connID)
+        rx?.completion(nil, true, err)
+        for tx in txs { tx.completion(err) }
+        failCb?(err)
+    }
+
+    private func drainSendsOnLwIPQueue() {
+        while true {
+            lock.lock()
+            if closed {
+                let err = terminalError ?? DialerError.transport("lwIP stream closed")
+                let txs = pendingSends
+                pendingSends.removeAll()
+                lock.unlock()
+                for tx in txs { tx.completion(err) }
+                return
+            }
+            guard !pendingSends.isEmpty else {
+                let needShutdown = sendFinished && !shutdownWriteIssued
+                if needShutdown { shutdownWriteIssued = true }
+                lock.unlock()
+                if needShutdown { lwip_bridge_shutdown_write(connID) }
+                return
+            }
+            let current = pendingSends[0]
+            let remaining = current.data.count - current.offset
+            lock.unlock()
+
+            var written: Int = 0
+            let rc: Int32 = current.data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return -1 }
+                return lwip_bridge_write(
+                    connID,
+                    base.advanced(by: current.offset).assumingMemoryBound(to: UInt8.self),
+                    remaining,
+                    &written
+                )
+            }
+            if rc < 0 {
+                handleErrOnLwIPQueue(code: rc)
+                return
+            }
+            if written == 0 {
+                // tcp_sndbuf 已满：挂起等待 on_sent 回调再继续
+                return
+            }
+            lock.lock()
+            guard !pendingSends.isEmpty else { lock.unlock(); return }
+            pendingSends[0].offset += written
+            if pendingSends[0].offset >= pendingSends[0].data.count {
+                let done = pendingSends.removeFirst()
+                let needShutdown = sendFinished && pendingSends.isEmpty && !shutdownWriteIssued
+                if needShutdown { shutdownWriteIssued = true }
+                lock.unlock()
+                done.completion(nil)
+                if needShutdown {
+                    lwip_bridge_shutdown_write(connID)
+                    return
+                }
+            } else {
+                lock.unlock()
+                return
+            }
+        }
+    }
+
+    private func popRecvLocked(maxLen: Int) -> Data? {
+        guard !recvQueue.isEmpty else { return nil }
+        let first = recvQueue[0]
+        let avail = first.count - recvOffset
+        if recvOffset == 0 && avail <= maxLen {
+            recvQueue.removeFirst()
+            return first
+        }
+        let take = min(maxLen, avail)
+        let start = first.startIndex + recvOffset
+        let slice = Data(first[start..<(start + take)])
+        recvOffset += take
+        if recvOffset >= first.count {
+            recvQueue.removeFirst()
+            recvOffset = 0
+        }
+        return slice
+    }
+}
+
+/// 单线程串行驱动的 lwIP raw API 桥接管理器（严禁与 hev 同时初始化）。
+final class LwIPDirectBridge: @unchecked Sendable {
+    static let shared = LwIPDirectBridge()
+
+    let queue = DispatchQueue(label: "com.alick.flame.lwip.direct", qos: .userInitiated)
+    private var timer: DispatchSourceTimer?
+    private let streamsLock = NSLock()
+    private var streams: [UInt64: LwIPTCPStream] = [:]
+    private var onOutputPacket: (@Sendable (Data) -> Void)?
+    private var onAcceptConn: (@Sendable (LwIPTCPStream, String, UInt16, String, UInt16, Bool) -> Void)?
+
+    private init() {}
+
+    func start(
+        mtu: Int,
+        onOutput: @escaping @Sendable (Data) -> Void,
+        onAccept: @escaping @Sendable (LwIPTCPStream, String, UInt16, String, UInt16, Bool) -> Void
+    ) {
+        queue.async {
+            self.onOutputPacket = onOutput
+            self.onAcceptConn = onAccept
+            let ctx = Unmanaged.passUnretained(self).toOpaque()
+            let rc = lwip_bridge_init(
+                UInt16(max(576, min(mtu, 9000))),
+                { pkt, len, rawCtx in
+                    guard let pkt, len > 0, let rawCtx else { return }
+                    let bridge = Unmanaged<LwIPDirectBridge>.fromOpaque(rawCtx).takeUnretainedValue()
+                    bridge.onOutputPacket?(Data(bytes: pkt, count: len))
+                },
+                { connID, srcIP, srcPort, dstIP, dstPort, isV6, rawCtx in
+                    guard let rawCtx else { return }
+                    let bridge = Unmanaged<LwIPDirectBridge>.fromOpaque(rawCtx).takeUnretainedValue()
+                    let sIP = srcIP.map { String(cString: $0) } ?? ""
+                    let dIP = dstIP.map { String(cString: $0) } ?? ""
+                    let stream = LwIPTCPStream(connID: connID, bridge: bridge)
+                    bridge.streamsLock.lock()
+                    bridge.streams[connID] = stream
+                    bridge.streamsLock.unlock()
+                    bridge.onAcceptConn?(stream, sIP, srcPort, dIP, dstPort, isV6 != 0)
+                },
+                { connID, data, len, isEOF, rawCtx in
+                    guard let rawCtx else { return }
+                    let bridge = Unmanaged<LwIPDirectBridge>.fromOpaque(rawCtx).takeUnretainedValue()
+                    let stream = bridge.stream(for: connID)
+                    let chunk: Data? = (data != nil && len > 0) ? Data(bytes: data!, count: len) : nil
+                    stream?.handleRecvOnLwIPQueue(data: chunk, isEOF: isEOF != 0)
+                },
+                { connID, _, rawCtx in
+                    guard let rawCtx else { return }
+                    let bridge = Unmanaged<LwIPDirectBridge>.fromOpaque(rawCtx).takeUnretainedValue()
+                    bridge.stream(for: connID)?.handleSentOnLwIPQueue()
+                },
+                { connID, errCode, rawCtx in
+                    guard let rawCtx else { return }
+                    let bridge = Unmanaged<LwIPDirectBridge>.fromOpaque(rawCtx).takeUnretainedValue()
+                    bridge.stream(for: connID)?.handleErrOnLwIPQueue(code: errCode)
+                },
+                ctx
+            )
+            if rc != 0 {
+                Diag.log("proxy", "lwip_bridge_init 失败 rc=\(rc)")
+                return
+            }
+            let t = DispatchSource.makeTimerSource(queue: self.queue)
+            t.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
+            t.setEventHandler { lwip_bridge_timer_tick() }
+            t.resume()
+            self.timer = t
+            Diag.log("proxy", "lwip-direct 启动完成 mtu=\(mtu)（零回环 SOCKS5）")
+        }
+    }
+
+    func stop() {
+        queue.async {
+            self.timer?.cancel()
+            self.timer = nil
+            lwip_bridge_shutdown()
+            self.streamsLock.lock()
+            self.streams.removeAll()
+            self.streamsLock.unlock()
+            self.onOutputPacket = nil
+            self.onAcceptConn = nil
+        }
+    }
+
+    func input(_ packet: Data) {
+        queue.async {
+            packet.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                _ = lwip_bridge_input(base.assumingMemoryBound(to: UInt8.self), raw.count)
+            }
+        }
+    }
+
+    func activeConnections() -> UInt32 {
+        lwip_bridge_active_conns()
+    }
+
+    fileprivate func stream(for connID: UInt64) -> LwIPTCPStream? {
+        streamsLock.lock(); defer { streamsLock.unlock() }
+        return streams[connID]
+    }
+
+    fileprivate func removeStream(connID: UInt64) {
+        streamsLock.lock()
+        streams.removeValue(forKey: connID)
+        streamsLock.unlock()
+    }
+}
+
+extension StreamProxyEngine {
+    func startLwIPDirectBridge() {
+        running = true
+        nonisolated(unsafe) weak var weakEngine = self
+        LwIPDirectBridge.shared.start(
+            mtu: mtu,
+            onOutput: { pkt in
+                guard let engine = weakEngine, engine.running else { return }
+                if let batch = engine.outboundBatch {
+                    batch([pkt])
+                } else {
+                    engine.outbound?(pkt)
+                }
+            },
+            onAccept: { stream, srcIP, srcPort, dstIP, dstPort, _ in
+                weakEngine?.handleLwIPDirectAccept(
+                    stream: stream, srcIP: srcIP, srcPort: srcPort,
+                    dstIP: dstIP, dstPort: dstPort)
+            }
+        )
+    }
+
+    func handleLwIPDirectAccept(
+        stream: LwIPTCPStream,
+        srcIP: String, srcPort: UInt16,
+        dstIP: String, dstPort: UInt16
+    ) {
+        guard admitStream() else {
+            stream.cancel()
+            return
+        }
+        let slotOnce = OnceFlag()
+        nonisolated(unsafe) weak var weakEngine = self
+        let releaseSlot: @Sendable () -> Void = {
+            if slotOnce.fire() { weakEngine?.releaseStream() }
+        }
+
+        let h = takeFiveTupleHint(srcIP: srcIP, srcPort: srcPort, dstIP: dstIP, dstPort: dstPort)
+        let target = h?.domain ?? h?.realIP ?? dstIP
+        let connQueue = DispatchQueue(label: "com.alick.flame.lwip.conn.\(stream.connID)", qos: .userInitiated)
+
+        if h?.policy == Self.directPolicy {
+            let directHost: String
+            if let real = h?.realIP {
+                directHost = real
+            } else if dstIP.hasPrefix(FakeIPPool.networkPrefix) || FakeIPPool.isFakeIPv6String(dstIP) {
+                DiagLog("lwip-direct DIRECT 缺少真实 IP（假地址 \(dstIP)）")
+                stream.cancel()
+                releaseSlot()
+                return
+            } else {
+                directHost = dstIP
+            }
+            let reqID = RequestLog.shared.begin(
+                host: target, port: dstPort, rule: h?.rule,
+                group: RuleEngine.groupName(fromRule: h?.rule),
+                policy: Self.directPolicy, kind: "direct")
+            DirectEgress.dial(host: directHost, port: dstPort, queue: connQueue, net: directNetOptions) { result in
+                switch result {
+                case .success(let upstream):
+                    let relay = ProxyStreamRelay(stream, upstream, isProxy: false,
+                                                 groupName: RuleEngine.groupName(fromRule: h?.rule),
+                                                 policyName: Self.directPolicy, queue: connQueue)
+                    relay.start {
+                        RequestLog.shared.finish(reqID, bytesIn: UInt64(max(0, relay.bytesDown)),
+                                                 bytesOut: UInt64(max(0, relay.bytesUp)), error: nil)
+                        releaseSlot()
+                    }
+                case .failure(let e):
+                    RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0, error: e.localizedDescription)
+                    stream.cancel()
+                    releaseSlot()
+                }
+            }
+            return
+        }
+
+        guard let policy = h?.policy, let native = DialerRegistry.shared.dialer(for: policy) else {
+            DiagLog("lwip-direct 无原生上游（策略 \(h?.policy ?? "nil")）")
+            stream.cancel()
+            releaseSlot()
+            return
+        }
+        let groupName = RuleEngine.groupName(fromRule: h?.rule)
+        let reqID = RequestLog.shared.begin(
+            host: target, port: dstPort, rule: h?.rule,
+            group: groupName, policy: policy, kind: "stream",
+            localAddress: "\(srcIP):\(srcPort)",
+            remoteAddress: h?.realIP ?? target,
+            country: Self.countryText(for: h?.realIP ?? target))
+        native.connectTimed(host: target, port: dstPort, queue: connQueue, timing: { ms in
+            RequestLog.shared.markProxyReady(reqID, milliseconds: ms)
+        }) { result in
+            switch result {
+            case .success(let upstream):
+                let relay = ProxyStreamRelay(stream, upstream, isProxy: true,
+                                             groupName: groupName, policyName: policy, queue: connQueue)
+                relay.start {
+                    RequestLog.shared.finish(reqID, bytesIn: UInt64(max(0, relay.bytesDown)),
+                                             bytesOut: UInt64(max(0, relay.bytesUp)), error: nil)
+                    releaseSlot()
+                }
+            case .failure(let e):
+                RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0, error: e.localizedDescription)
+                stream.cancel()
+                releaseSlot()
+            }
+        }
+    }
 }

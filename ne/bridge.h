@@ -1,7 +1,8 @@
 #ifndef SDPNE_BRIDGE_H
 #define SDPNE_BRIDGE_H
-// 让 swiftc 在混合编译时能看到 hev 的 C 函数声明
+// 让 swiftc 在混合编译时能看到 hev 与 lwip_bridge 的 C 函数声明
 #include "hev_shim.h"
+#include "lwip_bridge.h"
 #include "../Vendor/QuickJS/sdp_js.h"
 // Hysteria2 / Hysteria v1 原生客户端（QUIC + HTTP/3 认证，ObjC++ 实现）
 #import "Proxy/Hysteria/HysteriaQUICC.h"
