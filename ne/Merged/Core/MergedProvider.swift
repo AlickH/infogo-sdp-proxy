@@ -121,6 +121,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 直连出口/DNS 上游要绑物理网卡。必须在建隧道之前解析：
         // 隧道一起来，全局 IPv4 主接口可能就变成 utun 了。
         PhysicalPath.shared.start()
+        DnsProxy.installDoHH2Factory { host, port, iface, onClose in
+            DoHHTTP2ClientSession(host: host, port: port, iface: iface, onClose: onClose)
+        }
         if let smartURL = SharedStore.dataDirectory?.appendingPathComponent("smart-stats.json") {
             LatencyStore.shared.loadSmartSnapshot(from: smartURL)
         }
@@ -420,6 +423,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             let deadline = (cfg["dnsDeadline"] as? NSNumber)?.doubleValue
             let cooldown = (cfg["dnsCooldown"] as? NSNumber)?.doubleValue
             d.setDNSTiming(deadline: deadline, cooldown: cooldown)
+            d.setDNSServeStale((cfg["dnsServeStale"] as? Bool) ?? true)
             d.setDNSFallbackPhysical((cfg["dnsFallbackPhysical"] as? Bool) == true)
             d.start(configs: configs) { startError in
                 if let startError = startError {

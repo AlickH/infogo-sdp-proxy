@@ -11,7 +11,7 @@ import NetworkExtension
 /// - 三条隧道声明的网段互不重叠，所以「最长前缀匹配」不会二义
 /// - 每个引擎的 `onOutbound` 回调可能来自不同线程，写 flow 前不加锁也可以
 ///   （NEPacketTunnelFlow.writePackets 允许并发调用）
-final class PacketDispatcher {
+final class PacketDispatcher: @unchecked Sendable {
     let flow: NEPacketTunnelFlow
     let lock = NSLock()
     var engines: [TunnelEngine] = []
@@ -727,6 +727,16 @@ final class PacketDispatcher {
         proxy?.setTiming(deadline: deadline, cooldown: cooldown)
     }
 
+    func setDNSServeStale(_ enabled: Bool) {
+        lock.lock(); let proxy = dnsProxy; lock.unlock()
+        proxy?.setServeStale(enabled)
+    }
+
+    func resetDNSForNetworkChange() {
+        lock.lock(); let proxy = dnsProxy; lock.unlock()
+        proxy?.resetForNetworkChange()
+    }
+
     func setDNSMode(_ mode: String) {
         lock.lock(); dnsMode = mode; lock.unlock()
     }
@@ -1326,11 +1336,12 @@ final class PacketDispatcher {
                 completion("no-proxy".data(using: .utf8)); return
             }
             let q = Self.buildQuery(domain)
+            nonisolated(unsafe) let cb = completion
             _ = proxy.handle(query: q) { resp in
-                guard let resp else { completion(nil); return }
+                guard let resp else { cb(nil); return }
                 let answers = DnsMessage.parseAnswers(resp)
                 let text = answers.map(\.ip).joined(separator: ",")
-                completion(text.data(using: .utf8))
+                cb(text.data(using: .utf8))
             }
             return
         }

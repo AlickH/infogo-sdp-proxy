@@ -120,6 +120,7 @@ final class DoTQuery {
     private let sem = DispatchSemaphore(value: 0)
     private var result: Data?
     private var finished = false
+    var onFinish: (@Sendable (Data?) -> Void)?
 
     init?(query: Data, timeout: TimeInterval) {
         guard query.count >= 12, query.count <= 0xFFFF,
@@ -136,8 +137,11 @@ final class DoTQuery {
         if finished { lock.unlock(); return }
         finished = true
         result = data
+        let cb = onFinish
+        onFinish = nil
         lock.unlock()
         sem.signal()
+        cb?(data)
     }
 
     func wait(_ seconds: TimeInterval) -> Data? {
@@ -584,6 +588,25 @@ final class DoTChannel: @unchecked Sendable {
         Diag.log("dns", "DoT 空闲 \(Int(idleTimeout))s，关闭连接 \(endpoint.label)")
         conn.cancel()
     }
+
+    func closeAll() {
+        lock.lock()
+        let conn = connection
+        connection = nil
+        dialing = false
+        let waiters = dialWaiters
+        dialWaiters.removeAll()
+        let active = Array(pending.values)
+        pending.removeAll()
+        recvBuffer.removeAll()
+        recvOffset = 0
+        cancelIdleLocked()
+        lock.unlock()
+
+        conn?.cancel()
+        for q in waiters { q.finish(nil) }
+        for q in active { q.finish(nil) }
+    }
 }
 
 /// 按上游分组的 DoT 通道表。
@@ -616,6 +639,39 @@ final class DoTConnectionPool: @unchecked Sendable {
             return nil
         }
         return result
+    }
+
+    /// 异步 DoT 查询：不阻塞调用线程。
+    func queryAsync(endpoint: DoTEndpoint, query: Data,
+                    timeout: TimeInterval,
+                    completion: @escaping @Sendable (Data?) -> Void) {
+        guard let queryBox = DoTQuery(query: query, timeout: timeout) else {
+            Diag.log("dns", "DoT 查询报文无效（\(endpoint.label)）")
+            completion(nil)
+            return
+        }
+        let channel = channelFor(endpoint)
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + timeout)
+        timer.setEventHandler { [weak channel, weak queryBox] in
+            guard let queryBox else { return }
+            channel?.abandon(queryBox)
+            queryBox.finish(nil)
+        }
+        queryBox.onFinish = { data in
+            timer.cancel()
+            completion(data)
+        }
+        timer.resume()
+        channel.submit(queryBox)
+    }
+
+    func closeAll() {
+        lock.lock()
+        let all = Array(channels.values)
+        channels.removeAll()
+        lock.unlock()
+        for ch in all { ch.closeAll() }
     }
 
     private func channelFor(_ endpoint: DoTEndpoint) -> DoTChannel {

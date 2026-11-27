@@ -323,4 +323,129 @@ extension DnsMessage {
         out[10] = 0; out[11] = 0 // ARCOUNT
         return out
     }
+
+    /// 解析首个 Question 的 (name, qtype, qclass)。
+    static func parseQuestionFull(_ data: Data) -> (name: String, qtype: UInt16, qclass: UInt16)? {
+        guard data.count >= 12, be16(data, 4) >= 1 else { return nil }
+        return data.withUnsafeBytes { raw -> (String, UInt16, UInt16)? in
+            var off = 12
+            guard let name = readNameRaw(raw, &off), off + 4 <= raw.count else { return nil }
+            let qtype = be16Raw(raw, off)
+            let qclass = be16Raw(raw, off + 2)
+            return (name, qtype, qclass)
+        }
+    }
+
+    /// 提取 DNS 应答的缓存 TTL 与可缓存性。
+    /// - 不缓存 TC=1 截断应答、SERVFAIL/REFUSED/FORMERR/NOTIMP。
+    /// - 正缓存取 Answer 段非 OPT RR 最小 TTL（范围 1...86400）。
+    /// - 负缓存（NXDOMAIN / NODATA）取 Authority 段 SOA minimum（缺失则 30s，上限 300s）。
+    static func extractCacheTTL(_ response: Data) -> (ttl: UInt32, cacheable: Bool)? {
+        guard response.count >= 12 else { return nil }
+        let flags = be16(response, 2)
+        let isTC = (flags & 0x0200) != 0
+        let rcode = flags & 0x000F
+        if isTC || (rcode != 0 && rcode != 3) {
+            return (0, false)
+        }
+        let qdCount = Int(be16(response, 4))
+        let anCount = Int(be16(response, 6))
+        let nsCount = Int(be16(response, 8))
+
+        return response.withUnsafeBytes { raw -> (UInt32, Bool)? in
+            var off = 12
+            for _ in 0..<qdCount {
+                guard skipNameRaw(raw, &off), off + 4 <= raw.count else { return nil }
+                off += 4
+            }
+            if anCount > 0 {
+                var minTTL: UInt32?
+                for _ in 0..<anCount {
+                    guard skipNameRaw(raw, &off), off + 10 <= raw.count else { break }
+                    let rrType = be16Raw(raw, off)
+                    let ttl = be32Raw(raw, off + 4)
+                    let rdLen = Int(be16Raw(raw, off + 8))
+                    off += 10
+                    guard off + rdLen <= raw.count else { break }
+                    off += rdLen
+                    if rrType == 41 { continue }
+                    minTTL = min(minTTL ?? ttl, ttl)
+                }
+                let finalTTL = min(86400, max(1, minTTL ?? 60))
+                return (finalTTL, true)
+            } else {
+                // 跳过 remaining anCount=0，扫 Authority 段找 SOA (type 6)
+                var negTTL: UInt32 = 30
+                for _ in 0..<nsCount {
+                    guard skipNameRaw(raw, &off), off + 10 <= raw.count else { break }
+                    let rrType = be16Raw(raw, off)
+                    let rrTTL = be32Raw(raw, off + 4)
+                    let rdLen = Int(be16Raw(raw, off + 8))
+                    off += 10
+                    guard off + rdLen <= raw.count else { break }
+                    if rrType == 6 {
+                        var soaOff = off
+                        let soaEnd = off + rdLen
+                        if skipNameRaw(raw, &soaOff),
+                           soaOff < soaEnd,
+                           skipNameRaw(raw, &soaOff),
+                           soaOff + 20 <= soaEnd {
+                            let minimum = be32Raw(raw, soaOff + 16)
+                            negTTL = min(rrTTL, minimum)
+                        }
+                        break
+                    }
+                    off += rdLen
+                }
+                let finalTTL = min(300, max(1, negTTL))
+                return (finalTTL, true)
+            }
+        }
+    }
+
+    /// 改写事务 ID 并递减所有非 OPT (type 41) RR 的 TTL（或强制设为 `forceTTL`）。
+    static func rewriteIDAndDecrementTTL(_ response: Data,
+                                         txID: UInt16,
+                                         elapsedSeconds: UInt32,
+                                         forceTTL: UInt32? = nil) -> Data {
+        guard response.count >= 12 else { return response }
+        var out = Data(response)
+        let base = out.startIndex
+        out[base] = UInt8(txID >> 8)
+        out[base + 1] = UInt8(txID & 0xFF)
+
+        let qdCount = Int(be16(out, 4))
+        let totalRRs = Int(be16(out, 6)) + Int(be16(out, 8)) + Int(be16(out, 10))
+        guard totalRRs > 0 else { return out }
+
+        var ttlPatches: [(offset: Int, value: UInt32)] = []
+        out.withUnsafeBytes { raw in
+            var off = 12
+            for _ in 0..<qdCount {
+                guard skipNameRaw(raw, &off), off + 4 <= raw.count else { return }
+                off += 4
+            }
+            for _ in 0..<totalRRs {
+                guard skipNameRaw(raw, &off), off + 10 <= raw.count else { return }
+                let rrType = be16Raw(raw, off)
+                let oldTTL = be32Raw(raw, off + 4)
+                let rdLen = Int(be16Raw(raw, off + 8))
+                if rrType != 41 {
+                    let newTTL = forceTTL ?? (oldTTL > elapsedSeconds ? oldTTL - elapsedSeconds : 1)
+                    ttlPatches.append((off + 4, newTTL))
+                }
+                off += 10
+                guard off + rdLen <= raw.count else { return }
+                off += rdLen
+            }
+        }
+        for patch in ttlPatches {
+            let p = base + patch.offset
+            out[p] = UInt8((patch.value >> 24) & 0xFF)
+            out[p + 1] = UInt8((patch.value >> 16) & 0xFF)
+            out[p + 2] = UInt8((patch.value >> 8) & 0xFF)
+            out[p + 3] = UInt8(patch.value & 0xFF)
+        }
+        return out
+    }
 }

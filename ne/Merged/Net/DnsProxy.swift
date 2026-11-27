@@ -399,7 +399,7 @@ struct DNSPolicy: Sendable {
 /// 会 EACCES（实测 errno=13）。而 198.18.0.2 挂在 utun 上，发往它的
 /// DNS 包会自然进入 packetFlow，由分类器识别后交给这里处理、再把响应
 /// 包写回 flow。这是 packet tunnel 里接管 DNS 的唯一正确路径。
-final class DnsProxy {
+final class DnsProxy: @unchecked Sendable {
     private let pool: FakeIPPool
     private let hostsResolver = HostsResolver()
     /// 上游 DNS 地址（配置里的，或系统快照）
@@ -449,6 +449,142 @@ final class DnsProxy {
     private var geoipIsCN: ((String) -> Bool)?
     private let fallbackLock = NSLock()
 
+    typealias DoHHTTP2Factory = @Sendable (
+        _ host: String,
+        _ port: UInt16,
+        _ iface: NWInterface,
+        _ onClose: @escaping @Sendable () -> Void
+    ) -> DoHHTTP2Session
+
+    nonisolated(unsafe) static var dohH2Factory: DoHHTTP2Factory?
+
+    static func installDoHH2Factory(_ factory: @escaping DoHHTTP2Factory) {
+        dohH2Factory = factory
+    }
+
+    private let responseCache = DNSResponseCache()
+    private var inflight: [String: [(txID: UInt16, rejectFake: Bool, completion: @Sendable (Data?) -> Void)]] = [:]
+    private let inflightLock = NSLock()
+    private var inflightMergedCount = 0
+    var testUpstreamOverride: ((_ query: Data, _ domain: String, _ completion: @escaping @Sendable (Data?) -> Void) -> Void)?
+
+    func setServeStale(_ enabled: Bool) {
+        responseCache.setServeStale(enabled)
+    }
+
+    func resetForNetworkChange() {
+        responseCache.clear()
+        resetUpstreamHealth()
+        DoTConnectionPool.shared.closeAll()
+        DoHConnectionPool.shared.closeAll()
+        DoQConnectionPool.shared.closeAll()
+    }
+
+    private func deliverUpstreamResponse(_ response: Data,
+                                         query: Data,
+                                         domain: String,
+                                         decision: Decision,
+                                         wantsFake: Bool,
+                                         completion: @escaping @Sendable (Data?) -> Void) {
+        noteResult(success: true, domain: domain)
+        if decision == .reject {
+            if let null = DnsMessage.rewriteARecord(query, ip: "0.0.0.0", ttl: 10) {
+                Diag.log("dns", "\(domain) ⇒ 已拦截（0.0.0.0）")
+                completion(null)
+                return
+            }
+        }
+        let answers = DnsMessage.parseAnswers(response)
+        let realIPs = answers.map(\.ip)
+        if !realIPs.isEmpty {
+            Diag.log("dns", "\(domain) → \(realIPs.joined(separator: ","))")
+        }
+        if wantsFake, !realIPs.isEmpty {
+            guard let fake = pool.allocate(domain: domain) else {
+                completion(nil)
+                return
+            }
+            pool.setRealIPs(domain: domain, ips: realIPs)
+            if let fakeResp = DnsMessage.rewriteARecord(query, ip: fake) {
+                Diag.log("dns", "\(domain) ⇒ 假IP \(fake) (真实 \(realIPs.first ?? "?"))")
+                completion(fakeResp)
+                return
+            }
+            Diag.log("dns", "\(domain) 改写失败，回原始响应")
+        }
+        completion(response)
+    }
+
+    private func fetchUpstreamSingleflight(cacheKey: String,
+                                           query: Data,
+                                           txID: UInt16,
+                                           domain: String,
+                                           rejectFakeAnswers: Bool,
+                                           overrideServers: [String]?,
+                                           completion: @escaping @Sendable (Data?) -> Void) {
+        inflightLock.lock()
+        if var waiters = inflight[cacheKey] {
+            waiters.append((txID: txID, rejectFake: rejectFakeAnswers, completion: completion))
+            inflight[cacheKey] = waiters
+            inflightMergedCount += 1
+            inflightLock.unlock()
+            return
+        }
+        inflight[cacheKey] = [(txID: txID, rejectFake: rejectFakeAnswers, completion: completion)]
+        inflightLock.unlock()
+
+        queryUpstream(query, domain: domain, rejectFakeAnswers: rejectFakeAnswers,
+                      overrideServers: overrideServers) { [weak self] response in
+            guard let self else { return }
+            if let response, !(rejectFakeAnswers && Self.containsFakeAddress(response)) {
+                self.responseCache.insert(key: cacheKey, response: response)
+            }
+            self.inflightLock.lock()
+            let waiters = self.inflight.removeValue(forKey: cacheKey) ?? []
+            self.inflightLock.unlock()
+            for w in waiters {
+                guard let response else {
+                    w.completion(nil)
+                    continue
+                }
+                if w.rejectFake && Self.containsFakeAddress(response) {
+                    w.completion(nil)
+                    continue
+                }
+                if w.txID == txID {
+                    w.completion(response)
+                } else {
+                    w.completion(DnsMessage.rewriteIDAndDecrementTTL(response, txID: w.txID, elapsedSeconds: 0))
+                }
+            }
+        }
+    }
+
+    private func triggerBackgroundRefresh(cacheKey: String,
+                                          query: Data,
+                                          domain: String,
+                                          rejectFakeAnswers: Bool,
+                                          overrideServers: [String]?) {
+        inflightLock.lock()
+        if inflight[cacheKey] != nil {
+            inflightLock.unlock()
+            return
+        }
+        inflight[cacheKey] = []
+        inflightLock.unlock()
+
+        queryUpstream(query, domain: domain, rejectFakeAnswers: rejectFakeAnswers,
+                      overrideServers: overrideServers) { [weak self] response in
+            guard let self else { return }
+            if let response, !(rejectFakeAnswers && Self.containsFakeAddress(response)) {
+                self.responseCache.insert(key: cacheKey, response: response)
+            }
+            self.inflightLock.lock()
+            self.inflight.removeValue(forKey: cacheKey)
+            self.inflightLock.unlock()
+        }
+    }
+
     func setFallback(servers: [String], filter: DNSFallbackFilter,
                      geoipIsCN: ((String) -> Bool)?) {
         fallbackLock.lock()
@@ -481,23 +617,35 @@ final class DnsProxy {
         return false
     }
 
-    /// 依次问 fallback 上游；全失败返回 nil，调用方保留主应答。
-    private func askFallback(query: Data, domain: String) -> Data? {
+    /// 依次问 fallback 上游（异步，不阻塞线程）；全失败回调 nil，调用方保留主应答。
+    private func askFallbackAsync(query: Data, domain: String,
+                                  completion: @escaping @Sendable (Data?) -> Void) {
         let servers = fallbackSnapshot().servers
-        for server in servers {
-            guard let data = Self.ask(server: server, query: query,
-                                      timeout: max(1, Int(ceil(queryDeadline))))
-            else {
-                noteUpstream(server, success: false, domain: domain)
-                continue
+        guard !servers.isEmpty else { completion(nil); return }
+        let deadline = max(1, Int(ceil(queryDeadline)))
+        @Sendable func tryIndex(_ idx: Int) {
+            guard idx < servers.count else {
+                Diag.log("dns", "fallback 全部失败，保留主应答（域名 \(domain)）")
+                completion(nil)
+                return
             }
-            noteUpstream(server, success: true, domain: domain)
-            if Self.containsFakeAddress(data) { continue }
-            Diag.log("dns", "污染判定命中，改用 fallback \(server)（域名 \(domain)）")
-            return data
+            let server = servers[idx]
+            Self.askAsync(server: server, query: query, timeout: deadline) { data in
+                guard let data else {
+                    self.noteUpstream(server, success: false, domain: domain)
+                    tryIndex(idx + 1)
+                    return
+                }
+                self.noteUpstream(server, success: true, domain: domain)
+                if Self.containsFakeAddress(data) {
+                    tryIndex(idx + 1)
+                    return
+                }
+                Diag.log("dns", "污染判定命中，改用 fallback \(server)（域名 \(domain)）")
+                completion(data)
+            }
         }
-        Diag.log("dns", "fallback 全部失败，保留主应答（域名 \(domain)）")
-        return nil
+        tryIndex(0)
     }
 
     func setPolicy(_ policy: DNSPolicy?) {
@@ -596,7 +744,7 @@ final class DnsProxy {
 
     /// 处理一个 DNS 查询，结果通过 completion 回传（可能在后台线程）。
     /// 返回 nil 表示这个查询我们不管，交给调用方按普通流量处理。
-    func handle(query: Data, completion: @escaping (Data?) -> Void) -> Bool {
+    func handle(query: Data, completion: @escaping @Sendable (Data?) -> Void) -> Bool {
         guard let (domain, qtype) = DnsMessage.parseQuestion(query) else { return false }
 
         // MagicDNS 优先：名字属于某个引擎的 zone 时由引擎回答真实地址。
@@ -683,6 +831,33 @@ final class DnsProxy {
             overrideServers = nil
         }
 
+        let qFull = DnsMessage.parseQuestionFull(query)
+        let qclass = qFull?.qclass ?? 1
+        let txID = DnsMessage.be16(query, 0)
+        let cacheKey = "\(domain.lowercased())|\(qtype)|\(qclass)"
+
+        switch responseCache.lookup(key: cacheKey, txID: txID) {
+        case .hit(let cached):
+            if !(rejectFakeAnswers && Self.containsFakeAddress(cached)) {
+                deliverUpstreamResponse(cached, query: query, domain: domain,
+                                        decision: decision, wantsFake: wantsFake,
+                                        completion: completion)
+                return true
+            }
+        case .stale(let staleData):
+            if !(rejectFakeAnswers && Self.containsFakeAddress(staleData)) {
+                deliverUpstreamResponse(staleData, query: query, domain: domain,
+                                        decision: decision, wantsFake: wantsFake,
+                                        completion: completion)
+                triggerBackgroundRefresh(cacheKey: cacheKey, query: query,
+                                         domain: domain, rejectFakeAnswers: rejectFakeAnswers,
+                                         overrideServers: overrideServers)
+                return true
+            }
+        case .miss:
+            break
+        }
+
         // 单次查询的硬超时。
         //
         // 由 queryUpstream 用一次性令牌保证只回调一次：上游可能并发返回
@@ -692,16 +867,19 @@ final class DnsProxy {
 
         // 兜底计时器：无论上游发生什么，2 秒后必有结果回给应用。
         // 回 nil 让调用方构造 SERVFAIL —— 明确失败远好过无限等待。
-        let timer = DispatchWorkItem { [weak self] in
+        let timer = DispatchSource.makeTimerSource(queue: workQueue)
+        timer.schedule(deadline: .now() + queryDeadline)
+        timer.setEventHandler { [weak self] in
             guard once.claim() else { return }
             Diag.log("dns", "查询超时 \(domain)")
             self?.noteResult(success: false, domain: domain)
             completion(nil)
         }
-        workQueue.asyncAfter(deadline: .now() + queryDeadline, execute: timer)
+        timer.resume()
 
-        queryUpstream(query, domain: domain, rejectFakeAnswers: rejectFakeAnswers,
-                      overrideServers: overrideServers) { [weak self] response in
+        fetchUpstreamSingleflight(cacheKey: cacheKey, query: query, txID: txID,
+                                  domain: domain, rejectFakeAnswers: rejectFakeAnswers,
+                                  overrideServers: overrideServers) { [weak self] response in
             guard let self else { return }
             guard once.claim() else { return }
             timer.cancel()
@@ -712,34 +890,9 @@ final class DnsProxy {
                 completion(nil)
                 return
             }
-            self.noteResult(success: true, domain: domain)
-            if decision == .reject {
-                if let null = DnsMessage.rewriteARecord(query, ip: "0.0.0.0", ttl: 10) {
-                    Diag.log("dns", "\(domain) ⇒ 已拦截（0.0.0.0）")
-                    completion(null)
-                    return
-                }
-            }
-            let answers = DnsMessage.parseAnswers(response)
-            let realIPs = answers.map(\.ip)
-            if !realIPs.isEmpty {
-                Diag.log("dns", "\(domain) → \(realIPs.joined(separator: ","))")
-            }
-            if wantsFake, !realIPs.isEmpty {
-                guard let fake = self.pool.allocate(domain: domain) else {
-                    // 池满：明确失败，不回收活跃地址。
-                    completion(nil)
-                    return
-                }
-                self.pool.setRealIPs(domain: domain, ips: realIPs)
-                if let fakeResp = DnsMessage.rewriteARecord(query, ip: fake) {
-                    Diag.log("dns", "\(domain) ⇒ 假IP \(fake) (真实 \(realIPs.first ?? "?"))")
-                    completion(fakeResp)
-                    return
-                }
-                Diag.log("dns", "\(domain) 改写失败，回原始响应")
-            }
-            completion(response)
+            self.deliverUpstreamResponse(response, query: query, domain: domain,
+                                         decision: decision, wantsFake: wantsFake,
+                                         completion: completion)
         }
         return true
     }
@@ -801,11 +954,21 @@ final class DnsProxy {
         }
         cooldownLock.unlock()
         cooling.sort { (($0["server"] as? String) ?? "") < (($1["server"] as? String) ?? "") }
+        let cacheStats = responseCache.stats()
+        inflightLock.lock()
+        let merged = inflightMergedCount
+        inflightLock.unlock()
         return ["upstreams": all, "healthy": healthy,
                 "checkedAt": checked, "refreshing": refreshing,
                 "fakeIPCount": pool.count,
                 "fakeIPCapacity": FakeIPPool.capacity,
-                "cooling": cooling]
+                "cooling": cooling,
+                "cacheHits": cacheStats.hits,
+                "cacheMisses": cacheStats.misses,
+                "staleServed": cacheStats.staleServed,
+                "cacheCount": cacheStats.count,
+                "inflightMerged": merged,
+                "dohReuseCount": DoHConnectionPool.shared.totalReuseCount]
     }
 
     /// 向配置的上游发查询。必须走物理网卡——若查询自己又进隧道会死循环。
@@ -910,7 +1073,11 @@ final class DnsProxy {
     private func queryUpstream(_ query: Data, domain: String,
                                rejectFakeAnswers: Bool,
                                overrideServers: [String]? = nil,
-                               completion: @escaping (Data?) -> Void) {
+                               completion: @escaping @Sendable (Data?) -> Void) {
+        if let testOverride = testUpstreamOverride {
+            testOverride(query, domain, completion)
+            return
+        }
         // 域名分流：[Host] server: 优先，其次 nameserver-policy，最后默认上游。
         let policyTargets = overrideServers ?? policyServers(for: domain)
         let policyMatched = policyTargets != nil
@@ -937,10 +1104,10 @@ final class DnsProxy {
         guard !targets.isEmpty else { completion(nil); return }
 
         let once = Once()
+        let timeoutSec = max(1, Int(ceil(queryDeadline)))
         for server in targets {
-            DispatchQueue.global(qos: .userInitiated).async {
-                guard let data = Self.ask(server: server, query: query,
-                                          timeout: max(1, Int(ceil(self.queryDeadline)))) else {
+            Self.askAsync(server: server, query: query, timeout: timeoutSec) { data in
+                guard let data else {
                     self.noteUpstream(server, success: false, domain: domain)
                     return
                 }
@@ -951,14 +1118,14 @@ final class DnsProxy {
                 }
                 if !policyMatched,
                    self.shouldFallback(domain: domain, response: data) {
-                    let fallback = self.askFallback(query: query, domain: domain)
-                    guard once.claim() else { return }
-                    completion(fallback ?? data)
+                    self.askFallbackAsync(query: query, domain: domain) { fallback in
+                        guard once.claim() else { return }
+                        completion(fallback ?? data)
+                    }
                     return
                 }
                 guard once.claim() else { return }
                 completion(data)
-                _ = domain
             }
         }
         // 所有上游都失败时也要回调一次，否则调用方只能等超时计时器
@@ -1259,6 +1426,183 @@ final class DnsProxy {
             && answered.qtype == asked.qtype
     }
 
+    /// 向单个上游发一次异步查询（回调式，不阻塞调用线程）。
+    static func askAsync(server: String, query: Data, timeout: Int = 2,
+                         completion: @escaping @Sendable (Data?) -> Void) {
+        let t = TimeInterval(max(1, timeout))
+        if server.hasPrefix("tls://") {
+            guard let endpoint = DoTEndpoint.parse(server) else {
+                completion(nil)
+                return
+            }
+            DoTConnectionPool.shared.queryAsync(endpoint: endpoint, query: query, timeout: t) { result in
+                guard let result, validResponse(result, query: query) else {
+                    completion(nil)
+                    return
+                }
+                completion(result)
+            }
+            return
+        }
+        if server.hasPrefix("https://") {
+            DoHConnectionPool.shared.queryAsync(server: server, query: query, timeout: t) { result in
+                guard let result, validResponse(result, query: query) else {
+                    completion(nil)
+                    return
+                }
+                completion(result)
+            }
+            return
+        }
+        if server.hasPrefix("quic://") {
+            DoQConnectionPool.shared.queryAsync(server: server, query: query, timeout: t) { result in
+                guard let result, validDoQResponse(result, query: query) else {
+                    completion(nil)
+                    return
+                }
+                completion(result)
+            }
+            return
+        }
+        askUDPAsync(server: server, query: query, timeout: t, completion: completion)
+    }
+
+    private static func askUDPAsync(server: String, query: Data, timeout: TimeInterval,
+                                    completion: @escaping @Sendable (Data?) -> Void) {
+        guard let iface = PhysicalPath.shared.interface,
+              IPv4Address(server) != nil else {
+            completion(nil)
+            return
+        }
+        let params = NWParameters.udp
+        params.requiredInterface = iface
+        let conn = NWConnection(host: NWEndpoint.Host(server), port: 53, using: params)
+        let q = DispatchQueue(label: "com.alick.sdp.dns.udp.\(server)", qos: .userInitiated)
+        let once = Once()
+        let timer = DispatchSource.makeTimerSource(queue: q)
+        timer.schedule(deadline: .now() + timeout)
+        timer.setEventHandler {
+            guard once.claim() else { return }
+            conn.cancel()
+            completion(nil)
+        }
+        timer.resume()
+
+        conn.stateUpdateHandler = { st in
+            switch st {
+            case .ready:
+                conn.send(content: query, completion: .contentProcessed { err in
+                    if err != nil {
+                        guard once.claim() else { return }
+                        timer.cancel()
+                        conn.cancel()
+                        completion(nil)
+                        return
+                    }
+                    conn.receiveMessage { data, _, _, _ in
+                        guard once.claim() else { return }
+                        timer.cancel()
+                        conn.cancel()
+                        guard let data, validResponse(data, query: query) else {
+                            completion(nil)
+                            return
+                        }
+                        if data[2] & 0x02 != 0 {
+                            askTCPAsync(server: server, query: query, timeout: timeout, completion: completion)
+                            return
+                        }
+                        completion(data)
+                    }
+                })
+            case .failed, .cancelled:
+                guard once.claim() else { return }
+                timer.cancel()
+                conn.cancel()
+                completion(nil)
+            default:
+                break
+            }
+        }
+        conn.start(queue: q)
+    }
+
+    private static func askTCPAsync(server: String, query: Data, timeout: TimeInterval,
+                                    completion: @escaping @Sendable (Data?) -> Void) {
+        guard let iface = PhysicalPath.shared.interface,
+              IPv4Address(server) != nil,
+              query.count <= 0xFFFF else {
+            completion(nil)
+            return
+        }
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcp)
+        params.requiredInterface = iface
+        let conn = NWConnection(host: NWEndpoint.Host(server), port: 53, using: params)
+        let q = DispatchQueue(label: "com.alick.sdp.dns.tcp.\(server)", qos: .userInitiated)
+        let once = Once()
+        let timer = DispatchSource.makeTimerSource(queue: q)
+        timer.schedule(deadline: .now() + timeout)
+        timer.setEventHandler {
+            guard once.claim() else { return }
+            conn.cancel()
+            completion(nil)
+        }
+        timer.resume()
+
+        conn.stateUpdateHandler = { st in
+            switch st {
+            case .ready:
+                var framed = Data([UInt8(query.count >> 8), UInt8(query.count & 0xFF)])
+                framed.append(query)
+                conn.send(content: framed, completion: .contentProcessed { err in
+                    if err != nil {
+                        guard once.claim() else { return }
+                        timer.cancel()
+                        conn.cancel()
+                        completion(nil)
+                        return
+                    }
+                    conn.receive(minimumIncompleteLength: 2, maximumLength: 2) { head, _, _, _ in
+                        guard let head, head.count == 2 else {
+                            guard once.claim() else { return }
+                            timer.cancel()
+                            conn.cancel()
+                            completion(nil)
+                            return
+                        }
+                        let respLen = Int(head[0]) << 8 | Int(head[1])
+                        guard respLen >= 12, respLen <= 65535 else {
+                            guard once.claim() else { return }
+                            timer.cancel()
+                            conn.cancel()
+                            completion(nil)
+                            return
+                        }
+                        conn.receive(minimumIncompleteLength: respLen, maximumLength: respLen) { body, _, _, _ in
+                            guard once.claim() else { return }
+                            timer.cancel()
+                            conn.cancel()
+                            guard let body, body.count == respLen, validResponse(body, query: query) else {
+                                completion(nil)
+                                return
+                            }
+                            completion(body)
+                        }
+                    }
+                })
+            case .failed, .cancelled:
+                guard once.claim() else { return }
+                timer.cancel()
+                conn.cancel()
+                completion(nil)
+            default:
+                break
+            }
+        }
+        conn.start(queue: q)
+    }
+
     /// 向单个上游发一次查询（同步、带 socket 超时）。
     /// internal 是测试 seam：自检直接驱动同一条生产路径，不复制实现。
     static func ask(server: String, query: Data, timeout: Int = 2) -> Data? {
@@ -1379,7 +1723,7 @@ final class DnsProxy {
 /// DNS 查询会遇到「多个上游并发返回」和「超时后仍有迟到者」两种情况，
 /// 没有这个令牌，completion 可能被调用多次（写回重复包）或一次都不
 /// 被调用（应用干等）。两者都是必须避免的。
-final class Once {
+final class Once: @unchecked Sendable {
     private var done = false
     private let lock = NSLock()
 
@@ -1389,5 +1733,654 @@ final class Once {
         if done { return false }
         done = true
         return true
+    }
+}
+
+// MARK: - DNS 响应缓存（O(1) LRU + serve-stale）
+
+final class DNSResponseCache: @unchecked Sendable {
+    enum LookupResult {
+        case hit(Data)
+        case stale(Data)
+        case miss
+    }
+
+    private final class Node {
+        let key: String
+        var response: Data
+        var insertedAt: Date
+        var ttl: UInt32
+        var prev: Node?
+        weak var next: Node?
+
+        init(key: String, response: Data, insertedAt: Date, ttl: UInt32) {
+            self.key = key
+            self.response = response
+            self.insertedAt = insertedAt
+            self.ttl = ttl
+        }
+    }
+
+    private let lock = NSLock()
+    private let capacity: Int
+    private let staleWindow: TimeInterval
+    private var serveStaleEnabled: Bool
+    private var map: [String: Node] = [:]
+    private var head: Node?
+    private var tail: Node?
+    private var hits = 0
+    private var misses = 0
+    private var staleServed = 0
+
+    init(capacity: Int = 4096, serveStaleEnabled: Bool = true, staleWindow: TimeInterval = 3600) {
+        self.capacity = max(1, capacity)
+        self.serveStaleEnabled = serveStaleEnabled
+        self.staleWindow = staleWindow
+    }
+
+    func setServeStale(_ enabled: Bool) {
+        lock.lock(); serveStaleEnabled = enabled; lock.unlock()
+    }
+
+    func lookup(key: String, txID: UInt16, now: Date = Date()) -> LookupResult {
+        lock.lock()
+        guard let node = map[key] else {
+            misses += 1
+            lock.unlock()
+            return .miss
+        }
+        moveToHead(node)
+        let elapsed = max(0, now.timeIntervalSince(node.insertedAt))
+        let ttlSec = TimeInterval(node.ttl)
+        if elapsed <= ttlSec {
+            hits += 1
+            let resp = node.response
+            lock.unlock()
+            return .hit(DnsMessage.rewriteIDAndDecrementTTL(
+                resp, txID: txID, elapsedSeconds: UInt32(elapsed)))
+        }
+        if serveStaleEnabled && elapsed <= ttlSec + staleWindow {
+            staleServed += 1
+            let resp = node.response
+            lock.unlock()
+            return .stale(DnsMessage.rewriteIDAndDecrementTTL(
+                resp, txID: txID, elapsedSeconds: 0, forceTTL: 1))
+        }
+        removeNode(node)
+        map.removeValue(forKey: key)
+        misses += 1
+        lock.unlock()
+        return .miss
+    }
+
+    func insert(key: String, response: Data, now: Date = Date()) {
+        guard let parsed = DnsMessage.extractCacheTTL(response), parsed.cacheable else {
+            return
+        }
+        lock.lock()
+        if let existing = map[key] {
+            existing.response = response
+            existing.insertedAt = now
+            existing.ttl = parsed.ttl
+            moveToHead(existing)
+            lock.unlock()
+            return
+        }
+        let node = Node(key: key, response: response, insertedAt: now, ttl: parsed.ttl)
+        map[key] = node
+        insertAtHead(node)
+        if map.count > capacity, let lru = tail {
+            removeNode(lru)
+            map.removeValue(forKey: lru.key)
+        }
+        lock.unlock()
+    }
+
+    func clear() {
+        lock.lock()
+        map.removeAll()
+        head = nil
+        tail = nil
+        lock.unlock()
+    }
+
+    func stats() -> (hits: Int, misses: Int, staleServed: Int, count: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (hits, misses, staleServed, map.count)
+    }
+
+    private func insertAtHead(_ node: Node) {
+        node.prev = nil
+        node.next = head
+        head?.prev = node
+        head = node
+        if tail == nil { tail = node }
+    }
+
+    private func removeNode(_ node: Node) {
+        let p = node.prev
+        let n = node.next
+        if let p { p.next = n } else { head = n }
+        if let n { n.prev = p } else { tail = p }
+        node.prev = nil
+        node.next = nil
+    }
+
+    private func moveToHead(_ node: Node) {
+        guard head !== node else { return }
+        removeNode(node)
+        insertAtHead(node)
+    }
+}
+
+// MARK: - DoH 长连接池（HTTP/2 优先 + HTTP/1.1 keep-alive 降级）
+
+enum DoHHTTP2Error: Error {
+    case alpnNotH2
+    case transport(String)
+}
+
+protocol DoHHTTP2Session: AnyObject, Sendable {
+    var isAlive: Bool { get }
+    func post(path: String, host: String, body: Data, timeout: TimeInterval,
+              completion: @escaping @Sendable (Result<Data, Error>) -> Void)
+    func close()
+}
+
+final class DoHConnectionPool: @unchecked Sendable {
+    static let shared = DoHConnectionPool()
+
+    private final class H1Connection: @unchecked Sendable {
+        let host: String
+        let port: NWEndpoint.Port
+        let iface: NWInterface
+        let queue = DispatchQueue(label: "com.alick.sdp.doh.h1", qos: .userInitiated)
+        private var conn: NWConnection?
+        private var ready = false
+        private var closed = false
+        private var buffer = Data()
+        private var lastUsed = Date()
+
+        init(host: String, port: NWEndpoint.Port, iface: NWInterface) {
+            self.host = host
+            self.port = port
+            self.iface = iface
+        }
+
+        var isIdleExpired: Bool { Date().timeIntervalSince(lastUsed) >= 60 }
+        var isClosed: Bool { closed }
+
+        func perform(path: String, query: Data, timeout: TimeInterval,
+                     completion: @escaping @Sendable (_ data: Data?, _ reusable: Bool) -> Void) {
+            queue.async {
+                guard !self.closed else { completion(nil, false); return }
+                let once = Once()
+                let timer = DispatchSource.makeTimerSource(queue: self.queue)
+                timer.schedule(deadline: .now() + timeout)
+                timer.setEventHandler { [weak self] in
+                    guard once.claim() else { return }
+                    self?.closeLocked()
+                    completion(nil, false)
+                }
+                timer.resume()
+
+                let sendRequest: () -> Void = {
+                    guard !self.closed else {
+                        if once.claim() { timer.cancel(); completion(nil, false) }
+                        return
+                    }
+                    self.buffer.removeAll(keepingCapacity: true)
+                    var req = "POST \(path) HTTP/1.1\r\nHost: \(self.host)\r\n"
+                    req += "Content-Type: application/dns-message\r\n"
+                    req += "Accept: application/dns-message\r\n"
+                    req += "Content-Length: \(query.count)\r\nConnection: keep-alive\r\n\r\n"
+                    var payload = Data(req.utf8)
+                    payload.append(query)
+                    self.conn?.send(content: payload, completion: .contentProcessed { err in
+                        if err != nil {
+                            if once.claim() { timer.cancel(); self.closeLocked(); completion(nil, false) }
+                            return
+                        }
+                        self.readResponse(once: once, timer: timer, completion: completion)
+                    })
+                }
+
+                if self.ready, self.conn != nil {
+                    sendRequest()
+                    return
+                }
+
+                let tls = NWProtocolTLS.Options()
+                sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, self.host)
+                let tcp = NWProtocolTCP.Options()
+                tcp.noDelay = true
+                let params = NWParameters(tls: tls, tcp: tcp)
+                params.requiredInterface = self.iface
+                let c = NWConnection(host: NWEndpoint.Host(self.host), port: self.port, using: params)
+                self.conn = c
+                c.stateUpdateHandler = { [weak self] st in
+                    guard let self else { return }
+                    switch st {
+                    case .ready:
+                        self.ready = true
+                        sendRequest()
+                    case .failed, .cancelled:
+                        self.ready = false
+                        self.closed = true
+                        if once.claim() { timer.cancel(); completion(nil, false) }
+                    default:
+                        break
+                    }
+                }
+                c.start(queue: self.queue)
+            }
+        }
+
+        private func readResponse(once: Once, timer: DispatchSourceTimer,
+                                  completion: @escaping @Sendable (_ data: Data?, _ reusable: Bool) -> Void) {
+            conn?.receive(minimumIncompleteLength: 1, maximumLength: 65535) { [weak self] data, _, complete, err in
+                guard let self else { return }
+                if let data { self.buffer.append(data) }
+                if let parsed = self.parseHTTPResponse() {
+                    if once.claim() {
+                        timer.cancel()
+                        self.lastUsed = Date()
+                        if parsed.keepAlive && !complete && err == nil {
+                            completion(parsed.body, true)
+                        } else {
+                            self.closeLocked()
+                            completion(parsed.body, false)
+                        }
+                    }
+                    return
+                }
+                if complete || err != nil {
+                    if once.claim() {
+                        timer.cancel()
+                        self.closeLocked()
+                        completion(nil, false)
+                    }
+                    return
+                }
+                self.readResponse(once: once, timer: timer, completion: completion)
+            }
+        }
+
+        private func parseHTTPResponse() -> (body: Data, keepAlive: Bool)? {
+            let sep = Data([13, 10, 13, 10])
+            guard let r = buffer.range(of: sep) else { return nil }
+            let head = String(data: buffer[..<r.lowerBound], encoding: .utf8) ?? ""
+            guard head.hasPrefix("HTTP/1.1 200") || head.hasPrefix("HTTP/1.0 200") else { return nil }
+            var contentLength: Int?
+            var connectionClose = head.hasPrefix("HTTP/1.0")
+            for line in head.components(separatedBy: "\r\n") {
+                let low = line.lowercased()
+                if low.hasPrefix("content-length:") {
+                    contentLength = Int(line.split(separator: ":", maxSplits: 1)[1].trimmingCharacters(in: .whitespaces))
+                } else if low.hasPrefix("connection:") && low.contains("close") {
+                    connectionClose = true
+                } else if low.hasPrefix("connection:") && low.contains("keep-alive") {
+                    connectionClose = false
+                }
+            }
+            guard let n = contentLength, buffer.count - r.upperBound >= n else { return nil }
+            let body = Data(buffer[r.upperBound..<(r.upperBound + n)])
+            return (body, !connectionClose)
+        }
+
+        func close() {
+            queue.async { self.closeLocked() }
+        }
+
+        private func closeLocked() {
+            closed = true
+            ready = false
+            conn?.cancel()
+            conn = nil
+        }
+    }
+
+    private final class UpstreamPool {
+        var h2Session: DoHHTTP2Session?
+        var h2LastUsed = Date()
+        var h2Unsupported = false
+        var h1Idle: [H1Connection] = []
+    }
+
+    private let lock = NSLock()
+    private var pools: [String: UpstreamPool] = [:]
+    private var reuseCount = 0
+
+    var totalReuseCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return reuseCount
+    }
+
+    func queryAsync(server: String, query: Data, timeout: TimeInterval,
+                    completion: @escaping @Sendable (Data?) -> Void) {
+        guard let url = URL(string: server), let host = url.host, !host.isEmpty,
+              let iface = PhysicalPath.shared.interface else {
+            completion(nil)
+            return
+        }
+        let path = url.path.isEmpty ? "/dns-query" : url.path
+        let portNum = UInt16(exactly: url.port ?? 443) ?? 443
+        guard let port = NWEndpoint.Port(rawValue: portNum) else {
+            completion(nil)
+            return
+        }
+
+        lock.lock()
+        let pool = pools[server] ?? {
+            let p = UpstreamPool()
+            pools[server] = p
+            return p
+        }()
+        // 清理过期空闲连接
+        if let h2 = pool.h2Session, (!h2.isAlive || Date().timeIntervalSince(pool.h2LastUsed) >= 60) {
+            pool.h2Session = nil
+            h2.close()
+        }
+        pool.h1Idle.removeAll { c in
+            if c.isIdleExpired || c.isClosed { c.close(); return true }
+            return false
+        }
+
+        if !pool.h2Unsupported, let factory = DnsProxy.dohH2Factory {
+            let session: DoHHTTP2Session
+            if let existing = pool.h2Session, existing.isAlive {
+                session = existing
+                reuseCount += 1
+            } else {
+                session = factory(host, portNum, iface) { [weak self] in
+                    guard let self else { return }
+                    self.lock.lock()
+                    self.pools[server]?.h2Session = nil
+                    self.lock.unlock()
+                }
+                pool.h2Session = session
+            }
+            pool.h2LastUsed = Date()
+            lock.unlock()
+
+            session.post(path: path, host: host, body: query, timeout: timeout) { [weak self] result in
+                switch result {
+                case .success(let data):
+                    completion(data)
+                case .failure(let err):
+                    if case DoHHTTP2Error.alpnNotH2 = err {
+                        self?.lock.lock()
+                        self?.pools[server]?.h2Unsupported = true
+                        self?.pools[server]?.h2Session = nil
+                        self?.lock.unlock()
+                        session.close()
+                        self?.queryH1Async(server: server, host: host, port: port, path: path,
+                                           iface: iface, query: query, timeout: timeout,
+                                           completion: completion)
+                    } else {
+                        self?.lock.lock()
+                        if self?.pools[server]?.h2Session === session {
+                            self?.pools[server]?.h2Session = nil
+                        }
+                        self?.lock.unlock()
+                        session.close()
+                        completion(nil)
+                    }
+                }
+            }
+            return
+        }
+        lock.unlock()
+
+        queryH1Async(server: server, host: host, port: port, path: path,
+                     iface: iface, query: query, timeout: timeout,
+                     completion: completion)
+    }
+
+    private func queryH1Async(server: String, host: String, port: NWEndpoint.Port,
+                              path: String, iface: NWInterface, query: Data,
+                              timeout: TimeInterval,
+                              completion: @escaping @Sendable (Data?) -> Void) {
+        lock.lock()
+        let pool = pools[server] ?? {
+            let p = UpstreamPool()
+            pools[server] = p
+            return p
+        }()
+        let conn: H1Connection
+        if let reused = pool.h1Idle.popLast() {
+            conn = reused
+            reuseCount += 1
+        } else {
+            conn = H1Connection(host: host, port: port, iface: iface)
+        }
+        lock.unlock()
+
+        conn.perform(path: path, query: query, timeout: timeout) { [weak self] data, reusable in
+            if reusable, let self {
+                self.lock.lock()
+                if let p = self.pools[server], p.h1Idle.count < 4 {
+                    p.h1Idle.append(conn)
+                    self.lock.unlock()
+                } else {
+                    self.lock.unlock()
+                    conn.close()
+                }
+            } else {
+                conn.close()
+            }
+            completion(data)
+        }
+    }
+
+    func closeAll() {
+        lock.lock()
+        let all = Array(pools.values)
+        pools.removeAll()
+        lock.unlock()
+        for p in all {
+            p.h2Session?.close()
+            for c in p.h1Idle { c.close() }
+        }
+    }
+}
+
+// MARK: - DoQ 连接池（bootstrap 缓存 + 异步 QUIC 查询）
+
+final class DoQConnectionPool: @unchecked Sendable {
+    static let shared = DoQConnectionPool()
+
+    private let lock = NSLock()
+    private var bootstrapCache: [String: (ip: String, expiresAt: Date)] = [:]
+    private var groups: [String: (group: NWConnectionGroup, lastUsed: Date)] = [:]
+    private let queue = DispatchQueue(label: "com.alick.sdp.dns.doq", qos: .userInitiated)
+
+    func queryAsync(server: String, query: Data, timeout: TimeInterval,
+                    completion: @escaping @Sendable (Data?) -> Void) {
+        guard let url = URL(string: server), let host = url.host, !host.isEmpty,
+              let portNum = UInt16(exactly: url.port ?? 853),
+              let port = NWEndpoint.Port(rawValue: portNum),
+              let iface = PhysicalPath.shared.interface,
+              query.count <= 0xFFFF else {
+            completion(nil)
+            return
+        }
+        resolveBootstrapAsync(host: host, iface: iface, timeout: max(2, timeout)) { [weak self] address in
+            guard let self, let address else {
+                completion(nil)
+                return
+            }
+            self.sendOverPooledGroup(key: "\(host):\(portNum):\(address)",
+                                     host: host, address: address, port: port,
+                                     iface: iface, query: query, timeout: timeout,
+                                     completion: completion)
+        }
+    }
+
+    private func resolveBootstrapAsync(host: String, iface: NWInterface, timeout: TimeInterval,
+                                       completion: @escaping @Sendable (String?) -> Void) {
+        if IPv4Address(host) != nil {
+            completion(host)
+            return
+        }
+        lock.lock()
+        if let cached = bootstrapCache[host], cached.expiresAt > Date() {
+            lock.unlock()
+            completion(cached.ip)
+            return
+        }
+        lock.unlock()
+
+        let query = DnsMessage.buildQuery(host)
+        let params = NWParameters.udp
+        params.requiredInterface = iface
+        let conn = NWConnection(host: NWEndpoint.Host("223.5.5.5"), port: 53, using: params)
+        let once = Once()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + timeout)
+        timer.setEventHandler {
+            guard once.claim() else { return }
+            conn.cancel()
+            completion(nil)
+        }
+        timer.resume()
+        conn.stateUpdateHandler = { [weak self] st in
+            switch st {
+            case .ready:
+                conn.send(content: query, completion: .contentProcessed { err in
+                    if err != nil {
+                        guard once.claim() else { return }
+                        timer.cancel(); conn.cancel(); completion(nil); return
+                    }
+                    conn.receiveMessage { data, _, _, _ in
+                        guard once.claim() else { return }
+                        timer.cancel(); conn.cancel()
+                        guard let data else { completion(nil); return }
+                        let ip = DnsMessage.parseAnswers(data).first(where: { IPv4Address($0.ip) != nil })?.ip
+                        if let ip, let self {
+                            self.lock.lock()
+                            self.bootstrapCache[host] = (ip, Date().addingTimeInterval(300))
+                            self.lock.unlock()
+                        }
+                        completion(ip)
+                    }
+                })
+            case .failed, .cancelled:
+                guard once.claim() else { return }
+                timer.cancel(); conn.cancel(); completion(nil)
+            default:
+                break
+            }
+        }
+        conn.start(queue: queue)
+    }
+
+    private func sendOverPooledGroup(key: String, host: String, address: String,
+                                     port: NWEndpoint.Port, iface: NWInterface,
+                                     query: Data, timeout: TimeInterval,
+                                     completion: @escaping @Sendable (Data?) -> Void) {
+        let options = NWProtocolQUIC.Options(alpn: ["doq"])
+        options.idleTimeout = 60_000
+        sec_protocol_options_set_tls_server_name(options.securityProtocolOptions, host)
+        let params = NWParameters(quic: options)
+        params.requiredInterface = iface
+
+        let group: NWConnectionGroup
+        lock.lock()
+        if let existing = groups[key], Date().timeIntervalSince(existing.lastUsed) < 55 {
+            group = existing.group
+            groups[key] = (group, Date())
+        } else {
+            existingGroupCancelLocked(key: key)
+            let desc = NWMultiplexGroup(to: .hostPort(host: NWEndpoint.Host(address), port: port))
+            let newGroup = NWConnectionGroup(with: desc, using: params)
+            newGroup.stateUpdateHandler = { [weak self] st in
+                if case .failed = st {
+                    self?.lock.lock()
+                    if self?.groups[key]?.group === newGroup {
+                        self?.groups.removeValue(forKey: key)
+                    }
+                    self?.lock.unlock()
+                    newGroup.cancel()
+                }
+            }
+            newGroup.start(queue: queue)
+            groups[key] = (newGroup, Date())
+            group = newGroup
+        }
+        lock.unlock()
+
+        guard let conn = NWConnection(from: group) else {
+            completion(nil)
+            return
+        }
+        let once = Once()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + timeout)
+        timer.setEventHandler {
+            guard once.claim() else { return }
+            conn.cancel()
+            completion(nil)
+        }
+        timer.resume()
+
+        conn.stateUpdateHandler = { [weak self] st in
+            switch st {
+            case .ready:
+                var framed = Data([UInt8(query.count >> 8), UInt8(query.count & 0xFF)])
+                framed.append(query)
+                conn.send(content: framed, contentContext: .finalMessage,
+                          isComplete: true, completion: .contentProcessed { err in
+                    if err != nil {
+                        guard once.claim() else { return }
+                        timer.cancel(); conn.cancel(); completion(nil); return
+                    }
+                    conn.receive(minimumIncompleteLength: 2, maximumLength: 2) { head, _, _, _ in
+                        guard let head, head.count == 2 else {
+                            guard once.claim() else { return }
+                            timer.cancel(); conn.cancel(); completion(nil); return
+                        }
+                        let length = Int(head[0]) << 8 | Int(head[1])
+                        guard length >= 12 else {
+                            guard once.claim() else { return }
+                            timer.cancel(); conn.cancel(); completion(nil); return
+                        }
+                        conn.receive(minimumIncompleteLength: length, maximumLength: length) { body, _, _, _ in
+                            guard once.claim() else { return }
+                            timer.cancel(); conn.cancel(); completion(body)
+                        }
+                    }
+                })
+            case .failed, .cancelled:
+                guard once.claim() else { return }
+                timer.cancel()
+                conn.cancel()
+                self?.lock.lock()
+                if self?.groups[key]?.group === group {
+                    self?.groups.removeValue(forKey: key)
+                }
+                self?.lock.unlock()
+                completion(nil)
+            default:
+                break
+            }
+        }
+        conn.start(queue: queue)
+    }
+
+    private func existingGroupCancelLocked(key: String) {
+        if let old = groups.removeValue(forKey: key) {
+            old.group.cancel()
+        }
+    }
+
+    func closeAll() {
+        lock.lock()
+        bootstrapCache.removeAll()
+        let all = Array(groups.values.map(\.group))
+        groups.removeAll()
+        lock.unlock()
+        for g in all { g.cancel() }
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// HTTP/2 客户端的 TLS 传输抽象。
 ///
@@ -1096,5 +1097,235 @@ extension Data {
         append(UInt8((value >> 16) & 0xff))
         append(UInt8((value >> 8) & 0xff))
         append(UInt8(value & 0xff))
+    }
+}
+
+/// 基于 `NWConnection` 的 TLS 桥接，供 `HTTP2Client` 复用于 DoH 长连接（支持 `requiredInterface` 与 ALPN 协商检查）。
+final class H2NWConnectionBridge: H2TLSBridge, @unchecked Sendable {
+    private let host: String
+    private let port: UInt16
+    private let iface: NWInterface
+    private let queue: DispatchQueue
+    private var conn: NWConnection?
+    private var closed = false
+    private var handshakeStartedAt: Date?
+    private(set) var handshakeMilliseconds: Double = 0
+
+    var handshakeHandler: ((Error?) -> Void)?
+    var dataHandler: ((Data) -> Void)?
+    var failureHandler: ((Error) -> Void)?
+
+    init(host: String, port: UInt16, iface: NWInterface, queue: DispatchQueue) {
+        self.host = host
+        self.port = port
+        self.iface = iface
+        self.queue = queue
+    }
+
+    func start() {
+        queue.async { [self] in
+            guard !self.closed else { return }
+            self.handshakeStartedAt = Date()
+            let tls = NWProtocolTLS.Options()
+            sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, self.host)
+            sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "h2")
+            sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
+            let tcp = NWProtocolTCP.Options()
+            tcp.noDelay = true
+            let params = NWParameters(tls: tls, tcp: tcp)
+            params.requiredInterface = self.iface
+            guard let nwPort = NWEndpoint.Port(rawValue: self.port) else {
+                self.handshakeHandler?(DoHHTTP2Error.transport("invalid port"))
+                return
+            }
+            let c = NWConnection(host: NWEndpoint.Host(self.host), port: nwPort, using: params)
+            self.conn = c
+            c.stateUpdateHandler = { [weak self] st in
+                guard let self, !self.closed else { return }
+                switch st {
+                case .ready:
+                    if let started = self.handshakeStartedAt {
+                        self.handshakeMilliseconds = Date().timeIntervalSince(started) * 1000
+                    }
+                    let alpnOK: Bool = {
+                        guard let meta = c.metadata(definition: NWProtocolTLS.definition)
+                                as? NWProtocolTLS.Metadata else { return false }
+                        let proto = sec_protocol_metadata_get_negotiated_protocol(meta.securityProtocolMetadata)
+                        guard let proto else { return false }
+                        return String(cString: proto) == "h2"
+                    }()
+                    guard alpnOK else {
+                        self.closed = true
+                        c.cancel()
+                        self.handshakeHandler?(DoHHTTP2Error.alpnNotH2)
+                        return
+                    }
+                    let hh = self.handshakeHandler
+                    self.handshakeHandler = nil
+                    hh?(nil)
+                    self.readLoop()
+                case .failed(let err):
+                    self.closed = true
+                    if let hh = self.handshakeHandler {
+                        self.handshakeHandler = nil
+                        hh(err)
+                    } else {
+                        self.failureHandler?(err)
+                    }
+                default:
+                    break
+                }
+            }
+            c.start(queue: self.queue)
+        }
+    }
+
+    private func readLoop() {
+        guard !closed, let c = conn else { return }
+        c.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, complete, err in
+            guard let self, !self.closed else { return }
+            if let data, !data.isEmpty {
+                self.dataHandler?(data)
+            }
+            if let err {
+                self.closed = true
+                self.failureHandler?(err)
+                return
+            }
+            if complete {
+                self.closed = true
+                self.failureHandler?(HTTP2Error.streamClosed("TLS EOF"))
+                return
+            }
+            self.readLoop()
+        }
+    }
+
+    func write(_ data: Data, completion: @escaping (Error?) -> Void) {
+        queue.async { [self] in
+            guard !self.closed, let c = self.conn else {
+                completion(HTTP2Error.streamClosed("bridge closed"))
+                return
+            }
+            c.send(content: data, completion: .contentProcessed { err in
+                completion(err)
+            })
+        }
+    }
+
+    func close() {
+        queue.async { [self] in
+            guard !self.closed else { return }
+            self.closed = true
+            self.handshakeHandler = nil
+            self.dataHandler = nil
+            self.failureHandler = nil
+            self.conn?.cancel()
+            self.conn = nil
+        }
+    }
+}
+
+/// 复用 `HTTP2Client` 的 DoH 会话适配器。
+final class DoHHTTP2ClientSession: DoHHTTP2Session, @unchecked Sendable {
+    private let client: HTTP2Client
+    private let lock = NSLock()
+    private var alive = true
+    private let onClose: @Sendable () -> Void
+
+    init(host: String, port: UInt16, iface: NWInterface, onClose: @escaping @Sendable () -> Void) {
+        self.onClose = onClose
+        self.client = HTTP2Client(
+            host: host, port: port, sni: host,
+            privateKeyDER: nil, certificateDER: nil,
+            pinnedServerKeyDER: nil, skipVerify: false,
+            allowMissingALPN: false
+        ) { queue in
+            H2NWConnectionBridge(host: host, port: port, iface: iface, queue: queue)
+        }
+        self.client.onFailure = { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            let wasAlive = self.alive
+            self.alive = false
+            self.lock.unlock()
+            if wasAlive { self.onClose() }
+        }
+    }
+
+    var isAlive: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return alive
+    }
+
+    func post(path: String, host: String, body: Data, timeout: TimeInterval,
+              completion: @escaping @Sendable (Result<Data, Error>) -> Void) {
+        let headers: [(String, String)] = [
+            (":method", "POST"),
+            (":scheme", "https"),
+            (":authority", host),
+            (":path", path),
+            ("content-type", "application/dns-message"),
+            ("accept", "application/dns-message"),
+            ("content-length", "\(body.count)")
+        ]
+        let once = Once()
+        let timer = DispatchWorkItem {
+            guard once.claim() else { return }
+            completion(.failure(DoHHTTP2Error.transport("timeout")))
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timer)
+
+        client.openRequest(headers: headers, endStream: false) { res in
+            switch res {
+            case .failure(let err):
+                guard once.claim() else { return }
+                timer.cancel()
+                completion(.failure(err))
+            case .success(let req):
+                var statusOK = false
+                var respBody = Data()
+                req.install(
+                    onHeaders: { hdrs in
+                        for (k, v) in hdrs where k == ":status" {
+                            statusOK = (v == "200")
+                        }
+                    },
+                    onBody: { chunk in
+                        respBody.append(chunk)
+                    },
+                    onFailure: { err in
+                        guard once.claim() else { return }
+                        timer.cancel()
+                        completion(.failure(err))
+                    },
+                    onFinish: {
+                        guard once.claim() else { return }
+                        timer.cancel()
+                        if statusOK && !respBody.isEmpty {
+                            completion(.success(respBody))
+                        } else {
+                            completion(.failure(DoHHTTP2Error.transport("bad status/body")))
+                        }
+                    }
+                )
+                req.sendBody(body) { sendErr in
+                    if let sendErr {
+                        guard once.claim() else { return }
+                        timer.cancel()
+                        completion(.failure(sendErr))
+                        return
+                    }
+                    req.finishSend()
+                }
+            }
+        }
+    }
+
+    func close() {
+        lock.lock()
+        alive = false
+        lock.unlock()
+        client.close()
     }
 }
