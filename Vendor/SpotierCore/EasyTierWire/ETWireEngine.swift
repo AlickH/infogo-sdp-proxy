@@ -62,6 +62,7 @@ final class ETWireEngine: @unchecked Sendable {
     /// 官方 `--secure-mode`：Noise_XX 握手 + peer session 加密。
     private(set) var secureModeEnabled = false
     private(set) var secureKeyPair = ETNoiseKeyPair.generate()
+    private(set) var trustedPeerPublicKeySet: Set<Data> = []
     /// 当前生效的加密算法（`aes-gcm` / `aes-256-gcm` / `chacha20` / `none`）。
     private(set) var encryptionAlgorithm = "aes-gcm"
     private(set) var disableEncryption = false
@@ -174,6 +175,7 @@ final class ETWireEngine: @unchecked Sendable {
         disableEncryption = (algo == .none)
         crypto = ETNetworkCrypto(networkSecret: secret, algorithm: algo)
         secureModeEnabled = configuration.secureMode
+        trustedPeerPublicKeySet = ETSecureHandshake.parseTrustedPublicKeys(configuration.trustedPeerPublicKeys)
         latencyFirstEnabled = configuration.latencyFirst
         dhcpEnabled = configuration.dhcp
         p2pOnlyEnabled = configuration.p2pOnly
@@ -1725,6 +1727,15 @@ final class ETWireEngine: @unchecked Sendable {
             scheduleP2P()
             if dhcpEnabled {
                 _ = reconcileDHCP()
+            }
+        }
+        if tickCount % 10 == 0, secureModeEnabled {
+            let pruned = relayPeerMap.sessions.pruneIdle(
+                olderThan: 30,
+                excluding: Set(directPeerIDs())
+            )
+            if pruned > 0 {
+                log("清理空闲 relay session：\(pruned) 个")
             }
         }
         peerCenter?.tick()

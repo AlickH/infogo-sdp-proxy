@@ -133,6 +133,26 @@ final class ETSecureSessionStore: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// 清理超过 `olderThan` 秒无加解密活动的非直连会话（对齐官方 30s evict idle）。
+    @discardableResult
+    func pruneIdle(
+        olderThan: TimeInterval = 30,
+        excluding activeDirectPeers: Set<UInt32>,
+        now: Date = Date()
+    ) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        var removed = 0
+        for (peerID, session) in sessions {
+            if activeDirectPeers.contains(peerID) { continue }
+            if now.timeIntervalSince(session.lastActivity) > olderThan {
+                sessions.removeValue(forKey: peerID)
+                removed += 1
+            }
+        }
+        return removed
+    }
+
     /// server / responder 侧：官方 `upsert_responder_session`。
     func upsertResponder(
         peerID: UInt32,

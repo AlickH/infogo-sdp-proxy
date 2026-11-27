@@ -293,7 +293,11 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
             dhcp: dhcp,
             latencyFirst: latencyFirst,
             encryptionAlgorithm: encryptionAlgorithm,
-            disableEncryption: disableEncryption
+            disableEncryption: disableEncryption,
+            trustedPeerPublicKeys: Self.stringList(
+                config,
+                "trustedPeerPublicKeys", "trusted-peer-public-keys", "peer-public-key"
+            )
         )
     }
 

@@ -32,6 +32,7 @@ struct EasyTierCoreUnitTest {
         foreignRelayProtocol()
         networkChangeReset()
         directConnectorQUICOrdering()
+        secureModeEnhancements()
 
         print("通过 \(passed) 项，失败 \(failed) 项")
         exit(failed == 0 ? 0 : 1)
@@ -577,6 +578,184 @@ struct EasyTierCoreUnitTest {
             interfaceHosts: ["192.168.1.10"]
         )
         check("ET7 显式主机不展开", explicit == ["127.0.0.1"])
+    }
+
+    // MARK: - ET8: Secure Mode Join/Sync、空闲清理与公钥 Pin/SharedNode
+
+    static func secureModeEnhancements() {
+        final class PipeEndpoint: ETWireTunnel, @unchecked Sendable {
+            let tunnelType = "pipe"
+            private let cond = NSCondition()
+            private var queue: [ETPacket] = []
+            private var isClosed = false
+            weak var peer: PipeEndpoint?
+
+            func enqueue(_ packet: ETPacket) {
+                cond.lock()
+                queue.append(packet)
+                cond.signal()
+                cond.unlock()
+            }
+
+            func readPacket() throws -> ETPacket {
+                cond.lock()
+                defer { cond.unlock() }
+                while queue.isEmpty && !isClosed {
+                    cond.wait()
+                }
+                guard !queue.isEmpty else { throw ETWireError.connectionClosed }
+                return queue.removeFirst()
+            }
+
+            func writePacket(_ packet: ETPacket) throws {
+                cond.lock()
+                let closed = isClosed
+                let target = peer
+                cond.unlock()
+                guard !closed, let target else { throw ETWireError.connectionClosed }
+                target.enqueue(packet)
+            }
+
+            func close() {
+                cond.lock()
+                isClosed = true
+                cond.broadcast()
+                cond.unlock()
+            }
+        }
+
+        func makePipe() -> (PipeEndpoint, PipeEndpoint) {
+            let a = PipeEndpoint()
+            let b = PipeEndpoint()
+            a.peer = b
+            b.peer = a
+            return (a, b)
+        }
+
+        let keyA = ETNoiseKeyPair.generate()
+        let keyB = ETNoiseKeyPair.generate()
+        let storeA = ETSecureSessionStore()
+        let storeB = ETSecureSessionStore()
+        let digest = ETNetworkSecrets.digest(networkName: "sec-net", networkSecret: "top-secret")
+
+        func runHandshake(
+            clientPeer: UInt32, serverPeer: UInt32,
+            clientKey: ETNoiseKeyPair, serverKey: ETNoiseKeyPair,
+            clientStore: ETSecureSessionStore, serverStore: ETSecureSessionStore,
+            secret: String, digest: Data,
+            clientTrusted: Set<Data> = [], serverTrusted: Set<Data> = []
+        ) -> (Result<ETSecureHandshakeResult, Error>, Result<ETSecureHandshakeResult, Error>) {
+            let (tC, tS) = makePipe()
+            let group = DispatchGroup()
+            var resC: Result<ETSecureHandshakeResult, Error> = .failure(ETWireError.connectionClosed)
+            var resS: Result<ETSecureHandshakeResult, Error> = .failure(ETWireError.connectionClosed)
+            group.enter()
+            DispatchQueue.global().async {
+                defer {
+                    tC.close()
+                    tS.close()
+                    group.leave()
+                }
+                resC = Result {
+                    try ETSecureHandshake.client(
+                        tunnel: tC, localPeerID: clientPeer,
+                        networkName: "sec-net", networkSecret: secret, secretDigest: digest,
+                        keyPair: clientKey, algorithm: "aes-gcm",
+                        sessions: clientStore, expectedPeerID: serverPeer,
+                        trustedPublicKeys: clientTrusted
+                    )
+                }
+            }
+            group.enter()
+            DispatchQueue.global().async {
+                defer {
+                    tS.close()
+                    tC.close()
+                    group.leave()
+                }
+                resS = Result {
+                    let first = try tS.readPacket()
+                    return try ETSecureHandshake.server(
+                        tunnel: tS, firstPacket: first, localPeerID: serverPeer,
+                        networkName: "sec-net", networkSecret: secret, secretDigest: digest,
+                        keyPair: serverKey, algorithm: "aes-gcm",
+                        sessions: serverStore,
+                        trustedPublicKeys: serverTrusted
+                    )
+                }
+            }
+            group.wait()
+            return (resC, resS)
+        }
+
+        // 1. 首次握手 Create + 反向二次握手 Join/Sync，验证双方保持一致 generation 且双向密文零失败
+        let (c1, s1) = runHandshake(
+            clientPeer: 101, serverPeer: 202,
+            clientKey: keyA, serverKey: keyB,
+            clientStore: storeA, serverStore: storeB,
+            secret: "top-secret", digest: digest
+        )
+        let r1OK = (try? c1.get()) != nil && (try? s1.get()) != nil
+        check("ET8 首次 Noise_XX 握手成功", r1OK)
+        let (c2, s2) = runHandshake(
+            clientPeer: 202, serverPeer: 101,
+            clientKey: keyB, serverKey: keyA,
+            clientStore: storeB, serverStore: storeA,
+            secret: "top-secret", digest: digest
+        )
+        let r2OK = (try? c2.get()) != nil && (try? s2.get()) != nil
+        let genA = storeA.get(202)?.generation
+        let genB = storeB.get(101)?.generation
+        check("ET8 反向二次握手走 Join/Sync 且双方 generation 一致", r2OK && genA != nil && genA == genB)
+        if let sessA = storeA.get(202), let sessB = storeB.get(101) {
+            let msg1 = Data("hello-from-A".utf8)
+            let msg2 = Data("hello-from-B".utf8)
+            let ct1 = try? sessA.encrypt(msg1, sender: 101, receiver: 202)
+            let pt1 = ct1.flatMap { try? sessB.decrypt($0, sender: 101, receiver: 202) }
+            let ct2 = try? sessB.encrypt(msg2, sender: 202, receiver: 101)
+            let pt2 = ct2.flatMap { try? sessA.decrypt($0, sender: 202, receiver: 101) }
+            check("ET8 双向互拨后密文互通零失败", pt1 == msg1 && pt2 == msg2)
+        } else {
+            check("ET8 双向互拨后密文互通零失败", false)
+        }
+
+        // 2. pruneIdle 清理超过 30s 空闲的非直连会话，保留活跃直连会话
+        let idleStore = ETSecureSessionStore()
+        let sIdle = ETSecureSession(rootKey: ETSecureSession.randomRootKey(), generation: 1, initialEpoch: 0, sendAlgorithm: "aes-gcm", recvAlgorithm: "aes-gcm")
+        let sDirect = ETSecureSession(rootKey: ETSecureSession.randomRootKey(), generation: 1, initialEpoch: 0, sendAlgorithm: "aes-gcm", recvAlgorithm: "aes-gcm")
+        let oldDate = Date().addingTimeInterval(-31)
+        sIdle.setLastActivityForTesting(oldDate)
+        sDirect.setLastActivityForTesting(oldDate)
+        idleStore.insert(sIdle, for: 3001)
+        idleStore.insert(sDirect, for: 3002)
+        let pruned = idleStore.pruneIdle(olderThan: 30, excluding: [3002])
+        check("ET8 pruneIdle 清理 31s 非直连会话并保留直连会话",
+              pruned == 1 && idleStore.get(3001) == nil && idleStore.get(3002) != nil)
+
+        // 3. trustedPeerPublicKeys 白名单命中放行（含无 secret 的 SharedNode/Credential 模式）、未命中拒绝
+        let pinnedSetA = ETSecureHandshake.parseTrustedPublicKeys([keyB.publicKeyData.base64EncodedString()])
+        let pinnedSetB = ETSecureHandshake.parseTrustedPublicKeys([keyA.publicKeyData.map { String(format: "%02x", $0) }.joined()])
+        let (credC, credS) = runHandshake(
+            clientPeer: 401, serverPeer: 402,
+            clientKey: keyA, serverKey: keyB,
+            clientStore: ETSecureSessionStore(), serverStore: ETSecureSessionStore(),
+            secret: "", digest: Data(),
+            clientTrusted: pinnedSetA, serverTrusted: pinnedSetB
+        )
+        check("ET8 公钥 Pin + 无 secret Credential 模式放行",
+              (try? credC.get()) != nil && (try? credS.get()) != nil)
+
+        let wrongKey = ETNoiseKeyPair.generate()
+        let wrongSet = Set([wrongKey.publicKeyData])
+        let (rejC, rejS) = runHandshake(
+            clientPeer: 403, serverPeer: 404,
+            clientKey: keyA, serverKey: keyB,
+            clientStore: ETSecureSessionStore(), serverStore: ETSecureSessionStore(),
+            secret: "top-secret", digest: digest,
+            clientTrusted: wrongSet, serverTrusted: []
+        )
+        _ = rejS
+        check("ET8 公钥 Pin 不命中时拒绝握手", (try? rejC.get()) == nil)
     }
 }
 

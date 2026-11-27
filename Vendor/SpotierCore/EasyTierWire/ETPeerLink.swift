@@ -95,7 +95,9 @@ final class ETPeerLink: @unchecked Sendable {
                     networkSecret: engine.networkSecret,
                     secretDigest: engine.secretDigest,
                     keyPair: engine.secureKeyPair,
-                    algorithm: engine.encryptionAlgorithm
+                    algorithm: engine.encryptionAlgorithm,
+                    sessions: engine.relayPeerMap.sessions,
+                    trustedPublicKeys: engine.trustedPeerPublicKeySet
                 )
                 engine.log(
                     "secure mode 握手完成 peer=\(result.remotePeerID) static=\(result.remoteStaticPublicKey.etHexPrefix())"
@@ -188,7 +190,9 @@ final class ETPeerLink: @unchecked Sendable {
                     networkSecret: engine.networkSecret,
                     secretDigest: engine.secretDigest,
                     keyPair: engine.secureKeyPair,
-                    algorithm: engine.encryptionAlgorithm
+                    algorithm: engine.encryptionAlgorithm,
+                    sessions: engine.relayPeerMap.sessions,
+                    trustedPublicKeys: engine.trustedPeerPublicKeySet
                 )
                 engine.log(
                     "secure mode 入站握手完成 peer=\(result.remotePeerID) static=\(result.remoteStaticPublicKey.etHexPrefix())"

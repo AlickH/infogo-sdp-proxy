@@ -169,6 +169,39 @@ struct ETSecureHandshakeResult {
 /// 支持“同 network name + network secret”的 Admin↔Admin 场景；credential
 /// （无 network secret、信任公钥列表）与 shared node 未实现。
 enum ETSecureHandshake {
+    /// 解析 base64 或 64 位十六进制 X25519 公钥列表。
+    static func parseTrustedPublicKeys(_ items: [String]) -> Set<Data> {
+        var result = Set<Data>()
+        for raw in items {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if let b64 = Data(base64Encoded: trimmed), b64.count == 32 {
+                result.insert(b64)
+                continue
+            }
+            if trimmed.count == 64 {
+                var bytes = Data()
+                bytes.reserveCapacity(32)
+                var ok = true
+                var idx = trimmed.startIndex
+                while idx < trimmed.endIndex {
+                    let next = trimmed.index(idx, offsetBy: 2)
+                    if let b = UInt8(trimmed[idx..<next], radix: 16) {
+                        bytes.append(b)
+                    } else {
+                        ok = false
+                        break
+                    }
+                    idx = next
+                }
+                if ok && bytes.count == 32 {
+                    result.insert(bytes)
+                }
+            }
+        }
+        return result
+    }
+
     static func client(
         tunnel: ETWireTunnel,
         localPeerID: UInt32,
@@ -176,16 +209,21 @@ enum ETSecureHandshake {
         networkSecret: String,
         secretDigest: Data,
         keyPair: ETNoiseKeyPair,
-        algorithm: String
+        algorithm: String,
+        sessions: ETSecureSessionStore? = nil,
+        expectedPeerID: UInt32? = nil,
+        trustedPublicKeys: Set<Data> = []
     ) throws -> ETSecureHandshakeResult {
-        guard !networkSecret.isEmpty else {
-            throw ETWireError.handshakeRejected("secure mode 需要 network secret")
+        let useCredentialMode = networkSecret.isEmpty && !trustedPublicKeys.isEmpty
+        guard !networkSecret.isEmpty || useCredentialMode else {
+            throw ETWireError.handshakeRejected("secure mode 需要 network secret 或 trustedPeerPublicKeys")
         }
         let connID = ETProto.UUIDParts.random()
         let handshake = ETNoiseXXHandshake(role: .initiator, keyPair: keyPair)
+        let knownGen = expectedPeerID.flatMap { sessions?.get($0)?.generation }
         let msg1 = ETProto.PeerConnNoiseMsg1(
             networkName: networkName,
-            sessionGeneration: nil,
+            sessionGeneration: knownGen,
             connID: connID,
             encryptionAlgorithm: algorithm
         )
@@ -210,31 +248,43 @@ enum ETSecureHandshake {
         guard msg2.connIDEcho == connID else {
             throw ETWireError.handshakeRejected("Noise msg2 conn id 不匹配")
         }
-        guard msg2.networkName == networkName, msg2.roleHint == 1 else {
-            throw ETWireError.handshakeRejected(
-                "secure mode 只支持同名网络（对端 network=\(msg2.networkName) role=\(msg2.roleHint)）"
-            )
+        let remoteStatic = handshake.remoteStaticPublic ?? Data()
+        if !trustedPublicKeys.isEmpty {
+            guard remoteStatic.count == 32, trustedPublicKeys.contains(remoteStatic) else {
+                throw ETWireError.handshakeRejected("服务端静态公钥不在 trustedPeerPublicKeys 白名单中")
+            }
         }
-        guard let serverProof = msg2.secretProof,
-              constantTimeEqual(
-                serverProof,
-                ETHMAC.secretProof(networkSecret: networkSecret, challenge: hashAfterMsg1)
-              ) else {
-            throw ETWireError.handshakeRejected("服务端 network secret proof 校验失败")
+        if useCredentialMode {
+            guard msg2.roleHint == 2 || msg2.roleHint == 1 else {
+                throw ETWireError.handshakeRejected("Credential 模式收到非法 role_hint=\(msg2.roleHint)")
+            }
+        } else {
+            guard msg2.networkName == networkName, msg2.roleHint == 1 else {
+                throw ETWireError.handshakeRejected(
+                    "secure mode 只支持同名网络（对端 network=\(msg2.networkName) role=\(msg2.roleHint)）"
+                )
+            }
+            guard let serverProof = msg2.secretProof,
+                  constantTimeEqual(
+                    serverProof,
+                    ETHMAC.secretProof(networkSecret: networkSecret, challenge: hashAfterMsg1)
+                  ) else {
+                throw ETWireError.handshakeRejected("服务端 network secret proof 校验失败")
+            }
         }
-        guard let rootKey = msg2.rootKey, rootKey.count == 32, let serverConnID = msg2.connID else {
-            throw ETWireError.handshakeRejected("Noise msg2 缺少 root key / conn id")
+        guard let serverConnID = msg2.connID else {
+            throw ETWireError.handshakeRejected("Noise msg2 缺少 conn id")
         }
 
         let hashAfterMsg2 = handshake.hash
         let msg3 = ETProto.PeerConnNoiseMsg3(
             connIDEcho: connID,
             remoteConnIDEcho: serverConnID,
-            secretProof: ETHMAC.secretProof(
+            secretProof: useCredentialMode ? nil : ETHMAC.secretProof(
                 networkSecret: networkSecret,
                 challenge: hashAfterMsg2
             ),
-            secretDigest: secretDigest
+            secretDigest: useCredentialMode ? Data() : secretDigest
         )
         let wire3 = try handshake.writeMessage(payload: msg3.encode())
         try send(
@@ -245,17 +295,35 @@ enum ETSecureHandshake {
             payload: wire3
         )
 
-        let session = ETSecureSession(
-            rootKey: rootKey,
-            generation: msg2.sessionGeneration,
-            initialEpoch: msg2.initialEpoch,
-            sendAlgorithm: algorithm,
-            recvAlgorithm: msg2.encryptionAlgorithm
-        )
+        let action = ETSessionAction(rawValue: msg2.action) ?? .create
+        let session: ETSecureSession
+        if let sessions {
+            session = try sessions.applyInitiator(
+                peerID: remotePeerID,
+                action: action,
+                bGeneration: msg2.sessionGeneration,
+                rootKey: msg2.rootKey,
+                initialEpoch: msg2.initialEpoch,
+                sendAlgorithm: algorithm,
+                recvAlgorithm: msg2.encryptionAlgorithm,
+                peerStaticKey: remoteStatic
+            )
+        } else {
+            guard let rootKey = msg2.rootKey, rootKey.count == 32 else {
+                throw ETWireError.handshakeRejected("Noise msg2 缺少 root key")
+            }
+            session = ETSecureSession(
+                rootKey: rootKey,
+                generation: msg2.sessionGeneration,
+                initialEpoch: msg2.initialEpoch,
+                sendAlgorithm: algorithm,
+                recvAlgorithm: msg2.encryptionAlgorithm
+            )
+        }
         return ETSecureHandshakeResult(
             remotePeerID: remotePeerID,
             session: session,
-            remoteStaticPublicKey: handshake.remoteStaticPublic ?? Data(),
+            remoteStaticPublicKey: remoteStatic,
             handshakeHash: handshake.hash,
             remoteNetworkName: msg2.networkName
         )
@@ -269,10 +337,13 @@ enum ETSecureHandshake {
         networkSecret: String,
         secretDigest: Data,
         keyPair: ETNoiseKeyPair,
-        algorithm: String
+        algorithm: String,
+        sessions: ETSecureSessionStore? = nil,
+        trustedPublicKeys: Set<Data> = []
     ) throws -> ETSecureHandshakeResult {
-        guard !networkSecret.isEmpty else {
-            throw ETWireError.handshakeRejected("secure mode 需要 network secret")
+        let useCredentialMode = networkSecret.isEmpty && !trustedPublicKeys.isEmpty
+        guard !networkSecret.isEmpty || useCredentialMode else {
+            throw ETWireError.handshakeRejected("secure mode 需要 network secret 或 trustedPeerPublicKeys")
         }
         let remotePeerID = firstPacket.header.from
         guard remotePeerID != 0, remotePeerID != localPeerID else {
@@ -285,25 +356,53 @@ enum ETSecureHandshake {
         guard msg1.version == 1 else {
             throw ETWireError.handshakeRejected("Noise msg1 version 不支持：\(msg1.version)")
         }
-        guard msg1.networkName == networkName else {
-            throw ETWireError.handshakeRejected(
-                "secure mode 只支持同名网络（对端 network=\(msg1.networkName)）"
-            )
+        if !useCredentialMode {
+            guard msg1.networkName == networkName else {
+                throw ETWireError.handshakeRejected(
+                    "secure mode 只支持同名网络（对端 network=\(msg1.networkName)）"
+                )
+            }
         }
 
         let hashAfterMsg1 = handshake.hash
         let serverConnID = ETProto.UUIDParts.random()
-        let rootKey = ETSecureSession.randomRootKey()
+        let upsert: ETSecureSessionStore.ResponderUpsert
+        if let sessions {
+            upsert = try sessions.upsertResponder(
+                peerID: remotePeerID,
+                aGeneration: msg1.sessionGeneration,
+                sendAlgorithm: algorithm,
+                recvAlgorithm: msg1.encryptionAlgorithm,
+                peerStaticKey: nil
+            )
+        } else {
+            let rootKey = ETSecureSession.randomRootKey()
+            let fallbackSession = ETSecureSession(
+                rootKey: rootKey,
+                generation: 1,
+                initialEpoch: 0,
+                sendAlgorithm: algorithm,
+                recvAlgorithm: msg1.encryptionAlgorithm
+            )
+            upsert = ETSecureSessionStore.ResponderUpsert(
+                session: fallbackSession,
+                action: .create,
+                rootKey: rootKey,
+                generation: 1,
+                initialEpoch: 0
+            )
+        }
+
         let msg2 = ETProto.PeerConnNoiseMsg2(
             networkName: networkName,
-            roleHint: 1,
-            action: ETProto.sessionActionCreate,
-            sessionGeneration: 1,
-            rootKey: rootKey,
-            initialEpoch: 0,
+            roleHint: useCredentialMode ? 2 : 1,
+            action: upsert.action.rawValue,
+            sessionGeneration: upsert.generation,
+            rootKey: upsert.rootKey,
+            initialEpoch: upsert.initialEpoch,
             connID: serverConnID,
             connIDEcho: msg1.connID,
-            secretProof: ETHMAC.secretProof(
+            secretProof: useCredentialMode ? nil : ETHMAC.secretProof(
                 networkSecret: networkSecret,
                 challenge: hashAfterMsg1
             ),
@@ -326,28 +425,29 @@ enum ETSecureHandshake {
         guard msg3.connIDEcho == msg1.connID, msg3.remoteConnIDEcho == serverConnID else {
             throw ETWireError.handshakeRejected("Noise msg3 conn id 不匹配")
         }
-        guard msg3.secretDigest == secretDigest else {
-            throw ETWireError.handshakeRejected("Noise msg3 network secret digest 不匹配")
+        let remoteStatic = handshake.remoteStaticPublic ?? Data()
+        if !trustedPublicKeys.isEmpty {
+            guard remoteStatic.count == 32, trustedPublicKeys.contains(remoteStatic) else {
+                throw ETWireError.handshakeRejected("客户端静态公钥不在 trustedPeerPublicKeys 白名单中")
+            }
         }
-        guard let clientProof = msg3.secretProof,
-              constantTimeEqual(
-                clientProof,
-                ETHMAC.secretProof(networkSecret: networkSecret, challenge: hashAfterMsg2)
-              ) else {
-            throw ETWireError.handshakeRejected("客户端 network secret proof 校验失败")
+        if !useCredentialMode {
+            guard msg3.secretDigest == secretDigest else {
+                throw ETWireError.handshakeRejected("Noise msg3 network secret digest 不匹配")
+            }
+            guard let clientProof = msg3.secretProof,
+                  constantTimeEqual(
+                    clientProof,
+                    ETHMAC.secretProof(networkSecret: networkSecret, challenge: hashAfterMsg2)
+                  ) else {
+                throw ETWireError.handshakeRejected("客户端 network secret proof 校验失败")
+            }
         }
 
-        let session = ETSecureSession(
-            rootKey: rootKey,
-            generation: 1,
-            initialEpoch: 0,
-            sendAlgorithm: algorithm,
-            recvAlgorithm: msg1.encryptionAlgorithm
-        )
         return ETSecureHandshakeResult(
             remotePeerID: remotePeerID,
-            session: session,
-            remoteStaticPublicKey: handshake.remoteStaticPublic ?? Data(),
+            session: upsert.session,
+            remoteStaticPublicKey: remoteStatic,
             handshakeHash: handshake.hash,
             remoteNetworkName: msg1.networkName
         )

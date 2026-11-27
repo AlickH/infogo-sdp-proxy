@@ -127,6 +127,19 @@ final class ETSecureSession {
     private var sendEpochStartedAt = Date()
     private var sendPacketsInEpoch: UInt64 = 0
     private var receiveSlots: [ETReceiveSlot] = []
+    private var _lastActivity = Date()
+
+    var lastActivity: Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastActivity
+    }
+
+    func setLastActivityForTesting(_ date: Date) {
+        lock.lock()
+        _lastActivity = date
+        lock.unlock()
+    }
 
     init(
         rootKey: Data,
@@ -221,12 +234,14 @@ final class ETSecureSession {
             nonce: nonce,
             plaintext: plaintext
         )
+        _lastActivity = Date()
         var output = sealed
         output.append(nonce)
         return output
     }
 
-    func decrypt(_ ciphertext: Data, sender: UInt32, receiver: UInt32) throws -> Data {
+    func decrypt(_ rawCiphertext: Data, sender: UInt32, receiver: UInt32) throws -> Data {
+        let ciphertext = Data(rawCiphertext)
         guard ciphertext.count >= 28 else {
             throw ETSecureSessionError.malformedCiphertext
         }
@@ -252,6 +267,7 @@ final class ETSecureSession {
         guard commit(epoch: epoch, sequence: sequence, direction: direction) else {
             throw ETSecureSessionError.replayRejected
         }
+        _lastActivity = Date()
         return plaintext
     }
 
@@ -279,7 +295,7 @@ final class ETSecureSession {
                 using: symmetric,
                 nonce: try AES.GCM.Nonce(data: nonce)
             )
-            var output = box.ciphertext
+            var output = Data(box.ciphertext)
             output.append(box.tag)
             return output
         case "aes-256-gcm":
@@ -289,7 +305,7 @@ final class ETSecureSession {
                 using: symmetric,
                 nonce: try AES.GCM.Nonce(data: nonce)
             )
-            var output = box.ciphertext
+            var output = Data(box.ciphertext)
             output.append(box.tag)
             return output
         case "chacha20", "chacha20-poly1305":
@@ -299,7 +315,7 @@ final class ETSecureSession {
                 using: symmetric,
                 nonce: try ChaChaPoly.Nonce(data: nonce)
             )
-            var output = box.ciphertext
+            var output = Data(box.ciphertext)
             output.append(box.tag)
             return output
         default:

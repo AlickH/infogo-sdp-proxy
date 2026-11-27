@@ -55,6 +55,8 @@ struct MeshEngineConfiguration: Equatable {
     var encryptionAlgorithm: String
     /// 官方 `--disable-encryption`：关闭 legacy 数据面加密。
     var disableEncryption: Bool
+    /// Secure Mode 可信对端静态公钥白名单（base64 或 hex 32B X25519 公钥；空 = 不启用 Pin）。
+    var trustedPeerPublicKeys: [String]
 
     init(
         networkName: String,
@@ -83,7 +85,8 @@ struct MeshEngineConfiguration: Equatable {
         dhcp: Bool = false,
         latencyFirst: Bool = false,
         encryptionAlgorithm: String = "aes-gcm",
-        disableEncryption: Bool = false
+        disableEncryption: Bool = false,
+        trustedPeerPublicKeys: [String] = []
     ) {
         self.networkName = networkName
         self.networkSecret = networkSecret
@@ -112,6 +115,7 @@ struct MeshEngineConfiguration: Equatable {
         self.latencyFirst = latencyFirst
         self.encryptionAlgorithm = encryptionAlgorithm
         self.disableEncryption = disableEncryption
+        self.trustedPeerPublicKeys = trustedPeerPublicKeys
     }
 
     func validate() throws {
