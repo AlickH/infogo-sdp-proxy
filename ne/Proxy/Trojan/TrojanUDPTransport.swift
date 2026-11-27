@@ -14,6 +14,10 @@ final class TrojanUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private var buffer = Data()
     private var bufferOffset: Int = 0
     private var closed = false
+    private var pushQueue: DispatchQueue?
+    private var pushHandler: (@Sendable ((payload: Data, address: String)?) -> Void)?
+
+    var isEndpointIndependent: Bool { true }
 
     init(stream: ProxyStream, queue: DispatchQueue) {
         self.stream = stream
@@ -48,13 +52,48 @@ final class TrojanUDPTransport: UDPFlowTransport, @unchecked Sendable {
         return item
     }
 
+    func startReceiving(
+        on queue: DispatchQueue,
+        handler: @escaping @Sendable ((payload: Data, address: String)?) -> Void
+    ) -> Bool {
+        lock.lock()
+        guard pushHandler == nil else { lock.unlock(); return false }
+        let pending = Array(replies[repliesHead...])
+        replies.removeAll(keepingCapacity: false)
+        repliesHead = 0
+        if closed {
+            lock.unlock()
+            queue.async {
+                for item in pending { handler(item) }
+                handler(nil)
+            }
+            return true
+        }
+        pushQueue = queue
+        pushHandler = handler
+        lock.unlock()
+        if !pending.isEmpty {
+            queue.async {
+                for item in pending { handler(item) }
+            }
+        }
+        return true
+    }
+
     func close() {
         lock.lock()
         if closed { lock.unlock(); return }
         closed = true
+        let q = pushQueue
+        let h = pushHandler
+        pushQueue = nil
+        pushHandler = nil
         lock.unlock()
         stream.cancel()
         semaphore.signal()
+        if let q, let h {
+            q.async { h(nil) }
+        }
     }
 
     private var isClosed: Bool {
@@ -69,6 +108,9 @@ final class TrojanUDPTransport: UDPFlowTransport, @unchecked Sendable {
             var malformed = false
             var produced = 0
             if let data, !data.isEmpty {
+                var malformed = false
+                var pushed: [(payload: Data, address: String)] = []
+                var pushTarget: (DispatchQueue, @Sendable ((payload: Data, address: String)?) -> Void)?
                 self.lock.lock()
                 if self.bufferOffset == self.buffer.count {
                     self.buffer = data
@@ -81,8 +123,13 @@ final class TrojanUDPTransport: UDPFlowTransport, @unchecked Sendable {
                     case .frame(let host, let port, let payload):
                         let address = host.contains(":") ? "[\(host)]:\(port)"
                                                          : "\(host):\(port)"
-                        self.replies.append((payload, address))
-                        produced += 1
+                        if let q = self.pushQueue, let h = self.pushHandler {
+                            pushTarget = (q, h)
+                            pushed.append((payload, address))
+                        } else {
+                            self.replies.append((payload, address))
+                            produced += 1
+                        }
                     case .needMore:
                         break loop
                     case .malformed:
@@ -99,13 +146,21 @@ final class TrojanUDPTransport: UDPFlowTransport, @unchecked Sendable {
                     self.bufferOffset = 0
                 }
                 self.lock.unlock()
-                if produced > 0 {
+                if let (q, h) = pushTarget, !pushed.isEmpty {
+                    q.async {
+                        for pkt in pushed { h(pkt) }
+                    }
+                } else if produced > 0 {
                     for _ in 0..<produced {
                         self.semaphore.signal()
                     }
                 }
+                if malformed {
+                    self.close()
+                    return
+                }
             }
-            if malformed || error != nil || isDone {
+            if error != nil || isDone {
                 self.close()
                 return
             }

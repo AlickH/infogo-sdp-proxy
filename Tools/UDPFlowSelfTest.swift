@@ -46,6 +46,7 @@ struct UDPFlowSelfTest {
         private var closeCount = 0
         func append(_ d: Data) { lock.lock(); value.append(d); lock.unlock() }
         func first() -> Data? { lock.lock(); defer { lock.unlock() }; return value.first }
+        func all() -> [Data] { lock.lock(); defer { lock.unlock() }; return value }
         func count() -> Int { lock.lock(); defer { lock.unlock() }; return value.count }
         func didClose() { lock.lock(); closeCount += 1; lock.unlock() }
         func closes() -> Int { lock.lock(); defer { lock.unlock() }; return closeCount }
@@ -162,6 +163,105 @@ struct UDPFlowSelfTest {
             check("IPv6 flow 回程构造", false)
         }
         flow6.close()
+
+        // ── W3: Endpoint-Independent NAT（Full Cone）+ 推送式接收 ─────
+        final class PushEITransport: UDPFlowTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var pushQueue: DispatchQueue?
+            private var pushHandler: (@Sendable ((payload: Data, address: String)?) -> Void)?
+            private(set) var sent: [(Data, String, UInt16)] = []
+            private(set) var closed = false
+            var isEndpointIndependent: Bool { true }
+
+            func send(_ payload: Data, host: String, port: UInt16) -> Error? {
+                lock.lock(); sent.append((payload, host, port)); lock.unlock()
+                return nil
+            }
+            func receive() -> (payload: Data, address: String)? { nil }
+            func startReceiving(
+                on queue: DispatchQueue,
+                handler: @escaping @Sendable ((payload: Data, address: String)?) -> Void
+            ) -> Bool {
+                lock.lock()
+                pushQueue = queue
+                pushHandler = handler
+                lock.unlock()
+                return true
+            }
+            func push(_ payload: Data, from address: String) {
+                lock.lock(); let q = pushQueue; let h = pushHandler; lock.unlock()
+                q?.async { h?((payload, address)) }
+            }
+            func close() {
+                lock.lock()
+                closed = true
+                let q = pushQueue; let h = pushHandler
+                pushQueue = nil; pushHandler = nil
+                lock.unlock()
+                q?.async { h?(nil) }
+            }
+        }
+
+        // 地址解析测试（IPv4 / [IPv6]:port / bare IPv6:port / 域名:port）
+        let p4 = UDPPacket.parseHostPort("1.2.3.4:5353")
+        let p6b = UDPPacket.parseHostPort("[2001:db8::1]:443")
+        let p6r = UDPPacket.parseHostPort("2001:db8::1:443")
+        let pDom = UDPPacket.parseHostPort("stun.l.google.com:19302")
+        check("parseHostPort IPv4", p4?.host == "1.2.3.4" && p4?.port == 5353)
+        check("parseHostPort [IPv6]:port", p6b?.host == "2001:db8::1" && p6b?.port == 443)
+        check("parseHostPort bare IPv6:port", p6r?.host == "2001:db8::1" && p6r?.port == 443)
+        check("parseHostPort domain:port", pDom?.host == "stun.l.google.com" && pDom?.port == 19302)
+
+        let eiTransport = PushEITransport()
+        let eiBox = Box()
+        let eiSem = DispatchSemaphore(value: 0)
+        guard let eiFlow = UDPFlow(
+            key: "ei|10.0.0.2:55555", transport: eiTransport,
+            targetHost: "1.1.1.1", targetPort: 3478,
+            targetIP: [1, 1, 1, 1], clientIP: [10, 0, 0, 2], clientPort: 55555,
+            resolveDomainToFakeIP: { dom in
+                dom == "newpeer.example.com" ? [198, 18, 9, 9] : nil
+            },
+            outbound: { pkt in eiBox.append(pkt); eiSem.signal() }
+        ) else {
+            print("FAIL eiFlow init"); exit(1)
+        }
+        eiFlow.start()
+        // 同一 src:port 发往 3 个目的地（含 1 个 fake-IP 目标）
+        _ = eiFlow.send(Data("d1".utf8), dstIP: [1, 1, 1, 1], dstPort: 3478, targetHost: "1.1.1.1")
+        _ = eiFlow.send(Data("d2".utf8), dstIP: [8, 8, 8, 8], dstPort: 3478, targetHost: "8.8.8.8")
+        _ = eiFlow.send(Data("d3".utf8), dstIP: [198, 18, 3, 10], dstPort: 9999,
+                        targetHost: "game.example.com", realIP: "93.184.216.34")
+        check("EI 3 目的地共发 3 包到同一个 transport", eiTransport.sent.count == 3)
+
+        // 3 个目的地各自回包（fake-IP 目标由真实 IP 回包），外加 1 个未知对端 IP（Full Cone）和 1 个未知域名
+        eiTransport.push(Data("r1".utf8), from: "1.1.1.1:3478")
+        eiTransport.push(Data("r2".utf8), from: "8.8.8.8:3478")
+        eiTransport.push(Data("r3".utf8), from: "93.184.216.34:9999")
+        eiTransport.push(Data("r4".utf8), from: "203.0.113.50:40000")
+        eiTransport.push(Data("r5".utf8), from: "newpeer.example.com:7777")
+        // 非法假 IP 回包应被丢弃
+        eiTransport.push(Data("bad".utf8), from: "198.18.1.2:80")
+
+        for _ in 0..<5 {
+            if eiSem.wait(timeout: .now() + 2) == .timedOut { break }
+        }
+        Thread.sleep(forTimeInterval: 0.05)
+        let eiReplies = (0..<eiBox.count()).compactMap { idx -> UDPPacket.Parsed? in
+            // 读出全部已入队包
+            nil
+        }
+        _ = eiReplies
+        check("EI 收到 5 个有效回包（丢弃 198.18 假地址回包）", eiBox.count() == 5 && eiFlow.droppedReplies == 1)
+
+        // 验证每个回包源地址正确还原
+        let snap = eiBox.all().compactMap { UDPPacket.parse($0) }
+        check("回包1源地址=1.1.1.1:3478", snap.contains { $0.source == [1, 1, 1, 1] && $0.sourcePort == 3478 && $0.payload == Data("r1".utf8) })
+        check("回包2源地址=8.8.8.8:3478", snap.contains { $0.source == [8, 8, 8, 8] && $0.sourcePort == 3478 && $0.payload == Data("r2".utf8) })
+        check("回包3(真实IP)还原为假IP 198.18.3.10:9999", snap.contains { $0.source == [198, 18, 3, 10] && $0.sourcePort == 9999 && $0.payload == Data("r3".utf8) })
+        check("回包4(Full Cone 未知对端)源地址=203.0.113.50:40000", snap.contains { $0.source == [203, 0, 113, 50] && $0.sourcePort == 40000 && $0.payload == Data("r4".utf8) })
+        check("回包5(未知域名)分配假IP 198.18.9.9:7777", snap.contains { $0.source == [198, 18, 9, 9] && $0.sourcePort == 7777 && $0.payload == Data("r5".utf8) })
+        eiFlow.close()
 
         print("通过 \(passed) 项，失败 \(failed) 项")
         exit(failed == 0 ? 0 : 1)

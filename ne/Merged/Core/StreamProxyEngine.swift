@@ -89,6 +89,16 @@ final class StreamProxyEngine: TunnelEngine {
         udpLock.unlock()
     }
 
+    /// 供 EI UDP 回包时为未知域名分配 fake-IP（由 PacketDispatcher / MergedProvider 注入）。
+    private var _fakeIPAllocator: (@Sendable (String) -> [UInt8]?)?
+    func setFakeIPAllocator(_ allocator: (@Sendable (String) -> [UInt8]?)?) {
+        lock.lock(); _fakeIPAllocator = allocator; lock.unlock()
+    }
+    func snapshotFakeIPAllocator() -> (@Sendable (String) -> [UInt8]?)? {
+        lock.lock(); defer { lock.unlock() }
+        return _fakeIPAllocator
+    }
+
     var udpSweep: DispatchSourceTimer?
     static let udpTransportQueue = DispatchQueue(
         label: "sdp.udp.transport", qos: .utility)
@@ -412,7 +422,7 @@ final class StreamProxyEngine: TunnelEngine {
         // DIRECT 也要走这条：它的 UDP 出口同样是绑定物理网卡的 socket。
         if let policy, let udp = UDPPacket.parse(packet),
            policy == Self.directPolicy || DialerRegistry.shared.dialer(for: policy) != nil {
-            deliverUDP(packet, udp, domain: domain, policy: policy, realIP: realIP)
+            deliverUDP(packet, udp, domain: domain, policy: policy, rule: rule, realIP: realIP)
             return
         }
         if !running { ensureHevStarted() }

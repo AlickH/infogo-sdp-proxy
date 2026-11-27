@@ -6,6 +6,21 @@ protocol UDPFlowTransport: AnyObject {
     /// 阻塞读取一个响应；连接关闭/失败返回 nil。
     func receive() -> (payload: Data, address: String)?
     func close()
+    /// 是否支持 Endpoint-Independent Mapping（同一上游会话按包目标转发并回传真实源地址）。
+    var isEndpointIndependent: Bool { get }
+    /// 可选推送式接收：支持时直接把回包派发到 `queue` 上的 `handler`，不再占用阻塞接收线程。
+    func startReceiving(
+        on queue: DispatchQueue,
+        handler: @escaping @Sendable ((payload: Data, address: String)?) -> Void
+    ) -> Bool
+}
+
+extension UDPFlowTransport {
+    var isEndpointIndependent: Bool { false }
+    func startReceiving(
+        on queue: DispatchQueue,
+        handler: @escaping @Sendable ((payload: Data, address: String)?) -> Void
+    ) -> Bool { false }
 }
 
 /// IPv4/IPv6 UDP 包的解析与构造（只做引擎需要的最小子集）。
@@ -255,11 +270,58 @@ enum UDPPacket {
         }
         return ~UInt16(sum & 0xffff)
     }
+
+    /// 解析 `host:port`（支持 IPv4、带方括号 `[ipv6]:port`、不带方括号 `ipv6:port` 及域名）。
+    static func parseHostPort(_ address: String) -> (host: String, port: UInt16)? {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("[") {
+            guard let close = trimmed.firstIndex(of: "]") else { return nil }
+            let host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
+            let rest = trimmed[trimmed.index(after: close)...]
+            guard !host.isEmpty, rest.hasPrefix(":"),
+                  let port = UInt16(rest.dropFirst()) else { return nil }
+            return (host, port)
+        }
+        guard let colon = trimmed.lastIndex(of: ":") else { return nil }
+        let host = String(trimmed[..<colon])
+        let portText = String(trimmed[trimmed.index(after: colon)...])
+        guard !host.isEmpty, let port = UInt16(portText) else { return nil }
+        return (host, port)
+    }
+
+    /// 解析 IPv4（4 字节）或 IPv6（16 字节）字面量；非 IP 返回 nil。
+    static func parseIPBytes(_ host: String) -> [UInt8]? {
+        var trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
+            trimmed = String(trimmed.dropFirst().dropLast())
+        }
+        var v4 = in_addr()
+        if trimmed.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+            return withUnsafeBytes(of: &v4) { Array($0) }
+        }
+        var v6 = in6_addr()
+        if trimmed.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 {
+            return withUnsafeBytes(of: &v6) { Array($0) }
+        }
+        return nil
+    }
+
+    /// 归一化 peerMap 的查询键：`[ipv6]:port` 或 `host:port`（小写）。
+    static func canonicalPeerKey(host: String, port: UInt16) -> String {
+        var h = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if h.hasPrefix("[") && h.hasSuffix("]") {
+            h = String(h.dropFirst().dropLast())
+        }
+        return h.contains(":") ? "[\(h)]:\(port)" : "\(h):\(port)"
+    }
 }
 
-/// 一个 Hysteria2 UDP 5-tuple 会话：客户端 src → 目标 dst。
+/// 一个 UDP 会话：Endpoint-Independent（`policy|src:port`）或 5-tuple。
 final class UDPFlow: @unchecked Sendable {
     let key: String
+    let isEndpointIndependent: Bool
+    let groupName: String?
     var onClose: (() -> Void)?
     /// 收到首个上游回包时触发一次（用于 Smart 组记录真实 UDP 首包 RTT）。
     var onFirstReply: (() -> Void)?
@@ -273,13 +335,30 @@ final class UDPFlow: @unchecked Sendable {
     private let clientIP: [UInt8]
     private let clientPort: UInt16
     private let outbound: (Data) -> Void
-    private let readQueue = DispatchQueue(label: "hy2.udp.read")
+    private let resolveDomainToFakeIP: ((String) -> [UInt8]?)?
     private let lock = NSLock()
     private var closed = false
     private var repliedOnce = false
     private var firstReplyTimer: DispatchWorkItem?
     private var _lastActivity = Date()
     private var _idleTimeout: TimeInterval
+
+    /// EI 模式下「上游视角地址 → 应用视角目的地址」映射（上限 512 项，LRU 淘汰）。
+    private static let maxPeerEntries = 512
+    private var peerMap: [String: (ip: [UInt8], port: UInt16, seq: UInt64)] = [:]
+    private var peerSeq: UInt64 = 0
+    private var _droppedReplies = 0
+
+    private static let pushQueues: [DispatchQueue] = (0..<4).map {
+        DispatchQueue(label: "sdp.udp.push.\($0)", qos: .utility)
+    }
+    private static let blockingReceiveQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "sdp.udp.blocking-recv"
+        q.qualityOfService = .utility
+        q.maxConcurrentOperationCount = 32
+        return q
+    }()
 
     var lastActivity: Date {
         lock.lock(); defer { lock.unlock() }
@@ -291,6 +370,11 @@ final class UDPFlow: @unchecked Sendable {
         return _idleTimeout
     }
 
+    var droppedReplies: Int {
+        lock.lock(); defer { lock.unlock() }
+        return _droppedReplies
+    }
+
     func updateIdleTimeout(_ candidate: TimeInterval) {
         lock.lock()
         if candidate > _idleTimeout { _idleTimeout = candidate }
@@ -300,10 +384,14 @@ final class UDPFlow: @unchecked Sendable {
     init?(key: String, transport: UDPFlowTransport, targetHost: String,
           targetPort: UInt16, targetIP: [UInt8], clientIP: [UInt8],
           clientPort: UInt16, idleTimeout: TimeInterval = 60,
+          groupName: String? = nil,
+          resolveDomainToFakeIP: ((String) -> [UInt8]?)? = nil,
           outbound: @escaping (Data) -> Void) {
         guard targetIP.count == clientIP.count,
               targetIP.count == 4 || targetIP.count == 16 else { return nil }
         self.key = key
+        self.isEndpointIndependent = transport.isEndpointIndependent
+        self.groupName = groupName
         self.transport = transport
         self.targetHost = targetHost
         self.targetPort = targetPort
@@ -311,6 +399,7 @@ final class UDPFlow: @unchecked Sendable {
         self.clientIP = clientIP
         self.clientPort = clientPort
         self._idleTimeout = max(1, idleTimeout)
+        self.resolveDomainToFakeIP = resolveDomainToFakeIP
         self.outbound = outbound
     }
 
@@ -337,13 +426,54 @@ final class UDPFlow: @unchecked Sendable {
                 lock.unlock()
             }
         }
-        readQueue.async { [weak self] in self?.receiveLoop() }
+        let pushQueue = Self.pushQueues[abs(key.hashValue) % Self.pushQueues.count]
+        if transport.startReceiving(on: pushQueue, handler: { [weak self] reply in
+            guard let self else { return }
+            if let reply {
+                self.handleReply(reply)
+            } else {
+                self.close()
+            }
+        }) {
+            return
+        }
+        Self.blockingReceiveQueue.addOperation { [weak self] in
+            self?.receiveLoop()
+        }
     }
 
     func send(_ payload: Data) -> Error? {
-        if isClosed { return nil }
-        touch()
-        return transport.send(payload, host: targetHost, port: targetPort)
+        send(payload, dstIP: targetIP, dstPort: targetPort, targetHost: targetHost)
+    }
+
+    func send(_ payload: Data, dstIP: [UInt8], dstPort: UInt16,
+              targetHost: String, realIP: String? = nil,
+              timeoutCandidate: TimeInterval? = nil) -> Error? {
+        lock.lock()
+        if closed { lock.unlock(); return nil }
+        _lastActivity = Date()
+        if let timeoutCandidate, timeoutCandidate > _idleTimeout {
+            _idleTimeout = timeoutCandidate
+        }
+        if isEndpointIndependent {
+            recordPeerLocked(host: targetHost, port: dstPort, dstIP: dstIP, dstPort: dstPort)
+            if let realIP, !realIP.isEmpty, realIP != targetHost {
+                recordPeerLocked(host: realIP, port: dstPort, dstIP: dstIP, dstPort: dstPort)
+            }
+        }
+        lock.unlock()
+        return transport.send(payload, host: targetHost, port: dstPort)
+    }
+
+    private func recordPeerLocked(host: String, port: UInt16, dstIP: [UInt8], dstPort: UInt16) {
+        let peerKey = UDPPacket.canonicalPeerKey(host: host, port: port)
+        peerSeq &+= 1
+        peerMap[peerKey] = (ip: dstIP, port: dstPort, seq: peerSeq)
+        if peerMap.count > Self.maxPeerEntries {
+            if let oldest = peerMap.min(by: { $0.value.seq < $1.value.seq })?.key {
+                peerMap.removeValue(forKey: oldest)
+            }
+        }
     }
 
     private var isClosed: Bool {
@@ -358,29 +488,74 @@ final class UDPFlow: @unchecked Sendable {
     private func receiveLoop() {
         while !isClosed {
             guard let reply = transport.receive() else { break }
-            touch()
-            var fireFirst: (() -> Void)?
-            var timerToCancel: DispatchWorkItem?
-            lock.lock()
-            if !repliedOnce {
-                repliedOnce = true
-                fireFirst = onFirstReply
-                onFirstReply = nil
-                onFirstReplyTimeout = nil
-                timerToCancel = firstReplyTimer
-                firstReplyTimer = nil
-            }
-            lock.unlock()
-            timerToCancel?.cancel()
-            fireFirst?()
-            guard let packet = UDPPacket.build(
-                source: targetIP, sourcePort: targetPort,
-                destination: clientIP, destinationPort: clientPort,
-                payload: reply.payload
-            ) else { continue }
-            outbound(packet)
+            handleReply(reply)
         }
         close()
+    }
+
+    private func handleReply(_ reply: (payload: Data, address: String)) {
+        if isClosed { return }
+        touch()
+        var fireFirst: (() -> Void)?
+        var timerToCancel: DispatchWorkItem?
+        lock.lock()
+        if !repliedOnce {
+            repliedOnce = true
+            fireFirst = onFirstReply
+            onFirstReply = nil
+            onFirstReplyTimeout = nil
+            timerToCancel = firstReplyTimer
+            firstReplyTimer = nil
+        }
+        lock.unlock()
+        timerToCancel?.cancel()
+        fireFirst?()
+
+        let sourceIP: [UInt8]
+        let sourcePort: UInt16
+        if !isEndpointIndependent {
+            sourceIP = targetIP
+            sourcePort = targetPort
+        } else {
+            guard let parsed = UDPPacket.parseHostPort(reply.address) else {
+                lock.lock(); _droppedReplies += 1; lock.unlock()
+                return
+            }
+            let peerKey = UDPPacket.canonicalPeerKey(host: parsed.host, port: parsed.port)
+            lock.lock()
+            let mapped = peerMap[peerKey]
+            lock.unlock()
+            if let mapped, mapped.ip.count == clientIP.count {
+                sourceIP = mapped.ip
+                sourcePort = mapped.port
+            } else if let ipBytes = UDPPacket.parseIPBytes(parsed.host) {
+                guard ipBytes.count == clientIP.count else {
+                    lock.lock(); _droppedReplies += 1; lock.unlock()
+                    return
+                }
+                if ipBytes.count == 4 && ipBytes[0] == 198 && ipBytes[1] == 18 {
+                    lock.lock(); _droppedReplies += 1; lock.unlock()
+                    return
+                }
+                sourceIP = ipBytes
+                sourcePort = parsed.port
+            } else if clientIP.count == 4,
+                      let fakeBytes = resolveDomainToFakeIP?(parsed.host),
+                      fakeBytes.count == 4 {
+                sourceIP = fakeBytes
+                sourcePort = parsed.port
+            } else {
+                lock.lock(); _droppedReplies += 1; lock.unlock()
+                return
+            }
+        }
+
+        guard let packet = UDPPacket.build(
+            source: sourceIP, sourcePort: sourcePort,
+            destination: clientIP, destinationPort: clientPort,
+            payload: reply.payload
+        ) else { return }
+        outbound(packet)
     }
 
     func close() {

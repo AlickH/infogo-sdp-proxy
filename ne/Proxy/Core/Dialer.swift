@@ -64,6 +64,10 @@ protocol ProxyDialer: AnyObject {
     /// （链式 UDP）。默认没有；实现它的协议负责在 base 上完成本协议握手。
     func udpTransportOver(base: ProxyStream, host: String, port: UInt16,
                           queue: DispatchQueue) -> UDPFlowTransport?
+
+    /// 该拨号器产出的 `udpTransport` 是否支持 Endpoint-Independent Mapping（逐包寻址）。
+    /// 必须声明为协议要求以确保 existential 派发到具体实现。
+    var supportsEndpointIndependentUDP: Bool { get }
 }
 
 extension ProxyDialer {
@@ -75,6 +79,8 @@ extension ProxyDialer {
 
     func udpTransportOver(base: ProxyStream, host: String, port: UInt16,
                           queue: DispatchQueue) -> UDPFlowTransport? { nil }
+
+    var supportsEndpointIndependentUDP: Bool { false }
 
     /// 默认不支持链式；实现 connectOver 的协议在自己的文件里覆盖成 true。
     var supportsChaining: Bool { false }
@@ -616,6 +622,7 @@ final class ChainedProxyDialer: ProxyDialer, ChainableDialer, ChainProbeDialer,
     var upstreamServer: (host: String, port: UInt16)? { inner.upstreamServer }
     /// 本身还是会话层的协议拨号器，链式节点也可以再作为别人的前置。
     var supportsChaining: Bool { inner.supportsChaining }
+    var supportsEndpointIndependentUDP: Bool { inner.supportsEndpointIndependentUDP }
 
     func connectTimed(host: String, port: UInt16, queue: DispatchQueue,
                       timing: @escaping @Sendable (Int) -> Void,

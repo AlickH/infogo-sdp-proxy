@@ -696,6 +696,8 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         var stream: ProxyStream?
     }
 
+    var supportsEndpointIndependentUDP: Bool { true }
+
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
         guard !server.isEmpty, self.port > 0, !password.isEmpty else { return nil }

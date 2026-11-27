@@ -90,6 +90,10 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
     ///
     /// 这里和 Trojan/SS 一样不单独检查 `udp` 开关：现有原生 dialer 的约定是
     /// 「协议支持就提供 transport」，是否使用由上层 UDP 分流决定。
+    var supportsEndpointIndependentUDP: Bool {
+        !server.isEmpty && port > 0 && config.bool("udp")
+    }
+
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
         guard !server.isEmpty, self.port > 0 else { return nil }
@@ -478,6 +482,8 @@ private final class SOCKS5UDPTransport: UDPFlowTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var fd: Int32
     private var closed = false
+
+    var isEndpointIndependent: Bool { true }
 
     init(control: ProxyStream, fd: Int32) {
         self.control = control

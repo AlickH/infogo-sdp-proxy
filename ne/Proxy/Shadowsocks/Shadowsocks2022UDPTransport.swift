@@ -21,6 +21,10 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
     private var replies: [(Data, String)] = []
     private var repliesHead = 0
     private var closed = false
+    private var pushQueue: DispatchQueue?
+    private var pushHandler: (@Sendable ((payload: Data, address: String)?) -> Void)?
+
+    var isEndpointIndependent: Bool { true }
     private var packetID: UInt64 = 0
     private var remoteSession: Data?
     private var lastRemoteSession: Data?
@@ -137,13 +141,48 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
         return reply
     }
 
+    func startReceiving(
+        on queue: DispatchQueue,
+        handler: @escaping @Sendable ((payload: Data, address: String)?) -> Void
+    ) -> Bool {
+        lock.lock()
+        guard pushHandler == nil else { lock.unlock(); return false }
+        let pending = Array(replies[repliesHead...])
+        replies.removeAll(keepingCapacity: false)
+        repliesHead = 0
+        if closed {
+            lock.unlock()
+            queue.async {
+                for item in pending { handler(item) }
+                handler(nil)
+            }
+            return true
+        }
+        pushQueue = queue
+        pushHandler = handler
+        lock.unlock()
+        if !pending.isEmpty {
+            queue.async {
+                for item in pending { handler(item) }
+            }
+        }
+        return true
+    }
+
     func close() {
         lock.lock()
         if closed { lock.unlock(); return }
         closed = true
+        let q = pushQueue
+        let h = pushHandler
+        pushQueue = nil
+        pushHandler = nil
         lock.unlock()
         connection.cancel()
         semaphore.signal()
+        if let q, let h {
+            q.async { h(nil) }
+        }
     }
 
     private var isClosed: Bool {
@@ -158,21 +197,28 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
             if error != nil { self.close(); return }
             if let data, let reply = self.decrypt(data) {
                 var shouldSignal = false
+                var pushTarget: (DispatchQueue, @Sendable ((payload: Data, address: String)?) -> Void)?
                 self.lock.lock()
                 if !self.closed {
-                    if self.replies.count - self.repliesHead >= Self.maxQueuedReplies {
-                        self.repliesHead += 1
+                    if let q = self.pushQueue, let h = self.pushHandler {
+                        pushTarget = (q, h)
                     } else {
-                        shouldSignal = true
-                    }
-                    self.replies.append((reply.payload, reply.address))
-                    if self.repliesHead >= 64 && self.repliesHead * 2 >= self.replies.count {
-                        self.replies.removeFirst(self.repliesHead)
-                        self.repliesHead = 0
+                        if self.replies.count - self.repliesHead >= Self.maxQueuedReplies {
+                            self.repliesHead += 1
+                        } else {
+                            shouldSignal = true
+                        }
+                        self.replies.append((reply.payload, reply.address))
+                        if self.repliesHead >= 64 && self.repliesHead * 2 >= self.replies.count {
+                            self.replies.removeFirst(self.repliesHead)
+                            self.repliesHead = 0
+                        }
                     }
                 }
                 self.lock.unlock()
-                if shouldSignal {
+                if let (q, h) = pushTarget {
+                    q.async { h((reply.payload, reply.address)) }
+                } else if shouldSignal {
                     self.semaphore.signal()
                 }
             }

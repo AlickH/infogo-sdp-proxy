@@ -891,6 +891,8 @@ final class Hysteria2SwiftUDPSession: Hysteria2UDPHandle, @unchecked Sendable {
     private var queueHead = 0
     private var closed = false
     private var defrag: [UInt16: (count: UInt8, address: String?, parts: [UInt8: Data], createdAt: Date)] = [:]
+    private var pushQueue: DispatchQueue?
+    private var pushHandler: (@Sendable ((payload: Data, address: String)?) -> Void)?
 
     init(client: Hysteria2SwiftClient, sessionID: UInt32) {
         self.client = client
@@ -932,20 +934,63 @@ final class Hysteria2SwiftUDPSession: Hysteria2UDPHandle, @unchecked Sendable {
         return item
     }
 
+    func startReceiving(
+        on queue: DispatchQueue,
+        handler: @escaping @Sendable ((payload: Data, address: String)?) -> Void
+    ) -> Bool {
+        lock.lock()
+        guard pushHandler == nil else { lock.unlock(); return false }
+        let pending = Array(self.queue[queueHead...])
+        self.queue.removeAll(keepingCapacity: false)
+        queueHead = 0
+        if closed {
+            lock.unlock()
+            queue.async {
+                for item in pending { handler(item) }
+                handler(nil)
+            }
+            return true
+        }
+        pushQueue = queue
+        pushHandler = handler
+        lock.unlock()
+        if !pending.isEmpty {
+            queue.async {
+                for item in pending { handler(item) }
+            }
+        }
+        return true
+    }
+
     func close() {
         lock.lock()
         if closed { lock.unlock(); return }
         closed = true
+        let q = pushQueue
+        let h = pushHandler
+        pushQueue = nil
+        pushHandler = nil
         lock.broadcast()
         lock.unlock()
         client?.removeSession(sessionID)
+        if let q, let h {
+            q.async { h(nil) }
+        }
     }
 
     func closeFromClient() {
         lock.lock()
+        if closed { lock.unlock(); return }
         closed = true
+        let q = pushQueue
+        let h = pushHandler
+        pushQueue = nil
+        pushHandler = nil
         lock.broadcast()
         lock.unlock()
+        if let q, let h {
+            q.async { h(nil) }
+        }
     }
 
     func deliver(packetID: UInt16, fragID: UInt8, fragCount: UInt8,
@@ -996,19 +1041,27 @@ final class Hysteria2SwiftUDPSession: Hysteria2UDPHandle, @unchecked Sendable {
     }
 
     private func enqueue(_ payload: Data, _ address: String) {
+        var pushTarget: (DispatchQueue, @Sendable ((payload: Data, address: String)?) -> Void)?
         lock.lock()
         if !closed {
-            if queue.count - queueHead >= 1024 {
-                queue[queueHead] = (Data(), "")
-                queueHead += 1
-                if queueHead >= 64 && queueHead * 2 >= queue.count {
-                    queue.removeFirst(queueHead)
-                    queueHead = 0
+            if let q = pushQueue, let h = pushHandler {
+                pushTarget = (q, h)
+            } else {
+                if queue.count - queueHead >= 1024 {
+                    queue[queueHead] = (Data(), "")
+                    queueHead += 1
+                    if queueHead >= 64 && queueHead * 2 >= queue.count {
+                        queue.removeFirst(queueHead)
+                        queueHead = 0
+                    }
                 }
+                queue.append((payload, address))
+                lock.signal()
             }
-            queue.append((payload, address))
-            lock.signal()
         }
         lock.unlock()
+        if let (q, h) = pushTarget {
+            q.async { h((payload, address)) }
+        }
     }
 }

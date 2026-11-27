@@ -17,6 +17,10 @@ final class ShadowsocksUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private var replies: [(Data, String)] = []
     private var repliesHead = 0
     private var closed = false
+    private var pushQueue: DispatchQueue?
+    private var pushHandler: (@Sendable ((payload: Data, address: String)?) -> Void)?
+
+    var isEndpointIndependent: Bool { true }
 
     init(server: String, port: UInt16, password: String,
          method: ShadowsocksMethod, queue: DispatchQueue) {
@@ -73,13 +77,48 @@ final class ShadowsocksUDPTransport: UDPFlowTransport, @unchecked Sendable {
         return reply
     }
 
+    func startReceiving(
+        on queue: DispatchQueue,
+        handler: @escaping @Sendable ((payload: Data, address: String)?) -> Void
+    ) -> Bool {
+        lock.lock()
+        guard pushHandler == nil else { lock.unlock(); return false }
+        let pending = Array(replies[repliesHead...])
+        replies.removeAll(keepingCapacity: false)
+        repliesHead = 0
+        if closed {
+            lock.unlock()
+            queue.async {
+                for item in pending { handler(item) }
+                handler(nil)
+            }
+            return true
+        }
+        pushQueue = queue
+        pushHandler = handler
+        lock.unlock()
+        if !pending.isEmpty {
+            queue.async {
+                for item in pending { handler(item) }
+            }
+        }
+        return true
+    }
+
     func close() {
         lock.lock()
         if closed { lock.unlock(); return }
         closed = true
+        let q = pushQueue
+        let h = pushHandler
+        pushQueue = nil
+        pushHandler = nil
         lock.unlock()
         connection.cancel()
         semaphore.signal()
+        if let q, let h {
+            q.async { h(nil) }
+        }
     }
 
     private var isClosed: Bool {
@@ -97,21 +136,28 @@ final class ShadowsocksUDPTransport: UDPFlowTransport, @unchecked Sendable {
             }
             if let data, let reply = self.decrypt(data) {
                 var shouldSignal = false
+                var pushTarget: (DispatchQueue, @Sendable ((payload: Data, address: String)?) -> Void)?
                 self.lock.lock()
                 if !self.closed {
-                    if self.replies.count - self.repliesHead >= Self.maxQueuedReplies {
-                        self.repliesHead += 1
+                    if let q = self.pushQueue, let h = self.pushHandler {
+                        pushTarget = (q, h)
                     } else {
-                        shouldSignal = true
-                    }
-                    self.replies.append((reply.payload, reply.address))
-                    if self.repliesHead >= 64 && self.repliesHead * 2 >= self.replies.count {
-                        self.replies.removeFirst(self.repliesHead)
-                        self.repliesHead = 0
+                        if self.replies.count - self.repliesHead >= Self.maxQueuedReplies {
+                            self.repliesHead += 1
+                        } else {
+                            shouldSignal = true
+                        }
+                        self.replies.append((reply.payload, reply.address))
+                        if self.repliesHead >= 64 && self.repliesHead * 2 >= self.replies.count {
+                            self.replies.removeFirst(self.repliesHead)
+                            self.repliesHead = 0
+                        }
                     }
                 }
                 self.lock.unlock()
-                if shouldSignal {
+                if let (q, h) = pushTarget {
+                    q.async { h((reply.payload, reply.address)) }
+                } else if shouldSignal {
                     self.semaphore.signal()
                 }
             }
@@ -285,6 +331,10 @@ final class ShadowsocksUOTTransport: UDPFlowTransport, @unchecked Sendable {
     private var closed = false
     private var failure: Error?
     private var reading = false
+    private var pushQueue: DispatchQueue?
+    private var pushHandler: (@Sendable ((payload: Data, address: String)?) -> Void)?
+
+    var isEndpointIndependent: Bool { true }
 
     init(stream: ProxyStream, version: Int,
          initialHost: String, initialPort: UInt16) {
@@ -351,13 +401,48 @@ final class ShadowsocksUOTTransport: UDPFlowTransport, @unchecked Sendable {
         return reply
     }
 
+    func startReceiving(
+        on queue: DispatchQueue,
+        handler: @escaping @Sendable ((payload: Data, address: String)?) -> Void
+    ) -> Bool {
+        lock.lock()
+        guard pushHandler == nil else { lock.unlock(); return false }
+        let pending = Array(replies[repliesHead...])
+        replies.removeAll(keepingCapacity: false)
+        repliesHead = 0
+        if closed {
+            lock.unlock()
+            queue.async {
+                for item in pending { handler(item) }
+                handler(nil)
+            }
+            return true
+        }
+        pushQueue = queue
+        pushHandler = handler
+        lock.unlock()
+        if !pending.isEmpty {
+            queue.async {
+                for item in pending { handler(item) }
+            }
+        }
+        return true
+    }
+
     func close() {
         lock.lock()
         if closed { lock.unlock(); return }
         closed = true
+        let q = pushQueue
+        let h = pushHandler
+        pushQueue = nil
+        pushHandler = nil
         lock.unlock()
         stream.cancel()
         semaphore.signal()
+        if let q, let h {
+            q.async { h(nil) }
+        }
     }
 
     private func startReading() {
@@ -373,6 +458,8 @@ final class ShadowsocksUOTTransport: UDPFlowTransport, @unchecked Sendable {
             guard let self else { return }
             if let data, !data.isEmpty {
                 var signals = 0
+                var pushed: [(payload: Data, address: String)] = []
+                var pushTarget: (DispatchQueue, @Sendable ((payload: Data, address: String)?) -> Void)?
                 self.lock.lock()
                 if self.bufferOffset == self.buffer.count {
                     self.buffer = data
@@ -383,12 +470,17 @@ final class ShadowsocksUOTTransport: UDPFlowTransport, @unchecked Sendable {
                 do {
                     while let packet = try ShadowsocksUOT.decodePacket(self.buffer, offset: &self.bufferOffset) {
                         if !self.closed {
-                            if self.replies.count - self.repliesHead >= Self.maxQueuedReplies {
-                                self.repliesHead += 1
+                            if let q = self.pushQueue, let h = self.pushHandler {
+                                pushTarget = (q, h)
+                                pushed.append(packet)
                             } else {
-                                signals += 1
+                                if self.replies.count - self.repliesHead >= Self.maxQueuedReplies {
+                                    self.repliesHead += 1
+                                } else {
+                                    signals += 1
+                                }
+                                self.replies.append(packet)
                             }
-                            self.replies.append(packet)
                         }
                     }
                     if self.repliesHead >= 64 && self.repliesHead * 2 >= self.replies.count {
@@ -408,8 +500,14 @@ final class ShadowsocksUOTTransport: UDPFlowTransport, @unchecked Sendable {
                     self.bufferOffset = 0
                 }
                 self.lock.unlock()
-                for _ in 0..<signals {
-                    self.semaphore.signal()
+                if let (q, h) = pushTarget, !pushed.isEmpty {
+                    q.async {
+                        for pkt in pushed { h(pkt) }
+                    }
+                } else {
+                    for _ in 0..<signals {
+                        self.semaphore.signal()
+                    }
                 }
             }
             if let error {
@@ -430,8 +528,15 @@ final class ShadowsocksUOTTransport: UDPFlowTransport, @unchecked Sendable {
         if closed { lock.unlock(); return }
         closed = true
         if failure == nil { failure = error }
+        let q = pushQueue
+        let h = pushHandler
+        pushQueue = nil
+        pushHandler = nil
         lock.unlock()
         stream.cancel()
         semaphore.signal()
+        if let q, let h {
+            q.async { h(nil) }
+        }
     }
 }

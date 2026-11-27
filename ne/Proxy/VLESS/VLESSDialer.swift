@@ -1396,6 +1396,15 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         return box.transport
     }
 
+    var supportsEndpointIndependentUDP: Bool {
+        guard !server.isEmpty, port > 0, encryptionError == nil, muxConfigError == nil else {
+            return false
+        }
+        guard !smuxEnabled || (smuxOption?.onlyTCP ?? false) else { return false }
+        guard flow.isEmpty || visionEnabled else { return false }
+        return xudpEnabled || visionEnabled
+    }
+
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
         guard !server.isEmpty, port > 0 else { return nil }

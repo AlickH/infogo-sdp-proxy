@@ -825,6 +825,10 @@ final class VLESSXUDPTransport: UDPFlowTransport, VLESSMuxConsumer, @unchecked S
     // 以下只在 session.queue 上访问
     private var started = false
     private var closed = false
+    private var pushQueue: DispatchQueue?
+    private var pushHandler: (@Sendable ((payload: Data, address: String)?) -> Void)?
+
+    var isEndpointIndependent: Bool { true }
 
     private var fallbackAddress: String {
         targetHost.contains(":") ? "[\(targetHost)]:\(targetPort)"
@@ -900,16 +904,51 @@ final class VLESSXUDPTransport: UDPFlowTransport, VLESSMuxConsumer, @unchecked S
         return item
     }
 
+    func startReceiving(
+        on queue: DispatchQueue,
+        handler: @escaping @Sendable ((payload: Data, address: String)?) -> Void
+    ) -> Bool {
+        lock.lock()
+        guard pushHandler == nil else { lock.unlock(); return false }
+        let pending = Array(replies[repliesHead...])
+        replies.removeAll(keepingCapacity: false)
+        repliesHead = 0
+        if closed {
+            lock.unlock()
+            queue.async {
+                for item in pending { handler(item) }
+                handler(nil)
+            }
+            return true
+        }
+        pushQueue = queue
+        pushHandler = handler
+        lock.unlock()
+        if !pending.isEmpty {
+            queue.async {
+                for item in pending { handler(item) }
+            }
+        }
+        return true
+    }
+
     func close() {
         session.queue.async {
             guard !self.closed else { return }
             self.closed = true
+            self.lock.lock()
+            let q = self.pushQueue
+            let h = self.pushHandler
+            self.pushQueue = nil
+            self.pushHandler = nil
+            self.lock.unlock()
             if self.started {
                 self.session.sendEnd(sessionID: self.sessionID)
             }
             self.session.removeConsumer(self.sessionID)
             if self.ownsSession { self.session.close() }
             self.semaphore.signal()
+            if let q, let h { q.async { h(nil) } }
         }
     }
 
@@ -917,20 +956,44 @@ final class VLESSXUDPTransport: UDPFlowTransport, VLESSMuxConsumer, @unchecked S
 
     func deliverMuxPayload(_ payload: Data, dest: String?) {
         guard !closed else { return }
+        let item = (payload, dest ?? fallbackAddress)
+        var pushTarget: (DispatchQueue, @Sendable ((payload: Data, address: String)?) -> Void)?
         lock.lock()
-        replies.append((payload, dest ?? fallbackAddress))
+        if let q = pushQueue, let h = pushHandler {
+            pushTarget = (q, h)
+        } else {
+            replies.append(item)
+        }
         lock.unlock()
-        semaphore.signal()
+        if let (q, h) = pushTarget {
+            q.async { h(item) }
+        } else {
+            semaphore.signal()
+        }
     }
 
     func deliverMuxEOF() {
         closed = true
+        lock.lock()
+        let q = pushQueue
+        let h = pushHandler
+        pushQueue = nil
+        pushHandler = nil
+        lock.unlock()
         semaphore.signal()
+        if let q, let h { q.async { h(nil) } }
     }
 
     func deliverMuxError(_ error: Error) {
         closed = true
+        lock.lock()
+        let q = pushQueue
+        let h = pushHandler
+        pushQueue = nil
+        pushHandler = nil
+        lock.unlock()
         semaphore.signal()
+        if let q, let h { q.async { h(nil) } }
     }
 }
 

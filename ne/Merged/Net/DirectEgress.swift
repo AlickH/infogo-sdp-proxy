@@ -306,56 +306,58 @@ enum DirectEgress {
     }
 }
 
-/// DIRECT 的 UDP 出口。
+/// DIRECT 的 UDP 出口（Endpoint-Independent，未 connect 的绑网卡 socket）。
 ///
-/// 与 TCP 同一个道理：先绑物理网卡，再 `connect` 到目标。`UDPFlow` 会为
-/// 每个 5-tuple 建一个实例，读循环跑在独立队列上，这里用阻塞读 + 超时。
+/// 先绑物理网卡再 bind 到本地任意端口，发送用 `sendto`、接收用 `recvfrom` 并返回对端地址，
+/// 既支持 Full Cone（Endpoint-Independent NAT），也支持通过 `DispatchSourceRead` 推送收包。
 final class DirectUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private static let recvBufCapacity = 65535
     private let fd: Int32
+    private let family: Int32
+    private let isLoopback: Bool
     private let recvBuf: UnsafeMutablePointer<UInt8>
     private let lock = NSLock()
     private var closed = false
+    private var readSource: DispatchSourceRead?
+
+    var isEndpointIndependent: Bool { true }
 
     init?(host: String, port: UInt16) {
         var addr6 = sockaddr_in6()
         let v6 = host.withCString { inet_pton(AF_INET6, $0, &addr6.sin6_addr) } == 1
         let family: Int32 = v6 ? AF_INET6 : AF_INET
+        let loopback = DirectEgress.isLoopbackTarget(host)
         let fd = socket(family, SOCK_DGRAM, 0)
         guard fd >= 0 else { return nil }
         // 回环目标走 lo0：绑物理网卡会让 sendto 回环地址失败，原因见
         // DirectEgress.isLoopbackTarget。非回环目标保持「绑定失败即拒绝」。
-        if !DirectEgress.isLoopbackTarget(host) {
+        if !loopback {
             guard PhysicalPath.bind(fd, family: family) else {
                 Diag.log("direct", "UDP 出口绑定物理网卡失败 errno=\(errno)")
                 Darwin.close(fd)
                 return nil
             }
         }
+        // bind 到本地任意端口（未 connect），支持同一本地端口向多个对端 sendto / 从任意对端 recvfrom。
         let rc: Int32
         if v6 {
-            addr6.sin6_family = sa_family_t(AF_INET6)
-            addr6.sin6_port = port.bigEndian
-            // 链路本地地址必须带 scope，否则 connect 会 EINVAL/ENETUNREACH。
-            if DirectEgress.isLinkLocal(host) {
-                addr6.sin6_scope_id = PhysicalPath.shared.index
-            }
-            rc = withUnsafePointer(to: &addr6) { p in
+            var local6 = sockaddr_in6()
+            local6.sin6_family = sa_family_t(AF_INET6)
+            local6.sin6_addr = in6addr_any
+            local6.sin6_port = 0
+            rc = withUnsafePointer(to: &local6) { p in
                 p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
                 }
             }
         } else {
-            var addr = sockaddr_in()
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = port.bigEndian
-            guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else {
-                Darwin.close(fd)
-                return nil
-            }
-            rc = withUnsafePointer(to: &addr) { p in
+            var local4 = sockaddr_in()
+            local4.sin_family = sa_family_t(AF_INET)
+            local4.sin_addr.s_addr = INADDR_ANY
+            local4.sin_port = 0
+            rc = withUnsafePointer(to: &local4) { p in
                 p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
         }
@@ -369,13 +371,13 @@ final class DirectUDPTransport: UDPFlowTransport, @unchecked Sendable {
                        socklen_t(MemoryLayout<Int32>.size))
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sockBuf,
                        socklen_t(MemoryLayout<Int32>.size))
-        // 不能把 2 秒无下行当成连接死亡：QUIC/长寿命 UDP 会空闲。
-        // 会话真正的空闲回收由 StreamProxyEngine 的 60 秒 sweep 负责；
-        // 这里的读超时只是给 recv 一个上限，避免线程永久卡死。
+        // 阻塞模式兜底超时，防止极端情况下阻塞线程永久卡死。
         var tv = timeval(tv_sec: 60, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv,
                    socklen_t(MemoryLayout<timeval>.size))
         self.fd = fd
+        self.family = family
+        self.isLoopback = loopback
         self.recvBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: Self.recvBufCapacity)
     }
 
@@ -385,29 +387,145 @@ final class DirectUDPTransport: UDPFlowTransport, @unchecked Sendable {
 
     func send(_ payload: Data, host: String, port: UInt16) -> Error? {
         guard !isClosed else { return nil }
-        let n = payload.withUnsafeBytes { buf in
-            Darwin.send(fd, buf.baseAddress, buf.count, 0)
+        let sent: Int
+        if family == AF_INET6 {
+            var addr6 = sockaddr_in6()
+            addr6.sin6_family = sa_family_t(AF_INET6)
+            addr6.sin6_port = port.bigEndian
+            guard host.withCString({ inet_pton(AF_INET6, $0, &addr6.sin6_addr) }) == 1 else {
+                return DialerError.badConfig("direct UDP 非法 IPv6 目标 \(host)")
+            }
+            if DirectEgress.isLinkLocal(host) {
+                addr6.sin6_scope_id = PhysicalPath.shared.index
+            }
+            sent = payload.withUnsafeBytes { buf in
+                withUnsafePointer(to: &addr6) { p in
+                    p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.sendto(fd, buf.baseAddress, buf.count, 0, sa,
+                                      socklen_t(MemoryLayout<sockaddr_in6>.size))
+                    }
+                }
+            }
+        } else {
+            var addr4 = sockaddr_in()
+            addr4.sin_family = sa_family_t(AF_INET)
+            addr4.sin_port = port.bigEndian
+            guard inet_pton(AF_INET, host, &addr4.sin_addr) == 1 else {
+                return DialerError.badConfig("direct UDP 非法 IPv4 目标 \(host)")
+            }
+            sent = payload.withUnsafeBytes { buf in
+                withUnsafePointer(to: &addr4) { p in
+                    p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.sendto(fd, buf.baseAddress, buf.count, 0, sa,
+                                      socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
         }
-        guard n == payload.count else {
+        guard sent == payload.count else {
             return POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         return nil
     }
 
+    private func formatAddress(_ storage: sockaddr_storage) -> String {
+        var s = storage
+        if Int32(s.ss_family) == AF_INET {
+            return withUnsafePointer(to: &s) { ptr in
+                ptr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { in4 in
+                    var a = in4.pointee.sin_addr
+                    var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                    inet_ntop(AF_INET, &a, &buf, socklen_t(INET_ADDRSTRLEN))
+                    let port = UInt16(bigEndian: in4.pointee.sin_port)
+                    return "\(String(cString: buf)):\(port)"
+                }
+            }
+        } else if Int32(s.ss_family) == AF_INET6 {
+            return withUnsafePointer(to: &s) { ptr in
+                ptr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { in6 in
+                    var a = in6.pointee.sin6_addr
+                    var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                    inet_ntop(AF_INET6, &a, &buf, socklen_t(INET6_ADDRSTRLEN))
+                    let port = UInt16(bigEndian: in6.pointee.sin6_port)
+                    return "[\(String(cString: buf))]:\(port)"
+                }
+            }
+        }
+        return ""
+    }
+
     /// 阻塞读一次；超时/失败返回 nil，`UDPFlow` 据此结束会话。
-    /// 复用 64KiB 读缓冲区（调用方在单读线程串行调用），避免每包分配并清零 64KiB 堆内存。
     func receive() -> (payload: Data, address: String)? {
-        let n = recv(fd, recvBuf, Self.recvBufCapacity, 0)
+        var from = sockaddr_storage()
+        var fromLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let n = withUnsafeMutablePointer(to: &from) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                recvfrom(fd, recvBuf, Self.recvBufCapacity, 0, sa, &fromLen)
+            }
+        }
         guard n > 0 else { return nil }
-        return (Data(bytes: recvBuf, count: n), "")
+        return (Data(bytes: recvBuf, count: n), formatAddress(from))
+    }
+
+    func startReceiving(
+        on queue: DispatchQueue,
+        handler: @escaping @Sendable ((payload: Data, address: String)?) -> Void
+    ) -> Bool {
+        lock.lock()
+        guard !closed, readSource == nil else {
+            lock.unlock()
+            return false
+        }
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        let fdValue = fd
+        source.setEventHandler { [weak self] in
+            guard let self, !self.isClosed else { return }
+            while !self.isClosed {
+                var from = sockaddr_storage()
+                var fromLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                let n = withUnsafeMutablePointer(to: &from) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        recvfrom(fdValue, self.recvBuf, Self.recvBufCapacity, MSG_DONTWAIT, sa, &fromLen)
+                    }
+                }
+                if n > 0 {
+                    let pkt = Data(bytes: self.recvBuf, count: n)
+                    let addr = self.formatAddress(from)
+                    handler((pkt, addr))
+                } else if errno == EINTR {
+                    continue
+                } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                    break
+                } else {
+                    self.close()
+                    handler(nil)
+                    break
+                }
+            }
+        }
+        source.setCancelHandler {
+            Darwin.close(fdValue)
+        }
+        readSource = source
+        lock.unlock()
+        source.resume()
+        return true
     }
 
     func close() {
         lock.lock()
         if closed { lock.unlock(); return }
         closed = true
+        let source = readSource
+        readSource = nil
         lock.unlock()
-        Darwin.close(fd)
+        if let source {
+            source.cancel()
+        } else {
+            Darwin.close(fd)
+        }
     }
 
     private var isClosed: Bool {

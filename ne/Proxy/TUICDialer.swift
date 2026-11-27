@@ -175,6 +175,8 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
 
     /// UDP：默认走 TUIC v5 的 QUIC datagram；`udp-over-stream: true` 时
     /// 在 TUIC TCP 流上开 UOT magic host，按 sing-box UOT 帧承载。
+    var supportsEndpointIndependentUDP: Bool { configError == nil && core != nil }
+
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
         guard let core else { return nil }
@@ -1087,6 +1089,10 @@ final class TUICUDPFlow: UDPFlowTransport, @unchecked Sendable {
     private var queue: [(payload: Data, address: String)] = []
     private var queueHead = 0
     private var closed = false
+    private var pushQueue: DispatchQueue?
+    private var pushHandler: (@Sendable ((payload: Data, address: String)?) -> Void)?
+
+    var isEndpointIndependent: Bool { true }
 
     init(backend: any TUICUDPBackend, assocID: UInt16) {
         self.backend = backend
@@ -1132,39 +1138,85 @@ final class TUICUDPFlow: UDPFlowTransport, @unchecked Sendable {
         return item
     }
 
+    func startReceiving(
+        on queue: DispatchQueue,
+        handler: @escaping @Sendable ((payload: Data, address: String)?) -> Void
+    ) -> Bool {
+        lock.lock()
+        guard pushHandler == nil else { lock.unlock(); return false }
+        let pending = Array(self.queue[queueHead...])
+        self.queue.removeAll(keepingCapacity: false)
+        queueHead = 0
+        if closed {
+            lock.unlock()
+            queue.async {
+                for item in pending { handler(item) }
+                handler(nil)
+            }
+            return true
+        }
+        pushQueue = queue
+        pushHandler = handler
+        lock.unlock()
+        if !pending.isEmpty {
+            queue.async {
+                for item in pending { handler(item) }
+            }
+        }
+        return true
+    }
+
     func close() {
         lock.lock()
         if closed { lock.unlock(); return }
         closed = true
+        let q = pushQueue
+        let h = pushHandler
+        pushQueue = nil
+        pushHandler = nil
         lock.broadcast()
         lock.unlock()
         let backend = self.backend
         Task { await backend?.closeUDPFlow(assocID: assocID) }
+        if let q, let h { q.async { h(nil) } }
     }
 
     func closeLocally() {
         lock.lock()
         if closed { lock.unlock(); return }
         closed = true
+        let q = pushQueue
+        let h = pushHandler
+        pushQueue = nil
+        pushHandler = nil
         lock.broadcast()
         lock.unlock()
+        if let q, let h { q.async { h(nil) } }
     }
 
     func deliver(_ payload: Data, address: String) {
+        var pushTarget: (DispatchQueue, @Sendable ((payload: Data, address: String)?) -> Void)?
         lock.lock()
         if !closed {
-            if queue.count - queueHead >= 1024 {
-                queue[queueHead] = (Data(), "")
-                queueHead += 1
-                if queueHead >= 64 && queueHead * 2 >= queue.count {
-                    queue.removeFirst(queueHead)
-                    queueHead = 0
+            if let q = pushQueue, let h = pushHandler {
+                pushTarget = (q, h)
+            } else {
+                if queue.count - queueHead >= 1024 {
+                    queue[queueHead] = (Data(), "")
+                    queueHead += 1
+                    if queueHead >= 64 && queueHead * 2 >= queue.count {
+                        queue.removeFirst(queueHead)
+                        queueHead = 0
+                    }
                 }
+                queue.append((payload, address))
+                lock.signal()
             }
-            queue.append((payload, address))
-            lock.signal()
         }
         lock.unlock()
+        if let (q, h) = pushTarget {
+            q.async { h((payload, address)) }
+        }
     }
 
     private final class ErrorBox: @unchecked Sendable {
@@ -1183,6 +1235,10 @@ final class TUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private var failure: Error?
     private var opening = false
     private var closed = false
+    private var pushQueue: DispatchQueue?
+    private var pushHandler: (@Sendable ((payload: Data, address: String)?) -> Void)?
+
+    var isEndpointIndependent: Bool { true }
 
     init(core: any TUICCoreHandle) { self.core = core }
 
@@ -1213,11 +1269,33 @@ final class TUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
     }
 
     private func setFlow(_ flow: TUICUDPFlow) {
-        lock.lock(); self.flow = flow; opening = false; lock.broadcast(); lock.unlock()
+        lock.lock()
+        self.flow = flow
+        opening = false
+        let q = pushQueue
+        let h = pushHandler
+        let isClosed = closed
+        lock.broadcast()
+        lock.unlock()
+        if isClosed {
+            flow.close()
+            if let q, let h { q.async { h(nil) } }
+        } else if let q, let h {
+            _ = flow.startReceiving(on: q, handler: h)
+        }
     }
 
     private func setFailure(_ error: Error) {
-        lock.lock(); failure = error; opening = false; lock.broadcast(); lock.unlock()
+        lock.lock()
+        failure = error
+        opening = false
+        let q = pushQueue
+        let h = pushHandler
+        pushQueue = nil
+        pushHandler = nil
+        lock.broadcast()
+        lock.unlock()
+        if let q, let h { q.async { h(nil) } }
     }
 
     func send(_ payload: Data, host: String, port: UInt16) -> Error? {
@@ -1233,13 +1311,52 @@ final class TUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
         return flow.receive()
     }
 
+    func startReceiving(
+        on queue: DispatchQueue,
+        handler: @escaping @Sendable ((payload: Data, address: String)?) -> Void
+    ) -> Bool {
+        lock.lock()
+        if closed || failure != nil {
+            lock.unlock()
+            queue.async { handler(nil) }
+            return true
+        }
+        if let flow {
+            lock.unlock()
+            return flow.startReceiving(on: queue, handler: handler)
+        }
+        guard pushHandler == nil else { lock.unlock(); return false }
+        pushQueue = queue
+        pushHandler = handler
+        let needOpen = !opening
+        if needOpen { opening = true }
+        lock.unlock()
+        if needOpen {
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    let flow = try await self.core.openUDPFlow()
+                    self.setFlow(flow)
+                } catch {
+                    self.setFailure(error)
+                }
+            }
+        }
+        return true
+    }
+
     func close() {
         lock.lock()
         closed = true
         let flow = self.flow
+        let q = pushQueue
+        let h = pushHandler
+        pushQueue = nil
+        pushHandler = nil
         lock.broadcast()
         lock.unlock()
         flow?.close()
+        if let q, let h { q.async { h(nil) } }
     }
 }
 
@@ -1362,6 +1479,10 @@ private final class TUICUOTTransport: UDPFlowTransport, @unchecked Sendable {
     private var requestSent = false
     private var closed = false
     private var reading = false
+    private var pushQueue: DispatchQueue?
+    private var pushHandler: (@Sendable ((payload: Data, address: String)?) -> Void)?
+
+    var isEndpointIndependent: Bool { true }
 
     init(stream: ProxyStream, version: Int,
          initialHost: String, initialPort: UInt16) {
@@ -1433,13 +1554,49 @@ private final class TUICUOTTransport: UDPFlowTransport, @unchecked Sendable {
         return item
     }
 
+    func startReceiving(
+        on queue: DispatchQueue,
+        handler: @escaping @Sendable ((payload: Data, address: String)?) -> Void
+    ) -> Bool {
+        lock.lock()
+        guard pushHandler == nil else { lock.unlock(); return false }
+        let pending = Array(replies[repliesHead...])
+        replies.removeAll(keepingCapacity: false)
+        repliesHead = 0
+        if closed {
+            lock.unlock()
+            queue.async {
+                for item in pending { handler(item) }
+                handler(nil)
+            }
+            return true
+        }
+        pushQueue = queue
+        pushHandler = handler
+        let needStartReading = !reading
+        if needStartReading { reading = true }
+        lock.unlock()
+        if !pending.isEmpty {
+            queue.async {
+                for item in pending { handler(item) }
+            }
+        }
+        if needStartReading { readNext() }
+        return true
+    }
+
     func close() {
         lock.lock()
         if closed { lock.unlock(); return }
         closed = true
+        let q = pushQueue
+        let h = pushHandler
+        pushQueue = nil
+        pushHandler = nil
         lock.unlock()
         stream.cancel()
         semaphore.signal()
+        if let q, let h { q.async { h(nil) } }
     }
 
     private func readNext() {
@@ -1450,6 +1607,8 @@ private final class TUICUOTTransport: UDPFlowTransport, @unchecked Sendable {
             guard let self else { return }
             if let data, !data.isEmpty {
                 var decodedCount = 0
+                var pushed: [(payload: Data, address: String)] = []
+                var pushTarget: (DispatchQueue, @Sendable ((payload: Data, address: String)?) -> Void)?
                 self.lock.lock()
                 if self.bufferOffset == self.buffer.count {
                     self.buffer = data
@@ -1458,8 +1617,13 @@ private final class TUICUOTTransport: UDPFlowTransport, @unchecked Sendable {
                     self.buffer.append(data)
                 }
                 while let packet = TUICUOT.decodePacket(self.buffer, offset: &self.bufferOffset) {
-                    self.replies.append((packet.payload, packet.address))
-                    decodedCount += 1
+                    if let q = self.pushQueue, let h = self.pushHandler {
+                        pushTarget = (q, h)
+                        pushed.append((packet.payload, packet.address))
+                    } else {
+                        self.replies.append((packet.payload, packet.address))
+                        decodedCount += 1
+                    }
                 }
                 if self.bufferOffset == self.buffer.count {
                     if !self.buffer.isEmpty {
@@ -1471,8 +1635,14 @@ private final class TUICUOTTransport: UDPFlowTransport, @unchecked Sendable {
                     self.bufferOffset = 0
                 }
                 self.lock.unlock()
-                for _ in 0..<decodedCount {
-                    self.semaphore.signal()
+                if let (q, h) = pushTarget, !pushed.isEmpty {
+                    q.async {
+                        for pkt in pushed { h(pkt) }
+                    }
+                } else {
+                    for _ in 0..<decodedCount {
+                        self.semaphore.signal()
+                    }
                 }
             }
             if error != nil || done {

@@ -454,6 +454,21 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
                                        initialHost: host, initialPort: targetPort)
     }
 
+    var supportsEndpointIndependentUDP: Bool {
+        guard !server.isEmpty, self.port > 0, !password.isEmpty else { return false }
+        if uot.enabled { return uot.error == nil }
+        guard !kcptunEnabled else { return false }
+        if case .none = pluginPlan {} else { return false }
+        if let modern {
+            if case .aesGCM = modern.cipher,
+               let psks = modern.decodePSKs(password), psks.count == 1 {
+                return true
+            }
+            return false
+        }
+        return classic != nil
+    }
+
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
         guard !server.isEmpty, self.port > 0, !password.isEmpty else { return nil }

@@ -260,6 +260,13 @@ final class PacketDispatcher {
     func setDirectEngine(_ engine: TunnelEngine?) {
         lock.lock(); defer { lock.unlock() }
         directEngine = engine
+        if let streamEngine = engine as? StreamProxyEngine {
+            let pool = fakeIPPool
+            streamEngine.setFakeIPAllocator { domain in
+                guard let fake = pool.allocate(domain: domain) else { return nil }
+                return UDPPacket.parseIPBytes(fake)
+            }
+        }
     }
 
     /// 各引擎最近一次出向时，**内核实际选择**的源地址（如 198.19.0.1）。

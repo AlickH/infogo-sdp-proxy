@@ -234,6 +234,8 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         }
     }
 
+    var supportsEndpointIndependentUDP: Bool { configError == nil }
+
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
         guard configError == nil else { return nil }
@@ -527,7 +529,18 @@ protocol Hysteria2UDPHandle: AnyObject, Sendable {
     func send(_ payload: Data, host: String, port: UInt16,
               completion: @escaping (Error?) -> Void)
     func receive() -> (payload: Data, address: String)?
+    func startReceiving(
+        on queue: DispatchQueue,
+        handler: @escaping @Sendable ((payload: Data, address: String)?) -> Void
+    ) -> Bool
     func close()
+}
+
+extension Hysteria2UDPHandle {
+    func startReceiving(
+        on queue: DispatchQueue,
+        handler: @escaping @Sendable ((payload: Data, address: String)?) -> Void
+    ) -> Bool { false }
 }
 
 /// 把 Hysteria2 流适配成 ProxyStream。
@@ -573,6 +586,8 @@ final class Hysteria2UDPTransport: UDPFlowTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var closed = false
 
+    var isEndpointIndependent: Bool { true }
+
     init(session: any Hysteria2UDPHandle) {
         self.session = session
     }
@@ -596,6 +611,13 @@ final class Hysteria2UDPTransport: UDPFlowTransport, @unchecked Sendable {
 
     func receive() -> (payload: Data, address: String)? {
         session.receive()
+    }
+
+    func startReceiving(
+        on queue: DispatchQueue,
+        handler: @escaping @Sendable ((payload: Data, address: String)?) -> Void
+    ) -> Bool {
+        session.startReceiving(on: queue, handler: handler)
     }
 
     func close() {
