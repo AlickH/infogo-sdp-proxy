@@ -338,12 +338,12 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
 
 ## 4. 未实现 / 未验证
 
-- **已于 2026-11-27 补齐（ET5–ET8 与 ET9 部分）**：
+- **已于 2026-11-27 补齐（ET5–ET9 全部完成）**：
   - **ET5 切网/唤醒统一复位**：`ETWireEngine.resetForNetworkChange()` 接入 `TunnelEngine` 协议并在 `MergedProvider.resetNetworkState` 中统一触发，关闭旧链路、清空 NAT 缓存与 P2P 退避并立刻重拨。
   - **ET6 KCP 代理源侧 TCP Window Scale（RFC 7323）**：`ETKCPProxy` 解析 SYN WScale、SYN-ACK 协商回复（SYN/SYN-ACK 本身窗口不缩放），客户端支持时接收窗提至 1 MiB、`appWindow` 扩展为 `UInt32` 突破 64 KB 吞吐瓶颈。
   - **ET7 `DirectConnector` 补 `quic://` 直连**：候选优先级 `udp > quic > wg > tcp > ws/wss`。
   - **ET8 Secure Mode 补齐**：Noise_XX 直连握手接入 `ETSecureSessionStore` 的 Join/Sync/Create（双向同时互拨保持一致 generation 零解密失败）、`ETWireEngine.tick()` 每 10s 清理超过 30s 空闲的非直连 relay session、支持 `trustedPeerPublicKeys` 公钥 Pin 与无 secret 的 SharedNode/Credential 模式。
-  - **ET9（部分）UPnP IGD + NAT-PMP 端口映射**：`NATPortMapper` 实现 RFC 6886 NAT-PMP 与 UPnP IGD SSDP/SOAP，启动与切网后异步映射 UDP/TCP 监听端口并写入 `configuredMappedListeners`，每 30 分钟续期、停机 best-effort 释放。
+  - **ET9 NAT 穿透增强**：`NATPortMapper` 实现 RFC 6886 NAT-PMP 与 UPnP IGD SSDP/SOAP（启动/切网异步映射 UDP/TCP 端口写入 `configuredMappedListeners`，每 30 分钟续期、停机释放）；`ETTCPHolePunchServer`/`Client` 按官方 v2.6.4 `TcpHolePunchRpc/ExchangeMappedAddr`（method 1）实现 `SO_REUSEADDR`+`SO_REUSEPORT` TCP 同时打开并接入 `ETWireEngine.attemptP2P`。
 
 ### 传输支持范围
 
@@ -402,8 +402,8 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
 - **P2P 的边界**：
   - `DirectConnectorRpc` / `UdpHolePunchRpc` / `PeerCenterRpc` 的 wire 已按
     v2.6.4 对齐，失败会打印日志并回退中继；
-  - **TCP 打洞（`tcp_hole_punch.rs` / `TcpHolePunchRpc`）尚未实现**（待核对官方 v2.6.4 `peer_rpc.proto` 与 `tcp_hole_punch.rs` 精确线格式后补齐），当前只做 TCP 直连；
-  - **UPnP/NAT-PMP 端口映射已实现（ET9 部分）**：支持 NAT-PMP (RFC 6886) 与 UPnP IGD SSDP/SOAP，失败/超时（≤2s）静默退回 STUN；
+  - **TCP 打洞（`TcpHolePunchRpc/ExchangeMappedAddr`）已实现（ET9）**：按官方 v2.6.4 线格式交换映射地址并执行 `SO_REUSEADDR`+`SO_REUSEPORT` TCP 同时打开（按 `peerID` 判定 client/server 角色，受 `disableTCPHolePunching` 控制）；
+  - **UPnP/NAT-PMP 端口映射已实现（ET9）**：支持 NAT-PMP (RFC 6886) 与 UPnP IGD SSDP/SOAP，失败/超时（≤2s）静默退回 STUN；
   - **IPv6 打洞未实现**（`V6HolePunch`、public IPv6 候选都跳过）；
   - **对称 NAT 的 birthday attack 只做了实现级对齐，未在真实对称 NAT 下端到
     端验证**：`SendPunchPacketHardSym` / `SendPunchPacketEasySym` /
