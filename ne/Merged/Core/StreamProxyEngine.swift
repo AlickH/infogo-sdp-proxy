@@ -587,22 +587,75 @@ final class StreamProxyEngine: TunnelEngine {
             return !Self.probeExcludedTypes.contains(DialerRegistry.shared.type(of: policy))
         }
         let nativePolicies = allPolicies.filter(wanted)
+        probeNodes(nativePolicies, completion: completion)
+    }
 
-        guard !nativePolicies.isEmpty else {
-            completion?(); return
+    func probeSingle(policy: String, completion: (() -> Void)? = nil) {
+        guard !Self.probeExcludedTypes.contains(DialerRegistry.shared.type(of: policy)) else {
+            completion?()
+            return
+        }
+        probeNodes([policy], completion: completion)
+    }
+
+    /// 回调驱动并发探测（最多 16 个 in-flight，零信号量线程阻塞），按节点名去重。
+    func probeNodes(_ policies: [String], completion: (() -> Void)? = nil) {
+        var seen = Set<String>()
+        var unique: [String] = []
+        for p in policies where !p.isEmpty {
+            if seen.insert(p).inserted { unique.append(p) }
+        }
+        guard !unique.isEmpty else {
+            completion?()
+            return
         }
 
         let (defaultTarget, defaultTimeout, targetsSnap, timeoutsSnap) = handleLock.withLock {
             (defaultProbeTarget, defaultProbeTimeout, probeTargets, probeTimeouts)
         }
-        // 所有成员并发测速，不要串行等 5 秒超时。
-        let group = DispatchGroup()
-        let limit = DispatchSemaphore(value: 16)
-        for policy in nativePolicies {
-            group.enter()
-            DispatchQueue.global(qos: .utility).async {
-                limit.wait()
-                defer { limit.signal(); group.leave() }
+
+        final class ProbeBatch: @unchecked Sendable {
+            let lock = NSLock()
+            let policies: [String]
+            let defaultTarget: (host: String, port: Int)
+            let defaultTimeout: TimeInterval
+            let targetsSnap: [String: (host: String, port: Int)]
+            let timeoutsSnap: [String: TimeInterval]
+            let completion: (() -> Void)?
+            var nextIndex = 0
+            var inFlight = 0
+            let maxInFlight = 16
+
+            init(policies: [String],
+                 defaultTarget: (host: String, port: Int),
+                 defaultTimeout: TimeInterval,
+                 targetsSnap: [String: (host: String, port: Int)],
+                 timeoutsSnap: [String: TimeInterval],
+                 completion: (() -> Void)?) {
+                self.policies = policies
+                self.defaultTarget = defaultTarget
+                self.defaultTimeout = defaultTimeout
+                self.targetsSnap = targetsSnap
+                self.timeoutsSnap = timeoutsSnap
+                self.completion = completion
+            }
+
+            func start() {
+                lock.lock()
+                while inFlight < maxInFlight && nextIndex < policies.count {
+                    let policy = policies[nextIndex]
+                    nextIndex += 1
+                    inFlight += 1
+                    lock.unlock()
+                    launch(policy)
+                    lock.lock()
+                }
+                let done = (inFlight == 0 && nextIndex >= policies.count)
+                lock.unlock()
+                if done { completion?() }
+            }
+
+            private func launch(_ policy: String) {
                 let t = targetsSnap[policy] ?? defaultTarget
                 let to = timeoutsSnap[policy] ?? defaultTimeout
                 let started = DialerRegistry.shared.probe(
@@ -611,11 +664,43 @@ final class StreamProxyEngine: TunnelEngine {
                 ) { ms in
                     LatencyStore.shared.report(engine: policy,
                                                rtt: ms.map { $0 / 1000.0 })
+                    self.onOneFinished()
                 }
-                if !started { }
+                if !started {
+                    onOneFinished()
+                }
+            }
+
+            private func onOneFinished() {
+                var nextPolicy: String?
+                var allDone = false
+                lock.lock()
+                inFlight -= 1
+                if nextIndex < policies.count {
+                    nextPolicy = policies[nextIndex]
+                    nextIndex += 1
+                    inFlight += 1
+                } else if inFlight == 0 {
+                    allDone = true
+                }
+                lock.unlock()
+                if let nextPolicy {
+                    launch(nextPolicy)
+                } else if allDone {
+                    completion?()
+                }
             }
         }
-        group.notify(queue: .global(qos: .utility)) { completion?() }
+
+        let batch = ProbeBatch(
+            policies: unique,
+            defaultTarget: defaultTarget,
+            defaultTimeout: defaultTimeout,
+            targetsSnap: targetsSnap,
+            timeoutsSnap: timeoutsSnap,
+            completion: completion
+        )
+        batch.start()
     }
 
     /// 延迟快照（策略名 → 秒），供 App 的「测速」面板读取。

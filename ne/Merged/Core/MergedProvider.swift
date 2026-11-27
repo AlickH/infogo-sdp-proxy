@@ -62,6 +62,9 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 测了也不会自动切到最快节点，没必要测；未被任何组引用的节点同理。
     /// 集合在启动时算一次，配置变更后重建。
     var autoGroupMembers: Set<String> = []
+    var autoGroupSpecs: [GroupProbeScheduler.GroupSpec] = []
+    let groupProbeScheduler = GroupProbeScheduler()
+    var lastSelections: [String: String] = [:]
     /// 共享流式代理引擎（hev/lwIP 每进程仅单实例）。
     var streamEngine: StreamProxyEngine?
     /// `refreshRuleTable` 输入指纹，未变化时跳过规则重建。
@@ -155,6 +158,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         lastEngineConfigs = [:]
         for spec in nodeSpecs { lastEngineConfigs[spec.id] = spec.config }
         autoGroupMembers = Self.collectAutoGroupMembers(profile: profile)
+        autoGroupSpecs = Self.collectAutoGroupSpecs(profile: profile)
         Diag.log("merged", "启动节点: " + nodeSpecs.map { "\($0.id)/\($0.kind)" }.joined(separator: " ") +
                  " pid=\(getpid())")
         var built = buildEngines(nodeSpecs)
@@ -279,6 +283,11 @@ final class MergedProvider: NEPacketTunnelProvider {
         }
         d.setRuleEngine(ruleEngine)
         let initialSelections = (cfg["selections"] as? [String: String]) ?? [:]
+        lastSelections = initialSelections
+        nonisolated(unsafe) weak var weakSelf = self
+        LatencyStore.shared.onReprobeRequested = { node in
+            weakSelf?.streamEngine?.probeSingle(policy: node)
+        }
         let failoverResolver = Self.makeSmartFailoverResolver(
             profile: profile, selections: initialSelections)
         streamEngine?.setSmartFailoverResolver(failoverResolver)
@@ -378,9 +387,18 @@ final class MergedProvider: NEPacketTunnelProvider {
             // 采到样本。失败不清零，所以频繁重试不会有副作用。
             self.probeTick += 1
             if self.probeTick % 10 == 0 { self.dispatcher?.probeLatencies() }
-            // 流式上游在这一层探测：它们共用一个引擎，延迟按策略名记
-            if self.probeTick % 20 == 0 {
-                self.streamEngine?.probeAll(autoGroupMembers: self.autoGroupMembers)
+            // 流式上游在这一层探测：按组级 interval / lazy 调度并跨组去重
+            let dueNodes = self.groupProbeScheduler.dueNodes(
+                groups: self.autoGroupSpecs,
+                defaultInterval: 40,
+                now: Date(),
+                hitTimestamp: { LatencyStore.shared.lastGroupHitTimestamp($0) }
+            )
+            if !dueNodes.isEmpty {
+                let filtered = dueNodes.filter {
+                    !StreamProxyEngine.probeExcludedTypes.contains(DialerRegistry.shared.type(of: $0))
+                }
+                self.streamEngine?.probeNodes(filtered)
             }
             if self.probeTick % 150 == 0,
                let smartURL = SharedStore.dataDirectory?.appendingPathComponent("smart-stats.json") {
@@ -758,6 +776,19 @@ final class MergedProvider: NEPacketTunnelProvider {
         let newRuleEngine = Self.buildRuleEngine(cfg: cfg, engines: next, stream: stream)
         d.setRuleEngine(newRuleEngine)
         let newSelections = (cfg["selections"] as? [String: String]) ?? [:]
+        let disconnectOnPolicyChange = (cfg["disconnectOnPolicyChange"] as? Bool) ?? true
+        let changedGroups = Self.changedPolicyGroups(
+            oldSelections: lastSelections, newSelections: newSelections, profile: profile)
+        lastSelections = newSelections
+        autoGroupMembers = Self.collectAutoGroupMembers(profile: profile)
+        autoGroupSpecs = Self.collectAutoGroupSpecs(profile: profile)
+        if disconnectOnPolicyChange, !changedGroups.isEmpty {
+            d.clearPinnedFlows()
+            let t1 = NativeRelay.cancelRelays(inGroups: changedGroups)
+            let t2 = ProxyStreamRelay.cancelRelays(inGroups: changedGroups)
+            let u = stream?.closeUDPFlows(inGroups: changedGroups) ?? 0
+            Diag.log("merged", "策略切换断开旧连接 groups=\(changedGroups.sorted().joined(separator: ",")) tcp=\(t1 + t2) udp=\(u)")
+        }
         let newFailover = Self.makeSmartFailoverResolver(
             profile: profile, selections: newSelections)
         stream?.setSmartFailoverResolver(newFailover)

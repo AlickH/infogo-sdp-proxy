@@ -239,24 +239,32 @@ extension MergedProvider {
                 return chosen.out
 
             case "url-test":
-                var best: (String, Outbound, Double)?
+                LatencyStore.shared.recordGroupHit(group.name)
+                var resolved: [(member: String, out: Outbound, policy: String)] = []
                 var first: (String, Outbound)?
                 for member in members {
                     guard let out = resolveMember(member, &path, ctx) else { continue }
                     if first == nil { first = (member, out) }
-                    guard let name = policyName(of: out),
-                          let rtt = LatencyStore.shared.latency(for: name) else { continue }
-                    if best == nil || rtt < best!.2 { best = (member, out, rtt) }
+                    if let name = policyName(of: out) {
+                        resolved.append((member, out, name))
+                    }
                 }
-                if let best {
-                    Diag.log("rule", "url-test「\(group.name)」→「\(best.0)」RTT \(Int(best.2 * 1000))ms")
-                    return best.1
+                let tol = group.tolerance > 0 ? group.tolerance : 50
+                let candidateNames = resolved.map(\.policy)
+                if let pickedPolicy = LatencyStore.shared.selectURLTest(
+                    group: group.name, members: candidateNames, toleranceMs: tol),
+                   let match = resolved.first(where: { $0.policy == pickedPolicy }) {
+                    if let rtt = LatencyStore.shared.latency(for: pickedPolicy) {
+                        Diag.log("rule", "url-test「\(group.name)」→「\(match.member)」RTT \(Int(rtt * 1000))ms")
+                    }
+                    return match.out
                 }
                 if let first { return first.1 }
                 Diag.log("rule", "url-test「\(group.name)」没有可用成员")
                 return nil
 
             default: // select
+                LatencyStore.shared.recordGroupHit(group.name)
                 for member in members {
                     if let out = resolveMember(member, &path, ctx) { return out }
                 }
@@ -921,6 +929,45 @@ extension MergedProvider {
         applyConfiguration(text) { result in
             Diag.log("merged", "热应用结果 \(result)")
         }
+    }
+
+    static func collectAutoGroupSpecs(profile: Profile) -> [GroupProbeScheduler.GroupSpec] {
+        profile.proxyGroups.compactMap { g in
+            let t = g.type.lowercased()
+            guard t == "url-test" || t == "fallback" || t == "smart" else { return nil }
+            let interval: TimeInterval = g.hasExplicitInterval ? TimeInterval(g.interval) : 0
+            return GroupProbeScheduler.GroupSpec(
+                name: g.name,
+                type: t,
+                members: g.proxies,
+                interval: interval,
+                lazy: g.lazy
+            )
+        }
+    }
+
+    static func changedPolicyGroups(oldSelections: [String: String],
+                                    newSelections: [String: String],
+                                    profile: Profile) -> Set<String> {
+        var changed = Set<String>()
+        for key in Set(oldSelections.keys).union(newSelections.keys) {
+            if oldSelections[key] != newSelections[key] {
+                changed.insert(key)
+            }
+        }
+        guard !changed.isEmpty else { return [] }
+        // 传递闭包：若父组直接引用了已变更的子组，父组也一起纳入断开范围。
+        var added = true
+        while added {
+            added = false
+            for g in profile.proxyGroups where !changed.contains(g.name) {
+                if g.proxies.contains(where: { changed.contains($0) }) {
+                    changed.insert(g.name)
+                    added = true
+                }
+            }
+        }
+        return changed
     }
 
 }

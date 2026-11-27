@@ -272,4 +272,21 @@ extension StreamProxyEngine {
         for flow in all { flow.close() }
         return all.count
     }
+
+    @discardableResult
+    func closeUDPFlows(inGroups groups: Set<String>) -> Int {
+        guard !groups.isEmpty else { return 0 }
+        let lower = Set(groups.map { $0.lowercased() })
+        udpLock.lock()
+        var victims: [UDPFlow] = []
+        for (k, flow) in udpFlows {
+            if let g = flow.groupName?.lowercased(), lower.contains(g) {
+                victims.append(flow)
+                udpFlows.removeValue(forKey: k)
+            }
+        }
+        udpLock.unlock()
+        for flow in victims { flow.close() }
+        return victims.count
+    }
 }

@@ -574,13 +574,21 @@ enum ProfileYAML {
             let filter = (item["filter"] as? String) ?? ""
             let exclude = (item["exclude-filter"] as? String) ?? ""
             let testURL = (item["url"] as? String) ?? (item["test-url"] as? String) ?? ""
-            let interval = (item["interval"] as? Int)
+            let explicitInterval = (item["interval"] as? Int)
                 ?? (item["interval"] as? String).flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
-                ?? 300
+            let interval = explicitInterval ?? 300
+            let hasExplicitInterval = (explicitInterval != nil)
             let explicitTimeout = (item["timeout"] as? Int)
                 ?? (item["timeout"] as? String).flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
             let timeout = explicitTimeout ?? 5
             let hasExplicitTimeout = (explicitTimeout != nil)
+            let lazy: Bool = {
+                if let b = item["lazy"] as? Bool { return b }
+                if let s = item["lazy"] as? String {
+                    return !["false", "0", "no"].contains(s.trimmingCharacters(in: .whitespaces).lowercased())
+                }
+                return true
+            }()
             let underlying = (item["underlying-proxy"] as? String) ?? ""
             let dialer = (item["dialer-proxy"] as? String) ?? ""
             let policyPriority = (item["policy-priority"] as? String) ?? ""
@@ -598,8 +606,11 @@ enum ProfileYAML {
                                              proxies: list, use: use,
                                              filter: filter, excludeFilter: exclude,
                                              testURL: testURL,
-                                             interval: interval, timeout: timeout,
+                                             interval: interval,
+                                             hasExplicitInterval: hasExplicitInterval,
+                                             timeout: timeout,
                                              hasExplicitTimeout: hasExplicitTimeout,
+                                             lazy: lazy,
                                              underlyingProxy: underlying,
                                              dialerProxy: dialer,
                                              policyPriority: policyPriority,
@@ -910,6 +921,9 @@ enum ProfileYAML {
                 out.append("    tolerance: \(g.tolerance)")
             }
             out.append("    interval: \(g.interval)")
+            if !g.lazy {
+                out.append("    lazy: false")
+            }
             if g.hasExplicitTimeout || g.timeout != 5 {
                 out.append("    timeout: \(g.timeout)")
             }

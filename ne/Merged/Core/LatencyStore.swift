@@ -16,6 +16,14 @@ import Foundation
 final class LatencyStore: @unchecked Sendable {
     static let shared = LatencyStore()
 
+    private var urlTestSelected: [String: String] = [:]
+    private var groupHits: [String: Date] = [:]
+    private var reprobeLastAt: [String: Date] = [:]
+    var onReprobeRequested: (@Sendable (String) -> Void)?
+    var reprobeDelaySeconds: TimeInterval = 5
+    var reprobeRateLimitSeconds: TimeInterval = 30
+    var reprobeFailureThreshold: Int = 2
+
     private struct Sample {
         let rtt: Double
         let atNs: UInt64
@@ -165,7 +173,7 @@ final class LatencyStore: @unchecked Sendable {
         let nowNs = DispatchTime.now().uptimeNanoseconds
         let nowTs = Date().timeIntervalSince1970
         let site = SmartGroupRanking.siteKey(for: host)
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         if isUDP {
             let prevCount: Int
             if let prev = udpFailures[engine], nowNs &- prev.atNs < prev.cooldownNs &* 2 {
@@ -222,6 +230,29 @@ final class LatencyStore: @unchecked Sendable {
             }
         }
         dirty = true
+        let reprobeCallback = onReprobeRequested
+        let threshold = reprobeFailureThreshold
+        let delay = reprobeDelaySeconds
+        let rateLimit = reprobeRateLimitSeconds
+        var shouldTriggerReprobe = false
+        if reprobeCallback != nil {
+            let count = isUDP ? (udpFailures[engine]?.consecutive ?? 0) : (failures[engine]?.consecutive ?? 0)
+            if count >= threshold {
+                let now = Date()
+                if let last = reprobeLastAt[engine], now.timeIntervalSince(last) < rateLimit {
+                    shouldTriggerReprobe = false
+                } else {
+                    reprobeLastAt[engine] = now
+                    shouldTriggerReprobe = true
+                }
+            }
+        }
+        lock.unlock()
+        if shouldTriggerReprobe, let reprobeCallback {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
+                reprobeCallback(engine)
+            }
+        }
     }
 
     /// 拨号成功时清掉失败冷却并更新真实连接延迟与成功率 EWMA。
@@ -893,5 +924,121 @@ enum SmartGroupRanking {
         let dice = roll ?? Int.random(in: 0..<20) // 1/20 = 5%
         guard dice == 0 else { return nil }
         return idle.min(by: { $0.lastActivity < $1.lastActivity })?.member
+    }
+}
+
+extension LatencyStore {
+    func recordGroupHit(_ group: String, now: Date = Date()) {
+        guard !group.isEmpty else { return }
+        lock.lock()
+        groupHits[group] = now
+        lock.unlock()
+    }
+
+    func lastGroupHitTimestamp(_ group: String) -> Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        return groupHits[group]
+    }
+
+    /// url-test 策略组选择：过滤 failing 节点，带 tolerance 容差防抖；全 failing 时退回最低 RTT。
+    func selectURLTest(group: String, members: [String], toleranceMs: Int = 50) -> String? {
+        guard !members.isEmpty else { return nil }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        defer { lock.unlock() }
+
+        func rttMs(_ m: String) -> Double? {
+            guard let sample = samples[m] else { return nil }
+            guard nowNs >= sample.atNs, (nowNs - sample.atNs) <= Self.staleIntervalNs else { return nil }
+            return sample.rtt * 1000.0
+        }
+
+        func failing(_ m: String) -> Bool {
+            guard let f = failures[m] else { return false }
+            return nowNs >= f.atNs && (nowNs - f.atNs) < f.cooldownNs
+        }
+
+        let healthy = members.filter { !failing($0) }
+        let pool = healthy.isEmpty ? members : healthy
+        let best = pool.compactMap { m -> (String, Double)? in
+            guard let ms = rttMs(m) else { return nil }
+            return (m, ms)
+        }.min { $0.1 < $1.1 }
+
+        if !healthy.isEmpty,
+           let current = urlTestSelected[group],
+           pool.contains(current),
+           let currentMs = rttMs(current) {
+            if let best, best.1 < currentMs - Double(max(0, toleranceMs)) {
+                urlTestSelected[group] = best.0
+                return best.0
+            }
+            return current
+        }
+
+        let chosen = best?.0 ?? pool.first
+        if let chosen { urlTestSelected[group] = chosen }
+        return chosen
+    }
+}
+
+/// 分组健康检查调度器：按组级 `interval` 与 `lazy`（无命中跳过）调度，跨组按节点名去重。
+final class GroupProbeScheduler: @unchecked Sendable {
+    struct GroupSpec: Sendable {
+        let name: String
+        let type: String
+        let members: [String]
+        let interval: TimeInterval
+        let lazy: Bool
+    }
+
+    private let lock = NSLock()
+    private var lastProbeAt: [String: Date] = [:]
+
+    func dueNodes(groups: [GroupSpec],
+                  defaultInterval: TimeInterval = 40,
+                  now: Date = Date(),
+                  hitTimestamp: (String) -> Date?) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        lock.lock()
+        defer { lock.unlock() }
+
+        for g in groups {
+            let t = g.type.lowercased()
+            guard t == "url-test" || t == "fallback" || t == "smart" else { continue }
+            let interval = g.interval > 0 ? g.interval : defaultInterval
+            let isDue: Bool
+            if let last = lastProbeAt[g.name] {
+                guard now.timeIntervalSince(last) >= interval else { continue }
+                if g.lazy {
+                    if let hit = hitTimestamp(g.name), now.timeIntervalSince(hit) <= interval {
+                        isDue = true
+                    } else {
+                        isDue = false
+                    }
+                } else {
+                    isDue = true
+                }
+            } else {
+                // 冷启动首轮探测
+                isDue = true
+            }
+            guard isDue else { continue }
+            lastProbeAt[g.name] = now
+            for m in g.members where !m.isEmpty {
+                if seen.insert(m).inserted {
+                    result.append(m)
+                }
+            }
+        }
+        return result
+    }
+
+    func reset() {
+        lock.lock()
+        lastProbeAt.removeAll()
+        lock.unlock()
     }
 }

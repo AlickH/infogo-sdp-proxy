@@ -1158,6 +1158,13 @@ final class PacketDispatcher: @unchecked Sendable {
         }
     }
 
+    func clearPinnedFlows() {
+        pinnedLock.lock()
+        pinnedFlows.removeAll()
+        pinnedFlows4.removeAll()
+        pinnedLock.unlock()
+    }
+
     func pinnedOutbound(_ key: RuleHitStore.ConnKey, now: Date = Date()) -> Outbound? {
         pinnedLock.lock(); defer { pinnedLock.unlock() }
         guard let flow = pinnedFlows[key] else { return nil }

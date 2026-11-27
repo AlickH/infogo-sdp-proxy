@@ -957,8 +957,10 @@ struct Profile: Equatable {
         /// mihomo 分组测速参数：url / interval / timeout。
         var testURL: String = ""
         var interval: Int = 300
+        var hasExplicitInterval: Bool = false
         var timeout: Int = 5
         var hasExplicitTimeout: Bool = false
+        var lazy: Bool = true
         /// Surge 式组级 underlying-proxy：组内每个成员都通过这个前置代理。
         var underlyingProxy: String = ""
         /// mihomo 式组级 dialer-proxy：组内每个成员都通过这个前置代理。
