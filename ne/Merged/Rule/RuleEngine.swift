@@ -237,6 +237,182 @@ extension RematchTarget {
     }
 }
 
+// MARK: - 规则集紧凑域名集合
+
+/// 一组同策略域名规则的紧凑存储（`RULE-SET` / `DOMAIN-SET` 展开结果）。
+///
+/// 逐条建 `RoutingRule` 时，每条要一份结构体、`source` 与 `match` 两个
+/// String，还要进域名哈希索引：十万条的 direct 列表实测约 48 MB。这里把
+/// 域名拼进一块 bytes、用偏移表定位，匹配只做字节比较，同样十万条约 4 MB。
+///
+/// 规则集里所有条目共享同一条规则行的策略，段内谁先命中不影响结果，
+/// 因此可以合并成一个匹配条件；与前后规则的先后顺序保持不变。
+final class DomainRuleSet: @unchecked Sendable {
+    private let exact: DomainHashTable
+    private let suffix: DomainHashTable
+    /// 条目总数（精确 + 后缀）。
+    let count: Int
+    /// 内容指纹。`RULE-SET` 原文不变、但缓存文件刷新时，
+    /// `RuleEngine.signature()` 必须跟着变，否则不会重建规则表。
+    let fingerprint: UInt64
+
+    fileprivate init(exact: DomainHashTable, suffix: DomainHashTable, fingerprint: UInt64) {
+        self.exact = exact
+        self.suffix = suffix
+        self.count = exact.count + suffix.count
+        self.fingerprint = fingerprint
+    }
+
+    /// `host` 已由调用方归一成小写、无尾点（见 `MatchContext.domain`）。
+    func contains(_ host: String) -> Bool {
+        guard count > 0 else { return false }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(host.utf8.count)
+        bytes.append(contentsOf: host.utf8)
+        if exact.contains(bytes[...]) { return true }
+        if suffix.contains(bytes[...]) { return true }
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x2E, i + 1 < bytes.count,
+               suffix.contains(bytes[(i + 1)...]) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+}
+
+/// 开放寻址哈希表：槽位存条目下标（-1 空），条目是 `bytes` 里的一段。
+private struct DomainHashTable {
+    let bytes: [UInt8]
+    let starts: [UInt32]
+    let slots: [Int32]
+    let mask: Int
+    let count: Int
+
+    init(bytes: [UInt8], starts: [UInt32]) {
+        let n = max(starts.count - 1, 0)
+        var capacity = 16
+        while capacity < n * 2 { capacity <<= 1 }
+        let mask = capacity - 1
+        var slots = [Int32](repeating: -1, count: capacity)
+        for i in 0..<n {
+            let start = Int(starts[i])
+            let end = Int(starts[i + 1])
+            var slot = Int(Self.hash(bytes, start: start, end: end) & UInt64(mask))
+            while slots[slot] >= 0 { slot = (slot + 1) & mask }
+            slots[slot] = Int32(i)
+        }
+        self.bytes = bytes
+        self.starts = starts
+        self.slots = slots
+        self.mask = mask
+        self.count = n
+    }
+
+    func contains(_ domain: ArraySlice<UInt8>) -> Bool {
+        guard count > 0 else { return false }
+        var slot = Int(Self.hash(domain) & UInt64(mask))
+        while true {
+            let index = Int(slots[slot])
+            if index < 0 { return false }
+            let start = Int(starts[index])
+            let end = Int(starts[index + 1])
+            if end - start == domain.count, Self.equals(bytes, start: start, domain) {
+                return true
+            }
+            slot = (slot + 1) & mask
+        }
+    }
+
+    @inline(__always)
+    private static func hash(_ domain: ArraySlice<UInt8>) -> UInt64 {
+        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        for b in domain { h = (h ^ UInt64(b)) &* 0x0000_0100_0000_01b3 }
+        return h
+    }
+
+    @inline(__always)
+    private static func hash(_ bytes: [UInt8], start: Int, end: Int) -> UInt64 {
+        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        var i = start
+        while i < end {
+            h = (h ^ UInt64(bytes[i])) &* 0x0000_0100_0000_01b3
+            i += 1
+        }
+        return h
+    }
+
+    @inline(__always)
+    private static func equals(_ bytes: [UInt8], start: Int,
+                               _ domain: ArraySlice<UInt8>) -> Bool {
+        var i = start
+        for b in domain {
+            if bytes[i] != b { return false }
+            i += 1
+        }
+        return true
+    }
+}
+
+/// `DomainRuleSet` 的构建器：只往两大块 bytes 里追加，避免每行留一个 String。
+struct DomainRuleSetBuilder {
+    private var exactBytes: [UInt8] = []
+    private var exactStarts: [UInt32] = [0]
+    private var suffixBytes: [UInt8] = []
+    private var suffixStarts: [UInt32] = [0]
+
+    /// 按规则集条目预估容量，避免追加时反复扩容：扩容产生的中间缓冲
+    /// 即使释放，脏页仍会留在 footprint 里。
+    mutating func reserve(exactCount: Int, exactBytes: Int,
+                          suffixCount: Int, suffixBytes: Int) {
+        exactStarts.reserveCapacity(exactCount + 1)
+        self.exactBytes.reserveCapacity(exactBytes)
+        suffixStarts.reserveCapacity(suffixCount + 1)
+        self.suffixBytes.reserveCapacity(suffixBytes)
+    }
+
+    mutating func add(_ value: String) {
+        Self.append(value, stripLeadingDot: false, to: &exactBytes, starts: &exactStarts)
+    }
+
+    mutating func addSuffix(_ value: String) {
+        Self.append(value, stripLeadingDot: true, to: &suffixBytes, starts: &suffixStarts)
+    }
+
+    var count: Int { exactStarts.count - 1 + suffixStarts.count - 1 }
+
+    func build() -> DomainRuleSet? {
+        guard exactStarts.count > 1 || suffixStarts.count > 1 else { return nil }
+        var fingerprint: UInt64 = 0xcbf2_9ce4_8422_2325
+        for b in exactBytes { fingerprint = (fingerprint ^ UInt64(b)) &* 0x0000_0100_0000_01b3 }
+        fingerprint = (fingerprint ^ 0xFF) &* 0x0000_0100_0000_01b3
+        for b in suffixBytes { fingerprint = (fingerprint ^ UInt64(b)) &* 0x0000_0100_0000_01b3 }
+        return DomainRuleSet(exact: DomainHashTable(bytes: exactBytes, starts: exactStarts),
+                             suffix: DomainHashTable(bytes: suffixBytes, starts: suffixStarts),
+                             fingerprint: fingerprint)
+    }
+
+    private static func append(_ value: String, stripLeadingDot: Bool,
+                               to bytes: inout [UInt8], starts: inout [UInt32]) {
+        let startCount = bytes.count
+        var first = true
+        // 域名字符集是 ASCII / punycode；逐字节转小写，避免每行再造一个 String。
+        for b in value.utf8 {
+            if stripLeadingDot, first, b == 0x2E {
+                first = false
+                continue
+            }
+            first = false
+            bytes.append(b >= 0x41 && b <= 0x5A ? b &+ 32 : b)
+        }
+        if bytes.count > startCount { starts.append(UInt32(bytes.count)) }
+    }
+}
+
+// MARK: - 规则
+
 /// 一条分流规则。
 ///
 /// 与 `RouteTable`（纯前缀树）的区别：RouteTable 只能按目的 IP 匹配，
@@ -261,6 +437,8 @@ struct RoutingRule {
         case domain(String)
         /// 域名后缀匹配（`google.com` 命中 `www.google.com`，也命中它自己）
         case domainSuffix(String)
+        /// `RULE-SET` / `DOMAIN-SET` 展开出的同策略域名集合（紧凑存储，见 `DomainRuleSet`）
+        case domainSet(DomainRuleSet)
         /// 域名包含该子串（`goog` 命中 `www.google.com`）
         case domainKeyword(String)
         /// IP 属于该国家（如 "CN"）
@@ -404,6 +582,9 @@ extension RoutingRule.Match {
             // 后缀匹配必须落在标签边界上：`evilgoogle.com` 不该命中
             // `google.com`。所以要求完全相等，或前面紧邻一个点。
             return Self.domainHasSuffix(host, suffix: suffix)
+        case .domainSet(let set):
+            guard let host = ctx.domain else { return false }
+            return set.contains(host)
         case .domainKeyword(let keyword):
             guard let host = ctx.domain else { return false }
             // 关键字是**故意**不做边界约束的：它的用途就是模糊匹配
@@ -859,21 +1040,52 @@ final class RuleEngine {
         // 规则内容变化（改了配置、订阅刷新）才需要重建。
         var parts: [String] = []
         parts.reserveCapacity(mainList.rules.count + 1)
-        for r in mainList.rules { parts.append(r.source) }
-        if let f = finalRule { parts.append("FINAL:" + f.source) }
+        for r in mainList.rules { parts.append(Self.signaturePart(r)) }
+        if let f = finalRule { parts.append("FINAL:" + Self.signaturePart(f)) }
         // 子规则表与 rematch 出站同样影响匹配结果，必须进签名：否则改了
         // sub-rules / target 之后规则表不会重建，热更新看起来「没生效」。
         for name in subRuleTables.keys.sorted() {
             guard let list = subRuleTables[name] else { continue }
             parts.append("SUB[\(name)]")
-            for r in list.rules { parts.append(r.source) }
-            if let f = list.finalRule { parts.append("FINAL:" + f.source) }
+            for r in list.rules { parts.append(Self.signaturePart(r)) }
+            if let f = list.finalRule { parts.append("FINAL:" + Self.signaturePart(f)) }
         }
         for key in rematchTargets.keys.sorted() {
             guard let t = rematchTargets[key] else { continue }
             parts.append("REMATCH:\(key)=\(t.rematchName ?? "-")/\(t.subRule ?? "-")")
         }
         return parts.joined(separator: "|")
+    }
+
+    /// 规则集条目按 `DOMAIN,` / `DOMAIN-SUFFIX,` 前缀预统计容量。
+    /// 只做前缀判断，不解析、不建字符串。
+    private static func reserveDomainSet(_ builder: inout DomainRuleSetBuilder,
+                                        entries: [String]) {
+        var exactCount = 0, exactBytes = 0
+        var suffixCount = 0, suffixBytes = 0
+        let suffixPrefix = "DOMAIN-SUFFIX,"
+        let domainPrefix = "DOMAIN,"
+        for entry in entries {
+            if entry.hasPrefix(suffixPrefix) {
+                suffixCount += 1
+                suffixBytes += entry.utf8.count - suffixPrefix.utf8.count
+            } else if entry.hasPrefix(domainPrefix) {
+                exactCount += 1
+                exactBytes += entry.utf8.count - domainPrefix.utf8.count
+            }
+        }
+        builder.reserve(exactCount: exactCount, exactBytes: exactBytes,
+                        suffixCount: suffixCount, suffixBytes: suffixBytes)
+    }
+
+    /// 规则集在签名里要带内容指纹：`RULE-SET` 原文不变、缓存文件刷新时，
+    /// 签名必须跟着变，否则规则表不会重建。
+    private static func signaturePart(_ rule: RoutingRule) -> String {
+        if case .domainSet(let set) = rule.match {
+            // 源码行带上 URL 与策略；内容指纹覆盖「原文不变、缓存刷新」。
+            return "\(rule.source)#SET:\(set.count):\(set.fingerprint)"
+        }
+        return rule.source
     }
 
     // MARK: - 从配置档案构建
@@ -961,7 +1173,8 @@ final class RuleEngine {
                 continue
             }
 
-            // 规则集：把外部列表展开成普通规则，策略取引用处写的那一个（支持 RULE-SET 与 Surge DOMAIN-SET）
+            // 规则集：域名条目合并成一个紧凑集合，不再逐条建 RoutingRule
+            // （十万行的列表逐条展开实测约 48MB，见 DomainRuleSet）。
             if r.kind == .ruleSet || r.kind == .domainSet {
                 let p = providers[r.value]
                 let defaultBehavior = (r.kind == .domainSet) ? "domain" : "classical"
@@ -971,17 +1184,41 @@ final class RuleEngine {
                     Diag.log("rule", "规则集「\(r.value)」为空或加载失败: \(line)")
                     continue
                 }
+                var builder = DomainRuleSetBuilder()
+                Self.reserveDomainSet(&builder, entries: entries)
                 var expanded = 0
+                var extras = 0
+                let setSource = "\(r.kind.rawValue),\(r.value),\(r.policy)"
                 for entry in entries {
                     guard let sub = ProfileRule.parse(entry + "," + r.policy) else { continue }
-                    if let rule = makeRule(sub, outbound: outbound, rematch: rematch,
-                                           policy: r.policy,
-                                           source: "\(entry),\(r.policy)") {
-                        rules.append(rule)
-                        expanded += 1
+                    expanded += 1
+                    switch sub.kind {
+                    case .domain:
+                        builder.add(sub.value)
+                    case .domainSuffix:
+                        builder.addSuffix(sub.value)
+                    default:
+                        // 规则集里混入非域名类型（IP-CIDR 等）：仍然逐条建规则。
+                        if let rule = makeRule(sub, outbound: outbound, rematch: rematch,
+                                               policy: r.policy,
+                                               source: "\(sub.kind.rawValue),\(sub.value),\(r.policy)") {
+                            rules.append(rule)
+                            extras += 1
+                        }
                     }
                 }
-                Diag.log("rule", "规则集「\(r.value)」展开 \(expanded) 条 → \(r.policy)")
+                if let set = builder.build() {
+                    if let rematch {
+                        rules.append(RoutingRule(match: .domainSet(set), outbound: .direct,
+                                                 source: setSource, rematch: rematch))
+                    } else if let outbound {
+                        rules.append(RoutingRule(match: .domainSet(set), outbound: outbound,
+                                                 source: setSource, policy: r.policy))
+                    }
+                }
+                Diag.log("rule", "规则集「\(r.value)」展开 \(expanded) 条 → \(r.policy)"
+                         + (builder.count > 0 ? "（域名 \(builder.count) 条紧凑存储）" : "")
+                         + (extras > 0 ? "（其它 \(extras) 条单独建规则）" : ""))
                 continue
             }
 

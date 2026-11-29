@@ -37,7 +37,7 @@
 | 远程通路不可中断 | 用户经**官方 Tailscale App** 远程；配置里 `IP-CIDR,100.64.0.0/10` 会劫持它 |
 | SDP 隧道保持关闭 | **历史约束（当时）**：用户要求「不启动通道，让 Surge 接管」。此定位已废弃——当前 App 是自包含完整客户端，分流由自己完成，不再依赖 Surge |
 | 新增文件要同步工程 | `SDP.xcodeproj` 是 gitignore 的生成物，**不入库也无备份**。`project.yml` 是唯一可重建的描述，但它曾与真实工程脱节（模块化重构后漏了一批文件），2026-11 已按 Xcode 的 PIFCache 校正。**改工程后必须立即验证两个 target 都能编译**，见 `ARCHITECTURE.md` |
-| NE 内存预算 | macOS 空载 47–51MB（WG 满载 soak 75→111MB）；iOS packet tunnel 上限约 50MiB，当前体积/峰值不能直接移植（15MiB 是 app proxy / DNS proxy 的限制，不适用） |
+| NE 内存预算 | 2026-11-30 实测 macOS 空载 **42MB**（footprint，启动峰值 45MB）；11 万条 RULE-SET 改紧凑存储后规则部分 48MB→约 4MB，GeoLite2 两份库改文件映射。WG 满载 soak 需重测；iOS packet tunnel 上限约 50MiB，当前体积/峰值不能直接移植（15MiB 是 app proxy / DNS proxy 的限制，不适用） |
 
 ---
 

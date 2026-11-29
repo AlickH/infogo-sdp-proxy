@@ -51,8 +51,14 @@ final class DialerRegistry: @unchecked Sendable {
 /// RuleEngine 里只被 RULE-SET / GEOIP 类型用到；本自检不覆盖这两类，
 /// 用空实现补齐（不存在于本探针编译清单里的生产文件）。
 enum RuleSetLoader {
-    static func cached(source: String, behavior: String) -> [String] { [] }
-    static func load(source: String, behavior: String) -> [String] { [] }
+    /// 规则集自检用：source → 条目列表（本探针不读磁盘/网络）。
+    nonisolated(unsafe) static var entries: [String: [String]] = [:]
+    static func cached(source: String, behavior: String) -> [String] {
+        entries[source] ?? []
+    }
+    static func load(source: String, behavior: String) -> [String] {
+        entries[source] ?? []
+    }
 }
 
 final class GeoIPStore: @unchecked Sendable {
@@ -612,6 +618,80 @@ struct RematchSelfTestMain {
         } else { check("非法 IN-TYPE 规则表构建", false) }
     }
 
+    // MARK: 规则集（紧凑域名集合）
+
+    static func testRuleSet() {
+        print("== 规则集：紧凑域名集合 ==")
+        RuleSetLoader.entries = [
+            "first": [
+                "DOMAIN,exact.example",
+                "DOMAIN-SUFFIX,suffix.example",
+                "IP-CIDR,10.99.0.0/16",
+            ],
+            "second": [
+                "DOMAIN-SUFFIX,other.example",
+            ],
+        ]
+        let yamlLines = [
+            "rules:",
+            "  - RULE-SET,first,DIRECT",
+            "  - RULE-SET,second,REJECT",
+            "  - MATCH,DIRECT",
+        ]
+        guard let engine = buildEngine(parseProfile(yamlLines)) else {
+            check("规则集/规则表构建", false, "nil")
+            RuleSetLoader.entries = [:]
+            return
+        }
+        func source(_ domain: String) -> String? {
+            engine.matchedRule(for: matchContext(domain: domain, port: 443))?.source
+        }
+        check("规则集/DOMAIN 命中", source("exact.example") == "RULE-SET,first,DIRECT",
+              source("exact.example") ?? "nil")
+        check("规则集/DOMAIN 不命中子域", source("a.exact.example") == nil,
+              source("a.exact.example") ?? "nil")
+        check("规则集/DOMAIN-SUFFIX 命中自身", source("suffix.example") == "RULE-SET,first,DIRECT",
+              source("suffix.example") ?? "nil")
+        check("规则集/DOMAIN-SUFFIX 命中子域", source("a.b.suffix.example") == "RULE-SET,first,DIRECT",
+              source("a.b.suffix.example") ?? "nil")
+        check("规则集/DOMAIN-SUFFIX 不命中伪后缀", source("evilsuffix.example") == nil,
+              source("evilsuffix.example") ?? "nil")
+        check("规则集/第二个规则集命中", source("x.other.example") == "RULE-SET,second,REJECT",
+              source("x.other.example") ?? "nil")
+        let ip = IPPrefix.parseIP("10.99.1.2") ?? 0
+        let ipCtx = MatchContext(destination: ip, port: 443, domain: nil,
+                                 ipProtocol: 6, realIP: ip)
+        check("规则集/混入 IP-CIDR 仍生效",
+              engine.matchedRule(for: ipCtx)?.source == "IP-CIDR,10.99.0.0/16,DIRECT",
+              engine.matchedRule(for: ipCtx)?.source ?? "nil")
+
+        // 规则集原文不变、缓存内容刷新时，签名必须变，否则规则表不会重建。
+        let before = engine.signature()
+        let policyChanged = [
+            "rules:",
+            "  - RULE-SET,first,REJECT",
+            "  - RULE-SET,second,REJECT",
+            "  - MATCH,DIRECT",
+        ]
+        if let e = buildEngine(parseProfile(policyChanged)) {
+            check("规则集/策略变化改变签名", e.signature() != before)
+        } else {
+            check("规则集/策略变化改变签名", false, "nil")
+        }
+        RuleSetLoader.entries["first"] = [
+            "DOMAIN,exact.example",
+            "DOMAIN-SUFFIX,fresh.example",
+        ]
+        if let rebuilt = buildEngine(parseProfile(yamlLines)) {
+            check("规则集/内容刷新改变签名", rebuilt.signature() != before)
+            check("规则集/刷新后新条目命中",
+                  rebuilt.matchedRule(for: matchContext(domain: "a.fresh.example", port: 443)) != nil)
+        } else {
+            check("规则集/内容刷新改变签名", false, "nil")
+        }
+        RuleSetLoader.entries = [:]
+    }
+
     static func testLogicalRules() {
         print("== 逻辑规则 AND / OR / NOT ==")
 
@@ -1085,6 +1165,7 @@ struct RematchSelfTestMain {
 
         testLogicalRules()
         testExtendedMatchRules()
+        testRuleSet()
         testGeoSite()
 
         // ── 0. 配置解析：sub-rules / rematch 节点字段 / 序列化往返 ─────────

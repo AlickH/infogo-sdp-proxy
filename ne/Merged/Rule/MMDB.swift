@@ -23,7 +23,7 @@ import Foundation
 /// 只实现用到的东西：不写、不支持 cache container / 大整数 / float 数组。
 /// 遇到不认识的类型返回 nil 而不是崩掉——数据库升级不该让 App 挂。
 final class MMDBReader: @unchecked Sendable {
-    private let bytes: [UInt8]
+    private let bytes: Data
     private let nodeCount: Int
     private let recordSize: Int
     private let searchTreeSize: Int
@@ -38,7 +38,7 @@ final class MMDBReader: @unchecked Sendable {
     // MARK: - 打开
 
     init?(data: Data) {
-        self.bytes = [UInt8](data)
+        self.bytes = data
         // 元数据标记在文件末尾：从后往前找，避免把数据段里偶然的同样字节
         // 序列当成标记。
         let marker: [UInt8] = [0xAB, 0xCD, 0xEF, 0x4D, 0x61, 0x78, 0x4D,
@@ -75,7 +75,12 @@ final class MMDBReader: @unchecked Sendable {
     }
 
     static func open(path: String) -> MMDBReader? {
-        guard let data = FileManager.default.contents(atPath: path) else { return nil }
+        // 用文件映射而不是读进堆：十万级规则已占大头，GeoLite2-ASN + Country
+        // 两份库再整份复制进来就是 12MB 脏页。映射后页是文件页，可回收。
+        let url = URL(fileURLWithPath: path)
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
+            return nil
+        }
         return MMDBReader(data: data)
     }
 
@@ -94,7 +99,8 @@ final class MMDBReader: @unchecked Sendable {
         let key = UInt32(bigEndian: ipv4)
         let count = nodeCount
         var node = ipv4StartNode
-        bytes.withUnsafeBufferPointer { buf in
+        bytes.withUnsafeBytes { rawBuf in
+            let buf = rawBuf.bindMemory(to: UInt8.self)
             guard let basePtr = buf.baseAddress else { node = count; return }
             switch recordSize {
             case 24:
@@ -147,7 +153,8 @@ final class MMDBReader: @unchecked Sendable {
     /// 定向解码 `country.iso_code`，跳过 continent / 多语言 names 等无关子树，避免整棵 map 堆分配。
     func countryCode(ipv4: UInt32) -> String? {
         guard let offset = lookupDataOffset(ipv4: ipv4) else { return nil }
-        return bytes.withUnsafeBufferPointer { buf in
+        return bytes.withUnsafeBytes { rawBuf in
+            let buf = rawBuf.bindMemory(to: UInt8.self)
             guard let countryOff = Self.findMapValueOffset(
                 buf: buf, mapOffset: offset, keyUTF8: Self.keyCountry,
                 dataSectionStart: dataSectionStart),
@@ -164,7 +171,8 @@ final class MMDBReader: @unchecked Sendable {
     /// 国家名（英文）。用于界面展示。
     func countryName(ipv4: UInt32) -> String? {
         guard let offset = lookupDataOffset(ipv4: ipv4) else { return nil }
-        return bytes.withUnsafeBufferPointer { buf in
+        return bytes.withUnsafeBytes { rawBuf in
+            let buf = rawBuf.bindMemory(to: UInt8.self)
             guard let countryOff = Self.findMapValueOffset(
                 buf: buf, mapOffset: offset, keyUTF8: Self.keyCountry,
                 dataSectionStart: dataSectionStart),
@@ -184,7 +192,8 @@ final class MMDBReader: @unchecked Sendable {
     /// ASN 与所属组织（GeoLite2-ASN 用这个路径）。
     func autonomousSystem(ipv4: UInt32) -> (number: UInt64, org: String?)? {
         guard let offset = lookupDataOffset(ipv4: ipv4) else { return nil }
-        return bytes.withUnsafeBufferPointer { buf in
+        return bytes.withUnsafeBytes { rawBuf in
+            let buf = rawBuf.bindMemory(to: UInt8.self)
             guard let (pairCount, firstPairOff) = Self.openMap(
                 buf: buf, offset: offset, dataSectionStart: dataSectionStart) else { return nil }
             var p = firstPairOff
@@ -455,7 +464,7 @@ final class MMDBReader: @unchecked Sendable {
 
     /// 一个节点的记录值：小于 node_count 是下一个节点，等于 node_count 表示
     /// 没有数据，大于则是数据段指针。
-    private static func record(in bytes: [UInt8], node: Int, right: Bool,
+    private static func record(in bytes: Data, node: Int, right: Bool,
                                recordSize: Int) -> Int {
         guard node >= 0 else { return 0 }
         let base = node * (recordSize / 4)
@@ -495,7 +504,7 @@ final class MMDBReader: @unchecked Sendable {
     /// 解一个值，返回 (值, 下一个位置的字节偏移)。
     ///
     /// `dataSectionStart` 只用于数据段内部的指针（存的是相对数据段起点的偏移）。
-    private static func decodeValue(bytes: [UInt8], offset: Int,
+    private static func decodeValue(bytes: Data, offset: Int,
                                     dataSectionStart: Int) -> (Any?, Int) {
         guard offset < bytes.count else { return (nil, offset) }
         let ctrl = bytes[offset]

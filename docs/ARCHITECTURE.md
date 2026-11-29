@@ -178,6 +178,17 @@ ne-config.json 让 NE 读。主 App 一退出链路就断：企业新增的内�
 重建规则表。走热替换而不是重建隧道——订阅换节点 / 规则集加域名都不需要
 重建会话。
 
+### 规则集在内存里是一块紧凑存储
+
+`RULE-SET` / `DOMAIN-SET` 不再逐条展开成 `RoutingRule`：同一条规则行的域名
+条目合并成一个 `DomainRuleSet`（UTF-8 字节块 + 偏移表 + 开放寻址哈希），
+规则表里只占一条规则。Loyalsoldier `direct.txt` 的 110,250 条从约 48MB
+（24MB 结构体数组 + 17MB String + 6MB 哈希索引）降到约 4MB。规则集里混入
+的非域名条目（IP-CIDR / DOMAIN-KEYWORD 等）仍逐条建规则。
+
+`signature()` 对规则集同时计入「RULE-SET 行（含 URL 与策略）」和内容指纹：
+缓存文件刷新而配置行不变时也会触发规则表重建。
+
 ### 至此 NE 完全自持
 
 | 常驻职责 | 位置 |
