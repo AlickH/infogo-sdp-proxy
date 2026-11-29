@@ -21,6 +21,240 @@ struct RuleSet: Equatable {
     static let cacheTTL: TimeInterval = 6 * 3600
 }
 
+// MARK: - 预处理索引
+
+/// 规则集预处理后的索引：域名排序后存进一块字节，按字节二分查找；
+/// 非域名规则（IP-CIDR / DOMAIN-KEYWORD / ...）原样留在 `extras`。
+///
+/// 规则集在下载/刷新时构建成索引并落到 `<缓存文件>.idx`（见
+/// `RuleSetLoader.cachedIndex`）。扩展启动时直接读索引，不再解析原文，
+/// 也不常驻十几万个域名 String；匹配是零字符串分配的字节比较。
+final class RuleSetIndex: @unchecked Sendable {
+    enum Kind: UInt8 {
+        case domain = 0
+        case domainSuffix = 1
+    }
+
+    static let magic: [UInt8] = Array("FLRIDX".utf8)
+    static let version: UInt8 = 1
+    /// magic(6) + version(1) + reserved(1) + mtime(8) + size(8) +
+    /// fingerprint(8) + count(4) + extrasLen(4) + blobLen(4) + reserved(4)
+    private static let headerSize = 48
+
+    let count: Int
+    let fingerprint: UInt64
+    /// 不能进域名索引的规则行（不含策略），如 `IP-CIDR,10.0.0.0/8`。
+    let extras: [String]
+
+    private let bytes: [UInt8]
+    private let offsetsStart: Int
+    private let lengthsStart: Int
+    private let extrasStart: Int
+    private let blobStart: Int
+
+    private init?(bytes: [UInt8], mtime: Double, size: UInt64) {
+        guard bytes.count >= Self.headerSize,
+              Array(bytes[0..<6]) == Self.magic,
+              bytes[6] == Self.version,
+              Double(bitPattern: Self.readU64(bytes, 8)) == mtime,
+              Self.readU64(bytes, 16) == size else { return nil }
+        let count = Int(Self.readU32(bytes, 32))
+        let extrasLength = Int(Self.readU32(bytes, 36))
+        let blobLength = Int(Self.readU32(bytes, 40))
+        let kindsStart = Self.headerSize
+        let offsetsStart = kindsStart + count
+        let lengthsStart = offsetsStart + count * 4
+        let extrasStart = lengthsStart + count * 2
+        let blobStart = extrasStart + extrasLength
+        guard blobStart >= extrasStart, blobStart + blobLength <= bytes.count else { return nil }
+
+        self.bytes = bytes
+        self.count = count
+        self.fingerprint = Self.readU64(bytes, 24)
+        self.offsetsStart = offsetsStart
+        self.lengthsStart = lengthsStart
+        self.extrasStart = extrasStart
+        self.blobStart = blobStart
+        if extrasLength == 0 {
+            self.extras = []
+        } else {
+            let text = String(decoding: bytes[extrasStart..<(extrasStart + extrasLength)],
+                              as: UTF8.self)
+            self.extras = text.split(separator: "\n", omittingEmptySubsequences: true)
+                .map(String.init)
+        }
+    }
+
+    convenience init?(data: Data, mtime: Double, size: UInt64) {
+        self.init(bytes: [UInt8](data), mtime: mtime, size: size)
+    }
+
+    var serialized: [UInt8] { bytes }
+
+    /// 从规则行构建索引。`mtime`/`size` 是规则集缓存文件的，用来判断索引是否过期。
+    static func build(fromLines lines: [String], mtime: Double, size: UInt64) -> RuleSetIndex? {
+        var entries: [(kind: UInt8, domain: [UInt8])] = []
+        entries.reserveCapacity(lines.count)
+        var extras: [String] = []
+        for raw in lines {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            guard let rule = ProfileRule.parse(line + ",DIRECT") else { continue }
+            switch rule.kind {
+            case .domain:
+                let value = Array(rule.value.lowercased().utf8)
+                if !value.isEmpty { entries.append((Kind.domain.rawValue, value)) }
+            case .domainSuffix:
+                var value = Array(rule.value.lowercased().utf8)
+                if value.first == 0x2E { value.removeFirst() }
+                if !value.isEmpty { entries.append((Kind.domainSuffix.rawValue, value)) }
+            default:
+                extras.append(line)
+            }
+        }
+        entries.sort { lhs, rhs in
+            let order = compareBytes(lhs.domain, rhs.domain)
+            return order != 0 ? order < 0 : lhs.kind < rhs.kind
+        }
+        var unique: [(kind: UInt8, domain: [UInt8])] = []
+        unique.reserveCapacity(entries.count)
+        for entry in entries {
+            if let last = unique.last, last.kind == entry.kind,
+               compareBytes(last.domain, entry.domain) == 0 { continue }
+            unique.append(entry)
+        }
+
+        let extraBytes = Array(extras.joined(separator: "\n").utf8)
+        let blobLength = unique.reduce(0) { $0 + $1.domain.count }
+        let total = Self.headerSize + unique.count * 7 + extraBytes.count + blobLength
+        var bytes = [UInt8](repeating: 0, count: total)
+        let kindsStart = Self.headerSize
+        let offsetsStart = kindsStart + unique.count
+        let lengthsStart = offsetsStart + unique.count * 4
+        let extrasStart = lengthsStart + unique.count * 2
+        let blobStart = extrasStart + extraBytes.count
+
+        for (i, b) in Self.magic.enumerated() { bytes[i] = b }
+        bytes[6] = Self.version
+        Self.storeU64(&bytes, 8, mtime.bitPattern)
+        Self.storeU64(&bytes, 16, size)
+        Self.storeU32(&bytes, 32, UInt32(unique.count))
+        Self.storeU32(&bytes, 36, UInt32(extraBytes.count))
+        Self.storeU32(&bytes, 40, UInt32(blobLength))
+
+        var offset = 0
+        var blobCursor = blobStart
+        for (i, entry) in unique.enumerated() {
+            bytes[kindsStart + i] = entry.kind
+            Self.storeU32(&bytes, offsetsStart + i * 4, UInt32(offset))
+            Self.storeU16(&bytes, lengthsStart + i * 2, UInt16(entry.domain.count))
+            for b in entry.domain {
+                bytes[blobCursor] = b
+                blobCursor += 1
+            }
+            offset += entry.domain.count
+        }
+        for (i, b) in extraBytes.enumerated() { bytes[extrasStart + i] = b }
+
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for i in 0..<blobLength { hash = (hash ^ UInt64(bytes[blobStart + i])) &* 0x0000_0100_0000_01b3 }
+        for b in extraBytes { hash = (hash ^ UInt64(b)) &* 0x0000_0100_0000_01b3 }
+        Self.storeU64(&bytes, 24, hash)
+        return RuleSetIndex(bytes: bytes, mtime: mtime, size: size)
+    }
+
+    /// `host` 已由调用方归一成小写、无尾点（见 `MatchContext.domain`）。
+    func contains(_ host: String) -> Bool {
+        guard count > 0 else { return false }
+        let target = Array(host.utf8)
+        if search(target[...], kind: Kind.domain.rawValue) { return true }
+        if search(target[...], kind: Kind.domainSuffix.rawValue) { return true }
+        var i = 0
+        while i < target.count {
+            if target[i] == 0x2E, i + 1 < target.count,
+               search(target[(i + 1)...], kind: Kind.domainSuffix.rawValue) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    /// 二分找到 domain 的下界，再在相同域名的连续段里找指定类型。
+    private func search(_ domain: ArraySlice<UInt8>, kind: UInt8) -> Bool {
+        var low = 0
+        var high = count
+        while low < high {
+            let mid = (low + high) / 2
+            if compare(entry: mid, with: domain) < 0 { low = mid + 1 } else { high = mid }
+        }
+        var i = low
+        while i < count, compare(entry: i, with: domain) == 0 {
+            if bytes[Self.headerSize + i] == kind { return true }
+            i += 1
+        }
+        return false
+    }
+
+    private func compare(entry index: Int, with domain: ArraySlice<UInt8>) -> Int {
+        let start = Int(Self.readU32(bytes, offsetsStart + index * 4))
+        let length = Int(Self.readU16(bytes, lengthsStart + index * 2))
+        let shared = min(length, domain.count)
+        var k = 0
+        var di = domain.startIndex
+        while k < shared {
+            let a = bytes[blobStart + start + k]
+            let b = domain[di]
+            if a != b { return a < b ? -1 : 1 }
+            k += 1
+            di += 1
+        }
+        if length == domain.count { return 0 }
+        return length < domain.count ? -1 : 1
+    }
+
+    private static func compareBytes(_ lhs: [UInt8], _ rhs: [UInt8]) -> Int {
+        let shared = min(lhs.count, rhs.count)
+        var i = 0
+        while i < shared {
+            if lhs[i] != rhs[i] { return lhs[i] < rhs[i] ? -1 : 1 }
+            i += 1
+        }
+        if lhs.count == rhs.count { return 0 }
+        return lhs.count < rhs.count ? -1 : 1
+    }
+
+    @inline(__always) private static func readU16(_ b: [UInt8], _ o: Int) -> UInt16 {
+        UInt16(b[o]) | UInt16(b[o + 1]) << 8
+    }
+
+    @inline(__always) private static func readU32(_ b: [UInt8], _ o: Int) -> UInt32 {
+        UInt32(b[o]) | UInt32(b[o + 1]) << 8 | UInt32(b[o + 2]) << 16 | UInt32(b[o + 3]) << 24
+    }
+
+    @inline(__always) private static func readU64(_ b: [UInt8], _ o: Int) -> UInt64 {
+        var v: UInt64 = 0
+        for i in 0..<8 { v |= UInt64(b[o + i]) << (8 * i) }
+        return v
+    }
+
+    @inline(__always) private static func storeU16(_ b: inout [UInt8], _ o: Int, _ v: UInt16) {
+        b[o] = UInt8(truncatingIfNeeded: v)
+        b[o + 1] = UInt8(truncatingIfNeeded: v >> 8)
+    }
+
+    @inline(__always) private static func storeU32(_ b: inout [UInt8], _ o: Int, _ v: UInt32) {
+        b[o] = UInt8(truncatingIfNeeded: v)
+        b[o + 1] = UInt8(truncatingIfNeeded: v >> 8)
+        b[o + 2] = UInt8(truncatingIfNeeded: v >> 16)
+        b[o + 3] = UInt8(truncatingIfNeeded: v >> 24)
+    }
+
+    @inline(__always) private static func storeU64(_ b: inout [UInt8], _ o: Int, _ v: UInt64) {
+        for i in 0..<8 { b[o + i] = UInt8(truncatingIfNeeded: v >> (8 * i)) }
+    }
+}
+
 /// 规则集的解析与缓存。
 enum RuleSetLoader {
 
@@ -112,6 +346,51 @@ enum RuleSetLoader {
         return Date().timeIntervalSince(modified) >= RuleSet.cacheTTL
     }
 
+    /// 预处理索引的落盘路径（与规则集缓存文件一一对应）。
+    static func indexFile(for source: String) -> URL? {
+        guard let file = cacheFile(for: source) else { return nil }
+        return URL(fileURLWithPath: file.path + ".idx")
+    }
+
+    /// 读预处理索引；缺失或与缓存文件不匹配时用原文重建并落盘。
+    ///
+    /// 扩展启动时走这里，不再解析规则集原文、也不常驻域名 String。
+    static func cachedIndex(source: String, behavior: String = "classical") -> RuleSetIndex? {
+        if source.trimmingCharacters(in: .whitespaces).uppercased() == "LAN" {
+            return builtinIndex
+        }
+        guard let file = cacheFile(for: source),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+              let modified = attrs[.modificationDate] as? Date,
+              let size = attrs[.size] as? NSNumber else { return nil }
+        let mtime = modified.timeIntervalSince1970
+        let length = size.uint64Value
+        if let indexFile = indexFile(for: source),
+           let data = try? Data(contentsOf: indexFile),
+           let index = RuleSetIndex(data: data, mtime: mtime, size: length) {
+            return index
+        }
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return nil }
+        return writeIndex(from: parse(text, behavior: behavior), source: source,
+                          mtime: mtime, size: length)
+    }
+
+    /// 把索引写到 `<cache>.idx`；写盘失败不影响本次使用。
+    @discardableResult
+    private static func writeIndex(from entries: [String], source: String,
+                                   mtime: Double, size: UInt64) -> RuleSetIndex? {
+        guard let index = RuleSetIndex.build(fromLines: entries, mtime: mtime, size: size) else {
+            return nil
+        }
+        if let file = indexFile(for: source) {
+            try? Data(index.serialized).write(to: file, options: .atomic)
+        }
+        return index
+    }
+
+    private static let builtinIndex: RuleSetIndex? = RuleSetIndex.build(
+        fromLines: builtinLANRules, mtime: 0, size: 0)
+
     static func load(source: String, behavior: String = "classical") -> [String] {
         if source.trimmingCharacters(in: .whitespaces).uppercased() == "LAN" {
             return builtinLANRules
@@ -135,6 +414,15 @@ enum RuleSetLoader {
                 }
                 try? text.write(to: file, atomically: true, encoding: .utf8)
                 SharedStore.writeCacheMeta(for: file, source: source, text: text)
+                let entries = parse(text, behavior: behavior)
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+                   let modified = attrs[.modificationDate] as? Date,
+                   let size = attrs[.size] as? NSNumber {
+                    writeIndex(from: entries, source: source,
+                               mtime: modified.timeIntervalSince1970,
+                               size: size.uint64Value)
+                }
+                return entries
             }
             return parse(text, behavior: behavior)
         }

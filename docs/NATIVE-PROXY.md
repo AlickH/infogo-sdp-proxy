@@ -209,14 +209,15 @@
 
 ### 4.7 NE 内存预算
 
-实测扩展空载 **42MB footprint**、启动峰值 45MB（2026-11-30，110,250 条
-direct.txt 规则集 + 85 个节点；改动前同配置为 81MB / 峰值 151MB）。
+实测扩展空载 **30MB footprint**、带流量 39MB、启动峰值 39MB（2026-11-30，
+110,250 条 direct.txt + 85 个节点；规则集优化前同配置为 81MB / 峰值 151MB）。
 WireGuard 满载 soak 的旧数据 75–111MB 需重测（见 `WG-PERF-CHECKLIST.md`）。
 框架 234MB 但只有被触及的代码页计入。
 
-内存构成：Go 运行时（tsbridge）约 20MB（`Untagged`）；规则集约 4MB（紧凑
-域名集）+ 解析缓存；GeoLite2 ASN/Country 走文件映射（`mappedIfSafe`），
-只有被查询的页驻留。
+内存构成：Go 运行时（tsbridge）约 20MB（`Untagged`）；规则集约 2MB（落盘索引，
+见下）；GeoLite2 ASN/Country 走文件映射，只驻留被查询的页。规则集在下载/刷新
+时由 `RuleSetLoader` 预处理成 `<缓存文件>.txt.idx`（排序域名 + 偏移 + 非域名行），
+扩展启动时只读索引，不再解析原文、也不保留域名 String。
 
 iOS 的 packet tunnel provider 上限约 50MiB（15MiB 是 app proxy / DNS proxy 的限制，
 不适用于 packet tunnel）。当前空载已贴近 50MiB、满载更高，直接移植会被 jetsam

@@ -178,16 +178,19 @@ ne-config.json 让 NE 读。主 App 一退出链路就断：企业新增的内�
 重建规则表。走热替换而不是重建隧道——订阅换节点 / 规则集加域名都不需要
 重建会话。
 
-### 规则集在内存里是一块紧凑存储
+### 规则集在下载时预处理成落盘索引
 
-`RULE-SET` / `DOMAIN-SET` 不再逐条展开成 `RoutingRule`：同一条规则行的域名
-条目合并成一个 `DomainRuleSet`（UTF-8 字节块 + 偏移表 + 开放寻址哈希），
-规则表里只占一条规则。Loyalsoldier `direct.txt` 的 110,250 条从约 48MB
-（24MB 结构体数组 + 17MB String + 6MB 哈希索引）降到约 4MB。规则集里混入
-的非域名条目（IP-CIDR / DOMAIN-KEYWORD 等）仍逐条建规则。
+`RULE-SET` / `DOMAIN-SET` 不在扩展里解析原文：
 
-`signature()` 对规则集同时计入「RULE-SET 行（含 URL 与策略）」和内容指纹：
-缓存文件刷新而配置行不变时也会触发规则表重建。
+- App 或 NE 下载/刷新规则集时，`RuleSetLoader` 把它预处理成 `<缓存文件>.txt.idx`：
+  域名（`DOMAIN` / `DOMAIN-SUFFIX`）排序后存进一块字节 + 偏移表，非域名行
+  （`IP-CIDR` / `DOMAIN-KEYWORD` / ...）原样作为 extras；
+- 扩展启动时 `RuleSetLoader.cachedIndex` 只读这个索引（mtime/size 与缓存文件
+  对不上才重建），`RuleEngine` 里一条规则集只占一条规则，匹配按字节二分查找；
+- 索引带内容指纹（`RuleSetIndex.fingerprint`），`signature()` 同时计入规则行与
+  指纹：缓存刷新但 `RULE-SET` 行不变时也会重建规则表；
+- Loyalsoldier `direct.txt` 的 110,250 条：索引文件 2.0MB，扩展内常驻约 2MB；
+  逐条展开时的 24MB 结构体数组 + 17MB String + 6MB 哈希索引全部消失。
 
 ### 至此 NE 完全自持
 

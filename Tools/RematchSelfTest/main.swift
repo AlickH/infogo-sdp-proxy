@@ -48,17 +48,11 @@ final class DialerRegistry: @unchecked Sendable {
     func dialer(for policy: String) -> StubDialer? { nil }
 }
 
-/// RuleEngine 里只被 RULE-SET / GEOIP 类型用到；本自检不覆盖这两类，
-/// 用空实现补齐（不存在于本探针编译清单里的生产文件）。
-enum RuleSetLoader {
-    /// 规则集自检用：source → 条目列表（本探针不读磁盘/网络）。
-    nonisolated(unsafe) static var entries: [String: [String]] = [:]
-    static func cached(source: String, behavior: String) -> [String] {
-        entries[source] ?? []
-    }
-    static func load(source: String, behavior: String) -> [String] {
-        entries[source] ?? []
-    }
+/// `Shared/RuleSet.swift` 只用到 SharedStore 的容器路径和缓存元数据写盘；
+/// 自检用临时目录替换，真实规则集/索引读写逻辑照常编译进来。
+enum SharedStore {
+    nonisolated(unsafe) static var dataDirectory: URL?
+    static func writeCacheMeta(for file: URL, source: String, text: String) {}
 }
 
 final class GeoIPStore: @unchecked Sendable {
@@ -621,17 +615,13 @@ struct RematchSelfTestMain {
     // MARK: 规则集（紧凑域名集合）
 
     static func testRuleSet() {
-        print("== 规则集：紧凑域名集合 ==")
-        RuleSetLoader.entries = [
-            "first": [
-                "DOMAIN,exact.example",
-                "DOMAIN-SUFFIX,suffix.example",
-                "IP-CIDR,10.99.0.0/16",
-            ],
-            "second": [
-                "DOMAIN-SUFFIX,other.example",
-            ],
-        ]
+        print("== 规则集：预处理索引 ==")
+        writeRuleSet("first", [
+            "DOMAIN,exact.example",
+            "DOMAIN-SUFFIX,suffix.example",
+            "IP-CIDR,10.99.0.0/16",
+        ])
+        writeRuleSet("second", ["DOMAIN-SUFFIX,other.example"])
         let yamlLines = [
             "rules:",
             "  - RULE-SET,first,DIRECT",
@@ -640,7 +630,6 @@ struct RematchSelfTestMain {
         ]
         guard let engine = buildEngine(parseProfile(yamlLines)) else {
             check("规则集/规则表构建", false, "nil")
-            RuleSetLoader.entries = [:]
             return
         }
         func source(_ domain: String) -> String? {
@@ -664,6 +653,11 @@ struct RematchSelfTestMain {
         check("规则集/混入 IP-CIDR 仍生效",
               engine.matchedRule(for: ipCtx)?.source == "IP-CIDR,10.99.0.0/16,DIRECT",
               engine.matchedRule(for: ipCtx)?.source ?? "nil")
+        if let file = RuleSetLoader.indexFile(for: "first") {
+            check("规则集/索引已落盘", FileManager.default.fileExists(atPath: file.path))
+        } else {
+            check("规则集/索引已落盘", false, "无路径")
+        }
 
         // 规则集原文不变、缓存内容刷新时，签名必须变，否则规则表不会重建。
         let before = engine.signature()
@@ -678,18 +672,42 @@ struct RematchSelfTestMain {
         } else {
             check("规则集/策略变化改变签名", false, "nil")
         }
-        RuleSetLoader.entries["first"] = [
+
+        // 下载/刷新路径：load() 之后索引必须已经落盘，扩展只读它。
+        if let dir = SharedStore.dataDirectory {
+            let local = dir.appendingPathComponent("local-ruleset.txt")
+            try? "DOMAIN,local.example\n".write(to: local, atomically: true, encoding: .utf8)
+            _ = RuleSetLoader.load(source: local.path, behavior: "classical")
+            let idx = RuleSetLoader.indexFile(for: local.path)
+            check("规则集/加载后索引落盘",
+                  idx.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
+        } else {
+            check("规则集/加载后索引落盘", false, "无临时目录")
+        }
+
+        writeRuleSet("first", [
             "DOMAIN,exact.example",
             "DOMAIN-SUFFIX,fresh.example",
-        ]
+        ], touch: Date().addingTimeInterval(60))
         if let rebuilt = buildEngine(parseProfile(yamlLines)) {
             check("规则集/内容刷新改变签名", rebuilt.signature() != before)
             check("规则集/刷新后新条目命中",
                   rebuilt.matchedRule(for: matchContext(domain: "a.fresh.example", port: 443)) != nil)
+            check("规则集/刷新后旧条目不再命中",
+                  rebuilt.matchedRule(for: matchContext(domain: "a.b.suffix.example", port: 443)) == nil)
         } else {
             check("规则集/内容刷新改变签名", false, "nil")
         }
-        RuleSetLoader.entries = [:]
+    }
+
+    static func writeRuleSet(_ source: String, _ lines: [String], touch: Date? = nil) {
+        guard let file = RuleSetLoader.cacheFile(for: source) else { return }
+        try? lines.joined(separator: "\n").appending("\n")
+            .write(to: file, atomically: true, encoding: .utf8)
+        if let touch {
+            try? FileManager.default.setAttributes([.modificationDate: touch],
+                                                   ofItemAtPath: file.path)
+        }
     }
 
     static func testLogicalRules() {
@@ -1160,6 +1178,12 @@ struct RematchSelfTestMain {
             print("用法：rematch-selftest <tcp-echo-port> <udp-echo-port>")
             exit(2)
         }
+        let tempData = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flame-ruleset-selftest-\(getpid())", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempData, withIntermediateDirectories: true)
+        SharedStore.dataDirectory = tempData
+        defer { try? FileManager.default.removeItem(at: tempData) }
+
         Diag.sink = { tag, message in capture.append(tag, message) }
         print("== rematch 自检（TCP echo 127.0.0.1:\(tcpPort) / UDP echo 127.0.0.1:\(udpPort)）")
 
