@@ -140,6 +140,10 @@ final class SSHProxyStream: ProxyStream, @unchecked Sendable {
         self.queue = queue
     }
 
+    deinit {
+        client.cancel()
+    }
+
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
         client.send(data) { [queue] error in
             queue.async { completion(error) }

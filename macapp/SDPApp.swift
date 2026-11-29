@@ -140,9 +140,14 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     @Published var vpnOn = MergedVPN.shared.on
     /// VPN 总开关的「按需连接」（全局，非按功能配置）
     @Published var vpnOnDemand = MergedVPN.shared.onDemand
+    /// 出站路由模式：规则 / 全局 / 直连
+    @Published var routingMode: RoutingMode = MergedVPN.shared.routingMode
+    /// 全局模式指定出口（空字符串表示自动）
+    @Published var globalProxy: String = MergedVPN.shared.globalProxy
     /// 直连网段（CIDR）：命中这些网段的流量不进隧道，直接走物理网卡
     @Published var directRoutes: [String] = MergedTunnel.shared.directRoutes
     @Published var vpnStatus = MergedVPN.shared.statusText
+    @Published var vpnConnectedDate: Date? = MergedVPN.shared.connectedDate
 
     private var cancellables = Set<AnyCancellable>()
 
@@ -502,6 +507,51 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         return list
     }
 
+    func setRoutingMode(_ mode: RoutingMode) {
+        MergedVPN.shared.setRoutingMode(mode)
+        syncVPNState()
+    }
+
+    func setGlobalProxy(_ target: String) {
+        MergedVPN.shared.setGlobalProxy(target)
+        syncVPNState()
+    }
+
+    /// 全局模式可选出口：先策略组、再代理节点（去重保序）。
+    var globalProxyChoices: [String] {
+        let p = ProfileStore.shared.effectiveProfile()
+        var seen = Set<String>()
+        var out: [String] = []
+        for name in p.proxyGroups.map(\.name) + p.proxies.map(\.name) {
+            if seen.insert(name).inserted { out.append(name) }
+        }
+        return out
+    }
+
+    /// 全局模式设为「自动」时实际解析出的出口（与 NE 侧 globalProxyTarget 同口径）。
+    var defaultGlobalProxyTarget: String? {
+        let p = ProfileStore.shared.effectiveProfile()
+        return p.proxyGroups.first {
+            let n = $0.name.lowercased()
+            return n == "global" || n == "proxy"
+        }?.name ?? p.proxyGroups.first?.name ?? p.proxies.first?.name
+    }
+
+    /// 全局模式当前生效出口。
+    var effectiveGlobalProxyTarget: String? {
+        let explicit = globalProxy.trimmingCharacters(in: .whitespaces)
+        if !explicit.isEmpty {
+            let p = ProfileStore.shared.effectiveProfile()
+            if let g = p.proxyGroups.first(where: { $0.name.caseInsensitiveCompare(explicit) == .orderedSame }) {
+                return g.name
+            }
+            if let node = p.proxies.first(where: { $0.name.caseInsensitiveCompare(explicit) == .orderedSame }) {
+                return node.name
+            }
+        }
+        return defaultGlobalProxyTarget
+    }
+
     /// 设置策略组的手动选择
     func setGroupSelection(_ group: String, _ member: String) {
         MergedTunnel.shared.setSelection(group: group, member: member)
@@ -573,6 +623,9 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         if vpnOn != vpn.on { vpnOn = vpn.on }
         if vpnOnDemand != vpn.onDemand { vpnOnDemand = vpn.onDemand }
         if vpnStatus != vpn.statusText { vpnStatus = vpn.statusText }
+        if vpnConnectedDate != vpn.connectedDate { vpnConnectedDate = vpn.connectedDate }
+        if routingMode != vpn.routingMode { routingMode = vpn.routingMode }
+        if globalProxy != vpn.globalProxy { globalProxy = vpn.globalProxy }
     }
 
     /// 某类型在配置档案里的节点名（日志标签用）。
@@ -629,7 +682,7 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 
     func openTSLogin() { ts.openLoginPage() }
     func logoutTS() { ts.logout() }
-    func loginTS() { ts.login() }
+    func loginTS(config: TSConfig? = nil) { ts.login(configOverride: config) }
     func reloginTS() { ts.relogin() }
     func relocateTS() { ts.relocateToApplications() }
     func activateTSExtension() { ts.configureAndStart() }

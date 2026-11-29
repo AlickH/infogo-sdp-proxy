@@ -56,9 +56,13 @@ extension PacketDispatcher {
             var batchEngines: [TunnelEngine] = []
             var batchPackets: [[Data]] = []
             var batchIndex: [ObjectIdentifier: Int] = [:]
+            var batchL3Up: UInt64 = 0
             func deliverTo(_ engine: TunnelEngine, _ packet: Data,
                            domain: String?, policy: String?,
                            rule: String?, realIP: String?) {
+                if !engine.terminatesFlows {
+                    batchL3Up &+= UInt64(packet.count)
+                }
                 guard engine.supportsBatchedDeliver else {
                     engine.deliver(packet, domain: domain, policy: policy,
                                    rule: rule, realIP: realIP)
@@ -439,6 +443,23 @@ extension PacketDispatcher {
                         deliverTo(engine, outgoing, domain: domain, policy: policyName,
                                   rule: matchedRuleSource, realIP: realIPString)
                     }
+                    // 三层隧道没有连接对象，请求记录在这里按 TCP 四元组补。
+                    // 流式引擎（terminatesFlows）的 hev 桥自己写，不能重复记。
+                    if !engine.terminatesFlows, hdr.proto == 6,
+                       let sp = hdr.srcPort, let dp = hdr.dstPort {
+                        let key = FlowKey(engine: ObjectIdentifier(engine), proto: hdr.proto,
+                                          localPort: sp, remoteIP: outgoingDst, remotePort: dp)
+                        tunnelRequests.noteOutbound(
+                            key, bytes: outgoing.count, end: hdr.isConnectionEnd,
+                            now: DispatchTime.now().uptimeNanoseconds,
+                            meta: .init(host: domain ?? IPPrefix.string(outgoingDst),
+                                        port: dp,
+                                        rule: matchedRuleSource,
+                                        group: RuleEngine.groupName(fromRule: matchedRuleSource),
+                                        policy: engine.name,
+                                        localAddress: "\(IPPrefix.string(hdr.src)):\(sp)",
+                                        remoteAddress: "\(IPPrefix.string(outgoingDst)):\(dp)"))
+                    }
                 }
             }
             if !pendingKernelSources.isEmpty {
@@ -463,6 +484,11 @@ extension PacketDispatcher {
             }
             for idx in batchEngines.indices where !batchPackets[idx].isEmpty {
                 batchEngines[idx].deliverBatch(batchPackets[idx])
+            }
+            if batchL3Up > 0 {
+                self.l3TrafficLock.lock()
+                self.l3BytesUp &+= batchL3Up
+                self.l3TrafficLock.unlock()
             }
             self.lock.lock()
             if seq > self.inboundSeq { self.inboundSeq = seq }
@@ -656,5 +682,131 @@ private extension NSLock {
     func withLock<T>(_ body: () -> T) -> T {
         lock(); defer { unlock() }
         return body()
+    }
+}
+
+/// 三层隧道（WG / TS / OpenVPN 等透传型引擎）的连接级请求记录。
+///
+/// `RequestLog` 的写入点原先只在流式引擎的 hev 桥里。三层引擎只搬裸 IP 包，
+/// 没有连接对象，于是「最近请求」里永远看不到这些流量。这里在分类器里按
+/// IPv4 TCP 四元组补上：首包建记录，每包累加字节，FIN/RST 收尾。
+///
+/// 只记 TCP：UDP/ICMP 没有连接结束信号，记成已完成会误导，记成进行中又
+/// 永远不会结束。字节数是 IP 包长（含协议头），量级足够判断有没有在传数据。
+final class TunnelRequestLog: @unchecked Sendable {
+    typealias Key = PacketDispatcher.FlowKey
+
+    struct Meta {
+        let host: String
+        let port: UInt16
+        let rule: String?
+        let group: String?
+        let policy: String?
+        let localAddress: String?
+        let remoteAddress: String?
+    }
+
+    private struct Flow {
+        let id: UUID
+        var bytesIn: UInt64
+        var bytesOut: UInt64
+        var packets: UInt64
+        var lastSeenNs: UInt64
+        var ended: Bool
+    }
+
+    /// 没有 FIN/RST 的异常断连靠空闲超时收尾。与 RuleHitStore 一致。
+    private static let idleTimeoutNs: UInt64 = 300_000_000_000
+    /// 结束后保留一小段时间，避免「两端各发一个 FIN」时后到的包又新建一条记录。
+    private static let endedGraceNs: UInt64 = 2_000_000_000
+    private static let maxFlows = 4096
+    /// 长连接每 N 个包才刷一次流量，热路径上少抢 RequestLog 的锁。
+    private static let trafficUpdateEvery: UInt64 = 32
+
+    private var flows: [Key: Flow] = [:]
+    private let lock = NSLock()
+
+    func noteOutbound(_ key: Key, bytes: Int, end: Bool, now: UInt64,
+                      meta: @autoclosure () -> Meta) {
+        lock.lock()
+        if var flow = flows[key] {
+            if !flow.ended {
+                flow.bytesOut &+= UInt64(bytes)
+                flow.packets &+= 1
+                flow.lastSeenNs = now
+                if end {
+                    finishLocked(&flow)
+                } else if flow.packets % Self.trafficUpdateEvery == 0 {
+                    RequestLog.shared.updateTraffic(flow.id, bytesIn: flow.bytesIn,
+                                                    bytesOut: flow.bytesOut)
+                }
+                flows[key] = flow
+            }
+            lock.unlock()
+            return
+        }
+        let m = meta()
+        let id = RequestLog.shared.begin(host: m.host, port: m.port, rule: m.rule,
+                                         group: m.group, policy: m.policy, kind: "tunnel",
+                                         localAddress: m.localAddress,
+                                         remoteAddress: m.remoteAddress)
+        var flow = Flow(id: id, bytesIn: 0, bytesOut: UInt64(bytes), packets: 1,
+                        lastSeenNs: now, ended: false)
+        if end { finishLocked(&flow) }
+        flows[key] = flow
+        if flows.count > Self.maxFlows { evictLocked() }
+        lock.unlock()
+    }
+
+    func noteInbound(_ key: Key, bytes: Int, end: Bool, now: UInt64) {
+        lock.lock()
+        guard var flow = flows[key], !flow.ended else {
+            lock.unlock()
+            return
+        }
+        flow.bytesIn &+= UInt64(bytes)
+        flow.packets &+= 1
+        flow.lastSeenNs = now
+        if end {
+            finishLocked(&flow)
+        } else if flow.packets % Self.trafficUpdateEvery == 0 {
+            RequestLog.shared.updateTraffic(flow.id, bytesIn: flow.bytesIn,
+                                            bytesOut: flow.bytesOut)
+        }
+        flows[key] = flow
+        lock.unlock()
+    }
+
+    /// 由周期任务调用：结束空闲连接并移除已结束记录。
+    func sweep(now: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        lock.lock()
+        var stale: [Key] = []
+        for (key, flow) in flows {
+            let age = now &- flow.lastSeenNs
+            if flow.ended ? age > Self.endedGraceNs : age > Self.idleTimeoutNs {
+                stale.append(key)
+            }
+        }
+        for key in stale {
+            if var flow = flows[key], !flow.ended { finishLocked(&flow) }
+            flows.removeValue(forKey: key)
+        }
+        lock.unlock()
+    }
+
+    private func finishLocked(_ flow: inout Flow) {
+        flow.ended = true
+        RequestLog.shared.finish(flow.id, bytesIn: flow.bytesIn,
+                                 bytesOut: flow.bytesOut, error: nil)
+    }
+
+    /// 表满时淘汰最旧的；正常流量规模下不会触发。
+    private func evictLocked() {
+        let overflow = flows.count - Self.maxFlows
+        guard overflow > 0 else { return }
+        for (key, _) in flows.sorted(by: { $0.value.lastSeenNs < $1.value.lastSeenNs }).prefix(overflow) {
+            if var flow = flows[key], !flow.ended { finishLocked(&flow) }
+            flows.removeValue(forKey: key)
+        }
     }
 }

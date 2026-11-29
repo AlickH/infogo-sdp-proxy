@@ -155,6 +155,11 @@ final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
     private func performConnect(base: ProxyStream, host: String, port targetPort: UInt16,
                                 completion: @escaping @Sendable
                                 (Result<ProxyStream, Error>) -> Void) {
+        guard Self.isValidTargetHost(host) else {
+            base.cancel()
+            completion(.failure(DialerError.badConfig("HTTP CONNECT 目标主机名非法")))
+            return
+        }
         let authority = Self.authority(host: host, port: targetPort)
         let request = Self.connectRequest(authority: authority,
                                           username: username, password: password,
@@ -216,6 +221,7 @@ final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
             (key: "Proxy-Connection", value: "Keep-Alive"),
         ]
         for header in headers {
+            guard isValidHeaderField(key: header.key, value: header.value) else { continue }
             if let i = ordered.firstIndex(where: {
                 $0.key.caseInsensitiveCompare(header.key) == .orderedSame
             }) {
@@ -243,9 +249,22 @@ final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
         return Data(request.utf8)
     }
 
+    static func isValidTargetHost(_ host: String) -> Bool {
+        !host.isEmpty && !host.utf8.contains(where: { $0 < 0x21 || $0 == 0x7f })
+    }
+
+    static func isValidHeaderField(key: String, value: String) -> Bool {
+        !key.isEmpty
+            && !key.utf8.contains(where: { $0 <= 0x20 || $0 == 0x7f || $0 == 0x3a })
+            && !value.utf8.contains(where: { $0 == 0x0d || $0 == 0x0a || $0 == 0x00 })
+    }
+
     /// IPv6 目标必须加方括号，否则 authority 解析会错。
     static func authority(host: String, port: UInt16) -> String {
-        host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+        let clean = (host.hasPrefix("[") && host.hasSuffix("]"))
+            ? String(host.dropFirst().dropLast())
+            : host
+        return clean.contains(":") ? "[\(clean)]:\(port)" : "\(clean):\(port)"
     }
 
     /// 从状态行 `HTTP/1.1 200 Connection established` 里取状态码。

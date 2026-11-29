@@ -216,7 +216,7 @@ enum QUICPacketCodec {
         }
         let sampleOffset = pnOffset + 4
         guard sampleOffset + 16 <= bytes.count else {
-            throw QUICError.protocolViolation("数据包太短，无法取头保护 sample")
+            return nil
         }
         let mask = keys.headerMaskTuple(bytes: bytes, sampleOffset: sampleOffset)
         let firstMask: UInt8 = header.isLong ? 0x0f : 0x1f

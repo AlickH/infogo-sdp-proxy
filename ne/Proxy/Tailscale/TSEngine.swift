@@ -24,7 +24,7 @@ final class TSEngine: TunnelEngine {
     private(set) var localAddresses6: [String] = []
 
     /// utun 上只挂 TS 的 IPv6 ULA；100.x 仍由 tsnet 内部使用。
-    var addresses: [String] { localAddresses6 }
+    var addresses: [String] { stateLock.withLock { localAddresses6 } }
 
     /// tsnet 只认自己的 100.x 作为明文包源地址：单 utun 上内核只会给应用的
     /// 连接挑 198.19.0.1，tsnet 收到后认为不是发给自己的，直接丢弃。
@@ -32,12 +32,14 @@ final class TSEngine: TunnelEngine {
     ///
     /// 必须实时读取：TS 的地址在登录后才会从占位 100.64.0.254 变成真实 100.x。
     var tunnelSourceAddress: String? {
-        guard let cidr = localAddresses.first(where: { !$0.contains(":") }) else { return nil }
+        let addrs = stateLock.withLock { localAddresses }
+        guard let cidr = addrs.first(where: { !$0.contains(":") }) else { return nil }
         return cidr.split(separator: "/").first.map(String.init) ?? cidr
     }
 
     var tunnelSourceAddress6: String? {
-        guard let cidr = localAddresses6.first else { return nil }
+        let addrs6 = stateLock.withLock { localAddresses6 }
+        guard let cidr = addrs6.first else { return nil }
         return cidr.split(separator: "/").first.map(String.init) ?? cidr
     }
     private(set) var dnsServers: [String] = []
@@ -80,8 +82,10 @@ final class TSEngine: TunnelEngine {
     private var refreshApply: (NEPacketTunnelNetworkSettings, @escaping (Error?) -> Void) -> Void {
         { [weak self] _, done in
             guard let self = self else { done(nil); return }
-            self.prepare(config: self.lastConfig)
-            Diag.log("ts", "地址变更 -> 本机地址 \(self.localAddresses.joined(separator: ",")) v6=\(self.localAddresses6.joined(separator: ",")) routes=\(self.routes.joined(separator: ","))")
+            let cfg = self.stateLock.withLock { self.lastConfig }
+            self.prepare(config: cfg)
+            let (a4, a6, r) = self.stateLock.withLock { (self.localAddresses, self.localAddresses6, self.routes) }
+            Diag.log("ts", "地址变更 -> 本机地址 \(a4.joined(separator: ",")) v6=\(a6.joined(separator: ",")) routes=\(r.joined(separator: ","))")
             // 把新地址/路由交给 MergedProvider 统一重算并下发。
             //
             // 不看传进来的 settings：那是 TSBridgeRuntime 自己按它理解的字段
@@ -117,8 +121,14 @@ final class TSEngine: TunnelEngine {
         let acceptDNS = parsedOptions.acceptDNS
             ?? (config["acceptDNS"] as? Bool)
             ?? true
-        let configuredRoutes = (config["routes"] as? [String])?
-            .filter { !$0.isEmpty } ?? ["100.64.0.0/10"]
+        // Tailscale 的节点地址始终在 100.64.0.0/10 里，这个网段不是可选项。
+        // 配置解析会把没写 `routes` 的节点变成空数组，不能让它把默认网段擦掉——
+        // 否则 tsnet 能登录、能握手，但内核根本不会把 100.x 的包送进 utun，
+        // 表现为「TS 已连接，规则却一条都不生效」。
+        let configuredRoutes = ((config["routes"] as? [String]) ?? [])
+            .filter { !$0.isEmpty }
+        let effectiveRoutes = configuredRoutes.isEmpty
+            ? ["100.64.0.0/10"] : configuredRoutes
         let newPeerRoutes = (status["peerRoutes"] as? [String]) ?? []
         let newExitNodeActive = (status["exitNode"] as? [String: Any]) != nil
         let newPrefsError: String?
@@ -129,7 +139,7 @@ final class TSEngine: TunnelEngine {
             newPrefsError = nil
         }
         let newRoutes = TSTunnelRoutePolicy.resolve(
-            configured: configuredRoutes,
+            configured: effectiveRoutes,
             acceptRoutes: parsedOptions.acceptRoutes ?? false,
             peerRoutes: newPeerRoutes,
             exitNodeActive: newExitNodeActive)

@@ -15,7 +15,7 @@ final class ZeroTierRuntime: ZeroTierTransport {
     private let lock = NSLock()
     private let startQueue = DispatchQueue(label: "zerotier.start")
     private var running = false
-    private var pumpActive = false
+    private var generation: UInt64 = 0
     private var packetHandler: ((Data) -> Void)?
 
     /// 启动节点并加入网络。`configuration` 字段见 ztbridge.Start：
@@ -30,17 +30,36 @@ final class ZeroTierRuntime: ZeroTierTransport {
             completion(ZeroTierError.invalidConfiguration)
             return
         }
+        lock.lock()
+        generation &+= 1
+        let gen = generation
+        self.packetHandler = packetHandler
+        lock.unlock()
+
         startQueue.async {
             self.lock.lock()
-            self.packetHandler = packetHandler
+            let stillValidBeforeStart = (self.generation == gen)
             self.lock.unlock()
+            guard stillValidBeforeStart else {
+                completion(ZeroTierError.notRunning)
+                return
+            }
 
             var error: NSError?
             if TsbridgeZerotierStart(json, &error) {
                 self.lock.lock()
-                self.running = true
+                let stillValid = (self.generation == gen)
+                if stillValid {
+                    self.running = true
+                }
                 self.lock.unlock()
-                self.startPump()
+                if !stillValid {
+                    var stopErr: NSError?
+                    _ = TsbridgeZerotierStop(&stopErr)
+                    completion(ZeroTierError.notRunning)
+                    return
+                }
+                self.startPump(generation: gen)
                 completion(nil)
             } else {
                 completion(error ?? ZeroTierError.startFailed)
@@ -64,36 +83,28 @@ final class ZeroTierRuntime: ZeroTierTransport {
 
     func stop() {
         lock.lock()
+        generation &+= 1
         running = false
         lock.unlock()
         var error: NSError?
         _ = TsbridgeZerotierStop(&error)
     }
 
-    private func startPump() {
-        lock.lock()
-        if pumpActive {
-            lock.unlock()
-            return
-        }
-        pumpActive = true
-        lock.unlock()
-
+    private func startPump(generation gen: UInt64) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             while let self {
                 self.lock.lock()
-                let alive = self.running
+                let alive = self.running && self.generation == gen
                 self.lock.unlock()
                 if !alive { break }
                 guard let packet = TsbridgeZerotierReadOutboundPacket() as Data? else { break }
                 self.lock.lock()
-                let handler = self.packetHandler
+                let stillAlive = self.running && self.generation == gen
+                let handler = stillAlive ? self.packetHandler : nil
                 self.lock.unlock()
+                if !stillAlive { break }
                 handler?(packet)
             }
-            self?.lock.lock()
-            self?.pumpActive = false
-            self?.lock.unlock()
         }
     }
 }

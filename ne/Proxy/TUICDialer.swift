@@ -433,10 +433,8 @@ actor TUICSwiftCore: TUICCoreHandle {
         do {
             return try await openTCPOnce(address: address, queue: queue)
         } catch {
-            // 连接可能已经断了（服务端空闲超时等）：丢掉重来一次
-            connection?.close()
-            connection = nil
-            authenticated = false
+            // 连接可能已经断了（服务端空闲超时等）：完整清理并重置连接
+            await resetConnection()
             return try await openTCPOnce(address: address, queue: queue)
         }
     }
@@ -1099,11 +1097,15 @@ actor TUICNetworkCore: TUICCoreHandle {
 
     private func exportToken(meta: sec_protocol_metadata_t) -> Data? {
         var result: Data?
+        var emptyContext: UInt8 = 0
         uuid.withUnsafeBytes { label in
+            guard let labelBase = label.baseAddress else { return }
             password.withUnsafeBytes { context in
+                let ctxPtr = context.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                let ptr = ctxPtr ?? withUnsafePointer(to: &emptyContext) { $0 }
                 guard let secret = sec_protocol_metadata_create_secret_with_context(
-                    meta, label.count, label.baseAddress!.assumingMemoryBound(to: CChar.self),
-                    context.count, context.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                    meta, label.count, labelBase.assumingMemoryBound(to: CChar.self),
+                    context.count, ptr,
                     32) else { return }
                 result = Data(secret as DispatchData)
             }

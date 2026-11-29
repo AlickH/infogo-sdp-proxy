@@ -84,6 +84,14 @@ enum MITMSettings {
         UserDefaults.standard.bool(forKey: Key.capture)
     }
 
+    static func setEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: Key.enabled)
+    }
+
+    static func setCaptureEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: Key.capture)
+    }
+
     /// 改写规则的 JSON 原文。
     ///
     /// 为什么不发明一种行语法：规则里同时有正则、替换模板和 host 列表，

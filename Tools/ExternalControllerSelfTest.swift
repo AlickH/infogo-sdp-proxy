@@ -261,6 +261,17 @@ struct ExternalControllerSelfTest {
               && Int(frame[1]) == "{\"up\":100,\"down\":200}".utf8.count,
               "RFC 6455 text frame encoding matches spec")
 
+        check(ExternalHTTPRequest.parseContentLength(fromHeaderText: "POST /configs HTTP/1.1\r\nHost: x") == 0,
+              "missing Content-Length returns 0")
+        check(ExternalHTTPRequest.parseContentLength(fromHeaderText: "POST /configs HTTP/1.1\r\nContent-Length: 42") == 42,
+              "valid Content-Length returns 42")
+        check(ExternalHTTPRequest.parseContentLength(fromHeaderText: "POST /configs HTTP/1.1\r\nContent-Length: -10") == nil,
+              "negative Content-Length rejected")
+        check(ExternalHTTPRequest.parseContentLength(fromHeaderText: "POST /configs HTTP/1.1\r\nContent-Length: 2000000") == nil,
+              "oversized Content-Length rejected")
+        check(ExternalHTTPRequest.parseContentLength(fromHeaderText: "POST /configs HTTP/1.1\r\nContent-Length: abc") == nil,
+              "non-numeric Content-Length rejected")
+
         print("ALL EXTERNAL CONTROLLER TESTS PASSED")
     }
 }

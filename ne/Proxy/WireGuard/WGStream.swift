@@ -15,6 +15,10 @@ final class WGStream: ProxyStream, @unchecked Sendable {
         self.connection = connection
     }
 
+    deinit {
+        cancel()
+    }
+
     var onFailure: ((Error) -> Void)?
 
     private var isClosed: Bool {
@@ -75,9 +79,12 @@ final class WGStream: ProxyStream, @unchecked Sendable {
     }
 
     func finishSend() {
-        // 半关闭只关写侧；读侧继续，供响应回来。
-        var nsError: NSError?
-        _ = TsbridgeWgConnCloseWrite(connection, &nsError)
+        // 半关闭只关写侧；通过 writeQueue 串行投递，避免越过已排队的写操作提前发 FIN。
+        writeQueue.async { [self] in
+            guard !isClosed else { return }
+            var nsError: NSError?
+            _ = TsbridgeWgConnCloseWrite(connection, &nsError)
+        }
     }
 
     func cancel() {

@@ -748,6 +748,7 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
             let start = raw.startIndex + rawOffset
             let b0 = raw[start]
             let b1 = raw[start + 1]
+            let fin = (b0 & 0x80) != 0
             let opcode = b0 & 0x0f
             let masked = (b1 & 0x80) != 0
             var length = Int(b1 & 0x7f)
@@ -780,6 +781,10 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
                 headerLength += 4
             }
             guard avail >= headerLength + length else { return readMore() }
+            if (opcode & 0x08) != 0 && (length > 125 || !fin) {
+                fail(DialerError.transport("WebSocket 控制帧非法（分片或超过 125 字节）"))
+                return
+            }
             let payloadStart = start + headerLength
             let payloadEnd = payloadStart + length
 
@@ -963,7 +968,10 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
         var i = 0
         while i + 8 <= n {
             let word = UnsafeRawPointer(src.advanced(by: i)).loadUnaligned(as: UInt64.self)
-            UnsafeMutableRawPointer(outPtr.advanced(by: i)).storeBytes(of: word ^ mask64, as: UInt64.self)
+            var maskedWord = word ^ mask64
+            withUnsafeBytes(of: &maskedWord) { buf in
+                memcpy(outPtr.advanced(by: i), buf.baseAddress!, 8)
+            }
             i += 8
         }
         while i < n {
@@ -988,7 +996,10 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
             var i = 0
             while i + 8 <= n {
                 let word = UnsafeRawPointer(p.advanced(by: i)).loadUnaligned(as: UInt64.self)
-                UnsafeMutableRawPointer(p.advanced(by: i)).storeBytes(of: word ^ mask64, as: UInt64.self)
+                var unmaskedWord = word ^ mask64
+                withUnsafeBytes(of: &unmaskedWord) { buf in
+                    memcpy(p.advanced(by: i), buf.baseAddress!, 8)
+                }
                 i += 8
             }
             while i < n {

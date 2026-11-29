@@ -366,40 +366,38 @@ enum ETSecureHandshake {
 
         let hashAfterMsg1 = handshake.hash
         let serverConnID = ETProto.UUIDParts.random()
-        let upsert: ETSecureSessionStore.ResponderUpsert
+        let prepared: ETSecureSessionStore.PreparedNoiseXXResponder?
+        let msg2Action: UInt32
+        let msg2Generation: UInt32
+        let msg2RootKey: Data?
+        let msg2InitialEpoch: UInt32
         if let sessions {
-            upsert = try sessions.upsertResponder(
+            let prep = try sessions.prepareNoiseXXResponder(
                 peerID: remotePeerID,
                 aGeneration: msg1.sessionGeneration,
                 sendAlgorithm: algorithm,
-                recvAlgorithm: msg1.encryptionAlgorithm,
-                peerStaticKey: nil
-            )
-        } else {
-            let rootKey = ETSecureSession.randomRootKey()
-            let fallbackSession = ETSecureSession(
-                rootKey: rootKey,
-                generation: 1,
-                initialEpoch: 0,
-                sendAlgorithm: algorithm,
                 recvAlgorithm: msg1.encryptionAlgorithm
             )
-            upsert = ETSecureSessionStore.ResponderUpsert(
-                session: fallbackSession,
-                action: .create,
-                rootKey: rootKey,
-                generation: 1,
-                initialEpoch: 0
-            )
+            prepared = prep
+            msg2Action = prep.action.rawValue
+            msg2Generation = prep.generation
+            msg2RootKey = prep.rootKey
+            msg2InitialEpoch = prep.initialEpoch
+        } else {
+            prepared = nil
+            msg2Action = ETSessionAction.create.rawValue
+            msg2Generation = 1
+            msg2RootKey = ETSecureSession.randomRootKey()
+            msg2InitialEpoch = 0
         }
 
         let msg2 = ETProto.PeerConnNoiseMsg2(
             networkName: networkName,
             roleHint: useCredentialMode ? 2 : 1,
-            action: upsert.action.rawValue,
-            sessionGeneration: upsert.generation,
-            rootKey: upsert.rootKey,
-            initialEpoch: upsert.initialEpoch,
+            action: msg2Action,
+            sessionGeneration: msg2Generation,
+            rootKey: msg2RootKey,
+            initialEpoch: msg2InitialEpoch,
             connID: serverConnID,
             connIDEcho: msg1.connID,
             secretProof: useCredentialMode ? nil : ETHMAC.secretProof(
@@ -444,9 +442,25 @@ enum ETSecureHandshake {
             }
         }
 
+        let finalSession: ETSecureSession
+        if let sessions, let prepared {
+            finalSession = try sessions.commitNoiseXXResponder(
+                peerID: remotePeerID,
+                prepared: prepared
+            )
+        } else {
+            finalSession = ETSecureSession(
+                rootKey: msg2RootKey ?? ETSecureSession.randomRootKey(),
+                generation: msg2Generation,
+                initialEpoch: msg2InitialEpoch,
+                sendAlgorithm: algorithm,
+                recvAlgorithm: msg1.encryptionAlgorithm
+            )
+        }
+
         return ETSecureHandshakeResult(
             remotePeerID: remotePeerID,
-            session: upsert.session,
+            session: finalSession,
             remoteStaticPublicKey: remoteStatic,
             handshakeHash: handshake.hash,
             remoteNetworkName: msg1.networkName

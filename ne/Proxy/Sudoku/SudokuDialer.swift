@@ -1645,6 +1645,8 @@ enum SudokuClient {
 
         let seed = try SudokuCrypto.clientSeed(cfg.key)
         let transport = try openTransport(cfg, seed: seed, timeout: timeout)
+        var succeeded = false
+        defer { if !succeeded { transport.cancel() } }
 
         let table = try SudokuTable.table(key: seed, mode: cfg.tableType,
                                           customPattern: cfg.customTable)
@@ -1699,6 +1701,7 @@ enum SudokuClient {
         let sessionKeys = SudokuCrypto.sessionDirectionalBases(seed: seed, shared: shared,
                                                                 nonce: nonce)
         record.rekey(baseSend: sessionKeys.c2s, baseRecv: sessionKeys.s2c)
+        succeeded = true
         return session
     }
 

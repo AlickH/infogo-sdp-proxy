@@ -138,14 +138,14 @@ struct HTTPFieldReader {
     }
 
     mutating func skip(_ count: Int) throws {
-        guard count >= 0, position + count <= data.count else {
+        guard count >= 0, count <= data.count - position else {
             throw HTTPFieldError.truncated
         }
         position += count
     }
 
     mutating func take(_ count: Int) throws -> Data {
-        guard count >= 0, position + count <= data.count else {
+        guard count >= 0, count <= data.count - position else {
             throw HTTPFieldError.truncated
         }
         let start = data.startIndex + position
@@ -175,7 +175,7 @@ struct HTTPFieldReader {
         guard let first = peek() else { throw HTTPFieldError.truncated }
         let huffman = first & 0x80 != 0
         let length = try integer(prefixBits: 7)
-        guard length <= UInt64(Int.max) else { throw HTTPFieldError.integerOverflow }
+        guard length <= UInt64(data.count - position) else { throw HTTPFieldError.truncated }
         let bytes = try take(Int(length))
         let decoded: Data
         if huffman {

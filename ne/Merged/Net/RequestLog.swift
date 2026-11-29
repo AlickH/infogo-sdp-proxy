@@ -138,6 +138,11 @@ final class RequestLog: @unchecked Sendable {
 
     // MARK: - 读取
 
+    var count: Int {
+        lock.lock(); defer { lock.unlock() }
+        return ringCount
+    }
+
     /// 最近的记录，最新的在前。
     func snapshot() -> [[String: Any]] {
         lock.lock(); defer { lock.unlock() }

@@ -203,7 +203,7 @@ enum MASQUEIPConfiguration {
                 }
                 if length == 0 {
                     blockEnd = .max
-                    if current == 0 { break }
+                    if current == 0 && limit == .max { break }
                 } else {
                     let sizeMinusOne = (UInt128(1) << (128 - length)) - 1
                     let (candidate, overflow) =
@@ -407,7 +407,7 @@ final class MQCoreConnectionImpl: NSObject, MQCoreConnection,
     var usable: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return !dead && !closed
+        return !dead
     }
 
     func openTCP(toHost host: String, port: UInt16,

@@ -254,8 +254,10 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
         withUnsafeBytes(of: &lenHdr) { frame.append(contentsOf: $0) }
         frame.append(payload)
         sendLock.lock()
-        defer { sendLock.unlock() }
-        if isClosed { return nil }
+        if isClosed {
+            sendLock.unlock()
+            return nil
+        }
         let key = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
         let stream: SwiftQUICStream
         if let existing = targetStreams[key] {
@@ -264,6 +266,7 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
             let newID = allocateID()
             guard writeControl(host: host, port: port, sendID: newID),
                   let newStream = SQStreamIO.openUniStream(conn) else {
+                sendLock.unlock()
                 let err = DialerError.transport("shadowquic UDP 新目标流打开失败 \(key)")
                 fail(err)
                 return err
@@ -272,6 +275,7 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
             header.append(UInt8(newID >> 8))
             header.append(UInt8(newID & 0xFF))
             if let err = SQStreamIO.send(newStream, header, timeout: 10) {
+                sendLock.unlock()
                 newStream.cancel()
                 fail(err)
                 return err
@@ -280,9 +284,11 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
             stream = newStream
         }
         if let error = SQStreamIO.send(stream, frame, timeout: 10) {
+            sendLock.unlock()
             fail(error)
             return error
         }
+        sendLock.unlock()
         return nil
     }
 

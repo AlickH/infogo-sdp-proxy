@@ -192,7 +192,16 @@ final class LocalProxyServer: @unchecked Sendable {
         self.skipMatcher = compiledSkip
         self.excludeSimpleHostnames = excludeSimpleHostnames
         self.udpNotSupportedBehaviour = udpNotSupportedBehaviour
+        lock.unlock()
+        resolveLock.lock()
         self.resolveDirect = resolveDirect
+        resolveLock.unlock()
+    }
+
+    func updateRuleEngine(_ ruleEngine: RuleEngine?, uaRules: [UserAgentRules.Rule]?) {
+        lock.lock()
+        self.ruleEngine = ruleEngine
+        self.userAgentRules = uaRules
         lock.unlock()
     }
 

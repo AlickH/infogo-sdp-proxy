@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 
@@ -189,6 +190,33 @@ final class SwiftQUICConnection: @unchecked Sendable {
         init(alpn: [String]) {
             self.alpn = alpn
         }
+
+        /// 将安全策略（insecure / 公钥 pin / ECH / mTLS 客户端证书）摘要入会话缓存键，
+        /// 防止 insecure=true 或不同证书策略签发的 ticket 被跨策略复用。
+        var sessionCachePolicyTag: String {
+            var material = Data()
+            material.append(insecure ? 1 : 0)
+            if let pinned = pinnedServerPublicKeyDER, !pinned.isEmpty {
+                material.append(1)
+                material.append(pinned)
+            } else {
+                material.append(0)
+            }
+            if let ech = echConfigList, !ech.isEmpty {
+                material.append(1)
+                material.append(ech)
+            } else {
+                material.append(0)
+            }
+            for cert in clientCertificateChainDER {
+                material.append(cert)
+            }
+            if let pem = clientCertificatePEM {
+                material.append(Data(pem.utf8))
+            }
+            let digest = SHA256.hash(data: material)
+            return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        }
     }
 
     let host: String
@@ -307,6 +335,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
     /// 对端已经开过的流数量（按 ID 索引），用于 STREAM_LIMIT 校验与回收。
     private var peerOpenedStreamsBidi: UInt64 = 0
     private var peerOpenedStreamsUni: UInt64 = 0
+    private var closedStreamIDs = QUICRangeSet()
     private var receivedDataTotal: UInt64 = 0
     private var consumedDataTotal: UInt64 = 0
     private var streamsBlockedBidiSentAt: UInt64?
@@ -325,6 +354,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         let port: UInt16
         let alpn: String
         let serverName: String?
+        let policy: String
     }
     private var sessionCacheKey: SessionCacheKey?
     private var resumptionSession: Data?
@@ -1391,10 +1421,12 @@ final class SwiftQUICConnection: @unchecked Sendable {
         guard let cache = configuration.sessionCache else { return }
         let alpn = configuration.alpn.first ?? ""
         let key = SessionCacheKey(host: host, port: port, alpn: alpn,
-                                  serverName: configuration.serverName)
+                                  serverName: configuration.serverName,
+                                  policy: configuration.sessionCachePolicyTag)
         sessionCacheKey = key
         guard let entry = cache.entry(host: key.host, port: key.port,
-                                      alpn: key.alpn, serverName: key.serverName)
+                                      alpn: key.alpn, serverName: key.serverName,
+                                      policy: key.policy)
         else { return }
         resumptionSession = entry.session
         guard let cached = try? QUICPeerTransportParameters.parse(
@@ -1428,7 +1460,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             peerTransportParameters: transportParams,
             savedAt: Date())
         cache.store(entry, host: key.host, port: key.port, alpn: key.alpn,
-                    serverName: key.serverName)
+                    serverName: key.serverName, policy: key.policy)
     }
 
     /// 服务端拒绝 0-RTT：丢弃已发的 0-RTT 包，把流数据回退到正常发送队列（受新 1-RTT 流控约束），
@@ -1559,6 +1591,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
         let handshakeParameters = QUICHandshakeParameters(
             serverName: configuration.serverName,
+            verifyHost: configuration.serverName ?? host,
             alpn: configuration.alpn,
             insecure: configuration.insecure,
             transportParams: Data(parameters.encoded()),
@@ -2534,6 +2567,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     private func handleCryptoFrame(offset: UInt64, data: [UInt8],
                                    level: QUICEncryptionLevel) {
+        guard !data.isEmpty else { return }
         var next = cryptoReceivedNext[level] ?? 0
         var queue = cryptoReceivedPending[level] ?? []
         var payload = data
@@ -2545,8 +2579,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
             start = next
         }
         if start > next {
-            if queue.reduce(0, { $0 + $1.1.count }) + payload.count > 64 * 1024 {
-                fail(.protocolViolation("CRYPTO 缓冲超过 64KB"), code: .cryptoBufferExceeded)
+            if queue.count >= 256 || queue.reduce(0, { $0 + $1.1.count }) + payload.count > 64 * 1024 {
+                fail(.protocolViolation("CRYPTO 缓冲超过上限"), code: .cryptoBufferExceeded)
                 return
             }
             queue.append((start, payload))
@@ -2748,6 +2782,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
             }
         }
         if fin {
+            if end < stream.maxReceivedOffset {
+                fail(.protocolViolation("FIN 的 final size 小于已收偏移"), code: .finalSizeError)
+                return
+            }
             if let existing = stream.receiveBuffer.finOffset, existing != end {
                 fail(.protocolViolation("FIN 的 final size 不一致"), code: .finalSizeError)
                 return
@@ -2776,6 +2814,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
     /// 流 ID 必须落在此前 advertised 的 MAX_STREAMS 之内。
     private func peerInitiatedStream(id: UInt64) -> QUICStreamState? {
         if let existing = streams[id] { return existing }
+        if closedStreamIDs.contains(id) { return nil }
         let bidirectional: Bool
         let index = id / 4
         // 对端发起的流类型：客户端发起的是 0/2，服务端发起的是 1/3。
@@ -2856,6 +2895,13 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     private func handleResetStream(id: UInt64, finalSize: UInt64) {
         guard let stream = streams[id] else { return }
+        if let prev = stream.resetFinalSize {
+            if prev != finalSize {
+                fail(.protocolViolation("重复 RESET_STREAM 的 finalSize 不一致"),
+                     code: .finalSizeError)
+            }
+            return
+        }
         if finalSize < stream.maxReceivedOffset {
             fail(.protocolViolation("RESET_STREAM finalSize 小于已收偏移"),
                  code: .finalSizeError)
@@ -2874,6 +2920,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
         receivedDataTotal += delta
         stream.maxReceivedOffset = finalSize
+        stream.resetFinalSize = finalSize
         if finalSize > stream.receiveBuffer.readOffset {
             consumedDataTotal += finalSize - stream.receiveBuffer.readOffset
         }
@@ -3018,6 +3065,16 @@ final class SwiftQUICConnection: @unchecked Sendable {
             pending.completion(nil, false, error)
         }
         stream.onFailure?(error)
+        stream.sendData.removeAll(keepingCapacity: false)
+        stream.sendDataStart = 0
+        stream.receiveBuffer = QUICReceiveBuffer()
+        stream.onFailure = nil
+        if stream.peerInitiated {
+            closedStreamIDs.insert(stream.id..<(stream.id + 1))
+        }
+        if !stream.hasRetransmit && (!stream.canSend || stream.finSent) {
+            streams.removeValue(forKey: stream.id)
+        }
         sendPending()
     }
 
@@ -3045,6 +3102,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
         guard !data.isEmpty, data.count <= limit else {
             completion(QUICError.connection(
                 "DATAGRAM 载荷 \(data.count) 字节，超过上限 \(limit)"))
+            return
+        }
+        guard pendingDatagrams.count < 256 else {
+            completion(QUICError.connection("DATAGRAM 发送队列已满"))
             return
         }
         pendingDatagrams.append(data)
@@ -4176,7 +4237,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
     // MARK: - Retry / 版本协商
 
     private func handleRetry(_ header: QUICPacketHeader) {
-        guard !retried, token.isEmpty, serverConnectionID == nil else { return }
+        guard !retried, token.isEmpty, serverConnectionID == nil,
+              header.destinationConnectionID == sourceConnectionID else { return }
         let bytes = header.bytes
         guard bytes.count >= 16 else { return }
         var pseudoPacket: [UInt8] = [UInt8(originalDestinationConnectionID.count)]
@@ -4215,7 +4277,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
     }
 
     private func handleVersionNegotiation(_ header: QUICPacketHeader) {
-        guard !versionNegotiated else { return }
+        guard !versionNegotiated, !connectedOnce, serverConnectionID == nil,
+              header.destinationConnectionID == sourceConnectionID,
+              header.sourceConnectionID == originalDestinationConnectionID else { return }
         versionNegotiated = true
         let versions = QUICPacketCodec.offeredVersions(from: header)
         guard versions.contains(QUICPacketCodec.version1) else {
@@ -4296,6 +4360,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
         staleRebindPath?.cancel()
         staleRebindPath = nil
+        streams.removeAll()
+        pendingDatagrams.removeAll()
         onStateChange?(.closed)
     }
 
@@ -4791,6 +4857,7 @@ final class QUICStreamState: @unchecked Sendable {
     var receiveBuffer = QUICReceiveBuffer()
     var recvLimit: UInt64 = 0
     var maxReceivedOffset: UInt64 = 0
+    var resetFinalSize: UInt64? = nil
     var pendingReceive: PendingReceive?
     var failure: Error?
     var onFailure: ((Error) -> Void)?

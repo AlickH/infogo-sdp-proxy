@@ -546,12 +546,15 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     /// 解析 REALITY 配置；不是 REALITY 节点时返回 nil。
     static func realityConfig(config: [String: String],
                               maps: [String: [String: String]]) -> RealityConfig? {
-        guard let reality = maps["reality-opts"], !reality.isEmpty else { return nil }
-        let publicKeyText = reality["public-key"] ?? reality["publicKey"] ?? ""
-        guard let publicKey = base64URLDecode(publicKeyText), publicKey.count == 32 else {
+        let reality = maps["reality-opts"] ?? [:]
+        let publicKeyText = reality["public-key"] ?? reality["publicKey"]
+            ?? config["reality-public-key"] ?? config["reality-pbk"] ?? ""
+        guard !publicKeyText.isEmpty,
+              let publicKey = base64URLDecode(publicKeyText), publicKey.count == 32 else {
             return nil
         }
-        let shortIdText = reality["short-id"] ?? reality["shortId"] ?? ""
+        let shortIdText = reality["short-id"] ?? reality["shortId"]
+            ?? config["reality-short-id"] ?? config["reality-sid"] ?? ""
         let shortId = hexDecode(shortIdText) ?? []
         guard shortId.count <= 8 else { return nil }
         let serverName = (config["servername"] ?? config["sni"] ?? "")
@@ -963,6 +966,12 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         smuxClientStorage = nil
         smuxClientLock.unlock()
         smux?.closeAll()
+
+        xhttpPoolLock.lock()
+        let xhttp = xhttpPoolStorage
+        xhttpPoolStorage = nil
+        xhttpPoolLock.unlock()
+        xhttp?.closeAll()
     }
 
     /// xhttp 统计（自检/诊断用）。
@@ -4067,8 +4076,10 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
 
     private func handleSettings(flags: UInt8, payload: Data) {
         guard flags & 0x1 == 0 else { return }
+        lock.lock()
         var newInitial = peerInitialWindow
         var newMaxFrame = peerMaxFrame
+        lock.unlock()
         var index = payload.startIndex
         while payload.count - (index - payload.startIndex) >= 6 {
             let id = Int(payload[index]) << 8 | Int(payload[index + 1])
@@ -4076,8 +4087,20 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
                 | UInt32(payload[index + 3]) << 16
                 | UInt32(payload[index + 4]) << 8
                 | UInt32(payload[index + 5])
-            if id == 0x4 { newInitial = Int(value) }
-            if id == 0x5 { newMaxFrame = Int(value) }
+            if id == 0x4 {
+                guard value <= 0x7fff_ffff else {
+                    failConnection(DialerError.transport("XHTTP H2 INITIAL_WINDOW_SIZE 溢出"))
+                    return
+                }
+                newInitial = Int(value)
+            }
+            if id == 0x5 {
+                guard value >= 16384 && value <= 16_777_215 else {
+                    failConnection(DialerError.transport("XHTTP H2 MAX_FRAME_SIZE 非法"))
+                    return
+                }
+                newMaxFrame = Int(value)
+            }
             index += 6
         }
         lock.lock()
@@ -4343,6 +4366,21 @@ final class VLESSXHTTPPool: @unchecked Sendable {
     /// 有连接正在异步创建时的等待者：创建完成后重试选择（Xray 在锁内
     /// 同步建连，这里必须显式排队，否则并发首连会一人建一条）。
     private var waiters: [@Sendable (Error?) -> Void] = []
+
+    func closeAll() {
+        lock.lock()
+        let snapshot = entries
+        entries.removeAll()
+        let waiting = waiters
+        waiters.removeAll()
+        lock.unlock()
+        let err = DialerError.transport("network reset")
+        for w in waiting { w(err) }
+        for entry in snapshot {
+            entry.closed = true
+            entry.connection.cancel()
+        }
+    }
 
     init(settings: Settings, stats: VLESSXHTTPStatsBox, queueLabel: String,
          factory: @escaping @Sendable (DispatchQueue, @escaping @Sendable

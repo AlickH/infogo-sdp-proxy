@@ -61,8 +61,9 @@ struct NetworkResetSelfTest {
         let pn = ProxyStreamRelay.cancelAllProxyRelays()
         q.sync {}
         check(pn == 1 && pProxyA.cancelled && !pDirectA.cancelled, "ProxyStreamRelay.cancelAllProxyRelays cancelled proxy relay only")
-        prD.cancel()
+        let evictOK = ProxyStreamRelay.evictMostIdle(minIdleSeconds: 0)
         q.sync {}
+        check(evictOK && pDirectA.cancelled, "ProxyStreamRelay.evictMostIdle evicted active relay")
 
         // 4. ET5: TunnelEngine existential dispatch for resetForNetworkChange()
         final class MockL3Engine: TunnelEngine {

@@ -9,6 +9,7 @@ import AppKit
 /// 这里只放最常用的开关；配置、日志、资源列表都在主窗口里。
 struct MenuBarMenu: View {
     @ObservedObject var model: AppModel
+    @ObservedObject private var profileStore = ProfileStore.shared
     let openMainWindow: () -> Void
 
     var body: some View {
@@ -17,6 +18,46 @@ struct MenuBarMenu: View {
             model.setVPNWanted(!model.vpnOn)
         } label: {
             Text(model.vpnOn ? "断开 VPN（\(model.vpnStatus)）" : "连接 VPN")
+        }
+
+        Divider()
+
+        Picker("出站模式", selection: Binding(
+            get: { model.routingMode },
+            set: { model.setRoutingMode($0) }
+        )) {
+            ForEach(RoutingMode.allCases) { mode in
+                Text(mode.menuTitle).tag(mode)
+            }
+        }
+        .pickerStyle(.inline)
+
+        if model.routingMode == .global && !model.globalProxyChoices.isEmpty {
+            let currentTarget = model.effectiveGlobalProxyTarget ?? "无"
+            Menu("全局出口：\(currentTarget)") {
+                Button {
+                    model.setGlobalProxy("")
+                } label: {
+                    let autoTitle = "自动（\(model.defaultGlobalProxyTarget ?? "无")）"
+                    if model.globalProxy.isEmpty {
+                        Label(autoTitle, systemImage: "checkmark")
+                    } else {
+                        Text(autoTitle)
+                    }
+                }
+                Divider()
+                ForEach(model.globalProxyChoices, id: \.self) { name in
+                    Button {
+                        model.setGlobalProxy(name)
+                    } label: {
+                        if model.globalProxy.caseInsensitiveCompare(name) == .orderedSame {
+                            Label(name, systemImage: "checkmark")
+                        } else {
+                            Text(name)
+                        }
+                    }
+                }
+            }
         }
 
         Divider()

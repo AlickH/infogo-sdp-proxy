@@ -65,6 +65,9 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
     private var peerCertificateChain: [Data] = []
     var negotiatedALPN = ""
     private var jlsAuthenticated = false
+    private var gotEncryptedExtensions = false
+    private var gotCertificate = false
+    private var gotCertificateVerify = false
 
     // 0-RTT / 会话恢复
     private let resumption: JLSSession?
@@ -215,10 +218,6 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
 
     private func consume(_ data: Data, level: Int) throws {
         buffer.append(contentsOf: data)
-        // QUIC 里允许出现 1 字节的兼容 CCS，直接忽略。
-        if buffer.first == 0x14 {
-            buffer.removeFirst()
-        }
         while buffer.count >= 4 {
             let length = Int(buffer[1]) << 16 | Int(buffer[2]) << 8 | Int(buffer[3])
             let total = 4 + length
@@ -229,8 +228,14 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
             let raw = Data(buffer[0..<total])
             buffer.removeFirst(total)
             if level == 0 {
+                guard state == .waitServerHello else {
+                    throw QUICJLSError.protocolViolation("Initial 阶段收到多余握手消息")
+                }
                 try handleServerHello(raw)
             } else {
+                guard level >= 2 else {
+                    throw QUICJLSError.protocolViolation("握手消息加密级别非法：\(level)")
+                }
                 try handleHandshakeMessage(raw)
             }
         }
@@ -375,6 +380,9 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         let type = raw[raw.startIndex]
         switch type {
         case 8:  // EncryptedExtensions
+            guard !gotEncryptedExtensions else {
+                throw QUICJLSError.protocolViolation("重复的 EncryptedExtensions")
+            }
             var reader = TLSReader(Array(raw.dropFirst(4)))
             let extensions = try reader.extensions()
             if let alpn = extensions[0x0010]?.first, !alpn.isEmpty {
@@ -411,8 +419,12 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
                 earlyDataRejected = true
                 earlyDataRejectedHandler?()
             }
+            gotEncryptedExtensions = true
             transcript.append(raw)
         case 11:  // Certificate
+            guard gotEncryptedExtensions, !usingPSK, !gotCertificate else {
+                throw QUICJLSError.protocolViolation("未预期的 Certificate 消息")
+            }
             var reader = TLSReader(Array(raw.dropFirst(4)))
             _ = try reader.bytes(Int(try reader.u8()))
             let list = try reader.bytes(Int(try reader.u24()))
@@ -443,12 +455,13 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
                         error?.localizedDescription ?? "服务端证书链校验失败")
                 }
             }
+            gotCertificate = true
             transcript.append(raw)
         case 13:
             throw QUICJLSError.protocolViolation("JLS 握手不支持客户端证书请求")
         case 15:  // CertificateVerify
-            guard !peerCertificateChain.isEmpty else {
-                throw QUICJLSError.protocolViolation("收到 CertificateVerify 但没有证书")
+            guard gotCertificate, !usingPSK, !gotCertificateVerify, !peerCertificateChain.isEmpty else {
+                throw QUICJLSError.protocolViolation("收到 CertificateVerify 但状态/证书前置条件不满足")
             }
             var reader = TLSReader(Array(raw.dropFirst(4)))
             let algorithm = try reader.u16()
@@ -470,8 +483,12 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
                         error?.localizedDescription ?? "CertificateVerify 签名校验失败")
                 }
             }
+            gotCertificateVerify = true
             transcript.append(raw)
         case 20:  // Finished
+            guard gotEncryptedExtensions, (usingPSK || (gotCertificate && gotCertificateVerify)) else {
+                throw QUICJLSError.protocolViolation("握手消息序列不完整（缺少证书或签名校验）")
+            }
             let hash = SHA256.hash(data: transcript)
             let finishedKey = Self.expandLabel(
                 secret: serverHandshakeTrafficSecret, label: "finished",

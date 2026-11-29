@@ -86,31 +86,7 @@ struct ProxyEditSheet: View {
             }
 
             if type.lowercased() == "tailscale", let app = AppModel.shared {
-                Section {
-                    if app.ts.loggedIn {
-                        Button("退出 Tailscale 登录", role: .destructive) {
-                            app.logoutTS()
-                        }
-                    } else {
-                        Button {
-                            if app.tsLoginURL.isEmpty { app.loginTS() }
-                            else { app.openTSLogin() }
-                        } label: {
-                            Label(app.tsLoginURL.isEmpty
-                                  ? "登录 Tailscale（生成授权链接）"
-                                  : "打开 Tailscale 登录链接",
-                                  systemImage: "person.badge.key")
-                        }
-                    }
-                } header: {
-                    Text("登录授权")
-                } footer: {
-                    Text(app.ts.loggedIn
-                         ? "本机已保存 Tailscale 身份，退出后才能重新授权。"
-                         : "与上面手填 Auth Key 二选一；授权链接由 Tailscale 控制面下发。")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
+                TailscaleAuthSection(app: app, ts: app.ts, buildConfig: buildTailscaleConfig)
             }
 
             if !error.isEmpty {
@@ -274,7 +250,70 @@ struct ProxyEditSheet: View {
         _ = store.replace(text: ProfileCodec.serialize(profile, matching: store.text))
         dismiss()
     }
+
+    /// 按当前表单内容构造 Tailscale 登录配置，供未保存旧版 `TSConfig` 时直接发起交互式登录。
+    private func buildTailscaleConfig() -> TSConfig {
+        var cfg = TSConfig()
+        let trimmedName = name.trimmingCharacters(in: .whitespaces)
+        cfg.name = trimmedName.isEmpty ? "Tailscale" : trimmedName
+        if let c = fields["controlURL"] ?? fields["control-url"], !c.isEmpty {
+            cfg.controlURL = c
+        }
+        if let h = fields["hostname"], !h.isEmpty { cfg.hostname = h }
+        if let r = fields["routes"], !r.isEmpty { cfg.routes = r }
+        if let m = fields["mtu"], !m.isEmpty { cfg.mtu = m }
+        return cfg
+    }
 }
+
+/// Tailscale 节点编辑页里的「登录授权」段：显式观察 TSManager，
+/// 及时刷新授权链接状态、进度文案与错误信息。
+private struct TailscaleAuthSection: View {
+    let app: AppModel
+    @ObservedObject var ts: TSManager
+    let buildConfig: () -> TSConfig
+
+    var body: some View {
+        Section {
+            if ts.loggedIn {
+                Button("退出 Tailscale 登录", role: .destructive) {
+                    app.logoutTS()
+                }
+            } else {
+                Button {
+                    if ts.loginURL.isEmpty {
+                        app.loginTS(config: buildConfig())
+                    } else {
+                        app.openTSLogin()
+                    }
+                } label: {
+                    Label(ts.loginURL.isEmpty
+                          ? "登录 Tailscale（生成授权链接）"
+                          : "打开 Tailscale 登录链接",
+                          systemImage: "person.badge.key")
+                }
+            }
+            if !ts.error.isEmpty {
+                Text(ts.error)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
+            } else if !ts.loggedIn && !ts.statusText.isEmpty && ts.statusText != "未启用" && ts.statusText != "已关闭" {
+                Text(ts.statusText)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("登录授权")
+        } footer: {
+            Text(ts.loggedIn
+                 ? "本机已保存 Tailscale 身份，退出后才能重新授权。"
+                 : "与上面手填 Auth Key 二选一；授权链接由 Tailscale 控制面下发。")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
 
 
 /// SDP 的「添加」不是填表，而是走 SDP 登录（扫码）流程。

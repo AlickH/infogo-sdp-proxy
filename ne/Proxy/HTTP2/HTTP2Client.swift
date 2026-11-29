@@ -636,7 +636,7 @@ final class HTTP2Client: @unchecked Sendable {
     fileprivate func sendHeaders(streamID: Int, headers: [(String, String)],
                                  endStream: Bool) {
         let block = HPACKEncoder.encode(headers)
-        let limit = min(remoteMaxFrameSize, 16384)
+        let limit = max(1, min(remoteMaxFrameSize, 16384))
         var offset = 0
         var first = true
         while offset < block.count || first {
@@ -769,6 +769,10 @@ final class HTTP2Client: @unchecked Sendable {
 
     private func handleFrame(type: HTTP2FrameType, flags: UInt8,
                              streamID: Int, payload: Data) {
+        if awaitingContinuation && type != .continuation {
+            fail(HTTP2Error.protocolViolation("CONTINUATION 序列被非 CONTINUATION 帧打断"))
+            return
+        }
         switch type {
         case .data:
             guard let request = requests[streamID] else {
@@ -843,6 +847,10 @@ final class HTTP2Client: @unchecked Sendable {
                 fail(HTTP2Error.protocolViolation("意外的 CONTINUATION"))
                 return
             }
+            guard pendingHeadersBlock.count + payload.count <= 262_144 else {
+                fail(HTTP2Error.protocolViolation("HEADERS/CONTINUATION 帧块过大"))
+                return
+            }
             pendingHeadersBlock.append(contentsOf: payload)
             if flags & HTTP2Flag.endHeaders != 0 { finishHeaders() }
         case .settings:
@@ -911,15 +919,16 @@ final class HTTP2Client: @unchecked Sendable {
         pendingHeadersBlock = []
         let streamID = pendingHeadersStream
         let endStream = pendingHeadersEndStream
-        guard let request = requests[streamID] else { return }
+        let fields: [(String, String)]
         do {
-            let fields = try decoder.decode(block)
-            request.receiveHeaders(fields, endStream: endStream)
+            fields = try decoder.decode(block)
         } catch {
             fail(HTTP2Error.protocolViolation("HPACK 解码失败：\(error)"))
-            request.fail(HTTP2Error.protocolViolation("HPACK 解码失败"))
+            requests[streamID]?.fail(HTTP2Error.protocolViolation("HPACK 解码失败"))
             return
         }
+        guard let request = requests[streamID] else { return }
+        request.receiveHeaders(fields, endStream: endStream)
     }
 
     private func applySettings(_ payload: Data) {
@@ -935,6 +944,10 @@ final class HTTP2Client: @unchecked Sendable {
             guard let setting = HTTP2SettingID(rawValue: id) else { continue }
             switch setting {
             case .initialWindowSize:
+                guard value <= 0x7fff_ffff else {
+                    fail(HTTP2Error.protocolViolation("SETTINGS_INITIAL_WINDOW_SIZE 溢出：\(value)"))
+                    return
+                }
                 let newValue = Int(value)
                 let delta = newValue - remoteInitialWindow
                 remoteInitialWindow = newValue
@@ -942,6 +955,10 @@ final class HTTP2Client: @unchecked Sendable {
                     request.adjustSendWindow(delta)
                 }
             case .maxFrameSize:
+                guard value >= 16384 && value <= 16_777_215 else {
+                    fail(HTTP2Error.protocolViolation("SETTINGS_MAX_FRAME_SIZE 非法：\(value)"))
+                    return
+                }
                 remoteMaxFrameSize = Int(value)
                 for request in requests.values {
                     request.setMaxFrameSize(remoteMaxFrameSize)

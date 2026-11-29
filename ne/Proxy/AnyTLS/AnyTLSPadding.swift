@@ -41,7 +41,7 @@ struct AnyTLSPadding {
     mutating func update(scheme: String, resetCounter: Bool = true) {
         var parsed: [UInt32: [Item]] = [:]
         var newStop: UInt32?
-        for line in scheme.split(separator: "\n") {
+        for line in scheme.split(separator: "\n").prefix(256) {
             let parts = line.split(separator: "=", maxSplits: 1).map(String.init)
             guard parts.count == 2 else { continue }
             if parts[0] == "stop" {
@@ -50,7 +50,7 @@ struct AnyTLSPadding {
             }
             guard let pkt = UInt32(parts[0]) else { continue }
             var items: [Item] = []
-            for token in parts[1].split(separator: ",") {
+            for token in parts[1].split(separator: ",").prefix(64) {
                 if token == "c" {
                     items.append(.check)
                     continue
@@ -58,8 +58,8 @@ struct AnyTLSPadding {
                 let bounds = token.split(separator: "-").compactMap { Int($0) }
                 guard bounds.count == 2 else { continue }
                 let lo = min(bounds[0], bounds[1])
-                let hi = max(bounds[0], bounds[1])
-                guard lo > 0 else { continue }
+                let hi = min(max(bounds[0], bounds[1]), 65535)
+                guard lo > 0, lo <= 65535 else { continue }
                 items.append(.range(lo, hi))
             }
             parsed[pkt] = items
@@ -75,10 +75,10 @@ struct AnyTLSPadding {
         }
     }
 
-    /// 认证阶段的填充长度：规则 0 的第一个区间下限（默认 30）。
+    /// 认证阶段的填充长度：规则 0 的第一个区间下限（默认 30，封顶 65535）。
     var authPaddingLength: Int {
         for item in rules[0] ?? [] {
-            if case .range(let lo, _) = item { return lo }
+            if case .range(let lo, _) = item { return min(max(lo, 0), 65535) }
         }
         return 0
     }
@@ -126,14 +126,15 @@ struct AnyTLSPadding {
     }
 
     private static func appendWasteFrame(_ n: Int, to out: inout Data) {
+        let clamped = min(max(n, 0), 65535)
         var hdr: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
             0, 0, 0, 0, 0,
-            UInt8((n >> 8) & 0xff),
-            UInt8(n & 0xff)
+            UInt8((clamped >> 8) & 0xff),
+            UInt8(clamped & 0xff)
         )
         withUnsafeBytes(of: &hdr) { out.append(contentsOf: $0) }
-        if n > 0 {
-            out.append(contentsOf: repeatElement(UInt8(0), count: n))
+        if clamped > 0 {
+            out.append(contentsOf: repeatElement(UInt8(0), count: clamped))
         }
     }
 

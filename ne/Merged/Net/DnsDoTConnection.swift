@@ -581,6 +581,7 @@ final class DoTChannel: @unchecked Sendable {
             return
         }
         connection = nil
+        inUseIDs.removeAll()
         recvBuffer.removeAll()
         recvOffset = 0
         idleTimer = nil
@@ -593,17 +594,23 @@ final class DoTChannel: @unchecked Sendable {
         lock.lock()
         let conn = connection
         connection = nil
+        let pendingDial = dialConn
+        dialConn = nil
         dialing = false
+        dialTimer?.cancel()
+        dialTimer = nil
         let waiters = dialWaiters
         dialWaiters.removeAll()
         let active = Array(pending.values)
         pending.removeAll()
+        inUseIDs.removeAll()
         recvBuffer.removeAll()
         recvOffset = 0
         cancelIdleLocked()
         lock.unlock()
 
         conn?.cancel()
+        pendingDial?.cancel()
         for q in waiters { q.finish(nil) }
         for q in active { q.finish(nil) }
     }

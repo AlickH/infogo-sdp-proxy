@@ -174,9 +174,9 @@ enum TrustTunnelProtocol {
             | (UInt32(buffer[start + 1]) << 16)
             | (UInt32(buffer[start + 2]) << 8)
             | UInt32(buffer[start + 3]))
-        // 固定头 = 16 + 2 + 16 + 2；短于它一定是坏帧。
-        guard length >= 36 else {
-            return .malformed("TrustTunnel UDP 帧长度非法：\(length) < 36")
+        // 固定头 = 16 + 2 + 16 + 2；短于它或超过最大 UDP 载荷一定是坏帧。
+        guard length >= 36, length <= 65535 + 36 else {
+            return .malformed("TrustTunnel UDP 帧长度非法：\(length)")
         }
         guard available >= 4 + length else { return .needMore }
         let sourcePort = UInt16(buffer[start + 20]) << 8 | UInt16(buffer[start + 21])

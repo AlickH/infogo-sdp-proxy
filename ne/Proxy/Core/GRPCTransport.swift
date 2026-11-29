@@ -624,7 +624,7 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
                 offset += 8
             case 2:
                 guard let length = readVarint(body, &offset),
-                      offset + length <= body.count else { return result }
+                      length >= 0, length <= body.count - offset else { return result }
                 if field == 1 {
                     let start = body.startIndex + offset
                     result = Data(body[start..<(start + length)])
@@ -750,10 +750,10 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
         while offset < data.count {
             let byte = data[data.startIndex + offset]
             offset += 1
+            if shift > 63 || (shift == 63 && byte > 0x01) { return nil }
             result |= UInt64(byte & 0x7f) << shift
-            if byte & 0x80 == 0 { return Int(result) }
+            if byte & 0x80 == 0 { return Int(exactly: result) }
             shift += 7
-            if shift > 63 { return nil }
         }
         return nil
     }
@@ -1148,14 +1148,15 @@ final class GRPCStreamPooled: ProxyStream, @unchecked Sendable {
     var sendQueue: [PooledSend] = []
     var sendQueueHead = 0
     var onFailureStorage: ((Error) -> Void)?
+    private let failureHandlerLock = NSLock()
 
     var inboundAvailable: Int { inbound.count - inboundOffset }
     var grpcAvailable: Int { grpcBuffer.count - grpcOffset }
     var hasPendingSends: Bool { sendQueueHead < sendQueue.count }
 
     var onFailure: ((Error) -> Void)? {
-        get { onFailureStorage }
-        set { onFailureStorage = newValue }
+        get { failureHandlerLock.withLock { onFailureStorage } }
+        set { failureHandlerLock.withLock { onFailureStorage = newValue } }
     }
 
     init(streamID: UInt32, connection: GRPCPoolConnection,
@@ -1341,7 +1342,7 @@ final class GRPCStreamPooled: ProxyStream, @unchecked Sendable {
         let pending = pendingReceive
         pendingReceive = nil
         let queued = drainPendingSends()
-        let handler = onFailureStorage
+        let handler = onFailure
         let queue = callerQueue
         queue.async {
             pending?(nil, false, error)
@@ -1383,7 +1384,7 @@ final class GRPCStreamPooled: ProxyStream, @unchecked Sendable {
                 offset += 8
             case 2:
                 guard let length = readVarint(body, &offset),
-                      offset + length <= body.count else { return result }
+                      length >= 0, length <= body.count - offset else { return result }
                 if field == 1 {
                     let start = body.startIndex + offset
                     result = Data(body[start..<(start + length)])
@@ -1404,10 +1405,10 @@ final class GRPCStreamPooled: ProxyStream, @unchecked Sendable {
         while offset < data.count {
             let byte = data[data.startIndex + offset]
             offset += 1
+            if shift > 63 || (shift == 63 && byte > 0x01) { return nil }
             result |= UInt64(byte & 0x7f) << shift
-            if byte & 0x80 == 0 { return Int(result) }
+            if byte & 0x80 == 0 { return Int(exactly: result) }
             shift += 7
-            if shift > 63 { return nil }
         }
         return nil
     }
@@ -2177,6 +2178,12 @@ final class GRPCPool: @unchecked Sendable {
                     case .failure(let error):
                         request.queue.async { request.completion(.failure(error)) }
                     case .success(let base):
+                        guard !self.closed else {
+                            base.cancel()
+                            let err = DialerError.transport("gRPC 连接池已关闭")
+                            request.queue.async { request.completion(.failure(err)) }
+                            return
+                        }
                         self.connSeq += 1
                         let conn = GRPCPoolConnection(
                             inner: base, host: self.host, scheme: self.scheme,

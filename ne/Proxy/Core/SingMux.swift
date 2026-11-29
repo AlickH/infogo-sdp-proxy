@@ -1105,7 +1105,7 @@ final class SingMuxPaddingStream: ProxyStream, @unchecked Sendable {
                     self.lock.unlock()
                     self.readQueue { self.pumpRead() }
                 } else if done {
-                    self.finishEOF()
+                    self.fail(DialerError.transport("sing-mux padding 载荷被截断"))
                 } else {
                     self.readQueue { self.pumpRead() }
                 }
@@ -1121,7 +1121,7 @@ final class SingMuxPaddingStream: ProxyStream, @unchecked Sendable {
                 case .failure(let error):
                     self.fail(error)
                 case .success(nil):
-                    self.finishEOF()
+                    self.fail(DialerError.transport("sing-mux padding 填充被截断"))
                 case .success:
                     self.lock.lock()
                     self.paddingRemaining -= min(skip, 8192)
@@ -1138,7 +1138,11 @@ final class SingMuxPaddingStream: ProxyStream, @unchecked Sendable {
             reading = false
             lock.unlock()
             inner.receive(maximumLength: pending.0) { [weak self] data, done, error in
-                if let error { self?.fail(error); return }
+                if let error {
+                    self?.fail(error)
+                    pending.1(nil, true, error)
+                    return
+                }
                 if done { self?.finishEOF() }
                 pending.1(data, done, error)
             }
@@ -1608,6 +1612,7 @@ final class SingMuxClient: @unchecked Sendable {
     private var reusedCount = 0
     private var openedCount = 0
     private var nextSessionID = 0
+    private var generation: UInt64 = 0
 
     init(option: SingMuxOption, label: String, factory: @escaping TransportFactory) {
         self.option = option
@@ -1684,6 +1689,7 @@ final class SingMuxClient: @unchecked Sendable {
         let sessionID: Int
         sessionID = nextSessionID
         nextSessionID += 1
+        let gen = generation
         lock.unlock()
 
         let sessionQueue = DispatchQueue(label: "\(label).session.\(sessionID)")
@@ -1691,11 +1697,11 @@ final class SingMuxClient: @unchecked Sendable {
             guard let self else { return }
             switch result {
             case .failure(let error):
-                self.finishCreation(.failure(error))
+                self.finishCreation(.failure(error), generation: gen)
             case .success(let transport):
                 SingMuxSession.connect(transport: transport, queue: sessionQueue,
                                        option: self.option) { connectResult in
-                    self.finishCreation(connectResult)
+                    self.finishCreation(connectResult, generation: gen)
                 }
             }
         }
@@ -1717,8 +1723,14 @@ final class SingMuxClient: @unchecked Sendable {
         return nil
     }
 
-    private func finishCreation(_ result: Result<SingMuxSession, Error>) {
+    private func finishCreation(_ result: Result<SingMuxSession, Error>,
+                                generation gen: UInt64) {
         lock.lock()
+        guard self.generation == gen else {
+            lock.unlock()
+            if case .success(let stale) = result { stale.close() }
+            return
+        }
         creating = false
         let pending = waiters
         waiters.removeAll()
@@ -1737,6 +1749,7 @@ final class SingMuxClient: @unchecked Sendable {
 
     func closeAll() {
         lock.lock()
+        generation &+= 1
         let current = sessions
         sessions.removeAll()
         creating = false
@@ -1777,7 +1790,7 @@ private final class SingMuxErrorTextReader: @unchecked Sendable {
                 self.onFailure(DialerError.transport("sing-mux 错误响应被截断"))
             case .success(let data?):
                 let byte = data[data.startIndex]
-                if self.shift >= 64 {
+                if self.shift > 63 || (self.shift == 63 && byte > 0x01) {
                     self.onFailure(DialerError.transport("sing-mux 错误响应 varint 溢出"))
                     return
                 }
@@ -1787,12 +1800,12 @@ private final class SingMuxErrorTextReader: @unchecked Sendable {
                     self.step()
                     return
                 }
-                let length = Int(self.value)
-                guard length >= 0, length <= 8192 else {
+                guard self.value <= 8192 else {
                     self.onFailure(DialerError.transport(
-                        "sing-mux 错误响应长度异常：\(length)"))
+                        "sing-mux 错误响应长度异常：\(self.value)"))
                     return
                 }
+                let length = Int(self.value)
                 guard length > 0 else {
                     self.onMessage("")
                     return

@@ -266,9 +266,10 @@ final class SudokuMuxStream: @unchecked Sendable {
         state.lock()
         remoteEOF = true
         let remove = writeClosed
+        let ownerRef = owner
         state.broadcast()
         state.unlock()
-        if remove { owner?.removeStream(id) }
+        if remove { ownerRef?.removeStream(id) }
     }
 
     func fail(_ error: Error) {

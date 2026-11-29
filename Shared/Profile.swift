@@ -475,7 +475,11 @@ struct Profile: Equatable {
                     .init("hostname", "设备名", section: "服务器"),
                     .init("authKey", "Auth Key", secret: true, section: "服务器"),
                     .init("mtu", "MTU", hint: "1280", section: "网络"),
-                    .init("routes", "接受网段", hint: "100.64.0.0/10", section: "路由"),
+                    .init("routes", "接受网段", hint: "100.64.0.0/10", section: "路由",
+                          help: "额外并入 utun 的网段；100.64.0.0/10 默认就有。"),
+                    .init("accept-routes", "接受子网路由", toggle: true, section: "路由",
+                          help: "访问对端广告的子网（如 192.168.31.0/24）时必须打开，"
+                              + "否则 tsnet 不会把包转给该对端。"),
                 ]
             case "sdp":
                 return [
@@ -759,6 +763,7 @@ struct Profile: Equatable {
                           section: "传输", help: skipCertHelp),
                     .init("ports", "端口跳跃", hint: "20000-30000,443（可选）", section: "选项"),
                     .init("hop-interval", "跳跃间隔", hint: "秒，默认 30", section: "选项"),
+                    .init("mtu", "MTU（QUIC 包上限）", hint: "默认 1200（1200-1452）", section: "选项"),
                 ]
 
             // Hysteria v1：与 v2 不是同一个协议。up/down 是必填的速率
@@ -1040,6 +1045,8 @@ struct ProfileRule: Equatable {
         /// 引用一个规则集。VALUE 是 URL（Surge 风格）或 rule-providers
         /// 里定义的名称（Clash 风格）。
         case ruleSet = "RULE-SET"
+        /// Surge 风格纯域名列表规则集：VALUE 是 URL 或本地路径，每行一个域名（可带前导点）。
+        case domainSet = "DOMAIN-SET"
         /// 按 rematch 出站写入 metadata 的 `rematch-name` 匹配（mihomo）。
         /// VALUE 是名字，可用 `/` 分隔多个名字（任一命中）。
         case rematchName = "REMATCH-NAME"
@@ -1164,7 +1171,7 @@ struct ProfileRule: Equatable {
         }
         let rawKind = (upper == "DST-PORT" || upper == "DEST-PORT" || upper == "PORT") ? "PORT" : upper
         guard let kind = Kind(rawValue: rawKind),
-              kind != .match, kind != .ruleSet else { return nil }
+              kind != .match, kind != .ruleSet, kind != .domainSet else { return nil }
         guard parts.count >= 2, !parts[1].isEmpty else { return nil }
         let noResolve = parts.count >= 3 && parts[2].lowercased() == "no-resolve"
         return ProfileRule(kind: kind, value: parts[1], policy: "",

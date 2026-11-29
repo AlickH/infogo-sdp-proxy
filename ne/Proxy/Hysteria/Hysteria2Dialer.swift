@@ -35,6 +35,7 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
     private let portRanges: [ClosedRange<UInt16>]
     private let hopMinSeconds: Double
     private let hopMaxSeconds: Double
+    private let maxDatagramSize: Int
     private let configError: String?
     /// realm 打洞参数；nil 表示直连服务端。
     private let realmOptions: Hysteria2RealmOptions?
@@ -81,6 +82,9 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         let upBps = Hysteria2Dialer.bandwidth(config["up"])
         let rawHopInterval = Hysteria2Dialer.trimmed(config["hop-interval"])
         let parsedHop = Hysteria2Dialer.parseHopInterval(rawHopInterval)
+        let rawMTU = Hysteria2Dialer.first(config, ["mtu", "max-datagram-size"])
+        let parsedMTU = rawMTU.isEmpty ? nil : Int(rawMTU)
+        let maxDatagramSize = parsedMTU ?? 1200
 
         var error: String?
         let realmParsed = Hysteria2RealmOptions.parse(config: config, maps: maps)
@@ -113,6 +117,8 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
                 error = "hysteria2 gecko 包长无效 min=\(geckoMin) max=\(geckoMax)"
             } else if !rawHopInterval.isEmpty && parsedHop == nil {
                 error = "hysteria2 hop-interval 无效: \(rawHopInterval)"
+            } else if !rawMTU.isEmpty && (parsedMTU == nil || parsedMTU! < 1200 || parsedMTU! > 1452) {
+                error = "hysteria2 mtu 无效: \(rawMTU)（范围 1200-1452）"
             }
         }
         if error == nil, realmOptions != nil, !parsedRanges.isEmpty {
@@ -148,6 +154,7 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         self.portRanges = parsedRanges
         self.hopMinSeconds = parsedHop?.min ?? 30
         self.hopMaxSeconds = parsedHop?.max ?? 30
+        self.maxDatagramSize = maxDatagramSize
         if error == nil, let modifier = Self.unsupportedTLSModifier(config, type: "hysteria2") {
             error = modifier
         }
@@ -360,6 +367,7 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
             obfsType: obfsType, obfsPassword: obfsPassword,
             geckoMin: geckoMin, geckoMax: geckoMax,
             portRanges: portRanges, hopMinSeconds: hopMinSeconds, hopMaxSeconds: hopMaxSeconds,
+            maxDatagramSize: maxDatagramSize,
             echConfigList: echConfigList, clientCertificate: clientCertificate)
         client = fresh
         clientEndpoint = endpoint

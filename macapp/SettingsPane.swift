@@ -9,6 +9,7 @@ struct SettingsPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
     @ObservedObject var nav: Navigation
+    @ObservedObject private var vpn = MergedVPN.shared
     @ObservedObject private var tour = SnapshotTour.shared
     @ObservedObject private var icloudSync = ICloudProfileSync.shared
     /// 供 MITM 入口行展示摘要（返回设置页时刷新）。
@@ -211,9 +212,48 @@ struct SettingsPane: View {
             }
 
             Section {
+                Picker("出站模式", selection: Binding(
+                    get: { model.routingMode },
+                    set: { model.setRoutingMode($0) }
+                )) {
+                    ForEach(RoutingMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                if model.routingMode == .global && !model.globalProxyChoices.isEmpty {
+                    let choices = model.globalProxyChoices
+                    Picker("全局出口", selection: Binding(
+                        get: {
+                            let current = model.globalProxy
+                            if current.isEmpty { return "" }
+                            return choices.first { $0.caseInsensitiveCompare(current) == .orderedSame } ?? ""
+                        },
+                        set: { model.setGlobalProxy($0) }
+                    )) {
+                        Text("自动（\(model.defaultGlobalProxyTarget ?? "无")）")
+                            .tag("")
+                        Divider()
+                        ForEach(choices, id: \.self) { name in
+                            Text(name).tag(name)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                }
+            } header: {
+                Text("出站模式")
+            } footer: {
+                Text(model.routingMode.explanation)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section {
                 Picker("接管模式", selection: Binding(
-                    get: { MergedVPN.shared.takeoverMode },
-                    set: { MergedVPN.shared.setTakeoverMode($0) }
+                    get: { vpn.takeoverMode },
+                    set: { vpn.setTakeoverMode($0) }
                 )) {
                     ForEach(TakeoverMode.allCases, id: \.self) { mode in
                         Text(mode.title).tag(mode)
@@ -227,8 +267,8 @@ struct SettingsPane: View {
                 // 多行字符串里的缩进会被保留，正文中间也不能有连续空格，
                 // 否则会把一句话拆成左右两列。
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(MergedVPN.shared.takeoverMode.explanation)
-                    if let caveat = MergedVPN.shared.takeoverMode.caveat {
+                    Text(vpn.takeoverMode.explanation)
+                    if let caveat = vpn.takeoverMode.caveat {
                         Text(caveat)
                     }
                 }

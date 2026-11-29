@@ -238,11 +238,17 @@ enum DnsMessage {
 
     /// 构造一个 DNS 查询报文（默认 A=1，可传 AAAA=28）
     static func buildQuery(_ domain: String, qtype: UInt16 = 1) -> Data {
+        let txid = UInt16.random(in: 0...UInt16.max)
         var d = Data(capacity: 18 + domain.utf8.count)
-        d.append(contentsOf: [0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        d.append(contentsOf: [
+            UInt8(txid >> 8), UInt8(txid & 0xFF),
+            0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ])
         for label in domain.split(separator: ".") {
-            d.append(UInt8(label.utf8.count))
-            d.append(contentsOf: label.utf8)
+            let utf8 = Array(label.utf8.prefix(63))
+            guard !utf8.isEmpty else { continue }
+            d.append(UInt8(utf8.count))
+            d.append(contentsOf: utf8)
         }
         d.append(0)
         d.append(contentsOf: [UInt8(qtype >> 8), UInt8(qtype & 0xFF), 0x00, 0x01])
@@ -269,6 +275,7 @@ enum DnsMessage {
                 offset = cursor + 2
                 return true
             }
+            guard (len & 0xC0) == 0 else { return false }
             let n = Int(len)
             guard cursor + 1 + n <= raw.count else { return false }
             cursor += 1 + n
@@ -304,8 +311,11 @@ enum DnsMessage {
                 cursor = ptr
                 continue
             }
+            guard (len & 0xC0) == 0 else { return nil }
             let n = Int(len)
             guard cursor + 1 + n <= raw.count else { return nil }
+            let added = buf.isEmpty ? n : (n + 1)
+            guard buf.count + added <= 255 else { return nil }
             if !buf.isEmpty { buf.append(0x2E) } // '.'
             let start = cursor + 1
             for i in 0..<n { buf.append(raw[start + i]) }

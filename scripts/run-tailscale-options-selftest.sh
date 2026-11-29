@@ -48,7 +48,7 @@ echo "==> [3/3] 真实 headscale E2E"
 HS_VERSION="${HS_VERSION:-v0.29.7}"
 HS_BIN="${HS_BIN:-$PWD/build/headscale/bin/headscale}"
 if [ ! -x "$HS_BIN" ]; then
-  echo "    未找到 $HS_BIN，go install headscale@$HS_VERSION ..."
+  echo "    未找到 ${HS_BIN}，go install headscale@${HS_VERSION} ..."
   mkdir -p "$(dirname "$HS_BIN")"
   (
     unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY

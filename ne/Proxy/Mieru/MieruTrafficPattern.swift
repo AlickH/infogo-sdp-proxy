@@ -49,9 +49,9 @@ struct MieruTrafficPattern {
                 guard index + 8 <= bytes.count else { return nil }
                 index += 8
             case 2:
-                guard let rawLen = readVarint(bytes, index: &index) else { return nil }
-                let len = Int(rawLen)
-                guard len >= 0, index + len <= bytes.count else { return nil }
+                guard let rawLen = readVarint(bytes, index: &index),
+                      let len = Int(exactly: rawLen),
+                      len <= bytes.count - index else { return nil }
                 let end = index + len
                 if field == 6 {
                     switch parseLowEntropy(bytes, start: index, end: end) {
@@ -101,8 +101,9 @@ struct MieruTrafficPattern {
                 index += 8
             case 2:
                 guard let raw = readVarint(bytes, index: &index),
-                      Int(raw) >= 0, index + Int(raw) <= end else { return .invalid }
-                index += Int(raw)
+                      let len = Int(exactly: raw),
+                      len <= end - index else { return .invalid }
+                index += len
             case 5:
                 guard index + 4 <= end else { return .invalid }
                 index += 4
@@ -139,8 +140,9 @@ struct MieruTrafficPattern {
                 index += 8
             case 2:
                 guard let raw = readVarint(bytes, index: &index),
-                      Int(raw) >= 0, index + Int(raw) <= end else { return nil }
-                index += Int(raw)
+                      let len = Int(exactly: raw),
+                      len <= end - index else { return nil }
+                index += len
             case 5:
                 guard index + 4 <= end else { return nil }
                 index += 4

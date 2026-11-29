@@ -1116,7 +1116,13 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
                 state = .length
             case .length:
                 guard let sealed = takeRawSlice(2 + cipher.tagLength) else {
-                    if rawRxEOF { eof = true }
+                    if rawRxEOF {
+                        if rawRxAvailable > 0 {
+                            fail(DialerError.transport("ss 长度块被截断"))
+                        } else {
+                            eof = true
+                        }
+                    }
                     break loop
                 }
                 do {
@@ -1141,7 +1147,9 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
                 }
             case .payload(let n):
                 guard let sealed = takeRawSlice(n + cipher.tagLength) else {
-                    if rawRxEOF { eof = true }
+                    if rawRxEOF {
+                        fail(DialerError.transport("ss 载荷块被截断"))
+                    }
                     break loop
                 }
                 do {

@@ -27,13 +27,17 @@ final class MergedTunnel: @unchecked Sendable {
     private static let skipProxyKey = "sdp.merged.skipProxy"
     /// 策略组的手动选择（组名 → 成员名）
     private static let selectionsKey = "sdp.merged.selections"
-    /// 接管模式：standard / proxyFirst / full。
+    /// 接管模式：full / proxyFirst / standard，缺省 full。
     ///
     /// 取代旧的布尔 `sdp.merged.proxyTakeover`——布尔无法表达「默认路由
     /// 全接管」这一档。旧键仍会被读取并迁移（见 `takeoverMode`）。
     private static let takeoverModeKey = "sdp.merged.takeoverMode"
     /// 旧键，仅用于迁移。
     private static let legacyProxyTakeoverKey = "sdp.merged.proxyTakeover"
+    /// 出站路由模式：rule / global / direct。
+    private static let routingModeKey = "sdp.merged.routingMode"
+    /// 全局模式选定的出口名称（空字符串表示自动选择）。
+    private static let globalProxyKey = "sdp.merged.globalProxy"
     /// DNS 服务器模式：system / custom / mixed。
     private static let dnsModeKey = "sdp.merged.dnsMode"
     /// 明文自定义 DNS。
@@ -67,6 +71,8 @@ final class MergedTunnel: @unchecked Sendable {
     private var _skipProxy: [String]
     private var _selections: [String: String]
     private var _takeoverMode: TakeoverMode
+    private var _routingMode: RoutingMode
+    private var _globalProxy: String
     private var _dnsMode: String
     private var _dnsServers: [String]
     private var _dnsEncrypted: [String]
@@ -92,13 +98,15 @@ final class MergedTunnel: @unchecked Sendable {
         _rules = (d.array(forKey: Self.rulesKey) as? [[String: String]]) ?? []
         _skipProxy = d.stringArray(forKey: Self.skipProxyKey) ?? []
         _selections = (d.dictionary(forKey: Self.selectionsKey) as? [String: String]) ?? [:]
-        // 先读新键；没有则迁移旧布尔（true → proxyFirst）。
+        // 先读新键；没有则迁移旧布尔（true → proxyFirst），缺省为 full（TUN 模式）。
         if let raw = d.string(forKey: Self.takeoverModeKey) {
             _takeoverMode = TakeoverMode.parse(raw)
         } else {
             _takeoverMode = d.bool(forKey: Self.legacyProxyTakeoverKey)
-                ? .proxyFirst : .standard
+                ? .proxyFirst : .full
         }
+        _routingMode = RoutingMode.parse(d.string(forKey: Self.routingModeKey))
+        _globalProxy = (d.string(forKey: Self.globalProxyKey) ?? "").trimmingCharacters(in: .whitespaces)
         let legacy = d.stringArray(forKey: Self.dnsUpstreamsKey) ?? []
         _dnsMode = d.string(forKey: Self.dnsModeKey) ?? (legacy.isEmpty ? "system" : "custom")
         _dnsServers = d.stringArray(forKey: Self.dnsServersKey)
@@ -129,6 +137,8 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_skipProxy, forKey: Self.skipProxyKey)
         d.set(_selections, forKey: Self.selectionsKey)
         d.set(_takeoverMode.rawValue, forKey: Self.takeoverModeKey)
+        d.set(_routingMode.rawValue, forKey: Self.routingModeKey)
+        d.set(_globalProxy, forKey: Self.globalProxyKey)
         d.set(_dnsMode, forKey: Self.dnsModeKey)
         d.set(_dnsServers, forKey: Self.dnsServersKey)
         d.set(_dnsEncrypted, forKey: Self.dnsEncryptedKey)
@@ -175,6 +185,8 @@ final class MergedTunnel: @unchecked Sendable {
         out["skipProxy"] = _skipProxy
         out["selections"] = _selections
         out["takeoverMode"] = _takeoverMode.configValue
+        out["mode"] = _routingMode.configValue
+        if !_globalProxy.isEmpty { out["globalProxy"] = _globalProxy }
         out["dnsMode"] = _dnsMode
         out["dnsUpstreams"] = _dnsServers + _dnsEncrypted
         out["dnsDeadline"] = _dnsDeadline
@@ -414,7 +426,7 @@ final class MergedTunnel: @unchecked Sendable {
         return providerConfigurationLocked()
     }
 
-    /// 更新「代理接管优先」的运行时状态并写入 ne-config.json。
+    /// 更新接管模式的运行时状态并写入 ne-config.json。
     ///
     /// 不再通过 `saveToPreferences` 改 VPN 配置：那会重建会话。provider
     /// 读这份配置，在下一次 `setTunnelNetworkSettings` 里应用/撤销系统代理。
@@ -606,6 +618,31 @@ final class MergedTunnel: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard _takeoverMode != mode else { return }
         _takeoverMode = mode
+        persistLocked()
+    }
+
+    var routingMode: RoutingMode {
+        lock.lock(); defer { lock.unlock() }
+        return _routingMode
+    }
+
+    func setRoutingMode(_ mode: RoutingMode) {
+        lock.lock(); defer { lock.unlock() }
+        guard _routingMode != mode else { return }
+        _routingMode = mode
+        persistLocked()
+    }
+
+    var globalProxy: String {
+        lock.lock(); defer { lock.unlock() }
+        return _globalProxy
+    }
+
+    func setGlobalProxy(_ target: String) {
+        let trimmed = target.trimmingCharacters(in: .whitespaces)
+        lock.lock(); defer { lock.unlock() }
+        guard _globalProxy != trimmed else { return }
+        _globalProxy = trimmed
         persistLocked()
     }
 
@@ -837,6 +874,100 @@ final class MergedTunnel: @unchecked Sendable {
                     out = obj
                 }
                 DispatchQueue.main.async { reply(out) }
+            }
+        }
+    }
+
+    /// NE 实时运行指标（经 `sendProviderMessage("live-metrics")` 内存直传，绕开 `state.json` 写盘与文件监听防抖）。
+    struct LiveMetrics: Sendable {
+        let updatedAt: Double
+        let up: UInt64
+        let down: UInt64
+        let activeTCP: Int
+        let activeUDP: Int
+        let memoryBytes: UInt64
+        let requestCount: Int
+    }
+
+    private static let liveSessionLock = NSLock()
+    nonisolated(unsafe) private static var cachedLiveManager: NETunnelProviderManager?
+
+    private static func getCachedLiveManager() -> NETunnelProviderManager? {
+        liveSessionLock.lock(); defer { liveSessionLock.unlock() }
+        return cachedLiveManager
+    }
+
+    private static func setCachedLiveManager(_ manager: NETunnelProviderManager?) {
+        liveSessionLock.lock(); defer { liveSessionLock.unlock() }
+        cachedLiveManager = manager
+    }
+
+    static func invalidateLiveSessionCache() {
+        setCachedLiveManager(nil)
+    }
+
+    /// 异步向 NE 拉取内存级实时指标；仅在缓存失效或隧道未连接时刷新一次 manager。
+    static func fetchLiveMetrics() async -> LiveMetrics? {
+        let manager: NETunnelProviderManager?
+        if let cached = getCachedLiveManager(), cached.connection.status == .connected {
+            manager = cached
+        } else {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                NETunnelProviderManager.loadAllFromPreferences { managers, _ in
+                    let found = managers?.first(where: {
+                        ($0.protocolConfiguration as? NETunnelProviderProtocol)?
+                            .providerBundleIdentifier == Self.extensionID
+                    })
+                    setCachedLiveManager(found)
+                    cont.resume()
+                }
+            }
+            manager = getCachedLiveManager()
+        }
+
+        guard let manager,
+              manager.connection.status == .connected,
+              let session = manager.connection as? NETunnelProviderSession else {
+            return nil
+        }
+
+        final class OnceResume: @unchecked Sendable {
+            private let lock = NSLock()
+            private var resumed = false
+            private let cont: CheckedContinuation<LiveMetrics?, Never>
+            init(_ cont: CheckedContinuation<LiveMetrics?, Never>) { self.cont = cont }
+            func resume(_ value: LiveMetrics?) {
+                lock.lock()
+                if resumed { lock.unlock(); return }
+                resumed = true
+                lock.unlock()
+                cont.resume(returning: value)
+            }
+        }
+
+        return await withCheckedContinuation { cont in
+            let gate = OnceResume(cont)
+            do {
+                try session.sendProviderMessage(Data("live-metrics".utf8)) { data in
+                    guard let data,
+                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                        gate.resume(nil)
+                        return
+                    }
+                    let metrics = LiveMetrics(
+                        updatedAt: (obj["updatedAt"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970,
+                        up: (obj["up"] as? NSNumber)?.uint64Value ?? 0,
+                        down: (obj["down"] as? NSNumber)?.uint64Value ?? 0,
+                        activeTCP: (obj["activeTcpConnections"] as? NSNumber)?.intValue ?? 0,
+                        activeUDP: (obj["activeUDPFlows"] as? NSNumber)?.intValue ?? 0,
+                        memoryBytes: (obj["memoryBytes"] as? NSNumber)?.uint64Value ?? 0,
+                        requestCount: (obj["requestCount"] as? NSNumber)?.intValue ?? 0
+                    )
+                    gate.resume(metrics)
+                }
+            } catch {
+                invalidateLiveSessionCache()
+                gate.resume(nil)
             }
         }
     }

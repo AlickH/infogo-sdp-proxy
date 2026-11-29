@@ -324,7 +324,8 @@ final class ShadowQUICConnection: @unchecked Sendable {
         if handler == nil {
             // 控制流映射尚未读到：缓存有限个，超出丢弃（DATAGRAM 本就允许丢）。
             var queue = datagramPending[id] ?? []
-            if queue.count < Self.maxPendingDatagramsPerID {
+            let totalPending = datagramPending.values.reduce(0) { $0 + $1.count }
+            if queue.count < Self.maxPendingDatagramsPerID && totalPending < 1024 {
                 queue.append(payload)
                 datagramPending[id] = queue
             } else {

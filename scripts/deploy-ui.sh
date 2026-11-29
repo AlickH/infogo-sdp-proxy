@@ -32,7 +32,7 @@ xattr -cr "$DST"
 $LSREG -f "$DST" 2>/dev/null || true
 
 # 总开关置 false：App 启动后不会自己拉起隧道
-defaults write com.alick.flame "sdp.merged.vpnWanted" -bool false
+defaults write com.alick.flame "sdp.merged.vpnWanted" -bool false 2>/dev/null || true
 
 echo "==> 打开界面（不启动通道）"
 open -a "$DST"

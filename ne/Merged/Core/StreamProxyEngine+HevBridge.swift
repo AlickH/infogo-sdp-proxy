@@ -158,8 +158,10 @@ extension StreamProxyEngine {
         }
         lock.unlock()
 
-        // 在锁外尝试驱逐最空闲的代理连接（避免与 NativeRelay.poolLock 死锁）。
-        let evicted = NativeRelay.evictMostIdle(minIdleSeconds: 10)
+        // 在锁外尝试驱逐最空闲的代理连接（避免与池锁死锁）；lwip-direct 走 ProxyStreamRelay。
+        let evicted = tcpStack == .lwipDirect
+            ? (ProxyStreamRelay.evictMostIdle(minIdleSeconds: 10) || NativeRelay.evictMostIdle(minIdleSeconds: 10))
+            : (NativeRelay.evictMostIdle(minIdleSeconds: 10) || ProxyStreamRelay.evictMostIdle(minIdleSeconds: 10))
         lock.lock()
         if evicted || activeConnections < Self.maxConcurrentStreams {
             activeConnections += 1
@@ -396,7 +398,10 @@ extension StreamProxyEngine {
             let reqID = RequestLog.shared.begin(
                 host: target, port: port, rule: h?.rule,
                 group: RuleEngine.groupName(fromRule: h?.rule),
-                policy: Self.directPolicy, kind: "direct")
+                policy: Self.directDisplayName, kind: "direct",
+                localAddress: Self.localAddressText(client),
+                remoteAddress: directHost,
+                country: Self.countryText(for: directHost))
             // MITM 判定阶段可能已经回过 SOCKS 成功；闭包里只能捕获 let。
             let alreadySent = socksSuccessSent
             handedOff = true
@@ -404,7 +409,6 @@ extension StreamProxyEngine {
                               net: directNetOptions) { result in
                 switch result {
                 case .success(let stream):
-                    RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0, error: nil)
                     LatencyStore.shared.recordSuccess(h?.policy ?? "")
                     if !alreadySent {
                         _ = send(relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
@@ -440,8 +444,19 @@ extension StreamProxyEngine {
         }
 
         guard let native = DialerRegistry.shared.dialer(for: h?.policy) else {
+            let errMsg = "没有原生上游（策略 \(h?.policy ?? "nil")）"
+            let failID = RequestLog.shared.begin(
+                host: target, port: port,
+                rule: h?.rule,
+                group: RuleEngine.groupName(fromRule: h?.rule),
+                policy: h?.policy,
+                kind: "stream",
+                localAddress: Self.localAddressText(client),
+                remoteAddress: h?.realIP ?? target,
+                country: Self.countryText(for: h?.realIP ?? target))
+            RequestLog.shared.finish(failID, bytesIn: 0, bytesOut: 0, error: errMsg)
             _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
-            DiagLog("没有原生上游（策略 \(h?.policy ?? "nil")）")
+            DiagLog(errMsg)
             return
         }
         // 日志要能直接答「为什么这条连接走了这个节点」：只打最终节点不够——
@@ -1201,7 +1216,7 @@ extension StreamProxyEngine {
             let reqID = RequestLog.shared.begin(
                 host: target, port: dstPort, rule: h?.rule,
                 group: RuleEngine.groupName(fromRule: h?.rule),
-                policy: Self.directPolicy, kind: "direct")
+                policy: Self.directDisplayName, kind: "direct")
             DirectEgress.dial(host: directHost, port: dstPort, queue: connQueue, net: directNetOptions) { result in
                 switch result {
                 case .success(let upstream):
@@ -1223,6 +1238,17 @@ extension StreamProxyEngine {
         }
 
         guard let policy = h?.policy, let native = DialerRegistry.shared.dialer(for: policy) else {
+            let errMsg = "没有原生上游（策略 \(h?.policy ?? "nil")）"
+            let failID = RequestLog.shared.begin(
+                host: target, port: dstPort,
+                rule: h?.rule,
+                group: RuleEngine.groupName(fromRule: h?.rule),
+                policy: h?.policy,
+                kind: "stream",
+                localAddress: "\(srcIP):\(srcPort)",
+                remoteAddress: h?.realIP ?? target,
+                country: Self.countryText(for: h?.realIP ?? target))
+            RequestLog.shared.finish(failID, bytesIn: 0, bytesOut: 0, error: errMsg)
             DiagLog("lwip-direct 无原生上游（策略 \(h?.policy ?? "nil")）")
             stream.cancel()
             releaseSlot()

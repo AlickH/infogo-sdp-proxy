@@ -89,7 +89,9 @@ final class MMDBReader: @unchecked Sendable {
     private static let keyAsnOrg: [UInt8] = Array("autonomous_system_organization".utf8)
 
     /// 沿搜索树查 IPv4 对应的数据段偏移（无数据时返回 nil）。
+    /// `ipv4` 为网络字节序（与 `IPPrefix.parseIP` / `in_addr.s_addr` 一致），需先转为大端值再逐位提取。
     private func lookupDataOffset(ipv4: UInt32) -> Int? {
+        let key = UInt32(bigEndian: ipv4)
         let count = nodeCount
         var node = ipv4StartNode
         bytes.withUnsafeBufferPointer { buf in
@@ -98,7 +100,7 @@ final class MMDBReader: @unchecked Sendable {
             case 24:
                 var shift = 31
                 while shift >= 0, node >= 0, node < count {
-                    let bit = Int((ipv4 >> UInt32(shift)) & 1)
+                    let bit = Int((key >> UInt32(shift)) & 1)
                     let o = node * 6 + bit * 3
                     node = Int(basePtr[o]) << 16 | Int(basePtr[o + 1]) << 8 | Int(basePtr[o + 2])
                     shift -= 1
@@ -106,7 +108,7 @@ final class MMDBReader: @unchecked Sendable {
             case 28:
                 var shift = 31
                 while shift >= 0, node >= 0, node < count {
-                    let right = ((ipv4 >> UInt32(shift)) & 1) != 0
+                    let right = ((key >> UInt32(shift)) & 1) != 0
                     let base = node * 7
                     let mid = basePtr[base + 3]
                     if right {
@@ -121,7 +123,7 @@ final class MMDBReader: @unchecked Sendable {
             case 32:
                 var shift = 31
                 while shift >= 0, node >= 0, node < count {
-                    let bit = Int((ipv4 >> UInt32(shift)) & 1)
+                    let bit = Int((key >> UInt32(shift)) & 1)
                     let o = node * 8 + bit * 4
                     node = Int(basePtr[o]) << 24 | Int(basePtr[o + 1]) << 16
                         | Int(basePtr[o + 2]) << 8 | Int(basePtr[o + 3])

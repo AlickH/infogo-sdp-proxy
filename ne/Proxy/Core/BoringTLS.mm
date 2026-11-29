@@ -97,8 +97,8 @@ static BOOL BTLSetVerifyName(X509_VERIFY_PARAM *param, NSString *name) {
     if (BTLIsIPLiteral(name)) {
         return X509_VERIFY_PARAM_set1_ip_asc(param, name.UTF8String) == 1;
     }
-    return X509_VERIFY_PARAM_set1_host(param, name.UTF8String,
-                                       (size_t)name.length) == 1;
+    const char *utf8 = name.UTF8String;
+    return X509_VERIFY_PARAM_set1_host(param, utf8, utf8 ? strlen(utf8) : 0) == 1;
 }
 
 /// 校验链：链首是 leaf；rootOverride 非空时用它作为唯一信任根（fingerprint
@@ -169,7 +169,8 @@ static BOOL BTLVerifyChain(STACK_OF(X509) *certs, X509 *rootOverride,
 
 /// 把 PEM 里的第一张证书作为 leaf 装进 ctx，后续证书作为链。
 static BOOL BTLUseCertificateChain(SSL_CTX *ctx, NSString *pem, NSString **errorOut) {
-    BIO *bio = BIO_new_mem_buf(pem.UTF8String, (int)pem.length);
+    const char *utf8 = pem.UTF8String;
+    BIO *bio = BIO_new_mem_buf(utf8, utf8 ? (int)strlen(utf8) : 0);
     if (bio == NULL) {
         if (errorOut) { *errorOut = @"创建证书 PEM BIO 失败"; }
         return NO;
@@ -210,7 +211,8 @@ static BOOL BTLUseCertificateChain(SSL_CTX *ctx, NSString *pem, NSString **error
 }
 
 static BOOL BTLUsePrivateKey(SSL_CTX *ctx, NSString *pem, NSString **errorOut) {
-    BIO *bio = BIO_new_mem_buf(pem.UTF8String, (int)pem.length);
+    const char *utf8 = pem.UTF8String;
+    BIO *bio = BIO_new_mem_buf(utf8, utf8 ? (int)strlen(utf8) : 0);
     if (bio == NULL) {
         if (errorOut) { *errorOut = @"创建私钥 PEM BIO 失败"; }
         return NO;
@@ -400,15 +402,17 @@ static int BTLAcceptAllVerifyCallback(int preverifyOK, X509_STORE_CTX *ctx) {
     if (options.alpn.count > 0) {
         std::string wire;
         for (NSString *proto in options.alpn) {
-            if (proto.length == 0 || proto.length > 255) {
+            const char *utf8 = proto.UTF8String;
+            size_t len = utf8 ? strlen(utf8) : 0;
+            if (len == 0 || len > 255) {
                 if (error) {
                     *error = BTLError(BoringTLSErrorConfig,
                                       [NSString stringWithFormat:@"ALPN 长度非法「%@」", proto]);
                 }
                 return nil;
             }
-            wire.push_back((char)proto.length);
-            wire.append(proto.UTF8String, (size_t)proto.length);
+            wire.push_back((char)len);
+            wire.append(utf8, len);
         }
         if (SSL_CTX_set_alpn_protos(_ctx, (const uint8_t *)wire.data(),
                                     (unsigned)wire.size()) != 0) {
@@ -594,8 +598,10 @@ static int BTLAcceptAllVerifyCallback(int preverifyOK, X509_STORE_CTX *ctx) {
 
     if (_rootCA != NULL) {
         NSString *reason = nil;
-        if (!BTLVerifyChain(certs, _rootCA,
-                            _serverName.length > 0 ? _serverName : nil, &reason)) {
+        NSString *name = _nameCertVerify.length > 0
+            ? _nameCertVerify
+            : (_serverName.length > 0 ? _serverName : nil);
+        if (!BTLVerifyChain(certs, _rootCA, name, &reason)) {
             if (error) {
                 *error = BTLError(BoringTLSErrorCertificate,
                                   [NSString stringWithFormat:
@@ -604,7 +610,7 @@ static int BTLAcceptAllVerifyCallback(int preverifyOK, X509_STORE_CTX *ctx) {
             }
             return NO;
         }
-        return YES;
+        if (_fingerprintHex.length == 0) { return YES; }
     }
 
     if (_fingerprintHex.length > 0) {
@@ -623,7 +629,21 @@ static int BTLAcceptAllVerifyCallback(int preverifyOK, X509_STORE_CTX *ctx) {
             }
             return NO;
         }
-        if (matched == 0) { return YES; }
+        if (matched == 0) {
+            if (_nameCertVerify.length > 0) {
+                NSString *reason = nil;
+                if (!BTLVerifyChain(certs, sk_X509_value(certs, 0), _nameCertVerify, &reason)) {
+                    if (error) {
+                        *error = BTLError(BoringTLSErrorCertificate,
+                                          [NSString stringWithFormat:
+                                              @"CERTIFICATE_VERIFY_FAILED：name-cert-verify「%@」校验失败（%@）",
+                                              _nameCertVerify, reason ?: @"未知原因"]);
+                    }
+                    return NO;
+                }
+            }
+            return YES;
+        }
         // 命中中间/根证书：以它为信任根再验一次链（mihomo 同语义：未设 name-cert-verify 时回退 _serverName）。
         NSString *reason = nil;
         NSString *name = _nameCertVerify.length > 0
@@ -694,7 +714,6 @@ static int BTLAcceptAllVerifyCallback(int preverifyOK, X509_STORE_CTX *ctx) {
         int ret = SSL_do_handshake(_ssl);
         [self drainOutput];
         if (ret == 1) {
-            _handshakeComplete = YES;
             if (_echRequested && SSL_ech_accepted(_ssl) != 1) {
                 if (error) { *error = [self handshakeError:0]; }
                 return BoringTLSStatusError;
@@ -702,6 +721,7 @@ static int BTLAcceptAllVerifyCallback(int preverifyOK, X509_STORE_CTX *ctx) {
             if (![self verifyPeerAfterHandshake:error]) {
                 return BoringTLSStatusError;
             }
+            _handshakeComplete = YES;
             return BoringTLSStatusOK;
         }
         int sslError = SSL_get_error(_ssl, ret);

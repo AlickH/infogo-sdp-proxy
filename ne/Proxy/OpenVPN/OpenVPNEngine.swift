@@ -1546,8 +1546,12 @@ final class OVPNClient: @unchecked Sendable {
         stopped = true
         stopCondition.broadcast()
         stopCondition.unlock()
-        control?.close(error: OVPNError.closed)
-        transport?.close()
+        stateLock.lock()
+        let activeControl = control
+        let activeTransport = transport
+        stateLock.unlock()
+        activeControl?.close(error: OVPNError.closed)
+        activeTransport?.close()
         // 等控制线程退出对共享状态的访问（最多 1s），避免 TLS/控制通道
         // 在 stop() 返回后还被另一个线程读取。
         stopCondition.lock()
@@ -1563,7 +1567,10 @@ final class OVPNClient: @unchecked Sendable {
         guard let channel = channels.outboundChannel() else { return }
         do {
             let encrypted = try channel.encryptData(packet)
-            transport?.send(encrypted)
+            stateLock.lock()
+            let activeTransport = transport
+            stateLock.unlock()
+            activeTransport?.send(encrypted)
             stateLock.lock()
             lastDataSend = Date()
             txPackets += 1
@@ -1690,10 +1697,14 @@ final class OVPNClient: @unchecked Sendable {
     }
 
     private func cleanupSession() {
-        control?.close()
+        stateLock.lock()
+        let activeControl = control
+        let activeTransport = transport
         control = nil
-        transport?.close()
         transport = nil
+        stateLock.unlock()
+        activeControl?.close()
+        activeTransport?.close()
         // TLS 对象只在控制线程上释放（SSL 句柄不跨线程）
         tls = nil
         channels.reset()
@@ -1704,11 +1715,15 @@ final class OVPNClient: @unchecked Sendable {
         handshakeHardDeadline = config.handshakeTimeout.map { Date().addingTimeInterval($0) }
         let transport = OVPNTransport(host: config.host, port: config.port,
                                       proto: config.proto, net: config.netOptions)
+        stateLock.lock()
         self.transport = transport
+        stateLock.unlock()
         let cryptor = try config.controlCryptor()
         let control = OVPNControlChannel(transport: transport, cryptor: cryptor,
                                          isTCP: config.proto == "tcp")
+        stateLock.lock()
         self.control = control
+        stateLock.unlock()
         transport.onPacket = { [weak self, weak control] raw in
             guard let self, let control else { return }
             self.handleRawPacket(raw, control: control)

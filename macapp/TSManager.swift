@@ -157,16 +157,26 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     private var managerLoaded = false
     /// 等 NE 状态稳定时的重试计数
     private var loginWaitAttempts = 0
+    /// 用户在隧道未启动时点击了「立即启动」，连上后自动续接登录流程
+    private var pendingLoginAfterConnect = false
+    /// 从 ProxyEditSheet 传入的临时表单配置（未写旧版 tailscale.json 时使用）
+    private var pendingLoginConfig: TSConfig?
 
-    /// 本地是否已经有 Tailscale 身份。只读磁盘上的 tsnet 状态文件，
-    /// 不向扩展查询运行时状态：按钮显示什么由「有没有身份」决定。
+    /// 本地是否已经有 Tailscale 身份。
+    ///
+    /// 不能只看 `tailscaled.state` 是否非空：tsnet 一启动就会写入
+    /// `_machinekey`，授权尚未完成时文件也已经有内容。按文件大小判断会让
+    /// 界面显示「已登录」、只给退出按钮，用户永远点不到登录。完成授权后
+    /// 才会出现 `_current-profile`，那才是真正的身份标记。
     var loggedIn: Bool {
         if backendState == "Running" { return true }
+        if !selfIPs.isEmpty || !tailnet.isEmpty { return true }
         guard let dir = Self.tsnetStateDir else { return false }
-        let state = (dir as NSString).appendingPathComponent("tailscaled.state")
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: state),
-              let size = attrs[.size] as? NSNumber else { return false }
-        return size.intValue > 0
+        let path = (dir as NSString).appendingPathComponent("tailscaled.state")
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return false }
+        return obj["_current-profile"] != nil
     }
 
     /// App 与扩展共用的 tsnet 状态目录（App Group 容器下 `tsnet/`）。
@@ -418,10 +428,16 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     /// 主 App 不再静态链接 `Tsbridge`：
     /// - 隧道未启动时弹窗提示先启动（与 Surge 一致；如使用 Auth Key 则直接保存配置即可，无需先启动）。
     /// - 隧道已连接时，通过 NE 扩展里的 TS 引擎生成 authURL 并自动打开浏览器。
-    func login() {
+    func login(configOverride: TSConfig? = nil) {
         autoOpenLogin = false
+        error = ""
+        if let configOverride {
+            pendingLoginConfig = configOverride
+        }
         // ① 已经拿到授权链接：直接开浏览器
         if !loginURL.isEmpty {
+            pendingLoginAfterConnect = false
+            pendingLoginConfig = nil
             openLoginPage()
             return
         }
@@ -433,6 +449,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
             || connStatus == .disconnecting {
             guard loginWaitAttempts < 20 else {
                 loginWaitAttempts = 0
+                pendingLoginAfterConnect = false
                 statusText = "登录失败"
                 error = "等待隧道状态超时，请稍后再试"
                 return
@@ -469,6 +486,30 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// 组装登录所需的 Tailscale 配置：优先表单传入 -> 旧版 activeConfig -> Profile 已有节点 -> 官方默认配置。
+    private func effectiveLoginConfig() -> TSConfig {
+        if let override = pendingLoginConfig, override.valid {
+            return override
+        }
+        if let active = activeConfig, active.valid {
+            return active
+        }
+        if let existing = ProfileStore.shared.profile.proxies.first(where: { $0.type.lowercased() == "tailscale" }) {
+            var cfg = TSConfig()
+            cfg.name = existing.name
+            if let c = existing.fields["controlURL"] ?? existing.fields["control-url"], !c.isEmpty {
+                cfg.controlURL = c
+            }
+            if let h = existing.fields["hostname"], !h.isEmpty { cfg.hostname = h }
+            if let r = existing.fields["routes"], !r.isEmpty { cfg.routes = r }
+            if let m = existing.fields["mtu"], !m.isEmpty { cfg.mtu = m }
+            if cfg.valid { return cfg }
+        }
+        var fallback = TSConfig()
+        fallback.name = "Tailscale"
+        return fallback
+    }
+
     /// 隧道未启动时弹窗提示用户先启动隧道（并提供一键启动按钮）。
     private func presentStartTunnelRequiredAlert() {
         statusText = "请先启动隧道"
@@ -484,15 +525,22 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         let response = alert.runModal()
         if response == .alertFirstButtonReturn {
             error = ""
+            pendingLoginAfterConnect = true
+            autoOpenLogin = true
             statusText = "正在启动隧道…"
-            log("用户在提示弹窗中选择立即启动隧道")
+            log("用户在提示弹窗中选择立即启动隧道，连接后将自动发起登录")
             MergedVPN.shared.setWanted(true)
+            startPolling()
+            refresh()
+        } else {
+            pendingLoginAfterConnect = false
         }
     }
 
     /// 隧道已连接但尚未建立 Tailscale 引擎时，补建节点并热下发给扩展后发起登录。
     private func ensureNodeAndLoginThroughExtension() {
-        guard let cfg = activeConfig, cfg.valid else {
+        let cfg = effectiveLoginConfig()
+        guard cfg.valid else {
             error = "请先填写合法的 Control URL"
             statusText = "登录失败"
             return
@@ -505,7 +553,10 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         autoOpenLogin = true
         statusText = "正在启动 Tailscale 引擎…"
         log("扩展内暂无 Tailscale 引擎，写入节点配置并热下发")
-        writeNodeConfig(cfg, createIfMissing: true)
+        if let nodeName = writeNodeConfig(cfg, createIfMissing: true) {
+            tsEngineName = nodeName
+        }
+        pendingLoginConfig = nil
         MergedVPN.shared.applyConfigLive { [weak self] in
             guard let self else { return }
             self.startPolling()
@@ -554,10 +605,12 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
             presentStartTunnelRequiredAlert()
             return
         }
+        tsEngineName = tsName
         autoOpenLogin = true
+        pendingLoginConfig = nil
         let needsStart = backendState.isEmpty
             || backendState == "NoState" || backendState == "Stopped"
-        if needsStart {
+        if needsStart, activeConfig?.valid == true {
             configureAndStart()
         } else {
             MergedVPN.shared.applyConfigLive()
@@ -638,6 +691,9 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
 
     private func pollRuntime() {
         guard let session = manager?.connection as? NETunnelProviderSession else { return }
+        if tsEngineName.isEmpty, let name = MergedTunnel.shared.proxyNames(ofType: "tailscale").first {
+            tsEngineName = name
+        }
         let cmd = tsEngineName.isEmpty
             ? MergedTunnel.broadcast("status")
             : MergedTunnel.command(tsEngineName, "status")
@@ -719,6 +775,10 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
                 self.lastConnected = true
                 self.statusText = "已连接"
                 self.startPolling()
+                if self.pendingLoginAfterConnect {
+                    self.pendingLoginAfterConnect = false
+                    self.login()
+                }
             case .connecting, .reasserting:
                 self.statusText = "正在连接…"
             case .disconnecting:
@@ -763,7 +823,8 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     /// - Parameter createIfMissing: 只有用户主动登录/保存时才补建节点。
     ///   普通配置下发不能建：用户删掉节点后再配一次又冒出来，会看起来
     ///   「删不掉」。
-    private func writeNodeConfig(_ cfg: TSConfig, createIfMissing: Bool = false) {
+    @discardableResult
+    private func writeNodeConfig(_ cfg: TSConfig, createIfMissing: Bool = false) -> String? {
         // 只传扩展真正会读的键（tsnet 引擎只支持这些）
         var providerConfig: [String: Any] = [
             "controlURL": cfg.controlURL,
@@ -784,9 +845,10 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
             log("档案里没有 Tailscale 节点，已创建「\(name)」")
         } else {
             log("档案里没有 Tailscale 节点，跳过配置下发")
-            return
+            return nil
         }
         MergedTunnel.shared.setNodeConfig(name, config: providerConfig)
+        return name
     }
 
     private func splitList(_ s: String) -> [String] {

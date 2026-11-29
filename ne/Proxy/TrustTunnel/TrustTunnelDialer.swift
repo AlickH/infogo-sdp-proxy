@@ -1156,8 +1156,10 @@ private final class TrustTunnelUDPTransport: UDPFlowTransport, @unchecked Sendab
                         let address = addr.contains(":")
                             ? "[\(addr)]:\(port)"
                             : "\(addr):\(port)"
-                        self.replies.append((payload, address))
-                        decodedCount += 1
+                        if self.replies.count < 1024 {
+                            self.replies.append((payload, address))
+                            decodedCount += 1
+                        }
                     case .needMore:
                         break decodeLoop
                     case .malformed(let reason):

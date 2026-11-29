@@ -367,6 +367,11 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     private let config: [String: String]
     private let maps: [String: [String: String]]
     private let quicCore: QUICTransportCore?
+
+    func resetPooledConnections() {
+        guard let quicCore else { return }
+        Task { await quicCore.reset() }
+    }
     private let reality: RealityConfig?
     private let tls: ProxyTLS
     /// 节点级 mihomo 网络选项（interface-name / ip-version）；空 = 现行为。

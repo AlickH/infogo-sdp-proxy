@@ -163,6 +163,7 @@ typedef void (^QUICEarlyDataRejectedBlock)(void);
 /// ClientHello；服务端拒绝 ECH（SSL_R_ECH_REJECTED）同样按握手失败上报，
 /// 绝不降级成明文 SNI 继续连接。
 - (nullable instancetype)initWithServerName:(nullable NSString *)serverName
+                                 verifyHost:(nullable NSString *)verifyHost
                                        alpn:(NSArray<NSString *> *)alpn
                                    insecure:(BOOL)insecure
                             transportParams:(NSData *)transportParams

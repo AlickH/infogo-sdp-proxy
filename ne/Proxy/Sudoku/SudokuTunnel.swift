@@ -526,7 +526,8 @@ final class SudokuTunnelConn: SudokuByteStream, @unchecked Sendable {
         while true {
             let sizeLine = try reader.readLine()
             let hexPart = sizeLine.split(separator: ";", maxSplits: 1).first.map(String.init) ?? sizeLine
-            guard let size = Int(hexPart.trimmingCharacters(in: .whitespaces), radix: 16) else {
+            guard let size = Int(hexPart.trimmingCharacters(in: .whitespaces), radix: 16),
+                  size >= 0, size <= 16 * 1024 * 1024 else {
                 throw SudokuCoreError.message("bad chunk size \(sizeLine)")
             }
             if size == 0 {

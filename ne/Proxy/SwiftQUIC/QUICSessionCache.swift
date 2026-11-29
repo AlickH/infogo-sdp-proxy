@@ -37,9 +37,9 @@ final class QUICSessionCache: @unchecked Sendable {
     }
 
     func entry(host: String, port: UInt16, alpn: String,
-               serverName: String?) -> QUICSessionCacheEntry? {
+               serverName: String?, policy: String = "") -> QUICSessionCacheEntry? {
         let key = Self.key(host: host, port: port, alpn: alpn,
-                           serverName: serverName)
+                           serverName: serverName, policy: policy)
         lock.lock()
         defer { lock.unlock() }
         if let cached = memory[key] {
@@ -58,18 +58,19 @@ final class QUICSessionCache: @unchecked Sendable {
     }
 
     func store(_ entry: QUICSessionCacheEntry, host: String, port: UInt16,
-               alpn: String, serverName: String?) {
+               alpn: String, serverName: String?, policy: String = "") {
         let key = Self.key(host: host, port: port, alpn: alpn,
-                           serverName: serverName)
+                           serverName: serverName, policy: policy)
         lock.lock()
         defer { lock.unlock() }
         memory[key] = entry
         persist(entry, key: key)
     }
 
-    func remove(host: String, port: UInt16, alpn: String, serverName: String?) {
+    func remove(host: String, port: UInt16, alpn: String,
+                serverName: String?, policy: String = "") {
         let key = Self.key(host: host, port: port, alpn: alpn,
-                           serverName: serverName)
+                           serverName: serverName, policy: policy)
         lock.lock()
         defer { lock.unlock() }
         memory.removeValue(forKey: key)
@@ -79,8 +80,8 @@ final class QUICSessionCache: @unchecked Sendable {
     // MARK: - 持久化
 
     private static func key(host: String, port: UInt16, alpn: String,
-                            serverName: String?) -> String {
-        "\(host)|\(port)|\(alpn)|\(serverName ?? "")"
+                            serverName: String?, policy: String) -> String {
+        "\(host)|\(port)|\(alpn)|\(serverName ?? "")|\(policy)"
     }
 
     private func fileURL(_ key: String) -> URL? {

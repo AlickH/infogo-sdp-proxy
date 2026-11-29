@@ -20,6 +20,12 @@ final class StreamProxyEngine: TunnelEngine {
     /// 用一个不可能与用户策略重名的内部名字区分。
     static let directPolicy = "__direct__"
 
+    /// 直连出口在「最近请求」里的显示名。
+    ///
+    /// `directPolicy` 是内部键（LatencyStore、拨号器注册都用它），不能直接
+    /// 当展示文本；请求记录是给用户看的，写进去的必须是 `DIRECT`。
+    static let directDisplayName = "DIRECT"
+
     private(set) var routes: [String] = []
     private(set) var excludeRoutes: [String] = []
     /// 终结型引擎的地址由 hev 的 lwIP 提供，与 SDP 一致
@@ -86,6 +92,14 @@ final class StreamProxyEngine: TunnelEngine {
     var droppedPendingUDPPackets = 0
     var rejectedUDPFlows = 0
     var lastUDPOverloadLog = Date.distantPast
+    /// UDP 转发累计字节数（受 `udpLock` 保护，并入整机流量统计）。
+    var udpBytesUp: UInt64 = 0
+    var udpBytesDown: UInt64 = 0
+
+    func udpTrafficBytes() -> (up: UInt64, down: UInt64) {
+        udpLock.lock(); defer { udpLock.unlock() }
+        return (udpBytesUp, udpBytesDown)
+    }
 
     /// UDP 分级空闲超时配置（可通过 ne-config `udpTimeouts` 覆盖）。
     private var _udpTimeouts = UDPTimeoutConfig()

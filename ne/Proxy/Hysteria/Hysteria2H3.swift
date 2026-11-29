@@ -206,10 +206,11 @@ enum Hysteria2QPACK {
                              huffman: Bool? = nil) throws -> String {
             let first = try peekByte()
             let huffman = huffman ?? (first & 0x80 != 0)
-            let length = Int(try integer(prefixBits: prefixBits))
-            guard offset + length <= data.count else {
+            let rawLen = try integer(prefixBits: prefixBits)
+            guard rawLen <= UInt64(data.count - offset) else {
                 throw Hysteria2H3Error.protocolError("字符串截断")
             }
+            let length = Int(rawLen)
             let raw = data.subdata(in: offset..<offset + length)
             offset += length
             let decoded = huffman ? try Hysteria2Huffman.decode(raw) : raw
@@ -225,9 +226,9 @@ enum Hysteria2QPACK {
 
 enum Hysteria2H3 {
     static func frame(type: UInt64, payload: Data) -> Data {
-        var out = Data(capacity: http3VarintLength(type) + http3VarintLength(UInt64(payload.count)) + payload.count)
-        http3AppendVarint(type, to: &out)
-        http3AppendVarint(UInt64(payload.count), to: &out)
+        var out = Data(capacity: QUICVarint.length(type) + QUICVarint.length(UInt64(payload.count)) + payload.count)
+        out.append(contentsOf: QUICVarint.encode(type))
+        out.append(contentsOf: QUICVarint.encode(UInt64(payload.count)))
         out.append(payload)
         return out
     }
@@ -236,8 +237,8 @@ enum Hysteria2H3 {
     static func controlStreamPrefix() -> Data {
         var out = Data(capacity: 3)
         out.append(0x00)
-        http3AppendVarint(0x04, to: &out)
-        http3AppendVarint(0, to: &out)
+        out.append(contentsOf: QUICVarint.encode(0x04))
+        out.append(contentsOf: QUICVarint.encode(0))
         return out
     }
 

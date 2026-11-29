@@ -90,29 +90,21 @@ static NSError *RTLError(RTLErrorCode code, NSString *message) {
 }
 
 static void RTLLog(NSString *format, ...) {
-    // 直接追加到扩展的日志文件：NE 进程环境变量难以注入，NSLog 在统一日志
-    // 里又会被脱敏，排查握手问题只能靠自己落盘。
-    //
-    // 自检程序（Tools/RealitySelfTest）不跑在 NE 沙箱里，日志写到容器里它
-    // 读不到——那时候的自检断言（AuthKey 逐字节、ALPN）就没有数据源。用
-    // SDP_REALITY_LOG 显式指定路径即可；NE 里不设这个变量，行为不变。
-    va_list args;
-    va_start(args, format);
-    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
-    va_end(args);
-
     static NSString *path = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *override = getenv("SDP_REALITY_LOG");
         if (override && *override) {
             path = [NSString stringWithUTF8String:override];
-            return;
         }
-        NSString *base = [NSSearchPathForDirectoriesInDomains(
-            NSLibraryDirectory, NSUserDomainMask, YES) firstObject];
-        path = [base stringByAppendingPathComponent:@"reality.log"];
     });
+    if (!path) { return; }
+
+    va_list args;
+    va_start(args, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+
     NSString *line = [NSString stringWithFormat:@"%@ [reality] %@\n",
                       [NSDate date], message];
     FILE *f = fopen(path.fileSystemRepresentation, "a");
@@ -385,13 +377,20 @@ bool plain_verify_chain(const std::vector<Bytes> &ders, const std::string &hostn
     if (!certs) { reason = "创建证书数组失败"; return false; }
     for (const auto &der : ders) {
         CFDataRef data = CFDataCreate(kCFAllocatorDefault, der.data(), (CFIndex)der.size());
-        if (!data) { continue; }
+        if (!data) {
+            CFRelease(certs);
+            reason = "创建证书数据失败";
+            return false;
+        }
         SecCertificateRef cert = SecCertificateCreateWithData(kCFAllocatorDefault, data);
         CFRelease(data);
-        if (cert) {
-            CFArrayAppendValue(certs, cert);
-            CFRelease(cert);
+        if (!cert) {
+            CFRelease(certs);
+            reason = "证书 DER 解析失败";
+            return false;
         }
+        CFArrayAppendValue(certs, cert);
+        CFRelease(cert);
     }
     CFStringRef host = hostname.empty()
         ? nullptr
@@ -1832,6 +1831,9 @@ public:
     void (^failureHandler)(NSError *) = nil;
 
     // 握手
+    bool gotEncryptedExtensions = false;
+    bool gotCertificate = false;
+    bool gotCertificateVerify = false;
     Bytes hello;
     Bytes helloRandom;
     Bytes clientPrivateKey;
@@ -2643,6 +2645,10 @@ bool RTLSClient::processRecord(bool &progress) {
 
     while (hsBuffer.size() >= 4) {
         uint8_t msgType = hsBuffer[0];
+        if (phase == Phase::WaitingServerHello && msgType != 0x02) {
+            fail(RTLErrorProtocol, @"ServerHello 之前收到非法握手消息");
+            return false;
+        }
         uint32_t msgLen = get24(hsBuffer.data() + 1);
         if (hsBuffer.size() < 4u + msgLen) { break; }
         Bytes raw(hsBuffer.begin(), hsBuffer.begin() + 4 + msgLen);
@@ -2833,7 +2839,14 @@ void RTLSClient::onServerHello(const Bytes &body, const Bytes &raw) {
 }
 
 void RTLSClient::onEncryptedExtensions(const Bytes &body) {
-    if (body.size() < 2) { return; }
+    if (phase != Phase::WaitingFlight || gotEncryptedExtensions) {
+        fail(RTLErrorProtocol, @"未预期的 EncryptedExtensions");
+        return;
+    }
+    if (body.size() < 2) {
+        fail(RTLErrorProtocol, @"EncryptedExtensions 过短");
+        return;
+    }
     size_t total = get16(body.data());
     size_t off = 2;
     size_t end = std::min(body.size(), off + total);
@@ -2854,10 +2867,15 @@ void RTLSClient::onEncryptedExtensions(const Bytes &body) {
         }
         off += len;
     }
+    gotEncryptedExtensions = true;
     RTLLog(@"EncryptedExtensions alpn=%s", negotiatedALPN.c_str());
 }
 
 void RTLSClient::onCertificate(const Bytes &body) {
+    if (phase != Phase::WaitingFlight || !gotEncryptedExtensions || gotCertificate) {
+        fail(RTLErrorProtocol, @"未预期的 Certificate");
+        return;
+    }
     if (body.size() < 4) {
         fail(RTLErrorProtocol, @"Certificate 过短");
         return;
@@ -2893,6 +2911,7 @@ void RTLSClient::onCertificate(const Bytes &body) {
             // JLS 认证通过后服务端证书是现场生成的自签伪装证书
             // （mihomo jls.NewServerConfig 用随机 P-256 密钥对），与 Go 客户端
             // 一致跳过证书链校验；TLS Finished 仍逐字节校验握手完整性。
+            gotCertificate = true;
             RTLLog(@"JLS 跳过伪装证书校验（JLS 已认证）");
             return;
         }
@@ -2907,6 +2926,7 @@ void RTLSClient::onCertificate(const Bytes &body) {
                                   : "client-fingerprint(safari-26)")
             : (restlsMode ? "Restls" : "ShadowTLS");
         if (plainSkipVerify) {
+            gotCertificate = true;
             RTLLog(@"%s 跳过目标证书校验（skip-cert-verify）", purposeLabel);
             return;
         }
@@ -2959,6 +2979,7 @@ void RTLSClient::onCertificate(const Bytes &body) {
         }
         if (plainLeaf) { X509_free(plainLeaf); }
         plainLeaf = leaf;
+        gotCertificate = true;
         RTLLog(@"%s 目标站点证书链校验通过 host=%s", purposeLabel, sni.c_str());
         return;
     }
@@ -2972,10 +2993,15 @@ void RTLSClient::onCertificate(const Bytes &body) {
              @"REALITY 认证失败：收到真实证书（可能是中间人、被重放或 shortId/公钥不匹配）");
         return;
     }
+    gotCertificate = true;
     RTLLog(@"REALITY 临时证书校验通过");
 }
 
 void RTLSClient::onCertificateVerify(const Bytes &body, const Bytes &raw) {
+    if (phase != Phase::WaitingFlight || !gotCertificate || gotCertificateVerify) {
+        fail(RTLErrorProtocol, @"未预期的 CertificateVerify");
+        return;
+    }
     if (plainMode) {
         if (jlsMode) {
             if (!jlsAuthenticated) {
@@ -2984,12 +3010,14 @@ void RTLSClient::onCertificateVerify(const Bytes &body, const Bytes &raw) {
             }
             // 与 Go 客户端一致：JLS 认证后伪装证书的签名不再校验，只把消息
             // 计入 transcript（Finished 校验覆盖它）。
+            gotCertificateVerify = true;
             RTLLog(@"JLS 跳过 CertificateVerify 签名校验（JLS 已认证）");
             return;
         }
         if (plainSkipVerify) {
             // skip-cert-verify 下不校验目标站点签名；TLS Finished 仍会校验握手完整性。
             (void)body; (void)raw;
+            gotCertificateVerify = true;
             return;
         }
         if (!plainLeaf) {
@@ -3020,6 +3048,7 @@ void RTLSClient::onCertificateVerify(const Bytes &body, const Bytes &raw) {
                                             reason.c_str()]);
             return;
         }
+        gotCertificateVerify = true;
         RTLLog(@"CertificateVerify 签名校验通过 scheme=0x%04x", scheme);
         return;
     }
@@ -3029,8 +3058,8 @@ void RTLSClient::onCertificateVerify(const Bytes &body, const Bytes &raw) {
     }
     uint16_t scheme = get16(body.data());
     size_t sigLen = get16(body.data() + 2);
-    if (body.size() < 4 + sigLen) {
-        fail(RTLErrorProtocol, @"CertificateVerify 越界");
+    if (sigLen != 64 || body.size() != 4 + 64) {
+        fail(RTLErrorProtocol, @"CertificateVerify 签名长度非法");
         return;
     }
     if (scheme != 0x0807) {
@@ -3048,12 +3077,17 @@ void RTLSClient::onCertificateVerify(const Bytes &body, const Bytes &raw) {
         return;
     }
     (void)raw;
+    gotCertificateVerify = true;
     RTLLog(@"CertificateVerify ok");
 }
 
 void RTLSClient::onFinished(const Bytes &body, const Bytes &raw) {
     if (phase != Phase::WaitingFlight) {
         fail(RTLErrorProtocol, @"未预期的 Finished");
+        return;
+    }
+    if (!gotEncryptedExtensions || !gotCertificate || !gotCertificateVerify) {
+        fail(RTLErrorHandshake, @"握手消息序列不完整（缺少证书或签名校验）");
         return;
     }
     size_t hashLen = (size_t)EVP_MD_size(md);

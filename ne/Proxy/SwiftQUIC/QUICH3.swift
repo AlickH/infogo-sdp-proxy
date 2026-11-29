@@ -506,7 +506,7 @@ final class HTTP3Request: @unchecked Sendable {
 /// 服务端控制流（单向流类型 0x00）的读取器：第一帧必须是 SETTINGS，
 /// 之后只处理 GOAWAY。
 private final class HTTP3ControlStreamReader {
-    private unowned let client: HTTP3Client
+    private weak var client: HTTP3Client?
     private let stream: SwiftQUICStream
     private let queue: DispatchQueue
     private var parser = HTTP3FrameParser()
@@ -532,7 +532,7 @@ private final class HTTP3ControlStreamReader {
                 if !handle(event) { return false }
             }
         } catch {
-            client.failOnQueue(error)
+            client?.failOnQueue(error)
             return false
         }
         return true
@@ -543,17 +543,18 @@ private final class HTTP3ControlStreamReader {
         // 弱引用会让它在第一次 receive 返回后就释放。
         stream.receive(maximumLength: 65536) { [self] data, eof, error in
             self.queue.async {
+                guard let client = self.client else { return }
                 masqueLog("H3 控制流 id=\(self.stream.id) recv=\(data?.count ?? -1) "
                     + "eof=\(eof) error=\(String(describing: error))")
                 if let error {
                     if case QUICError.closed = error { return }
-                    self.client.failOnQueue(error)
+                    client.failOnQueue(error)
                     return
                 }
                 if let data { self.parser.append(data) }
                 if !self.process() { return }
                 if !self.sawSettings && eof {
-                    self.client.failOnQueue(HTTP3Error.protocolViolation(
+                    client.failOnQueue(HTTP3Error.protocolViolation(
                         "控制流在 SETTINGS 之前结束"))
                     return
                 }
@@ -563,6 +564,7 @@ private final class HTTP3ControlStreamReader {
     }
 
     private func handle(_ event: HTTP3FrameParser.Event) -> Bool {
+        guard let client else { return false }
         switch event {
         case .settings(let payload):
             guard !sawSettings else {

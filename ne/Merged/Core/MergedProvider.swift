@@ -65,6 +65,8 @@ final class MergedProvider: NEPacketTunnelProvider {
     var autoGroupSpecs: [GroupProbeScheduler.GroupSpec] = []
     let groupProbeScheduler = GroupProbeScheduler()
     var lastSelections: [String: String] = [:]
+    var lastRouteMode: RoutingMode = .direct
+    var lastGlobalProxy: String = ""
     /// 共享流式代理引擎（hev/lwIP 每进程仅单实例）。
     var streamEngine: StreamProxyEngine?
     /// `refreshRuleTable` 输入指纹，未变化时跳过规则重建。
@@ -286,6 +288,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         d.setRuleEngine(ruleEngine)
         let initialSelections = (cfg["selections"] as? [String: String]) ?? [:]
         lastSelections = initialSelections
+        lastRouteMode = Self.routingMode(cfg)
+        lastGlobalProxy = (cfg["globalProxy"] as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
         nonisolated(unsafe) weak var weakSelf = self
         LatencyStore.shared.onReprobeRequested = { node in
             weakSelf?.streamEngine?.probeSingle(policy: node)
@@ -313,7 +317,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         LocalProxyServer.shared.setMITMRuntime(runtime)
         LocalProxyServer.shared.configure(
             ruleEngine: ruleEngine,
-            uaRules: UserAgentRules.compile(from: ruleLines),
+            uaRules: lastRouteMode == .rule ? UserAgentRules.compile(from: ruleLines) : [],
             skipProxy: skipProxy,
             directRoutes: directRoutes,
             excludeSimpleHostnames: surge.excludeSimpleHostnames,
@@ -365,7 +369,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         // DispatchSourceTimer 触发 libdispatch SIGTRAP 崩溃。
 
         diagTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        diagTimer?.schedule(deadline: .now() + 2, repeating: 2)
+        diagTimer?.schedule(deadline: .now() + 1, repeating: 1)
         let observer = NotificationCenter.default.addObserver(
             forName: .neProvidersRefreshed, object: nil, queue: nil) { [weak self] _ in
                 guard let self else { return }
@@ -382,40 +386,36 @@ final class MergedProvider: NEPacketTunnelProvider {
         diagTimer?.setEventHandler { [weak self] in
             guard let self else { return }
             self.publishState()
-            // 先更新各引擎的健康状态，再据此重建规则表——顺序不能反，
-            // 否则这一轮重建用的是上一轮的健康结论。
-            for e in self.engines { e.logStatus("periodic") }
-            // 延迟探测：每 20 秒一次（这里每 2 秒进来，用计数控制）。
-            //
-            // 频率比 Surge 的 interval=600 高，因为 WireGuard 的探测
-            // 大部分会失败（会话有效期内不重握手，约 180 秒才换密钥）——
-            // 探测本身几乎无成本，多试几次才能在那唯一的机会窗口里
-            // 采到样本。失败不清零，所以频繁重试不会有副作用。
             self.probeTick += 1
-            if self.probeTick % 10 == 0 { self.dispatcher?.probeLatencies() }
-            // 流式上游在这一层探测：按组级 interval / lazy 调度并跨组去重
-            let dueNodes = self.groupProbeScheduler.dueNodes(
-                groups: self.autoGroupSpecs,
-                defaultInterval: 40,
-                now: Date(),
-                hitTimestamp: { LatencyStore.shared.lastGroupHitTimestamp($0) }
-            )
-            if !dueNodes.isEmpty {
-                let filtered = dueNodes.filter {
-                    !StreamProxyEngine.probeExcludedTypes.contains(DialerRegistry.shared.type(of: $0))
+            if self.probeTick % 2 == 0 {
+                // 先更新各引擎的健康状态，再据此重建规则表——顺序不能反，
+                // 否则这一轮重建用的是上一轮的健康结论。
+                for e in self.engines { e.logStatus("periodic") }
+                // 流式上游在这一层探测：按组级 interval / lazy 调度并跨组去重
+                let dueNodes = self.groupProbeScheduler.dueNodes(
+                    groups: self.autoGroupSpecs,
+                    defaultInterval: 40,
+                    now: Date(),
+                    hitTimestamp: { LatencyStore.shared.lastGroupHitTimestamp($0) }
+                )
+                if !dueNodes.isEmpty {
+                    let filtered = dueNodes.filter {
+                        !StreamProxyEngine.probeExcludedTypes.contains(DialerRegistry.shared.type(of: $0))
+                    }
+                    self.streamEngine?.probeNodes(filtered)
                 }
-                self.streamEngine?.probeNodes(filtered)
+                self.refreshRuleTable()
+                self.dispatcher?.sweepFakeIPs()
+                // 写回系统失败（writePackets 返回 false）只能在这里看到：
+                // 它发生在分类器里，不在任何引擎的 logStatus 路径上。
+                self.dispatcher?.logWriteFailures()
             }
-            if self.probeTick % 150 == 0,
+            // 延迟探测：每 20 秒一次（这里每 1 秒进来，用计数控制）。
+            if self.probeTick % 20 == 0 { self.dispatcher?.probeLatencies() }
+            if self.probeTick % 300 == 0,
                let smartURL = SharedStore.dataDirectory?.appendingPathComponent("smart-stats.json") {
                 LatencyStore.shared.saveSmartSnapshot(to: smartURL)
             }
-            self.refreshRuleTable()
-            self.dispatcher?.sweepFakeIPs()
-            // 写回系统失败（writePackets 返回 false）只能在这里看到：
-            // 它发生在分类器里，不在任何引擎的 logStatus 路径上。
-            self.dispatcher?.logWriteFailures()
-            // 延迟探测：每 30 秒一次（这里每 2 秒进来，用计数控制）
         }
         diagTimer?.resume()
 
@@ -521,6 +521,20 @@ final class MergedProvider: NEPacketTunnelProvider {
                 return
             case "pcap-status":
                 completionHandler?(Self.jsonReply(["file": pcapSink.currentFile ?? ""]))
+                return
+            case "live-metrics":
+                let traffic = currentTrafficBytes()
+                let mem = Self.residentMemoryBytes()
+                let streamMetrics = streamEngine?.metrics() ?? [:]
+                completionHandler?(Self.jsonReply([
+                    "updatedAt": Date().timeIntervalSince1970,
+                    "up": traffic.up,
+                    "down": traffic.down,
+                    "activeTcpConnections": streamMetrics["activeTcpConnections"] ?? 0,
+                    "activeUDPFlows": streamMetrics["activeUDPFlows"] ?? 0,
+                    "memoryBytes": mem,
+                    "requestCount": RequestLog.shared.count,
+                ]))
                 return
             case "smart-stats":
                 completionHandler?(Self.jsonReply(LatencyStore.shared.smartSnapshot()))
@@ -792,9 +806,27 @@ final class MergedProvider: NEPacketTunnelProvider {
         let changedGroups = Self.changedPolicyGroups(
             oldSelections: lastSelections, newSelections: newSelections, profile: profile)
         lastSelections = newSelections
+        let newRouteMode = Self.routingMode(cfg)
+        let newGlobalProxy = (cfg["globalProxy"] as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
+        let oldRouteMode = lastRouteMode
+        let modeChanged = (newRouteMode != lastRouteMode)
+            || (newRouteMode == .global && newGlobalProxy != lastGlobalProxy)
+        lastRouteMode = newRouteMode
+        lastGlobalProxy = newGlobalProxy
+        lastRuleInputs = ruleInputFingerprint(profile: profile, cfg: cfg)
         autoGroupMembers = Self.collectAutoGroupMembers(profile: profile)
         autoGroupSpecs = Self.collectAutoGroupSpecs(profile: profile)
-        if disconnectOnPolicyChange, !changedGroups.isEmpty {
+        if modeChanged {
+            d.clearPinnedFlows()
+            if disconnectOnPolicyChange {
+                let t1 = NativeRelay.cancelAllRelays()
+                let t2 = ProxyStreamRelay.cancelAllRelays()
+                let u = stream?.closeAllUDPFlows() ?? 0
+                Diag.log("merged", "出站模式切换 \(oldRouteMode.rawValue) → \(newRouteMode.rawValue)（断开旧连接 tcp=\(t1 + t2) udp=\(u)）")
+            } else {
+                Diag.log("merged", "出站模式切换 \(oldRouteMode.rawValue) → \(newRouteMode.rawValue)")
+            }
+        } else if disconnectOnPolicyChange, !changedGroups.isEmpty {
             d.clearPinnedFlows()
             let t1 = NativeRelay.cancelRelays(inGroups: changedGroups)
             let t2 = ProxyStreamRelay.cancelRelays(inGroups: changedGroups)
@@ -827,7 +859,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         LocalProxyServer.shared.setLocalProxySettings(localProxy.settings)
         LocalProxyServer.shared.configure(
             ruleEngine: newRuleEngine,
-            uaRules: UserAgentRules.compile(from: Self.ruleLines(profile: profile, cfg: cfg)),
+            uaRules: newRouteMode == .rule ? UserAgentRules.compile(from: newRuleLines) : [],
             skipProxy: newSkipProxy,
             directRoutes: newDirectRoutes,
             excludeSimpleHostnames: surge.excludeSimpleHostnames,
@@ -1094,7 +1126,7 @@ extension MergedProvider: ExternalControllerBackend {
             "port": Int(lp.httpPort),
             "socks-port": Int(lp.socksPort),
             "allow-lan": lp.allowLAN,
-            "mode": (cfg["mode"] as? String) ?? "rule",
+            "mode": (cfg["mode"] as? String) ?? RoutingMode.direct.rawValue,
             "log-level": String(describing: Diag.currentLogLevel),
             "takeover": takeover.rawValue,
             "fake-ip6": (dispatcher?.fakeIPv6Enabled == true),
@@ -1118,6 +1150,7 @@ extension MergedProvider: ExternalControllerBackend {
                 return "Invalid mode: \(mode)"
             }
             cfg["mode"] = lower
+            dispatcher?.clearPinnedFlows()
             changed = true
         }
         if let fake6 = patch["fake-ip6"] as? Bool {
@@ -1126,7 +1159,14 @@ extension MergedProvider: ExternalControllerBackend {
             changed = true
         }
         if let takeover = patch["takeover"] as? String {
-            cfg["takeover"] = takeover
+            let parsed: TakeoverMode
+            switch takeover.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "standard": parsed = .standard
+            case "proxyfirst", "proxy_first", "proxy-first": parsed = .proxyFirst
+            case "full": parsed = .full
+            default: return "Invalid takeover: \(takeover)"
+            }
+            cfg["takeoverMode"] = parsed.configValue
             changed = true
         }
         if changed {
@@ -1192,6 +1232,7 @@ extension MergedProvider: ExternalControllerBackend {
         }
         var cfg = SharedStore.readConfig() ?? [:]
         var selections = (cfg["selections"] as? [String: String]) ?? lastSelections
+        let oldSelections = lastSelections
         selections[group] = member
         cfg["selections"] = selections
         SharedStore.writeConfig(cfg)
@@ -1200,7 +1241,9 @@ extension MergedProvider: ExternalControllerBackend {
         refreshRuleTable()
         let disconnect = (cfg["disconnectOnPolicyChange"] as? Bool) ?? true
         if disconnect {
-            let groups: Set<String> = [group]
+            let groups = Self.changedPolicyGroups(
+                oldSelections: oldSelections, newSelections: selections, profile: profile
+            ).union([group])
             dispatcher?.clearPinnedFlows()
             let t1 = NativeRelay.cancelRelays(inGroups: groups)
             let t2 = ProxyStreamRelay.cancelRelays(inGroups: groups)
@@ -1303,7 +1346,9 @@ extension MergedProvider: ExternalControllerBackend {
     func currentTrafficBytes() -> (up: UInt64, down: UInt64) {
         let a = NativeRelay.totalTrafficBytes()
         let b = ProxyStreamRelay.totalTrafficBytes()
-        return (a.up &+ b.up, a.down &+ b.down)
+        let c = streamEngine?.udpTrafficBytes() ?? (up: 0, down: 0)
+        let d = dispatcher?.l3TrafficBytes() ?? (up: 0, down: 0)
+        return (a.up &+ b.up &+ c.up &+ d.up, a.down &+ b.down &+ c.down &+ d.down)
     }
 
     private static func clashGroupType(_ raw: String) -> String {

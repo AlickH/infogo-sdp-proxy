@@ -92,7 +92,8 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
     private let tls: RealityTLSStream
     private let version: Int
     private let password: String
-    private let workQueue: DispatchQueue
+    private let workQueue = DispatchQueue(label: "com.alick.sdp.shadowtls.work")
+    private let callbackQueue: DispatchQueue
     private let lock = NSLock()
 
     // v3 的双向记录 MAC
@@ -127,7 +128,7 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
          completion: @escaping @Sendable (Result<ShadowTLSStream, Error>) -> Void) {
         self.version = version
         self.password = password
-        self.workQueue = queue
+        self.callbackQueue = queue
         self.tls = RealityTLSStream(
             host: host, port: port, sni: sni,
             shadowPassword: version == 3 ? password : "",

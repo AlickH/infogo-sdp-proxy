@@ -97,7 +97,8 @@ extension LocalProxyServer {
                 }
                 if req[1] == 3 {
                     // UDP ASSOCIATE：请求里的地址是客户端预期源，允许 0.0.0.0:0。
-                    _ = try? await Self.readSocksTarget(client, atyp: req[3])
+                    _ = try await Self.readSocksTarget(client, atyp: req[3])
+                    timeout.cancel()
                     try await handleUDPAssociate(client)
                     return
                 }
@@ -113,7 +114,8 @@ extension LocalProxyServer {
                 case 3:
                     let len = Int(try await readExactly(client, 1)[0])
                     let b = try await readExactly(client, len)
-                    guard let h = String(data: Data(b), encoding: .utf8), !h.isEmpty else {
+                    guard !b.contains(where: { $0 < 0x21 || $0 == 0x7f }),
+                          let h = String(data: Data(b), encoding: .utf8), !h.isEmpty else {
                         throw LocalProxyError.badRequest
                     }
                     host = h

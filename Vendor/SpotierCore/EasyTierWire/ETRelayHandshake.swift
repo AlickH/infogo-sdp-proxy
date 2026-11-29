@@ -153,6 +153,101 @@ final class ETSecureSessionStore: @unchecked Sendable {
         return removed
     }
 
+    struct PreparedNoiseXXResponder {
+        var action: ETSessionAction
+        var rootKey: Data?
+        var generation: UInt32
+        var initialEpoch: UInt32
+        var sendAlgorithm: String
+        var recvAlgorithm: String
+        var isExistingSession: Bool
+    }
+
+    /// Noise_XX responder 准备阶段（在客户端 msg3 认证通过前绝不修改会话表或泄露现役 rootKey）。
+    func prepareNoiseXXResponder(
+        peerID: UInt32,
+        aGeneration: UInt32?,
+        sendAlgorithm: String,
+        recvAlgorithm: String
+    ) throws -> PreparedNoiseXXResponder {
+        lock.lock()
+        defer { lock.unlock() }
+        if let session = sessions[peerID] {
+            try session.checkAlgorithms(send: sendAlgorithm, recv: recvAlgorithm)
+            let localGeneration = session.generation
+            if let aGeneration, aGeneration == localGeneration {
+                return PreparedNoiseXXResponder(
+                    action: .join,
+                    rootKey: nil,
+                    generation: localGeneration,
+                    initialEpoch: 0,
+                    sendAlgorithm: sendAlgorithm,
+                    recvAlgorithm: recvAlgorithm,
+                    isExistingSession: true
+                )
+            }
+            let nextGen = localGeneration == UInt32.max ? 1 : (localGeneration &+ 1)
+            return PreparedNoiseXXResponder(
+                action: .sync,
+                rootKey: ETSecureSession.randomRootKey(),
+                generation: nextGen,
+                initialEpoch: session.nextSyncEpoch(),
+                sendAlgorithm: sendAlgorithm,
+                recvAlgorithm: recvAlgorithm,
+                isExistingSession: true
+            )
+        }
+        return PreparedNoiseXXResponder(
+            action: .create,
+            rootKey: ETSecureSession.randomRootKey(),
+            generation: 1,
+            initialEpoch: 0,
+            sendAlgorithm: sendAlgorithm,
+            recvAlgorithm: recvAlgorithm,
+            isExistingSession: false
+        )
+    }
+
+    /// Noise_XX responder 提交阶段：仅在 msg3 校验通过后写入或同步会话表。
+    func commitNoiseXXResponder(
+        peerID: UInt32,
+        prepared: PreparedNoiseXXResponder
+    ) throws -> ETSecureSession {
+        lock.lock()
+        defer { lock.unlock() }
+        switch prepared.action {
+        case .join:
+            guard let session = sessions[peerID], session.generation == prepared.generation else {
+                throw ETWireError.handshakeRejected("Noise_XX JOIN 会话已失效或代数不匹配")
+            }
+            try session.checkAlgorithms(send: prepared.sendAlgorithm, recv: prepared.recvAlgorithm)
+            return session
+        case .sync, .create:
+            guard let key = prepared.rootKey, key.count == 32 else {
+                throw ETWireError.handshakeRejected("Noise_XX \(prepared.action) 缺少 root key")
+            }
+            if let existing = sessions[peerID] {
+                try existing.checkAlgorithms(send: prepared.sendAlgorithm, recv: prepared.recvAlgorithm)
+                existing.syncRootKey(
+                    rootKey: key,
+                    generation: prepared.generation,
+                    initialEpoch: prepared.initialEpoch,
+                    preserveGrace: false
+                )
+                return existing
+            }
+            let created = ETSecureSession(
+                rootKey: key,
+                generation: prepared.generation,
+                initialEpoch: prepared.initialEpoch,
+                sendAlgorithm: prepared.sendAlgorithm,
+                recvAlgorithm: prepared.recvAlgorithm
+            )
+            sessions[peerID] = created
+            return created
+        }
+    }
+
     /// server / responder 侧：官方 `upsert_responder_session`。
     func upsertResponder(
         peerID: UInt32,

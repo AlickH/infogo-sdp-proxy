@@ -517,8 +517,9 @@ enum TLSMirrorClient {
 /// 任意线程进来，完成回调投递到建连时传入的 `queue`。
 final class TLSMirrorStream: ProxyStream, @unchecked Sendable {
     private static let handshakeTimeout: TimeInterval = 12
-    /// mihomo `maxTLSRecordPayload`。
+    /// mihomo `maxTLSRecordPayload`（出向分片上限 16384）；入站 TLS 1.3 密文记录允许额外 256B（content type + tag + padding）。
     private static let maxTLSRecordPayload = 16384
+    private static let maxInboundTLSRecordPayload = 16384 + 256
     /// GCM tag。
     private static let aeadOverhead = 16
 
@@ -832,7 +833,7 @@ final class TLSMirrorStream: ProxyStream, @unchecked Sendable {
             guard available >= 5 else { break }
             let base = inbound.startIndex + inboundOffset
             let length = Int(inbound[base + 3]) << 8 | Int(inbound[base + 4])
-            if length > Self.maxTLSRecordPayload {
+            if length > Self.maxInboundTLSRecordPayload {
                 fail(DialerError.transport("tlsmirror：收到超长 TLS 记录"))
                 return
             }
@@ -919,10 +920,9 @@ final class TLSMirrorStream: ProxyStream, @unchecked Sendable {
     }
 
     private func feedCarrier(_ record: Data) {
+        guard !carrierDone else { return }
         client.feedInput(record)
-        if !carrierDone {
-            pumpCarrier()
-        }
+        pumpCarrier()
     }
 
     private func handlePeerEOF() {
@@ -1150,7 +1150,7 @@ final class TLSMirrorStream: ProxyStream, @unchecked Sendable {
         guard available >= 5 else { return nil }
         let base = buffer.startIndex + offset
         let length = Int(buffer[base + 3]) << 8 | Int(buffer[base + 4])
-        guard length <= Self.maxTLSRecordPayload else {
+        guard length <= Self.maxInboundTLSRecordPayload else {
             buffer = Data()
             offset = 0
             return nil

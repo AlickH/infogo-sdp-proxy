@@ -357,7 +357,7 @@ struct DiagnosticsPane: View {
     private var stream: [String: Any] { state["stream"] as? [String: Any] ?? [:] }
     private var providers: [String: Any] { state["providers"] as? [String: Any] ?? [:] }
 
-    private struct CacheRow: Identifiable {
+    private struct CacheRow: Identifiable, Sendable {
         let id = UUID()
         let kind: String
         let source: String
@@ -501,7 +501,7 @@ struct DiagnosticsPane: View {
         }
     }
 
-    private static func loadCacheRows() -> [CacheRow] {
+    nonisolated private static func loadCacheRows() -> [CacheRow] {
         guard let base = SharedStore.dataDirectory else { return [] }
         let fmt = DateFormatter()
         fmt.dateFormat = "MM-dd HH:mm"

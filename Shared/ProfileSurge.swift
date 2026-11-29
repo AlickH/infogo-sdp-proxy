@@ -94,6 +94,7 @@ enum ProfileSurge {
         var wgSections: [String: WireGuardSection] = [:]
         var deferredWGProxies: [(index: Int, sectionName: String)] = []
         var includeAllGroups: Set<Int> = []
+        var includeOtherGroupRefs: [(index: Int, refs: [String])] = []
         var seenSubRules: Set<String> = []
 
         for rawLine in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
@@ -149,6 +150,9 @@ enum ProfileSurge {
                     profile.proxyGroups.append(parsed.group)
                     if parsed.includeAllProxies {
                         includeAllGroups.insert(idx)
+                    }
+                    if !parsed.includeOtherGroups.isEmpty {
+                        includeOtherGroupRefs.append((idx, parsed.includeOtherGroups))
                     }
                 }
             } else if sectionLower == "rule" {
@@ -211,6 +215,25 @@ enum ProfileSurge {
                 let existing = Set(group.proxies)
                 for name in allNames where !existing.contains(name) {
                     group.proxies.append(name)
+                }
+                profile.proxyGroups[idx] = group
+            }
+        }
+
+        // 处理 `include-other-group = "A, B"`
+        if !includeOtherGroupRefs.isEmpty {
+            for (idx, refs) in includeOtherGroupRefs where idx < profile.proxyGroups.count {
+                var group = profile.proxyGroups[idx]
+                for refName in refs {
+                    guard let target = profile.proxyGroups.first(where: {
+                        $0.name.caseInsensitiveCompare(refName) == .orderedSame
+                    }) else { continue }
+                    for member in target.proxies where !group.proxies.contains(member) {
+                        group.proxies.append(member)
+                    }
+                    for providerKey in target.use where !group.use.contains(providerKey) {
+                        group.use.append(providerKey)
+                    }
                 }
                 profile.proxyGroups[idx] = group
             }
@@ -554,6 +577,10 @@ enum ProfileSurge {
                     maps["ws-opts", default: [:]]["path"] = val
                 case "vmess-aead":
                     if isTrue(val) { fields["alterId"] = "0" }
+                case "reality-public-key", "reality-pbk":
+                    maps["reality-opts", default: [:]]["public-key"] = val
+                case "reality-short-id", "reality-sid":
+                    maps["reality-opts", default: [:]]["short-id"] = val
                 default:
                     // 支持 `map.subkey = val`（例如 `reality-opts.public-key = xxx`）
                     if let dot = key.firstIndex(of: ".") {
@@ -639,7 +666,7 @@ enum ProfileSurge {
     private static func parseProxyGroupLine(
         _ line: String,
         providers: inout [String: Profile.ProxyProvider]
-    ) -> (group: Profile.ProxyGroup, includeAllProxies: Bool)? {
+    ) -> (group: Profile.ProxyGroup, includeAllProxies: Bool, includeOtherGroups: [String])? {
         guard let (rawName, rawRHS) = splitKeyValue(line) else { return nil }
         let name = rawName.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty else { return nil }
@@ -660,6 +687,7 @@ enum ProfileSurge {
         var policyPath = ""
         var updateInterval = 3600
         var includeAll = false
+        var includeOtherGroups: [String] = []
 
         for token in tokens.dropFirst() {
             if let (k, v) = splitKeyValue(token) {
@@ -695,6 +723,10 @@ enum ProfileSurge {
                     group.dialerProxy = val
                 case "include-all-proxies":
                     includeAll = isTrue(val)
+                case "include-other-group":
+                    for g in val.split(separator: ",").map({ unquote(String($0).trimmingCharacters(in: .whitespaces)) }) where !g.isEmpty {
+                        includeOtherGroups.append(g)
+                    }
                 case "use":
                     for p in val.split(separator: "|").map({ $0.trimmingCharacters(in: .whitespaces) }) where !p.isEmpty {
                         group.use.append(p)
@@ -723,7 +755,7 @@ enum ProfileSurge {
             }
         }
 
-        return (group, includeAll)
+        return (group, includeAll, includeOtherGroups)
     }
 
     private static func parseMITMLine(_ line: String, into mitm: inout Profile.MITMProfileSettings) {

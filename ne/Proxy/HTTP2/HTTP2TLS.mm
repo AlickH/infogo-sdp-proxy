@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -177,20 +178,18 @@ static void h2_connect_and_handshake(const std::string &host, uint16_t port,
             continue;
         }
         if (rc != 0) {
-            fd_set writeSet;
-            FD_ZERO(&writeSet);
-            FD_SET(candidate, &writeSet);
-            auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(
-                deadline - std::chrono::steady_clock::now());
-            struct timeval tv = {};
-            if (remaining.count() <= 0) {
+            auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            if (remainingMs <= 0) {
                 lastErrno = ETIMEDOUT;
                 close(candidate);
                 continue;
             }
-            tv.tv_sec = (time_t)(remaining.count() / 1000000);
-            tv.tv_usec = (suseconds_t)(remaining.count() % 1000000);
-            int ready = select(candidate + 1, nullptr, &writeSet, nullptr, &tv);
+            struct pollfd pfd = {};
+            pfd.fd = candidate;
+            pfd.events = POLLOUT;
+            int timeoutMs = remainingMs > INT_MAX ? INT_MAX : (int)remainingMs;
+            int ready = poll(&pfd, 1, timeoutMs);
             if (ready <= 0) {
                 lastErrno = ready == 0 ? ETIMEDOUT : errno;
                 close(candidate);
@@ -442,13 +441,29 @@ static void h2_connect_and_handshake(const std::string &host, uint16_t port,
 }
 
 - (void)teardown {
-    if (_readSource) {
-        dispatch_source_cancel(_readSource);
-        _readSource = nil;
+    int fdToClose = _fd;
+    _fd = -1;
+    dispatch_source_t readSrc = _readSource;
+    dispatch_source_t writeSrc = _writeSource;
+    _readSource = nil;
+    _writeSource = nil;
+
+    __block int remaining = (readSrc ? 1 : 0) + (writeSrc ? 1 : 0);
+    void (^onSourceCancelled)(void) = ^{
+        if (--remaining == 0 && fdToClose >= 0) {
+            close(fdToClose);
+        }
+    };
+    if (readSrc) {
+        dispatch_source_set_cancel_handler(readSrc, onSourceCancelled);
+        dispatch_source_cancel(readSrc);
     }
-    if (_writeSource) {
-        dispatch_source_cancel(_writeSource);
-        _writeSource = nil;
+    if (writeSrc) {
+        dispatch_source_set_cancel_handler(writeSrc, onSourceCancelled);
+        dispatch_source_cancel(writeSrc);
+    }
+    if (remaining == 0 && fdToClose >= 0) {
+        close(fdToClose);
     }
     if (_ssl) {
         SSL_free(_ssl);
@@ -461,10 +476,6 @@ static void h2_connect_and_handshake(const std::string &host, uint16_t port,
     if (_pinnedKey) {
         EVP_PKEY_free(_pinnedKey);
         _pinnedKey = nullptr;
-    }
-    if (_fd >= 0) {
-        close(_fd);
-        _fd = -1;
     }
 }
 
@@ -640,14 +651,7 @@ static void h2_connect_and_handshake(const std::string &host, uint16_t port,
 - (void)failWith:(NSError *)error {
     if (_closed) { return; }
     _closed = YES;
-    if (_readSource) {
-        dispatch_source_cancel(_readSource);
-        _readSource = nil;
-    }
-    if (_writeSource) {
-        dispatch_source_cancel(_writeSource);
-        _writeSource = nil;
-    }
+    [self teardown];
     void (^handler)(NSError *) = self.failureHandler;
     self.failureHandler = nil;
     if (handler) { handler(error); }

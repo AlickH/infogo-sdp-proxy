@@ -213,10 +213,13 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
             }
             guard let flow else {
                 self.lock.lock()
-                self.running = false
-                self.failedState = true
-                self.flow = nil
-                self.connection = nil
+                let isCurrent = (self.connection === conn)
+                if isCurrent {
+                    self.running = false
+                    self.failedState = true
+                    self.flow = nil
+                    self.connection = nil
+                }
                 self.lock.unlock()
                 conn.cancel()
                 let message = openError?.localizedDescription ?? "unknown"
@@ -225,6 +228,13 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
                 return
             }
             self.lock.lock()
+            guard self.connection === conn else {
+                self.lock.unlock()
+                flow.cancel()
+                conn.cancel()
+                completion(MASQUEEngineError.transport("masque CONNECT-IP 已取消"))
+                return
+            }
             self.flow = flow
             self.running = true
             self.lastPacketAt = nil
@@ -239,8 +249,8 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
                                           addressesAssigned: addressesAssigned,
                                           routesAdvertised: routesAdvertised)
             }
-            flow.failureHandler = { [weak self] failure in
-                self?.handleFailure(failure)
+            flow.failureHandler = { [weak self, weak flow] failure in
+                self?.handleFailure(failure, from: flow)
             }
             Diag.log("masque", "\(self.name) CONNECT-IP 已建立 uri=\(parsed.uri)")
             completion(nil)
@@ -358,13 +368,15 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
     /// IPv4 分片：保留原 IP 头（含选项），按 mtu 切载荷，重算头校验和。
     /// 合并隧道 utun MTU 是 1500 时这是 CONNECT-IP 能承载大包的必要处理。
     static func ipv4Fragments(_ packet: Data, mtu: Int) -> [Data] {
-        guard packet.count >= 20, (packet[0] >> 4) == 4 else { return [packet] }
-        let ihl = Int(packet[0] & 0x0f) * 4
+        guard packet.count >= 20 else { return [packet] }
+        let base = packet.startIndex
+        guard (packet[base] >> 4) == 4 else { return [packet] }
+        let ihl = Int(packet[base] & 0x0f) * 4
         guard ihl >= 20, ihl <= packet.count, mtu > ihl else { return [packet] }
         let maxPayload = ((mtu - ihl) / 8) * 8
         guard maxPayload >= 8 else { return [packet] }
-        let header = Data(packet[0..<ihl])
-        let payload = Data(packet[ihl...])
+        let header = Data(packet[base..<(base + ihl)])
+        let payload = Data(packet[(base + ihl)..<packet.endIndex])
         var fragments: [Data] = []
         var offset = 0
         while offset < payload.count {
@@ -541,8 +553,12 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
         DispatchQueue.global(qos: .userInitiated).async { change() }
     }
 
-    private func handleFailure(_ error: Error) {
+    private func handleFailure(_ error: Error, from sourceFlow: MASQUEIPFlow?) {
         lock.lock()
+        guard sourceFlow == nil || self.flow === sourceFlow else {
+            lock.unlock()
+            return
+        }
         running = false
         failedState = true
         let conn = connection

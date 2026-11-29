@@ -1,5 +1,47 @@
 import Foundation
 
+/// 订阅 HTTP 响应头 `Subscription-Userinfo` 解析结果。
+struct SubscriptionUserinfo: Codable, Equatable, Sendable {
+    let upload: Int64
+    let download: Int64
+    let total: Int64
+    let expire: TimeInterval?
+
+    var used: Int64 { max(0, upload + download) }
+    var remaining: Int64 { max(0, total - used) }
+    var percentage: Double {
+        total > 0 ? (Double(used) / Double(total) * 10_000).rounded() / 100 : 0
+    }
+
+    static func parse(header: String) -> SubscriptionUserinfo? {
+        var upload: Int64 = 0
+        var download: Int64 = 0
+        var total: Int64 = 0
+        var expire: TimeInterval?
+        for part in header.split(separator: ";") {
+            let kv = part.split(separator: "=", maxSplits: 1)
+            guard kv.count == 2 else { continue }
+            let key = kv[0].trimmingCharacters(in: .whitespaces).lowercased()
+            let valStr = kv[1].trimmingCharacters(in: .whitespaces)
+            guard let num = Double(valStr) else { continue }
+            switch key {
+            case "upload":
+                upload = Int64(num)
+            case "download":
+                download = Int64(num)
+            case "total":
+                total = Int64(num)
+            case "expire":
+                expire = num
+            default:
+                break
+            }
+        }
+        guard total > 0 else { return nil }
+        return SubscriptionUserinfo(upload: upload, download: download, total: total, expire: expire)
+    }
+}
+
 /// proxy-providers 的加载与缓存。
 ///
 /// Clash 的 proxy-providers 是「把一组节点放在远端订阅里」，策略组用
@@ -27,6 +69,48 @@ enum ProxyProviderLoader {
             hash = hash &* 1099511628211
         }
         return dir.appendingPathComponent(String(hash, radix: 16) + ".yaml")
+    }
+
+    static func userinfoFile(for source: String) -> URL? {
+        guard let yaml = cacheFile(for: source) else { return nil }
+        return yaml.deletingPathExtension().appendingPathExtension("userinfo.json")
+    }
+
+    static func cachedUserinfo(url: String) -> SubscriptionUserinfo? {
+        guard let file = userinfoFile(for: url),
+              let data = try? Data(contentsOf: file) else { return nil }
+        return try? JSONDecoder().decode(SubscriptionUserinfo.self, from: data)
+    }
+
+    static func saveUserinfo(_ info: SubscriptionUserinfo, for url: String) {
+        guard let file = userinfoFile(for: url),
+              let data = try? JSONEncoder().encode(info) else { return }
+        try? data.write(to: file, options: .atomic)
+    }
+
+    static func extractUserinfo(from response: URLResponse?) -> SubscriptionUserinfo? {
+        guard let http = response as? HTTPURLResponse else { return nil }
+        for (k, v) in http.allHeaderFields {
+            if let ks = k as? String, ks.lowercased() == "subscription-userinfo",
+               let vs = v as? String,
+               let parsed = SubscriptionUserinfo.parse(header: vs) {
+                return parsed
+            }
+        }
+        return nil
+    }
+
+    static func fetchUserinfo(url: String) async -> SubscriptionUserinfo? {
+        guard let u = URL(string: url) else { return cachedUserinfo(url: url) }
+        var req = URLRequest(url: u)
+        req.setValue("clash.meta", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 15
+        if let (_, response) = try? await URLSession.shared.data(for: req),
+           let info = extractUserinfo(from: response) {
+            saveUserinfo(info, for: url)
+            return info
+        }
+        return cachedUserinfo(url: url)
     }
 
     /// **只读缓存**，绝不发起网络请求。扩展侧用这个。
@@ -89,8 +173,11 @@ enum ProxyProviderLoader {
         var req = URLRequest(url: u)
         req.setValue("clash.meta", forHTTPHeaderField: "User-Agent")
         req.timeoutInterval = 20
-        let task = URLSession.shared.dataTask(with: req) { data, _, error in
+        let task = URLSession.shared.dataTask(with: req) { data, response, error in
             defer { sem.signal() }
+            if let info = extractUserinfo(from: response) {
+                saveUserinfo(info, for: url)
+            }
             guard error == nil, let data else { return }
             box.set(String(data: data, encoding: .utf8))
         }

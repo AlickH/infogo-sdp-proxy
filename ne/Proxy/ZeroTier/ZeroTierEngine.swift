@@ -31,7 +31,7 @@ final class ZeroTierEngine: TunnelEngine {
 
     /// 本节点 managed IPv4（点分十进制）；分类器用它改写源地址。
     private(set) var managedIPv4: String?
-    var tunnelSourceAddress: String? { managedIPv4 }
+    var tunnelSourceAddress: String? { lock.withLock { managedIPv4 } }
 
     private var outbound: ((Data) -> Void)?
     private var networkChange: (() -> Void)?
@@ -51,7 +51,6 @@ final class ZeroTierEngine: TunnelEngine {
     /// 只算路由 / 地址 / DNS / MTU。未启动时只能拿到配置里写的 routes；
     /// 真正的 managed routes 在 `start()` 后由 `refreshFromStatus()` 补上。
     func prepare(config: [String: Any]) {
-        lastConfig = config
         let status = statusDict()
         let configRoutes = (config["routes"] as? [String]) ?? []
         let statusRoutes = (status["routes"] as? [String]) ?? []
@@ -64,32 +63,46 @@ final class ZeroTierEngine: TunnelEngine {
             guard prefix.contains("/"), !prefix.contains(":") else { continue }
             if !merged.contains(prefix) { merged.append(prefix) }
         }
+        let nextManaged: String?
         if let cidr = assigned.first(where: { !$0.contains(":") }) {
-            managedIPv4 = cidr.split(separator: "/").first.map(String.init)
+            nextManaged = cidr.split(separator: "/").first.map(String.init)
             if !merged.contains(cidr) { merged.append(cidr) }
         } else {
-            managedIPv4 = nil
+            nextManaged = nil
         }
-        routes = merged.sorted()
-
         let configuredDNS = ((config["dns"] as? [String]) ?? []).compactMap(Self.ipv4DNSAddress)
         let statusDNS = ((status["dns"] as? [String]) ?? []).compactMap(Self.ipv4DNSAddress)
-        dnsServers = configuredDNS.isEmpty ? statusDNS : configuredDNS
-        dnsMatchDomain = (config["dnsDomain"] as? String)
+        let nextDNS = configuredDNS.isEmpty ? statusDNS : configuredDNS
+        let nextDNSDomain = (config["dnsDomain"] as? String)
             ?? (status["dnsDomain"] as? String) ?? ""
+        let nextMTU: Int
         if let value = config["mtu"] as? Int, value >= 576 {
-            mtu = min(value, 1280)
+            nextMTU = min(value, 1280)
         } else if let value = status["mtu"] as? Int, value >= 576 {
-            mtu = min(value, 1280)
+            nextMTU = min(value, 1280)
         } else {
-            mtu = 1280
+            nextMTU = 1280
         }
+
+        lock.lock()
+        lastConfig = config
+        managedIPv4 = nextManaged
+        routes = merged.sorted()
+        dnsServers = nextDNS
+        dnsMatchDomain = nextDNSDomain
+        mtu = nextMTU
+        lock.unlock()
     }
 
     func start(config: [String: Any], completion: @escaping (Error?) -> Void) {
         prepare(config: config)
-        guard let network = (config["network"] as? String), !network.isEmpty else {
+        guard let rawNet = config["network"] as? String else {
             completion(ZeroTierEngineError.missingNetwork)
+            return
+        }
+        let network = rawNet.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard Self.isHex(network, count: 16) else {
+            completion(ZeroTierEngineError.invalidOrbit("network 必须是 16 位十六进制 ID"))
             return
         }
         // orbit 非法必须明确拒绝：静默丢掉会让节点加入错误的 moon/控制器，
@@ -101,10 +114,32 @@ final class ZeroTierEngine: TunnelEngine {
             completion(error)
             return
         }
+        let resolvedStateDir: String
+        if let customDir = config["stateDir"] as? String, !customDir.isEmpty {
+            let stdPath = URL(fileURLWithPath: customDir).standardizedFileURL.path
+            let allowedAppGroup = FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: "KLU8GF65GP.com.alick.flame")?
+                .appendingPathComponent("zerotier", isDirectory: true).standardizedFileURL.path
+            let allowedTmp = URL(fileURLWithPath: NSTemporaryDirectory()).standardizedFileURL.path
+            let inAppGroup = allowedAppGroup.map { stdPath == $0 || stdPath.hasPrefix($0 + "/") } ?? false
+            let inTmp = stdPath == allowedTmp
+                || stdPath.hasPrefix(allowedTmp + "/")
+                || stdPath.hasPrefix("/tmp/")
+                || stdPath.hasPrefix("/private/tmp/")
+            guard !customDir.contains(".."), (inAppGroup || inTmp) else {
+                completion(ZeroTierEngineError.invalidOrbit("stateDir 路径非法"))
+                return
+            }
+            resolvedStateDir = stdPath
+        } else {
+            resolvedStateDir = Self.stateDirectory(network: network)
+        }
+        lock.lock()
         orbits = parsedOrbits
+        lock.unlock()
         var bridge: [String: Any] = [
             "network": network,
-            "stateDir": (config["stateDir"] as? String) ?? Self.stateDirectory(network: network),
+            "stateDir": resolvedStateDir,
         ]
         if let value = config["identitySecret"] as? String, !value.isEmpty {
             bridge["identitySecret"] = value
@@ -139,10 +174,12 @@ final class ZeroTierEngine: TunnelEngine {
 
     /// 启动后控制面下发 managed 地址/路由，重新 prepare 并通知重建网络设置。
     private func refreshFromStatus() {
-        let previous = routes
-        prepare(config: lastConfig)
-        Diag.log("zerotier", "状态刷新 地址=\(managedIPv4 ?? "-") routes=\(routes.joined(separator: ","))")
-        if routes != previous {
+        let previous = lock.withLock { routes }
+        let cfg = lock.withLock { lastConfig }
+        prepare(config: cfg)
+        let (ip, currentRoutes) = lock.withLock { (managedIPv4, routes) }
+        Diag.log("zerotier", "状态刷新 地址=\(ip ?? "-") routes=\(currentRoutes.joined(separator: ","))")
+        if currentRoutes != previous {
             networkChange?()
         }
     }

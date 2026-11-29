@@ -363,7 +363,13 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
             case .length:
                 let need = 2 + cipher.tagLength
                 guard let sealed = takeRawSlice(need) else {
-                    if rawRxEOF { eof = true }
+                    if rawRxEOF {
+                        if rawRxAvailable > 0 {
+                            fail(DialerError.transport("ss2022 长度块被截断"))
+                        } else {
+                            eof = true
+                        }
+                    }
                     break loop
                 }
                 do {
@@ -383,7 +389,9 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
                 // 否则后续块 nonce 与流边界永久失步。
                 let need = n + cipher.tagLength
                 guard let sealed = takeRawSlice(need) else {
-                    if rawRxEOF { eof = true }
+                    if rawRxEOF {
+                        fail(DialerError.transport("ss2022 载荷块被截断"))
+                    }
                     break loop
                 }
                 do {
@@ -423,8 +431,9 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
         for i in 0..<8 {
             timestamp = timestamp << 8 | UInt64(plain[idx + 1 + i])
         }
-        let now = Int64(Date().timeIntervalSince1970)
-        if abs(now - Int64(bitPattern: timestamp)) > Self.timestampTolerance {
+        let nowU = UInt64(max(0, Int64(Date().timeIntervalSince1970)))
+        let diff = timestamp >= nowU ? (timestamp - nowU) : (nowU - timestamp)
+        if diff > UInt64(Self.timestampTolerance) {
             throw DialerError.transport("ss2022 时间戳偏差过大（检查本机时间）")
         }
         let echoed = plain[(idx + 9)..<(idx + 9 + saltLength)]

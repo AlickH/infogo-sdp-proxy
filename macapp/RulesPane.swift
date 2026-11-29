@@ -52,6 +52,25 @@ struct RulesPane: View {
         // 和「代理/设置」等其它页保持同一套桌面观感。规则内容仍是我们
         // 自己的两段式（值在上、元数据在下），只是不再自己画卡片。
         Form {
+            if model.routingMode != .rule {
+                Section {
+                    HStack(spacing: 10) {
+                        Image(systemName: model.routingMode.symbol)
+                            .foregroundStyle(.orange)
+                        Text(model.routingMode == .direct
+                             ? "当前为直接连接模式，以下分流规则暂不生效"
+                             : "当前为全局代理模式（\(model.effectiveGlobalProxyTarget ?? "自动")），以下分流规则暂不生效")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("切回规则模式") {
+                            model.setRoutingMode(.rule)
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
+
             if !ruleProviders.isEmpty {
                 Section {
                     scopePicker
@@ -288,18 +307,21 @@ struct RulesPane: View {
         return parsed?.value ?? fallback
     }
 
-    /// RULE-SET 引用的是规则集名字：取缓存里实际展开出的条数，能立刻看出
-    /// 这个集合是不是空的（下载失败时是 0）。
+    /// RULE-SET / DOMAIN-SET 引用的规则集：取缓存里实际展开出的条数，能立刻看出
+    /// 这个集合是不是空的（下载失败时是 0）。同时支持 rule-providers 名称与内联 URL / LAN。
     private func ruleProviderCount(for parsed: ProfileRule?) -> Int? {
-        guard let parsed, parsed.kind == .ruleSet,
-              let p = store.profile.ruleProviders[parsed.value] else { return nil }
-        return RuleSetLoader.cached(source: p.url, behavior: p.behavior).count
+        guard let parsed, parsed.kind == .ruleSet || parsed.kind == .domainSet else { return nil }
+        if let p = store.profile.ruleProviders[parsed.value] {
+            return RuleSetLoader.cached(source: p.url, behavior: p.behavior).count
+        }
+        let behavior = (parsed.kind == .domainSet) ? "domain" : "classical"
+        return RuleSetLoader.cached(source: parsed.value, behavior: behavior).count
     }
 
     /// 规则类型着色，与 Mipa 的 `ruleTypeTint` 同一套映射。
     private func ruleTypeTint(_ type: String) -> Color {
         switch type.uppercased() {
-        case "RULE-SET", "RULESET": return GlassCardTintPalette.blue
+        case "RULE-SET", "RULESET", "DOMAIN-SET": return GlassCardTintPalette.blue
         case "AND", "OR", "NOT": return GlassCardTintPalette.teal
         case "IP-CIDR", "IP-CIDR6": return GlassCardTintPalette.purple
         case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD": return GlassCardTintPalette.green
@@ -663,6 +685,7 @@ struct RuleEditSheet: View {
         "PROTOCOL",
         "USER-AGENT",
         "RULE-SET",
+        "DOMAIN-SET",
         "AND",
         "OR",
         "NOT",

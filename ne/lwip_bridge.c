@@ -1,5 +1,6 @@
 #include "lwip_bridge.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,7 +31,7 @@ static uint16_t g_mtu = 4064;
 static struct netif g_netif;
 static struct tcp_pcb *g_listen_pcb = NULL;
 static uint64_t g_next_conn_id = 1;
-static uint32_t g_active_conns = 0;
+static _Atomic uint32_t g_active_conns = 0;
 static uint32_t g_tick_count = 0;
 
 static bridge_conn_t *g_buckets[BRIDGE_BUCKETS];
@@ -59,7 +60,7 @@ static void conn_insert(bridge_conn_t *c) {
     size_t idx = bucket_index(c->id);
     c->next = g_buckets[idx];
     g_buckets[idx] = c;
-    g_active_conns++;
+    atomic_fetch_add_explicit(&g_active_conns, 1, memory_order_relaxed);
 }
 
 static void conn_remove_and_free(bridge_conn_t *target) {
@@ -69,7 +70,10 @@ static void conn_remove_and_free(bridge_conn_t *target) {
     while (*pp) {
         if (*pp == target) {
             *pp = target->next;
-            if (g_active_conns > 0) g_active_conns--;
+            uint32_t cur = atomic_load_explicit(&g_active_conns, memory_order_relaxed);
+            while (cur > 0 && !atomic_compare_exchange_weak_explicit(
+                    &g_active_conns, &cur, cur - 1,
+                    memory_order_relaxed, memory_order_relaxed)) {}
             free(target);
             return;
         }
@@ -262,7 +266,7 @@ int lwip_bridge_init(uint16_t mtu,
     g_ctx = ctx;
     g_tick_count = 0;
     memset(g_buckets, 0, sizeof(g_buckets));
-    g_active_conns = 0;
+    atomic_store_explicit(&g_active_conns, 0, memory_order_relaxed);
 
     if (!g_lwip_inited_once) {
         lwip_init();
@@ -334,7 +338,7 @@ void lwip_bridge_shutdown(void) {
             c = next;
         }
     }
-    g_active_conns = 0;
+    atomic_store_explicit(&g_active_conns, 0, memory_order_relaxed);
 
     if (g_listen_pcb) {
         tcp_accept(g_listen_pcb, NULL);
@@ -476,5 +480,5 @@ void lwip_bridge_abort(uint64_t conn_id) {
 }
 
 uint32_t lwip_bridge_active_conns(void) {
-    return g_active_conns;
+    return atomic_load_explicit(&g_active_conns, memory_order_relaxed);
 }

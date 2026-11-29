@@ -1326,6 +1326,12 @@ actor QUICTransportCore {
         self.skipVerify = skipVerify
     }
 
+    func reset() {
+        creating?.cancel()
+        creating = nil
+        connection = nil
+    }
+
     func openStream() async throws -> QUIC.Stream<QUICStream> {
         do {
             return try await openOnce()
@@ -1400,7 +1406,9 @@ enum TLSOverStream {
         do {
             let tcp = NWProtocolTCP.Options()
             tcp.noDelay = true
-            listener = try NWListener(using: .tcp, on: .any)
+            let params = NWParameters(tls: nil, tcp: tcp)
+            params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+            listener = try NWListener(using: params)
         } catch {
             completion(.failure(DialerError.transport("TLS 回环监听失败：\(error)")))
             return
@@ -1427,8 +1435,15 @@ enum TLSOverStream {
             completion(result)
         }
 
-        // 回环上的这一端就是“底层流”的替身。
+        // 回环上的这一端就是“底层流”的替身：仅接受回环来源连接。
         listener.newConnectionHandler = { conn in
+            if case .hostPort(let h, _) = conn.endpoint {
+                let s = "\(h)"
+                if s != "127.0.0.1" && s != "::1" && !s.hasPrefix("127.0.0.1%") && !s.hasPrefix("::1%") {
+                    conn.cancel()
+                    return
+                }
+            }
             lock.lock()
             if accepted != nil { lock.unlock(); conn.cancel(); return }
             accepted = conn

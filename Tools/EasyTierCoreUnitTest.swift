@@ -645,8 +645,10 @@ struct EasyTierCoreUnitTest {
             clientKey: ETNoiseKeyPair, serverKey: ETNoiseKeyPair,
             clientStore: ETSecureSessionStore, serverStore: ETSecureSessionStore,
             secret: String, digest: Data,
-            clientTrusted: Set<Data> = [], serverTrusted: Set<Data> = []
+            clientTrusted: Set<Data> = [], serverTrusted: Set<Data> = [],
+            expectedPeerID: UInt32? = 0
         ) -> (Result<ETSecureHandshakeResult, Error>, Result<ETSecureHandshakeResult, Error>) {
+            let resolvedExpected = expectedPeerID == 0 ? serverPeer : expectedPeerID
             let (tC, tS) = makePipe()
             let group = DispatchGroup()
             var resC: Result<ETSecureHandshakeResult, Error> = .failure(ETWireError.connectionClosed)
@@ -663,7 +665,7 @@ struct EasyTierCoreUnitTest {
                         tunnel: tC, localPeerID: clientPeer,
                         networkName: "sec-net", networkSecret: secret, secretDigest: digest,
                         keyPair: clientKey, algorithm: "aes-gcm",
-                        sessions: clientStore, expectedPeerID: serverPeer,
+                        sessions: clientStore, expectedPeerID: resolvedExpected,
                         trustedPublicKeys: clientTrusted
                     )
                 }
@@ -758,6 +760,51 @@ struct EasyTierCoreUnitTest {
         )
         _ = rejS
         check("ET8 公钥 Pin 不命中时拒绝握手", (try? rejC.get()) == nil)
+
+        // 4. 回归：未认证对端在 msg3 失败前不得泄露已有会话 rootKey，也不得污染会话表
+        let preKey = storeB.get(101)?.currentRootKey()
+        let preGen = storeB.get(101)?.generation
+        let serverPin = Set([keyA.publicKeyData])
+        let (_, spoofS) = runHandshake(
+            clientPeer: 101, serverPeer: 202,
+            clientKey: wrongKey, serverKey: keyB,
+            clientStore: ETSecureSessionStore(), serverStore: storeB,
+            secret: "top-secret", digest: digest,
+            serverTrusted: serverPin
+        )
+        let (_, unknownBadS) = runHandshake(
+            clientPeer: 999, serverPeer: 202,
+            clientKey: wrongKey, serverKey: keyB,
+            clientStore: ETSecureSessionStore(), serverStore: storeB,
+            secret: "top-secret", digest: digest,
+            serverTrusted: serverPin
+        )
+        let t4OK = (try? spoofS.get()) == nil
+            && (try? unknownBadS.get()) == nil
+            && storeB.get(101)?.currentRootKey() == preKey
+            && storeB.get(101)?.generation == preGen
+            && storeB.get(999) == nil
+        check("ET8 伪造握手失败不篡改已有会话也不污染未知 peer", t4OK)
+
+        // 5. 回归：合法对端以 expectedPeerID=nil 重握手走 Sync，双方代数同步为 gen+1 且密文互通
+        let (reC, reS) = runHandshake(
+            clientPeer: 101, serverPeer: 202,
+            clientKey: keyA, serverKey: keyB,
+            clientStore: storeA, serverStore: storeB,
+            secret: "top-secret", digest: digest,
+            expectedPeerID: nil
+        )
+        let reOK = (try? reC.get()) != nil && (try? reS.get()) != nil
+        let reGenA = storeA.get(202)?.generation
+        let reGenB = storeB.get(101)?.generation
+        var reRoundtrip = false
+        if let sA = storeA.get(202), let sB = storeB.get(101),
+           let ct = try? sA.encrypt(Data("rekey-ok".utf8), sender: 101, receiver: 202),
+           let pt = try? sB.decrypt(ct, sender: 101, receiver: 202) {
+            reRoundtrip = (pt == Data("rekey-ok".utf8))
+        }
+        let t5OK = reOK && preGen != nil && reGenA == reGenB && reGenB == (preGen! &+ 1) && reRoundtrip
+        check("ET8 未知代数重握手走 Sync 升级代数并密文互通", t5OK)
     }
 
     // MARK: - ET9: NAT-PMP (RFC 6886) 与 UPnP IGD SSDP/SOAP 编解码

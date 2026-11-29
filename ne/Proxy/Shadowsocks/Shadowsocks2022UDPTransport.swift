@@ -278,8 +278,9 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
         for i in 1..<9 {
             timestamp = (timestamp << 8) | UInt64(body[bb + i])
         }
-        let now = Int64(Date().timeIntervalSince1970)
-        guard abs(now - Int64(bitPattern: timestamp)) <= Self.timestampTolerance else {
+        let nowU = UInt64(max(0, Int64(Date().timeIntervalSince1970)))
+        let diff = timestamp >= nowU ? (timestamp - nowU) : (nowU - timestamp)
+        guard diff <= UInt64(Self.timestampTolerance) else {
             return nil
         }
         var offset = 1 + 8                    // type + timestamp

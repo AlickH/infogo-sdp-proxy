@@ -765,6 +765,7 @@ static const SSL_QUIC_METHOD kQUICMethods = {
     SSL_CTX *_ctx;
     SSL *_ssl;
     NSString *_serverName;
+    NSString *_verifyHost;
     BOOL _insecure;
     BOOL _handshakeComplete;
     BOOL _closed;
@@ -869,6 +870,7 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
 @implementation QUICTLSClient
 
 - (instancetype)initWithServerName:(NSString *)serverName
+                        verifyHost:(NSString *)verifyHost
                               alpn:(NSArray<NSString *> *)alpn
                           insecure:(BOOL)insecure
                    transportParams:(NSData *)transportParams
@@ -884,6 +886,7 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
     self = [super init];
     if (self == nil) { return nil; }
     _serverName = [serverName copy] ?: @"";
+    _verifyHost = [verifyHost copy] ?: @"";
     _insecure = insecure;
     _pinnedServerPublicKey = [pinnedServerPublicKey copy];
     _echRequested = echConfigList.length > 0;
@@ -1095,7 +1098,7 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
     // 恢复握手（这次握手只用于认证 retry configs，随后握手会以
     // SSL_R_ECH_REJECTED 失败）。恢复握手必须按 public name 验证证书，而不是
     // 真实 SNI，否则会拿真实名字去校验一张 public name 的证书。
-    NSString *verifyName = _serverName;
+    NSString *verifyName = _verifyHost.length > 0 ? _verifyHost : _serverName;
     const char *echName = NULL;
     size_t echNameLen = 0;
     SSL_get0_ech_name_override(ssl, &echName, &echNameLen);
@@ -1104,6 +1107,9 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
                                                       length:echNameLen
                                                     encoding:NSUTF8StringEncoding];
         if (override.length > 0) { verifyName = override; }
+    }
+    if (!_insecure && verifyName.length == 0) {
+        return ssl_verify_invalid;
     }
     CFStringRef hostname = verifyName.length > 0
         ? (__bridge CFStringRef)verifyName : NULL;

@@ -45,6 +45,9 @@ final class PacketDispatcher: @unchecked Sendable {
 
     /// 假 IP 池与 DNS 代理。域名规则的全部基础。
     let fakeIPPool = FakeIPPool()
+    /// 三层隧道的连接级请求记录。流式引擎在 hev 桥里自己写 RequestLog，
+    /// 三层引擎只搬裸 IP 包，必须由分类器按四元组补上。
+    let tunnelRequests = TunnelRequestLog()
     var dnsProxy: DnsProxy?
     /// pcap 写入点。由 MergedProvider 在 start 之前注入；start 之后不再替换，
     /// 因此不需要每包加锁。录制开关在 PcapSink 内部处理。
@@ -131,6 +134,15 @@ final class PacketDispatcher: @unchecked Sendable {
     /// 诊断计数，便于在 App 侧确认包确实流经了分类器
     var inboundCount: UInt64 = 0
     let counters = DispatchQueue(label: "sdp.dispatcher.counters", attributes: .concurrent)
+    /// L3 透传隧道（WireGuard / Tailscale 等）累计流量字节数。
+    let l3TrafficLock = NSLock()
+    var l3BytesUp: UInt64 = 0
+    var l3BytesDown: UInt64 = 0
+
+    func l3TrafficBytes() -> (up: UInt64, down: UInt64) {
+        l3TrafficLock.lock(); defer { l3TrafficLock.unlock() }
+        return (l3BytesUp, l3BytesDown)
+    }
 
     /// 引擎 → 系统的写回合并器（把逐包 `writePackets` 合并成批量调用）。
     ///
@@ -159,6 +171,37 @@ final class PacketDispatcher: @unchecked Sendable {
         self.writeback = FlowWriteback { packets, afs in
             flow.writePackets(packets, withProtocols: afs)
         }
+        self.fakeIPPool.isIPInUse = { [weak self] ipU32 in
+            self?.isFakeIPv4InUse(ipU32) ?? false
+        }
+        self.fakeIPPool.isIPv6InUse = { [weak self] bytes in
+            self?.isFakeIPv6InUse(bytes) ?? false
+        }
+    }
+
+    /// 供 FakeIPPool 满池 LRU 淘汰时跳过当前仍有活跃连接的 Fake-IPv4（网络序 UInt32）。
+    func isFakeIPv4InUse(_ ipU32: UInt32) -> Bool {
+        let now = Date()
+        pinnedLock.lock()
+        let inPinned = pinnedFlows4.contains { $0.key.dst == ipU32 && $0.value.expires > now }
+        pinnedLock.unlock()
+        if inPinned { return true }
+        fakeNATLock.lock()
+        let inFlowNAT = fakeFlowNAT.values.contains {
+            $0.fakeIP == ipU32 && now.timeIntervalSince($0.lastSeen) < 600
+        }
+        fakeNATLock.unlock()
+        return inFlowNAT
+    }
+
+    /// 供 FakeIPPool 满池 LRU 淘汰时跳过当前仍有活跃连接的 Fake-IPv6。
+    func isFakeIPv6InUse(_ bytes: [UInt8]) -> Bool {
+        let dst = IPv6Prefix.string(bytes)
+        let now = Date()
+        pinnedLock.lock()
+        let inPinned = pinnedFlows.contains { $0.key.dst == dst && $0.value.expires > now }
+        pinnedLock.unlock()
+        return inPinned
     }
 
     /// 运行中替换引擎集合（热更新）。
@@ -250,6 +293,12 @@ final class PacketDispatcher: @unchecked Sendable {
     func setRuleEngine(_ engine: RuleEngine?) {
         lock.lock(); defer { lock.unlock() }
         ruleEngine = engine
+    }
+
+    /// 规则里显式指向 L3 隧道的 IPv4 网段。标准接管下这些网段要并入
+    /// includedRoutes，同时不能被 skip-proxy 的 excludedRoutes 盖掉。
+    func ruleTunnelIPv4CIDRs() -> [String] {
+        lock.withLock { ruleEngine?.tunnelIPv4RuleCIDRs ?? [] }
     }
 
     /// 规则的兜底出站（FINAL）。为 nil 时未命中流量一律 DIRECT。
@@ -350,10 +399,11 @@ final class PacketDispatcher: @unchecked Sendable {
     /// 其它引擎（如 WG 的数据面）也会被波及。只在内容真的变了才值得重建，
     /// 否则一次 TS 登录拿地址就会让用户感觉「WG 也跟着重启了」。
     func settingsFingerprint() -> String {
-        let list = lock.withLock { engines }
+        let (list, ruleTunnelCIDRs) = lock.withLock { (engines, ruleEngine?.tunnelIPv4RuleCIDRs ?? []) }
         var parts: [String] = []
         parts.append("a:" + list.flatMap(\.addresses).sorted().joined(separator: ","))
         parts.append("r:" + list.flatMap(\.routes).sorted().joined(separator: ","))
+        parts.append("rr:" + ruleTunnelCIDRs.sorted().joined(separator: ","))
         let merged = list.flatMap(\.excludeRoutes) + lock.withLock { extraExcludes }
         parts.append("x:" + merged.sorted().joined(separator: ","))
         parts.append("d:" + list.flatMap(\.dnsServers).joined(separator: ","))
@@ -395,7 +445,7 @@ final class PacketDispatcher: @unchecked Sendable {
         ]
     }
 
-    func buildSettings(takeover: TakeoverMode = .standard,
+    func buildSettings(takeover: TakeoverMode = .full,
                        tunnelRemoteAddress: String = "127.0.0.1") -> NEPacketTunnelNetworkSettings {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: tunnelRemoteAddress)
         let list = lock.withLock { engines }
@@ -455,6 +505,8 @@ final class PacketDispatcher: @unchecked Sendable {
         if !addrs.isEmpty {
             let ipv4 = NEIPv4Settings(addresses: addrs.map { cidrHost($0) },
                                       subnetMasks: addrs.map { cidrMask($0) })
+            // 规则网段每处都要用，只取一次；RuleEngine 里已缓存，不必重扫规则表。
+            let ruleTunnelCIDRs = lock.withLock { ruleEngine?.tunnelIPv4RuleCIDRs ?? [] }
             var routes: [NEIPv4Route] = []
             if takeover.installsDefaultRoute {
                 // 全接管。用 0/1 + 128/1 两条**更具体**的路由，而不是
@@ -470,13 +522,13 @@ final class PacketDispatcher: @unchecked Sendable {
                 routes.append(NEIPv4Route(destinationAddress: "128.0.0.0",
                                           subnetMask: "128.0.0.0"))
             } else {
-                // 非默认路由：只接管引擎声明的网段。直连真实 IP 的公网
-                // 流量不进隧道，靠 DNS 假 IP 把域名流量拉进来。
-                for engine in list {
-                    for cidr in engine.routes where !cidr.contains(":") {
-                        routes.append(NEIPv4Route(destinationAddress: cidrHost(cidr),
-                                                  subnetMask: cidrMask(cidr)))
-                    }
+                // 非默认路由：接管引擎声明的网段 + 用户规则里显式指向 L3 隧道的 IP-CIDR 网段。
+                // 直连真实 IP 的公网流量不进隧道，靠 DNS 假 IP 把域名流量拉进来。
+                var seenIncluded = Set<String>()
+                for cidr in list.flatMap(\.routes) + ruleTunnelCIDRs where !cidr.contains(":") {
+                    guard seenIncluded.insert(cidr).inserted else { continue }
+                    routes.append(NEIPv4Route(destinationAddress: cidrHost(cidr),
+                                              subnetMask: cidrMask(cidr)))
                 }
             }
             // 假 IP 段必须整段进隧道：应用发往 198.18.x.x 的包要能被
@@ -489,6 +541,7 @@ final class PacketDispatcher: @unchecked Sendable {
             routes.append(NEIPv4Route(destinationAddress: "198.18.0.0",
                                       subnetMask: "255.255.0.0"))
             ipv4.includedRoutes = routes
+            let claimedTunnelCIDRs = Set(list.filter { !$0.terminatesFlows }.flatMap(\.routes) + ruleTunnelCIDRs)
             let declared = list.flatMap(\.excludeRoutes)
             var merged = declared + lock.withLock { extraExcludes }
             if takeover.installsDefaultRoute {
@@ -508,6 +561,9 @@ final class PacketDispatcher: @unchecked Sendable {
             }
             let excludes = merged.compactMap { cidr -> NEIPv4Route? in
                 guard !cidr.contains(":"), let pfx = IPPrefix(cidr: cidr) else { return nil }
+                // 显式指向 L3 隧道（WG/Tailnet）的网段不能被 skip-proxy 盖掉：
+                // macOS 上同前缀的 excludedRoutes 永远优先于 includedRoutes。
+                if claimedTunnelCIDRs.contains(cidr) { return nil }
                 // 回环地址永远不进 utun，把它作为 route 目的地会被 NE 判为非法：
                 // "IPv4 routes are invalid: IPv4Route Destination address is loopback"，
                 // 整份网络设置会被丢弃（隧道显示已连接但一个包都不走）。
@@ -708,6 +764,7 @@ final class PacketDispatcher: @unchecked Sendable {
     /// 否则这张表只增不减，扩展长期运行会越占越多。
     func sweepFakeIPs() {
         sweepFakeFlows()
+        tunnelRequests.sweep()
         let before = fakeIPPool.count
         fakeIPPool.evictExpired()
         let after = fakeIPPool.count
@@ -866,6 +923,11 @@ final class PacketDispatcher: @unchecked Sendable {
             guard let self = self else { return }
             let version = (packet.first ?? 0) >> 4
             var restored: Data
+            if !terminates {
+                self.l3TrafficLock.lock()
+                self.l3BytesDown &+= UInt64(packet.count)
+                self.l3TrafficLock.unlock()
+            }
             if terminates {
                 // 终结型引擎（StreamProxyEngine / hev）不经过源地址 NAT 也不经过 fake-IP 改写：
                 // hev 直接用内核地址和假 IP 作为回程源/目的，零锁直通写回。
@@ -879,8 +941,8 @@ final class PacketDispatcher: @unchecked Sendable {
                     restored = packet
                 }
             } else {
-                let flowSrc = self.flowKey(packet: packet, engineID: engineID, outbound: false)
-                    .flatMap { self.flowKernelSource($0) }
+                let flowKey = self.flowKey(packet: packet, engineID: engineID, outbound: false)
+                let flowSrc = flowKey.flatMap { self.flowKernelSource($0) }
                 if let kernelSrc = flowSrc ?? self.kernelSource(for: name) {
                     // 预解析地址：每包 inet_pton 实测 56ns，热路径上省掉。
                     restored = SourceRewriter.rewrite(packet, destinationAddress: kernelSrc)
@@ -896,6 +958,14 @@ final class PacketDispatcher: @unchecked Sendable {
                    let fakeU32 = self.lookupFakeReturnIP(restored, src: srcU32),
                    let fixed = SourceRewriter.rewrite(restored, sourceAddress: fakeU32) {
                     restored = fixed
+                }
+                // 请求记录的入向字节与结束信号。用还原前的包算键：
+                // 源/目的与出向记录的四元组一一对应。
+                if let flowKey, flowKey.proto == 6 {
+                    self.tunnelRequests.noteInbound(
+                        flowKey, bytes: packet.count,
+                        end: IPPrefix.isConnectionEnd(of: packet),
+                        now: DispatchTime.now().uptimeNanoseconds)
                 }
             }
             let af: NSNumber = version == 6 ? 30 : 2
@@ -947,21 +1017,29 @@ final class PacketDispatcher: @unchecked Sendable {
 
         let group = DispatchGroup()
         var firstError: Error?
+        var succeededCount = 0
         let errLock = NSLock()
         for engine in list {
             group.enter()
             engine.start(config: configs[engine.name] ?? [:]) { err in
+                errLock.lock()
                 if let err = err {
-                    errLock.lock()
+                    Diag.log("merged", "引擎 \(engine.name) 启动失败，跳过该引擎：\(err.localizedDescription)")
                     if firstError == nil { firstError = err }
-                    errLock.unlock()
+                } else {
+                    succeededCount += 1
                 }
+                errLock.unlock()
                 group.leave()
             }
         }
         group.notify(queue: .global(qos: .userInitiated)) { [weak self] in
             guard let self = self else { completion(nil); return }
-            if let err = firstError { completion(err); return }
+            let (okCount, err) = errLock.withLock { (succeededCount, firstError) }
+            if okCount == 0, let err {
+                completion(err)
+                return
+            }
             self.running = true
             self.pump()
             completion(nil)

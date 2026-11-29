@@ -147,11 +147,20 @@ final class HPACKDecoder {
     func decode(_ block: Data) throws -> [(String, String)] {
         var reader = HTTPFieldReader(block)
         var fields: [(String, String)] = []
+        var decodedBytes = 0
+        func appendField(_ name: String, _ value: String) throws {
+            decodedBytes += name.utf8.count + value.utf8.count + 32
+            guard decodedBytes <= 262_144 else {
+                throw HTTP2Error.protocolViolation("HPACK 头部总长度超限")
+            }
+            fields.append((name, value))
+        }
         while !reader.isAtEnd {
             guard let first = reader.peek() else { break }
             if first & 0x80 != 0 {
                 let index = try reader.integer(prefixBits: 7)
-                fields.append(try lookup(index))
+                let (name, value) = try lookup(index)
+                try appendField(name, value)
             } else if first & 0x40 != 0 {
                 let index = try reader.integer(prefixBits: 6)
                 let name: String
@@ -161,7 +170,7 @@ final class HPACKDecoder {
                     name = try lookup(index).0
                 }
                 let value = try reader.string()
-                fields.append((name, value))
+                try appendField(name, value)
                 insert(name: name, value: value)
             } else if first & 0x20 != 0 {
                 let size = try reader.integer(prefixBits: 5)
@@ -179,7 +188,7 @@ final class HPACKDecoder {
                 } else {
                     name = try lookup(index).0
                 }
-                fields.append((name, try reader.string()))
+                try appendField(name, try reader.string())
             }
         }
         return fields
@@ -192,11 +201,11 @@ final class HPACKDecoder {
         if index < UInt64(HPACKStaticTable.fields.count) {
             return HPACKStaticTable.fields[Int(index)]
         }
-        let dynamicIndex = Int(index) - HPACKStaticTable.fields.count
-        guard dynamicIndex < dynamicTable.count else {
+        guard index < UInt64(HPACKStaticTable.fields.count + dynamicTable.count) else {
             throw HTTP2Error.protocolViolation(
                 "HPACK 动态表索引 \(index) 越界")
         }
+        let dynamicIndex = Int(index) - HPACKStaticTable.fields.count
         let entry = dynamicTable[dynamicIndex]
         return (entry.name, entry.value)
     }

@@ -550,8 +550,13 @@ final class MekyaConnection: @unchecked Sendable {
                 processSendingNext(seg.sendingNext)
                 let index = seg.number &- receiveNext
                 if index < UInt32(options.receivingInFlightSize) {
-                    ackList.append(AckItem(number: seg.number,
-                                           timestamp: seg.timestamp, nextFlush: 0))
+                    if let existingIdx = ackList.firstIndex(where: { $0.number == seg.number }) {
+                        ackList[existingIdx].timestamp = seg.timestamp
+                        ackList[existingIdx].nextFlush = 0
+                    } else if ackList.count < max(options.receivingInFlightSize, 256) {
+                        ackList.append(AckItem(number: seg.number,
+                                               timestamp: seg.timestamp, nextFlush: 0))
+                    }
                     ackDirty = true
                     if receiveCache[seg.number] == nil {
                         receiveCache[seg.number] = seg.payload

@@ -50,7 +50,8 @@ final class ProviderRefresher: @unchecked Sendable {
 
     private func tick() {
         let profile = MergedProvider.loadProfile()
-        guard !profile.proxyProviders.isEmpty || !profile.ruleProviders.isEmpty else { return }
+        let ruleSetSources = profile.allRuleSetSources()
+        guard !profile.proxyProviders.isEmpty || !ruleSetSources.isEmpty else { return }
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             var providers = 0
@@ -62,9 +63,8 @@ final class ProviderRefresher: @unchecked Sendable {
             }
 
             var sets = 0
-            for (_, p) in profile.ruleProviders.sorted(by: { $0.key < $1.key })
-            where RuleSetLoader.isStale(source: p.url) {
-                _ = RuleSetLoader.load(source: p.url, behavior: p.behavior)
+            for item in ruleSetSources where RuleSetLoader.isStale(source: item.source) {
+                _ = RuleSetLoader.load(source: item.source, behavior: item.behavior)
                 sets += 1
             }
 

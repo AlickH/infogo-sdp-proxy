@@ -31,6 +31,9 @@ final class ProxyStreamRelay: @unchecked Sendable {
     private let queue: DispatchQueue
     private var closed = false
     private var onComplete: (@Sendable () -> Void)?
+    private let activityLock = NSLock()
+    private var lastActivityNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    private var markedEvicted = false
     let id = UUID()
     let startedAt = Date()
     let isProxy: Bool
@@ -102,6 +105,41 @@ final class ProxyStreamRelay: @unchecked Sendable {
         return victims.count
     }
 
+    /// 驱逐空闲时间最长且达到 `minIdleSeconds` 的活跃中继（异步投递 cancel 到其队列）。
+    static func evictMostIdle(minIdleSeconds: TimeInterval = 10) -> Bool {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let minIdleNs = UInt64(max(0, minIdleSeconds) * 1_000_000_000.0)
+        var candidate: ProxyStreamRelay?
+        var maxIdle: UInt64 = 0
+        activeLock.lock()
+        for relay in active.values {
+            relay.activityLock.lock()
+            let evicted = relay.markedEvicted
+            let last = relay.lastActivityNs
+            relay.activityLock.unlock()
+            if evicted { continue }
+            let idle = now >= last ? (now - last) : 0
+            if idle >= minIdleNs && idle >= maxIdle {
+                maxIdle = idle
+                candidate = relay
+            }
+        }
+        if let victim = candidate {
+            victim.activityLock.lock()
+            if victim.markedEvicted {
+                victim.activityLock.unlock()
+                candidate = nil
+            } else {
+                victim.markedEvicted = true
+                victim.activityLock.unlock()
+            }
+        }
+        activeLock.unlock()
+        guard let victim = candidate else { return false }
+        victim.cancel()
+        return true
+    }
+
     init(_ a: ProxyStream, _ b: ProxyStream,
          isProxy: Bool = true, groupName: String? = nil, policyName: String? = nil,
          queue: DispatchQueue = DispatchQueue(label: "com.alick.flame.stream.relay",
@@ -158,6 +196,10 @@ final class ProxyStreamRelay: @unchecked Sendable {
     }
 
     func start(onComplete: @escaping @Sendable () -> Void) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        activityLock.lock()
+        lastActivityNs = now
+        activityLock.unlock()
         Self.activeLock.lock()
         Self.active[ObjectIdentifier(self)] = self
         Self.activeLock.unlock()
@@ -187,6 +229,10 @@ final class ProxyStreamRelay: @unchecked Sendable {
                     return
                 }
                 if let data, !data.isEmpty {
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    relay.activityLock.lock()
+                    relay.lastActivityNs = now
+                    relay.activityLock.unlock()
                     if dir === relay.ab {
                         relay.bytesUp &+= UInt64(data.count)
                     } else {

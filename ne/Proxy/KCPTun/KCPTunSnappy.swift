@@ -85,7 +85,8 @@ final class KCPTunSnappyReader {
             let length = Int(buffer[cursor + 1])
                 | (Int(buffer[cursor + 2]) << 8)
                 | (Int(buffer[cursor + 3]) << 16)
-            guard length <= 16 * 1024 * 1024 else {
+            let maxFrameLen = (type == 0x00 || type == 0x01) ? 80 * 1024 : 64 * 1024
+            guard length <= maxFrameLen else {
                 throw KCPTunProtocolError(message: "snappy 块长度非法：\(length)")
             }
             guard buffer.count - cursor - 4 >= length else { break }
@@ -145,11 +146,14 @@ enum SnappyBlock {
         try decompress(input[...])
     }
 
-    static func decompress(_ input: ArraySlice<UInt8>) throws -> [UInt8] {
+    static func decompress(_ input: ArraySlice<UInt8>,
+                           maxUncompressedSize: Int = KCPTunSnappy.blockSize) throws -> [UInt8] {
         var cursor = input.startIndex
         let endIdx = input.endIndex
         let declared = try readVarint(input, &cursor)
-        guard declared >= 0 else { throw KCPTunProtocolError(message: "snappy 长度非法") }
+        guard declared >= 0, declared <= maxUncompressedSize else {
+            throw KCPTunProtocolError(message: "snappy 长度非法：\(declared)")
+        }
         var output: [UInt8] = []
         output.reserveCapacity(declared)
 
@@ -233,16 +237,23 @@ enum SnappyBlock {
     }
 
     private static func readVarint(_ input: ArraySlice<UInt8>, _ cursor: inout Int) throws -> Int {
-        var value = 0
+        var value: UInt64 = 0
         var shift = 0
         let endIdx = input.endIndex
         while cursor < endIdx {
             let byte = input[cursor]
             cursor += 1
-            value |= Int(byte & 0x7f) << shift
-            if byte & 0x80 == 0 { return value }
+            if shift > 63 || (shift == 63 && byte > 0x01) {
+                throw KCPTunProtocolError(message: "snappy 长度 varint 溢出")
+            }
+            value |= UInt64(byte & 0x7f) << shift
+            if byte & 0x80 == 0 {
+                guard let exact = Int(exactly: value) else {
+                    throw KCPTunProtocolError(message: "snappy 长度 varint 溢出")
+                }
+                return exact
+            }
             shift += 7
-            guard shift < 64 else { break }
         }
         throw KCPTunProtocolError(message: "snappy 长度 varint 截断")
     }

@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import NetworkExtension
+import Darwin
 
 extension MergedProvider {
     /// 构建用户规则。
@@ -33,6 +34,11 @@ extension MergedProvider {
                                     engines: [TunnelEngine],
                                     selections: [String: String],
                                     stream: StreamProxyEngine?) -> (String, MatchContext?) -> Outbound? {
+        var normalizedSelections: [String: String] = [:]
+        for (k, v) in selections {
+            let trimmed = v.trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty { normalizedSelections[k.lowercased()] = trimmed }
+        }
         var byName: [String: TunnelEngine] = [:]
         for e in engines { byName[e.name.lowercased()] = e }
 
@@ -101,7 +107,7 @@ extension MergedProvider {
 
             // 用户强制选择优先于任何组类型；强制成员解析失败就明确失败，
             // 不回退到组内其它成员，否则用户看到的选择和实际出口不一致。
-            if let picked = selections[key]?.trimmingCharacters(in: .whitespaces),
+            if let picked = normalizedSelections[key],
                !picked.isEmpty {
                 if let out = resolveMember(picked, &path, ctx) {
                     Diag.log("rule", "组「\(group.name)」强制 →「\(picked)」")
@@ -157,12 +163,19 @@ extension MergedProvider {
                 return pick.1
 
             case "fallback":
+                var firstResolvable: (String, Outbound)?
                 for member in members {
-                    if let out = resolveMember(member, &path, ctx), isHealthy(out) {
+                    guard let out = resolveMember(member, &path, ctx) else { continue }
+                    if firstResolvable == nil { firstResolvable = (member, out) }
+                    if isHealthy(out) {
                         return out
                     }
                 }
-                Diag.log("rule", "fallback「\(group.name)」没有健康成员")
+                if let first = firstResolvable {
+                    Diag.log("rule", "fallback「\(group.name)」尚无健康记录，回退首个可用成员「\(first.0)」")
+                    return first.1
+                }
+                Diag.log("rule", "fallback「\(group.name)」没有可用成员")
                 return nil
 
             case "smart":
@@ -395,7 +408,7 @@ extension MergedProvider {
         // 但流式引擎没有「按网段转发」的 L3 路由表。生成
         // `IP-CIDR,<网段>,<节点名>` 并排在 MATCH 之前（用户规则之后），
         // 与 L3 引擎路由原有的优先级一致。
-        let lines = Self.ruleLines(profile: profile, cfg: cfg)
+        let lines = Self.effectiveRuleLines(profile: profile, cfg: cfg)
         guard !lines.isEmpty else { return nil }
         if !profile.proxies.isEmpty {
             let names = profile.proxies.map { "\($0.name)(\($0.type))" }.joined(separator: " ")
@@ -411,6 +424,44 @@ extension MergedProvider {
                                 resolvePolicy: resolve,
                                 resolvePolicyWithContext: { resolveCtx($0, $1) },
                                 dynamicPolicies: dynamicPolicies)
+    }
+
+    static func routingMode(_ cfg: [String: Any]) -> RoutingMode {
+        RoutingMode.parse(cfg["mode"] as? String)
+    }
+
+    static func globalProxyTarget(profile: Profile, cfg: [String: Any]) -> String? {
+        if let explicit = (cfg["globalProxy"] as? String)?.trimmingCharacters(in: .whitespaces),
+           !explicit.isEmpty {
+            if let g = profile.proxyGroups.first(where: {
+                $0.name.caseInsensitiveCompare(explicit) == .orderedSame
+            }) {
+                return g.name
+            }
+            if let node = profile.proxies.first(where: {
+                $0.name.caseInsensitiveCompare(explicit) == .orderedSame
+            }) {
+                return node.name
+            }
+        }
+        return profile.proxyGroups.first {
+            let n = $0.name.lowercased()
+            return n == "global" || n == "proxy"
+        }?.name ?? profile.proxyGroups.first?.name ?? profile.proxies.first?.name
+    }
+
+    static func effectiveRuleLines(profile: Profile, cfg: [String: Any]) -> [String] {
+        switch Self.routingMode(cfg) {
+        case .direct:
+            return ["MATCH,DIRECT"]
+        case .global:
+            if let target = Self.globalProxyTarget(profile: profile, cfg: cfg) {
+                return ["MATCH,\(target)"]
+            }
+            return Self.ruleLines(profile: profile, cfg: cfg)
+        case .rule:
+            return Self.ruleLines(profile: profile, cfg: cfg)
+        }
     }
 
     /// 配置文件里的规则 + 流式节点自带的网段规则。冷启动与每 2 秒的
@@ -634,9 +685,20 @@ extension MergedProvider {
             .sorted { $0.key < $1.key }
             .map { "\($0.key):\($0.value.rematchName ?? "-")/\($0.value.subRule ?? "-")" }
             .joined(separator: ",")
+        let modePart = Self.routingMode(cfg).rawValue
+        let globalPart = (cfg["globalProxy"] as? String) ?? ""
+        // 把 rulesets 缓存目录的 mtime 纳入指纹：主 App 下载完内联 RULE-SET / DOMAIN-SET
+        // 后目录修改时间变化，NE 下一次 2 秒轮询就能立刻重建规则表，无需重启隧道。
+        let ruleSetStamp: Int = {
+            guard let dir = RuleSetLoader.cacheDirectory,
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: dir.path),
+                  let mtime = attrs[.modificationDate] as? Date else { return 0 }
+            return Int(mtime.timeIntervalSince1970)
+        }()
         return "\(profile.rules.count)|\(profile.rules.hashValue)|"
              + "\(subRulePart.hashValue)|\(rematchPart)|"
-             + "\(groupPart.hashValue)|\(selPart)|\(enginePart)"
+             + "\(groupPart.hashValue)|\(selPart)|\(enginePart)|"
+             + "\(modePart)|\(globalPart)|\(ruleSetStamp)"
     }
 
     func refreshRuleTable() {
@@ -670,7 +732,7 @@ extension MergedProvider {
         let resolveCtx = Self.makeContextResolver(profile: profile, engines: engineList,
                                                   selections: selections, stream: streamEngine)
         let resolve: (String) -> Outbound? = { resolveCtx($0, nil) }
-        let lines = Self.ruleLines(profile: profile, cfg: cfg)
+        let lines = Self.effectiveRuleLines(profile: profile, cfg: cfg)
         let dynamicPolicies = Set(profile.proxyGroups
             .filter { let t = $0.type.lowercased(); return t == "load-balance" || t == "smart" }
             .map { $0.name.lowercased() })
@@ -682,15 +744,27 @@ extension MergedProvider {
                                              resolvePolicy: resolve,
                                              resolvePolicyWithContext: { resolveCtx($0, $1) },
                                              dynamicPolicies: dynamicPolicies) else { return }
-        // 与当前生效的规则表比较，变了才替换
-        let signature = rebuilt.signature()
-        if signature != d.currentRuleSignature() {
-            Diag.log("rule", "规则表更新（组选择变化）")
-            d.setRuleEngine(rebuilt)
+        // ruleInputFingerprint 已拦截无变化场景；到这里说明规则、策略组、
+        // 规则集缓存或手动选择（selections）确有变化。不能再只拿
+        // rebuilt.signature() 拦截——signature 故意不含 selections，
+        // 只改手动选择时 signature 相同，拦截会导致手动切换永远不生效。
+        Diag.log("rule", "规则表更新（配置/组选择变化）")
+        let previousTunnelCIDRs = Set(d.ruleTunnelIPv4CIDRs())
+        d.setRuleEngine(rebuilt)
+        // 标准接管下 utun 的 includedRoutes 里有规则网段。新增/删除一条
+        // `IP-CIDR,...,WG/TS` 规则时，只换规则表不够：内核不会把包送进来。
+        // 网段没变就不动网络设置，避免每次改域名规则都重建隧道。
+        if Set(d.ruleTunnelIPv4CIDRs()) != previousTunnelCIDRs {
+            Diag.log("rule", "规则里的隧道网段变化 → 重新下发网络设置")
+            reapplySettings()
         }
+        let ua = Self.routingMode(cfg) == .rule
+            ? UserAgentRules.compile(from: Self.ruleLines(profile: profile, cfg: cfg))
+            : []
+        LocalProxyServer.shared.updateRuleEngine(rebuilt, uaRules: ua)
     }
 
-    /// 把「代理接管优先」作为**运行时** tunnel network settings 下发。
+    /// 在运行时把系统代理写进 tunnel network settings 下发。
     ///
     /// 不走 `NETunnelProviderProtocol.proxySettings` + saveToPreferences：
     /// 那会重建会话，还会在 macOS 上留下每服务代理残留。provider 在
@@ -699,13 +773,12 @@ extension MergedProvider {
     /// 从共享配置解析接管模式。
     ///
     /// 兼容旧键：老版本只有布尔 `proxyTakeover`。`true` 对应 `proxyFirst`
-    /// （当时唯一的含义），缺省一律 `standard`——**不能让老配置在升级后
-    /// 突然变成全接管**，那会直接改变所有用户的路由行为。
+    /// （当时唯一的含义），`false` 与缺省回退 `full`（TUN 模式）。
     static func takeoverMode(_ cfg: [String: Any]) -> TakeoverMode {
         if let raw = cfg["takeoverMode"] as? String {
             return TakeoverMode.parse(raw)
         }
-        return (cfg["proxyTakeover"] as? Bool) == true ? .proxyFirst : .standard
+        return (cfg["proxyTakeover"] as? Bool) == true ? .proxyFirst : .full
     }
 
     func applyRuntimeProxy(to settings: NEPacketTunnelNetworkSettings,
@@ -840,6 +913,8 @@ extension MergedProvider {
             "lastAt": lastNetworkResetAt,
         ]
         networkResetLock.unlock()
+        let traffic = currentTrafficBytes()
+        let memoryBytes = Self.residentMemoryBytes()
         let payload: [String: Any] = [
             "running": true,
             "updatedAt": Date().timeIntervalSince1970,
@@ -856,14 +931,33 @@ extension MergedProvider {
             "metrics": dispatcher?.metrics() ?? [:],
             "dns": dispatcher?.dnsMetrics() ?? [:],
             "stream": streamEngine?.metrics() ?? [:],
+            "traffic": [
+                "up": traffic.up,
+                "down": traffic.down,
+            ],
+            "memoryBytes": memoryBytes,
             "networkGeneration": networkGeneration,
             "networkReset": resetInfo,
             "proxyTakeoverApplied": runtimeProxyApplied,
             "providers": ProviderRefresher.shared.metrics(),
             "geoIP": GeoIPRefresher.shared.metrics(),
             "smart": LatencyStore.shared.smartSnapshot(),
+            "mode": lastRouteMode.rawValue,
+            "globalProxy": lastGlobalProxy,
         ]
         SharedStore.writeState(payload)
+    }
+
+    static func residentMemoryBytes() -> UInt64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return 0 }
+        return info.phys_footprint
     }
 
     /// 节点/策略组删除后，规则或组里可能还引用旧名字。RuleEngine 会丢弃

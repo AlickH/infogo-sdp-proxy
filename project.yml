@@ -77,6 +77,7 @@ targets:
       - path: "macapp/LogsPane.swift"
       - path: "macapp/MainPanes.swift"
       - path: "macapp/MainWindow.swift"
+      - path: "macapp/OverviewConnectivityProbe.swift"
       - path: "macapp/MenuBarMenu.swift"
       - path: "macapp/MergedTunnel.swift"
       - path: "macapp/MergedVPN.swift"
@@ -117,6 +118,8 @@ targets:
       # 切勿把它拍平成 appiconset——那会丢掉亮/暗/透明自适应。
       # 注意：它是**资源**不是源文件，必须独立列一条；漏掉它 App 就没有图标。
       - path: assets/AppIcon.icon
+        buildPhase: resources
+      - path: assets/ServiceIcons.xcassets
         buildPhase: resources
     settings:
       base:

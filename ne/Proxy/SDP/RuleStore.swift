@@ -145,7 +145,7 @@ final class RuleStore: @unchecked Sendable {
 
     private func parseCIDR(_ s: String) -> (String, (UInt32, UInt32))? {
         let parts = s.split(separator: "/")
-        guard parts.count == 2, let bits = UInt32(parts[1]) else { return nil }
+        guard parts.count == 2, let bits = UInt32(parts[1]), bits <= 32 else { return nil }
         guard let base = ipv4ToUInt(String(parts[0])) else { return nil }
         let mask: UInt32 = bits == 0 ? 0 : ~UInt32(0) << (32 - bits)
         return (String(parts[0]), (base & mask, mask))

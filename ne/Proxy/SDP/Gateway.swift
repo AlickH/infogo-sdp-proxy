@@ -30,6 +30,10 @@ final class Tunnel: @unchecked Sendable {
         self.conn = conn
     }
 
+    deinit {
+        conn.cancel()
+    }
+
     func send(_ data: Data) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             conn.send(content: data, completion: .contentProcessed { err in
@@ -150,11 +154,16 @@ enum Gateway {
         if !verifyTLS {
             sec_protocol_options_set_verify_block(proto, { _, _, complete in complete(true) }, DispatchQueue.global())
         }
+        guard let nwPort = NWEndpoint.Port(rawValue: gwPort) else {
+            throw GatewayError.connect("网关端口无效: \(gwPort)")
+        }
         let params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
-        let conn = NWConnection(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: gwPort)!, using: params)
+        let conn = NWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: params)
         try await waitReady(conn, timeout: timeout)
 
         let tunnel = Tunnel(conn: conn)
+        var succeeded = false
+        defer { if !succeeded { tunnel.cancel() } }
 
         // 1) SOCKS5 协商
         try await tunnel.send(Data([0x05, 0x01, 0x80]))
@@ -164,6 +173,9 @@ enum Gateway {
         // 2) auth: 0x80 | len(token) | token | len(resid) | resid
         let tokenB = Array(token.utf8)
         let residB = Array(resid.utf8)
+        guard tokenB.count <= 255, residB.count <= 255 else {
+            throw GatewayError.auth("token 或 resid 超出协议长度上限")
+        }
         var auth = Data([0x80, UInt8(tokenB.count)])
         auth.append(contentsOf: tokenB)
         auth.append(UInt8(residB.count))
@@ -186,6 +198,9 @@ enum Gateway {
         let info = infoData.base64EncodedString()
         let infoB = Array(info.utf8)
         let hostB = Array(host.utf8)
+        guard hostB.count <= 255, infoB.count <= 255 else {
+            throw GatewayError.connect("目标主机名或客户端信息超出长度上限")
+        }
 
         var req = Data([0x05, 0x01, 0x00, 0x03, UInt8(hostB.count)])
         req.append(contentsOf: hostB)
@@ -198,7 +213,6 @@ enum Gateway {
 
         let rep = try await tunnel.receiveExactly(4)
         if rep[1] != 0x00 {
-            tunnel.cancel()
             throw GatewayError.rejected(rep.hex)
         }
         switch rep[3] {
@@ -210,9 +224,10 @@ enum Gateway {
         case 0x04:
             _ = try await tunnel.receiveExactly(16)
         default:
-            break
+            throw GatewayError.connect("未知 ATYP: \(rep[3])")
         }
         _ = try await tunnel.receiveExactly(2)
+        succeeded = true
         return tunnel
     }
 
@@ -229,7 +244,10 @@ enum Gateway {
             }
             conn.start(queue: .global())
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                once.run { cont.resume(throwing: GatewayError.connect("超时")) }
+                once.run {
+                    conn.cancel()
+                    cont.resume(throwing: GatewayError.connect("超时"))
+                }
             }
         }
     }

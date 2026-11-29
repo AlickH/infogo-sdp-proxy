@@ -279,7 +279,8 @@ struct SwiftQUICSelfTest {
         if let cacheDirectory {
             secondCache = QUICSessionCache(directory: cacheDirectory)
             guard secondCache.entry(host: host, port: port, alpn: alpn,
-                                    serverName: "localhost") != nil else {
+                                    serverName: "localhost",
+                                    policy: firstConfig.sessionCachePolicyTag) != nil else {
                 throw QUICError.connection("session ticket 没有落盘或读不回来")
             }
             print("PASS session ticket 落盘后可重新加载")

@@ -454,16 +454,20 @@ final class MieruPacketSession: MieruAppSession, @unchecked Sendable {
                 failure = MieruError.message("服务器拒绝会话（status \(header.status)）")
                 break
             }
-            recvBuf[header.seq] = Incoming(protocolType: header.protocolType,
-                                           seq: header.seq, payload: decoded.payload)
-            drainLocked()
+            if header.seq < nextRecv {
+                duplicateSegments += 1
+            } else if header.seq &- nextRecv < UInt32(MieruPacketSession.receiveWindowSize) {
+                recvBuf[header.seq] = Incoming(protocolType: header.protocolType,
+                                               seq: header.seq, payload: decoded.payload)
+                drainLocked()
+            }
             // openSessionResponse 证明 openSessionRequest 已被服务端收到，直接确认。
             sendBuf.removeValue(forKey: 0)
             do { try sendAckLocked() } catch { failure = error }
         case MieruProtocol.dataServerToClient:
             if header.seq < nextRecv {
                 duplicateSegments += 1
-            } else {
+            } else if header.seq &- nextRecv < UInt32(MieruPacketSession.receiveWindowSize) {
                 if recvBuf[header.seq] != nil { duplicateSegments += 1 }
                 recvBuf[header.seq] = Incoming(protocolType: header.protocolType,
                                                seq: header.seq, payload: decoded.payload)

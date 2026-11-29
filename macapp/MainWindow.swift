@@ -100,12 +100,11 @@ struct MainWindowView: View {
             GeometryReader { outer in
                 Group {
                     if selection == .overview {
-                        // 概览页自己撑满，开关居中、卡片贴底
-                        OverviewPane(model: model)
-                            .frame(width: outer.size.width - 48,
-                                   height: outer.size.height - 32)
-                            .padding(.horizontal, 24)
-                            .padding(.vertical, 16)
+                        OverviewPane(
+                            model: model,
+                            onNavigate: { selection = $0 },
+                            onOpenRoute: { nav.push($0) }
+                        )
                     } else if selection == .logs {
                         // 日志页自己管滚动：套在外层 ScrollView 里的话，
                         // 日志框会跟着页面一起滚，筛选栏也会被推走。
@@ -132,7 +131,7 @@ struct MainWindowView: View {
                             .padding(.vertical, 16)
                     } else if selection == .proxies || selection == .rules
                                 || selection == .policy || selection == .settings
-                                || selection == .requests {
+                                || selection == .requests || selection == .diagnostics {
                         // 这四页都是 Form(.grouped)：自己管滚动、背景与
                         // 内边距。套在外层 ScrollView 里会没有固有高度，
                         // 内容区整个空白；再加 24/16 的 padding 也会和
@@ -227,6 +226,15 @@ struct MainWindowView: View {
     /// 每页专属的右上角按钮：直接放进系统工具栏
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .primaryAction) {
+            ToolbarConnectionCapsule(model: model) {
+                nav.push(.list)
+            }
+        }
+        if selection == .overview || selection == .rules || selection == .requests || selection == .logs || selection == .proxies {
+            ToolbarSpacer(.fixed, placement: .primaryAction)
+        }
+
         switch selection {
         case .overview:
             ToolbarItem(placement: .primaryAction) {
@@ -340,7 +348,12 @@ struct MainWindowView: View {
     @ViewBuilder
     private var detail: some View {
         switch selection {
-        case .overview: OverviewPane(model: model)
+        case .overview:
+            OverviewPane(
+                model: model,
+                onNavigate: { selection = $0 },
+                onOpenRoute: { nav.push($0) }
+            )
         case .rules: RulesPane(model: model)
         // 日志页由外层单独渲染（不套 ScrollView），这里不会被走到
         case .logs: EmptyView()
@@ -350,5 +363,153 @@ struct MainWindowView: View {
         case .proxies: ProxiesPane(model: model)
         case .settings: SettingsPane(model: model, nav: nav)
         }
+    }
+}
+
+private struct ToolbarConnectionCapsule: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject private var profileStore = ProfileStore.shared
+    var onOpenProfileList: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button {
+                model.setVPNWanted(!model.vpnOn)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: model.vpnOn
+                        ? "point.topleft.down.to.point.bottomright.curvepath.fill"
+                        : "point.topleft.down.to.point.bottomright.curvepath")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(model.vpnOn ? Color.green : Color.secondary)
+                        .contentTransition(.symbolEffect(.replace))
+                        .symbolEffect(.pulse, isActive: model.vpnOn)
+                        .animation(.default, value: model.vpnOn)
+
+                    if model.vpnOn, let connectedDate = model.vpnConnectedDate {
+                        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                            Text(formattedDuration(from: connectedDate, to: context.date))
+                                .font(.system(size: 12, weight: .medium))
+                                .monospacedDigit()
+                                .contentTransition(.numericText())
+                                .foregroundStyle(.primary)
+                        }
+                    } else {
+                        Text(model.vpnStatus)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.leading, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(model.vpnOn ? "点击断开代理连接" : "点击开启代理连接")
+
+            Rectangle()
+                .fill(Color.primary.opacity(0.16))
+                .frame(width: 1, height: 14)
+
+            Menu {
+                Picker("连接形式", selection: Binding(
+                    get: { model.routingMode },
+                    set: { model.setRoutingMode($0) }
+                )) {
+                    ForEach(RoutingMode.allCases) { mode in
+                        Label(mode.menuTitle, systemImage: mode.symbol)
+                            .labelStyle(.titleAndIcon)
+                            .tag(mode)
+                    }
+                }
+                .pickerStyle(.inline)
+
+                if model.routingMode == .global && !model.globalProxyChoices.isEmpty {
+                    Divider()
+                    Menu {
+                        Picker("全局出口", selection: globalProxyBinding) {
+                            Label("自动（\(model.defaultGlobalProxyTarget ?? "无")）", systemImage: "bolt.horizontal")
+                                .labelStyle(.titleAndIcon)
+                                .tag("")
+                            ForEach(model.globalProxyChoices, id: \.self) { name in
+                                Label(name, systemImage: "server.rack")
+                                    .labelStyle(.titleAndIcon)
+                                    .tag(name)
+                            }
+                        }
+                        .pickerStyle(.inline)
+                    } label: {
+                        Label("全局出口", systemImage: "point.3.connected.trianglepath.dotted")
+                    }
+                }
+
+                Divider()
+                Menu {
+                    Picker("配置文件", selection: Binding(
+                        get: { profileStore.activeID },
+                        set: { newID in
+                            if ProfileStore.shared.switchTo(newID) {
+                                model.applyProfileChange()
+                            }
+                        }
+                    )) {
+                        ForEach(profileStore.entries) { entry in
+                            Label(entry.name, systemImage: "doc.text")
+                                .labelStyle(.titleAndIcon)
+                                .tag(entry.id)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    Divider()
+                    Button {
+                        onOpenProfileList()
+                    } label: {
+                        Label("管理配置…", systemImage: "doc.on.doc")
+                    }
+                } label: {
+                    Label(activeProfileName, systemImage: "folder")
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: model.routingMode.symbol)
+                        .font(.system(size: 11, weight: .semibold))
+                    Text(model.routingMode.title)
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.primary)
+                .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .padding(.trailing, 8)
+            .help("切换连接形式")
+        }
+        .fixedSize()
+    }
+
+    private var activeProfileName: String {
+        profileStore.entries.first { $0.id == profileStore.activeID }?.name ?? "默认配置"
+    }
+
+    private var globalProxyBinding: Binding<String> {
+        let choices = model.globalProxyChoices
+        return Binding(
+            get: {
+                let current = model.globalProxy
+                if current.isEmpty { return "" }
+                return choices.first { $0.caseInsensitiveCompare(current) == .orderedSame } ?? ""
+            },
+            set: { model.setGlobalProxy($0) }
+        )
+    }
+
+    private func formattedDuration(from start: Date, to now: Date) -> String {
+        let total = max(0, Int(now.timeIntervalSince(start)))
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let seconds = total % 60
+        return String(format: "%02d:%02d:%02d", hours, minutes, seconds)
     }
 }

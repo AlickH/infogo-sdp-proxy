@@ -269,7 +269,7 @@ final class TSBridgeRuntime: TailscaleRuntime {
     private static var dataDir: URL {
         let fm = FileManager.default
         if let container = fm.containerURL(
-            forSecurityApplicationGroupIdentifier: "KLU8GF65GP.com.alick.sdp-proxy") {
+            forSecurityApplicationGroupIdentifier: SharedStore.groupID) {
             return container
         }
         // 容器不可用（未签名/未授权）时退回临时目录，避免直接崩溃

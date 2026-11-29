@@ -450,6 +450,10 @@ final class AnyTLSClient: @unchecked Sendable {
         sweepTimer = timer
     }
 
+    deinit {
+        sweepTimer?.cancel()
+    }
+
     func openStream(target: [UInt8], queue: DispatchQueue,
                     completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         if let session = reusableSession() {
@@ -1303,6 +1307,10 @@ private final class AnyTLSUDPTransport: UDPFlowTransport, @unchecked Sendable {
                 self.lock.lock()
                 self.buffer.append(data)
                 while let packet = AnyTLSUOT.decodePacket(&self.buffer) {
+                    if self.replies.count - self.repliesHead >= 1024 {
+                        self.replies[self.repliesHead] = (Data(), "")
+                        self.repliesHead += 1
+                    }
                     self.replies.append((packet.payload, packet.address))
                     self.semaphore.signal()
                 }

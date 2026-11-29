@@ -127,19 +127,11 @@ extension LocalProxyServer {
         return true
     }
 
-    /// 零分配提取 `Name: value` 头（忽略大小写和前后空白）。
+    /// 零分配提取 `Name: value` 头（忽略大小写，按 RFC 9112 §5.1 拒绝冒号前空白）。
     static func asciiHeaderValue(_ line: String, lowerName: String) -> Substring? {
         guard let colon = line.firstIndex(of: ":") else { return nil }
-        var nameStart = line.startIndex
-        var nameEnd = colon
-        while nameStart < nameEnd && (line[nameStart] == " " || line[nameStart] == "\t") {
-            nameStart = line.index(after: nameStart)
-        }
-        while nameEnd > nameStart {
-            let prev = line.index(before: nameEnd)
-            if line[prev] == " " || line[prev] == "\t" { nameEnd = prev } else { break }
-        }
-        let a = line[nameStart..<nameEnd].utf8
+        let nameSlice = line[line.startIndex..<colon]
+        let a = nameSlice.utf8
         let b = lowerName.utf8
         guard a.count == b.count else { return nil }
         var ia = a.startIndex
@@ -174,9 +166,15 @@ extension LocalProxyServer {
         var hasHost = false
         for line in lines.dropFirst() {
             guard !line.isEmpty else { continue }
-            if asciiHasPrefixLower(line, "proxy-connection:")
-                || asciiHasPrefixLower(line, "proxy-authorization:") {
-                continue
+            let trimmedLine = line.drop(while: { $0 == " " || $0 == "\t" })
+            if asciiHasPrefixLower(String(trimmedLine), "proxy-connection")
+                || asciiHasPrefixLower(String(trimmedLine), "proxy-authorization") {
+                if let colon = trimmedLine.firstIndex(of: ":") {
+                    let fieldName = trimmedLine[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                    if fieldName == "proxy-connection" || fieldName == "proxy-authorization" {
+                        continue
+                    }
+                }
             }
             if !hasHost && asciiHasPrefixLower(line, "host:") { hasHost = true }
             out.append(line)
@@ -188,6 +186,7 @@ extension LocalProxyServer {
     /// CONNECT 的 authority-form 必须带端口；这里严格按 RFC 9110 解析，
     /// 不做“缺端口就当 443”的兜底。
     static func parseAuthority(_ text: String) -> (host: String, port: UInt16)? {
+        guard !text.utf8.contains(where: { $0 < 0x21 || $0 == 0x7f }) else { return nil }
         if text.hasPrefix("[") {
             guard let close = text.firstIndex(of: "]") else { return nil }
             let host = String(text[text.index(after: text.startIndex)..<close])

@@ -36,6 +36,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
     private let hopRanges: [ClosedRange<UInt16>]
     private let hopMinSeconds: Double
     private let hopMaxSeconds: Double
+    private let maxDatagramSize: Int
     /// ECH：已解码的 ECHConfigList；nil 表示不开 ECH。
     private let echConfigList: Data?
     /// mTLS 客户端证书；空表示不做客户端认证。
@@ -56,6 +57,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
     private var controlStream: SwiftQUICStream?
     private var authStream: SwiftQUICStream?
     private var authReader = Hysteria2H3.ResponseReader()
+    private var authBytesReceived = 0
     private var started = false
     private var ready = false
     private var failure: Error?
@@ -74,6 +76,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
          downBps: UInt64, upBps: UInt64, obfsType: String, obfsPassword: String,
          geckoMin: Int, geckoMax: Int, portRanges: [ClosedRange<UInt16>],
          hopMinSeconds: Double, hopMaxSeconds: Double,
+         maxDatagramSize: Int = 1200,
          echConfigList: Data?, clientCertificate: QUICClientCertificate) {
         self.server = server
         self.port = port
@@ -89,6 +92,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         self.hopRanges = portRanges
         self.hopMinSeconds = hopMinSeconds
         self.hopMaxSeconds = hopMaxSeconds
+        self.maxDatagramSize = maxDatagramSize
         self.echConfigList = echConfigList
         self.clientCertificate = clientCertificate
         // 首次建连优先从 hopRanges 随机选端口
@@ -160,7 +164,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         }
         config.initialMaxData = 32 * 1024 * 1024
         config.initialMaxStreamData = 16 * 1024 * 1024
-        config.maxDatagramSize = 1400
+        config.maxDatagramSize = maxDatagramSize
         config.idleTimeout = 30
         config.keepAliveInterval = 10
         if upBps > 0 {
@@ -237,40 +241,75 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
 
         let stream = connection.openStream()
         authStream = stream
+        authBytesReceived = 0
         let padding = Hysteria2SwiftClient.randomPadding(minimum: 256, maximum: 2048)
         let block = Hysteria2QPACK.authRequest(auth: auth, ccRx: downBps,
                                                padding: padding)
-        stream.send(Hysteria2H3.headersFrame(block)) { error in
+        let authFrame = Hysteria2H3.headersFrame(block)
+        let authFrameBytes = authFrame.count
+        stream.send(authFrame) { error in
             if let error {
                 self.fail(DialerError.transport("HTTP/3 认证请求发送失败：\(error)"))
             }
         }
         stream.finishSend()
-        readAuthResponse()
+        let authTimeout = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.queue.async {
+                if !self.ready {
+                    if let stats = self.connection?.statistics() {
+                        let hsMs = Int((stats.handshakeDuration * 1000).rounded())
+                        let rttMs = Int((stats.smoothedRTT * 1000).rounded())
+                        let obfsTag = self.obfsType.isEmpty ? "-" : self.obfsType
+                        let closeTag = self.connection?.closeReason.map { "\($0)" } ?? "-"
+                        Hysteria2SwiftLog.log(
+                            "认证超时诊断 \(self.server):\(self.currentPort) sni=\(self.sni) obfs=\(obfsTag) "
+                            + "alpn=\(stats.negotiatedALPN) hs=\(hsMs)ms rtt=\(rttMs)ms "
+                            + "tx=\(stats.packetsSent)pkt/\(stats.bytesSent)B rx=\(stats.packetsReceived)pkt/\(stats.bytesReceived)B "
+                            + "lost=\(stats.packetsLost) pto=\(stats.ptoCount) inFlight=\(stats.bytesInFlight)B "
+                            + "cwnd=\(stats.congestionWindow)B cc=\(stats.congestionControl) "
+                            + "peerMaxData=\(stats.peerMaxData) peerMaxBidi=\(stats.peerMaxStreamsBidi) "
+                            + "authFrame=\(authFrameBytes)B authRx=\(self.authBytesReceived)B close=\(closeTag)"
+                        )
+                    }
+                    self.fail(DialerError.transport("HTTP/3 认证响应超时"))
+                }
+            }
+        }
+        queue.asyncAfter(deadline: .now() + 10, execute: authTimeout)
+        readAuthResponse(timeoutWork: authTimeout)
     }
 
-    private func readAuthResponse() {
-        guard let authStream else { return }
+    private func readAuthResponse(timeoutWork: DispatchWorkItem) {
+        guard let authStream else {
+            timeoutWork.cancel()
+            return
+        }
         authStream.receive(maximumLength: 8192) { data, eof, error in
             if let error {
+                timeoutWork.cancel()
                 self.fail(DialerError.transport("HTTP/3 认证响应失败：\(error)"))
                 return
             }
             if let data {
+                self.authBytesReceived += data.count
                 do {
                     if let fields = try self.authReader.feed(data) {
+                        timeoutWork.cancel()
                         self.finishAuthentication(fields)
                         return
                     }
                 } catch {
+                    timeoutWork.cancel()
                     self.fail(DialerError.transport("HTTP/3 认证响应解析失败：\(error)"))
                     return
                 }
             }
             if eof {
+                timeoutWork.cancel()
                 self.fail(DialerError.transport("HTTP/3 认证响应在完成之前结束"))
             } else {
-                self.readAuthResponse()
+                self.readAuthResponse(timeoutWork: timeoutWork)
             }
         }
     }
@@ -468,7 +507,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
             let address = Hysteria2SwiftClient.address(host, port)
             let addrUTF8 = address.utf8
             let addrCount = addrUTF8.count
-            let addrLenVarintLen = http3VarintLength(UInt64(addrCount))
+            let addrLenVarintLen = QUICVarint.length(UInt64(addrCount))
             let headerSize = 8 + addrLenVarintLen + addrCount
             guard headerSize + 1 <= limit else {
                 completion(DialerError.badConfig("UDP 目标地址过长"))
@@ -497,7 +536,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
                     UInt8(fragments)
                 )
                 withUnsafeBytes(of: &hdr) { message.append(contentsOf: $0) }
-                http3AppendVarint(UInt64(addrCount), to: &message)
+                message.append(contentsOf: QUICVarint.encode(UInt64(addrCount)))
                 message.append(contentsOf: addrUTF8)
                 if chunkLen > 0 {
                     let s = payload.startIndex + start

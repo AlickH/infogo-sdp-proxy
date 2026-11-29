@@ -7,6 +7,7 @@ import Foundation
 /// 解析后交回 `peerTransportParams`。
 struct QUICHandshakeParameters {
     var serverName: String?
+    var verifyHost: String? = nil
     var alpn: [String]
     var insecure: Bool
     var transportParams: Data
@@ -208,6 +209,7 @@ final class QUICBoringSSLHandshakeProvider: QUICHandshakeProvider {
     init(parameters: QUICHandshakeParameters) throws {
         client = try QUICTLSClient(
             serverName: parameters.serverName,
+            verifyHost: parameters.verifyHost,
             alpn: parameters.alpn,
             insecure: parameters.insecure,
             transportParams: parameters.transportParams,

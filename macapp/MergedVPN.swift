@@ -31,6 +31,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     /// 直接来自 `NEVPNStatus`，与系统设置面板一致。
     @Published private(set) var on = false
     @Published private(set) var statusText = "未连接"
+    @Published private(set) var connectedDate: Date?
 
     /// 自动启动偏好：UI 启动时若隧道没连，是否自动拉起。
     private var autoStart: Bool
@@ -43,14 +44,16 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     private static let onDemandKey = "sdp.merged.onDemand"
     @Published private(set) var onDemand: Bool
 
-    /// **接管模式**：标准（子路由）/ 代理接管优先（叠加系统代理）/ 默认（全接管）。
+    /// **接管模式**：TUN（全接管）/ 系统代理优先（TUN + 系统代理）/ 非默认路由。
     ///
-    /// 与 Surge 的「接管模式」三选一同义。前两档的区别只在是否下发系统代理，
-    /// 第三档换成默认路由全接管；具体语义见 `TakeoverMode`。
+    /// 前两档都是默认路由全接管，区别只在是否下发系统代理；第三档不装默认路由。
+    /// 具体语义见 `TakeoverMode`。
     private static let takeoverModeKey = "sdp.merged.takeoverMode"
     /// 旧布尔键，仅用于迁移。
     private static let legacyProxyTakeoverKey = "sdp.merged.proxyTakeover"
     @Published private(set) var takeoverMode: TakeoverMode
+    @Published private(set) var routingMode: RoutingMode
+    @Published private(set) var globalProxy: String
 
     private var manager: NETunnelProviderManager?
     /// 所有 saveToPreferences 串行执行：两次并发保存会让后一次基于
@@ -82,10 +85,10 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     /// 新会话、无 SDPNE 进程），状态可以停在 Connecting 数分钟。本进程原先
     /// 什么都不做，用户看到的就是永久「正在连接…」。
     ///
-    /// 恢复手段只有「stop 后重新 start」，但必须有界：首次请求后 6 秒仍未
+    /// 恢复手段只有「stop 后重新 start」，但必须有界：首次请求后 40 秒仍未
     /// connected 才判定卡死；最多重试 2 次（日志写明第几次）；用户主动关闭
     /// （autoStart=false）绝不拉起；正常连接路径不产生任何额外延迟或重试。
-    private static let connectWatchdog: TimeInterval = 6
+    private static let connectWatchdog: TimeInterval = 40
     private static let stopWaitLimit: TimeInterval = 5
     private let maxStartAttempts = 3   // 首次 + 最多 2 次重试
     /// 每次布防/撤销都自增；异步回调只在代数匹配时生效，避免过期看门狗动手。
@@ -106,15 +109,16 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         onDemand = UserDefaults.standard.object(forKey: Self.onDemandKey) == nil
             ? false
             : UserDefaults.standard.bool(forKey: Self.onDemandKey)
-        // 默认 standard（非默认路由）：这是历史行为，也是兼容性最好的档位。
-        // 全接管会改变所有 App 的路由，不能作为出厂默认。
+        // 默认 full（TUN 模式）。
         if let raw = UserDefaults.standard.string(forKey: Self.takeoverModeKey) {
             takeoverMode = TakeoverMode.parse(raw)
         } else {
-            // 迁移旧布尔：true 曾表示「代理接管优先」。
+            // 迁移旧布尔：true 曾表示「系统代理优先」。
             takeoverMode = UserDefaults.standard.bool(forKey: Self.legacyProxyTakeoverKey)
-                ? .proxyFirst : .standard
+                ? .proxyFirst : .full
         }
+        routingMode = MergedTunnel.shared.routingMode
+        globalProxy = MergedTunnel.shared.globalProxy
         super.init()
         note("init：autoStart=\(autoStart)，状态待 NE 回调")
     }
@@ -388,6 +392,12 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         if on != connected {
             on = connected
             note("状态 → on=\(connected) (\(text)) NEVPNStatus=\(status.rawValue)")
+        }
+        if status == .connected {
+            let date = manager?.connection.connectedDate ?? connectedDate ?? Date()
+            if connectedDate != date { connectedDate = date }
+        } else if connectedDate != nil {
+            connectedDate = nil
         }
         // 重试耗尽后状态会回到 disconnected：给用户明确文案而不是只说「未连接」。
         if let failureText, status != .connecting {
@@ -720,7 +730,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    /// 打开/关闭「代理接管优先」。
+    /// 切换接管模式（TUN / 系统代理优先 / 非默认路由）。
     ///
     /// 只写期望配置到 ne-config.json；由 provider 在运行时
     /// `setTunnelNetworkSettings` 里应用/撤销，不再重建会话。
@@ -753,6 +763,21 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             restartAfterProxyRemoval(mgr, token: token, attempt: 0)
         }
         completion?(nil)
+    }
+
+    func setRoutingMode(_ mode: RoutingMode) {
+        guard mode != routingMode else { return }
+        routingMode = mode
+        MergedTunnel.shared.setRoutingMode(mode)
+        note("出站模式 → \(mode.title)（\(mode.rawValue)）")
+    }
+
+    func setGlobalProxy(_ target: String) {
+        let trimmed = target.trimmingCharacters(in: .whitespaces)
+        guard trimmed != globalProxy else { return }
+        globalProxy = trimmed
+        MergedTunnel.shared.setGlobalProxy(trimmed)
+        note("全局出口 → \(trimmed.isEmpty ? "自动" : trimmed)")
     }
 
     /// 把 OnDemand 规则写进 manager（不 save，调用方决定何时保存）。

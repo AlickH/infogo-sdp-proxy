@@ -675,6 +675,15 @@ final class RuleEngine {
         self.resolvePolicy = resolvePolicy
         self.resolvePolicyWithContext = resolvePolicyWithContext
         self.dynamicPolicies = dynamicPolicies
+        var cidrs: [String] = []
+        var seenCIDRs = Set<String>()
+        for rule in main.rules {
+            guard case .ipCIDR(let prefix) = rule.match,
+                  case .tunnel = rule.outbound else { continue }
+            let cidr = "\(IPPrefix.string(prefix.address))/\(prefix.prefixLength)"
+            if seenCIDRs.insert(cidr).inserted { cidrs.append(cidr) }
+        }
+        self.tunnelIPv4RuleCIDRs = cidrs
     }
 
     /// 主规则列表的 FINAL 规则（可能为 nil，表示用户没配）。
@@ -829,6 +838,14 @@ final class RuleEngine {
 
     var hasFinal: Bool { finalRule != nil }
 
+    /// 用户规则里显式指向 L3 隧道引擎（WG / Tailscale / OpenVPN 等）的 IPv4 CIDR 列表。
+    /// 在 standard 接管模式下，这些网段必须并入 utun 的 includedRoutes，
+    /// 否则内核不会把发往这些网段的包送进隧道，规则永远没有机会命中。
+    ///
+    /// 建立规则表时算一次：主规则列表是十万级（规则集展开后），而
+    /// `buildSettings` 与网络指纹每次都要读它，不能每次重扫。
+    private(set) var tunnelIPv4RuleCIDRs: [String] = []
+
     /// 规则表的稳定指纹：用于判断重建结果是否与当前生效的一致。
     /// 只取「规则内容 → 出站」的映射，命中计数不参与。
     func signature() -> String {
@@ -944,11 +961,12 @@ final class RuleEngine {
                 continue
             }
 
-            // 规则集：把外部列表展开成普通规则，策略取引用处写的那一个
-            if r.kind == .ruleSet {
+            // 规则集：把外部列表展开成普通规则，策略取引用处写的那一个（支持 RULE-SET 与 Surge DOMAIN-SET）
+            if r.kind == .ruleSet || r.kind == .domainSet {
                 let p = providers[r.value]
+                let defaultBehavior = (r.kind == .domainSet) ? "domain" : "classical"
                 let entries = RuleSetLoader.cached(source: p?.url ?? r.value,
-                                                   behavior: p?.behavior ?? "classical")
+                                                   behavior: p?.behavior ?? defaultBehavior)
                 if entries.isEmpty {
                     Diag.log("rule", "规则集「\(r.value)」为空或加载失败: \(line)")
                     continue
@@ -1174,7 +1192,7 @@ final class RuleEngine {
             // 拿到的是裸 IP 包，HTTPS 是密文，这里明确跳过而不是当成别的类型。
             // 判定在 LocalProxyServer 里，用同一份 ProfileRule 解析。
             return nil
-        case .ruleSet:
+        case .ruleSet, .domainSet:
             return nil
         }
     }

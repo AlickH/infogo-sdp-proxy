@@ -155,6 +155,22 @@ struct ExternalHTTPRequest: Sendable {
             body: body
         )
     }
+
+    /// 解析 `Content-Length` 头：缺失返回 0；非法（非数字、负数或超过上限）返回 nil。
+    static func parseContentLength(fromHeaderText headStr: String,
+                                   maxBodyBytes: Int = 1_048_576) -> Int? {
+        for line in headStr.components(separatedBy: "\r\n") {
+            if line.lowercased().hasPrefix("content-length:"),
+               let colon = line.firstIndex(of: ":") {
+                let raw = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                guard let val = Int(raw), val >= 0, val <= maxBodyBytes else {
+                    return nil
+                }
+                return val
+            }
+        }
+        return 0
+    }
 }
 
 struct ExternalHTTPResponse: Sendable {
@@ -575,14 +591,13 @@ final class ExternalController: @unchecked Sendable {
             }
             let sep = Data([0x0D, 0x0A, 0x0D, 0x0A])
             if let range = acc.range(of: sep) {
-                // 检查 Content-Length 是否已收齐
+                // 检查 Content-Length 是否合法且已收齐
                 let headStr = String(data: acc[..<range.lowerBound], encoding: .utf8) ?? ""
-                var expectedBody = 0
-                for line in headStr.components(separatedBy: "\r\n") {
-                    if line.lowercased().hasPrefix("content-length:"),
-                       let colon = line.firstIndex(of: ":") {
-                        expectedBody = Int(line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)) ?? 0
-                    }
+                guard let expectedBody = ExternalHTTPRequest.parseContentLength(fromHeaderText: headStr),
+                      range.upperBound + expectedBody <= 1_048_576 else {
+                    let bad = ExternalHTTPResponse.json(400, ["message": "Invalid Content-Length"]).serialize()
+                    conn.send(content: bad, completion: .contentProcessed { _ in conn.cancel() })
+                    return
                 }
                 let gotBody = acc.count - range.upperBound
                 if gotBody >= expectedBody {

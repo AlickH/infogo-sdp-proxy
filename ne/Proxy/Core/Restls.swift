@@ -660,7 +660,8 @@ enum RestlsLog {
 /// 握手完成后这条流上是 Restls 记录层（不再是 TLS）。
 final class RestlsStream: ProxyStream, @unchecked Sendable {
     private let tls: RealityTLSStream
-    private let workQueue: DispatchQueue
+    private let workQueue = DispatchQueue(label: "com.alick.sdp.restls.work")
+    private let callbackQueue: DispatchQueue
     private let lock = NSLock()
 
     // 以下状态只在 workQueue 上访问。
@@ -698,7 +699,7 @@ final class RestlsStream: ProxyStream, @unchecked Sendable {
     init(host: String, port: UInt16, sni: String, options: RestlsClientOptions,
          alpn: [String], skipVerify: Bool, queue: DispatchQueue,
          completion: @escaping @Sendable (Result<RestlsStream, Error>) -> Void) {
-        self.workQueue = queue
+        self.callbackQueue = queue
         self.options = options
         // 握手阶段的三个 hook 都运行在 RealityTLS 的内部串行队列上；
         // client Finished 原文用带锁的盒子传递（只写一次、ready 时读取）。

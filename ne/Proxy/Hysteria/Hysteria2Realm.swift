@@ -915,11 +915,15 @@ final class RealmControlClient: @unchecked Sendable {
                 return .failure(DialerError.transport("realm 控制响应 chunked 编码无效"))
             }
             body = decoded
-        } else if let rawLength = headers["content-length"], let length = Int(rawLength) {
+        } else if let rawLength = headers["content-length"],
+                  let length = Int(rawLength.trimmingCharacters(in: .whitespaces)),
+                  length >= 0, length <= 1_048_576 {
             guard body.count >= length else {
                 return .failure(DialerError.transport("realm 控制响应正文不完整"))
             }
             body = body.prefix(length)
+        } else if headers["content-length"] != nil {
+            return .failure(DialerError.transport("realm 控制响应 Content-Length 非法"))
         }
         return .success(RealmHTTPResponse(status: status, headers: headers, body: body))
     }
@@ -931,12 +935,13 @@ final class RealmControlClient: @unchecked Sendable {
             guard let lineEnd = data[offset...].range(of: Data([0x0d, 0x0a])) else { return nil }
             let line = String(data: data[offset..<lineEnd.lowerBound], encoding: .utf8) ?? ""
             let sizeText = line.split(separator: ";").first.map(String.init) ?? line
-            guard let size = Int(sizeText.trimmingCharacters(in: .whitespaces), radix: 16) else {
+            guard let size = Int(sizeText.trimmingCharacters(in: .whitespaces), radix: 16),
+                  size >= 0 else {
                 return nil
             }
             offset = lineEnd.upperBound
             if size == 0 { return output }
-            guard offset + size <= data.endIndex else { return nil }
+            guard size <= data.endIndex - offset else { return nil }
             output.append(data[offset..<(offset + size)])
             offset += size
             guard offset + 2 <= data.endIndex else { return nil }

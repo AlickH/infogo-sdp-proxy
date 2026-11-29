@@ -1396,11 +1396,13 @@ final class DnsProxy: @unchecked Sendable {
         // 查询都把整组冷却中的上游全部重试。
         var targets = cooled
         if targets.isEmpty {
+            cooldownLock.lock()
             let probe = all.min {
                 let a = upstreamCooldown[$0]?.until ?? .distantPast
                 let b = upstreamCooldown[$1]?.until ?? .distantPast
                 return a < b
             }
+            cooldownLock.unlock()
             if let probe {
                 targets = [probe]
                 Diag.log("dns", "全部上游冷却中，半开探测 \(probe)（域名 \(domain)）")
@@ -1463,11 +1465,16 @@ final class DnsProxy: @unchecked Sendable {
             guard let r = buffer.range(of: sep) else { return nil }
             let head = String(data: buffer[..<r.lowerBound], encoding: .utf8) ?? ""
             guard head.hasPrefix("HTTP/1.1 200") || head.hasPrefix("HTTP/1.0 200") else { return nil }
-            var body = Data(buffer[r.upperBound...])
+            let body = Data(buffer[r.upperBound...])
             var len: Int?
             for line in head.components(separatedBy: "\r\n") {
                 if line.lowercased().hasPrefix("content-length:") {
-                    len = Int(line.split(separator: ":")[1].trimmingCharacters(in: .whitespaces))
+                    let parts = line.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+                    if parts.count == 2,
+                       let parsed = Int(parts[1].trimmingCharacters(in: .whitespaces)),
+                       parsed >= 0, parsed <= 131_072 {
+                        len = parsed
+                    }
                 }
             }
             if let n = len, body.count >= n { return Data(body.prefix(n)) }
@@ -1477,6 +1484,8 @@ final class DnsProxy: @unchecked Sendable {
 
     private static func askDoH(server: String, query: Data, timeout: Int) -> Data? {
         guard let url = URL(string: server), let host = url.host, !host.isEmpty,
+              let rawPort = UInt16(exactly: url.port ?? 443),
+              let port = NWEndpoint.Port(rawValue: rawPort),
               let iface = PhysicalPath.shared.interface else { return nil }
         let path = url.path.isEmpty ? "/dns-query" : url.path
         let tls = NWProtocolTLS.Options()
@@ -1484,7 +1493,6 @@ final class DnsProxy: @unchecked Sendable {
         let tcp = NWProtocolTCP.Options(); tcp.noDelay = true
         let params = NWParameters(tls: tls, tcp: tcp)
         params.requiredInterface = iface
-        let port = NWEndpoint.Port(rawValue: UInt16(url.port ?? 443)) ?? 443
         let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
         let state = DoHState()
         conn.stateUpdateHandler = { st in
@@ -1502,7 +1510,13 @@ final class DnsProxy: @unchecked Sendable {
                     func readOnce() {
                         conn.receive(minimumIncompleteLength: 1, maximumLength: 65535) {
                             d, _, complete, _ in
-                            if let d { state.lock.lock(); state.buffer.append(d); state.lock.unlock() }
+                            if let d {
+                                state.lock.lock()
+                                let overflow = state.buffer.count + d.count > 131_072
+                                if !overflow { state.buffer.append(d) }
+                                state.lock.unlock()
+                                if overflow { state.finish(nil); conn.cancel(); return }
+                            }
                             if let body = state.parseHTTP() { state.finish(body); conn.cancel(); return }
                             if complete { state.finish(nil); conn.cancel(); return }
                             readOnce()
@@ -1519,7 +1533,10 @@ final class DnsProxy: @unchecked Sendable {
         conn.start(queue: .global(qos: .utility))
         _ = state.sem.wait(timeout: .now() + TimeInterval(timeout + 1))
         conn.cancel()
-        guard let r = state.result, validResponse(r, query: query) else { return nil }
+        state.lock.lock()
+        let result = state.result
+        state.lock.unlock()
+        guard let r = result, validResponse(r, query: query) else { return nil }
         return r
     }
 
@@ -1646,7 +1663,10 @@ final class DnsProxy: @unchecked Sendable {
         conn.start(queue: .global(qos: .utility))
         _ = state.sem.wait(timeout: .now() + TimeInterval(timeout))
         conn.cancel()
-        guard let response = state.result else { return nil }
+        state.lock.lock()
+        let result = state.result
+        state.lock.unlock()
+        guard let response = result, validResponse(response, query: query) else { return nil }
         let answers = DnsMessage.parseAnswers(response)
         return answers.first(where: { IPv4Address($0.ip) != nil })?.ip
     }
@@ -1708,7 +1728,10 @@ final class DnsProxy: @unchecked Sendable {
         conn.start(queue: .global(qos: .utility))
         _ = state.sem.wait(timeout: .now() + TimeInterval(timeout))
         conn.cancel()
-        return state.result
+        state.lock.lock()
+        let result = state.result
+        state.lock.unlock()
+        return result
     }
 
     private final class DoQStreamState: @unchecked Sendable {
@@ -2326,14 +2349,19 @@ final class DoHConnectionPool: @unchecked Sendable {
             for line in head.components(separatedBy: "\r\n") {
                 let low = line.lowercased()
                 if low.hasPrefix("content-length:") {
-                    contentLength = Int(line.split(separator: ":", maxSplits: 1)[1].trimmingCharacters(in: .whitespaces))
+                    let parts = line.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+                    if parts.count == 2,
+                       let parsed = Int(parts[1].trimmingCharacters(in: .whitespaces)),
+                       parsed >= 0, parsed <= 131_072 {
+                        contentLength = parsed
+                    }
                 } else if low.hasPrefix("connection:") && low.contains("close") {
                     connectionClose = true
                 } else if low.hasPrefix("connection:") && low.contains("keep-alive") {
                     connectionClose = false
                 }
             }
-            guard let n = contentLength, buffer.count - r.upperBound >= n else { return nil }
+            guard let n = contentLength, n >= 0, buffer.count - r.upperBound >= n else { return nil }
             let body = Data(buffer[r.upperBound..<(r.upperBound + n)])
             return (body, !connectionClose)
         }

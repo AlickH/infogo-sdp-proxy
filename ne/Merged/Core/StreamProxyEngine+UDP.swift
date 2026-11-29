@@ -60,6 +60,7 @@ extension StreamProxyEngine {
 
         udpLock.lock()
         if let existing = udpFlows[key] {
+            udpBytesUp &+= UInt64(udp.payload.count)
             udpLock.unlock()
             _ = existing.send(udp.payload, dstIP: udp.destination, dstPort: udp.destinationPort,
                               targetHost: targetHost, realIP: realIP,
@@ -171,7 +172,13 @@ extension StreamProxyEngine {
             idleTimeout: flowIdleTimeout,
             groupName: groupName,
             resolveDomainToFakeIP: fakeAllocator,
-            outbound: { [weak self] reply in self?.outbound?(reply) }
+            outbound: { [weak self] reply in
+                guard let self else { return }
+                self.udpLock.lock()
+                self.udpBytesDown &+= UInt64(reply.count)
+                self.udpLock.unlock()
+                self.outbound?(reply)
+            }
         ) else {
             transport.close()
             failSetup()
@@ -213,6 +220,9 @@ extension StreamProxyEngine {
             let itemHost = udpTargetHost(policy: policy, domain: item.domain,
                                          realIP: item.realIP, destination: itemDest)
             let itemTimeout = udpTimeouts.timeout(forPort: item.udp.destinationPort)
+            udpLock.lock()
+            udpBytesUp &+= UInt64(item.udp.payload.count)
+            udpLock.unlock()
             if let error = created.send(item.udp.payload,
                                         dstIP: item.udp.destination,
                                         dstPort: item.udp.destinationPort,

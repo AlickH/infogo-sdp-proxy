@@ -60,13 +60,31 @@ enum RuleSetLoader {
     nonisolated(unsafe) private static var parseCache: [String: (mtime: Date, rules: [String])] = [:]
     private static let cacheLock = NSLock()
 
+    private static let builtinLANRules: [String] = [
+        "IP-CIDR,192.168.0.0/16",
+        "IP-CIDR,10.0.0.0/8",
+        "IP-CIDR,172.16.0.0/12",
+        "IP-CIDR,127.0.0.0/8",
+        "IP-CIDR,100.64.0.0/10",
+        "IP-CIDR,169.254.0.0/16",
+        "IP-CIDR,224.0.0.0/4",
+        "IP-CIDR6,fe80::/10",
+        "IP-CIDR6,fc00::/7",
+        "DOMAIN-SUFFIX,local",
+        "DOMAIN,localhost",
+    ]
+
     static func cached(source: String, behavior: String = "classical") -> [String] {
+        if source.trimmingCharacters(in: .whitespaces).uppercased() == "LAN" {
+            return builtinLANRules
+        }
         guard let file = cacheFile(for: source) else { return [] }
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
               let mtime = attrs[.modificationDate] as? Date else { return [] }
 
+        let cacheKey = "\(behavior.lowercased())|\(source)"
         cacheLock.lock()
-        if let hit = parseCache[source], hit.mtime == mtime {
+        if let hit = parseCache[cacheKey], hit.mtime == mtime {
             cacheLock.unlock()
             return hit.rules
         }
@@ -76,13 +94,16 @@ enum RuleSetLoader {
         let rules = parse(text, behavior: behavior)
 
         cacheLock.lock()
-        parseCache[source] = (mtime, rules)
+        parseCache[cacheKey] = (mtime, rules)
         cacheLock.unlock()
         return rules
     }
 
     /// 缓存是否过期
     static func isStale(source: String) -> Bool {
+        if source.trimmingCharacters(in: .whitespaces).uppercased() == "LAN" {
+            return false
+        }
         guard let file = cacheFile(for: source),
               let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
               let modified = attrs[.modificationDate] as? Date else {
@@ -92,6 +113,9 @@ enum RuleSetLoader {
     }
 
     static func load(source: String, behavior: String = "classical") -> [String] {
+        if source.trimmingCharacters(in: .whitespaces).uppercased() == "LAN" {
+            return builtinLANRules
+        }
         if let file = cacheFile(for: source),
            let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
            let modified = attrs[.modificationDate] as? Date {
@@ -189,6 +213,7 @@ enum RuleSetLoader {
             if mode == "domain" {
                 var v = line
                 if v.hasPrefix("+.") { v = String(v.dropFirst(2)) }
+                else if v.hasPrefix(".") { v = String(v.dropFirst()) }
                 if v.isEmpty { continue }
                 out.append("DOMAIN-SUFFIX,\(v)")
                 continue
@@ -199,11 +224,20 @@ enum RuleSetLoader {
                 continue
             }
 
+            // 逻辑规则（AND/OR/NOT）内部含逗号，整体透传（规则集内不含策略段）。
+            let upperLine = line.uppercased()
+            if upperLine.hasPrefix("AND,") || upperLine.hasPrefix("OR,") || upperLine.hasPrefix("NOT,") {
+                out.append(line)
+                continue
+            }
+
             let parts = line.split(separator: ",", omittingEmptySubsequences: false)
             guard parts.count >= 2 else { continue }
             let type = parts[0].trimmingCharacters(in: .whitespaces).uppercased()
-            guard ["DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD",
-                   "IP-CIDR", "IP-CIDR6", "PORT", "DST-PORT"].contains(type) else {
+            guard ["DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-WILDCARD",
+                   "IP-CIDR", "IP-CIDR6", "IP-SUFFIX", "SRC-IP-CIDR", "SRC-IP-CIDR6",
+                   "PORT", "DST-PORT", "DEST-PORT", "IN-PORT", "IN-TYPE",
+                   "GEOIP", "GEOSITE", "IP-ASN", "NETWORK", "PROTOCOL"].contains(type) else {
                 continue
             }
             let value = parts[1].trimmingCharacters(in: .whitespaces)
@@ -211,5 +245,44 @@ enum RuleSetLoader {
             out.append("\(type),\(value)")
         }
         return out
+    }
+}
+
+extension Profile {
+    /// 收集配置中全部需要下载/刷新的外部规则集来源：包括 Clash `rule-providers`
+    /// 以及 Surge 风格直接写在 `rules` / `sub-rules` 里的 `RULE-SET` / `DOMAIN-SET` URL。
+    func allRuleSetSources(extraRules: [String] = []) -> [(source: String, behavior: String)] {
+        var result: [(source: String, behavior: String)] = []
+        var seen = Set<String>()
+        for (_, p) in ruleProviders.sorted(by: { $0.key < $1.key }) {
+            let key = "\(p.behavior.lowercased())|\(p.url)"
+            if seen.insert(key).inserted {
+                result.append((p.url, p.behavior))
+            }
+        }
+        var allLines = extraRules + rules
+        for name in subRules.keys.sorted() {
+            allLines.append(contentsOf: subRules[name] ?? [])
+        }
+        for line in allLines {
+            guard let r = ProfileRule.parse(line), r.kind == .ruleSet || r.kind == .domainSet else {
+                continue
+            }
+            let val = r.value.trimmingCharacters(in: .whitespaces)
+            guard !val.isEmpty, val.uppercased() != "LAN" else { continue }
+            if let p = ruleProviders[val] {
+                let key = "\(p.behavior.lowercased())|\(p.url)"
+                if seen.insert(key).inserted {
+                    result.append((p.url, p.behavior))
+                }
+            } else if val.hasPrefix("http://") || val.hasPrefix("https://") || val.hasPrefix("/") {
+                let behavior = (r.kind == .domainSet) ? "domain" : "classical"
+                let key = "\(behavior)|\(val)"
+                if seen.insert(key).inserted {
+                    result.append((val, behavior))
+                }
+            }
+        }
+        return result
     }
 }

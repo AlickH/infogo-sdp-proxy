@@ -315,8 +315,8 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 这种「看起来正常但数据是旧的」比直接断开更难察觉。
     func refreshProviders() {
         let providers = profile.proxyProviders
-        let ruleSets = profile.ruleProviders
-        guard !providers.isEmpty || !ruleSets.isEmpty else { return }
+        let ruleSetSources = profile.allRuleSetSources(extraRules: localRules)
+        guard !providers.isEmpty || !ruleSetSources.isEmpty else { return }
 
         DispatchQueue.global(qos: .utility).async {
             var refreshedProviders = 0
@@ -329,9 +329,8 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             }
 
             var refreshedSets = 0
-            for (_, p) in ruleSets.sorted(by: { $0.key < $1.key })
-            where RuleSetLoader.isStale(source: p.url) {
-                _ = RuleSetLoader.load(source: p.url, behavior: p.behavior)
+            for item in ruleSetSources where RuleSetLoader.isStale(source: item.source) {
+                _ = RuleSetLoader.load(source: item.source, behavior: item.behavior)
                 refreshedSets += 1
             }
 
@@ -779,7 +778,10 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         // 机场订阅普遍按 UA 区分返回内容，非 Clash UA 可能拿到网页或空
         req.setValue("clash.meta", forHTTPHeaderField: "User-Agent")
 
-        URLSession.shared.dataTask(with: req) { data, _, error in
+        URLSession.shared.dataTask(with: req) { data, response, error in
+            if let info = ProxyProviderLoader.extractUserinfo(from: response) {
+                ProxyProviderLoader.saveUserinfo(info, for: e.url)
+            }
             guard error == nil, let data,
                   let raw = String(data: data, encoding: .utf8),
                   !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {

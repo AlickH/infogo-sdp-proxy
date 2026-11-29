@@ -2097,7 +2097,9 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
         loop: while !closed && failure == nil && !eof {
             if let length = pendingChunkLength {
                 guard let sealed = takeRawSlice(length) else {
-                    if rawRxEOF { eof = true }
+                    if rawRxEOF {
+                        fail(DialerError.transport("vmess 数据块被截断"))
+                    }
                     break loop
                 }
                 pendingChunkLength = nil
@@ -2119,7 +2121,13 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
                 }
             } else {
                 guard let lengthBytes = takeRawSlice(2) else {
-                    if rawRxEOF { eof = true }
+                    if rawRxEOF {
+                        if rawRxAvailable > 0 {
+                            fail(DialerError.transport("vmess 长度头被截断"))
+                        } else {
+                            eof = true
+                        }
+                    }
                     break loop
                 }
                 let length = Int(lengthBytes[lengthBytes.startIndex]) << 8
