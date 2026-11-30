@@ -1268,6 +1268,19 @@ private struct OverviewAvailabilityCard: View {
                 }
             }
         } content: {
+            AvailabilityContent()
+        }
+        .sheet(isPresented: $showingAvailabilityDetail) {
+            OverviewAvailabilityDetailSheet(probes: probes)
+        }
+    }
+
+}
+
+private struct AvailabilityContent: View {
+    private let probes = OverviewProbeStore.shared
+
+    var body: some View {
             if probes.selectedAvailabilityItems.isEmpty {
                 Text("未选择可用性目标")
                     .font(.caption)
@@ -1319,13 +1332,10 @@ private struct OverviewAvailabilityCard: View {
                     }
                 }
             }
-        }
-        .sheet(isPresented: $showingAvailabilityDetail) {
-            OverviewAvailabilityDetailSheet(probes: probes)
-        }
+        
     }
-
 }
+
 
 // MARK: - 6. 代理流量 (Proxy Traffic)
 
