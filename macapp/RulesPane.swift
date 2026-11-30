@@ -227,10 +227,16 @@ struct RulesPane: View {
                   selection: $ruleSelection,
                   columnCustomization: $ruleColumns) {
                 TableColumn("规则") { row in
-                    Text(row.value)
-                        .font(.system(size: 12, weight: .medium, design: .monospaced))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    HStack(spacing: 6) {
+                        Image(systemName: row.category.symbol)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(row.category.tint)
+                            .frame(width: 13)
+                        Text(row.value)
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
                 }
                 .width(min: 150, ideal: 230).customizationID(RulesColumn.value.rawValue)
 
@@ -314,6 +320,7 @@ struct RulesPane: View {
             value: parsed.map { displayValue(for: $0) } ?? line,
             type: parsed?.kind.rawValue ?? "?",
             policy: parsed?.policy ?? "-",
+            category: RuleTypeCategory(parsed?.kind.rawValue ?? "?"),
             isLocal: isLocal,
             isMatch: parsed?.kind == .match,
             setCount: parsed.flatMap { providerCount(for: $0) }
@@ -562,6 +569,63 @@ struct RulesPane: View {
 
 // MARK: - 行模型
 
+/// 规则类型的归类：同一类匹配方式共用一个图标和配色，扫一眼就能分出域名、
+/// IP、规则集、端口协议等。类型列仍然写全名，图标只是快捷标识。
+enum RuleTypeCategory {
+    case domain, ip, geo, ruleSet, logic, transport, userAgent, match, other
+
+    init(_ type: String) {
+        switch type.uppercased() {
+        case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-WILDCARD":
+            self = .domain
+        case "IP-CIDR", "IP-CIDR6", "IP-SUFFIX", "SRC-IP-CIDR", "SRC-IP-CIDR6", "IP-ASN":
+            self = .ip
+        case "GEOIP", "GEOSITE":
+            self = .geo
+        case "RULE-SET", "RULESET", "DOMAIN-SET":
+            self = .ruleSet
+        case "AND", "OR", "NOT":
+            self = .logic
+        case "PORT", "DST-PORT", "DEST-PORT", "IN-PORT", "NETWORK", "PROTOCOL", "IN-TYPE":
+            self = .transport
+        case "USER-AGENT":
+            self = .userAgent
+        case "MATCH", "FINAL":
+            self = .match
+        default:
+            self = .other
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .domain: return "globe"
+        case .ip: return "network"
+        case .geo: return "map"
+        case .ruleSet: return "square.stack.3d.up"
+        case .logic: return "arrow.triangle.branch"
+        case .transport: return "cable.connector"
+        case .userAgent: return "person.text.rectangle"
+        case .match: return "flag.checkered"
+        case .other: return "questionmark.circle"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .domain: return GlassCardTintPalette.green
+        case .ip: return GlassCardTintPalette.purple
+        case .geo: return GlassCardTintPalette.orange
+        case .ruleSet: return GlassCardTintPalette.blue
+        case .logic: return GlassCardTintPalette.teal
+        case .transport: return GlassCardTintPalette.indigo
+        case .userAgent: return GlassCardTintPalette.networkActivityPink
+        case .match: return GlassCardTintPalette.red
+        case .other: return GlassCardTintPalette.gray
+        }
+    }
+}
+
 /// 一条分流规则在表格里的样子。
 ///
 /// `id` 同时是它在合并规则表里的位置：规则按顺序匹配，位置就是优先级，
@@ -573,6 +637,7 @@ struct RuleRow: Identifiable {
     let value: String
     let type: String
     let policy: String
+    let category: RuleTypeCategory
     let isLocal: Bool
     let isMatch: Bool
     /// RULE-SET / DOMAIN-SET 展开出的条数；其它规则为 nil
