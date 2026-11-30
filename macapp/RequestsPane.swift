@@ -507,24 +507,29 @@ final class FaviconStore: ObservableObject {
 
 /// 目标前面的站点图标。
 ///
-/// 尺寸与圆角和侧边栏的 `IconTile` 对齐（20×20、圆角 6、continuous）：
-/// favicon 本身按这个圆角矩形裁切（像系统 app 图标），而不是留一圈边框把
-/// 原图裱在中间；没有图标时用同一块底 + globe 占位。
+/// 底和侧边栏的 `IconTile` 是同一套画法（20×20、圆角 6、continuous）：
+/// 上下渐变底 + 顶部高光 + 0.5pt 边缘亮边 + 一点投影；亮暗色各自一套底色，
+/// 透明 favicon 不会在暗色下变成一块灰板。favicon 自己按这个圆角矩形裁切。
 private struct HostIcon: View {
     @ObservedObject private var store = FaviconStore.shared
     let host: String
 
-    private static let side: CGFloat = 20
+    @Environment(\.colorScheme) private var colorScheme
+
+    private static let size: CGFloat = 20
     private static let cornerRadius: CGFloat = 6
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
         return shape
-            .fill(LinearGradient(
-                colors: [Color.primary.opacity(0.12), Color.primary.opacity(0.05)],
-                startPoint: .top,
-                endPoint: .bottom
-            ))
+            .fill(LinearGradient(colors: base, startPoint: .top, endPoint: .bottom))
+            .overlay {
+                shape.fill(LinearGradient(
+                    colors: [.white.opacity(glossOpacity), .clear],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ))
+            }
             .overlay {
                 if let image = store.icon(for: host) {
                     Image(nsImage: image)
@@ -534,12 +539,39 @@ private struct HostIcon: View {
                 } else {
                     Image(systemName: "globe")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(glyph)
                 }
             }
-            .frame(width: Self.side, height: Self.side)
+            .frame(width: Self.size, height: Self.size)
             .clipShape(shape)
+            .overlay {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [.white.opacity(rimTop), .white.opacity(rimBottom)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.5
+                )
+            }
+            .shadow(color: .black.opacity(usesDarkStyle ? 0.30 : 0.12), radius: 1, y: 0.6)
             .onAppear { store.request(host) }
+    }
+
+    private var usesDarkStyle: Bool { colorScheme == .dark }
+
+    /// 中性底色：亮色是近白渐变，暗色按系统暗色图标用中性近黑渐变。
+    private var base: [Color] {
+        usesDarkStyle
+            ? [Color(white: 0.13), Color(white: 0.06)]
+            : [Color(white: 0.98), Color(white: 0.92)]
+    }
+
+    private var glossOpacity: Double { usesDarkStyle ? 0.06 : 0.10 }
+    private var rimTop: Double { usesDarkStyle ? 0.16 : 0.32 }
+    private var rimBottom: Double { usesDarkStyle ? 0.02 : 0.04 }
+    private var glyph: Color {
+        usesDarkStyle ? .white.opacity(0.62) : .black.opacity(0.55)
     }
 }
 
