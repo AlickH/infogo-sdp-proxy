@@ -10,11 +10,6 @@ import SwiftUI
 ///
 /// 用 `Table` 展示：列头、排序、行复用都由系统表格承载，形态与活动监视器
 /// 一致。请求记录可能上百条，卡片式列表一次铺开所有内容既慢又难扫读。
-extension Notification.Name {
-    /// 手动刷新请求列表。
-    static let reloadRequests = Notification.Name("flame.reloadRequests")
-}
-
 struct RequestsPane: View {
     /// 最近请求是运行时数据：由 RequestsStore 直接问 NE，
     /// 不再经过 `state.json`。
@@ -94,9 +89,6 @@ struct RequestsPane: View {
         }
         .onDisappear {
             store.removeObserver()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .reloadRequests)) { _ in
-            store.refresh()
         }
     }
 

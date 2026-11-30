@@ -407,15 +407,8 @@ struct MainWindowView: View {
             }
 
         case .requests:
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    // 请求页每 2 秒自己读状态文件，这里只是给一个手动入口。
-                    NotificationCenter.default.post(name: .reloadRequests, object: nil)
-                } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
-                }
-                .help("刷新请求列表")
-            }
+            // 请求页一秒一次向扩展取实时数据，不需要手动刷新入口。
+            ToolbarItem(placement: .primaryAction) { EmptyView() }
 
         case .logs:
             ToolbarItem(placement: .primaryAction) {
