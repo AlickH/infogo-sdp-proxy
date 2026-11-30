@@ -402,9 +402,11 @@ enum RequestsColumn: String, CaseIterable {
 
 /// 目标的 favicon 缓存。
 ///
-/// 只按 host 拉一次 `https://host/favicon.ico`：绝大多数站点都有这个约定路径，
-/// 解析 HTML 里的 `<link rel=icon>` 要先把页面 body 拉下来，代价不值得。
-/// 拉不到（超时、404、不是图片）就记成失败，界面用缺省图标，不反复重试。
+/// 取图标顺序：`/apple-touch-icon.png`（180×180，Retina 下不糊）→
+/// `/favicon.ico`（很多站点只有 16×16，会糊）→ 主域名上的同一路径。
+/// 解析 HTML 里的 `<link rel=icon>` 要先把页面拉下来，代价不值。
+///
+/// 失败会记住，不反复重试；IP 字面量不拉。
 @MainActor
 final class FaviconStore: ObservableObject {
     static let shared = FaviconStore()
@@ -415,6 +417,7 @@ final class FaviconStore: ObservableObject {
     private var failed: Set<String> = []
     /// 缓存上限：图标本身很小，但没必要为几百个历史域名常驻。
     private static let maxEntries = 300
+    private static let candidates = ["/apple-touch-icon.png", "/favicon.ico"]
 
     private let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -434,45 +437,99 @@ final class FaviconStore: ObservableObject {
               !PublicDNS.isIPv4(host),
               URL(string: "https://\(host)/favicon.ico") != nil else { return }
         requested.insert(host)
-        guard let url = URL(string: "https://\(host)/favicon.ico") else { return }
-        let task = session.dataTask(with: url) { [weak self] data, response, _ in
-            guard let self else { return }
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            let image = (status == 200 ? data.flatMap(NSImage.init(data:)) : nil)
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard let image, image.size.width > 0 else {
-                        self.failed.insert(host)
-                        return
-                    }
-                    if self.icons.count >= Self.maxEntries { self.icons.removeAll() }
-                    self.icons[host] = image
-                }
+        Task { @MainActor in await load(host: host) }
+    }
+
+    private func load(host: String) async {
+        for path in Self.candidates {
+            if let data = await download(host: host, path: path),
+               let image = NSImage(data: data), image.size.width > 0 {
+                store(image, for: host)
+                return
             }
         }
-        task.resume()
+        // 这个 host 自己没有图标：退回可注册主域名再试一次。
+        guard let main = Self.registrableDomain(of: host), main != host else {
+            failed.insert(host)
+            return
+        }
+        if let icon = icons[main] {
+            store(icon, for: host)
+            return
+        }
+        for path in Self.candidates {
+            if let data = await download(host: main, path: path),
+               let image = NSImage(data: data), image.size.width > 0 {
+                store(image, for: main)
+                store(image, for: host)
+                return
+            }
+        }
+        failed.insert(host)
     }
+
+    /// 只把字节取回来（`Data` 是 Sendable）；解码成 `NSImage` 留在主线程做。
+    private func download(host: String, path: String) async -> Data? {
+        guard let url = URL(string: "https://\(host)\(path)") else { return nil }
+        return await withCheckedContinuation { continuation in
+            session.dataTask(with: url) { data, response, _ in
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                continuation.resume(returning: status == 200 ? data : nil)
+            }.resume()
+        }
+    }
+
+    private func store(_ image: NSImage, for host: String) {
+        if icons.count >= Self.maxEntries { icons.removeAll() }
+        icons[host] = image
+    }
+
+    /// 可注册主域名（近似）：去掉子域，保留末两段；`com.cn` / `co.uk` 这类
+    /// 两段后缀保留末三段。没有引入公共后缀列表——这里只是图标兜底，猜错
+    /// 最多是拿不到图标，不影响任何功能。
+    static func registrableDomain(of host: String) -> String? {
+        let parts = host.split(separator: ".")
+        guard parts.count > 2 else { return nil }
+        let lastTwo = parts.suffix(2).joined(separator: ".")
+        if twoPartSuffixes.contains(lastTwo) {
+            return parts.count > 3 ? parts.suffix(3).joined(separator: ".") : nil
+        }
+        return lastTwo
+    }
+
+    private static let twoPartSuffixes: Set<String> = [
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+        "co.uk", "org.uk", "ac.uk",
+        "com.au", "net.au", "co.jp", "ne.jp", "or.jp",
+        "com.tw", "com.hk", "com.sg", "com.br", "com.mx", "co.kr", "co.in",
+    ]
 }
 
 /// 目标前面的小图标：有 favicon 用 favicon，没有就用缺省的 globe。
+/// 图标放在一个浅色圆角底上，避免深色 favicon 直接贴在行背景上「发黑」。
 private struct HostIcon: View {
     @ObservedObject private var store = FaviconStore.shared
     let host: String
 
+    private let side: CGFloat = 18
+
     var body: some View {
-        Group {
+        ZStack {
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(Color.primary.opacity(0.07))
             if let image = store.icon(for: host) {
                 Image(nsImage: image)
                     .resizable()
                     .interpolation(.high)
-                    .frame(width: 16, height: 16)
+                    .scaledToFit()
+                    .padding(2.5)
             } else {
                 Image(systemName: "globe")
-                    .font(.system(size: 12))
+                    .font(.system(size: 9))
                     .foregroundStyle(.tertiary)
-                    .frame(width: 16, height: 16)
             }
         }
+        .frame(width: side, height: side)
         .onAppear { store.request(host) }
     }
 }
