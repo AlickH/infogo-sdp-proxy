@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// 日志页：聚合 SDP / WireGuard / Tailscale / 扩展四个来源，
-/// 支持按来源筛选、按关键字搜索。
+/// 日志页：聚合 App 侧的 SDP / Tailscale 日志与扩展落盘日志，
+/// 支持按来源筛选、按关键字搜索。WG 等其它引擎的日志在扩展来源下按 tag 区分。
 ///
 /// 与「最近请求」「规则」同一种形态：整页由 `Table` 承载，列头排序与列的
 /// 显隐交给系统表格。日志可能上千行，按列对齐比整段等宽文本更容易扫读，
@@ -215,7 +215,6 @@ struct LogsPane: View {
     private func color(_ src: String) -> Color {
         switch src {
         case "sdp": return .blue
-        case "wg": return .purple
         case "ts": return .teal
         case "ne": return .orange
         default:

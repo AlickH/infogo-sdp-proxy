@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 /// 代理节点的参数表单。
 ///
@@ -19,6 +20,7 @@ struct ProxyEditSheet: View {
 
     @State private var fields: [String: String] = [:]
     @State private var error = ""
+    @State private var showWGImport = false
 
     private var schema: [Profile.Proxy.Field] { Profile.Proxy.schema(for: type) }
     private var required: Set<String> { Profile.Proxy.requiredKeys(for: type) }
@@ -75,6 +77,19 @@ struct ProxyEditSheet: View {
                 Text("名称")
             }
 
+            if type.lowercased() == "wireguard", !readOnly {
+                Section {
+                    Button {
+                        showWGImport = true
+                    } label: {
+                        Label("从 .conf 粘贴导入", systemImage: "doc.on.clipboard")
+                    }
+                } footer: {
+                    Text("支持 wg-quick 的 [Interface] / [Peer] 两段；导入会覆盖下方 WireGuard 字段。")
+                        .font(.system(size: 10))
+                }
+            }
+
             ForEach(sections) { section in
                 Section {
                     ForEach(section.fields) { f in
@@ -108,7 +123,24 @@ struct ProxyEditSheet: View {
                          onCancel: { dismiss() },
                          onConfirm: { if !readOnly { save() } })
             .frame(width: 480, height: 460)
+            .sheet(isPresented: $showWGImport) {
+                WireGuardImportSheet(
+                    onImport: importWireGuard,
+                    onCancel: { showWGImport = false }
+                )
+            }
             .onAppear(perform: load)
+    }
+
+    /// 把 wg-quick 文本解析进表单；返回非 nil 表示有错误要显示在导入面板里。
+    private func importWireGuard(_ text: String) -> String? {
+        guard let cfg = WGQuickConfig.parse(text) else {
+            return "缺少 PrivateKey、PublicKey 或 Endpoint，无法识别为 WireGuard 配置"
+        }
+        // 导入等于替换整份配置：先清掉本类型的所有字段，再写入解析出的项。
+        for field in schema { fields.removeValue(forKey: field.key) }
+        fields.merge(cfg.fields) { _, new in new }
+        return nil
     }
 
     // MARK: - 字段渲染
@@ -435,5 +467,83 @@ struct SDPAuthSheet: View {
         ProfileStore.shared.upsertLocalProxy(
             Profile.Proxy(name: "sdp", type: "sdp", fields: fields))
         dismiss()
+    }
+}
+
+/// WG 节点编辑页里的 .conf 导入面板。
+private struct WireGuardImportSheet: View {
+    /// 返回错误文案；nil 表示导入成功（由调用方关闭面板）。
+    let onImport: (String) -> String?
+    let onCancel: () -> Void
+
+    @State private var text = ""
+    @State private var error = ""
+
+    private static let placeholder = """
+    [Interface]
+    PrivateKey = ...
+    Address = 10.0.0.3/32
+    DNS = 8.8.8.8
+    MTU = 1280
+
+    [Peer]
+    PublicKey = ...
+    AllowedIPs = 10.0.0.0/24
+    Endpoint = example.com:44444
+    PersistentKeepalive = 25
+    """
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("从文本导入").font(.system(size: 13, weight: .semibold))
+            Text("粘贴 wg-quick 配置全文（[Interface] / [Peer] 两段）")
+                .font(.system(size: 10)).foregroundStyle(.secondary)
+
+            TextEditor(text: $text)
+                .font(.system(size: 11, design: .monospaced))
+                .frame(height: 240)
+                .overlay(
+                    Group {
+                        if text.isEmpty {
+                            Text(Self.placeholder)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary.opacity(0.6))
+                                .padding(8)
+                                .allowsHitTesting(false)
+                        }
+                    },
+                    alignment: .topLeading
+                )
+                .overlay(RoundedRectangle(cornerRadius: 6)
+                    .stroke(Color.secondary.opacity(0.25), lineWidth: 1))
+
+            if !error.isEmpty {
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 10)).foregroundStyle(.red)
+                    Text(error).font(.system(size: 10)).foregroundStyle(.red)
+                        .lineLimit(2)
+                }
+            }
+
+            HStack {
+                Button("从剪贴板粘贴") {
+                    if let s = NSPasteboard.general.string(forType: .string) { text = s }
+                }
+                .buttonStyle(.borderless)
+                Spacer()
+            }
+        }
+        .padding(16)
+        .sheetChrome(confirmTitle: "导入", onCancel: onCancel, onConfirm: submit)
+        .frame(width: 480, height: 380)
+    }
+
+    private func submit() {
+        if let message = onImport(text) {
+            error = message
+        } else {
+            onCancel()
+        }
     }
 }

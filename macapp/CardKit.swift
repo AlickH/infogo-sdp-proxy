@@ -16,7 +16,7 @@ import Charts
 ///
 /// 不用 Mipa 的 28：那是 iOS 上的卡片比例，搬到桌面上、又放在一个 760pt
 /// 宽的窗口里，弧度会大得和系统控件对不上。这里取 10 / 8，与 macOS 分组
-/// 列表、以及本项目原有的 `Card`（MainPanes.swift）一致。
+/// 列表保持一致。
 enum AppCornerRadius {
     static let card: CGFloat = 10
     static let nestedCard: CGFloat = 8

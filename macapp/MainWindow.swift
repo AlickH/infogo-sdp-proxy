@@ -75,12 +75,6 @@ struct MainWindowView: View {
     /// 换页时的淡入（NavigationStack 在 macOS 上默认没有过渡动画）。
     @State private var pageFade: Double = 1
     @ObservedObject private var tour = SnapshotTour.shared
-    /// 编辑表单的显示状态提升到这里：页面右上角的「新建」和页内的
-    /// 「编辑」都要能弹出同一个表单。
-    @State private var showWGSheet = false
-    @State private var showWGTextImport = false
-    @State private var wgImportText = ""
-    @State private var showTSSheet = false
     /// 规则页的编辑面板状态提升到窗口层：工具栏按钮要能打开它
     /// 配置面板（代理详情 + 规则）
     /// 通用设置面板（跳过代理列表）
@@ -91,9 +85,6 @@ struct MainWindowView: View {
     /// 搜索框是否展开。系统 .searchable 在工具栏上不会自动收起，
     /// 所以自建一个图标按钮控制展开/收起。
     @State private var logSearchOpen = false
-    /// 节点添加面板
-    @State private var showNodeSheet = false
-    @State private var newNodeID = ""
 
     var body: some View {
         NavigationSplitView {
@@ -218,17 +209,6 @@ struct MainWindowView: View {
                 } else if nav.path.last == .capture {
                     nav.back()
                 }
-            }
-            .sheet(isPresented: $showWGTextImport) {
-                WGTextImportSheet(
-                    text: $wgImportText,
-                    onImport: { raw in
-                        let ok = model.importWG(text: raw, name: "粘贴导入")
-                        if ok { showWGTextImport = false }
-                        return ok
-                    },
-                    onCancel: { showWGTextImport = false }
-                )
             }
             }
         }

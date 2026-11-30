@@ -3,14 +3,14 @@ import Combine
 
 /// 统一日志条目。
 ///
-/// 三个来源各自的原始格式不同（engine 是 `yyyy/MM/dd HH:mm:ss`，wg/ts 是
-/// `HH:mm:ss`，扩展侧是 `ISO8601 [tag] 文本`），这里统一成「时间 + 来源 +
+/// 两个 App 侧来源的原始格式不同（engine 是 `yyyy/MM/dd HH:mm:ss`，Tailscale
+/// 是 `HH:mm:ss`；扩展侧是 `ISO8601 [tag] 文本`），这里统一成「时间 + 来源 +
 /// 类型 + 正文」，界面按列展示、按来源过滤与按文本搜索，不再关心原始格式。
 struct LogEntry: Identifiable, Equatable {
     /// 由「来源 + 原始行 + 同内容出现序号」决定：内容不变时行 id 不变，
     /// 追加日志不会让整张表所有行都变成新行。
     let id: String
-    /// 来源：sdp / wg / ts / ne
+    /// 来源：sdp / ts / ne
     let source: String
     /// 扩展日志里的 [tag]，没有则为空
     let tag: String
@@ -26,7 +26,6 @@ struct LogEntry: Identifiable, Equatable {
     var displaySource: String {
         switch source {
         case "sdp": return "SDP"
-        case "wg": return "WireGuard"
         case "ts": return "Tailscale"
         case "ne": return "扩展"
         default: return source
@@ -34,7 +33,7 @@ struct LogEntry: Identifiable, Equatable {
     }
 }
 
-/// 聚合三个来源的日志，供日志页筛选与搜索。
+/// 聚合 App 侧日志与扩展落盘日志，供日志页筛选与搜索。
 ///
 /// 为什么不在各 Manager 里直接做：日志页要能跨来源统一看，
 /// 而各 Manager 只维护自己那一份（且都截断到 300 行）。这里在每次
@@ -49,13 +48,13 @@ final class LogStore: ObservableObject, @unchecked Sendable {
 
     /// 筛选器列出的来源。
     ///
-    /// **动态收集**，不再写死 `["sdp","wg","ts","ne"]`：扩展日志里有
+    /// **动态收集**，不再写死 `["sdp","ts","ne"]`：扩展日志里有
     /// rule / proxy / pump / dns / hysteria / token 等十来种 tag，写死四类
     /// 会让 UI 只看到 3% 的日志（实测 rule 有 2.8 万行、proxy 2.8 千行，
     /// 全在筛选器外，排查时根本看不到）。
     ///
     /// 每项形如 `ne`（整个扩展）或 `ne:rule`（扩展里的某一类）。
-    @Published private(set) var sources: [String] = ["sdp", "wg", "ts", "ne"]
+    @Published private(set) var sources: [String] = ["sdp", "ts", "ne"]
 
     /// 按当前 entries 重算可筛选来源。保持稳定顺序，避免界面跳动。
     private func rebuildSources() {
@@ -68,7 +67,7 @@ final class LogStore: ObservableObject, @unchecked Sendable {
                 managers.insert(e.source)
             }
         }
-        let order = ["sdp", "wg", "ts"]
+        let order = ["sdp", "ts"]
         var list = order.filter { managers.contains($0) }
         list.append("ne")
         list.append(contentsOf: exts.sorted().map { "ne:\($0)" })
@@ -80,7 +79,6 @@ final class LogStore: ObservableObject, @unchecked Sendable {
     private var cancellables = Set<AnyCancellable>()
     private var reloadScheduled = false
     private weak var engineRef: Engine?
-    private weak var wgRef: WGManager?
     private weak var tsRef: TSManager?
 
     /// 日志页是否可见。不可见时完全不读文件、不解析——
@@ -98,13 +96,12 @@ final class LogStore: ObservableObject, @unchecked Sendable {
 
     private init() {}
 
-    /// 供 AppModel 在初始化时接上三个 Manager
-    func attach(engine: Engine, wg: WGManager, ts: TSManager) {
+    /// 供 AppModel 在初始化时接上两个 Manager
+    func attach(engine: Engine, ts: TSManager) {
         engineRef = engine
-        wgRef = wg
         tsRef = ts
         // 任一来源变化就重载；节流避免高频写日志时反复拼接
-        for obj in [engine.objectWillChange, wg.objectWillChange, ts.objectWillChange] {
+        for obj in [engine.objectWillChange, ts.objectWillChange] {
             obj
                 .receive(on: RunLoop.main)
                 .sink { [weak self] _ in self?.scheduleReload() }
@@ -126,17 +123,15 @@ final class LogStore: ObservableObject, @unchecked Sendable {
     func reload() {
         guard isVisible else { return }
 
-        // 在主线程取一份内存日志快照：三个 Manager 的 logs 数组都是
+        // 在主线程取一份内存日志快照：两个 Manager 的 logs 数组都是
         // 主线程写的，不能拿到后台去读。
         let snapshot: [(String, [String])] = [
             ("sdp", engineRef?.logs ?? []),
-            ("wg", wgRef?.logs ?? []),
             ("ts", tsRef?.logs ?? []),
         ]
         let counts: [String: Int] = [
             "sdp": snapshot[0].1.count,
-            "wg": snapshot[1].1.count,
-            "ts": snapshot[2].1.count,
+            "ts": snapshot[1].1.count,
             "ne": Self.extensionLogSize(),
         ]
         // 行数与文件大小都没变时不必重建：重建等于让界面全量重绘。

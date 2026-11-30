@@ -74,6 +74,7 @@ targets:
       - path: "ne/Proxy/SDP/Gateway.swift"
       - path: "macapp/GeneralSettingsSheet.swift"
       - path: "macapp/Core/LogStore.swift"
+      - path: "macapp/Core/WGQuickConfig.swift"
       - path: "macapp/LogsPane.swift"
       - path: "macapp/MainPanes.swift"
       - path: "macapp/MainWindow.swift"
@@ -109,7 +110,6 @@ targets:
       - path: "macapp/TSManager.swift"
       - path: "macapp/Core/VPNStateCache.swift"
       - path: "macapp/Views.swift"
-      - path: "macapp/WGManager.swift"
       - path: "macapp/YAMLEditor.swift"
       # Icon Composer 的 .icon 直接作为资源输入。
       # .icon 在 Xcode 内部被视作「抽象 asset catalog」（folder.iconcomposer.icon

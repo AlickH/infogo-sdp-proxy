@@ -77,12 +77,6 @@ struct MenuBarIcon: View {
     }
 }
 
-enum PanelTab: String, CaseIterable {
-    case sdp = "SDP"
-    case wireguard = "WireGuard"
-    case tailscale = "Tailscale"
-}
-
 struct ResItem: Identifiable {
     let id = UUID()
     let domain: String
@@ -102,38 +96,12 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     @Published var resources: [ResItem] = []
     @Published var qrURL = ""
     @Published var loginError = ""
-    @Published var logsText = ""
-    @Published var showLogs = false
     @Published var lastError = ""
     @Published var neStatus = "未启用"
 
     let engine: Engine
     let ne = NEManager()
-    let wg = WGManager()
     let ts = TSManager()
-
-    @Published var wgStatus = "未启用"
-    @Published var wgError = ""
-    @Published var wgConfigs: [WGConfig] = []
-    @Published var wgActiveID: UUID?
-    @Published var wgDraft = WGConfig()
-    @Published var wgLogsText = ""
-
-    @Published var tsStatus = "未启用"
-    @Published var tsError = ""
-    @Published var tsConfigs: [TSConfig] = []
-    @Published var tsActiveID: UUID?
-    @Published var tsDraft = TSConfig()
-    @Published var tsLogsText = ""
-    @Published var tsBackendState = ""
-    @Published var tsSelfIP = "-"
-    @Published var tsTailnet = ""
-    @Published var tsLoginURL = ""
-    @Published var tsPeers: [TSPeer] = []
-    @Published var tsTrafficText = ""
-    @Published var tsNeedsRelocation = false
-
-    @Published var tab: PanelTab = .sdp
 
     // VPN 状态：**单一来源**，全部读 MergedVPN.on。
     // 开关按钮、图标、文字必须一致，不能各自持有变量。
@@ -182,48 +150,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
             }
             .store(in: &cancellables)
 
-        wg.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                DispatchQueue.main.async {
-                    guard let self = self else { return }
-                    // 这些写入会广播给所有观察 AppModel 的页面（包括主窗口骨架）。
-                    // WGManager 每 2 秒刷新一次，值没变就不能再发一遍——
-                    // 否则整个窗口会跟着 2 秒一次的轮询重建。
-                    if self.wgStatus != self.wg.statusText { self.wgStatus = self.wg.statusText }
-                    if self.wgError != self.wg.error { self.wgError = self.wg.error }
-                    if self.wgConfigs != self.wg.configs { self.wgConfigs = self.wg.configs }
-                    if self.wgActiveID != self.wg.activeID { self.wgActiveID = self.wg.activeID }
-                    let logs = self.wg.logs.joined(separator: "\n")
-                    if self.wgLogsText != logs { self.wgLogsText = logs }
-                }
-            }
-            .store(in: &cancellables)
-
-        ts.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                DispatchQueue.main.async {
-                    guard let self = self else { return }
-                    // 同 WG：Tailscale 的运行时状态每 2 秒重发一次，值没变时
-                    // 不再广播，避免无关的轮询把整个界面一起重建。
-                    if self.tsStatus != self.ts.statusText { self.tsStatus = self.ts.statusText }
-                    if self.tsError != self.ts.error { self.tsError = self.ts.error }
-                    if self.tsConfigs != self.ts.configs { self.tsConfigs = self.ts.configs }
-                    if self.tsActiveID != self.ts.activeID { self.tsActiveID = self.ts.activeID }
-                    let logs = self.ts.logs.joined(separator: "\n")
-                    if self.tsLogsText != logs { self.tsLogsText = logs }
-                    if self.tsBackendState != self.ts.backendState { self.tsBackendState = self.ts.backendState }
-                    if self.tsSelfIP != self.ts.selfIP { self.tsSelfIP = self.ts.selfIP }
-                    if self.tsTailnet != self.ts.tailnet { self.tsTailnet = self.ts.tailnet }
-                    if self.tsLoginURL != self.ts.loginURL { self.tsLoginURL = self.ts.loginURL }
-                    if self.tsPeers != self.ts.peers { self.tsPeers = self.ts.peers }
-                    if self.tsTrafficText != self.ts.trafficText { self.tsTrafficText = self.ts.trafficText }
-                    if self.tsNeedsRelocation != self.ts.needsRelocation { self.tsNeedsRelocation = self.ts.needsRelocation }
-                }
-            }
-            .store(in: &cancellables)
-
         // VPN 状态的唯一传播通道：MergedVPN 的 @Published 变化。
         // objectWillChange 是「即将变化」，此刻读到的还是旧值，界面会慢一拍。
         // 用一次主队列调度让本轮 runloop 结束后再读，拿到的就是新值。
@@ -248,9 +174,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
             }
             if ProcessInfo.processInfo.environment["SDP_NE_AUTO"] == "1" {
                 ne.configureAndStart(config: buildNEConfig())
-            }
-            if ProcessInfo.processInfo.environment["SDP_WG_AUTO"] == "1" {
-                wg.configureAndStart()
             }
             if ProcessInfo.processInfo.environment["SDP_TS_AUTO"] == "1" {
                 ts.configureAndStart()
@@ -280,68 +203,8 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         // 还没就绪、DNS 接管正在初始化，那时拉订阅会全部超时。缓存就绪后
         // 扩展只读缓存，启动也快。
         ProfileStore.shared.refreshProviders()
-        wgDraft = wg.activeConfig ?? WGConfig()
-        tsDraft = ts.activeConfig ?? TSConfig()
-        // 日志页聚合三个来源 + 扩展落盘日志
-        LogStore.shared.attach(engine: engine, wg: wg, ts: ts)
-        // WG/TS 的配置列表必须在这里主动拉一次。
-        //
-        // WGManager/TSManager 在 init 里已经 loadStore() 读好了磁盘配置，
-        // 但这边只订阅了它们的 objectWillChange —— 启动后没有状态变化，
-        // 订阅就不会触发，界面拿到的 wgConfigs/tsConfigs 一直是空数组，
-        // 表现为「重启后配置列表不见了，切一下通道开关才出现」
-        // （切开关会调 configureAndStart，触发 objectWillChange 才补上）。
-        //
-        // 注意只同步本地已加载的数据，不触碰 NetworkExtension。
-        syncWGList()
-        syncTSList()
-    }
-
-    /// 从 WGManager 同步配置列表与状态（不触发任何 NE 请求）
-    private func syncWGList() {
-        wgStatus = wg.statusText
-        // 启动时 manager 的 statusText 还停在初值「未启用」：它的 refresh()
-        // 只在隧道状态变化或轮询循环里触发，而这两者在刚启动时都不成立。
-        // 这里启动一次轮询（只读缓存的 connection.status + 本地日志，不写 NE），
-        // 状态文字才能真正反映当前连接。
-        wg.startPolling()
-        wgError = wg.error
-        wgConfigs = wg.configs
-        wgActiveID = wg.activeID
-        wgLogsText = wg.logs.joined(separator: "\n")
-    }
-
-    /// 从 TSManager 同步配置列表与状态（不触发任何 NE 请求）
-    private func syncTSList() {
-        tsStatus = ts.statusText
-        ts.startPolling()
-        tsError = ts.error
-        tsConfigs = ts.configs
-        tsActiveID = ts.activeID
-        tsLogsText = ts.logs.joined(separator: "\n")
-        tsBackendState = ts.backendState
-        tsSelfIP = ts.selfIP
-        tsTailnet = ts.tailnet
-        tsLoginURL = ts.loginURL
-        tsPeers = ts.peers
-        tsTrafficText = ts.trafficText
-        tsNeedsRelocation = ts.needsRelocation
-    }
-
-    func syncWGLogs() {
-        wgLogsText = wg.logs.joined(separator: "\n")
-    }
-
-    func syncTSLogs() {
-        tsLogsText = ts.logs.joined(separator: "\n")
-    }
-
-    func syncLogsForCurrentTab() {
-        switch tab {
-        case .sdp: syncFromEngine()
-        case .wireguard: syncWGLogs()
-        case .tailscale: syncTSLogs()
-        }
+        // 日志页聚合 App 侧的 SDP / Tailscale 日志 + 扩展落盘日志。
+        LogStore.shared.attach(engine: engine, ts: ts)
     }
 
     private var syncScheduled = false
@@ -421,10 +284,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         } else {
             resourceCount = resources.count
         }
-        // 日志只在面板展开时重建，避免高频写日志触发整面板刷新
-        if showLogs {
-            logsText = engine.logs.joined(separator: "\n")
-        }
     }
 
     func relogin() {
@@ -444,47 +303,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 
     func onScanned() {
         Task { await engine.onScanned() }
-    }
-
-    func saveWGConfig(_ cfg: WGConfig) {
-        wg.upsert(cfg)
-    }
-
-    func saveWGDraft() {
-        wg.upsert(wgDraft)
-        // 配置即节点：保存后把新参数下发给扩展。
-        wg.configureAndStart()
-    }
-
-    func newWGConfigDraft() {
-        wgDraft = WGConfig()
-    }
-
-    func editWGDraft(_ id: UUID) {
-        if let c = wgConfigs.first(where: { $0.id == id }) { wgDraft = c }
-    }
-
-    func selectWG(_ id: UUID) {
-        wg.select(id)
-        if let c = wg.activeConfig { wgDraft = c }
-    }
-
-    func deleteActiveWG() {
-        wg.removeActive()
-        wgDraft = wg.activeConfig ?? WGConfig()
-    }
-
-    /// 按 id 删除某条 WireGuard 配置
-    func deleteWG(_ id: UUID) {
-        wg.remove(id)
-        wgDraft = wg.activeConfig ?? WGConfig()
-    }
-
-    func importWG(text: String, name: String) -> Bool {
-        guard let cfg = WGManager.parseWgQuickConfig(text, fallbackName: name) else { return false }
-        wg.upsert(cfg)
-        wgDraft = cfg
-        return true
     }
 
     /// VPN 总开关：唯一入口，值由界面直接给出（Toggle 的 set 提供新值）。
@@ -644,60 +462,19 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 
     // MARK: - Tailscale
 
-    func saveTSConfig(_ cfg: TSConfig) {
-        ts.upsert(cfg)
-    }
-
-    func saveTSDraft() {
-        ts.upsert(tsDraft)
-        // 配置即节点：保存后把新参数下发给扩展。
-        ts.configureAndStart()
-    }
-
-    func newTSConfigDraft() {
-        tsDraft = TSConfig()
-    }
-
-    func editTSDraft(_ id: UUID) {
-        if let c = tsConfigs.first(where: { $0.id == id }) { tsDraft = c }
-    }
-
-    func selectTS(_ id: UUID) {
-        ts.select(id)
-        if let c = ts.activeConfig { tsDraft = c }
-    }
-
-    func deleteActiveTS() {
-        ts.removeActive()
-        tsDraft = ts.activeConfig ?? TSConfig()
-    }
-
-    /// 按 id 删除某条 Tailscale 配置
-    func deleteTS(_ id: UUID) {
-        ts.remove(id)
-        tsDraft = ts.activeConfig ?? TSConfig()
-    }
-
     func openTSLogin() { ts.openLoginPage() }
     func logoutTS() { ts.logout() }
     func loginTS(config: TSConfig? = nil) { ts.login(configOverride: config) }
-    func reloginTS() { ts.relogin() }
-    func relocateTS() { ts.relocateToApplications() }
     func activateTSExtension() { ts.configureAndStart() }
-    func activateWGExtension() { wg.configureAndStart() }
 
-    /// 一次性迁移到合并隧道：把三类节点的配置都下发一遍。
-    /// 没有对应节点的会按各自的配置补建。
+    /// 一次性迁移到合并隧道：下发 SDP 节点与 Tailscale 节点。
+    /// 其它引擎由扩展按 profile 里的节点直接构建。
     func setupMergedNodes() {
         let cfg = buildNEConfig()
         MergedTunnel.shared.setNodeConfig("sdp", config: cfg)
         ne.configureAndStart(config: cfg)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            guard let self = self else { return }
-            self.wg.configureAndStart()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                self?.ts.configureAndStart()
-            }
+            self?.ts.configureAndStart()
         }
     }
 
@@ -788,7 +565,7 @@ final class SDPAppDelegate: NSObject, NSApplicationDelegate {
     nonisolated(unsafe) static var openWindowAction: (() -> Void)?
 
     /// 支持 `--ts-login` 启动参数：启动后直接走一遍「一键登录 Tailscale」，
-    /// 方便脚本化安装/排障（等价于在面板里点一次「登录 Tailscale」）。
+    /// 方便脚本化安装/排障（等价于在 Tailscale 节点编辑页点一次「登录」）。
     func applicationDidFinishLaunching(_ notification: Notification) {
         // 主窗口形态：启动时把 App 带到前台，窗口才会显示出来。
         // 纯菜单栏应用不需要这一步，改成 Window 场景后必须显式激活。
@@ -815,12 +592,6 @@ final class SDPAppDelegate: NSObject, NSApplicationDelegate {
         if args.contains("--ts-activate") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                 AppModel.shared?.activateTSExtension()
-            }
-            return
-        }
-        if args.contains("--wg-activate") {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                AppModel.shared?.activateWGExtension()
             }
             return
         }

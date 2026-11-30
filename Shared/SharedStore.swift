@@ -43,8 +43,6 @@ enum SharedStore {
     /// 常用数据文件路径（字符串形式，供现有按路径编程的代码使用）
     static var configPath: String { fileURL("sdp-config.json")?.path ?? "" }
     static var appLogPath: String { fileURL("app.log")?.path ?? "" }
-    static var wgConfigPath: String { fileURL("wireguard.json")?.path ?? "" }
-    static var wgLogPath: String { fileURL("wireguard.log")?.path ?? "" }
     static var tsConfigPath: String { fileURL("tailscale.json")?.path ?? "" }
     static var tsLogPath: String { fileURL("tailscale.log")?.path ?? "" }
     /// UI 诊断日志（原来是 /tmp/sdpvpn.log，沙箱下不可写）
