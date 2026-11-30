@@ -50,9 +50,7 @@ struct RequestsPane: View {
                     TableColumn("对端", value: \.remoteText) { remoteCell($0) }
                         .width(min: 100, ideal: 150)
                     TableColumn("策略", value: \.policyText) { policyCell($0) }
-                        .width(min: 80, ideal: 140)
-                    TableColumn("类型", value: \.kindLabel) { kindCell($0) }
-                        .width(min: 56, ideal: 80)
+                        .width(min: 80, ideal: 150)
                     TableColumn("下载速率", value: \.downloadRate) { downloadRateCell($0) }
                         .width(min: 62, ideal: 84)
                     TableColumn("上传速率", value: \.uploadRate) { uploadRateCell($0) }
@@ -62,7 +60,9 @@ struct RequestsPane: View {
                     TableColumn("已上传", value: \.bytesOut) { bytesOutCell($0) }
                         .width(min: 60, ideal: 80)
                     TableColumn("状态", value: \.statusSort) { statusCell($0) }
-                        .width(min: 80, ideal: 110)
+                        .width(min: 62, ideal: 78)
+                    TableColumn("耗时", value: \.duration) { durationCell($0) }
+                        .width(min: 52, ideal: 70)
                 }
             }
         }
@@ -153,13 +153,15 @@ struct RequestsPane: View {
             Image(systemName: row.ended ? "checkmark.circle" : "arrow.left.arrow.right.circle")
                 .font(.system(size: 10))
                 .foregroundStyle(row.ended ? Color.green : Color.accentColor)
-            Text(row.error ?? row.statusText)
+            Text(row.error == nil ? row.stateText : "失败")
                 .font(.system(size: 11))
-                .monospacedDigit()
                 .foregroundStyle(tint)
                 .lineLimit(1)
-                .truncationMode(.tail)
         }
+    }
+
+    private func durationCell(_ row: RequestRow) -> some View {
+        numberCell(row.durationText, tint: .secondary)
     }
 
     // MARK: - 顶部
@@ -309,7 +311,11 @@ struct RequestRow: Identifiable, Equatable {
     let uploadRateText: String
     let bytesInText: String
     let bytesOutText: String
-    let statusText: String
+    /// 进行中 / 已完成
+    let stateText: String
+    /// 连接存续时长（秒），用于按列排序
+    let duration: TimeInterval
+    let durationText: String
     /// 排序键：Bool 不是 Comparable，用它区分进行中 / 已完成。
     let statusSort: Int
     let ended: Bool
@@ -343,12 +349,16 @@ struct RequestRow: Identifiable, Equatable {
                                           country: r["country"] as? String)
         self.policyText = Self.policyText(policy: policy, group: group, kind: kind)
         self.kindLabel = Self.kindLabel(kind)
-        // 优先用 NE 现算的瞬时速率；从历史快照恢复的条目没有它，
-        // 退回「累计字节 / 存续时间」的平均值。
-        let rateIn: Double = (r["rateIn"] as? NSNumber)?.doubleValue
-            ?? (duration > 0.2 ? Double(bytesIn) / duration : 0)
-        let rateOut: Double = (r["rateOut"] as? NSNumber)?.doubleValue
-            ?? (duration > 0.2 ? Double(bytesOut) / duration : 0)
+        // 进行中的连接用 NE 现算的瞬时速率；已结束的连接没有"当前速度"，
+        // 显示「累计字节 / 存续时间」的平均值更有意义。
+        let averageIn: Double = duration > 0.2 ? Double(bytesIn) / duration : 0
+        let averageOut: Double = duration > 0.2 ? Double(bytesOut) / duration : 0
+        let rateIn: Double = ended
+            ? averageIn
+            : ((r["rateIn"] as? NSNumber)?.doubleValue ?? averageIn)
+        let rateOut: Double = ended
+            ? averageOut
+            : ((r["rateOut"] as? NSNumber)?.doubleValue ?? averageOut)
         self.downloadRate = rateIn
         self.uploadRate = rateOut
         self.bytesIn = bytesIn
@@ -357,7 +367,9 @@ struct RequestRow: Identifiable, Equatable {
         self.uploadRateText = Self.rateText(rateOut)
         self.bytesInText = Self.human(bytesIn)
         self.bytesOutText = Self.human(bytesOut)
-        self.statusText = ended ? Self.short(duration) : "进行中 · \(Self.short(duration))"
+        self.stateText = ended ? "已完成" : "进行中"
+        self.duration = duration
+        self.durationText = Self.short(duration)
         self.statusSort = ended ? 1 : 0
         self.ended = ended
         self.startedAt = started

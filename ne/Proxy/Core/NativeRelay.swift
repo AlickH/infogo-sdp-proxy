@@ -517,14 +517,21 @@ final class NativeRelay: @unchecked Sendable {
         close()
     }
 
-    /// 上报流量进度。节流到每 32KB 一次：再密就是无意义的高频写入
-    /// （状态文件每 2 秒才被读一次），太稀则慢速连接长时间看不到变化。
+    /// 上报流量进度。按时间节流（最多每 0.5 秒一次）+ 字节变化判断：
+    ///
+    /// 请求页每秒轮询一次并用「字节差 ÷ 时间差」算瞬时速率，所以字节数必须
+    /// 以秒级粒度更新。原来按 32KB 节流，慢速或小流量连接在关闭前一直显示
+    /// 0 B，也算不出速率。
     private var lastReported: UInt64 = 0
+    private var lastReportedAt: TimeInterval = 0
 
     private func reportTraffic() {
         let total = bytesDown &+ bytesUp
-        guard total &- lastReported >= 32 * 1024 else { return }
+        guard total != lastReported else { return }
+        let now = Date().timeIntervalSinceReferenceDate
+        guard now - lastReportedAt >= 0.5 else { return }
         lastReported = total
+        lastReportedAt = now
         onTraffic?(bytesDown, bytesUp)
     }
 
