@@ -25,9 +25,10 @@ struct RequestsPane: View {
     /// 已完成的历史记录噪音太大。
     @State private var scope: Scope = .active
     @State private var selection = Set<RequestRow.ID>()
-    /// 列显示状态。SwiftUI 的 Table 没有列显示/顺序的 API，由下面的
-    /// RequestsTableConfigurator 配底层 NSTableView，表头右键切换可见列。
-    @ObservedObject private var columns = RequestsColumns.shared
+    /// 列的显示与顺序。系统表格自带这套交互（拖动列头排序、表头右键隐藏列），
+    /// 状态放在 SceneStorage 里，随窗口恢复。
+    @SceneStorage("sdp.requests.columnCustomization")
+    private var columnCustomization = TableColumnCustomization<RequestRow>()
     /// 默认最新在前；点列头按列排序。
     @State private var sortOrder: [KeyPathComparator<RequestRow>] = [
         KeyPathComparator(\RequestRow.startedAt, order: .reverse),
@@ -48,29 +49,29 @@ struct RequestsPane: View {
             } else {
                 // 表格而不是卡片：请求记录可能上百条，Table 背后是 NSTableView，
                 // 只为可见行建视图，列头和排序也是系统给的——与活动监视器同一种形态。
-                Table(rows, selection: $selection, sortOrder: $sortOrder) {
+                Table(rows, selection: $selection, sortOrder: $sortOrder,
+                      columnCustomization: $columnCustomization) {
                     TableColumn("目标", value: \.target) { targetCell($0) }
-                        .width(min: 160, ideal: 240)
+                        .width(min: 160, ideal: 240).customizationID(RequestsColumn.target.rawValue)
                     TableColumn("对端", value: \.remoteText) { remoteCell($0) }
-                        .width(min: 100, ideal: 150)
+                        .width(min: 100, ideal: 150).customizationID(RequestsColumn.remote.rawValue)
                     TableColumn("协议", value: \.protoText) { protoCell($0) }
-                        .width(min: 48, ideal: 64)
+                        .width(min: 48, ideal: 64).customizationID(RequestsColumn.proto.rawValue)
                     TableColumn("策略", value: \.policyText) { policyCell($0) }
-                        .width(min: 80, ideal: 140)
+                        .width(min: 80, ideal: 140).customizationID(RequestsColumn.policy.rawValue)
                     TableColumn("下载速率", value: \.downloadRate) { downloadRateCell($0) }
-                        .width(min: 62, ideal: 84)
+                        .width(min: 62, ideal: 84).customizationID(RequestsColumn.downloadRate.rawValue)
                     TableColumn("上传速率", value: \.uploadRate) { uploadRateCell($0) }
-                        .width(min: 62, ideal: 84)
+                        .width(min: 62, ideal: 84).customizationID(RequestsColumn.uploadRate.rawValue)
                     TableColumn("已下载", value: \.bytesIn) { bytesInCell($0) }
-                        .width(min: 60, ideal: 80)
+                        .width(min: 60, ideal: 80).customizationID(RequestsColumn.bytesIn.rawValue)
                     TableColumn("已上传", value: \.bytesOut) { bytesOutCell($0) }
-                        .width(min: 60, ideal: 80)
+                        .width(min: 60, ideal: 80).customizationID(RequestsColumn.bytesOut.rawValue)
                     TableColumn("状态", value: \.state) { statusCell($0) }
-                        .width(min: 62, ideal: 78)
+                        .width(min: 62, ideal: 78).customizationID(RequestsColumn.state.rawValue)
                     TableColumn("耗时", value: \.duration) { durationCell($0) }
-                        .width(min: 52, ideal: 70)
+                        .width(min: 52, ideal: 70).customizationID(RequestsColumn.duration.rawValue)
                 }
-                .background(RequestsTableConfigurator(hidden: columns.hidden))
             }
         }
         .navigationTitle("最近请求")
@@ -280,177 +281,10 @@ struct RequestsPane: View {
     }
 }
 
-/// 请求表的列显示状态。
-///
-/// 表头的右键菜单（AppKit）和 SwiftUI 页面共用这一份状态，存 UserDefaults。
-@MainActor
-final class RequestsColumns: ObservableObject {
-    static let shared = RequestsColumns()
-
-    @Published private(set) var hidden: Set<String>
-
-    private static let key = "sdp.requests.hiddenColumns"
-
-    private init() {
-        let saved = UserDefaults.standard.string(forKey: Self.key) ?? ""
-        hidden = Set(saved.split(separator: ",").map(String.init))
-    }
-
-    func setVisible(_ title: String, _ visible: Bool) {
-        if visible { hidden.remove(title) } else { hidden.insert(title) }
-        UserDefaults.standard.set(hidden.sorted().joined(separator: ","), forKey: Self.key)
-    }
-
-    func reset() {
-        hidden = []
-        UserDefaults.standard.set("", forKey: Self.key)
-    }
-}
-
-/// 请求表可以显示/隐藏的列。顺序以表格里的列头顺序为准（用户可拖动），
-/// 这里只用来生成菜单项。
+/// 列的稳定标识：`TableColumnCustomization` 靠它把用户调整过的顺序/可见性
+/// 对应回具体列，改了名字等于丢配置。
 enum RequestsColumn: String, CaseIterable {
     case target, remote, proto, policy, downloadRate, uploadRate, bytesIn, bytesOut, state, duration
-
-    var title: String {
-        switch self {
-        case .target: return "目标"
-        case .remote: return "对端"
-        case .proto: return "协议"
-        case .policy: return "策略"
-        case .downloadRate: return "下载速率"
-        case .uploadRate: return "上传速率"
-        case .bytesIn: return "已下载"
-        case .bytesOut: return "已上传"
-        case .state: return "状态"
-        case .duration: return "耗时"
-        }
-    }
-}
-
-/// 配置请求表的底层 `NSTableView`。
-///
-/// SwiftUI 的 `Table` 没有"列显示"的 API：`NSTableColumn.isHidden` 只在 AppKit
-/// 那一层。这里挂一个占位视图，等它进入窗口后找到请求表，给表头挂右键菜单
-/// 并同步列的可见性。
-///
-/// 为什么用 `viewDidMoveToWindow` + 重试：`Table` 的表格视图是在 SwiftUI 布局
-/// 阶段才创建的，占位视图的 `updateNSView` 第一次跑时它还不存在，而且之后
-/// 不一定会再被调用（视图值没变）。
-///
-/// 关于列顺序：**拖不动是 SwiftUI 的限制**——它每次更新 `Table` 都会按代码
-/// 里的声明顺序重置列顺序（实测：数据每秒刷新时被重置）。所以这里不启用
-/// 列拖动，避免拖完下一秒被弹回。
-private struct RequestsTableConfigurator: NSViewRepresentable {
-    let hidden: Set<String>
-
-    private final class HostView: NSView {
-        var onMovedToWindow: (() -> Void)?
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            if window != nil { onMovedToWindow?() }
-        }
-    }
-
-    @MainActor
-    final class Coordinator: NSObject {
-        weak var table: NSTableView?
-        var retries = 0
-
-        @objc func toggleColumn(_ sender: NSMenuItem) {
-            guard let title = sender.representedObject as? String else { return }
-            RequestsColumns.shared.setVisible(title, sender.state == .off)
-        }
-
-        @objc func resetColumns(_ sender: NSMenuItem) {
-            RequestsColumns.shared.reset()
-        }
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeNSView(context: Context) -> NSView {
-        let host = HostView(frame: .zero)
-        host.onMovedToWindow = { [weak host] in
-            guard let host else { return }
-            MainActor.assumeIsolated { schedule(host, context.coordinator) }
-        }
-        return host
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        MainActor.assumeIsolated { apply(context.coordinator) }
-    }
-
-    @MainActor
-    private func schedule(_ host: NSView, _ coordinator: Coordinator) {
-        guard coordinator.table == nil, coordinator.retries < 40 else { return }
-        coordinator.retries += 1
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak host] in
-            guard let host else { return }
-            MainActor.assumeIsolated {
-                apply(coordinator)
-                if coordinator.table == nil { schedule(host, coordinator) }
-            }
-        }
-    }
-
-    @MainActor
-    private func apply(_ coordinator: Coordinator) {
-        let table = coordinator.table ?? Self.findTable()
-        guard let table else { return }
-        coordinator.table = table
-        table.allowsColumnReordering = false
-        table.headerView?.menu = makeHeaderMenu(coordinator: coordinator)
-        for column in table.tableColumns {
-            column.isHidden = hidden.contains(column.title)
-        }
-    }
-
-    @MainActor
-    private func makeHeaderMenu(coordinator: Coordinator) -> NSMenu {
-        let menu = NSMenu()
-        for column in RequestsColumn.allCases {
-            let item = NSMenuItem(title: column.title,
-                                  action: #selector(Coordinator.toggleColumn(_:)),
-                                  keyEquivalent: "")
-            item.target = coordinator
-            item.representedObject = column.title
-            item.state = hidden.contains(column.title) ? .off : .on
-            menu.addItem(item)
-        }
-        menu.addItem(.separator())
-        let reset = NSMenuItem(title: "恢复默认列",
-                               action: #selector(Coordinator.resetColumns(_:)),
-                               keyEquivalent: "")
-        reset.target = coordinator
-        menu.addItem(reset)
-        return menu
-    }
-
-    /// 窗口里还有侧边栏那个 List（也是 NSTableView），按"列标题里有目标列"筛出请求表。
-    @MainActor
-    private static func findTable() -> NSTableView? {
-        let windows = NSApp.windows.filter { $0.isVisible }
-        let ordered = ([NSApp.keyWindow, NSApp.mainWindow].compactMap { $0 }) + windows
-        for window in ordered {
-            guard let root = window.contentView else { continue }
-            if let table = search(root) { return table }
-        }
-        return nil
-    }
-
-    @MainActor
-    private static func search(_ view: NSView) -> NSTableView? {
-        if let table = view as? NSTableView, !(table is NSOutlineView),
-           table.tableColumns.contains(where: { $0.title == "目标" }) {
-            return table
-        }
-        for subview in view.subviews {
-            if let table = search(subview) { return table }
-        }
-        return nil
-    }
 }
 
 /// 最近请求的单一数据源：按需轮询 NE 内存里的请求记录。
