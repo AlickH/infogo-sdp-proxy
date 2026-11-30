@@ -86,7 +86,9 @@ struct RulesPane: View {
                     providerRows
                 }
             } header: {
-                Text(scope == .rules ? "分流规则" : "规则集")
+                if scope == .providers {
+                    Text("规则集")
+                }
             } footer: {
                 Text(scope == .rules
                      ? "按顺序匹配，首条命中。MATCH 是兜底。"
@@ -301,10 +303,22 @@ struct RulesPane: View {
         }
     }
 
-    /// MATCH 没有值，显示兜底说明更有意义。
+    /// MATCH 没有值，显示兜底说明；RULE-SET / DOMAIN-SET 若为 URL 或路径，仅展示最后的文件名与扩展名。
     private func ruleValueText(_ parsed: ProfileRule?, fallback: String) -> String {
-        if parsed?.kind == .match { return "其余全部流量" }
-        return parsed?.value ?? fallback
+        guard let parsed else { return fallback }
+        if parsed.kind == .match { return "其余全部流量" }
+        if parsed.kind == .ruleSet || parsed.kind == .domainSet {
+            let raw = parsed.value.trimmingCharacters(in: .whitespaces)
+            if let url = URL(string: raw), url.scheme != nil {
+                let last = url.lastPathComponent
+                if !last.isEmpty && last != "/" { return last }
+            }
+            if raw.contains("/"), let last = raw.split(separator: "/").last, !last.isEmpty {
+                let clean = last.split(separator: "?", maxSplits: 1).first.map(String.init) ?? String(last)
+                if !clean.isEmpty { return clean }
+            }
+        }
+        return parsed.value
     }
 
     /// RULE-SET / DOMAIN-SET 引用的规则集：取缓存里实际展开出的条数，能立刻看出
@@ -612,7 +626,7 @@ struct RuleMetadataItemView: View {
                 }
             }
         }
-        .font(.caption.weight(.light))
+        .font(.caption.weight(.regular))
         .foregroundStyle(.primary)
         .lineLimit(1)
         .truncationMode(.tail)

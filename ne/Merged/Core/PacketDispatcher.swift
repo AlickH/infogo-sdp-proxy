@@ -95,6 +95,10 @@ final class PacketDispatcher: @unchecked Sendable {
     /// utun。所以 DIRECT 必须由引擎终结连接后再拨号（见 DirectEgress）。
     /// 这里持有共享的流式代理引擎——它已经有 hev（用户态 TCP 栈）。
     weak var directEngine: TunnelEngine?
+    /// 当前是否安装了全局 TUN 路由（`TUN 模式` / `系统代理优先`）。
+    /// 为 true 时 DIRECT 流量也会进入 utun 并由 hev+DirectEgress 转发，
+    /// 因此 DNS 阶段同样为其分配假 IP，保留域名信息并避免请求记录全变裸 IP。
+    var installsDefaultRoute: Bool = false
 
     /// 额外排除出隧道的网段。
     ///
@@ -448,7 +452,10 @@ final class PacketDispatcher: @unchecked Sendable {
     func buildSettings(takeover: TakeoverMode = .full,
                        tunnelRemoteAddress: String = "127.0.0.1") -> NEPacketTunnelNetworkSettings {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: tunnelRemoteAddress)
-        let list = lock.withLock { engines }
+        let list = lock.withLock {
+            installsDefaultRoute = takeover.installsDefaultRoute
+            return engines
+        }
 
         // 先把上游 DNS 登记并排除出隧道，再构造路由——顺序不能反：
         // 排除路由在下面一次性生成，之后追加不会生效。
@@ -509,18 +516,12 @@ final class PacketDispatcher: @unchecked Sendable {
             let ruleTunnelCIDRs = lock.withLock { ruleEngine?.tunnelIPv4RuleCIDRs ?? [] }
             var routes: [NEIPv4Route] = []
             if takeover.installsDefaultRoute {
-                // 全接管。用 0/1 + 128/1 两条**更具体**的路由，而不是
-                // 0.0.0.0/0：两条 /1 覆盖整个 IPv4 地址空间，按最长前缀
-                // 必定胜出，不依赖系统如何处理重复的默认路由。
-                //
-                // macOS 允许物理网卡与 utun 各持一条 default（实测并存），
-                // 但「隧道有 default」不等于「流量会进隧道」——下发 /0 时
-                // 最终落到哪条依赖系统选路实现，本项目没有实测过。用 /1
-                // 分割是确定行为，不引入这种不确定性。
-                routes.append(NEIPv4Route(destinationAddress: "0.0.0.0",
-                                          subnetMask: "128.0.0.0"))
-                routes.append(NEIPv4Route(destinationAddress: "128.0.0.0",
-                                          subnetMask: "128.0.0.0"))
+                // 全接管：必须使用标准默认路由 NEIPv4Route.default()（0.0.0.0/0），不能用 0/1 + 128/1。
+                // macOS 只有在 utun 声明 0.0.0.0/0 时，才会把物理网卡（en0）的原默认路由降级为
+                // scoped 路由（UGScIg en0）；若改为 0/1 + 128/1，en0 只保留 unscoped default
+                // （UGScg），所有绑定物理网卡（IP_BOUND_IF = en0）的直连与外联 socket 查表会
+                // 返回 not in table（ENETUNREACH / Network is unreachable）。
+                routes.append(NEIPv4Route.default())
             } else {
                 // 非默认路由：接管引擎声明的网段 + 用户规则里显式指向 L3 隧道的 IP-CIDR 网段。
                 // 直连真实 IP 的公网流量不进隧道，靠 DNS 假 IP 把域名流量拉进来。
@@ -658,8 +659,6 @@ final class PacketDispatcher: @unchecked Sendable {
             // 应用会因回包来源不符而 RST。
             proxy.decide = { [weak self] domain, port in
                 guard let self else { return .pass }
-                // skip-proxy 优先：它是显式的「永远直连」清单
-                if self.isSkipped(domain) { return .pass }
                 return self.decideDNS(domain: domain, port: port)
             }
             // 上游连续失败只记录健康事件，**不要在运行时偷偷关闭 DNS 接管**。
@@ -1015,6 +1014,13 @@ final class PacketDispatcher: @unchecked Sendable {
             installOutboundHandler(for: engine)
         }
 
+        // 必须先启动 packetFlow 读循环再并行启动引擎：
+        // setTunnelNetworkSettings 此时已把系统 DNS 指向 198.18.0.2:53，
+        // 若等到所有引擎 start() 完成才调 pump()，引擎启动阶段（如 WG 解析 endpoint 域名）
+        // 发往 198.18.0.2:53 的 DNS 查询会无人消费，形成 30 秒死锁并让 UI 卡在「正在连接…」。
+        self.running = true
+        self.pump()
+
         let group = DispatchGroup()
         var firstError: Error?
         var succeededCount = 0
@@ -1037,11 +1043,10 @@ final class PacketDispatcher: @unchecked Sendable {
             guard let self = self else { completion(nil); return }
             let (okCount, err) = errLock.withLock { (succeededCount, firstError) }
             if okCount == 0, let err {
+                self.running = false
                 completion(err)
                 return
             }
-            self.running = true
-            self.pump()
             completion(nil)
         }
     }
@@ -1078,18 +1083,23 @@ final class PacketDispatcher: @unchecked Sendable {
 
     /// 域名是否命中 skip-proxy 列表。
     /// 列表项可以是精确域名、后缀（`.corp`）或 CIDR（对域名查询不适用）。
+    /// 与 LocalProxyServer.SkipMatcher 保持一致：支持 `*.example.com`、`.example.com`、`example.com`。
     func isSkipped(_ domain: String) -> Bool {
-        let host = domain.lowercased()
+        let host = domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
         lock.lock()
         let list = skipProxy
         lock.unlock()
         for entry in list {
-            // 只按域名判断：CIDR 项留给数据面的路由排除处理
             if entry.contains("/") { continue }
-            let e = entry.lowercased()
-            if e.hasPrefix(".") {
-                if host.hasSuffix(e) { return true }
-            } else if host == e || host.hasSuffix("." + e) {
+            let raw = entry.trimmingCharacters(in: .whitespaces).lowercased()
+            guard !raw.isEmpty else { continue }
+            if raw.hasPrefix("*.") {
+                let tail = String(raw.dropFirst(2))
+                if !tail.isEmpty, host.hasSuffix("." + tail) { return true }
+            } else if raw.hasPrefix(".") {
+                let tail = String(raw.dropFirst(1))
+                if !tail.isEmpty, host.hasSuffix("." + tail) { return true }
+            } else if host == raw || host.hasSuffix("." + raw) {
                 return true
             }
         }
@@ -1152,6 +1162,21 @@ final class PacketDispatcher: @unchecked Sendable {
         // （五元组尚未产生），真正的命中在数据面按连接记一次。
         // 两处都记会让同一条连接被算两次。
         let result = rules.outbound(for: ctx) ?? rules.finalOutbound
+        // skip-proxy 域名仅在未命中专用隧道/SDP 节点时放行，避免 `*.cn` 截胡企业 SDP 域名。
+        if isSkipped(domain) {
+            let isDedicated: Bool = {
+                switch result {
+                case .tunnel: return true
+                case .stream(_, let policy):
+                    return DialerRegistry.shared.type(of: policy) == "sdp"
+                case .direct, .reject, nil: return false
+                }
+            }()
+            if !isDedicated {
+                let fakeForDirect = lock.withLock { installsDefaultRoute && directEngine != nil }
+                return fakeForDirect ? .proxy : .pass
+            }
+        }
         Diag.log("dns", "判定 \(domain)：\(result?.displayName ?? "无命中")")
         switch result {
         case .tunnel, .stream:
@@ -1160,14 +1185,12 @@ final class PacketDispatcher: @unchecked Sendable {
             // 拦截：回 0.0.0.0，应用立刻连不上。
             // 给真实 IP 再在数据面拦是补救，连接已经建立起来了。
             return .reject
-        case .direct:
-            // 直连：返回真实地址，完全不进隧道。
-            // 给假 IP 会因回程改不到源地址而 RST（DIRECT 的回程由内核
-            // 直接收发，不经过我们）。
-            return .pass
-        case nil:
-            // 规则与引擎路由都没有覆盖：同样按直连处理。
-            return .pass
+        case .direct, nil:
+            // 全局 TUN 接管且存在直连终结引擎时，DIRECT 流量同样经 utun → hev → DirectEgress，
+            // 分配假 IP 可在数据面与请求记录中完整保留域名（本地域/代理服务器域名已在上方 .pass 放行）。
+            // 非默认路由下不接管公网 IP，必须返回真实 IP 让流量直接走物理网卡。
+            let fakeForDirect = lock.withLock { installsDefaultRoute && directEngine != nil }
+            return fakeForDirect ? .proxy : .pass
         }
     }
 

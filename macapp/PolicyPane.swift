@@ -311,6 +311,19 @@ struct PolicyGroupSheet: View {
         return GlassCardTintPalette.red
     }
 
+    /// 将内部等效延迟成本（scoreMs，越低越好）换算为直观的 0–100 评分（越高越好）。
+    private func displaySmartScore(_ scoreMs: Int) -> Int {
+        let clamped = max(0, scoreMs)
+        let raw = 100.0 / (1.0 + Double(clamped) / 250.0)
+        return min(100, max(0, Int(raw.rounded())))
+    }
+
+    private func smartScoreTint(_ score: Int) -> Color {
+        if score >= 70 { return GlassCardTintPalette.connectionGreen }
+        if score >= 45 { return GlassCardTintPalette.orange }
+        return GlassCardTintPalette.red
+    }
+
     @ViewBuilder
     private func smartTags(_ st: MergedTunnel.SmartNodeStat) -> some View {
         if st.cooldownSec > 0 {
@@ -321,11 +334,12 @@ struct PolicyGroupSheet: View {
             let rateTint: Color = st.successRate >= 90
                 ? GlassCardTintPalette.connectionGreen
                 : (st.successRate >= 70 ? GlassCardTintPalette.orange : GlassCardTintPalette.red)
+            let score = displaySmartScore(st.scoreMs)
             ProxyMetadataTag(text: "\(st.successRate)%",
                              backgroundColor: rateTint,
                              monospacedDigits: true)
-            ProxyMetadataTag(text: "评分 \(st.scoreMs)",
-                             backgroundColor: latencyTint(st.scoreMs),
+            ProxyMetadataTag(text: "评分 \(score)",
+                             backgroundColor: smartScoreTint(score),
                              monospacedDigits: true)
         }
     }

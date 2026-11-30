@@ -64,9 +64,13 @@ type wgPacketDevice struct {
 
 // wgNetstackState 是 netstack 的运行时状态。发布后只读，Close 时置 nil。
 type wgNetstackState struct {
-	dev   tsTun.Device
-	net   *netStack
-	local netip.Addr
+	dev     tsTun.Device
+	net     *netStack
+	local   netip.Addr
+	portsMu sync.RWMutex
+	// netstack 主动发出的 (proto<<16 | srcPort) 集合，
+	// 避免 Write() 把所有目的地址为 local 的 OS L3 回包误吞给 netstack。
+	ports map[uint32]struct{}
 }
 
 // setupNetstack 初始化 netstack；重复调用是幂等的。
@@ -80,19 +84,84 @@ func (d *wgPacketDevice) setupNetstack(local netip.Addr, dns []netip.Addr, mtu i
 	if err != nil {
 		return err
 	}
-	d.nsState.Store(&wgNetstackState{dev: dev, net: stack, local: local})
-	go d.pumpNetstack(dev)
+	state := &wgNetstackState{dev: dev, net: stack, local: local, ports: make(map[uint32]struct{})}
+	d.nsState.Store(state)
+	go d.pumpNetstack(state)
 	return nil
 }
 
+func (s *wgNetstackState) noteOutboundPort(pkt []byte) {
+	key, ok := packetPortKey(pkt, true)
+	if !ok {
+		return
+	}
+	s.portsMu.Lock()
+	if len(s.ports) > 4096 {
+		s.ports = make(map[uint32]struct{})
+	}
+	s.ports[key] = struct{}{}
+	s.portsMu.Unlock()
+}
+
+func (s *wgNetstackState) ownsInboundPort(pkt []byte) bool {
+	key, ok := packetPortKey(pkt, false)
+	if !ok {
+		return false
+	}
+	s.portsMu.RLock()
+	_, exists := s.ports[key]
+	s.portsMu.RUnlock()
+	return exists
+}
+
+// packetPortKey 提取 TCP/UDP 的 (proto<<16 | port)；outbound=true 取源端口，false 取目的端口。
+func packetPortKey(pkt []byte, outbound bool) (uint32, bool) {
+	if len(pkt) < 20 {
+		return 0, false
+	}
+	switch pkt[0] >> 4 {
+	case 4:
+		proto := pkt[9]
+		if proto != 6 && proto != 17 {
+			return 0, false
+		}
+		ihl := int(pkt[0]&0x0f) * 4
+		if ihl < 20 || len(pkt) < ihl+4 {
+			return 0, false
+		}
+		off := ihl
+		if !outbound {
+			off += 2
+		}
+		port := binary.BigEndian.Uint16(pkt[off : off+2])
+		return uint32(proto)<<16 | uint32(port), true
+	case 6:
+		if len(pkt) < 44 {
+			return 0, false
+		}
+		proto := pkt[6]
+		if proto != 6 && proto != 17 {
+			return 0, false
+		}
+		off := 40
+		if !outbound {
+			off += 2
+		}
+		port := binary.BigEndian.Uint16(pkt[off : off+2])
+		return uint32(proto)<<16 | uint32(port), true
+	default:
+		return 0, false
+	}
+}
+
 // pumpNetstack 把 netstack 出向的包塞进同一个 in 队列，wg 的 Read 不需要
-// 知道包的来源。
-func (d *wgPacketDevice) pumpNetstack(dev tsTun.Device) {
+// 知道包的来源，同时登记源端口供 Write() 精确分流回包。
+func (d *wgPacketDevice) pumpNetstack(state *wgNetstackState) {
 	const spacing = tsTun.ReadPacketSpacing
 	buf := make([]byte, 65536+2*spacing)
 	pkts := make([]tsTun.ReadPacket, 1)
 	for {
-		n, err := dev.Read(buf, pkts)
+		n, err := state.dev.Read(buf, pkts)
 		if err != nil {
 			return
 		}
@@ -102,6 +171,7 @@ func (d *wgPacketDevice) pumpNetstack(dev tsTun.Device) {
 				continue
 			}
 			pkt := append([]byte(nil), buf[off:off+size]...)
+			state.noteOutboundPort(pkt)
 			select {
 			case <-d.closed:
 				return
@@ -126,24 +196,24 @@ func (d *wgPacketDevice) closeNetstack() {
 
 // isForNetstack 判断包是否该交给 netstack。
 //
-// 只接管目的地址等于隧道接口地址的 TCP/UDP：OS 自己发出的流量目的地址是
-// 远端，继续走 Swift；对端主动连到接口地址的连接由 netstack 处理（客户端
-// 场景很少）。
-func isForNetstack(pkt []byte, local netip.Addr) bool {
+// 必须同时满足「目的地址等于隧道接口地址」且「(proto, dstPort) 属于 netstack
+// 主动发起过的本地端口」。原先只判断 dstIP == local，会把所有 OS L3 隧道回包
+// （目的地址同样是 local）全部吞进 netstack，导致系统侧 WG 流量彻底断流。
+func isForNetstack(pkt []byte, state *wgNetstackState) bool {
 	switch pkt[0] >> 4 {
 	case 4:
 		if len(pkt) < 20 || (pkt[9] != 6 && pkt[9] != 17) {
 			return false
 		}
 		addr := netip.AddrFrom4([4]byte{pkt[16], pkt[17], pkt[18], pkt[19]})
-		return addr == local
+		return addr == state.local && state.ownsInboundPort(pkt)
 	case 6:
 		if len(pkt) < 40 || (pkt[6] != 6 && pkt[6] != 17) {
 			return false
 		}
 		var raw [16]byte
 		copy(raw[:], pkt[24:40])
-		return netip.AddrFrom16(raw) == local
+		return netip.AddrFrom16(raw) == state.local && state.ownsInboundPort(pkt)
 	default:
 		return false
 	}
@@ -361,7 +431,7 @@ func (d *wgPacketDevice) Write(bufs [][]byte, offset int) (int, error) {
 		if len(pkt) == 0 {
 			continue
 		}
-		if state != nil && isForNetstack(pkt, state.local) {
+		if state != nil && isForNetstack(pkt, state) {
 			// netstack 的连接由它自己消费；不能再投给 Swift，否则 OS 会对
 			// 一个并不存在的连接回 RST。
 			_, _ = state.dev.Write([][]byte{pkt}, 0)

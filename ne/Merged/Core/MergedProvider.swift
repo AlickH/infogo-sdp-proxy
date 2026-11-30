@@ -131,6 +131,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 直连出口/DNS 上游要绑物理网卡。必须在建隧道之前解析：
         // 隧道一起来，全局 IPv4 主接口可能就变成 utun 了。
         PhysicalPath.shared.start()
+        ProxyTransport.defaultPhysicalInterface = { PhysicalPath.shared.interface }
         DnsProxy.installDoHH2Factory { host, port, iface, onClose in
             DoHHTTP2ClientSession(host: host, port: port, iface: iface, onClose: onClose)
         }
@@ -349,6 +350,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 没有流式代理时它是 nil——那种配置下 DIRECT 只能靠 excludedRoutes
         // 让目的地址根本不进隧道（见 buildSettings）。
         d.setDirectEngine(streamEngine)
+        DirectEgress.setDNSResolver { [weak d] host in
+            d?.resolveDirectIPv4(host).map { IPPrefix.string($0) }
+        }
         dispatcher = d
 
         // 配置变更检查：config.json 变了就热应用。不能高频扫（无谓 IO），

@@ -36,7 +36,9 @@ enum EndpointResolver {
         var pending: [String] = []
         var resolved: [String: [String]] = [:]
         for host in hosts {
-            if let ips = snapshot[host] {
+            if isIPv4(host) || isIPv6(host) {
+                resolved[host] = [host]
+            } else if let ips = snapshot[host] {
                 resolved[host] = ips
             } else {
                 pending.append(host)
@@ -46,9 +48,9 @@ enum EndpointResolver {
             let fresh = resolveWithTimeout(pending, timeout: 1.5)
             if !fresh.isEmpty {
                 cacheLock.lock()
-                for (host, ips) in fresh { cache[host] = ips }
+                for (host, ips) in fresh where !ips.isEmpty { cache[host] = ips }
                 cacheLock.unlock()
-                for (host, ips) in fresh { resolved[host] = ips }
+                for (host, ips) in fresh where !ips.isEmpty { resolved[host] = ips }
                 saveDiskCache()
             }
         }
@@ -96,23 +98,35 @@ enum EndpointResolver {
         try? data.write(to: cacheURL, options: .atomic)
     }
 
-    /// 把 getaddrinfo 移出调用线程，并给整批解析一个硬上限。
-    /// 超时只记录并返回空，不把隧道启动/热更新无限拖住。
+    /// 并发解析外联主机名，并在统一截止时间前收集所有已完成的解析结果。
+    /// 避免串行解析时个别慢域名拖垮整批（原先超时会丢弃全部已解析结果）。
     private static func resolveWithTimeout(_ hosts: [String],
                                            timeout: TimeInterval) -> [String: [String]] {
-        nonisolated(unsafe) var result: [String: [String]] = [:]
-        let sem = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .userInitiated).async {
-            var local: [String: [String]] = [:]
-            for host in hosts { local[host] = resolve(host) }
-            result = local
-            sem.signal()
+        let lock = NSLock()
+        nonisolated(unsafe) var partial: [String: [String]] = [:]
+        let group = DispatchGroup()
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        for host in hosts {
+            group.enter()
+            queue.async {
+                let ips = resolve(host)
+                lock.lock()
+                partial[host] = ips
+                lock.unlock()
+                group.leave()
+            }
         }
-        if sem.wait(timeout: .now() + timeout) == .timedOut {
-            Diag.log("merged", "外联目标解析超时（\(hosts.joined(separator: ","))），先不排除")
-            return [:]
+        let timedOut = group.wait(timeout: .now() + timeout) == .timedOut
+        lock.lock()
+        let snapshot = partial
+        lock.unlock()
+        if timedOut {
+            let missing = hosts.filter { snapshot[$0] == nil }
+            if !missing.isEmpty {
+                Diag.log("merged", "外联目标部分解析超时（\(missing.count)/\(hosts.count)：\(missing.prefix(6).joined(separator: ","))），其余已保留")
+            }
         }
-        return result
+        return snapshot
     }
 
     /// `1.2.3.4:80` / `[::1]:80` / `host` → host

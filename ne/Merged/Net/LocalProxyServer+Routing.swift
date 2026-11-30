@@ -302,9 +302,24 @@ extension LocalProxyServer {
             return (userAgentRules, ruleEngine, skipMatcher, excludeSimpleHostnames)
         }()
 
-        // skip-proxy / directRoutes 与 TUN 路径同一语义：命中后走物理网卡。
-        // 必须放在规则引擎之前，否则本地代理会先把请求交给代理规则。
+        // skip-proxy / directRoutes 与 TUN 路径同一语义：命中后走物理网卡；
+        // 但若命中 SDP 企业资源规则，仍由 SDP 接管（避免 `*.cn` 截胡企业域名）。
         if matcher.matches(host) {
+            if let engine {
+                let ip = IPPrefix.parseIP(host)
+                let probeCtx = MatchContext(destination: ip ?? 0, port: port, domain: host,
+                                            ipProtocol: 6, source: 0x7F00_0001,
+                                            source6: [UInt8](repeating: 0, count: 15) + [1],
+                                            inType: inType, inPort: inPort, realIP: ip)
+                if let matched = engine.matchedRule(for: probeCtx) {
+                    let out = engine.outbound(for: matched, context: probeCtx)
+                    if case .stream(_, let policy) = out,
+                       DialerRegistry.shared.type(of: policy) == "sdp" {
+                        let group = matched.policy ?? RuleEngine.groupName(fromRule: matched.source)
+                        return .stream(policy: policy, group: group, ip: ip)
+                    }
+                }
+            }
             Diag.log("proxy", "[skip] \(host):\(port) 命中 skip-proxy/直连路由")
             return .direct
         }

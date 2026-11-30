@@ -587,8 +587,14 @@ extension StreamProxyEngine {
                     }()
                     guard shouldStart else { return }
 
-                    // 慢握手保护：仅对主尝试启用（4 秒内未连上且存在健康备选节点时，并行拉起次优节点）。
+                    // 慢握手保护：仅对主尝试启用，按节点历史均值 × 1.5 动态计算阈值（1.2s...4.0s，无历史默认 3.0s）。
                     if isPrimary, canFailover, let groupName, let failover {
+                        let slowThresholdSec: TimeInterval = {
+                            if let expected = LatencyStore.shared.expectedConnectLatency(for: policyName) {
+                                return min(4.0, max(1.2, expected * 1.5))
+                            }
+                            return 3.0
+                        }()
                         let timer = DispatchWorkItem { [weak self] in
                             guard let self else { return }
                             let excluding: Set<String>? = {
@@ -610,13 +616,13 @@ extension StreamProxyEngine {
                                 return true
                             }()
                             guard reserved else { return }
-                            Diag.log("proxy", "\(self.engineName) smart 慢握手切换 \(self.target):\(self.port) \(policyName) → \(nextPolicy)")
+                            Diag.log("proxy", "\(self.engineName) smart 慢握手切换（>\(String(format: "%.1f", slowThresholdSec))s）\(self.target):\(self.port) \(policyName) → \(nextPolicy)")
                             self.launch(policyName: nextPolicy, dialer: nextDialer, isPrimary: false)
                         }
                         lock.lock()
                         slowTimer = timer
                         lock.unlock()
-                        connQueue.asyncAfter(deadline: .now() + 4.0, execute: timer)
+                        connQueue.asyncAfter(deadline: .now() + slowThresholdSec, execute: timer)
                     }
 
                     dialer.connectTimed(host: dialHost, port: port, queue: connQueue,
@@ -663,8 +669,6 @@ extension StreamProxyEngine {
                             relay.onFirstByte = {
                                 let ms = Int(Date().timeIntervalSince(attemptStart) * 1000)
                                 RequestLog.shared.markFirstByte(reqID, milliseconds: ms)
-                                LatencyStore.shared.recordFirstByte(
-                                    policyName, firstByteMs: ms, host: target, asn: targetASN)
                                 Diag.log("timing", "\(target):\(port) 首字节=\(ms)ms")
                             }
                             relay.onFinish = { down, up in

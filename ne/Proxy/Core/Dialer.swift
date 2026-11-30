@@ -494,94 +494,103 @@ final class DialerRegistry: @unchecked Sendable {
         }
     }
 
-    /// 用原生拨号器测一次「连到 target」的耗时；没有该策略返回 false。
-    /// 5 秒超时，超时/失败回调 nil。
+    /// 用原生拨号器做真实端到端 HTTP 探测（HEAD /generate_204），验证代理协议握手与落地连通性。
+    /// 没有该策略返回 false；超时或未收到合法 HTTP 响应回调 nil。
     @discardableResult
     func probe(policy: String, host: String, port: UInt16,
                timeout: TimeInterval = 5,
                completion: @escaping @Sendable (Double?) -> Void) -> Bool {
         guard let dialer = dialer(for: policy) else { return false }
-        // 链式节点必须沿前置链测到自己的服务器；直连测的是本机到落地服务器的
-        // TCP 往返，和真实数据路径无关（url-test 会据此选到链其实不通的节点）。
-        if let chained = dialer as? ChainProbeDialer {
-            chained.probeChain(timeout: timeout, completion: completion)
-            return true
-        }
-        // 延迟 = 节点服务器的一次 TCP 握手。
-        //
-        // 之前是「通过代理拨公网目标」，把「节点 → 目标」也算进去了：
-        // 美国节点连国内解析出的 IP 要跨太平洋，数值直接翻倍；订阅自带的
-        // test-host 又把目标指到苹果 CDN，测出来和实际体验完全对不上。
-        // QUIC 系（hy2/tuic）没有 TCP 端口，仍走代理拨号。
-        lock.lock()
-        let serverInfo = servers[policy]
-        lock.unlock()
-        if let s = serverInfo, !s.udpOnly {
-            return tcpProbe(host: s.host, port: s.port,
-                            timeout: timeout, completion: completion)
-        }
+        // 统一经代理连目标发明文 HTTP 204 探针（含 HY2/TUIC 与链式节点）：
+        // - 消除 HY2/TUIC 等 0-RTT 多路复用协议只测本地开流得到 0-1ms 假延迟；
+        // - 消除 TCP 节点只测中转机裸握手、无法验证鉴权与落地连通性的问题。
+        let probeHost = host.isEmpty ? "www.gstatic.com" : host
+        let probePort: UInt16 = (port == 0 || port == 443) ? 80 : port
         let start = DispatchTime.now()
-        let once = OnceFlag()
         let queue = DispatchQueue.global(qos: .utility)
-        queue.asyncAfter(deadline: .now() + timeout) {
-            if once.fire() { completion(nil) }
+
+        final class ProbeBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            private var stream: ProxyStream?
+
+            func attach(_ s: ProxyStream) -> Bool {
+                lock.lock()
+                if done {
+                    lock.unlock()
+                    s.cancel()
+                    return false
+                }
+                stream = s
+                lock.unlock()
+                return true
+            }
+
+            func finish() -> (won: Bool, stream: ProxyStream?) {
+                lock.lock()
+                if done {
+                    lock.unlock()
+                    return (false, nil)
+                }
+                done = true
+                let s = stream
+                stream = nil
+                lock.unlock()
+                return (true, s)
+            }
         }
-        dialer.connect(host: host, port: port, queue: queue) { result in
+
+        let box = ProbeBox()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + timeout)
+        timer.setEventHandler {
+            let res = box.finish()
+            guard res.won else { return }
+            res.stream?.cancel()
+            completion(nil)
+        }
+        timer.resume()
+
+        dialer.connect(host: probeHost, port: probePort, queue: queue) { result in
             switch result {
-            case .success(let stream):
-                stream.cancel()
-                guard once.fire() else { return }
-                let ns = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
-                completion(Double(ns) / 1_000_000)
             case .failure:
-                guard once.fire() else { return }
+                let res = box.finish()
+                guard res.won else { return }
+                timer.cancel()
+                res.stream?.cancel()
                 completion(nil)
+            case .success(let stream):
+                guard box.attach(stream) else { return }
+                let req = Data("HEAD /generate_204 HTTP/1.1\r\nHost: \(probeHost)\r\nConnection: close\r\n\r\n".utf8)
+                stream.send(req) { sendErr in
+                    if sendErr != nil {
+                        let res = box.finish()
+                        guard res.won else { return }
+                        timer.cancel()
+                        (res.stream ?? stream).cancel()
+                        completion(nil)
+                        return
+                    }
+                    stream.receive(maximumLength: 256) { data, _, recvErr in
+                        let res = box.finish()
+                        guard res.won else { return }
+                        timer.cancel()
+                        (res.stream ?? stream).cancel()
+                        guard recvErr == nil, let data, data.count >= 4,
+                              data[data.startIndex] == 0x48,     // 'H'
+                              data[data.startIndex + 1] == 0x54, // 'T'
+                              data[data.startIndex + 2] == 0x54, // 'T'
+                              data[data.startIndex + 3] == 0x50  // 'P'
+                        else {
+                            completion(nil)
+                            return
+                        }
+                        let ns = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
+                        let ms = max(1.0, Double(ns) / 1_000_000)
+                        completion(ms)
+                    }
+                }
             }
-        }
-        return true
-    }
-
-    /// 一次非阻塞 TCP 握手，返回毫秒；失败返回 nil。
-    private func tcpProbe(host: String, port: UInt16, timeout: TimeInterval,
-                          completion: @escaping @Sendable (Double?) -> Void) -> Bool {
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = port.bigEndian
-        guard host.withCString({ inet_pton(AF_INET, $0, &addr.sin_addr) }) == 1 else {
-            // 域名形式：先同步解析（订阅里的 server 一般是 IP，很少走到这里）
-            let resolved = PublicDNS.resolveIPv4(host)
-            guard let ip = resolved, ip.withCString({ inet_pton(AF_INET, $0, &addr.sin_addr) }) == 1 else {
-                completion(nil); return true
-            }
-            return tcpProbeResolved(addr: addr, timeout: timeout, completion: completion)
-        }
-        return tcpProbeResolved(addr: addr, timeout: timeout, completion: completion)
-    }
-
-    private func tcpProbeResolved(addr: sockaddr_in, timeout: TimeInterval,
-                                  completion: @escaping @Sendable (Double?) -> Void) -> Bool {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { completion(nil); return true }
-        var addr = addr
-        let start = DispatchTime.now()
-        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK)
-        let rc = withUnsafePointer(to: &addr) { p in
-            p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        if rc != 0 && errno != EINPROGRESS { close(fd); completion(nil); return true }
-        DispatchQueue.global(qos: .utility).async {
-            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-            let n = poll(&pfd, 1, Int32(timeout * 1000))
-            defer { close(fd) }
-            guard n > 0, pfd.revents & Int16(POLLOUT) != 0 else { completion(nil); return }
-            var err: Int32 = 0
-            var len = socklen_t(MemoryLayout<Int32>.size)
-            getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len)
-            guard err == 0 else { completion(nil); return }
-            let ns = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
-            completion(Double(ns) / 1_000_000)
         }
         return true
     }

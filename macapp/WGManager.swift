@@ -138,8 +138,8 @@ final class WGManager: NSObject, ObservableObject, @unchecked Sendable {
     // MARK: - 配置存储
 
     func loadStore() {
+        // 没有这个文件是正常状态（从未手动添加过该类型的配置），不是错误。
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: Self.configPath)) else {
-            log("未找到配置文件: \(Self.configPath)")
             return
         }
         let dec = JSONDecoder()

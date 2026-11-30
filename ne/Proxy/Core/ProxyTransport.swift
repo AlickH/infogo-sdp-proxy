@@ -522,6 +522,27 @@ func isPeerClosed(_ error: Error?) -> Bool {
 }
 
 enum ProxyTransport {
+    /// 默认物理出口网卡提供者（由 MergedProvider 注入 `PhysicalPath.shared.interface`）。
+    /// 当节点未指定 `interface-name` 且目标为公网 IP 时自动绑定，避免外联依赖脆弱的 `/32` 排除路由。
+    nonisolated(unsafe) static var defaultPhysicalInterface: (@Sendable () -> NWInterface?)?
+
+    /// 判断是否为公网 IPv4（排除回环、RFC1918 私网、CGNAT 100.64/10、链路本地），
+    /// 防止把经 WG/Tailnet 内网可达的代理服务器错误绑到物理网卡。
+    private static func isPublicIPv4(_ host: String) -> Bool {
+        var addr = in_addr()
+        guard host.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else { return false }
+        let v = UInt32(bigEndian: addr.s_addr)
+        let a = (v >> 24) & 0xFF
+        let b = (v >> 16) & 0xFF
+        if a == 0 || a == 10 || a == 127 { return false }
+        if a == 100 && (b >= 64 && b <= 127) { return false }
+        if a == 169 && b == 254 { return false }
+        if a == 172 && (b >= 16 && b <= 31) { return false }
+        if a == 192 && b == 168 { return false }
+        if a >= 224 { return false }
+        return true
+    }
+
     /// 建一条到代理服务器的连接，TCP 就绪（TLS 则握手完成）后回调。
     ///
     /// `net` 是该节点的 mihomo 网络选项；空选项（默认）时不修改任何参数，
@@ -571,6 +592,12 @@ enum ProxyTransport {
         if let error = net.applyInterface(to: params, destination: endpointHost) {
             completion(.failure(DialerError.badConfig(error)))
             return
+        }
+        if net.interfaceName.isEmpty,
+           !NetOptions.skipsInterfaceBinding(endpointHost),
+           Self.isPublicIPv4(endpointHost),
+           let iface = Self.defaultPhysicalInterface?() {
+            params.requiredInterface = iface
         }
         let conn = NWConnection(host: NWEndpoint.Host(endpointHost),
                                 port: NWEndpoint.Port(rawValue: port)!,

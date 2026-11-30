@@ -265,9 +265,11 @@ final class LatencyStore: @unchecked Sendable {
         guard !engine.isEmpty else { return }
         let now = Date()
         let nowTs = now.timeIntervalSince1970
+        // 忽略 <5ms 的本地 0-RTT 多路复用开流耗时（如 HY2/TUIC/Smux），避免压低评分；
+        // 单次样本封顶 3 秒，防止偶发慢连接污染节点 EWMA。
         let observedSec: Double? = {
-            if let fb = firstByteMs, fb > 0 { return min(Double(fb) / 1000.0, 10.0) }
-            if let cm = connectMs, cm > 0 { return min(Double(cm) / 1000.0, 10.0) }
+            if let fb = firstByteMs, fb >= 5 { return min(Double(fb) / 1000.0, 3.0) }
+            if let cm = connectMs, cm >= 5 { return min(Double(cm) / 1000.0, 3.0) }
             return nil
         }()
         let site = SmartGroupRanking.siteKey(for: host)
@@ -443,6 +445,20 @@ final class LatencyStore: @unchecked Sendable {
         return st.consecutive
     }
 
+    /// 估算节点预期建连耗时（秒），供慢握手切换计算动态阈值（历史均值 × 1.5）。
+    func expectedConnectLatency(for engine: String) -> Double? {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        defer { lock.unlock() }
+        if let ewma = nodeStats[engine]?.ewmaLatency, ewma > 0 {
+            return ewma
+        }
+        if let s = samples[engine], nowNs &- s.atNs <= Self.staleIntervalNs, s.rtt > 0 {
+            return s.rtt
+        }
+        return nil
+    }
+
     /// 计算 Smart 组中某节点针对特定（站点、ASN、协议）的综合评分（越小越好）。
     func smartScore(for engine: String,
                     site: String?,
@@ -595,7 +611,7 @@ final class LatencyStore: @unchecked Sendable {
     func loadSmartSnapshot(from url: URL) {
         guard let data = try? Data(contentsOf: url),
               let snap = try? JSONDecoder().decode(PersistedSnapshot.self, from: data),
-              snap.version == 1 || snap.version == 2 else { return }
+              snap.version == 3 else { return }
         let cutoff = Date().timeIntervalSince1970 - Self.retentionInterval
         lock.lock(); defer { lock.unlock() }
         for (node, metric) in snap.nodeStats where metric.updatedAt >= cutoff {
@@ -642,7 +658,7 @@ final class LatencyStore: @unchecked Sendable {
         lock.unlock()
 
         let snap = PersistedSnapshot(
-            version: 2,
+            version: 3,
             savedAt: nowTs,
             nodeStats: nodes,
             siteStats: Array(sites),
@@ -857,7 +873,7 @@ enum SmartGroupRanking {
         var baseLatency: Double
         switch (realLatency, probeLatency) {
         case (let real?, let probe?):
-            baseLatency = real * 0.65 + probe * 0.35
+            baseLatency = real * 0.50 + probe * 0.50
         case (let real?, nil):
             baseLatency = real
         case (nil, let probe?):

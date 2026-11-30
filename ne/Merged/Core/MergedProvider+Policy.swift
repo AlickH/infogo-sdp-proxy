@@ -537,42 +537,72 @@ extension MergedProvider {
         var lines = profile.rules
         let streamRules = Self.streamRouteRules(profile: profile, cfg: cfg)
         guard !streamRules.isEmpty else { return lines }
-        let matchIndex = lines.firstIndex {
-            ProfileRule.parse($0)?.kind == .match
-        } ?? lines.count
-        lines.insert(contentsOf: streamRules, at: matchIndex)
+        // 流式专用节点（如 SDP）自带的企业域名与精确内网网段规则必须排在最前面：
+        // 用户规则里常见的 `RULE-SET,direct.txt,DIRECT`（含 .cn 域名）、`RULE-SET,LAN,DIRECT`
+        // （含 10.0.0.0/8）和 `GEOIP,CN,DIRECT` 都位于 MATCH 之前，若把 SDP 规则插在 MATCH
+        // 前面会被这些宽泛直连规则提前截胡，导致企业域名/内网 IP 全走直连超时。
+        lines.insert(contentsOf: streamRules, at: 0)
         return lines
     }
 
-    /// 把流式节点声明的 routes 变成指向该节点的规则。
-    /// 同一网段被多个节点声明时按节点顺序保留第一条（与规则首条命中一致）。
+    /// 把流式节点声明的规则变成指向该节点的规则。
+    ///
+    /// 注意 SDP 的两类数据不能混为一谈：
+    /// - `sdp.rules`：网关下发的精确企业资源（含 `resid`，域名或精确内网 IP/段），必须排在最前；
+    /// - `sdp.routes`：聚合后的粗粒度网段（用于 utun `includedRoutes`），其中可能包含公网 `/24`
+    ///   （如 `122.191.10.0/24`）。如果把粗粒度公网 `/24` 也做成 `IP-CIDR,...,sdp` 规则，同网段下
+    ///   不在 `sdp.rules` 里的公网服务（如 `app.cscec5b.com.cn:9102`）会被误导进 SDP 并因查不到
+    ///   `resid` 直接报错 `sdp 无可用路由 resid=`。
+    /// 因此对 SDP 节点：
+    /// - 精确域名与精确 IP/CIDR 全部来自 `sdp.rules`；
+    /// - 仅把私网网段（`10/8`、`172.16/12`、`192.168/16`）的 `sdp.routes` 纳入规则（覆盖 IP 区间）。
     static func streamRouteRules(profile: Profile,
                                          cfg: [String: Any]) -> [String] {
         var seen = Set<String>()
         var lines: [String] = []
         for proxy in profile.proxies where isStreamProxy(proxy) {
             let runtime = runtimeConfig(for: proxy, cfg: cfg) ?? [:]
-            let routes = streamNodeRoutes(for: proxy, runtime: runtime).routes
-            for cidr in routes where seen.insert(cidr).inserted {
-                lines.append("IP-CIDR,\(cidr),\(proxy.name)")
-            }
-            // SDP 的资源表按**域名**配置（resid 也按域名查）。只把网段当
-            // 路由不够：企业站点是域名，必须生成 DOMAIN-SUFFIX 规则，
-            // 否则这些流量走到 MATCH/DIRECT，SDP 根本收不到。
             if proxy.type.lowercased() == "sdp" {
                 let rules = (cfg["sdp"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
                 for item in rules {
-                    guard let pattern = item["pattern"] as? String, !pattern.isEmpty,
+                    guard let pattern = (item["pattern"] as? String)?
+                        .trimmingCharacters(in: .whitespaces),
+                          !pattern.isEmpty,
                           !pattern.hasPrefix(".") || pattern.count > 1 else { continue }
-                    // IP / 区间 / CIDR 已经在 routes 里覆盖，这里只处理域名
-                    if pattern.first?.isNumber == true { continue }
-                    let key = "D:\(pattern)"
-                    guard seen.insert(key).inserted else { continue }
-                    lines.append("DOMAIN-SUFFIX,\(pattern),\(proxy.name)")
+                    if pattern.first?.isNumber == true {
+                        if pattern.contains("-") { continue }
+                        let cidr = pattern.contains("/") ? pattern : "\(pattern)/32"
+                        guard IPPrefix(cidr: cidr) != nil, seen.insert(cidr).inserted else { continue }
+                        lines.append("IP-CIDR,\(cidr),\(proxy.name)")
+                    } else {
+                        let key = "D:\(pattern.lowercased())"
+                        guard seen.insert(key).inserted else { continue }
+                        lines.append("DOMAIN-SUFFIX,\(pattern),\(proxy.name)")
+                    }
+                }
+                let routes = streamNodeRoutes(for: proxy, runtime: runtime).routes
+                for cidr in routes where Self.isPrivateIPv4CIDR(cidr) && seen.insert(cidr).inserted {
+                    lines.append("IP-CIDR,\(cidr),\(proxy.name)")
+                }
+            } else {
+                let routes = streamNodeRoutes(for: proxy, runtime: runtime).routes
+                for cidr in routes where seen.insert(cidr).inserted {
+                    lines.append("IP-CIDR,\(cidr),\(proxy.name)")
                 }
             }
         }
         return lines
+    }
+
+    private static func isPrivateIPv4CIDR(_ cidr: String) -> Bool {
+        guard let pfx = IPPrefix(cidr: cidr) else { return false }
+        let v = UInt32(bigEndian: pfx.address)
+        let a = (v >> 24) & 0xFF
+        let b = (v >> 16) & 0xFF
+        if a == 10 { return true }
+        if a == 172 && (b >= 16 && b <= 31) { return true }
+        if a == 192 && b == 168 { return true }
+        return false
     }
 
     /// 读 App Group 容器里的 profile.yaml。
@@ -796,15 +826,22 @@ extension MergedProvider {
             proxy.httpsServer = server
             let surge = SurgeRuntimeConfig.resolve(cfg: cfg, profile: Self.loadProfile())
             proxy.excludeSimpleHostnames = surge.excludeSimpleHostnamesExplicit ?? true
-            // exceptionList 是**域名后缀**，不能放 CIDR；IP 段排除属于 TUN
-            // 的 excludedRoutes，见 PacketDispatcher.buildSettings。
+            // exceptionList 包含本地域、L3 隧道 MagicDNS 域及无流式拨号器的 L3 网段（如 Tailnet），
+            // 让浏览器绕开系统代理直接落回 utun，避免在 LocalProxyServer 里命中 .needsTunnel 返回 403。
             var bypass = ["localhost", "*.local", "*.ts.net"]
+            for engine in engines where !engine.terminatesFlows {
+                for zone in engine.magicDNSZones where !zone.isEmpty {
+                    let item = zone.hasPrefix("*.") ? zone : "*.\(zone)"
+                    if !bypass.contains(item) { bypass.append(item) }
+                }
+                if DialerRegistry.shared.dialer(for: engine.name) == nil {
+                    for cidr in engine.routes where !cidr.isEmpty && !cidr.contains(":") {
+                        if !bypass.contains(cidr) { bypass.append(cidr) }
+                    }
+                }
+            }
             for entry in ((cfg["skipProxy"] as? [String]) ?? []) {
-                // skipProxy 同时允许 CIDR；CIDR 不进代理例外，只进 TUN
-                // excludedRoutes。这里只取域名字面量。
                 if entry.contains("/") || entry.isEmpty { continue }
-                // IP 字面量不是域名后缀；它属于 TUN excludedRoutes，
-                // 不能伪装成 NEProxySettings.exceptionList。
                 if IPPrefix.parseIP(entry) != nil || entry.contains(":") { continue }
                 let host = entry.hasPrefix("*.") ? String(entry.dropFirst(2))
                     : (entry.hasPrefix(".") ? String(entry.dropFirst()) : entry)

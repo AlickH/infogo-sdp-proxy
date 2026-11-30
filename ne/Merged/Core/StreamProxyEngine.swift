@@ -503,6 +503,9 @@ final class StreamProxyEngine: TunnelEngine {
             deliverUDP(packet, udp, domain: domain, policy: policy, rule: rule, realIP: realIP)
             return
         }
+        // 未被 deliverUDP 接管的 UDP 包（如策略不可用或异常/分片 UDP）绝不能喂给 hev：
+        // hev 只负责 TCP，收到 UDP 会向内部 SOCKS5 反复发起 UDP ASSOCIATE 0.0.0.0:0。
+        if Self.isUDPPacket(packet) { return }
         if !running { ensureHevStarted() }
         guard running else { return }
         // 仅在 TCP SYN（建连首包）或非 TCP 包时更新 domainHints，避免每个稳态 ACK/数据包
@@ -538,6 +541,18 @@ final class StreamProxyEngine: TunnelEngine {
                 }
             }
         }
+    }
+
+    /// 判断裸 IP 包是否为 UDP（IPv4 proto=17 或 IPv6 nextHdr=17）。
+    static func isUDPPacket(_ packet: Data) -> Bool {
+        guard let first = packet.first else { return false }
+        let version = first >> 4
+        if version == 4 {
+            return packet.count >= 20 && packet[packet.startIndex + 9] == 17
+        } else if version == 6 {
+            return packet.count >= 40 && packet[packet.startIndex + 6] == 17
+        }
+        return false
     }
 
     /// TCP 稳态数据包/ACK 不需要重复刷新 domainHints（SOCKS5 交接只在 SYN 建连后查一次）。
@@ -669,18 +684,25 @@ final class StreamProxyEngine: TunnelEngine {
                   completion: (() -> Void)? = nil) {
         let allPolicies = DialerRegistry.shared.policies()
 
-        // 过滤：只留自动组引用、且不是专用隧道的策略
+        // 过滤：排除专用隧道（SDP / WG 自定义流式拨号器），避免手动测速或自动探测
+        // 对 L3 隧道发起公网 HTTP 探测（既无意义，也会触发 WG 懒初始化 netstack）。
         func wanted(_ policy: String) -> Bool {
+            if Self.probeExcludedTypes.contains(DialerRegistry.shared.type(of: policy)) {
+                return false
+            }
+            if DialerRegistry.shared.dialer(for: policy) is WGStreamDialer {
+                return false
+            }
             guard let members = autoGroupMembers else { return true }
-            guard members.contains(policy) else { return false }
-            return !Self.probeExcludedTypes.contains(DialerRegistry.shared.type(of: policy))
+            return members.contains(policy)
         }
         let nativePolicies = allPolicies.filter(wanted)
         probeNodes(nativePolicies, completion: completion)
     }
 
     func probeSingle(policy: String, completion: (() -> Void)? = nil) {
-        guard !Self.probeExcludedTypes.contains(DialerRegistry.shared.type(of: policy)) else {
+        guard !Self.probeExcludedTypes.contains(DialerRegistry.shared.type(of: policy)),
+              !(DialerRegistry.shared.dialer(for: policy) is WGStreamDialer) else {
             completion?()
             return
         }

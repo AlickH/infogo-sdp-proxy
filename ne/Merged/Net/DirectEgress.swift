@@ -168,35 +168,74 @@ final class PhysicalPath: @unchecked Sendable {
     }
 }
 
-/// DIRECT 出站的真正实现：在用户态终结连接，再用绑定物理网卡的 socket 拨号。
+/// DIRECT 出站的真正实现：在用户态终结连接，再用绑定物理网卡的 POSIX socket 拨号。
 ///
-/// 原来 `.direct` 的处理是把包原样 `writePackets` 写回 flow，指望内核按路由
-/// 表发出去。这是行不通的：写回 flow 的包是「从隧道进来的入站包」，内核
-/// 不会转发它；而且只要目的地址落在 includedRoutes 里（198.18.0.0/16 或
-/// 节点声明的默认路由），内核再选路时又会选回 utun。实测表现为连接超时、
-/// 一个包都出不去。
-///
-/// 正确语义：DIRECT 是一条出口，和代理出口并列——由 hev 终结 TCP/UDP 流，
-/// 再由这里直接拨号，**socket 绑定物理网卡**。这样无论隧道接管了哪些
-/// 网段，直连流量都从物理口出去。
+/// 为什么用 POSIX `IP_BOUND_IF` / `IPV6_BOUND_IF` 而不是 `NWConnection.requiredInterface`：
+/// 在 TUN 模式（`0.0.0.0/1` + `128.0.0.0/1` 接管全量 IPv4）下，`NWConnection`
+/// 即使设了 `params.requiredInterface = en0`，Network.framework 仍会按内核路由表
+/// 判定目标地址归属 `utun`，从而永久卡在 `.waiting` 直到 8 秒超时——表现为全量直连不通。
+/// 而 BSD socket 层的 `IP_BOUND_IF` / `IPV6_BOUND_IF` 直接强制从物理网卡发包，
+/// 与 `DirectUDPTransport` / `DnsProxy.ask` 机制一致，完全绕过 `utun` 路由表。
 enum DirectEgress {
     /// 拨号超时（秒）。直连没有代理握手，正常几百毫秒内就绪。
     static let timeout: TimeInterval = 8
 
+    private static let resolverLock = NSLock()
+    nonisolated(unsafe) private static var _dnsResolver: (@Sendable (String) -> String?)?
+
+    /// 注入直连 DNS 解析器（供本地 HTTP/SOCKS5 代理传入域名时解析出真实 IPv4）。
+    static func setDNSResolver(_ resolver: (@Sendable (String) -> String?)?) {
+        resolverLock.lock()
+        _dnsResolver = resolver
+        resolverLock.unlock()
+    }
+
+    private static func resolveDomain(_ host: String) -> String? {
+        resolverLock.lock()
+        let fn = _dnsResolver
+        resolverLock.unlock()
+        if let ip = fn?(host), !ip.isEmpty {
+            return ip
+        }
+        // 回退系统解析（仅用于回环/本机 hosts 或无 DnsProxy 时）
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &res) == 0, let first = res else { return nil }
+        defer { freeaddrinfo(first) }
+        var cur: UnsafeMutablePointer<addrinfo>? = first
+        while let info = cur {
+            if info.pointee.ai_family == AF_INET, let sa = info.pointee.ai_addr {
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                if inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                    let ip = String(cString: buf)
+                    if !ip.hasPrefix(FakeIPPool.networkPrefix) { return ip }
+                }
+            } else if info.pointee.ai_family == AF_INET6, let sa = info.pointee.ai_addr {
+                var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                var addr = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+                if inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                    let ip = String(cString: buf)
+                    if !FakeIPPool.isFakeIPv6String(ip) { return ip }
+                }
+            }
+            cur = info.pointee.ai_next
+        }
+        return nil
+    }
+
     /// 把 IPv6 字面量归一成可拨号的形式。
-    ///
-    /// 链路本地地址（fe80::/10）必须带 scope（%网卡），否则内核不知道从哪个
-    /// 接口发。SOCKS5 的 ATYP=IPv6 只有 16 字节地址、没有 scope 字段，所以
-    /// 直连出口按自己绑定的物理网卡补齐——这是 RFC 4007 要求的语义，也是
-    /// 链路本地直连唯一能工作的方式。
     static func endpointHost(_ host: String, interface: String) -> String {
         guard !host.contains("%"), isLinkLocal(host) else { return host }
         return host + "%" + interface
     }
 
     static func isLinkLocal(_ host: String) -> Bool {
+        let bare = host.split(separator: "%", maxSplits: 1).first.map(String.init) ?? host
         var addr = in6_addr()
-        guard host.withCString({ inet_pton(AF_INET6, $0, &addr) }) == 1 else {
+        guard bare.withCString({ inet_pton(AF_INET6, $0, &addr) }) == 1 else {
             return false
         }
         return withUnsafeBytes(of: addr) { raw in
@@ -205,23 +244,16 @@ enum DirectEgress {
     }
 
     /// 回环目标：这类地址由内核 lo0 的本地路由直接接管，任何 utun 路由都抢不走。
-    ///
-    /// 「绑物理网卡」的唯一目的是防止直连流量被自己的 utun 吸回去；回环目标
-    /// 不存在这个问题。反过来，对回环目标绑物理网卡是**错的**：socket 设
-    /// `IP_BOUND_IF=en0` 后 `sendto 127.0.0.1` 直接返回 EADDRNOTAVAIL（实测
-    /// macOS）；`NWConnection` 设 `requiredInterface` 连回环地址会一直等不到
-    /// ready。因此直连出口对回环目标**按目标性质跳过绑定**，不是「绑失败再回退」。
-    ///
     /// 覆盖：`localhost`、127.0.0.0/8、::1、::ffff:127.x（IPv4-mapped）。
     static func isLoopbackTarget(_ host: String) -> Bool {
         if host.lowercased() == "localhost" { return true }
         var v4 = in_addr()
         if host.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
-            // s_addr 是网络序：第一个八位组在最低字节。
             return (v4.s_addr & 0xff) == 127
         }
+        let bare = host.split(separator: "%", maxSplits: 1).first.map(String.init) ?? host
         var v6 = in6_addr()
-        guard host.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 else {
+        guard bare.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 else {
             return false
         }
         return withUnsafeBytes(of: v6) { raw -> Bool in
@@ -233,15 +265,22 @@ enum DirectEgress {
         }
     }
 
+    private static func addressFamily(of host: String) -> Int32? {
+        var v4 = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 { return AF_INET }
+        let bare = host.split(separator: "%", maxSplits: 1).first.map(String.init) ?? host
+        var v6 = in6_addr()
+        if bare.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 { return AF_INET6 }
+        return nil
+    }
+
     static func dial(host: String, port: UInt16, queue: DispatchQueue,
                      net: NetOptions = NetOptions(),
                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
-        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+        guard port > 0 else {
             completion(.failure(DialerError.transport("端口非法 \(host):\(port)")))
             return
         }
-        // ip-version：dual 原样使用（DIRECT 目标通常是 dispatcher 已经反查好的
-        // 真实 IP，行为不变）；配了单一族/prefer 时在这里解析并校验地址族。
         let resolvedHost: String
         switch net.dialAddress(for: host) {
         case .failure(let error):
@@ -250,58 +289,473 @@ enum DirectEgress {
         case .success(let address):
             resolvedHost = address
         }
-        let tcp = NWProtocolTCP.Options()
-        tcp.noDelay = true
-        let params = NWParameters(tls: nil, tcp: tcp)
-        let target: String
-        if isLoopbackTarget(resolvedHost) {
-            // 回环目标走 lo0：不能/不需要绑物理网卡，原因见 isLoopbackTarget。
-            target = resolvedHost
-        } else if !net.interfaceName.isEmpty {
-            // 节点显式指定 interface-name：绑这条网卡（不再用自动探测的物理口）。
-            // 绑不上就明确失败，不静默回退到默认路由。
-            if let error = net.applyInterface(to: params, destination: resolvedHost) {
-                completion(.failure(DialerError.badConfig(error)))
-                return
-            }
-            target = endpointHost(resolvedHost, interface: net.interfaceName)
-        } else {
-            guard let interface = PhysicalPath.shared.interface else {
-                completion(.failure(DialerError.transport(
-                    "直连出口不可用（物理网卡未就绪）\(host):\(port)")))
-                return
-            }
-            params.requiredInterface = interface
-            target = endpointHost(resolvedHost, interface: interface.name)
+
+        if let family = addressFamily(of: resolvedHost) {
+            dialPOSIX(ip: resolvedHost, family: family, port: port,
+                      displayHost: host, queue: queue, net: net, completion: completion)
+            return
         }
-        let conn = NWConnection(host: NWEndpoint.Host(target), port: nwPort, using: params)
+        if resolvedHost.lowercased() == "localhost" {
+            dialPOSIX(ip: "127.0.0.1", family: AF_INET, port: port,
+                      displayHost: host, queue: queue, net: net, completion: completion)
+            return
+        }
+        // 域名（通常来自本地 HTTP/SOCKS5 代理的 DIRECT 请求）：先在后台用直连 DNS 解析为真实 IP
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let ip = resolveDomain(resolvedHost),
+                  let family = addressFamily(of: ip) else {
+                queue.async {
+                    completion(.failure(DialerError.transport("直连解析失败 \(host):\(port)")))
+                }
+                return
+            }
+            dialPOSIX(ip: ip, family: family, port: port,
+                      displayHost: host, queue: queue, net: net, completion: completion)
+        }
+    }
+
+    private static func dialPOSIX(ip: String, family: Int32, port: UInt16,
+                                  displayHost: String, queue: DispatchQueue,
+                                  net: NetOptions,
+                                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        let fd = socket(family, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            completion(.failure(DialerError.transport("直连创建 socket 失败 \(displayHost):\(port) errno=\(errno)")))
+            return
+        }
+        var one: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        let loopback = isLoopbackTarget(ip)
+        var boundIfIndex: UInt32 = 0
+        if !loopback {
+            if !net.interfaceName.isEmpty {
+                let idx = if_nametoindex(net.interfaceName)
+                guard idx != 0 else {
+                    Darwin.close(fd)
+                    completion(.failure(DialerError.badConfig("指定直连网卡不存在：\(net.interfaceName)")))
+                    return
+                }
+                var ifIdx = Int32(bitPattern: idx)
+                let level = family == AF_INET6 ? IPPROTO_IPV6 : IPPROTO_IP
+                let option = family == AF_INET6 ? IPV6_BOUND_IF : IP_BOUND_IF
+                guard setsockopt(fd, level, option, &ifIdx, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+                    let err = errno
+                    Darwin.close(fd)
+                    completion(.failure(DialerError.transport("绑定网卡 \(net.interfaceName) 失败 errno=\(err)")))
+                    return
+                }
+                boundIfIndex = idx
+            } else {
+                guard PhysicalPath.bind(fd, family: family) else {
+                    let err = errno
+                    Darwin.close(fd)
+                    completion(.failure(DialerError.transport(
+                        "直连出口不可用（绑定物理网卡失败 errno=\(err)）\(displayHost):\(port)")))
+                    return
+                }
+                boundIfIndex = PhysicalPath.shared.index
+            }
+        }
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+
+        let rc: Int32
+        if family == AF_INET {
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            guard inet_pton(AF_INET, ip, &addr.sin_addr) == 1 else {
+                Darwin.close(fd)
+                completion(.failure(DialerError.transport("直连非法 IPv4 \(ip)")))
+                return
+            }
+            rc = withUnsafePointer(to: &addr) { p in
+                p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        } else {
+            let bare = ip.split(separator: "%", maxSplits: 1).first.map(String.init) ?? ip
+            var addr6 = sockaddr_in6()
+            addr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            addr6.sin6_family = sa_family_t(AF_INET6)
+            addr6.sin6_port = port.bigEndian
+            guard bare.withCString({ inet_pton(AF_INET6, $0, &addr6.sin6_addr) }) == 1 else {
+                Darwin.close(fd)
+                completion(.failure(DialerError.transport("直连非法 IPv6 \(ip)")))
+                return
+            }
+            if isLinkLocal(bare) {
+                addr6.sin6_scope_id = boundIfIndex
+            }
+            rc = withUnsafePointer(to: &addr6) { p in
+                p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+        }
+
+        if rc == 0 {
+            let stream = DirectTCPStream(fd: fd, queue: queue)
+            completion(.success(stream))
+            return
+        }
+        let connectErr = errno
+        guard connectErr == EINPROGRESS else {
+            Darwin.close(fd)
+            completion(.failure(DialerError.transport(
+                "直连 \(displayHost):\(port) 失败（\(String(cString: strerror(connectErr)))）")))
+            return
+        }
 
         let settled = OnceFlag()
-        // 回调可能在任意线程，completion 只允许一次；conn 由 NWConnectionStream 持有。
-        conn.stateUpdateHandler = { state in
-            switch state {
-            case .ready:
-                if settled.fire() {
-                    completion(.success(NWConnectionStream(conn)))
-                }
-            case .failed(let error):
-                if settled.fire() {
-                    completion(.failure(error))
-                }
-            case .cancelled:
-                if settled.fire() {
-                    completion(.failure(DialerError.transport("直连被取消 \(host):\(port)")))
-                }
-            default:
-                break
+        let writeSource = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        final class FDOwner: @unchecked Sendable {
+            var closeOnCancel = true
+        }
+        let owner = FDOwner()
+
+        writeSource.setCancelHandler {
+            if owner.closeOnCancel {
+                Darwin.close(fd)
             }
         }
-        conn.start(queue: queue)
-        queue.asyncAfter(deadline: .now() + timeout) {
-            if settled.fire() {
-                conn.cancel()
-                completion(.failure(DialerError.transport("直连 \(host):\(port) 超时")))
+        writeSource.setEventHandler {
+            guard settled.fire() else { return }
+            timer.cancel()
+            var soErr: Int32 = 0
+            var len = socklen_t(MemoryLayout<Int32>.size)
+            let grc = getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len)
+            if grc == 0 && soErr == 0 {
+                owner.closeOnCancel = false
+                writeSource.cancel()
+                let stream = DirectTCPStream(fd: fd, queue: queue)
+                completion(.success(stream))
+            } else {
+                let code = grc == 0 ? soErr : errno
+                writeSource.cancel()
+                completion(.failure(DialerError.transport(
+                    "直连 \(displayHost):\(port) 失败（\(String(cString: strerror(code)))）")))
             }
+        }
+        timer.schedule(deadline: .now() + timeout)
+        timer.setEventHandler {
+            guard settled.fire() else { return }
+            writeSource.cancel()
+            completion(.failure(DialerError.transport("直连 \(displayHost):\(port) 超时")))
+        }
+        writeSource.resume()
+        timer.resume()
+    }
+}
+
+/// 基于非阻塞 POSIX TCP socket 的 `ProxyStream`（用于 `DirectEgress` 绑定物理网卡直连）。
+final class DirectTCPStream: ProxyStream, @unchecked Sendable {
+    private let fd: Int32
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+
+    private var closed = false
+    private var fdClosed = false
+    private var openSources = 0
+
+    private var readSource: DispatchSourceRead?
+    private var readResumed = false
+    private var pendingReceive: (maxLen: Int, completion: (Data?, Bool, Error?) -> Void)?
+
+    private struct PendingSend {
+        let data: Data
+        var offset: Int
+        let completion: (Error?) -> Void
+    }
+    private var writeSource: DispatchSourceWrite?
+    private var writeResumed = false
+    private var pendingSends: [PendingSend] = []
+    private var sendFinished = false
+    private var shutdownIssued = false
+
+    var onFailure: ((Error) -> Void)?
+
+    init(fd: Int32, queue: DispatchQueue) {
+        self.fd = fd
+        self.queue = queue
+    }
+
+    deinit {
+        cancel()
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        guard !data.isEmpty else { completion(nil); return }
+        lock.lock()
+        if closed || sendFinished {
+            lock.unlock()
+            completion(DialerError.transport("直连流已关闭"))
+            return
+        }
+        pendingSends.append(PendingSend(data: data, offset: 0, completion: completion))
+        let needKick = (pendingSends.count == 1)
+        lock.unlock()
+        if needKick {
+            queue.async { [weak self] in self?.drainWrites() }
+        }
+    }
+
+    func receive(maximumLength: Int, completion: @escaping (Data?, Bool, Error?) -> Void) {
+        let maxLen = max(1, maximumLength)
+        queue.async { [weak self] in
+            guard let self else {
+                completion(nil, true, nil)
+                return
+            }
+            self.lock.lock()
+            if self.closed {
+                self.lock.unlock()
+                completion(nil, true, nil)
+                return
+            }
+            self.pendingReceive = (maxLen, completion)
+            self.lock.unlock()
+            self.tryRead()
+        }
+    }
+
+    func finishSend() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            guard !self.closed && !self.sendFinished else {
+                self.lock.unlock()
+                return
+            }
+            self.sendFinished = true
+            let canShutdownNow = self.pendingSends.isEmpty && !self.shutdownIssued
+            if canShutdownNow { self.shutdownIssued = true }
+            self.lock.unlock()
+            if canShutdownNow {
+                _ = Darwin.shutdown(self.fd, SHUT_WR)
+            }
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        if closed {
+            lock.unlock()
+            return
+        }
+        closed = true
+        let rx = pendingReceive
+        pendingReceive = nil
+        let txs = pendingSends
+        pendingSends.removeAll()
+        let rs = readSource
+        let rsResumed = readResumed
+        readSource = nil
+        readResumed = false
+        let ws = writeSource
+        let wsResumed = writeResumed
+        writeSource = nil
+        writeResumed = false
+        let shouldCloseNow = (openSources == 0 && !fdClosed)
+        if shouldCloseNow { fdClosed = true }
+        lock.unlock()
+
+        let err = DialerError.transport("直连已取消")
+        rx?.completion(nil, true, nil)
+        for tx in txs { tx.completion(err) }
+
+        if let rs {
+            if !rsResumed { rs.resume() }
+            rs.cancel()
+        }
+        if let ws {
+            if !wsResumed { ws.resume() }
+            ws.cancel()
+        }
+        if shouldCloseNow {
+            Darwin.close(fd)
+        }
+    }
+
+    private func sourceCancelled() {
+        lock.lock()
+        openSources = max(0, openSources - 1)
+        let shouldClose = (closed && openSources == 0 && !fdClosed)
+        if shouldClose { fdClosed = true }
+        lock.unlock()
+        if shouldClose {
+            Darwin.close(fd)
+        }
+    }
+
+    private func ensureReadSourceLocked() -> DispatchSourceRead {
+        if let rs = readSource { return rs }
+        let rs = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        openSources += 1
+        rs.setEventHandler { [weak self] in self?.tryRead() }
+        rs.setCancelHandler { [weak self] in self?.sourceCancelled() }
+        readSource = rs
+        readResumed = false
+        return rs
+    }
+
+    private func ensureWriteSourceLocked() -> DispatchSourceWrite {
+        if let ws = writeSource { return ws }
+        let ws = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
+        openSources += 1
+        ws.setEventHandler { [weak self] in self?.drainWrites() }
+        ws.setCancelHandler { [weak self] in self?.sourceCancelled() }
+        writeSource = ws
+        writeResumed = false
+        return ws
+    }
+
+    private func tryRead() {
+        lock.lock()
+        if closed {
+            lock.unlock()
+            return
+        }
+        guard let req = pendingReceive else {
+            if let rs = readSource, readResumed {
+                rs.suspend()
+                readResumed = false
+            }
+            lock.unlock()
+            return
+        }
+        let maxLen = req.maxLen
+        lock.unlock()
+
+        var buf = [UInt8](repeating: 0, count: min(maxLen, 65536))
+        let n = Darwin.recv(fd, &buf, buf.count, MSG_DONTWAIT)
+        if n > 0 {
+            let chunk = Data(buf[0..<n])
+            lock.lock()
+            let done = pendingReceive
+            pendingReceive = nil
+            if let rs = readSource, readResumed {
+                rs.suspend()
+                readResumed = false
+            }
+            lock.unlock()
+            done?.completion(chunk, false, nil)
+            return
+        }
+        if n == 0 {
+            lock.lock()
+            let done = pendingReceive
+            pendingReceive = nil
+            if let rs = readSource, readResumed {
+                rs.suspend()
+                readResumed = false
+            }
+            lock.unlock()
+            done?.completion(nil, true, nil)
+            return
+        }
+        let err = errno
+        if err == EINTR {
+            tryRead()
+            return
+        }
+        if err == EAGAIN || err == EWOULDBLOCK {
+            lock.lock()
+            if !closed && pendingReceive != nil {
+                let rs = ensureReadSourceLocked()
+                if !readResumed {
+                    rs.resume()
+                    readResumed = true
+                }
+            }
+            lock.unlock()
+            return
+        }
+        let failure = DialerError.transport("直连读取失败（\(String(cString: strerror(err)))）")
+        lock.lock()
+        let done = pendingReceive
+        pendingReceive = nil
+        let failCb = onFailure
+        onFailure = nil
+        lock.unlock()
+        cancel()
+        done?.completion(nil, true, failure)
+        failCb?(failure)
+    }
+
+    private func drainWrites() {
+        while true {
+            lock.lock()
+            if closed {
+                lock.unlock()
+                return
+            }
+            guard !pendingSends.isEmpty else {
+                if let ws = writeSource, writeResumed {
+                    ws.suspend()
+                    writeResumed = false
+                }
+                let doShutdown = sendFinished && !shutdownIssued
+                if doShutdown { shutdownIssued = true }
+                lock.unlock()
+                if doShutdown { _ = Darwin.shutdown(fd, SHUT_WR) }
+                return
+            }
+            let current = pendingSends[0]
+            let remaining = current.data.count - current.offset
+            lock.unlock()
+
+            let n: Int = current.data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.send(fd, base.advanced(by: current.offset), remaining, 0)
+            }
+            if n > 0 {
+                lock.lock()
+                guard !closed, !pendingSends.isEmpty else {
+                    lock.unlock()
+                    return
+                }
+                pendingSends[0].offset += n
+                if pendingSends[0].offset >= pendingSends[0].data.count {
+                    let done = pendingSends.removeFirst()
+                    lock.unlock()
+                    done.completion(nil)
+                    continue
+                }
+                lock.unlock()
+                continue
+            }
+            let err = errno
+            if err == EINTR { continue }
+            if err == EAGAIN || err == EWOULDBLOCK {
+                lock.lock()
+                if !closed && !pendingSends.isEmpty {
+                    let ws = ensureWriteSourceLocked()
+                    if !writeResumed {
+                        ws.resume()
+                        writeResumed = true
+                    }
+                }
+                lock.unlock()
+                return
+            }
+            let failure = DialerError.transport("直连写入失败（\(String(cString: strerror(err)))）")
+            lock.lock()
+            let txs = pendingSends
+            pendingSends.removeAll()
+            let failCb = onFailure
+            onFailure = nil
+            lock.unlock()
+            cancel()
+            for tx in txs { tx.completion(failure) }
+            failCb?(failure)
+            return
         }
     }
 }

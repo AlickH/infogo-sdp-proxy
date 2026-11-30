@@ -739,6 +739,15 @@ final class InternalSocksHandshake: @unchecked Sendable {
 
             case .request:
                 guard available >= 4 else { return }
+                let cmd = byte(1)
+                guard cmd == 0x01 else {
+                    // 内部 SOCKS5 桥只承载 TCP CONNECT（UDP 由 StreamProxyEngine.deliverUDP 原生处理）。
+                    // 若有 UDP 包漏进 hev，hev 会发 CMD=0x03 (UDP ASSOCIATE 0.0.0.0:0)；
+                    // 直接回 0x07 (Command not supported) 拒绝，避免被当成 TCP 0.0.0.0:0 写入请求记录。
+                    _ = send(fd, [0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                    fail(HandshakeError.protocolError("unsupported cmd \(cmd)"))
+                    return
+                }
                 let atyp = byte(3)
                 var host = ""
                 var headerLen = 4
