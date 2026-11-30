@@ -6,9 +6,10 @@ import AppKit
 /// 数据直接读写配置档案的 `rules`（Clash 格式的 `TYPE,值,策略`），
 /// 与「配置」面板是同一份数据——不存在两套独立的规则存储。
 ///
-/// 用系统 `Form(.grouped)`：分组卡、圆角、内边距、亮暗都由系统给，与
-/// 「代理 / 设置」等页同一套桌面观感。每行内部仍是两段式——规则值在上、
-/// 类型/策略/来源的元数据在下，中间不画分隔线（Form 的行本身已有分隔）。
+/// 用 `List(.inset)` 承载整页：macOS 上它背后是 NSTableView，滚动只移动
+/// 已经画好的行；`Form(.grouped)` 则是一份由 SwiftUI 绘制的文档，滚动时
+/// 每帧重画。分组卡的圆角与底色由 `.ruleCard` 自己补，观感与其它页一致。
+/// 每行内部是两段式——规则值在上、类型/策略/来源的元数据在下。
 struct RulesPane: View {
     @ObservedObject var store = ProfileStore.shared
     /// 只观察「出站模式」这项状态。用 `MergedVPN` 而不是整个 `AppModel`：
@@ -61,10 +62,12 @@ struct RulesPane: View {
     }
 
     var body: some View {
-        // 用系统 Form(.grouped)：分组卡、圆角、内边距、亮暗都由系统给，
-        // 和「代理/设置」等其它页保持同一套桌面观感。规则内容仍是我们
-        // 自己的两段式（值在上、元数据在下），只是不再自己画卡片。
-        Form {
+        // 用 `List` 而不是 `Form(.grouped)`：macOS 上 Form 是「一个 ScrollView
+        // + SwiftUI 自己画的文档」，滚动时每帧都要重画内容；List 背后是
+        // NSTableView，滚动只是移动已经画好的行，和「系统设置」同一种做法。
+        // 系统没有 macOS 的 grouped 列表样式，卡片的圆角与内边距由
+        // `.ruleCard` 自己补。
+        List {
             if vpn.routingMode != .rule {
                 Section {
                     HStack(spacing: 10) {
@@ -81,15 +84,18 @@ struct RulesPane: View {
                         }
                         .controlSize(.small)
                     }
+                    .ruleCard()
                 }
             }
 
             if !ruleProviders.isEmpty {
                 Section {
                     scopePicker
+                        .padding(.horizontal, 20)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                 }
-                .listRowInsets(EdgeInsets())
-                .listRowBackground(Color.clear)
             }
 
             Section {
@@ -106,6 +112,10 @@ struct RulesPane: View {
                 Text(scope == .rules
                      ? "按顺序匹配，首条命中。MATCH 是兜底。"
                      : "规则集从远端拉取，更新后立即生效。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 2)
             }
 
             // 图例放列表之后：它是「看不懂时再看」的说明，先于内容出现
@@ -113,10 +123,12 @@ struct RulesPane: View {
             if scope == .rules && !legendHidden {
                 Section {
                     RuleLegendCard(onDismiss: { legendHidden = true })
+                        .ruleCard()
                 }
             }
         }
-        .formStyle(.grouped)
+        .listStyle(.inset)
+        .scrollContentBackground(.hidden)
         // 计数存在 NE 里，页面上要能看到它在涨：进页面拉一次，之后每 3 秒
         // 刷新一次。刷新只写 RuleHitCounter，不重建本视图。
         .onAppear { RuleHitCounter.shared.start() }
@@ -191,12 +203,20 @@ struct RulesPane: View {
     @ViewBuilder
     private var ruleRows: some View {
         if rules.isEmpty {
-            Text("暂无规则，所有流量按引擎路由走。")
+            Text("暂无规则，所有引擎路由都走默认出口。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .ruleCard()
         } else {
             ForEach(Array(rules.enumerated()), id: \.offset) { idx, line in
-                ruleRow(idx: idx, line: line)
+                VStack(spacing: 0) {
+                    ruleRow(idx: idx, line: line)
+                    if idx != rules.count - 1 {
+                        Divider().padding(.top, 8)
+                    }
+                }
+                .ruleCard(isFirst: idx == 0, isLast: idx == rules.count - 1)
             }
         }
     }
@@ -356,14 +376,19 @@ struct RulesPane: View {
         }
     }
 
-    // MARK: - 命中计数
-
     // MARK: - 规则集
 
     @ViewBuilder
     private var providerRows: some View {
-        ForEach(ruleProviders, id: \.name) { entry in
-            providerRow(name: entry.name, provider: entry.provider)
+        let providers = ruleProviders
+        ForEach(Array(providers.enumerated()), id: \.element.name) { idx, entry in
+            VStack(spacing: 0) {
+                providerRow(name: entry.name, provider: entry.provider)
+                if idx != providers.count - 1 {
+                    Divider().padding(.top, 8)
+                }
+            }
+            .ruleCard(isFirst: idx == 0, isLast: idx == providers.count - 1)
         }
     }
 
@@ -483,6 +508,29 @@ struct RulesPane: View {
         list.remove(at: index)
         store.setLocalRules(list)
         MergedVPN.shared.applyConfigLive()
+    }
+}
+
+// MARK: - 分组卡
+
+private extension View {
+    /// List 里的分组卡：同一组的第一行给上圆角、最后一行给下圆角，
+    /// 拼起来是一张卡（macOS 没有 grouped 列表样式，只能自己画）。
+    func ruleCard(isFirst: Bool = true, isLast: Bool = true) -> some View {
+        self
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background {
+                UnevenRoundedRectangle(
+                    topLeadingRadius: isFirst ? 10 : 0,
+                    bottomLeadingRadius: isLast ? 10 : 0,
+                    bottomTrailingRadius: isLast ? 10 : 0,
+                    topTrailingRadius: isFirst ? 10 : 0
+                )
+                .fill(Color(nsColor: .underPageBackgroundColor))
+            }
+            .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+            .listRowSeparator(.hidden)
     }
 }
 
