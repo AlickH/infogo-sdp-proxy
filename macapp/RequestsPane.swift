@@ -538,7 +538,7 @@ private struct HostIcon: View {
                         .scaledToFill()
                 } else {
                     Image(systemName: "globe")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(glyph)
                 }
             }
@@ -560,11 +560,12 @@ private struct HostIcon: View {
 
     private var usesDarkStyle: Bool { colorScheme == .dark }
 
-    /// 中性底色：亮色是近白渐变，暗色按系统暗色图标用中性近黑渐变。
+    /// 中性底色：亮色用浅灰渐变（近白会和白色行背景糊在一起），
+    /// 暗色按系统暗色图标用中性近黑渐变。
     private var base: [Color] {
         usesDarkStyle
             ? [Color(white: 0.13), Color(white: 0.06)]
-            : [Color(white: 0.98), Color(white: 0.92)]
+            : [Color(white: 0.93), Color(white: 0.84)]
     }
 
     private var glossOpacity: Double { usesDarkStyle ? 0.06 : 0.10 }
