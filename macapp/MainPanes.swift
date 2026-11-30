@@ -818,13 +818,6 @@ private struct OverviewNetworkActivityCard: View {
     var onNavigate: ((MainSection) -> Void)?
 
     var body: some View {
-        let upTint: Color = .white
-        let downTint = Color(red: 1.0, green: 0.88, blue: 0.45)
-        let upRate = OverviewFormat.splitRate(traffic.currentUpRate)
-        let downRate = OverviewFormat.splitRate(traffic.currentDownRate)
-        let upTotal = OverviewFormat.splitBytes(traffic.totalUp)
-        let downTotal = OverviewFormat.splitBytes(traffic.totalDown)
-
         OverviewGlassCard(
             title: "网络活动",
             systemImage: "waveform.path.ecg.rectangle",
@@ -836,6 +829,23 @@ private struct OverviewNetworkActivityCard: View {
                 onNavigate?(.requests)
             }
         } content: {
+            NetworkActivityContent()
+        }
+    }
+}
+
+/// 卡片内容叶：只在这里读每秒刷新的 store，玻璃外壳与其头部不参与重排。
+private struct NetworkActivityContent: View {
+    private let traffic = OverviewTrafficStore.shared
+
+    var body: some View {
+        let upTint: Color = .white
+        let downTint = Color(red: 1.0, green: 0.88, blue: 0.45)
+        let upRate = OverviewFormat.splitRate(traffic.currentUpRate)
+        let downRate = OverviewFormat.splitRate(traffic.currentDownRate)
+        let upTotal = OverviewFormat.splitBytes(traffic.totalUp)
+        let downTotal = OverviewFormat.splitBytes(traffic.totalDown)
+
             VStack(spacing: 12) {
                 VStack(spacing: 0) {
                     OverviewTrafficDumbbellChart(
@@ -881,7 +891,6 @@ private struct OverviewNetworkActivityCard: View {
                 }
                 .padding(.horizontal, 14)
             }
-        }
     }
 }
 
