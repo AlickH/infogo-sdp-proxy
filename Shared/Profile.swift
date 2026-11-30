@@ -272,6 +272,39 @@ struct Profile: Equatable {
     /// 但问题必须有去处：扩展侧启动时据此明确失败，App 侧保存校验也会读。
     var parseIssues: [String] = []
 
+    /// 规则与全局模式可选的出口：DIRECT / REJECT 固定在最前，之后是
+    /// 策略组、代理节点。
+    var outboundChoices: [String] {
+        var list = ["DIRECT", "REJECT"]
+        list.append(contentsOf: proxyGroups.map(\.name))
+        list.append(contentsOf: proxies.map(\.name))
+        return list
+    }
+
+    /// 把出口名解析成配置里实际存在的名字（大小写不敏感）。
+    /// nil 表示配置里没有这个出口。
+    func resolvedOutbound(named raw: String) -> String? {
+        let name = raw.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return nil }
+        if let group = proxyGroups.first(where: {
+            $0.name.caseInsensitiveCompare(name) == .orderedSame
+        }) {
+            return group.name
+        }
+        return proxies.first {
+            $0.name.caseInsensitiveCompare(name) == .orderedSame
+        }?.name
+    }
+
+    /// 全局模式「自动」时用的出口：优先 GLOBAL / PROXY 组，否则第一个
+    /// 策略组，再否则第一个节点。
+    var defaultGlobalProxyTarget: String? {
+        proxyGroups.first {
+            let n = $0.name.lowercased()
+            return n == "global" || n == "proxy"
+        }?.name ?? proxyGroups.first?.name ?? proxies.first?.name
+    }
+
     /// 展开 proxy-providers：把远端订阅里的节点并入 proxies，
     /// 并把组的 `use:` 展开成具体的成员名。
     ///

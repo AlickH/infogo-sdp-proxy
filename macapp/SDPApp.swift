@@ -171,8 +171,12 @@ final class AppModel: ObservableObject, @unchecked Sendable {
             .sink { [weak self] _ in
                 DispatchQueue.main.async {
                     guard let self = self else { return }
-                    self.neStatus = self.ne.statusText
-                    if !self.ne.lastError.isEmpty { self.lastError = self.ne.lastError }
+                    if self.neStatus != self.ne.statusText {
+                        self.neStatus = self.ne.statusText
+                    }
+                    if !self.ne.lastError.isEmpty, self.lastError != self.ne.lastError {
+                        self.lastError = self.ne.lastError
+                    }
                     self.engine.log("[NE] \(self.ne.statusText)\(self.ne.lastError.isEmpty ? "" : " err=\(self.ne.lastError)")")
                 }
             }
@@ -183,11 +187,15 @@ final class AppModel: ObservableObject, @unchecked Sendable {
             .sink { [weak self] _ in
                 DispatchQueue.main.async {
                     guard let self = self else { return }
-                    self.wgStatus = self.wg.statusText
-                    self.wgError = self.wg.error
-                    self.wgConfigs = self.wg.configs
-                    self.wgActiveID = self.wg.activeID
-                    self.wgLogsText = self.wg.logs.joined(separator: "\n")
+                    // 这些写入会广播给所有观察 AppModel 的页面（包括主窗口骨架）。
+                    // WGManager 每 2 秒刷新一次，值没变就不能再发一遍——
+                    // 否则整个窗口会跟着 2 秒一次的轮询重建。
+                    if self.wgStatus != self.wg.statusText { self.wgStatus = self.wg.statusText }
+                    if self.wgError != self.wg.error { self.wgError = self.wg.error }
+                    if self.wgConfigs != self.wg.configs { self.wgConfigs = self.wg.configs }
+                    if self.wgActiveID != self.wg.activeID { self.wgActiveID = self.wg.activeID }
+                    let logs = self.wg.logs.joined(separator: "\n")
+                    if self.wgLogsText != logs { self.wgLogsText = logs }
                 }
             }
             .store(in: &cancellables)
@@ -197,18 +205,21 @@ final class AppModel: ObservableObject, @unchecked Sendable {
             .sink { [weak self] _ in
                 DispatchQueue.main.async {
                     guard let self = self else { return }
-                    self.tsStatus = self.ts.statusText
-                    self.tsError = self.ts.error
-                    self.tsConfigs = self.ts.configs
-                    self.tsActiveID = self.ts.activeID
-                    self.tsLogsText = self.ts.logs.joined(separator: "\n")
-                    self.tsBackendState = self.ts.backendState
-                    self.tsSelfIP = self.ts.selfIP
-                    self.tsTailnet = self.ts.tailnet
-                    self.tsLoginURL = self.ts.loginURL
-                    self.tsPeers = self.ts.peers
-                    self.tsTrafficText = self.ts.trafficText
-                    self.tsNeedsRelocation = self.ts.needsRelocation
+                    // 同 WG：Tailscale 的运行时状态每 2 秒重发一次，值没变时
+                    // 不再广播，避免无关的轮询把整个界面一起重建。
+                    if self.tsStatus != self.ts.statusText { self.tsStatus = self.ts.statusText }
+                    if self.tsError != self.ts.error { self.tsError = self.ts.error }
+                    if self.tsConfigs != self.ts.configs { self.tsConfigs = self.ts.configs }
+                    if self.tsActiveID != self.ts.activeID { self.tsActiveID = self.ts.activeID }
+                    let logs = self.ts.logs.joined(separator: "\n")
+                    if self.tsLogsText != logs { self.tsLogsText = logs }
+                    if self.tsBackendState != self.ts.backendState { self.tsBackendState = self.ts.backendState }
+                    if self.tsSelfIP != self.ts.selfIP { self.tsSelfIP = self.ts.selfIP }
+                    if self.tsTailnet != self.ts.tailnet { self.tsTailnet = self.ts.tailnet }
+                    if self.tsLoginURL != self.ts.loginURL { self.tsLoginURL = self.ts.loginURL }
+                    if self.tsPeers != self.ts.peers { self.tsPeers = self.ts.peers }
+                    if self.tsTrafficText != self.ts.trafficText { self.tsTrafficText = self.ts.trafficText }
+                    if self.tsNeedsRelocation != self.ts.needsRelocation { self.tsNeedsRelocation = self.ts.needsRelocation }
                 }
             }
             .store(in: &cancellables)
@@ -500,11 +511,7 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     /// 只列代理的话用户在规则里根本选不到组。
     /// 用展开后的配置：订阅节点与组员在原始 profile 里是空的。
     var outboundChoices: [String] {
-        let p = ProfileStore.shared.effectiveProfile()
-        var list = ["DIRECT", "REJECT"]
-        list.append(contentsOf: p.proxyGroups.map(\.name))
-        list.append(contentsOf: p.proxies.map(\.name))
-        return list
+        ProfileStore.shared.effectiveProfile().outboundChoices
     }
 
     func setRoutingMode(_ mode: RoutingMode) {
@@ -530,24 +537,15 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 
     /// 全局模式设为「自动」时实际解析出的出口（与 NE 侧 globalProxyTarget 同口径）。
     var defaultGlobalProxyTarget: String? {
-        let p = ProfileStore.shared.effectiveProfile()
-        return p.proxyGroups.first {
-            let n = $0.name.lowercased()
-            return n == "global" || n == "proxy"
-        }?.name ?? p.proxyGroups.first?.name ?? p.proxies.first?.name
+        ProfileStore.shared.effectiveProfile().defaultGlobalProxyTarget
     }
 
     /// 全局模式当前生效出口。
     var effectiveGlobalProxyTarget: String? {
         let explicit = globalProxy.trimmingCharacters(in: .whitespaces)
-        if !explicit.isEmpty {
-            let p = ProfileStore.shared.effectiveProfile()
-            if let g = p.proxyGroups.first(where: { $0.name.caseInsensitiveCompare(explicit) == .orderedSame }) {
-                return g.name
-            }
-            if let node = p.proxies.first(where: { $0.name.caseInsensitiveCompare(explicit) == .orderedSame }) {
-                return node.name
-            }
+        if let resolved = ProfileStore.shared.effectiveProfile()
+            .resolvedOutbound(named: explicit) {
+            return resolved
         }
         return defaultGlobalProxyTarget
     }

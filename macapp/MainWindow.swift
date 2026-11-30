@@ -354,7 +354,7 @@ struct MainWindowView: View {
                 onNavigate: { selection = $0 },
                 onOpenRoute: { nav.push($0) }
             )
-        case .rules: RulesPane(model: model)
+        case .rules: RulesPane()
         // 日志页由外层单独渲染（不套 ScrollView），这里不会被走到
         case .logs: EmptyView()
         case .requests: RequestsPane(model: model)

@@ -10,8 +10,14 @@ import AppKit
 /// 「代理 / 设置」等页同一套桌面观感。每行内部仍是两段式——规则值在上、
 /// 类型/策略/来源的元数据在下，中间不画分隔线（Form 的行本身已有分隔）。
 struct RulesPane: View {
-    @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
+    /// 只观察「出站模式」这项状态。用 `MergedVPN` 而不是整个 `AppModel`：
+    /// `AppModel` 被 WireGuard / Tailscale 的 2 秒轮询无条件转发，规则页
+    /// 若观察它，列表会按那个节奏整页重建。`MergedVPN` 只在值真变时发布。
+    @ObservedObject private var vpn = MergedVPN.shared
+    // 命中计数不在这里持有：它是 `RuleHitCounter.shared`，只有显示计数的
+    // 子视图观察它。页面若在 body 里读到计数对象，3 秒一次的刷新就会把
+    // 整张列表重建——这正是原先的问题。
 
     private enum Scope: Hashable {
         case rules
@@ -24,10 +30,6 @@ struct RulesPane: View {
     @State private var viewing: String?
     /// 规则集刷新中的名字（按钮转圈用）
     @State private var refreshingProviders: Set<String> = []
-    /// 规则原文 → 命中次数。由 NE 提供，一直累计，只有「重置」才清零。
-    @State private var hitCounts: [String: Int] = [:]
-    /// 计数是否已拉到。首次拿到之前不显示 0，避免让人以为「没被用过」。
-    @State private var hitsLoaded = false
     /// 图例是否已被用户关掉。持久化：关过一次就不再出现。
     @AppStorage("sdp.rules.legendHidden") private var legendHidden = false
 
@@ -41,6 +43,17 @@ struct RulesPane: View {
 
     private func isLocalRule(_ idx: Int) -> Bool { idx < localCount }
 
+    private var outboundChoices: [String] { store.effective.outboundChoices }
+
+    /// 全局模式当前生效出口，口径与 `AppModel.effectiveGlobalProxyTarget` 相同。
+    private var effectiveGlobalProxyTarget: String? {
+        let explicit = vpn.globalProxy.trimmingCharacters(in: .whitespaces)
+        if let resolved = store.effective.resolvedOutbound(named: explicit) {
+            return resolved
+        }
+        return store.effective.defaultGlobalProxyTarget
+    }
+
     private var ruleProviders: [(name: String, provider: RuleProvider)] {
         store.profile.ruleProviders
             .sorted { $0.key < $1.key }
@@ -52,19 +65,19 @@ struct RulesPane: View {
         // 和「代理/设置」等其它页保持同一套桌面观感。规则内容仍是我们
         // 自己的两段式（值在上、元数据在下），只是不再自己画卡片。
         Form {
-            if model.routingMode != .rule {
+            if vpn.routingMode != .rule {
                 Section {
                     HStack(spacing: 10) {
-                        Image(systemName: model.routingMode.symbol)
+                        Image(systemName: vpn.routingMode.symbol)
                             .foregroundStyle(.orange)
-                        Text(model.routingMode == .direct
+                        Text(vpn.routingMode == .direct
                              ? "当前为直接连接模式，以下分流规则暂不生效"
-                             : "当前为全局代理模式（\(model.effectiveGlobalProxyTarget ?? "自动")），以下分流规则暂不生效")
+                             : "当前为全局代理模式（\(effectiveGlobalProxyTarget ?? "自动")），以下分流规则暂不生效")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                         Spacer()
                         Button("切回规则模式") {
-                            model.setRoutingMode(.rule)
+                            vpn.setRoutingMode(.rule)
                         }
                         .controlSize(.small)
                     }
@@ -105,12 +118,9 @@ struct RulesPane: View {
         }
         .formStyle(.grouped)
         // 计数存在 NE 里，页面上要能看到它在涨：进页面拉一次，之后每 3 秒
-        // 刷新一次。隧道断开时回调空字典，此时保留已有数字不清零——
-        // 断开只是问不到，不代表规则没被用过。
-        .task { await refreshHitCounts() }
-        .onReceive(Timer.publish(every: 3, on: .main, in: .common).autoconnect()) { _ in
-            Task { await refreshHitCounts() }
-        }
+        // 刷新一次。刷新只写 RuleHitCounter，不重建本视图。
+        .onAppear { RuleHitCounter.shared.start() }
+        .onDisappear { RuleHitCounter.shared.stop() }
         // 调试快照：由 SnapshotTour 切到「规则集」那一屏
         .onReceive(SnapshotTour.shared.$rulesScope) { want in
             switch want {
@@ -120,12 +130,12 @@ struct RulesPane: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .ruleResetHits)) { _ in
-            resetHitCounts()
+            RuleHitCounter.shared.reset()
         }
         .onReceive(NotificationCenter.default.publisher(for: .ruleAdd)) { _ in
             var d = RuleDraft()
             d.type = "DOMAIN-SUFFIX"
-            d.policy = model.outboundChoices.first ?? "DIRECT"
+            d.policy = outboundChoices.first ?? "DIRECT"
             editing = d
         }
         .sheet(item: Binding(
@@ -153,7 +163,7 @@ struct RulesPane: View {
         .sheet(item: $editing) { draft in
             RuleEditSheet(
                 draft: draft,
-                outboundChoices: model.outboundChoices,
+                outboundChoices: outboundChoices,
                 onSave: { saved in
                     apply(saved, at: draft.index)
                     editing = nil
@@ -269,19 +279,8 @@ struct RulesPane: View {
                 // 的右边缘齐平，读起来稳定；也不会在它和来源之间留空格。
                 //
                 // 拿到数据之前用等宽占位，避免整行左右跳动。
-                Group {
-                    if hitsLoaded {
-                        RuleMetadataItemView(item: RuleMetadataItem(
-                            id: "hits",
-                            text: "\(hitCounts[line] ?? 0)",
-                            systemImage: "sum",
-                            symbolTint: GlassCardTintPalette.networkActivityPink
-                        ))
-                    } else {
-                        Color.clear
-                    }
-                }
-                .frame(width: Self.hitColumnWidth, alignment: .trailing)
+                RuleHitBadge(line: line)
+                    .frame(width: Self.hitColumnWidth, alignment: .trailing)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -358,25 +357,6 @@ struct RulesPane: View {
     }
 
     // MARK: - 命中计数
-
-    private func refreshHitCounts() async {
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            MergedTunnel.fetchRuleHits { counts in
-                // 空字典 = 隧道没连（问不到），保留已有数字。
-                if !counts.isEmpty || !hitsLoaded {
-                    hitCounts = counts
-                }
-                hitsLoaded = true
-                cont.resume()
-            }
-        }
-    }
-
-    private func resetHitCounts() {
-        MergedTunnel.resetRuleHits {
-            hitCounts = [:]
-        }
-    }
 
     // MARK: - 规则集
 
@@ -493,7 +473,7 @@ struct RulesPane: View {
             list.insert(line, at: 0)
         }
         store.setLocalRules(list)
-        model.applyProfileChange()
+        MergedVPN.shared.applyConfigLive()
     }
 
     private func remove(at index: Int) {
@@ -502,7 +482,84 @@ struct RulesPane: View {
         guard list.indices.contains(index) else { return }
         list.remove(at: index)
         store.setLocalRules(list)
-        model.applyProfileChange()
+        MergedVPN.shared.applyConfigLive()
+    }
+}
+
+// MARK: - 命中计数
+
+/// 规则命中次数（规则原文 → 次数），来自 NE 的累计值。
+///
+/// 单独成一个对象而不是页面上的 `@State`：计数每 3 秒刷新一次，若放进
+/// `RulesPane` 的状态，每次刷新都会把整张规则列表的 body 重建一遍。
+/// 现在只有观察它的 `RuleHitBadge` 会更新。
+@MainActor
+final class RuleHitCounter: ObservableObject {
+    /// 计数是 NE 里的全局统计，跨页面只有一份；页面不读它，只有计数列观察它。
+    static let shared = RuleHitCounter()
+
+    /// 隧道没连时回调空字典，此时保留已有数字——断开只是问不到，不代表没用过。
+    @Published private(set) var counts: [String: Int] = [:]
+    /// 首次拿到之前不显示 0，避免让人以为「没被用过」。
+    @Published private(set) var loaded = false
+
+    private var timer: Timer?
+
+    /// 进页面拉一次，之后每 3 秒刷新。
+    ///
+    /// 计时器放 `.default` 模式：滚动是靠 event tracking 模式跑的，
+    /// 挂在 `.common` 上会在滚动过程中插进主线程工作。
+    func start() {
+        guard timer == nil else { return }
+        refresh()
+        let timer = Timer(timeInterval: 3, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+        RunLoop.main.add(timer, forMode: .default)
+        self.timer = timer
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    func refresh() {
+        MergedTunnel.fetchRuleHits { [weak self] counts in
+            guard let self else { return }
+            // 值没变就不写：写回同一个字典也会让计数列重建。
+            if self.loaded, counts == self.counts { return }
+            if !counts.isEmpty || !self.loaded {
+                self.counts = counts
+            }
+            self.loaded = true
+        }
+    }
+
+    func reset() {
+        MergedTunnel.resetRuleHits { [weak self] in
+            self?.counts = [:]
+            self?.loaded = true
+        }
+    }
+}
+
+/// 一行末尾的命中次数。只观察计数对象，3 秒一次的刷新不会波及整行。
+private struct RuleHitBadge: View {
+    @ObservedObject private var hits = RuleHitCounter.shared
+    let line: String
+
+    var body: some View {
+        if hits.loaded {
+            RuleMetadataItemView(item: RuleMetadataItem(
+                id: "hits",
+                text: "\(hits.counts[line] ?? 0)",
+                systemImage: "sum",
+                symbolTint: GlassCardTintPalette.networkActivityPink
+            ))
+        } else {
+            Color.clear
+        }
     }
 }
 
