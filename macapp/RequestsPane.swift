@@ -15,7 +15,10 @@ struct RequestsPane: View {
     /// 不再经过 `state.json`。
     @ObservedObject private var store = RequestsStore.shared
 
+    /// 搜索词与搜索框展开状态。系统 .searchable 在工具栏上只显示一个
+    /// 搜索图标，点击后由系统接管展开与聚焦。
     @State private var search = ""
+    @State private var searchOpen = false
     /// 进行中 / 已完成。默认看进行中——排查「现在为什么连不上」时，
     /// 已完成的历史记录噪音太大。
     @State private var scope: Scope = .active
@@ -70,6 +73,10 @@ struct RequestsPane: View {
             }
         }
         .navigationTitle("最近请求")
+        .searchable(text: $search,
+                    isPresented: $searchOpen,
+                    placement: .toolbar,
+                    prompt: "搜索目标 / 地址 / 策略")
         .toolbar {
             // 作用域切换放工具栏：macOS 26 的工具栏分段控件就是这种胶囊
             // 外观，和列表内容分开后也不再占首屏高度。
@@ -89,6 +96,12 @@ struct RequestsPane: View {
         }
         .onDisappear {
             store.removeObserver()
+            search = ""
+            searchOpen = false
+        }
+        // 收起搜索就清空关键字，否则框收起了过滤还在悄悄生效。
+        .onChange(of: searchOpen) { _, open in
+            if !open { search = "" }
         }
     }
 
@@ -268,7 +281,9 @@ struct RequestsPane: View {
             row.target.lowercased().contains(q)
                 || row.remoteText.lowercased().contains(q)
                 || row.policyText.lowercased().contains(q)
+                || row.protoText.lowercased().contains(q)
                 || row.kindLabel.lowercased().contains(q)
+                || (row.error?.lowercased().contains(q) ?? false)
         }
     }
 }
