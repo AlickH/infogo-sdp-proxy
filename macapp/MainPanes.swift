@@ -1617,8 +1617,6 @@ private struct OverviewRouteFlowsCard: View {
     private let minRefreshInterval: TimeInterval = 1.5
 
     var body: some View {
-        let flows = cachedTopologyFlows
-
         OverviewGlassCard(
             title: "连接流向",
             systemImage: "water.waves",
@@ -1642,31 +1640,7 @@ private struct OverviewRouteFlowsCard: View {
                 }
             }
         } content: {
-            if flows.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "apple.meditate")
-                        .font(.title2)
-                    Text("暂无连接流向数据，请稍候…")
-                        .font(.footnote)
-                }
-                .foregroundStyle(.white.opacity(0.80))
-                .frame(maxWidth: .infinity, minHeight: 200)
-            } else {
-                OverviewTopologyChart(flows: flows)
-                    .equatable()
-                    .frame(maxWidth: .infinity, minHeight: 220, maxHeight: 260)
-            }
-        }
-        .onAppear {
-            RequestsStore.shared.addObserver()
-            refreshFlowsIfChanged(force: true)
-        }
-        .onDisappear {
-            RequestsStore.shared.removeObserver()
-        }
-        .onReceive(RequestsStore.shared.$revision) { _ in
-            guard !flowsPaused else { return }
-            refreshFlowsIfChanged(force: false)
+            RouteFlowsContent(paused: flowsPaused)
         }
         .sheet(isPresented: $showingTopologyFullScreen) {
             topologyFullScreenSheet
@@ -1682,6 +1656,56 @@ private struct OverviewRouteFlowsCard: View {
         let next = OverviewCardHelpers.buildTopologyFlows(from: RequestsStore.shared.rows)
         if next != cachedTopologyFlows {
             cachedTopologyFlows = next
+        }
+    }
+
+    /// 内容叶：请求流每秒变化，重算只发生在这里，玻璃外壳与头部不参与。
+    private struct RouteFlowsContent: View {
+        let paused: Bool
+        @State private var cachedTopologyFlows: [OverviewRouteFlow] = []
+        @State private var lastFlowsUpdatedAt: Date = .distantPast
+        private let minRefreshInterval: TimeInterval = 1.5
+
+        var body: some View {
+            Group {
+                if cachedTopologyFlows.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "apple.meditate")
+                            .font(.title2)
+                        Text("暂无连接流向数据，请稍候…")
+                            .font(.footnote)
+                    }
+                    .foregroundStyle(.white.opacity(0.80))
+                    .frame(maxWidth: .infinity, minHeight: 200)
+                } else {
+                    OverviewTopologyChart(flows: cachedTopologyFlows)
+                        .equatable()
+                        .frame(maxWidth: .infinity, minHeight: 220, maxHeight: 260)
+                }
+            }
+            .onAppear {
+                RequestsStore.shared.addObserver()
+                refreshIfChanged(force: true)
+            }
+            .onDisappear {
+                RequestsStore.shared.removeObserver()
+            }
+            .onReceive(RequestsStore.shared.$revision) { _ in
+                guard !paused else { return }
+                refreshIfChanged(force: false)
+            }
+            .onChange(of: paused) { _, isPaused in
+                if !isPaused { refreshIfChanged(force: true) }
+            }
+        }
+
+        private func refreshIfChanged(force: Bool) {
+            guard !paused else { return }
+            let now = Date()
+            if !force, now.timeIntervalSince(lastFlowsUpdatedAt) < minRefreshInterval { return }
+            lastFlowsUpdatedAt = now
+            let next = OverviewCardHelpers.buildTopologyFlows(from: RequestsStore.shared.rows)
+            if next != cachedTopologyFlows { cachedTopologyFlows = next }
         }
     }
 
