@@ -40,14 +40,120 @@ enum MainSection: String, CaseIterable, Identifiable {
         }
     }
 
+    /// 侧边栏图标的基色（HSB）。亮暗两套渐变和符号色都由它推导，
+    /// 用系统色的话同一个 Color 会随环境解析出两套值，推不出稳定的明暗梯度。
+    var swatch: (hue: Double, saturation: Double, brightness: Double) {
+        switch self {
+        case .overview: return (0.587, 1.00, 1.00)
+        case .proxies: return (0.097, 1.00, 1.00)
+        case .policy: return (0.777, 0.63, 0.87)
+        case .rules: return (0.375, 0.74, 0.78)
+        case .requests: return (0.553, 0.78, 0.90)
+        case .diagnostics: return (0.009, 0.81, 1.00)
+        case .logs: return (0.669, 0.60, 0.84)
+        case .settings: return (0.667, 0.03, 0.58)
+        }
+    }
+
     /// 顶层入口（按显示顺序）
     ///
     /// 「代理」只有一个入口。之前是 SDP / WireGuard / Tailscale 三条硬编码
     /// 的固定项，与配置文件里的实际代理无关——订阅配置加载后侧边栏仍显示
     /// 这三个，而它们在该配置里根本不存在。
     static let topLevel: [MainSection] = [
-        .overview, .rules, .policy, .requests, .diagnostics, .logs, .proxies, .settings,
+        .overview, .proxies, .policy, .rules, .requests, .diagnostics, .logs, .settings,
     ]
+}
+
+/// 侧边栏条目图标：仿系统设置的圆角色块。
+///
+/// 亮色是基色的轻微渐变块 + 白符号；暗色是系统暗色图标的近黑渐变块
+/// （中性灰，不带走色）+ 彩色符号。块的立体感只靠一条顶部亮边和一点投影，
+/// 再重就会盖过图标本身。
+private struct SidebarIconTile: View {
+    let symbol: String
+    let swatch: (hue: Double, saturation: Double, brightness: Double)
+    /// 选中行的底色是强调色，暗色样式的深色块和彩色符号在那儿都读不出来，
+    /// 所以选中时一律用亮色样式。
+    let isSelected: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    private static let size: CGFloat = 20
+    private static let cornerRadius: CGFloat = 6
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(glyph)
+            .frame(width: Self.size, height: Self.size)
+            .background {
+                let shape = RoundedRectangle(cornerRadius: Self.cornerRadius,
+                                             style: .continuous)
+                shape
+                    .fill(LinearGradient(colors: base, startPoint: .top, endPoint: .bottom))
+                    .overlay {
+                        shape.fill(LinearGradient(
+                            colors: [.white.opacity(glossOpacity), .clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ))
+                    }
+                    .overlay {
+                        shape.strokeBorder(
+                            LinearGradient(
+                                colors: [.white.opacity(rimTop), .white.opacity(rimBottom)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.5
+                        )
+                    }
+                    .shadow(color: .black.opacity(usesDarkStyle ? 0.30 : 0.12),
+                            radius: 1, y: 0.6)
+            }
+    }
+
+    private var usesDarkStyle: Bool {
+        colorScheme == .dark && !isSelected
+    }
+
+    private var glyph: Color {
+        if usesDarkStyle {
+            return shade(saturation: swatch.saturation,
+                         brightness: min(1, swatch.brightness * 1.10))
+        }
+        return .white
+    }
+
+    /// 亮色是这块基色的轻微渐变；暗色按系统暗色图标用中性近黑渐变。
+    private var base: [Color] {
+        if usesDarkStyle {
+            return [Color(white: 0.13), Color(white: 0.06)]
+        }
+        return [
+            shade(saturation: swatch.saturation * 0.94,
+                  brightness: min(1, swatch.brightness * 1.06)),
+            shade(saturation: swatch.saturation,
+                  brightness: swatch.brightness * 0.92),
+        ]
+    }
+
+    private var glossOpacity: Double {
+        usesDarkStyle ? 0.06 : 0.10
+    }
+
+    private var rimTop: Double {
+        usesDarkStyle ? 0.16 : 0.32
+    }
+
+    private var rimBottom: Double {
+        usesDarkStyle ? 0.02 : 0.04
+    }
+
+    private func shade(saturation: Double, brightness: Double) -> Color {
+        Color(hue: swatch.hue, saturation: saturation, brightness: brightness)
+    }
 }
 
 /// 主窗口：左侧导航 + 右侧内容（Surge 那种形态）。
@@ -84,8 +190,13 @@ struct MainWindowView: View {
         NavigationSplitView {
             List(selection: $selection) {
                 ForEach(MainSection.topLevel) { section in
-                    Label(section.title, systemImage: section.symbol)
-                        .tag(section)
+                    HStack(spacing: 7) {
+                        SidebarIconTile(symbol: section.symbol,
+                                        swatch: section.swatch,
+                                        isSelected: selection == section)
+                        Text(section.title)
+                    }
+                    .tag(section)
                 }
             }
             .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 230)
