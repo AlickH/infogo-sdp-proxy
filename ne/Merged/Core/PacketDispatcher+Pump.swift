@@ -460,7 +460,8 @@ extension PacketDispatcher {
                                         localAddress: "\(IPPrefix.string(hdr.src)):\(sp)",
                                         remoteAddress: "\(IPPrefix.string(outgoingDst)):\(dp)",
                                         proto: protocolHint(packet: outgoing, header: hdr).proto
-                                            ?? "TCP"))
+                                            ?? "TCP",
+                                        country: TunnelRequestLog.countryCode(for: realIPString)))
                     }
                 }
             }
@@ -707,6 +708,7 @@ final class TunnelRequestLog: @unchecked Sendable {
         let localAddress: String?
         let remoteAddress: String?
         let proto: String?
+        let country: String?
     }
 
     private struct Flow {
@@ -753,7 +755,8 @@ final class TunnelRequestLog: @unchecked Sendable {
                                          group: m.group, policy: m.policy, kind: "tunnel",
                                          proto: m.proto,
                                          localAddress: m.localAddress,
-                                         remoteAddress: m.remoteAddress)
+                                         remoteAddress: m.remoteAddress,
+                                         country: m.country)
         var flow = Flow(id: id, bytesIn: 0, bytesOut: UInt64(bytes), packets: 1,
                         lastSeenNs: now, ended: false)
         if end { finishLocked(&flow) }
@@ -805,6 +808,13 @@ final class TunnelRequestLog: @unchecked Sendable {
     }
 
     /// 表满时淘汰最旧的；正常流量规模下不会触发。
+    /// 对端 IP 的国家代码。假 IP 段内的地址查不到真实归属，按未知处理。
+    static func countryCode(for ip: String?) -> String? {
+        guard let ip, !ip.hasPrefix(FakeIPPool.networkPrefix) else { return nil }
+        guard let value = IPPrefix.parseIP(ip) else { return nil }
+        return GeoIPStore.shared.country(of: value)
+    }
+
     private func evictLocked() {
         let overflow = flows.count - Self.maxFlows
         guard overflow > 0 else { return }
