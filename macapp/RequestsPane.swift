@@ -44,15 +44,21 @@ struct RequestsPane: View {
                 // 只为可见行建视图，列头和排序也是系统给的——与活动监视器同一种形态。
                 Table(rows, selection: $selection, sortOrder: $sortOrder) {
                     TableColumn("目标", value: \.target) { targetCell($0) }
-                        .width(min: 180, ideal: 300)
+                        .width(min: 160, ideal: 240)
                     TableColumn("对端", value: \.remoteText) { remoteCell($0) }
-                        .width(min: 110, ideal: 180)
+                        .width(min: 100, ideal: 150)
                     TableColumn("策略", value: \.policyText) { policyCell($0) }
-                        .width(min: 90, ideal: 170)
+                        .width(min: 80, ideal: 140)
                     TableColumn("类型", value: \.kindLabel) { kindCell($0) }
                         .width(min: 56, ideal: 80)
-                    TableColumn("速率", value: \.rate) { rateCell($0) }
-                        .width(min: 70, ideal: 95)
+                    TableColumn("下载速率", value: \.downloadRate) { downloadRateCell($0) }
+                        .width(min: 62, ideal: 84)
+                    TableColumn("上传速率", value: \.uploadRate) { uploadRateCell($0) }
+                        .width(min: 62, ideal: 84)
+                    TableColumn("已下载", value: \.bytesIn) { bytesInCell($0) }
+                        .width(min: 60, ideal: 80)
+                    TableColumn("已上传", value: \.bytesOut) { bytesOutCell($0) }
+                        .width(min: 60, ideal: 80)
                     TableColumn("状态", value: \.statusSort) { statusCell($0) }
                         .width(min: 80, ideal: 110)
                 }
@@ -113,11 +119,30 @@ struct RequestsPane: View {
             .foregroundStyle(.secondary)
     }
 
-    private func rateCell(_ row: RequestRow) -> some View {
-        Text(row.rateText)
+    /// 数值列右对齐，个位/十位对齐后上下扫读更快。
+    private func numberCell(_ text: String, tint: Color = .primary) -> some View {
+        Text(text)
             .font(.system(size: 11))
             .monospacedDigit()
+            .foregroundStyle(tint)
             .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    private func downloadRateCell(_ row: RequestRow) -> some View {
+        numberCell(row.downloadRateText)
+    }
+
+    private func uploadRateCell(_ row: RequestRow) -> some View {
+        numberCell(row.uploadRateText)
+    }
+
+    private func bytesInCell(_ row: RequestRow) -> some View {
+        numberCell(row.bytesInText)
+    }
+
+    private func bytesOutCell(_ row: RequestRow) -> some View {
+        numberCell(row.bytesOutText)
     }
 
     private func statusCell(_ row: RequestRow) -> some View {
@@ -217,8 +242,14 @@ struct RequestRow: Identifiable, Equatable {
     let policyText: String
     let kindLabel: String
     /// 平均速率（字节/秒），用于按列排序
-    let rate: Double
-    let rateText: String
+    let downloadRate: Double
+    let uploadRate: Double
+    let bytesIn: UInt64
+    let bytesOut: UInt64
+    let downloadRateText: String
+    let uploadRateText: String
+    let bytesInText: String
+    let bytesOutText: String
     let statusText: String
     /// 排序键：Bool 不是 Comparable，用它区分进行中 / 已完成。
     let statusSort: Int
@@ -235,7 +266,6 @@ struct RequestRow: Identifiable, Equatable {
         let duration = max(0, (endedAt ?? Date().timeIntervalSince1970) - started)
         let bytesIn = (r["bytesIn"] as? NSNumber)?.uint64Value ?? 0
         let bytesOut = (r["bytesOut"] as? NSNumber)?.uint64Value ?? 0
-        let total = bytesIn &+ bytesOut
         let kind = r["kind"] as? String ?? ""
         let policy = r["policy"] as? String
         let group = r["group"] as? String
@@ -246,10 +276,16 @@ struct RequestRow: Identifiable, Equatable {
                                           country: r["country"] as? String)
         self.policyText = Self.policyText(policy: policy, group: group, kind: kind)
         self.kindLabel = Self.kindLabel(kind)
-        self.rate = duration > 0.2 && total > 0 ? Double(total) / duration : 0
-        self.rateText = self.rate > 0
-            ? String(format: "%.1f KB/s", self.rate / 1024)
-            : "\(Self.human(bytesIn)) / \(Self.human(bytesOut))"
+        let rateIn = duration > 0.2 ? Double(bytesIn) / duration : 0
+        let rateOut = duration > 0.2 ? Double(bytesOut) / duration : 0
+        self.downloadRate = rateIn
+        self.uploadRate = rateOut
+        self.bytesIn = bytesIn
+        self.bytesOut = bytesOut
+        self.downloadRateText = Self.rateText(rateIn)
+        self.uploadRateText = Self.rateText(rateOut)
+        self.bytesInText = Self.human(bytesIn)
+        self.bytesOutText = Self.human(bytesOut)
         self.statusText = ended ? Self.short(duration) : "进行中 · \(Self.short(duration))"
         self.statusSort = ended ? 1 : 0
         self.ended = ended
@@ -292,6 +328,17 @@ struct RequestRow: Identifiable, Equatable {
         case "tunnel": return "TUNNEL"
         default: return kind.uppercased()
         }
+    }
+
+    private static func rateText(_ bytesPerSecond: Double) -> String {
+        guard bytesPerSecond > 0 else { return "—" }
+        if bytesPerSecond >= 1024 * 1024 {
+            return String(format: "%.1f MB/s", bytesPerSecond / 1024 / 1024)
+        }
+        if bytesPerSecond >= 1024 {
+            return String(format: "%.1f KB/s", bytesPerSecond / 1024)
+        }
+        return String(format: "%.0f B/s", bytesPerSecond)
     }
 
     private static func human(_ bytes: UInt64) -> String {
