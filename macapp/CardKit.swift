@@ -22,6 +22,30 @@ enum AppCornerRadius {
     static let nestedCard: CGFloat = 8
 }
 
+// MARK: - 分组列表卡片
+
+extension View {
+    /// `List` 里的分组卡：同一组的第一行给上圆角、最后一行给下圆角，
+    /// 拼起来是一张卡。macOS 没有 grouped 列表样式（`ListStyle.grouped`
+    /// 不可用），所以底色、圆角、行内边距自己画。
+    func listCard(isFirst: Bool = true, isLast: Bool = true) -> some View {
+        self
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background {
+                UnevenRoundedRectangle(
+                    topLeadingRadius: isFirst ? AppCornerRadius.card : 0,
+                    bottomLeadingRadius: isLast ? AppCornerRadius.card : 0,
+                    bottomTrailingRadius: isLast ? AppCornerRadius.card : 0,
+                    topTrailingRadius: isFirst ? AppCornerRadius.card : 0
+                )
+                .fill(Color(nsColor: .underPageBackgroundColor))
+            }
+            .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+            .listRowSeparator(.hidden)
+    }
+}
+
 /// 卡片强调色。数值与 Mipa 完全一致，别在这里调近似色。
 enum GlassCardTintPalette {
     static let networkActivityBlue = color(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0)

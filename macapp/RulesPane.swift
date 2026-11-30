@@ -8,7 +8,7 @@ import AppKit
 ///
 /// 用 `List(.inset)` 承载整页：macOS 上它背后是 NSTableView，滚动只移动
 /// 已经画好的行；`Form(.grouped)` 则是一份由 SwiftUI 绘制的文档，滚动时
-/// 每帧重画。分组卡的圆角与底色由 `.ruleCard` 自己补，观感与其它页一致。
+/// 每帧重画。分组卡的圆角与底色由 `.listCard` 自己补，观感与其它页一致。
 /// 每行内部是两段式——规则值在上、类型/策略/来源的元数据在下。
 struct RulesPane: View {
     @ObservedObject var store = ProfileStore.shared
@@ -66,7 +66,7 @@ struct RulesPane: View {
         // + SwiftUI 自己画的文档」，滚动时每帧都要重画内容；List 背后是
         // NSTableView，滚动只是移动已经画好的行，和「系统设置」同一种做法。
         // 系统没有 macOS 的 grouped 列表样式，卡片的圆角与内边距由
-        // `.ruleCard` 自己补。
+        // `.listCard` 自己补。
         List {
             if vpn.routingMode != .rule {
                 Section {
@@ -84,7 +84,7 @@ struct RulesPane: View {
                         }
                         .controlSize(.small)
                     }
-                    .ruleCard()
+                    .listCard()
                 }
             }
 
@@ -123,7 +123,7 @@ struct RulesPane: View {
             if scope == .rules && !legendHidden {
                 Section {
                     RuleLegendCard(onDismiss: { legendHidden = true })
-                        .ruleCard()
+                        .listCard()
                 }
             }
         }
@@ -207,7 +207,7 @@ struct RulesPane: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .ruleCard()
+                .listCard()
         } else {
             ForEach(Array(rules.enumerated()), id: \.offset) { idx, line in
                 VStack(spacing: 0) {
@@ -216,7 +216,7 @@ struct RulesPane: View {
                         Divider().padding(.top, 8)
                     }
                 }
-                .ruleCard(isFirst: idx == 0, isLast: idx == rules.count - 1)
+                .listCard(isFirst: idx == 0, isLast: idx == rules.count - 1)
             }
         }
     }
@@ -388,7 +388,7 @@ struct RulesPane: View {
                     Divider().padding(.top, 8)
                 }
             }
-            .ruleCard(isFirst: idx == 0, isLast: idx == providers.count - 1)
+            .listCard(isFirst: idx == 0, isLast: idx == providers.count - 1)
         }
     }
 
@@ -508,29 +508,6 @@ struct RulesPane: View {
         list.remove(at: index)
         store.setLocalRules(list)
         MergedVPN.shared.applyConfigLive()
-    }
-}
-
-// MARK: - 分组卡
-
-private extension View {
-    /// List 里的分组卡：同一组的第一行给上圆角、最后一行给下圆角，
-    /// 拼起来是一张卡（macOS 没有 grouped 列表样式，只能自己画）。
-    func ruleCard(isFirst: Bool = true, isLast: Bool = true) -> some View {
-        self
-            .padding(.horizontal, 14)
-            .padding(.vertical, 6)
-            .background {
-                UnevenRoundedRectangle(
-                    topLeadingRadius: isFirst ? 10 : 0,
-                    bottomLeadingRadius: isLast ? 10 : 0,
-                    bottomTrailingRadius: isLast ? 10 : 0,
-                    topTrailingRadius: isFirst ? 10 : 0
-                )
-                .fill(Color(nsColor: .underPageBackgroundColor))
-            }
-            .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
-            .listRowSeparator(.hidden)
     }
 }
 

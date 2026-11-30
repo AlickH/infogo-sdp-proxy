@@ -357,7 +357,7 @@ struct MainWindowView: View {
         case .rules: RulesPane()
         // 日志页由外层单独渲染（不套 ScrollView），这里不会被走到
         case .logs: EmptyView()
-        case .requests: RequestsPane(model: model)
+        case .requests: RequestsPane()
         case .diagnostics: DiagnosticsPane()
         case .policy: PolicyPane(model: model)
         case .proxies: ProxiesPane(model: model)

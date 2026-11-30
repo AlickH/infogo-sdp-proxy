@@ -17,7 +17,6 @@ extension Notification.Name {
 }
 
 struct RequestsPane: View {
-    @ObservedObject var model: AppModel
     @ObservedObject private var stateStore = NEStateStore.shared
 
     /// NE 上报的请求记录（直接共享 NEStateStore 后台解码快照）
@@ -40,35 +39,37 @@ struct RequestsPane: View {
             if items.isEmpty {
                 emptyState
             } else {
-                Form {
-                    // 进行中 / 已完成 切换放在列表上方，与 Surge 的连接页一致。
-                    Section {
-                        Picker("", selection: $scope) {
-                            ForEach(Scope.allCases, id: \.self) { s in
-                                Text("\(s.rawValue) (\(counts.value(for: s)))").tag(s)
+                // 用 List 而不是 Form：请求记录可能几百条，List 背后是
+                // NSTableView，只创建可见的行；Form 会把整份内容建成一个
+                // SwiftUI 文档，滚动时每帧重画。
+                List {
+                    ForEach(Array(items.enumerated()), id: \.offset) { idx, r in
+                        VStack(spacing: 0) {
+                            card(r)
+                            if idx != items.count - 1 {
+                                Divider().padding(.top, 8)
                             }
                         }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                    }
-                    Section {
-                        ForEach(Array(items.enumerated()), id: \.offset) { _, r in
-                            card(r)
-                        }
+                        .listCard(isFirst: idx == 0, isLast: idx == items.count - 1)
                     }
                 }
-                .formStyle(.grouped)
+                .listStyle(.inset)
+                .scrollContentBackground(.hidden)
             }
         }
         .navigationTitle("最近请求")
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    stateStore.refresh(force: true)
-                } label: {
-                    Image(systemName: "arrow.clockwise")
+            // 作用域切换放工具栏：macOS 26 的工具栏分段控件就是这种胶囊
+            // 外观，和列表内容分开后也不再占首屏高度。
+            ToolbarItem(placement: .principal) {
+                Picker("", selection: $scope) {
+                    ForEach(Scope.allCases, id: \.self) { s in
+                        Text("\(s.rawValue) (\(counts.value(for: s)))").tag(s)
+                    }
                 }
-                .help("刷新")
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
             }
         }
         .onAppear {
@@ -129,7 +130,7 @@ struct RequestsPane: View {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: ended ? "checkmark.circle" : "arrow.left.arrow.right.circle")
                         .font(.system(size: 13))
-                        .foregroundStyle(ended ? Color.secondary : Color.accentColor)
+                        .foregroundStyle(ended ? Color.green : Color.accentColor)
                     Text(port == 443 ? host : "\(host):\(port)")
                         .font(.system(size: 14, weight: .semibold, design: .monospaced))
                         .lineLimit(1)
