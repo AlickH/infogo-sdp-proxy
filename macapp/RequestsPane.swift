@@ -505,32 +505,41 @@ final class FaviconStore: ObservableObject {
     ]
 }
 
-/// 目标前面的小图标：有 favicon 用 favicon，没有就用缺省的 globe。
-/// 图标放在一个浅色圆角底上，避免深色 favicon 直接贴在行背景上「发黑」。
+/// 目标前面的站点图标。
+///
+/// 尺寸与圆角和侧边栏的 `IconTile` 对齐（20×20、圆角 6、continuous）：
+/// favicon 本身按这个圆角矩形裁切（像系统 app 图标），而不是留一圈边框把
+/// 原图裱在中间；没有图标时用同一块底 + globe 占位。
 private struct HostIcon: View {
     @ObservedObject private var store = FaviconStore.shared
     let host: String
 
-    private let side: CGFloat = 18
+    private static let side: CGFloat = 20
+    private static let cornerRadius: CGFloat = 6
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .fill(Color.primary.opacity(0.07))
-            if let image = store.icon(for: host) {
-                Image(nsImage: image)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
-                    .padding(2.5)
-            } else {
-                Image(systemName: "globe")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.tertiary)
+        let shape = RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+        return shape
+            .fill(LinearGradient(
+                colors: [Color.primary.opacity(0.12), Color.primary.opacity(0.05)],
+                startPoint: .top,
+                endPoint: .bottom
+            ))
+            .overlay {
+                if let image = store.icon(for: host) {
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFill()
+                } else {
+                    Image(systemName: "globe")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
             }
-        }
-        .frame(width: side, height: side)
-        .onAppear { store.request(host) }
+            .frame(width: Self.side, height: Self.side)
+            .clipShape(shape)
+            .onAppear { store.request(host) }
     }
 }
 
