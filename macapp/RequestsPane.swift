@@ -33,6 +33,7 @@ struct RequestsPane: View {
     private enum Scope: String, CaseIterable {
         case active = "进行中"
         case completed = "已完成"
+        case blocked = "拦截与失败"
         case all = "全部"
     }
 
@@ -61,7 +62,7 @@ struct RequestsPane: View {
                         .width(min: 60, ideal: 80)
                     TableColumn("已上传", value: \.bytesOut) { bytesOutCell($0) }
                         .width(min: 60, ideal: 80)
-                    TableColumn("状态", value: \.statusSort) { statusCell($0) }
+                    TableColumn("状态", value: \.state) { statusCell($0) }
                         .width(min: 62, ideal: 78)
                     TableColumn("耗时", value: \.duration) { durationCell($0) }
                         .width(min: 52, ideal: 70)
@@ -157,14 +158,28 @@ struct RequestsPane: View {
     }
 
     private func statusCell(_ row: RequestRow) -> some View {
-        let tint: Color = row.error == nil ? .secondary : .red
+        let symbol: String
+        let tint: Color
+        let text: String
+        switch row.state {
+        case .active:
+            symbol = "arrow.left.arrow.right.circle"; tint = .accentColor; text = "进行中"
+        case .completed:
+            symbol = "checkmark.circle"; tint = .green; text = "已完成"
+        case .rejected:
+            symbol = "nosign"; tint = .red; text = "已拒绝"
+        case .blocked:
+            symbol = "circle.slash"; tint = .orange; text = "已阻断"
+        case .failed:
+            symbol = "exclamationmark.triangle.fill"; tint = .red; text = "失败"
+        }
         return HStack(spacing: 4) {
-            Image(systemName: row.ended ? "checkmark.circle" : "arrow.left.arrow.right.circle")
+            Image(systemName: symbol)
                 .font(.system(size: 10))
-                .foregroundStyle(row.ended ? Color.green : Color.accentColor)
-            Text(row.error == nil ? row.stateText : "失败")
-                .font(.system(size: 11))
                 .foregroundStyle(tint)
+            Text(text)
+                .font(.system(size: 11))
+                .foregroundStyle(row.state == .completed ? Color.secondary : tint)
                 .lineLimit(1)
         }
     }
@@ -178,12 +193,14 @@ struct RequestsPane: View {
     private struct ScopeCounts {
         let active: Int
         let completed: Int
+        let blocked: Int
         let all: Int
 
         func value(for scope: Scope) -> Int {
             switch scope {
             case .active: return active
             case .completed: return completed
+            case .blocked: return blocked
             case .all: return all
             }
         }
@@ -193,9 +210,19 @@ struct RequestsPane: View {
 
     private var counts: ScopeCounts {
         var active = 0
-        for row in allRows where !row.ended { active += 1 }
+        var blocked = 0
+        for row in allRows {
+            switch row.state {
+            case .active: active += 1
+            case .rejected, .blocked, .failed: blocked += 1
+            case .completed: break
+            }
+        }
         let total = allRows.count
-        return ScopeCounts(active: active, completed: total - active, all: total)
+        return ScopeCounts(active: active,
+                           completed: total - active - blocked,
+                           blocked: blocked,
+                           all: total)
     }
 
     private var emptyState: some View {
@@ -216,7 +243,12 @@ struct RequestsPane: View {
     }
 
     private var emptyTitle: String {
-        scope == .active ? "当前没有进行中的连接" : "暂无请求"
+        switch scope {
+        case .active: return "当前没有进行中的连接"
+        case .completed: return "暂无已完成的连接"
+        case .blocked: return "没有被拦截或失败的连接"
+        case .all: return "暂无请求"
+        }
     }
 
     // MARK: - 过滤
@@ -224,8 +256,12 @@ struct RequestsPane: View {
     private var filtered: [RequestRow] {
         var list = allRows
         switch scope {
-        case .active: list = list.filter { !$0.ended }
-        case .completed: list = list.filter(\.ended)
+        case .active: list = list.filter { $0.state == .active }
+        case .completed: list = list.filter { $0.state == .completed }
+        case .blocked:
+            list = list.filter {
+                $0.state == .rejected || $0.state == .blocked || $0.state == .failed
+            }
         case .all: break
         }
         let q = search.trimmingCharacters(in: .whitespaces).lowercased()
@@ -322,13 +358,16 @@ struct RequestRow: Identifiable, Equatable {
     let uploadRateText: String
     let bytesInText: String
     let bytesOutText: String
-    /// 进行中 / 已完成
-    let stateText: String
+    /// 一行最终的归类：决定状态列与「拦截与失败」页签
+    enum State: Int, Comparable {
+        case active, completed, rejected, blocked, failed
+
+        static func < (lhs: State, rhs: State) -> Bool { lhs.rawValue < rhs.rawValue }
+    }
+    let state: State
     /// 连接存续时长（秒），用于按列排序
     let duration: TimeInterval
     let durationText: String
-    /// 排序键：Bool 不是 Comparable，用它区分进行中 / 已完成。
-    let statusSort: Int
     let ended: Bool
     let startedAt: Double
     let error: String?
@@ -380,13 +419,25 @@ struct RequestRow: Identifiable, Equatable {
         self.uploadRateText = Self.rateText(rateOut)
         self.bytesInText = Self.human(bytesIn)
         self.bytesOutText = Self.human(bytesOut)
-        self.stateText = ended ? "已完成" : "进行中"
+        let errorText = r["error"] as? String
+        let state: State
+        if kind == "reject" {
+            state = .rejected
+        } else if kind == "block" {
+            state = .blocked
+        } else if ended {
+            state = errorText == nil ? .completed : .failed
+        } else {
+            state = .active
+        }
+        self.state = state
         self.duration = duration
-        self.durationText = Self.short(duration)
-        self.statusSort = ended ? 1 : 0
+        self.durationText = (state == .rejected || state == .blocked)
+            ? "—"
+            : Self.short(duration)
         self.ended = ended
         self.startedAt = started
-        self.error = r["error"] as? String
+        self.error = errorText
         self.localAddress = r["localAddress"] as? String
         let rule = r["rule"] as? String
         self.rule = (rule?.isEmpty ?? true) ? nil : rule
@@ -427,6 +478,7 @@ struct RequestRow: Identifiable, Equatable {
         case "reject": return "REJECT"
         case "stream": return "PROXY"
         case "tunnel": return "TUNNEL"
+        case "block": return "BLOCK"
         default: return kind.uppercased()
         }
     }

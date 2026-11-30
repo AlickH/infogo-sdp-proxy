@@ -108,16 +108,36 @@ final class RequestLog: @unchecked Sendable {
     }
 
     /// 被规则拒绝（REJECT）的连接。
-    ///
-    /// 拒绝发生在数据面，没有连接对象可挂，所以直接记一条已结束的记录。
-    /// 同一目标 2 秒内的重复拒绝（客户端重连/重传）只记一次，否则一次被拦的
-    /// 页面刷新就能把列表刷满。
     func noteRejected(host: String, port: UInt16, rule: String?,
-                      group: String? = nil, policy: String? = nil,
-                      proto: String? = nil, localAddress: String? = nil,
-                      remoteAddress: String? = nil, country: String? = nil) {
+                      group: String? = nil, proto: String? = nil,
+                      localAddress: String? = nil, remoteAddress: String? = nil,
+                      country: String? = nil) {
+        noteTerminal(host: host, port: port, rule: rule, group: group,
+                     policy: "REJECT", kind: "reject", proto: proto,
+                     localAddress: localAddress, remoteAddress: remoteAddress,
+                     country: country)
+    }
+
+    /// 被主动阻断的连接（如 QUIC 阻断）。Surge 的会话列表里同样有这类条目。
+    func noteBlocked(host: String, port: UInt16, policy: String,
+                     proto: String? = nil, rule: String? = nil,
+                     remoteAddress: String? = nil) {
+        noteTerminal(host: host, port: port, rule: rule, group: nil,
+                     policy: policy, kind: "block", proto: proto,
+                     localAddress: nil, remoteAddress: remoteAddress, country: nil)
+    }
+
+    /// 拒绝 / 阻断这类"没有连接就结束"的记录。
+    ///
+    /// 它们发生在数据面，没有连接对象可挂，所以直接写一条已结束的记录。
+    /// 同一目标、同一类型 2 秒内的重复（客户端重连/重传）只记一次，否则
+    /// 一次被拦的页面刷新就能把列表刷满。
+    private func noteTerminal(host: String, port: UInt16, rule: String?,
+                              group: String?, policy: String, kind: String,
+                              proto: String?, localAddress: String?,
+                              remoteAddress: String?, country: String?) {
         let now = Date()
-        let key = "\(host):\(port)"
+        let key = "\(kind)|\(host):\(port)"
         lock.lock(); defer { lock.unlock() }
         if let last = rejectDedupe[key], now.timeIntervalSince(last) < 2 { return }
         if rejectDedupe.count > 512 {
@@ -128,7 +148,7 @@ final class RequestLog: @unchecked Sendable {
                            localAddress: localAddress,
                            remoteAddress: remoteAddress, country: country,
                            rule: rule, group: group,
-                           policy: policy ?? "REJECT", kind: "reject", proto: proto,
+                           policy: policy, kind: kind, proto: proto,
                            startedAt: now, connectMs: nil, firstByteMs: nil, proxyMs: nil,
                            bytes: (0, 0), endedAt: now, error: nil))
     }

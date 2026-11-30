@@ -148,6 +148,10 @@ extension PacketDispatcher {
                         }
                         Diag.log("quic", "阻断代理域 QUICv6 "
                                  + "\(IPv6Prefix.string(dst6)):443")
+                        RequestLog.shared.noteBlocked(
+                            host: domain6 ?? IPv6Prefix.string(dst6), port: 443,
+                            policy: "QUIC-BLOCK", proto: "QUIC",
+                            remoteAddress: IPv6Prefix.string(dst6))
                         continue
                     }
                     switch outbound6 {
@@ -365,6 +369,10 @@ extension PacketDispatcher {
                             self.writeToFlow(reply)
                         }
                         Diag.log("quic", "阻断代理域 QUIC \(IPPrefix.string(dst)):443")
+                        RequestLog.shared.noteBlocked(
+                            host: domain ?? IPPrefix.string(dst), port: dp,
+                            policy: "QUIC-BLOCK", proto: "QUIC",
+                            remoteAddress: IPPrefix.string(dst))
                         continue
                     }
                     if let host = domain, let quicBlock, quicBlock(host, dp) {
@@ -372,6 +380,9 @@ extension PacketDispatcher {
                             self.writeToFlow(reply)
                         }
                         Diag.log("quic", "阻断 MITM 命中域 QUIC \(host):\(dp)")
+                        RequestLog.shared.noteBlocked(
+                            host: host, port: dp, policy: "QUIC-BLOCK", proto: "QUIC",
+                            remoteAddress: IPPrefix.string(dst))
                         continue
                     }
                 }
