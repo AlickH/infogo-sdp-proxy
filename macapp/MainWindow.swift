@@ -131,7 +131,7 @@ struct MainWindowView: View {
                         //
                         // searchable 只挂在日志页上：挂在根视图会让所有页面
                         // 的标题栏都出现搜索框（日志搜索对其它页没有意义）。
-                        LogsPane(model: model, search: $logSearch)
+                        LogsPane(search: $logSearch)
                             // 系统搜索组件（macOS 14+）：isPresented 控制
                             // 展开/收起——未展开时工具栏只显示搜索图标，
                             // 点击图标后系统自己接管展开与聚焦。
@@ -147,8 +147,6 @@ struct MainWindowView: View {
                                 if !open { logSearch = "" }
                             }
                             .onDisappear { logSearch = ""; logSearchOpen = false }
-                            .padding(.horizontal, 24)
-                            .padding(.vertical, 16)
                     } else if selection == .proxies || selection == .rules
                                 || selection == .policy || selection == .settings
                                 || selection == .requests || selection == .diagnostics {

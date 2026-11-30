@@ -3,17 +3,24 @@ import Combine
 
 /// 统一日志条目。
 ///
-/// 三个来源各自的原始格式不同（engine/wg/ts 是 `HH:mm:ss 文本`，
-/// 扩展侧是 `ISO8601 [tag] 文本`），这里统一成「时间 + 来源 + 正文」，
-/// 界面只按来源过滤与按文本搜索，不再关心原始格式。
+/// 三个来源各自的原始格式不同（engine 是 `yyyy/MM/dd HH:mm:ss`，wg/ts 是
+/// `HH:mm:ss`，扩展侧是 `ISO8601 [tag] 文本`），这里统一成「时间 + 来源 +
+/// 类型 + 正文」，界面按列展示、按来源过滤与按文本搜索，不再关心原始格式。
 struct LogEntry: Identifiable, Equatable {
-    let id = UUID()
+    /// 由「来源 + 原始行 + 同内容出现序号」决定：内容不变时行 id 不变，
+    /// 追加日志不会让整张表所有行都变成新行。
+    let id: String
     /// 来源：sdp / wg / ts / ne
     let source: String
     /// 扩展日志里的 [tag]，没有则为空
     let tag: String
+    /// 去掉时间戳与 tag 的正文
     let text: String
-    /// 原始行，用于展示
+    /// 时间列排序键（epoch 秒）。解析不出时间时为 0，降序时排在最后。
+    let sortTime: TimeInterval
+    /// 时间列的展示文本（本地时区 `HH:mm:ss`）；解析不出时间时为 "—"
+    let timeText: String
+    /// 原始行，用于生成稳定的行 id
     let raw: String
 
     var displaySource: String {
@@ -78,7 +85,7 @@ final class LogStore: ObservableObject, @unchecked Sendable {
 
     /// 日志页是否可见。不可见时完全不读文件、不解析——
     /// 原先任何来源变化（引擎每秒都在动）都会触发一次「读 3000 行 +
-    /// 解析 + 重建 UUID + 刷新界面」，即使日志页根本没打开。
+    /// 解析 + 重建行 id + 刷新界面」，即使日志页根本没打开。
     var isVisible = false {
         didSet {
             guard isVisible != oldValue else { return }
@@ -140,16 +147,11 @@ final class LogStore: ObservableObject, @unchecked Sendable {
         // 的那一帧里卡住主线程（实测卡 1–2 秒）。
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
+            let parser = LogLineParser()
             var out: [LogEntry] = []
-
-            // 扩展日志：信息最全，带 [tag]
-            for line in Self.readExtensionLog() {
-                out.append(Self.parseExtensionLine(line))
-            }
-            for (src, lines) in snapshot {
-                for line in lines {
-                    out.append(Self.parseManagerLine(line, source: src))
-                }
+            out.append(contentsOf: parser.extensionEntries(Self.readExtensionLog()))
+            for (source, lines) in snapshot {
+                out.append(contentsOf: parser.managerEntries(lines, source: source))
             }
             self.publish(out)
         }
@@ -157,51 +159,14 @@ final class LogStore: ObservableObject, @unchecked Sendable {
 
     private func publish(_ out: [LogEntry]) {
         // 回主线程赋值：@Published 必须在主线程更新。
-        // 另做一次内容比对——内容一致时不赋值，否则 SwiftUI 会白重绘一轮。
+        // 内容一致时不赋值，否则 SwiftUI 会白重绘一轮。
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             guard self.isVisible else { return }
-            let same = out.count == self.entries.count
-                && out.enumerated().allSatisfy { i, e in
-                    self.entries[i].raw == e.raw && self.entries[i].source == e.source
-                }
-            if !same {
-                self.entries = out
-                self.rebuildSources()
-            }
+            guard out != self.entries else { return }
+            self.entries = out
+            self.rebuildSources()
         }
-    }
-
-    // MARK: - 解析
-
-    /// 扩展日志行：`2026-11-13T14:01:35Z [wg] 解密产出=38`
-    static func parseExtensionLine(_ line: String) -> LogEntry {
-        var tag = ""
-        if let r = line.range(of: "\\[[^\\]]+\\]", options: .regularExpression) {
-            tag = String(line[r]).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        }
-        return LogEntry(source: "ne", tag: tag, text: line, raw: line)
-    }
-
-    /// Manager 日志行：`14:01:35 [扫尾] ...` 或 `14:01:35 文本`
-    static func parseManagerLine(_ line: String, source: String) -> LogEntry {
-        var tag = ""
-        var body = line
-        // 尝试提取紧跟时间之后的 [tag]
-        let pattern = "^\\d{2}:\\d{2}:\\d{2} \\[([^\\]]+)\\]"
-        if let r = line.range(of: pattern, options: .regularExpression) {
-            let matched = String(line[r])
-            if let lb = matched.firstIndex(of: "["), let rb = matched.firstIndex(of: "]") {
-                tag = String(matched[matched.index(after: lb)..<rb])
-            }
-            if let sp = matched.lastIndex(of: "]") {
-                body = String(line[line.index(after: sp)...]).trimmingCharacters(in: .whitespaces)
-            }
-        } else if line.count > 9 {
-            // 去掉 "HH:mm:ss " 前缀
-            body = String(line.dropFirst(9))
-        }
-        return LogEntry(source: source, tag: tag, text: body, raw: line)
     }
 
     // MARK: - 扩展日志文件
@@ -232,5 +197,127 @@ final class LogStore: ObservableObject, @unchecked Sendable {
         // 从第一行截断，避免半行
         if let nl = text.firstIndex(of: "\n") { text = String(text[text.index(after: nl)...]) }
         return text.split(separator: "\n").map(String.init)
+    }
+}
+
+/// 把各来源的原始行解析成 `LogEntry`。
+///
+/// 解析在后台一次完成、实例只在这一次解析里使用，因此内部的 formatter
+/// 与去重表不需要加锁。
+private final class LogLineParser {
+    /// 同一条原始行可能在一秒内重复出现，后缀序号保证 id 唯一且顺序稳定。
+    private var occurrences: [String: Int] = [:]
+
+    private let calendar: Calendar = {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = .current
+        return c
+    }()
+
+    private let isoFormatter = ISO8601DateFormatter()
+
+    private let clockFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = .current
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    /// 扩展落盘日志：`2026-11-13T14:01:35Z [wg] 正文`
+    func extensionEntries(_ lines: [String]) -> [LogEntry] {
+        lines.map { line in
+            let (stamp, rest) = splitFirst(line[...])
+            let timestamp = stamp.isEmpty ? nil : isoFormatter.date(from: String(stamp))
+            let (tag, text) = splitTag(rest)
+            return entry(source: "ne", timestamp: timestamp, tag: tag, text: text, raw: line)
+        }
+    }
+
+    /// 管理进程日志。
+    ///
+    /// SDP 引擎带完整日期；WireGuard / Tailscale 只有时分秒，日期按当天推算。
+    func managerEntries(_ lines: [String], source: String) -> [LogEntry] {
+        var entries: [LogEntry] = []
+        var dayOffset: TimeInterval = 0
+        var laterSeconds: Int?
+        let startOfToday = calendar.startOfDay(for: Date())
+
+        // 倒着走：行是按时间追加的，相邻两行的时间倒退说明跨过了午夜，
+        // 把更早的行往前挪一天，排序后「昨天 23:59」才排在「今天 00:01」之前。
+        for line in lines.reversed() {
+            var rest = line[...]
+            var timestamp: Date?
+
+            let (stamp, afterStamp) = splitFirst(rest)
+            if stamp.contains("/") {
+                let (clock, afterClock) = splitFirst(afterStamp)
+                timestamp = fullDate(stamp, clock: clock)
+                if timestamp != nil { rest = afterClock }
+            } else if let seconds = Self.secondsOfDay(stamp) {
+                if let later = laterSeconds, seconds > later { dayOffset -= 86_400 }
+                laterSeconds = seconds
+                timestamp = startOfToday.addingTimeInterval(TimeInterval(seconds) + dayOffset)
+                rest = afterStamp
+            }
+
+            let (tag, text) = splitTag(rest)
+            entries.append(entry(source: source, timestamp: timestamp,
+                                 tag: tag, text: text, raw: line))
+        }
+        return entries.reversed()
+    }
+
+    private func entry(source: String, timestamp: Date?, tag: String,
+                       text: String, raw: String) -> LogEntry {
+        let base = "\(source)|\(raw)"
+        let occurrence = occurrences[base, default: 0]
+        occurrences[base] = occurrence + 1
+        return LogEntry(
+            id: "\(base)#\(occurrence)",
+            source: source,
+            tag: tag,
+            text: text,
+            sortTime: timestamp?.timeIntervalSince1970 ?? 0,
+            timeText: timestamp.map { clockFormatter.string(from: $0) } ?? "—",
+            raw: raw
+        )
+    }
+
+    /// 去掉行首的时间戳，返回（时间戳, 剩余内容）。
+    private func splitFirst(_ s: Substring) -> (Substring, Substring) {
+        guard let space = s.firstIndex(of: " ") else { return ("", s) }
+        return (s[..<space], s[s.index(after: space)...])
+    }
+
+    /// 正文开头的 `[tag]` 拆出来；没有 tag 时整段都是正文。
+    private func splitTag(_ body: Substring) -> (tag: String, text: String) {
+        let trimmed = body.trimmingCharacters(in: .whitespaces)
+        guard trimmed.first == "[", let close = trimmed.firstIndex(of: "]") else {
+            return ("", trimmed)
+        }
+        let tag = trimmed[trimmed.index(after: trimmed.startIndex)..<close]
+        let text = trimmed[trimmed.index(after: close)...]
+            .trimmingCharacters(in: .whitespaces)
+        return (String(tag), text)
+    }
+
+    /// `yyyy/MM/dd` + `HH:mm:ss`
+    private func fullDate(_ dateToken: Substring, clock: Substring) -> Date? {
+        let date = dateToken.split(separator: "/").compactMap { Int($0) }
+        let time = clock.split(separator: ":").compactMap { Int($0) }
+        guard date.count == 3, time.count == 3 else { return nil }
+        return calendar.date(from: DateComponents(year: date[0], month: date[1], day: date[2],
+                                                  hour: time[0], minute: time[1],
+                                                  second: time[2]))
+    }
+
+    private static func secondsOfDay(_ token: Substring) -> Int? {
+        let parts = token.split(separator: ":")
+        guard parts.count == 3,
+              let hour = Int(parts[0]), let minute = Int(parts[1]), let second = Int(parts[2]),
+              (0..<24).contains(hour), (0..<60).contains(minute), (0..<60).contains(second)
+        else { return nil }
+        return hour * 3_600 + minute * 60 + second
     }
 }
