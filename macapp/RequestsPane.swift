@@ -8,9 +8,8 @@ import SwiftUI
 ///
 /// 数据由 NE 产生并写进 `state.json`（NE 才是数据面的持有者），主 App 只读。
 ///
-/// 卡片布局参考 Mila：一张卡里分两段，上半是「目标 + 对端地址 + 速率/耗时」，
-/// 下半用四个带图标的指标并排（上下行、策略、类型）。信息密度比 Form 行高，
-/// 又不用逐项读标签。
+/// 用 `Table` 展示：列头、排序、行复用都由系统表格承载，形态与活动监视器
+/// 一致。请求记录可能上百条，卡片式列表一次铺开所有内容既慢又难扫读。
 extension Notification.Name {
     /// 手动刷新请求列表。
     static let reloadRequests = Notification.Name("flame.reloadRequests")
@@ -19,12 +18,15 @@ extension Notification.Name {
 struct RequestsPane: View {
     @ObservedObject private var stateStore = NEStateStore.shared
 
-    /// NE 上报的请求记录（直接共享 NEStateStore 后台解码快照）
-    private var requests: [[String: Any]] { stateStore.requests }
     @State private var search = ""
     /// 进行中 / 已完成。默认看进行中——排查「现在为什么连不上」时，
     /// 已完成的历史记录噪音太大。
     @State private var scope: Scope = .active
+    @State private var selection = Set<RequestRow.ID>()
+    /// 默认最新在前；点列头按列排序。
+    @State private var sortOrder: [KeyPathComparator<RequestRow>] = [
+        KeyPathComparator(\RequestRow.startedAt, order: .reverse),
+    ]
 
     private enum Scope: String, CaseIterable {
         case active = "进行中"
@@ -33,28 +35,27 @@ struct RequestsPane: View {
     }
 
     var body: some View {
-        let items = filtered
-        let counts = scopeCounts
+        let rows = filtered.sorted(using: sortOrder)
         Group {
-            if items.isEmpty {
+            if rows.isEmpty {
                 emptyState
             } else {
-                // 用 List 而不是 Form：请求记录可能几百条，List 背后是
-                // NSTableView，只创建可见的行；Form 会把整份内容建成一个
-                // SwiftUI 文档，滚动时每帧重画。
-                List {
-                    ForEach(Array(items.enumerated()), id: \.offset) { idx, r in
-                        VStack(spacing: 0) {
-                            card(r)
-                            if idx != items.count - 1 {
-                                Divider().padding(.top, 8)
-                            }
-                        }
-                        .listCard(isFirst: idx == 0, isLast: idx == items.count - 1)
-                    }
+                // 表格而不是卡片：请求记录可能上百条，Table 背后是 NSTableView，
+                // 只为可见行建视图，列头和排序也是系统给的——与活动监视器同一种形态。
+                Table(rows, selection: $selection, sortOrder: $sortOrder) {
+                    TableColumn("目标", value: \.target) { targetCell($0) }
+                        .width(min: 180, ideal: 300)
+                    TableColumn("对端", value: \.remoteText) { remoteCell($0) }
+                        .width(min: 110, ideal: 180)
+                    TableColumn("策略", value: \.policyText) { policyCell($0) }
+                        .width(min: 90, ideal: 170)
+                    TableColumn("类型", value: \.kindLabel) { kindCell($0) }
+                        .width(min: 56, ideal: 80)
+                    TableColumn("速率", value: \.rate) { rateCell($0) }
+                        .width(min: 70, ideal: 95)
+                    TableColumn("状态", value: \.statusSort) { statusCell($0) }
+                        .width(min: 80, ideal: 110)
                 }
-                .listStyle(.inset)
-                .scrollContentBackground(.hidden)
             }
         }
         .navigationTitle("最近请求")
@@ -83,6 +84,57 @@ struct RequestsPane: View {
         }
     }
 
+    // MARK: - 单元格
+
+    private func targetCell(_ row: RequestRow) -> some View {
+        Text(row.target)
+            .font(.system(size: 12, weight: .medium, design: .monospaced))
+            .lineLimit(1)
+            .truncationMode(.middle)
+    }
+
+    private func remoteCell(_ row: RequestRow) -> some View {
+        Text(row.remoteText)
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+    }
+
+    private func policyCell(_ row: RequestRow) -> some View {
+        Text(row.policyText)
+            .font(.system(size: 11))
+            .lineLimit(1)
+            .truncationMode(.tail)
+    }
+
+    private func kindCell(_ row: RequestRow) -> some View {
+        Text(row.kindLabel)
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+    }
+
+    private func rateCell(_ row: RequestRow) -> some View {
+        Text(row.rateText)
+            .font(.system(size: 11))
+            .monospacedDigit()
+            .lineLimit(1)
+    }
+
+    private func statusCell(_ row: RequestRow) -> some View {
+        let tint: Color = row.error == nil ? .secondary : .red
+        return HStack(spacing: 4) {
+            Image(systemName: row.ended ? "checkmark.circle" : "arrow.left.arrow.right.circle")
+                .font(.system(size: 10))
+                .foregroundStyle(row.ended ? Color.green : Color.accentColor)
+            Text(row.error ?? row.statusText)
+                .font(.system(size: 11))
+                .monospacedDigit()
+                .foregroundStyle(tint)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+
     // MARK: - 顶部
 
     private struct ScopeCounts {
@@ -99,99 +151,15 @@ struct RequestsPane: View {
         }
     }
 
-    private var scopeCounts: ScopeCounts {
+    private var allRows: [RequestRow] {
+        stateStore.requests.compactMap(RequestRow.init)
+    }
+
+    private var counts: ScopeCounts {
         var active = 0
-        for r in requests where r["endedAt"] == nil {
-            active += 1
-        }
-        return ScopeCounts(active: active, completed: requests.count - active, all: requests.count)
-    }
-
-    // MARK: - 卡片
-
-    /// 一张连接卡。分两段：上半是目标与地址，下半是四个指标。
-    @ViewBuilder
-    private func card(_ r: [String: Any]) -> some View {
-        let host = r["host"] as? String ?? "?"
-        let port = r["port"] as? Int ?? 0
-        let local = r["localAddress"] as? String
-        let remote = r["remoteAddress"] as? String
-        let country = r["country"] as? String
-        let policy = r["policy"] as? String
-        let group = r["group"] as? String
-        let rule = r["rule"] as? String
-        let kind = r["kind"] as? String ?? ""
-        let error = r["error"] as? String
-        let ended = r["endedAt"] != nil
-
-        VStack(spacing: 0) {
-            // ── 上半：目标 + 对端 ──
-            VStack(spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Image(systemName: ended ? "checkmark.circle" : "arrow.left.arrow.right.circle")
-                        .font(.system(size: 13))
-                        .foregroundStyle(ended ? Color.green : Color.accentColor)
-                    Text(port == 443 ? host : "\(host):\(port)")
-                        .font(.system(size: 14, weight: .semibold, design: .monospaced))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer(minLength: 8)
-                    // 对端地址靠右，与目标形成「谁连谁」的对照
-                    Text(remoteText(remote: remote, country: country))
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                HStack(spacing: 6) {
-                    Text(rateText(r))
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if let error {
-                        Text(error)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.red)
-                            .lineLimit(1)
-                    } else {
-                        Text(durationText(r))
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            // Form 的行本身已有内边距，这里不再补，否则一行占掉两倍高度。
-            .padding(.vertical, 2)
-
-            // ── 下半：四个指标 ──
-            HStack(spacing: 0) {
-                metric(icon: "arrow.down", tint: .blue,
-                       text: Self.human(bytes(r, "bytesIn")))
-                metric(icon: "arrow.up", tint: .orange,
-                       text: Self.human(bytes(r, "bytesOut")))
-                metric(icon: "arrow.triangle.branch", tint: policyTint(kind),
-                       text: groupText(policy: policy, group: group, kind: kind))
-                metric(icon: "network", tint: .secondary,
-                       text: kindLabel(kind))
-            }
-        }
-        // 规则原文放在悬浮提示里：它是排查时最想看的细节，但直接铺在
-        // 每行上会把列表拉高一倍，扫视时反而慢。
-        .help(helpText(r: r, rule: rule, local: local))
-    }
-
-    /// 一个指标格：图标 + 文字，等宽均分。
-    private func metric(icon: String, tint: Color, text: String) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: icon)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(tint)
-            Text(text)
-                .font(.system(size: 11))
-                .foregroundStyle(.primary.opacity(0.85))
-                .lineLimit(1)
-                .truncationMode(.tail)
-        }
-        .frame(maxWidth: .infinity)
+        for row in allRows where !row.ended { active += 1 }
+        let total = allRows.count
+        return ScopeCounts(active: active, completed: total - active, all: total)
     }
 
     private var emptyState: some View {
@@ -217,35 +185,86 @@ struct RequestsPane: View {
 
     // MARK: - 过滤
 
-    private var filtered: [[String: Any]] {
-        var list = requests
+    private var filtered: [RequestRow] {
+        var list = allRows
         switch scope {
-        case .active: list = list.filter { $0["endedAt"] == nil }
-        case .completed: list = list.filter { $0["endedAt"] != nil }
+        case .active: list = list.filter { !$0.ended }
+        case .completed: list = list.filter(\.ended)
         case .all: break
         }
         let q = search.trimmingCharacters(in: .whitespaces).lowercased()
         guard !q.isEmpty else { return list }
-        return list.filter { r in
-            for key in ["host", "rule", "group", "policy", "remoteAddress"] {
-                if let s = r[key] as? String, s.lowercased().contains(q) { return true }
-            }
-            return false
+        return list.filter { row in
+            row.target.lowercased().contains(q)
+                || row.remoteText.lowercased().contains(q)
+                || row.policyText.lowercased().contains(q)
+                || row.kindLabel.lowercased().contains(q)
         }
     }
+}
 
-    // MARK: - 格式化
+/// 一条请求记录的展示模型。
+///
+/// state.json 里是 `[String: Any]`：直接拿去渲染的话，每列都要重复做类型
+/// 转换，也没法按列排序。先解析成值类型，表格才能按列比较、按 id 复用行。
+struct RequestRow: Identifiable, Equatable {
+    let id: String
+    /// 域名（非 443 端口带端口号）
+    let target: String
+    /// 旗帜 + 对端地址
+    let remoteText: String
+    /// 策略：组 → 节点，或 DIRECT / REJECT
+    let policyText: String
+    let kindLabel: String
+    /// 平均速率（字节/秒），用于按列排序
+    let rate: Double
+    let rateText: String
+    let statusText: String
+    /// 排序键：Bool 不是 Comparable，用它区分进行中 / 已完成。
+    let statusSort: Int
+    let ended: Bool
+    let startedAt: Double
+    let error: String?
 
-    private func remoteText(remote: String?, country: String?) -> String {
+    init?(_ r: [String: Any]) {
+        guard let host = r["host"] as? String else { return nil }
+        let port = r["port"] as? Int ?? 0
+        let started = r["startedAt"] as? Double ?? 0
+        let endedAt = r["endedAt"] as? Double
+        let ended = endedAt != nil
+        let duration = max(0, (endedAt ?? Date().timeIntervalSince1970) - started)
+        let bytesIn = (r["bytesIn"] as? NSNumber)?.uint64Value ?? 0
+        let bytesOut = (r["bytesOut"] as? NSNumber)?.uint64Value ?? 0
+        let total = bytesIn &+ bytesOut
+        let kind = r["kind"] as? String ?? ""
+        let policy = r["policy"] as? String
+        let group = r["group"] as? String
+
+        self.id = "\(started)|\(host)|\(port)"
+        self.target = port == 443 ? host : "\(host):\(port)"
+        self.remoteText = Self.remoteText(remote: r["remoteAddress"] as? String,
+                                          country: r["country"] as? String)
+        self.policyText = Self.policyText(policy: policy, group: group, kind: kind)
+        self.kindLabel = Self.kindLabel(kind)
+        self.rate = duration > 0.2 && total > 0 ? Double(total) / duration : 0
+        self.rateText = self.rate > 0
+            ? String(format: "%.1f KB/s", self.rate / 1024)
+            : "\(Self.human(bytesIn)) / \(Self.human(bytesOut))"
+        self.statusText = ended ? Self.short(duration) : "进行中 · \(Self.short(duration))"
+        self.statusSort = ended ? 1 : 0
+        self.ended = ended
+        self.startedAt = started
+        self.error = r["error"] as? String
+    }
+
+    private static func remoteText(remote: String?, country: String?) -> String {
         guard let remote else { return "" }
-        if let country, !country.isEmpty {
-            return "\(flag(country)) \(remote)"
-        }
+        if let country, !country.isEmpty { return "\(flag(country)) \(remote)" }
         return remote
     }
 
     /// 国家代码 → 旗帜 emoji。用区域指示符拼，不需要图片资源。
-    private func flag(_ code: String) -> String {
+    private static func flag(_ code: String) -> String {
         let base: UInt32 = 0x1F1E6
         guard code.count == 2 else { return "" }
         var out = ""
@@ -256,8 +275,23 @@ struct RequestsPane: View {
         return out
     }
 
-    private func bytes(_ r: [String: Any], _ key: String) -> UInt64 {
-        (r[key] as? NSNumber)?.uint64Value ?? 0
+    private static func policyText(policy: String?, group: String?, kind: String) -> String {
+        if let policy, !policy.isEmpty {
+            // 组与节点不同时，显示「组 → 节点」，一眼看出是自动选择的。
+            if let group, !group.isEmpty, group != policy { return "\(group) → \(policy)" }
+            return policy
+        }
+        return kindLabel(kind)
+    }
+
+    private static func kindLabel(_ kind: String) -> String {
+        switch kind {
+        case "direct": return "DIRECT"
+        case "reject": return "REJECT"
+        case "stream": return "PROXY"
+        case "tunnel": return "TUNNEL"
+        default: return kind.uppercased()
+        }
     }
 
     private static func human(_ bytes: UInt64) -> String {
@@ -268,82 +302,13 @@ struct RequestsPane: View {
         return i == 0 ? "\(bytes) B" : String(format: "%.1f %@", v, units[i])
     }
 
-    /// 速率。请求记录里只有累计字节，没有速率——用「(总量)/(存活秒数)」
-    /// 反推平均速率，比显示 0 有用；真正的瞬时速率要在 relay 里采样，
-    /// 这里的均价足够回答「这条连接是不是在传数据」。
-    private func rateText(_ r: [String: Any]) -> String {
-        let total = bytes(r, "bytesIn") &+ bytes(r, "bytesOut")
-        let elapsed = durationSeconds(r)
-        guard elapsed > 0.2, total > 0 else {
-            return "\(Self.human(bytes(r, "bytesIn"))) / \(Self.human(bytes(r, "bytesOut")))"
-        }
-        let bps = Double(total) / elapsed
-        return String(format: "%.1f KB/s", bps / 1024)
-    }
-
-    private func durationSeconds(_ r: [String: Any]) -> Double {
-        guard let start = r["startedAt"] as? Double else { return 0 }
-        let end = (r["endedAt"] as? Double) ?? Date().timeIntervalSince1970
-        return max(0, end - start)
-    }
-
-    private func durationText(_ r: [String: Any]) -> String {
-        let s = durationSeconds(r)
-        if r["endedAt"] == nil { return "进行中 · \(Self.short(s))" }
-        return Self.short(s)
-    }
-
     private static func short(_ s: Double) -> String {
         if s < 1 { return "\(Int(s * 1000))ms" }
         if s < 60 { return String(format: "%.1fs", s) }
         if s < 3600 { return "\(Int(s / 60))m\(Int(s.truncatingRemainder(dividingBy: 60)))s" }
         return "\(Int(s / 3600))h"
     }
-
-    private func groupText(policy: String?, group: String?, kind: String) -> String {
-        if let policy, !policy.isEmpty {
-            // 组与节点不同时，显示「组 → 节点」，一眼看出是自动选择的。
-            if let group, !group.isEmpty, group != policy { return "\(group) → \(policy)" }
-            return policy
-        }
-        return kindLabel(kind)
-    }
-
-    private func kindLabel(_ kind: String) -> String {
-        switch kind {
-        case "direct": return "DIRECT"
-        case "reject": return "REJECT"
-        case "stream": return "PROXY"
-        case "tunnel": return "TUNNEL"
-        default: return kind.uppercased()
-        }
-    }
-
-    private func policyTint(_ kind: String) -> Color {
-        switch kind {
-        case "direct": return .secondary
-        case "reject": return .red
-        default: return .green
-        }
-    }
-
-    private func helpText(r: [String: Any], rule: String?, local: String?) -> String {
-        var parts: [String] = []
-        if let connect = r["connectMs"] as? Int {
-            parts.append("拨号：\(connect)ms")
-        }
-        if let proxy = r["proxyMs"] as? Int {
-            parts.append("代理就绪：\(proxy)ms")
-        }
-        if let first = r["firstByteMs"] as? Int {
-            parts.append("首字节：\(first)ms")
-        }
-        if let rule { parts.append("规则：\(rule)") }
-        if let local { parts.append("本地：\(local)") }
-        return parts.isEmpty ? "" : parts.joined(separator: "\n")
-    }
 }
-
 
 /// 数据面诊断面板：直接读 NE 写的 state.json，不经过主 App 猜测。
 struct DiagnosticsPane: View {
