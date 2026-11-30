@@ -60,6 +60,10 @@ rm -rf "$DST"
 cp -R "$SRC" "$DST"
 xattr -cr "$DST"
 $LSREG -f "$DST" 2>/dev/null || true
+# Xcode 每构建一次就会把 build 产物注册进 LaunchServices；同一 bundle ID 的
+# 多份副本会让 pkd 在 UI 启动时判定「插件被卸载」并杀掉正在跑的 NE 扩展。
+# 装好后注销构建产物那份，只保留 /Applications 的记录。
+$LSREG -u "$SRC" 2>/dev/null || true
 
 echo "==> 以「总开关=开」启动（App 的 reload() 会重新保存配置并置 isEnabled=true）"
 defaults write com.alick.flame "sdp.merged.vpnWanted" -bool true 2>/dev/null || true

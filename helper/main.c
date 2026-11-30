@@ -90,8 +90,13 @@ static void scan(time_t now) {
             if (fds[j].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
             struct socket_fdinfo sfi;
             if (proc_pidfdinfo(pid, fds[j].proc_fd, PROC_PIDFDSOCKETINFO, &sfi, sizeof(sfi)) <= 0) continue;
-            if (sfi.psi.soi_kind != SOCKINFO_TCP) continue;
-            int lport = ntohs(sfi.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport);
+            int lport = 0;
+            if (sfi.psi.soi_kind == SOCKINFO_TCP) {
+                lport = ntohs(sfi.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport);
+            } else if (sfi.psi.soi_kind == SOCKINFO_IN) {
+                // UDP：QUIC 等流量走这里，不记录会漏掉一整类请求。
+                lport = ntohs(sfi.psi.soi_proto.pri_in.insi_lport);
+            }
             if (lport == 0) continue;
             char exe[PROC_PIDPATHINFO_MAXSIZE] = {0};
             proc_pidpath(pid, exe, sizeof(exe));
@@ -125,8 +130,12 @@ static void scan_port(int port, time_t now) {
             if (fds[j].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
             struct socket_fdinfo sfi;
             if (proc_pidfdinfo(pid, fds[j].proc_fd, PROC_PIDFDSOCKETINFO, &sfi, sizeof(sfi)) <= 0) continue;
-            if (sfi.psi.soi_kind != SOCKINFO_TCP) continue;
-            int lport = ntohs(sfi.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport);
+            int lport = 0;
+            if (sfi.psi.soi_kind == SOCKINFO_TCP) {
+                lport = ntohs(sfi.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport);
+            } else if (sfi.psi.soi_kind == SOCKINFO_IN) {
+                lport = ntohs(sfi.psi.soi_proto.pri_in.insi_lport);
+            }
             if (lport != port) continue;
             char exe[PROC_PIDPATHINFO_MAXSIZE] = {0};
             proc_pidpath(pid, exe, sizeof(exe));
@@ -141,6 +150,7 @@ static void scan_port(int port, time_t now) {
         free(fds);
     }
     free(pids);
+    logf("%ld push miss port=%d\n", (long)now, port);
 }
 
 static size_t build_json(char *out, size_t cap, time_t now) {
