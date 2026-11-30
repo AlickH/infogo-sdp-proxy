@@ -141,12 +141,46 @@ targets:
       configs:
         Release:
           SWIFT_OPTIMIZATION_LEVEL: "-Osize"
+    postBuildScripts:
+      - name: "Embed FlameHelper"
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          APP="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH"
+          mkdir -p "$APP/Library/Helpers" "$APP/Library/LaunchAgents"
+          cp "$BUILT_PRODUCTS_DIR/FlameHelper" "$APP/Library/Helpers/FlameHelper"
+          chmod +x "$APP/Library/Helpers/FlameHelper"
+          codesign --force --timestamp=none --options runtime \
+            --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
+            "$APP/Library/Helpers/FlameHelper"
+          cp "$SRCROOT/helper/com.alick.flame.helper.plist" \
+            "$APP/Library/LaunchAgents/com.alick.flame.helper.plist"
+          # 脚本在 App 签名之后才跑，新增文件后必须重新封住外层 bundle。
+          codesign --force --timestamp=none --options runtime \
+            --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
+            --entitlements "$SRCROOT/macapp/SDP.entitlements" \
+            "$TARGET_BUILD_DIR/$WRAPPER_NAME"
+
     # 合并后只有一个 tunnel provider：三个功能由 providerConfiguration["features"] 控制。
     # 用普通 app extension（.appex）而不是 SystemExtension —— 后者会在
     # 「系统设置 > 登录项与扩展」按 bundle ID 永久留一个开关，还要求用户批准/重启。
     dependencies:
       - target: FlameNE
         embed: true
+      - target: FlameHelper
+
+  # ---------------------------------------------------------------------------
+  # FlameHelper: 沙箱外的辅助进程，写「端口 → App」映射
+  # ---------------------------------------------------------------------------
+  FlameHelper:
+    type: tool
+    platform: macOS
+    sources:
+      - path: "helper/main.c"
+    settings:
+      base:
+        PRODUCT_NAME: FlameHelper
+        ENABLE_HARDENED_RUNTIME: "YES"
 
   # ---------------------------------------------------------------------------
   # FlameNE: 透明代理 NetworkExtension app extension（基于 hev 静态库）
