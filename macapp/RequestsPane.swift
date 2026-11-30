@@ -191,23 +191,24 @@ struct RequestsPane: View {
     // MARK: - 单元格
 
     private func targetCell(_ row: RequestRow) -> some View {
-        Text(row.target)
-            .font(.system(size: 12, weight: .medium, design: .monospaced))
-            .lineLimit(1)
-            .truncationMode(.middle)
+        HStack(spacing: 6) {
+            HostIcon(host: row.host)
+            Text(row.target)
+                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
     }
 
     private func remoteCell(_ row: RequestRow) -> some View {
         Text(row.remoteText)
             .font(.system(size: 11, design: .monospaced))
-            .foregroundStyle(.secondary)
             .lineLimit(1)
     }
 
     private func protoCell(_ row: RequestRow) -> some View {
         Text(row.protoText)
             .font(.system(size: 11, design: .monospaced))
-            .foregroundStyle(.secondary)
             .lineLimit(1)
     }
 
@@ -272,13 +273,12 @@ struct RequestsPane: View {
                 .foregroundStyle(tint)
             Text(text)
                 .font(.system(size: 11))
-                .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
     }
 
     private func durationCell(_ row: RequestRow) -> some View {
-        numberCell(row.durationText, tint: .secondary)
+        numberCell(row.durationText)
     }
 
     // MARK: - 顶部
@@ -396,6 +396,85 @@ enum RequestsLimit {
 /// 对应回具体列，改了名字等于丢配置。
 enum RequestsColumn: String, CaseIterable {
     case target, remote, proto, policy, downloadRate, uploadRate, bytesIn, bytesOut, state, duration
+}
+
+// MARK: - 网站图标
+
+/// 目标的 favicon 缓存。
+///
+/// 只按 host 拉一次 `https://host/favicon.ico`：绝大多数站点都有这个约定路径，
+/// 解析 HTML 里的 `<link rel=icon>` 要先把页面 body 拉下来，代价不值得。
+/// 拉不到（超时、404、不是图片）就记成失败，界面用缺省图标，不反复重试。
+@MainActor
+final class FaviconStore: ObservableObject {
+    static let shared = FaviconStore()
+
+    @Published private(set) var icons: [String: NSImage] = [:]
+
+    private var requested: Set<String> = []
+    private var failed: Set<String> = []
+    /// 缓存上限：图标本身很小，但没必要为几百个历史域名常驻。
+    private static let maxEntries = 300
+
+    private let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 5
+        config.timeoutIntervalForResource = 8
+        config.requestCachePolicy = .returnCacheDataElseLoad
+        return URLSession(configuration: config)
+    }()
+
+    func icon(for host: String) -> NSImage? { icons[host] }
+
+    /// 拉一次；重复调用、已失败、IP 字面量都直接返回。
+    func request(_ host: String) {
+        guard !host.isEmpty,
+              !requested.contains(host),
+              !failed.contains(host),
+              !PublicDNS.isIPv4(host),
+              URL(string: "https://\(host)/favicon.ico") != nil else { return }
+        requested.insert(host)
+        guard let url = URL(string: "https://\(host)/favicon.ico") else { return }
+        let task = session.dataTask(with: url) { [weak self] data, response, _ in
+            guard let self else { return }
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let image = (status == 200 ? data.flatMap(NSImage.init(data:)) : nil)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let image, image.size.width > 0 else {
+                        self.failed.insert(host)
+                        return
+                    }
+                    if self.icons.count >= Self.maxEntries { self.icons.removeAll() }
+                    self.icons[host] = image
+                }
+            }
+        }
+        task.resume()
+    }
+}
+
+/// 目标前面的小图标：有 favicon 用 favicon，没有就用缺省的 globe。
+private struct HostIcon: View {
+    @ObservedObject private var store = FaviconStore.shared
+    let host: String
+
+    var body: some View {
+        Group {
+            if let image = store.icon(for: host) {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 16, height: 16)
+            } else {
+                Image(systemName: "globe")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 16, height: 16)
+            }
+        }
+        .onAppear { store.request(host) }
+    }
 }
 
 // MARK: - 行动作
