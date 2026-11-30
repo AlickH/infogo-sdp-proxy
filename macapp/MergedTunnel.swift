@@ -183,6 +183,7 @@ final class MergedTunnel: @unchecked Sendable {
         out["rules"] = _rules
         out["directRoutes"] = _directRoutes
         out["skipProxy"] = _skipProxy
+        out["requestLogLimit"] = RequestsLimit.value
         out["selections"] = _selections
         out["takeoverMode"] = _takeoverMode.configValue
         out["mode"] = _routingMode.configValue

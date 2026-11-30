@@ -143,6 +143,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         let cfg = SharedStore.readConfig()
             ?? (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
             ?? [:]
+        Self.applyRequestLogLimit(cfg)
         let profile = Self.loadProfile()
         let surge = SurgeRuntimeConfig.resolve(cfg: cfg, profile: profile)
         Diag.setLogLevel(surge.logLevel)
@@ -673,6 +674,13 @@ final class MergedProvider: NEPacketTunnelProvider {
         resetNetworkState(reason: "wake", triggerProbe: true)
     }
 
+    /// 应用「最近请求保留条数」。设置页改完写进共享配置，NE 启动与热更新时读。
+    static func applyRequestLogLimit(_ cfg: [String: Any]) {
+        let limit = (cfg["requestLogLimit"] as? NSNumber)?.intValue
+            ?? RequestLog.defaultLimit
+        RequestLog.shared.setLimit(limit)
+    }
+
     static func jsonReply(_ dict: [String: Any]) -> Data {
         (try? JSONSerialization.data(withJSONObject: dict)) ?? Data("{}".utf8)
     }
@@ -714,6 +722,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             completion("error:no-dispatcher")
             return
         }
+        Self.applyRequestLogLimit(cfg)
 
         // 按节点列表决定要哪些引擎，与冷启动的 buildEngines 保持同一套语义。
         // 之前这里遍历固定的 ["sdp","wg","ts"]，改成多节点后必须同步，

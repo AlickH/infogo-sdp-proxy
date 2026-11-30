@@ -22,6 +22,8 @@ struct SettingsPane: View {
     @State private var localUser = MergedTunnel.shared.localProxyConfig.username
     @State private var localPass = MergedTunnel.shared.localProxyConfig.password
     @State private var localProxyError: String?
+    /// 最近请求保留条数：存在 UserDefaults，写进共享配置后由 NE 热应用。
+    @State private var requestLimit = RequestsLimit.value
 
     var body: some View {
         Form {
@@ -306,8 +308,43 @@ struct SettingsPane: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
+            Section {
+                HStack(spacing: 12) {
+                    Image(systemName: "list.number")
+                        .frame(width: 20)
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("最近请求保留条数")
+                        Text("超出后覆盖最旧的记录")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Stepper(value: $requestLimit,
+                            in: RequestsLimit.range,
+                            step: 50) {
+                        Text("\(requestLimit)")
+                            .font(.system(size: 12))
+                            .monospacedDigit()
+                    }
+                    .fixedSize()
+                }
+            } header: {
+                Text("最近请求")
+            } footer: {
+                Text("请求记录保存在扩展进程内存里，隧道断开即清空。条数越多，扩展占用的内存越大。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .formStyle(.grouped)
+        .onChange(of: requestLimit) { _, value in
+            RequestsLimit.value = value
+            // 写进共享配置；NE 在下一轮配置检查里热应用，不用重连。
+            MergedTunnel.shared.syncSharedConfig()
+        }
         // 调试快照：由 SnapshotTour 打开配置列表
         .onReceive(tour.$showProfileList) { want in
             if want { nav.push(.list) }

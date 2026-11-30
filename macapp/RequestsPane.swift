@@ -281,6 +281,27 @@ struct RequestsPane: View {
     }
 }
 
+/// 「最近请求保留条数」的用户设置。
+///
+/// 真实容量在 NE 里（环形缓冲），主 App 只负责存偏好并写进共享配置；
+/// NE 在启动和热更新时读取，改完不需要断开隧道。
+enum RequestsLimit {
+    static let key = "sdp.requests.limit"
+    static let `default` = 200
+    static let range = 50...2000
+
+    static var value: Int {
+        get {
+            let stored = UserDefaults.standard.integer(forKey: key)
+            return stored == 0 ? `default` : min(range.upperBound, max(range.lowerBound, stored))
+        }
+        set {
+            UserDefaults.standard.set(min(range.upperBound, max(range.lowerBound, newValue)),
+                                      forKey: key)
+        }
+    }
+}
+
 /// 列的稳定标识：`TableColumnCustomization` 靠它把用户调整过的顺序/可见性
 /// 对应回具体列，改了名字等于丢配置。
 enum RequestsColumn: String, CaseIterable {

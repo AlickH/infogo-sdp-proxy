@@ -20,7 +20,10 @@ final class RequestLog: @unchecked Sendable {
 
     /// 保留条数。Surge iOS 是 50，这里放宽些——桌面端内存不紧张，
     /// 而且排查「刚才那个页面为什么没打开」时往往要往前翻。
-    private static let capacity = 200
+    /// 默认保留条数；用户可在设置里改，改完通过共享配置热应用。
+    static let defaultLimit = 200
+    /// 允许的范围。下限保证列表还有排查价值，上限挡住离谱输入。
+    static let limitRange = 50...5000
 
     struct Entry {
         /// 稳定身份。流量更新要靠它定位，不能从数组下标推断（数组会因
@@ -66,13 +69,14 @@ final class RequestLog: @unchecked Sendable {
     private var lastSample: [UUID: (at: Date, bytesIn: UInt64, bytesOut: UInt64)] = [:]
     /// 最近被拒绝的目标 → 时间，用于合并同一目标的重复拒绝记录。
     private var rejectDedupe: [String: Date] = [:]
-    private var ring: [Entry?] = Array(repeating: nil, count: RequestLog.capacity)
+    private var capacity: Int = RequestLog.defaultLimit
+    private var ring: [Entry?] = Array(repeating: nil, count: RequestLog.defaultLimit)
     private var ringHead = 0      // 下一个写入槽位（满载时即最旧槽位）
     private var ringCount = 0
     private var indexByID: [UUID: Int] = [:]
 
     private init() {
-        indexByID.reserveCapacity(Self.capacity)
+        indexByID.reserveCapacity(Self.defaultLimit)
     }
 
     // MARK: - 写入
@@ -103,8 +107,8 @@ final class RequestLog: @unchecked Sendable {
         }
         ring[ringHead] = entry
         indexByID[entry.id] = ringHead
-        ringHead = (ringHead + 1) % Self.capacity
-        if ringCount < Self.capacity { ringCount += 1 }
+        ringHead = (ringHead + 1) % capacity
+        if ringCount < capacity { ringCount += 1 }
     }
 
     /// 被规则拒绝（REJECT）的连接。
@@ -203,6 +207,34 @@ final class RequestLog: @unchecked Sendable {
         ring[i]?.error = error
     }
 
+    // MARK: - 容量
+
+    /// 改保留条数：保留最新的 N 条，多出来的从尾部丢弃。
+    ///
+    /// 环形缓冲按容量定长，改容量必须重建；条目本身是值类型，重建只是搬数组。
+    func setLimit(_ limit: Int) {
+        let target = min(RequestLog.limitRange.upperBound,
+                         max(RequestLog.limitRange.lowerBound, limit))
+        lock.lock(); defer { lock.unlock() }
+        guard target != capacity else { return }
+        var newestFirst: [Entry] = []
+        newestFirst.reserveCapacity(ringCount)
+        var idx = (ringHead + capacity - 1) % capacity
+        for _ in 0..<ringCount {
+            if let e = ring[idx] { newestFirst.append(e) }
+            idx = (idx + capacity - 1) % capacity
+        }
+        capacity = target
+        ring = Array(repeating: nil, count: capacity)
+        ringHead = 0
+        ringCount = 0
+        indexByID.removeAll(keepingCapacity: true)
+        lastSample.removeAll(keepingCapacity: true)
+        for entry in newestFirst.prefix(capacity).reversed() {
+            insertLocked(entry)
+        }
+    }
+
     // MARK: - 读取
 
     var count: Int {
@@ -222,7 +254,7 @@ final class RequestLog: @unchecked Sendable {
         fresh.reserveCapacity(indexByID.count)
         var out: [[String: Any]] = []
         out.reserveCapacity(ringCount)
-        var idx = (ringHead + Self.capacity - 1) % Self.capacity
+        var idx = (ringHead + capacity - 1) % capacity
         for _ in 0..<ringCount {
             if let e = ring[idx] {
                 var d = Self.jsonObject(e)
@@ -238,7 +270,7 @@ final class RequestLog: @unchecked Sendable {
                 fresh[e.id] = (now, e.bytes.in, e.bytes.out)
                 out.append(d)
             }
-            idx = (idx + Self.capacity - 1) % Self.capacity
+            idx = (idx + capacity - 1) % capacity
         }
         lastSample = fresh
         return out
@@ -271,7 +303,7 @@ final class RequestLog: @unchecked Sendable {
 
     func clear() {
         lock.lock(); defer { lock.unlock() }
-        for i in 0..<Self.capacity { ring[i] = nil }
+        for i in 0..<capacity { ring[i] = nil }
         ringHead = 0
         ringCount = 0
         indexByID.removeAll(keepingCapacity: true)
