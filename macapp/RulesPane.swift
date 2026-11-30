@@ -6,19 +6,18 @@ import AppKit
 /// 数据直接读写配置档案的 `rules`（Clash 格式的 `TYPE,值,策略`），
 /// 与「配置」面板是同一份数据——不存在两套独立的规则存储。
 ///
-/// 用 `List(.inset)` 承载整页：macOS 上它背后是 NSTableView，滚动只移动
-/// 已经画好的行；`Form(.grouped)` 则是一份由 SwiftUI 绘制的文档，滚动时
-/// 每帧重画。分组卡的圆角与底色由 `.listCard` 自己补，观感与其它页一致。
-/// 每行内部是两段式——规则值在上、类型/策略/来源的元数据在下。
+/// 与「最近请求」同一种形态：整页由 `Table` 承载，列头、行复用、列的显隐
+/// 与顺序都交给系统表格。订阅规则可能上百条，两段式卡片一行占两行高度，
+/// 扫读「类型 / 策略 / 命中」时不如按列对齐来得快。
 struct RulesPane: View {
     @ObservedObject var store = ProfileStore.shared
     /// 只观察「出站模式」这项状态。用 `MergedVPN` 而不是整个 `AppModel`：
     /// `AppModel` 被 WireGuard / Tailscale 的 2 秒轮询无条件转发，规则页
-    /// 若观察它，列表会按那个节奏整页重建。`MergedVPN` 只在值真变时发布。
+    /// 若观察它，表格会按那个节奏整页重建。`MergedVPN` 只在值真变时发布。
     @ObservedObject private var vpn = MergedVPN.shared
     // 命中计数不在这里持有：它是 `RuleHitCounter.shared`，只有显示计数的
-    // 子视图观察它。页面若在 body 里读到计数对象，3 秒一次的刷新就会把
-    // 整张列表重建——这正是原先的问题。
+    // 单元格观察它。页面若在 body 里读到计数对象，3 秒一次的刷新就会把
+    // 整张表重建。
 
     private enum Scope: Hashable {
         case rules
@@ -26,23 +25,25 @@ struct RulesPane: View {
     }
 
     @State private var scope: Scope = .rules
+    @State private var search = ""
+    @State private var searchOpen = false
     @State private var editing: RuleDraft?
     /// 订阅配置里的规则：刷新会被整份覆盖，只能查看不能改。
     @State private var viewing: String?
-    /// 规则集刷新中的名字（按钮转圈用）
+    /// 规则集刷新中的名字
     @State private var refreshingProviders: Set<String> = []
-    /// 图例是否已被用户关掉。持久化：关过一次就不再出现。
-    @AppStorage("sdp.rules.legendHidden") private var legendHidden = false
+    @State private var ruleSelection = Set<RuleRow.ID>()
+    @State private var providerSelection = Set<RuleProviderRow.ID>()
+    /// 列的显示与顺序，随窗口恢复。
+    @SceneStorage("sdp.rules.columnCustomization")
+    private var ruleColumns = TableColumnCustomization<RuleRow>()
+    @SceneStorage("sdp.ruleProviders.columnCustomization")
+    private var providerColumns = TableColumnCustomization<RuleProviderRow>()
 
-    /// 计数列固定宽度。数字可能到四五位（长跑之后），留 44 足够，
-    /// 右对齐让个位/十位的右边缘齐平。
-    private static let hitColumnWidth: CGFloat = 44
-
-    private var rules: [String] { store.mergedRules }
     /// 前 localCount 条是本地规则，其余来自订阅。
     private var localCount: Int { store.localRules.count }
 
-    private func isLocalRule(_ idx: Int) -> Bool { idx < localCount }
+    private var rules: [String] { store.mergedRules }
 
     private var outboundChoices: [String] { store.effective.outboundChoices }
 
@@ -62,77 +63,49 @@ struct RulesPane: View {
     }
 
     var body: some View {
-        // 用 `List` 而不是 `Form(.grouped)`：macOS 上 Form 是「一个 ScrollView
-        // + SwiftUI 自己画的文档」，滚动时每帧都要重画内容；List 背后是
-        // NSTableView，滚动只是移动已经画好的行，和「系统设置」同一种做法。
-        // 系统没有 macOS 的 grouped 列表样式，卡片的圆角与内边距由
-        // `.listCard` 自己补。
-        List {
+        VStack(spacing: 0) {
             if vpn.routingMode != .rule {
-                Section {
-                    HStack(spacing: 10) {
-                        Image(systemName: vpn.routingMode.symbol)
-                            .foregroundStyle(.orange)
-                        Text(vpn.routingMode == .direct
-                             ? "当前为直接连接模式，以下分流规则暂不生效"
-                             : "当前为全局代理模式（\(effectiveGlobalProxyTarget ?? "自动")），以下分流规则暂不生效")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("切回规则模式") {
-                            vpn.setRoutingMode(.rule)
-                        }
-                        .controlSize(.small)
-                    }
-                    .listCard()
-                }
+                routingModeBanner
             }
-
-            if !ruleProviders.isEmpty {
-                Section {
-                    scopePicker
-                        .padding(.horizontal, 20)
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                }
+            switch scope {
+            case .rules:
+                rulesTable
+            case .providers:
+                providersTable
             }
-
-            Section {
-                if scope == .rules {
-                    ruleRows
-                } else {
-                    providerRows
+            footer
+        }
+        .searchable(text: $search,
+                    isPresented: $searchOpen,
+                    placement: .toolbar,
+                    prompt: Text(scope == .rules ? "搜索规则 / 类型 / 策略" : "搜索规则集"))
+        .toolbar {
+            // 作用域切换放工具栏：macOS 26 的工具栏分段控件就是这种胶囊
+            // 外观，与请求页一致，也不再占首屏高度。
+            ToolbarItem(placement: .principal) {
+                Picker("", selection: $scope) {
+                    Text("规则 (\(rules.count))").tag(Scope.rules)
+                    Text("规则集 (\(ruleProviders.count))").tag(Scope.providers)
                 }
-            } header: {
-                if scope == .providers {
-                    Text("规则集")
-                }
-            } footer: {
-                Text(scope == .rules
-                     ? "按顺序匹配，首条命中。MATCH 是兜底。"
-                     : "规则集从远端拉取，更新后立即生效。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 20)
-                    .padding(.top, 2)
-            }
-
-            // 图例放列表之后：它是「看不懂时再看」的说明，先于内容出现
-            // 会顶掉首屏的规则。
-            if scope == .rules && !legendHidden {
-                Section {
-                    RuleLegendCard(onDismiss: { legendHidden = true })
-                        .listCard()
-                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
             }
         }
-        .listStyle(.inset)
-        .scrollContentBackground(.hidden)
         // 计数存在 NE 里，页面上要能看到它在涨：进页面拉一次，之后每 3 秒
         // 刷新一次。刷新只写 RuleHitCounter，不重建本视图。
         .onAppear { RuleHitCounter.shared.start() }
-        .onDisappear { RuleHitCounter.shared.stop() }
+        .onDisappear {
+            RuleHitCounter.shared.stop()
+            search = ""
+            searchOpen = false
+        }
+        // 收起搜索就清空关键字，否则框收起了过滤还在悄悄生效。
+        .onChange(of: searchOpen) { _, open in
+            if !open { search = "" }
+        }
+        // 两个作用域过滤的对象不同，换作用域时旧关键字没有意义。
+        .onChange(of: scope) { _, _ in search = "" }
         // 调试快照：由 SnapshotTour 切到「规则集」那一屏
         .onReceive(SnapshotTour.shared.$rulesScope) { want in
             switch want {
@@ -185,146 +158,175 @@ struct RulesPane: View {
         }
     }
 
-    // MARK: - 作用域
+    // MARK: - 顶部
 
-    private var scopePicker: some View {
-        Picker("", selection: $scope) {
-            Text("规则 (\(rules.count))").tag(Scope.rules)
-            Text("规则集 (\(ruleProviders.count))").tag(Scope.providers)
+    /// 非规则模式下，表格里的规则不参与分流——顶栏说明现状并给一键切回。
+    private var routingModeBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: vpn.routingMode.symbol)
+                .foregroundStyle(.orange)
+            Text(vpn.routingMode == .direct
+                 ? "当前为直接连接模式，以下分流规则暂不生效"
+                 : "当前为全局代理模式（\(effectiveGlobalProxyTarget ?? "自动")），以下分流规则暂不生效")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Button("切回规则模式") {
+                vpn.setRoutingMode(.rule)
+            }
+            .controlSize(.small)
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
+        .padding(.horizontal, 20)
         .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .underPageBackgroundColor))
     }
 
-    // MARK: - 规则
-
-    @ViewBuilder
-    private var ruleRows: some View {
-        if rules.isEmpty {
-            Text("暂无规则，所有引擎路由都走默认出口。")
+    /// 表格底部的一行说明。规则表不提供按列排序：匹配顺序就是优先级，
+    /// 重排展示会让人误以为规则也跟着换序。
+    private var footer: some View {
+        HStack(spacing: 0) {
+            Text(scope == .rules
+                 ? "按顺序匹配，首条命中。MATCH 是兜底。"
+                 : "规则集从远端拉取，更新后立即生效。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .listCard()
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
+    }
+
+    private func emptyState(title: String, detail: String) -> some View {
+        VStack(spacing: 8) {
+            Spacer()
+            Image(systemName: "list.bullet.rectangle")
+                .font(.system(size: 28))
+                .foregroundStyle(.tertiary)
+            Text(title)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Text(detail)
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - 规则表
+
+    @ViewBuilder
+    private var rulesTable: some View {
+        let rows = filteredRules
+        if rows.isEmpty {
+            emptyState(title: search.isEmpty ? "暂无规则" : "没有匹配的规则",
+                       detail: search.isEmpty ? "所有引擎路由都走默认出口"
+                                              : "换个关键字再试")
         } else {
-            ForEach(Array(rules.enumerated()), id: \.offset) { idx, line in
-                VStack(spacing: 0) {
-                    ruleRow(idx: idx, line: line)
-                    if idx != rules.count - 1 {
-                        Divider().padding(.top, 8)
-                    }
+            Table(rows, selection: $ruleSelection, columnCustomization: $ruleColumns) {
+                TableColumn("规则") { row in
+                    Text(row.value)
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
-                .listCard(isFirst: idx == 0, isLast: idx == rules.count - 1)
+                .width(min: 150, ideal: 230).customizationID(RulesColumn.value.rawValue)
+
+                TableColumn("类型") { row in
+                    Text(row.type)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .width(min: 90, ideal: 112).customizationID(RulesColumn.type.rawValue)
+
+                TableColumn("策略") { row in
+                    Text(row.policy)
+                        .font(.system(size: 11))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .width(min: 80, ideal: 118).customizationID(RulesColumn.policy.rawValue)
+
+                TableColumn("来源") { row in
+                    Text(row.isLocal ? "本地" : "订阅")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .width(min: 46, ideal: 56).customizationID(RulesColumn.source.rawValue)
+
+                TableColumn("条数") { row in
+                    numberCell(row.setCount.map(String.init) ?? "",
+                               tint: row.setCount == 0 ? .red : .primary)
+                }
+                .width(min: 46, ideal: 56).customizationID(RulesColumn.setCount.rawValue)
+
+                TableColumn("命中次数") { row in
+                    RuleHitBadge(line: row.line)
+                }
+                .width(min: 56, ideal: 68).customizationID(RulesColumn.hits.rawValue)
+            }
+            .contextMenu(forSelectionType: RuleRow.ID.self) { ids in
+                ruleMenu(ids)
+            } primaryAction: { ids in
+                openRule(ids)
             }
         }
     }
 
-    private func ruleRow(idx: Int, line: String) -> some View {
+    /// 数值列右对齐，个位/十位对齐后上下扫读更快。
+    private func numberCell(_ text: String, tint: Color = .primary) -> some View {
+        Text(text)
+            .font(.system(size: 11))
+            .monospacedDigit()
+            .foregroundStyle(tint)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    private var allRuleRows: [RuleRow] {
+        let locals = localCount
+        return rules.enumerated().map { index, line in
+            makeRuleRow(index: index, line: line, isLocal: index < locals)
+        }
+    }
+
+    private func makeRuleRow(index: Int, line: String, isLocal: Bool) -> RuleRow {
         let parsed = ProfileRule.parse(line)
-        let isMatch = parsed?.kind == .match
-        let local = isLocalRule(idx)
-        let type = parsed?.kind.rawValue ?? "?"
-        let policy = parsed?.policy ?? "-"
-        let setCount = ruleProviderCount(for: parsed)
-        // 行内保持两段式：规则值在上、元数据在下。中间不再画分隔线——
-        // Form 的行本身已经由系统分隔，再叠一条会有两条线。
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 8) {
-                Image(systemName: "arrow.trianglehead.turn.up.right.circle")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(GlassCardTintPalette.topologySource)
-                    .frame(width: 16, height: 16)
+        return RuleRow(
+            id: index,
+            line: line,
+            value: parsed.map { displayValue(for: $0) } ?? line,
+            type: parsed?.kind.rawValue ?? "?",
+            policy: parsed?.policy ?? "-",
+            isLocal: isLocal,
+            isMatch: parsed?.kind == .match,
+            setCount: parsed.flatMap { providerCount(for: $0) }
+        )
+    }
 
-                Text(ruleValueText(parsed, fallback: line))
-                    .font(.headline)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .foregroundStyle(.primary)
+    private func ruleRow(at index: Int) -> RuleRow? {
+        guard rules.indices.contains(index) else { return nil }
+        return makeRuleRow(index: index, line: rules[index], isLocal: index < localCount)
+    }
 
-                // 规则集条数紧跟名称：它是「这条规则引用的集合展开了多少
-                // 条」，属于名称的补充，不该丢到下面和类型混在一起。
-                if let setCount {
-                    RuleMetadataItemView(item: RuleMetadataItem(
-                        id: "set-count",
-                        text: "\(setCount) 条",
-                        systemImage: "number",
-                        symbolTint: GlassCardTintPalette.blue
-                    ))
-                }
-
-                Spacer(minLength: 12)
-
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(GlassCardTintPalette.topologySource)
-            }
-
-            // 类型 / 策略 / 计数三列均分剩余宽度、各自左对齐；来源固定
-            // 宽度贴最右。计数不再参与均分——它只有一两个字符，占三分之一
-            // 宽度会在右侧留出一大块空白，看起来和来源之间隔得很远。
-            HStack(spacing: 8) {
-                RuleMetadataItemView(item: RuleMetadataItem(
-                    id: "type",
-                    text: type,
-                    systemImage: "arrow.left.arrow.right",
-                    symbolTint: ruleTypeTint(type)
-                ))
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                RuleMetadataItemView(item: RuleMetadataItem(
-                    id: "policy",
-                    text: policy,
-                    systemImage: "arrow.trianglehead.branch",
-                    symbolTint: policyTint(policy)
-                ))
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                // 来源：本地 / 订阅。放第三列，紧跟策略。
-                //
-                // 用青色 / 灰紫，而不是绿 / 橙——那两个已经属于「策略」
-                // 和规则集的匹配方式，同一行里再出现同色会分不清哪一列
-                // 是哪个语义。
-                RuleMetadataItemView(item: RuleMetadataItem(
-                    id: "source",
-                    text: local ? "本地" : "订阅",
-                    systemImage: local ? "internaldrive" : "icloud.and.arrow.down",
-                    symbolTint: local ? GlassCardTintPalette.teal
-                                      : GlassCardTintPalette.topologySource
-                ))
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                // 计数放最后、贴右：它是一列数字，右对齐后个位数与十位数
-                // 的右边缘齐平，读起来稳定；也不会在它和来源之间留空格。
-                //
-                // 拿到数据之前用等宽占位，避免整行左右跳动。
-                RuleHitBadge(line: line)
-                    .frame(width: Self.hitColumnWidth, alignment: .trailing)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if local { editing = RuleDraft(from: line, index: idx) }
-            else { viewing = line }
-        }
-        .contextMenu {
-            if local {
-                Button("编辑") { editing = RuleDraft(from: line, index: idx) }
-                if !isMatch {
-                    Button("删除", role: .destructive) { remove(at: idx) }
-                }
-            } else {
-                Button("查看订阅内容") { viewing = line }
-            }
+    private var filteredRules: [RuleRow] {
+        let rows = allRuleRows
+        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !q.isEmpty else { return rows }
+        return rows.filter { row in
+            row.value.lowercased().contains(q)
+                || row.line.lowercased().contains(q)
+                || row.type.lowercased().contains(q)
+                || row.policy.lowercased().contains(q)
+                || (row.isLocal ? "本地" : "订阅").contains(q)
         }
     }
 
-    /// MATCH 没有值，显示兜底说明；RULE-SET / DOMAIN-SET 若为 URL 或路径，仅展示最后的文件名与扩展名。
-    private func ruleValueText(_ parsed: ProfileRule?, fallback: String) -> String {
-        guard let parsed else { return fallback }
+    /// MATCH 没有值，显示兜底说明；RULE-SET / DOMAIN-SET 若为 URL 或路径，
+    /// 仅展示最后的文件名与扩展名。
+    private func displayValue(for parsed: ProfileRule) -> String {
         if parsed.kind == .match { return "其余全部流量" }
         if parsed.kind == .ruleSet || parsed.kind == .domainSet {
             let raw = parsed.value.trimmingCharacters(in: .whitespaces)
@@ -342,8 +344,8 @@ struct RulesPane: View {
 
     /// RULE-SET / DOMAIN-SET 引用的规则集：取缓存里实际展开出的条数，能立刻看出
     /// 这个集合是不是空的（下载失败时是 0）。同时支持 rule-providers 名称与内联 URL / LAN。
-    private func ruleProviderCount(for parsed: ProfileRule?) -> Int? {
-        guard let parsed, parsed.kind == .ruleSet || parsed.kind == .domainSet else { return nil }
+    private func providerCount(for parsed: ProfileRule) -> Int? {
+        guard parsed.kind == .ruleSet || parsed.kind == .domainSet else { return nil }
         if let p = store.profile.ruleProviders[parsed.value] {
             return RuleSetLoader.cached(source: p.url, behavior: p.behavior).count
         }
@@ -351,134 +353,141 @@ struct RulesPane: View {
         return RuleSetLoader.cached(source: parsed.value, behavior: behavior).count
     }
 
-    /// 规则类型着色，与 Mipa 的 `ruleTypeTint` 同一套映射。
-    private func ruleTypeTint(_ type: String) -> Color {
-        switch type.uppercased() {
-        case "RULE-SET", "RULESET", "DOMAIN-SET": return GlassCardTintPalette.blue
-        case "AND", "OR", "NOT": return GlassCardTintPalette.teal
-        case "IP-CIDR", "IP-CIDR6": return GlassCardTintPalette.purple
-        case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD": return GlassCardTintPalette.green
-        case "PORT", "DST-PORT": return GlassCardTintPalette.indigo
-        case "GEOIP", "GEOSITE": return GlassCardTintPalette.orange
-        case "MATCH", "FINAL": return GlassCardTintPalette.red
-        default: return GlassCardTintPalette.gray
+    // MARK: - 规则行操作
+
+    /// 菜单只列当前这条规则真正具备的动作：本地规则可编辑/删除，订阅规则
+    /// 只能查看（订阅刷新会覆盖它）。
+    @ViewBuilder
+    private func ruleMenu(_ ids: Set<RuleRow.ID>) -> some View {
+        if let id = ids.first, let row = ruleRow(at: id) {
+            if row.isLocal {
+                Button("编辑") { editing = RuleDraft(from: row.line, index: row.id) }
+                if !row.isMatch {
+                    Button("删除", role: .destructive) { remove(at: row.id) }
+                }
+            } else {
+                Button("查看订阅内容") { viewing = row.line }
+            }
         }
     }
 
-    private func policyTint(_ policy: String) -> Color {
-        switch policy.uppercased() {
-        case "DIRECT": return GlassCardTintPalette.connectionGreen
-        case "REJECT": return GlassCardTintPalette.red
-        default:
-            return store.profile.proxyGroups.contains { $0.name == policy }
-                ? GlassCardTintPalette.networkActivityBlue
-                : GlassCardTintPalette.proxyTrafficOrange
+    /// 双击（或回车）打开当前选中的规则，和卡片式列表里的「点一行」同一个动作。
+    private func openRule(_ ids: Set<RuleRow.ID>) {
+        guard let id = ids.first, let row = ruleRow(at: id) else { return }
+        if row.isLocal {
+            editing = RuleDraft(from: row.line, index: row.id)
+        } else {
+            viewing = row.line
         }
     }
 
-    // MARK: - 规则集
+    // MARK: - 规则集表
 
     @ViewBuilder
-    private var providerRows: some View {
-        let providers = ruleProviders
-        ForEach(Array(providers.enumerated()), id: \.element.name) { idx, entry in
-            VStack(spacing: 0) {
-                providerRow(name: entry.name, provider: entry.provider)
-                if idx != providers.count - 1 {
-                    Divider().padding(.top, 8)
+    private var providersTable: some View {
+        let rows = filteredProviders
+        if rows.isEmpty {
+            emptyState(title: search.isEmpty ? "暂无规则集" : "没有匹配的规则集",
+                       detail: search.isEmpty ? "在配置的 rule-providers 里声明后出现在这里"
+                                              : "换个关键字再试")
+        } else {
+            Table(rows, selection: $providerSelection, columnCustomization: $providerColumns) {
+                TableColumn("名称") { row in
+                    Text(row.name)
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
+                .width(min: 140, ideal: 260).customizationID(RuleProvidersColumn.name.rawValue)
+
+                TableColumn("匹配方式") { row in
+                    Text(row.behavior)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .width(min: 80, ideal: 120).customizationID(RuleProvidersColumn.behavior.rawValue)
+
+                TableColumn("条数") { row in
+                    providerCountCell(row)
+                }
+                .width(min: 56, ideal: 72).customizationID(RuleProvidersColumn.count.rawValue)
+
+                TableColumn("更新间隔") { row in
+                    Text("每 \(row.intervalHours) 小时")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .width(min: 80, ideal: 110).customizationID(RuleProvidersColumn.interval.rawValue)
             }
-            .listCard(isFirst: idx == 0, isLast: idx == providers.count - 1)
+            .contextMenu(forSelectionType: RuleProviderRow.ID.self) { ids in
+                providerMenu(ids)
+            } primaryAction: { ids in
+                refreshProviders(ids)
+            }
         }
     }
 
-    private func providerRow(name: String, provider: RuleProvider) -> some View {
-        let count = RuleSetLoader.cached(source: provider.url, behavior: provider.behavior).count
-        let refreshing = refreshingProviders.contains(name)
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "arrow.trianglehead.turn.up.right.circle")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(GlassCardTintPalette.topologySource)
-                    .frame(width: 16, height: 16)
-
-                Text(name)
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-
-                Spacer(minLength: 8)
-
-                Button {
-                    refreshProvider(name: name)
-                } label: {
-                    if refreshing {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: "arrow.clockwise").font(.caption)
-                    }
-                }
-                .buttonStyle(.borderless)
-                .disabled(refreshing)
-                .help("立即更新规则集")
-            }
-
-            // 与规则行同一套下段：图标 + 文字的元数据，Spacer 均分。
-            HStack(spacing: 0) {
-                RuleMetadataItemView(item: RuleMetadataItem(
-                    id: "behavior",
-                    text: provider.behavior,
-                    systemImage: "arrow.trianglehead.branch",
-                    symbolTint: behaviorTint(provider.behavior)
-                ))
-
-                Spacer(minLength: 0)
-
-                RuleMetadataItemView(item: RuleMetadataItem(
-                    id: "count",
-                    text: "\(count) 条",
-                    systemImage: "number",
-                    symbolTint: count == 0 ? GlassCardTintPalette.red
-                                           : GlassCardTintPalette.purple
-                ))
-
-                Spacer(minLength: 0)
-
-                RuleMetadataItemView(item: RuleMetadataItem(
-                    id: "interval",
-                    text: "每 \(max(1, provider.interval / 3600)) 小时",
-                    systemImage: "clock.arrow.circlepath",
-                    symbolTint: GlassCardTintPalette.orange
-                ))
-            }
+    /// 刷新期间「条数」列显示转圈——刷新完成后这个数字才会变。
+    @ViewBuilder
+    private func providerCountCell(_ row: RuleProviderRow) -> some View {
+        if refreshingProviders.contains(row.name) {
+            ProgressView()
+                .controlSize(.mini)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        } else {
+            numberCell("\(row.count)", tint: row.count == 0 ? .red : .primary)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
-        .onTapGesture { refreshProvider(name: name) }
-        .contextMenu {
-            Button("立即更新") { refreshProvider(name: name) }
+    }
+
+    private var allProviderRows: [RuleProviderRow] {
+        ruleProviders.map { entry in
+            RuleProviderRow(
+                id: entry.name,
+                name: entry.name,
+                behavior: entry.provider.behavior,
+                count: RuleSetLoader.cached(source: entry.provider.url,
+                                             behavior: entry.provider.behavior).count,
+                intervalHours: max(1, entry.provider.interval / 3600),
+                url: entry.provider.url
+            )
+        }
+    }
+
+    private var filteredProviders: [RuleProviderRow] {
+        let rows = allProviderRows
+        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !q.isEmpty else { return rows }
+        return rows.filter {
+            $0.name.lowercased().contains(q)
+                || $0.behavior.lowercased().contains(q)
+                || $0.url.lowercased().contains(q)
+        }
+    }
+
+    @ViewBuilder
+    private func providerMenu(_ ids: Set<RuleProviderRow.ID>) -> some View {
+        if let id = ids.first,
+           let row = allProviderRows.first(where: { $0.id == id }) {
+            Button("立即更新") { refreshProvider(name: row.name) }
+                .disabled(refreshingProviders.contains(row.name))
             Button("复制链接") {
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(provider.url, forType: .string)
+                NSPasteboard.general.setString(row.url, forType: .string)
             }
         }
     }
 
-    /// 规则集的匹配方式：domain / ipcidr / classical 各自一色，和规则行
-    /// 的类型着色同一套语义。
-    private func behaviorTint(_ behavior: String) -> Color {
-        switch behavior.uppercased() {
-        case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD": return GlassCardTintPalette.green
-        case "IPCIDR", "IP-CIDR": return GlassCardTintPalette.purple
-        case "CLASSICAL": return GlassCardTintPalette.orange
-        default: return GlassCardTintPalette.gray
+    private func refreshProviders(_ ids: Set<RuleProviderRow.ID>) {
+        for name in ids {
+            refreshProvider(name: name)
         }
     }
 
     private func refreshProvider(name: String) {
         guard let p = store.profile.ruleProviders[name] else { return }
+        guard !refreshingProviders.contains(name) else { return }
         refreshingProviders.insert(name)
         DispatchQueue.global(qos: .utility).async {
             _ = RuleSetLoader.load(source: p.url, behavior: p.behavior)
@@ -509,6 +518,47 @@ struct RulesPane: View {
         store.setLocalRules(list)
         MergedVPN.shared.applyConfigLive()
     }
+
+    private func isLocalRule(_ index: Int) -> Bool { index < localCount }
+}
+
+// MARK: - 行模型
+
+/// 一条分流规则在表格里的样子。
+///
+/// `id` 同时是它在合并规则表里的位置：规则按顺序匹配，位置就是优先级，
+/// 不能像请求表那样按列重排（`Table` 因此不绑定 `sortOrder`）。
+struct RuleRow: Identifiable {
+    let id: Int
+    let line: String
+    /// 展示用的规则值：MATCH 换成说明，规则集 URL 只留文件名
+    let value: String
+    let type: String
+    let policy: String
+    let isLocal: Bool
+    let isMatch: Bool
+    /// RULE-SET / DOMAIN-SET 展开出的条数；其它规则为 nil
+    let setCount: Int?
+}
+
+/// 一个 rule-provider 在表格里的样子。
+struct RuleProviderRow: Identifiable {
+    let id: String
+    let name: String
+    let behavior: String
+    let count: Int
+    let intervalHours: Int
+    let url: String
+}
+
+/// 列的稳定标识：`TableColumnCustomization` 靠它把用户调整过的顺序/可见性
+/// 对应回具体列，改了名字等于丢配置。
+enum RulesColumn: String, CaseIterable {
+    case value, type, policy, source, setCount, hits
+}
+
+enum RuleProvidersColumn: String, CaseIterable {
+    case name, behavior, count, interval
 }
 
 // MARK: - 命中计数
@@ -569,149 +619,22 @@ final class RuleHitCounter: ObservableObject {
     }
 }
 
-/// 一行末尾的命中次数。只观察计数对象，3 秒一次的刷新不会波及整行。
+/// 一行的命中次数。只观察计数对象，3 秒一次的刷新不会波及整张表。
+/// 首次拿到数据之前留白，避免先显示 0 让人以为「没被用过」。
 private struct RuleHitBadge: View {
     @ObservedObject private var hits = RuleHitCounter.shared
     let line: String
 
     var body: some View {
         if hits.loaded {
-            RuleMetadataItemView(item: RuleMetadataItem(
-                id: "hits",
-                text: "\(hits.counts[line] ?? 0)",
-                systemImage: "sum",
-                symbolTint: GlassCardTintPalette.networkActivityPink
-            ))
+            Text("\(hits.counts[line] ?? 0)")
+                .font(.system(size: 11))
+                .monospacedDigit()
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .trailing)
         } else {
             Color.clear
         }
-    }
-}
-
-// MARK: - 图例
-
-/// 规则行里各个图标/颜色分别代表什么。
-///
-/// 造型参照 Mipa 的 `SmartProxyColorLegendCard`：右上角一个圆圈里的叉，
-/// 点掉即隐藏并记住（`legendHidden`），之后不再出现。
-struct RuleLegendCard: View {
-    let onDismiss: () -> Void
-
-    private struct Entry: Identifiable {
-        let id = UUID()
-        let systemImage: String
-        let tint: Color
-        let title: String
-        let detail: String
-    }
-
-    private var entries: [Entry] {
-        [
-            .init(systemImage: "arrow.left.arrow.right", tint: GlassCardTintPalette.purple,
-                  title: "规则类型", detail: "IP-CIDR / PORT / DOMAIN-SUFFIX / RULE-SET 等"),
-            .init(systemImage: "number", tint: GlassCardTintPalette.blue,
-                  title: "条数", detail: "RULE-SET 名称后：该规则集展开的子规则数"),
-            .init(systemImage: "arrow.trianglehead.branch", tint: GlassCardTintPalette.connectionGreen,
-                  title: "策略", detail: "这条规则命中的出口：代理名、策略组名，或 DIRECT / REJECT"),
-            .init(systemImage: "sum", tint: GlassCardTintPalette.networkActivityPink,
-                  title: "命中次数", detail: "自上次重置以来命中这条规则的连接数"),
-            .init(systemImage: "internaldrive", tint: GlassCardTintPalette.teal,
-                  title: "本地", detail: "规则写在本地，订阅刷新不会覆盖"),
-            .init(systemImage: "icloud.and.arrow.down", tint: GlassCardTintPalette.topologySource,
-                  title: "订阅", detail: "规则来自订阅配置，刷新会被整份覆盖，只能查看"),
-        ]
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("图标说明")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    Text("规则行下方每一列的含义。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
-                Button(action: onDismiss) {
-                    Image(systemName: "xmark")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
-                        .background(Color.secondary.opacity(0.12), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .help("不再显示这条说明")
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(entries) { e in
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        HStack(spacing: 4) {
-                            Image(systemName: e.systemImage)
-                                .foregroundStyle(e.tint)
-                            Text(e.title)
-                                .foregroundStyle(.primary)
-                        }
-                        .font(.caption.weight(.medium))
-                        .frame(width: 110, alignment: .leading)
-
-                        Text(e.detail)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        // 直接用 Section 自带的背景分组：再套一层玻璃卡会在系统卡片里
-        // 多出一层边框，两层描边叠在一起。
-        .padding(.vertical, 4)
-    }
-}
-
-// MARK: - 元数据条目
-
-/// 规则卡下段的一项：图标 + 文字，可选一个尾部数字/标记。
-///
-/// 与 Mipa 的 `RuleMetadataItem` 同构：颜色与图标由调用方给，字号统一
-/// `.caption.weight(.light)`——下段是辅助信息，不能和上段的规则值争。
-struct RuleMetadataItem: Identifiable {
-    let id: String
-    let text: String
-    let systemImage: String
-    let symbolTint: Color
-    var trailingText: String? = nil
-    var trailingSystemImage: String? = nil
-    var trailingSymbolTint: Color = .primary
-}
-
-struct RuleMetadataItemView: View {
-    let item: RuleMetadataItem
-
-    var body: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 4) {
-                Image(systemName: item.systemImage)
-                    .foregroundStyle(item.symbolTint)
-                Text(item.text.uppercased())
-            }
-
-            if let trailingText = item.trailingText,
-               let trailingSystemImage = item.trailingSystemImage {
-                HStack(spacing: 4) {
-                    Image(systemName: trailingSystemImage)
-                        .foregroundStyle(item.trailingSymbolTint)
-                    Text(trailingText)
-                }
-            }
-        }
-        .font(.caption.weight(.regular))
-        .foregroundStyle(.primary)
-        .lineLimit(1)
-        .truncationMode(.tail)
     }
 }
 

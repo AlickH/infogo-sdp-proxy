@@ -104,7 +104,7 @@ final class SnapshotTour: ObservableObject {
         steps.append((t, { SnapshotTour.shared.policyGroup = nil }, nil))
         t += 0.5
 
-        // 代理组 / 规则集两个作用域：卡片样式与节点、规则不同，单独截一张
+        // 代理组 / 规则集两个作用域各自单独截一张：内容和节点、规则不同
         steps.append((t, { SnapshotTour.shared.section = .proxies
                            SnapshotTour.shared.proxiesScope = "providers" }, nil))
         t += 0.8

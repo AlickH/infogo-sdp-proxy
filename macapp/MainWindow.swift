@@ -243,10 +243,10 @@ struct MainWindowView: View {
                     } else if selection == .proxies || selection == .rules
                                 || selection == .policy || selection == .settings
                                 || selection == .requests || selection == .diagnostics {
-                        // 这四页都是 Form(.grouped)：自己管滚动、背景与
-                        // 内边距。套在外层 ScrollView 里会没有固有高度，
-                        // 内容区整个空白；再加 24/16 的 padding 也会和
-                        // Form 自带的内边距叠加，各页边距不一致。
+                        // 这几页自己管滚动（Form / List / Table）：套在外层
+                        // ScrollView 里会没有固有高度，内容区整个空白；再加
+                        // 24/16 的 padding 也会和它们自带的内边距叠加，各页
+                        // 边距不一致。
                         detail
                     } else {
                         ScrollView {
