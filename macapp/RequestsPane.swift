@@ -439,9 +439,10 @@ struct RequestRow: Identifiable, Equatable {
 
     private static func short(_ s: Double) -> String {
         if s < 1 { return "\(Int(s * 1000))ms" }
-        if s < 60 { return String(format: "%.1fs", s) }
-        if s < 3600 { return "\(Int(s / 60))m\(Int(s.truncatingRemainder(dividingBy: 60)))s" }
-        return "\(Int(s / 3600))h"
+        let total = Int(s.rounded())
+        if total < 60 { return "\(total)s" }
+        if total < 3600 { return "\(total / 60)m\(total % 60)s" }
+        return "\(total / 3600)h\((total % 3600) / 60)m"
     }
 }
 
