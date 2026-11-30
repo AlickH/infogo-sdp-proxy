@@ -25,6 +25,9 @@ struct RequestsPane: View {
     /// 已完成的历史记录噪音太大。
     @State private var scope: Scope = .active
     @State private var selection = Set<RequestRow.ID>()
+    /// 隐藏的列（列标题，逗号分隔存 UserDefaults）：SwiftUI 的 Table 没有
+    /// 列显示/顺序的 API，由下面的 RequestsTableConfigurator 配底层 NSTableView。
+    @AppStorage("sdp.requests.hiddenColumns") private var hiddenColumnsRaw = ""
     /// 默认最新在前；点列头按列排序。
     @State private var sortOrder: [KeyPathComparator<RequestRow>] = [
         KeyPathComparator(\RequestRow.startedAt, order: .reverse),
@@ -67,6 +70,7 @@ struct RequestsPane: View {
                     TableColumn("耗时", value: \.duration) { durationCell($0) }
                         .width(min: 52, ideal: 70)
                 }
+                .background(RequestsTableConfigurator(hiddenColumns: hiddenColumns))
             }
         }
         .navigationTitle("最近请求")
@@ -82,6 +86,21 @@ struct RequestsPane: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .fixedSize()
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    ForEach(RequestsColumn.allCases, id: \.self) { column in
+                        Toggle(column.title, isOn: Binding(
+                            get: { isVisible(column) },
+                            set: { setVisible(column, $0) }
+                        ))
+                    }
+                    Divider()
+                    Button("恢复默认列") { hiddenColumnsRaw = "" }
+                } label: {
+                    Label("列", systemImage: "rectangle.split.3x1")
+                }
+                .help("显示/隐藏列；拖动列头可调整顺序")
             }
         }
         .onAppear {
@@ -179,7 +198,7 @@ struct RequestsPane: View {
                 .foregroundStyle(tint)
             Text(text)
                 .font(.system(size: 11))
-                .foregroundStyle(row.state == .completed ? Color.secondary : tint)
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
     }
@@ -207,6 +226,20 @@ struct RequestsPane: View {
     }
 
     private var allRows: [RequestRow] { store.rows }
+
+    private var hiddenColumns: Set<String> {
+        Set(hiddenColumnsRaw.split(separator: ",").map(String.init))
+    }
+
+    private func isVisible(_ column: RequestsColumn) -> Bool {
+        !hiddenColumns.contains(column.title)
+    }
+
+    private func setVisible(_ column: RequestsColumn, _ visible: Bool) {
+        var hidden = hiddenColumns
+        if visible { hidden.remove(column.title) } else { hidden.insert(column.title) }
+        hiddenColumnsRaw = hidden.sorted().joined(separator: ",")
+    }
 
     private var counts: ScopeCounts {
         var active = 0
@@ -272,6 +305,113 @@ struct RequestsPane: View {
                 || row.policyText.lowercased().contains(q)
                 || row.kindLabel.lowercased().contains(q)
         }
+    }
+}
+
+/// 请求表可以显示/隐藏的列。顺序以表格里的列头顺序为准（用户可拖动），
+/// 这里只用来生成菜单项。
+enum RequestsColumn: String, CaseIterable {
+    case target, remote, proto, policy, downloadRate, uploadRate, bytesIn, bytesOut, state, duration
+
+    var title: String {
+        switch self {
+        case .target: return "目标"
+        case .remote: return "对端"
+        case .proto: return "协议"
+        case .policy: return "策略"
+        case .downloadRate: return "下载速率"
+        case .uploadRate: return "上传速率"
+        case .bytesIn: return "已下载"
+        case .bytesOut: return "已上传"
+        case .state: return "状态"
+        case .duration: return "耗时"
+        }
+    }
+}
+
+/// 配置请求表的底层 `NSTableView`。
+///
+/// SwiftUI 的 `Table` 没有"列显示 / 列顺序"的 API：列能不能拖、某列是否可见，
+/// 都只在 AppKit 那一层。这里找到表格本体做三件事：
+///
+/// - 打开 `allowsColumnReordering`，让用户拖动列头调整顺序；
+/// - 拖动后把标题顺序存进 UserDefaults，表格重建（切页签、改可见列）时恢复；
+/// - 按页面的隐藏集合设置 `NSTableColumn.isHidden`。
+private struct RequestsTableConfigurator: NSViewRepresentable {
+    let hiddenColumns: Set<String>
+
+    private static let orderKey = "sdp.requests.columnOrder"
+
+    final class Coordinator {
+        var observer: NSObjectProtocol?
+        weak var table: NSTableView?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { apply(to: view, coordinator: context.coordinator) }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { apply(to: nsView, coordinator: context.coordinator) }
+        }
+    }
+
+    @MainActor
+    private func apply(to view: NSView, coordinator: Coordinator) {
+        guard let table = Self.findTable(from: view) else { return }
+        if coordinator.table !== table {
+            coordinator.table = table
+            table.allowsColumnReordering = true
+            if let observer = coordinator.observer { NotificationCenter.default.removeObserver(observer) }
+            coordinator.observer = NotificationCenter.default.addObserver(
+                forName: NSTableView.columnDidMoveNotification, object: table, queue: .main
+            ) { [weak table] _ in
+                MainActor.assumeIsolated {
+                    guard let table else { return }
+                    UserDefaults.standard.set(table.tableColumns.map(\.title),
+                                              forKey: Self.orderKey)
+                }
+            }
+            restoreOrder(table)
+        }
+        for column in table.tableColumns {
+            column.isHidden = hiddenColumns.contains(column.title)
+        }
+    }
+
+    @MainActor
+    private func restoreOrder(_ table: NSTableView) {
+        guard let saved = UserDefaults.standard.stringArray(forKey: Self.orderKey) else { return }
+        let current = table.tableColumns.map(\.title)
+        guard Set(saved) == Set(current), saved != current else { return }
+        for (target, title) in saved.enumerated() {
+            guard let index = table.tableColumns.firstIndex(where: { $0.title == title }),
+                  index != target else { continue }
+            table.moveColumn(index, toColumn: target)
+        }
+    }
+
+    /// 从自己的占位视图向上找到窗口内容视图，再向下找表格。
+    private static func findTable(from view: NSView) -> NSTableView? {
+        var root: NSView? = view
+        while let parent = root?.superview { root = parent }
+        guard let root else { return nil }
+        return search(root)
+    }
+
+    private static func search(_ view: NSView) -> NSTableView? {
+        if let table = view as? NSTableView { return table }
+        for subview in view.subviews {
+            if let table = search(subview) { return table }
+        }
+        return nil
     }
 }
 
