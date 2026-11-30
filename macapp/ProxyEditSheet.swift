@@ -371,6 +371,7 @@ private struct TailscaleAuthRow: View {
 /// 不放进 Form 的 Section：它是运行时状态，不该再套一层配置卡片的包裹。
 private struct TailnetPeerList: View {
     @ObservedObject var ts: TSManager
+    @State private var expanded = true
 
     var body: some View {
         if ts.loggedIn {
@@ -387,21 +388,36 @@ private struct TailnetPeerList: View {
                                 .font(.system(size: 10))
                                 .foregroundStyle(.tertiary)
                         }
+                        Button {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                expanded.toggle()
+                            }
+                        } label: {
+                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 20, height: 20)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(expanded ? "收起节点列表" : "展开节点列表")
                     }
-                    if ts.peers.isEmpty {
-                        Text("隧道连接后会在这里列出 Tailnet 节点")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ScrollView {
-                            VStack(spacing: 0) {
-                                ForEach(ts.peers) { p in
-                                    peerRow(p)
-                                    if p.id != ts.peers.last?.id { Divider() }
+                    if expanded {
+                        if ts.peers.isEmpty {
+                            Text("隧道连接后会在这里列出 Tailnet 节点")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ScrollView {
+                                VStack(spacing: 0) {
+                                    ForEach(ts.peers) { p in
+                                        peerRow(p)
+                                        if p.id != ts.peers.last?.id { Divider() }
+                                    }
                                 }
                             }
+                            .frame(height: min(CGFloat(ts.peers.count) * 30, 210))
                         }
-                        .frame(height: min(CGFloat(ts.peers.count) * 30, 210))
                     }
                 }
                 .padding(.horizontal, 16)
