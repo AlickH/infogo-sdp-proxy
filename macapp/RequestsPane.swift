@@ -560,19 +560,20 @@ private struct HostIcon: View {
 
     private var usesDarkStyle: Bool { colorScheme == .dark }
 
-    /// 中性底色：亮色用浅灰渐变（近白会和白色行背景糊在一起），
-    /// 暗色按系统暗色图标用中性近黑渐变。
+    /// 占位图标没有站点色可用：亮色用蓝色渐变（与侧边栏蓝色图标的色相
+    /// 同一组），暗色保持系统暗色图标的中性近黑，符号用白色。
     private var base: [Color] {
         usesDarkStyle
             ? [Color(white: 0.13), Color(white: 0.06)]
-            : [Color(white: 0.93), Color(white: 0.84)]
+            : [Color(hue: 0.58, saturation: 0.52, brightness: 0.96),
+               Color(hue: 0.60, saturation: 0.62, brightness: 0.82)]
     }
 
     private var glossOpacity: Double { usesDarkStyle ? 0.06 : 0.10 }
     private var rimTop: Double { usesDarkStyle ? 0.16 : 0.32 }
     private var rimBottom: Double { usesDarkStyle ? 0.02 : 0.04 }
     private var glyph: Color {
-        usesDarkStyle ? .white.opacity(0.62) : .black.opacity(0.55)
+        usesDarkStyle ? .white.opacity(0.62) : .white.opacity(0.95)
     }
 }
 
