@@ -458,7 +458,9 @@ extension PacketDispatcher {
                                         group: RuleEngine.groupName(fromRule: matchedRuleSource),
                                         policy: engine.name,
                                         localAddress: "\(IPPrefix.string(hdr.src)):\(sp)",
-                                        remoteAddress: "\(IPPrefix.string(outgoingDst)):\(dp)"))
+                                        remoteAddress: "\(IPPrefix.string(outgoingDst)):\(dp)",
+                                        proto: protocolHint(packet: outgoing, header: hdr).proto
+                                            ?? "TCP"))
                     }
                 }
             }
@@ -704,6 +706,7 @@ final class TunnelRequestLog: @unchecked Sendable {
         let policy: String?
         let localAddress: String?
         let remoteAddress: String?
+        let proto: String?
     }
 
     private struct Flow {
@@ -748,6 +751,7 @@ final class TunnelRequestLog: @unchecked Sendable {
         let m = meta()
         let id = RequestLog.shared.begin(host: m.host, port: m.port, rule: m.rule,
                                          group: m.group, policy: m.policy, kind: "tunnel",
+                                         proto: m.proto,
                                          localAddress: m.localAddress,
                                          remoteAddress: m.remoteAddress)
         var flow = Flow(id: id, bytesIn: 0, bytesOut: UInt64(bytes), packets: 1,

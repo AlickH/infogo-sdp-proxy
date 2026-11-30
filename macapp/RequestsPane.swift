@@ -49,8 +49,10 @@ struct RequestsPane: View {
                         .width(min: 160, ideal: 240)
                     TableColumn("对端", value: \.remoteText) { remoteCell($0) }
                         .width(min: 100, ideal: 150)
+                    TableColumn("协议", value: \.protoText) { protoCell($0) }
+                        .width(min: 48, ideal: 64)
                     TableColumn("策略", value: \.policyText) { policyCell($0) }
-                        .width(min: 80, ideal: 150)
+                        .width(min: 80, ideal: 140)
                     TableColumn("下载速率", value: \.downloadRate) { downloadRateCell($0) }
                         .width(min: 62, ideal: 84)
                     TableColumn("上传速率", value: \.uploadRate) { uploadRateCell($0) }
@@ -103,6 +105,13 @@ struct RequestsPane: View {
 
     private func remoteCell(_ row: RequestRow) -> some View {
         Text(row.remoteText)
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+    }
+
+    private func protoCell(_ row: RequestRow) -> some View {
+        Text(row.protoText)
             .font(.system(size: 11, design: .monospaced))
             .foregroundStyle(.secondary)
             .lineLimit(1)
@@ -302,6 +311,8 @@ struct RequestRow: Identifiable, Equatable {
     /// 策略：组 → 节点，或 DIRECT / REJECT
     let policyText: String
     let kindLabel: String
+    /// 连接层协议：TCP / UDP / HTTP / HTTPS / QUIC / STUN / DNS
+    let protoText: String
     /// 平均速率（字节/秒），用于按列排序
     let downloadRate: Double
     let uploadRate: Double
@@ -349,6 +360,8 @@ struct RequestRow: Identifiable, Equatable {
                                           country: r["country"] as? String)
         self.policyText = Self.policyText(policy: policy, group: group, kind: kind)
         self.kindLabel = Self.kindLabel(kind)
+        let proto = (r["proto"] as? String) ?? ""
+        self.protoText = proto.isEmpty ? "—" : proto
         // 进行中的连接用 NE 现算的瞬时速率；已结束的连接没有"当前速度"，
         // 显示「累计字节 / 存续时间」的平均值更有意义。
         let averageIn: Double = duration > 0.2 ? Double(bytesIn) / duration : 0

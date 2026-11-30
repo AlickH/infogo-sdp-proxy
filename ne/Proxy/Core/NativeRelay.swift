@@ -58,6 +58,10 @@ final class NativeRelay: @unchecked Sendable {
     private(set) var bytesDown: UInt64 = 0
     private(set) var bytesUp: UInt64 = 0
 
+    /// 第一个上行字节到达时回调一次，用于识别连接协议（协议特征只在首包）。
+    var onFirstPayload: ((Data) -> Void)?
+    private var firstPayloadSeen = false
+
     /// 第一个下行字节到达时回调一次，用于记录首字节耗时。
     var onFirstByte: (() -> Void)?
     private var firstByteReported = false
@@ -145,6 +149,13 @@ final class NativeRelay: @unchecked Sendable {
                 if n > 0 {
                     touchActivity()
                     bytesUp &+= UInt64(n)
+                    if !firstPayloadSeen {
+                        firstPayloadSeen = true
+                        let head = readBuf.withUnsafeBytes { raw in
+                            Data(bytes: raw.baseAddress!, count: min(n, 2048))
+                        }
+                        onFirstPayload?(head)
+                    }
                     reportTraffic()
                     if toConnAvailable == 0 && inFlightBytes < Self.maxInFlight {
                         // 直通快路径：当前无积压且在途预算充足，直接单次构造 Data 发送，省掉 toConn 中转拷贝。

@@ -43,6 +43,9 @@ final class RequestLog: @unchecked Sendable {
         let policy: String?
         /// 出站类型：stream / direct / reject / tunnel
         let kind: String
+        /// 连接层协议：TCP / UDP / HTTP / HTTPS / QUIC / STUN / DNS。
+        /// 首包特征出现后才能升级，识别不出来时保留传输层结论。
+        var proto: String?
         let startedAt: Date
         /// 代理拨号完成耗时（毫秒，从连接建立开始算）。
         var connectMs: Int?
@@ -75,6 +78,7 @@ final class RequestLog: @unchecked Sendable {
     /// 记录一条新连接，返回它的稳定句柄（用于后续 O(1) 更新流量）。
     func begin(host: String, port: UInt16, rule: String?,
                group: String?, policy: String?, kind: String,
+               proto: String? = nil,
                localAddress: String? = nil, remoteAddress: String? = nil,
                country: String? = nil) -> UUID {
         let id = UUID()
@@ -82,7 +86,8 @@ final class RequestLog: @unchecked Sendable {
                           localAddress: localAddress,
                           remoteAddress: remoteAddress, country: country,
                           rule: rule, group: group,
-                          policy: policy, kind: kind, startedAt: Date(),
+                          policy: policy, kind: kind, proto: proto,
+                          startedAt: Date(),
                           connectMs: nil, firstByteMs: nil, proxyMs: nil,
                           bytes: (0, 0), endedAt: nil, error: nil)
         lock.lock(); defer { lock.unlock() }
@@ -125,6 +130,14 @@ final class RequestLog: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard let i = indexByID[id] else { return }
         ring[i]?.firstByteMs = milliseconds
+    }
+
+    /// 首包特征出现后升级协议名（TCP → HTTPS / HTTP，UDP → QUIC / STUN / DNS）。
+    func setProtocol(_ id: UUID, _ proto: String?) {
+        guard let proto else { return }
+        lock.lock(); defer { lock.unlock() }
+        guard let i = indexByID[id] else { return }
+        ring[i]?.proto = proto
     }
 
     /// 更新流量与结束状态。
@@ -185,6 +198,7 @@ final class RequestLog: @unchecked Sendable {
             "host": e.host,
             "port": Int(e.port),
             "kind": e.kind,
+            "proto": e.proto ?? "",
             "startedAt": e.startedAt.timeIntervalSince1970,
             "bytesIn": e.bytes.in,
             "bytesOut": e.bytes.out,

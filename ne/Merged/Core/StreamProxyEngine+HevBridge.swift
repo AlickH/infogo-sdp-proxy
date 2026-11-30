@@ -398,7 +398,7 @@ extension StreamProxyEngine {
             let reqID = RequestLog.shared.begin(
                 host: target, port: port, rule: h?.rule,
                 group: RuleEngine.groupName(fromRule: h?.rule),
-                policy: Self.directDisplayName, kind: "direct",
+                policy: Self.directDisplayName, kind: "direct", proto: "TCP",
                 localAddress: Self.localAddressText(client),
                 remoteAddress: directHost,
                 country: Self.countryText(for: directHost))
@@ -420,6 +420,10 @@ extension StreamProxyEngine {
                     // **连接真正结束时**才补流量并标记完成。之前在这里就
                     // finish，等于每条连接刚建立就算「已完成」、流量永远 0，
                     // 界面上看不出连接是否真在传数据。
+                    relay.onFirstPayload = { data in
+                        RequestLog.shared.setProtocol(
+                            reqID, ProtocolSniffer.sniff(payload: data, isTCP: true, port: port))
+                    }
                     relay.onFinish = { down, up in
                         RequestLog.shared.finish(reqID, bytesIn: down,
                                                  bytesOut: up, error: nil)
@@ -501,7 +505,7 @@ extension StreamProxyEngine {
                 rule: h?.rule,
                 group: RuleEngine.groupName(fromRule: h?.rule),
                 policy: h?.policy,
-                kind: "stream",
+                kind: "stream", proto: "TCP",
                 localAddress: Self.localAddressText(client),
                 remoteAddress: h?.realIP ?? dialHost,
                 country: Self.countryText(for: h?.realIP ?? dialHost))
@@ -670,6 +674,10 @@ extension StreamProxyEngine {
                                 let ms = Int(Date().timeIntervalSince(attemptStart) * 1000)
                                 RequestLog.shared.markFirstByte(reqID, milliseconds: ms)
                                 Diag.log("timing", "\(target):\(port) 首字节=\(ms)ms")
+                            }
+                            relay.onFirstPayload = { data in
+                                RequestLog.shared.setProtocol(
+                                    reqID, ProtocolSniffer.sniff(payload: data, isTCP: true, port: port))
                             }
                             relay.onFinish = { down, up in
                                 RequestLog.shared.finish(reqID, bytesIn: down,
