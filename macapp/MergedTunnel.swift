@@ -854,6 +854,31 @@ final class MergedTunnel: @unchecked Sendable {
         }
     }
 
+    /// 打断一条连接（按 relay id，来自请求记录的 `relayID`）。
+    ///
+    /// 只有流式引擎承载的连接有 relay；三层隧道的记录没有 id，界面会置灰。
+    static func closeConnection(relayID: String, completion: @escaping (Bool) -> Void) {
+        nonisolated(unsafe) let reply = completion
+        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
+            guard let mgr = managers?.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
+                    .providerBundleIdentifier == extensionID
+            }), let session = mgr.connection as? NETunnelProviderSession,
+               mgr.connection.status == .connected else {
+                DispatchQueue.main.async { reply(false) }
+                return
+            }
+            try? session.sendProviderMessage(Data("close-connection:\(relayID)".utf8)) { data in
+                var closed = false
+                if let data,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    closed = obj["closed"] as? Bool ?? false
+                }
+                DispatchQueue.main.async { reply(closed) }
+            }
+        }
+    }
+
     /// 查询 NE 内存里的最近请求（含瞬时上下行速率）。
     ///
     /// 走 `sendProviderMessage` 而不是读 state.json：请求记录是运行时数据，

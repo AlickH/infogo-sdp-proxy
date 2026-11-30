@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 /// 最近请求：按连接展示「去了哪、依据哪条规则、走了哪个节点」。
 ///
@@ -70,6 +71,12 @@ struct RequestsPane: View {
                     TableColumn("耗时", value: \.duration) { durationCell($0) }
                         .width(min: 52, ideal: 70).customizationID(RequestsColumn.duration.rawValue)
                 }
+                .contextMenu(forSelectionType: RequestRow.ID.self) { ids in
+                    if let id = ids.first,
+                       let row = store.rows.first(where: { $0.id == id }) {
+                        rowMenu(row)
+                    }
+                }
             }
         }
         .navigationTitle("最近请求")
@@ -103,6 +110,75 @@ struct RequestsPane: View {
         .onChange(of: searchOpen) { _, open in
             if !open { search = "" }
         }
+    }
+
+    // MARK: - 行右键菜单
+
+    /// 一条请求记录的右键菜单：打断连接 / 加规则 / 开 MitM / 复制 URL。
+    @ViewBuilder
+    private func rowMenu(_ row: RequestRow) -> some View {
+        Button(role: .destructive) {
+            guard let relayID = row.relayID else { return }
+            MergedTunnel.closeConnection(relayID: relayID) { _ in store.refresh() }
+        } label: {
+            Label("打断连接", systemImage: "nosign")
+        }
+        .disabled(row.state != .active || row.relayID == nil)
+
+        Button {
+            addRule(for: row)
+        } label: {
+            Label("增加代理规则", systemImage: "plus.square")
+        }
+
+        Button {
+            enableMITM(for: row)
+        } label: {
+            Label("开启 MitM：\(row.host)", systemImage: "lock.open")
+        }
+
+        Divider()
+
+        Button {
+            copyURL(for: row)
+        } label: {
+            Label("复制 URL", systemImage: "doc.on.doc")
+        }
+    }
+
+    /// 把这条记录的目标加成一条本地规则，放在本地规则最前面（优先级最高）。
+    ///
+    /// 出口沿用这条连接当时用的出口：加规则的目的通常是"以后也走这条"，
+    /// 换成别的反而要和用户再确认一次。
+    private func addRule(for row: RequestRow) {
+        let policy = row.exit.isEmpty ? "DIRECT" : row.exit
+        let line: String
+        if PublicDNS.isIPv4(row.host) {
+            line = "IP-CIDR,\(row.host)/32,\(policy)"
+        } else {
+            line = "DOMAIN-SUFFIX,\(row.host),\(policy)"
+        }
+        let profile = ProfileStore.shared
+        var rules = profile.localRules
+        guard !rules.contains(line) else { return }
+        rules.insert(line, at: 0)
+        profile.setLocalRules(rules)
+        MergedVPN.shared.applyConfigLive()
+    }
+
+    /// 把该主机加进解密名单并打开 MITM。NE 通过共享配置热应用，不需要重连。
+    private func enableMITM(for row: RequestRow) {
+        MITMSettings.addHostname(row.host)
+        MergedTunnel.shared.syncSharedConfig()
+    }
+
+    private func copyURL(for row: RequestRow) {
+        let scheme = row.port == 80 ? "http" : "https"
+        let host = (row.port == 80 || row.port == 443)
+            ? row.host
+            : "\(row.host):\(row.port)"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("\(scheme)://\(host)", forType: .string)
     }
 
     // MARK: - 单元格
@@ -380,6 +456,11 @@ final class RequestsStore: ObservableObject {
 /// 转换，也没法按列排序。先解析成值类型，表格才能按列比较、按 id 复用行。
 struct RequestRow: Identifiable, Equatable {
     let id: String
+    /// 原始主机名（不含端口），右键菜单按它加规则/开 MitM/复制 URL
+    let host: String
+    let port: UInt16
+    /// 承载这条连接的 relay id；三层隧道路由不到 relay，为空
+    let relayID: String?
     /// 域名（非 443 端口带端口号）
     let target: String
     /// 旗帜 + 对端地址
@@ -434,6 +515,9 @@ struct RequestRow: Identifiable, Equatable {
         let group = r["group"] as? String
 
         self.id = "\(started)|\(host)|\(port)"
+        self.host = host
+        self.port = UInt16(clamping: port)
+        self.relayID = (r["relayID"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         self.target = port == 443 ? host : "\(host):\(port)"
         self.remoteText = Self.remoteText(remote: r["remoteAddress"] as? String,
                                           country: r["country"] as? String)

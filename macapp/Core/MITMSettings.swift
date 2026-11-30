@@ -145,6 +145,21 @@ enum MITMSettings {
         }
     }
 
+    /// 把一台主机加进解密名单并打开 MITM（请求页右键「开启 MitM」用）。
+    static func addHostname(_ host: String) {
+        let trimmed = host.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, !hostnames.contains(trimmed) else {
+            if !trimmed.isEmpty { setEnabled(true) }
+            return
+        }
+        var text = hostnameText
+        if !text.isEmpty, !text.hasSuffix("\n") { text += "\n" }
+        text += trimmed
+        save(enabled: true, hostnameText: text,
+             capture: isCaptureEnabled, rewriteText: rewriteText,
+             upstreamCAPath: upstreamCAPath)
+    }
+
     static func save(enabled: Bool, hostnameText: String, capture: Bool,
                      rewriteText: String, upstreamCAPath: String,
                      scriptRequest: String = "", scriptResponse: String = "",

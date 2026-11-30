@@ -497,6 +497,12 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 抓包会话的运行时启停。单独走消息，不复用 apply: 配置热更新——
         // 后者会重建引擎/网络设置，为了开关抓包不值得。
         if let text = String(data: messageData, encoding: .utf8) {
+            // 打断单条连接：界面右键「打断连接」。id 是 relay id。
+            if text.hasPrefix("close-connection:") {
+                let id = String(text.dropFirst("close-connection:".count))
+                completionHandler?(Self.jsonReply(["closed": closeConnection(id: id)]))
+                return
+            }
             switch text {
             case "capture-start":
                 let name = mitmRuntime?.startCaptureSession() ?? ""

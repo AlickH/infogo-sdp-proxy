@@ -420,6 +420,7 @@ extension StreamProxyEngine {
                     // **连接真正结束时**才补流量并标记完成。之前在这里就
                     // finish，等于每条连接刚建立就算「已完成」、流量永远 0，
                     // 界面上看不出连接是否真在传数据。
+                    RequestLog.shared.setRelayID(reqID, relay.id.uuidString)
                     relay.onFirstPayload = { data in
                         RequestLog.shared.setProtocol(
                             reqID, ProtocolSniffer.sniff(payload: data, isTCP: true, port: port))
@@ -675,6 +676,7 @@ extension StreamProxyEngine {
                                 RequestLog.shared.markFirstByte(reqID, milliseconds: ms)
                                 Diag.log("timing", "\(target):\(port) 首字节=\(ms)ms")
                             }
+                            RequestLog.shared.setRelayID(reqID, relay.id.uuidString)
                             relay.onFirstPayload = { data in
                                 RequestLog.shared.setProtocol(
                                     reqID, ProtocolSniffer.sniff(payload: data, isTCP: true, port: port))

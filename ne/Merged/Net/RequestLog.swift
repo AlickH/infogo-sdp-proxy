@@ -49,6 +49,9 @@ final class RequestLog: @unchecked Sendable {
         /// 连接层协议：TCP / UDP / HTTP / HTTPS / QUIC / STUN / DNS。
         /// 首包特征出现后才能升级，识别不出来时保留传输层结论。
         var proto: String?
+        /// 承载这条连接的 relay id（App 侧"打断连接"用）。三层隧道没有
+        /// 连接对象，路由不到 relay，所以可能为空。
+        var relayID: String?
         let startedAt: Date
         /// 代理拨号完成耗时（毫秒，从连接建立开始算）。
         var connectMs: Int?
@@ -92,7 +95,7 @@ final class RequestLog: @unchecked Sendable {
                           localAddress: localAddress,
                           remoteAddress: remoteAddress, country: country,
                           rule: rule, group: group,
-                          policy: policy, kind: kind, proto: proto,
+                          policy: policy, kind: kind, proto: proto, relayID: nil,
                           startedAt: Date(),
                           connectMs: nil, firstByteMs: nil, proxyMs: nil,
                           bytes: (0, 0), endedAt: nil, error: nil)
@@ -152,7 +155,7 @@ final class RequestLog: @unchecked Sendable {
                            localAddress: localAddress,
                            remoteAddress: remoteAddress, country: country,
                            rule: rule, group: group,
-                           policy: policy, kind: kind, proto: proto,
+                           policy: policy, kind: kind, proto: proto, relayID: nil,
                            startedAt: now, connectMs: nil, firstByteMs: nil, proxyMs: nil,
                            bytes: (0, 0), endedAt: now, error: nil))
     }
@@ -189,6 +192,13 @@ final class RequestLog: @unchecked Sendable {
     }
 
     /// 首包特征出现后升级协议名（TCP → HTTPS / HTTP，UDP → QUIC / STUN / DNS）。
+    /// 记录承载连接的 relay id，供界面"打断连接"。
+    func setRelayID(_ id: UUID, _ relayID: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard let i = indexByID[id] else { return }
+        ring[i]?.relayID = relayID
+    }
+
     func setProtocol(_ id: UUID, _ proto: String?) {
         guard let proto else { return }
         lock.lock(); defer { lock.unlock() }
@@ -283,6 +293,7 @@ final class RequestLog: @unchecked Sendable {
             "port": Int(e.port),
             "kind": e.kind,
             "proto": e.proto ?? "",
+            "relayID": e.relayID ?? "",
             "startedAt": e.startedAt.timeIntervalSince1970,
             "bytesIn": e.bytes.in,
             "bytesOut": e.bytes.out,
