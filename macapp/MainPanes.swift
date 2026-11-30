@@ -897,13 +897,9 @@ private struct NetworkActivityContent: View {
 // MARK: - 2. 最近请求 (Recent Requests)
 
 private struct OverviewRecentRequestsCard: View {
-    private let traffic = OverviewTrafficStore.shared
     var onNavigate: ((MainSection) -> Void)?
 
     var body: some View {
-        let activeCount = traffic.activeTCP + traffic.activeUDP
-        let memFmt = OverviewFormat.splitBytes(traffic.memoryBytes)
-
         OverviewGlassCard(
             title: "最近请求",
             systemImage: "text.badge.checkmark",
@@ -921,6 +917,19 @@ private struct OverviewRecentRequestsCard: View {
                 }
             }
         } content: {
+            RecentRequestsContent()
+        }
+    }
+}
+
+/// 卡片内容叶：连接数与内存每秒变化，只让这一层重算。
+private struct RecentRequestsContent: View {
+    private let traffic = OverviewTrafficStore.shared
+
+    var body: some View {
+        let activeCount = traffic.activeTCP + traffic.activeUDP
+        let memFmt = OverviewFormat.splitBytes(traffic.memoryBytes)
+
             VStack(spacing: 12) {
                 VStack(spacing: 0) {
                     OverviewSparklineChart(
@@ -960,7 +969,6 @@ private struct OverviewRecentRequestsCard: View {
                 }
                 .padding(.horizontal, 14)
             }
-        }
     }
 }
 
