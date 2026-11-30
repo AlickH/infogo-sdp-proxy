@@ -15,6 +15,7 @@ struct RequestsPane: View {
     /// 最近请求是运行时数据：由 RequestsStore 直接问 NE，
     /// 不再经过 `state.json`。
     @ObservedObject private var store = RequestsStore.shared
+    @ObservedObject private var attribution = AppAttributionStore.shared
 
     /// 搜索词与搜索框展开状态。系统 .searchable 在工具栏上只显示一个
     /// 搜索图标，点击后由系统接管展开与聚焦。
@@ -50,26 +51,7 @@ struct RequestsPane: View {
                 // 只为可见行建视图，列头和排序也是系统给的——与活动监视器同一种形态。
                 Table(rows, selection: $selection, sortOrder: $sortOrder,
                       columnCustomization: $columnCustomization) {
-                    TableColumn("目标", value: \.target) { targetCell($0) }
-                        .width(min: 160, ideal: 240).customizationID(RequestsColumn.target.rawValue)
-                    TableColumn("对端", value: \.remoteText) { remoteCell($0) }
-                        .width(min: 100, ideal: 150).customizationID(RequestsColumn.remote.rawValue)
-                    TableColumn("协议", value: \.protoText) { protoCell($0) }
-                        .width(min: 48, ideal: 64).customizationID(RequestsColumn.proto.rawValue)
-                    TableColumn("策略", value: \.policyText) { policyCell($0) }
-                        .width(min: 80, ideal: 140).customizationID(RequestsColumn.policy.rawValue)
-                    TableColumn("下载速率", value: \.downloadRate) { downloadRateCell($0) }
-                        .width(min: 62, ideal: 84).customizationID(RequestsColumn.downloadRate.rawValue)
-                    TableColumn("上传速率", value: \.uploadRate) { uploadRateCell($0) }
-                        .width(min: 62, ideal: 84).customizationID(RequestsColumn.uploadRate.rawValue)
-                    TableColumn("已下载", value: \.bytesIn) { bytesInCell($0) }
-                        .width(min: 60, ideal: 80).customizationID(RequestsColumn.bytesIn.rawValue)
-                    TableColumn("已上传", value: \.bytesOut) { bytesOutCell($0) }
-                        .width(min: 60, ideal: 80).customizationID(RequestsColumn.bytesOut.rawValue)
-                    TableColumn("状态", value: \.state) { statusCell($0) }
-                        .width(min: 62, ideal: 78).customizationID(RequestsColumn.state.rawValue)
-                    TableColumn("耗时", value: \.duration) { durationCell($0) }
-                        .width(min: 52, ideal: 70).customizationID(RequestsColumn.duration.rawValue)
+                    requestColumns
                 }
                 .contextMenu(forSelectionType: RequestRow.ID.self) { ids in
                     if let id = ids.first,
@@ -100,16 +82,72 @@ struct RequestsPane: View {
         }
         .onAppear {
             store.addObserver()
+            attribution.addObserver()
+            applyAppColumnVisibility()
         }
         .onDisappear {
             store.removeObserver()
+            attribution.removeObserver()
             search = ""
             searchOpen = false
+        }
+        // 只有 helper 写出映射表时才显示「应用程序」列。
+        .onChange(of: attribution.isAvailable) { _, _ in
+            applyAppColumnVisibility()
         }
         // 收起搜索就清空关键字，否则框收起了过滤还在悄悄生效。
         .onChange(of: searchOpen) { _, open in
             if !open { search = "" }
         }
+    }
+
+    /// 「应用程序」列的显隐：没有 mapping.json 时整列不出现。
+    private func applyAppColumnVisibility() {
+        columnCustomization[visibility: "app"] = attribution.isAvailable ? .visible : .hidden
+    }
+
+    /// 列定义拆成几个小组：`TableColumnBuilder` 一次最多 10 列，
+    /// 拆开后嵌套的每一组都算一个元素。
+    @TableColumnBuilder<RequestRow, KeyPathComparator<RequestRow>>
+    private var requestColumns: some TableColumnContent<RequestRow, KeyPathComparator<RequestRow>> {
+        TableColumn("目标", value: \.target) { targetCell($0) }
+            .width(min: 160, ideal: 240).customizationID(RequestsColumn.target.rawValue)
+        TableColumn("应用程序") { appCell($0) }
+            .width(min: 90, ideal: 120)
+            .customizationID("app")
+        TableColumn("对端", value: \.remoteText) { remoteCell($0) }
+            .width(min: 100, ideal: 150).customizationID(RequestsColumn.remote.rawValue)
+        TableColumn("协议", value: \.protoText) { protoCell($0) }
+            .width(min: 48, ideal: 64).customizationID(RequestsColumn.proto.rawValue)
+        TableColumn("策略", value: \.policyText) { policyCell($0) }
+            .width(min: 80, ideal: 140).customizationID(RequestsColumn.policy.rawValue)
+        rateColumns
+        byteColumns
+        metaColumns
+    }
+
+    @TableColumnBuilder<RequestRow, KeyPathComparator<RequestRow>>
+    private var rateColumns: some TableColumnContent<RequestRow, KeyPathComparator<RequestRow>> {
+        TableColumn("下载速率", value: \.downloadRate) { downloadRateCell($0) }
+            .width(min: 62, ideal: 84).customizationID(RequestsColumn.downloadRate.rawValue)
+        TableColumn("上传速率", value: \.uploadRate) { uploadRateCell($0) }
+            .width(min: 62, ideal: 84).customizationID(RequestsColumn.uploadRate.rawValue)
+    }
+
+    @TableColumnBuilder<RequestRow, KeyPathComparator<RequestRow>>
+    private var byteColumns: some TableColumnContent<RequestRow, KeyPathComparator<RequestRow>> {
+        TableColumn("已下载", value: \.bytesIn) { bytesInCell($0) }
+            .width(min: 60, ideal: 80).customizationID(RequestsColumn.bytesIn.rawValue)
+        TableColumn("已上传", value: \.bytesOut) { bytesOutCell($0) }
+            .width(min: 60, ideal: 80).customizationID(RequestsColumn.bytesOut.rawValue)
+    }
+
+    @TableColumnBuilder<RequestRow, KeyPathComparator<RequestRow>>
+    private var metaColumns: some TableColumnContent<RequestRow, KeyPathComparator<RequestRow>> {
+        TableColumn("状态", value: \.state) { statusCell($0) }
+            .width(min: 62, ideal: 78).customizationID(RequestsColumn.state.rawValue)
+        TableColumn("耗时", value: \.duration) { durationCell($0) }
+            .width(min: 52, ideal: 70).customizationID(RequestsColumn.duration.rawValue)
     }
 
     // MARK: - 行右键菜单
@@ -189,6 +227,23 @@ struct RequestsPane: View {
     }
 
     // MARK: - 单元格
+
+    @ViewBuilder
+    private func appCell(_ row: RequestRow) -> some View {
+        if let port = row.localPort, let app = attribution.ports[port] {
+            HStack(spacing: 6) {
+                AppIconView(path: app.path)
+                Text(app.name ?? app.bundleID ?? "未知应用")
+                    .font(.system(size: 11))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        } else {
+            Text("—")
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+        }
+    }
 
     private func targetCell(_ row: RequestRow) -> some View {
         HStack(spacing: 6) {
@@ -398,6 +453,78 @@ enum RequestsColumn: String, CaseIterable {
     case target, remote, proto, policy, downloadRate, uploadRate, bytesIn, bytesOut, state, duration
 }
 
+// MARK: - 连接归属
+
+/// 一条连接归属到的 App。
+struct AppAttribution: Decodable, Equatable {
+    let pid: Int?
+    let bundleID: String?
+    let name: String?
+    let path: String?
+}
+
+/// Helper 写出的「本地端口 → App」映射。
+///
+/// Flame 是沙箱进程，自己查不到别的进程；helper（非沙箱，独立分发）扫完
+/// 写进 App Group 容器的 `mapping.json`，这里只读文件。文件不存在时不显示
+/// 「应用程序」列——功能对没有 helper 的机器完全透明。
+@MainActor
+final class AppAttributionStore: ObservableObject {
+    static let shared = AppAttributionStore()
+
+    @Published private(set) var ports: [UInt16: AppAttribution] = [:]
+
+    private var timer: Timer?
+    private var observerCount = 0
+    private var lastFingerprint: Data?
+
+    private var fileURL: URL? {
+        FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: "KLU8GF65GP.com.alick.flame")?
+            .appendingPathComponent("mapping.json")
+    }
+
+    var isAvailable: Bool { !ports.isEmpty }
+
+    func addObserver() {
+        observerCount += 1
+        guard timer == nil else { return }
+        reload()
+        let timer = Timer(timeInterval: 1, repeats: true) { _ in
+            Task { @MainActor in AppAttributionStore.shared.reload() }
+        }
+        RunLoop.main.add(timer, forMode: .default)
+        self.timer = timer
+    }
+
+    func removeObserver() {
+        observerCount = max(0, observerCount - 1)
+        guard observerCount == 0 else { return }
+        timer?.invalidate()
+        timer = nil
+    }
+
+    func reload() {
+        guard let url = fileURL, let data = try? Data(contentsOf: url) else {
+            if !ports.isEmpty { ports = [:] }
+            lastFingerprint = nil
+            return
+        }
+        guard data != lastFingerprint else { return }
+        lastFingerprint = data
+        guard let decoded = try? JSONDecoder().decode(Mapping.self, from: data) else { return }
+        var next: [UInt16: AppAttribution] = [:]
+        for (key, app) in decoded.ports {
+            if let port = UInt16(key) { next[port] = app }
+        }
+        if next != ports { ports = next }
+    }
+
+    private struct Mapping: Decodable {
+        let ports: [String: AppAttribution]
+    }
+}
+
 // MARK: - 网站图标
 
 /// 目标的 favicon 缓存。
@@ -577,6 +704,41 @@ private struct HostIcon: View {
     private var rimBottom: Double { usesDarkStyle ? 0.02 : 0.04 }
     private var glyph: Color {
         usesDarkStyle ? .white.opacity(0.62) : .white.opacity(0.95)
+    }
+}
+
+/// 应用图标：按可执行路径取系统图标，缓存一份。
+@MainActor
+private enum AppIconCache {
+    static var icons: [String: NSImage] = [:]
+
+    static func icon(for path: String) -> NSImage? {
+        if let cached = icons[path] { return cached }
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        if icons.count >= 200 { icons.removeAll() }
+        let icon = NSWorkspace.shared.icon(forFile: path)
+        icons[path] = icon
+        return icon
+    }
+}
+
+private struct AppIconView: View {
+    let path: String?
+
+    var body: some View {
+        Group {
+            if let path, let icon = AppIconCache.icon(for: path) {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 14, height: 14)
+            } else {
+                Image(systemName: "app.dashed")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 14, height: 14)
+            }
+        }
     }
 }
 
@@ -790,6 +952,8 @@ struct RequestRow: Identifiable, Equatable {
     let error: String?
     /// 源地址（本地 IP:端口），连接流向卡片按来源分组
     let localAddress: String?
+    /// 本地端口：用来和 helper 的映射表 join（`localAddress` 的端口部分）。
+    let localPort: UInt16?
     /// 命中的规则原文
     let rule: String?
     /// 规则指向的策略组
@@ -859,6 +1023,7 @@ struct RequestRow: Identifiable, Equatable {
         self.startedAt = started
         self.error = errorText
         self.localAddress = r["localAddress"] as? String
+        self.localPort = Self.port(from: r["localAddress"] as? String)
         let rule = r["rule"] as? String
         self.rule = (rule?.isEmpty ?? true) ? nil : rule
         self.group = group
@@ -876,6 +1041,12 @@ struct RequestRow: Identifiable, Equatable {
         }
         guard let scheme else { return nil }
         return URL(string: "\(scheme)://\(host)")
+    }
+
+    /// `10.0.0.3:54321` / `[fd00::1]:54321` → 54321。
+    static func port(from address: String?) -> UInt16? {
+        guard let address, let colon = address.lastIndex(of: ":") else { return nil }
+        return UInt16(address[address.index(after: colon)...])
     }
 
     private static func remoteText(remote: String?, country: String?) -> String {
