@@ -709,7 +709,16 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         selfIPs = st.selfIPs
         tailnet = st.tailnet
         loginURL = st.authURL
-        peers = st.peers
+        // NE 的状态 JSON 里 peers 来自 Go map 遍历，顺序每次轮询都不同；
+        // 不排序的话列表每 2 秒重排一次。在线节点优先，其余按名字/IP。
+        peers = st.peers.sorted { lhs, rhs in
+            if lhs.online != rhs.online { return lhs.online }
+            let a = lhs.name.isEmpty ? lhs.ip : lhs.name
+            let b = rhs.name.isEmpty ? rhs.ip : rhs.name
+            let order = a.localizedCaseInsensitiveCompare(b)
+            if order != .orderedSame { return order == .orderedAscending }
+            return lhs.ip < rhs.ip
+        }
 
         let online = st.peers.filter { $0.online }.count
         let direct = st.peers.filter { $0.direct }.count

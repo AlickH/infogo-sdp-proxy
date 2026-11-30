@@ -73,21 +73,23 @@ struct ProxyEditSheet: View {
             Section {
                 TextField("名称", text: $name, prompt: Text("必填"))
                     .font(.system(size: 12))
+
+                if type.lowercased() == "wireguard", !readOnly {
+                    actionRow {
+                        Button {
+                            showWGImport = true
+                        } label: {
+                            Label("从 .conf 粘贴导入", systemImage: "doc.on.clipboard")
+                        }
+                        .help("支持 wg-quick 的 [Interface] / [Peer] 两段；导入会覆盖下方 WireGuard 字段。")
+                    }
+                }
+
+                if isTailscale, let app = AppModel.shared {
+                    TailscaleAuthRow(app: app, ts: app.ts, buildConfig: buildTailscaleConfig)
+                }
             } header: {
                 Text("名称")
-            }
-
-            if type.lowercased() == "wireguard", !readOnly {
-                Section {
-                    Button {
-                        showWGImport = true
-                    } label: {
-                        Label("从 .conf 粘贴导入", systemImage: "doc.on.clipboard")
-                    }
-                } footer: {
-                    Text("支持 wg-quick 的 [Interface] / [Peer] 两段；导入会覆盖下方 WireGuard 字段。")
-                        .font(.system(size: 10))
-                }
             }
 
             ForEach(sections) { section in
@@ -100,10 +102,6 @@ struct ProxyEditSheet: View {
                 }
             }
 
-            if type.lowercased() == "tailscale", let app = AppModel.shared {
-                TailscaleAuthSection(app: app, ts: app.ts, buildConfig: buildTailscaleConfig)
-            }
-
             if !error.isEmpty {
                 Section {
                     Text(error).foregroundStyle(.red).font(.system(size: 11))
@@ -114,22 +112,34 @@ struct ProxyEditSheet: View {
     }
 
     private var formBody: some View {
-        // 统一用系统 sheetChrome：面板高度、底栏、边距都由系统决定，
-        // 与其它面板（WireGuard 等）完全一致。Tailscale 的登录入口放在
-        // 表单的「登录授权」段里——sheet 的 `.primaryAction` 在 macOS 上
-        // 没有渲染位置，第三个按钮放不进底栏。
-        formFields
-            .sheetChrome(confirmTitle: readOnly ? "完成" : "保存",
-                         onCancel: { dismiss() },
-                         onConfirm: { if !readOnly { save() } })
-            .frame(width: 480, height: 460)
-            .sheet(isPresented: $showWGImport) {
-                WireGuardImportSheet(
-                    onImport: importWireGuard,
-                    onCancel: { showWGImport = false }
-                )
+        // 统一用系统 sheetChrome：面板高度、底栏、边距都由系统决定。
+        // Tailscale 的节点列表是运行时状态，放在表单外面，不跟配置字段一起
+        // 套一层卡片。
+        VStack(spacing: 0) {
+            formFields
+            if isTailscale, let app = AppModel.shared {
+                TailnetPeerList(ts: app.ts)
             }
-            .onAppear(perform: load)
+        }
+        .sheetChrome(confirmTitle: readOnly ? "完成" : "保存",
+                     onCancel: { dismiss() },
+                     onConfirm: { if !readOnly { save() } })
+        .frame(width: 480, height: isTailscale ? 560 : 460)
+        .sheet(isPresented: $showWGImport) {
+            WireGuardImportSheet(
+                onImport: importWireGuard,
+                onCancel: { showWGImport = false }
+            )
+        }
+        .onAppear(perform: load)
+    }
+
+    /// 名称下方的操作按钮：靠右对齐，不单独占一段。
+    private func actionRow<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 8) {
+            Spacer(minLength: 0)
+            content()
+        }
     }
 
     /// 把 wg-quick 文本解析进表单；返回非 nil 表示有错误要显示在导入面板里。
@@ -224,8 +234,10 @@ struct ProxyEditSheet: View {
     }
 
     private func load() {
+        // 用 mergedProxies：本地节点只存在 UserDefaults 的 localProxies 里，
+        // 保存后不会立刻回写 profile.proxies；查 profile 会读到空表单。
         if let existingName,
-           let p = store.profile.proxies.first(where: { $0.name == existingName }) {
+           let p = store.mergedProxies.first(where: { $0.name == existingName }) {
             name = p.name
             fields = p.fields
         } else {
@@ -298,55 +310,146 @@ struct ProxyEditSheet: View {
     }
 }
 
-/// Tailscale 节点编辑页里的「登录授权」段：显式观察 TSManager，
-/// 及时刷新授权链接状态、进度文案与错误信息。
-private struct TailscaleAuthSection: View {
+/// 名称下方的 Tailscale 登录/退出按钮，靠右显示登录状态与错误。
+private struct TailscaleAuthRow: View {
     let app: AppModel
     @ObservedObject var ts: TSManager
     let buildConfig: () -> TSConfig
 
     var body: some View {
-        Section {
-            if ts.loggedIn {
-                Button("退出 Tailscale 登录", role: .destructive) {
-                    app.logoutTS()
-                }
-            } else {
-                Button {
-                    if ts.loginURL.isEmpty {
-                        app.loginTS(config: buildConfig())
-                    } else {
-                        app.openTSLogin()
+        VStack(alignment: .trailing, spacing: 4) {
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                if ts.loggedIn {
+                    Button("退出 Tailscale 登录", role: .destructive) {
+                        app.logoutTS()
                     }
-                } label: {
-                    Label(ts.loginURL.isEmpty
-                          ? "登录 Tailscale（生成授权链接）"
-                          : "打开 Tailscale 登录链接",
-                          systemImage: "person.badge.key")
+                } else {
+                    Button {
+                        if ts.loginURL.isEmpty {
+                            app.loginTS(config: buildConfig())
+                        } else {
+                            app.openTSLogin()
+                        }
+                    } label: {
+                        Label(ts.loginURL.isEmpty
+                              ? "登录 Tailscale（生成授权链接）"
+                              : "打开 Tailscale 登录链接",
+                              systemImage: "person.badge.key")
+                    }
                 }
             }
             if !ts.error.isEmpty {
                 Text(ts.error)
-                    .font(.system(size: 11))
+                    .font(.system(size: 10))
                     .foregroundStyle(.red)
-            } else if !ts.loggedIn && !ts.statusText.isEmpty && ts.statusText != "未启用" && ts.statusText != "已关闭" {
+                    .multilineTextAlignment(.trailing)
+            } else if !ts.loggedIn && !ts.statusText.isEmpty
+                        && ts.statusText != "未启用" && ts.statusText != "已关闭" {
                 Text(ts.statusText)
-                    .font(.system(size: 11))
+                    .font(.system(size: 10))
                     .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+            } else if !ts.loggedIn {
+                Text("与上方 Auth Key 二选一；授权链接由 Tailscale 控制面下发。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
             }
-        } header: {
-            Text("登录授权")
-        } footer: {
-            Text(ts.loggedIn
-                 ? "本机已保存 Tailscale 身份，退出后才能重新授权。"
-                 : "与上面手填 Auth Key 二选一；授权链接由 Tailscale 控制面下发。")
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        // 打开面板就开始拉状态：已登录用户的 peers 只存在于 NE 的运行时快照里。
+        .onAppear {
+            ts.startPolling()
+            ts.refresh()
         }
     }
 }
 
+/// 已登录后的 Tailnet 节点列表。
+///
+/// 不放进 Form 的 Section：它是运行时状态，不该再套一层配置卡片的包裹。
+private struct TailnetPeerList: View {
+    @ObservedObject var ts: TSManager
 
+    var body: some View {
+        if ts.loggedIn {
+            VStack(spacing: 0) {
+                Divider()
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("Tailnet 节点 \(ts.peers.count)")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 8)
+                        if !ts.tailnet.isEmpty {
+                            Text(ts.tailnet)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    if ts.peers.isEmpty {
+                        Text("隧道连接后会在这里列出 Tailnet 节点")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ScrollView {
+                            VStack(spacing: 0) {
+                                ForEach(ts.peers) { p in
+                                    peerRow(p)
+                                    if p.id != ts.peers.last?.id { Divider() }
+                                }
+                            }
+                        }
+                        .frame(height: min(CGFloat(ts.peers.count) * 30, 210))
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            }
+        }
+    }
+
+    /// 节点行：在线状态、名称、系统、IP 与直连/中继。
+    private func peerRow(_ p: TSPeer) -> some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(p.online ? Color.green : Color.secondary.opacity(0.35))
+                .frame(width: 6, height: 6)
+            Text(p.name.isEmpty ? p.ip : p.name)
+                .font(.system(size: 11))
+                .lineLimit(1)
+            if !p.os.isEmpty {
+                Text(p.os)
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4).padding(.vertical, 1)
+                    .background(Color.secondary.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+            }
+            Spacer(minLength: 8)
+            Text(p.ip)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .textSelection(.enabled)
+            // 一键复制节点 IP：手抄 100.x 地址很容易错
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(p.ip, forType: .string)
+            } label: {
+                Image(systemName: "doc.on.doc").font(.system(size: 9))
+            }
+            .buttonStyle(.borderless)
+            .help("复制 IP：\(p.ip)")
+            .disabled(p.ip.isEmpty)
+            Text(p.direct ? "直连" : (p.online ? "中继" : "离线"))
+                .font(.system(size: 10))
+                .foregroundStyle(p.direct ? .green : .secondary)
+        }
+        .frame(height: 30)
+    }
+}
 
 /// SDP 的「添加」不是填表，而是走 SDP 登录（扫码）流程。
 /// 登录成功后把 gateway/serverName/token 写成 profile 里的本地 sdp 节点。
