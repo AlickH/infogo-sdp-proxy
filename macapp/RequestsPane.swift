@@ -114,71 +114,78 @@ struct RequestsPane: View {
 
     // MARK: - 行右键菜单
 
-    /// 一条请求记录的右键菜单：打断连接 / 加规则 / 开 MitM / 复制 URL。
-    @ViewBuilder
+    /// 菜单按"当前这条记录具备什么"拼接：每个动作自己声明可用条件，
+    /// 不可用的直接不出现（而不是显示成灰项）。
+    ///
+    /// 这样连接级动作（打断、加规则、开 MitM、复制 URL）和以后请求级动作
+    /// （cURL、重放、HAR）能共用同一套机制：只要上下文里多一个事务对象，
+    /// 需要事务的动作就自动出现，不需要的照旧。
     private func rowMenu(_ row: RequestRow) -> some View {
-        Button(role: .destructive) {
-            guard let relayID = row.relayID else { return }
-            MergedTunnel.closeConnection(relayID: relayID) { _ in store.refresh() }
-        } label: {
-            Label("打断连接", systemImage: "nosign")
-        }
-        .disabled(row.state != .active || row.relayID == nil)
+        let context = RequestActionContext(
+            host: row.host,
+            port: row.port,
+            url: row.url,
+            exit: row.exit,
+            relayID: row.relayID,
+            state: row.state,
+            method: nil
+        )
+        return menu(for: context)
+    }
 
-        Button {
-            addRule(for: row)
-        } label: {
-            Label("增加代理规则", systemImage: "plus.square")
-        }
-
-        Button {
-            enableMITM(for: row)
-        } label: {
-            Label("开启 MitM：\(row.host)", systemImage: "lock.open")
-        }
-
-        Divider()
-
-        Button {
-            copyURL(for: row)
-        } label: {
-            Label("复制 URL", systemImage: "doc.on.doc")
+    @ViewBuilder
+    private func menu(for context: RequestActionContext) -> some View {
+        let actions = RequestAction.allCases.filter { $0.isAvailable(context) }
+        ForEach(Array(actions.enumerated()), id: \.element) { index, action in
+            if index > 0, actions[index - 1].group != action.group {
+                Divider()
+            }
+            Button(role: action.role) {
+                action.perform(context, environment)
+            } label: {
+                Label(action.title(context), systemImage: action.systemImage)
+            }
         }
     }
 
-    /// 把这条记录的目标加成一条本地规则，放在本地规则最前面（优先级最高）。
+    /// 动作需要的副作用统一从这里拿，动作本身只读上下文。
+    private var environment: RequestActionEnvironment {
+        RequestActionEnvironment(
+            refresh: { store.refresh() },
+            close: { relayID in
+                MergedTunnel.closeConnection(relayID: relayID) { _ in store.refresh() }
+            },
+            addRule: { host, exit in
+                Self.addRule(host: host, exit: exit)
+            },
+            enableMITM: { host in
+                MITMSettings.addHostname(host)
+                MergedTunnel.shared.syncSharedConfig()
+            },
+            copyText: { text in
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            },
+            openInSafari: { url in
+                NSWorkspace.shared.open(url)
+            }
+        )
+    }
+
+    /// 把某个目标加成一条本地规则，放在本地规则最前面（优先级最高）。
     ///
-    /// 出口沿用这条连接当时用的出口：加规则的目的通常是"以后也走这条"，
-    /// 换成别的反而要和用户再确认一次。
-    private func addRule(for row: RequestRow) {
-        let policy = row.exit.isEmpty ? "DIRECT" : row.exit
-        let line: String
-        if PublicDNS.isIPv4(row.host) {
-            line = "IP-CIDR,\(row.host)/32,\(policy)"
-        } else {
-            line = "DOMAIN-SUFFIX,\(row.host),\(policy)"
-        }
+    /// 出口沿用这条连接当时用的出口：加规则的目的通常是"以后也走这条"。
+    private static func addRule(host: String, exit: String) {
+        let policy = exit.isEmpty ? "DIRECT" : exit
+        let line = PublicDNS.isIPv4(host)
+            ? "IP-CIDR,\(host)/32,\(policy)"
+            : "DOMAIN-SUFFIX,\(host),\(policy)"
         let profile = ProfileStore.shared
         var rules = profile.localRules
         guard !rules.contains(line) else { return }
         rules.insert(line, at: 0)
         profile.setLocalRules(rules)
         MergedVPN.shared.applyConfigLive()
-    }
-
-    /// 把该主机加进解密名单并打开 MITM。NE 通过共享配置热应用，不需要重连。
-    private func enableMITM(for row: RequestRow) {
-        MITMSettings.addHostname(row.host)
-        MergedTunnel.shared.syncSharedConfig()
-    }
-
-    private func copyURL(for row: RequestRow) {
-        let scheme = row.port == 80 ? "http" : "https"
-        let host = (row.port == 80 || row.port == 443)
-            ? row.host
-            : "\(row.host):\(row.port)"
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString("\(scheme)://\(host)", forType: .string)
     }
 
     // MARK: - 单元格
@@ -391,6 +398,113 @@ enum RequestsColumn: String, CaseIterable {
     case target, remote, proto, policy, downloadRate, uploadRate, bytesIn, bytesOut, state, duration
 }
 
+// MARK: - 行动作
+
+/// 一条记录当前具备的上下文。请求级动作需要的字段（method、headers…）
+/// 在连接级为 nil，动作据此决定是否出现。
+struct RequestActionContext {
+    let host: String
+    let port: UInt16
+    let url: URL?
+    let exit: String
+    let relayID: String?
+    let state: RequestRow.State
+    /// 只有 HTTP 事务才有方法名；连接级记录没有。
+    let method: String?
+
+    /// 可复制的地址：网页端口给 URL，其它端口给 host:port。
+    var copyText: String {
+        url?.absoluteString ?? "\(host):\(port)"
+    }
+}
+
+/// 动作可以用到的副作用（刷新、断开、加规则…）。动作本身不碰 UI 和存储。
+struct RequestActionEnvironment {
+    let refresh: () -> Void
+    let close: (String) -> Void
+    let addRule: (_ host: String, _ exit: String) -> Void
+    let enableMITM: (String) -> Void
+    let copyText: (String) -> Void
+    let openInSafari: (URL) -> Void
+}
+
+/// 记录上可执行的动作。
+///
+/// 每个 case 声明：能不能用（`isAvailable`）、属于哪一组（分组之间画分隔线）、
+/// 菜单文字与图标、点了做什么。菜单只负责把可用的动作按组拼起来。
+enum RequestAction: CaseIterable {
+    case closeConnection
+    case addRule
+    case enableMITM
+    case copyURL
+    case openInSafari
+
+    enum Group { case connection, rule, web }
+
+    var group: Group {
+        switch self {
+        case .closeConnection: return .connection
+        case .addRule, .enableMITM: return .rule
+        case .copyURL, .openInSafari: return .web
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .closeConnection: return "nosign"
+        case .addRule: return "plus.square"
+        case .enableMITM: return "lock.open"
+        case .copyURL: return "doc.on.doc"
+        case .openInSafari: return "safari"
+        }
+    }
+
+    var role: ButtonRole? {
+        self == .closeConnection ? .destructive : nil
+    }
+
+    func title(_ context: RequestActionContext) -> String {
+        switch self {
+        case .closeConnection: return "打断连接"
+        case .addRule: return "增加代理规则"
+        case .enableMITM: return "开启 MitM：\(context.host)"
+        case .copyURL: return "复制 URL"
+        case .openInSafari: return "在 Safari 中打开"
+        }
+    }
+
+    func isAvailable(_ context: RequestActionContext) -> Bool {
+        switch self {
+        case .closeConnection:
+            // 三层隧道没有 relay，断不了。
+            return context.state == .active && context.relayID != nil
+        case .addRule:
+            return !context.host.isEmpty
+        case .enableMITM:
+            return !context.host.isEmpty && !PublicDNS.isIPv4(context.host)
+        case .copyURL:
+            return !context.host.isEmpty
+        case .openInSafari:
+            return context.url != nil
+        }
+    }
+
+    func perform(_ context: RequestActionContext, _ env: RequestActionEnvironment) {
+        switch self {
+        case .closeConnection:
+            if let relayID = context.relayID { env.close(relayID) }
+        case .addRule:
+            env.addRule(context.host, context.exit)
+        case .enableMITM:
+            env.enableMITM(context.host)
+        case .copyURL:
+            env.copyText(context.copyText)
+        case .openInSafari:
+            if let url = context.url { env.openInSafari(url) }
+        }
+    }
+}
+
 /// 最近请求的单一数据源：按需轮询 NE 内存里的请求记录。
 ///
 /// 请求记录是运行时数据——进程重启即消失，不该写进 `state.json` 当持久化
@@ -567,6 +681,19 @@ struct RequestRow: Identifiable, Equatable {
         self.rule = (rule?.isEmpty ?? true) ? nil : rule
         self.group = group
         self.exit = (policy?.isEmpty == false ? policy! : kind)
+    }
+
+    /// 连接对应的 URL：有 scheme 语义的端口才拼（80 → http，443 → https），
+    /// 其它端口按 `host:port` 处理，不假装成网页地址。
+    var url: URL? {
+        let scheme: String?
+        switch port {
+        case 80: scheme = "http"
+        case 443: scheme = "https"
+        default: scheme = nil
+        }
+        guard let scheme else { return nil }
+        return URL(string: "\(scheme)://\(host)")
     }
 
     private static func remoteText(remote: String?, country: String?) -> String {
