@@ -579,13 +579,17 @@ final class StreamProxyEngine: TunnelEngine {
         return true
     }
 
-    /// 本地地址文本（ip:port），查不到时返回 nil。
+    /// 客户端侧地址文本（ip:port），查不到时返回 nil。
+    ///
+    /// 取 `getpeername` 而不是 `getsockname`：本地代理收到的连接，本地端是
+    /// 监听端口（属于扩展自己），对端才是发起连接的那个 App 的临时端口。
+    /// 请求记录要靠这个端口去映射发起进程。
     static func localAddressText(_ fd: Int32) -> String? {
         var addr = sockaddr_in()
         var len = socklen_t(MemoryLayout<sockaddr_in>.size)
         let ok = withUnsafeMutablePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                getsockname(fd, $0, &len)
+                getpeername(fd, $0, &len)
             }
         }
         guard ok == 0 else { return nil }
