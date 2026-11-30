@@ -774,7 +774,7 @@ final class OverviewTrafficStore {
             activeTCP: tcp,
             activeUDP: udp,
             memoryBytes: mem,
-            requestCount: store.requests.count,
+            requestCount: RequestsStore.shared.rows.count,
             timestamp: ts
         )
     }
@@ -1438,17 +1438,16 @@ private enum OverviewCardHelpers {
         }
     }
 
-    static func buildTopologyFlows(from requests: [[String: Any]]) -> [OverviewRouteFlow] {
+    static func buildTopologyFlows(from requests: [RequestRow]) -> [OverviewRouteFlow] {
         var counts: [String: (source: String, rule: String, chain: String, exit: String, count: Int)] = [:]
         for r in requests {
-            let localRaw = (r["localAddress"] as? String) ?? "127.0.0.1"
+            let localRaw = r.localAddress ?? "127.0.0.1"
             let source = localRaw.split(separator: ":").first.map(String.init) ?? localRaw
-            let ruleRaw = (r["rule"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "MATCH"
+            let ruleRaw = r.rule ?? "MATCH"
             let ruleParts = ruleRaw.split(separator: ",", maxSplits: 2)
             let ruleLabel = ruleParts.count >= 2 ? "\(ruleParts[0]): \(ruleParts[1])" : ruleRaw
-            let chain = (r["group"] as? String) ?? ""
-            let exit = (r["policy"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                ?? (r["kind"] as? String ?? "DIRECT")
+            let chain = r.group ?? ""
+            let exit = r.exit
             let key = "\(source)|\(ruleLabel)|\(chain)|\(exit)"
             var cur = counts[key] ?? (source, ruleLabel, chain, exit, 0)
             cur.count += 1
@@ -2293,9 +2292,13 @@ private struct OverviewRouteFlowsCard: View {
             }
         }
         .onAppear {
+            RequestsStore.shared.addObserver()
             refreshFlowsIfChanged(force: true)
         }
-        .onReceive(NEStateStore.shared.$revision) { _ in
+        .onDisappear {
+            RequestsStore.shared.removeObserver()
+        }
+        .onReceive(RequestsStore.shared.$revision) { _ in
             guard !flowsPaused else { return }
             refreshFlowsIfChanged(force: false)
         }
@@ -2310,7 +2313,7 @@ private struct OverviewRouteFlowsCard: View {
             return
         }
         lastFlowsUpdatedAt = now
-        let next = OverviewCardHelpers.buildTopologyFlows(from: NEStateStore.shared.requests)
+        let next = OverviewCardHelpers.buildTopologyFlows(from: RequestsStore.shared.rows)
         if next != cachedTopologyFlows {
             cachedTopologyFlows = next
         }

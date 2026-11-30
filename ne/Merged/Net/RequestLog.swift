@@ -59,6 +59,8 @@ final class RequestLog: @unchecked Sendable {
     private let lock = NSLock()
     /// 定长环形缓冲 + `UUID → 槽位下标` 索引：
     /// 消除满载后每次 `begin` 的 O(N) 数组前移，以及 `updateTraffic`/`finish` 的 O(N) 线性扫描。
+    /// 上一次 `liveSnapshot()` 时每条连接的字节数，用来算瞬时速率。
+    private var lastSample: [UUID: (at: Date, bytesIn: UInt64, bytesOut: UInt64)] = [:]
     private var ring: [Entry?] = Array(repeating: nil, count: RequestLog.capacity)
     private var ringHead = 0      // 下一个写入槽位（满载时即最旧槽位）
     private var ringCount = 0
@@ -143,38 +145,62 @@ final class RequestLog: @unchecked Sendable {
         return ringCount
     }
 
-    /// 最近的记录，最新的在前。
-    func snapshot() -> [[String: Any]] {
+    /// 最近的记录，最新的在前；每条另带瞬时上下行速率。
+    ///
+    /// 速率由「本次字节数 − 上次调用时的字节数」除以时间差得到，所以调用方
+    /// 需要按固定节奏查询（界面每秒一次）。第一次查询没有上一个采样点，
+    /// 不下发速率，界面自己退回平均值。
+    func liveSnapshot() -> [[String: Any]] {
         lock.lock(); defer { lock.unlock() }
+        let now = Date()
+        var fresh: [UUID: (at: Date, bytesIn: UInt64, bytesOut: UInt64)] = [:]
+        fresh.reserveCapacity(indexByID.count)
         var out: [[String: Any]] = []
         out.reserveCapacity(ringCount)
         var idx = (ringHead + Self.capacity - 1) % Self.capacity
         for _ in 0..<ringCount {
             if let e = ring[idx] {
-                var d: [String: Any] = [
-                    "host": e.host,
-                    "port": Int(e.port),
-                    "kind": e.kind,
-                    "startedAt": e.startedAt.timeIntervalSince1970,
-                    "bytesIn": e.bytes.in,
-                    "bytesOut": e.bytes.out,
-                ]
-                if let v = e.localAddress { d["localAddress"] = v }
-                if let v = e.remoteAddress { d["remoteAddress"] = v }
-                if let v = e.country { d["country"] = v }
-                if let rule = e.rule { d["rule"] = rule }
-                if let group = e.group { d["group"] = group }
-                if let policy = e.policy { d["policy"] = policy }
-                if let end = e.endedAt { d["endedAt"] = end.timeIntervalSince1970 }
-                if let v = e.connectMs { d["connectMs"] = v }
-                if let v = e.firstByteMs { d["firstByteMs"] = v }
-                if let v = e.proxyMs { d["proxyMs"] = v }
-                if let error = e.error { d["error"] = error }
+                var d = Self.jsonObject(e)
+                if let prev = lastSample[e.id] {
+                    let dt = now.timeIntervalSince(prev.at)
+                    if dt > 0.05 {
+                        let inBytes = e.bytes.in >= prev.bytesIn ? e.bytes.in - prev.bytesIn : 0
+                        let outBytes = e.bytes.out >= prev.bytesOut ? e.bytes.out - prev.bytesOut : 0
+                        d["rateIn"] = Double(inBytes) / dt
+                        d["rateOut"] = Double(outBytes) / dt
+                    }
+                }
+                fresh[e.id] = (now, e.bytes.in, e.bytes.out)
                 out.append(d)
             }
             idx = (idx + Self.capacity - 1) % Self.capacity
         }
+        lastSample = fresh
         return out
+    }
+
+    private static func jsonObject(_ e: Entry) -> [String: Any] {
+        var d: [String: Any] = [
+            "id": e.id.uuidString,
+            "host": e.host,
+            "port": Int(e.port),
+            "kind": e.kind,
+            "startedAt": e.startedAt.timeIntervalSince1970,
+            "bytesIn": e.bytes.in,
+            "bytesOut": e.bytes.out,
+        ]
+        if let v = e.localAddress { d["localAddress"] = v }
+        if let v = e.remoteAddress { d["remoteAddress"] = v }
+        if let v = e.country { d["country"] = v }
+        if let rule = e.rule { d["rule"] = rule }
+        if let group = e.group { d["group"] = group }
+        if let policy = e.policy { d["policy"] = policy }
+        if let end = e.endedAt { d["endedAt"] = end.timeIntervalSince1970 }
+        if let v = e.connectMs { d["connectMs"] = v }
+        if let v = e.firstByteMs { d["firstByteMs"] = v }
+        if let v = e.proxyMs { d["proxyMs"] = v }
+        if let error = e.error { d["error"] = error }
+        return d
     }
 
     func clear() {
@@ -183,5 +209,6 @@ final class RequestLog: @unchecked Sendable {
         ringHead = 0
         ringCount = 0
         indexByID.removeAll(keepingCapacity: true)
+        lastSample.removeAll(keepingCapacity: true)
     }
 }

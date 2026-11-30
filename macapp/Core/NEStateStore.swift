@@ -14,7 +14,6 @@ final class NEStateStore: ObservableObject {
     static let shared = NEStateStore()
 
     @Published private(set) var state: [String: Any] = [:]
-    @Published private(set) var requests: [[String: Any]] = []
     @Published private(set) var revision: UInt64 = 0
 
     private var observerCount = 0
@@ -23,13 +22,11 @@ final class NEStateStore: ObservableObject {
     private init() {
         let w = Watcher()
         self.watcher = w
-        w.onSnapshot = { [weak self] parsed, reqs in
+        w.onSnapshot = { [weak self] parsed in
             nonisolated(unsafe) let stateCopy = parsed
-            nonisolated(unsafe) let reqsCopy = reqs
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.state = stateCopy
-                self.requests = reqsCopy
                 self.revision &+= 1
             }
         }
@@ -60,7 +57,7 @@ final class NEStateStore: ObservableObject {
         private var fallbackTimer: DispatchSourceTimer?
         private var debounceWork: DispatchWorkItem?
         private var lastFileSig = ""
-        var onSnapshot: (([String: Any], [[String: Any]]) -> Void)?
+        var onSnapshot: (([String: Any]) -> Void)?
 
         func start() {
             let dirURL = SharedStore.dataDirectory
@@ -128,8 +125,7 @@ final class NEStateStore: ObservableObject {
             if !force, sig == lastFileSig { return }
             lastFileSig = sig
             let parsed = SharedStore.readState() ?? [:]
-            let reqs = (parsed["requests"] as? [[String: Any]]) ?? []
-            onSnapshot?(parsed, reqs)
+            onSnapshot?(parsed)
         }
 
         private static func fileSignature(path: String) -> String {

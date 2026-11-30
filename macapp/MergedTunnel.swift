@@ -853,6 +853,34 @@ final class MergedTunnel: @unchecked Sendable {
         }
     }
 
+    /// 查询 NE 内存里的最近请求（含瞬时上下行速率）。
+    ///
+    /// 走 `sendProviderMessage` 而不是读 state.json：请求记录是运行时数据，
+    /// 不需要持久化，也不该让界面等文件监听那 150ms 防抖。
+    /// 隧道没连（问不到）时回调 nil；确实没有请求时回调空数组。
+    static func fetchRequests(completion: @escaping ([[String: Any]]?) -> Void) {
+        nonisolated(unsafe) let reply = completion
+        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
+            guard let mgr = managers?.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
+                    .providerBundleIdentifier == extensionID
+            }), let session = mgr.connection as? NETunnelProviderSession,
+               mgr.connection.status == .connected else {
+                DispatchQueue.main.async { reply(nil) }
+                return
+            }
+            try? session.sendProviderMessage(Data("requests".utf8)) { data in
+                guard let data,
+                      let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+                else {
+                    DispatchQueue.main.async { reply(nil) }
+                    return
+                }
+                DispatchQueue.main.async { reply(list) }
+            }
+        }
+    }
+
     private static func sendRuleHitsMessage(_ body: String,
                                             completion: @escaping ([String: Int]) -> Void) {
         // 回调是 @Sendable，非 Sendable 的 completion 需要显式放行

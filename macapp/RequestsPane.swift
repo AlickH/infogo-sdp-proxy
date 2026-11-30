@@ -16,7 +16,9 @@ extension Notification.Name {
 }
 
 struct RequestsPane: View {
-    @ObservedObject private var stateStore = NEStateStore.shared
+    /// 最近请求是运行时数据：由 RequestsStore 直接问 NE，
+    /// 不再经过 `state.json`。
+    @ObservedObject private var store = RequestsStore.shared
 
     @State private var search = ""
     /// 进行中 / 已完成。默认看进行中——排查「现在为什么连不上」时，
@@ -80,13 +82,13 @@ struct RequestsPane: View {
             }
         }
         .onAppear {
-            stateStore.addObserver()
+            store.addObserver()
         }
         .onDisappear {
-            stateStore.removeObserver()
+            store.removeObserver()
         }
         .onReceive(NotificationCenter.default.publisher(for: .reloadRequests)) { _ in
-            stateStore.refresh(force: true)
+            store.refresh()
         }
     }
 
@@ -176,9 +178,7 @@ struct RequestsPane: View {
         }
     }
 
-    private var allRows: [RequestRow] {
-        stateStore.requests.compactMap(RequestRow.init)
-    }
+    private var allRows: [RequestRow] { store.rows }
 
     private var counts: ScopeCounts {
         var active = 0
@@ -228,6 +228,65 @@ struct RequestsPane: View {
     }
 }
 
+/// 最近请求的单一数据源：按需轮询 NE 内存里的请求记录。
+///
+/// 请求记录是运行时数据——进程重启即消失，不该写进 `state.json` 当持久化
+/// 状态。这里直接走 `sendProviderMessage`，顺带拿到 NE 现算的瞬时上下行
+/// 速率；引用计数保证没人看页面时零轮询。
+@MainActor
+final class RequestsStore: ObservableObject {
+    static let shared = RequestsStore()
+
+    @Published private(set) var rows: [RequestRow] = []
+    /// 内容真的变了才自增，供「连接流向」这类派生视图决定要不要重算。
+    @Published private(set) var revision: UInt64 = 0
+
+    private var observerCount = 0
+    private var timer: Timer?
+    private var inFlight = false
+
+    func addObserver() {
+        observerCount += 1
+        if observerCount == 1 { start() }
+        refresh()
+    }
+
+    func removeObserver() {
+        observerCount = max(0, observerCount - 1)
+        if observerCount == 0 { stop() }
+    }
+
+    func refresh() {
+        guard !inFlight else { return }
+        inFlight = true
+        MergedTunnel.fetchRequests { [weak self] list in
+            guard let self else { return }
+            self.inFlight = false
+            // nil = 隧道没连（问不到），保留上一次的内容。
+            guard let list else { return }
+            let next = list.compactMap(RequestRow.init)
+            guard next != self.rows else { return }
+            self.rows = next
+            self.revision &+= 1
+        }
+    }
+
+    /// 1 秒一次。计时器放 `.default` 模式：滚动跟踪期间不插入主线程工作。
+    private func start() {
+        guard timer == nil else { return }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+        RunLoop.main.add(timer, forMode: .default)
+        self.timer = timer
+    }
+
+    private func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+}
+
 /// 一条请求记录的展示模型。
 ///
 /// state.json 里是 `[String: Any]`：直接拿去渲染的话，每列都要重复做类型
@@ -256,6 +315,14 @@ struct RequestRow: Identifiable, Equatable {
     let ended: Bool
     let startedAt: Double
     let error: String?
+    /// 源地址（本地 IP:端口），连接流向卡片按来源分组
+    let localAddress: String?
+    /// 命中的规则原文
+    let rule: String?
+    /// 规则指向的策略组
+    let group: String?
+    /// 最终出口：节点名或 DIRECT / REJECT
+    let exit: String
 
     init?(_ r: [String: Any]) {
         guard let host = r["host"] as? String else { return nil }
@@ -276,8 +343,12 @@ struct RequestRow: Identifiable, Equatable {
                                           country: r["country"] as? String)
         self.policyText = Self.policyText(policy: policy, group: group, kind: kind)
         self.kindLabel = Self.kindLabel(kind)
-        let rateIn = duration > 0.2 ? Double(bytesIn) / duration : 0
-        let rateOut = duration > 0.2 ? Double(bytesOut) / duration : 0
+        // 优先用 NE 现算的瞬时速率；从历史快照恢复的条目没有它，
+        // 退回「累计字节 / 存续时间」的平均值。
+        let rateIn: Double = (r["rateIn"] as? NSNumber)?.doubleValue
+            ?? (duration > 0.2 ? Double(bytesIn) / duration : 0)
+        let rateOut: Double = (r["rateOut"] as? NSNumber)?.doubleValue
+            ?? (duration > 0.2 ? Double(bytesOut) / duration : 0)
         self.downloadRate = rateIn
         self.uploadRate = rateOut
         self.bytesIn = bytesIn
@@ -291,6 +362,11 @@ struct RequestRow: Identifiable, Equatable {
         self.ended = ended
         self.startedAt = started
         self.error = r["error"] as? String
+        self.localAddress = r["localAddress"] as? String
+        let rule = r["rule"] as? String
+        self.rule = (rule?.isEmpty ?? true) ? nil : rule
+        self.group = group
+        self.exit = (policy?.isEmpty == false ? policy! : kind)
     }
 
     private static func remoteText(remote: String?, country: String?) -> String {

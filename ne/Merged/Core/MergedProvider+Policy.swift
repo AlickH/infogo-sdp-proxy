@@ -959,10 +959,6 @@ extension MergedProvider {
             // 资源表由 NE 拉取，主 App 只读这里展示，不再自己发请求
             "resourceCount": PolicyRefresher.shared.ruleCount,
             "resourceRoutes": PolicyRefresher.shared.routeCount,
-            // 最近请求：结构化数据，界面按 form 展示。
-            // 与日志分开——日志是给人读的排查材料，这里每条都带齐
-            // 目标/规则/策略/节点/流量，不需要界面再去解析文本。
-            "requests": RequestLog.shared.snapshot(),
             "mitm": Self.mitmState(mitmRuntime),
             // 数据面指标：连接/fake-IP/NAT/上游状态，供诊断页和日志对账。
             "metrics": dispatcher?.metrics() ?? [:],

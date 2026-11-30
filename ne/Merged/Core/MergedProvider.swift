@@ -540,6 +540,10 @@ final class MergedProvider: NEPacketTunnelProvider {
                     "requestCount": RequestLog.shared.count,
                 ]))
                 return
+            case "requests":
+                // 实时请求列表（含瞬时速率）：只在内存里，不落到 state.json。
+                completionHandler?(Self.jsonReply(RequestLog.shared.liveSnapshot()))
+                return
             case "smart-stats":
                 completionHandler?(Self.jsonReply(LatencyStore.shared.smartSnapshot()))
                 return
@@ -671,6 +675,10 @@ final class MergedProvider: NEPacketTunnelProvider {
 
     static func jsonReply(_ dict: [String: Any]) -> Data {
         (try? JSONSerialization.data(withJSONObject: dict)) ?? Data("{}".utf8)
+    }
+
+    static func jsonReply(_ array: [[String: Any]]) -> Data {
+        (try? JSONSerialization.data(withJSONObject: array)) ?? Data("[]".utf8)
     }
 
     /// 隧道自述状态：UI 只读这个，不访问 NetworkExtension。
