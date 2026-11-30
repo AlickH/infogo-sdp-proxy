@@ -64,6 +64,8 @@ final class RequestLog: @unchecked Sendable {
     /// 消除满载后每次 `begin` 的 O(N) 数组前移，以及 `updateTraffic`/`finish` 的 O(N) 线性扫描。
     /// 上一次 `liveSnapshot()` 时每条连接的字节数，用来算瞬时速率。
     private var lastSample: [UUID: (at: Date, bytesIn: UInt64, bytesOut: UInt64)] = [:]
+    /// 最近被拒绝的目标 → 时间，用于合并同一目标的重复拒绝记录。
+    private var rejectDedupe: [String: Date] = [:]
     private var ring: [Entry?] = Array(repeating: nil, count: RequestLog.capacity)
     private var ringHead = 0      // 下一个写入槽位（满载时即最旧槽位）
     private var ringCount = 0
@@ -91,14 +93,44 @@ final class RequestLog: @unchecked Sendable {
                           connectMs: nil, firstByteMs: nil, proxyMs: nil,
                           bytes: (0, 0), endedAt: nil, error: nil)
         lock.lock(); defer { lock.unlock() }
+        insertLocked(entry)
+        return id
+    }
+
+    private func insertLocked(_ entry: Entry) {
         if let evicted = ring[ringHead] {
             indexByID.removeValue(forKey: evicted.id)
         }
         ring[ringHead] = entry
-        indexByID[id] = ringHead
+        indexByID[entry.id] = ringHead
         ringHead = (ringHead + 1) % Self.capacity
         if ringCount < Self.capacity { ringCount += 1 }
-        return id
+    }
+
+    /// 被规则拒绝（REJECT）的连接。
+    ///
+    /// 拒绝发生在数据面，没有连接对象可挂，所以直接记一条已结束的记录。
+    /// 同一目标 2 秒内的重复拒绝（客户端重连/重传）只记一次，否则一次被拦的
+    /// 页面刷新就能把列表刷满。
+    func noteRejected(host: String, port: UInt16, rule: String?,
+                      group: String? = nil, policy: String? = nil,
+                      proto: String? = nil, localAddress: String? = nil,
+                      remoteAddress: String? = nil, country: String? = nil) {
+        let now = Date()
+        let key = "\(host):\(port)"
+        lock.lock(); defer { lock.unlock() }
+        if let last = rejectDedupe[key], now.timeIntervalSince(last) < 2 { return }
+        if rejectDedupe.count > 512 {
+            rejectDedupe = rejectDedupe.filter { now.timeIntervalSince($0.value) < 2 }
+        }
+        rejectDedupe[key] = now
+        insertLocked(Entry(id: UUID(), host: host, port: port,
+                           localAddress: localAddress,
+                           remoteAddress: remoteAddress, country: country,
+                           rule: rule, group: group,
+                           policy: policy ?? "REJECT", kind: "reject", proto: proto,
+                           startedAt: now, connectMs: nil, firstByteMs: nil, proxyMs: nil,
+                           bytes: (0, 0), endedAt: now, error: nil))
     }
 
     /// 刷新进行中连接的流量。
@@ -224,5 +256,6 @@ final class RequestLog: @unchecked Sendable {
         ringCount = 0
         indexByID.removeAll(keepingCapacity: true)
         lastSample.removeAll(keepingCapacity: true)
+        rejectDedupe.removeAll(keepingCapacity: true)
     }
 }

@@ -105,7 +105,7 @@ extension PacketDispatcher {
                         let ctx6 = MatchContext(
                             destination: 0,
                             destination6: dst6,
-                            port: IPv6Prefix.destinationPort(of: packet),
+                            port: IPv6Prefix.destinationPort(of: packet) ?? 0,
                             domain: domain6,
                             ipProtocol: IPv6Prefix.ipProtocol(of: packet),
                             source6: IPv6Prefix.source(of: packet),
@@ -157,6 +157,13 @@ extension PacketDispatcher {
                         if let reply = RejectResponder.response(for: packet) {
                             self.writeToFlow(reply)
                         }
+                        RequestLog.shared.noteRejected(
+                            host: domain6 ?? IPv6Prefix.string(dst6),
+                            port: IPv6Prefix.destinationPort(of: packet) ?? 0,
+                            rule: matchedRuleSource6,
+                            group: RuleEngine.groupName(fromRule: matchedRuleSource6),
+                            proto: IPv6Prefix.ipProtocol(of: packet) == 17 ? "UDP" : "TCP",
+                            remoteAddress: IPv6Prefix.string(dst6))
                     case .direct:
                         // 与 IPv4 同理：写回 flow 不是出口。IPv6 直连交给
                         // 共享流式引擎终结后再从物理网卡拨号（DirectEgress）。
@@ -380,6 +387,17 @@ extension PacketDispatcher {
                     if let reply = RejectResponder.response(for: outgoing) {
                         self.writeToFlow(reply)
                     }
+                    // 被拒绝的连接也要能在「最近请求」里看到——排查
+                    // 「这个网站为什么打不开」时，最常见的答案就在这里。
+                    RequestLog.shared.noteRejected(
+                        host: domain ?? IPPrefix.string(outgoingDst),
+                        port: hdr.dstPort ?? 0,
+                        rule: matchedRuleSource,
+                        group: RuleEngine.groupName(fromRule: matchedRuleSource),
+                        proto: protocolHint(packet: outgoing, header: hdr).proto ?? "TCP",
+                        localAddress: "\(IPPrefix.string(hdr.src)):\(hdr.srcPort ?? 0)",
+                        remoteAddress: "\(IPPrefix.string(outgoingDst)):\(hdr.dstPort ?? 0)",
+                        country: TunnelRequestLog.countryCode(for: realIPString))
                     continue
                 case .direct:
                     // DIRECT = 终结连接后从物理网卡拨号。

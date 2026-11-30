@@ -389,14 +389,21 @@ extension LocalProxyServer {
                               userAgent: String? = nil,
                               inType: String? = nil,
                               inPort: UInt16? = nil) async throws -> (stream: ByteStream, isProxy: Bool, group: String?, policy: String?) {
-        switch try await plan(host: host, port: port, userAgent: userAgent,
-                              inType: inType, inPort: inPort) {
-        case .direct:
-            return (try await direct(host: host, port: port), false, nil, nil)
-        case .stream(let policy, let group, let ip):
-            return (try await dialStream(policy: policy, host: host, port: port,
-                                         group: group, realIP: ip),
-                    true, group, policy)
+        do {
+            switch try await plan(host: host, port: port, userAgent: userAgent,
+                                  inType: inType, inPort: inPort) {
+            case .direct:
+                return (try await direct(host: host, port: port), false, nil, nil)
+            case .stream(let policy, let group, let ip):
+                return (try await dialStream(policy: policy, host: host, port: port,
+                                             group: group, realIP: ip),
+                        true, group, policy)
+            }
+        } catch LocalProxyError.rejected {
+            // 系统代理这条路上的拒绝同样要能在「最近请求」里看到。
+            RequestLog.shared.noteRejected(host: host, port: port, rule: nil,
+                                           proto: "TCP", remoteAddress: nil)
+            throw LocalProxyError.rejected
         }
     }
 
