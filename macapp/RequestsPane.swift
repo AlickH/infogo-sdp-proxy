@@ -228,9 +228,18 @@ struct RequestsPane: View {
 
     // MARK: - 单元格
 
+    /// 隧道/过滤扩展自身持有的回环连接会被映射到这些进程，展示时按未知处理。
+    private static func isRelayProcess(_ app: AppAttribution) -> Bool {
+        let name = app.name ?? ""
+        let path = app.path ?? ""
+        return name == "FlameNE" || name == "Flame" || name == "FlameHelper"
+            || path.contains("Flame.app/Contents")
+    }
+
     @ViewBuilder
     private func appCell(_ row: RequestRow) -> some View {
-        if let port = row.localPort, let app = attribution.ports[port] {
+        if let port = row.localPort, let app = attribution.ports[port],
+           !Self.isRelayProcess(app) {
             HStack(spacing: 6) {
                 AppIconView(path: app.path)
                 Text(app.name ?? app.bundleID ?? "未知应用")
@@ -463,11 +472,11 @@ struct AppAttribution: Decodable, Equatable {
     let path: String?
 }
 
-/// Helper 写出的「本地端口 → App」映射。
+/// Helper 暴露的「本地端口 → App」映射。
 ///
-/// Flame 是沙箱进程，自己查不到别的进程；helper（非沙箱，独立分发）扫完
-/// 写进 App Group 容器的 `mapping.json`，这里只读文件。文件不存在时不显示
-/// 「应用程序」列——功能对没有 helper 的机器完全透明。
+/// Flame 是沙箱进程，自己查不到别的进程；helper 在沙箱外扫描，通过
+/// 127.0.0.1 的只读接口提供数据。文件不走，是因为非沙箱进程写 App Group
+/// 容器会被容器保护拒绝（除非拿到完全磁盘访问），而 App 有网络客户端权限。
 @MainActor
 final class AppAttributionStore: ObservableObject {
     static let shared = AppAttributionStore()
@@ -476,13 +485,17 @@ final class AppAttributionStore: ObservableObject {
 
     private var timer: Timer?
     private var observerCount = 0
-    private var lastFingerprint: Data?
+    private var inFlight = false
 
-    private var fileURL: URL? {
-        FileManager.default
-            .containerURL(forSecurityApplicationGroupIdentifier: "KLU8GF65GP.com.alick.flame")?
-            .appendingPathComponent("mapping.json")
-    }
+    private static let endpoint = URL(string: "http://127.0.0.1:19517/mapping")!
+
+    private let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 3
+        config.timeoutIntervalForResource = 4
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        return URLSession(configuration: config)
+    }()
 
     var isAvailable: Bool { !ports.isEmpty }
 
@@ -505,19 +518,30 @@ final class AppAttributionStore: ObservableObject {
     }
 
     func reload() {
-        guard let url = fileURL, let data = try? Data(contentsOf: url) else {
-            if !ports.isEmpty { ports = [:] }
-            lastFingerprint = nil
-            return
+        guard !inFlight else { return }
+        inFlight = true
+        let task = session.dataTask(with: Self.endpoint) { [weak self] data, _, _ in
+            let parsed: [UInt16: AppAttribution]? = data.flatMap { data in
+                guard let decoded = try? JSONDecoder().decode(Mapping.self, from: data) else { return nil }
+                var next: [UInt16: AppAttribution] = [:]
+                for (key, app) in decoded.ports {
+                    if let port = UInt16(key) { next[port] = app }
+                }
+                return next
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.inFlight = false
+                    if let parsed, parsed != self.ports {
+                        self.ports = parsed
+                    } else if parsed == nil, !self.ports.isEmpty {
+                        self.ports = [:]
+                    }
+                }
+            }
         }
-        guard data != lastFingerprint else { return }
-        lastFingerprint = data
-        guard let decoded = try? JSONDecoder().decode(Mapping.self, from: data) else { return }
-        var next: [UInt16: AppAttribution] = [:]
-        for (key, app) in decoded.ports {
-            if let port = UInt16(key) { next[port] = app }
-        }
-        if next != ports { ports = next }
+        task.resume()
     }
 
     private struct Mapping: Decodable {
@@ -714,11 +738,25 @@ private enum AppIconCache {
 
     static func icon(for path: String) -> NSImage? {
         if let cached = icons[path] { return cached }
-        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        let target: String
+        if let bundle = bundlePath(forExecutable: path) {
+            target = bundle
+        } else if FileManager.default.fileExists(atPath: path) {
+            target = path
+        } else {
+            return nil
+        }
         if icons.count >= 200 { icons.removeAll() }
-        let icon = NSWorkspace.shared.icon(forFile: path)
+        let icon = NSWorkspace.shared.icon(forFile: target)
         icons[path] = icon
         return icon
+    }
+
+    /// `/Applications/Safari.app/Contents/MacOS/Safari` → `/Applications/Safari.app`。
+    static func bundlePath(forExecutable path: String) -> String? {
+        guard let range = path.range(of: ".app/") else { return nil }
+        let bundle = String(path[..<range.lowerBound]) + ".app"
+        return FileManager.default.fileExists(atPath: bundle) ? bundle : nil
     }
 }
 

@@ -101,6 +101,9 @@ final class RequestLog: @unchecked Sendable {
                           bytes: (0, 0), endedAt: nil, error: nil)
         lock.lock(); defer { lock.unlock() }
         insertLocked(entry)
+        if let localAddress, let port = Self.port(of: localAddress) {
+            Self.pushPortToHelper(port)
+        }
         return id
     }
 
@@ -243,6 +246,37 @@ final class RequestLog: @unchecked Sendable {
         for entry in newestFirst.prefix(capacity).reversed() {
             insertLocked(entry)
         }
+    }
+
+    // MARK: - 归属推送
+
+    /// 把这个源端口推给 helper，让它在连接还开着的时候立刻定位到进程。
+    /// 轮询扫描会漏掉短连接，建立时推送是唯一可靠的时机。
+    private static let pushLock = NSLock()
+    nonisolated(unsafe) private static var pushFD: Int32 = -1
+
+    private static func pushPortToHelper(_ port: UInt16) {
+        pushLock.lock(); defer { pushLock.unlock() }
+        if pushFD < 0 { pushFD = socket(AF_INET, SOCK_DGRAM, 0) }
+        guard pushFD >= 0 else { return }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(19518).bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let text = "\(port)"
+        _ = withUnsafePointer(to: &addr) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPointer in
+                sendto(pushFD, text, text.utf8.count, 0, sockaddrPointer,
+                       socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+    }
+
+    /// `10.0.0.3:54321` / `[fd00::1]:54321` → 54321。
+    private static func port(of address: String) -> UInt16? {
+        guard let colon = address.lastIndex(of: ":") else { return nil }
+        return UInt16(address[address.index(after: colon)...])
     }
 
     // MARK: - 读取
