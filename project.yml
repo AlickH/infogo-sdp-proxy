@@ -150,9 +150,17 @@ targets:
           mkdir -p "$APP/Library/Helpers" "$APP/Library/LaunchAgents"
           cp "$BUILT_PRODUCTS_DIR/FlameHelper" "$APP/Library/Helpers/FlameHelper"
           chmod +x "$APP/Library/Helpers/FlameHelper"
-          codesign --force --timestamp=none --options runtime \
-            --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
-            "$APP/Library/Helpers/FlameHelper"
+          # 必须用 Developer ID 签：App Group 容器的访问按签名身份校验，
+          # Apple Development 签的 helper 写 Group Container 会被 System Policy 拒绝。
+          if ! codesign --force --timestamp=none --options runtime \
+                 --sign "Developer ID Application" \
+                 --entitlements "$SRCROOT/helper/FlameHelper.entitlements" \
+                 "$APP/Library/Helpers/FlameHelper"; then
+              codesign --force --timestamp=none --options runtime \
+                 --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
+                 --entitlements "$SRCROOT/helper/FlameHelper.entitlements" \
+                 "$APP/Library/Helpers/FlameHelper"
+          fi
           cp "$SRCROOT/helper/com.alick.flame.helper.plist" \
             "$APP/Library/LaunchAgents/com.alick.flame.helper.plist"
           # 脚本在 App 签名之后才跑，新增文件后必须重新封住外层 bundle。

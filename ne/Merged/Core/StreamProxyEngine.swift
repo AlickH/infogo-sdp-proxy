@@ -156,6 +156,9 @@ final class StreamProxyEngine: TunnelEngine {
         let rule: String?
         /// 假 IP 对应的真实目的 IP。DIRECT 用它拨号，请求记录用它算地区/ASN。
         let realIP: String?
+        /// 原始源地址（`ip:port`）。TUN + lwip 把流量重注入成本机回环连接后，
+        /// 引擎侧只能看到回环端口；真正的发起方端口留在这里，供请求记录使用。
+        let source: String?
         /// 写入时间。SOCKS 交接通常发生在几百毫秒内；按时间淘汰，
         /// 避免高并发时把刚写入的 hint 挤掉。
         let at: Date
@@ -165,7 +168,7 @@ final class StreamProxyEngine: TunnelEngine {
 
     func noteHint(host: String, port: UInt16,
                           domain: String?, policy: String?, rule: String?,
-                          realIP: String?) {
+                          realIP: String?, source: String? = nil) {
         guard domain != nil || policy != nil else { return }
         hintLock.lock(); defer { hintLock.unlock() }
         // **合并而不是覆盖**：同一五元组的每个包都会进来一次，但只有拿到
@@ -177,6 +180,7 @@ final class StreamProxyEngine: TunnelEngine {
                         policy: policy ?? prev?.policy,
                         rule: rule ?? prev?.rule,
                         realIP: realIP ?? prev?.realIP,
+                        source: source ?? prev?.source,
                         at: Date())
         domainHints[key] = hint
         if domainHints.count > 8192 {
@@ -210,6 +214,7 @@ final class StreamProxyEngine: TunnelEngine {
             policy: policy ?? prev?.policy,
             rule: rule ?? prev?.rule,
             realIP: realIP ?? prev?.realIP,
+            source: "\(srcIP):\(srcPort)",
             at: Date()
         )
         if fiveTupleHints.count > 4096 {
@@ -615,7 +620,7 @@ final class StreamProxyEngine: TunnelEngine {
                   let p = IPv6Prefix.destinationPort(of: packet) else { return }
             host = IPv6Prefix.string(dst)
             port = p
-            if tcpStack == .lwipDirect, let src = IPv6Prefix.source(of: packet), packet.count >= 44 {
+            if let src = IPv6Prefix.source(of: packet), packet.count >= 44 {
                 srcHost = IPv6Prefix.string(src)
                 srcPort = (UInt16(packet[40]) << 8) | UInt16(packet[41])
             }
@@ -624,14 +629,15 @@ final class StreamProxyEngine: TunnelEngine {
                   let p = IPPrefix.destinationPort(of: packet) else { return }
             host = IPPrefix.string(dst)
             port = p
-            if tcpStack == .lwipDirect, let src = IPPrefix.source(of: packet),
+            if let src = IPPrefix.source(of: packet),
                let sp = IPPrefix.sourcePort(of: packet) {
                 srcHost = IPPrefix.string(src)
                 srcPort = sp
             }
         }
+        let source = srcHost.flatMap { host in srcPort.map { "\(host):\($0)" } }
         noteHint(host: host, port: port, domain: domain, policy: policy,
-                 rule: rule, realIP: realIP)
+                 rule: rule, realIP: realIP, source: source)
         if let srcHost, let srcPort {
             noteFiveTupleHint(srcIP: srcHost, srcPort: srcPort, dstIP: host, dstPort: port,
                               domain: domain, policy: policy, rule: rule, realIP: realIP)

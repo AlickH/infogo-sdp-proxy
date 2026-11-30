@@ -399,7 +399,7 @@ extension StreamProxyEngine {
                 host: target, port: port, rule: h?.rule,
                 group: RuleEngine.groupName(fromRule: h?.rule),
                 policy: Self.directDisplayName, kind: "direct", proto: "TCP",
-                localAddress: Self.localAddressText(client),
+                localAddress: h?.source ?? Self.localAddressText(client),
                 remoteAddress: directHost,
                 country: Self.countryText(for: directHost))
             // MITM 判定阶段可能已经回过 SOCKS 成功；闭包里只能捕获 let。
@@ -456,7 +456,7 @@ extension StreamProxyEngine {
                 group: RuleEngine.groupName(fromRule: h?.rule),
                 policy: h?.policy,
                 kind: "stream",
-                localAddress: Self.localAddressText(client),
+                localAddress: h?.source ?? Self.localAddressText(client),
                 remoteAddress: h?.realIP ?? target,
                 country: Self.countryText(for: h?.realIP ?? target))
             RequestLog.shared.finish(failID, bytesIn: 0, bytesOut: 0, error: errMsg)
@@ -507,7 +507,7 @@ extension StreamProxyEngine {
                 group: RuleEngine.groupName(fromRule: h?.rule),
                 policy: h?.policy,
                 kind: "stream", proto: "TCP",
-                localAddress: Self.localAddressText(client),
+                localAddress: h?.source ?? Self.localAddressText(client),
                 remoteAddress: h?.realIP ?? dialHost,
                 country: Self.countryText(for: h?.realIP ?? dialHost))
 
