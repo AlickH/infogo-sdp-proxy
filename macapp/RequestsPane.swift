@@ -560,13 +560,16 @@ private struct HostIcon: View {
 
     private var usesDarkStyle: Bool { colorScheme == .dark }
 
-    /// 占位图标没有站点色可用：亮色用蓝色渐变（与侧边栏蓝色图标的色相
-    /// 同一组），暗色保持系统暗色图标的中性近黑，符号用白色。
+    private var hasIcon: Bool { store.icon(for: host) != nil }
+
+    /// 有 favicon 的行用中性底色（亮色浅灰、暗色近黑），只当图标有透明
+    /// 区域时露出来；没有 favicon 的占位块在亮色下用蓝色，和侧边栏蓝色
+    /// 图标同一组色相。
     private var base: [Color] {
-        usesDarkStyle
-            ? [Color(white: 0.13), Color(white: 0.06)]
-            : [Color(hue: 0.58, saturation: 0.52, brightness: 0.96),
-               Color(hue: 0.60, saturation: 0.62, brightness: 0.82)]
+        if usesDarkStyle { return [Color(white: 0.13), Color(white: 0.06)] }
+        if hasIcon { return [Color(white: 0.93), Color(white: 0.84)] }
+        return [Color(hue: 0.58, saturation: 0.52, brightness: 0.96),
+                Color(hue: 0.60, saturation: 0.62, brightness: 0.82)]
     }
 
     private var glossOpacity: Double { usesDarkStyle ? 0.06 : 0.10 }
