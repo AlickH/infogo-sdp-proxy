@@ -228,10 +228,9 @@ struct RulesPane: View {
                   columnCustomization: $ruleColumns) {
                 TableColumn("规则") { row in
                     HStack(spacing: 6) {
-                        Image(systemName: row.category.symbol)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(row.category.tint)
-                            .frame(width: 13)
+                        IconTile(symbol: row.category.symbol,
+                                 swatch: row.category.swatch,
+                                 isSelected: ruleSelection.contains(row.id))
                         Text(row.value)
                             .font(.system(size: 12, weight: .medium, design: .monospaced))
                             .lineLimit(1)
@@ -243,7 +242,6 @@ struct RulesPane: View {
                 TableColumn("类型") { row in
                     Text(row.type)
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 .width(min: 90, ideal: 112).customizationID(RulesColumn.type.rawValue)
@@ -259,7 +257,6 @@ struct RulesPane: View {
                 TableColumn("来源") { row in
                     Text(row.isLocal ? "本地" : "订阅")
                         .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 .width(min: 46, ideal: 56).customizationID(RulesColumn.source.rawValue)
@@ -448,7 +445,6 @@ struct RulesPane: View {
                 TableColumn("匹配方式") { row in
                     Text(row.behavior)
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 .width(min: 80, ideal: 120).customizationID(RuleProvidersColumn.behavior.rawValue)
@@ -461,7 +457,6 @@ struct RulesPane: View {
                 TableColumn("更新间隔") { row in
                     Text("每 \(row.intervalHours) 小时")
                         .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 .width(min: 80, ideal: 110).customizationID(RuleProvidersColumn.interval.rawValue)
@@ -569,7 +564,7 @@ struct RulesPane: View {
 
 // MARK: - 行模型
 
-/// 规则类型的归类：同一类匹配方式共用一个图标和配色，扫一眼就能分出域名、
+/// 规则类型的归类：同一类匹配方式共用一个图标色块，扫一眼就能分出域名、
 /// IP、规则集、端口协议等。类型列仍然写全名，图标只是快捷标识。
 enum RuleTypeCategory {
     case domain, ip, geo, ruleSet, logic, transport, userAgent, match, other
@@ -611,17 +606,18 @@ enum RuleTypeCategory {
         }
     }
 
-    var tint: Color {
+    /// 色块的 HSB 基色。与侧边栏同一套构造：明暗两档渐变和符号色都由它推导。
+    var swatch: (hue: Double, saturation: Double, brightness: Double) {
         switch self {
-        case .domain: return GlassCardTintPalette.green
-        case .ip: return GlassCardTintPalette.purple
-        case .geo: return GlassCardTintPalette.orange
-        case .ruleSet: return GlassCardTintPalette.blue
-        case .logic: return GlassCardTintPalette.teal
-        case .transport: return GlassCardTintPalette.indigo
-        case .userAgent: return GlassCardTintPalette.networkActivityPink
-        case .match: return GlassCardTintPalette.red
-        case .other: return GlassCardTintPalette.gray
+        case .domain: return (0.375, 0.74, 0.78)
+        case .ip: return (0.777, 0.63, 0.87)
+        case .geo: return (0.097, 0.95, 0.98)
+        case .ruleSet: return (0.553, 0.78, 0.90)
+        case .logic: return (0.47, 0.55, 0.80)
+        case .transport: return (0.64, 0.50, 0.80)
+        case .userAgent: return (0.91, 0.50, 0.90)
+        case .match: return (0.01, 0.75, 0.95)
+        case .other: return (0.667, 0.05, 0.58)
         }
     }
 }

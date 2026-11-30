@@ -65,97 +65,6 @@ enum MainSection: String, CaseIterable, Identifiable {
     ]
 }
 
-/// 侧边栏条目图标：仿系统设置的圆角色块。
-///
-/// 亮色是基色的轻微渐变块 + 白符号；暗色是系统暗色图标的近黑渐变块
-/// （中性灰，不带走色）+ 彩色符号。块的立体感只靠一条顶部亮边和一点投影，
-/// 再重就会盖过图标本身。
-private struct SidebarIconTile: View {
-    let symbol: String
-    let swatch: (hue: Double, saturation: Double, brightness: Double)
-    /// 选中行的底色是强调色，暗色样式的深色块和彩色符号在那儿都读不出来，
-    /// 所以选中时一律用亮色样式。
-    let isSelected: Bool
-
-    @Environment(\.colorScheme) private var colorScheme
-
-    private static let size: CGFloat = 20
-    private static let cornerRadius: CGFloat = 6
-
-    var body: some View {
-        Image(systemName: symbol)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(glyph)
-            .frame(width: Self.size, height: Self.size)
-            .background {
-                let shape = RoundedRectangle(cornerRadius: Self.cornerRadius,
-                                             style: .continuous)
-                shape
-                    .fill(LinearGradient(colors: base, startPoint: .top, endPoint: .bottom))
-                    .overlay {
-                        shape.fill(LinearGradient(
-                            colors: [.white.opacity(glossOpacity), .clear],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ))
-                    }
-                    .overlay {
-                        shape.strokeBorder(
-                            LinearGradient(
-                                colors: [.white.opacity(rimTop), .white.opacity(rimBottom)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 0.5
-                        )
-                    }
-                    .shadow(color: .black.opacity(usesDarkStyle ? 0.30 : 0.12),
-                            radius: 1, y: 0.6)
-            }
-    }
-
-    private var usesDarkStyle: Bool {
-        colorScheme == .dark && !isSelected
-    }
-
-    private var glyph: Color {
-        if usesDarkStyle {
-            return shade(saturation: swatch.saturation,
-                         brightness: min(1, swatch.brightness * 1.10))
-        }
-        return .white
-    }
-
-    /// 亮色是这块基色的轻微渐变；暗色按系统暗色图标用中性近黑渐变。
-    private var base: [Color] {
-        if usesDarkStyle {
-            return [Color(white: 0.13), Color(white: 0.06)]
-        }
-        return [
-            shade(saturation: swatch.saturation * 0.94,
-                  brightness: min(1, swatch.brightness * 1.06)),
-            shade(saturation: swatch.saturation,
-                  brightness: swatch.brightness * 0.92),
-        ]
-    }
-
-    private var glossOpacity: Double {
-        usesDarkStyle ? 0.06 : 0.10
-    }
-
-    private var rimTop: Double {
-        usesDarkStyle ? 0.16 : 0.32
-    }
-
-    private var rimBottom: Double {
-        usesDarkStyle ? 0.02 : 0.04
-    }
-
-    private func shade(saturation: Double, brightness: Double) -> Color {
-        Color(hue: swatch.hue, saturation: saturation, brightness: brightness)
-    }
-}
-
 /// 主窗口：左侧导航 + 右侧内容（Surge 那种形态）。
 struct MainWindowView: View {
     @ObservedObject var model: AppModel
@@ -191,9 +100,9 @@ struct MainWindowView: View {
             List(selection: $selection) {
                 ForEach(MainSection.topLevel) { section in
                     HStack(spacing: 7) {
-                        SidebarIconTile(symbol: section.symbol,
-                                        swatch: section.swatch,
-                                        isSelected: selection == section)
+                        IconTile(symbol: section.symbol,
+                                 swatch: section.swatch,
+                                 isSelected: selection == section)
                         Text(section.title)
                     }
                     .tag(section)
