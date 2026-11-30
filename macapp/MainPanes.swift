@@ -1556,8 +1556,20 @@ private struct OverviewNetworkInfoCard: View {
                 }
             }
         } content: {
+            NetworkInfoContent(hidePrivateIP: hidePrivateIP)
+        }
+    }
+}
+
+/// 卡片内容叶：网络信息只在这里刷新。
+private struct NetworkInfoContent: View {
+    let hidePrivateIP: Bool
+    private let probes = OverviewProbeStore.shared
+
+    var body: some View {
+        let infos = probes.networkInfos
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(probes.networkInfos.enumerated()), id: \.element.id) { index, info in
+                ForEach(Array(infos.enumerated()), id: \.element.id) { index, info in
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
                             Image(systemName: info.symbolName)
@@ -1595,7 +1607,7 @@ private struct OverviewNetworkInfoCard: View {
                             .foregroundStyle(.white.opacity(0.78))
                             .lineLimit(1)
                     }
-                    if index < probes.networkInfos.count - 1 {
+                    if index < infos.count - 1 {
                         Rectangle()
                             .fill(Color.white.opacity(0.18))
                             .frame(height: 0.5)
@@ -1603,7 +1615,6 @@ private struct OverviewNetworkInfoCard: View {
                     }
                 }
             }
-        }
     }
 }
 
