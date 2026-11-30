@@ -182,11 +182,11 @@ struct RulesPane: View {
     }
 
     /// 表格底部的一行说明。规则表不提供按列排序：匹配顺序就是优先级，
-    /// 重排展示会让人误以为规则也跟着换序。
+    /// 重排展示会让人误以为规则也跟着换序；顺序只能靠拖动本地规则来改。
     private var footer: some View {
         HStack(spacing: 0) {
             Text(scope == .rules
-                 ? "按顺序匹配，首条命中。MATCH 是兜底。"
+                 ? "按顺序匹配，首条命中。拖动本地规则可调整优先级；MATCH 是兜底。"
                  : "规则集从远端拉取，更新后立即生效。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -223,7 +223,9 @@ struct RulesPane: View {
                        detail: search.isEmpty ? "所有引擎路由都走默认出口"
                                               : "换个关键字再试")
         } else {
-            Table(rows, selection: $ruleSelection, columnCustomization: $ruleColumns) {
+            Table(of: RuleRow.self,
+                  selection: $ruleSelection,
+                  columnCustomization: $ruleColumns) {
                 TableColumn("规则") { row in
                     Text(row.value)
                         .font(.system(size: 12, weight: .medium, design: .monospaced))
@@ -266,6 +268,18 @@ struct RulesPane: View {
                     RuleHitBadge(line: row.line)
                 }
                 .width(min: 56, ideal: 68).customizationID(RulesColumn.hits.rawValue)
+            } rows: {
+                ForEach(rows) { row in
+                    // 订阅规则和 MATCH 不参与重排：前者由订阅覆盖，后者必须垫底。
+                    if canReorderRules, row.isLocal, !row.isMatch {
+                        TableRow(row).draggable(RuleDragItem(index: row.id))
+                    } else {
+                        TableRow(row)
+                    }
+                }
+                .dropDestination(for: RuleDragItem.self) { offset, items in
+                    moveLocalRules(items, to: offset)
+                }
             }
             .contextMenu(forSelectionType: RuleRow.ID.self) { ids in
                 ruleMenu(ids)
@@ -379,6 +393,30 @@ struct RulesPane: View {
         } else {
             viewing = row.line
         }
+    }
+
+    /// 搜索过滤后行列表只是子集，插入位置无法映射回本地规则的真实位置，
+    /// 因此过滤期间不允许拖动重排。
+    private var canReorderRules: Bool {
+        search.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    /// 把拖动的本地规则移到目标位置，并写回本地规则表。
+    ///
+    /// `offset` 是相对当前行列表的插入位置；订阅段在合并规则里排在本地段之后，
+    /// 落在订阅段上的拖放一律收拢到本地段末尾。
+    private func moveLocalRules(_ items: [RuleDragItem], to offset: Int) {
+        guard canReorderRules, let item = items.first else { return }
+        var list = store.localRules
+        guard list.indices.contains(item.index) else { return }
+        let destination = min(offset, list.count)
+        let target = destination > item.index ? destination - 1 : destination
+        guard target != item.index else { return }
+        let line = list.remove(at: item.index)
+        list.insert(line, at: min(target, list.count))
+        store.setLocalRules(list)
+        MergedVPN.shared.applyConfigLive()
+        ruleSelection = []
     }
 
     // MARK: - 规则集表
@@ -549,6 +587,31 @@ struct RuleProviderRow: Identifiable {
     let count: Int
     let intervalHours: Int
     let url: String
+}
+
+/// 拖动中的规则行。载荷只带合并规则表里的位置：本地规则排在合并列表最前，
+/// 这个位置同时就是 `localRules` 的下标。
+///
+/// 用带前缀的字符串做载荷，外部拖进来的普通文本解析不出前缀，不会被误认成行。
+struct RuleDragItem: Transferable {
+    let index: Int
+
+    private static let prefix = "sdp-rule:"
+
+    private var token: String { "\(Self.prefix)\(index)" }
+
+    private enum ImportError: Error { case invalidToken }
+
+    static var transferRepresentation: some TransferRepresentation {
+        ProxyRepresentation(exporting: \.token)
+        ProxyRepresentation(importing: { (token: String) in
+            guard token.hasPrefix(Self.prefix),
+                  let index = Int(token.dropFirst(Self.prefix.count)) else {
+                throw ImportError.invalidToken
+            }
+            return RuleDragItem(index: index)
+        })
+    }
 }
 
 /// 列的稳定标识：`TableColumnCustomization` 靠它把用户调整过的顺序/可见性
