@@ -523,9 +523,10 @@ struct ProfileEditorPage: View {
                     }
                     // 高亮的是按钮**背景**，不是图标：图标染色会变成
                     // 「一个彩色的勾贴在灰胶囊上」，看着像状态标记而不是
-                    // 可点的保存按钮。
+                    // 可点的保存按钮。用系统蓝而不是强调色：强调色会跟随
+                    // 用户在「外观」里选的色，同一颗按钮在不同机器上不一样。
                     .buttonStyle(.borderedProminent)
-                    .tint(.accentColor)
+                    .tint(.blue)
                     // 禁用时连背景一起去掉：只把勾变淡的话，玻璃胶囊还在，
                     // 看上去仍然可以按。
                     .backgroundStyle(.quaternary)
