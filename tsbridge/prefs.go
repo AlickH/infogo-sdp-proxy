@@ -54,21 +54,37 @@ const (
 
 // prefsOptions 是 Swift 侧 DeviceConfigurePrefs 的入参（JSON）。
 // 指针字段区分「没配」和「配成 false」，与 mihomo 的 *bool 语义一致。
+//
+// 只收**客户端连接**相关的选项。`MaskedPrefs` 里还有一大片（ShieldsUp /
+// AdvertiseRoutes / RunSSH / AdvertiseTags…）是「本机对外提供什么」，属于
+// 服务端行为，配置文件不表达它们，这里也不暴露。
+//
+// 这些字段都能在引擎运行期通过 `local.Client.EditPrefs` 改，不需要重启或
+// 重新登录——这也是官方客户端改设备名不用重登的原因。
 type prefsOptions struct {
 	ExitNode               string `json:"exitNode,omitempty"`
 	ExitNodeAllowLANAccess *bool  `json:"exitNodeAllowLANAccess,omitempty"`
 	AcceptRoutes           *bool  `json:"acceptRoutes,omitempty"`
 	AcceptDNS              *bool  `json:"acceptDNS,omitempty"`
+	// Hostname 是向控制面注册的设备名。改动会即时生效。
+	Hostname string `json:"hostname,omitempty"`
 }
 
 func (o prefsOptions) empty() bool {
 	return o.ExitNode == "" && o.ExitNodeAllowLANAccess == nil &&
-		o.AcceptRoutes == nil && o.AcceptDNS == nil
+		o.AcceptRoutes == nil && o.AcceptDNS == nil && o.Hostname == ""
 }
 
 // validate 只做不需要 netmap 的检查；exit node 是否存在/是否广告要等
 // Running 后拿 Status 再判断。
 func (o prefsOptions) validate() error {
+	// 设备名进的是控制面的节点列表，不允许空白与路径分隔符：写错了要在这里
+	// 直接报，而不是等 tailscaled 回一个看不懂的错误。
+	if h := strings.TrimSpace(o.Hostname); h != "" {
+		if strings.ContainsAny(h, " \t\r\n/\\") || h == "." || h == ".." {
+			return fmt.Errorf("tsbridge: invalid hostname %q", h)
+		}
+	}
 	target := strings.TrimSpace(o.ExitNode)
 	if target == "" {
 		return nil
@@ -92,6 +108,7 @@ func (o prefsOptions) validate() error {
 
 // prefsSnapshot 是 EditPrefs 之后从 LocalAPI 读回的真实 prefs。
 type prefsSnapshot struct {
+	Hostname               string `json:"hostname,omitempty"`
 	RouteAll               bool   `json:"routeAll"`
 	CorpDNS                bool   `json:"corpDNS"`
 	ExitNodeAllowLANAccess bool   `json:"exitNodeAllowLANAccess"`
@@ -359,6 +376,12 @@ func (n *tsNode) tryApply() {
 
 	mp := &ipn.MaskedPrefs{}
 	changed := false
+	// 设备名：只有与当前值不同才写，避免每次轮询都发一次 EditPrefs。
+	if h := strings.TrimSpace(o.Hostname); h != "" && cur.Hostname != h {
+		mp.Hostname = h
+		mp.HostnameSet = true
+		changed = true
+	}
 	if o.AcceptRoutes != nil && cur.RouteAll != *o.AcceptRoutes {
 		mp.RouteAll = *o.AcceptRoutes
 		mp.RouteAllSet = true
@@ -582,6 +605,9 @@ func verifyPrefs(p *ipn.Prefs, o prefsOptions, wantID tailcfg.StableNodeID, want
 	if p == nil {
 		return fmt.Errorf("tsbridge: EditPrefs 后没有返回 prefs")
 	}
+	if h := strings.TrimSpace(o.Hostname); h != "" && p.Hostname != h {
+		return fmt.Errorf("tsbridge: hostname 未生效（%q，期望 %q）", p.Hostname, h)
+	}
 	if o.AcceptRoutes != nil && p.RouteAll != *o.AcceptRoutes {
 		return fmt.Errorf("tsbridge: accept-routes 未生效（RouteAll=%v，期望 %v）", p.RouteAll, *o.AcceptRoutes)
 	}
@@ -613,6 +639,7 @@ func verifyPrefs(p *ipn.Prefs, o prefsOptions, wantID tailcfg.StableNodeID, want
 
 func snapshotOf(p *ipn.Prefs) prefsSnapshot {
 	s := prefsSnapshot{
+		Hostname:               p.Hostname,
 		RouteAll:               p.RouteAll,
 		CorpDNS:                p.CorpDNS,
 		ExitNodeAllowLANAccess: p.ExitNodeAllowLANAccess,

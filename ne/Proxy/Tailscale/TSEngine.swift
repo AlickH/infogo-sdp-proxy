@@ -264,6 +264,24 @@ final class TSEngine: TunnelEngine {
             completion(data)
         case "logout": runtime.logout(); completion(Data("ok".utf8))
         case "login": runtime.loginInteractive(); completion(Data("ok".utf8))
+        case "prefs":
+            // 运行期改客户端选项（设备名等）。载荷是 DeviceConfigurePrefs 的
+            // 那套 JSON，走同一条 EditPrefs 路径，不需要重启引擎或重新登录。
+            let prefix = "prefs "
+            guard cmd.count > prefix.count else {
+                completion(Data("error:empty".utf8))
+                return
+            }
+            let payload = String(cmd.dropFirst(prefix.count))
+            var err: NSError?
+            let ok = TsbridgeDeviceConfigurePrefs(handle, payload, 0, &err)
+            if ok {
+                completion(Data("ok".utf8))
+            } else {
+                let msg = err?.localizedDescription ?? "unknown"
+                Diag.log("ts", "运行期改 prefs 失败: \(msg)")
+                completion(Data("error:\(msg)".utf8))
+            }
         case "ping": completion(Data("pong".utf8))
         default: completion(nil)
         }

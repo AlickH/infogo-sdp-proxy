@@ -284,6 +284,11 @@ struct ProxyEditSheet: View {
             store.deleteProxy(existingName)
         }
         _ = store.upsertProxy(updated)
+        // Tailscale 已登录时改设备名要立刻推到控制面：只写配置文件的话，
+        // 界面显示新名字、实际节点名还是旧的，用户会以为改了。
+        if isTailscale, let hostname = cleaned["hostname"], !hostname.isEmpty {
+            AppModel.shared?.ts.applyHostnameLive(hostname)
+        }
         dismiss()
     }
 

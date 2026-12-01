@@ -161,7 +161,27 @@ HOME = select, 香港, 日本
   合并后两条都在，扩展那条在前、先生效。这是刻意的：规则表是用户能看见、
   能改的，替用户删掉主配置里那条会让「我的配置怎么少了东西」说不清。
 
-### 3.3 目前不参与合并 ⬜
+### 3.3 Tailscale 的运行期选项
+
+Tailscale 节点上的这几项**改完即时生效，不需要重新登录**——它们走的是
+`local.Client.EditPrefs`（`ipn.MaskedPrefs`），官方客户端改设备名也是这条路。
+
+| 配置字段 | 掩码 | 说明 |
+|---|---|---|
+| `hostname` | `HostnameSet` | 向控制面注册的设备名 |
+| `accept-routes` | `RouteAllSet` | 接受子网路由 |
+| `accept-dns` | `CorpDNSSet` | 使用 Tailscale DNS |
+| `exit-node` | `ExitNodeIPSet` / `AutoExitNodeSet` | 出口节点 |
+| `exit-node-allow-lan-access` | `ExitNodeAllowLANAccessSet` | 出口节点允许局域网 |
+
+`MaskedPrefs` 里还有一批（`ShieldsUp` / `AdvertiseRoutes` / `RunSSH` /
+`AdvertiseTags`…），那是**本机对外提供什么**的服务端行为，配置文件不表达，
+桥接层也不暴露。
+
+改动路径：App 保存节点 → `TSManager.applyHostnameLive` → NE 引擎 `prefs`
+消息 → `tsbridge.DeviceConfigurePrefs` → `EditPrefs`。
+
+### 3.4 目前不参与合并 ⬜
 
 | 段 | 状态 |
 |---|---|
@@ -173,7 +193,7 @@ HOME = select, 香港, 日本
 这些段在模型里只有一份，没有「按字段覆盖」的表示方式。要做需要先定义
 「字段级覆盖」的语义（是整段替换，还是逐键覆盖），属于后续工作。
 
-### 3.4 扩展的启用状态
+### 3.5 扩展的启用状态
 
 - 关掉的扩展不参与合并，文件保留。
 - 多个扩展按索引顺序依次叠加：后面的能覆盖前面的同名条目。

@@ -40,6 +40,34 @@ func TestPrefsOptionsJSON(t *testing.T) {
 	}
 }
 
+func TestPrefsOptionsJSONHostname(t *testing.T) {
+	var o prefsOptions
+	if err := json.Unmarshal([]byte(`{"hostname":"my-mac"}`), &o); err != nil {
+		t.Fatal(err)
+	}
+	if o.Hostname != "my-mac" {
+		t.Fatalf("hostname = %q", o.Hostname)
+	}
+	// 只有 hostname 也算非空：以前 empty() 只看那四项，会让只改设备名的
+	// 配置被当成「什么都没配」直接跳过。
+	if o.empty() {
+		t.Fatal("只带 hostname 的配置被判定为空")
+	}
+}
+
+func TestPrefsOptionsValidateHostname(t *testing.T) {
+	for _, h := range []string{"my-mac", "flame", "MacBook-Pro-2", ""} {
+		if err := (prefsOptions{Hostname: h}).validate(); err != nil {
+			t.Fatalf("%q 应为合法 hostname: %v", h, err)
+		}
+	}
+	for _, h := range []string{"bad name", "a/b", "..", "a\\b"} {
+		if err := (prefsOptions{Hostname: h}).validate(); err == nil {
+			t.Fatalf("%q 应被拒绝", h)
+		}
+	}
+}
+
 func TestPrefsOptionsValidate(t *testing.T) {
 	valid := []string{"100.64.0.9", "exit1", "exit1.tail1234.ts.net", "auto:any", ""}
 	for _, target := range valid {

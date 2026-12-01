@@ -88,12 +88,14 @@ struct TSOptions: Equatable {
     var exitNodeAllowLANAccess: Bool?
     var acceptRoutes: Bool?
     var acceptDNS: Bool?
+    /// 向控制面注册的设备名。改动会通过 EditPrefs 即时生效，不需要重新登录。
+    var hostname: String?
 
     static let empty = TSOptions()
 
     var isEmpty: Bool {
         exitNode == nil && exitNodeAllowLANAccess == nil
-            && acceptRoutes == nil && acceptDNS == nil
+            && acceptRoutes == nil && acceptDNS == nil && hostname == nil
     }
 
     static func parse(config: [String: Any]) -> TSOptions {
@@ -105,6 +107,9 @@ struct TSOptions: Equatable {
             config, "exit-node-allow-lan-access", "exitNodeAllowLANAccess")
         options.acceptRoutes = boolValue(config, "accept-routes", "acceptRoutes")
         options.acceptDNS = boolValue(config, "accept-dns", "acceptDNS")
+        if let raw = stringValue(config, "hostname"), !raw.isEmpty {
+            options.hostname = raw
+        }
         return options
     }
 
@@ -117,6 +122,7 @@ struct TSOptions: Equatable {
         }
         if let acceptRoutes { object["acceptRoutes"] = acceptRoutes }
         if let acceptDNS { object["acceptDNS"] = acceptDNS }
+        if let hostname, !hostname.isEmpty { object["hostname"] = hostname }
         guard !object.isEmpty,
               JSONSerialization.isValidJSONObject(object),
               let data = try? JSONSerialization.data(withJSONObject: object) else {

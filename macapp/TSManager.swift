@@ -399,6 +399,31 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         NSWorkspace.shared.open(url)
     }
 
+    /// 登录后改设备名：通过扩展的 `prefs` 命令走 EditPrefs，即时生效。
+    ///
+    /// 设备名是注册到控制面的节点属性，但 tailscaled 支持运行期改
+    /// （`ipn.MaskedPrefs.HostnameSet`），官方客户端改设备名也不用重新登录。
+    /// 只有引擎没跑起来时才做不到——那种情况下次登录会用新名字。
+    func applyHostnameLive(_ hostname: String) {
+        let trimmed = hostname.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return }
+        guard let session = manager?.connection as? NETunnelProviderSession,
+              manager?.connection.status == .connected,
+              !tsEngineName.isEmpty else { return }
+        let payload = #"{"hostname":"\#(trimmed)"}"#
+        let cmd = MergedTunnel.command(tsEngineName, "prefs \(payload)")
+        try? session.sendProviderMessage(cmd) { [weak self] data in
+            guard let reply = data.flatMap({ String(data: $0, encoding: .utf8) }) else { return }
+            DispatchQueue.main.async {
+                if reply.hasPrefix("error:") {
+                    self?.log("运行期改设备名失败: \(reply)")
+                } else {
+                    self?.log("设备名已更新为「\(trimmed)」")
+                }
+            }
+        }
+    }
+
     /// 退出当前 tailnet 登录态：通知扩展（如果在跑），并清掉本地身份文件。
     /// 按钮显示「登录授权」还是「退出登录」只看本地有没有身份，所以这里
     /// 必须真的把 `tailscaled.state` 清掉，不能只依赖运行时状态回传。
