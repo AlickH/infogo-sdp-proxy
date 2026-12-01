@@ -372,7 +372,9 @@ enum ProfileSurge {
                 lines.append("skip-proxy = \(g.skipProxy.joined(separator: ", "))")
             }
             if let httpListen = g.httpListen, !httpListen.isEmpty {
-                lines.append("http-listen = \(httpListen)")
+                // Surge 的监听串只有 `password@`，没有用户名位，因此只带密码。
+                let pass = g.localProxyPassword
+                lines.append("http-listen = \(pass.isEmpty ? "" : "\(pass)@")\(httpListen)")
             }
             if let socks5Listen = g.socks5Listen, !socks5Listen.isEmpty {
                 lines.append("socks5-listen = \(socks5Listen)")
@@ -406,6 +408,36 @@ enum ProfileSurge {
             }
             if !g.hijackDNS.isEmpty {
                 lines.append("hijack-dns = \(g.hijackDNS.joined(separator: ", "))")
+            }
+            if let v = g.ipv6 {
+                lines.append("ipv6 = \(v ? "true" : "false")")
+            }
+            if let v = g.ipv6VIF, !v.isEmpty {
+                lines.append("ipv6-vif = \(v)")
+            }
+            if let v = g.allowHotspotAccess {
+                lines.append("allow-hotspot-access = \(v ? "true" : "false")")
+            }
+            if let v = g.udpPriority {
+                lines.append("udp-priority = \(v ? "true" : "false")")
+            }
+            if let v = g.useLocalHostItemForProxy {
+                lines.append("use-local-host-item-for-proxy = \(v ? "true" : "false")")
+            }
+            if !g.alwaysRealIP.isEmpty {
+                lines.append("always-real-ip = \(g.alwaysRealIP.joined(separator: ", "))")
+            }
+            if let v = g.wifiAssist {
+                lines.append("wifi-assist = \(v ? "true" : "false")")
+            }
+            if let v = g.allHybrid {
+                lines.append("all-hybrid = \(v ? "true" : "false")")
+            }
+            if !g.forceHTTPEngineHosts.isEmpty {
+                lines.append("force-http-engine-hosts = \(g.forceHTTPEngineHosts.joined(separator: ", "))")
+            }
+            if !g.rawTCPHosts.isEmpty {
+                lines.append("always-raw-tcp-hosts = \(g.rawTCPHosts.joined(separator: ", "))")
             }
             sections.append(lines.joined(separator: "\n"))
         }
@@ -598,8 +630,11 @@ enum ProfileSurge {
             mergeUnique(items, into: &general.skipProxy, insertAtFront: isInsert)
         case "http-listen":
             let v = unquote(value).trimmingCharacters(in: .whitespaces)
-            if Profile.GeneralSettings.parseListenAddress(v) != nil {
-                general.httpListen = v
+            let segs = v.split(separator: "@", maxSplits: 1).map(String.init)
+            let address = segs.count == 2 ? segs[1] : v
+            if segs.count == 2 { general.localProxyPassword = segs[0] }
+            if Profile.GeneralSettings.parseListenAddress(address) != nil {
+                general.httpListen = address
             }
         case "socks5-listen":
             let v = unquote(value).trimmingCharacters(in: .whitespaces)
@@ -652,6 +687,43 @@ enum ProfileSurge {
             if let norm = Profile.GeneralSettings.normalizeLogLevel(unquote(value)) {
                 general.logLevel = norm
             }
+        case "ipv6":
+            if let b = parseBool(unquote(value)) {
+                general.ipv6 = b
+            }
+        case "ipv6-vif":
+            if let norm = Profile.GeneralSettings.normalizeIPv6VIF(unquote(value)) {
+                general.ipv6VIF = norm
+            }
+        case "allow-hotspot-access":
+            if let b = parseBool(unquote(value)) {
+                general.allowHotspotAccess = b
+            }
+        case "udp-priority":
+            if let b = parseBool(unquote(value)) {
+                general.udpPriority = b
+            }
+        case "use-local-host-item-for-proxy":
+            if let b = parseBool(unquote(value)) {
+                general.useLocalHostItemForProxy = b
+            }
+        case "always-real-ip":
+            mergeSurgeList(value, into: &general.alwaysRealIP,
+                           filter: { !$0.isEmpty })
+        case "wifi-assist":
+            if let b = parseBool(unquote(value)) {
+                general.wifiAssist = b
+            }
+        case "all-hybrid":
+            if let b = parseBool(unquote(value)) {
+                general.allHybrid = b
+            }
+        case "force-http-engine-hosts":
+            mergeSurgeList(value, into: &general.forceHTTPEngineHosts,
+                           filter: { !$0.isEmpty })
+        case "always-raw-tcp-hosts":
+            mergeSurgeList(value, into: &general.rawTCPHosts,
+                           filter: { !$0.isEmpty })
         default:
             break
         }

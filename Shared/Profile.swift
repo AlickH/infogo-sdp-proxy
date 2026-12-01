@@ -60,6 +60,33 @@ struct Profile: Equatable {
         var udpPolicyNotSupportedBehaviour: String? = nil
         var hijackDNS: [String] = []
         var logLevel: String? = nil
+        /// 完整 IPv6 支持：开启后查 AAAA 记录，否则只在直连 IPv6 地址时可用。
+        var ipv6: Bool? = nil
+        /// VIF 的 IPv6 模式：`disabled` / `auto` / `always`。
+        var ipv6VIF: String? = nil
+        /// 本地代理服务的账号（Clash `authentication: user:pass`）。
+        ///
+        /// 与 Surge 的 `password@` 不同：Surge 只有密码，Clash 是完整的
+        /// 用户名密码。分开存，序列化到 Surge 时只用密码——这样不会把一个
+        /// 用户名伪装成密码，导入回 Clash 也还能拼回去。
+        var localProxyUser: String = ""
+        var localProxyPassword: String = ""
+        /// 热点下也允许局域网访问代理服务（iOS）。
+        var allowHotspotAccess: Bool? = nil
+        /// 高系统负载时优先处理 UDP（俗称游戏模式）。
+        var udpPriority: Bool? = nil
+        /// 走代理时用本地 DNS 结果连目标，而不是在远端再解析一次。
+        var useLocalHostItemForProxy: Bool? = nil
+        /// 这些域名返回真实 IP 而不是 fake-ip。
+        var alwaysRealIP: [String] = []
+        /// Wi-Fi 质量差时启用蜂窝辅助。
+        var wifiAssist: Bool? = nil
+        /// Wi-Fi 与蜂窝同时使用（需无限流量）。
+        var allHybrid: Bool? = nil
+        /// 这些主机名强制按 HTTP 处理，以便抓包/改写/脚本生效。
+        var forceHTTPEngineHosts: [String] = []
+        /// 这些主机跳过协议嗅探，保持原始 TCP。
+        var rawTCPHosts: [String] = []
         var hasGeneralSection: Bool = false
 
         var hasAnyValue: Bool {
@@ -80,6 +107,27 @@ struct Profile: Equatable {
                 || udpPolicyNotSupportedBehaviour != nil
                 || !hijackDNS.isEmpty
                 || logLevel != nil
+                || ipv6 != nil
+                || ipv6VIF != nil
+                || !localProxyUser.isEmpty || !localProxyPassword.isEmpty
+                || allowHotspotAccess != nil
+                || udpPriority != nil
+                || useLocalHostItemForProxy != nil
+                || !alwaysRealIP.isEmpty
+                || wifiAssist != nil
+                || allHybrid != nil
+                || !forceHTTPEngineHosts.isEmpty
+                || !rawTCPHosts.isEmpty
+        }
+
+        /// `ipv6-vif` 的合法取值。旧写法 `off` 归一成 `disabled`。
+        static func normalizeIPv6VIF(_ raw: String) -> String? {
+            switch raw.trimmingCharacters(in: .whitespaces).lowercased() {
+            case "disabled", "off": return "disabled"
+            case "auto": return "auto"
+            case "always": return "always"
+            default: return nil
+            }
         }
 
         static func isValidIPv4(_ raw: String) -> Bool {

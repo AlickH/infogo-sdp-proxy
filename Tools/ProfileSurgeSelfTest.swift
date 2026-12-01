@@ -422,6 +422,75 @@ struct ProfileSurgeSelfTest {
               && cBack.rules.contains { $0.contains("myAI.yaml") },
               "providers=\(cBack.proxyProviders.count) rules=\(cBack.rules)")
 
+        // MARK: 新增 [General] 字段
+        //
+        // 这些键以前只解析不保存（或压根没解析），导入再导出就没了。
+        // 内容不影响运行引擎，但配置是人写的，转换一次少一段谁都会以为
+        // 程序坏了——先把保真度补上，引擎用不用是另一件事。
+        let generalExtra = """
+        [General]
+        ipv6 = true
+        ipv6-vif = auto
+        allow-hotspot-access = true
+        udp-priority = false
+        use-local-host-item-for-proxy = true
+        always-real-ip = *.corp.com, 10.0.0.0/8
+        wifi-assist = true
+        all-hybrid = false
+        force-http-engine-hosts = api.example.com
+        always-raw-tcp-hosts = game.example.com
+
+        [Rule]
+        FINAL,DIRECT
+        """
+        let ge = ProfileSurge.parse(generalExtra)
+        let geOut = ProfileSurge.serialize(ge)
+        let geBack = ProfileSurge.parse(geOut)
+        check("[General] 新增字段往返无损",
+              geBack.general == ge.general,
+              "二次解析=\(geBack.general)")
+        check("ipv6-vif 归一化：off → disabled，非法值丢弃",
+              Profile.GeneralSettings.normalizeIPv6VIF("off") == "disabled"
+              && Profile.GeneralSettings.normalizeIPv6VIF("AUTO") == "auto"
+              && Profile.GeneralSettings.normalizeIPv6VIF("bogus") == nil)
+
+        // MARK: Clash 监听设置映射
+        //
+        // Clash 的 port / mixed-port / socks-port / allow-lan / authentication
+        // 与 Surge 的 http-listen / socks5-listen / allow-wifi-access 是同一组
+        // 设置。之前顶层标量键整段被跳过，转成自有样式后这几项就没了。
+        let clashListen = """
+        port: 7890
+        socks-port: 7891
+        allow-lan: true
+        authentication:
+          - "alick:secret"
+        proxies:
+          - name: A
+            type: ss
+            server: 1.1.1.1
+            port: 8388
+            cipher: aes-256-gcm
+            password: x
+        rules:
+          - MATCH,DIRECT
+        """
+        let cl = ProfileCodec.parse(clashListen)
+        check("Clash 端口映射到 http-listen / socks5-listen",
+              cl.general.httpListen == "0.0.0.0:7890"
+              && cl.general.socks5Listen == "0.0.0.0:7891",
+              "http=\(String(describing: cl.general.httpListen)) socks=\(String(describing: cl.general.socks5Listen))")
+        check("Clash allow-lan 映射到 allow-wifi-access",
+              cl.general.allowWiFiAccess == true)
+        check("Clash authentication 拆成用户名与密码",
+              cl.general.localProxyUser == "alick"
+              && cl.general.localProxyPassword == "secret",
+              "user=\(cl.general.localProxyUser) pass=\(cl.general.localProxyPassword)")
+        let clOut = ProfileCodec.serialize(cl, format: .surge)
+        check("转换后 http-listen 带密码且不含用户名",
+              clOut.contains("http-listen = secret@0.0.0.0:7890"),
+              clOut.components(separatedBy: "\n\n").first ?? "")
+
         print("  \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

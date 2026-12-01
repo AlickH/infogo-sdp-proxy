@@ -182,14 +182,30 @@ enum ProfileYAML {
                 continue
             }
             if indent == 0, !isSeqItem, let colon = trimmed.firstIndex(of: ":") {
-                // 顶层的其他标量键（port / mode 等）忽略，但不算错误
+                // 顶层标量键：既结束上一段，本身也可能是要接管的设置
+                // （Clash 的 port / mixed-port / socks-port / allow-lan）。
                 flush()
                 section = ""
-                _ = colon
+                let key = trimmed[trimmed.startIndex..<colon]
+                    .trimmingCharacters(in: .whitespaces).lowercased()
+                let value = trimmed[trimmed.index(after: colon)...]
+                    .trimmingCharacters(in: .whitespaces)
+                applyClashListener(key: key, value: unquote(value), into: &profile)
                 continue
             }
 
             switch section {
+            // Clash 的 `authentication` 是块列表（`- "user:pass"`），
+            // 本项目只支持一个本地代理账号，取第一条即止。
+            case "authentication":
+                if trimmed.hasPrefix("- "), profile.general.localProxyUser.isEmpty {
+                    let item = unquote(String(trimmed.dropFirst(2))
+                        .trimmingCharacters(in: .whitespaces))
+                    if let colon = item.firstIndex(of: ":") {
+                        profile.general.localProxyUser = String(item[..<colon])
+                        profile.general.localProxyPassword = String(item[item.index(after: colon)...])
+                    }
+                }
             case "rules":
                 if trimmed.hasPrefix("- ") {
                     let v = String(trimmed.dropFirst(2))
@@ -639,6 +655,40 @@ enum ProfileYAML {
     ///
     /// 每项本身是行内 map，交给 `parseFlowMap` 递归。切分同样按顶层逗号——
     /// 括号内的逗号是各自 map 的分隔符，不能在这一层切。
+    /// Clash 的监听设置 → 模型里的对应字段。
+    ///
+    /// `authentication` 是块列表（`- "user:pass"`），这里先按单行处理；
+    /// 块式写法由调用方逐行传入，第一条即生效——本项目只支持一个本地
+    /// 代理账号，多账号没有意义。
+    private static func applyClashListener(key: String, value: String,
+                                           into profile: inout Profile) {
+        let trimmed = value.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return }
+        switch key {
+        case "port", "mixed-port":
+            if let port = Int(trimmed), (1...65535).contains(port) {
+                profile.general.httpListen = "0.0.0.0:\(port)"
+            }
+        case "socks-port":
+            if let port = Int(trimmed), (1...65535).contains(port) {
+                profile.general.socks5Listen = "0.0.0.0:\(port)"
+            }
+        case "allow-lan":
+            profile.general.allowWiFiAccess = (trimmed.lowercased() == "true")
+        case "authentication":
+            // 行内列表或单值都可能是 `user:pass`
+            let item = trimmed
+                .trimmingCharacters(in: CharacterSet(charactersIn: "[]\"-"))
+                .trimmingCharacters(in: .whitespaces)
+            if let colon = item.firstIndex(of: ":") {
+                profile.general.localProxyUser = String(item[..<colon])
+                profile.general.localProxyPassword = String(item[item.index(after: colon)...])
+            }
+        default:
+            break
+        }
+    }
+
     static func parseFlowMapList(_ s: String) -> [[String: Any]] {
         var body = s.trimmingCharacters(in: .whitespaces)
         if body.hasPrefix("[") { body.removeFirst() }
