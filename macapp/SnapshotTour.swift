@@ -24,12 +24,14 @@ final class SnapshotTour: ObservableObject {
     @Published var showProfileEditor = false
     /// 驱动「解密抓包」二级页面（设置 → 解密抓包）
     @Published var captureRoute = false
-    /// 代理页的作用域（"nodes" / "providers"），巡览要截到「代理组」那一屏
-    @Published var proxiesScope: String?
+    /// 代理页的折叠态：true 时两个区块都收成横向滚动
+    @Published var proxiesFold: Bool?
     /// 规则页的作用域（"rules" / "providers"），同上
     @Published var rulesScope: String?
     /// 策略组详情的组名；非空时策略页打开该组的 sheet
     @Published var policyGroup: String?
+    /// 策略页的折叠态
+    @Published var policyFold: Bool?
 
     // 沙箱进程读不到任意 /tmp 路径，放 App Group 容器里
     private static var containerDir: String {
@@ -95,6 +97,19 @@ final class SnapshotTour: ObservableObject {
             }
         }
 
+        // 策略页两个区块的展开 / 折叠各截一张
+        steps.append((t, { SnapshotTour.shared.section = .policy
+                           SnapshotTour.shared.policyFold = false }, nil))
+        t += 0.8
+        steps.append((t, {}, "policy-expanded"))
+        t += 0.4
+        steps.append((t, { SnapshotTour.shared.policyFold = true }, nil))
+        t += 0.6
+        steps.append((t, {}, "policy-folded"))
+        t += 0.4
+        steps.append((t, { SnapshotTour.shared.policyFold = false }, nil))
+        t += 0.4
+
         // 策略组详情 sheet：成员网格与选中态
         steps.append((t, { SnapshotTour.shared.section = .policy
                            SnapshotTour.shared.policyGroup =
@@ -107,14 +122,19 @@ final class SnapshotTour: ObservableObject {
         steps.append((t, { SnapshotTour.shared.policyGroup = nil }, nil))
         t += 0.5
 
-        // 代理组 / 规则集两个作用域各自单独截一张：内容和节点、规则不同
+        // 代理页两个区块的展开 / 折叠各截一张
         steps.append((t, { SnapshotTour.shared.section = .proxies
-                           SnapshotTour.shared.proxiesScope = "providers" }, nil))
+                           SnapshotTour.shared.proxiesFold = false }, nil))
         t += 0.8
-        steps.append((t, {}, "proxies-providers"))
+        steps.append((t, {}, "proxies-expanded"))
         t += 0.4
-        steps.append((t, { SnapshotTour.shared.proxiesScope = "nodes" }, nil))
+        steps.append((t, { SnapshotTour.shared.proxiesFold = true }, nil))
+        t += 0.6
+        steps.append((t, {}, "proxies-folded"))
         t += 0.4
+        steps.append((t, { SnapshotTour.shared.proxiesFold = false }, nil))
+        t += 0.4
+
         steps.append((t, { SnapshotTour.shared.section = .rules
                            SnapshotTour.shared.rulesScope = "providers" }, nil))
         t += 0.8

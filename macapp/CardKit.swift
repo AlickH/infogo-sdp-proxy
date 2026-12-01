@@ -22,6 +22,8 @@ import GlyphixTextFx
 enum AppCornerRadius {
     static let card: CGFloat = 10
     static let nestedCard: CGFloat = 8
+    /// 代理 / 策略页的大卡片：接近参考卡的造型，比分组列表卡圆得多。
+    static let tile: CGFloat = 24
 }
 
 // MARK: - 分组列表卡片
@@ -207,6 +209,244 @@ extension View {
     ///   `Glass` 没有阴影参数，说明阴影是内部渲染的
     func glassSurfaceCard(cornerRadius: CGFloat = AppCornerRadius.card) -> some View {
         self.glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
+    }
+}
+
+// MARK: - 指标卡（代理 / 策略页）
+
+/// 代理与策略页共用的大卡片：图标 + 右上角单位、主标题、底部说明 + 箭头。
+///
+/// 造型取自参考的「步数 / 睡眠」卡：玻璃面，三段纵向排布，右上角是淡灰的
+/// 单位小字，底部那行用次级灰、箭头是细描边圆环。卡片不承载交互语义，
+/// 点击与右键菜单由调用方挂在返回值上。
+///
+/// 三个槽位都是具名参数：Swift 的多尾随闭包只允许第一个不带标签，写出来
+/// 会是「首参无标签、后两个有标签」的混搭，调用处读不出结构。
+struct MetricTileCard<TopTrailing: View, BottomLeading: View, BottomTrailing: View>: View {
+    let icon: String
+    let tint: Color
+    /// 主标题：节点名 / 组名 / 当前出口。字号大，允许折到两行。
+    let title: String
+    let topTrailing: () -> TopTrailing
+    let bottomLeading: () -> BottomLeading
+    let bottomTrailing: () -> BottomTrailing
+
+    init(icon: String,
+         tint: Color,
+         title: String,
+         @ViewBuilder topTrailing: @escaping () -> TopTrailing,
+         @ViewBuilder bottomLeading: @escaping () -> BottomLeading,
+         @ViewBuilder bottomTrailing: @escaping () -> BottomTrailing) {
+        self.icon = icon
+        self.tint = tint
+        self.title = title
+        self.topTrailing = topTrailing
+        self.bottomLeading = bottomLeading
+        self.bottomTrailing = bottomTrailing
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 22, height: 22)
+
+                Spacer(minLength: 0)
+
+                topTrailing()
+            }
+            .frame(height: 22)
+
+            Spacer(minLength: 14)
+
+            Text(title)
+                .font(.system(size: 28, weight: .bold))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Spacer(minLength: 14)
+
+            HStack(spacing: 6) {
+                bottomLeading()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                bottomTrailing()
+                    .fixedSize()
+            }
+            .frame(minHeight: 18)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassSurfaceCard(cornerRadius: AppCornerRadius.tile)
+    }
+}
+
+/// 右上角的单位小字，对应参考卡的「/8000」「/8h」。
+struct MetricTileUnitText: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 15))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+    }
+}
+
+/// 底部左侧的说明小字，对应参考卡的「Steps」「Sleep」。
+struct MetricTileCaptionText: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 14))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+    }
+}
+
+/// 底部右侧的细描边箭头：只是「点进去」的提示，不承担点击。
+struct TileDisclosureArrow: View {
+    var body: some View {
+        Image(systemName: "arrow.right.circle")
+            .font(.system(size: 17, weight: .regular))
+            .foregroundStyle(.tertiary)
+    }
+}
+
+/// 折叠 / 展开按钮：折叠后网格改成横向滚动，展开时回到页面内换行排布。
+struct TileFoldButton: View {
+    let folded: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: folded ? "rectangle.expand.vertical"
+                                     : "rectangle.compress.vertical")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .help(folded ? "展开：卡片回到页面内换行排布" : "折叠：卡片改为横向滚动")
+    }
+}
+
+/// 区块标题行：左侧是区块名与条数，右侧挂折叠按钮。
+struct TileSectionHeader<Accessory: View>: View {
+    let title: String
+    let count: Int
+    @ViewBuilder let accessory: () -> Accessory
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.headline)
+            Text("\(count)")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            Spacer(minLength: 0)
+            accessory()
+        }
+    }
+}
+
+/// 卡片排布：展开时按可用宽度换行的网格，折叠时单行横向滚动。
+///
+/// 两种形态用同一个 Layout：列数与卡片宽度都由它按拿到的宽度算，
+/// 子视图不用自己量。
+struct TileFlow<Content: View>: View {
+    let minimumCardWidth: CGFloat
+    let folded: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if folded {
+            ScrollView(.horizontal) {
+                TileGridLayout(minimumCardWidth: minimumCardWidth, singleRow: true) {
+                    content()
+                }
+            }
+            .scrollIndicators(.hidden)
+            .scrollClipDisabled()
+        } else {
+            TileGridLayout(minimumCardWidth: minimumCardWidth, singleRow: false) {
+                content()
+            }
+        }
+    }
+}
+
+private struct TileGridLayout: Layout {
+    let minimumCardWidth: CGFloat
+    /// 折叠态：单行、每张卡按最小宽度定宽，超出部分横向滚。
+    let singleRow: Bool
+    var spacing: CGFloat = 16
+
+    private func columnCount(width: CGFloat, count: Int) -> Int {
+        if singleRow { return max(count, 1) }
+        guard width > 0, count > 0 else { return 1 }
+        let fitting = Int((width + spacing) / (minimumCardWidth + spacing))
+        return max(1, min(count, fitting))
+    }
+
+    private func columnWidth(width: CGFloat, columns: Int) -> CGFloat {
+        if singleRow { return minimumCardWidth }
+        return (width - CGFloat(columns - 1) * spacing) / CGFloat(columns)
+    }
+
+    private func rows(width: CGFloat, subviews: Subviews) -> [[Int]] {
+        let columns = columnCount(width: width, count: subviews.count)
+        return stride(from: 0, to: subviews.count, by: columns).map {
+            Array($0..<min($0 + columns, subviews.count))
+        }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 0
+        guard !subviews.isEmpty else { return .zero }
+        let columns = columnCount(width: width, count: subviews.count)
+        let cardWidth = columnWidth(width: width, columns: columns)
+        var total: CGFloat = 0
+        for (i, row) in rows(width: width, subviews: subviews).enumerated() {
+            let height = row
+                .map { subviews[$0].sizeThatFits(ProposedViewSize(width: cardWidth, height: nil)).height }
+                .max() ?? 0
+            total += height + (i == 0 ? 0 : spacing)
+        }
+        let rowWidth = singleRow
+            ? CGFloat(subviews.count) * cardWidth + CGFloat(subviews.count - 1) * spacing
+            : width
+        return CGSize(width: rowWidth, height: total)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize,
+                       subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty else { return }
+        let columns = columnCount(width: bounds.width, count: subviews.count)
+        let cardWidth = columnWidth(width: bounds.width, columns: columns)
+        var y = bounds.minY
+        for row in rows(width: bounds.width, subviews: subviews) {
+            // 同一行按最高的一张卡统一定高：标题折行的那张不会把旁边的
+            // 拉成两种高度，卡片底部那行也就对齐了。
+            let rowHeight = row
+                .map { subviews[$0].sizeThatFits(ProposedViewSize(width: cardWidth, height: nil)).height }
+                .max() ?? 0
+            for (i, index) in row.enumerated() {
+                subviews[index].place(
+                    at: CGPoint(x: bounds.minX + CGFloat(i) * (cardWidth + spacing), y: y),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: cardWidth, height: rowHeight)
+                )
+            }
+            y += rowHeight + spacing
+        }
     }
 }
 

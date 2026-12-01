@@ -6,46 +6,54 @@ import SwiftUI
 /// 当前出口混在卡片里，既不好找也不好点。现在一级只显示组卡片 + 当前出口，
 /// 点进去选节点，和「代理」页的卡片 → 详情结构一致。
 ///
-/// 卡片造型与 Mipa 的代理组卡片同一套（`glassSurfaceCard()`）。
+/// 卡片造型与代理页同一套（`MetricTileCard`）：当前出口是卡片的主标题，
+/// 组类型与成员数在右上角，组名放在底部说明行。
 struct PolicyPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
 
     @State private var editing: Profile.ProxyGroup?
+    @State private var folded = false
 
     private let minimumCardWidth: CGFloat = 300
 
     var body: some View {
-        GeometryReader { proxy in
-            ScrollView {
-                let contentWidth = max(0, proxy.size.width - AppPageLayout.horizontalPadding * 2)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                TileSectionHeader(title: "策略组", count: store.effective.proxyGroups.count) {
+                    TileFoldButton(folded: folded) {
+                        withAnimation(.easeInOut(duration: 0.2)) { folded.toggle() }
+                    }
+                }
+
                 if store.effective.proxyGroups.isEmpty {
                     Text("还没有策略组。在配置文件的 proxy-groups 里定义，或用配置面板导入。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.vertical, 16)
-                        .padding(.horizontal, AppPageLayout.horizontalPadding)
+                        .padding(.vertical, 8)
                 } else {
-                    ProxyCardGrid(
-                        availableWidth: contentWidth,
-                        minimumCardWidth: minimumCardWidth,
-                        itemCount: store.effective.proxyGroups.count,
-                        contentHorizontalPadding: AppPageLayout.horizontalPadding
-                    ) {
+                    TileFlow(minimumCardWidth: minimumCardWidth, folded: folded) {
                         ForEach(store.effective.proxyGroups) { group in
                             groupCard(group)
                         }
                     }
                 }
             }
-            // 同代理页：玻璃卡片的光晕不能被 ScrollView 边界裁掉。
-            .scrollClipDisabled()
+            .padding(.vertical, 16)
+            .padding(.horizontal, AppPageLayout.horizontalPadding)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        // 同代理页：玻璃卡片的光晕不能被 ScrollView 边界裁掉。
+        .scrollClipDisabled()
         // 调试快照：由 SnapshotTour 指定要打开的策略组
         .onReceive(SnapshotTour.shared.$policyGroup) { want in
             guard let want else { return }
             editing = store.effective.proxyGroups.first { $0.name == want }
+        }
+        // 调试快照：折叠态
+        .onReceive(SnapshotTour.shared.$policyFold) { want in
+            guard let want else { return }
+            folded = want
         }
         .sheet(item: $editing) { group in
             PolicyGroupSheet(
@@ -62,47 +70,21 @@ struct PolicyPane: View {
 
     private func groupCard(_ group: Profile.ProxyGroup) -> some View {
         let exit = currentExit(group)
-        return VStack(alignment: .leading, spacing: 0) {
-            // 与 Mipa 的组卡标题行一致：组名 + 「· 类型 · 成员数」小字，
-            // 类型不是实心标签。
-            HStack(spacing: 8) {
-                Text(group.name)
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Text("· \(group.typeLabel) · \(group.proxies.count)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Spacer(minLength: 0)
-
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(GlassCardTintPalette.networkActivityBlue)
+        return MetricTileCard(
+            icon: "arrow.triangle.branch",
+            tint: GlassCardTintPalette.networkActivityBlue,
+            title: exit,
+            topTrailing: {
+                MetricTileUnitText(text: "\(group.typeLabel) · \(group.proxies.count)")
+            },
+            bottomLeading: {
+                MetricTileCaptionText(text: group.name)
+            },
+            bottomTrailing: {
+                TileDisclosureArrow()
             }
-            .padding(12)
-
-            OverviewCardSeparator()
-
-            HStack(spacing: 4) {
-                Image(systemName: "arrow.right.circle")
-                    .foregroundStyle(.secondary)
-                Text(exit)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(12)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassSurfaceCard()
-        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.card, style: .continuous))
+        )
+        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
         .onTapGesture { editing = group }
         .contextMenu {
             Button("打开…") { editing = group }

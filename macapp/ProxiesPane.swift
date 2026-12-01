@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 代理页：两类内容，用顶部分段切换。
+/// 代理页：两类内容，上下两个区块排列。
 ///
 /// - **代理**：自己在配置里写的单个节点
 /// - **代理组**：订阅源（proxy-providers）。点进去是该订阅的节点列表，
@@ -9,139 +9,92 @@ import SwiftUI
 /// PROXY / US / AI 这类**策略组**不在这里——它们属于「策略」页。
 /// 两者概念不同：订阅组是「一批节点」，策略组是「规则引用时走哪个」。
 ///
-/// 布局与 Mipa 的代理页同一套：`ProxyCardGrid` + `glassSurfaceCard()`，
-/// 卡片分「标题 / 分隔线 / 元数据」三段。
+/// 两个区块各有折叠按钮：展开时卡片在页面内换行排布，折叠后收成单行、
+/// 由横向滚动查看，给下面的区块让出高度。
 struct ProxiesPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
 
-    /// 代理页的两个作用域。没有订阅源时不显示切换器，直接列节点。
-    private enum Scope: Hashable {
-        case nodes
-        case providers
-    }
-
-    @State private var scope: Scope = .nodes
-    @State private var editingProxy: String?
-    /// 订阅节点的只读查看。
-    @State private var viewingProxy: String?
-    @State private var viewingProvider: String?
-    @State private var editingProvider: String?
+    @State private var nodesFolded = false
+    @State private var providersFolded = false
+    @State private var sheet: Sheet?
 
     private let minimumCardWidth: CGFloat = 300
 
     var body: some View {
-        VStack(spacing: 0) {
-            if !providers.isEmpty {
-                scopePicker
-            }
-            GeometryReader { proxy in
-                ScrollView {
-                    let contentWidth = max(0, proxy.size.width - AppPageLayout.horizontalPadding * 2)
-                    if scope == .nodes {
-                        nodeGrid(availableWidth: contentWidth)
-                    } else {
-                        providerGrid(availableWidth: contentWidth)
-                    }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                nodeSection
+                if !providers.isEmpty {
+                    providerSection
                 }
-                // ScrollView 默认把内容裁到边界，玻璃卡片自带的光晕和阴影
-                // 一超出卡片就被切掉，看着像「阴影被削了一半」。Mipa 的
-                // 两个列表页同样关掉了这个裁剪。
-                .scrollClipDisabled()
             }
+            .padding(.vertical, 16)
+            .padding(.horizontal, AppPageLayout.horizontalPadding)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        // 调试快照：由 SnapshotTour 切到「代理组」那一屏
-        .onReceive(SnapshotTour.shared.$proxiesScope) { want in
-            switch want {
-            case "providers": scope = .providers
-            case "nodes": scope = .nodes
-            default: break
+        // ScrollView 默认把内容裁到边界，玻璃卡片自带的光晕和阴影
+        // 一超出卡片就被切掉，看着像「阴影被削了一半」。
+        .scrollClipDisabled()
+        // 调试快照：由 SnapshotTour 切换两个区块的折叠态
+        .onReceive(SnapshotTour.shared.$proxiesFold) { want in
+            guard let want else { return }
+            nodesFolded = want
+            providersFolded = want
+        }
+        .sheet(item: $sheet) { sheet in
+            switch sheet {
+            case .editProxy(let name):
+                ProxyEditSheet(type: typeOfProxy(name), existingName: name)
+            case .viewProxy(let name):
+                ProxyEditSheet(type: typeOfProxy(name), existingName: name, readOnly: true)
+            case .viewProvider(let name):
+                ProviderNodesSheet(name: name)
+            case .editProvider(let name):
+                ProviderEditSheet(name: name)
             }
-        }
-        .sheet(item: Binding(
-            get: { editingProxy.map(ProxyEditBox.init) },
-            set: { editingProxy = $0?.name }
-        )) { box in
-            ProxyEditSheet(type: store.mergedProxies
-                            .first { $0.name == box.name }?.type ?? "",
-                           existingName: box.name)
-        }
-        .sheet(item: Binding(
-            get: { viewingProxy.map(ProxyEditBox.init) },
-            set: { viewingProxy = $0?.name }
-        )) { box in
-            ProxyEditSheet(type: store.mergedProxies
-                            .first { $0.name == box.name }?.type ?? "",
-                           existingName: box.name,
-                           readOnly: true)
-        }
-        .sheet(item: Binding(
-            get: { viewingProvider.map(NameBox.init) },
-            set: { viewingProvider = $0?.name }
-        )) { box in
-            ProviderNodesSheet(name: box.name)
-        }
-        .sheet(item: Binding(
-            get: { editingProvider.map(NameBox.init) },
-            set: { editingProvider = $0?.name }
-        )) { box in
-            ProviderEditSheet(name: box.name)
         }
     }
 
-    // MARK: - 作用域
+    // MARK: - 区块
 
-    private var scopePicker: some View {
-        Picker("", selection: $scope) {
-            Text("代理 (\(store.mergedProxies.count))").tag(Scope.nodes)
-            Text("代理组 (\(providers.count))").tag(Scope.providers)
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .padding(.horizontal, AppPageLayout.horizontalPadding)
-        .padding(.top, 12)
-        .padding(.bottom, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
+    private var nodeSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            TileSectionHeader(title: "代理", count: store.mergedProxies.count) {
+                TileFoldButton(folded: nodesFolded) {
+                    withAnimation(.easeInOut(duration: 0.2)) { nodesFolded.toggle() }
+                }
+            }
 
-    // MARK: - 网格
-
-    @ViewBuilder
-    private func nodeGrid(availableWidth: CGFloat) -> some View {
-        if store.mergedProxies.isEmpty {
-            VStack(alignment: .leading) {
+            if store.mergedProxies.isEmpty {
                 Text("还没有节点。用右上角「+」添加，或在配置文件里写 proxies。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, 16)
-            .padding(.horizontal, AppPageLayout.horizontalPadding)
-        } else {
-            // 只列 **配置文件里显式写的** 节点。订阅展开的几百个节点
-            // 属于各自的订阅源，挂在「代理组」里，不该混进这里。
-            ProxyCardGrid(
-                availableWidth: availableWidth,
-                minimumCardWidth: minimumCardWidth,
-                itemCount: store.mergedProxies.count,
-                contentHorizontalPadding: AppPageLayout.horizontalPadding
-            ) {
-                ForEach(store.mergedProxies) { p in
-                    nodeCard(p)
+                    .padding(.vertical, 8)
+            } else {
+                // 只列 **配置文件里显式写的** 节点。订阅展开的几百个节点
+                // 属于各自的订阅源，挂在「代理组」里，不该混进这里。
+                TileFlow(minimumCardWidth: minimumCardWidth, folded: nodesFolded) {
+                    ForEach(store.mergedProxies) { p in
+                        nodeCard(p)
+                    }
                 }
             }
         }
     }
 
-    private func providerGrid(availableWidth: CGFloat) -> some View {
-        ProxyCardGrid(
-            availableWidth: availableWidth,
-            minimumCardWidth: minimumCardWidth,
-            itemCount: providers.count,
-            contentHorizontalPadding: AppPageLayout.horizontalPadding
-        ) {
-            ForEach(providers, id: \.name) { p in
-                providerCard(p)
+    private var providerSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            TileSectionHeader(title: "代理组", count: providers.count) {
+                TileFoldButton(folded: providersFolded) {
+                    withAnimation(.easeInOut(duration: 0.2)) { providersFolded.toggle() }
+                }
+            }
+
+            TileFlow(minimumCardWidth: minimumCardWidth, folded: providersFolded) {
+                ForEach(providers, id: \.name) { p in
+                    providerCard(p)
+                }
             }
         }
     }
@@ -151,130 +104,92 @@ struct ProxiesPane: View {
     private func nodeCard(_ p: Profile.Proxy) -> some View {
         let local = store.isLocalProxy(p.name)
         let subtitle = proxySubtitle(p)
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: icon(for: p.type))
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(GlassCardTintPalette.proxyTrafficOrange)
-                    .frame(width: 16, height: 16)
-
-                Text(p.name)
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Spacer(minLength: 0)
-
-                SourceBadge(local: local)
-
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(GlassCardTintPalette.proxyTrafficOrange)
+        return MetricTileCard(
+            icon: icon(for: p.type),
+            tint: GlassCardTintPalette.proxyTrafficOrange,
+            title: p.name,
+            topTrailing: {
+                MetricTileUnitText(text: p.type.uppercased())
+            },
+            bottomLeading: {
+                HStack(spacing: 6) {
+                    MetricTileCaptionText(text: subtitle.isEmpty ? "—" : subtitle)
+                    SourceBadge(local: local)
+                }
+            },
+            bottomTrailing: {
+                TileDisclosureArrow()
             }
-            .padding(12)
-
-            OverviewCardSeparator()
-
-            HStack(spacing: 8) {
-                Text(subtitle.isEmpty ? "—" : subtitle)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-
-                Spacer(minLength: 8)
-
-                ProxyMetadataTag(text: p.type.uppercased(),
-                                 backgroundColor: GlassCardTintPalette.networkActivityBlue)
-            }
-            .padding(12)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassSurfaceCard()
-        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.card, style: .continuous))
+        )
+        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
         .onTapGesture {
-            if isSubscriptionNode(p.name) { viewingProxy = p.name }
-            else { editingProxy = p.name }
+            sheet = isSubscriptionNode(p.name) ? .viewProxy(p.name) : .editProxy(p.name)
         }
         .contextMenu {
             if isSubscriptionNode(p.name) {
-                Button("查看订阅节点…") { viewingProxy = p.name }
+                Button("查看订阅节点…") { sheet = .viewProxy(p.name) }
             } else {
-                Button("编辑…") { editingProxy = p.name }
+                Button("编辑…") { sheet = .editProxy(p.name) }
                 Button("删除", role: .destructive) { deleteProxy(p.name) }
             }
         }
     }
 
     private func providerCard(_ p: ProviderRow) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: "arrow.down.circle")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(GlassCardTintPalette.proxyTrafficOrange)
-                    .frame(width: 16, height: 16)
-
-                Text(p.name)
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Spacer(minLength: 0)
-
+        MetricTileCard(
+            icon: "arrow.down.circle",
+            tint: GlassCardTintPalette.proxyTrafficOrange,
+            title: p.name,
+            topTrailing: {
+                MetricTileUnitText(text: "\(p.count) 个节点")
+            },
+            bottomLeading: {
+                MetricTileCaptionText(text: providerSubtitle(p))
+            },
+            bottomTrailing: {
+                // 底部箭头换成刷新按钮：订阅卡最常做的是重新拉取。
                 Button {
                     refresh(p.name)
                 } label: {
                     Image(systemName: "arrow.clockwise")
-                        .font(.caption)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .help("立即更新该订阅")
-
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(GlassCardTintPalette.proxyTrafficOrange)
             }
-            .padding(12)
-
-            OverviewCardSeparator()
-
-            HStack(spacing: 8) {
-                Text(providerSubtitle(p))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Spacer(minLength: 8)
-
-                ProxyMetadataTag(text: "\(p.count) 个节点",
-                                 backgroundColor: GlassCardTintPalette.proxyTrafficOrange,
-                                 monospacedDigits: true)
-            }
-            .padding(12)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassSurfaceCard()
-        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.card, style: .continuous))
-        .onTapGesture { viewingProvider = p.name }
+        )
+        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
+        .onTapGesture { sheet = .viewProvider(p.name) }
         .contextMenu {
-            Button("查看节点…") { viewingProvider = p.name }
-            Button("编辑订阅…") { editingProvider = p.name }
+            Button("查看节点…") { sheet = .viewProvider(p.name) }
+            Button("编辑订阅…") { sheet = .editProvider(p.name) }
             Button("立即更新") { refresh(p.name) }
         }
     }
 
-    /// sheet(item:) 需要一个 Identifiable，String 不满足
-    private struct ProxyEditBox: Identifiable {
-        let name: String
-        var id: String { name }
+    /// 四张 sheet 合成一个枚举：同时只会有一张打开，用四个独立的 item
+    /// 绑定既啰嗦，也让 body 的类型检查慢到超时。
+    private enum Sheet: Identifiable {
+        case editProxy(String)
+        case viewProxy(String)
+        case viewProvider(String)
+        case editProvider(String)
+
+        var id: String {
+            switch self {
+            case .editProxy(let name): return "editProxy:\(name)"
+            case .viewProxy(let name): return "viewProxy:\(name)"
+            case .viewProvider(let name): return "viewProvider:\(name)"
+            case .editProvider(let name): return "editProvider:\(name)"
+            }
+        }
     }
 
-    private struct NameBox: Identifiable {
-        let name: String
-        var id: String { name }
+    private func typeOfProxy(_ name: String) -> String {
+        store.mergedProxies.first { $0.name == name }?.type ?? ""
     }
 
     // MARK: - 数据
