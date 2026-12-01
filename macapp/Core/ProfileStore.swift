@@ -154,10 +154,19 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     private func apply(raw: String, mergeSecrets: Bool = false) {
         text = raw
         var parsedProfile = ProfileCodec.parse(raw)
-        let recorded = subscribedNamesByProfile[activeID] ?? []
-        subscribedProxyNames = recorded.isEmpty
-            ? Set(parsedProfile.proxies.map(\.name))
-            : Set(recorded)
+        // 「哪些节点来自订阅」只对订阅档案有意义。
+        //
+        // 之前不看档案模式：只要没有历史记录，就把文件里的**全部**节点当成
+        // 订阅节点，于是导入的本地配置里每条都标着「订阅」。
+        // 本地档案里的节点就是用户自己写的，一个都不算订阅。
+        if entries.first(where: { $0.id == activeID })?.mode == .subscription {
+            let recorded = subscribedNamesByProfile[activeID] ?? []
+            subscribedProxyNames = recorded.isEmpty
+                ? Set(parsedProfile.proxies.map(\.name))
+                : Set(recorded)
+        } else {
+            subscribedProxyNames = []
+        }
         if mergeSecrets {
             parsedProfile = parsedProfile.mergingSecrets(ProfileSecrets.load())
             // 编辑器展示完整内容，否则用户保存一次就把补回来的敏感字段写丢。
