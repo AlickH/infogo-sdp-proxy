@@ -561,14 +561,18 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         entries.first { $0.id == activeID }?.mode == .subscription
     }
 
-    /// 该节点是否由本地维护（App 内新建/登录写入），而不是订阅内容。
-    /// 订阅档案里的普通节点一律算订阅；本地节点单独存 localProxies。
-    /// 只以「本地配置里有没有这个节点」为准：
-    /// localProxies = 你在 App 里创建/登录生成并保存过的节点；
-    /// 其余（来自订阅文件或档案内容）都是订阅。
-    func isLocalProxy(_ name: String) -> Bool {
-        // 订阅返回里有这个名字 → 订阅（以最近一次拉取为准）
-        localProxies[name] != nil && !subscribedProxyNames.contains(name)
+    /// 该节点是否来自远端订阅（因此刷新会被覆盖、不可编辑）。
+    ///
+    /// 判据是**档案模式**：订阅档案里的节点来自远端，本地档案里的节点是
+    /// 用户自己写在配置文件里的。之前用「App 内创建过没有」（localProxies）
+    /// 来判断，语义不对——手写在配置文件里的 socks / WG 不在 localProxies
+    /// 里，就被标成了「订阅」。
+    ///
+    /// 订阅档案里仍有例外：用户自己「+」添加的本地节点会被合并进配置，
+    /// 那些应当算本地（能编辑），所以再看一眼 localProxies。
+    func isSubscriptionProxy(_ name: String) -> Bool {
+        guard activeIsSubscription else { return false }
+        return !localProxies.keys.contains(name)
     }
 
     /// 删除一个节点（任意来源：订阅节点、手写节点、本地节点）。

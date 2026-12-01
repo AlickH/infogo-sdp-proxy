@@ -142,7 +142,7 @@ struct ProxiesPane: View {
     // MARK: - 卡片
 
     private func nodeCard(_ p: Profile.Proxy) -> some View {
-        let local = store.isLocalProxy(p.name)
+        let local = !store.isSubscriptionProxy(p.name)
         let subtitle = proxySubtitle(p)
         let family = ProxyFamily.of(p.type)
         return MetricTileCard(
@@ -273,10 +273,9 @@ struct ProxiesPane: View {
         return ""
     }
 
-    /// 订阅档案里、且不在本地节点表中的节点：内容来自订阅，刷新会覆盖，
-    /// 因此不可编辑/删除，只能查看。
+    /// 订阅来的节点：刷新会覆盖，因此不可编辑/删除，只能查看。
     private func isSubscriptionNode(_ name: String) -> Bool {
-        store.activeIsSubscription && !store.isLocalProxy(name)
+        store.isSubscriptionProxy(name)
     }
 
     /// 删除节点。订阅节点删掉后会被下次订阅刷新重新拉回来，提示一下。
