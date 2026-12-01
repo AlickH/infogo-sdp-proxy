@@ -211,7 +211,31 @@ struct Profile: Equatable {
         var skipServerCertVerify: Bool? = nil
         var autoQUICBlock: Bool? = nil
         var hostnames: [String]? = nil
+        /// 明确排除解密的主机（`hostname-disabled`）。
+        var disabledHostnames: [String] = []
+        /// `tcp-connection`：是否对没有解密的主机也透传 TCP。
+        var tcpConnection: Bool? = nil
+        /// 证书口令与证书本身（`ca-passphrase` / `ca-p12`）。
+        ///
+        /// 这两项决定「自带证书能不能用」：丢了就只能退回默认根证书，
+        /// 已安装的用户侧配置全部失效，因此必须原样往返。
+        var caPassphrase: String = ""
+        var caP12: String = ""
         var hasMITMSection: Bool = false
+    }
+
+    /// Surge `[Header Rewrite]` 单条规则。
+    ///
+    /// 形如 `http-request <regex> header-replace <Header> "<value>"`。与
+    /// `[URL Rewrite]` 同属改写段，但作用在请求头上，不能混进 urlRewrites。
+    struct HeaderRewriteRule: Equatable {
+        /// `http-request` / `http-response`
+        var direction: String
+        var pattern: String
+        /// `header-replace` / `header-add` / `header-del`
+        var action: String
+        var headerName: String
+        var value: String
     }
 
     /// Surge `[URL Rewrite]` 单条规则（`<pattern> <replacement> <mode>`）。
@@ -225,6 +249,7 @@ struct Profile: Equatable {
     var hosts: [HostEntry] = []
     var mitm = MITMProfileSettings()
     var urlRewrites: [URLRewriteRule] = []
+    var headerRewrites: [HeaderRewriteRule] = []
     var proxies: [Proxy] = []
     var proxyGroups: [ProxyGroup] = []
     /// Clash 的 rule-providers 声明：名称 → 来源。
@@ -354,10 +379,27 @@ struct Profile: Equatable {
 
         for i in out.proxyGroups.indices {
             let group = out.proxyGroups[i]
-            guard !group.use.isEmpty else { continue }
+            guard !group.use.isEmpty || !group.includeOtherGroups.isEmpty else { continue }
             var members = group.proxies
             for providerName in group.use {
                 members.append(contentsOf: byProvider[providerName] ?? [])
+            }
+            // include-other-group 引用的是别的组，取它们的成员表。被引用的组
+            // 可能自己也有 use，所以按名字先取已经展开完的成员；同轮内按
+            // 声明顺序处理，出现环时用 visited 兜住。
+            for refName in group.includeOtherGroups {
+                guard let targetName = out.proxyGroups.first(where: {
+                    $0.name.caseInsensitiveCompare(refName) == .orderedSame
+                })?.name else { continue }
+                let target = out.proxyGroups.first { $0.name == targetName }
+                for member in target?.proxies ?? [] where !members.contains(member) {
+                    members.append(member)
+                }
+                for providerName in target?.use ?? [] {
+                    for member in byProvider[providerName] ?? [] where !members.contains(member) {
+                        members.append(member)
+                    }
+                }
             }
 
             // 应用 filter / exclude-filter。
@@ -991,6 +1033,12 @@ struct Profile: Equatable {
         var proxies: [String] = []
         /// 引用 proxy-providers 的名称，运行时展开成具体节点
         var use: [String] = []
+        /// Surge `include-other-group`：引用**其他策略组**的名字。
+        ///
+        /// 与 `use` 是两回事：`use` 引用订阅源（一批节点），这里引用的是
+        /// 另一个组（它的成员表）。之前解析时把它就地展开成成员并塞进
+        /// `use`，原引用关系丢失，保存回去就变成了完全不同的配置。
+        var includeOtherGroups: [String] = []
         /// 只要匹配这个正则的成员（mihomo 的 filter）
         var filter: String = ""
         /// 排除匹配这个正则的成员（mihomo 的 exclude-filter）

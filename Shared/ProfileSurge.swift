@@ -183,6 +183,10 @@ enum ProfileSurge {
                 if let rule = parseURLRewriteLine(trimmed) {
                     profile.urlRewrites.append(rule)
                 }
+            } else if sectionLower == "header rewrite" {
+                if let rule = parseHeaderRewriteLine(trimmed) {
+                    profile.headerRewrites.append(rule)
+                }
             }
         }
 
@@ -220,20 +224,16 @@ enum ProfileSurge {
             }
         }
 
-        // 处理 `include-other-group = "A, B"`
+        // `include-other-group = "A, B"`：只记录引用关系，成员在运行时按
+        // 被引用组展开。就地展开会让「引用组」变成「引用订阅源」，存回去
+        // 语义就变了。
         if !includeOtherGroupRefs.isEmpty {
             for (idx, refs) in includeOtherGroupRefs where idx < profile.proxyGroups.count {
                 var group = profile.proxyGroups[idx]
-                for refName in refs {
-                    guard let target = profile.proxyGroups.first(where: {
-                        $0.name.caseInsensitiveCompare(refName) == .orderedSame
-                    }) else { continue }
-                    for member in target.proxies where !group.proxies.contains(member) {
-                        group.proxies.append(member)
-                    }
-                    for providerKey in target.use where !group.use.contains(providerKey) {
-                        group.use.append(providerKey)
-                    }
+                for refName in refs where !group.includeOtherGroups.contains(where: {
+                    $0.caseInsensitiveCompare(refName) == .orderedSame
+                }) {
+                    group.includeOtherGroups.append(refName)
                 }
                 profile.proxyGroups[idx] = group
             }
@@ -317,9 +317,16 @@ enum ProfileSurge {
         for p in profile.proxies {
             let typeLower = p.type.lowercased()
             if typeLower == "wireguard" || typeLower == "wg" {
-                let secName = p.name
-                proxyLines.append("\(p.name) = wireguard, section-name = \(secName)")
-                wgBlocks.append(serializeWireGuardSection(name: secName, proxy: p))
+                // 参数齐全才拆出 `[WireGuard …]` 段。节点参数可能来自运行时
+                // 配置（ne-config.json）而不在配置文件里，那种情况写一个空段
+                // 只会让下次解析读到一张空表——不如只留一行引用。
+                if Self.hasWireGuardSectionContent(p) {
+                    let secName = p.name
+                    proxyLines.append("\(p.name) = wireguard, section-name=\(secName)")
+                    wgBlocks.append(serializeWireGuardSection(name: secName, proxy: p))
+                } else {
+                    proxyLines.append("\(p.name) = wireguard")
+                }
             } else {
                 proxyLines.append(serializeProxyLine(p))
             }
@@ -376,6 +383,18 @@ enum ProfileSurge {
             if let hosts = profile.mitm.hostnames, !hosts.isEmpty {
                 mitmLines.append("hostname = \(hosts.joined(separator: ", "))")
             }
+            if !profile.mitm.disabledHostnames.isEmpty {
+                mitmLines.append("hostname-disabled = \(profile.mitm.disabledHostnames.joined(separator: ", "))")
+            }
+            if let tcp = profile.mitm.tcpConnection {
+                mitmLines.append("tcp-connection = \(tcp ? "true" : "false")")
+            }
+            if !profile.mitm.caPassphrase.isEmpty {
+                mitmLines.append("ca-passphrase = \(profile.mitm.caPassphrase)")
+            }
+            if !profile.mitm.caP12.isEmpty {
+                mitmLines.append("ca-p12 = \(profile.mitm.caP12)")
+            }
             sections.append(mitmLines.joined(separator: "\n"))
         }
 
@@ -386,6 +405,16 @@ enum ProfileSurge {
                 rwLines.append("\(rw.pattern) \(rw.replacement) \(rw.mode)")
             }
             sections.append(rwLines.joined(separator: "\n"))
+        }
+
+        // 8. [Header Rewrite]
+        if !profile.headerRewrites.isEmpty {
+            var hwLines = ["[Header Rewrite]"]
+            for hw in profile.headerRewrites {
+                let value = hw.value.isEmpty ? "" : " \"\(hw.value)\""
+                hwLines.append("\(hw.direction) \(hw.pattern) \(hw.action) \(hw.headerName)\(value)")
+            }
+            sections.append(hwLines.joined(separator: "\n"))
         }
 
         return sections.joined(separator: "\n\n") + "\n"
@@ -781,9 +810,41 @@ enum ProfileSurge {
                     mitm.hostnames?.append(item)
                 }
             }
+        case "hostname-disabled":
+            mitm.disabledHostnames = splitCommaRespectingQuotes(val)
+                .map { stripSurgeListPrefix($0) }
+                .filter { !$0.isEmpty }
+        case "tcp-connection":
+            mitm.tcpConnection = isTrue(val)
+        case "ca-passphrase":
+            mitm.caPassphrase = val
+        case "ca-p12":
+            mitm.caP12 = val
         default:
             break
         }
+    }
+
+    /// `[Header Rewrite]`：`http-request <regex> header-replace Name "value"`。
+    ///
+    /// 动作与头名之间的值可能带空格、也可能用引号包住，因此按「前两段
+    /// 固定、动作固定、头名固定，剩下整段算值」来切，不按空格全切。
+    private static func parseHeaderRewriteLine(_ line: String) -> Profile.HeaderRewriteRule? {
+        let cleaned = stripInlineComment(line)
+        let tokens = cleaned.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            .map(String.init)
+        guard tokens.count >= 4 else { return nil }
+        let direction = tokens[0].lowercased()
+        guard direction == "http-request" || direction == "http-response" else { return nil }
+        let pattern = tokens[1]
+        let action = tokens[2].lowercased()
+        let headerName = tokens[3]
+        let rest = tokens.dropFirst(4).joined(separator: " ")
+        return Profile.HeaderRewriteRule(direction: direction,
+                                         pattern: pattern,
+                                         action: action,
+                                         headerName: headerName,
+                                         value: unquote(rest.trimmingCharacters(in: .whitespaces)))
     }
 
     private static func parseURLRewriteLine(_ line: String) -> Profile.URLRewriteRule? {
@@ -851,6 +912,11 @@ enum ProfileSurge {
         return "\(p.name) = \(parts.joined(separator: ", "))"
     }
 
+    /// 该 WireGuard 节点是否有可写入 `[WireGuard …]` 段的字段。
+    private static func hasWireGuardSectionContent(_ p: Profile.Proxy) -> Bool {
+        !p.fields.isEmpty || !p.mapLists.isEmpty
+    }
+
     private static func serializeWireGuardSection(name: String, proxy p: Profile.Proxy) -> String {
         var lines = ["[WireGuard \(name)]"]
         if let pk = p.fields["privateKey"], !pk.isEmpty {
@@ -909,6 +975,9 @@ enum ProfileSurge {
         } else if !g.use.isEmpty {
             parts.append("use=\(g.use.joined(separator: "|"))")
         }
+        if !g.includeOtherGroups.isEmpty {
+            parts.append("include-other-group=\"\(g.includeOtherGroups.joined(separator: ", "))\"")
+        }
         if !g.testURL.isEmpty { parts.append("url=\(quoteIfNeeded(g.testURL))") }
         if g.interval != 300 { parts.append("interval=\(g.interval)") }
         if g.hasExplicitTimeout || g.timeout != 5 { parts.append("timeout=\(g.timeout)") }
@@ -927,10 +996,11 @@ enum ProfileSurge {
     private static func normalizeRuleLine(_ line: String) -> String {
         let upper = line.uppercased()
         if upper.hasPrefix("FINAL,") {
-            let parts = line.split(separator: ",", omittingEmptySubsequences: false)
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-            if parts.count >= 2, !parts[1].isEmpty {
-                return "MATCH,\(parts[1])"
+            // 只换首个关键字，后面的策略与参数原样保留：`FINAL,HOME,dns-failed`
+            // 的 `dns-failed` 同样有效，丢掉它就是改了回落行为。
+            let rest = line.dropFirst("FINAL,".count)
+            if !rest.trimmingCharacters(in: .whitespaces).isEmpty {
+                return "MATCH,\(rest)"
             }
         }
         return line

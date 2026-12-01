@@ -250,8 +250,11 @@ struct ProfileSurgeSelfTest {
               && p.proxyProviders[sub?.use[0] ?? ""]?.interval == 1800)
 
         // 5. [Rule] & [Sub-Rule]
-        check("FINAL 归一为 MATCH 且可被 ProfileRule 解析",
-              p.rules.last == "MATCH,Smart" && ProfileRule.parse("FINAL,Smart,dns-failed")?.kind == .match)
+        // `FINAL` 归一成 `MATCH`，但策略之后的参数（这里是 `dns-failed`）
+        // 必须保留：它决定回落时是否用 DNS 失败标记，丢了就是改行为。
+        check("FINAL 归一为 MATCH 且保留后续参数",
+              p.rules.last == "MATCH,Smart,dns-failed"
+              && ProfileRule.parse("FINAL,Smart,dns-failed")?.kind == .match)
         check("DEST-PORT 归一为 PORT",
               ProfileRule.parse("DEST-PORT,443,Smart")?.kind == .port)
         check("Sub-Rule 解析正确", p.subRules["corp"] == ["DOMAIN-SUFFIX,corp.local,Office-WG"])
@@ -277,6 +280,52 @@ struct ProfileSurgeSelfTest {
         check("往返后 MITM & General 无损",
               roundTrip.mitm == p.mitm && roundTrip.general == p.general
               && roundTrip.urlRewrites == p.urlRewrites)
+
+        // MARK: 保真度回归
+        //
+        // 下面几项来自实测：拿一份真实 Surge 配置做 serialize(parse(x))，
+        // 发现这些内容会静默丢失。丢失的多是证书与改写规则，用户很难自己
+        // 发现，所以逐项钉住。
+        let fidelity = """
+        [Proxy Group]
+        US = select, include-other-group="XSUS, VLESS"
+        XSUS = smart, policy-path=https://a.example.com/sub
+
+        [Rule]
+        FINAL,HOME,dns-failed
+
+        [Header Rewrite]
+        http-request ^https?://.*\\.zhihu\\.com/ header-replace User-Agent "my-agent/1.0"
+
+        [MITM]
+        hostname = *.example.com
+        hostname-disabled = *.skip.com
+        tcp-connection = true
+        ca-passphrase = PASS
+        ca-p12 = MIIKPAIBAzCC
+        """
+        let f = ProfileSurge.parse(fidelity)
+        let fr = ProfileSurge.parse(ProfileSurge.serialize(f))
+
+        check("Header Rewrite 往返无损",
+              fr.headerRewrites == f.headerRewrites && !f.headerRewrites.isEmpty,
+              "headerRewrites=\(f.headerRewrites)")
+        check("MITM 证书与排除名单往返无损",
+              fr.mitm.caP12 == "MIIKPAIBAzCC" && fr.mitm.caPassphrase == "PASS"
+              && fr.mitm.disabledHostnames == ["*.skip.com"]
+              && fr.mitm.tcpConnection == true,
+              "mitm=\(fr.mitm)")
+        check("include-other-group 保留为组引用而非展开成 use",
+              fr.proxyGroups.first { $0.name == "US" }?.includeOtherGroups == ["XSUS", "VLESS"]
+              && fr.proxyGroups.first { $0.name == "US" }?.use.isEmpty == true,
+              "US=\(String(describing: fr.proxyGroups.first { $0.name == "US" }))")
+        check("FINAL 的 dns-failed 参数不被丢弃",
+              fr.rules.contains("MATCH,HOME,dns-failed"), "rules=\(fr.rules)")
+        var bareWG = Profile()
+        bareWG.proxies = [Profile.Proxy(name: "WG", type: "wireguard", fields: [:])]
+        check("WireGuard 无参数时不生成空段",
+              !ProfileSurge.serialize(bareWG).contains("[WireGuard"),
+              "输出里不该出现空的 [WireGuard] 段")
 
         print("  \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
