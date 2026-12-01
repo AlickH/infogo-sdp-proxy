@@ -68,11 +68,15 @@ type prefsOptions struct {
 	AcceptDNS              *bool  `json:"acceptDNS,omitempty"`
 	// Hostname 是向控制面注册的设备名。改动会即时生效。
 	Hostname string `json:"hostname,omitempty"`
+	// AdvertiseExitNode 让本机成为出口节点：向控制面广告 0.0.0.0/0 与 ::/0。
+	// 广告之后还要在管理后台批准，其它设备才选得到本机。
+	AdvertiseExitNode *bool `json:"advertiseExitNode,omitempty"`
 }
 
 func (o prefsOptions) empty() bool {
 	return o.ExitNode == "" && o.ExitNodeAllowLANAccess == nil &&
-		o.AcceptRoutes == nil && o.AcceptDNS == nil && o.Hostname == ""
+		o.AcceptRoutes == nil && o.AcceptDNS == nil && o.Hostname == "" &&
+		o.AdvertiseExitNode == nil
 }
 
 // validate 只做不需要 netmap 的检查；exit node 是否存在/是否广告要等
@@ -382,6 +386,17 @@ func (n *tsNode) tryApply() {
 		mp.HostnameSet = true
 		changed = true
 	}
+	// 本机作为出口节点：比对现有 AdvertiseRoutes 里有没有那两条 /0，
+	// 与期望不符才写，避免每次轮询都发 EditPrefs。
+	if o.AdvertiseExitNode != nil {
+		want := *o.AdvertiseExitNode
+		mp.AdvertiseRoutes = cur.AdvertiseRoutes
+		cur.SetAdvertiseExitNode(want)
+		if !sameRoutes(mp.AdvertiseRoutes, cur.AdvertiseRoutes) {
+			mp.AdvertiseRoutesSet = true
+			changed = true
+		}
+	}
 	if o.AcceptRoutes != nil && cur.RouteAll != *o.AcceptRoutes {
 		mp.RouteAll = *o.AcceptRoutes
 		mp.RouteAllSet = true
@@ -448,6 +463,23 @@ func (n *tsNode) tryApply() {
 	n.prefs.appliedAt = time.Now()
 	n.prefs.snapshot = snapshotOf(got)
 	n.prefs.mu.Unlock()
+}
+
+// sameRoutes 比较两组前缀是否完全相同（顺序无关）。
+func sameRoutes(a, b []netip.Prefix) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	set := make(map[netip.Prefix]struct{}, len(a))
+	for _, r := range a {
+		set[r] = struct{}{}
+	}
+	for _, r := range b {
+		if _, ok := set[r]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func (n *tsNode) edit(ctx context.Context, lc *local.Client, mp *ipn.MaskedPrefs) error {

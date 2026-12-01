@@ -71,10 +71,15 @@ struct TSPeer: Decodable, Equatable, Identifiable {
     var direct = false
     var os = ""
     var relay = ""
+    /// 这个对端可以作为出口节点被选用。官方客户端的「Exit Nodes」菜单
+    /// 就是按这个标志筛可选项的。
+    var exitNodeOption = false
 
     init() {}
 
-    enum CodingKeys: String, CodingKey { case name, ip, online, direct, os, relay }
+    enum CodingKeys: String, CodingKey {
+        case name, ip, online, direct, os, relay, exitNodeOption
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -84,6 +89,7 @@ struct TSPeer: Decodable, Equatable, Identifiable {
         direct = try c.decodeIfPresent(Bool.self, forKey: .direct) ?? false
         os = try c.decodeIfPresent(String.self, forKey: .os) ?? ""
         relay = try c.decodeIfPresent(String.self, forKey: .relay) ?? ""
+        exitNodeOption = try c.decodeIfPresent(Bool.self, forKey: .exitNodeOption) ?? false
     }
 }
 

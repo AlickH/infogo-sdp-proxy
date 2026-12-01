@@ -704,9 +704,15 @@ struct Profile: Equatable {
                     // 出口节点：填节点名 / Tailscale IP / 自动表达式（auto:any）。
                     // 引擎侧有完整实现（SetExitNodeIP + 等待 ExitNodeStatus），
                     // 之前只是没有配置入口，用户填不了。
-                    .init("exit-node", "出口节点", hint: "节点名 / 100.x.y.z / auto:any",
+                    .init("exit-node", "出口节点", section: "出口",
+                          help: "所有流量经这个节点出网。列表来自 tailnet 里已开启出口节点的设备。"),
+                    // 本机成为出口节点：广告 0.0.0.0/0 与 ::/0，其它设备才能在
+                    // 自己的「出口节点」列表里看到本机。开启后还要去管理后台
+                    // 的 Machines → Edit route settings 勾选 "Use as exit node"。
+                    .init("advertise-exit-node", "本机作为出口节点", toggle: true,
                           section: "出口",
-                          help: "所有流量经这个节点出网。填 auto:any 自动选可用的出口。"),
+                          help: "开启并保存后，到管理后台的该设备 → Edit route settings 勾选 "
+                              + "「Use as exit node」批准；随后其它设备即可把本机选为出口。"),
                     .init("exit-node-allow-lan-access", "出口节点允许局域网", toggle: true,
                           section: "出口",
                           help: "经出口节点时仍可访问本机所在局域网。"),

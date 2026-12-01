@@ -576,6 +576,7 @@ extension MergedProvider {
             // YAML 是连字符，但设置 UI 可能写 camelCase，两种都认。
             for (yaml, camel) in [("exit-node", "exitNode"),
                                   ("exit-node-allow-lan-access", "exitNodeAllowLANAccess"),
+                                  ("advertise-exit-node", "advertiseExitNode"),
                                   ("accept-routes", "acceptRoutes"),
                                   ("accept-dns", "acceptDNS")] {
                 if let v = fields[yaml] ?? fields[camel] { out[yaml] = v }

@@ -168,9 +168,40 @@ struct ProxyEditSheet: View {
         fieldControl(f).disabled(readOnly)
     }
 
+    /// 可选的出口节点：tailnet 里 `exitNodeOption` 为真的对端。
+    ///
+    /// 官方客户端的「Exit Nodes」菜单就是这个列表——只要 tailnet 里存在
+    /// 出口节点，选项就会出现，不需要提前配置。所以这里做成下拉而不是
+    /// 自由输入：用户不必知道节点名或 IP。
+    private var exitNodeChoices: [(value: String, label: String)] {
+        let ts = AppModel.shared?.ts
+        let peers = ts?.peers.filter(\.exitNodeOption) ?? []
+        var items: [(String, String)] = [("", "不使用")]
+        for peer in peers {
+            let name = peer.name.isEmpty ? peer.ip : peer.name
+            items.append((peer.ip.isEmpty ? peer.name : peer.ip,
+                          peer.online ? "\(name)（在线）" : name))
+        }
+        if let current = fields["exit-node"], !current.isEmpty,
+           !items.contains(where: { $0.0 == current }) {
+            // 当前值不在列表里（节点离线、或手填过）：仍然列出来，
+            // 否则 Picker 没有匹配项会把值清空。
+            items.append((current, "\(current)（当前）"))
+        }
+        return items
+    }
+
     private func fieldControl(_ f: Profile.Proxy.Field) -> some View {
         row(f) {
-            if f.toggle {
+            if f.key == "exit-node" {
+                Picker(f.label, selection: binding(f.key)) {
+                    ForEach(exitNodeChoices, id: \.value) { item in
+                        Text(item.label).tag(item.value)
+                    }
+                }
+                .pickerStyle(.menu)
+                .font(.system(size: 12))
+            } else if f.toggle {
                 Toggle(f.label, isOn: boolBinding(f))
                     .font(.system(size: 12))
                     .toggleStyle(.switch)

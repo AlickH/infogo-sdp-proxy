@@ -171,7 +171,8 @@ Tailscale 节点上的这几项**改完即时生效，不需要重新登录**—
 | `hostname` | `HostnameSet` | 向控制面注册的设备名 |
 | `accept-routes` | `RouteAllSet` | 接受子网路由 |
 | `accept-dns` | `CorpDNSSet` | 使用 Tailscale DNS |
-| `exit-node` | `ExitNodeIPSet` / `AutoExitNodeSet` | 出口节点 |
+| `exit-node` | `ExitNodeIPSet` / `AutoExitNodeSet` | 使用别人的出口节点（从 tailnet 里选） |
+| `advertise-exit-node` | `AdvertiseRoutesSet` | 本机作为出口节点（广告 0.0.0.0/0 与 ::/0） |
 | `exit-node-allow-lan-access` | `ExitNodeAllowLANAccessSet` | 出口节点允许局域网 |
 
 `MaskedPrefs` 里还有一批（`ShieldsUp` / `AdvertiseRoutes` / `RunSSH` /
@@ -180,6 +181,13 @@ Tailscale 节点上的这几项**改完即时生效，不需要重新登录**—
 
 改动路径：App 保存节点 → `TSManager.applyHostnameLive` → NE 引擎 `prefs`
 消息 → `tsbridge.DeviceConfigurePrefs` → `EditPrefs`。
+
+**出口节点是两个相反的方向，别混：**
+
+| 方向 | 字段 | 说明 |
+|---|---|---|
+| 使用别人的出口 | `exit-node` | 界面是从 tailnet 现有出口节点里**选**（下拉），不是手填。官方客户端的「Exit Nodes」菜单就是这个，只要 tailnet 里有可用出口就会自动出现 |
+| 本机作为出口 | `advertise-exit-node` | 打开后广告 `0.0.0.0/0` + `::/0`，**还要去管理后台**该设备 → Edit route settings 勾选「Use as exit node」批准，其它设备才选得到本机 |
 
 ### 3.4 目前不参与合并 ⬜
 

@@ -64,6 +64,10 @@ type peer struct {
 	Direct bool   `json:"direct"`
 	OS     string `json:"os"`
 	Relay  string `json:"relay"`
+	// ExitNodeOption 标示这个对端可以作为出口节点被选用。
+	// 官方客户端「Exit Nodes」菜单就是按这个标志筛出可选项的：
+	// 只有它在 tailnet 里存在，使用出口节点的入口才会出现。
+	ExitNodeOption bool `json:"exitNodeOption"`
 }
 
 var (
@@ -371,6 +375,7 @@ func convert(raw *ipnstate.Status) runtimeStatus {
 			Direct: p.CurAddr != "" && p.Relay == "",
 			OS:     p.OS,
 			Relay:  p.Relay,
+			ExitNodeOption: p.ExitNodeOption,
 		})
 		st.RxBytes += p.RxBytes
 		st.TxBytes += p.TxBytes
