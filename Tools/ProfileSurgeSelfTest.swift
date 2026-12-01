@@ -366,6 +366,62 @@ struct ProfileSurgeSelfTest {
         check("旧标记写出时归一为 SUBSCRIBED-CONFIG",
               ProfileSurge.serialize(legacy).hasPrefix("#!SUBSCRIBED-CONFIG"))
 
+        // MARK: Clash → Surge 的引用展开
+        //
+        // Clash 把订阅源和规则集声明成独立表（`proxy-providers` /
+        // `rule-providers`），规则和组里只写名字。Surge 没有这两张表：
+        // 订阅挂在组的 `policy-path` 上，规则集直接写 URL。名字不换成
+        // URL 的话，到了 Surge 侧就是个解析不了的名字，整条失效——
+        // 实测订阅的 8 个规则集、4 个节点订阅全丢。
+        // 解析器只认块式写法，流式 `{...}` 不支持，因此这里用块式。
+        let clash = """
+        proxies:
+          - name: HK
+            type: ss
+            server: 1.2.3.4
+            port: 8388
+            cipher: aes-256-gcm
+            password: x
+        proxy-groups:
+          - name: PROXY
+            type: url-test
+            use: [sub-a, sub-b]
+        proxy-providers:
+          sub-a:
+            type: http
+            url: "https://a.example.com/sub"
+            interval: 3600
+          sub-b:
+            type: http
+            url: "https://b.example.com/sub"
+            interval: 3600
+        rule-providers:
+          myAI:
+            type: http
+            behavior: classical
+            url: "https://r.example.com/myAI.yaml"
+            interval: 86400
+        rules:
+          - RULE-SET,myAI,PROXY
+          - MATCH,PROXY
+        """
+        let cp = ProfileCodec.parse(clash)
+        let cOut = ProfileCodec.serialize(cp, format: .surge)
+        check("规则集名字展开为 URL",
+              cOut.contains("RULE-SET,https://r.example.com/myAI.yaml,PROXY"),
+              cOut)
+        // URL 不含需要转义的字符时不会被加引号，因此只比对 URL 本身。
+        check("多订阅源拆成子组并保留链接",
+              cOut.contains("policy-path=https://a.example.com/sub")
+              && cOut.contains("policy-path=https://b.example.com/sub")
+              && cOut.contains("include-other-group="),
+              cOut)
+        let cBack = ProfileSurge.parse(cOut)
+        check("展开后仍能解析回订阅与规则集",
+              cBack.proxyProviders.count == 2
+              && cBack.rules.contains { $0.contains("myAI.yaml") },
+              "providers=\(cBack.proxyProviders.count) rules=\(cBack.rules)")
+
         print("  \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

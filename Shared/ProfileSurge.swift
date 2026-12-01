@@ -446,21 +446,23 @@ enum ProfileSurge {
         if !profile.proxyGroups.isEmpty {
             var groupLines = ["[Proxy Group]"]
             for g in profile.proxyGroups {
-                groupLines.append(serializeProxyGroupLine(g, providers: profile.proxyProviders))
+                groupLines.append(contentsOf: serializeProxyGroupLines(
+                    g, providers: profile.proxyProviders))
             }
             sections.append(groupLines.joined(separator: "\n"))
         }
 
         // 4. [Rule]
+        //
+        // Surge 的规则集直接写在规则行里（`RULE-SET,<url>,策略`），没有
+        // 独立的声明段。Clash 的 `rule-providers` 是「名字 → URL」的声明表，
+        // 规则里只写名字；转成 Surge 必须把名字换成 URL，否则这一行到了
+        // Surge 侧就是个解析不了的名字，规则集整条失效。
         var ruleLines = ["[Rule]"]
         for raw in profile.rules {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else { continue }
-            if trimmed.uppercased().hasPrefix("MATCH,") {
-                ruleLines.append("FINAL," + trimmed.dropFirst("MATCH,".count))
-            } else {
-                ruleLines.append(trimmed)
-            }
+            ruleLines.append(serializeRuleLine(trimmed, ruleProviders: profile.ruleProviders))
         }
         sections.append(ruleLines.joined(separator: "\n"))
 
@@ -911,7 +913,15 @@ enum ProfileSurge {
         }
 
         if !policyPath.isEmpty {
-            let providerKey = "surge-\(name)"
+            // provider 名取组名：一个 `policy-path` 就是一个订阅源挂在某个组上，
+            // 两者本来就是一对一。之前加 `surge-` 前缀，序列化多 provider 时
+            // 会叠成 `surge-PROXY · kuiben`，既难读又和订阅名对不上。
+            var providerKey = name
+            var n = 1
+            while providers[providerKey] != nil {
+                n += 1
+                providerKey = "\(name) (\(n))"
+            }
             providers[providerKey] = Profile.ProxyProvider(
                 name: providerKey,
                 url: policyPath,
@@ -1051,6 +1061,25 @@ enum ProfileSurge {
         return "\(p.name) = \(parts.joined(separator: ", "))"
     }
 
+    /// 单条规则的序列化：`MATCH` → `FINAL`，并把规则集名字换成 URL。
+    private static func serializeRuleLine(_ line: String,
+                                          ruleProviders: [String: RuleProvider]) -> String {
+        let parts = line.split(separator: ",", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        if let first = parts.first, first.uppercased() == "MATCH" {
+            return "FINAL," + parts.dropFirst().joined(separator: ",")
+        }
+        guard parts.count >= 2, parts[0].uppercased() == "RULE-SET" else { return line }
+        // 第二段已经是 URL 就照原样；是名字则查声明表换成 URL。
+        let target = parts[1]
+        if target.contains("://") { return line }
+        guard let provider = ruleProviders[target],
+              !provider.url.isEmpty else { return line }
+        var rebuilt = [parts[0], provider.url]
+        rebuilt.append(contentsOf: parts.dropFirst(2))
+        return rebuilt.joined(separator: ",")
+    }
+
     /// 该 WireGuard 节点是否有可写入 `[WireGuard …]` 段的字段。
     private static func hasWireGuardSectionContent(_ p: Profile.Proxy) -> Bool {
         !p.fields.isEmpty || !p.mapLists.isEmpty
@@ -1098,6 +1127,51 @@ enum ProfileSurge {
             lines.append("peer = (\(items.joined(separator: ", ")))")
         }
         return lines.joined(separator: "\n")
+    }
+
+    /// 一个组可能引用多个订阅源（Clash 的 `use: [a, b]`）。Surge 的一个组
+    /// 只能带一个 `policy-path`，因此拆成「每个订阅源一个子组 + 主组引用
+    /// 这些子组」——这是 Surge 侧唯一能表达「汇聚多个订阅」的形式。
+    ///
+    /// 子组名用 `组名 · 订阅名`：避免与用户自己的组撞名，也能一眼看出从哪来。
+    private static func serializeProxyGroupLines(
+        _ g: Profile.ProxyGroup,
+        providers: [String: Profile.ProxyProvider]
+    ) -> [String] {
+        guard g.use.count > 1 else {
+            return [serializeProxyGroupLine(g, providers: providers)]
+        }
+        var lines: [String] = []
+        var childNames: [String] = []
+        for providerName in g.use {
+            guard providers[providerName] != nil else { continue }
+            let childName = "\(g.name) · \(providerName)"
+            var child = Profile.ProxyGroup(name: childName, type: g.type)
+            child.use = [providerName]
+            child.filter = g.filter
+            child.excludeFilter = g.excludeFilter
+            child.testURL = g.testURL
+            child.interval = g.interval
+            child.hasExplicitInterval = g.hasExplicitInterval
+            child.timeout = g.timeout
+            child.hasExplicitTimeout = g.hasExplicitTimeout
+            lines.append(serializeProxyGroupLine(child, providers: providers))
+            childNames.append(childName)
+        }
+        guard !childNames.isEmpty else {
+            return [serializeProxyGroupLine(g, providers: providers)]
+        }
+        var parent = g
+        // 父组：成员是显式写出的那些 + 各子组。filter 已经下沉到子组，
+        // 父组若再过滤一遍会把子组名筛掉。
+        parent.use = []
+        parent.filter = ""
+        parent.excludeFilter = ""
+        parent.includeOtherGroups = childNames + g.includeOtherGroups.filter {
+            !childNames.contains($0)
+        }
+        lines.append(serializeProxyGroupLine(parent, providers: providers))
+        return lines
     }
 
     private static func serializeProxyGroupLine(

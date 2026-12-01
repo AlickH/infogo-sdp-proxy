@@ -609,8 +609,9 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
                        url: String = "", content: String? = nil) -> ProfileEntry? {
         lock.lock()
         let id = ProfileCatalog.newID(basedOn: name, existing: entries)
-        let body = content ?? (mode == .subscription ? "proxies:\nrules:\n  - MATCH,DIRECT\n"
-                                                     : ProfileCatalog.blankTemplate)
+        // 空模板也用自有样式：订阅内容拉回来是分段格式，模板若写成 YAML，
+        // 用户在拉取前打开编辑器会看到另一种语法，与拉取后的内容对不上。
+        let body = content ?? Self.blankTemplate(for: mode, url: url)
         guard ProfileCatalog.write(id, text: body) else {
             lock.unlock()
             return nil
@@ -621,6 +622,20 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         lock.unlock()
         ICloudProfileSync.shared.push(entry: entry, text: body)
         return entry
+    }
+
+    /// 新建配置的初始内容。
+    ///
+    /// 订阅用带 `#!SUBSCRIBED-CONFIG` 的空模板（尚无节点，等首次拉取填充）；
+    /// 本地配置用同一套分段样式的空白模板。
+    private static func blankTemplate(for mode: ProfileEntry.Mode, url: String) -> String {
+        var profile = Profile()
+        profile.rules = ["MATCH,DIRECT"]
+        if mode == .subscription, !url.isEmpty {
+            profile.managed = Profile.ManagedConfig(url: url,
+                                                    interval: defaultSubscriptionInterval)
+        }
+        return ProfileCodec.serialize(profile, format: .surge)
     }
 
     @discardableResult
@@ -803,10 +818,6 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
                 return
             }
 
-            self.lock.lock()
-            var names = self.subscribedNamesByProfile
-            names[id] = parsed.proxies.map(\.name)
-            self.subscribedNamesByProfile = names
             // 订阅内容一律带上 `#!SUBSCRIBED-CONFIG`：它是「这份文件由远端订阅、
             // 不允许手改」的唯一标记。机场返回的原文里通常没有这一行（各家
             // 写法不一），所以由我们补；已有则按远端声明为准。
@@ -814,21 +825,40 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
                 raw: raw, url: e.url,
                 interval: parsed.managed?.interval ?? Self.defaultSubscriptionInterval,
                 strict: parsed.managed?.strict ?? false)
-            ProfileCatalog.write(id, text: managedText)
-            self.touchEntry(id)
-            let syncedEntry = self.entries.first { $0.id == id }
-            if id == self.activeID {
-                // profile.yaml 由 apply → persistMerged 脱敏后写；不要在这里
-                // 直接写订阅原文，否则 password / token 会落进扩展读的文件。
-                self.apply(raw: managedText)
-            }
-            self.lock.unlock()
-            if let syncedEntry {
-                ICloudProfileSync.shared.push(entry: syncedEntry, text: raw)
-            }
 
-            NSLog("[profile] %@", "订阅 \(id) 已更新：\(parsed.proxies.count) 个节点")
-            if let completion { DispatchQueue.main.async { MainActor.assumeIsolated { completion(true) } } }
+            // 落盘可以在后台做（不碰 UI 状态）
+            ProfileCatalog.write(id, text: managedText)
+
+            // 其余全是 `@Published` 的修改，必须在主线程：`entries` / `profile`
+            // 被 SwiftUI 的视图观察着，在 URLSession 的回调线程上改会触发
+            // 「在非主 actor 上修改主 actor 状态」的并发断言，直接 SIGTRAP。
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self.lock.lock()
+                    var names = self.subscribedNamesByProfile
+                    names[id] = parsed.proxies.map(\.name)
+                    self.subscribedNamesByProfile = names
+                    self.touchEntry(id)
+                    let syncedEntry = self.entries.first { $0.id == id }
+                    if id == self.activeID {
+                        // profile.yaml 由 apply → persistMerged 脱敏后写；不要在这里
+                        // 直接写订阅原文，否则 password / token 会落进扩展读的文件。
+                        self.apply(raw: managedText)
+                    }
+                    self.lock.unlock()
+                    if let syncedEntry {
+                        ICloudProfileSync.shared.push(entry: syncedEntry, text: raw)
+                    }
+                    NSLog("[profile] %@", "订阅 \(id) 已更新：\(parsed.proxies.count) 个节点")
+                    // 打开着的编辑器要跟着换内容：拉取在后台完成，编辑器若
+                    // 只听 completion，创建订阅那条路径（completion 里只刷新
+                    // 引擎）就会一直显示创建时的空模板。
+                    NotificationCenter.default.post(name: .profileContentChanged,
+                                                    object: nil,
+                                                    userInfo: ["id": id])
+                    completion?(true)
+                }
+            }
         }.resume()
     }
 
@@ -908,6 +938,8 @@ extension Notification.Name {
     static let profileReload = Notification.Name("sdp.profile.reload")
     /// 订阅源刷新完成
     static let providerRefreshed = Notification.Name("sdp.provider.refreshed")
+    /// 某份档案的内容被后台改写（订阅拉取），`userInfo["id"]` 是档案 id
+    static let profileContentChanged = Notification.Name("sdp.profile.contentChanged")
 }
 
 extension Notification.Name {

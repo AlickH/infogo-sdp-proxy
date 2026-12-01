@@ -496,6 +496,13 @@ struct ProfileEditorPage: View {
             text = store.exportText(entryID) ?? ""
             problems = store.validate(text)
         }
+        // 订阅在后台拉完会改写档案内容，打开着的编辑器要跟着换，
+        // 否则看到的是创建时那份空模板。
+        .onReceive(NotificationCenter.default.publisher(for: .profileContentChanged)) { note in
+            guard let id = note.userInfo?["id"] as? String, id == entryID else { return }
+            text = store.exportText(entryID) ?? text
+            problems = store.validate(text)
+        }
     }
 
     private func save() {
