@@ -699,6 +699,17 @@ struct Profile: Equatable {
                     .init("accept-routes", "接受子网路由", toggle: true, section: "路由",
                           help: "访问对端广告的子网（如 192.168.31.0/24）时必须打开，"
                               + "否则 tsnet 不会把包转给该对端。"),
+                    .init("accept-dns", "使用 Tailscale DNS", toggle: true, section: "路由",
+                          help: "开启后由 MagicDNS（100.100.100.100）解析 tailnet 内的名字。"),
+                    // 出口节点：填节点名 / Tailscale IP / 自动表达式（auto:any）。
+                    // 引擎侧有完整实现（SetExitNodeIP + 等待 ExitNodeStatus），
+                    // 之前只是没有配置入口，用户填不了。
+                    .init("exit-node", "出口节点", hint: "节点名 / 100.x.y.z / auto:any",
+                          section: "出口",
+                          help: "所有流量经这个节点出网。填 auto:any 自动选可用的出口。"),
+                    .init("exit-node-allow-lan-access", "出口节点允许局域网", toggle: true,
+                          section: "出口",
+                          help: "经出口节点时仍可访问本机所在局域网。"),
                 ]
             case "sdp":
                 return [
