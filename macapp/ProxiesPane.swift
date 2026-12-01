@@ -142,7 +142,8 @@ struct ProxiesPane: View {
     // MARK: - 卡片
 
     private func nodeCard(_ p: Profile.Proxy) -> some View {
-        let local = !store.isSubscriptionProxy(p.name)
+        let fromAddon = store.addonProxyNames.contains(p.name)
+        let fromSubscription = store.isSubscriptionProxy(p.name)
         let subtitle = proxySubtitle(p)
         let family = ProxyFamily.of(p.type)
         return MetricTileCard(
@@ -155,7 +156,12 @@ struct ProxiesPane: View {
             bottomLeading: {
                 HStack(spacing: 6) {
                     MetricTileCaptionText(text: subtitle.isEmpty ? "—" : subtitle)
-                    TileCaptionTag(text: local ? "本地" : "订阅")
+                    // 本地配置不加标签：那是默认状态，标出来只是噪声。
+                    if fromAddon {
+                        TileCaptionTag(text: "扩展")
+                    } else if fromSubscription {
+                        TileCaptionTag(text: "订阅")
+                    }
                 }
             },
             bottomTrailing: {
@@ -273,9 +279,17 @@ struct ProxiesPane: View {
         return ""
     }
 
-    /// 订阅来的节点：刷新会覆盖，因此不可编辑/删除，只能查看。
+    /// 只能查看、不能在这里改的节点。
+    ///
+    /// 两种都不可编辑，但原因不同：
+    /// - 来自远端订阅：改了下次拉取就覆盖；
+    /// - 来自扩展：它属于扩展那份文件，得去「扩展」页改，不能就地写进主配置
+    ///   （写进去就会被订阅刷新冲掉，或者与扩展的副本打架）。
+    ///
+    /// 本地档案里用户自己写的节点才算可编辑。
     private func isSubscriptionNode(_ name: String) -> Bool {
-        store.isSubscriptionProxy(name)
+        if store.addonProxyNames.contains(name) { return true }
+        return store.isSubscriptionProxy(name)
     }
 
     /// 删除节点。订阅节点删掉后会被下次订阅刷新重新拉回来，提示一下。

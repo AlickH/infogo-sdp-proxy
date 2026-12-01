@@ -24,8 +24,17 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// UI 显示与规则里的策略选择都必须用它——原始 profile 的组是空的
     /// （成员在 proxy-providers 里），选不到、也显示不出来。
     @Published private(set) var effective = Profile()
-    /// 原始 YAML 文本（界面文本框直接编辑它）
+    /// 原始配置文本（界面文本框直接编辑它）
     @Published private(set) var text = ""
+
+    /// 全部扩展（Addon）。启用的按顺序叠在主配置之上。
+    @Published private(set) var addons: [ProfileCatalog.AddonEntry] = []
+    /// 已启用扩展解析后的内容，顺序即叠加顺序。
+    private var activeAddonProfiles: [(id: String, profile: Profile)] = []
+    /// `effective` 里哪些条目来自 Addon，供界面打「扩展」标签。
+    @Published private(set) var addonProxyNames: Set<String> = []
+    @Published private(set) var addonGroupNames: Set<String> = []
+    @Published private(set) var addonRules: Set<String> = []
 
     /// 全部配置档案
     @Published private(set) var entries: [ProfileEntry] = []
@@ -78,6 +87,8 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         let idx = ProfileCatalog.migrateIfNeeded()
         entries = idx.entries
         activeID = idx.activeID
+        addons = idx.addons
+        reloadAddons()
         if let s = ProfileCatalog.read(idx.activeID) {
             apply(raw: s)
             maybeAutoRefreshSubscription()
@@ -304,13 +315,33 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     }
 
     /// 重算展开视图。配置变更或订阅刷新后调用。
+    ///
+    /// 顺序：主配置 → 展开订阅源 → 叠加 Addon。
+    /// Addon 放最后是因为它代表用户的显式意图：即使主配置里的订阅刷新出
+    /// 同名节点，也应当以 Addon 为准。
     private func rebuildEffective() {
         mergeLocalProxies()
         var merged = profile
         merged.proxies = mergedProxies
-        effective = merged.expanded { _, url in
+        var expanded = merged.expanded { _, url in
             ProxyProviderLoader.cached(url: url)
         }
+        var proxyNames = Set<String>()
+        var groupNames = Set<String>()
+        var rules = Set<String>()
+        for (_, addonProfile) in activeAddonProfiles where !addonProfile.isEmpty {
+            let m = expanded.merging(addon: addonProfile)
+            expanded = m.profile
+            // 后面的扩展能覆盖前面的同名条目，来源集合取并集即可：
+            // 只要最后这条来自扩展，就该标「扩展」。
+            proxyNames.formUnion(m.addonProxyNames)
+            groupNames.formUnion(m.addonGroupNames)
+            rules.formUnion(m.addonRules)
+        }
+        addonProxyNames = proxyNames
+        addonGroupNames = groupNames
+        addonRules = rules
+        effective = expanded
     }
 
     /// 拉取所有订阅源并写缓存。由 App 在载入/保存配置后调用。
@@ -518,16 +549,59 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         mergedProxies = list
     }
 
-    /// 新增/更新一个本地节点（SDP / TS / WG），并立即同步给扩展。
-    func upsertLocalProxy(_ proxy: Profile.Proxy) {
+    /// 界面上的节点增删改统一走这里。
+    ///
+    /// 落点由档案模式决定：
+    /// - **本地档案**：直接改主配置并写回 `.flm`。用户看到的就是文件内容，
+    ///   不会出现「界面上有、文件里没有」。
+    /// - **订阅档案**：内容来自远端，改了下次拉取就覆盖，所以**不允许**从
+    ///   界面写。要加东西请用扩展（Addon）。
+    ///
+    /// 返回是否写入成功；订阅档案会返回 false，由界面给出提示。
+    @discardableResult
+    func upsertProxy(_ proxy: Profile.Proxy) -> Bool {
+        guard !activeIsSubscription else { return false }
         lock.lock(); defer { lock.unlock() }
-        var stored = proxy.fields
-        stored["type"] = proxy.type
-        localProxies[proxy.name] = stored
-        UserDefaults.standard.set(localProxies, forKey: Self.localProxiesKey)
+        if let i = profile.proxies.firstIndex(where: { $0.name == proxy.name }) {
+            profile.proxies[i] = proxy
+        } else {
+            profile.proxies.append(proxy)
+        }
+        writeBackToProfileFile()
+        return true
+    }
+
+    /// 界面上的节点删除。订阅档案不允许，理由同上。
+    @discardableResult
+    func deleteProxy(_ name: String) -> Bool {
+        guard !activeIsSubscription else { return false }
+        lock.lock(); defer { lock.unlock() }
+        profile.proxies.removeAll { $0.name == name }
+        for i in profile.proxyGroups.indices {
+            profile.proxyGroups[i].proxies.removeAll { $0 == name }
+        }
+        writeBackToProfileFile()
+        return true
+    }
+
+    /// 把内存里的主配置写回档案文件，并刷新生效配置。
+    ///
+    /// 调用方必须已持有 `lock`。
+    private func writeBackToProfileFile() {
+        let body = ProfileCodec.serialize(profile, matching: text)
+        text = body
+        ProfileCatalog.write(activeID, text: body)
+        profile = ProfileCodec.parse(body)
         mergeLocalProxies()
         rebuildEffective()
         persistMerged()
+    }
+
+    /// 新增/更新一个本地节点（SDP / TS / WG），并立即同步给扩展。
+    ///
+    /// 兼容旧调用点：内部转到 `upsertProxy`，走同一套「本地档案才写」的规则。
+    func upsertLocalProxy(_ proxy: Profile.Proxy) {
+        _ = upsertProxy(proxy)
     }
 
     /// 删除一个本地节点（对应的 SDP / WG / TS 配置被删除时调用）。
@@ -554,6 +628,111 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         UserDefaults.standard.set(rules, forKey: Self.localRulesKey)
         rebuildEffective()
         persistMerged()
+    }
+
+    // MARK: - 扩展（Addon）
+
+    /// 重新读取并解析所有扩展。启用状态来自索引，内容来自各自的 `.add` 文件。
+    private func reloadAddons() {
+        var parsed: [(id: String, profile: Profile)] = []
+        for entry in addons where entry.enabled {
+            guard let text = ProfileCatalog.readAddon(entry.id),
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            parsed.append((entry.id, ProfileCodec.parse(text)))
+        }
+        activeAddonProfiles = parsed
+    }
+
+    /// 某个扩展的原文，供编辑器展示。
+    func addonText(_ id: String) -> String {
+        ProfileCatalog.readAddon(id) ?? ""
+    }
+
+    /// 保存扩展内容。空内容视为删除。
+    @discardableResult
+    func saveAddonText(_ id: String, text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            ProfileCatalog.removeAddon(id)
+        } else if !ProfileCatalog.writeAddon(id, text: text) {
+            return false
+        }
+        if let i = addons.firstIndex(where: { $0.id == id }) {
+            addons[i].updatedAt = Date()
+        }
+        persistIndex()
+        lock.lock()
+        reloadAddons()
+        rebuildEffective()
+        persistMerged()
+        lock.unlock()
+        return true
+    }
+
+    /// 新建一个扩展。
+    @discardableResult
+    func createAddon(name: String, content: String? = nil) -> ProfileCatalog.AddonEntry? {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        let finalName = trimmed.isEmpty ? "扩展" : trimmed
+        let base = finalName.lowercased().replacingOccurrences(of: " ", with: "-")
+        var id = base
+        var n = 1
+        while addons.contains(where: { $0.id == id }) {
+            n += 1
+            id = "\(base)-\(n)"
+        }
+        let body = content ?? AddonEditor.blankTemplate
+        guard ProfileCatalog.writeAddon(id, text: body) else { return nil }
+        let entry = ProfileCatalog.AddonEntry(id: id, name: finalName)
+        addons.append(entry)
+        persistIndex()
+        lock.lock()
+        reloadAddons()
+        rebuildEffective()
+        persistMerged()
+        lock.unlock()
+        return entry
+    }
+
+    /// 启用/禁用一个扩展。禁用后它不参与合并，但文件保留。
+    func setAddonEnabled(_ id: String, _ enabled: Bool) {
+        guard let i = addons.firstIndex(where: { $0.id == id }) else { return }
+        addons[i].enabled = enabled
+        persistIndex()
+        lock.lock()
+        reloadAddons()
+        rebuildEffective()
+        persistMerged()
+        lock.unlock()
+    }
+
+    func renameAddon(_ id: String, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, let i = addons.firstIndex(where: { $0.id == id }) else { return }
+        addons[i].name = trimmed
+        persistIndex()
+    }
+
+    func deleteAddon(_ id: String) {
+        addons.removeAll { $0.id == id }
+        ProfileCatalog.removeAddon(id)
+        persistIndex()
+        lock.lock()
+        reloadAddons()
+        rebuildEffective()
+        persistMerged()
+        lock.unlock()
+    }
+
+    private func persistIndex() {
+        ProfileCatalog.saveIndex(.init(entries: entries, activeID: activeID, addons: addons))
+    }
+
+    /// 扩展的空白模板。与主配置同一种语法，用户可以直接照着写。
+    enum AddonEditor {
+        static var blankTemplate: String {
+            ProfileCodec.serialize(Profile(), format: .surge)
+        }
     }
 
     /// 当前档案是否订阅来源。

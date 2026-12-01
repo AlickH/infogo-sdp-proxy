@@ -262,36 +262,20 @@ struct ProxyEditSheet: View {
             cleaned.removeValue(forKey: k)
         }
 
-        // 原生节点（sdp / wireguard / tailscale / zerotier / easytier / openvpn）
-        // 一律记为「本地节点」：它们由 App 生成和维护，订阅刷新不该覆盖，
-        // 界面上也要显示「本地」而不是「订阅」。
-        // 订阅档案里新建的节点也属于本地：订阅文件只允许远端拉取覆盖，
-        // 任何本地修改都必须落在 localProxies，由 App 拼接成运行缓存。
-        if NativeProxyTypes.entry(for: type) != nil || store.activeIsSubscription {
-            if let existingName, existingName != trimmed {
-                store.removeProxy(name: existingName)
-            }
-            store.upsertLocalProxy(.init(name: trimmed, type: type, fields: cleaned))
-            dismiss()
+        // 订阅档案不允许从界面改：内容来自远端，下次拉取就覆盖。
+        // 要加自己的东西请用「扩展」页，那是独立文件，不会被订阅刷新动到。
+        guard !store.activeIsSubscription else {
+            error = "这是订阅配置，不能直接修改。请到「扩展」页添加节点。"
             return
         }
 
-        var profile = store.profile
-        if let existingName,
-           let idx = profile.proxies.firstIndex(where: { $0.name == existingName }) {
-            profile.proxies[idx].name = trimmed
-            profile.proxies[idx].fields = cleaned
-        } else {
-            var final = trimmed
-            var n = 1
-            while profile.proxies.contains(where: { $0.name == final }) {
-                n += 1
-                final = "\(trimmed) \(n)"
-            }
-            profile.proxies.append(.init(name: final, type: type, fields: cleaned))
+        // 本地档案：直接改主配置并写回 .flm 文件。用户看到的就是文件内容，
+        // 不会出现「界面上有、文件里没有」。
+        var updated = Profile.Proxy(name: trimmed, type: type, fields: cleaned)
+        if let existingName, existingName != trimmed {
+            store.deleteProxy(existingName)
         }
-
-        _ = store.replace(text: ProfileCodec.serialize(profile, matching: store.text))
+        _ = store.upsertProxy(updated)
         dismiss()
     }
 

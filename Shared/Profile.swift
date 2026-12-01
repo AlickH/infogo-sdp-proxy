@@ -400,6 +400,66 @@ struct Profile: Equatable {
         }?.name ?? proxyGroups.first?.name ?? proxies.first?.name
     }
 
+    /// 是否是一份空配置（什么都没写）。
+    ///
+    /// 用来判断 Addon 文件是否为空，空文件不该参与合并。
+    var isEmpty: Bool {
+        proxies.isEmpty && proxyGroups.isEmpty && rules.isEmpty
+            && proxyProviders.isEmpty && ruleProviders.isEmpty
+            && subRules.isEmpty && hosts.isEmpty
+            && urlRewrites.isEmpty && headerRewrites.isEmpty
+            && !general.hasAnyValue && !mitm.hasMITMSection
+    }
+
+    /// 把一个 Addon 叠到当前配置上，返回合并结果与「哪些条目来自 Addon」。
+    ///
+    /// 合并规则：同名覆盖、其余追加。名字是唯一的身份（规则引用、组引用
+    /// 都按名字解析），所以同名只能有一个来源，Addon 优先级更高。
+    ///
+    /// 返回的 `addonProxyNames` / `addonGroupNames` 供界面打「扩展」标签；
+    /// 规则没有名字，按「Addon 里有这条」判断。
+    func merging(addon: Profile) -> (profile: Profile,
+                                     addonProxyNames: Set<String>,
+                                     addonGroupNames: Set<String>,
+                                     addonRules: Set<String>) {
+        var out = self
+
+        var proxyNames = Set<String>()
+        for node in addon.proxies {
+            if let i = out.proxies.firstIndex(where: { $0.name == node.name }) {
+                out.proxies[i] = node
+            } else {
+                out.proxies.append(node)
+            }
+            proxyNames.insert(node.name)
+        }
+
+        var groupNames = Set<String>()
+        for group in addon.proxyGroups {
+            if let i = out.proxyGroups.firstIndex(where: { $0.name == group.name }) {
+                out.proxyGroups[i] = group
+            } else {
+                out.proxyGroups.append(group)
+            }
+            groupNames.insert(group.name)
+        }
+
+        // 规则是有序表，覆盖没有意义：Addon 的规则排在前面（优先级更高），
+        // 完全相同的行去重，免得同一条规则出现两次。
+        var rules = addon.rules
+        let addonRuleSet = Set(addon.rules)
+        for rule in out.rules where !addonRuleSet.contains(rule) {
+            rules.append(rule)
+        }
+        out.rules = rules
+
+        for (name, provider) in addon.proxyProviders { out.proxyProviders[name] = provider }
+        for (name, provider) in addon.ruleProviders { out.ruleProviders[name] = provider }
+        for (name, sub) in addon.subRules { out.subRules[name] = sub }
+
+        return (out, proxyNames, groupNames, addonRuleSet)
+    }
+
     /// 展开 proxy-providers：把远端订阅里的节点并入 proxies，
     /// 并把组的 `use:` 展开成具体的成员名。
     ///

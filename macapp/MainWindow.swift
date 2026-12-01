@@ -10,6 +10,8 @@ enum MainSection: String, CaseIterable, Identifiable {
     case diagnostics
     case logs
     case proxies
+    /// 扩展（Addon）：一份叠加在主配置之上的配置，可启用/禁用。
+    case addons
     case settings
 
     var id: String { rawValue }
@@ -23,6 +25,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .diagnostics: return "诊断"
         case .logs: return "日志"
         case .proxies: return "代理"
+        case .addons: return "扩展"
         case .settings: return "设置"
         }
     }
@@ -36,6 +39,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .diagnostics: return "waveform.path.ecg"
         case .logs: return "text.alignleft"
         case .proxies: return "server.rack"
+        case .addons: return "puzzlepiece.extension"
         case .settings: return "gearshape"
         }
     }
@@ -46,6 +50,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         switch self {
         case .overview: return (0.587, 1.00, 1.00)
         case .proxies: return (0.097, 1.00, 1.00)
+        case .addons: return (0.750, 0.65, 0.92)
         case .policy: return (0.777, 0.63, 0.87)
         case .rules: return (0.375, 0.74, 0.78)
         case .requests: return (0.553, 0.78, 0.90)
@@ -61,7 +66,7 @@ enum MainSection: String, CaseIterable, Identifiable {
     /// 的固定项，与配置文件里的实际代理无关——订阅配置加载后侧边栏仍显示
     /// 这三个，而它们在该配置里根本不存在。
     static let topLevel: [MainSection] = [
-        .overview, .proxies, .policy, .rules, .requests, .diagnostics, .logs, .settings,
+        .overview, .proxies, .policy, .rules, .addons, .requests, .diagnostics, .logs, .settings,
     ]
 }
 
@@ -141,6 +146,7 @@ struct MainWindowView: View {
                             .onDisappear { logSearch = ""; logSearchOpen = false }
                     } else if selection == .proxies || selection == .rules
                                 || selection == .policy || selection == .settings
+                                || selection == .addons
                                 || selection == .requests || selection == .diagnostics {
                         // 这几页自己管滚动（Form / List / Table）：套在外层
                         // ScrollView 里会没有固有高度，内容区整个空白；再加
@@ -214,6 +220,12 @@ struct MainWindowView: View {
             }
         }
         .frame(minWidth: 760, minHeight: 560)
+    }
+
+    /// 工具栏「+」：新建扩展，建好直接进编辑器。
+    private func createAddon() {
+        guard let entry = ProfileStore.shared.createAddon(name: "新扩展") else { return }
+        ProfileStore.shared.setAddonEnabled(entry.id, true)
     }
 
     private struct ProxyTypeBox: Identifiable {
@@ -315,6 +327,7 @@ struct MainWindowView: View {
             // 组内按显示名排序：`NativeProxyTypes.all` 的声明顺序是「先做完
             // 的在前」的迁移历史，对用户没有意义。
             ToolbarItem(placement: .primaryAction) {
+                // 订阅档案不能从界面加节点（下次拉取就覆盖），置灰并说明去路。
                 Menu {
                     ForEach(ProxyFamily.allCases) { family in
                         let entries = NativeProxyTypes.all
@@ -336,7 +349,20 @@ struct MainWindowView: View {
                     Label("添加代理", systemImage: "plus")
                 }
                 .menuIndicator(.hidden)
-                .help("添加代理节点")
+                .disabled(ProfileStore.shared.activeIsSubscription)
+                .help(ProfileStore.shared.activeIsSubscription
+                      ? "订阅配置不能直接添加节点，请到「扩展」页添加"
+                      : "添加代理节点")
+            }
+
+        case .addons:
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    createAddon()
+                } label: {
+                    Label("新建扩展", systemImage: "plus")
+                }
+                .help("新建一个扩展")
             }
 
         case .settings, .diagnostics:
@@ -360,6 +386,7 @@ struct MainWindowView: View {
         case .diagnostics: DiagnosticsPane()
         case .policy: PolicyPane(model: model)
         case .proxies: ProxiesPane(model: model)
+        case .addons: AddonsPane(model: model)
         case .settings: SettingsPane(model: model, nav: nav)
         }
     }
