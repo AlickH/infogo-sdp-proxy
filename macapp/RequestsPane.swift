@@ -229,10 +229,10 @@ struct RequestsPane: View {
             ? "IP-CIDR,\(host)/32,\(policy)"
             : "DOMAIN-SUFFIX,\(host),\(policy)"
         let profile = ProfileStore.shared
-        var rules = profile.localRules
+        var rules = profile.profile.rules
         guard !rules.contains(line) else { return }
         rules.insert(line, at: 0)
-        profile.setLocalRules(rules)
+        profile.setRules(rules)
         MergedVPN.shared.applyConfigLive()
     }
 

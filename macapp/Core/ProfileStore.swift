@@ -44,11 +44,6 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     private let lock = NSLock()
     private var loaded = false
 
-    /// App 侧本地节点（SDP / TG / WG 等）。订阅刷新会整份覆盖 profile.yaml，
-    /// 本地节点不能写进订阅内容里，否则下次刷新就丢；所以单独存，加载/刷新时
-    /// 合并进 proxies，再序列化进扩展读的 profile.yaml。
-    private static let localProxiesKey = "sdp.merged.localProxies"
-    private var localProxies: [String: [String: String]] = [:]
 
     private init() {}
 
@@ -75,13 +70,6 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard !loaded else { return }
         loaded = true
-        if let saved = UserDefaults.standard.array(forKey: Self.localRulesKey) as? [String] {
-            localRules = saved
-        }
-        if let saved = UserDefaults.standard.dictionary(forKey: Self.localProxiesKey)
-            as? [String: [String: String]] {
-            localProxies = saved
-        }
 
         // 先建目录：老版本只有单个 profile.yaml，这里把它收编成 default
         let idx = ProfileCatalog.migrateIfNeeded()
@@ -355,7 +343,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 这种「看起来正常但数据是旧的」比直接断开更难察觉。
     func refreshProviders() {
         let providers = profile.proxyProviders
-        let ruleSetSources = profile.allRuleSetSources(extraRules: localRules)
+        let ruleSetSources = profile.allRuleSetSources(extraRules: profile.rules)
         guard !providers.isEmpty || !ruleSetSources.isEmpty else { return }
 
         DispatchQueue.global(qos: .utility).async {
@@ -504,7 +492,10 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         mergeLocalProxies()
         var snapshot = profile
         snapshot.proxies = mergedProxies
-        snapshot.rules = mergedRules
+        // 规则只取主配置（含订阅展开后的结果），**不能**用 `mergedRules`：
+        // 那已经叠上扩展了，写进去等于把扩展的内容固化进主配置，
+        // 之后禁用扩展也删不掉，换了主配置还会带着上一份的扩展规则。
+        snapshot.rules = profile.rules
         let (clean, secrets) = snapshot.splitSecrets()
         // 先写 secrets 再写 profile.yaml：扩展按 profile.yaml 的 mtime 判断
         // 是否重读，看到新 mtime 时 secrets.json 必然已经就位。反过来写的话
@@ -515,10 +506,10 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         SharedStore.secure(url)
     }
 
-    /// 把 App 侧本地节点合并进当前 profile（订阅原文 -> 运行配置）。
-    /// 订阅内容里出现的节点名（合并本地节点之前的原始档案）。
-    /// 「本地还是订阅」必须以此为准：只看 localProxies 会把「曾经存过本地的
-    /// 订阅节点」误判成本地，进而允许编辑。
+    /// 最近一次订阅拉取返回的节点名。
+    ///
+    /// 订阅档案里判断「这个节点来自远端」要以它为准：文件里的历史节点可能
+    /// 是用户以前手加的，不能只看「文件里有没有」。
     private(set) var subscribedProxyNames: Set<String> = []
     /// 每个档案最近一次「订阅链接返回的节点名」。这是唯一可信的来源：
     /// 文件里可能有历史遗留的本地节点，不能拿来判断。
@@ -533,20 +524,13 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 本地节点会被当成订阅内容，来源判断全错。
     private(set) var mergedProxies: [Profile.Proxy] = []
 
+    /// 合并后的节点表：就是主配置里的节点。
+    ///
+    /// 以前这里还要叠一层 `localProxies`（UserDefaults 覆盖层），现在撤了：
+    /// 本地档案的改动直接写回 `.flm`，订阅档案的追加走扩展，两条路都有
+    /// 明确的落点，再留一层内存覆盖只会让「文件里到底有什么」说不清。
     private func mergeLocalProxies() {
-        var list = profile.proxies
-        for (name, stored) in localProxies {
-            guard let type = stored["type"], !type.isEmpty else { continue }
-            var fields = stored
-            fields.removeValue(forKey: "type")
-            let proxy = Profile.Proxy(name: name, type: type, fields: fields)
-            if let i = list.firstIndex(where: { $0.name == name }) {
-                list[i] = proxy
-            } else {
-                list.append(proxy)
-            }
-        }
-        mergedProxies = list
+        mergedProxies = profile.proxies
     }
 
     /// 界面上的节点增删改统一走这里。
@@ -604,31 +588,35 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         _ = upsertProxy(proxy)
     }
 
-    /// 删除一个本地节点（对应的 SDP / WG / TS 配置被删除时调用）。
-    /// 只动本地节点；订阅里同名的节点会在下次载入时重新合并。
+    /// 删除一个节点（对应的 SDP / WG / TS 配置被删除时调用）。
+    ///
+    /// 兼容旧调用点：转到 `deleteProxy`，订阅档案会被拒绝（返回 false）。
     func removeLocalProxy(name: String) {
+        _ = deleteProxy(name)
+    }
+
+    /// 合并后的规则：扩展的在前（优先级更高），主配置的在后。
+    ///
+    /// 依赖 `effective`——它已经包含「主配置 → 展开订阅 → 叠加扩展」的
+    /// 结果，规则顺序也在那一步拼好了。
+    var mergedRules: [String] { effective.rules }
+
+    /// 这条规则是否来自扩展（界面据此标「扩展」、并禁止就地编辑）。
+    func isAddonRule(_ line: String) -> Bool { addonRules.contains(line) }
+
+    /// 整表替换规则。本地档案直接写回 `.flm`；订阅档案不允许，返回 false。
+    @discardableResult
+    func setRules(_ rules: [String]) -> Bool {
+        guard !activeIsSubscription else { return false }
         lock.lock(); defer { lock.unlock() }
-        guard localProxies.removeValue(forKey: name) != nil else { return }
-        UserDefaults.standard.set(localProxies, forKey: Self.localProxiesKey)
-        profile.proxies.removeAll { $0.name == name }
-        rebuildEffective()
-        persistMerged()
+        profile.rules = rules
+        writeBackToProfileFile()
+        return true
     }
 
-    /// 本地规则（用户手动添加/修改的）。订阅档案里的 rules 只由远端拉取
-    /// 覆盖，本地规则单独存，合并时追加在后面。
-    static let localRulesKey = "profile.localRules"
-    private(set) var localRules: [String] = []
-
-    /// 合并后的规则：本地规则在前（优先级高），订阅规则在后。
-    var mergedRules: [String] { localRules + profile.rules }
-
-    func setLocalRules(_ rules: [String]) {
-        localRules = rules
-        UserDefaults.standard.set(rules, forKey: Self.localRulesKey)
-        rebuildEffective()
-        persistMerged()
-    }
+    /// 兼容旧调用点：转到 `setRules`。
+    @discardableResult
+    func setLocalRules(_ rules: [String]) -> Bool { setRules(rules) }
 
     // MARK: - 扩展（Addon）
 
@@ -742,31 +730,18 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
 
     /// 该节点是否来自远端订阅（因此刷新会被覆盖、不可编辑）。
     ///
-    /// 判据是**档案模式**：订阅档案里的节点来自远端，本地档案里的节点是
-    /// 用户自己写在配置文件里的。之前用「App 内创建过没有」（localProxies）
-    /// 来判断，语义不对——手写在配置文件里的 socks / WG 不在 localProxies
-    /// 里，就被标成了「订阅」。
-    ///
-    /// 订阅档案里仍有例外：用户自己「+」添加的本地节点会被合并进配置，
-    /// 那些应当算本地（能编辑），所以再看一眼 localProxies。
+    /// 判据是**档案模式**：订阅档案里的节点来自远端；本地档案里的节点是
+    /// 用户自己写在配置文件里的，全部可编辑。
+    /// 扩展来的节点单独标（见 `addonProxyNames`），不算订阅。
     func isSubscriptionProxy(_ name: String) -> Bool {
-        guard activeIsSubscription else { return false }
-        return !localProxies.keys.contains(name)
+        activeIsSubscription && !addonProxyNames.contains(name)
     }
 
     /// 删除一个节点（任意来源：订阅节点、手写节点、本地节点）。
     /// 订阅节点删掉后，下次刷新订阅会重新出现——这一点由调用方提示用户。
+    /// 删除一个节点。兼容旧调用点：转到 `deleteProxy`。
     func removeProxy(name: String) {
-        lock.lock(); defer { lock.unlock() }
-        localProxies.removeValue(forKey: name)
-        UserDefaults.standard.set(localProxies, forKey: Self.localProxiesKey)
-        profile.proxies.removeAll { $0.name == name }
-        // 组里也一并摘掉，否则规则引用到组时会落到空成员
-        for i in profile.proxyGroups.indices {
-            profile.proxyGroups[i].proxies.removeAll { $0 == name }
-        }
-        rebuildEffective()
-        persistMerged()
+        _ = deleteProxy(name)
     }
 
     /// 更新档案的修改时间并落盘目录

@@ -40,8 +40,11 @@ struct RulesPane: View {
     @SceneStorage("sdp.ruleProviders.columnCustomization")
     private var providerColumns = TableColumnCustomization<RuleProviderRow>()
 
-    /// 前 localCount 条是本地规则，其余来自订阅。
-    private var localCount: Int { store.localRules.count }
+    /// 判断一条规则能不能就地编辑：订阅档案里的规则由远端维护；扩展来的
+    /// 规则要改请去「扩展」页，不在这里改写主配置。
+    private func isEditableRule(_ line: String) -> Bool {
+        !store.activeIsSubscription && !store.isAddonRule(line)
+    }
 
     private var rules: [String] { store.mergedRules }
 
@@ -303,9 +306,8 @@ struct RulesPane: View {
     }
 
     private var allRuleRows: [RuleRow] {
-        let locals = localCount
-        return rules.enumerated().map { index, line in
-            makeRuleRow(index: index, line: line, isLocal: index < locals)
+        rules.enumerated().map { index, line in
+            makeRuleRow(index: index, line: line, isLocal: isEditableRule(line))
         }
     }
 
@@ -326,7 +328,8 @@ struct RulesPane: View {
 
     private func ruleRow(at index: Int) -> RuleRow? {
         guard rules.indices.contains(index) else { return nil }
-        return makeRuleRow(index: index, line: rules[index], isLocal: index < localCount)
+        return makeRuleRow(index: index, line: rules[index],
+                           isLocal: isEditableRule(rules[index]))
     }
 
     private var filteredRules: [RuleRow] {
@@ -411,14 +414,14 @@ struct RulesPane: View {
     /// 落在订阅段上的拖放一律收拢到本地段末尾。
     private func moveLocalRules(_ items: [RuleDragItem], to offset: Int) {
         guard canReorderRules, let item = items.first else { return }
-        var list = store.localRules
+        var list = store.profile.rules
         guard list.indices.contains(item.index) else { return }
         let destination = min(offset, list.count)
         let target = destination > item.index ? destination - 1 : destination
         guard target != item.index else { return }
         let line = list.remove(at: item.index)
         list.insert(line, at: min(target, list.count))
-        store.setLocalRules(list)
+        store.setRules(list)
         MergedVPN.shared.applyConfigLive()
         ruleSelection = []
     }
@@ -537,29 +540,33 @@ struct RulesPane: View {
 
     // MARK: - 变更
 
+    /// 就地修改或新增一条规则。
+    ///
+    /// 用整表读改写：`profile.rules` 是唯一的规则表（订阅展开后也在里面），
+    /// 不再有「本地段 / 订阅段」两个来源需要拼接。
     private func apply(_ draft: RuleDraft, at index: Int?) {
-        var list = store.localRules
+        guard !store.activeIsSubscription else { return }
+        var list = store.profile.rules
         let line = draft.asRuleLine()
-        if let i = index, isLocalRule(i), i < list.count {
+        if let i = index, list.indices.contains(i), isEditableRule(list[i]) {
             list[i] = line
         } else {
-            // 新规则插在本地段最前面，优先级高于订阅规则；MATCH 仍在末尾。
+            // 新规则插在最前面：规则按顺序匹配，用户手动加的那条优先级最高。
             list.insert(line, at: 0)
         }
-        store.setLocalRules(list)
+        store.setRules(list)
         MergedVPN.shared.applyConfigLive()
     }
 
     private func remove(at index: Int) {
-        guard isLocalRule(index) else { return }
-        var list = store.localRules
+        guard rules.indices.contains(index),
+              isEditableRule(rules[index]) else { return }
+        var list = store.profile.rules
         guard list.indices.contains(index) else { return }
         list.remove(at: index)
-        store.setLocalRules(list)
+        store.setRules(list)
         MergedVPN.shared.applyConfigLive()
     }
-
-    private func isLocalRule(_ index: Int) -> Bool { index < localCount }
 }
 
 // MARK: - 行模型
