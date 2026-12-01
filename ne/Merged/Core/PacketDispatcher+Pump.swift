@@ -151,7 +151,8 @@ extension PacketDispatcher {
                         RequestLog.shared.noteBlocked(
                             host: domain6 ?? IPv6Prefix.string(dst6), port: 443,
                             policy: "QUIC-BLOCK", proto: "QUIC",
-                            remoteAddress: IPv6Prefix.string(dst6))
+                            remoteAddress: IPv6Prefix.string(dst6),
+                            country: TunnelRequestLog.countryCode(for: realIP6String))
                         continue
                     }
                     switch outbound6 {
@@ -167,7 +168,8 @@ extension PacketDispatcher {
                             rule: matchedRuleSource6,
                             group: RuleEngine.groupName(fromRule: matchedRuleSource6),
                             proto: IPv6Prefix.ipProtocol(of: packet) == 17 ? "UDP" : "TCP",
-                            remoteAddress: IPv6Prefix.string(dst6))
+                            remoteAddress: IPv6Prefix.string(dst6),
+                            country: TunnelRequestLog.countryCode(for: realIP6String))
                     case .direct:
                         // 与 IPv4 同理：写回 flow 不是出口。IPv6 直连交给
                         // 共享流式引擎终结后再从物理网卡拨号（DirectEgress）。
@@ -372,7 +374,8 @@ extension PacketDispatcher {
                         RequestLog.shared.noteBlocked(
                             host: domain ?? IPPrefix.string(dst), port: dp,
                             policy: "QUIC-BLOCK", proto: "QUIC",
-                            remoteAddress: IPPrefix.string(dst))
+                            remoteAddress: IPPrefix.string(dst),
+                            country: TunnelRequestLog.countryCode(for: realIPString))
                         continue
                     }
                     if let host = domain, let quicBlock, quicBlock(host, dp) {
@@ -382,7 +385,8 @@ extension PacketDispatcher {
                         Diag.log("quic", "阻断 MITM 命中域 QUIC \(host):\(dp)")
                         RequestLog.shared.noteBlocked(
                             host: host, port: dp, policy: "QUIC-BLOCK", proto: "QUIC",
-                            remoteAddress: IPPrefix.string(dst))
+                            remoteAddress: IPPrefix.string(dst),
+                            country: TunnelRequestLog.countryCode(for: realIPString))
                         continue
                     }
                 }
@@ -836,12 +840,13 @@ final class TunnelRequestLog: @unchecked Sendable {
                                  bytesOut: flow.bytesOut, error: nil)
     }
 
-    /// 表满时淘汰最旧的；正常流量规模下不会触发。
-    /// 对端 IP 的国家代码。假 IP 段内的地址查不到真实归属，按未知处理。
+    /// 对端 IP 的国家代码，用于界面展示。假 IP 段内的地址查不到真实归属，按未知处理。
+    ///
+    /// 用展示口径：任播段在库里只有 `registered_country`，严格口径会查不到。
     static func countryCode(for ip: String?) -> String? {
         guard let ip, !ip.hasPrefix(FakeIPPool.networkPrefix) else { return nil }
         guard let value = IPPrefix.parseIP(ip) else { return nil }
-        return GeoIPStore.shared.country(of: value)
+        return GeoIPStore.shared.displayCountry(of: value)
     }
 
     private func evictLocked() {

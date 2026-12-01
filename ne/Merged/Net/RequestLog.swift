@@ -131,10 +131,10 @@ final class RequestLog: @unchecked Sendable {
     /// 被主动阻断的连接（如 QUIC 阻断）。Surge 的会话列表里同样有这类条目。
     func noteBlocked(host: String, port: UInt16, policy: String,
                      proto: String? = nil, rule: String? = nil,
-                     remoteAddress: String? = nil) {
+                     remoteAddress: String? = nil, country: String? = nil) {
         noteTerminal(host: host, port: port, rule: rule, group: nil,
                      policy: policy, kind: "block", proto: proto,
-                     localAddress: nil, remoteAddress: remoteAddress, country: nil)
+                     localAddress: nil, remoteAddress: remoteAddress, country: country)
     }
 
     /// 拒绝 / 阻断这类"没有连接就结束"的记录。

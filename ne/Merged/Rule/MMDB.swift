@@ -87,6 +87,7 @@ final class MMDBReader: @unchecked Sendable {
     // MARK: - 查询
 
     private static let keyCountry: [UInt8] = Array("country".utf8)
+    private static let keyRegisteredCountry: [UInt8] = Array("registered_country".utf8)
     private static let keyIsoCode: [UInt8] = Array("iso_code".utf8)
     private static let keyNames: [UInt8] = Array("names".utf8)
     private static let keyEn: [UInt8] = Array("en".utf8)
@@ -151,21 +152,49 @@ final class MMDBReader: @unchecked Sendable {
 
     /// 国家代码（ISO 3166-1 alpha-2）。GeoIP2/GeoLite2-Country 用这个路径。
     /// 定向解码 `country.iso_code`，跳过 continent / 多语言 names 等无关子树，避免整棵 map 堆分配。
+    ///
+    /// 只认 `country`：GEOIP 规则按这个值判定流量归属，缺字段时规则不命中。
     func countryCode(ipv4: UInt32) -> String? {
         guard let offset = lookupDataOffset(ipv4: ipv4) else { return nil }
         return bytes.withUnsafeBytes { rawBuf in
             let buf = rawBuf.bindMemory(to: UInt8.self)
-            guard let countryOff = Self.findMapValueOffset(
-                buf: buf, mapOffset: offset, keyUTF8: Self.keyCountry,
-                dataSectionStart: dataSectionStart),
-                  let isoOff = Self.findMapValueOffset(
-                buf: buf, mapOffset: countryOff, keyUTF8: Self.keyIsoCode,
-                dataSectionStart: dataSectionStart),
-                  let code = Self.decodeUTF8String(
-                buf: buf, offset: isoOff, dataSectionStart: dataSectionStart),
-                  !code.isEmpty else { return nil }
+            guard let code = Self.isoCode(
+                buf: buf, recordOffset: offset, key: Self.keyCountry,
+                dataSectionStart: dataSectionStart) else { return nil }
             return code
         }
+    }
+
+    /// 展示用的国家代码：`country` 缺失时退回 `registered_country`。
+    ///
+    /// 任播地址（Cloudflare、Google 等 CDN 的共享段）在库里没有单一物理所在国，
+    /// 记录里只有 ISP 登记国 `registered_country`。这类地址拿不到 `country`，
+    /// 界面上就只剩一个光秃秃的 IP——展示时用登记国比留空更有信息量。
+    /// 分流规则不跟着变：`countryCode` 仍然是严格语义。
+    func displayCountryCode(ipv4: UInt32) -> String? {
+        guard let offset = lookupDataOffset(ipv4: ipv4) else { return nil }
+        return bytes.withUnsafeBytes { rawBuf in
+            let buf = rawBuf.bindMemory(to: UInt8.self)
+            return Self.isoCode(buf: buf, recordOffset: offset, key: Self.keyCountry,
+                                dataSectionStart: dataSectionStart)
+                ?? Self.isoCode(buf: buf, recordOffset: offset, key: Self.keyRegisteredCountry,
+                                dataSectionStart: dataSectionStart)
+        }
+    }
+
+    /// 从记录里取 `<key>.iso_code`。
+    private static func isoCode(buf: UnsafeBufferPointer<UInt8>, recordOffset: Int,
+                                key: [UInt8], dataSectionStart: Int) -> String? {
+        guard let countryOff = findMapValueOffset(
+            buf: buf, mapOffset: recordOffset, keyUTF8: key,
+            dataSectionStart: dataSectionStart),
+              let isoOff = findMapValueOffset(
+            buf: buf, mapOffset: countryOff, keyUTF8: keyIsoCode,
+            dataSectionStart: dataSectionStart),
+              let code = decodeUTF8String(
+            buf: buf, offset: isoOff, dataSectionStart: dataSectionStart),
+              !code.isEmpty else { return nil }
+        return code
     }
 
     /// 国家名（英文）。用于界面展示。

@@ -602,10 +602,12 @@ final class StreamProxyEngine: TunnelEngine {
         return "\(ip):\(UInt16(bigEndian: addr.sin_port))"
     }
 
-    /// 远端 IP 的国家代码。只对 IPv4 有效（GeoIP 表是 IPv4 的）。
+    /// 远端 IP 的国家代码，用于界面展示。只对 IPv4 有效（GeoIP 表是 IPv4 的）。
+    ///
+    /// 用展示口径：任播段在库里只有 `registered_country`，严格口径会查不到。
     static func countryText(for host: String) -> String? {
         guard let ip = IPPrefix.parseIP(host) else { return nil }
-        return GeoIPStore.shared.country(of: ip)
+        return GeoIPStore.shared.displayCountry(of: ip)
     }
 
     /// 从 IP 包的目的地址与端口登记域名提示

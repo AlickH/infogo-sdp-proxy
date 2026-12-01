@@ -25,9 +25,18 @@ final class GeoIPStore: @unchecked Sendable {
     private init() {}
 
     /// 查询某 IP 属于哪个国家。数据库未就绪时返回 nil。
+    ///
+    /// 这是 GEOIP 规则与请求记录的严格判定口径：任播地址没有物理所在国时返回 nil。
     func country(of ip: UInt32) -> String? {
         lock.lock(); let db = countryDB; lock.unlock()
         return db?.countryCode(ipv4: ip)
+    }
+
+    /// 展示用的国家代码：`country` 缺失时退回 `registered_country`。
+    /// 只给界面看，不参与任何分流判定。
+    func displayCountry(of ip: UInt32) -> String? {
+        lock.lock(); let db = countryDB; lock.unlock()
+        return db?.displayCountryCode(ipv4: ip)
     }
 
     /// 国家名（英文）。用于界面展示。

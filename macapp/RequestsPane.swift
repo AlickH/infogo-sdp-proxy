@@ -96,6 +96,11 @@ struct RequestsPane: View {
         .onChange(of: attribution.isAvailable) { _, _ in
             applyAppColumnVisibility()
         }
+        // 图标按列表内容预取：表格只为滚进视口的行建视图，等 onAppear 才拉
+        // 的话首屏必然是占位图标，数据到了再替换一次。
+        .onChange(of: store.revision) { _, _ in
+            FaviconStore.shared.prefetch(Array(filtered.prefix(60).map(\.host)))
+        }
         // 收起搜索就清空关键字，否则框收起了过滤还在悄悄生效。
         .onChange(of: searchOpen) { _, open in
             if !open { search = "" }
@@ -552,13 +557,11 @@ final class AppAttributionStore: ObservableObject {
 
 // MARK: - 网站图标
 
-/// 目标的 favicon 缓存。
+/// 站点图标的缓存与调度：抓取逻辑在 `FaviconFetcher`，这里只管内存 / 磁盘
+/// 缓存、去重与"哪个域名刚拿到图标"的定向通知。
 ///
-/// 取图标顺序：`/apple-touch-icon.png`（180×180，Retina 下不糊）→
-/// `/favicon.ico`（很多站点只有 16×16，会糊）→ 主域名上的同一路径。
-/// 解析 HTML 里的 `<link rel=icon>` 要先把页面拉下来，代价不值。
-///
-/// 失败会记住，不反复重试；IP 字面量不拉。
+/// 图标落盘在 App Group 容器里：重启 App 不用重拉。条数超上限按最近使用
+/// 时间淘汰，不再整体清空。IP 字面量与同一次运行内已失败的域名不重复拉。
 @MainActor
 final class FaviconStore {
     static let shared = FaviconStore()
@@ -569,95 +572,209 @@ final class FaviconStore {
 
     private var requested: Set<String> = []
     private var failed: Set<String> = []
-    /// 缓存上限：图标本身很小，但没必要为几百个历史域名常驻。
-    private static let maxEntries = 300
-    private static let candidates = ["/apple-touch-icon.png", "/favicon.ico"]
+    /// 查明"这个域名在 443 上根本没有网页"的集合：CDN、调度、邮件这类基础
+    /// 设施域名。它们没有图标是必然的，和"有网页但没做 favicon"不是一回事。
+    private var infrastructureHosts: Set<String> = []
+    /// 最近使用时间：内存与磁盘的淘汰都按它算。
+    private var lastUsed: [String: Date] = [:]
+    private static let maxEntries = 500
 
-    private let session: URLSession = {
+    private nonisolated let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 5
-        config.timeoutIntervalForResource = 8
-        config.requestCachePolicy = .returnCacheDataElseLoad
+        config.timeoutIntervalForRequest = 4
+        config.timeoutIntervalForResource = 6
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: config)
     }()
 
-    func icon(for host: String) -> NSImage? { icons[host] }
+    private let cacheDirectory: URL? = FaviconStore.makeCacheDirectory()
 
-    /// 拉一次；重复调用、已失败、IP 字面量都直接返回。
-    func request(_ host: String) {
-        guard !host.isEmpty,
-              !requested.contains(host),
-              !failed.contains(host),
-              !PublicDNS.isIPv4(host),
-              URL(string: "https://\(host)/favicon.ico") != nil else { return }
-        requested.insert(host)
-        Task { @MainActor in await load(host: host) }
+    private init() {
+        guard let dir = cacheDirectory,
+              let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path)
+        else { return }
+        for name in names where name.hasSuffix(".img") {
+            let path = dir.appendingPathComponent(name).path
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+                  let modified = attrs[.modificationDate] as? Date else { continue }
+            lastUsed[String(name.dropLast(4))] = modified
+        }
+    }
+
+    func icon(for host: String) -> NSImage? {
+        let key = Self.key(host)
+        if let image = icons[key] {
+            lastUsed[key] = Date()
+            return image
+        }
+        guard let url = fileURL(for: key),
+              let image = NSImage(contentsOf: url), image.size.width > 0 else { return nil }
+        icons[key] = image
+        lastUsed[key] = Date()
+        return image
+    }
+
+    /// 待处理的域名。整站探测按可注册主域名合并，见 `domainProbe`。
+    private var pendingHosts: [String] = []
+    /// 表格里滚进视口、马上要显示的行排在这些前面。
+    private var urgentHosts: [String] = []
+    /// 正在进行的抓取数。无上限时几百个域名同时发，单个域名会从 0.3s 劣化
+    /// 到超时；限得太死又会让整列图标排队（实测 76 个域名：限 4 → 12s，
+    /// 限 12 → 3.2s）。
+    private static let maxConcurrentLoads = 12
+    private var activeLoads = 0
+
+    /// 拉一次；已请求过、已失败、IP 字面量直接返回。
+    ///
+    /// `urgent` 为 true 时插到预取队列前面：可见行的图标不能排在几百个
+    /// 还没滚进视口的域名后面。
+    func request(_ host: String, urgent: Bool = false) {
+        let key = Self.key(host)
+        guard !key.isEmpty,
+              !requested.contains(key),
+              !failed.contains(key),
+              !PublicDNS.isIPv4(key),
+              URL(string: "https://\(key)/") != nil else { return }
+        requested.insert(key)
+        if urgent {
+            urgentHosts.append(key)
+        } else {
+            pendingHosts.append(key)
+        }
+        pumpLoads()
+    }
+
+    /// 预取：表格只为滚进视口的行建视图，不预取的话首屏一定是占位图标。
+    ///
+    /// 只排最近若干条：更远的行等滚到再抓，抢在前面只会挤占可见行的时间。
+    func prefetch(_ hosts: [String]) {
+        for host in hosts where icon(for: host) == nil && !requested.contains(Self.key(host)) {
+            request(host)
+        }
+    }
+
+    private func pumpLoads() {
+        while activeLoads < Self.maxConcurrentLoads {
+            guard let host = nextPendingHost() else { return }
+            activeLoads += 1
+            Task { @MainActor in
+                await load(host: host)
+                activeLoads -= 1
+                pumpLoads()
+            }
+        }
+    }
+
+    private func nextPendingHost() -> String? {
+        if !urgentHosts.isEmpty { return urgentHosts.removeFirst() }
+        guard !pendingHosts.isEmpty else { return nil }
+        return pendingHosts.removeFirst()
     }
 
     private func load(host: String) async {
-        for path in Self.candidates {
-            if let data = await download(host: host, path: path),
-               let image = NSImage(data: data), image.size.width > 0 {
-                store(image, for: host)
+        // 一级：这个域名自己的图标（两个请求）。带图标的子域名在这里命中。
+        if let data = await FaviconFetcher.ownIconData(for: host, session: session),
+           let image = NSImage(data: data), image.size.width > 0 {
+            store(image, data: data, for: host)
+            return
+        }
+        // 二级：所属站点的图标，按可注册主域名共享，同一站点只查一次。
+        // 本身就是主域名（tencent.com）时没有"所属站点"，它自己就是——不能
+        // 跳过二级，否则 `www.` 与聚合兜底这条路对裸域名整个失效。
+        let domain = FaviconFetcher.registrableDomain(of: host) ?? host
+        switch await domainProbe(domain) {
+        case .icon(let data):
+            guard let image = NSImage(data: data), image.size.width > 0 else {
+                failed.insert(host)
                 return
             }
-        }
-        // 这个 host 自己没有图标：退回可注册主域名再试一次。
-        guard let main = Self.registrableDomain(of: host), main != host else {
+            store(image, data: data, for: domain)
+            if domain != host { store(image, data: data, for: host) }
+        case .siteWithoutIcon:
             failed.insert(host)
-            return
-        }
-        if let icon = icons[main] {
-            store(icon, for: host)
-            return
-        }
-        for path in Self.candidates {
-            if let data = await download(host: main, path: path),
-               let image = NSImage(data: data), image.size.width > 0 {
-                store(image, for: main)
-                store(image, for: host)
-                return
-            }
-        }
-        failed.insert(host)
-    }
-
-    /// 只把字节取回来（`Data` 是 Sendable）；解码成 `NSImage` 留在主线程做。
-    private func download(host: String, path: String) async -> Data? {
-        guard let url = URL(string: "https://\(host)\(path)") else { return nil }
-        return await withCheckedContinuation { continuation in
-            session.dataTask(with: url) { data, response, _ in
-                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                continuation.resume(returning: status == 200 ? data : nil)
-            }.resume()
+            updatedHost.send(Self.key(host))
+        case .infrastructure:
+            failed.insert(host)
+            infrastructureHosts.insert(Self.key(host))
+            updatedHost.send(Self.key(host))
         }
     }
 
-    private func store(_ image: NSImage, for host: String) {
-        if icons.count >= Self.maxEntries { icons.removeAll() }
-        icons[host] = image
-        updatedHost.send(host)
+    /// 同站点的多个域名共用一次整站探测：先到的那个发起，其余等它的结果。
+    private var domainTasks: [String: Task<FaviconFetcher.Nature, Never>] = [:]
+
+    private func domainProbe(_ domain: String) async -> FaviconFetcher.Nature {
+        if let running = domainTasks[domain] { return await running.value }
+        let task = Task { await FaviconFetcher.domainProbe(domain: domain, session: session) }
+        domainTasks[domain] = task
+        let result = await task.value
+        domainTasks.removeValue(forKey: domain)
+        return result
     }
 
-    /// 可注册主域名（近似）：去掉子域，保留末两段；`com.cn` / `co.uk` 这类
-    /// 两段后缀保留末三段。没有引入公共后缀列表——这里只是图标兜底，猜错
-    /// 最多是拿不到图标，不影响任何功能。
-    static func registrableDomain(of host: String) -> String? {
-        let parts = host.split(separator: ".")
-        guard parts.count > 2 else { return nil }
-        let lastTwo = parts.suffix(2).joined(separator: ".")
-        if twoPartSuffixes.contains(lastTwo) {
-            return parts.count > 3 ? parts.suffix(3).joined(separator: ".") : nil
+    /// 这个域名是纯粹的基础设施（没有网页），还是"有网页但没做 favicon"。
+    /// 前者没有图标是必然的，界面不该显示成"没拉到"。
+    func isInfrastructure(_ host: String) -> Bool {
+        infrastructureHosts.contains(Self.key(host))
+    }
+
+    // MARK: 缓存
+
+    private static func key(_ host: String) -> String { host.lowercased() }
+
+    /// `data` 是站点原始字节（PNG / ICO），直接落盘，不重新编码。
+    private func store(_ image: NSImage, data: Data, for host: String) {
+        let key = Self.key(host)
+        icons[key] = image
+        lastUsed[key] = Date()
+        evictInMemoryIfNeeded()
+        writeToDisk(data, host: key)
+        updatedHost.send(key)
+    }
+
+    private func evictInMemoryIfNeeded() {
+        guard icons.count > Self.maxEntries else { return }
+        let overflow = icons.count - Self.maxEntries
+        for key in lastUsed.sorted(by: { $0.value < $1.value }).prefix(overflow).map(\.key) {
+            icons.removeValue(forKey: key)
+            lastUsed.removeValue(forKey: key)
         }
-        return lastTwo
     }
 
-    private static let twoPartSuffixes: Set<String> = [
-        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
-        "co.uk", "org.uk", "ac.uk",
-        "com.au", "net.au", "co.jp", "ne.jp", "or.jp",
-        "com.tw", "com.hk", "com.sg", "com.br", "com.mx", "co.kr", "co.in",
-    ]
+    private static func makeCacheDirectory() -> URL? {
+        guard let base = SharedStore.dataDirectory else { return nil }
+        let dir = base.appendingPathComponent("favicons")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func fileURL(for key: String) -> URL? {
+        // 域名里只有字母数字、点和连字符，可以直接当文件名。
+        cacheDirectory?.appendingPathComponent(key + ".img")
+    }
+
+    private func writeToDisk(_ data: Data, host: String) {
+        guard let url = fileURL(for: host) else { return }
+        try? data.write(to: url, options: .atomic)
+        evictDiskIfNeeded()
+    }
+
+    private func evictDiskIfNeeded() {
+        guard let dir = cacheDirectory,
+              let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path)
+        else { return }
+        let images = names.filter { $0.hasSuffix(".img") }
+        guard images.count > Self.maxEntries else { return }
+        let dated = images.compactMap { name -> (String, Date)? in
+            let path = dir.appendingPathComponent(name).path
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+                  let modified = attrs[.modificationDate] as? Date else { return nil }
+            return (path, modified)
+        }.sorted { $0.1 < $1.1 }
+        for (path, _) in dated.prefix(images.count - Self.maxEntries) {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+    }
 }
 
 /// 目标前面的站点图标。
@@ -668,6 +785,9 @@ final class FaviconStore {
 private struct HostIcon: View {
     let host: String
     @State private var image: NSImage?
+
+    /// 缓存按域名小写索引，定向推送也用它比对。
+    private var key: String { host.lowercased() }
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -697,8 +817,8 @@ private struct HostIcon: View {
                         .interpolation(.high)
                         .scaledToFill()
                 } else {
-                    Image(systemName: "globe")
-                        .font(.system(size: 12, weight: .semibold))
+                    Image(systemName: placeholderSymbol)
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(glyph)
                 }
             }
@@ -719,14 +839,16 @@ private struct HostIcon: View {
                 if let cached = FaviconStore.shared.icon(for: host) {
                     image = cached
                 } else {
-                    FaviconStore.shared.request(host)
+                    FaviconStore.shared.request(host, urgent: true)
                 }
             }
             .onChange(of: host) { _, newHost in
                 image = FaviconStore.shared.icon(for: newHost)
-                if image == nil { FaviconStore.shared.request(newHost) }
+                if image == nil {
+                    FaviconStore.shared.request(newHost, urgent: true)
+                }
             }
-            .onReceive(FaviconStore.shared.updatedHost.filter { $0 == host }) { _ in
+            .onReceive(FaviconStore.shared.updatedHost.filter { $0 == key }) { _ in
                 image = FaviconStore.shared.icon(for: host)
             }
     }
@@ -735,12 +857,23 @@ private struct HostIcon: View {
 
     private var hasIcon: Bool { image != nil }
 
+    /// 没有网页的域名（CDN / 调度 / 邮件）用服务器图标，有网页但没做 favicon
+    /// 的站点用地球。两者都不显示图标，但含义完全不同——前者本来就没有。
+    private var isInfrastructure: Bool {
+        image == nil && FaviconStore.shared.isInfrastructure(host)
+    }
+
+    private var placeholderSymbol: String {
+        isInfrastructure ? "server.rack" : "globe"
+    }
+
     /// 有 favicon 的行用中性底色（亮色浅灰、暗色近黑），只当图标有透明
     /// 区域时露出来；没有 favicon 的占位块在亮色下用蓝色，和侧边栏蓝色
-    /// 图标同一组色相。
+    /// 图标同一组色相。基础设施域名不用强调色，它们是背景噪音而不是内容。
     private var base: [Color] {
         if usesDarkStyle { return [Color(white: 0.13), Color(white: 0.06)] }
         if hasIcon { return [Color(white: 0.93), Color(white: 0.84)] }
+        if isInfrastructure { return [Color(white: 0.88), Color(white: 0.78)] }
         return [Color(hue: 0.58, saturation: 0.52, brightness: 0.96),
                 Color(hue: 0.60, saturation: 0.62, brightness: 0.82)]
     }
