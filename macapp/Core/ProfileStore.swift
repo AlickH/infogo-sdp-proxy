@@ -795,29 +795,33 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             return
         }
 
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 25
-        // 机场订阅普遍按 UA 区分返回内容，非 Clash UA 可能拿到网页或空
-        req.setValue("clash.meta", forHTTPHeaderField: "User-Agent")
-
-        URLSession.shared.dataTask(with: req) { data, response, error in
-            if let info = ProxyProviderLoader.extractUserinfo(from: response) {
-                ProxyProviderLoader.saveUserinfo(info, for: e.url)
+        // 先用 Surge 的 UA 拉。
+        //
+        // 机场普遍按 UA 决定返回哪种格式，而 Surge 客户端自己请求时拿到的
+        // 是**原生分段配置**——恰好就是本项目的自有格式，不用转换，也就
+        // 不存在转换丢字段的问题。实测 xsus 订阅这样能拿到 74 个节点、
+        // 3 个组、506 条规则，比转换 YAML 那条路更干净。
+        //
+        // UA 必须写成真实客户端那个样子（`Surge iOS/4037 SurgeCore/6012000`）：
+        // `Surge/5.0` 这类简化写法机场不认，返回的 [Proxy] 段是空的。
+        Self.fetchText(url: url, userAgent: Self.surgeUserAgent) { surgeText in
+            var raw = surgeText
+            var parsed = raw.map { ProfileCodec.parse($0) }
+            // Surge 版没有节点（有的机场只给规则模板）就当它没拿到
+            if parsed?.proxies.isEmpty ?? true {
+                if surgeText != nil {
+                    NSLog("[profile] %@", "Surge UA 未拿到节点，回退 clash.meta")
+                }
+                raw = Self.fetchTextSync(url: url, userAgent: "clash.meta")
+                parsed = raw.map { ProfileCodec.parse($0) }
             }
-            guard error == nil, let data,
-                  let raw = String(data: data, encoding: .utf8),
-                  !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                NSLog("[profile] %@", "订阅 \(id) 拉取失败: \(error?.localizedDescription ?? "空内容")")
+
+            guard let raw, let parsed,
+                  !parsed.proxies.isEmpty || !parsed.rules.isEmpty else {
+                NSLog("[profile] %@", "订阅 \(id) 拉取失败：两种 UA 都没拿到有效配置")
                 if let completion { DispatchQueue.main.async { MainActor.assumeIsolated { completion(false) } } }
                 return
             }
-            let parsed = ProfileCodec.parse(raw)
-            guard !parsed.proxies.isEmpty || !parsed.rules.isEmpty else {
-                NSLog("[profile] %@", "订阅 \(id) 内容不是有效配置（无 proxies / rules）")
-                if let completion { DispatchQueue.main.async { MainActor.assumeIsolated { completion(false) } } }
-                return
-            }
-
             // 订阅内容一律带上 `#!SUBSCRIBED-CONFIG`：它是「这份文件由远端订阅、
             // 不允许手改」的唯一标记。机场返回的原文里通常没有这一行（各家
             // 写法不一），所以由我们补；已有则按远端声明为准。
@@ -862,7 +866,49 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
                     completion?(true)
                 }
             }
+        }
+    }
+
+    /// Surge 客户端的真实 UA。机场靠它决定返回哪种格式：写成这个能拿到
+    /// 原生分段配置（= 本项目自有格式），写 `Surge/5.0` 只会拿到规则模板。
+    private static let surgeUserAgent = "Surge iOS/4037 SurgeCore/6012000"
+
+    /// 异步取文本。失败或空内容回调 nil。
+    private static func fetchText(url: URL, userAgent: String,
+                                  completion: @escaping (String?) -> Void) {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 25
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { data, response, error in
+            guard error == nil, let data,
+                  let text = String(data: data, encoding: .utf8),
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                completion(nil)
+                return
+            }
+            if let info = ProxyProviderLoader.extractUserinfo(from: response) {
+                ProxyProviderLoader.saveUserinfo(info, for: url.absoluteString)
+            }
+            completion(text)
         }.resume()
+    }
+
+    /// 同步取文本，供异步回调里串联第二次请求用（已经在后台线程）。
+    private static func fetchTextSync(url: URL, userAgent: String) -> String? {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 25
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        let semaphore = DispatchSemaphore(value: 0)
+        var result: String?
+        URLSession.shared.dataTask(with: req) { data, _, error in
+            defer { semaphore.signal() }
+            guard error == nil, let data,
+                  let text = String(data: data, encoding: .utf8),
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            result = text
+        }.resume()
+        semaphore.wait()
+        return result
     }
 
     /// 最近一次拉取到的订阅原文（机场原样返回的内容），供转换对比预览用。
