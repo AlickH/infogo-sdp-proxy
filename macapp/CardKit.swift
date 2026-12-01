@@ -214,23 +214,16 @@ extension View {
 
 // MARK: - 指标卡（代理 / 策略页）
 
-/// 卡片配色。取 Shortcuts 首页那种整块渐变色板：上浅下深，白图标白字。
+/// 卡片配色：Shortcuts 首页那种整块渐变，上浅下深，白图标白字。
 ///
-/// 一张卡用哪一档**按名字定**（FNV-1a 取模），不用序号：节点顺序随配置
-/// 变化，按序号取色会让同一张卡的颜色在刷新后跳掉。
+/// 只保留有语义的几档。紫、灰不用：紫在这一屏里和蓝分不开，灰看起来像
+/// 「不可用」，而这里的颜色只表达分类、不表达状态。
 enum MetricTileGradient {
-    static let palette: [LinearGradient] = [
-        pair(0.30, 0.78, 0.42, 0.18, 0.66, 0.30),   // 绿
-        pair(0.16, 0.62, 1.00, 0.04, 0.45, 0.95),   // 蓝
-        pair(0.62, 0.64, 0.66, 0.48, 0.50, 0.53),   // 灰
-        pair(0.98, 0.42, 0.42, 0.94, 0.28, 0.33),   // 珊瑚红
-        pair(0.58, 0.38, 0.92, 0.45, 0.26, 0.80),   // 紫
-        pair(0.78, 0.65, 0.49, 0.64, 0.51, 0.38),   // 褐
-        pair(0.98, 0.55, 0.85, 0.92, 0.38, 0.74),   // 粉
-        pair(0.36, 0.44, 0.88, 0.25, 0.30, 0.72),   // 靛
-        pair(0.16, 0.72, 0.72, 0.05, 0.57, 0.60),   // 青
-        pair(1.00, 0.64, 0.22, 0.94, 0.44, 0.08),   // 橙
-    ]
+    static let blue = pair(0.16, 0.62, 1.00, 0.04, 0.45, 0.95)
+    static let teal = pair(0.16, 0.72, 0.72, 0.05, 0.57, 0.60)
+    static let green = pair(0.30, 0.78, 0.42, 0.18, 0.66, 0.30)
+    static let orange = pair(1.00, 0.64, 0.22, 0.94, 0.44, 0.08)
+    static let coral = pair(0.98, 0.42, 0.42, 0.94, 0.28, 0.33)
 
     private static func pair(_ r1: Double, _ g1: Double, _ b1: Double,
                              _ r2: Double, _ g2: Double, _ b2: Double) -> LinearGradient {
@@ -238,14 +231,63 @@ enum MetricTileGradient {
                                 Color(red: r2, green: g2, blue: b2)],
                        startPoint: .top, endPoint: .bottom)
     }
+}
 
-    static func forName(_ name: String) -> LinearGradient {
-        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        for byte in name.utf8 {
-            hash ^= UInt64(byte)
-            hash = hash &* 0x100_0000_01b3
+/// 代理协议分档：Surge 代理类型面板那套「标准 / 社区 / VPN」三分法。
+///
+/// 同一档的卡片用同一个图标和同一个颜色，所以「代理」区块按这三档拆成
+/// 三个子区块——扫一眼就能分出哪些是系统里直接能用的标准代理、哪些是
+/// 需要额外协议支持的社区协议、哪些是整机隧道。
+enum ProxyFamily: String, CaseIterable, Identifiable {
+    case standard
+    case community
+    case vpn
+    case other
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .standard: return "标准代理"
+        case .community: return "社区代理"
+        case .vpn: return "VPN"
+        case .other: return "其他"
         }
-        return palette[Int(hash % UInt64(palette.count))]
+    }
+
+    var icon: String {
+        switch self {
+        case .standard: return "globe"
+        case .community: return "shield.lefthalf.filled"
+        case .vpn: return "lock.shield.fill"
+        case .other: return "questionmark.circle"
+        }
+    }
+
+    var gradient: LinearGradient {
+        switch self {
+        case .standard: return MetricTileGradient.blue
+        case .community: return MetricTileGradient.teal
+        case .vpn: return MetricTileGradient.green
+        case .other: return MetricTileGradient.orange
+        }
+    }
+
+    /// Clash 类型名 → 档。订阅里可能出现本机还没实现的类型，落进 `other`
+    /// 而不是被过滤掉：卡片照样显示，用户至少知道有这么个节点。
+    static func of(_ type: String) -> ProxyFamily {
+        switch type.lowercased() {
+        case "http", "https", "socks5", "socks5-tls", "ssh", "masque":
+            return .standard
+        case "ss", "shadowsocks", "ssr", "shadowsocksr", "vmess", "vless", "trojan",
+             "anytls", "tuic", "hysteria", "hysteria2", "snell", "sudoku", "mieru",
+             "shadowquic", "trusttunnel":
+            return .community
+        case "wireguard", "wg", "openvpn", "tailscale", "ts", "zerotier", "easytier", "sdp":
+            return .vpn
+        default:
+            return .other
+        }
     }
 }
 
@@ -392,17 +434,20 @@ struct TileFoldButton: View {
 /// 区块标题行：左侧是区块名与条数，右侧挂折叠按钮。
 struct TileSectionHeader<Accessory: View>: View {
     let title: String
-    let count: Int
+    /// nil 表示这一类不该报数（例如「其他协议」只是一堆杂项）。
+    let count: Int?
     @ViewBuilder let accessory: () -> Accessory
 
     var body: some View {
         HStack(spacing: 8) {
             Text(title)
                 .font(.headline)
-            Text("\(count)")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
+            if let count {
+                Text("\(count)")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
             Spacer(minLength: 0)
             accessory()
         }
@@ -418,15 +463,24 @@ struct TileFlow<Content: View>: View {
     let folded: Bool
     @ViewBuilder let content: () -> Content
 
+    /// 折叠态在横向 ScrollView 里，拿不到「页面给多宽」的提案（横轴是无限），
+    /// 只能自己量一次容器宽度，才能算出和展开态一样的卡片宽度。
+    @State private var containerWidth: CGFloat = 0
+
     var body: some View {
         if folded {
             ScrollView(.horizontal) {
-                TileGridLayout(minimumCardWidth: minimumCardWidth, singleRow: true) {
+                TileGridLayout(minimumCardWidth: minimumCardWidth,
+                               singleRow: true,
+                               basisWidth: containerWidth) {
                     content()
                 }
             }
             .scrollIndicators(.hidden)
             .scrollClipDisabled()
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                containerWidth = width
+            }
         } else {
             TileGridLayout(minimumCardWidth: minimumCardWidth, singleRow: false) {
                 content()
@@ -437,36 +491,41 @@ struct TileFlow<Content: View>: View {
 
 private struct TileGridLayout: Layout {
     let minimumCardWidth: CGFloat
-    /// 折叠态：单行、每张卡按最小宽度定宽，超出部分横向滚。
+    /// 折叠态：全部排成一行，超出容器宽度就横向滚动。
     let singleRow: Bool
+    /// 折叠态下容器给不出宽度提案，用这个量到的宽度当基准。
+    var basisWidth: CGFloat = 0
     var spacing: CGFloat = 12
 
-    private func columnCount(width: CGFloat, count: Int) -> Int {
-        if singleRow { return max(count, 1) }
-        guard width > 0, count > 0 else { return 1 }
-        let fitting = Int((width + spacing) / (minimumCardWidth + spacing))
-        return max(1, min(count, fitting))
+    /// 一行放几列只由宽度决定，不按卡片数量收敛：一个区块只有一张卡时，
+    /// 它应该和其它区块的卡一样宽，而不是拉满整行。
+    private func fittingColumns(_ width: CGFloat) -> Int {
+        guard width > 0 else { return 1 }
+        return max(1, Int((width + spacing) / (minimumCardWidth + spacing)))
     }
 
-    private func columnWidth(width: CGFloat, columns: Int) -> CGFloat {
-        if singleRow { return minimumCardWidth }
+    /// 卡片宽度取「展开态每列多宽」，折叠时也照用：卡片只是不再换行，
+    /// 尺寸不变，横向滚过去看到的是同一张卡。
+    private func cardWidth(_ width: CGFloat) -> CGFloat {
+        guard width > 0 else { return minimumCardWidth }
+        let columns = fittingColumns(width)
         return (width - CGFloat(columns - 1) * spacing) / CGFloat(columns)
     }
 
-    private func rows(width: CGFloat, subviews: Subviews) -> [[Int]] {
-        let columns = columnCount(width: width, count: subviews.count)
-        return stride(from: 0, to: subviews.count, by: columns).map {
-            Array($0..<min($0 + columns, subviews.count))
+    private func rows(width: CGFloat, count: Int) -> [[Int]] {
+        if singleRow { return count > 0 ? [Array(0..<count)] : [] }
+        let columns = fittingColumns(width)
+        return stride(from: 0, to: count, by: columns).map {
+            Array($0..<min($0 + columns, count))
         }
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let width = proposal.width ?? 0
         guard !subviews.isEmpty else { return .zero }
-        let columns = columnCount(width: width, count: subviews.count)
-        let cardWidth = columnWidth(width: width, columns: columns)
+        let width = singleRow ? basisWidth : (proposal.width ?? 0)
+        let cardWidth = cardWidth(width)
         var total: CGFloat = 0
-        for (i, row) in rows(width: width, subviews: subviews).enumerated() {
+        for (i, row) in rows(width: width, count: subviews.count).enumerated() {
             let height = row
                 .map { subviews[$0].sizeThatFits(ProposedViewSize(width: cardWidth, height: nil)).height }
                 .max() ?? 0
@@ -481,10 +540,10 @@ private struct TileGridLayout: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize,
                        subviews: Subviews, cache: inout ()) {
         guard !subviews.isEmpty else { return }
-        let columns = columnCount(width: bounds.width, count: subviews.count)
-        let cardWidth = columnWidth(width: bounds.width, columns: columns)
+        let width = singleRow ? max(basisWidth, bounds.width) : bounds.width
+        let cardWidth = cardWidth(width)
         var y = bounds.minY
-        for row in rows(width: bounds.width, subviews: subviews) {
+        for row in rows(width: width, count: subviews.count) {
             // 同一行按最高的一张卡统一定高：标题折行的那张不会把旁边的
             // 拉成两种高度，卡片底部那行也就对齐了。
             let rowHeight = row

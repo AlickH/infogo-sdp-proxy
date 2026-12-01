@@ -72,7 +72,7 @@ struct PolicyPane: View {
         let exit = currentExit(group)
         return MetricTileCard(
             icon: "arrow.triangle.branch",
-            gradient: MetricTileGradient.forName(group.name),
+            gradient: gradientFor(group),
             title: exit,
             topTrailing: {
                 MetricTileUnitText(text: "\(group.typeLabel) · \(group.proxies.count)")
@@ -88,6 +88,16 @@ struct PolicyPane: View {
         .onTapGesture { editing = group }
         .contextMenu {
             Button("打开…") { editing = group }
+        }
+    }
+
+    /// 组类型决定卡片颜色：select 手动选、fallback 顺序取、其余（url-test /
+    /// smart）自动评分。策略组的类型只有这几种，按类型分色就够了。
+    private func gradientFor(_ group: Profile.ProxyGroup) -> LinearGradient {
+        switch group.type.lowercased() {
+        case "select": return MetricTileGradient.blue
+        case "fallback": return MetricTileGradient.orange
+        default: return MetricTileGradient.teal
         }
     }
 

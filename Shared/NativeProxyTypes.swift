@@ -16,7 +16,8 @@ enum NativeProxyTypes {
         let hint: String        // 建好后提示用户要填什么
     }
 
-    /// 顺序即菜单顺序：先做完的在前
+    /// 声明顺序是迁移历史（先做完的在前），**不是**菜单顺序：菜单按协议档
+    /// 分组、组内按显示名排序。新增一项直接追加在末尾即可。
     static let all: [Entry] = [
         .init(type: "socks5", title: "SOCKS5",
               hint: "填 server / port，可选 username / password"),

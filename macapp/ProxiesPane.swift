@@ -9,14 +9,18 @@ import SwiftUI
 /// PROXY / US / AI 这类**策略组**不在这里——它们属于「策略」页。
 /// 两者概念不同：订阅组是「一批节点」，策略组是「规则引用时走哪个」。
 ///
-/// 两个区块各有折叠按钮：展开时卡片在页面内换行排布，折叠后收成单行、
+/// 「代理」区块内部再按协议分档拆成标准代理 / 社区代理 / VPN：同一档的
+/// 卡片共用一套图标和颜色，代理变多时能一眼分出协议类别。
+///
+/// 每个区块各有折叠按钮：展开时卡片在页面内换行排布，折叠后收成单行、
 /// 由横向滚动查看，给下面的区块让出高度。
 struct ProxiesPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
 
-    @State private var nodesFolded = false
-    @State private var providersFolded = false
+    /// 折叠态按「区块 + 协议档」分别记：只折叠 VPN 那一块，不该把标准代理
+    /// 一起收起来。
+    @State private var foldedSections: Set<String> = []
     @State private var sheet: Sheet?
 
     private let minimumCardWidth: CGFloat = 210
@@ -24,7 +28,7 @@ struct ProxiesPane: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                nodeSection
+                nodeSections
                 if !providers.isEmpty {
                     providerSection
                 }
@@ -36,11 +40,10 @@ struct ProxiesPane: View {
         // ScrollView 默认把内容裁到边界，玻璃卡片自带的光晕和阴影
         // 一超出卡片就被切掉，看着像「阴影被削了一半」。
         .scrollClipDisabled()
-        // 调试快照：由 SnapshotTour 切换两个区块的折叠态
+        // 调试快照：由 SnapshotTour 统一切换所有区块的折叠态
         .onReceive(SnapshotTour.shared.$proxiesFold) { want in
             guard let want else { return }
-            nodesFolded = want
-            providersFolded = want
+            foldedSections = want ? Set(allSectionKeys) : []
         }
         .sheet(item: $sheet) { sheet in
             switch sheet {
@@ -58,25 +61,28 @@ struct ProxiesPane: View {
 
     // MARK: - 区块
 
-    private var nodeSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            TileSectionHeader(title: "代理", count: store.mergedProxies.count) {
-                TileFoldButton(folded: nodesFolded) {
-                    withAnimation(.easeInOut(duration: 0.2)) { nodesFolded.toggle() }
-                }
-            }
-
-            if store.mergedProxies.isEmpty {
+    @ViewBuilder
+    private var nodeSections: some View {
+        if store.mergedProxies.isEmpty {
+            section(folded: false, title: "代理", count: 0, key: "nodes") {
                 Text("还没有节点。用右上角「+」添加，或在配置文件里写 proxies。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 8)
-            } else {
-                // 只列 **配置文件里显式写的** 节点。订阅展开的几百个节点
-                // 属于各自的订阅源，挂在「代理组」里，不该混进这里。
-                TileFlow(minimumCardWidth: minimumCardWidth, folded: nodesFolded) {
-                    ForEach(store.mergedProxies) { p in
-                        nodeCard(p)
+            }
+        } else {
+            ForEach(families, id: \.self) { family in
+                section(folded: isFolded("nodes-\(family.id)"),
+                        title: family.title,
+                        count: family == .other ? nil : proxies(in: family).count,
+                        key: "nodes-\(family.id)") {
+                    // 只列 **配置文件里显式写的** 节点。订阅展开的几百个节点
+                    // 属于各自的订阅源，挂在「代理组」里，不该混进这里。
+                    TileFlow(minimumCardWidth: minimumCardWidth,
+                             folded: isFolded("nodes-\(family.id)")) {
+                        ForEach(proxies(in: family)) { p in
+                            nodeCard(p)
+                        }
                     }
                 }
             }
@@ -84,14 +90,11 @@ struct ProxiesPane: View {
     }
 
     private var providerSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            TileSectionHeader(title: "代理组", count: providers.count) {
-                TileFoldButton(folded: providersFolded) {
-                    withAnimation(.easeInOut(duration: 0.2)) { providersFolded.toggle() }
-                }
-            }
-
-            TileFlow(minimumCardWidth: minimumCardWidth, folded: providersFolded) {
+        section(folded: isFolded("providers"),
+                title: "代理组",
+                count: providers.count,
+                key: "providers") {
+            TileFlow(minimumCardWidth: minimumCardWidth, folded: isFolded("providers")) {
                 ForEach(providers, id: \.name) { p in
                     providerCard(p)
                 }
@@ -99,14 +102,52 @@ struct ProxiesPane: View {
         }
     }
 
+    /// 区块外壳：标题行 + 折叠按钮 + 内容。
+    private func section<Content: View>(folded: Bool,
+                                        title: String,
+                                        count: Int?,
+                                        key: String,
+                                        @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            TileSectionHeader(title: title, count: count) {
+                TileFoldButton(folded: folded) {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        if folded { foldedSections.remove(key) } else { foldedSections.insert(key) }
+                    }
+                }
+            }
+            content()
+        }
+    }
+
+    private func isFolded(_ key: String) -> Bool { foldedSections.contains(key) }
+
+    /// 所有可能出现的区块 key，供快照巡览一次性全折叠。
+    private var allSectionKeys: [String] {
+        families.map { "nodes-\($0.id)" } + ["nodes", "providers"]
+    }
+
+    // MARK: - 分档
+
+    /// 实际出现的协议档，按固定顺序排：标准 → 社区 → VPN → 其他。
+    /// 空档不显示，避免页面上挂一堆只有标题的空区块。
+    private var families: [ProxyFamily] {
+        ProxyFamily.allCases.filter { !proxies(in: $0).isEmpty }
+    }
+
+    private func proxies(in family: ProxyFamily) -> [Profile.Proxy] {
+        store.mergedProxies.filter { ProxyFamily.of($0.type) == family }
+    }
+
     // MARK: - 卡片
 
     private func nodeCard(_ p: Profile.Proxy) -> some View {
         let local = store.isLocalProxy(p.name)
         let subtitle = proxySubtitle(p)
+        let family = ProxyFamily.of(p.type)
         return MetricTileCard(
-            icon: icon(for: p.type),
-            gradient: MetricTileGradient.forName(p.name),
+            icon: family.icon,
+            gradient: family.gradient,
             title: p.name,
             topTrailing: {
                 MetricTileUnitText(text: p.type.uppercased())
@@ -138,7 +179,7 @@ struct ProxiesPane: View {
     private func providerCard(_ p: ProviderRow) -> some View {
         MetricTileCard(
             icon: "arrow.down.circle",
-            gradient: MetricTileGradient.forName(p.name),
+            gradient: MetricTileGradient.orange,
             title: p.name,
             topTrailing: {
                 MetricTileUnitText(text: "\(p.count) 个节点")
@@ -230,16 +271,6 @@ struct ProxiesPane: View {
         if let gateway = p.fields["gateway"] { return gateway }
         if let control = p.fields["controlURL"] { return control }
         return ""
-    }
-
-    private func icon(for type: String) -> String {
-        switch type.lowercased() {
-        case "sdp": return "shield.lefthalf.filled"
-        case "wireguard", "wg": return "lock.shield"
-        case "openvpn": return "lock.shield.fill"
-        case "tailscale", "ts": return "network"
-        default: return "globe"
-        }
     }
 
     /// 订阅档案里、且不在本地节点表中的节点：内容来自订阅，刷新会覆盖，

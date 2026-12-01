@@ -309,13 +309,27 @@ struct MainWindowView: View {
         case .proxies:
             // 「+」：新建节点。菜单项来自「已迁移到原生实现」的类型清单，
             // 迁移一个协议就多一个选项，没有原生实现的类型不出现在这里。
+            //
+            // 按协议档分组，与代理页卡片的分区同一套口径：菜单里二十多个
+            // 平铺项看不出谁归哪类，分组后能直接对上页面上的颜色。
+            // 组内按显示名排序：`NativeProxyTypes.all` 的声明顺序是「先做完
+            // 的在前」的迁移历史，对用户没有意义。
             ToolbarItem(placement: .primaryAction) {
                 Menu {
-                    ForEach(NativeProxyTypes.all, id: \.type) { e in
-                        Button(e.title) {
-                            // 菜单还在关闭动画里时立刻弹 sheet 会被吞掉，
-                            // 放到下一个 runloop 再设
-                            DispatchQueue.main.async { newProxyType = e.type }
+                    ForEach(ProxyFamily.allCases) { family in
+                        let entries = NativeProxyTypes.all
+                            .filter { ProxyFamily.of($0.type) == family }
+                            .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+                        if !entries.isEmpty {
+                            Section(family.title) {
+                                ForEach(entries, id: \.type) { e in
+                                    Button(e.title) {
+                                        // 菜单还在关闭动画里时立刻弹 sheet 会被吞掉，
+                                        // 放到下一个 runloop 再设
+                                        DispatchQueue.main.async { newProxyType = e.type }
+                                    }
+                                }
+                            }
                         }
                     }
                 } label: {
