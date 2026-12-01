@@ -73,6 +73,7 @@ struct ProfileListView: View {
     @State private var showSubscribe = false
     @State private var newName = ""
     @State private var newURL = ""
+    @State private var importPreview: ImportPreview?
 
     var body: some View {
         Form {
@@ -85,6 +86,17 @@ struct ProfileListView: View {
             }
         }
         .formStyle(.grouped)
+        .sheet(item: $importPreview) { preview in
+            ImportPreviewSheet(preview: preview) {
+                if let e = store.importProfile(text: preview.original,
+                                               name: preview.name,
+                                               convertedText: preview.result.text) {
+                    store.switchTo(e.id)
+                    model.applyProfileChange()
+                    nav.push(.editor(e.id))
+                }
+            }
+        }
         .navigationTitle("配置列表")
         .toolbar {
             if icloudSync.isEnabled {
@@ -274,19 +286,22 @@ struct ProfileListView: View {
         .frame(width: 480, height: 260)
     }
 
+    /// 选文件后先转成本项目样式，再弹预览确认。
+    ///
+    /// 直接存原文的话，编辑器里看到的是别人家的格式，而 App 实际只认自有
+    /// 样式——用户改哪一份、改完是否生效都说不清。转换有损的部分（模型表达
+    /// 不了的段）必须在预览里点出来，否则第一次导入就悄悄丢配置。
     private func importFile() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.plainText, .yaml, .data]
         panel.allowsMultipleSelection = false
-        panel.message = "选择要导入的配置（Surge .conf 或 Clash YAML）"
+        panel.message = "选择要导入的配置（Surge .conf 或 Clash YAML，导入后转换为本 App 的样式）"
         guard panel.runModal() == .OK, let url = panel.url,
               let raw = try? String(contentsOf: url, encoding: .utf8) else { return }
-        let name = url.deletingPathExtension().lastPathComponent
-        if let e = store.importProfile(text: raw, name: name) {
-            store.switchTo(e.id)
-            model.applyProfileChange()
-            nav.push(.editor(e.id))
-        }
+        importPreview = ImportPreview(
+            name: url.deletingPathExtension().lastPathComponent,
+            original: raw,
+            result: ProfileImporter.convert(raw))
     }
 
     private func export(_ e: ProfileEntry) {
@@ -297,6 +312,106 @@ struct ProfileListView: View {
         panel.allowedContentTypes = []
         guard panel.runModal() == .OK, let url = panel.url else { return }
         try? text.write(to: url, atomically: true, encoding: .utf8)
+    }
+}
+
+// MARK: - 导入预览
+
+/// 待确认的导入：原文 + 转换结果。
+struct ImportPreview: Identifiable {
+    let id = UUID()
+    let name: String
+    let original: String
+    let result: ProfileImportResult
+}
+
+/// 导入预览：左原文、右转换结果，底部列出会丢失的内容。
+///
+/// 生成即预览，不提供「编辑后再转换」——要改就导入后在编辑器里改自有样式，
+/// 那样只有一种文本需要维护。
+struct ImportPreviewSheet: View {
+    let preview: ImportPreview
+    let onConfirm: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private var formatLabel: String {
+        preview.result.sourceFormat == .surge ? "Surge 配置" : "Clash / mihomo YAML"
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.right.doc.on.clipboard")
+                    .foregroundStyle(.secondary)
+                Text("识别为\(formatLabel)，保存时将转换为本 App 的样式")
+                    .font(.system(size: 11))
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+
+            Divider()
+
+            HSplitView {
+                VStack(alignment: .leading, spacing: 0) {
+                    header("原文", systemImage: "doc.text")
+                    YAMLEditor(text: .constant(preview.original), isEditable: false, topInset: 0)
+                }
+                .frame(minWidth: 260)
+
+                VStack(alignment: .leading, spacing: 0) {
+                    header("转换后（将保存为这份）", systemImage: "doc.text.fill")
+                    YAMLEditor(text: .constant(preview.result.text), isEditable: false, topInset: 0)
+                }
+                .frame(minWidth: 260)
+            }
+
+            if preview.result.hasLosses {
+                Divider()
+                lossBanner
+            }
+        }
+        .frame(width: 900, height: 620)
+        .sheetChrome(confirmTitle: "导入",
+                     onCancel: { dismiss() },
+                     onConfirm: {
+                         onConfirm()
+                         dismiss()
+                     })
+    }
+
+    private func header(_ title: String, systemImage: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: systemImage)
+                .font(.system(size: 10))
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+            Spacer()
+        }
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+    }
+
+    /// 丢失项要明确写出来：转换有损却不说，用户会以为导入是无损的。
+    private var lossBanner: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                Text("以下内容无法转换，导入后会丢失")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .foregroundStyle(.orange)
+            ForEach(preview.result.losses, id: \.self) { loss in
+                Text("· \(loss)")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 }
 

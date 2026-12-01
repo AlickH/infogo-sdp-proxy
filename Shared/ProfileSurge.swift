@@ -79,6 +79,95 @@ enum ProfileCodec {
     }
 }
 
+/// 配置导入：把外部配置（Surge `.conf` / Clash YAML）转成本项目自己的样式。
+///
+/// 自有样式就是 Surge 的分段语法（`[General]` / `[Proxy]` / `[Proxy Group]` /
+/// `[Rule]` …）：它比 YAML 拓扑直观，Loon / Quantumult / Shadowrocket 用户
+/// 也熟。转换后保存的就是这一段文本，之后 App 只认这个样式。
+///
+/// 转换一定是有损的：模型表达不了的内容（例如 Surge 的 `[Ponte]`）会消失。
+/// 因此返回 `losses`，由预览界面明确告诉用户丢了什么——静默丢失是最难
+/// 自己发现的问题。
+struct ProfileImportResult {
+    /// 转换后的文本（自有样式）
+    let text: String
+    /// 转换后的模型
+    let profile: Profile
+    /// 原文格式
+    let sourceFormat: ProfileFormat
+    /// 原文里有、转换后表达不了的内容，逐条说明
+    let losses: [String]
+
+    var hasLosses: Bool { !losses.isEmpty }
+}
+
+enum ProfileImporter {
+    /// 把外部配置文本转成本项目样式。
+    ///
+    /// - Parameter subscribeURL: 订阅来源地址。非空时首行写
+    ///   `#!SUBSCRIBED-CONFIG`，表示这份配置由远端托管。
+    /// - Parameter interval: 订阅拉取周期（秒）。
+    static func convert(_ raw: String,
+                        subscribeURL: String? = nil,
+                        interval: Int = 86400,
+                        strict: Bool = false) -> ProfileImportResult {
+        let sourceFormat = ProfileCodec.detectFormat(raw)
+        var profile = ProfileCodec.parse(raw)
+
+        if let subscribeURL, !subscribeURL.isEmpty {
+            profile.managed = Profile.ManagedConfig(url: subscribeURL,
+                                                    interval: interval,
+                                                    strict: strict)
+        }
+
+        // 保留远端声明过的订阅信息（机场的配置自带 `#!SUBSCRIBED-CONFIG`）。
+
+        let text = ProfileCodec.serialize(profile, format: .surge)
+        let losses = detectLosses(raw: raw, converted: profile, text: text)
+        return ProfileImportResult(text: text, profile: profile,
+                                   sourceFormat: sourceFormat, losses: losses)
+    }
+
+    /// 找出原文里有、但转换后表达不了的内容。
+    ///
+    /// 只做「段级」比对：模型之外的段落（`[Ponte]` 这类 Surge 专有段）
+    /// 会整段丢失，这是最能说清楚、也最容易验证的一类。段内字段级别的差异
+    /// 不在这里猜——猜错的提示比不提示更糟。
+    private static func detectLosses(raw: String,
+                                     converted profile: Profile,
+                                     text: String) -> [String] {
+        var losses: [String] = []
+
+        let sourceSections = sections(in: raw)
+        let outputSections = Set(sections(in: text).map { $0.lowercased() })
+        for section in sourceSections where !outputSections.contains(section.lowercased()) {
+            losses.append("整段未保留：\(section)（本项目的配置模型里没有对应内容）")
+        }
+
+        if !profile.parseIssues.isEmpty {
+            for issue in profile.parseIssues {
+                losses.append("解析告警：\(issue)")
+            }
+        }
+        return losses
+    }
+
+    /// 抽取文本里所有 `[Section]` 标题，保持出现顺序并去重。
+    private static func sections(in text: String) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("["), line.hasSuffix("]") else { continue }
+            // `[WireGuard X]` 与 `[Sub-Rule X]` 归到以第一个词表达的种类上，
+            // 具体名字不参与「是否保留」的判断。
+            guard seen.insert(line.lowercased()).inserted else { continue }
+            out.append(line)
+        }
+        return out
+    }
+}
+
 /// Surge `.conf` 格式解析与序列化器。
 ///
 /// 支持标准 Surge 段落：

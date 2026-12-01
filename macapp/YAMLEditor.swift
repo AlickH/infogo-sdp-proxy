@@ -36,6 +36,10 @@ struct YAMLEditor: NSViewRepresentable {
         tv.isAutomaticSpellingCorrectionEnabled = false
         tv.delegate = context.coordinator
         tv.string = text
+        // 首次显示就要着色。放这里而不是只靠 updateNSView：创建时
+        // `tv.string` 已经等于 text，updateNSView 里「内容变了才高亮」
+        // 那个分支进不去，结果是打开编辑器一片素色，敲一个字才亮。
+        context.coordinator.highlight(tv)
 
         // 行号标尺
         scroll.hasVerticalRuler = true

@@ -682,8 +682,15 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
 
     /// 导入：整份配置文本（Surge .conf 或 Clash YAML）成为一份新配置
     @discardableResult
-    func importProfile(text raw: String, name: String) -> ProfileEntry? {
-        createProfile(name: name, mode: .text, content: raw)
+    /// 导入外部配置：转成本项目自有样式后存盘。
+    ///
+    /// 存的是**转换后**的文本，不是原文——原文只作为转换输入，之后 App 只
+    /// 认自有样式。转换丢了什么由调用方在预览里告知用户（`ProfileImporter`
+    /// 返回的 `losses`），这里只管落盘。
+    func importProfile(text raw: String,
+                       name: String,
+                       convertedText: String) -> ProfileEntry? {
+        createProfile(name: name, mode: .text, content: convertedText)
     }
 
     /// 写入指定配置。若它就是当前生效的，同时更新生效文件与内存状态。
