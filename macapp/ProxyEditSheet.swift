@@ -331,6 +331,12 @@ private struct TailscaleAuthRow: View {
                         if ts.loginURL.isEmpty {
                             requestingLink = true
                             app.loginTS(config: buildConfig())
+                            // 兜底：申请链路任何一环没回来都不能把按钮永久
+                            // 锁在「正在申请」。8 秒后无论结果如何都放开，
+                            // 用户至少能再点一次，而不是看着一个死按钮。
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+                                requestingLink = false
+                            }
                         } else {
                             app.openTSLogin()
                         }

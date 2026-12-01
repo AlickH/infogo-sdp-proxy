@@ -410,12 +410,13 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
                 ? MergedTunnel.broadcast("logout")
                 : MergedTunnel.command(tsEngineName, "logout")
             try? session.sendProviderMessage(cmd) { _ in }
-            // 光清身份不够：引擎还在跑，backendState 仍是 Running，轮询回来
-            // 又会判成「已登录」。再发一条 shutdown 真把引擎停掉。
-            let stopCmd = tsEngineName.isEmpty
-                ? MergedTunnel.broadcast("shutdown")
-                : MergedTunnel.command(tsEngineName, "shutdown")
-            try? session.sendProviderMessage(stopCmd) { _ in }
+            // 只清身份，**不停引擎**。
+            //
+            // 停掉引擎后重新登录没有重建路径：`writeNodeConfig` 只更新配置，
+            // 不会把已经 stop 的引擎再拉起来，登录会卡在「引擎没运行」。
+            // 登出后 tsnet 的 backendState 会变成 NeedsLogin，`loggedIn`
+            // 自然为 false，不需要靠停进程来让界面回到未登录态。
+            // （登出看起来没生效的真正原因是没有停轮询，已在上面处理。）
         }
         if let dir = Self.tsnetStateDir {
             let state = (dir as NSString).appendingPathComponent("tailscaled.state")
@@ -490,9 +491,24 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         // ④ 隧道已连接：查询扩展内是否已有 TS 引擎
         probeExtensionEngines { [weak self] names in
             guard let self else { return }
-            guard self.manager?.connection.status == .connected,
-                  self.loginURL.isEmpty,
-                  self.backendState != "Running" else { return }
+            guard self.manager?.connection.status == .connected else {
+                self.statusText = "登录失败"
+                self.error = "隧道已断开，请重新连接后再登录"
+                return
+            }
+            // 已经跑起来了：不必再申请链接，直接打开已有的（如果有）。
+            //
+            // 这里原本是静默 `return`：既不开浏览器、也不报错，界面就停在
+            // 「正在申请授权链接…」上不动。用户看到的就是卡死。
+            guard self.backendState != "Running" else {
+                if !self.loginURL.isEmpty {
+                    self.openLoginPage()
+                } else {
+                    self.statusText = "已登录"
+                    self.error = ""
+                }
+                return
+            }
             if let tsName = names.first {
                 self.tsEngineName = tsName
                 self.loginThroughEngine(tsName: tsName)
