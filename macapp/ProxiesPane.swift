@@ -17,6 +17,10 @@ import SwiftUI
 struct ProxiesPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
+    /// Tailscale 节点卡要显示本机在 tailnet 里的 IP，那是运行时状态。
+    /// 单独观察 TSManager 而不是靠外层 AppModel：后者每秒发布一次，会让
+    /// 整页跟着重绘。
+    @ObservedObject private var ts = AppModel.shared?.ts ?? TSManager()
 
     /// 折叠态按「区块 + 协议档」分别记：只折叠 VPN 那一块，不该把标准代理
     /// 一起收起来。
@@ -270,6 +274,11 @@ struct ProxiesPane: View {
     }
 
     private func proxySubtitle(_ p: Profile.Proxy) -> String {
+        // Tailscale 节点没有 server/port 这类配置字段，它在本机 tailnet 里的
+        // 地址是登录后由控制面分配的运行时状态。配置里取不到，只能读运行时。
+        if p.type.lowercased() == "tailscale", let ip = tailscaleIP {
+            return ip
+        }
         if let server = p.fields["server"], let port = p.fields["port"] {
             return "\(server):\(port)"
         }
@@ -277,6 +286,14 @@ struct ProxiesPane: View {
         if let gateway = p.fields["gateway"] { return gateway }
         if let control = p.fields["controlURL"] { return control }
         return ""
+    }
+
+    /// 本机在 tailnet 里的 IPv4 地址。
+    ///
+    /// `TSManager.selfIPs` 里通常同时有 v4 与 v6（100.x / fd7a:…），卡片上
+    /// 只显示 v4——v6 那一长串会把副标题撑爆。
+    private var tailscaleIP: String? {
+        ts.selfIPs.first { !$0.contains(":") } ?? ts.selfIPs.first
     }
 
     /// 只能查看、不能在这里改的节点。
