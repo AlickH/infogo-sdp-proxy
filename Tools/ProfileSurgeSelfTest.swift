@@ -516,11 +516,19 @@ struct ProfileSurgeSelfTest {
         check("分享链接订阅排除机场信息节点",
               !sl.proxies.contains { $0.name.contains("剩余流量") },
               "names=\(sl.proxies.map(\.name))")
-        check("分享链接订阅补一条兜底规则", sl.rules == ["MATCH,DIRECT"])
+        check("分享链接订阅自动建 select + url-test 组",
+              sl.proxyGroups.count == 2
+              && sl.proxyGroups.contains { $0.name == "Proxy" && $0.type == "select" }
+              && sl.proxyGroups.contains { $0.name == "Auto" && $0.type == "url-test" }
+              && sl.proxyGroups.first { $0.name == "Auto" }?.proxies.count == sl.proxies.count,
+              "groups=\(sl.proxyGroups.map { ($0.name, $0.type, $0.proxies.count) })")
+        check("分享链接订阅的兜底规则指向自动组",
+              sl.rules == ["MATCH,Auto"], "\(sl.rules)")
         let slOut = ProfileCodec.serialize(sl, format: .surge)
         check("分享链接转成自有样式后可再解析",
               ProfileCodec.detectFormat(slOut) == .surge
-              && ProfileSurge.parse(slOut).proxies.count == 4,
+              && ProfileSurge.parse(slOut).proxies.count == 4
+              && ProfileSurge.parse(slOut).proxyGroups.count == 2,
               slOut)
 
         print("  \(passed) passed, \(failed) failed")

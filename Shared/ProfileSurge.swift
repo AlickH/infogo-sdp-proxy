@@ -15,6 +15,30 @@ enum ProfileCodec {
         "[mitm]", "[url rewrite]", "[header rewrite]", "[host]",
     ]
 
+    /// 自动生成的组名。与 Clash 订阅的习惯一致，便于用户对照。
+    private static let generatedSelectGroupName = "Proxy"
+    private static let generatedAutoGroupName = "Auto"
+
+    /// 为「只有节点、没有组」的配置生成可用的组。
+    ///
+    /// 与 Clash 订阅同构：
+    /// - `Proxy`（select）：全部节点 + `Auto`，让用户能手动指定出口；
+    /// - `Auto`（url-test）：全部节点，按延迟自动选。
+    ///
+    /// 两个组都按节点顺序列成员。节点很多时（实测 74 个）组表会很长，但
+    /// 这正是用户要看的：哪条规则能指到哪些节点，一眼可数。
+    private static func generatedGroups(for proxies: [Profile.Proxy]) -> [Profile.ProxyGroup] {
+        guard !proxies.isEmpty else { return [] }
+        let names = proxies.map(\.name)
+        var auto = Profile.ProxyGroup(name: generatedAutoGroupName, type: "url-test")
+        auto.proxies = names
+        auto.testURL = "http://www.gstatic.com/generate_204"
+        auto.interval = 300
+        var select = Profile.ProxyGroup(name: generatedSelectGroupName, type: "select")
+        select.proxies = names + [generatedAutoGroupName]
+        return [select, auto]
+    }
+
     /// base64 订阅里那几条机场信息节点的默认排除规则。
     ///
     /// 用「包含」而不是「开头」：这类节点的名字常带 emoji 前缀
@@ -79,8 +103,14 @@ enum ProfileCodec {
                 ShareLinkParser.parse(text) ?? [],
                 filter: "",
                 excludeFilter: Self.shareLinkJunkFilter)
-            // 分享链接只给节点，没有规则；补一条直连兜底，避免空规则。
-            if profile.rules.isEmpty { profile.rules = ["MATCH,DIRECT"] }
+            // 分享链接只给节点。光有节点没有组，规则就没法引用它们——
+            // 转换的活儿就是把「一堆节点」变成「能用的配置」，所以这里
+            // 补上与 Clash 订阅同构的两个组。
+            profile.proxyGroups = Self.generatedGroups(for: profile.proxies)
+            // 规则也补：匹配全部走自动选优组，而不是直连。
+            profile.rules = profile.proxies.isEmpty
+                ? ["MATCH,DIRECT"]
+                : ["MATCH,\(Self.generatedAutoGroupName)"]
             return profile
         }
     }
