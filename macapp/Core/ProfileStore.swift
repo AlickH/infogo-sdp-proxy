@@ -800,13 +800,20 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             var names = self.subscribedNamesByProfile
             names[id] = parsed.proxies.map(\.name)
             self.subscribedNamesByProfile = names
-            ProfileCatalog.write(id, text: raw)
+            // 订阅内容一律带上 `#!SUBSCRIBED-CONFIG`：它是「这份文件由远端订阅、
+            // 不允许手改」的唯一标记。机场返回的原文里通常没有这一行（各家
+            // 写法不一），所以由我们补；已有则按远端声明为准。
+            let managedText = Self.managedSubscriptionText(
+                raw: raw, url: e.url,
+                interval: parsed.managed?.interval ?? Self.defaultSubscriptionInterval,
+                strict: parsed.managed?.strict ?? false)
+            ProfileCatalog.write(id, text: managedText)
             self.touchEntry(id)
             let syncedEntry = self.entries.first { $0.id == id }
             if id == self.activeID {
                 // profile.yaml 由 apply → persistMerged 脱敏后写；不要在这里
                 // 直接写订阅原文，否则 password / token 会落进扩展读的文件。
-                self.apply(raw: raw)
+                self.apply(raw: managedText)
             }
             self.lock.unlock()
             if let syncedEntry {
@@ -816,6 +823,41 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             NSLog("[profile] %@", "订阅 \(id) 已更新：\(parsed.proxies.count) 个节点")
             if let completion { DispatchQueue.main.async { MainActor.assumeIsolated { completion(true) } } }
         }.resume()
+    }
+
+    /// 订阅配置的落盘文本：保证首行有 `#!SUBSCRIBED-CONFIG <url> interval=… strict=…`。
+    ///
+    /// 原文里已经有这一行时整段照用（那是服务端声明的拉取策略）；没有则按
+    /// 条目的订阅地址与默认周期补一行。
+    private static let defaultSubscriptionInterval = 86400
+
+    private static func managedSubscriptionText(raw: String,
+                                                url: String,
+                                                interval: Int,
+                                                strict: Bool) -> String {
+        var managed = Profile.ManagedConfig(url: url, interval: interval, strict: strict)
+        if let declared = ProfileCodec.parse(raw).managed {
+            // 远端显式声明了地址就尊重它：有些机场会用带 token 的专属地址。
+            managed = declared
+        }
+        var parsed = ProfileCodec.parse(raw)
+        parsed.managed = managed
+        return ProfileCodec.serialize(parsed, format: .surge)
+    }
+
+    /// 文本是否带订阅标记（本项目 `#!SUBSCRIBED-CONFIG`，或 Surge 的旧写法）。
+    static func hasSubscriptionMarker(_ text: String) -> Bool {
+        text.hasPrefix("#!SUBSCRIBED-CONFIG") || text.hasPrefix("#!MANAGED-CONFIG")
+    }
+
+    /// 能否在文本编辑器里改这份档案。
+    ///
+    /// 两条都满足才行：本地档案（mode == .text），且文本里没有
+    /// `#!SUBSCRIBED-CONFIG`——订阅配置改了下次拉取就覆盖，等于白改。
+    func canEditAsText(_ entry: ProfileEntry) -> Bool {
+        guard entry.editableAsText else { return false }
+        let body = entry.id == activeID ? text : (ProfileCatalog.read(entry.id) ?? "")
+        return !Self.hasSubscriptionMarker(body)
     }
 
     /// 订阅的地址（供 UI 显示/编辑）

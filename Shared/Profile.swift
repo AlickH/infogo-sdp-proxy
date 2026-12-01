@@ -245,6 +245,28 @@ struct Profile: Equatable {
         var mode: String
     }
 
+    /// 订阅配置标记（`#!SUBSCRIBED-CONFIG`）。
+    ///
+    /// 文件首行出现这一行，表示内容由远端订阅托管：App 按 `interval` 拉取，
+    /// 并且**不允许在编辑器里直接改**——改了下次拉取就被覆盖，用户会以为
+    /// 自己改的没生效。本地导入的配置没有这一行，可自由编辑。
+    ///
+    /// 参数沿用 Surge `#!MANAGED-CONFIG` 那套：`<url> interval=<秒> strict=<bool>`。
+    /// `strict` 为 false（默认）时，拉取失败沿用旧配置。
+    ///
+    /// 用我们自己的名字而不直接沿用 `MANAGED-CONFIG`：那是 Surge 的标记，
+    /// 混用会让「这份文件归谁管」含糊。导入时仍认那个写法（见
+    /// `ProfileCodec.subscriptionMarkers`），写出去只用 `SUBSCRIBED-CONFIG`。
+    struct ManagedConfig: Equatable {
+        var url: String
+        /// 拉取间隔（秒），缺省 86400
+        var interval: Int = 86400
+        /// 到期后必须更新成功，否则不接受旧配置
+        var strict: Bool = false
+    }
+
+    var managed: ManagedConfig? = nil
+
     var general = GeneralSettings()
     var hosts: [HostEntry] = []
     var mitm = MITMProfileSettings()

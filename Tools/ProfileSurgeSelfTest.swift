@@ -327,6 +327,45 @@ struct ProfileSurgeSelfTest {
               !ProfileSurge.serialize(bareWG).contains("[WireGuard"),
               "输出里不该出现空的 [WireGuard] 段")
 
+        // MARK: SUBSCRIBED-CONFIG
+        //
+        // 这一行是「远端订阅」的唯一标记：有它就该按周期拉取、且不允许手改；
+        // 本地导入的配置没有它。参数沿用 Surge `#!MANAGED-CONFIG` 的写法，
+        // 导入时两种标记都认，写出去只用我们自己的。
+        let managedSrc = """
+        #!SUBSCRIBED-CONFIG https://sub.example.com/a.conf interval=3600 strict=true
+
+        [Proxy]
+        HK = ss, 1.2.3.4, 8388, encrypt-method=aes-256-gcm, password=x
+
+        [Rule]
+        FINAL,DIRECT
+        """
+        let mp = ProfileSurge.parse(managedSrc)
+        check("SUBSCRIBED-CONFIG 解析出地址/周期/strict",
+              mp.managed?.url == "https://sub.example.com/a.conf"
+              && mp.managed?.interval == 3600 && mp.managed?.strict == true,
+              "managed=\(String(describing: mp.managed))")
+        check("带订阅标记的文本判为 Surge 格式",
+              ProfileCodec.detectFormat(managedSrc) == .surge)
+        let mRound = ProfileSurge.parse(ProfileSurge.serialize(mp))
+        check("SUBSCRIBED-CONFIG 往返一致", mRound.managed == mp.managed)
+        check("本地配置不写订阅标记",
+              !ProfileSurge.serialize(Profile()).contains("SUBSCRIBED-CONFIG")
+              && !ProfileSurge.serialize(Profile()).contains("MANAGED-CONFIG"))
+        // 机场给的 Surge 托管配置带旧标记，导入时要能认出来是订阅。
+        let legacy = ProfileSurge.parse("""
+        #!MANAGED-CONFIG https://legacy.example.com/a.conf interval=60
+        [Rule]
+        FINAL,DIRECT
+        """)
+        check("导入时兼容 Surge 的 MANAGED-CONFIG 标记",
+              legacy.managed?.url == "https://legacy.example.com/a.conf"
+              && legacy.managed?.interval == 60 && legacy.managed?.strict == false,
+              "managed=\(String(describing: legacy.managed))")
+        check("旧标记写出时归一为 SUBSCRIBED-CONFIG",
+              ProfileSurge.serialize(legacy).hasPrefix("#!SUBSCRIBED-CONFIG"))
+
         print("  \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

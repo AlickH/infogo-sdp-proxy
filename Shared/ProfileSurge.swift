@@ -13,10 +13,25 @@ enum ProfileCodec {
         "[mitm]", "[url rewrite]", "[header rewrite]", "[host]",
     ]
 
+    /// 订阅标记。本项目的写法是 `#!SUBSCRIBED-CONFIG`。
+    ///
+    /// 同时认 Surge 的 `#!MANAGED-CONFIG`：机场给的托管配置带着它，导入时
+    /// 要能认出来「这是订阅、不能手改」，否则会被当成普通本地配置，之后
+    /// 再也不更新。写出去一律用我们自己的名字。
+    static let subscriptionMarkers = ["#!SUBSCRIBED-CONFIG", "#!MANAGED-CONFIG"]
+
+    /// 行首的订阅标记（没有则 nil）。
+    static func subscriptionMarker(in line: String) -> String? {
+        subscriptionMarkers.first { line.hasPrefix($0) }
+    }
+
     /// 自动探测文本是否为 Surge `.conf` 格式。
     static func detectFormat(_ text: String) -> ProfileFormat {
         for rawLine in text.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
+            // 订阅标记出现即判 Surge 分段格式。必须排在通用注释跳过之前，
+            // 否则会被当注释吃掉。
+            if ProfileCodec.subscriptionMarker(in: line) != nil { return .surge }
             if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") || line.hasPrefix("//") {
                 continue
             }
@@ -99,6 +114,10 @@ enum ProfileSurge {
 
         for rawLine in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if ProfileCodec.subscriptionMarker(in: trimmed) != nil {
+                profile.managed = parseManagedConfig(trimmed)
+                continue
+            }
             if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix(";") || trimmed.hasPrefix("//") {
                 continue
             }
@@ -417,7 +436,38 @@ enum ProfileSurge {
             sections.append(hwLines.joined(separator: "\n"))
         }
 
-        return sections.joined(separator: "\n\n") + "\n"
+        let body = sections.joined(separator: "\n\n") + "\n"
+        guard let managed = profile.managed else { return body }
+        return managedLine(managed) + "\n\n" + body
+    }
+
+    /// `#!SUBSCRIBED-CONFIG <url> interval=<秒> strict=<true|false>`
+    private static func managedLine(_ m: Profile.ManagedConfig) -> String {
+        var line = "#!SUBSCRIBED-CONFIG \(m.url) interval=\(m.interval)"
+        if m.strict { line += " strict=true" }
+        return line
+    }
+
+    private static func parseManagedConfig(_ line: String) -> Profile.ManagedConfig? {
+        guard let marker = ProfileCodec.subscriptionMarker(in: line) else { return nil }
+        let rest = line.dropFirst(marker.count)
+            .trimmingCharacters(in: .whitespaces)
+        guard !rest.isEmpty else { return nil }
+        let tokens = rest.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        guard let url = tokens.first, !url.isEmpty else { return nil }
+        var managed = Profile.ManagedConfig(url: url)
+        for token in tokens.dropFirst() {
+            guard let (key, value) = splitKeyValue(token) else { continue }
+            switch key.lowercased() {
+            case "interval":
+                if let n = Int(value.trimmingCharacters(in: .whitespaces)), n > 0 { managed.interval = n }
+            case "strict":
+                managed.strict = isTrue(value)
+            default:
+                break
+            }
+        }
+        return managed
     }
 
     // MARK: - 各段解析实现

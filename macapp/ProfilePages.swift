@@ -167,8 +167,8 @@ struct ProfileListView: View {
             Button("重命名", systemImage: "pencil") {
                 renaming = e.id; renameText = e.name; showRename = true
             }
-            Button(e.editableAsText ? "文本模式编辑" : "文本模式查看",
-                   systemImage: e.editableAsText ? "square.and.pencil" : "eye") {
+            Button(store.canEditAsText(e) ? "文本模式编辑" : "文本模式查看",
+                   systemImage: store.canEditAsText(e) ? "square.and.pencil" : "eye") {
                 nav.push(.editor(e.id))
             }
             Button("创建副本", systemImage: "doc.on.doc") {
@@ -313,7 +313,15 @@ struct ProfileEditorPage: View {
     @State private var fetching = false
 
     private var entry: ProfileEntry? { store.entries.first { $0.id == entryID } }
-    private var editable: Bool { entry?.editableAsText ?? true }
+    /// 可编辑 = 本地档案 **且** 文本里没有订阅标记。
+    ///
+    /// 后一条是独立的硬约束：订阅配置即使 mode 被误标成 text，也不该让人在
+    /// 编辑器里改——下次拉取就覆盖掉，用户会以为改动没生效。
+    private var editable: Bool {
+        guard let entry else { return false }
+        if ProfileStore.hasSubscriptionMarker(text) { return false }
+        return entry.editableAsText
+    }
 
     var body: some View {
         VStack(spacing: 0) {
