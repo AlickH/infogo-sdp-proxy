@@ -1,32 +1,35 @@
 import SwiftUI
 
+extension Notification.Name {
+    /// 工具栏「+」请求新建扩展，由扩展页弹表单。
+    static let addonCreateRequested = Notification.Name("sdp.addon.createRequested")
+}
+
 /// 「扩展」页：管理叠加在主配置之上的 Addon。
 ///
 /// 为什么需要扩展：订阅档案不能改（改了下次拉取就覆盖），但用户仍要加
 /// 自己的节点和规则。扩展独立成文件（`addons/<id>.add`），与主配置解耦，
 /// 换配置时继续生效。
 ///
-/// 页面上只做管理：新建、启用/禁用、改名、删除、进入编辑器。内容编辑在
-/// `AddonEditorPage` 里，与主配置共用同一个分段语法。
+/// 页面按分组分块展示，卡片尺寸与代理页一致（同一套 `TileFlow`）。
 struct AddonsPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
 
     @State private var editing: String?
+    @State private var creating = false
     @State private var renaming: String?
     @State private var renameText = ""
     @State private var deleting: ProfileCatalog.AddonEntry?
 
-    private let minimumCardWidth: CGFloat = 300
+    /// 与代理页取同一个宽度：两页的卡片大小要能对齐。
+    private let minimumCardWidth: CGFloat = 210
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                TileSectionHeader(title: "扩展", count: store.addons.count) {
-                    EmptyView()
-                }
-
+            VStack(alignment: .leading, spacing: 24) {
                 if store.addons.isEmpty {
+                    TileSectionHeader(title: "扩展", count: 0) { EmptyView() }
                     Text("还没有扩展。扩展是一份叠加在主配置之上的配置："
                          + "同名的节点、策略组以它为准，其余内容追加。"
                          + "订阅配置不能直接改，用扩展来加自己的东西。")
@@ -35,9 +38,18 @@ struct AddonsPane: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.vertical, 8)
                 } else {
-                    TileFlow(minimumCardWidth: minimumCardWidth, folded: false) {
-                        ForEach(store.addons) { addon in
-                            card(addon)
+                    ForEach(groupedAddons, id: \.name) { section in
+                        VStack(alignment: .leading, spacing: 12) {
+                            TileSectionHeader(title: section.name,
+                                              count: section.addons.count) {
+                                EmptyView()
+                            }
+                            TileFlow(minimumCardWidth: minimumCardWidth,
+                                     folded: false) {
+                                ForEach(section.addons) { addon in
+                                    card(addon)
+                                }
+                            }
                         }
                     }
                 }
@@ -47,6 +59,23 @@ struct AddonsPane: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollClipDisabled()
+        // 工具栏「+」通过通知进来：那边只负责按钮，状态归页面管。
+        .onReceive(NotificationCenter.default.publisher(for: .addonCreateRequested)) { _ in
+            creating = true
+        }
+        .sheet(isPresented: $creating) {
+            AddonCreateSheet { name, group, content in
+                if let entry = store.createAddon(name: name, group: group, content: content) {
+                    store.setAddonEnabled(entry.id, true)
+                    model.applyProfileChange()
+                    creating = false
+                    // 建完直接进编辑器，接着改细节。
+                    editing = entry.id
+                }
+            } onCancel: {
+                creating = false
+            }
+        }
         .sheet(item: Binding(
             get: { editing.map(NameBox.init) },
             set: { editing = $0?.name }
@@ -75,8 +104,31 @@ struct AddonsPane: View {
         }
     }
 
+    // MARK: - 分组
+
+    /// 分组块。名字不叫 `Section`：那会遮蔽 SwiftUI 的 `Section`，
+    /// 同一文件里 `Form { Section { … } }` 会被解析成这个类型。
+    private struct GroupBlock {
+        let name: String
+        let addons: [ProfileCatalog.AddonEntry]
+    }
+
+    /// 按分组分块。「未分组」固定排最前，其余按名字排，顺序稳定。
+    private var groupedAddons: [GroupBlock] {
+        var buckets: [String: [ProfileCatalog.AddonEntry]] = [:]
+        for addon in store.addons {
+            buckets[addon.effectiveGroup, default: []].append(addon)
+        }
+        var names = buckets.keys.sorted()
+        if let i = names.firstIndex(of: ProfileCatalog.AddonEntry.ungroupedName) {
+            names.insert(names.remove(at: i), at: 0)
+        }
+        return names.map { GroupBlock(name: $0, addons: buckets[$0] ?? []) }
+    }
+
+    // MARK: - 卡片
+
     private func card(_ addon: ProfileCatalog.AddonEntry) -> some View {
-        // 内容摘要：让用户不用点进去就知道这个扩展里有什么。
         let summary = Self.summarize(store.addonText(addon.id))
         return MetricTileCard(
             icon: "puzzlepiece.extension",
@@ -98,7 +150,7 @@ struct AddonsPane: View {
                 .controlSize(.mini)
             }
         )
-        // 禁用的扩展整张卡淡下去：一眼能分出生效与否，而不是只靠一个小开关。
+        // 禁用的整张卡淡下去：一眼分出生效与否，而不是只靠一个小开关。
         .opacity(addon.enabled ? 1 : 0.55)
         .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
         .onTapGesture { editing = addon.id }
@@ -111,30 +163,49 @@ struct AddonsPane: View {
                 renameText = addon.name
                 renaming = addon.id
             }
+            moveMenu(addon)
             Divider()
             Button("删除", role: .destructive) { deleting = addon }
         }
     }
 
-    private func renameSheet(_ id: String) -> some View {
-        Form {
-            Section {
-                TextField("名称", text: $renameText)
-                    .font(.system(size: 12))
-            } footer: {
-                Text("只改显示名，文件名（\(id).add）不变。")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
+    /// 改分组。现有的组列出来，也可以直接输入新组名。
+    private func moveMenu(_ addon: ProfileCatalog.AddonEntry) -> some View {
+        Menu("移动到分组") {
+            ForEach(store.addonGroups, id: \.self) { name in
+                Button {
+                    store.setAddonGroup(addon.id, name)
+                } label: {
+                    if name == addon.effectiveGroup {
+                        Label(name, systemImage: "checkmark")
+                    } else {
+                        Text(name)
+                    }
+                }
             }
         }
-        .formStyle(.grouped)
+    }
+
+    private func renameSheet(_ id: String) -> some View {
+        VStack(spacing: 0) {
+            Form(content: {
+                Section(content: {
+                    TextField("名称", text: $renameText)
+                        .font(.system(size: 12))
+                    Text("只改显示名，文件名（\(id).add）不变。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                })
+            })
+            .formStyle(.grouped)
+        }
         .sheetChrome(confirmTitle: "重命名",
                      onCancel: { renaming = nil },
                      onConfirm: {
                          store.renameAddon(id, to: renameText)
                          renaming = nil
                      })
-        .frame(width: 400, height: 180)
+        .frame(width: 400, height: 200)
     }
 
     /// 卡片上的内容摘要：节点 / 组 / 规则各几条。
@@ -155,12 +226,90 @@ struct AddonsPane: View {
     }
 }
 
+// MARK: - 新建扩展
+
+/// 新建扩展的表单：填名称、选分组、写内容。
+///
+/// **保存后才出现在列表里**：在此之前不落盘，取消就什么都不留。之前是
+/// 点了「+」直接建一份空扩展再进编辑器，导致取消后列表里留一堆空壳。
+struct AddonCreateSheet: View {
+    let onSave: (String, String, String) -> Void
+    let onCancel: () -> Void
+
+    @State private var name = "新扩展"
+    @State private var group = ProfileCatalog.AddonEntry.ungroupedName
+    @State private var text = ""
+    @State private var customGroup = ""
+    @State private var problems: [String] = []
+
+    @ObservedObject private var store = ProfileStore.shared
+
+    private var resolvedGroup: String {
+        let trimmed = customGroup.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty ? group : trimmed
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Form {
+                Section {
+                    TextField("名称", text: $name)
+                        .font(.system(size: 12))
+                }
+                Section {
+                    Picker("分组", selection: $group) {
+                        ForEach(store.addonGroups, id: \.self) { Text($0).tag($0) }
+                    }
+                    TextField("新建分组（留空则用上面的）", text: $customGroup)
+                        .font(.system(size: 12))
+                }
+                if !problems.isEmpty {
+                    Section {
+                        Text(problems.first ?? "")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .frame(height: 200)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 5) {
+                    Image(systemName: "doc.text")
+                        .font(.system(size: 10))
+                    Text("内容（\(ProfileCodec.detectFormat(text) == .surge ? "自有样式" : "将被转换")）")
+                        .font(.system(size: 11, weight: .semibold))
+                    Spacer()
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                YAMLEditor(text: $text, isEditable: true, topInset: 0)
+                    .onChange(of: text) { _, _ in problems = store.validate(text) }
+            }
+        }
+        .sheetChrome(confirmTitle: "创建",
+                     onCancel: onCancel,
+                     onConfirm: {
+                         onSave(name, resolvedGroup, text)
+                     })
+        .frame(width: 720, height: 620)
+        .onAppear {
+            text = ProfileCodec.serialize(Profile(), format: .surge)
+        }
+    }
+}
+
+// MARK: - 扩展编辑器
+
 /// 扩展的编辑器。与主配置共用同一个 `YAMLEditor`，只换数据源。
 struct AddonEditorPage: View {
     let addonID: String
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
-    @ObservedObject var nav: Navigation = Navigation()
     @Environment(\.dismiss) private var dismiss
 
     @State private var text = ""

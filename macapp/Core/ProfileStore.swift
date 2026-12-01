@@ -657,9 +657,13 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         return true
     }
 
-    /// 新建一个扩展。
+    /// 新建一个扩展。`content` 为空时用空白模板。
+    ///
+    /// 只在用户确认保存后调用：新建流程先是 sheet 编辑，取消了就什么都不留。
     @discardableResult
-    func createAddon(name: String, content: String? = nil) -> ProfileCatalog.AddonEntry? {
+    func createAddon(name: String,
+                     group: String = ProfileCatalog.AddonEntry.ungroupedName,
+                     content: String? = nil) -> ProfileCatalog.AddonEntry? {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         let finalName = trimmed.isEmpty ? "扩展" : trimmed
         let base = finalName.lowercased().replacingOccurrences(of: " ", with: "-")
@@ -671,7 +675,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         }
         let body = content ?? AddonEditor.blankTemplate
         guard ProfileCatalog.writeAddon(id, text: body) else { return nil }
-        let entry = ProfileCatalog.AddonEntry(id: id, name: finalName)
+        let entry = ProfileCatalog.AddonEntry(id: id, name: finalName, group: group)
         addons.append(entry)
         persistIndex()
         lock.lock()
@@ -680,6 +684,25 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         persistMerged()
         lock.unlock()
         return entry
+    }
+
+    /// 改扩展的分组。
+    func setAddonGroup(_ id: String, _ group: String) {
+        guard let i = addons.firstIndex(where: { $0.id == id }) else { return }
+        addons[i].group = group
+        persistIndex()
+    }
+
+    /// 现有的分组名（去重、按出现顺序），供选择器用。
+    var addonGroups: [String] {
+        var seen = Set<String>()
+        var out: [String] = [ProfileCatalog.AddonEntry.ungroupedName]
+        seen.insert(ProfileCatalog.AddonEntry.ungroupedName)
+        for a in addons {
+            let g = a.effectiveGroup
+            if seen.insert(g).inserted { out.append(g) }
+        }
+        return out
     }
 
     /// 启用/禁用一个扩展。禁用后它不参与合并，但文件保留。

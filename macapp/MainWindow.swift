@@ -222,12 +222,6 @@ struct MainWindowView: View {
         .frame(minWidth: 760, minHeight: 560)
     }
 
-    /// 工具栏「+」：新建扩展，建好直接进编辑器。
-    private func createAddon() {
-        guard let entry = ProfileStore.shared.createAddon(name: "新扩展") else { return }
-        ProfileStore.shared.setAddonEnabled(entry.id, true)
-    }
-
     private struct ProxyTypeBox: Identifiable {
         let type: String
         var id: String { type }
@@ -358,7 +352,8 @@ struct MainWindowView: View {
         case .addons:
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    createAddon()
+                    // 交给扩展页弹新建表单：那边保存后才落盘，取消不留空壳。
+                    NotificationCenter.default.post(name: .addonCreateRequested, object: nil)
                 } label: {
                     Label("新建扩展", systemImage: "plus")
                 }

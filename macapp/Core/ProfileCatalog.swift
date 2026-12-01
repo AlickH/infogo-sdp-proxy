@@ -166,20 +166,34 @@ enum ProfileCatalog {
 
     /// 一个扩展：一份完整配置，叠加在主配置之上。
     struct AddonEntry: Codable, Identifiable, Equatable {
+        /// 未分组的分组名。空白也归到这里，免得界面上出现无名分组。
+        static let ungroupedName = "未分组"
+
         var id: String
         var name: String
         /// 关掉的扩展仍留在列表里，只是不参与合并。
         var enabled: Bool = true
+        /// 所属分组，按它在页面上分块展示。
+        var group: String = AddonEntry.ungroupedName
         var updatedAt: Date = Date()
 
-        enum CodingKeys: String, CodingKey {
-            case id, name, enabled, updatedAt
+        /// 归一化的分组名：空白一律算未分组。
+        var effectiveGroup: String {
+            let trimmed = group.trimmingCharacters(in: .whitespaces)
+            return trimmed.isEmpty ? Self.ungroupedName : trimmed
         }
 
-        init(id: String, name: String, enabled: Bool = true, updatedAt: Date = Date()) {
+        enum CodingKeys: String, CodingKey {
+            case id, name, enabled, group, updatedAt
+        }
+
+        init(id: String, name: String, enabled: Bool = true,
+             group: String = AddonEntry.ungroupedName,
+             updatedAt: Date = Date()) {
             self.id = id
             self.name = name
             self.enabled = enabled
+            self.group = group
             self.updatedAt = updatedAt
         }
 
@@ -188,6 +202,7 @@ enum ProfileCatalog {
             id = try c.decode(String.self, forKey: .id)
             name = try c.decode(String.self, forKey: .name)
             enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+            group = try c.decodeIfPresent(String.self, forKey: .group) ?? Self.ungroupedName
             updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
         }
     }
