@@ -531,6 +531,41 @@ struct ProfileSurgeSelfTest {
               && ProfileSurge.parse(slOut).proxyGroups.count == 2,
               slOut)
 
+        // MARK: 扩展（Addon）的合并语义
+        //
+        // 行为已经定死：节点/组按名字整条替换，规则只做追加 + 整行去重。
+        // 这三条是用户能直接观察到的，写进断言免得以后被"优化"掉。
+        var base = Profile()
+        base.proxies = [Profile.Proxy(name: "A", type: "ss", fields: ["server": "1.1.1.1"]),
+                        Profile.Proxy(name: "B", type: "ss", fields: ["server": "2.2.2.2"])]
+        var baseGroup = Profile.ProxyGroup(name: "HOME", type: "select")
+        baseGroup.proxies = ["A", "B"]
+        base.proxyGroups = [baseGroup]
+        base.rules = ["DOMAIN-SUFFIX,google.com,DIRECT", "MATCH,HOME"]
+
+        var addon = Profile()
+        addon.proxies = [Profile.Proxy(name: "A", type: "ss", fields: ["server": "9.9.9.9"]),
+                         Profile.Proxy(name: "C", type: "ss", fields: ["server": "3.3.3.3"])]
+        var addonGroup = Profile.ProxyGroup(name: "HOME", type: "select")
+        addonGroup.proxies = ["C"]
+        addon.proxyGroups = [addonGroup]
+        addon.rules = ["DOMAIN-SUFFIX,google.com,PROXY"]
+
+        let merged = base.merging(addon: addon)
+        check("同名节点整条替换、不同名追加",
+              merged.profile.proxies.first { $0.name == "A" }?.fields["server"] == "9.9.9.9"
+              && merged.profile.proxies.contains { $0.name == "B" }
+              && merged.profile.proxies.contains { $0.name == "C" },
+              "\(merged.profile.proxies.map(\.name))")
+        check("同名策略组整组替换（成员不合并）",
+              merged.profile.proxyGroups.first { $0.name == "HOME" }?.proxies == ["C"],
+              "\(String(describing: merged.profile.proxyGroups.first { $0.name == "HOME" }))")
+        check("规则追加在前的扩展规则 + 整行去重，同名不同策略并存",
+              merged.profile.rules == ["DOMAIN-SUFFIX,google.com,PROXY",
+                                       "DOMAIN-SUFFIX,google.com,DIRECT",
+                                       "MATCH,HOME"],
+              "\(merged.profile.rules)")
+
         print("  \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

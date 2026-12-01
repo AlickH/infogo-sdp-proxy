@@ -413,11 +413,25 @@ struct Profile: Equatable {
 
     /// 把一个 Addon 叠到当前配置上，返回合并结果与「哪些条目来自 Addon」。
     ///
-    /// 合并规则：同名覆盖、其余追加。名字是唯一的身份（规则引用、组引用
-    /// 都按名字解析），所以同名只能有一个来源，Addon 优先级更高。
+    /// 合并规则按内容类型分三种：
+    ///
+    /// - **节点 / 策略组 / 各类 provider**：按**名字**判重，同名整条替换，
+    ///   不同名追加。名字是唯一的身份（规则引用、组引用都按名字解析），
+    ///   同名只能有一个来源，Addon 优先。
+    /// - **策略组是同名整组替换**，不是成员合并：Addon 里写
+    ///   `HOME = select, A, B` 就是完整的 HOME，原成员不保留。要保留旧成员
+    ///   得自己写进去。
+    /// - **规则**没有名字，只能**追加 + 整行去重**：Addon 的规则整体排在
+    ///   前面（规则按顺序匹配，排前面即生效），主配置里**不同**的行接在后面。
+    ///   注意同名不同策略的两条（`…,google.com,DIRECT` 与 `…,google.com,PROXY`）
+    ///   会同时存在——这不是 bug，是刻意保留的：规则表是用户能看见、能改的，
+    ///   替用户删掉主配置里那条反而会让「我的配置少了东西」说不清。
+    ///
+    /// `general` / `mitm` / `hosts` 等段目前**不参与合并**（Addon 里写了也不
+    /// 生效），见 docs/CONFIG-FORMAT.md。
     ///
     /// 返回的 `addonProxyNames` / `addonGroupNames` 供界面打「扩展」标签；
-    /// 规则没有名字，按「Addon 里有这条」判断。
+    /// 规则按「Addon 里有这一行」判断。
     func merging(addon: Profile) -> (profile: Profile,
                                      addonProxyNames: Set<String>,
                                      addonGroupNames: Set<String>,
