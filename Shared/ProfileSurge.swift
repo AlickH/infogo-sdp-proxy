@@ -4,6 +4,8 @@ import Foundation
 enum ProfileFormat: Equatable {
     case surge
     case yaml
+    /// base64 编码的分享链接列表（`hysteria2://…`、`vless://…` 每行一条）。
+    case shareLinks
 }
 
 /// 统一配置编解码入口：自动探测 Surge `.conf` 或 Clash/mihomo YAML。
@@ -12,6 +14,13 @@ enum ProfileCodec {
         "[general]", "[proxy]", "[proxy group]", "[rule]",
         "[mitm]", "[url rewrite]", "[header rewrite]", "[host]",
     ]
+
+    /// base64 订阅里那几条机场信息节点的默认排除规则。
+    ///
+    /// 用「包含」而不是「开头」：这类节点的名字常带 emoji 前缀
+    /// （`🔄建议每日更新订阅`），开头锚定会漏。
+    private static let shareLinkJunkFilter =
+        "剩余流量|距离下次重置|套餐到期|建议每日更新|有超时请重启"
 
     /// 订阅标记。本项目的写法是 `#!SUBSCRIBED-CONFIG`。
     ///
@@ -27,6 +36,9 @@ enum ProfileCodec {
 
     /// 自动探测文本是否为 Surge `.conf` 格式。
     static func detectFormat(_ text: String) -> ProfileFormat {
+        // base64 分享链接列表按 YAML 之外的第三类处理：它没有分段头也没有
+        // YAML 顶层键，靠探测内容形状识别。
+        if ShareLinkParser.looksLikeShareLinks(text) { return .shareLinks }
         for rawLine in text.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             // 订阅标记出现即判 Surge 分段格式。必须排在通用注释跳过之前，
@@ -58,13 +70,27 @@ enum ProfileCodec {
             return ProfileSurge.parse(text)
         case .yaml:
             return ProfileYAML.parse(text)
+        case .shareLinks:
+            var profile = Profile()
+            // 机场在这类订阅里固定塞「剩余流量 / 距离下次重置 / 套餐到期」
+            // 三条假节点，它们同名同参数、不可拨号。Clash 侧靠组的
+            // `filter` 挡掉，但 base64 订阅没有组，只能在这里默认排除。
+            profile.proxies = Profile.applyFilters(
+                ShareLinkParser.parse(text) ?? [],
+                filter: "",
+                excludeFilter: Self.shareLinkJunkFilter)
+            // 分享链接只给节点，没有规则；补一条直连兜底，避免空规则。
+            if profile.rules.isEmpty { profile.rules = ["MATCH,DIRECT"] }
+            return profile
         }
     }
 
     /// 按指定格式序列化配置（默认 Surge `.conf`）。
     static func serialize(_ profile: Profile, format: ProfileFormat = .surge) -> String {
         switch format {
-        case .surge:
+        case .surge, .shareLinks:
+            // 自有格式就是分段样式：分享链接转过来之后一律按它存，
+            // 不再写回 base64——那是订阅的传输形态，不是配置文件格式。
             return ProfileSurge.serialize(profile)
         case .yaml:
             return ProfileYAML.serialize(profile)

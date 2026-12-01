@@ -8,6 +8,7 @@ trap 'rm -f "$BIN"' EXIT
 
 swiftc -O -parse-as-library \
   Shared/Profile.swift Shared/ProfileYAML.swift Shared/ProfileSurge.swift \
+  Shared/ShareLinkParser.swift \
   Tools/ProfileSurgeSelfTest.swift \
   -o "$BIN"
 

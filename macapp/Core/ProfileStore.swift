@@ -838,6 +838,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
                     var names = self.subscribedNamesByProfile
                     names[id] = parsed.proxies.map(\.name)
                     self.subscribedNamesByProfile = names
+                    self.fetchedRawByProfile[id] = raw
                     self.touchEntry(id)
                     let syncedEntry = self.entries.first { $0.id == id }
                     if id == self.activeID {
@@ -855,12 +856,19 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
                     // 引擎）就会一直显示创建时的空模板。
                     NotificationCenter.default.post(name: .profileContentChanged,
                                                     object: nil,
-                                                    userInfo: ["id": id])
+                                                    userInfo: ["id": id,
+                                                               // 机场返回的原文，供「转换对比」预览用
+                                                               "raw": raw])
                     completion?(true)
                 }
             }
         }.resume()
     }
+
+    /// 最近一次拉取到的订阅原文（机场原样返回的内容），供转换对比预览用。
+    private var fetchedRawByProfile: [String: String] = [:]
+
+    func lastFetchedRaw(for id: String) -> String? { fetchedRawByProfile[id] }
 
     /// 订阅配置的落盘文本：保证首行有 `#!SUBSCRIBED-CONFIG <url> interval=… strict=…`。
     ///

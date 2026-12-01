@@ -270,14 +270,32 @@ struct ProfileListView: View {
                      onCancel: { showSubscribe = false },
                      onConfirm: {
                          let name = newName.isEmpty ? "订阅配置" : newName
+                         let url = newURL
                          if let e = store.createProfile(name: name, mode: .subscription,
-                                                        url: newURL) {
+                                                        url: url) {
                              store.switchTo(e.id)
                              model.applyProfileChange()
                              showSubscribe = false
-                             nav.push(.editor(e.id))
-                             store.fetchSubscription(id: e.id) { _ in
-                                 DispatchQueue.main.async { model.applyProfileChange() }
+                             // 拉取完成后弹「转换对比」：机场返回什么格式、转换成
+                             // 什么、丢了什么，都在这时候一次说清楚。订阅没有
+                             // 导入时的原文可预览，因为内容要到拉取才拿到。
+                             store.fetchSubscription(id: e.id) { ok in
+                                 DispatchQueue.main.async {
+                                     model.applyProfileChange()
+                                     guard ok,
+                                           let fetched = store.exportText(e.id),
+                                           let raw = store.lastFetchedRaw(for: e.id) else {
+                                         nav.push(.editor(e.id))
+                                         return
+                                     }
+                                     importPreview = ImportPreview(
+                                         name: e.name,
+                                         original: raw,
+                                         result: ProfileImporter.convert(
+                                             fetched,
+                                             subscribeURL: url),
+                                         isSubscription: true)
+                                 }
                              }
                          } else {
                              showSubscribe = false
@@ -306,7 +324,7 @@ struct ProfileListView: View {
 
     private func export(_ e: ProfileEntry) {
         guard let text = store.exportText(e.id) else { return }
-        let isSurge = ProfileCodec.detectFormat(text) == .surge
+        let isSurge = ProfileCodec.detectFormat(text) != .yaml
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "\(e.name).\(isSurge ? "conf" : "yaml")"
         panel.allowedContentTypes = []
@@ -323,6 +341,8 @@ struct ImportPreview: Identifiable {
     let name: String
     let original: String
     let result: ProfileImportResult
+    /// 来自订阅拉取而非本地文件导入：确认只关闭预览，不再新建档案。
+    var isSubscription = false
 }
 
 /// 导入预览：左原文、右转换结果，底部列出会丢失的内容。
@@ -372,10 +392,10 @@ struct ImportPreviewSheet: View {
             }
         }
         .frame(width: 900, height: 620)
-        .sheetChrome(confirmTitle: "导入",
+        .sheetChrome(confirmTitle: preview.isSubscription ? "完成" : "导入",
                      onCancel: { dismiss() },
                      onConfirm: {
-                         onConfirm()
+                         if !preview.isSubscription { onConfirm() }
                          dismiss()
                      })
     }
@@ -420,12 +440,18 @@ struct ImportPreviewSheet: View {
 struct ProfileEditorPage: View {
     let entryID: String
     @ObservedObject var model: AppModel
+    /// 显式传入：返回要拦下来做「有未保存改动」确认，`navigationDestination`
+    /// 里拿不到外层挂的 EnvironmentObject。
+    @ObservedObject var nav: Navigation
     @ObservedObject var store = ProfileStore.shared
-    @Environment(\.dismiss) private var dismiss
 
     @State private var text = ""
     @State private var problems: [String] = []
     @State private var fetching = false
+    /// 打开（或上次保存）时的文本，用来判断是否有未保存改动。
+    @State private var savedText = ""
+    /// 返回时若存在未保存改动，弹这个确认框。
+    @State private var confirmingDiscard = false
 
     private var entry: ProfileEntry? { store.entries.first { $0.id == entryID } }
     /// 可编辑 = 本地档案 **且** 文本里没有订阅标记。
@@ -437,6 +463,9 @@ struct ProfileEditorPage: View {
         if ProfileStore.hasSubscriptionMarker(text) { return false }
         return entry.editableAsText
     }
+
+    /// 编辑器内容是否与已保存的一致。
+    private var hasUnsavedChanges: Bool { editable && text != savedText }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -457,28 +486,48 @@ struct ProfileEditorPage: View {
                 // 由窗口标题栏的材质去模糊，这才是系统效果
                 .ignoresSafeArea(edges: .top)
         }
-        .navigationTitle(entry?.name ?? "配置")
+        // 有未保存改动时标题旁加一个圆点：切走前能看见「还有东西没存」。
+        .navigationTitle(hasUnsavedChanges
+                         ? "\(entry?.name ?? "配置") •"
+                         : (entry?.name ?? "配置"))
+        // 隐藏系统返回按钮，换成自己的：系统按钮直接改导航栈，够不到
+        // 「有未保存改动」这个状态，没法在返回前问一句。
+        .navigationBarBackButtonHidden(true)
         .toolbar {
-            if editable, ProfileCodec.detectFormat(text) == .yaml {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    if hasUnsavedChanges { confirmingDiscard = true } else { nav.back() }
+                } label: {
+                    Image(systemName: "chevron.backward")
+                }
+                .help("返回")
+            }
+            if editable, ProfileCodec.detectFormat(text) != .surge {
                 ToolbarItem(placement: .primaryAction) {
                     Button("转为 Surge 格式") {
                         let parsed = ProfileCodec.parse(text)
                         text = ProfileCodec.serialize(parsed, format: .surge)
                         problems = store.validate(text)
                     }
-                    .help("将当前 YAML 配置转换为简洁的 Surge .conf 格式")
+                    .help("转换格式后再点保存才会生效")
                 }
             }
-            ToolbarItem(placement: .primaryAction) {
-                // 工具栏用图标而不是文字：和系统工具栏里其它按钮一致
-                Button {
-                    save()
-                } label: {
-                    Image(systemName: "checkmark")
+            // 订阅配置由远端维护，没有「保存」这回事——按周期拉取就覆盖了。
+            // 只有本地档案才显示这个按钮。
+            if editable {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        save()
+                    } label: {
+                        Image(systemName: "checkmark")
+                            // 没有改动就灰显，有改动才高亮，避免让人以为
+                            // 「这个勾随时可以点、点了就有什么在发生」。
+                            .foregroundStyle(hasUnsavedChanges ? Color.accentColor : Color.secondary)
+                    }
+                    .help(hasUnsavedChanges ? "保存（⌘S）" : "没有未保存的改动")
+                    .disabled(!hasUnsavedChanges)
+                    .keyboardShortcut("s", modifiers: .command)
                 }
-                .help("保存")
-                .disabled(!editable)
-                .keyboardShortcut("s", modifiers: .command)
             }
             if entry?.mode == .subscription {
                 ToolbarItem(placement: .primaryAction) {
@@ -494,6 +543,7 @@ struct ProfileEditorPage: View {
         }
         .onAppear {
             text = store.exportText(entryID) ?? ""
+            savedText = text
             problems = store.validate(text)
         }
         // 订阅在后台拉完会改写档案内容，打开着的编辑器要跟着换，
@@ -501,13 +551,26 @@ struct ProfileEditorPage: View {
         .onReceive(NotificationCenter.default.publisher(for: .profileContentChanged)) { note in
             guard let id = note.userInfo?["id"] as? String, id == entryID else { return }
             text = store.exportText(entryID) ?? text
+            savedText = text
             problems = store.validate(text)
+        }
+        // 有未保存改动时离开要确认：改动只在文本框里，退出即丢。
+        .confirmationDialog("有未保存的改动", isPresented: $confirmingDiscard) {
+            Button("保存并返回") {
+                save()
+                nav.back()
+            }
+            Button("丢弃改动", role: .destructive) { nav.back() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("返回后这些改动会丢失。")
         }
     }
 
     private func save() {
         guard editable else { return }
         _ = store.replace(text: text, profileID: entryID)
+        savedText = text
         if entryID == store.activeID { model.applyProfileChange() }
     }
 

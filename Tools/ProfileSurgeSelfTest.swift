@@ -491,6 +491,38 @@ struct ProfileSurgeSelfTest {
               clOut.contains("http-listen = secret@0.0.0.0:7890"),
               clOut.components(separatedBy: "\n\n").first ?? "")
 
+        // MARK: base64 分享链接订阅
+        //
+        // 机场按 UA 返回不同格式：同一个链接用浏览器 UA 取是 base64 节点列表，
+        // 用 clash.meta 取才是 YAML。这种内容以前完全解析不出来。
+        let links = """
+        hysteria2://uuid-1@h.example.com:20601?sni=h.example.com&insecure=1#美·洛杉矶
+        vless://uuid-2@v.example.com:443?security=reality&pbk=PUBKEY&sid=ab&flow=xtls-rprx-vision&fp=chrome#日本·东京
+        trojan://pass@t.example.com:443?sni=t.example.com#新加坡
+        ss://YWVzLTI1Ni1nY206cGFzcw==@s.example.com:8388#香港
+        剩余流量：100 GB
+        """
+        let encoded = Data(links.utf8).base64EncodedString()
+        check("识别 base64 分享链接订阅",
+              ProfileCodec.detectFormat(encoded) == .shareLinks)
+        let sl = ProfileCodec.parse(encoded)
+        check("分享链接解析出各协议节点",
+              sl.proxies.count == 4
+              && sl.proxies.contains { $0.type == "hysteria2" && $0.fields["sni"] == "h.example.com" }
+              && sl.proxies.contains { $0.type == "vless" && $0.fields["reality-public-key"] == "PUBKEY" }
+              && sl.proxies.contains { $0.type == "trojan" }
+              && sl.proxies.contains { $0.type == "ss" && $0.fields["cipher"] == "aes-256-gcm" },
+              "proxies=\(sl.proxies.map { $0.type })")
+        check("分享链接订阅排除机场信息节点",
+              !sl.proxies.contains { $0.name.contains("剩余流量") },
+              "names=\(sl.proxies.map(\.name))")
+        check("分享链接订阅补一条兜底规则", sl.rules == ["MATCH,DIRECT"])
+        let slOut = ProfileCodec.serialize(sl, format: .surge)
+        check("分享链接转成自有样式后可再解析",
+              ProfileCodec.detectFormat(slOut) == .surge
+              && ProfileSurge.parse(slOut).proxies.count == 4,
+              slOut)
+
         print("  \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

@@ -166,7 +166,7 @@ struct MainWindowView: View {
                 case .list:
                     ProfileListView(model: model, nav: nav)
                 case .editor(let id):
-                    ProfileEditorPage(entryID: id, model: model)
+                    ProfileEditorPage(entryID: id, model: model, nav: nav)
                 case .dns:
                     DnsSettingsPage(nav: nav)
                 case .geoip:

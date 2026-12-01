@@ -66,7 +66,7 @@ enum ICloudProfileSyncEngine {
     }
 
     static func fileExtension(for content: String) -> String {
-        ProfileCodec.detectFormat(content) == .surge ? "conf" : "yaml"
+        ProfileCodec.detectFormat(content) == .yaml ? "yaml" : "conf"
     }
 
     static func preferredFileName(for entry: ProfileEntry,
