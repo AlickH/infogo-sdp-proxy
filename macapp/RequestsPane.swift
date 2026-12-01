@@ -118,11 +118,15 @@ struct RequestsPane: View {
     private var requestColumns: some TableColumnContent<RequestRow, KeyPathComparator<RequestRow>> {
         TableColumn("目标", value: \.target) { targetCell($0) }
             .width(min: 160, ideal: 240).customizationID(RequestsColumn.target.rawValue)
+        TableColumn("端口", value: \.port) { portCell($0) }
+            .width(min: 44, ideal: 56).customizationID(RequestsColumn.port.rawValue)
         TableColumn("应用程序") { appCell($0) }
             .width(min: 90, ideal: 120)
             .customizationID("app")
         TableColumn("对端", value: \.remoteText) { remoteCell($0) }
             .width(min: 100, ideal: 150).customizationID(RequestsColumn.remote.rawValue)
+        TableColumn("国家/地区", value: \.countryText) { countryCell($0) }
+            .width(min: 84, ideal: 112).customizationID(RequestsColumn.country.rawValue)
         TableColumn("协议", value: \.protoText) { protoCell($0) }
             .width(min: 48, ideal: 64).customizationID(RequestsColumn.proto.rawValue)
         TableColumn("策略", value: \.policyText) { policyCell($0) }
@@ -270,10 +274,39 @@ struct RequestsPane: View {
         }
     }
 
+    /// 端口单独成列：混在目标里时 `host:port` 随域名长短跳动，扫读时对不齐。
+    private func portCell(_ row: RequestRow) -> some View {
+        Text("\(row.port)")
+            .font(.system(size: 11, design: .monospaced))
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
     private func remoteCell(_ row: RequestRow) -> some View {
         Text(row.remoteText)
             .font(.system(size: 11, design: .monospaced))
             .lineLimit(1)
+    }
+
+    /// 国家单独成列：旗帜挤在对端地址前面时，地址本身反而看不出属于哪个国家。
+    /// 查不到归属（任播段缺失、私网、假 IP）时显示「—」，不猜。
+    private func countryCell(_ row: RequestRow) -> some View {
+        HStack(spacing: 5) {
+            if let flag = row.flagText {
+                Text(flag).font(.system(size: 11))
+            }
+            if row.countryCode == nil {
+                Text(row.countryText)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            } else {
+                Text(row.countryText)
+                    .font(.system(size: 11))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        }
     }
 
     private func protoCell(_ row: RequestRow) -> some View {
@@ -432,6 +465,9 @@ struct RequestsPane: View {
         guard !q.isEmpty else { return list }
         return list.filter { row in
             row.target.lowercased().contains(q)
+                || "\(row.port)".contains(q)
+                || row.countryText.lowercased().contains(q)
+                || (row.countryCode?.lowercased().contains(q) ?? false)
                 || row.remoteText.lowercased().contains(q)
                 || row.policyText.lowercased().contains(q)
                 || row.protoText.lowercased().contains(q)
@@ -465,7 +501,8 @@ enum RequestsLimit {
 /// 列的稳定标识：`TableColumnCustomization` 靠它把用户调整过的顺序/可见性
 /// 对应回具体列，改了名字等于丢配置。
 enum RequestsColumn: String, CaseIterable {
-    case target, remote, proto, policy, downloadRate, uploadRate, bytesIn, bytesOut, state, duration
+    case target, port, remote, country, proto, policy, downloadRate, uploadRate, bytesIn, bytesOut,
+         state, duration
 }
 
 // MARK: - 连接归属
@@ -1112,10 +1149,16 @@ struct RequestRow: Identifiable, Equatable {
     let port: UInt16
     /// 承载这条连接的 relay id；三层隧道路由不到 relay，为空
     let relayID: String?
-    /// 域名（非 443 端口带端口号）
+    /// 域名（端口在独立的「端口」列）
     let target: String
-    /// 旗帜 + 对端地址
+    /// 对端地址（原样，不带装饰）
     let remoteText: String
+    /// 国家代码（ISO 3166-1 alpha-2），查不到为空
+    let countryCode: String?
+    /// 国家名的本地化文本；查不到时是「—」
+    let countryText: String
+    /// 国家代码拼出的旗帜 emoji；查不到为空
+    let flagText: String?
     /// 策略：组 → 节点，或 DIRECT / REJECT
     let policyText: String
     let kindLabel: String
@@ -1171,9 +1214,15 @@ struct RequestRow: Identifiable, Equatable {
         self.host = host
         self.port = UInt16(clamping: port)
         self.relayID = (r["relayID"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        self.target = port == 443 ? host : "\(host):\(port)"
-        self.remoteText = Self.remoteText(remote: r["remoteAddress"] as? String,
-                                          country: r["country"] as? String)
+        self.target = host
+        let remote = r["remoteAddress"] as? String
+        let country = r["country"] as? String
+        self.remoteText = remote ?? ""
+        let normalizedCountry = (country?.isEmpty == false) ? country!.uppercased() : nil
+        self.countryCode = normalizedCountry
+        self.countryText = normalizedCountry
+            .flatMap { Self.countryLocale.localizedString(forRegionCode: $0) } ?? "—"
+        self.flagText = normalizedCountry.map(Self.flag)
         self.policyText = Self.policyText(policy: policy, group: group, kind: kind)
         self.kindLabel = Self.kindLabel(kind)
         let proto = (r["proto"] as? String) ?? ""
@@ -1242,11 +1291,9 @@ struct RequestRow: Identifiable, Equatable {
         return UInt16(address[address.index(after: colon)...])
     }
 
-    private static func remoteText(remote: String?, country: String?) -> String {
-        guard let remote else { return "" }
-        if let country, !country.isEmpty { return "\(flag(country)) \(remote)" }
-        return remote
-    }
+    /// 国家名固定用中文。界面文案本身全是中文，跟随系统语言会出现中英混排
+    /// ——本机系统语言是 en-US，界面却是中文。
+    private static let countryLocale = Locale(identifier: "zh_Hans")
 
     /// 国家代码 → 旗帜 emoji。用区域指示符拼，不需要图片资源。
     private static func flag(_ code: String) -> String {
