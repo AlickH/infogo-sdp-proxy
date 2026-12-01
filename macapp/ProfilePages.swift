@@ -520,13 +520,19 @@ struct ProfileEditorPage: View {
                         save()
                     } label: {
                         Image(systemName: "checkmark")
-                            // 没有改动就灰显，有改动才高亮，避免让人以为
-                            // 「这个勾随时可以点、点了就有什么在发生」。
-                            .foregroundStyle(hasUnsavedChanges ? Color.accentColor : Color.secondary)
                     }
+                    // 高亮的是按钮**背景**，不是图标：图标染色会变成
+                    // 「一个彩色的勾贴在灰胶囊上」，看着像状态标记而不是
+                    // 可点的保存按钮。
+                    .buttonStyle(.borderedProminent)
+                    .tint(.accentColor)
+                    // 禁用时连背景一起去掉：只把勾变淡的话，玻璃胶囊还在，
+                    // 看上去仍然可以按。
+                    .backgroundStyle(.quaternary)
                     .help(hasUnsavedChanges ? "保存（⌘S）" : "没有未保存的改动")
                     .disabled(!hasUnsavedChanges)
                     .keyboardShortcut("s", modifiers: .command)
+                    .opacity(hasUnsavedChanges ? 1 : 0.45)
                 }
             }
             if entry?.mode == .subscription {
