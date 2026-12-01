@@ -66,8 +66,9 @@ enum MainSection: String, CaseIterable, Identifiable {
 }
 
 /// 主窗口：左侧导航 + 右侧内容（Surge 那种形态）。
+/// 不在窗口根部观察 AppModel，避免任意状态变化牵连整个分栏与内容页重建。
 struct MainWindowView: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
     @State private var selection: MainSection = .overview
     /// 正在新建的代理类型（nil 表示不显示表单）
     @State private var newProxyType: String?
@@ -254,14 +255,7 @@ struct MainWindowView: View {
             // 按需连接放在概览页右上角：它是隧道级别的全局设置，
             // 与页面中央的总开关同属一类，不该散落在各功能页里。
             ToolbarItem(placement: .primaryAction) {
-                Toggle(isOn: Binding(
-                    get: { model.vpnOnDemand },
-                    set: { model.setVPNonDemand($0) }
-                )) {
-                    Label("按需连接", systemImage: "bolt.horizontal.circle")
-                }
-                .toggleStyle(.button)
-                .help("按需连接：联网时由系统自动建立隧道")
+                ToolbarOnDemandToggle(model: model)
             }
 
         case .rules:
@@ -368,23 +362,11 @@ private struct ToolbarConnectionCapsule: View {
                 model.setVPNWanted(!model.vpnOn)
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: model.vpnOn
-                        ? "point.topleft.down.to.point.bottomright.curvepath.fill"
-                        : "point.topleft.down.to.point.bottomright.curvepath")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(model.vpnOn ? Color.green : Color.secondary)
-                        .contentTransition(.symbolEffect(.replace))
-                        .symbolEffect(.pulse, isActive: model.vpnOn)
-                        .animation(.default, value: model.vpnOn)
+                    ToolbarPulsingSymbolView(isActive: model.vpnOn)
+                        .frame(width: 16, height: 16)
 
                     if model.vpnOn, let connectedDate = model.vpnConnectedDate {
-                        TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                            Text(formattedDuration(from: connectedDate, to: context.date))
-                                .font(.system(size: 12, weight: .medium))
-                                .monospacedDigit()
-                                .contentTransition(.numericText())
-                                .foregroundStyle(.primary)
-                        }
+                        ToolbarDurationText(connectedDate: connectedDate)
                     } else {
                         Text(model.vpnStatus)
                             .font(.system(size: 12, weight: .medium))
@@ -496,11 +478,129 @@ private struct ToolbarConnectionCapsule: View {
         )
     }
 
-    private func formattedDuration(from start: Date, to now: Date) -> String {
+}
+
+/// 独立的按需连接按钮叶：仅订阅 AppModel 的开关状态，避免 MainWindowView 根视图订阅整个 model。
+private struct ToolbarOnDemandToggle: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        Toggle(isOn: Binding(
+            get: { model.vpnOnDemand },
+            set: { model.setVPNonDemand($0) }
+        )) {
+            Label("按需连接", systemImage: "bolt.horizontal.circle")
+        }
+        .toggleStyle(.button)
+        .help("按需连接：联网时由系统自动建立隧道")
+    }
+}
+
+/// 独立的连接时长叶：用 GlyphixTextFx + 1s 定时器替代 TimelineView + SwiftUI numericText。
+private struct ToolbarDurationText: View {
+    let connectedDate: Date
+    @State private var durationText: String = "00:00:00"
+
+    private static let durationFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+
+    var body: some View {
+        Text(durationText)
+            .font(.system(size: 12, weight: .medium))
+            .monospacedDigit()
+            .hidden()
+            .overlay(alignment: .leading) {
+                GlyphixNumericLabelRepresentable(
+                    text: durationText,
+                    nsFont: Self.durationFont,
+                    nsColor: .labelColor
+                )
+                .allowsHitTesting(false)
+            }
+            .onAppear {
+                durationText = Self.formattedDuration(from: connectedDate, to: Date())
+            }
+            .task(id: connectedDate) {
+                while !Task.isCancelled {
+                    let next = Self.formattedDuration(from: connectedDate, to: Date())
+                    if next != durationText { durationText = next }
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            }
+    }
+
+    private static func formattedDuration(from start: Date, to now: Date) -> String {
         let total = max(0, Int(now.timeIntervalSince(start)))
         let hours = total / 3600
         let minutes = (total % 3600) / 60
         let seconds = total % 60
         return String(format: "%02d:%02d:%02d", hours, minutes, seconds)
+    }
+}
+
+/// 纯 Core Animation 呼吸状态图标：视觉与 `.symbolEffect(.pulse)` 一致，
+/// 但动画完全交由 WindowServer 在 Render Server 侧插值，避免每帧唤醒主线程 UpdateCycle。
+private struct ToolbarPulsingSymbolView: NSViewRepresentable {
+    let isActive: Bool
+
+    func makeNSView(context: Context) -> ToolbarPulsingSymbolNSView {
+        let view = ToolbarPulsingSymbolNSView()
+        view.apply(isActive: isActive)
+        return view
+    }
+
+    func updateNSView(_ nsView: ToolbarPulsingSymbolNSView, context: Context) {
+        nsView.apply(isActive: isActive)
+    }
+}
+
+private final class ToolbarPulsingSymbolNSView: NSView {
+    private let imageView = NSImageView()
+    private var currentActive: Bool?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        imageView.wantsLayer = true
+        imageView.imageScaling = .scaleProportionallyDown
+        imageView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(imageView)
+        NSLayoutConstraint.activate([
+            imageView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            imageView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            imageView.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor),
+            imageView.heightAnchor.constraint(lessThanOrEqualTo: heightAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func apply(isActive: Bool) {
+        guard currentActive != isActive else { return }
+        currentActive = isActive
+
+        let symbolName = isActive
+            ? "point.topleft.down.to.point.bottomright.curvepath.fill"
+            : "point.topleft.down.to.point.bottomright.curvepath"
+        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        imageView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config)
+        imageView.contentTintColor = isActive ? .systemGreen : .secondaryLabelColor
+
+        guard let iconLayer = imageView.layer else { return }
+        iconLayer.removeAnimation(forKey: "caPulse")
+        if isActive {
+            let anim = CABasicAnimation(keyPath: "opacity")
+            anim.fromValue = 1.0
+            anim.toValue = 0.35
+            anim.duration = 0.9
+            anim.autoreverses = true
+            anim.repeatCount = .infinity
+            anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            iconLayer.add(anim, forKey: "caPulse")
+        } else {
+            iconLayer.opacity = 1.0
+        }
     }
 }

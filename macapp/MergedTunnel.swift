@@ -886,24 +886,41 @@ final class MergedTunnel: @unchecked Sendable {
     /// 隧道没连（问不到）时回调 nil；确实没有请求时回调空数组。
     static func fetchRequests(completion: @escaping ([[String: Any]]?) -> Void) {
         nonisolated(unsafe) let reply = completion
-        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
-            guard let mgr = managers?.first(where: {
-                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
-                    .providerBundleIdentifier == extensionID
-            }), let session = mgr.connection as? NETunnelProviderSession,
-               mgr.connection.status == .connected else {
+        let send: (NETunnelProviderManager?) -> Void = { mgr in
+            guard let mgr,
+                  let session = mgr.connection as? NETunnelProviderSession,
+                  mgr.connection.status == .connected else {
+                invalidateLiveSessionCache()
                 DispatchQueue.main.async { reply(nil) }
                 return
             }
-            try? session.sendProviderMessage(Data("requests".utf8)) { data in
-                guard let data,
-                      let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
-                else {
-                    DispatchQueue.main.async { reply(nil) }
-                    return
+            do {
+                try session.sendProviderMessage(Data("requests".utf8)) { data in
+                    guard let data,
+                          let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+                    else {
+                        DispatchQueue.main.async { reply(nil) }
+                        return
+                    }
+                    DispatchQueue.main.async { reply(list) }
                 }
-                DispatchQueue.main.async { reply(list) }
+            } catch {
+                invalidateLiveSessionCache()
+                DispatchQueue.main.async { reply(nil) }
             }
+        }
+        // 复用已缓存的 live manager，避免每秒一次 loadAllFromPreferences 跨进程 XPC。
+        if let cached = getCachedLiveManager(), cached.connection.status == .connected {
+            send(cached)
+            return
+        }
+        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
+            let found = managers?.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
+                    .providerBundleIdentifier == extensionID
+            })
+            setCachedLiveManager(found)
+            send(found)
         }
     }
 

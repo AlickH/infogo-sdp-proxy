@@ -2,6 +2,8 @@ import SwiftUI
 import AppKit
 import QuartzCore
 import Charts
+import Observation
+import GlyphixTextFx
 
 // MARK: - 设计令牌
 //
@@ -1860,19 +1862,57 @@ struct OverviewRatioRing: View, @MainActor Equatable {
     }
 }
 
+/// 使用 GlyphixTextFx (AppKit/CALayer 逐字形动画) 替代 SwiftUI `.contentTransition(.numericText())`，
+/// 外层用隐藏 Text 锁定精确尺寸与基线对齐，彻底绕开 SwiftUI 帧动画与 RenderBox/CGDrawingLayer 整窗唤醒。
 struct OverviewNumericText: View, Equatable {
     let text: String
     let font: Font
     let color: Color
 
+    @Environment(\.fontResolutionContext) private var fontResolutionContext
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text == rhs.text && lhs.font == rhs.font && lhs.color == rhs.color
+    }
+
     var body: some View {
+        let resolvedFont = font.monospacedDigit().resolve(in: fontResolutionContext).ctFont as NSFont
         Text(text)
             .font(font)
-            .foregroundStyle(color)
             .monospacedDigit()
-            .contentTransition(.numericText())
-            .environment(\.contentTransitionAddsDrawingGroup, true)
-            .animation(.smooth(duration: 0.28), value: text)
+            .hidden()
+            .overlay(alignment: .leading) {
+                GlyphixNumericLabelRepresentable(
+                    text: text,
+                    nsFont: resolvedFont,
+                    nsColor: NSColor(color)
+                )
+                .allowsHitTesting(false)
+            }
+    }
+}
+
+struct GlyphixNumericLabelRepresentable: NSViewRepresentable {
+    let text: String
+    let nsFont: NSFont
+    let nsColor: NSColor
+
+    func makeNSView(context: Context) -> GlyphixTextLabel {
+        let label = GlyphixTextLabel()
+        label.numberOfLines = 1
+        label.isBlurEffectEnabled = false
+        label.font = nsFont
+        label.textColor = nsColor
+        label.disablesAnimations = true
+        label.text = text
+        label.disablesAnimations = false
+        return label
+    }
+
+    func updateNSView(_ nsView: GlyphixTextLabel, context: Context) {
+        if nsView.font != nsFont { nsView.font = nsFont }
+        if nsView.textColor != nsColor { nsView.textColor = nsColor }
+        if nsView.text != text { nsView.text = text }
     }
 }
 

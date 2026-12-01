@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 
 /// 最近请求：按连接展示「去了哪、依据哪条规则、走了哪个节点」。
 ///
@@ -559,10 +560,12 @@ final class AppAttributionStore: ObservableObject {
 ///
 /// 失败会记住，不反复重试；IP 字面量不拉。
 @MainActor
-final class FaviconStore: ObservableObject {
+final class FaviconStore {
     static let shared = FaviconStore()
 
-    @Published private(set) var icons: [String: NSImage] = [:]
+    private(set) var icons: [String: NSImage] = [:]
+    /// 按域名定向推送，避免任意站点图标加载完成时广播给表格中所有可见行重绘。
+    let updatedHost = PassthroughSubject<String, Never>()
 
     private var requested: Set<String> = []
     private var failed: Set<String> = []
@@ -633,6 +636,7 @@ final class FaviconStore: ObservableObject {
     private func store(_ image: NSImage, for host: String) {
         if icons.count >= Self.maxEntries { icons.removeAll() }
         icons[host] = image
+        updatedHost.send(host)
     }
 
     /// 可注册主域名（近似）：去掉子域，保留末两段；`com.cn` / `co.uk` 这类
@@ -662,13 +666,18 @@ final class FaviconStore: ObservableObject {
 /// 上下渐变底 + 顶部高光 + 0.5pt 边缘亮边 + 一点投影；亮暗色各自一套底色，
 /// 透明 favicon 不会在暗色下变成一块灰板。favicon 自己按这个圆角矩形裁切。
 private struct HostIcon: View {
-    @ObservedObject private var store = FaviconStore.shared
     let host: String
+    @State private var image: NSImage?
 
     @Environment(\.colorScheme) private var colorScheme
 
     private static let size: CGFloat = 20
     private static let cornerRadius: CGFloat = 6
+
+    init(host: String) {
+        self.host = host
+        self._image = State(initialValue: FaviconStore.shared.icon(for: host))
+    }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
@@ -682,7 +691,7 @@ private struct HostIcon: View {
                 ))
             }
             .overlay {
-                if let image = store.icon(for: host) {
+                if let image {
                     Image(nsImage: image)
                         .resizable()
                         .interpolation(.high)
@@ -706,12 +715,25 @@ private struct HostIcon: View {
                 )
             }
             .shadow(color: .black.opacity(usesDarkStyle ? 0.30 : 0.12), radius: 1, y: 0.6)
-            .onAppear { store.request(host) }
+            .onAppear {
+                if let cached = FaviconStore.shared.icon(for: host) {
+                    image = cached
+                } else {
+                    FaviconStore.shared.request(host)
+                }
+            }
+            .onChange(of: host) { _, newHost in
+                image = FaviconStore.shared.icon(for: newHost)
+                if image == nil { FaviconStore.shared.request(newHost) }
+            }
+            .onReceive(FaviconStore.shared.updatedHost.filter { $0 == host }) { _ in
+                image = FaviconStore.shared.icon(for: host)
+            }
     }
 
     private var usesDarkStyle: Bool { colorScheme == .dark }
 
-    private var hasIcon: Bool { store.icon(for: host) != nil }
+    private var hasIcon: Bool { image != nil }
 
     /// 有 favicon 的行用中性底色（亮色浅灰、暗色近黑），只当图标有透明
     /// 区域时露出来；没有 favicon 的占位块在亮色下用蓝色，和侧边栏蓝色

@@ -27,6 +27,20 @@ final class OverviewTrafficStore {
     var recentRequestCount: Int = 0
     var isVPNActive: Bool = false
 
+    // 展示层去重字段：只有文本或量化比例真正变化时才写入，让每个细粒度叶视图只观察自己的展示值。
+    var upRateValue: String = "0.00"
+    var upRateUnit: String = "B/s"
+    var downRateValue: String = "0.00"
+    var downRateUnit: String = "B/s"
+    var totalUpValue: String = "0.00"
+    var totalUpUnit: String = "B"
+    var totalDownValue: String = "0.00"
+    var totalDownUnit: String = "B"
+    /// 量化到千分位（0...1000）：总流量比例未变化 0.1% 时不触发 Swift Charts 圆环重绘。
+    var ratioUpPermille: Int = 500
+    var activeConnectionCount: Int = 0
+    var memorySummaryText: String = "0.00 B"
+
     @ObservationIgnored private var lastUpBytes: UInt64?
     @ObservationIgnored private var lastDownBytes: UInt64?
     @ObservationIgnored private var lastSampleAt: Date?
@@ -64,9 +78,15 @@ final class OverviewTrafficStore {
         if !trafficSamples.isEmpty { trafficSamples = [] }
         if currentUpRate != 0 { currentUpRate = 0 }
         if currentDownRate != 0 { currentDownRate = 0 }
+        if upRateValue != "0.00" { upRateValue = "0.00" }
+        if upRateUnit != "B/s" { upRateUnit = "B/s" }
+        if downRateValue != "0.00" { downRateValue = "0.00" }
+        if downRateUnit != "B/s" { downRateUnit = "B/s" }
         if activeTCP != 0 { activeTCP = 0 }
         if activeUDP != 0 { activeUDP = 0 }
+        if activeConnectionCount != 0 { activeConnectionCount = 0 }
         if memoryBytes != 0 { memoryBytes = 0 }
+        if memorySummaryText != "0.00 B" { memorySummaryText = "0.00 B" }
         lastUpBytes = nil
         lastDownBytes = nil
         lastSampleAt = nil
@@ -140,9 +160,23 @@ final class OverviewTrafficStore {
         if recentRequestCount != requestCount { recentRequestCount = requestCount }
         if totalUp != up { totalUp = up }
         if totalDown != down { totalDown = down }
+        let upTot = OverviewFormat.splitBytes(up)
+        if totalUpValue != upTot.value { totalUpValue = upTot.value }
+        if totalUpUnit != upTot.unit { totalUpUnit = upTot.unit }
+        let dnTot = OverviewFormat.splitBytes(down)
+        if totalDownValue != dnTot.value { totalDownValue = dnTot.value }
+        if totalDownUnit != dnTot.unit { totalDownUnit = dnTot.unit }
+        let sumBytes = Double(up) + Double(down)
+        let nextPermille = sumBytes > 0 ? Int((Double(up) / sumBytes * 1000.0).rounded()) : 500
+        if ratioUpPermille != nextPermille { ratioUpPermille = nextPermille }
         if activeTCP != tcp { activeTCP = tcp }
         if activeUDP != udp { activeUDP = udp }
+        let totalActive = tcp + udp
+        if activeConnectionCount != totalActive { activeConnectionCount = totalActive }
         if memoryBytes != mem { memoryBytes = mem }
+        let memFmt = OverviewFormat.splitBytes(mem)
+        let memText = "\(memFmt.value) \(memFmt.unit)"
+        if memorySummaryText != memText { memorySummaryText = memText }
 
         let now = Date()
         if let prevUp = lastUpBytes, let prevDown = lastDownBytes, let prevAt = lastSampleAt {
@@ -196,6 +230,12 @@ final class OverviewTrafficStore {
         if stateUpdatedAt > 0 { lastStateUpdatedAt = stateUpdatedAt }
         if currentUpRate != upRate { currentUpRate = upRate }
         if currentDownRate != downRate { currentDownRate = downRate }
+        let upFmt = OverviewFormat.splitRate(upRate)
+        if upRateValue != upFmt.value { upRateValue = upFmt.value }
+        if upRateUnit != upFmt.unit { upRateUnit = upFmt.unit }
+        let dnFmt = OverviewFormat.splitRate(downRate)
+        if downRateValue != dnFmt.value { downRateValue = dnFmt.value }
+        if downRateUnit != dnFmt.unit { downRateUnit = dnFmt.unit }
 
         trafficSamples.append(OverviewTrafficSample(upRate: upRate, downRate: downRate))
         if trafficSamples.count > 30 {
@@ -814,7 +854,6 @@ private enum OverviewCardHelpers {
 // MARK: - 1. 网络活动 (Network Activity)
 
 private struct OverviewNetworkActivityCard: View {
-    private let traffic = OverviewTrafficStore.shared
     var onNavigate: ((MainSection) -> Void)?
 
     var body: some View {
@@ -834,63 +873,90 @@ private struct OverviewNetworkActivityCard: View {
     }
 }
 
-/// 卡片内容叶：只在这里读每秒刷新的 store，玻璃外壳与其头部不参与重排。
+/// 卡片内容壳：本身不读 store，由 4 个细粒度叶视图各自观察自己的字段，
+/// 速率变化不再牵连总量文本与 Swift Charts 圆环重算，全部动画保持原样。
 private struct NetworkActivityContent: View {
+    var body: some View {
+        VStack(spacing: 12) {
+            VStack(spacing: 0) {
+                NetworkActivityDumbbellLeaf()
+                Rectangle()
+                    .fill(Color.white.opacity(0.20))
+                    .frame(height: 0.5)
+            }
+
+            HStack(alignment: .center, spacing: 12) {
+                NetworkActivityRatesLeaf()
+
+                Spacer(minLength: 8)
+
+                HStack(alignment: .center, spacing: 12) {
+                    NetworkActivityRatioRingLeaf()
+                    NetworkActivityTotalsLeaf()
+                }
+            }
+            .padding(.horizontal, 14)
+        }
+    }
+}
+
+private struct NetworkActivityDumbbellLeaf: View {
     private let traffic = OverviewTrafficStore.shared
 
     var body: some View {
-        let upTint: Color = .white
-        let downTint = Color(red: 1.0, green: 0.88, blue: 0.45)
-        let upRate = OverviewFormat.splitRate(traffic.currentUpRate)
-        let downRate = OverviewFormat.splitRate(traffic.currentDownRate)
-        let upTotal = OverviewFormat.splitBytes(traffic.totalUp)
-        let downTotal = OverviewFormat.splitBytes(traffic.totalDown)
+        OverviewTrafficDumbbellChart(
+            samples: traffic.trafficSamples,
+            isActive: traffic.isVPNActive,
+            uploadTint: .white,
+            downloadTint: Color(red: 1.0, green: 0.88, blue: 0.45),
+            minimumScale: 1024,
+            height: 84
+        )
+        .equatable()
+    }
+}
 
-            VStack(spacing: 12) {
-                VStack(spacing: 0) {
-                    OverviewTrafficDumbbellChart(
-                        samples: traffic.trafficSamples,
-                        isActive: traffic.isVPNActive,
-                        uploadTint: upTint,
-                        downloadTint: downTint,
-                        minimumScale: 1024,
-                        height: 84
-                    )
-                    .equatable()
-                    Rectangle()
-                        .fill(Color.white.opacity(0.20))
-                        .frame(height: 0.5)
-                }
+private struct NetworkActivityRatesLeaf: View {
+    private let traffic = OverviewTrafficStore.shared
 
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        OverviewCardHelpers.metricPair(systemImage: "arrow.up.circle", tint: upTint,
-                                                       value: upRate.value, unit: upRate.unit)
-                        OverviewCardHelpers.metricPair(systemImage: "arrow.down.circle", tint: downTint,
-                                                       value: downRate.value, unit: downRate.unit)
-                    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            OverviewCardHelpers.metricPair(systemImage: "arrow.up.circle", tint: .white,
+                                           value: traffic.upRateValue, unit: traffic.upRateUnit)
+            OverviewCardHelpers.metricPair(systemImage: "arrow.down.circle",
+                                           tint: Color(red: 1.0, green: 0.88, blue: 0.45),
+                                           value: traffic.downRateValue, unit: traffic.downRateUnit)
+        }
+    }
+}
 
-                    Spacer(minLength: 8)
+private struct NetworkActivityRatioRingLeaf: View {
+    private let traffic = OverviewTrafficStore.shared
 
-                    HStack(alignment: .center, spacing: 12) {
-                        OverviewRatioRing(
-                            segments: [
-                                (Double(traffic.totalUp), upTint),
-                                (Double(traffic.totalDown), downTint),
-                            ]
-                        )
-                        .equatable()
+    var body: some View {
+        let up = Double(traffic.ratioUpPermille)
+        let down = Double(max(0, 1000 - traffic.ratioUpPermille))
+        OverviewRatioRing(
+            segments: [
+                (up, .white),
+                (down, Color(red: 1.0, green: 0.88, blue: 0.45)),
+            ]
+        )
+        .equatable()
+    }
+}
 
-                        VStack(alignment: .leading, spacing: 8) {
-                            OverviewCardHelpers.metricPair(systemImage: "arrow.up.circle.fill", tint: upTint,
-                                                           value: upTotal.value, unit: upTotal.unit)
-                            OverviewCardHelpers.metricPair(systemImage: "arrow.down.circle.fill", tint: downTint,
-                                                           value: downTotal.value, unit: downTotal.unit)
-                        }
-                    }
-                }
-                .padding(.horizontal, 14)
-            }
+private struct NetworkActivityTotalsLeaf: View {
+    private let traffic = OverviewTrafficStore.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            OverviewCardHelpers.metricPair(systemImage: "arrow.up.circle.fill", tint: .white,
+                                           value: traffic.totalUpValue, unit: traffic.totalUpUnit)
+            OverviewCardHelpers.metricPair(systemImage: "arrow.down.circle.fill",
+                                           tint: Color(red: 1.0, green: 0.88, blue: 0.45),
+                                           value: traffic.totalDownValue, unit: traffic.totalDownUnit)
+        }
     }
 }
 
@@ -922,53 +988,73 @@ private struct OverviewRecentRequestsCard: View {
     }
 }
 
-/// 卡片内容叶：连接数与内存每秒变化，只让这一层重算。
+/// 卡片内容壳：折线图、活跃连接数与内存文案拆为独立叶视图，
+/// sparklineFrameID 每秒推进时不会牵连未变化的连接数与底部文本重算。
 private struct RecentRequestsContent: View {
+    var body: some View {
+        VStack(spacing: 12) {
+            VStack(spacing: 0) {
+                RecentRequestsSparklineLeaf()
+                    .zIndex(1)
+                Rectangle()
+                    .fill(Color.white.opacity(0.20))
+                    .frame(height: 0.5)
+                    .zIndex(0)
+            }
+
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.left.arrow.right.circle")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(.white)
+                RecentRequestsActiveCountLeaf()
+                Spacer(minLength: 8)
+                RecentRequestsMetaLeaf()
+            }
+            .padding(.horizontal, 14)
+        }
+    }
+}
+
+private struct RecentRequestsSparklineLeaf: View {
     private let traffic = OverviewTrafficStore.shared
 
     var body: some View {
-        let activeCount = traffic.activeTCP + traffic.activeUDP
-        let memFmt = OverviewFormat.splitBytes(traffic.memoryBytes)
+        OverviewSparklineChart(
+            primarySamples: traffic.connectionCounts,
+            primaryTint: .white,
+            pulseTint: Color(red: 1.0, green: 0.88, blue: 0.45),
+            scaleStyle: .count,
+            minimumScale: 10,
+            height: 76,
+            frameID: traffic.sparklineFrameID,
+            sampleInterval: traffic.sparklineSampleInterval,
+            isPaused: !traffic.isVPNActive
+        )
+        .equatable()
+    }
+}
 
-            VStack(spacing: 12) {
-                VStack(spacing: 0) {
-                    OverviewSparklineChart(
-                        primarySamples: traffic.connectionCounts,
-                        primaryTint: .white,
-                        pulseTint: Color(red: 1.0, green: 0.88, blue: 0.45),
-                        scaleStyle: .count,
-                        minimumScale: 10,
-                        height: 76,
-                        frameID: traffic.sparklineFrameID,
-                        sampleInterval: traffic.sparklineSampleInterval,
-                        isPaused: !traffic.isVPNActive
-                    )
-                    .equatable()
-                    .zIndex(1)
-                    Rectangle()
-                        .fill(Color.white.opacity(0.20))
-                        .frame(height: 0.5)
-                        .zIndex(0)
-                }
+private struct RecentRequestsActiveCountLeaf: View {
+    private let traffic = OverviewTrafficStore.shared
 
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.left.arrow.right.circle")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
-                    OverviewNumericText(
-                        text: "\(activeCount)",
-                        font: .title3.weight(.semibold),
-                        color: .white
-                    )
-                    .equatable()
-                    Spacer(minLength: 8)
-                    Text("最近 \(traffic.recentRequestCount) 条 · 内存 \(memFmt.value) \(memFmt.unit)")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.78))
-                        .monospacedDigit()
-                }
-                .padding(.horizontal, 14)
-            }
+    var body: some View {
+        OverviewNumericText(
+            text: "\(traffic.activeConnectionCount)",
+            font: .title3.weight(.semibold),
+            color: .white
+        )
+        .equatable()
+    }
+}
+
+private struct RecentRequestsMetaLeaf: View {
+    private let traffic = OverviewTrafficStore.shared
+
+    var body: some View {
+        Text("最近 \(traffic.recentRequestCount) 条 · 内存 \(traffic.memorySummaryText)")
+            .font(.caption)
+            .foregroundStyle(.white.opacity(0.78))
+            .monospacedDigit()
     }
 }
 
@@ -1152,7 +1238,6 @@ private struct OverviewCapabilitiesCard: View {
 // MARK: - 4. 延迟 (Latency)
 
 private struct OverviewLatencyCard: View {
-    private let probes = OverviewProbeStore.shared
     @State private var latencyTooltip: OverviewLatencyTooltipState?
     @State private var showingLatencyDetail = false
 
@@ -1166,84 +1251,95 @@ private struct OverviewLatencyCard: View {
             HStack(spacing: 4) {
                 OverviewGlassCapsuleButton(title: "刷新", systemImage: "tachometer") {
                     latencyTooltip = nil
-                    probes.refreshLatencies()
+                    OverviewProbeStore.shared.refreshLatencies()
                 }
                 OverviewGlassCapsuleButton(title: "详情") {
                     showingLatencyDetail = true
                 }
             }
         } content: {
-            if probes.selectedLatencyItems.isEmpty {
-                Text("未选择延迟目标")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.70))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 12)
-            }
-            ZStack(alignment: .topLeading) {
-                VStack(spacing: 0) {
-                    ForEach(Array(probes.selectedLatencyItems.enumerated()), id: \.element.id) { index, item in
-                        HStack(alignment: .center, spacing: 10) {
-                            HStack(spacing: 6) {
-                                OverviewServiceAssetIcon(assetName: item.assetName)
-                                Text(item.name)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.white)
-                                    .lineLimit(1)
-                            }
-                            .frame(width: 82, alignment: .leading)
-
-                            OverviewCardHelpers.latencyBoundText(item.statistics?.min)
-
-                            OverviewLatencyRangeBar(
-                                statistics: item.statistics,
-                                itemID: item.id,
-                                coordinateSpaceName: "overviewLatencyCard",
-                                onTapAverage: { next in
-                                    withAnimation(.easeInOut(duration: 0.18)) {
-                                        if latencyTooltip?.id == next.id {
-                                            latencyTooltip = nil
-                                        } else {
-                                            latencyTooltip = next
-                                        }
-                                    }
-                                }
-                            )
-                            .frame(maxWidth: .infinity)
-
-                            OverviewCardHelpers.latencyBoundText(item.statistics?.max)
-                        }
-                        if index < probes.selectedLatencyItems.count - 1 {
-                            Rectangle()
-                                .fill(Color.white.opacity(0.18))
-                                .frame(height: 0.5)
-                                .padding(.vertical, 8)
-                        }
-                    }
-                }
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    if latencyTooltip != nil {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            latencyTooltip = nil
-                        }
-                    }
-                }
-
-                if let tip = latencyTooltip {
-                    OverviewLatencyTooltipView(value: tip.value)
-                        .fixedSize()
-                        .position(x: tip.position.x, y: tip.position.y)
-                        .transition(.opacity.combined(with: .scale(scale: 0.96)))
-                        .allowsHitTesting(false)
-                        .zIndex(20)
-                }
-            }
-            .coordinateSpace(name: "overviewLatencyCard")
+            LatencyCardContent(latencyTooltip: $latencyTooltip)
         }
         .sheet(isPresented: $showingLatencyDetail) {
-            OverviewLatencyDetailSheet(probes: probes)
+            OverviewLatencyDetailSheet(probes: OverviewProbeStore.shared)
         }
+    }
+}
+
+/// 卡片内容叶：测速期间逐轮采样只在这里刷新，玻璃外壳不参与重算。
+private struct LatencyCardContent: View {
+    private let probes = OverviewProbeStore.shared
+    @Binding var latencyTooltip: OverviewLatencyTooltipState?
+
+    var body: some View {
+        let items = probes.selectedLatencyItems
+        if items.isEmpty {
+            Text("未选择延迟目标")
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.70))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 12)
+        }
+        ZStack(alignment: .topLeading) {
+            VStack(spacing: 0) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                    HStack(alignment: .center, spacing: 10) {
+                        HStack(spacing: 6) {
+                            OverviewServiceAssetIcon(assetName: item.assetName)
+                            Text(item.name)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                        }
+                        .frame(width: 82, alignment: .leading)
+
+                        OverviewCardHelpers.latencyBoundText(item.statistics?.min)
+
+                        OverviewLatencyRangeBar(
+                            statistics: item.statistics,
+                            itemID: item.id,
+                            coordinateSpaceName: "overviewLatencyCard",
+                            onTapAverage: { next in
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    if latencyTooltip?.id == next.id {
+                                        latencyTooltip = nil
+                                    } else {
+                                        latencyTooltip = next
+                                    }
+                                }
+                            }
+                        )
+                        .frame(maxWidth: .infinity)
+
+                        OverviewCardHelpers.latencyBoundText(item.statistics?.max)
+                    }
+                    if index < items.count - 1 {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.18))
+                            .frame(height: 0.5)
+                            .padding(.vertical, 8)
+                    }
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if latencyTooltip != nil {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        latencyTooltip = nil
+                    }
+                }
+            }
+
+            if let tip = latencyTooltip {
+                OverviewLatencyTooltipView(value: tip.value)
+                    .fixedSize()
+                    .position(x: tip.position.x, y: tip.position.y)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    .allowsHitTesting(false)
+                    .zIndex(20)
+            }
+        }
+        .coordinateSpace(name: "overviewLatencyCard")
     }
 }
 
@@ -1340,10 +1436,34 @@ private struct AvailabilityContent: View {
 // MARK: - 6. 代理流量 (Proxy Traffic)
 
 private struct OverviewProxyTrafficCard: View {
+    var onNavigate: ((MainSection) -> Void)?
+
+    var body: some View {
+        OverviewGlassCard(
+            title: "代理流量",
+            systemImage: "paperplane",
+            gradient: .orange
+        ) {
+            HStack(spacing: 4) {
+                OverviewGlassCapsuleButton(title: "刷新", systemImage: "tachometer") {
+                    let sources = OverviewSubscriptionHelper.sources(from: ProfileStore.shared)
+                    OverviewProbeStore.shared.refreshProviderTraffics(sources: sources)
+                }
+                OverviewGlassCapsuleButton(title: "代理") {
+                    onNavigate?(.proxies)
+                }
+            }
+        } content: {
+            ProxyTrafficCardContent()
+        }
+    }
+}
+
+/// 卡片内容叶：订阅流量与配置切换的观察收敛于此，玻璃外壳不参与重算。
+private struct ProxyTrafficCardContent: View {
     private let probes = OverviewProbeStore.shared
     @ObservedObject private var profileStore = ProfileStore.shared
     @State private var providerDetailsExpanded = true
-    var onNavigate: ((MainSection) -> Void)?
 
     private var subscriptionSources: [(name: String, url: String)] {
         OverviewSubscriptionHelper.sources(from: profileStore)
@@ -1361,175 +1481,160 @@ private struct OverviewProxyTrafficCard: View {
         let remFmt = OverviewFormat.splitBytes(UInt64(max(0, totalRemaining)))
         let usedTint: Color = .white
 
-        OverviewGlassCard(
-            title: "代理流量",
-            systemImage: "paperplane",
-            gradient: .orange
-        ) {
-            HStack(spacing: 4) {
-                OverviewGlassCapsuleButton(title: "刷新", systemImage: "tachometer") {
-                    probes.refreshProviderTraffics(sources: subscriptionSources)
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text("总流量")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.76))
+                            OverviewNumericText(
+                                text: totalFmt.value,
+                                font: .title2.weight(.semibold),
+                                color: .white
+                            )
+                            .equatable()
+                            OverviewNumericText(
+                                text: totalFmt.unit,
+                                font: .subheadline.weight(.light),
+                                color: .white.opacity(0.80)
+                            )
+                            .equatable()
+                        }
+                        OverviewNumericText(
+                            text: String(format: "%.2f%% 已用", totalPercentage),
+                            font: .caption.weight(.medium),
+                            color: usedTint
+                        )
+                        .equatable()
+                    }
+
+                    Spacer(minLength: 12)
+
+                    VStack(alignment: .trailing, spacing: 6) {
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            Circle().fill(usedTint).frame(width: 7, height: 7)
+                            OverviewNumericText(
+                                text: usedFmt.value,
+                                font: .subheadline.weight(.semibold),
+                                color: .white
+                            )
+                            .equatable()
+                            OverviewNumericText(
+                                text: usedFmt.unit,
+                                font: .caption.weight(.light),
+                                color: .white.opacity(0.80)
+                            )
+                            .equatable()
+                        }
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            Circle().fill(Color.white.opacity(0.45)).frame(width: 7, height: 7)
+                            OverviewNumericText(
+                                text: remFmt.value,
+                                font: .subheadline.weight(.semibold),
+                                color: .white
+                            )
+                            .equatable()
+                            OverviewNumericText(
+                                text: remFmt.unit,
+                                font: .caption.weight(.light),
+                                color: .white.opacity(0.80)
+                            )
+                            .equatable()
+                        }
+                    }
                 }
-                OverviewGlassCapsuleButton(title: "代理") {
-                    onNavigate?(.proxies)
+
+                OverviewPercentageUsageGrid(
+                    percentage: totalPercentage,
+                    unitPercentage: 1,
+                    rows: 5,
+                    usedTint: usedTint
+                )
+                .equatable()
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard !probes.providerTraffics.isEmpty else { return }
+                withAnimation(.smooth(duration: 0.35)) {
+                    providerDetailsExpanded.toggle()
                 }
             }
-        } content: {
-            VStack(alignment: .leading, spacing: 12) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Text("总流量")
-                                    .font(.caption)
-                                    .foregroundStyle(.white.opacity(0.76))
-                                OverviewNumericText(
-                                    text: totalFmt.value,
-                                    font: .title2.weight(.semibold),
-                                    color: .white
-                                )
-                                .equatable()
-                                OverviewNumericText(
-                                    text: totalFmt.unit,
-                                    font: .subheadline.weight(.light),
-                                    color: .white.opacity(0.80)
-                                )
-                                .equatable()
-                            }
-                            OverviewNumericText(
-                                text: String(format: "%.2f%% 已用", totalPercentage),
-                                font: .caption.weight(.medium),
-                                color: usedTint
-                            )
-                            .equatable()
-                        }
 
-                        Spacer(minLength: 12)
+            if providerDetailsExpanded && !probes.providerTraffics.isEmpty {
+                Rectangle()
+                    .fill(Color.white.opacity(0.20))
+                    .frame(height: 0.5)
 
-                        VStack(alignment: .trailing, spacing: 6) {
+                ForEach(probes.providerTraffics) { summary in
+                    let sUsed = OverviewFormat.splitBytes(UInt64(max(0, summary.used)))
+                    let sRem = OverviewFormat.splitBytes(UInt64(max(0, summary.remaining)))
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(summary.name)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+
+                            Spacer(minLength: 8)
+
                             HStack(alignment: .firstTextBaseline, spacing: 5) {
-                                Circle().fill(usedTint).frame(width: 7, height: 7)
-                                OverviewNumericText(
-                                    text: usedFmt.value,
-                                    font: .subheadline.weight(.semibold),
-                                    color: .white
-                                )
-                                .equatable()
-                                OverviewNumericText(
-                                    text: usedFmt.unit,
-                                    font: .caption.weight(.light),
-                                    color: .white.opacity(0.80)
-                                )
-                                .equatable()
-                            }
-                            HStack(alignment: .firstTextBaseline, spacing: 5) {
-                                Circle().fill(Color.white.opacity(0.45)).frame(width: 7, height: 7)
-                                OverviewNumericText(
-                                    text: remFmt.value,
-                                    font: .subheadline.weight(.semibold),
-                                    color: .white
-                                )
-                                .equatable()
-                                OverviewNumericText(
-                                    text: remFmt.unit,
-                                    font: .caption.weight(.light),
-                                    color: .white.opacity(0.80)
-                                )
-                                .equatable()
-                            }
-                        }
-                    }
-
-                    OverviewPercentageUsageGrid(
-                        percentage: totalPercentage,
-                        unitPercentage: 1,
-                        rows: 5,
-                        usedTint: usedTint
-                    )
-                    .equatable()
-                }
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    guard !probes.providerTraffics.isEmpty else { return }
-                    withAnimation(.smooth(duration: 0.35)) {
-                        providerDetailsExpanded.toggle()
-                    }
-                }
-
-                if providerDetailsExpanded && !probes.providerTraffics.isEmpty {
-                    Rectangle()
-                        .fill(Color.white.opacity(0.20))
-                        .frame(height: 0.5)
-
-                    ForEach(probes.providerTraffics) { summary in
-                        let sUsed = OverviewFormat.splitBytes(UInt64(max(0, summary.used)))
-                        let sRem = OverviewFormat.splitBytes(UInt64(max(0, summary.remaining)))
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(alignment: .firstTextBaseline) {
-                                Text(summary.name)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.white)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-
-                                Spacer(minLength: 8)
-
-                                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                                    HStack(alignment: .firstTextBaseline, spacing: 2) {
-                                        OverviewNumericText(
-                                            text: sUsed.value,
-                                            font: .subheadline.weight(.medium),
-                                            color: .white
-                                        )
-                                        .equatable()
-                                        OverviewNumericText(
-                                            text: sUsed.unit,
-                                            font: .caption2.weight(.light),
-                                            color: .white.opacity(0.78)
-                                        )
-                                        .equatable()
-                                    }
-
-                                    Text("/")
-                                        .font(.footnote)
-                                        .foregroundStyle(.white.opacity(0.65))
-
-                                    HStack(alignment: .firstTextBaseline, spacing: 2) {
-                                        OverviewNumericText(
-                                            text: sRem.value,
-                                            font: .subheadline.weight(.medium),
-                                            color: .white
-                                        )
-                                        .equatable()
-                                        OverviewNumericText(
-                                            text: sRem.unit,
-                                            font: .caption2.weight(.light),
-                                            color: .white.opacity(0.78)
-                                        )
-                                        .equatable()
-                                    }
+                                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                                    OverviewNumericText(
+                                        text: sUsed.value,
+                                        font: .subheadline.weight(.medium),
+                                        color: .white
+                                    )
+                                    .equatable()
+                                    OverviewNumericText(
+                                        text: sUsed.unit,
+                                        font: .caption2.weight(.light),
+                                        color: .white.opacity(0.78)
+                                    )
+                                    .equatable()
                                 }
-                                .fixedSize(horizontal: true, vertical: false)
-                            }
 
-                            OverviewPercentageUsageGrid(
-                                percentage: summary.percentage,
-                                unitPercentage: 5,
-                                rows: 1,
-                                usedTint: usedTint
-                            )
-                            .equatable()
+                                Text("/")
+                                    .font(.footnote)
+                                    .foregroundStyle(.white.opacity(0.65))
+
+                                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                                    OverviewNumericText(
+                                        text: sRem.value,
+                                        font: .subheadline.weight(.medium),
+                                        color: .white
+                                    )
+                                    .equatable()
+                                    OverviewNumericText(
+                                        text: sRem.unit,
+                                        font: .caption2.weight(.light),
+                                        color: .white.opacity(0.78)
+                                    )
+                                    .equatable()
+                                }
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
                         }
+
+                        OverviewPercentageUsageGrid(
+                            percentage: summary.percentage,
+                            unitPercentage: 5,
+                            rows: 1,
+                            usedTint: usedTint
+                        )
+                        .equatable()
                     }
-                } else if probes.providerTraffics.isEmpty {
-                    Text(
-                        probes.refreshingProviders
-                            ? "正在获取订阅流量…"
-                            : (subscriptionSources.isEmpty ? "当前配置暂无订阅链接" : "订阅未返回流量信息，点击刷新重试")
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.76))
                 }
+            } else if probes.providerTraffics.isEmpty {
+                Text(
+                    probes.refreshingProviders
+                        ? "正在获取订阅流量…"
+                        : (subscriptionSources.isEmpty ? "当前配置暂无订阅链接" : "订阅未返回流量信息，点击刷新重试")
+                )
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.76))
             }
         }
         .onChange(of: profileStore.activeID) { _, _ in
@@ -1632,10 +1737,7 @@ private struct NetworkInfoContent: View {
 
 private struct OverviewRouteFlowsCard: View {
     @State private var flowsPaused = false
-    @State private var cachedTopologyFlows: [OverviewRouteFlow] = []
-    @State private var lastFlowsUpdatedAt: Date = .distantPast
     @State private var showingTopologyFullScreen = false
-    private let minRefreshInterval: TimeInterval = 1.5
 
     var body: some View {
         OverviewGlassCard(
@@ -1649,9 +1751,6 @@ private struct OverviewRouteFlowsCard: View {
                     systemImage: flowsPaused ? "play.fill" : "pause.fill"
                 ) {
                     flowsPaused.toggle()
-                    if !flowsPaused {
-                        refreshFlowsIfChanged(force: true)
-                    }
                 }
                 OverviewGlassCapsuleButton(
                     title: "全屏",
@@ -1664,19 +1763,7 @@ private struct OverviewRouteFlowsCard: View {
             RouteFlowsContent(paused: flowsPaused)
         }
         .sheet(isPresented: $showingTopologyFullScreen) {
-            topologyFullScreenSheet
-        }
-    }
-
-    private func refreshFlowsIfChanged(force: Bool) {
-        let now = Date()
-        if !force, now.timeIntervalSince(lastFlowsUpdatedAt) < minRefreshInterval {
-            return
-        }
-        lastFlowsUpdatedAt = now
-        let next = OverviewCardHelpers.buildTopologyFlows(from: RequestsStore.shared.rows)
-        if next != cachedTopologyFlows {
-            cachedTopologyFlows = next
+            RouteFlowsFullScreenSheet(onClose: { showingTopologyFullScreen = false })
         }
     }
 
@@ -1730,28 +1817,39 @@ private struct OverviewRouteFlowsCard: View {
         }
     }
 
-    private var topologyFullScreenSheet: some View {
-        let flows = cachedTopologyFlows
-        return VStack(spacing: 12) {
-            HStack {
-                Text("连接流向拓扑")
-                    .font(.headline)
-                Spacer()
-                Button("关闭") { showingTopologyFullScreen = false }
+    private struct RouteFlowsFullScreenSheet: View {
+        var onClose: () -> Void
+        @State private var flows: [OverviewRouteFlow] = []
+
+        var body: some View {
+            VStack(spacing: 12) {
+                HStack {
+                    Text("连接流向拓扑")
+                        .font(.headline)
+                    Spacer()
+                    Button("关闭", action: onClose)
+                }
+                if flows.isEmpty {
+                    Text("暂无连接流向数据")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    OverviewTopologyChart(flows: flows, exitLabelWidthRatio: 0.12)
+                        .equatable()
+                        .padding(12)
+                        .background(OverviewCardGradient.sand.linearGradient,
+                                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
             }
-            if flows.isEmpty {
-                Text("暂无连接流向数据")
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                OverviewTopologyChart(flows: flows, exitLabelWidthRatio: 0.12)
-                    .equatable()
-                    .padding(12)
-                    .background(OverviewCardGradient.sand.linearGradient,
-                                in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .padding(18)
+            .frame(minWidth: 720, minHeight: 480)
+            .onAppear {
+                flows = OverviewCardHelpers.buildTopologyFlows(from: RequestsStore.shared.rows)
+            }
+            .onReceive(RequestsStore.shared.$revision) { _ in
+                let next = OverviewCardHelpers.buildTopologyFlows(from: RequestsStore.shared.rows)
+                if next != flows { flows = next }
             }
         }
-        .padding(18)
-        .frame(minWidth: 720, minHeight: 480)
     }
 }
