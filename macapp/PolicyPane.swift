@@ -15,7 +15,7 @@ struct PolicyPane: View {
     @State private var editing: Profile.ProxyGroup?
     @State private var folded = false
 
-    private let minimumCardWidth: CGFloat = 300
+    private let minimumCardWidth: CGFloat = 210
 
     var body: some View {
         ScrollView {
@@ -72,7 +72,7 @@ struct PolicyPane: View {
         let exit = currentExit(group)
         return MetricTileCard(
             icon: "arrow.triangle.branch",
-            tint: GlassCardTintPalette.networkActivityBlue,
+            gradient: MetricTileGradient.forName(group.name),
             title: exit,
             topTrailing: {
                 MetricTileUnitText(text: "\(group.typeLabel) · \(group.proxies.count)")

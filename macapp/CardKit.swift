@@ -22,8 +22,8 @@ import GlyphixTextFx
 enum AppCornerRadius {
     static let card: CGFloat = 10
     static let nestedCard: CGFloat = 8
-    /// 代理 / 策略页的大卡片：接近参考卡的造型，比分组列表卡圆得多。
-    static let tile: CGFloat = 24
+    /// 代理 / 策略页的渐变卡片：Shortcuts 那种圆角方块。
+    static let tile: CGFloat = 20
 }
 
 // MARK: - 分组列表卡片
@@ -214,31 +214,65 @@ extension View {
 
 // MARK: - 指标卡（代理 / 策略页）
 
-/// 代理与策略页共用的大卡片：图标 + 右上角单位、主标题、底部说明 + 箭头。
+/// 卡片配色。取 Shortcuts 首页那种整块渐变色板：上浅下深，白图标白字。
 ///
-/// 造型取自参考的「步数 / 睡眠」卡：玻璃面，三段纵向排布，右上角是淡灰的
-/// 单位小字，底部那行用次级灰、箭头是细描边圆环。卡片不承载交互语义，
-/// 点击与右键菜单由调用方挂在返回值上。
+/// 一张卡用哪一档**按名字定**（FNV-1a 取模），不用序号：节点顺序随配置
+/// 变化，按序号取色会让同一张卡的颜色在刷新后跳掉。
+enum MetricTileGradient {
+    static let palette: [LinearGradient] = [
+        pair(0.30, 0.78, 0.42, 0.18, 0.66, 0.30),   // 绿
+        pair(0.16, 0.62, 1.00, 0.04, 0.45, 0.95),   // 蓝
+        pair(0.62, 0.64, 0.66, 0.48, 0.50, 0.53),   // 灰
+        pair(0.98, 0.42, 0.42, 0.94, 0.28, 0.33),   // 珊瑚红
+        pair(0.58, 0.38, 0.92, 0.45, 0.26, 0.80),   // 紫
+        pair(0.78, 0.65, 0.49, 0.64, 0.51, 0.38),   // 褐
+        pair(0.98, 0.55, 0.85, 0.92, 0.38, 0.74),   // 粉
+        pair(0.36, 0.44, 0.88, 0.25, 0.30, 0.72),   // 靛
+        pair(0.16, 0.72, 0.72, 0.05, 0.57, 0.60),   // 青
+        pair(1.00, 0.64, 0.22, 0.94, 0.44, 0.08),   // 橙
+    ]
+
+    private static func pair(_ r1: Double, _ g1: Double, _ b1: Double,
+                             _ r2: Double, _ g2: Double, _ b2: Double) -> LinearGradient {
+        LinearGradient(colors: [Color(red: r1, green: g1, blue: b1),
+                                Color(red: r2, green: g2, blue: b2)],
+                       startPoint: .top, endPoint: .bottom)
+    }
+
+    static func forName(_ name: String) -> LinearGradient {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in name.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100_0000_01b3
+        }
+        return palette[Int(hash % UInt64(palette.count))]
+    }
+}
+
+/// 代理与策略页共用的小卡片：Shortcuts 风格的渐变色块。
+///
+/// 左上角白图标、右上角一行淡白小字，底部是白字主标题与说明行。卡片本身
+/// 不带交互语义，点击与右键菜单由调用方挂在返回值上。
 ///
 /// 三个槽位都是具名参数：Swift 的多尾随闭包只允许第一个不带标签，写出来
 /// 会是「首参无标签、后两个有标签」的混搭，调用处读不出结构。
 struct MetricTileCard<TopTrailing: View, BottomLeading: View, BottomTrailing: View>: View {
     let icon: String
-    let tint: Color
-    /// 主标题：节点名 / 组名 / 当前出口。字号大，允许折到两行。
+    let gradient: LinearGradient
+    /// 主标题：节点名 / 组名 / 当前出口。
     let title: String
     let topTrailing: () -> TopTrailing
     let bottomLeading: () -> BottomLeading
     let bottomTrailing: () -> BottomTrailing
 
     init(icon: String,
-         tint: Color,
+         gradient: LinearGradient,
          title: String,
          @ViewBuilder topTrailing: @escaping () -> TopTrailing,
          @ViewBuilder bottomLeading: @escaping () -> BottomLeading,
          @ViewBuilder bottomTrailing: @escaping () -> BottomTrailing) {
         self.icon = icon
-        self.tint = tint
+        self.gradient = gradient
         self.title = title
         self.topTrailing = topTrailing
         self.bottomLeading = bottomLeading
@@ -247,10 +281,10 @@ struct MetricTileCard<TopTrailing: View, BottomLeading: View, BottomTrailing: Vi
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .center, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
                 Image(systemName: icon)
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(tint)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(.white)
                     .frame(width: 22, height: 22)
 
                 Spacer(minLength: 0)
@@ -259,16 +293,14 @@ struct MetricTileCard<TopTrailing: View, BottomLeading: View, BottomTrailing: Vi
             }
             .frame(height: 22)
 
-            Spacer(minLength: 14)
+            Spacer(minLength: 12)
 
             Text(title)
-                .font(.system(size: 28, weight: .bold))
-                .foregroundStyle(.primary)
+                .font(.system(size: 17, weight: .bold))
+                .foregroundStyle(.white)
                 .lineLimit(2)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
-
-            Spacer(minLength: 14)
 
             HStack(spacing: 6) {
                 bottomLeading()
@@ -276,45 +308,65 @@ struct MetricTileCard<TopTrailing: View, BottomLeading: View, BottomTrailing: Vi
                 bottomTrailing()
                     .fixedSize()
             }
-            .frame(minHeight: 18)
+            .frame(minHeight: 16)
+            .padding(.top, 4)
         }
-        .padding(16)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .glassSurfaceCard(cornerRadius: AppCornerRadius.tile)
+        .background {
+            RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous)
+                .fill(gradient)
+        }
     }
 }
 
-/// 右上角的单位小字，对应参考卡的「/8000」「/8h」。
+/// 右上角的一行小字：类型、成员数这类不抢主标题的信息。
 struct MetricTileUnitText: View {
     let text: String
 
     var body: some View {
         Text(text)
-            .font(.system(size: 15))
-            .foregroundStyle(.secondary)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.white.opacity(0.88))
             .lineLimit(1)
     }
 }
 
-/// 底部左侧的说明小字，对应参考卡的「Steps」「Sleep」。
+/// 底部左侧的说明小字：地址、更新周期。
 struct MetricTileCaptionText: View {
     let text: String
 
     var body: some View {
         Text(text)
-            .font(.system(size: 14))
-            .foregroundStyle(.secondary)
+            .font(.system(size: 12))
+            .foregroundStyle(.white.opacity(0.82))
             .lineLimit(1)
             .truncationMode(.tail)
     }
 }
 
-/// 底部右侧的细描边箭头：只是「点进去」的提示，不承担点击。
+/// 卡片里的来源标签：渐变底色上不能再用实心彩色标签，改成白色描边片。
+struct TileCaptionTag: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(.white.opacity(0.22),
+                        in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .lineLimit(1)
+    }
+}
+
+/// 底部右侧的箭头：卡片可点开的提示，不承担点击。
 struct TileDisclosureArrow: View {
     var body: some View {
         Image(systemName: "arrow.right.circle")
-            .font(.system(size: 17, weight: .regular))
-            .foregroundStyle(.tertiary)
+            .font(.system(size: 14, weight: .regular))
+            .foregroundStyle(.white.opacity(0.75))
     }
 }
 
@@ -387,7 +439,7 @@ private struct TileGridLayout: Layout {
     let minimumCardWidth: CGFloat
     /// 折叠态：单行、每张卡按最小宽度定宽，超出部分横向滚。
     let singleRow: Bool
-    var spacing: CGFloat = 16
+    var spacing: CGFloat = 12
 
     private func columnCount(width: CGFloat, count: Int) -> Int {
         if singleRow { return max(count, 1) }

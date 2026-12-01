@@ -19,7 +19,7 @@ struct ProxiesPane: View {
     @State private var providersFolded = false
     @State private var sheet: Sheet?
 
-    private let minimumCardWidth: CGFloat = 300
+    private let minimumCardWidth: CGFloat = 210
 
     var body: some View {
         ScrollView {
@@ -106,7 +106,7 @@ struct ProxiesPane: View {
         let subtitle = proxySubtitle(p)
         return MetricTileCard(
             icon: icon(for: p.type),
-            tint: GlassCardTintPalette.proxyTrafficOrange,
+            gradient: MetricTileGradient.forName(p.name),
             title: p.name,
             topTrailing: {
                 MetricTileUnitText(text: p.type.uppercased())
@@ -114,7 +114,7 @@ struct ProxiesPane: View {
             bottomLeading: {
                 HStack(spacing: 6) {
                     MetricTileCaptionText(text: subtitle.isEmpty ? "—" : subtitle)
-                    SourceBadge(local: local)
+                    TileCaptionTag(text: local ? "本地" : "订阅")
                 }
             },
             bottomTrailing: {
@@ -138,7 +138,7 @@ struct ProxiesPane: View {
     private func providerCard(_ p: ProviderRow) -> some View {
         MetricTileCard(
             icon: "arrow.down.circle",
-            tint: GlassCardTintPalette.proxyTrafficOrange,
+            gradient: MetricTileGradient.forName(p.name),
             title: p.name,
             topTrailing: {
                 MetricTileUnitText(text: "\(p.count) 个节点")
@@ -153,7 +153,7 @@ struct ProxiesPane: View {
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.white.opacity(0.85))
                         .frame(width: 22, height: 22)
                         .contentShape(Rectangle())
                 }
