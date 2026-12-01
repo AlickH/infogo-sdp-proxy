@@ -263,6 +263,10 @@ final class TSEngine: TunnelEngine {
             self.logStatus(data)
             completion(data)
         case "logout": runtime.logout(); completion(Data("ok".utf8))
+        case "shutdown":
+            // 停止引擎本身。只清身份不停引擎的话，`backendState` 仍是
+            // Running，App 轮询回来又会认为「已登录」，登出看起来没生效。
+            runtime.stop { completion(Data("ok".utf8)) }
         case "login": runtime.loginInteractive(); completion(Data("ok".utf8))
         case "ping": completion(Data("pong".utf8))
         default: completion(nil)

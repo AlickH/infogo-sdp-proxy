@@ -410,11 +410,23 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
                 ? MergedTunnel.broadcast("logout")
                 : MergedTunnel.command(tsEngineName, "logout")
             try? session.sendProviderMessage(cmd) { _ in }
+            // 光清身份不够：引擎还在跑，backendState 仍是 Running，轮询回来
+            // 又会判成「已登录」。再发一条 shutdown 真把引擎停掉。
+            let stopCmd = tsEngineName.isEmpty
+                ? MergedTunnel.broadcast("shutdown")
+                : MergedTunnel.command(tsEngineName, "shutdown")
+            try? session.sendProviderMessage(stopCmd) { _ in }
         }
         if let dir = Self.tsnetStateDir {
             let state = (dir as NSString).appendingPathComponent("tailscaled.state")
             try? FileManager.default.removeItem(atPath: state)
         }
+        // 先把轮询停掉再清状态。
+        //
+        // 不停的话，下一次 `handleRuntime` 会把扩展仍在跑的 `backendState`
+        // 原样写回来，`loggedIn` 又变 true、按钮回到「退出登录」——用户以为
+        // 第一次没生效，再点一次才真的登出。这是「要点两次」的另一处来源。
+        stopPolling()
         backendState = ""
         loginURL = ""
         selfIPs = []
@@ -434,8 +446,12 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         if let configOverride {
             pendingLoginConfig = configOverride
         }
-        // ① 已经拿到授权链接：直接开浏览器
-        if !loginURL.isEmpty {
+        // ① 已经拿到授权链接：直接开浏览器。
+        //
+        // 但**不能**在这里丢掉 `pendingLoginConfig`：用户可能刚改了设备名
+        // 就点了登录，这条旧链接是按旧配置申请的。等这次登录真正走完再清
+        // （见 loginThroughEngine / ensureNodeAndLoginThroughExtension）。
+        if !loginURL.isEmpty, configOverride == nil {
             pendingLoginAfterConnect = false
             pendingLoginConfig = nil
             openLoginPage()
@@ -488,7 +504,9 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
 
     /// 组装登录所需的 Tailscale 配置：优先表单传入 -> 旧版 activeConfig -> Profile 已有节点 -> 官方默认配置。
     private func effectiveLoginConfig() -> TSConfig {
-        if let override = pendingLoginConfig, override.valid {
+        // 表单传进来的值优先：用户刚改的设备名/路由要能生效，不能因为
+        // 之前登录过一次就被旧配置盖掉。
+        if let override = pendingLoginConfig {
             return override
         }
         if let active = activeConfig, active.valid {

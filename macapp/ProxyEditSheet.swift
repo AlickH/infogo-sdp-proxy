@@ -67,6 +67,12 @@ struct ProxyEditSheet: View {
 
     private var isTailscale: Bool { type.lowercased() == "tailscale" }
 
+    /// Tailscale 是否已登录，用来决定 sheet 要不要给节点列表留高度。
+    ///
+    /// 观察 `TSManager` 本身而不是外层 `AppModel`：`AppModel` 每秒都在发布
+    /// 状态，观察它会让整个表单跟着重绘；这里只关心登录态这一项。
+    @ObservedObject private var tsObserver = AppModel.shared?.ts ?? TSManager()
+
     /// 表单本体（各类型共用）。
     private var formFields: some View {
         Form {
@@ -124,7 +130,9 @@ struct ProxyEditSheet: View {
         .sheetChrome(confirmTitle: readOnly ? "完成" : "保存",
                      onCancel: { dismiss() },
                      onConfirm: { if !readOnly { save() } })
-        .frame(width: 480, height: isTailscale ? 560 : 460)
+        // 高度只在 Tailscale **已登录**时才加：那块是节点列表，未登录时
+        // 它不渲染，固定加高只会留一片空白，看着比其它节点卡片长一截。
+        .frame(width: 480, height: isTailscale && tsObserver.loggedIn ? 560 : 460)
         .sheet(isPresented: $showWGImport) {
             WireGuardImportSheet(
                 onImport: importWireGuard,
@@ -295,10 +303,20 @@ struct ProxyEditSheet: View {
 }
 
 /// 名称下方的 Tailscale 登录/退出按钮，靠右显示登录状态与错误。
+///
+/// 登录分两步是 Tailscale 的固有流程：先让引擎向控制面申请授权链接，再打开
+/// 浏览器。申请要等扩展回话（几百毫秒到几秒），期间 `loginURL` 还是空的。
+///
+/// 之前那版在这段时间里按钮文字纹丝不动，用户以为没点上就再点一次——第二次
+/// 时链接已经有了，于是「第二次才生效」。现在点击后立刻进入「正在申请」态，
+/// 按钮禁用，用户能看出正在处理。
 private struct TailscaleAuthRow: View {
     let app: AppModel
     @ObservedObject var ts: TSManager
     let buildConfig: () -> TSConfig
+
+    /// 已点过登录、还在等扩展回授权链接。
+    @State private var requestingLink = false
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 4) {
@@ -311,16 +329,15 @@ private struct TailscaleAuthRow: View {
                 } else {
                     Button {
                         if ts.loginURL.isEmpty {
+                            requestingLink = true
                             app.loginTS(config: buildConfig())
                         } else {
                             app.openTSLogin()
                         }
                     } label: {
-                        Label(ts.loginURL.isEmpty
-                              ? "登录 Tailscale（生成授权链接）"
-                              : "打开 Tailscale 登录链接",
-                              systemImage: "person.badge.key")
+                        Label(buttonTitle, systemImage: "person.badge.key")
                     }
+                    .disabled(requestingLink)
                 }
             }
             if !ts.error.isEmpty {
@@ -347,6 +364,22 @@ private struct TailscaleAuthRow: View {
             ts.startPolling()
             ts.refresh()
         }
+        // 链接就绪或出错就退出「申请中」：这两个都是本轮申请有结果的信号。
+        .onChange(of: ts.loginURL) { _, url in
+            if !url.isEmpty { requestingLink = false }
+        }
+        .onChange(of: ts.error) { _, newValue in
+            if !newValue.isEmpty { requestingLink = false }
+        }
+        // 有登录链接时不该一直卡在申请中（比如切回面板时链接早就有了）。
+        .onChange(of: ts.loggedIn) { _, loggedIn in
+            if loggedIn { requestingLink = false }
+        }
+    }
+
+    private var buttonTitle: String {
+        if !ts.loginURL.isEmpty { return "打开 Tailscale 登录链接" }
+        return requestingLink ? "正在申请授权链接…" : "登录 Tailscale"
     }
 }
 
