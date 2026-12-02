@@ -72,6 +72,9 @@ final class MergedProvider: NEPacketTunnelProvider {
     var lastRuleInputs: String = ""
     /// 上次记录的 rematch 配置错误，避免刷屏。
     var lastRematchError: String?
+    /// 缓存给 state.json 的 smartSnapshot（每 30s 刷新一次，实时视图走 IPC smart-stats）。
+    var cachedSmartSnapshot: [String: Any] = [:]
+    var lastSmartSnapshotAt: TimeInterval = 0
 
     // MARK: - 刷新器生命周期
 
@@ -395,7 +398,11 @@ final class MergedProvider: NEPacketTunnelProvider {
         lifecycleLock.unlock()
         diagTimer?.setEventHandler { [weak self] in
             guard let self else { return }
-            self.publishState()
+            // 实时速率与连接数已走内存 IPC（live-metrics），state.json 改为每 5 秒写一次，
+            // 避免每秒全量序列化 + 原子写盘 + chmod 消耗 CPU 并频繁唤醒主 App 读盘。
+            if self.probeTick == 0 || self.probeTick % 5 == 0 {
+                self.publishState()
+            }
             self.probeTick += 1
             if self.probeTick % 2 == 0 {
                 // 先更新各引擎的健康状态，再据此重建规则表——顺序不能反，
@@ -565,6 +572,8 @@ final class MergedProvider: NEPacketTunnelProvider {
                 return
             case "smart-reset":
                 LatencyStore.shared.resetSmartStats()
+                cachedSmartSnapshot = [:]
+                lastSmartSnapshotAt = 0
                 if let smartURL = SharedStore.dataDirectory?.appendingPathComponent("smart-stats.json") {
                     try? FileManager.default.removeItem(at: smartURL)
                 }

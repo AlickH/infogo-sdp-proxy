@@ -15,6 +15,7 @@ final class NativeRelay: @unchecked Sendable {
     private let queue: DispatchQueue
 
     private var readSource: DispatchSourceRead?
+    private var readSourceActive = false
     private var writeSource: DispatchSourceWrite?
     private var writeSourceActive = false
 
@@ -127,6 +128,7 @@ final class NativeRelay: @unchecked Sendable {
         let rs = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         rs.setEventHandler { [weak self] in self?.pumpFDToConn() }
         readSource = rs
+        readSourceActive = true
         rs.resume()
 
         // 连接层自己的失败（没有 pending receive 时也要能收到）
@@ -173,8 +175,7 @@ final class NativeRelay: @unchecked Sendable {
                     if n < readBuf.count { break }   // 读空了
                 } else if n == 0 {
                     fdEOF = true
-                    readSource?.cancel()
-                    readSource = nil
+                    cancelReadSource()
                     break
                 } else if errno == EAGAIN || errno == EWOULDBLOCK {
                     break
@@ -186,6 +187,37 @@ final class NativeRelay: @unchecked Sendable {
         }
         // EOF 之后仍要走这里：socket 读完了，但积压还没交给上游。
         flushToConn()
+        // 水平触发背压：积压仍达到高水位时必须挂起 DispatchSourceRead，
+        // 否则 kqueue 发现 fd 可读会无限高频重入 pumpFDToConn() 打满单核 CPU。
+        if !closed && !fdEOF {
+            if toConnAvailable >= Self.highWatermark {
+                suspendReadSource()
+            } else if toConnAvailable < Self.highWatermark / 2 {
+                resumeReadSource()
+            }
+        }
+    }
+
+    private func suspendReadSource() {
+        guard let rs = readSource, readSourceActive else { return }
+        readSourceActive = false
+        rs.suspend()
+    }
+
+    private func resumeReadSource() {
+        guard let rs = readSource, !readSourceActive, !fdEOF, !closed else { return }
+        readSourceActive = true
+        rs.resume()
+    }
+
+    private func cancelReadSource() {
+        guard let rs = readSource else { return }
+        readSource = nil
+        if !readSourceActive {
+            readSourceActive = true
+            rs.resume()
+        }
+        rs.cancel()
     }
 
     private func sendPayloadToConn(_ payload: Data) {
@@ -199,11 +231,12 @@ final class NativeRelay: @unchecked Sendable {
                     self.close()
                     return
                 }
-                // **必须重新泵 fd**：DispatchSourceRead 只在「有新数据到达」时
-                // 回调，已经缓冲在 socket 里的数据（以及 FIN）不会自己唤醒它。
-                // 只调 flushToConn 的话，读到高水位停下后就再也没人读了——
-                // 表现为传输周期性卡顿、半关闭永远发不出去。
-                self.pumpFDToConn()
+                // 先把积压排进上游，再根据水位决定是否恢复 readSource 并继续泵 fd。
+                self.flushToConn()
+                if !self.closed && !self.fdEOF && self.toConnAvailable < Self.highWatermark / 2 {
+                    self.resumeReadSource()
+                    self.pumpFDToConn()
+                }
                 self.maybeFinishSendSide()
             }
         }
@@ -559,8 +592,7 @@ final class NativeRelay: @unchecked Sendable {
             cb(down, up)
         }
         Self.release(self)
-        readSource?.cancel()
-        readSource = nil
+        cancelReadSource()
         if let ws = writeSource {
             writeSource = nil
             if !writeSourceActive {

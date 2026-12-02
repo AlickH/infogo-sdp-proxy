@@ -1047,9 +1047,14 @@ extension MergedProvider {
         networkResetLock.unlock()
         let traffic = currentTrafficBytes()
         let memoryBytes = Self.residentMemoryBytes()
+        let now = Date().timeIntervalSince1970
+        if lastSmartSnapshotAt == 0 || (now - lastSmartSnapshotAt) >= 30 {
+            cachedSmartSnapshot = LatencyStore.shared.smartSnapshot()
+            lastSmartSnapshotAt = now
+        }
         let payload: [String: Any] = [
             "running": true,
-            "updatedAt": Date().timeIntervalSince1970,
+            "updatedAt": now,
             "engines": enginesInfo,
             // 资源表由 NE 拉取，主 App 只读这里展示，不再自己发请求
             "resourceCount": PolicyRefresher.shared.ruleCount,
@@ -1069,7 +1074,7 @@ extension MergedProvider {
             "proxyTakeoverApplied": runtimeProxyApplied,
             "providers": ProviderRefresher.shared.metrics(),
             "geoIP": GeoIPRefresher.shared.metrics(),
-            "smart": LatencyStore.shared.smartSnapshot(),
+            "smart": cachedSmartSnapshot,
             "mode": lastRouteMode.rawValue,
             "globalProxy": lastGlobalProxy,
         ]
