@@ -51,7 +51,7 @@ struct SDPApp: App {
                 openWindow(id: "main")
             })
         } label: {
-            MenuBarIcon(connected: model.state == "connected")
+            MenuBarIcon(connected: model.vpnConnectedDate != nil)
                 .onAppear {
                     // menubar 的 label 一定会在启动时渲染，是注入 opener 的
                     // 最早时机。Window 场景不会自动创建，必须靠它显式打开。
@@ -67,22 +67,11 @@ struct SDPApp: App {
 
 struct MenuBarIcon: View {
     let connected: Bool
-    private var symbolName: String { connected ? "checkmark.shield.fill" : "shield.slash.fill" }
 
     var body: some View {
-        if let img = Self.render(symbolName) {
-            Image(nsImage: img)
-        } else {
-            Image(systemName: symbolName).fontWeight(.heavy)
-        }
-    }
-
-    static func render(_ name: String) -> NSImage? {
-        let cfg = NSImage.SymbolConfiguration(pointSize: 18, weight: .heavy)
-        guard let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-            .withSymbolConfiguration(cfg) else { return nil }
-        img.isTemplate = true
-        return img
+        Image(systemName: connected ? "flame.fill" : "flame")
+            .contentTransition(.symbolEffect(.replace))
+            .animation(.default, value: connected)
     }
 }
 
