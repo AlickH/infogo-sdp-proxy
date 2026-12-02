@@ -398,7 +398,7 @@ final class TSControlClient: @unchecked Sendable {
         let info = Bundle.main.infoDictionary
         let shortVer = (info?["CFBundleShortVersionString"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "2.0.0"
         let buildVer = (info?["CFBundleVersion"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "200"
-        return "1.104.4-Flame-macOS-\(shortVer)-\(buildVer)"
+        return "1.104.7-Flame-macOS-\(shortVer)-\(buildVer)"
     }
 
     private func makeHostinfo() -> TSControlTypes.Hostinfo {
