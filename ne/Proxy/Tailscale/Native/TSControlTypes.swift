@@ -19,6 +19,7 @@ enum TSControlTypes {
     }
 
     struct Hostinfo: Codable {
+        var IPNVersion: String?
         var Hostname: String?
         var OS: String?
         var OSVersion: String?

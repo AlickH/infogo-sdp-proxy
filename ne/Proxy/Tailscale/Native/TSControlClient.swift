@@ -381,6 +381,26 @@ final class TSControlClient: @unchecked Sendable {
         sendRegister(interactive: false, followupURL: nil)
     }
 
+    private static func cleanMacOSVersion() -> String {
+        var size = 0
+        if sysctlbyname("kern.osproductversion", nil, &size, nil, 0) == 0, size > 1 {
+            var buf = [CChar](repeating: 0, count: size)
+            if sysctlbyname("kern.osproductversion", &buf, &size, nil, 0) == 0 {
+                let s = String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { return s }
+            }
+        }
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
+    }
+
+    private static func flameIPNVersion() -> String {
+        let info = Bundle.main.infoDictionary
+        let shortVer = (info?["CFBundleShortVersionString"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "2.0.0"
+        let buildVer = (info?["CFBundleVersion"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "200"
+        return "1.104.4-Flame-macOS-\(shortVer)-\(buildVer)"
+    }
+
     private func makeHostinfo() -> TSControlTypes.Hostinfo {
         lock.lock()
         let cfg = config
@@ -388,9 +408,10 @@ final class TSControlClient: @unchecked Sendable {
         lock.unlock()
         let name = cfg.hostname.isEmpty ? (Host.current().localizedName ?? "macOS") : cfg.hostname
         return TSControlTypes.Hostinfo(
+            IPNVersion: Self.flameIPNVersion(),
             Hostname: name,
             OS: "macOS",
-            OSVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+            OSVersion: Self.cleanMacOSVersion(),
             GoArch: "arm64",
             RoutableIPs: cfg.routableIPs.isEmpty ? nil : cfg.routableIPs,
             Services: nil,
