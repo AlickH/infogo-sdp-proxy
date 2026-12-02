@@ -50,6 +50,8 @@ final class TSControlClient: @unchecked Sendable {
     private var pendingHandshake: TSNoiseSession.PendingHandshake?
     private var rawRxBuffer = Data()
     private var httpUpgraded = false
+    private var earlyPayloadChecked = false
+    private var currentHost = ""
     private var h2RxBuffer = Data()
     private var nextStreamID: UInt32 = 1
     private var streamBodies: [UInt32: Data] = [:]
@@ -103,7 +105,21 @@ final class TSControlClient: @unchecked Sendable {
     func requestInteractiveLogin() {
         queue.async { [weak self] in
             guard let self else { return }
-            self.sendRegister(interactive: true)
+            self.lock.lock()
+            let hasSession = (self.noiseSession != nil)
+            let cachedURL = self.lastAuthURL
+            let isRunning = self.running
+            self.lock.unlock()
+            if !cachedURL.isEmpty {
+                self.emit(.stateChanged("NeedsLogin"))
+                self.emit(.authURL(cachedURL))
+                return
+            }
+            if hasSession {
+                self.sendRegister(interactive: true)
+            } else if isRunning {
+                self.connectControlPlane()
+            }
         }
     }
 
@@ -212,6 +228,8 @@ final class TSControlClient: @unchecked Sendable {
         self.rawRxBuffer.removeAll()
         self.h2RxBuffer.removeAll()
         self.httpUpgraded = false
+        self.earlyPayloadChecked = false
+        self.currentHost = host
         self.nextStreamID = 1
         self.mapStreamID = nil
         self.mapFrameBuffer.removeAll()
@@ -468,11 +486,12 @@ final class TSControlClient: @unchecked Sendable {
 
     private func sendH2Post(streamID: UInt32, path: String, body: Data, conn c: NWConnection, session: TSNoiseSession) {
         // HPACK 无索引字面量编码（静态表索引 + 字面量）
+        let authority = currentHost.isEmpty ? "unused" : currentHost
         var hdr = Data()
         hdr.append(0x83) // :method = POST (static table index 3)
         hdr.append(0x87) // :scheme = https (static table index 7)
         appendHPACKLiteral(&hdr, name: ":path", value: path)
-        appendHPACKLiteral(&hdr, name: ":authority", value: "unused")
+        appendHPACKLiteral(&hdr, name: ":authority", value: authority)
         appendHPACKLiteral(&hdr, name: "content-type", value: "application/json")
 
         var frames = Data()
@@ -495,6 +514,25 @@ final class TSControlClient: @unchecked Sendable {
 
     private func handleH2Bytes(_ data: Data, conn c: NWConnection, session: TSNoiseSession) {
         h2RxBuffer.append(data)
+        // 协议首帧可选携带 9 字节 EarlyNoise 头（0xFF 0xFF 0xFF 'T' 'S' + 4B 大端长度）及 JSON 载荷，需先剥离再做 HTTP/2 解帧
+        if !earlyPayloadChecked {
+            guard h2RxBuffer.count >= 9 else { return }
+            let b = h2RxBuffer.startIndex
+            if h2RxBuffer[b] == 0xFF && h2RxBuffer[b + 1] == 0xFF && h2RxBuffer[b + 2] == 0xFF
+                && h2RxBuffer[b + 3] == 0x54 && h2RxBuffer[b + 4] == 0x53 {
+                let epLen = (Int(h2RxBuffer[b + 5]) << 24)
+                    | (Int(h2RxBuffer[b + 6]) << 16)
+                    | (Int(h2RxBuffer[b + 7]) << 8)
+                    | Int(h2RxBuffer[b + 8])
+                guard epLen >= 0 && epLen <= (1 << 20) else {
+                    scheduleReconnect(reason: "EarlyNoise 长度非法: \(epLen)")
+                    return
+                }
+                guard h2RxBuffer.count >= 9 + epLen else { return }
+                h2RxBuffer.removeFirst(9 + epLen)
+            }
+            earlyPayloadChecked = true
+        }
         while h2RxBuffer.count >= 9 {
             let base = h2RxBuffer.startIndex
             let len = (Int(h2RxBuffer[base]) << 16) | (Int(h2RxBuffer[base + 1]) << 8) | Int(h2RxBuffer[base + 2])

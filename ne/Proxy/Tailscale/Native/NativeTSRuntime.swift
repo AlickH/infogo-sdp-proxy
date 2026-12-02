@@ -304,12 +304,16 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
     private func handleControlEvent(_ event: TSControlClient.Event) {
         switch event {
         case .stateChanged(let st):
+            Diag.log("ts", "控制面状态 -> \(st)")
             lock.lock(); backendState = st; lock.unlock()
         case .authURL(let url):
+            Diag.log("ts", "收到交互式授权链接: \(url)")
             lock.lock(); authURL = url; backendState = "NeedsLogin"; lock.unlock()
         case .error(let msg):
+            Diag.log("ts", "控制面错误: \(msg)")
             lock.lock(); lastError = msg; lock.unlock()
         case .netMapUpdated(let snapshot):
+            Diag.log("ts", "收到 NetMap 更新: selfIPs=\(snapshot.selfIPs.joined(separator: ",")) peers=\(snapshot.peers.count) tailnet=\(snapshot.tailnet)")
             lock.lock()
             let prevIPs = netMap.selfIPs
             let prevTailnet = netMap.tailnet

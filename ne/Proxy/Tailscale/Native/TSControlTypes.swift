@@ -5,13 +5,15 @@ enum TSControlTypes {
     /// 与官方控制面协商的能力版本号（稳定现代版本，支持 ts2021 + DERP v2 + DISCO + MagicDNS + PrimaryRoutes）。
     static let capabilityVersion: Int = 100
 
-    /// `GET /key?v=<capver>` 返回的控制面公钥。
+    /// `GET /key?v=<capver>` 返回的控制面公钥（官方 JSON 字段为小写 `publicKey` / `legacyPublicKey`）。
     struct ServerPublicKeyResponse: Decodable {
+        let publicKey: String?
+        let legacyPublicKey: String?
         let PublicKey: String?
         let LegacyPublicKey: String?
 
         var noisePublicKeyHex: String? {
-            guard let raw = PublicKey ?? LegacyPublicKey else { return nil }
+            guard let raw = publicKey ?? PublicKey ?? legacyPublicKey ?? LegacyPublicKey else { return nil }
             return TSControlTypes.stripKeyPrefix(raw)
         }
     }

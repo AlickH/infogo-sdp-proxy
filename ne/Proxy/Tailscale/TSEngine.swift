@@ -148,11 +148,10 @@ final class TSEngine: TunnelEngine {
         let customDNS = ((config["dns"] as? [String]) ?? []).filter { !$0.isEmpty }
         let newDNSServers = !customDNS.isEmpty ? customDNS : (acceptDNS ? ["100.100.100.100"] : [])
         let newDNSMatchDomain = (status["tailnet"] as? String) ?? ""
+        let rawControl = (config["controlURL"] as? String) ?? (config["control-url"] as? String) ?? ""
+        let control = rawControl.isEmpty ? TSControlClient.Config().controlURL : rawControl
         let newOutboundTargets: [String]
-        if let control = (config["controlURL"] as? String) ?? (config["control-url"] as? String),
-           !control.isEmpty,
-           let url = URL(string: control),
-           let host = url.host {
+        if let url = URL(string: control), let host = url.host {
             let port = url.port ?? (url.scheme?.lowercased() == "http" ? 80 : 443)
             let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
             newOutboundTargets = ["\(formattedHost):\(port)"]
