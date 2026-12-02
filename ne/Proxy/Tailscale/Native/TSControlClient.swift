@@ -62,6 +62,7 @@ final class TSControlClient: @unchecked Sendable {
     private var netMap = NetMapSnapshot()
     private var backendState = "Stopped"
     private var lastAuthURL = ""
+    private var registerInFlight = false
 
     init(stateStore: TSStateStore, config: Config) {
         self.stateStore = stateStore
@@ -109,6 +110,7 @@ final class TSControlClient: @unchecked Sendable {
             let hasSession = (self.noiseSession != nil)
             let cachedURL = self.lastAuthURL
             let isRunning = self.running
+            let inFlight = self.registerInFlight
             self.lock.unlock()
             if !cachedURL.isEmpty {
                 self.emit(.stateChanged("NeedsLogin"))
@@ -116,7 +118,9 @@ final class TSControlClient: @unchecked Sendable {
                 return
             }
             if hasSession {
-                self.sendRegister(interactive: true)
+                if !inFlight {
+                    self.sendRegister(interactive: true, followupURL: nil)
+                }
             } else if isRunning {
                 self.connectControlPlane()
             }
@@ -124,12 +128,43 @@ final class TSControlClient: @unchecked Sendable {
     }
 
     func logout() {
+        let oldNodePub = stateStore.nodePublicString
+        // 轮换本地 nodeKey 并清除登录状态，确保下次登录必须重新 SSO 授权（支持切换账号）
         stateStore.clearLogin()
+
         lock.lock()
+        let c = conn
+        let session = noiseSession
+        let oldMapSID = mapStreamID
+        mapStreamID = nil
+        mapFrameBuffer.removeAll()
         lastAuthURL = ""
+        registerInFlight = false
         backendState = "NeedsLogin"
         netMap = NetMapSnapshot()
         lock.unlock()
+
+        // 通知控制面注销旧 nodeKey 并关闭旧 map 流（尽力而为，不阻塞本地切换）
+        if let c, let session {
+            queue.async { [weak self] in
+                guard let self else { return }
+                if let sid = oldMapSID {
+                    let cancelCode = Data([0x00, 0x00, 0x00, 0x08]) // HTTP/2 CANCEL
+                    self.sendOverNoise(self.makeH2Frame(type: 0x03, flags: 0x00, streamID: sid, payload: cancelCode), conn: c, session: session)
+                }
+                let reqObj = TSControlTypes.RegisterRequest(
+                    NodeKey: oldNodePub,
+                    Auth: nil,
+                    Hostinfo: self.makeHostinfo(),
+                    Followup: nil,
+                    Expiry: "1970-01-01T00:02:03Z",
+                    Ephemeral: false
+                )
+                if let body = try? JSONEncoder().encode(reqObj) {
+                    self.postH2JSON(path: "/machine/register", body: body, conn: c, session: session) { _ in }
+                }
+            }
+        }
         emit(.stateChanged("NeedsLogin"))
     }
 
@@ -230,6 +265,7 @@ final class TSControlClient: @unchecked Sendable {
         self.httpUpgraded = false
         self.earlyPayloadChecked = false
         self.currentHost = host
+        self.registerInFlight = false
         self.nextStreamID = 1
         self.mapStreamID = nil
         self.mapFrameBuffer.removeAll()
@@ -342,7 +378,7 @@ final class TSControlClient: @unchecked Sendable {
         var preface = Data("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".utf8)
         preface.append(makeH2Frame(type: 0x04, flags: 0x00, streamID: 0, payload: Data()))
         sendOverNoise(preface, conn: c, session: session)
-        sendRegister(interactive: false)
+        sendRegister(interactive: false, followupURL: nil)
     }
 
     private func makeHostinfo() -> TSControlTypes.Hostinfo {
@@ -362,27 +398,45 @@ final class TSControlClient: @unchecked Sendable {
         )
     }
 
-    private func sendRegister(interactive: Bool) {
+    private func sendRegister(interactive: Bool, followupURL: String? = nil) {
         lock.lock()
+        if registerInFlight {
+            lock.unlock()
+            return
+        }
         let cfg = config
         let c = conn
         let session = noiseSession
+        guard let c, let session else {
+            lock.unlock()
+            return
+        }
+        registerInFlight = true
+        let reqNodePub = stateStore.nodePublicString
         lock.unlock()
-        guard let c, let session else { return }
 
         let auth = cfg.authKey.isEmpty ? nil : TSControlTypes.RegisterAuth(AuthKey: cfg.authKey)
         let reqObj = TSControlTypes.RegisterRequest(
-            NodeKey: stateStore.nodePublicString,
+            NodeKey: reqNodePub,
             Auth: auth,
             Hostinfo: makeHostinfo(),
-            Followup: nil,
+            Followup: followupURL,
+            Expiry: nil,
             Ephemeral: cfg.ephemeral
         )
-        guard let body = try? JSONEncoder().encode(reqObj) else { return }
-        _ = interactive
+        guard let body = try? JSONEncoder().encode(reqObj) else {
+            lock.lock(); registerInFlight = false; lock.unlock()
+            return
+        }
 
         postH2JSON(path: "/machine/register", body: body, conn: c, session: session) { [weak self] result in
             guard let self else { return }
+            self.lock.lock()
+            self.registerInFlight = false
+            let keyStillMatches = (self.stateStore.nodePublicString == reqNodePub)
+            self.lock.unlock()
+            guard keyStillMatches else { return }
+
             switch result {
             case .failure(let err):
                 self.scheduleReconnect(reason: "/machine/register 失败: \(err.localizedDescription)")
@@ -404,18 +458,34 @@ final class TSControlClient: @unchecked Sendable {
                     self.queue.async { [weak self] in self?.startMapStream() }
                 } else if let url = resp.AuthURL, !url.isEmpty {
                     self.lock.lock()
+                    let changed = (self.lastAuthURL != url)
                     self.lastAuthURL = url
                     self.backendState = "NeedsLogin"
                     self.lock.unlock()
                     self.emit(.stateChanged("NeedsLogin"))
-                    self.emit(.authURL(url))
-                    // 轮询等待用户在浏览器完成 SSO 授权
-                    self.queue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                    if changed || interactive {
+                        self.emit(.authURL(url))
+                    }
+                    // 携带 Followup 长轮询等待当前 AuthURL 完成浏览器 SSO，不再反复生成新链接
+                    self.queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                         guard let self else { return }
                         self.lock.lock()
-                        let stillWaiting = self.running && self.backendState == "NeedsLogin"
+                        let stillWaiting = self.running && self.backendState == "NeedsLogin" && self.lastAuthURL == url
                         self.lock.unlock()
-                        if stillWaiting { self.sendRegister(interactive: false) }
+                        if stillWaiting {
+                            self.sendRegister(interactive: false, followupURL: url)
+                        }
+                    }
+                } else if let prevURL = followupURL, !prevURL.isEmpty {
+                    // 长轮询超时或空响应：沿用当前 AuthURL 继续等待
+                    self.queue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                        guard let self else { return }
+                        self.lock.lock()
+                        let stillWaiting = self.running && self.backendState == "NeedsLogin" && self.lastAuthURL == prevURL
+                        self.lock.unlock()
+                        if stillWaiting {
+                            self.sendRegister(interactive: false, followupURL: prevURL)
+                        }
                     }
                 }
             }
@@ -715,6 +785,7 @@ final class TSControlClient: @unchecked Sendable {
         let old = conn; conn = nil
         noiseSession = nil
         mapStreamID = nil
+        registerInFlight = false
         lock.unlock()
         old?.cancel()
         emit(.error(reason))

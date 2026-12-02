@@ -26,8 +26,13 @@ final class TSStateStore: @unchecked Sendable {
     private var state: PersistedState
 
     let machineKey: WGCrypto.KeyPair
-    let nodeKey: WGCrypto.KeyPair
+    private var _nodeKey: WGCrypto.KeyPair
     let discoKey: WGCrypto.KeyPair
+
+    var nodeKey: WGCrypto.KeyPair {
+        lock.lock(); defer { lock.unlock() }
+        return _nodeKey
+    }
 
     init(stateDir: String) {
         self.stateDir = stateDir
@@ -48,14 +53,14 @@ final class TSStateStore: @unchecked Sendable {
            let dk = try? WGCrypto.KeyPair(privateKeyBytes: dkBytes) {
             self.state = loaded
             self.machineKey = mk
-            self.nodeKey = nk
+            self._nodeKey = nk
             self.discoKey = dk
         } else {
             let mk = WGCrypto.KeyPair.generate()
             let nk = WGCrypto.KeyPair.generate()
             let dk = WGCrypto.KeyPair.generate()
             self.machineKey = mk
-            self.nodeKey = nk
+            self._nodeKey = nk
             self.discoKey = dk
             self.state = PersistedState(
                 machinePrivateHex: WGCrypto.hex(from: mk.privateKeyData),
@@ -98,8 +103,12 @@ final class TSStateStore: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// 退出登录并轮换本地 `nodeKey`，确保下次登录必须重新完成 SSO 授权（支持换号）。
     func clearLogin() {
         lock.lock()
+        let freshNode = WGCrypto.KeyPair.generate()
+        _nodeKey = freshNode
+        state.nodePrivateHex = WGCrypto.hex(from: freshNode.privateKeyData)
         state.loggedIn = false
         state.selfIPs = []
         state.tailnet = ""

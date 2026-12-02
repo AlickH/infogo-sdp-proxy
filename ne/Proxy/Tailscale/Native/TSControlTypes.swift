@@ -46,6 +46,7 @@ enum TSControlTypes {
         var Auth: RegisterAuth?
         var Hostinfo: Hostinfo
         var Followup: String?
+        var Expiry: String?
         var Ephemeral: Bool = false
     }
 

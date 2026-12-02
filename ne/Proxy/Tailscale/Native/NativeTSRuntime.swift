@@ -269,10 +269,36 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
     func logout() {
         lock.lock()
         let ctrl = controlClient
-        let dev = wgDevice
+        let oldDev = wgDevice
+        let oldTransport = magicTransport
+        let store = stateStore
+        let derpOnlyFlag = derpOnly
+        netMap = TSControlClient.NetMapSnapshot()
+        authURL = ""
+        lastError = ""
+        backendState = "NeedsLogin"
         lock.unlock()
-        dev?.removeAllPeers()
+
+        // 先由控制面注销旧 nodeKey 并轮换本地密钥，再重建使用新 nodeKey 的传输层与 WireGuard 设备
         ctrl?.logout()
+        oldDev?.stop()
+        oldTransport?.stop()
+
+        guard let store else { return }
+        let newTransport = TSMagicTransport(nodeKey: store.nodeKey, discoKey: store.discoKey, derpOnly: derpOnlyFlag)
+        guard let newDevice = try? NativeWGDevice(privateKeyBytes: store.nodeKey.privateKeyData, transport: newTransport) else {
+            return
+        }
+        lock.lock()
+        guard !stopped else { lock.unlock(); return }
+        self.magicTransport = newTransport
+        self.wgDevice = newDevice
+        lock.unlock()
+        try? newDevice.start { [weak self] plaintext in
+            guard let self else { return }
+            guard self.inboundFilter.shouldAllowInbound(plaintext) else { return }
+            self.emitOutbound(plaintext)
+        }
     }
 
     func loginInteractive() {
