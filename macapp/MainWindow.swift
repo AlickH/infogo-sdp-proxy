@@ -5,6 +5,7 @@ import AppKit
 enum MainSection: String, CaseIterable, Identifiable {
     case overview
     case rules
+    case general
     case policy
     case requests
     case diagnostics
@@ -20,6 +21,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         switch self {
         case .overview: return "概览"
         case .rules: return "规则"
+        case .general: return "通用"
         case .policy: return "策略"
         case .requests: return "请求"
         case .diagnostics: return "诊断"
@@ -34,11 +36,12 @@ enum MainSection: String, CaseIterable, Identifiable {
         switch self {
         case .overview: return "gauge.with.dots.needle.33percent"
         case .rules: return "list.bullet.rectangle"
+        case .general: return "switch.2"
         case .policy: return "point.3.connected.trianglepath.dotted"
         case .requests: return "arrow.up.arrow.down.circle"
         case .diagnostics: return "waveform.path.ecg"
         case .logs: return "text.alignleft"
-        case .proxies: return "server.rack"
+        case .proxies: return "target"
         case .addons: return "puzzlepiece.extension"
         case .settings: return "gearshape"
         }
@@ -50,9 +53,10 @@ enum MainSection: String, CaseIterable, Identifiable {
         switch self {
         case .overview: return (0.587, 1.00, 1.00)
         case .proxies: return (0.097, 1.00, 1.00)
-        case .addons: return (0.750, 0.65, 0.92)
+        case .addons: return (0.935, 0.72, 0.95)
         case .policy: return (0.777, 0.63, 0.87)
         case .rules: return (0.375, 0.74, 0.78)
+        case .general: return (0.580, 0.55, 0.90)
         case .requests: return (0.553, 0.78, 0.90)
         case .diagnostics: return (0.009, 0.81, 1.00)
         case .logs: return (0.669, 0.60, 0.84)
@@ -66,7 +70,7 @@ enum MainSection: String, CaseIterable, Identifiable {
     /// 的固定项，与配置文件里的实际代理无关——订阅配置加载后侧边栏仍显示
     /// 这三个，而它们在该配置里根本不存在。
     static let topLevel: [MainSection] = [
-        .overview, .proxies, .policy, .rules, .addons, .requests, .diagnostics, .logs, .settings,
+        .overview, .proxies, .policy, .rules, .general, .addons, .requests, .diagnostics, .logs, .settings,
     ]
 }
 
@@ -77,6 +81,10 @@ struct MainWindowView: View {
     @State private var selection: MainSection = .overview
     /// 正在新建的代理类型（nil 表示不显示表单）
     @State private var newProxyType: String?
+    /// 是否正在新建代理组（订阅源）
+    @State private var showNewProvider = false
+    /// 代理页右上角 UDP / QUIC 选项弹窗
+    @State private var showProxyOptionsPopover = false
     @StateObject private var nav = Navigation()
     /// 换页时的淡入（NavigationStack 在 macOS 上默认没有过渡动画）。
     @State private var pageFade: Double = 1
@@ -144,7 +152,7 @@ struct MainWindowView: View {
                                 if !open { logSearch = "" }
                             }
                             .onDisappear { logSearch = ""; logSearchOpen = false }
-                    } else if selection == .proxies || selection == .rules
+                    } else if selection == .proxies || selection == .rules || selection == .general
                                 || selection == .policy || selection == .settings
                                 || selection == .addons
                                 || selection == .requests || selection == .diagnostics {
@@ -181,6 +189,16 @@ struct MainWindowView: View {
                     MITMSettingsPage(nav: nav)
                 case .capture:
                     CapturePane()
+                case .generalLocalProxy:
+                    GeneralLocalProxyPage()
+                case .generalBypass:
+                    GeneralBypassPage()
+                case .generalFakeIP:
+                    GeneralFakeIPPage()
+                case .generalTesting:
+                    GeneralTestingPage()
+                case .generalHTTPMisc:
+                    GeneralHTTPMiscPage()
                 }
             }
             .toolbarTitleDisplayMode(.inlineLarge)
@@ -199,6 +217,9 @@ struct MainWindowView: View {
                 set: { newProxyType = $0?.type }
             )) { box in
                 ProxyEditSheet(type: box.type)
+            }
+            .sheet(isPresented: $showNewProvider) {
+                ProxyGroupEditSheet(existingName: nil)
             }
             .sheet(isPresented: $showGeneralSettings) {
                 GeneralSettingsSheet(model: model)
@@ -220,6 +241,22 @@ struct MainWindowView: View {
             }
         }
         .frame(minWidth: 760, minHeight: 560)
+        .onAppear {
+            NEStateStore.shared.addObserver()
+            OverviewTrafficStore.shared.startObserving(vpnOn: model.vpnOn)
+        }
+        .onDisappear {
+            OverviewTrafficStore.shared.stopObserving()
+            NEStateStore.shared.removeObserver()
+        }
+        .onReceive(model.$vpnOn.removeDuplicates()) { on in
+            OverviewTrafficStore.shared.updateVPNState(on)
+        }
+        .onReceive(model.$vpnConnectedDate.removeDuplicates()) { connectedDate in
+            if connectedDate != nil {
+                OverviewProbeStore.shared.scheduleRefreshAfterVPNConnect()
+            }
+        }
     }
 
     private struct ProxyTypeBox: Identifiable {
@@ -281,11 +318,11 @@ struct MainWindowView: View {
                     Button {
                         NotificationCenter.default.post(name: .ruleResetHits, object: nil)
                     } label: {
-                        Label("重置规则匹配计数", systemImage: "arrow.counterclockwise")
+                        Label("重置规则命中计数", systemImage: "arrow.counterclockwise")
                     }
                     // 菜单项默认可能只渲染标题，显式要求图标 + 文字。
                     .labelStyle(.titleAndIcon)
-                    .help("把每条规则的命中次数清零；NE 重启时也会自动清零")
+                    .help("把每条规则的命中次数清零")
                 } label: {
                     // 不带圈：标题栏上的圆形底会与系统工具栏图标的样式打架。
                     Label("更多", systemImage: "ellipsis")
@@ -323,30 +360,55 @@ struct MainWindowView: View {
             ToolbarItem(placement: .primaryAction) {
                 // 订阅档案不能从界面加节点（下次拉取就覆盖），置灰并说明去路。
                 Menu {
-                    ForEach(ProxyFamily.allCases) { family in
-                        let entries = NativeProxyTypes.all
-                            .filter { ProxyFamily.of($0.type) == family }
-                            .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-                        if !entries.isEmpty {
-                            Section(family.title) {
-                                ForEach(entries, id: \.type) { e in
-                                    Button(e.title) {
-                                        // 菜单还在关闭动画里时立刻弹 sheet 会被吞掉，
-                                        // 放到下一个 runloop 再设
-                                        DispatchQueue.main.async { newProxyType = e.type }
+                    Menu {
+                        ForEach(ProxyFamily.allCases) { family in
+                            let entries = NativeProxyTypes.all
+                                .filter { $0.type != "sdp" && ProxyFamily.of($0.type) == family }
+                                .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+                            if !entries.isEmpty {
+                                Section(family.title) {
+                                    ForEach(entries, id: \.type) { e in
+                                        Button(e.title) {
+                                            // 菜单还在关闭动画里时立刻弹 sheet 会被吞掉，
+                                            // 放到下一个 runloop 再设
+                                            DispatchQueue.main.async { newProxyType = e.type }
+                                        }
                                     }
                                 }
                             }
                         }
+                    } label: {
+                        Label("代理", systemImage: "target")
+                            .labelStyle(.titleAndIcon)
                     }
+                    .labelStyle(.titleAndIcon)
+                    Button {
+                        DispatchQueue.main.async { showNewProvider = true }
+                    } label: {
+                        Label("代理组", systemImage: "arrow.down.circle")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .labelStyle(.titleAndIcon)
                 } label: {
-                    Label("添加代理", systemImage: "plus")
+                    Label("添加", systemImage: "plus")
                 }
                 .menuIndicator(.hidden)
                 .disabled(ProfileStore.shared.activeIsSubscription)
                 .help(ProfileStore.shared.activeIsSubscription
                       ? "订阅配置不能直接添加节点，请到「扩展」页添加"
-                      : "添加代理节点")
+                      : "添加代理或代理组")
+            }
+
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    showProxyOptionsPopover.toggle()
+                } label: {
+                    Label("代理选项", systemImage: "ellipsis.circle")
+                }
+                .help("UDP 回退行为与 QUIC 屏蔽模式")
+                .popover(isPresented: $showProxyOptionsPopover, arrowEdge: .bottom) {
+                    ProxyOptionsPopover()
+                }
             }
 
         case .addons:
@@ -360,7 +422,7 @@ struct MainWindowView: View {
                 .help("新建一个扩展")
             }
 
-        case .settings, .diagnostics:
+        case .settings, .diagnostics, .general:
             ToolbarItem(placement: .primaryAction) { EmptyView() }
         }
     }
@@ -375,12 +437,13 @@ struct MainWindowView: View {
                 onOpenRoute: { nav.push($0) }
             )
         case .rules: RulesPane()
+        case .general: GeneralPane(nav: nav)
         // 日志页由外层单独渲染（不套 ScrollView），这里不会被走到
         case .logs: EmptyView()
         case .requests: RequestsPane()
         case .diagnostics: DiagnosticsPane()
         case .policy: PolicyPane(model: model)
-        case .proxies: ProxiesPane(model: model)
+        case .proxies: ProxiesPane()
         case .addons: AddonsPane(model: model)
         case .settings: SettingsPane(model: model, nav: nav)
         }
@@ -638,5 +701,89 @@ private final class ToolbarPulsingSymbolNSView: NSView {
         } else {
             iconLayer.opacity = 1.0
         }
+    }
+}
+
+private struct ProxyOptionsPopover: View {
+    @ObservedObject private var store = ProfileStore.shared
+
+    private var readOnly: Bool { store.activeIsSubscription }
+
+    private var udpBehaviourBinding: Binding<String> {
+        Binding(
+            get: {
+                let raw = (store.profile.general.udpPolicyNotSupportedBehaviour ?? "REJECT").uppercased()
+                return raw == "DIRECT" ? "DIRECT" : "REJECT"
+            },
+            set: { newValue in
+                guard !readOnly else { return }
+                var profile = store.profile
+                profile.general.udpPolicyNotSupportedBehaviour = newValue
+                _ = store.replace(text: ProfileCodec.serialize(profile, matching: store.text))
+                MergedVPN.shared.applyConfigLive()
+            }
+        )
+    }
+
+    private var quicModeBinding: Binding<String> {
+        Binding(
+            get: {
+                let raw = (store.profile.general.blockQUICMode ?? "per-policy").lowercased()
+                return ["per-policy", "all-proxy", "all"].contains(raw) ? raw : "per-policy"
+            },
+            set: { newValue in
+                guard !readOnly else { return }
+                var profile = store.profile
+                profile.general.blockQUICMode = newValue
+                _ = store.replace(text: ProfileCodec.serialize(profile, matching: store.text))
+                MergedVPN.shared.applyConfigLive()
+            }
+        )
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Picker("UDP 回退行为", selection: udpBehaviourBinding) {
+                    Text("直连").tag("DIRECT")
+                    Text("阻止").tag("REJECT")
+                }
+                .pickerStyle(.menu)
+                .font(.system(size: 12))
+                .disabled(readOnly)
+            } footer: {
+                Text("并非所有代理服务器都支持 UDP 转发，当一个 UDP 会话尝试使用一个不支持 UDP 转发的代理服务器时，默认回退至阻止或直连。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section {
+                Picker("QUIC 屏蔽模式", selection: quicModeBinding) {
+                    Text("按代理设置").tag("per-policy")
+                    Text("所有代理").tag("all-proxy")
+                    Text("全部（含直连）").tag("all")
+                }
+                .pickerStyle(.menu)
+                .font(.system(size: 12))
+                .disabled(readOnly)
+            } footer: {
+                Text("全局调整是否阻止 QUIC 流量：\n· 按代理设置：由各代理的「阻止 QUIC」选项决定，此为默认值。\n· 所有代理：阻止所有经由代理的 QUIC 流量。\n· 全部（含直连）：阻止所有 QUIC 流量，包括直连。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if readOnly {
+                Section {
+                    Text("订阅配置为只读，无法直接修改。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 340)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }

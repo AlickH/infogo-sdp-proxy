@@ -12,12 +12,14 @@ final class MASQUEH2Transport: MASQUETransport, @unchecked Sendable {
     var onFailure: ((Error) -> Void)?
 
     init(host: String, port: UInt16, sni: String?, privateKeyDER: Data?,
-         certificateDER: Data?, pinnedKeyDER: Data?, skipVerify: Bool) {
+         certificateDER: Data?, pinnedKeyDER: Data?, skipVerify: Bool,
+         proxyAuthorization: String? = nil) {
         self.client = HTTP2Client(host: host, port: port, sni: sni ?? "",
                                   privateKeyDER: privateKeyDER,
                                   certificateDER: certificateDER,
                                   pinnedServerKeyDER: pinnedKeyDER,
-                                  skipVerify: skipVerify)
+                                  skipVerify: skipVerify,
+                                  proxyAuthorization: proxyAuthorization)
         self.queue = DispatchQueue(label: "masque.h2.transport")
         client.onFailure = { [weak self] error in
             guard let self else { return }

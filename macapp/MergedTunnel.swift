@@ -25,6 +25,8 @@ final class MergedTunnel: @unchecked Sendable {
     /// 通用设置里的「跳过代理」列表（相当于 Surge 的 skip-proxy）：
     /// 命中这些地址/网段的流量永远不走隧道，由物理网卡直连。
     private static let skipProxyKey = "sdp.merged.skipProxy"
+    /// 用户手动保存的跳过代理列表（切到未声明 skip-proxy 的配置时恢复）。
+    private static let userSkipProxyKey = "sdp.merged.userSkipProxy"
     /// 策略组的手动选择（组名 → 成员名）
     private static let selectionsKey = "sdp.merged.selections"
     /// 接管模式：full / proxyFirst / standard，缺省 full。
@@ -44,6 +46,10 @@ final class MergedTunnel: @unchecked Sendable {
     private static let dnsServersKey = "sdp.merged.dnsServers"
     /// 加密 DNS（DoT/DoH/DoQ URL）。
     private static let dnsEncryptedKey = "sdp.merged.dnsEncryptedServers"
+    /// 用户手动保存的 DNS 配置（切到未声明 DNS 的配置时恢复）。
+    private static let userDNSModeKey = "sdp.merged.userDNSMode"
+    private static let userDNSServersKey = "sdp.merged.userDNSServers"
+    private static let userDNSEncryptedKey = "sdp.merged.userDNSEncryptedServers"
     /// 旧版合并字段；仅用于迁移。
     private static let dnsUpstreamsKey = "sdp.merged.dnsUpstreams"
     private static let dnsDeadlineKey = "sdp.merged.dnsDeadline"
@@ -69,6 +75,7 @@ final class MergedTunnel: @unchecked Sendable {
     private var _directRoutes: [String]
     private var _rules: [[String: String]]
     private var _skipProxy: [String]
+    private var _userSkipProxy: [String]
     private var _selections: [String: String]
     private var _takeoverMode: TakeoverMode
     private var _routingMode: RoutingMode
@@ -76,6 +83,9 @@ final class MergedTunnel: @unchecked Sendable {
     private var _dnsMode: String
     private var _dnsServers: [String]
     private var _dnsEncrypted: [String]
+    private var _userDNSMode: String
+    private var _userDNSServers: [String]
+    private var _userDNSEncrypted: [String]
     private var _dnsDeadline: Double
     private var _dnsCooldown: Double
     private var _dnsFallbackPhysical: Bool
@@ -97,6 +107,7 @@ final class MergedTunnel: @unchecked Sendable {
         _directRoutes = d.stringArray(forKey: Self.directKey) ?? []
         _rules = (d.array(forKey: Self.rulesKey) as? [[String: String]]) ?? []
         _skipProxy = d.stringArray(forKey: Self.skipProxyKey) ?? []
+        _userSkipProxy = d.stringArray(forKey: Self.userSkipProxyKey) ?? _skipProxy
         _selections = (d.dictionary(forKey: Self.selectionsKey) as? [String: String]) ?? [:]
         // 先读新键；没有则迁移旧布尔（true → proxyFirst），缺省为 full（TUN 模式）。
         if let raw = d.string(forKey: Self.takeoverModeKey) {
@@ -113,6 +124,9 @@ final class MergedTunnel: @unchecked Sendable {
             ?? legacy.filter { !Self.isEncryptedDNS($0) }
         _dnsEncrypted = d.stringArray(forKey: Self.dnsEncryptedKey)
             ?? legacy.filter { Self.isEncryptedDNS($0) }
+        _userDNSMode = d.string(forKey: Self.userDNSModeKey) ?? _dnsMode
+        _userDNSServers = d.stringArray(forKey: Self.userDNSServersKey) ?? _dnsServers
+        _userDNSEncrypted = d.stringArray(forKey: Self.userDNSEncryptedKey) ?? _dnsEncrypted
         _dnsDeadline = d.object(forKey: Self.dnsDeadlineKey) as? Double ?? 2
         _dnsCooldown = d.object(forKey: Self.dnsCooldownKey) as? Double ?? 30
         _dnsFallbackPhysical = d.bool(forKey: Self.dnsFallbackPhysicalKey)
@@ -135,6 +149,7 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_directRoutes, forKey: Self.directKey)
         d.set(_rules, forKey: Self.rulesKey)
         d.set(_skipProxy, forKey: Self.skipProxyKey)
+        d.set(_userSkipProxy, forKey: Self.userSkipProxyKey)
         d.set(_selections, forKey: Self.selectionsKey)
         d.set(_takeoverMode.rawValue, forKey: Self.takeoverModeKey)
         d.set(_routingMode.rawValue, forKey: Self.routingModeKey)
@@ -142,6 +157,9 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_dnsMode, forKey: Self.dnsModeKey)
         d.set(_dnsServers, forKey: Self.dnsServersKey)
         d.set(_dnsEncrypted, forKey: Self.dnsEncryptedKey)
+        d.set(_userDNSMode, forKey: Self.userDNSModeKey)
+        d.set(_userDNSServers, forKey: Self.userDNSServersKey)
+        d.set(_userDNSEncrypted, forKey: Self.userDNSEncryptedKey)
         d.set(_dnsDeadline, forKey: Self.dnsDeadlineKey)
         d.set(_dnsCooldown, forKey: Self.dnsCooldownKey)
         d.set(_dnsFallbackPhysical, forKey: Self.dnsFallbackPhysicalKey)
@@ -311,8 +329,13 @@ final class MergedTunnel: @unchecked Sendable {
     }
 
     /// 对 SDP / WG / TS 这类本地节点，这里同时把节点补进档案。
+    /// SDP 仅在配置里已存在 `type == "sdp"` 节点时同步，不再自动注入。
     func setNodeConfig(_ id: String, config: [String: Any]) {
         lock.lock(); defer { lock.unlock() }
+        if id.lowercased() == "sdp",
+           ProfileStore.shared.profile.proxies.first(where: { $0.type.lowercased() == "sdp" }) == nil {
+            return
+        }
         _configs[id] = config
         if let proxy = Self.localProxy(name: id, config: config) {
             ProfileStore.shared.upsertLocalProxy(proxy)
@@ -384,6 +407,18 @@ final class MergedTunnel: @unchecked Sendable {
     func setSkipProxy(_ list: [String]) {
         lock.lock(); defer { lock.unlock() }
         _skipProxy = list
+        _userSkipProxy = list
+        persistLocked()
+    }
+
+    /// 按当前激活配置应用 skip-proxy：配置有声明则覆盖，未声明则恢复用户手动配置。
+    func applyProfileSkipProxy(_ list: [String]?) {
+        lock.lock(); defer { lock.unlock() }
+        if let list, !list.isEmpty {
+            _skipProxy = list
+        } else {
+            _skipProxy = _userSkipProxy
+        }
         persistLocked()
     }
 
@@ -411,6 +446,15 @@ final class MergedTunnel: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         _configs.removeValue(forKey: id)
         ProfileStore.shared.removeLocalProxy(name: id)
+        persistLocked()
+    }
+
+    /// 只清除 `ne-config.json` 中残留的运行时覆盖字段，不动 `ProfileStore` 里的节点。
+    func clearRuntimeConfig(_ id: String) {
+        let trimmed = id.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        guard _configs.removeValue(forKey: trimmed) != nil else { return }
         persistLocked()
     }
 
@@ -464,6 +508,7 @@ final class MergedTunnel: @unchecked Sendable {
         var readEtcHosts: Bool = false
         var excludeSimpleHostnames: Bool? = nil
         var udpPolicyNotSupportedBehaviour: String = ""
+        var blockQUICMode: String = "per-policy"
         var hijackDNS: [String] = []
         var logLevel: String = ""
         var hosts: [[String: String]] = []
@@ -475,6 +520,7 @@ final class MergedTunnel: @unchecked Sendable {
                 "testTimeout": testTimeout,
                 "readEtcHosts": readEtcHosts,
                 "udpPolicyNotSupportedBehaviour": udpPolicyNotSupportedBehaviour,
+                "blockQUICMode": blockQUICMode,
                 "hijackDNS": hijackDNS,
                 "logLevel": logLevel,
                 "hosts": hosts,
@@ -496,6 +542,7 @@ final class MergedTunnel: @unchecked Sendable {
                 opts.excludeSimpleHostnames = b
             }
             opts.udpPolicyNotSupportedBehaviour = dict["udpPolicyNotSupportedBehaviour"] as? String ?? ""
+            opts.blockQUICMode = dict["blockQUICMode"] as? String ?? "per-policy"
             opts.hijackDNS = dict["hijackDNS"] as? [String] ?? []
             opts.logLevel = dict["logLevel"] as? String ?? ""
             opts.hosts = dict["hosts"] as? [[String: String]] ?? []
@@ -579,6 +626,24 @@ final class MergedTunnel: @unchecked Sendable {
         _dnsMode = mode
         _dnsServers = servers
         _dnsEncrypted = encrypted
+        _userDNSMode = mode
+        _userDNSServers = servers
+        _userDNSEncrypted = encrypted
+        persistLocked()
+    }
+
+    /// 按当前激活配置应用 DNS：配置有声明则覆盖为 custom，未声明则恢复用户手动配置。
+    func applyProfileDNSConfig(servers: [String], encrypted: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        if !servers.isEmpty || !encrypted.isEmpty {
+            _dnsMode = "custom"
+            _dnsServers = servers
+            _dnsEncrypted = encrypted
+        } else {
+            _dnsMode = _userDNSMode
+            _dnsServers = _userDNSServers
+            _dnsEncrypted = _userDNSEncrypted
+        }
         persistLocked()
     }
 
@@ -679,10 +744,21 @@ final class MergedTunnel: @unchecked Sendable {
     /// 请求扩展测速（"probe"）或读取已有延迟（"latency"），返回
     /// 策略名 → 毫秒。隧道没连时回调空字典。
     static func probeLatencies(measure: Bool,
+                               policies: [String]? = nil,
                                completion: @escaping ([String: Int]) -> Void) {
         // sendProviderMessage 的回调是 @Sendable，非 Sendable 的 completion
         // 需要显式放行（回调里只解析 JSON 并切回主队列）。
         nonisolated(unsafe) let reply = completion
+        let body: String
+        if !measure {
+            body = "latency"
+        } else if let policies, !policies.isEmpty,
+                  let data = try? JSONEncoder().encode(policies),
+                  let json = String(data: data, encoding: .utf8) {
+            body = "probe-nodes:\(json)"
+        } else {
+            body = "probe"
+        }
         NETunnelProviderManager.loadAllFromPreferences { managers, _ in
             guard let mgr = managers?.first(where: {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?
@@ -692,7 +768,7 @@ final class MergedTunnel: @unchecked Sendable {
                 DispatchQueue.main.async { reply([:]) }
                 return
             }
-            try? session.sendProviderMessage(Data((measure ? "probe" : "latency").utf8)) { data in
+            try? session.sendProviderMessage(Data(body.utf8)) { data in
                 var out: [String: Int] = [:]
                 if let data,
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Int] {
@@ -839,16 +915,15 @@ final class MergedTunnel: @unchecked Sendable {
         return out
     }
 
-    /// 查询规则命中次数（规则原文 → 次数）。隧道没连时回调空字典。
-    ///
-    /// 计数存在 NE 进程里，一直累计；只有 `resetRuleHits()` 才清零，
-    /// NE 重启时随进程消失。
+    /// 查询规则命中次数（规则原文 → 次数）。隧道已连接时向 NE 查询实时值，
+    /// 未连接时从 App Group 持久化的 `rule-hits.json` 兜底读取。
     static func fetchRuleHits(completion: @escaping ([String: Int]) -> Void) {
         sendRuleHitsMessage("rule-hits", completion: completion)
     }
 
-    /// 清零规则命中次数。
+    /// 清零规则命中次数（同时清空持久化文件与 NE 内存）。
     static func resetRuleHits(completion: (() -> Void)? = nil) {
+        SharedStore.clearRuleHits()
         sendRuleHitsMessage("rule-hits-reset") { _ in
             completion?()
         }
@@ -935,7 +1010,8 @@ final class MergedTunnel: @unchecked Sendable {
                     .providerBundleIdentifier == extensionID
             }), let session = mgr.connection as? NETunnelProviderSession,
                mgr.connection.status == .connected else {
-                DispatchQueue.main.async { reply([:]) }
+                let fallback = body == "rule-hits" ? SharedStore.readRuleHits() : [:]
+                DispatchQueue.main.async { reply(fallback) }
                 return
             }
             try? session.sendProviderMessage(Data(body.utf8)) { data in

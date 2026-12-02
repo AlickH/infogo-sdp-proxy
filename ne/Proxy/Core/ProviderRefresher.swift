@@ -58,7 +58,7 @@ final class ProviderRefresher: @unchecked Sendable {
             for (name, p) in profile.proxyProviders.sorted(by: { $0.key < $1.key })
             where ProxyProviderLoader.isStale(url: p.url, interval: p.interval) {
                 _ = ProxyProviderLoader.refresh(name: name, url: p.url,
-                                                filter: p.filter, excludeFilter: p.excludeFilter)
+                                                filter: p.filter)
                 providers += 1
             }
 

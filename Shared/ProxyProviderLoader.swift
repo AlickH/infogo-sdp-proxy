@@ -52,13 +52,46 @@ struct SubscriptionUserinfo: Codable, Equatable, Sendable {
 /// 节点列表变动不频繁，没必要每次读配置都拉一遍。
 enum ProxyProviderLoader {
 
-    /// 缓存目录
-    static var cacheDirectory: URL? {
+    private static let cachedDirectory: URL? = {
         guard let base = SharedStore.dataDirectory else { return nil }
         let dir = base.appendingPathComponent("providers", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }()
+
+    /// 缓存目录
+    static var cacheDirectory: URL? { cachedDirectory }
+
+    private struct MemoryCacheEntry {
+        let modified: Date?
+        let size: Int64
+        let proxies: [Profile.Proxy]
     }
+    private final class MemoryCacheStore: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: MemoryCacheEntry] = [:]
+
+        func get(path: String, modified: Date?, size: Int64) -> [Profile.Proxy]? {
+            lock.lock(); defer { lock.unlock() }
+            guard let hit = entries[path], hit.modified == modified, hit.size == size else {
+                return nil
+            }
+            return hit.proxies
+        }
+
+        func set(path: String, modified: Date?, size: Int64, proxies: [Profile.Proxy]) {
+            lock.lock()
+            entries[path] = MemoryCacheEntry(modified: modified, size: size, proxies: proxies)
+            lock.unlock()
+        }
+
+        func remove(path: String) {
+            lock.lock()
+            entries.removeValue(forKey: path)
+            lock.unlock()
+        }
+    }
+    private static let memoryCache = MemoryCacheStore()
 
     /// 同一来源固定落到同一文件
     static func cacheFile(for source: String) -> URL? {
@@ -120,11 +153,24 @@ enum ProxyProviderLoader {
     /// 由 App 进程负责拉取并缓存（它有完整网络，且不受隧道影响），
     /// 扩展只读缓存——启动也快，不阻塞引擎构建。
     static func cached(url: String) -> [Profile.Proxy] {
-        guard let file = cacheFile(for: url),
-              let text = try? String(contentsOf: file, encoding: .utf8) else {
+        guard let file = cacheFile(for: url) else { return [] }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: file.path) else {
+            memoryCache.remove(path: file.path)
             return []
         }
-        return parse(name: url, text: text, quiet: true)
+        let modified = attrs[.modificationDate] as? Date
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+
+        if let hit = memoryCache.get(path: file.path, modified: modified, size: size) {
+            return hit
+        }
+
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else {
+            return []
+        }
+        let parsed = parse(name: url, text: text, quiet: true)
+        memoryCache.set(path: file.path, modified: modified, size: size, proxies: parsed)
+        return parsed
     }
 
     /// 缓存是否过期（App 用它决定要不要刷新）
@@ -138,14 +184,29 @@ enum ProxyProviderLoader {
         return Date().timeIntervalSince(modified) >= ttl
     }
 
+    struct RefreshResult: Sendable {
+        let proxies: [Profile.Proxy]
+        let succeeded: Bool
+        let errorMessage: String?
+    }
+
     /// **拉取并写缓存**。App 侧用这个。
     static func refresh(name: String, url: String,
-                        filter: String = "", excludeFilter: String = "") -> [Profile.Proxy] {
-        guard let text = fetch(url) else {
-            NSLog("[provider] %@", "拉取失败 \(name): \(url)")
+                        filter: String = "") -> [Profile.Proxy] {
+        refreshWithStatus(name: name, url: url, filter: filter).proxies
+    }
+
+    /// 拉取并写缓存，同时返回成功/失败与错误信息。
+    static func refreshWithStatus(name: String, url: String,
+                                  filter: String = "") -> RefreshResult {
+        let fetched = fetch(url)
+        guard let text = fetched.text else {
+            let reason = fetched.error ?? "获取失败"
+            NSLog("[provider] %@", "拉取失败 \(name): \(url) (\(reason))")
             // 失败就用旧缓存，总比没有强
-            return cached(url: url)
+            return RefreshResult(proxies: cached(url: url), succeeded: false, errorMessage: reason)
         }
+        let allNodes = parse(name: name, text: text)
         if let file = cacheFile(for: url) {
             if FileManager.default.fileExists(atPath: file.path) {
                 let prev = URL(fileURLWithPath: file.path + ".prev")
@@ -154,20 +215,34 @@ enum ProxyProviderLoader {
             }
             try? text.write(to: file, atomically: true, encoding: .utf8)
             SharedStore.writeCacheMeta(for: file, source: url, text: text)
+            let attrs = try? FileManager.default.attributesOfItem(atPath: file.path)
+            let modified = attrs?[.modificationDate] as? Date
+            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? Int64(text.utf8.count)
+            memoryCache.set(path: file.path, modified: modified, size: size, proxies: allNodes)
         }
-        return Profile.applyFilters(parse(name: name, text: text),
-                                    filter: filter, excludeFilter: excludeFilter)
+        let nodes = Profile.applyFilter(allNodes, filter: filter)
+        return RefreshResult(proxies: nodes, succeeded: true, errorMessage: nil)
     }
 
-    private static func fetch(_ url: String) -> String? {
-        guard let u = URL(string: url) else { return nil }
-        final class TextBox: @unchecked Sendable {
+    private static func fetch(_ url: String) -> (text: String?, error: String?) {
+        guard let u = URL(string: url) else { return (nil, "无效的订阅链接") }
+        final class ResultBox: @unchecked Sendable {
             private let lock = NSLock()
-            var value: String?
-            func set(_ v: String?) { lock.lock(); value = v; lock.unlock() }
-            func get() -> String? { lock.lock(); defer { lock.unlock() }; return value }
+            var text: String?
+            var error: String?
+            func set(text: String?, error: String?) {
+                lock.lock()
+                self.text = text
+                self.error = error
+                lock.unlock()
+            }
+            func get() -> (text: String?, error: String?) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (text, error)
+            }
         }
-        let box = TextBox()
+        let box = ResultBox()
         let sem = DispatchSemaphore(value: 0)
         // 机场订阅常见要求 UA 是 Clash，否则可能返回 HTML 或空
         var req = URLRequest(url: u)
@@ -178,12 +253,25 @@ enum ProxyProviderLoader {
             if let info = extractUserinfo(from: response) {
                 saveUserinfo(info, for: url)
             }
-            guard error == nil, let data else { return }
-            box.set(String(data: data, encoding: .utf8))
+            if let error {
+                box.set(text: nil, error: error.localizedDescription)
+                return
+            }
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                box.set(text: nil, error: "HTTP \(http.statusCode)")
+                return
+            }
+            guard let data, !data.isEmpty,
+                  let text = String(data: data, encoding: .utf8) else {
+                box.set(text: nil, error: "响应内容为空或编码无效")
+                return
+            }
+            box.set(text: text, error: nil)
         }
         task.resume()
         if sem.wait(timeout: .now() + 25) == .timedOut {
             task.cancel()
+            return (nil, "请求超时")
         }
         return box.get()
     }

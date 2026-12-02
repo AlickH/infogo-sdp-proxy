@@ -1,0 +1,415 @@
+import Compression
+import Foundation
+
+/// ZeroTier VL1 报文与配置字典编解码（严格对齐 `zerotier-go/packet.go` 与 `dictionary.go`）。
+enum ZTCipher: UInt8, Sendable {
+    case c25519Poly1305None = 0
+    case c25519Poly1305Salsa2012 = 1
+    case trustedPath = 2
+    case aesGMACSIV = 3
+}
+
+enum ZTVerb: UInt8, Sendable {
+    case nop = 0x00
+    case hello = 0x01
+    case error = 0x02
+    case ok = 0x03
+    case whois = 0x04
+    case rendezvous = 0x05
+    case frame = 0x06
+    case extFrame = 0x07
+    case echo = 0x08
+    case multicastLike = 0x09
+    case networkCredentials = 0x0A
+    case networkConfigRequest = 0x0B
+    case networkConfig = 0x0C
+    case multicastGather = 0x0D
+    case multicastFrame = 0x0E
+    case pushDirectPaths = 0x10
+    case ack = 0x12
+}
+
+struct ZTPacket: Sendable {
+    static let minSize = 28
+    static let maxSize = 7 * 1432
+    static let ivOffset = 0
+    static let destOffset = 8
+    static let srcOffset = 13
+    static let flagsOffset = 18
+    static let macOffset = 19
+    static let verbOffset = 27
+    static let payloadOffset = 28
+    static let flagFragmented: UInt8 = 0x40
+    static let flagExtendedArmor: UInt8 = 0x80
+    static let verbCompressed: UInt8 = 0x80
+
+    var data: Data
+
+    init(destination: ZTAddress, source: ZTAddress, verb: ZTVerb, payload: Data = Data()) {
+        var d = Data(capacity: Self.minSize + payload.count)
+        d.append(WGCrypto.randomBytes(8))
+        d.append(destination.bytes)
+        d.append(source.bytes)
+        d.append(0) // flags
+        d.append(Data(count: 8)) // MAC
+        d.append(verb.rawValue)
+        d.append(payload)
+        self.data = d
+    }
+
+    init?(wire: Data) {
+        guard wire.count >= Self.minSize, wire.count <= Self.maxSize else { return nil }
+        self.data = wire
+    }
+
+    var packetID: UInt64 {
+        let b = data.startIndex
+        return (UInt64(data[b]) << 56) | (UInt64(data[b + 1]) << 48)
+            | (UInt64(data[b + 2]) << 40) | (UInt64(data[b + 3]) << 32)
+            | (UInt64(data[b + 4]) << 24) | (UInt64(data[b + 5]) << 16)
+            | (UInt64(data[b + 6]) << 8)  | UInt64(data[b + 7])
+    }
+
+    var destination: ZTAddress {
+        let b = data.startIndex + Self.destOffset
+        return ZTAddress(bytes: Data(data[b..<(b + 5)])) ?? ZTAddress(0)
+    }
+
+    var source: ZTAddress {
+        let b = data.startIndex + Self.srcOffset
+        return ZTAddress(bytes: Data(data[b..<(b + 5)])) ?? ZTAddress(0)
+    }
+
+    var cipher: ZTCipher {
+        get { ZTCipher(rawValue: (data[data.startIndex + Self.flagsOffset] & 0x38) >> 3) ?? .c25519Poly1305None }
+        set {
+            let idx = data.startIndex + Self.flagsOffset
+            data[idx] = (data[idx] & 0xC7) | ((newValue.rawValue << 3) & 0x38)
+        }
+    }
+
+    var hops: UInt8 { data[data.startIndex + Self.flagsOffset] & 0x07 }
+    var isFragmented: Bool { (data[data.startIndex + Self.flagsOffset] & Self.flagFragmented) != 0 }
+    var isCompressed: Bool { (data[data.startIndex + Self.verbOffset] & Self.verbCompressed) != 0 }
+    var verb: ZTVerb { ZTVerb(rawValue: data[data.startIndex + Self.verbOffset] & 0x1F) ?? .nop }
+
+    var payload: Data {
+        Data(data[(data.startIndex + Self.payloadOffset)..<data.endIndex])
+    }
+
+    /// 原始 LZ4 块压缩（无帧头/无长度前缀，对齐 `Packet.Compress()`）。
+    mutating func compressIfSmaller() {
+        guard !isCompressed, data.count > Self.payloadOffset else { return }
+        let src = Array(data[(data.startIndex + Self.payloadOffset)..<data.endIndex])
+        let dstCap = src.count + 64
+        var dst = [UInt8](repeating: 0, count: dstCap)
+        let n = src.withUnsafeBufferPointer { sPtr in
+            dst.withUnsafeMutableBufferPointer { dPtr in
+                compression_encode_buffer(dPtr.baseAddress!, dstCap, sPtr.baseAddress!, src.count, nil, COMPRESSION_LZ4_RAW)
+            }
+        }
+        if n > 0, n < src.count {
+            var rebuilt = Data(data.prefix(Self.payloadOffset))
+            rebuilt.append(contentsOf: dst[0..<n])
+            rebuilt[Self.verbOffset] |= Self.verbCompressed
+            self.data = rebuilt
+        }
+    }
+
+    /// 原始 LZ4 块解压（对齐 `Packet.Uncompress()`）。
+    mutating func uncompress() throws {
+        guard isCompressed else { return }
+        let src = Array(data[(data.startIndex + Self.payloadOffset)..<data.endIndex])
+        let maxOut = Self.maxSize - Self.payloadOffset
+        var dst = [UInt8](repeating: 0, count: maxOut)
+        let n = src.withUnsafeBufferPointer { sPtr in
+            dst.withUnsafeMutableBufferPointer { dPtr in
+                compression_decode_buffer(dPtr.baseAddress!, maxOut, sPtr.baseAddress!, src.count, nil, COMPRESSION_LZ4_RAW)
+            }
+        }
+        guard n > 0 else { throw ZTError.invalidPacket }
+        var rebuilt = Data(data.prefix(Self.payloadOffset))
+        rebuilt.append(contentsOf: dst[0..<n])
+        rebuilt[Self.verbOffset] &= ~Self.verbCompressed
+        self.data = rebuilt
+    }
+
+    /// ZeroTier 传统密钥混淆（绑定不可变头部与报文总长）。
+    private func mangleKey(_ key32: Data) -> [UInt8] {
+        var out = Array(key32.prefix(32))
+        let base = data.startIndex
+        for i in 0..<18 { out[i] ^= data[base + i] }
+        out[18] ^= data[base + Self.flagsOffset] & 0xF8
+        out[19] ^= UInt8(data.count & 0xFF)
+        out[20] ^= UInt8((data.count >> 8) & 0xFF)
+        return out
+    }
+
+    /// 封装：Salsa20/12 + Poly1305（`encrypt=false` 仅做 Poly1305 认证，用于明文 HELLO）。
+    mutating func armor(sharedKey: Data, encrypt: Bool = true) throws {
+        guard sharedKey.count >= 32, data.count >= Self.minSize else { throw ZTError.invalidPacket }
+        cipher = encrypt ? .c25519Poly1305Salsa2012 : .c25519Poly1305None
+        let mangled = mangleKey(sharedKey)
+        let nonce8 = Array(data[data.startIndex..<(data.startIndex + 8)])
+        let bodyLen = data.count - Self.verbOffset
+        var stream = [UInt8](repeating: 0, count: 64 + bodyLen)
+
+        mangled.withUnsafeBufferPointer { kPtr in
+            nonce8.withUnsafeBufferPointer { nPtr in
+                stream.withUnsafeMutableBufferPointer { sPtr in
+                    native_salsa20_xor(kPtr.baseAddress!, nPtr.baseAddress!, 0, 12, sPtr.baseAddress!, sPtr.baseAddress!, sPtr.count)
+                }
+            }
+        }
+
+        if encrypt {
+            let base = data.startIndex + Self.verbOffset
+            for i in 0..<bodyLen {
+                data[base + i] ^= stream[64 + i]
+            }
+        }
+
+        var tag = [UInt8](repeating: 0, count: 16)
+        let bodyBytes = Array(data[(data.startIndex + Self.verbOffset)..<data.endIndex])
+        stream.withUnsafeBufferPointer { sPtr in
+            bodyBytes.withUnsafeBufferPointer { bPtr in
+                tag.withUnsafeMutableBufferPointer { tPtr in
+                    native_poly1305_mac(sPtr.baseAddress!, bPtr.baseAddress!, bPtr.count, tPtr.baseAddress!)
+                }
+            }
+        }
+        let macStart = data.startIndex + Self.macOffset
+        for i in 0..<8 { data[macStart + i] = tag[i] }
+    }
+
+    /// 解封并校验 Poly1305 认证标签。
+    mutating func dearmor(sharedKey: Data) throws {
+        guard sharedKey.count >= 32, data.count >= Self.minSize else { throw ZTError.invalidPacket }
+        let suite = cipher
+        guard suite == .c25519Poly1305None || suite == .c25519Poly1305Salsa2012 else {
+            throw ZTError.unsupportedCipher
+        }
+        let mangled = mangleKey(sharedKey)
+        let nonce8 = Array(data[data.startIndex..<(data.startIndex + 8)])
+        let bodyLen = data.count - Self.verbOffset
+        var stream = [UInt8](repeating: 0, count: 64 + bodyLen)
+
+        mangled.withUnsafeBufferPointer { kPtr in
+            nonce8.withUnsafeBufferPointer { nPtr in
+                stream.withUnsafeMutableBufferPointer { sPtr in
+                    native_salsa20_xor(kPtr.baseAddress!, nPtr.baseAddress!, 0, 12, sPtr.baseAddress!, sPtr.baseAddress!, sPtr.count)
+                }
+            }
+        }
+
+        var tag = [UInt8](repeating: 0, count: 16)
+        let bodyBytes = Array(data[(data.startIndex + Self.verbOffset)..<data.endIndex])
+        stream.withUnsafeBufferPointer { sPtr in
+            bodyBytes.withUnsafeBufferPointer { bPtr in
+                tag.withUnsafeMutableBufferPointer { tPtr in
+                    native_poly1305_mac(sPtr.baseAddress!, bPtr.baseAddress!, bPtr.count, tPtr.baseAddress!)
+                }
+            }
+        }
+
+        let macStart = data.startIndex + Self.macOffset
+        var diff: UInt8 = 0
+        for i in 0..<8 { diff |= data[macStart + i] ^ tag[i] }
+        guard diff == 0 else { throw ZTError.invalidPacket }
+
+        if suite == .c25519Poly1305Salsa2012 {
+            let base = data.startIndex + Self.verbOffset
+            for i in 0..<bodyLen {
+                data[base + i] ^= stream[64 + i]
+            }
+        }
+    }
+}
+
+// MARK: - ZeroTier 配置字典与 NetworkConfig 解析
+
+struct ZTDictionary: Sendable {
+    var entries: [String: Data] = [:]
+
+    static func parse(_ raw: Data) throws -> ZTDictionary {
+        let slice: Data
+        if let nul = raw.firstIndex(of: 0) {
+            slice = Data(raw[raw.startIndex..<nul])
+        } else {
+            slice = raw
+        }
+        var dict = ZTDictionary()
+        var lineStart = slice.startIndex
+        func processLine(_ line: Data) throws {
+            guard !line.isEmpty else { return }
+            guard let eq = line.firstIndex(of: UInt8(ascii: "=")), eq > line.startIndex else {
+                throw ZTError.invalidDictionary
+            }
+            let key = String(decoding: line[line.startIndex..<eq], as: UTF8.self)
+            guard dict.entries[key] == nil else { return }
+            let valSlice = line[line.index(after: eq)..<line.endIndex]
+            dict.entries[key] = try unescape(valSlice)
+        }
+        for idx in slice.indices {
+            if slice[idx] == 0x0A || slice[idx] == 0x0D {
+                try processLine(Data(slice[lineStart..<idx]))
+                lineStart = slice.index(after: idx)
+            }
+        }
+        if lineStart < slice.endIndex {
+            try processLine(Data(slice[lineStart..<slice.endIndex]))
+        }
+        return dict
+    }
+
+    private static func unescape(_ slice: Data.SubSequence) throws -> Data {
+        var out = Data(capacity: slice.count)
+        var i = slice.startIndex
+        while i < slice.endIndex {
+            let b = slice[i]
+            if b != UInt8(ascii: "\\") {
+                out.append(b)
+                i = slice.index(after: i)
+                continue
+            }
+            i = slice.index(after: i)
+            guard i < slice.endIndex else { throw ZTError.invalidDictionary }
+            switch slice[i] {
+            case UInt8(ascii: "0"): out.append(0)
+            case UInt8(ascii: "r"): out.append(0x0D)
+            case UInt8(ascii: "n"): out.append(0x0A)
+            case UInt8(ascii: "e"): out.append(UInt8(ascii: "="))
+            case UInt8(ascii: "\\"): out.append(UInt8(ascii: "\\"))
+            default: out.append(slice[i])
+            }
+            i = slice.index(after: i)
+        }
+        return out
+    }
+
+    static func encode(_ pairs: [(String, Data)]) -> Data {
+        var out = Data()
+        for (idx, (k, v)) in pairs.enumerated() {
+            if idx > 0 { out.append(0x0A) }
+            out.append(contentsOf: k.utf8)
+            out.append(UInt8(ascii: "="))
+            for b in v {
+                switch b {
+                case 0: out.append(contentsOf: [UInt8(ascii: "\\"), UInt8(ascii: "0")])
+                case 0x0D: out.append(contentsOf: [UInt8(ascii: "\\"), UInt8(ascii: "r")])
+                case 0x0A: out.append(contentsOf: [UInt8(ascii: "\\"), UInt8(ascii: "n")])
+                case UInt8(ascii: "\\"): out.append(contentsOf: [UInt8(ascii: "\\"), UInt8(ascii: "\\")])
+                case UInt8(ascii: "="): out.append(contentsOf: [UInt8(ascii: "\\"), UInt8(ascii: "e")])
+                default: out.append(b)
+                }
+            }
+        }
+        return out
+    }
+
+    func uintHex(_ key: String, fallback: UInt64 = 0) -> UInt64 {
+        guard let d = entries[key], !d.isEmpty,
+              let s = String(data: d, encoding: .utf8),
+              let v = UInt64(s, radix: 16) else { return fallback }
+        return v
+    }
+
+    func string(_ key: String) -> String {
+        guard let d = entries[key] else { return "" }
+        if let nul = d.firstIndex(of: 0) {
+            return String(decoding: d[d.startIndex..<nul], as: UTF8.self)
+        }
+        return String(decoding: d, as: UTF8.self)
+    }
+}
+
+struct ZTNetworkConfig: Sendable {
+    let networkID: UInt64
+    let revision: UInt64
+    let timestamp: UInt64
+    let issuedTo: ZTAddress
+    let name: String
+    let mtu: Int
+    let assigned: [String]  // e.g. ["10.147.20.5/24"]
+    let routes: [String]    // e.g. ["10.147.20.0/24", "192.168.1.0/24 via 10.147.20.1"]
+    let dnsDomain: String
+    let dnsServers: [String]
+    let comRaw: Data?
+
+    static func parse(_ raw: Data) throws -> ZTNetworkConfig {
+        let dict = try ZTDictionary.parse(raw)
+        let nwid = dict.uintHex("nwid")
+        let issuedTo = ZTAddress(dict.uintHex("id"))
+        guard nwid != 0, !issuedTo.isZero else { throw ZTError.invalidDictionary }
+        let mtuRaw = Int(dict.uintHex("mtu", fallback: 2800))
+        let mtu = max(1280, min(mtuRaw, 10000))
+
+        var assigned: [String] = []
+        if let ipData = dict.entries["I"] {
+            var pos = 0
+            while pos < ipData.count {
+                let (ep, n) = try ZTWorld.parseInetAddress(ipData, offset: pos)
+                pos += n
+                if case let .udp(host, bits) = ep {
+                    assigned.append("\(host)/\(bits)")
+                }
+            }
+        }
+
+        var routes: [String] = []
+        if let rtData = dict.entries["RT"] {
+            var pos = 0
+            while pos < rtData.count {
+                let (target, n1) = try ZTWorld.parseInetAddress(rtData, offset: pos); pos += n1
+                let (via, n2) = try ZTWorld.parseInetAddress(rtData, offset: pos); pos += n2
+                guard pos + 4 <= rtData.count else { break }
+                pos += 4 // flags + metric
+                let targetStr: String
+                if case let .udp(host, bits) = target {
+                    targetStr = "\(host)/\(bits)"
+                } else if case let .udp(viaHost, _) = via {
+                    targetStr = viaHost.contains(":") ? "::/0" : "0.0.0.0/0"
+                } else {
+                    continue
+                }
+                if case let .udp(viaHost, _) = via {
+                    routes.append("\(targetStr) via \(viaHost)")
+                } else {
+                    routes.append(targetStr)
+                }
+            }
+        }
+
+        var dnsDomain = ""
+        var dnsServers: [String] = []
+        if let dnsData = dict.entries["DNS"], dnsData.count >= 128 {
+            let domSlice = dnsData.prefix(128)
+            if let nul = domSlice.firstIndex(of: 0) {
+                dnsDomain = String(decoding: domSlice[domSlice.startIndex..<nul], as: UTF8.self)
+            } else {
+                dnsDomain = String(decoding: domSlice, as: UTF8.self)
+            }
+            var pos = 128
+            for _ in 0..<4 {
+                guard pos < dnsData.count else { break }
+                let (ep, n) = try ZTWorld.parseInetAddress(dnsData, offset: pos)
+                pos += n
+                if case let .udp(host, _) = ep { dnsServers.append(host) }
+            }
+        }
+
+        return ZTNetworkConfig(
+            networkID: nwid,
+            revision: dict.uintHex("r"),
+            timestamp: dict.uintHex("ts"),
+            issuedTo: issuedTo,
+            name: dict.string("n"),
+            mtu: mtu,
+            assigned: assigned,
+            routes: routes,
+            dnsDomain: dnsDomain,
+            dnsServers: dnsServers,
+            comRaw: dict.entries["C"]
+        )
+    }
+}

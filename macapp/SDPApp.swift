@@ -31,6 +31,9 @@ struct SDPApp: App {
         // 首个窗口；Window 需要显式 openWindow，而启动阶段拿不到那个环境值。
         Window("Flame", id: "main") {
             MainWindowView(model: model)
+                .onAppear {
+                    SDPAppDelegate.showInDock()
+                }
         }
         .windowToolbarStyle(.unified)
         .commands {
@@ -43,13 +46,19 @@ struct SDPApp: App {
         // menubar：系统原生下拉菜单（与 Surge 一致）。
         // 详细设置都在主窗口里，这里只保留最常用的开关。
         MenuBarExtra {
-            MenuBarMenu(model: model, openMainWindow: { openWindow(id: "main") })
+            MenuBarMenu(model: model, openMainWindow: {
+                SDPAppDelegate.showInDock()
+                openWindow(id: "main")
+            })
         } label: {
             MenuBarIcon(connected: model.state == "connected")
                 .onAppear {
                     // menubar 的 label 一定会在启动时渲染，是注入 opener 的
                     // 最早时机。Window 场景不会自动创建，必须靠它显式打开。
-                    SDPAppDelegate.openWindowAction = { openWindow(id: "main") }
+                    SDPAppDelegate.openWindowAction = {
+                        SDPAppDelegate.showInDock()
+                        openWindow(id: "main")
+                    }
                 }
         }
         .menuBarExtraStyle(.menu)
@@ -205,6 +214,8 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         ProfileStore.shared.refreshProviders()
         // 日志页聚合 App 侧的 SDP / Tailscale 日志 + 扩展落盘日志。
         LogStore.shared.attach(engine: engine, ts: ts)
+        // 启动即载入 NE 管理器并绑定状态回调，隧道已连上时自动拉取 Tailscale IP 与节点列表。
+        ts.refresh()
     }
 
     private var syncScheduled = false
@@ -253,10 +264,11 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         let snapshotRules = engine.store.snapshot()
         let configKey = "\(snapshotRules.count)|\(snapshotRules.first?.pattern ?? "")"
         let neDisabledByEnv = ProcessInfo.processInfo.environment["SDP_NE_OFF"] == "1"
-        if engine.state == "connected", !neDisabledByEnv, snapshotRules.count > 10, configKey != lastNEConfigKey {
-            // 策略表加载完成后才刷新扩展配置，避免用内置规则（错误 resid）启动。
+        if engine.state == "connected", !neDisabledByEnv, snapshotRules.count > 10, configKey != lastNEConfigKey,
+           let sdpName = MergedTunnel.shared.proxyNames(ofType: "sdp").first {
+            // 只有当前配置里显式声明了 `type == sdp` 节点时才下发策略表与运行时配置。
             lastNEConfigKey = configKey
-            MergedTunnel.shared.setNodeConfig("sdp", config: buildNEConfig())
+            MergedTunnel.shared.setNodeConfig(sdpName, config: buildNEConfig())
             // 策略表变化属于「运行时状态」，走 provider message 热更新，
             // **绝不写 NE 配置**——saveToPreferences 会让 NetworkExtension
             // 重建会话，表现就是 UI 一启动 VPN 就断开重连一次。
@@ -563,13 +575,44 @@ final class SDPAppDelegate: NSObject, NSApplicationDelegate {
     /// 只在主队列读写（注入在 onAppear，调用在启动回调），与文件里其它
     /// UI 全局状态一致，故显式放行 Swift 6 的静态可变状态检查。
     nonisolated(unsafe) static var openWindowAction: (() -> Void)?
+    private var windowCloseObserver: NSObjectProtocol?
+
+    @MainActor
+    static func showInDock() {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @MainActor
+    static func updateDockVisibilityAfterWindowClose() {
+        DispatchQueue.main.async {
+            let hasVisibleMainWindow = NSApp.windows.contains {
+                $0.isVisible && $0.canBecomeMain && $0.level == .normal
+            }
+            if !hasVisibleMainWindow && NSApp.activationPolicy() != .accessory {
+                NSApp.setActivationPolicy(.accessory)
+            }
+        }
+    }
 
     /// 支持 `--ts-login` 启动参数：启动后直接走一遍「一键登录 Tailscale」，
     /// 方便脚本化安装/排障（等价于在 Tailscale 节点编辑页点一次「登录」）。
     func applicationDidFinishLaunching(_ notification: Notification) {
         // 主窗口形态：启动时把 App 带到前台，窗口才会显示出来。
         // 纯菜单栏应用不需要这一步，改成 Window 场景后必须显式激活。
-        NSApp.setActivationPolicy(.accessory)
+        NSApp.setActivationPolicy(.regular)
+        PolicySwitchNotifier.shared.start()
+        windowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                Self.updateDockVisibilityAfterWindowClose()
+            }
+        }
         let args = CommandLine.arguments
         // 脚本化测试：等价于在面板里把 VPN 总开关打开（首次会创建配置）。
         if args.contains("--vpn-remove") {
@@ -601,7 +644,23 @@ final class SDPAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        Self.showInDock()
+        if !flag {
+            Self.openWindowAction?()
+        }
+        return true
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        if let observer = windowCloseObserver {
+            NotificationCenter.default.removeObserver(observer)
+            windowCloseObserver = nil
+        }
         AppModel.shared?.shutdownSynchronously()
     }
 }

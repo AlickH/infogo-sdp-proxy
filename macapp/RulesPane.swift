@@ -229,6 +229,19 @@ struct RulesPane: View {
             Table(of: RuleRow.self,
                   selection: $ruleSelection,
                   columnCustomization: $ruleColumns) {
+                TableColumn("启用") { row in
+                    Toggle("", isOn: Binding(
+                        get: { row.isEnabled },
+                        set: { setRuleEnabled($0, at: row.id) }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .labelsHidden()
+                    .disabled(!row.isLocal || row.isMatch)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                }
+                .width(min: 42, ideal: 48, max: 56).customizationID(RulesColumn.enabled.rawValue)
+
                 TableColumn("规则") { row in
                     HStack(spacing: 6) {
                         IconTile(symbol: row.category.symbol,
@@ -239,6 +252,8 @@ struct RulesPane: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
+                    .saturation(row.isEnabled ? 1 : 0)
+                    .opacity(row.isEnabled ? 1 : 0.45)
                 }
                 .width(min: 150, ideal: 230).customizationID(RulesColumn.value.rawValue)
 
@@ -246,6 +261,7 @@ struct RulesPane: View {
                     Text(row.type)
                         .font(.system(size: 11, design: .monospaced))
                         .lineLimit(1)
+                        .opacity(row.isEnabled ? 1 : 0.45)
                 }
                 .width(min: 90, ideal: 112).customizationID(RulesColumn.type.rawValue)
 
@@ -254,6 +270,7 @@ struct RulesPane: View {
                         .font(.system(size: 11))
                         .lineLimit(1)
                         .truncationMode(.tail)
+                        .opacity(row.isEnabled ? 1 : 0.45)
                 }
                 .width(min: 80, ideal: 118).customizationID(RulesColumn.policy.rawValue)
 
@@ -261,17 +278,20 @@ struct RulesPane: View {
                     Text(row.isLocal ? "本地" : "订阅")
                         .font(.system(size: 11))
                         .lineLimit(1)
+                        .opacity(row.isEnabled ? 1 : 0.45)
                 }
                 .width(min: 46, ideal: 56).customizationID(RulesColumn.source.rawValue)
 
                 TableColumn("条数") { row in
                     numberCell(row.setCount.map(String.init) ?? "",
-                               tint: row.setCount == 0 ? .red : .primary)
+                               tint: !row.isEnabled ? .secondary : (row.setCount == 0 ? .red : .primary))
+                        .opacity(row.isEnabled ? 1 : 0.45)
                 }
                 .width(min: 46, ideal: 56).customizationID(RulesColumn.setCount.rawValue)
 
                 TableColumn("命中次数") { row in
-                    RuleHitBadge(line: row.line)
+                    RuleHitBadge(line: row.activeLine)
+                        .opacity(row.isEnabled ? 1 : 0.45)
                 }
                 .width(min: 56, ideal: 68).customizationID(RulesColumn.hits.rawValue)
             } rows: {
@@ -312,14 +332,18 @@ struct RulesPane: View {
     }
 
     private func makeRuleRow(index: Int, line: String, isLocal: Bool) -> RuleRow {
-        let parsed = ProfileRule.parse(line)
+        let isEnabled = !ProfileRule.isDisabledLine(line)
+        let activeLine = ProfileRule.activeRuleLine(line)
+        let parsed = ProfileRule.parse(activeLine)
         return RuleRow(
             id: index,
             line: line,
-            value: parsed.map { displayValue(for: $0) } ?? line,
+            activeLine: activeLine,
+            value: parsed.map { displayValue(for: $0) } ?? activeLine,
             type: parsed?.kind.rawValue ?? "?",
             policy: parsed?.policy ?? "-",
             category: RuleTypeCategory(parsed?.kind.rawValue ?? "?"),
+            isEnabled: isEnabled,
             isLocal: isLocal,
             isMatch: parsed?.kind == .match,
             setCount: parsed.flatMap { providerCount(for: $0) }
@@ -384,6 +408,7 @@ struct RulesPane: View {
             if row.isLocal {
                 Button("编辑") { editing = RuleDraft(from: row.line, index: row.id) }
                 if !row.isMatch {
+                    Button(row.isEnabled ? "禁用" : "启用") { setRuleEnabled(!row.isEnabled, at: row.id) }
                     Button("删除", role: .destructive) { remove(at: row.id) }
                 }
             } else {
@@ -567,6 +592,18 @@ struct RulesPane: View {
         store.setRules(list)
         MergedVPN.shared.applyConfigLive()
     }
+
+    private func setRuleEnabled(_ enabled: Bool, at index: Int) {
+        guard rules.indices.contains(index),
+              isEditableRule(rules[index]) else { return }
+        var list = store.profile.rules
+        guard list.indices.contains(index) else { return }
+        let updated = ProfileRule.setDisabled(!enabled, on: list[index])
+        guard updated != list[index] else { return }
+        list[index] = updated
+        store.setRules(list)
+        MergedVPN.shared.applyConfigLive()
+    }
 }
 
 // MARK: - 行模型
@@ -636,11 +673,13 @@ enum RuleTypeCategory {
 struct RuleRow: Identifiable {
     let id: Int
     let line: String
+    let activeLine: String
     /// 展示用的规则值：MATCH 换成说明，规则集 URL 只留文件名
     let value: String
     let type: String
     let policy: String
     let category: RuleTypeCategory
+    let isEnabled: Bool
     let isLocal: Bool
     let isMatch: Bool
     /// RULE-SET / DOMAIN-SET 展开出的条数；其它规则为 nil
@@ -685,7 +724,7 @@ struct RuleDragItem: Transferable {
 /// 列的稳定标识：`TableColumnCustomization` 靠它把用户调整过的顺序/可见性
 /// 对应回具体列，改了名字等于丢配置。
 enum RulesColumn: String, CaseIterable {
-    case value, type, policy, source, setCount, hits
+    case enabled, value, type, policy, source, setCount, hits
 }
 
 enum RuleProvidersColumn: String, CaseIterable {
@@ -780,12 +819,14 @@ struct RuleDraft: Identifiable {
     var type = "IP-CIDR"
     var value = ""
     var policy = "DIRECT"
+    var isDisabled = false
 
     init() {}
 
     init(from line: String, index: Int) {
         self.index = index
-        guard let r = ProfileRule.parse(line) else { return }
+        self.isDisabled = ProfileRule.isDisabledLine(line)
+        guard let r = ProfileRule.parse(ProfileRule.activeRuleLine(line)) else { return }
         self.type = r.kind.rawValue
         self.value = r.value
         self.policy = r.policy
@@ -793,10 +834,10 @@ struct RuleDraft: Identifiable {
 
     /// 序列化成 Clash 规则行
     func asRuleLine() -> String {
-        if type.uppercased() == "MATCH" {
-            return "MATCH,\(policy)"
-        }
-        return "\(type),\(value),\(policy)"
+        let base = type.uppercased() == "MATCH"
+            ? "MATCH,\(policy)"
+            : "\(type),\(value),\(policy)"
+        return ProfileRule.setDisabled(isDisabled, on: base)
     }
 }
 

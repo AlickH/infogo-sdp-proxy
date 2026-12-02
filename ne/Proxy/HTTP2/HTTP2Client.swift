@@ -320,6 +320,7 @@ final class HTTP2Client: @unchecked Sendable {
     private let bridge: H2TLSBridge
     private let host: String
     private let port: UInt16
+    private let proxyAuthorization: String?
 
     private var started = false
     private var ready = false
@@ -379,9 +380,11 @@ final class HTTP2Client: @unchecked Sendable {
          certificateDER: Data?, pinnedServerKeyDER: Data?,
          skipVerify: Bool,
          allowMissingALPN: Bool = false,
+         proxyAuthorization: String? = nil,
          bridgeFactory: ((DispatchQueue) -> H2TLSBridge)? = nil) {
         self.host = host
         self.port = port
+        self.proxyAuthorization = proxyAuthorization
         if let bridgeFactory {
             self.bridge = bridgeFactory(queue)
         } else {
@@ -591,11 +594,17 @@ final class HTTP2Client: @unchecked Sendable {
         case .tcp:
             break
         }
+        if let proxyAuthorization, !proxyAuthorization.isEmpty {
+            headers.append(("proxy-authorization", proxyAuthorization))
+        }
         let request = HTTP2Request(client: self, streamID: streamID,
                                    queue: queue,
                                    initialWindow: remoteInitialWindow)
         requests[streamID] = request
-        masqueLog("h2 请求流=\(streamID) headers=\(headers)")
+        let loggedHeaders = headers.map {
+            $0.0 == "proxy-authorization" ? ($0.0, "<redacted>") : $0
+        }
+        masqueLog("h2 请求流=\(streamID) headers=\(loggedHeaders)")
         sendHeaders(streamID: streamID, headers: headers, endStream: false)
         open.completion(.success(request))
     }

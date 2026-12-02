@@ -103,7 +103,7 @@ struct TSOptions: Equatable {
 
     static func parse(config: [String: Any]) -> TSOptions {
         var options = TSOptions()
-        if let raw = stringValue(config, "exit-node", "exitNode"), !raw.isEmpty {
+        if let raw = stringValue(config, "exit-node", "exitNode") {
             options.exitNode = raw
         }
         options.exitNodeAllowLANAccess = boolValue(
@@ -117,10 +117,23 @@ struct TSOptions: Equatable {
         return options
     }
 
+    /// 补齐未显式传入的开关与出口节点，确保热更新或重连时能撤销之前写入
+    /// `tailscaled.state` 的旧选项（如把开关从开切到关、把出口节点切回不使用）。
+    func reconciledForLiveUpdate() -> TSOptions {
+        TSOptions(
+            exitNode: exitNode ?? "",
+            exitNodeAllowLANAccess: exitNodeAllowLANAccess ?? false,
+            acceptRoutes: acceptRoutes ?? false,
+            acceptDNS: acceptDNS ?? true,
+            hostname: hostname,
+            advertiseExitNode: advertiseExitNode ?? false
+        )
+    }
+
     /// Go 桥 DeviceConfigurePrefs 的入参 JSON。
     func bridgeJSON() -> String? {
         var object: [String: Any] = [:]
-        if let exitNode, !exitNode.isEmpty { object["exitNode"] = exitNode }
+        if let exitNode { object["exitNode"] = exitNode }
         if let exitNodeAllowLANAccess {
             object["exitNodeAllowLANAccess"] = exitNodeAllowLANAccess
         }
@@ -138,7 +151,7 @@ struct TSOptions: Equatable {
 
     /// 无需 netmap 的合法性检查（exit node 是否存在要等上线后由 Go 桥判断）。
     func validate() -> Error? {
-        guard let exitNode else { return nil }
+        guard let exitNode, !exitNode.isEmpty else { return nil }
         if exitNode.hasPrefix("auto:") {
             return exitNode.count > "auto:".count
                 ? nil : TSOptionsError.invalidExitNode(exitNode)

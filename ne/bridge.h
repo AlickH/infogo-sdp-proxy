@@ -24,4 +24,6 @@
 #import "Proxy/HTTP2/HTTP2TLS.h"
 // MITM 的 BoringSSL TLS 服务端（per-SNI 现场签证书，非阻塞）
 #import "MITM/MITMTLSServer.h"
+// 原生 WG / TS / ZT 共享 C 密码学原语（HChaCha20 / ChaCha20 / Salsa20 / Poly1305 / XSalsa20-Poly1305）
+#include "Proxy/Core/NativeCryptoC.h"
 #endif

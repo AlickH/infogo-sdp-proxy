@@ -721,7 +721,7 @@ final class StreamProxyEngine: TunnelEngine {
         probeNodes([policy], completion: completion)
     }
 
-    /// 回调驱动并发探测（最多 16 个 in-flight，零信号量线程阻塞），按节点名去重。
+    /// 回调驱动并发探测（最多 8 个 in-flight，零信号量线程阻塞），按节点名去重。
     func probeNodes(_ policies: [String], completion: (() -> Void)? = nil) {
         var seen = Set<String>()
         var unique: [String] = []
@@ -733,8 +733,8 @@ final class StreamProxyEngine: TunnelEngine {
             return
         }
 
-        let (defaultTarget, defaultTimeout, targetsSnap, timeoutsSnap) = handleLock.withLock {
-            (defaultProbeTarget, defaultProbeTimeout, probeTargets, probeTimeouts)
+        let (defaultTarget, defaultTimeout, targetsSnap, timeoutsSnap, expectedSnap) = handleLock.withLock {
+            (defaultProbeTarget, defaultProbeTimeout, probeTargets, probeTimeouts, probeExpectedStatus)
         }
 
         final class ProbeBatch: @unchecked Sendable {
@@ -744,22 +744,25 @@ final class StreamProxyEngine: TunnelEngine {
             let defaultTimeout: TimeInterval
             let targetsSnap: [String: (host: String, port: Int)]
             let timeoutsSnap: [String: TimeInterval]
+            let expectedSnap: [String: String]
             let completion: (() -> Void)?
             var nextIndex = 0
             var inFlight = 0
-            let maxInFlight = 16
+            let maxInFlight = 8
 
             init(policies: [String],
                  defaultTarget: (host: String, port: Int),
                  defaultTimeout: TimeInterval,
                  targetsSnap: [String: (host: String, port: Int)],
                  timeoutsSnap: [String: TimeInterval],
+                 expectedSnap: [String: String],
                  completion: (() -> Void)?) {
                 self.policies = policies
                 self.defaultTarget = defaultTarget
                 self.defaultTimeout = defaultTimeout
                 self.targetsSnap = targetsSnap
                 self.timeoutsSnap = timeoutsSnap
+                self.expectedSnap = expectedSnap
                 self.completion = completion
             }
 
@@ -781,9 +784,11 @@ final class StreamProxyEngine: TunnelEngine {
             private func launch(_ policy: String) {
                 let t = targetsSnap[policy] ?? defaultTarget
                 let to = timeoutsSnap[policy] ?? defaultTimeout
+                let expected = expectedSnap[policy] ?? ""
                 let started = DialerRegistry.shared.probe(
                     policy: policy, host: t.host, port: UInt16(t.port),
-                    timeout: to
+                    timeout: to,
+                    expectedStatus: expected
                 ) { ms in
                     LatencyStore.shared.report(engine: policy,
                                                rtt: ms.map { $0 / 1000.0 })
@@ -821,6 +826,7 @@ final class StreamProxyEngine: TunnelEngine {
             defaultTimeout: defaultTimeout,
             targetsSnap: targetsSnap,
             timeoutsSnap: timeoutsSnap,
+            expectedSnap: expectedSnap,
             completion: completion
         )
         batch.start()
@@ -851,6 +857,8 @@ final class StreamProxyEngine: TunnelEngine {
     var probeTargets: [String: (host: String, port: Int)] = [:]
     /// 每个上游自己的探测超时（来自所属组显式 `timeout`）
     var probeTimeouts: [String: TimeInterval] = [:]
+    /// 每个上游自己的期望 HTTP 状态码（来自所属组 `expected-status`）
+    var probeExpectedStatus: [String: String] = [:]
 
     func setDefaultProbeConfig(url: String?, timeout: Int?) {
         handleLock.lock(); defer { handleLock.unlock() }
@@ -878,10 +886,18 @@ final class StreamProxyEngine: TunnelEngine {
         probeTimeouts[policy] = timeout
     }
 
+    func setProbeExpectedStatus(_ status: String, for policy: String) {
+        let trimmed = status.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        handleLock.lock(); defer { handleLock.unlock() }
+        probeExpectedStatus[policy] = trimmed
+    }
+
     func clearProbeOverrides() {
         handleLock.lock(); defer { handleLock.unlock() }
         probeTargets.removeAll()
         probeTimeouts.removeAll()
+        probeExpectedStatus.removeAll()
     }
 
     /// 节点不支持 UDP 转发时的兜底行为（REJECT / DIRECT）。
@@ -896,6 +912,49 @@ final class StreamProxyEngine: TunnelEngine {
         lock.lock()
         _udpNotSupportedBehaviour = behaviour
         lock.unlock()
+    }
+
+    private var _quicBlockMode: QUICBlockMode = .perPolicy
+    private var _quicBlockPolicies: Set<String> = []
+    private var _udpDisabledPolicies: Set<String> = []
+
+    var quicBlockMode: QUICBlockMode {
+        lock.lock(); defer { lock.unlock() }
+        return _quicBlockMode
+    }
+
+    func setQUICBlock(mode: QUICBlockMode, policies: Set<String>) {
+        lock.lock()
+        _quicBlockMode = mode
+        _quicBlockPolicies = policies
+        lock.unlock()
+    }
+
+    func setUDPDisabledPolicies(_ policies: Set<String>) {
+        lock.lock()
+        _udpDisabledPolicies = policies
+        lock.unlock()
+    }
+
+    func isUDPDisabled(policy: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _udpDisabledPolicies.contains(policy)
+    }
+
+    func shouldBlockQUIC(port: UInt16, policy: String) -> Bool {
+        guard port == 443 else { return false }
+        lock.lock()
+        let mode = _quicBlockMode
+        let policies = _quicBlockPolicies
+        lock.unlock()
+        switch mode {
+        case .all:
+            return true
+        case .allProxy:
+            return policy != Self.directPolicy
+        case .perPolicy:
+            return policy != Self.directPolicy && policies.contains(policy)
+        }
     }
 
     /// 首次投递时才建立用户态 TCP 栈（hev 或 lwip-direct），并强制进程级互斥。

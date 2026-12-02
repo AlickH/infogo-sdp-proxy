@@ -12,16 +12,11 @@ struct SettingsPane: View {
     @ObservedObject private var vpn = MergedVPN.shared
     @ObservedObject private var tour = SnapshotTour.shared
     @ObservedObject private var icloudSync = ICloudProfileSync.shared
+    @ObservedObject private var policyNotifier = PolicySwitchNotifier.shared
     /// 供 MITM 入口行展示摘要（返回设置页时刷新）。
     @State private var caStatus: MITMCA.Status = .notGenerated
     @State private var mitmEnabled = MITMSettings.isEnabled
     @State private var mitmHostCount = MITMSettings.hostnames.count
-    @State private var localHTTPPort = String(MergedTunnel.shared.localProxyConfig.httpPort)
-    @State private var localSOCKSPort = String(MergedTunnel.shared.localProxyConfig.socksPort)
-    @State private var localAllowLAN = MergedTunnel.shared.localProxyConfig.allowLAN
-    @State private var localUser = MergedTunnel.shared.localProxyConfig.username
-    @State private var localPass = MergedTunnel.shared.localProxyConfig.password
-    @State private var localProxyError: String?
     /// 最近请求保留条数：存在 UserDefaults，写进共享配置后由 NE 热应用。
     @State private var requestLimit = RequestsLimit.value
 
@@ -123,43 +118,6 @@ struct SettingsPane: View {
             }
 
             Section {
-                LabeledContent("HTTP 端口") {
-                    TextField("11096", text: $localHTTPPort)
-                        .frame(width: 72)
-                        .multilineTextAlignment(.trailing)
-                }
-                LabeledContent("SOCKS5 端口") {
-                    TextField("11095", text: $localSOCKSPort)
-                        .frame(width: 72)
-                        .multilineTextAlignment(.trailing)
-                }
-                Toggle("允许局域网连接", isOn: $localAllowLAN)
-                if localAllowLAN {
-                    LabeledContent("用户名") {
-                        TextField("user", text: $localUser)
-                            .frame(width: 150)
-                    }
-                    LabeledContent("密码") {
-                        SecureField("password", text: $localPass)
-                            .frame(width: 150)
-                    }
-                }
-                if let localProxyError {
-                    Text(localProxyError)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.red)
-                }
-                Button("应用本地代理设置") { applyLocalProxy() }
-            } header: {
-                Text("本地代理")
-            } footer: {
-                Text("系统代理指向本机 HTTP 端口。允许局域网时必须设置用户名/密码（HTTP Basic / SOCKS5 username-password），否则会退回仅回环。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Section {
                 Button {
                     nav.push(.capture)
                 } label: {
@@ -184,33 +142,6 @@ struct SettingsPane: View {
                 .buttonStyle(.plain)
             } header: {
                 Text("抓包记录")
-            }
-
-            Section {
-                Button {
-                    nav.push(.dns)
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "network")
-                            .frame(width: 20)
-                            .foregroundStyle(.secondary)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("DNS")
-                            Text(dnsSummary)
-                                .font(.system(size: 10)).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            } header: {
-                Text("DNS")
-            } footer: {
-                Text("自定义上游、加密 DNS、查询超时与回落策略。")
             }
 
             Section {
@@ -280,33 +211,48 @@ struct SettingsPane: View {
             }
 
             Section {
-                Button {
-                    nav.push(.geoip)
-                } label: {
+                Toggle(isOn: Binding(
+                    get: { policyNotifier.isEnabled },
+                    set: { policyNotifier.setEnabled($0) }
+                )) {
                     HStack(spacing: 12) {
-                        Image(systemName: "globe.asia.australia")
+                        Image(systemName: policyNotifier.isEnabled ? "bell.badge" : "bell")
                             .frame(width: 20)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(policyNotifier.isEnabled ? Color.accentColor : Color.secondary)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("GeoIP 数据库")
-                            Text(geoIPSummary)
-                                .font(.system(size: 10)).foregroundStyle(.secondary)
+                            Text("策略自动切换通知").font(.system(size: 12))
+                            Text("自动测速、故障转移或智能选优切换节点时发送系统通知。")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
                         }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.tertiary)
                     }
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+
+                if policyNotifier.isEnabled && policyNotifier.authorizationStatus == .denied {
+                    HStack(spacing: 8) {
+                        Text("系统通知权限已关闭，请在系统设置中允许 Flame 发送通知。")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("打开系统通知设置") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .font(.system(size: 11))
+                    }
+                    .padding(.leading, 32)
+                }
             } header: {
-                Text("GeoIP 数据库")
+                Text("通知")
             } footer: {
-                Text("国家与 ASN 数据，用于 GEOIP 规则和请求记录里的地区显示。可自定义来源。")
+                Text("仅在代理组自动切换节点时触发；可在单个代理组的「选项」中单独关闭。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            .onAppear {
+                policyNotifier.refreshAuthorizationStatus()
             }
 
             Section {
@@ -357,47 +303,6 @@ struct SettingsPane: View {
             parts.append("\(mitmHostCount) 条规则")
         }
         return parts.joined(separator: " · ")
-    }
-
-    /// GeoIP 入口行的副标题：来源 + 更新时间。让不点进去也能看出数据是否新鲜。
-    private var geoIPSummary: String {
-        let src = GeoIPSource.activeSourceText
-        let time = GeoIPUpdater.lastUpdateText()
-        return "\(src) · \(time)"
-    }
-
-    private func applyLocalProxy() {
-        guard let http = Int(localHTTPPort.trimmingCharacters(in: .whitespaces)),
-              (1024...65535).contains(http),
-              let socks = Int(localSOCKSPort.trimmingCharacters(in: .whitespaces)),
-              (1024...65535).contains(socks) else {
-            localProxyError = "端口必须是 1024...65535 的整数"
-            return
-        }
-        guard http != socks else {
-            localProxyError = "HTTP 与 SOCKS5 端口不能相同"
-            return
-        }
-        let user = localUser.trimmingCharacters(in: .whitespaces)
-        if localAllowLAN && user.isEmpty {
-            localProxyError = "允许局域网连接时必须设置用户名/密码"
-            return
-        }
-        localProxyError = nil
-        MergedTunnel.shared.setLocalProxyConfig(.init(
-            httpPort: http, socksPort: socks, allowLAN: localAllowLAN,
-            username: user, password: localPass))
-    }
-
-    private var dnsSummary: String {
-        let mode = MergedTunnel.shared.dnsMode
-        let count = MergedTunnel.shared.dnsServers.count
-            + MergedTunnel.shared.dnsEncryptedServers.count
-        switch mode {
-        case "system": return "使用系统 DNS"
-        case "mixed": return "系统 + 自定义 · \(count) 个"
-        default: return count == 0 ? "自定义 DNS" : "自定义 · \(count) 个"
-        }
     }
 
     private var activeName: String {

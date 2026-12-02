@@ -278,6 +278,7 @@ final class MASQUEH3Transport: MASQUETransport, @unchecked Sendable {
     private let h3: HTTP3Client
     private let queue: DispatchQueue
     private let serverAuthority: String
+    private let proxyAuthorization: String?
     private let options: MASQUEOptions
     private let failureLock = NSLock()
     private var failure: Error?
@@ -285,8 +286,10 @@ final class MASQUEH3Transport: MASQUETransport, @unchecked Sendable {
 
     init(host: String, port: UInt16, sni: String?, privateKeyDER: Data?,
          certificateDER: Data?, pinnedKeyDER: Data?, skipVerify: Bool,
+         proxyAuthorization: String? = nil,
          options: MASQUEOptions = MASQUEOptions()) {
         var configuration = SwiftQUICConnection.Configuration(alpn: ["h3"])
+        self.proxyAuthorization = proxyAuthorization
         self.options = options
         // 与 mihomo 的 MASQUE 一致：拥塞算法与初始窗口直接进 QUIC 连接配置。
         configuration.congestionControl = options.congestionControl
@@ -358,7 +361,10 @@ final class MASQUEH3Transport: MASQUETransport, @unchecked Sendable {
             return
         }
         let headers = requestHeaders(kind: kind, host: host, port: port, uri: uri)
-        masqueLog("H3 open \(kind) \(host):\(port) headers=\(headers)")
+        let loggedHeaders = headers.map {
+            $0.0 == "proxy-authorization" ? ($0.0, "<redacted>") : $0
+        }
+        masqueLog("H3 open \(kind) \(host):\(port) headers=\(loggedHeaders)")
         h3.openRequest(headers: headers) { [weak self] result in
             guard let self else { return }
             switch result {
@@ -412,6 +418,9 @@ final class MASQUEH3Transport: MASQUETransport, @unchecked Sendable {
             headers.append((":authority", uri.authority))
             headers.append((":path", uri.path))
             headers.append(("capsule-protocol", "?1"))
+        }
+        if let proxyAuthorization, !proxyAuthorization.isEmpty {
+            headers.append(("proxy-authorization", proxyAuthorization))
         }
         return headers
     }

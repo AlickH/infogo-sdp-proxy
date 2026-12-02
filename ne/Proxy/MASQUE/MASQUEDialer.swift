@@ -35,6 +35,8 @@ final class MASQUEDialer: ProxyDialer, @unchecked Sendable {
     private let server: String
     private let port: UInt16
     private let sni: String
+    private let username: String
+    private let password: String
     private let privateKey: String
     private let publicKey: String
     private let skipCertVerify: Bool
@@ -58,6 +60,8 @@ final class MASQUEDialer: ProxyDialer, @unchecked Sendable {
          maps: [String: [String: String]] = [:]) {
         let server = (config["server"] ?? "").trimmingCharacters(in: .whitespaces)
         let port = UInt16((config["port"] ?? "").trimmingCharacters(in: .whitespaces)) ?? 0
+        let username = (config["username"] ?? "").trimmingCharacters(in: .whitespaces)
+        let password = config["password"] ?? ""
         let privateKey = (config["private-key"] ?? "").trimmingCharacters(in: .whitespaces)
         let publicKey = (config["public-key"] ?? "").trimmingCharacters(in: .whitespaces)
         let sni = (config["sni"] ?? config["servername"] ?? "")
@@ -98,8 +102,6 @@ final class MASQUEDialer: ProxyDialer, @unchecked Sendable {
             error = "原生 MASQUE 的 L4 形态只有 h3-l4proxy（TCP over HTTP/3 "
                 + "CONNECT）；network=h2 只承载 CONNECT-UDP；"
                 + "当前 network=\(network.isEmpty ? "空（CONNECT-IP L3）" : network)"
-        } else if privateKey.isEmpty || publicKey.isEmpty {
-            error = "masque 需要 private-key 与 public-key"
         }
         if error == nil, let optionError {
             error = "masque 选项无效：\(optionError)"
@@ -111,6 +113,8 @@ final class MASQUEDialer: ProxyDialer, @unchecked Sendable {
         self.server = server
         self.port = port
         self.sni = sni.isEmpty ? server : sni
+        self.username = username
+        self.password = password
         self.privateKey = privateKey
         self.publicKey = publicKey
         self.skipCertVerify = skip
@@ -125,9 +129,7 @@ final class MASQUEDialer: ProxyDialer, @unchecked Sendable {
         let server = (config["server"] ?? "").trimmingCharacters(in: .whitespaces)
         guard !server.isEmpty,
               let port = UInt16((config["port"] ?? "").trimmingCharacters(in: .whitespaces)),
-              port > 0,
-              !(config["private-key"] ?? "").trimmingCharacters(in: .whitespaces).isEmpty,
-              !(config["public-key"] ?? "").trimmingCharacters(in: .whitespaces).isEmpty
+              port > 0
         else { return false }
         // 没实现的变体明确交给注册阶段失败：不静默忽略用户配置。
         guard (config["network"] ?? "").trimmingCharacters(in: .whitespaces)
@@ -226,14 +228,17 @@ final class MASQUEDialer: ProxyDialer, @unchecked Sendable {
         defer { lock.unlock() }
         if let connection, connection.usable { return connection }
         let fresh = MASQUEConnection(host: server, port: port,
-                                     sni: sni, privateKey: privateKey,
-                                     publicKey: publicKey,
+                                     sni: sni,
+                                     privateKey: privateKey.isEmpty ? nil : privateKey,
+                                     publicKey: publicKey.isEmpty ? nil : publicKey,
                                      skipCertVerify: skipCertVerify,
                                      network: network,
                                      congestionControl: options.congestionControlConfigured
                                         ? options.congestionControl.rawValue : nil,
                                      cwnd: options.cwndPackets ?? 0,
-                                     bbrProfile: nil)
+                                     bbrProfile: nil,
+                                     username: username.isEmpty ? nil : username,
+                                     password: password.isEmpty ? nil : password)
         connection = fresh
         return fresh
     }

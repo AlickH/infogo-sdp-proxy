@@ -99,10 +99,9 @@ enum ProfileCodec {
             // 机场在这类订阅里固定塞「剩余流量 / 距离下次重置 / 套餐到期」
             // 三条假节点，它们同名同参数、不可拨号。Clash 侧靠组的
             // `filter` 挡掉，但 base64 订阅没有组，只能在这里默认排除。
-            profile.proxies = Profile.applyFilters(
+            profile.proxies = Profile.applyFilter(
                 ShareLinkParser.parse(text) ?? [],
-                filter: "",
-                excludeFilter: Self.shareLinkJunkFilter)
+                filter: Profile.combineFilter(include: "", exclude: Self.shareLinkJunkFilter))
             // 分享链接只给节点。光有节点没有组，规则就没法引用它们——
             // 转换的活儿就是把「一堆节点」变成「能用的配置」，所以这里
             // 补上与 Clash 订阅同构的两个组。
@@ -261,6 +260,13 @@ enum ProfileSurge {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
             if ProfileCodec.subscriptionMarker(in: trimmed) != nil {
                 profile.managed = parseManagedConfig(trimmed)
+                continue
+            }
+            if currentSection.lowercased() == "rule", ProfileRule.isDisabledLine(trimmed) {
+                let inner = stripInlineComment(ProfileRule.activeRuleLine(trimmed))
+                if !inner.isEmpty {
+                    profile.rules.append(ProfileRule.setDisabled(true, on: normalizeRuleLine(inner)))
+                }
                 continue
             }
             if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix(";") || trimmed.hasPrefix("//") {
@@ -462,6 +468,9 @@ enum ProfileSurge {
             if let udpBehaviour = g.udpPolicyNotSupportedBehaviour, !udpBehaviour.isEmpty {
                 lines.append("udp-policy-not-supported-behaviour = \(udpBehaviour)")
             }
+            if let quicMode = g.blockQUICMode, !quicMode.isEmpty {
+                lines.append("block-quic = \(quicMode)")
+            }
             if !g.hijackDNS.isEmpty {
                 lines.append("hijack-dns = \(g.hijackDNS.joined(separator: ", "))")
             }
@@ -550,7 +559,13 @@ enum ProfileSurge {
         for raw in profile.rules {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else { continue }
-            ruleLines.append(serializeRuleLine(trimmed, ruleProviders: profile.ruleProviders))
+            if ProfileRule.isDisabledLine(trimmed) {
+                let inner = ProfileRule.activeRuleLine(trimmed)
+                guard !inner.isEmpty else { continue }
+                ruleLines.append(ProfileRule.setDisabled(true, on: serializeRuleLine(inner, ruleProviders: profile.ruleProviders)))
+            } else {
+                ruleLines.append(serializeRuleLine(trimmed, ruleProviders: profile.ruleProviders))
+            }
         }
         sections.append(ruleLines.joined(separator: "\n"))
 
@@ -736,6 +751,11 @@ enum ProfileSurge {
             if let norm = Profile.GeneralSettings.normalizeUDPNotSupportedBehaviour(unquote(value)) {
                 general.udpPolicyNotSupportedBehaviour = norm
             }
+        case "block-quic", "udp-block-quic":
+            let norm = unquote(value).trimmingCharacters(in: .whitespaces).lowercased()
+            if ["per-policy", "all-proxy", "all"].contains(norm) {
+                general.blockQUICMode = norm
+            }
         case "hijack-dns":
             mergeSurgeList(value, into: &general.hijackDNS,
                            filter: Profile.GeneralSettings.isValidHijackDNSEntry)
@@ -879,14 +899,17 @@ enum ProfileSurge {
                     maps["reality-opts", default: [:]]["public-key"] = val
                 case "reality-short-id", "reality-sid":
                     maps["reality-opts", default: [:]]["short-id"] = val
+                case "server-cert-fingerprint-sha256":
+                    fields["fingerprint"] = val
                 default:
-                    // 支持 `map.subkey = val`（例如 `reality-opts.public-key = xxx`）
-                    if let dot = key.firstIndex(of: ".") {
-                        let mapName = String(key[..<dot])
-                        let subKey = String(key[key.index(after: dot)...])
+                    // 支持 `map.subkey = val`（例如 `reality-opts.public-key = xxx`、`headers.X-Custom = xxx`）
+                    if let dot = k.firstIndex(of: ".") {
+                        let mapName = String(k[..<dot]).lowercased()
+                        let rawSubKey = String(k[k.index(after: dot)...])
                         if mapName.hasSuffix("-opts") || mapName == "ws-opts"
-                            || mapName == "grpc-opts" || mapName == "reality-opts" {
-                            maps[mapName, default: [:]][subKey] = val
+                            || mapName == "grpc-opts" || mapName == "reality-opts"
+                            || mapName == "headers" {
+                            maps[mapName, default: [:]][rawSubKey] = val
                             continue
                         }
                     }
@@ -985,6 +1008,12 @@ enum ProfileSurge {
         var policyPath = ""
         var updateInterval = 3600
         var includeAll = false
+        var excludeFilter = ""
+        var overridePrefix = ""
+        var overrideSuffix = ""
+        var overrideUDP: Bool? = nil
+        var overrideBlockQUIC: Bool? = nil
+        var overrideDialerProxy = ""
         var includeOtherGroups: [String] = []
 
         for token in tokens.dropFirst() {
@@ -1010,7 +1039,7 @@ enum ProfileSurge {
                 case "policy-regex-filter", "filter":
                     group.filter = val
                 case "exclude-filter":
-                    group.excludeFilter = val
+                    excludeFilter = val
                 case "policy-priority":
                     group.policyPriority = val
                 case "prefer-asn":
@@ -1021,6 +1050,33 @@ enum ProfileSurge {
                     group.dialerProxy = val
                 case "include-all-proxies":
                     includeAll = isTrue(val)
+                    group.includeAllProxies = includeAll
+                case "hidden":
+                    group.hidden = isTrue(val)
+                case "no-alert":
+                    group.noAlert = isTrue(val)
+                case "category", "section":
+                    group.category = val
+                case "strategy":
+                    group.strategy = val.lowercased()
+                case "expected-status":
+                    group.expectedStatus = val
+                case "max-failed-times":
+                    if let n = Int(val), n >= 0 { group.maxFailedTimes = n }
+                case "lazy":
+                    group.lazy = isTrue(val)
+                case "icon":
+                    group.icon = val
+                case "override-prefix":
+                    overridePrefix = val
+                case "override-suffix":
+                    overrideSuffix = val
+                case "override-udp":
+                    overrideUDP = isTrue(val)
+                case "override-block-quic":
+                    overrideBlockQUIC = isTrue(val)
+                case "override-dialer-proxy":
+                    overrideDialerProxy = val
                 case "include-other-group":
                     for g in val.split(separator: ",").map({ unquote(String($0).trimmingCharacters(in: .whitespaces)) }) where !g.isEmpty {
                         includeOtherGroups.append(g)
@@ -1040,6 +1096,8 @@ enum ProfileSurge {
             }
         }
 
+        group.filter = Profile.combineFilter(include: group.filter, exclude: excludeFilter)
+
         if !policyPath.isEmpty {
             // provider 名取组名：一个 `policy-path` 就是一个订阅源挂在某个组上，
             // 两者本来就是一对一。之前加 `surge-` 前缀，序列化多 provider 时
@@ -1054,8 +1112,12 @@ enum ProfileSurge {
                 name: providerKey,
                 url: policyPath,
                 filter: group.filter,
-                excludeFilter: group.excludeFilter,
-                interval: updateInterval)
+                interval: updateInterval,
+                overridePrefix: overridePrefix,
+                overrideSuffix: overrideSuffix,
+                overrideUDP: overrideUDP,
+                overrideBlockQUIC: overrideBlockQUIC,
+                overrideDialerProxy: overrideDialerProxy)
             if !group.use.contains(providerKey) {
                 group.use.append(providerKey)
             }
@@ -1277,7 +1339,6 @@ enum ProfileSurge {
             var child = Profile.ProxyGroup(name: childName, type: g.type)
             child.use = [providerName]
             child.filter = g.filter
-            child.excludeFilter = g.excludeFilter
             child.testURL = g.testURL
             child.interval = g.interval
             child.hasExplicitInterval = g.hasExplicitInterval
@@ -1294,7 +1355,6 @@ enum ProfileSurge {
         // 父组若再过滤一遍会把子组名筛掉。
         parent.use = []
         parent.filter = ""
-        parent.excludeFilter = ""
         parent.includeOtherGroups = childNames + g.includeOtherGroups.filter {
             !childNames.contains($0)
         }
@@ -1313,18 +1373,41 @@ enum ProfileSurge {
             if provider.interval != 3600 {
                 parts.append("update-interval=\(provider.interval)")
             }
+            if !provider.overridePrefix.isEmpty {
+                parts.append("override-prefix=\(quoteIfNeeded(provider.overridePrefix))")
+            }
+            if !provider.overrideSuffix.isEmpty {
+                parts.append("override-suffix=\(quoteIfNeeded(provider.overrideSuffix))")
+            }
+            if let udp = provider.overrideUDP {
+                parts.append("override-udp=\(udp ? "true" : "false")")
+            }
+            if let bq = provider.overrideBlockQUIC {
+                parts.append("override-block-quic=\(bq ? "true" : "false")")
+            }
+            if !provider.overrideDialerProxy.isEmpty {
+                parts.append("override-dialer-proxy=\(quoteIfNeeded(provider.overrideDialerProxy))")
+            }
         } else if !g.use.isEmpty {
             parts.append("use=\(g.use.joined(separator: "|"))")
         }
         if !g.includeOtherGroups.isEmpty {
             parts.append("include-other-group=\"\(g.includeOtherGroups.joined(separator: ", "))\"")
         }
+        if g.includeAllProxies { parts.append("include-all-proxies=true") }
+        if g.hidden { parts.append("hidden=true") }
+        if g.noAlert { parts.append("no-alert=true") }
+        if !g.category.isEmpty { parts.append("category=\(quoteIfNeeded(g.category))") }
+        if !g.icon.isEmpty { parts.append("icon=\(quoteIfNeeded(g.icon))") }
+        if !g.strategy.isEmpty && g.strategy != "round-robin" { parts.append("strategy=\(g.strategy)") }
+        if !g.expectedStatus.isEmpty { parts.append("expected-status=\(quoteIfNeeded(g.expectedStatus))") }
+        if g.maxFailedTimes > 0 { parts.append("max-failed-times=\(g.maxFailedTimes)") }
+        if !g.lazy { parts.append("lazy=false") }
         if !g.testURL.isEmpty { parts.append("url=\(quoteIfNeeded(g.testURL))") }
         if g.interval != 300 { parts.append("interval=\(g.interval)") }
         if g.hasExplicitTimeout || g.timeout != 5 { parts.append("timeout=\(g.timeout)") }
         if g.tolerance > 0 { parts.append("tolerance=\(g.tolerance)") }
         if !g.filter.isEmpty { parts.append("policy-regex-filter=\(quoteIfNeeded(g.filter))") }
-        if !g.excludeFilter.isEmpty { parts.append("exclude-filter=\(quoteIfNeeded(g.excludeFilter))") }
         if !g.policyPriority.isEmpty { parts.append("policy-priority=\(quoteIfNeeded(g.policyPriority))") }
         if g.preferASN { parts.append("prefer-asn=true") }
         if !g.underlyingProxy.isEmpty { parts.append("underlying-proxy=\(quoteIfNeeded(g.underlyingProxy))") }

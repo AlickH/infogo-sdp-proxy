@@ -2,7 +2,6 @@ import Foundation
 import Network
 import NetworkExtension
 import Darwin
-import Tsbridge
 
 /// 合并后的唯一 Provider：一条 packet flow + 分类器 + 若干节点引擎。
 ///
@@ -137,6 +136,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         }
         if let smartURL = SharedStore.dataDirectory?.appendingPathComponent("smart-stats.json") {
             LatencyStore.shared.loadSmartSnapshot(from: smartURL)
+        }
+        if let hitsURL = SharedStore.ruleHitsURL {
+            RuleHitStore.shared.load(from: hitsURL)
         }
         // 优先读 UI 写下的共享配置：这样改功能/策略不需要动 VPN 配置，
         // 也就不会触发 NetworkExtension 重建会话。
@@ -324,6 +326,9 @@ final class MergedProvider: NEPacketTunnelProvider {
             directRoutes: directRoutes,
             excludeSimpleHostnames: surge.excludeSimpleHostnames,
             udpNotSupportedBehaviour: surge.udpPolicyNotSupportedBehaviour,
+            quicBlockMode: surge.blockQUICMode,
+            quicBlockPolicies: Self.quicBlockPolicies(profile: profile),
+            udpDisabledPolicies: Self.udpDisabledPolicies(profile: profile),
             resolveDirect: { [weak d] host in d?.resolveDirectIPv4(host) })
         startPathMonitor()
         let localProxy = LocalProxySettings.parse(cfg["localProxy"] as? [String: Any])
@@ -420,6 +425,10 @@ final class MergedProvider: NEPacketTunnelProvider {
             if self.probeTick % 300 == 0,
                let smartURL = SharedStore.dataDirectory?.appendingPathComponent("smart-stats.json") {
                 LatencyStore.shared.saveSmartSnapshot(to: smartURL)
+            }
+            if self.probeTick % 30 == 0,
+               let hitsURL = SharedStore.ruleHitsURL {
+                RuleHitStore.shared.save(to: hitsURL)
             }
         }
         diagTimer?.resume()
@@ -776,6 +785,26 @@ final class MergedProvider: NEPacketTunnelProvider {
                     rebuilt.prepare(config: nodeConfig)
                     next.append(rebuilt)
                     toStart.append((rebuilt, nodeConfig))
+                } else if spec.kind == "ts",
+                          !Self.sameConfig(lastEngineConfigs[spec.id], nodeConfig) {
+                    if Self.tsNeedsRebuild(old: lastEngineConfigs[spec.id], new: nodeConfig) {
+                        Diag.log("merged", "TS 启动级配置变化，重建 \(spec.id)")
+                        existing.stop()
+                        guard let rebuilt = makeEngine(id: spec.id, kind: spec.kind,
+                                                       index: index, fields: spec.fields) else {
+                            continue
+                        }
+                        rebuilt.prepare(config: nodeConfig)
+                        next.append(rebuilt)
+                        toStart.append((rebuilt, nodeConfig))
+                    } else if let tsEngine = existing as? TSEngine {
+                        Diag.log("merged", "TS 运行期配置变化，热更新 \(spec.id)")
+                        tsEngine.reconfigure(config: nodeConfig)
+                        next.append(existing)
+                    } else {
+                        existing.prepare(config: nodeConfig)
+                        next.append(existing)
+                    }
                 } else {
                     existing.prepare(config: nodeConfig)
                     next.append(existing)
@@ -884,6 +913,10 @@ final class MergedProvider: NEPacketTunnelProvider {
         let localProxy = LocalProxySettings.parse(cfg["localProxy"] as? [String: Any])
         for issue in localProxy.issues { Diag.log("proxy", issue) }
         LocalProxyServer.shared.setLocalProxySettings(localProxy.settings)
+        let quicPolicies = Self.quicBlockPolicies(profile: profile)
+        let udpDisabled = Self.udpDisabledPolicies(profile: profile)
+        stream?.setQUICBlock(mode: surge.blockQUICMode, policies: quicPolicies)
+        stream?.setUDPDisabledPolicies(udpDisabled)
         LocalProxyServer.shared.configure(
             ruleEngine: newRuleEngine,
             uaRules: newRouteMode == .rule ? UserAgentRules.compile(from: newRuleLines) : [],
@@ -891,6 +924,9 @@ final class MergedProvider: NEPacketTunnelProvider {
             directRoutes: newDirectRoutes,
             excludeSimpleHostnames: surge.excludeSimpleHostnames,
             udpNotSupportedBehaviour: surge.udpPolicyNotSupportedBehaviour,
+            quicBlockMode: surge.blockQUICMode,
+            quicBlockPolicies: quicPolicies,
+            udpDisabledPolicies: udpDisabled,
             resolveDirect: { [weak d] host in d?.resolveDirectIPv4(host) })
         ExternalController.shared.configure(
             address: cfg["externalController"] as? String,
@@ -1001,6 +1037,9 @@ final class MergedProvider: NEPacketTunnelProvider {
 
         if let smartURL = SharedStore.dataDirectory?.appendingPathComponent("smart-stats.json") {
             LatencyStore.shared.saveSmartSnapshot(to: smartURL)
+        }
+        if let hitsURL = SharedStore.ruleHitsURL {
+            RuleHitStore.shared.save(to: hitsURL, force: true)
         }
         dispatcher?.stopDNS()
         Diag.log("merged", "停止 reason=\(String(describing: reason))")

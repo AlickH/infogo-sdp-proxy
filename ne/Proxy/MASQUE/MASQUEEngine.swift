@@ -46,6 +46,8 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
         let server: String
         let port: UInt16
         let sni: String
+        let username: String
+        let password: String
         let privateKey: String
         let publicKey: String
         let skipVerify: Bool
@@ -167,8 +169,8 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
 
         let conn = MASQUEConnection(host: parsed.server, port: parsed.port,
                                     sni: parsed.sni,
-                                    privateKey: parsed.privateKey,
-                                    publicKey: parsed.publicKey,
+                                    privateKey: parsed.privateKey.isEmpty ? nil : parsed.privateKey,
+                                    publicKey: parsed.publicKey.isEmpty ? nil : parsed.publicKey,
                                     skipCertVerify: parsed.skipVerify,
                                     network: parsed.network,
                                     congestionControl:
@@ -176,7 +178,9 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
                                             ? parsed.options.congestionControl.rawValue
                                             : nil,
                                     cwnd: parsed.options.cwndPackets ?? 0,
-                                    bbrProfile: nil)
+                                    bbrProfile: nil,
+                                    username: parsed.username.isEmpty ? nil : parsed.username,
+                                    password: parsed.password.isEmpty ? nil : parsed.password)
         // CONNECT-IP 的选项语义在启动时写清楚：哪些真的作用在数据面上、
         // 哪些只是声明。避免「配置了但没人消费」被当成生效。
         let dnsText = parsed.options.dnsServers
@@ -665,10 +669,10 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
         guard let port = int(config["port"]), (1...65535).contains(port) else {
             throw MASQUEEngineError.config("masque 需要合法 port")
         }
-        guard let privateKey = text(config["private-key"]), !privateKey.isEmpty,
-              let publicKey = text(config["public-key"]), !publicKey.isEmpty else {
-            throw MASQUEEngineError.config("masque 需要 private-key 与 public-key")
-        }
+        let username = (text(config["username"]) ?? "").trimmingCharacters(in: .whitespaces)
+        let password = text(config["password"]) ?? ""
+        let privateKey = (text(config["private-key"]) ?? "").trimmingCharacters(in: .whitespaces)
+        let publicKey = (text(config["public-key"]) ?? "").trimmingCharacters(in: .whitespaces)
         // 只有 "h2" 换传输；其余值沿用 mihomo 语义（CONNECT-IP over HTTP/3）。
         let network = (text(config["network"]) ?? "").lowercased()
         let configuredSNI = text(config["sni"]) ?? text(config["servername"])
@@ -725,6 +729,7 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
 
         return Config(server: server, port: UInt16(port),
                       sni: sni.isEmpty ? server : sni,
+                      username: username, password: password,
                       privateKey: privateKey, publicKey: publicKey,
                       skipVerify: skip, network: network, uri: uri,
                       ipv4: ipv4, ipv6: ipv6,

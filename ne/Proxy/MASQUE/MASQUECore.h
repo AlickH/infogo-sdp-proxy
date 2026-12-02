@@ -82,7 +82,9 @@ typedef void (^MQCoreReadCompletion)(NSData * _Nullable data, BOOL eof,
                      network:(nullable NSString *)network
            congestionControl:(nullable NSString *)congestionControl
                         cwnd:(NSInteger)cwnd
-                  bbrProfile:(nullable NSString *)bbrProfile;
+                  bbrProfile:(nullable NSString *)bbrProfile
+                    username:(nullable NSString *)username
+                    password:(nullable NSString *)password;
 @end
 
 NS_ASSUME_NONNULL_END

@@ -1,7 +1,6 @@
 import Foundation
 import NetworkExtension
 import Darwin
-import Tsbridge
 
 /// WireGuard 引擎的配置解析结果。
 ///
@@ -597,59 +596,18 @@ final class WGEngine: TunnelEngine {
             return
         }
         apply(plan)
-        // 每次启动复位停止标志并递增代次：配置变化会 stop + start，若沿用
-        // 旧的 true，新读循环会立刻退出（旧代码在这里踩过坑）；代次则保证
-        // 上一次运行遗留的读循环不会接管新设备。
         let runID = beginRun()
-
-        var startErr: NSError?
-        guard TsbridgeWgStartOn(handle, plan.uapi, &startErr) else {
-            completion(startErr ?? WGEngineError.invalidConfig)
+        do {
+            try WGDeviceRegistry.shared.start(handle: handle, uapi: plan.uapi) { [weak self] bytes in
+                guard let self, !self.stopped, self.generation == runID, !bytes.isEmpty else { return }
+                if WGProbe.shared.handleReply(bytes, engine: self.name) { return }
+                self.outbound?(bytes)
+            }
+        } catch {
+            completion(error)
             return
         }
-
-        // Go → OS：阻塞取已解密的包。
-        //
-        // 拿不到包时**不能直接退出循环**：`readOutbound` 在设备关闭时返回 nil，
-        // 但引擎重启/设备重建期间也可能短暂返回 nil。一旦 break，这个读循环
-        // 就永久结束，之后 wireguard-go 解密出来的所有包都不会再写回内核——
-        // 现象是「加密包收发都正常、握手也成功，但内网就是不通」。
-        // 只有 self.stopped 才是退出条件，其余情况继续等待。
-        Diag.log("wg", "启动出向读循环 outbound已注册=\(self.outbound != nil)")
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else {
-                Diag.log("wg", "读循环启动失败：self 已释放")
-                return
-            }
-            Diag.log("wg", "读循环开始运行 gen=\(runID)")
-            var got = 0
-            while !self.stopped, self.generation == runID {
-                // 批量读：一次 cgo 取最多 32 个已解密包。单包版每包一次跨界
-                // （约 1–2µs），在 pps 高时是主要固定成本之一。
-                let batch = self.readOutboundBatch(max: Self.readBatchMax)
-                if batch.isEmpty {
-                    if self.stopped || self.generation != runID { break }
-                    Diag.log("wg", "readOutbound 返回 nil（未停止），继续等待")
-                    Thread.sleep(forTimeInterval: 0.02)
-                    continue
-                }
-                for bytes in batch {
-                    guard !bytes.isEmpty else { continue }
-                    // 探测回包：记下 RTT 后吞掉，不写回应用
-                    if WGProbe.shared.handleReply(bytes, engine: self.name) { continue }
-                    got += 1
-                    // 每 50 个包写一次日志在大流量下仍是重负担（每次都要开/关
-                    // 文件句柄）。降到 5 条样本 + 千分之一采样。
-                    if got <= 5 || got % 1000 == 0 {
-                        Diag.log("wg", "读到解密包 #\(got) \(bytes.count)B 回调=\(self.outbound != nil)")
-                    }
-                    self.outbound?(bytes)
-                }
-            }
-            Diag.log("wg", "出向读循环结束 stopped=\(self.stopped) gen=\(runID) "
-                    + "current=\(self.generation)")
-        }
-        Diag.log("wg", "started peers=\(plan.outboundTargets.count) routes=\(plan.routes.count) "
+        Diag.log("wg", "native started peers=\(plan.outboundTargets.count) routes=\(plan.routes.count) "
                 + "mtu=\(plan.mtu) keepalive=\(plan.keepalive) amnezia=\(!plan.uapi.contains("jc=") ? "off" : "on")")
         completion(nil)
     }
@@ -744,7 +702,7 @@ final class WGEngine: TunnelEngine {
     }
 
     func logStatus(_ reason: String) {
-        let uapi = TsbridgeWgStatusOn(handle)
+        let uapi = WGDeviceRegistry.shared.statusUAPI(handle: handle)
         guard !uapi.isEmpty else {
             Diag.log("wg", "status(\(reason)) 设备未启动")
             return
@@ -752,9 +710,6 @@ final class WGEngine: TunnelEngine {
         var handshake = 0
         var rx = 0, tx = 0
         var endpoint = ""
-        // 按 "key=" 的实际长度切，而不是硬编码数字：
-        // 之前把 last_handshake_time_sec= 的 24 个字符写成 22，取到 "c="，
-        // Int("c=") ?? 0 永远是 0，于是把「握手正常」误判成「从未握手成功」。
         func value(_ line: Substring, key: String) -> String? {
             guard line.hasPrefix(key + "=") else { return nil }
             return String(line.dropFirst(key.count + 1))
@@ -770,8 +725,6 @@ final class WGEngine: TunnelEngine {
                 if endpoint.isEmpty { endpoint = v }
             }
         }
-        // 握手是否仍然有效，才是「隧道能不能用」的唯一判据。
-        // tx 涨而 rx 不涨 = 对端收不到或回不来；握手不刷新 = 会话已过期。
         let age = handshake == 0 ? -1 : Int(Date().timeIntervalSince1970) - handshake
         let state: String
         if handshake == 0 {
@@ -783,88 +736,27 @@ final class WGEngine: TunnelEngine {
         }
         Diag.log("wg", "\(state) endpoint=\(endpoint) rx=\(rx) tx=\(tx)")
 
-        // 记下健康结论供 fallback 使用。判据与上面一致：
-        // 从未握手、或握手超过 180 秒，都算不可用。
         let healthy = (handshake != 0 && age <= 180)
         healthLock.lock()
         lastHealthy = healthy
         lastHandshakeAge = handshake == 0 ? nil : Double(age)
         healthLock.unlock()
 
-        // wireguard-go 自己的日志（握手失败原因、解密错误等）原本只写 stderr，
-        // 在 NE 环境里完全不可见——这正是之前「看不出隧道内部怎么处理流量」的原因。
-        // 现在从桥接层取出来落到诊断文件。
-        // 解密产出计数：区分「对端没回包」和「回了但没写回系统」。
-        Diag.log("wg", "解密产出=\(TsbridgeWgDecryptedCount()) 队列丢弃=\(TsbridgeWgDroppedCount())")
-
-        // per-device 数据面计数：之前只有出方向、且是全局的，多节点时
-        // 「哪个节点在丢包」看不出来。入方向队列满目前是静默丢包，
-        // 这组计数是唯一能在线上看到它的地方。
-        let stats = Self.parseKV(TsbridgeWgStatsOn(handle))
-        if !stats.isEmpty {
-            Diag.log("wg", "数据面 in_enq=\(stats["in_enqueued"] ?? "?")"
-                    + " in_drop=\(stats["in_dropped"] ?? "?")"
-                    + " in_q=\(stats["in_queue"] ?? "?")"
-                    + " out_enq=\(stats["out_enqueued"] ?? "?")"
-                    + " out_drop=\(stats["out_dropped"] ?? "?")"
-                    + " out_q=\(stats["out_queue"] ?? "?")")
-        }
-
-        let drained = TsbridgeWgDrainLog()
-        guard !drained.isEmpty else { return }
-        for line in drained.split(separator: "\n") {
-            Diag.log("wg-go", String(line))
-        }
+        let m = WGDeviceRegistry.shared.metrics(handle: handle)
+        Diag.log("wg", "原生数据面 解密产出=\(m.decrypted) 入站无路由丢弃=\(m.droppedInbound)")
     }
 
     func stop() {
         stopped = true
-        var err: NSError?
-        if !TsbridgeWgStopOn(handle, &err) {
-            Diag.log("wg", "stop 失败: \(err?.localizedDescription ?? "unknown")")
-        }
+        WGDeviceRegistry.shared.stop(handle: handle)
     }
 
-    /// 批量投递入向包（帧格式：4 字节大端长度 + 包体，Go 侧解析）。
-    ///
-    /// 单包 `TsbridgeWgDeliverInboundPacketOn` 一次 cgo 调用约 1–2µs
-    /// （`scripts/run-wg-bench.sh` 的 deliver 指标），批量化把这次调用摊到
-    /// 每个包几十 ns。只在分类器能一次攒多包时使用；队列满时 Go 侧返回
-    /// 已入队数量，剩余包计入 in_dropped，这里按采样打日志。
     func deliverBatchPackets(_ packets: [Data]) -> Int {
         guard !packets.isEmpty else { return 0 }
-        var blob = Data()
-        blob.reserveCapacity(packets.reduce(0) { $0 + $1.count + 4 })
-        for packet in packets {
-            var len = UInt32(packet.count).bigEndian
-            withUnsafeBytes(of: &len) { blob.append(contentsOf: $0) }
-            blob.append(packet)
-        }
-        var err: NSError?
-        var queued: Int = 0
-        _ = TsbridgeWgDeliverInboundPacketsOn(handle, blob, &queued, &err)
-        deliverBatchSeq &+= 1
-        if queued < packets.count,
-           deliverBatchSeq <= 5 || deliverBatchSeq % 200 == 0 {
-            Diag.log("wg", "deliverBatch 只入队 \(queued)/\(packets.count): "
-                    + "\(err?.localizedDescription ?? "unknown")")
-        }
-        return Int(queued)
-    }
-    private var deliverBatchSeq = 0
-
-    /// 批量取已解密包；设备关闭返回空数组。
-    ///
-    /// 阻塞语义与单包版一致：Go 侧等到第一个包才返回，之后非阻塞尽量多取。
-    /// 上限由调用方给，避免一次读太多把后续包的处理推迟。
-    func readOutboundBatch(max: Int) -> [Data] {
-        guard max > 0 else { return [] }
-        guard let blob = TsbridgeWgReadOutboundPacketsOn(handle, Int32(max)) as Data?,
-              !blob.isEmpty else { return [] }
-        return Self.splitFrames(blob)
+        WGDeviceRegistry.shared.deliverBatch(handle: handle, packets: packets)
+        return packets.count
     }
 
-    /// 拆分批量帧（4 字节大端长度 + 包体）。长度非法时停止并丢弃剩余数据。
     static func splitFrames(_ blob: Data) -> [Data] {
         var out: [Data] = []
         var off = blob.startIndex
@@ -884,7 +776,6 @@ final class WGEngine: TunnelEngine {
 
     // MARK: - 批量投递（TunnelEngine）
 
-    /// WG 的内存 TUN 支持一次 cgo 送多包；包序由 Go 侧队列保证。
     var supportsBatchedDeliver: Bool { true }
 
     func deliverBatch(_ packets: [Data]) {
@@ -892,14 +783,10 @@ final class WGEngine: TunnelEngine {
     }
 
     func deliver(_ packet: Data, domain: String?, policy: String?) {
-        var err: NSError?
-        let ok = TsbridgeWgDeliverInboundPacketOn(handle, packet, &err)
-        // 计数器只在需要打日志时才递增并取锁。
-        // 原来每个包都要 lock/unlock 一次，纯粹为了算一个日志序号——
-        // 大流量下这是白白付出的同步开销。
+        WGDeviceRegistry.shared.deliver(handle: handle, packet: packet)
         deliverSeq &+= 1
         if deliverSeq <= 12 || deliverSeq % 2000 == 0 {
-            Diag.log("wg", "deliver #\(deliverSeq) \(packet.count)B \(ok ? "ok" : "FAIL \(err?.localizedDescription ?? "")")")
+            Diag.log("wg", "deliver #\(deliverSeq) \(packet.count)B ok")
         }
     }
 
@@ -909,8 +796,7 @@ final class WGEngine: TunnelEngine {
     func onOutbound(_ handler: @escaping (Data) -> Void) { outbound = handler }
 
     func handleMessage(_ message: Data, completion: @escaping (Data?) -> Void) {
-        // App 侧解析 last_handshake_time_sec / rx_bytes / tx_bytes 的格式不变
-        completion(TsbridgeWgStatusOn(handle).data(using: .utf8))
+        completion(WGDeviceRegistry.shared.statusUAPI(handle: handle).data(using: .utf8))
     }
 
     /// 把 `key=value` 行（UAPI / WgStatsOn 风格）解析成字典。

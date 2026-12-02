@@ -179,21 +179,21 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     }
 
     /// 当配置（如 Surge `.conf`）显式声明了 `[General]`、`[MITM]`、`[URL Rewrite]` 时，
-    /// 将其非空项同步到本机运行设置并刷新 `ne-config.json`；未声明的段落保持本机原设置不变。
+    /// 将其非空项同步到本机运行设置并刷新 `ne-config.json`；未声明的段落恢复本机用户设置，
+    /// 避免上一个配置的覆盖项残留到下一个配置。
     private func syncSurgeSettingsIfPresent(_ parsed: Profile) {
         let g = parsed.general
+        MergedTunnel.shared.applyProfileSkipProxy(
+            g.hasGeneralSection && !g.skipProxy.isEmpty ? g.skipProxy : nil)
+        MergedTunnel.shared.applyProfileDNSConfig(
+            servers: g.hasGeneralSection ? g.dnsServers : [],
+            encrypted: g.hasGeneralSection ? g.encryptedDNSServers : [])
+        let validRoutes = g.hasGeneralSection
+            ? g.tunExcludedRoutes.filter(Profile.GeneralSettings.isValidIPv4CIDR)
+            : []
+        MergedTunnel.shared.setDirectRoutes(validRoutes)
+
         if g.hasGeneralSection {
-            if !g.skipProxy.isEmpty {
-                MergedTunnel.shared.setSkipProxy(g.skipProxy)
-            }
-            if !g.dnsServers.isEmpty || !g.encryptedDNSServers.isEmpty {
-                let mode = (g.dnsServers.isEmpty && g.encryptedDNSServers.isEmpty)
-                    ? MergedTunnel.shared.dnsMode : "custom"
-                MergedTunnel.shared.setDNSConfig(
-                    mode: mode,
-                    servers: g.dnsServers,
-                    encrypted: g.encryptedDNSServers)
-            }
             if g.httpListen != nil || g.socks5Listen != nil || g.allowWiFiAccess != nil {
                 let prev = MergedTunnel.shared.localProxyConfig
                 var local = prev
@@ -236,16 +236,16 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
                 }
                 MergedTunnel.shared.setLocalProxyConfig(local)
             }
-            let validRoutes = g.tunExcludedRoutes.filter(Profile.GeneralSettings.isValidIPv4CIDR)
-            if !validRoutes.isEmpty {
-                MergedTunnel.shared.setDirectRoutes(validRoutes)
-            }
             if let geoURL = g.geoipMaxmindURL?.trimmingCharacters(in: .whitespaces),
                Profile.GeneralSettings.isValidHTTPURL(geoURL),
                GeoIPSource.customURL != geoURL {
                 GeoIPSource.customURL = geoURL
                 MergedTunnel.shared.syncGeoIPSettings()
             }
+        }
+        DispatchQueue.main.async {
+            AppModel.shared?.directRoutes = MergedTunnel.shared.directRoutes
+            AppModel.shared?.skipProxy = MergedTunnel.shared.skipProxy
         }
         let runtime = MergedTunnel.SurgeRuntimeOptions(
             proxyTestURL: g.proxyTestURL ?? "",
@@ -254,6 +254,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             readEtcHosts: g.readEtcHosts ?? false,
             excludeSimpleHostnames: g.excludeSimpleHostnames,
             udpPolicyNotSupportedBehaviour: g.udpPolicyNotSupportedBehaviour ?? "",
+            blockQUICMode: g.blockQUICMode ?? "per-policy",
             hijackDNS: g.hijackDNS,
             logLevel: g.logLevel ?? "",
             hosts: parsed.hosts.map { ["host": $0.host, "value": $0.value] }
@@ -344,26 +345,22 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     func refreshProviders() {
         let providers = profile.proxyProviders
         let ruleSetSources = profile.allRuleSetSources(extraRules: profile.rules)
-        guard !providers.isEmpty || !ruleSetSources.isEmpty else { return }
+        if !providers.isEmpty {
+            Task { @MainActor in
+                ProviderRefreshCoordinator.shared.refreshStaleProviders()
+            }
+        }
+        guard !ruleSetSources.isEmpty else { return }
 
         DispatchQueue.global(qos: .utility).async {
-            var refreshedProviders = 0
-            for (name, provider) in providers.sorted(by: { $0.key < $1.key })
-            where ProxyProviderLoader.isStale(url: provider.url, interval: provider.interval) {
-                _ = ProxyProviderLoader.refresh(name: name, url: provider.url,
-                                                 filter: provider.filter,
-                                                 excludeFilter: provider.excludeFilter)
-                refreshedProviders += 1
-            }
-
             var refreshedSets = 0
             for item in ruleSetSources where RuleSetLoader.isStale(source: item.source) {
                 _ = RuleSetLoader.load(source: item.source, behavior: item.behavior)
                 refreshedSets += 1
             }
 
-            guard refreshedProviders > 0 || refreshedSets > 0 else { return }
-            NSLog("[provider] %@", "已刷新 \(refreshedProviders) 个订阅源、\(refreshedSets) 个规则集")
+            guard refreshedSets > 0 else { return }
+            NSLog("[provider] %@", "已刷新 \(refreshedSets) 个规则集")
             DispatchQueue.main.async {
                 self.rebuildEffective()
                 NotificationCenter.default.post(name: .providerRefreshed, object: nil)
@@ -550,6 +547,34 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             profile.proxies[i] = proxy
         } else {
             profile.proxies.append(proxy)
+        }
+        writeBackToProfileFile()
+        return true
+    }
+
+    /// 重命名并更新节点：替换原节点条目，并把策略组里对 `oldName` 的引用就地
+    /// 改成新名字，避免改名时丢失策略组成员。
+    @discardableResult
+    func renameProxy(from oldName: String, to updated: Profile.Proxy) -> Bool {
+        guard !activeIsSubscription else { return false }
+        lock.lock(); defer { lock.unlock() }
+        if oldName != updated.name {
+            profile.proxies.removeAll { $0.name == updated.name }
+            if let i = profile.proxies.firstIndex(where: { $0.name == oldName }) {
+                profile.proxies[i] = updated
+            } else {
+                profile.proxies.append(updated)
+            }
+            for i in profile.proxyGroups.indices {
+                for j in profile.proxyGroups[i].proxies.indices
+                where profile.proxyGroups[i].proxies[j] == oldName {
+                    profile.proxyGroups[i].proxies[j] = updated.name
+                }
+            }
+        } else if let i = profile.proxies.firstIndex(where: { $0.name == updated.name }) {
+            profile.proxies[i] = updated
+        } else {
+            profile.proxies.append(updated)
         }
         writeBackToProfileFile()
         return true
@@ -790,6 +815,9 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         // profile.yaml 由 apply → persistMerged 脱敏后重写；不直接拷档案原文。
         apply(raw: raw)
         ProfileCatalog.saveIndex(.init(entries: entries, activeID: activeID))
+        DispatchQueue.main.async {
+            MergedVPN.shared.applyConfigLive()
+        }
         return true
     }
 
@@ -1189,6 +1217,6 @@ extension Notification.Name {
 extension Notification.Name {
     /// 规则页标题栏的「添加规则」
     static let ruleAdd = Notification.Name("sdp.rule.add")
-    /// 规则页标题栏「更多」里的「重置规则匹配计数」
+    /// 规则页标题栏「更多」里的「重置规则命中计数」
     static let ruleResetHits = Notification.Name("sdp.rule.resetHits")
 }

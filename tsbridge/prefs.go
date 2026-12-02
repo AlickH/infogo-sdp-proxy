@@ -62,10 +62,10 @@ const (
 // 这些字段都能在引擎运行期通过 `local.Client.EditPrefs` 改，不需要重启或
 // 重新登录——这也是官方客户端改设备名不用重登的原因。
 type prefsOptions struct {
-	ExitNode               string `json:"exitNode,omitempty"`
-	ExitNodeAllowLANAccess *bool  `json:"exitNodeAllowLANAccess,omitempty"`
-	AcceptRoutes           *bool  `json:"acceptRoutes,omitempty"`
-	AcceptDNS              *bool  `json:"acceptDNS,omitempty"`
+	ExitNode               *string `json:"exitNode,omitempty"`
+	ExitNodeAllowLANAccess *bool   `json:"exitNodeAllowLANAccess,omitempty"`
+	AcceptRoutes           *bool   `json:"acceptRoutes,omitempty"`
+	AcceptDNS              *bool   `json:"acceptDNS,omitempty"`
 	// Hostname 是向控制面注册的设备名。改动会即时生效。
 	Hostname string `json:"hostname,omitempty"`
 	// AdvertiseExitNode 让本机成为出口节点：向控制面广告 0.0.0.0/0 与 ::/0。
@@ -74,7 +74,7 @@ type prefsOptions struct {
 }
 
 func (o prefsOptions) empty() bool {
-	return o.ExitNode == "" && o.ExitNodeAllowLANAccess == nil &&
+	return o.ExitNode == nil && o.ExitNodeAllowLANAccess == nil &&
 		o.AcceptRoutes == nil && o.AcceptDNS == nil && o.Hostname == "" &&
 		o.AdvertiseExitNode == nil
 }
@@ -89,7 +89,10 @@ func (o prefsOptions) validate() error {
 			return fmt.Errorf("tsbridge: invalid hostname %q", h)
 		}
 	}
-	target := strings.TrimSpace(o.ExitNode)
+	if o.ExitNode == nil {
+		return nil
+	}
+	target := strings.TrimSpace(*o.ExitNode)
 	if target == "" {
 		return nil
 	}
@@ -355,8 +358,13 @@ func (n *tsNode) tryApply() {
 	var wantID tailcfg.StableNodeID
 	var wantAuto ipn.ExitNodeExpression
 	isAuto := false
-	if o.ExitNode != "" {
-		if expr, ok := ipn.ParseAutoExitNodeString(o.ExitNode); ok {
+	clearExitNode := false
+	exitNodeTarget := ""
+	if o.ExitNode != nil {
+		exitNodeTarget = strings.TrimSpace(*o.ExitNode)
+		if exitNodeTarget == "" {
+			clearExitNode = true
+		} else if expr, ok := ipn.ParseAutoExitNodeString(exitNodeTarget); ok {
 			isAuto = true
 			wantAuto = expr
 			if string(cur.AutoExitNode) != string(expr) {
@@ -369,7 +377,7 @@ func (n *tsNode) tryApply() {
 				}
 			}
 		} else {
-			ip, id, err := resolveExitNode(o.ExitNode, st)
+			ip, id, err := resolveExitNode(exitNodeTarget, st)
 			if err != nil {
 				n.setApplyError(err.Error())
 				return
@@ -390,9 +398,10 @@ func (n *tsNode) tryApply() {
 	// 与期望不符才写，避免每次轮询都发 EditPrefs。
 	if o.AdvertiseExitNode != nil {
 		want := *o.AdvertiseExitNode
-		mp.AdvertiseRoutes = cur.AdvertiseRoutes
+		prev := append([]netip.Prefix(nil), cur.AdvertiseRoutes...)
 		cur.SetAdvertiseExitNode(want)
-		if !sameRoutes(mp.AdvertiseRoutes, cur.AdvertiseRoutes) {
+		if !sameRoutes(prev, cur.AdvertiseRoutes) {
+			mp.AdvertiseRoutes = append([]netip.Prefix(nil), cur.AdvertiseRoutes...)
 			mp.AdvertiseRoutesSet = true
 			changed = true
 		}
@@ -412,13 +421,23 @@ func (n *tsNode) tryApply() {
 		mp.ExitNodeAllowLANAccessSet = true
 		changed = true
 	}
-	if wantID != "" {
+	if clearExitNode {
+		if cur.ExitNodeID != "" || cur.ExitNodeIP.IsValid() || cur.AutoExitNode != "" {
+			mp.ExitNodeID = ""
+			mp.ExitNodeIDSet = true
+			mp.ExitNodeIP = netip.Addr{}
+			mp.ExitNodeIPSet = true
+			mp.AutoExitNode = ""
+			mp.AutoExitNodeSet = true
+			changed = true
+		}
+	} else if wantID != "" {
 		// 与 mihomo 一致：用 SetExitNodeIP 表达目标；tailscaled 自己解析成 ID。
 		already := cur.ExitNodeID != "" && cur.ExitNodeID != unresolvedExitID && string(cur.ExitNodeID) == string(wantID)
 		if !already {
 			mp.ExitNodeIPSet = true
-			if err := mp.SetExitNodeIP(o.ExitNode, st); err != nil {
-				n.setApplyError(fmt.Sprintf("设置 exit node %q 失败: %v", o.ExitNode, err))
+			if err := mp.SetExitNodeIP(exitNodeTarget, st); err != nil {
+				n.setApplyError(fmt.Sprintf("设置 exit node %q 失败: %v", exitNodeTarget, err))
 				return
 			}
 			changed = true
@@ -444,14 +463,14 @@ func (n *tsNode) tryApply() {
 
 	// 显式 exit node 还要等它真的被选中：ExitNodeStatus 由 backend 在
 	// netmap 里解析出节点并装好路由后才有。等不到就是明确失败。
-	if o.ExitNode != "" && !isAuto {
+	if exitNodeTarget != "" && !isAuto {
 		active, err := n.waitExitNodeActive(ctx, lc, wantID, wantIP)
 		if err != nil {
 			n.setApplyError(err.Error())
 			return
 		}
 		if !active {
-			n.setApplyError(fmt.Sprintf("tsbridge: exit node %q 已写入 prefs 但未生效（ExitNodeStatus 为空）", o.ExitNode))
+			n.setApplyError(fmt.Sprintf("tsbridge: exit node %q 已写入 prefs 但未生效（ExitNodeStatus 为空）", exitNodeTarget))
 			return
 		}
 	}
@@ -535,12 +554,16 @@ func (n *tsNode) prefsReport() *prefsReport {
 	if !n.prefs.configured {
 		return nil
 	}
+	var exitTarget string
+	if n.prefs.opts.ExitNode != nil {
+		exitTarget = *n.prefs.opts.ExitNode
+	}
 	r := &prefsReport{
 		Configured:             true,
 		Applied:                n.prefs.applied,
 		Error:                  n.prefs.lastErr,
 		Pending:                n.prefs.pending,
-		ExitNodeTarget:         n.prefs.opts.ExitNode,
+		ExitNodeTarget:         exitTarget,
 		RouteAll:               n.prefs.snapshot.RouteAll,
 		CorpDNS:                n.prefs.snapshot.CorpDNS,
 		ExitNodeAllowLANAccess: n.prefs.snapshot.ExitNodeAllowLANAccess,
@@ -649,6 +672,19 @@ func verifyPrefs(p *ipn.Prefs, o prefsOptions, wantID tailcfg.StableNodeID, want
 	if o.ExitNodeAllowLANAccess != nil && p.ExitNodeAllowLANAccess != *o.ExitNodeAllowLANAccess {
 		return fmt.Errorf("tsbridge: exit-node-allow-lan-access 未生效（%v，期望 %v）",
 			p.ExitNodeAllowLANAccess, *o.ExitNodeAllowLANAccess)
+	}
+	if o.AdvertiseExitNode != nil {
+		hasExitRoutes := p.AdvertisesExitNode()
+		if hasExitRoutes != *o.AdvertiseExitNode {
+			return fmt.Errorf("tsbridge: advertise-exit-node 未生效（%v，期望 %v）",
+				hasExitRoutes, *o.AdvertiseExitNode)
+		}
+	}
+	if o.ExitNode != nil && strings.TrimSpace(*o.ExitNode) == "" {
+		if p.ExitNodeID != "" || p.ExitNodeIP.IsValid() || p.AutoExitNode != "" {
+			return fmt.Errorf("tsbridge: exit node 未清除（ID=%q IP=%v auto=%q）",
+				p.ExitNodeID, p.ExitNodeIP, p.AutoExitNode)
+		}
 	}
 	if wantAuto != "" && p.AutoExitNode != wantAuto {
 		return fmt.Errorf("tsbridge: auto exit node 未生效（%q，期望 %q）", p.AutoExitNode, wantAuto)

@@ -1,111 +1,112 @@
 import Foundation
-import Tsbridge
 
-/// ZeroTier 引擎的 Swift 封装。
+/// 原生 Swift + C ZeroTier 运行时（彻底替代 `Tsbridge` Go 桥）。
 ///
-/// 底层是 MPL-2.0 的 `github.com/metacubex/zerotier-go`（纯 Go 的 ZeroTier One
-/// 节点引擎），并入 `Tsbridge.framework` 链接进扩展。数据面只搬裸 IP 包：
-///
-///   - `readOutboundPacket`（阻塞）→ NE 的 `packetFlow.writePackets`
-///   - `deliverInboundPacket` ← NE 的 `packetFlow.readPackets`
-///
-/// ZeroTier 的虚拟网络是 L2；Go 侧的 `iplink` 已经处理 ARP/NDP，并把它适配成
-/// 三层 IP 包，所以这里不需要再实现任何协议细节。
-final class ZeroTierRuntime: ZeroTierTransport {
+/// 底层由 `ZTNode` + `ZTIdentity` + `ZTWorld` + `ZTPacket` + `ZTIPLink` 构成，
+/// 零 Go 运行时依赖、零 `Tsbridge` 引用。
+final class ZeroTierRuntime: ZeroTierTransport, @unchecked Sendable {
     private let lock = NSLock()
-    private let startQueue = DispatchQueue(label: "zerotier.start")
-    private var running = false
+    private let startQueue = DispatchQueue(label: "zerotier.native.start")
+    private var node: ZTNode?
     private var generation: UInt64 = 0
-    private var packetHandler: ((Data) -> Void)?
 
-    /// 启动节点并加入网络。`configuration` 字段见 ztbridge.Start：
-    /// network / stateDir / identitySecret / planetPath / primaryPort /
-    /// tcpFallback / tcpFallbackRelay。
     func start(configuration: [String: Any],
                packetHandler: @escaping (Data) -> Void,
                completion: @escaping (Error?) -> Void) {
-        guard JSONSerialization.isValidJSONObject(configuration),
-              let data = try? JSONSerialization.data(withJSONObject: configuration),
-              let json = String(data: data, encoding: .utf8) else {
+        guard let rawNet = (configuration["network"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              rawNet.count == 16,
+              let networkID = UInt64(rawNet, radix: 16), networkID != 0 else {
             completion(ZeroTierError.invalidConfiguration)
             return
         }
+
         lock.lock()
         generation &+= 1
         let gen = generation
-        self.packetHandler = packetHandler
+        let oldNode = node
+        node = nil
         lock.unlock()
+        oldNode?.stop()
 
         startQueue.async {
-            self.lock.lock()
-            let stillValidBeforeStart = (self.generation == gen)
-            self.lock.unlock()
-            guard stillValidBeforeStart else {
-                completion(ZeroTierError.notRunning)
-                return
-            }
+            do {
+                let stateDir = (configuration["stateDir"] as? String) ?? NSTemporaryDirectory()
+                let identity = try self.loadOrCreateIdentity(
+                    explicitSecret: configuration["identitySecret"] as? String,
+                    stateDir: stateDir
+                )
+                let planet: ZTWorld
+                if let planetPath = configuration["planetPath"] as? String, !planetPath.isEmpty,
+                   let data = try? Data(contentsOf: URL(fileURLWithPath: planetPath)) {
+                    planet = try ZTWorld.parsePlanet(data)
+                } else {
+                    planet = try ZTWorld.defaultPlanet()
+                }
+                let port = UInt16(max(0, min(65535, (configuration["primaryPort"] as? Int) ?? 0)))
 
-            var error: NSError?
-            if TsbridgeZerotierStart(json, &error) {
+                let ztNode = ZTNode(identity: identity, networkID: networkID, planet: planet, listenPort: port)
+                try ztNode.start(onIPPacket: packetHandler, onConfigUpdated: { _ in })
+
                 self.lock.lock()
                 let stillValid = (self.generation == gen)
-                if stillValid {
-                    self.running = true
-                }
+                if stillValid { self.node = ztNode }
                 self.lock.unlock()
+
                 if !stillValid {
-                    var stopErr: NSError?
-                    _ = TsbridgeZerotierStop(&stopErr)
+                    ztNode.stop()
                     completion(ZeroTierError.notRunning)
                     return
                 }
-                self.startPump(generation: gen)
                 completion(nil)
-            } else {
-                completion(error ?? ZeroTierError.startFailed)
+            } catch {
+                completion(error)
             }
         }
     }
 
-    /// 本机 → ZeroTier 的裸 IP 包。
     func deliverInboundPacket(_ packet: Data) -> Error? {
-        var error: NSError?
-        if TsbridgeZerotierDeliverInboundPacket(packet, &error) {
-            return nil
-        }
-        return error ?? ZeroTierError.notRunning
+        lock.lock()
+        let active = node
+        lock.unlock()
+        guard let active else { return ZeroTierError.notRunning }
+        return active.deliverOutboundIPPacket(packet) ? nil : ZeroTierError.notRunning
     }
 
-    /// 运行时状态 JSON（network / assigned / routes / mtu / peers / online）。
     func statusJSON() -> Data? {
-        TsbridgeZerotierStatus().data(using: .utf8)
+        lock.lock()
+        let active = node
+        lock.unlock()
+        guard let active else { return nil }
+        return try? JSONSerialization.data(withJSONObject: active.statusSnapshot())
     }
 
     func stop() {
         lock.lock()
         generation &+= 1
-        running = false
+        let active = node
+        node = nil
         lock.unlock()
-        var error: NSError?
-        _ = TsbridgeZerotierStop(&error)
+        active?.stop()
     }
 
-    private func startPump(generation gen: UInt64) {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            while let self {
-                self.lock.lock()
-                let alive = self.running && self.generation == gen
-                self.lock.unlock()
-                if !alive { break }
-                guard let packet = TsbridgeZerotierReadOutboundPacket() as Data? else { break }
-                self.lock.lock()
-                let stillAlive = self.running && self.generation == gen
-                let handler = stillAlive ? self.packetHandler : nil
-                self.lock.unlock()
-                if !stillAlive { break }
-                handler?(packet)
-            }
+    private func loadOrCreateIdentity(explicitSecret: String?, stateDir: String) throws -> ZTIdentity {
+        if let secret = explicitSecret?.trimmingCharacters(in: .whitespacesAndNewlines), !secret.isEmpty {
+            return try ZTIdentity.parse(secret)
         }
+        let dirURL = URL(fileURLWithPath: stateDir, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        let fileURL = dirURL.appendingPathComponent("identity.secret")
+        if let raw = try? String(contentsOf: fileURL, encoding: .utf8),
+           let parsed = try? ZTIdentity.parse(raw), parsed.hasPrivate {
+            return parsed
+        }
+        let created = try ZTIdentity.generate()
+        if let secret = created.secretString {
+            try? secret.write(to: fileURL, atomically: true, encoding: .utf8)
+        }
+        return created
     }
 }
 
@@ -116,16 +117,14 @@ enum ZeroTierError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .invalidConfiguration: return "ZeroTier 配置不是合法的 JSON"
+        case .invalidConfiguration: return "ZeroTier 配置无效"
         case .startFailed: return "ZeroTier 启动失败"
         case .notRunning: return "ZeroTier 没有运行"
         }
     }
 }
 
-
 extension ZeroTierEngine {
-    /// 生产环境的默认构造：注入真实的 Go 桥。
     convenience init(name: String) {
         self.init(name: name, transport: ZeroTierRuntime())
     }

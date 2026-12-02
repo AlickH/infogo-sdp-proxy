@@ -52,6 +52,23 @@ enum SharedStore {
     static var configURL: URL? { fileURL("ne-config.json") }
     /// 扩展自述状态（扩展写，UI 只读，仅用于展示引擎细节）
     static var stateURL: URL? { fileURL("state.json") }
+    /// 规则命中计数持久化文件（NE 定期与退出时落盘，启动时加载；UI 离线时兜底读取）。
+    static var ruleHitsURL: URL? { fileURL("rule-hits.json") }
+
+    static func readRuleHits() -> [String: Int] {
+        guard let url = ruleHitsURL,
+              let data = try? Data(contentsOf: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Int] else {
+            return [:]
+        }
+        return obj
+    }
+
+    static func clearRuleHits() {
+        guard let url = ruleHitsURL else { return }
+        try? Data("{}".utf8).write(to: url, options: .atomic)
+        secure(url)
+    }
 
     // MARK: - 配置（UI 写，NE 读）
 
@@ -194,5 +211,76 @@ extension ProfileSecrets {
             return false
         }
         return SharedStore.writeSecrets(data)
+    }
+}
+
+/// 策略组自动切换事件（NE 写入 App Group 容器后通过 Darwin 通知唤醒 App 发送系统通知）。
+struct PolicySwitchEvent: Codable, Sendable {
+    let id: String
+    let group: String
+    let groupType: String
+    let from: String
+    let to: String
+    let reason: String
+    let timestamp: Double
+}
+
+extension SharedStore {
+    static let policySwitchNotificationName = "KLU8GF65GP.com.alick.flame.policy-switch"
+    static var policySwitchEventsURL: URL? { fileURL("policy-switch-events.json") }
+    private static let policySwitchLock = NSLock()
+
+    /// 全局开关：是否在代理组自动切换时发送系统通知（默认开启）。
+    static var policySwitchNotificationsEnabled: Bool {
+        get {
+            guard let defaults = UserDefaults(suiteName: groupID),
+                  defaults.object(forKey: "policySwitchNotificationsEnabled") != nil else {
+                return true
+            }
+            return defaults.bool(forKey: "policySwitchNotificationsEnabled")
+        }
+        set {
+            UserDefaults(suiteName: groupID)?.set(newValue, forKey: "policySwitchNotificationsEnabled")
+        }
+    }
+
+    /// 写入一条策略切换事件并广播 Darwin 通知（线程安全，保留最近 120 秒内最多 20 条）。
+    static func appendPolicySwitchEvent(_ event: PolicySwitchEvent) {
+        guard let url = policySwitchEventsURL else { return }
+        policySwitchLock.lock()
+        let cutoff = Date().timeIntervalSince1970 - 120
+        var list = (try? Data(contentsOf: url)).flatMap {
+            try? JSONDecoder().decode([PolicySwitchEvent].self, from: $0)
+        } ?? []
+        list = list.filter { $0.timestamp >= cutoff }
+        list.append(event)
+        if list.count > 20 {
+            list = Array(list.suffix(20))
+        }
+        if let data = try? JSONEncoder().encode(list) {
+            try? data.write(to: url, options: .atomic)
+            secure(url)
+        }
+        policySwitchLock.unlock()
+
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            CFNotificationName(policySwitchNotificationName as CFString),
+            nil,
+            nil,
+            true
+        )
+    }
+
+    /// 读取最近写入的策略切换事件。
+    static func readPolicySwitchEvents() -> [PolicySwitchEvent] {
+        guard let url = policySwitchEventsURL else { return [] }
+        policySwitchLock.lock()
+        defer { policySwitchLock.unlock() }
+        guard let data = try? Data(contentsOf: url),
+              let list = try? JSONDecoder().decode([PolicySwitchEvent].self, from: data) else {
+            return []
+        }
+        return list
     }
 }

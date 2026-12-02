@@ -196,6 +196,21 @@ struct HijackDNSFilter: Sendable {
     }
 }
 
+/// Surge `block-quic`：全局 QUIC 屏蔽模式（per-policy / all-proxy / all）。
+enum QUICBlockMode: String, Equatable, Sendable {
+    case perPolicy = "per-policy"
+    case allProxy = "all-proxy"
+    case all = "all"
+
+    static func parse(_ raw: String?) -> QUICBlockMode? {
+        guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !s.isEmpty else {
+            return nil
+        }
+        return QUICBlockMode(rawValue: s)
+    }
+}
+
 /// NE 侧消费的 Surge `[General]` + `[Host]` 统一运行时视图。
 ///
 /// 优先读取 `ne-config.json["surgeRuntime"]`（由宿主 App 在保存/切换档案时同步），
@@ -208,6 +223,7 @@ struct SurgeRuntimeConfig: Equatable, Sendable {
     var excludeSimpleHostnames: Bool = false
     var excludeSimpleHostnamesExplicit: Bool? = nil
     var udpPolicyNotSupportedBehaviour: UDPNotSupportedBehaviour = .reject
+    var blockQUICMode: QUICBlockMode = .perPolicy
     var hijackDNS: [String] = []
     var logLevel: String? = nil
     var hosts: [Profile.HostEntry] = []
@@ -233,6 +249,10 @@ struct SurgeRuntimeConfig: Equatable, Sendable {
                let parsed = UDPNotSupportedBehaviour.parse(s) {
                 out.udpPolicyNotSupportedBehaviour = parsed
             }
+            if let s = raw["blockQUICMode"] as? String,
+               let parsed = QUICBlockMode.parse(s) {
+                out.blockQUICMode = parsed
+            }
             out.hijackDNS = (raw["hijackDNS"] as? [String]) ?? []
             if let s = raw["logLevel"] as? String, !s.isEmpty {
                 out.logLevel = s
@@ -256,6 +276,7 @@ struct SurgeRuntimeConfig: Equatable, Sendable {
         out.excludeSimpleHostnames = g.excludeSimpleHostnames ?? false
         out.excludeSimpleHostnamesExplicit = g.excludeSimpleHostnames
         out.udpPolicyNotSupportedBehaviour = UDPNotSupportedBehaviour.parse(g.udpPolicyNotSupportedBehaviour) ?? .reject
+        out.blockQUICMode = QUICBlockMode.parse(g.blockQUICMode) ?? .perPolicy
         out.hijackDNS = g.hijackDNS
         out.logLevel = g.logLevel
         out.hosts = profile.hosts

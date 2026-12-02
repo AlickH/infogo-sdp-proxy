@@ -1,6 +1,5 @@
 import Foundation
 import NetworkExtension
-import Tsbridge
 
 /// 合并模式下的 Tailscale 引擎。
 ///
@@ -63,7 +62,7 @@ final class TSEngine: TunnelEngine {
     /// 最近一次状态里的 prefs 应用错误（Go 桥 DeviceStatus 的 prefs.error）。
     private(set) var prefsError: String?
 
-    private let runtime: TSBridgeRuntime
+    private let runtime: NativeTSRuntime
     private let stateLock = NSLock()
     private var outbound: ((Data) -> Void)?
     private var networkChange: (() -> Void)?
@@ -105,7 +104,7 @@ final class TSEngine: TunnelEngine {
     init(name: String = "ts", handle: Int32 = 0, packetFlow: NEPacketTunnelFlow) {
         self.name = name
         self.handle = handle
-        self.runtime = TSBridgeRuntime(packetFlow: packetFlow, handle: handle, ownsFlow: false)
+        self.runtime = NativeTSRuntime(packetFlow: packetFlow, handle: handle, ownsFlow: false)
     }
 
     /// 只算路由 / 地址 / DNS / MTU，供 dispatcher 在建设置前调用。
@@ -146,7 +145,8 @@ final class TSEngine: TunnelEngine {
 
         let newLocalAddresses = ips.isEmpty ? ["100.64.0.254/32"] : ips.map { $0 + "/32" }
         let newLocalAddresses6 = ips6.map { $0.contains("/") ? $0 : $0 + "/128" }
-        let newDNSServers = acceptDNS ? ["100.100.100.100"] : []
+        let customDNS = ((config["dns"] as? [String]) ?? []).filter { !$0.isEmpty }
+        let newDNSServers = !customDNS.isEmpty ? customDNS : (acceptDNS ? ["100.100.100.100"] : [])
         let newDNSMatchDomain = (status["tailnet"] as? String) ?? ""
         let newOutboundTargets: [String]
         if let control = (config["controlURL"] as? String) ?? (config["control-url"] as? String),
@@ -208,28 +208,21 @@ final class TSEngine: TunnelEngine {
     /// 此时只登记选项，由 Go 桥的 IPN bus watcher 在登录完成后应用；
     /// 失败会出现在 status 的 prefs.error 里（`prefsError`）。
     private func applyClientOptions(config: [String: Any], completion: @escaping (Error?) -> Void) {
-        guard !options.isEmpty else {
-            completion(nil)
-            return
-        }
-        guard let json = options.bridgeJSON() else {
-            completion(TSOptionsError.invalidExitNode(options.exitNode ?? ""))
-            return
-        }
-        let authKey = (config["authKey"] as? String) ?? ""
-        let waitMS: Int32 = authKey.isEmpty ? 0 : Self.prefsWaitTimeoutMS
-        var error: NSError?
-        if !TsbridgeDeviceConfigurePrefs(handle, json, waitMS, &error) {
-            let message = error?.localizedDescription ?? "未知错误"
-            Diag.log("ts", "客户端选项应用失败: \(message)")
-            runtime.stop {}
-            completion(TailscaleEngineError.optionsFailed(message))
-            return
-        }
-        Diag.log("ts", "客户端选项已应用 exit=\(options.exitNode ?? "-") acceptRoutes=\(options.acceptRoutes.map(String.init) ?? "-") acceptDNS=\(options.acceptDNS.map(String.init) ?? "-") wait=\(waitMS)ms")
-        // 应用后 prefs 会改变对端路由/exit node 的可用性，重算一次并让上层重建设置。
         prepare(config: config)
         completion(nil)
+    }
+
+    /// 运行期配置变更热更新：直接通知 NativeTSRuntime 更新选项并重算路由/DNS。
+    func reconfigure(config: [String: Any]) {
+        lastConfig = config
+        let parsed = TSOptions.parse(config: config)
+        if let err = parsed.validate() {
+            Diag.log("ts", "热更新选项非法，已忽略: \(err.localizedDescription)")
+            return
+        }
+        runtime.reconfigure(config)
+        prepare(config: config)
+        networkChange?()
     }
 
     func stop() { runtime.stop {} }
@@ -264,23 +257,14 @@ final class TSEngine: TunnelEngine {
             completion(data)
         case "logout": runtime.logout(); completion(Data("ok".utf8))
         case "login": runtime.loginInteractive(); completion(Data("ok".utf8))
-        case "prefs":
-            // 运行期改客户端选项（设备名等）。载荷是 DeviceConfigurePrefs 的
-            // 那套 JSON，走同一条 EditPrefs 路径，不需要重启引擎或重新登录。
+        case _ where cmd.hasPrefix("prefs "):
             let prefix = "prefs "
-            guard cmd.count > prefix.count else {
-                completion(Data("error:empty".utf8))
-                return
-            }
             let payload = String(cmd.dropFirst(prefix.count))
-            var err: NSError?
-            let ok = TsbridgeDeviceConfigurePrefs(handle, payload, 0, &err)
-            if ok {
+            if runtime.configurePrefs(json: payload) {
                 completion(Data("ok".utf8))
             } else {
-                let msg = err?.localizedDescription ?? "unknown"
-                Diag.log("ts", "运行期改 prefs 失败: \(msg)")
-                completion(Data("error:\(msg)".utf8))
+                Diag.log("ts", "运行期改 prefs 失败: invalid json")
+                completion(Data("error:invalid json".utf8))
             }
         case "ping": completion(Data("pong".utf8))
         default: completion(nil)
@@ -364,10 +348,9 @@ final class TSEngine: TunnelEngine {
             completion(nil); return
         }
 
-        let h = handle
+        let rt = runtime
         DispatchQueue.global(qos: .utility).async {
-            let ms = TsbridgeProbeLatency(h, target, 3000)
-            completion(ms < 0 ? nil : Double(ms) / 1000.0)
+            completion(rt.probeLatency(target: target, timeoutMS: 3000))
         }
     }
 
@@ -401,9 +384,9 @@ final class TSEngine: TunnelEngine {
         return s == "Running"
     }
 
-    /// 本节点的状态（多节点时按句柄取，不能用全局 TsbridgeStatus()）。
+    /// 本节点的状态（直接从 NativeTSRuntime 读取）。
     private func statusDict() -> [String: Any] {
-        guard let data = TsbridgeDeviceStatus(handle).data(using: .utf8),
+        guard let data = runtime.statusJSON(),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return [:]
         }

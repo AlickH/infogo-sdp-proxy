@@ -69,6 +69,25 @@ NSErrorDomain const MASQUEErrorDomain = @"MASQUEErrorDomain";
            congestionControl:(nullable NSString *)congestionControl
                         cwnd:(NSInteger)cwnd
                   bbrProfile:(nullable NSString *)bbrProfile {
+    return [self initWithHost:host port:port sni:sni privateKey:privateKey
+                    publicKey:publicKey skipCertVerify:skipCertVerify
+                      network:network congestionControl:congestionControl
+                         cwnd:cwnd bbrProfile:bbrProfile
+                     username:nil password:nil];
+}
+
+- (instancetype)initWithHost:(NSString *)host
+                        port:(uint16_t)port
+                         sni:(nullable NSString *)sni
+                  privateKey:(nullable NSString *)privateKey
+                   publicKey:(nullable NSString *)publicKey
+              skipCertVerify:(BOOL)skipCertVerify
+                     network:(nullable NSString *)network
+           congestionControl:(nullable NSString *)congestionControl
+                        cwnd:(NSInteger)cwnd
+                  bbrProfile:(nullable NSString *)bbrProfile
+                    username:(nullable NSString *)username
+                    password:(nullable NSString *)password {
     self = [super init];
     if (self) {
         Class coreClass = NSClassFromString(@"MQCoreConnectionImpl");
@@ -85,7 +104,9 @@ NSErrorDomain const MASQUEErrorDomain = @"MASQUEErrorDomain";
                          network:network
                congestionControl:congestionControl
                             cwnd:cwnd
-                      bbrProfile:bbrProfile];
+                      bbrProfile:bbrProfile
+                        username:username
+                        password:password];
         }
     }
     return self;

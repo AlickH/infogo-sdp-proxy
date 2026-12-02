@@ -61,9 +61,11 @@ enum ProfileYAML {
         var providerName = ""
         /// provider 直接子层级的缩进，用于排除 health-check 等嵌套子块里的同名字段
         var providerFieldIndent: Int? = nil
+        var providerOverrideIndent: Int? = nil
         /// proxies / proxy-groups 段里条目的缩进层级，用于区分条目与列表值
         var itemIndent: Int? = nil
         var providerIndent = Int.max
+        var providerExcludeFilters: [String: String] = [:]
         /// 顶层 `sub-rules:` 段里正在收集的子规则名
         var subRuleName = ""
         var subRuleNames = Set<String>()
@@ -316,30 +318,58 @@ enum ProfileYAML {
                             providerName = key
                             providerIndent = indent
                             providerFieldIndent = nil
+                            providerOverrideIndent = nil
+                        } else if !providerName.isEmpty, key == "override" {
+                            providerOverrideIndent = indent
+                        } else if !providerName.isEmpty,
+                                  let ovIndent = providerOverrideIndent,
+                                  indent <= ovIndent {
+                            providerOverrideIndent = nil
                         }
                     } else if !providerName.isEmpty {
-                        // 同上：只认直接子层级的 url，跳过 health-check 里的
-                        let fieldIndent = indent
-                        if providerFieldIndent == nil || fieldIndent < providerFieldIndent! {
-                            providerFieldIndent = fieldIndent
-                        }
-                        if fieldIndent == providerFieldIndent {
+                        if let ovIndent = providerOverrideIndent, indent > ovIndent {
                             var entry = profile.proxyProviders[providerName]
                                 ?? Profile.ProxyProvider(name: providerName, url: "")
+                            let val = unquote(rest)
+                            let low = val.lowercased()
                             switch key {
-                            case "url":            entry.url = unquote(rest)
-                            case "filter":         entry.filter = unquote(rest)
-                            case "exclude-filter": entry.excludeFilter = unquote(rest)
-                            case "interval":       entry.interval = Int(unquote(rest)) ?? entry.interval
-                            case "append":
-                                let inner = rest.trimmingCharacters(
-                                    in: CharacterSet(charactersIn: "[]"))
-                                entry.append = inner.split(separator: ",")
-                                    .map { unquote($0.trimmingCharacters(in: .whitespaces)) }
-                                    .filter { !$0.isEmpty }
+                            case "additional-prefix", "prefix": entry.overridePrefix = val
+                            case "additional-suffix", "suffix": entry.overrideSuffix = val
+                            case "udp":
+                                if ["true", "yes", "1", "on"].contains(low) { entry.overrideUDP = true }
+                                else if ["false", "no", "0", "off"].contains(low) { entry.overrideUDP = false }
+                            case "block-quic":
+                                if ["true", "yes", "1", "on"].contains(low) { entry.overrideBlockQUIC = true }
+                                else if ["false", "no", "0", "off"].contains(low) { entry.overrideBlockQUIC = false }
+                            case "dialer-proxy": entry.overrideDialerProxy = val
                             default: break
                             }
                             profile.proxyProviders[providerName] = entry
+                        } else {
+                            providerOverrideIndent = nil
+                            // 同上：只认直接子层级的 url，跳过 health-check 里的
+                            let fieldIndent = indent
+                            if providerFieldIndent == nil || fieldIndent < providerFieldIndent! {
+                                providerFieldIndent = fieldIndent
+                            }
+                            if fieldIndent == providerFieldIndent {
+                                var entry = profile.proxyProviders[providerName]
+                                    ?? Profile.ProxyProvider(name: providerName, url: "")
+                                switch key {
+                                case "url":            entry.url = unquote(rest)
+                                case "filter":         entry.filter = unquote(rest)
+                                case "exclude-filter": providerExcludeFilters[providerName] = unquote(rest)
+                                case "interval":       entry.interval = Int(unquote(rest)) ?? entry.interval
+                                case "append":
+                                    let inner = rest.trimmingCharacters(
+                                        in: CharacterSet(charactersIn: "[]"))
+                                    entry.append = inner.split(separator: ",")
+                                        .map { unquote($0.trimmingCharacters(in: .whitespaces)) }
+                                        .filter { !$0.isEmpty }
+                                default: break
+                                }
+                                profile.proxyProviders[providerName] = entry
+                            }
                         }
                     }
                 }
@@ -530,6 +560,12 @@ enum ProfileYAML {
             }
         }
         flush()
+        for (name, exclude) in providerExcludeFilters where !exclude.isEmpty {
+            if var entry = profile.proxyProviders[name] {
+                entry.filter = Profile.combineFilter(include: entry.filter, exclude: exclude)
+                profile.proxyProviders[name] = entry
+            }
+        }
         return profile
     }
 
@@ -587,8 +623,9 @@ enum ProfileYAML {
             let type = (item["type"] as? String) ?? "select"
             let list = (item["proxies"] as? [String]) ?? []
             let use = (item["use"] as? [String]) ?? []
-            let filter = (item["filter"] as? String) ?? ""
-            let exclude = (item["exclude-filter"] as? String) ?? ""
+            let rawFilter = (item["filter"] as? String) ?? ""
+            let rawExclude = (item["exclude-filter"] as? String) ?? ""
+            let filter = Profile.combineFilter(include: rawFilter, exclude: rawExclude)
             let testURL = (item["url"] as? String) ?? (item["test-url"] as? String) ?? ""
             let explicitInterval = (item["interval"] as? Int)
                 ?? (item["interval"] as? String).flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
@@ -618,9 +655,25 @@ enum ProfileYAML {
             let tolerance = (item["tolerance"] as? Int)
                 ?? (item["tolerance"] as? String).flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
                 ?? 0
+            let noAlert: Bool = {
+                if let b = item["no-alert"] as? Bool { return b }
+                if let s = item["no-alert"] as? String {
+                    return ["true", "yes", "1", "on"].contains(s.trimmingCharacters(in: .whitespaces).lowercased())
+                }
+                return false
+            }()
+            let category = (item["category"] as? String) ?? ""
+            let strategy = ((item["strategy"] as? String) ?? "").lowercased()
+            let expectedStatus = (item["expected-status"] as? String)
+                ?? (item["expected-status"] as? Int).map(String.init)
+                ?? ""
+            let maxFailedTimes = (item["max-failed-times"] as? Int)
+                ?? (item["max-failed-times"] as? String).flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+                ?? 0
+            let icon = (item["icon"] as? String) ?? ""
             profile.proxyGroups.append(.init(name: name, type: type,
                                              proxies: list, use: use,
-                                             filter: filter, excludeFilter: exclude,
+                                             filter: filter,
                                              testURL: testURL,
                                              interval: interval,
                                              hasExplicitInterval: hasExplicitInterval,
@@ -631,7 +684,13 @@ enum ProfileYAML {
                                              dialerProxy: dialer,
                                              policyPriority: policyPriority,
                                              preferASN: preferASN,
-                                             tolerance: max(0, tolerance)))
+                                             tolerance: max(0, tolerance),
+                                             noAlert: noAlert,
+                                             category: category,
+                                             strategy: strategy,
+                                             expectedStatus: expectedStatus,
+                                             maxFailedTimes: max(0, maxFailedTimes),
+                                             icon: icon))
         default:
             break
         }
@@ -943,14 +1002,11 @@ enum ProfileYAML {
             if !g.use.isEmpty {
                 out.append("    use: [\(g.use.joined(separator: ", "))]")
             }
-            // filter/exclude-filter 是组选择节点的唯一范围约束；之前序列化
+            // filter 是组选择节点的唯一范围约束；之前序列化
             // 直接丢掉，导致 App 里带 filter 的组在 NE 读的 profile.yaml 里
             // 变成「全部节点」，选了 AI 组也会跑到美国节点。
             if !g.filter.isEmpty {
                 out.append("    filter: \(quoted(g.filter))")
-            }
-            if !g.excludeFilter.isEmpty {
-                out.append("    exclude-filter: \(quoted(g.excludeFilter))")
             }
             if !g.testURL.isEmpty {
                 out.append("    url: \(quoted(g.testURL))")
@@ -973,6 +1029,24 @@ enum ProfileYAML {
             out.append("    interval: \(g.interval)")
             if !g.lazy {
                 out.append("    lazy: false")
+            }
+            if g.noAlert {
+                out.append("    no-alert: true")
+            }
+            if !g.category.isEmpty {
+                out.append("    category: \(quoted(g.category))")
+            }
+            if !g.icon.isEmpty {
+                out.append("    icon: \(quoted(g.icon))")
+            }
+            if !g.strategy.isEmpty && g.strategy != "round-robin" {
+                out.append("    strategy: \(g.strategy)")
+            }
+            if !g.expectedStatus.isEmpty {
+                out.append("    expected-status: \(quoted(g.expectedStatus))")
+            }
+            if g.maxFailedTimes > 0 {
+                out.append("    max-failed-times: \(g.maxFailedTimes)")
             }
             if g.hasExplicitTimeout || g.timeout != 5 {
                 out.append("    timeout: \(g.timeout)")
@@ -1004,11 +1078,28 @@ enum ProfileYAML {
                 out.append("    url: \"\(p.url)\"")
                 out.append("    interval: \(p.interval)")
                 if !p.filter.isEmpty { out.append("    filter: \"\(p.filter)\"") }
-                if !p.excludeFilter.isEmpty {
-                    out.append("    exclude-filter: \"\(p.excludeFilter)\"")
-                }
                 if !p.append.isEmpty {
                     out.append("    append: [\(p.append.joined(separator: ", "))]")
+                }
+                if !p.overridePrefix.isEmpty || !p.overrideSuffix.isEmpty
+                    || p.overrideUDP != nil || p.overrideBlockQUIC != nil
+                    || !p.overrideDialerProxy.isEmpty {
+                    out.append("    override:")
+                    if !p.overridePrefix.isEmpty {
+                        out.append("      additional-prefix: \(quoted(p.overridePrefix))")
+                    }
+                    if !p.overrideSuffix.isEmpty {
+                        out.append("      additional-suffix: \(quoted(p.overrideSuffix))")
+                    }
+                    if let udp = p.overrideUDP {
+                        out.append("      udp: \(udp ? "true" : "false")")
+                    }
+                    if let bq = p.overrideBlockQUIC {
+                        out.append("      block-quic: \(bq ? "true" : "false")")
+                    }
+                    if !p.overrideDialerProxy.isEmpty {
+                        out.append("      dialer-proxy: \(quoted(p.overrideDialerProxy))")
+                    }
                 }
             }
         }

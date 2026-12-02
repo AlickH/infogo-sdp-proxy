@@ -58,6 +58,7 @@ struct Profile: Equatable {
         var readEtcHosts: Bool? = nil
         var excludeSimpleHostnames: Bool? = nil
         var udpPolicyNotSupportedBehaviour: String? = nil
+        var blockQUICMode: String? = nil
         var hijackDNS: [String] = []
         var logLevel: String? = nil
         /// 完整 IPv6 支持：开启后查 AAAA 记录，否则只在直连 IPv6 地址时可用。
@@ -105,6 +106,7 @@ struct Profile: Equatable {
                 || readEtcHosts != nil
                 || excludeSimpleHostnames != nil
                 || udpPolicyNotSupportedBehaviour != nil
+                || blockQUICMode != nil
                 || !hijackDNS.isEmpty
                 || logLevel != nil
                 || ipv6 != nil
@@ -336,10 +338,8 @@ struct Profile: Equatable {
     struct ProxyProvider: Equatable, Identifiable {
         var name: String
         var url: String
-        /// 只保留匹配该正则的节点
+        /// 节点过滤正则（支持负向前瞻 `(?!...)` 表示排除）
         var filter: String = ""
-        /// 排除匹配该正则的节点
-        var excludeFilter: String = ""
         /// 更新间隔（秒），与 Clash 的 interval 一致
         var interval: Int = 3600
         /// 追加到该订阅节点列表末尾的**本机节点名**。
@@ -348,6 +348,13 @@ struct Profile: Equatable {
         /// 但订阅本身没有这个能力。这里把它补上：订阅 = 远端节点 + 本地追加，
         /// 合起来才是最终生效的列表。
         var append: [String] = []
+        /// 批量覆写：为订阅拉回来的节点名统一加前缀/后缀
+        var overridePrefix: String = ""
+        var overrideSuffix: String = ""
+        /// 批量覆写：统一开启/关闭 UDP、阻止 QUIC、或指定前置代理
+        var overrideUDP: Bool? = nil
+        var overrideBlockQUIC: Bool? = nil
+        var overrideDialerProxy: String = ""
         var id: String { name }
     }
     /// 规则原文，形如 `DOMAIN-SUFFIX,google.com,SDP`。
@@ -494,20 +501,34 @@ struct Profile: Equatable {
         for (providerName, provider) in proxyProviders.sorted(by: { $0.key < $1.key }) {
             var names: [String] = []
             var nodes = loader(providerName, provider.url)
-            // 订阅源自己的 filter / exclude-filter：机场会把「剩余流量」这类
+            // 订阅源自己的 filter：机场会把「剩余流量」这类
             // 假节点塞进订阅，它们不可拨号，必须在这里就挡掉。
-            nodes = Self.applyFilters(nodes, filter: provider.filter,
-                                      excludeFilter: provider.excludeFilter)
+            nodes = Self.applyFilter(nodes, filter: provider.filter)
             for node in nodes {
+                var copy = node
+                if !provider.overridePrefix.isEmpty {
+                    copy.name = provider.overridePrefix + copy.name
+                }
+                if !provider.overrideSuffix.isEmpty {
+                    copy.name += provider.overrideSuffix
+                }
+                if let udp = provider.overrideUDP {
+                    copy.fields["udp"] = udp ? "true" : "false"
+                }
+                if let bq = provider.overrideBlockQUIC {
+                    copy.fields["block-quic"] = bq ? "true" : "false"
+                }
+                if !provider.overrideDialerProxy.isEmpty {
+                    copy.fields["dialer-proxy"] = provider.overrideDialerProxy
+                }
                 // 同名节点加后缀区分，避免两个订阅撞名后互相覆盖
-                var name = node.name
+                var name = copy.name
                 var n = 1
                 while existing.contains(name) {
                     n += 1
-                    name = "\(node.name) (\(n))"
+                    name = "\(copy.name) (\(n))"
                 }
                 existing.insert(name)
-                var copy = node
                 copy.name = name
                 out.proxies.append(copy)
                 names.append(name)
@@ -546,18 +567,11 @@ struct Profile: Equatable {
                 }
             }
 
-            // 应用 filter / exclude-filter。
+            // 应用 filter。
             //
             // 机场会在订阅里塞「剩余流量：3.11 TB」「套餐到期：长期有效」
             // 这类假节点，它们不可拨号。不排除的话 auto 组会选中它们，
             // 表现是「节点都在、但代理全不通」——实测就是这样卡住的。
-            if !group.excludeFilter.isEmpty,
-               let re = try? NSRegularExpression(pattern: group.excludeFilter) {
-                members = members.filter { name in
-                    let range = NSRange(name.startIndex..., in: name)
-                    return re.firstMatch(in: name, range: range) == nil
-                }
-            }
             if !group.filter.isEmpty,
                let re = try? NSRegularExpression(pattern: group.filter) {
                 members = members.filter { name in
@@ -588,22 +602,21 @@ struct Profile: Equatable {
         }
     }
 
+    /// 将「命中正则」与「排除正则」合并为单条 ICU 正则（使用负向前瞻）。
+    static func combineFilter(include: String, exclude: String) -> String {
+        if exclude.isEmpty { return include }
+        if include.isEmpty { return "^(?!.*(?:\(exclude))).*" }
+        return "^(?!.*(?:\(exclude)))(?=.*(?:\(include))).*"
+    }
+
     /// 按正则过滤节点列表。组与订阅源共用同一套语义。
-    static func applyFilters(_ nodes: [Proxy], filter: String,
-                             excludeFilter: String) -> [Proxy] {
-        var out = nodes
-        if !excludeFilter.isEmpty,
-           let re = try? NSRegularExpression(pattern: excludeFilter) {
-            out = out.filter { n in
-                re.firstMatch(in: n.name, range: NSRange(n.name.startIndex..., in: n.name)) == nil
-            }
+    static func applyFilter(_ nodes: [Proxy], filter: String) -> [Proxy] {
+        guard !filter.isEmpty, let re = try? NSRegularExpression(pattern: filter) else {
+            return nodes
         }
-        if !filter.isEmpty, let re = try? NSRegularExpression(pattern: filter) {
-            out = out.filter { n in
-                re.firstMatch(in: n.name, range: NSRange(n.name.startIndex..., in: n.name)) != nil
-            }
+        return nodes.filter { n in
+            re.firstMatch(in: n.name, range: NSRange(n.name.startIndex..., in: n.name)) != nil
         }
-        return out
     }
 
     struct Proxy: Equatable, Identifiable {
@@ -644,6 +657,10 @@ struct Profile: Equatable {
         /// 开关行共用的灰色说明，省得每个协议各写一遍。
         private static let skipCertHelp = "只在服务端证书不受信任时打开。"
         private static let udpHelp = "允许通过该节点转发 UDP。"
+        private static let clientFingerprintOptions = [
+            "", "chrome", "chrome-133", "firefox-120",
+            "firefox-148", "safari-16", "safari-26",
+        ]
 
         /// 该类型下哪些字段是必填的。
         ///
@@ -651,20 +668,22 @@ struct Profile: Equatable {
         /// 必填是少数几个关键字段，集中在这里一眼能看全。
         static func requiredKeys(for type: String) -> Set<String> {
             switch type.lowercased() {
-            case "wireguard":
+            case "wireguard", "wg":
                 return ["privateKey", "address", "peerPublicKey", "endpoint"]
             case "sdp":
                 return ["gateway", "token"]
-            case "tailscale":
+            case "tailscale", "ts":
                 return []
-            case "zerotier":
+            case "zerotier", "zt":
                 return ["network"]
-            case "easytier":
+            case "easytier", "et":
                 return ["network-name"]
             case "openvpn":
                 return ["server", "port", "ca"]
             case "hysteria":
                 return ["server", "port", "up", "down"]
+            case "mieru", "hysteria2", "hy2":
+                return ["server"]
             default:
                 // 流式代理：至少要有服务器和端口
                 return ["server", "port"]
@@ -673,10 +692,11 @@ struct Profile: Equatable {
 
         static func schema(for type: String) -> [Field] {
             switch type.lowercased() {
-            case "wireguard":
+            case "wireguard", "wg":
                 return [
                     .init("privateKey", "私钥", secret: true, section: "服务器"),
                     .init("peerPublicKey", "对端公钥", section: "服务器"),
+                    .init("presharedKey", "预共享密钥", secret: true, section: "服务器"),
                     .init("endpoint", "对端地址", hint: "host:port", section: "服务器"),
                     .init("address", "内网地址", hint: "10.0.0.3/32", section: "网络"),
                     .init("allowedIPs", "允许网段", hint: "10.0.0.0/24", section: "网络"),
@@ -684,8 +704,9 @@ struct Profile: Equatable {
                     .init("mtu", "MTU", hint: "1420", section: "网络"),
                     .init("keepalive", "保活秒数", hint: "25", section: "选项",
                           help: "每隔多少秒发一次握手；在 NAT 后面时需要。"),
+                    .init("reserved", "Reserved", hint: "1,2,3（可选 3 字节）", section: "选项"),
                 ]
-            case "tailscale":
+            case "tailscale", "ts":
                 // 控制服务器不在面板里暴露：交互式登录走 Tailscale 官方控制面
                 // （tsnet 默认 controlplane.tailscale.com，授权链接由控制面下发，
                 // 客户端无法自己构造）。只有自建 Headscale 才需要改，直接在
@@ -699,7 +720,7 @@ struct Profile: Equatable {
                     .init("accept-routes", "接受子网路由", toggle: true, section: "路由",
                           help: "访问对端广告的子网（如 192.168.31.0/24）时必须打开，"
                               + "否则 tsnet 不会把包转给该对端。"),
-                    .init("accept-dns", "使用 Tailscale DNS", toggle: true, section: "路由",
+                    .init("accept-dns", "使用 Tailscale DNS", toggle: true, defaultOn: true, section: "路由",
                           help: "开启后由 MagicDNS（100.100.100.100）解析 tailnet 内的名字。"),
                     // 出口节点：填节点名 / Tailscale IP / 自动表达式（auto:any）。
                     // 引擎侧有完整实现（SetExitNodeIP + 等待 ExitNodeStatus），
@@ -723,7 +744,7 @@ struct Profile: Equatable {
                     .init("serverName", "服务器名", hint: "sdp.cscec5b.com.cn", section: "服务器"),
                     .init("token", "令牌", secret: true, section: "服务器"),
                 ]
-            case "zerotier":
+            case "zerotier", "zt":
                 return [
                     .init("network", "网络 ID", hint: "16 位十六进制", section: "服务器"),
                     .init("identity-secret", "身份密钥", secret: true, section: "服务器"),
@@ -733,7 +754,7 @@ struct Profile: Equatable {
                     .init("tcp-fallback", "TCP 回退", toggle: true, section: "选项",
                           help: "UDP 不通时改用 TCP 连 Planet 服务器。"),
                 ]
-            case "easytier":
+            case "easytier", "et":
                 return [
                     .init("network-name", "网络名称", section: "身份"),
                     .init("network-secret", "网络密钥", secret: true, section: "身份"),
@@ -744,7 +765,6 @@ struct Profile: Equatable {
                     .init("dhcp", "DHCP 自动 IP", toggle: true, section: "网络",
                           help: "未指定虚拟 IPv4 时自动从全网对齐网段并避冲突分配。"),
                     .init("virtual-ipv4", "虚拟 IPv4", hint: "10.144.0.1/24", section: "网络"),
-                    .init("virtual-ipv6", "虚拟 IPv6", section: "网络"),
                     .init("mtu", "MTU", hint: "1380", section: "网络"),
                     .init("magic-dns", "MagicDNS", toggle: true, section: "网络",
                           help: "用 MagicDNS 给其它节点分配可解析的域名。"),
@@ -770,8 +790,6 @@ struct Profile: Equatable {
                     .init("latency-first", "延迟优先选路", toggle: true, section: "路由",
                           help: "按全网延迟选择最优路径，而非默认的最少跳数。"),
                     .init("exit-nodes", "出口节点", hint: "节点名/ID，可逗号分隔", section: "路由"),
-                    .init("enable-exit-node", "启用出口节点", toggle: true, section: "路由",
-                          help: "让本机成为出口节点，转发其它节点的公网流量。"),
                 ]
 
             // 以下为流式代理，字段直接对应 mihomo 的选项名（见
@@ -786,12 +804,12 @@ struct Profile: Equatable {
                 ]
                 if type.lowercased() == "https" {
                     f.append(.init("sni", "SNI", section: "传输"))
+                    f.append(.init("skip-cert-verify", "跳过证书校验", toggle: true,
+                                   section: "传输", help: skipCertHelp))
                 }
-                f.append(.init("skip-cert-verify", "跳过证书校验", toggle: true,
-                               section: "传输", help: skipCertHelp))
                 return f
 
-            case "socks5", "socks5-tls":
+            case "socks5", "socks5-tls", "socks":
                 var f: [Field] = [
                     .init("server", "服务器", section: "服务器"),
                     .init("port", "端口", hint: "1080", section: "服务器"),
@@ -813,9 +831,12 @@ struct Profile: Equatable {
                     .init("port", "端口", hint: "443", section: "服务器"),
                     .init("password", "密码", secret: true, section: "服务器"),
                     .init("network", "传输", section: "传输",
-                          options: ["", "tcp", "ws", "grpc", "h2", "quic"]),
+                          options: ["", "tcp", "ws", "grpc", "h2", "httpupgrade", "quic"]),
                     .init("ws-path", "WS 路径", hint: "/", section: "传输"),
                     .init("sni", "SNI", section: "传输"),
+                    .init("alpn", "ALPN", hint: "h2,http/1.1（可选）", section: "传输"),
+                    .init("client-fingerprint", "TLS 指纹", section: "传输",
+                          options: clientFingerprintOptions),
                     .init("skip-cert-verify", "跳过证书校验", toggle: true,
                           section: "传输", help: skipCertHelp),
                 ]
@@ -847,6 +868,8 @@ struct Profile: Equatable {
                           help: "KCP 参数档位；fast3 = nodelay 1 / interval 10ms / resend 2（默认）。"),
                     .init("udp", "支持 UDP", toggle: true, section: "选项",
                           help: udpHelp),
+                    .init("udp-over-tcp", "UDP over TCP", toggle: true, section: "选项",
+                          help: "通过 TCP 隧道承载 UDP 数据包。"),
                 ]
 
             case "vmess":
@@ -861,9 +884,12 @@ struct Profile: Equatable {
                     .init("tls", "启用 TLS", toggle: true, section: "传输",
                           help: "用 TLS 包裹传输，证书域名由 SNI 决定。"),
                     .init("network", "传输", section: "传输",
-                          options: ["", "tcp", "ws", "grpc"]),
+                          options: ["", "tcp", "ws", "grpc", "h2", "httpupgrade", "http"]),
                     .init("ws-path", "WS 路径", hint: "/", section: "传输"),
                     .init("sni", "SNI", section: "传输"),
+                    .init("alpn", "ALPN", hint: "h2,http/1.1（可选）", section: "传输"),
+                    .init("client-fingerprint", "TLS 指纹", section: "传输",
+                          options: clientFingerprintOptions),
                     .init("skip-cert-verify", "跳过证书校验", toggle: true,
                           section: "传输", help: skipCertHelp),
                 ]
@@ -879,9 +905,15 @@ struct Profile: Equatable {
                           options: ["", "xtls-rprx-vision"],
                           help: "XTLS Vision 只对裸 TCP 生效，ws / grpc 上会被拒绝。"),
                     .init("network", "传输", section: "传输",
-                          options: ["", "tcp", "ws", "grpc"]),
+                          options: ["", "tcp", "ws", "grpc", "h2", "httpupgrade", "xhttp"]),
                     .init("ws-path", "WS 路径", hint: "/", section: "传输"),
                     .init("sni", "SNI", section: "传输"),
+                    .init("client-fingerprint", "TLS 指纹", section: "传输",
+                          options: clientFingerprintOptions),
+                    .init("reality-public-key", "REALITY 公钥", hint: "base64url",
+                          section: "传输"),
+                    .init("reality-short-id", "REALITY Short ID", hint: "十六进制",
+                          section: "传输"),
                     .init("skip-cert-verify", "跳过证书校验", toggle: true,
                           section: "传输", help: skipCertHelp),
                     .init("mux", "mux 多路复用", toggle: true, section: "选项",
@@ -919,13 +951,16 @@ struct Profile: Equatable {
             case "mieru":
                 return [
                     .init("server", "服务器", section: "服务器"),
-                    .init("port", "端口", hint: "443", section: "服务器"),
+                    .init("port", "端口", hint: "443（或填端口范围）", section: "服务器"),
                     .init("port-range", "端口范围", hint: "可选，如 2012-2022",
                           section: "服务器"),
-                    .init("transport", "传输", hint: "TCP", section: "服务器",
-                          help: "原生实现只支持 TCP。"),
+                    .init("transport", "传输", section: "服务器",
+                          options: ["", "TCP", "UDP"]),
                     .init("username", "用户名", section: "服务器"),
                     .init("password", "密码", secret: true, section: "服务器"),
+                    .init("mtu", "MTU", hint: "UDP 模式可选（1280-1500）", section: "选项"),
+                    .init("traffic-pattern", "流量模式", hint: "可选（如 seed=...）",
+                          section: "选项"),
                 ]
 
             case "shadowquic":
@@ -936,7 +971,15 @@ struct Profile: Equatable {
                     .init("password", "密码", secret: true, section: "服务器"),
                     .init("sni", "SNI", hint: "默认同 server", section: "传输"),
                     .init("alpn", "ALPN", hint: "默认 h3，可逗号分隔", section: "传输"),
+                    .init("congestion-controller", "拥塞控制", section: "传输",
+                          options: ["", "bbr", "cubic", "new_reno", "brutal"]),
+                    .init("up", "上行速率", hint: "如 50 Mbps（可选）", section: "选项"),
+                    .init("down", "下行速率", hint: "如 100 Mbps（可选）", section: "选项"),
                     .init("zero-rtt", "0-RTT", toggle: true, section: "选项"),
+                    .init("udp-over-stream", "UDP over Stream", toggle: true,
+                          section: "选项"),
+                    .init("keep-alive-interval", "保活间隔", hint: "毫秒（可选）",
+                          section: "选项"),
                 ]
 
             case "snell":
@@ -950,9 +993,11 @@ struct Profile: Equatable {
                           help: "v6 原生只支持 unshaped；其它版本留空。"),
                     .init("obfs", "混淆", section: "传输", options: ["", "http", "tls"],
                           help: "simple-obfs，v6 不支持。"),
+                    .init("obfs-host", "混淆域名", hint: "simple-obfs Host（可选）",
+                          section: "传输"),
                 ]
 
-            case "ssr":
+            case "ssr", "shadowsocksr":
                 return [
                     .init("server", "服务器", section: "服务器"),
                     .init("port", "端口", hint: "443", section: "服务器"),
@@ -977,14 +1022,20 @@ struct Profile: Equatable {
                     .init("password", "密码", secret: true, section: "服务器"),
                     .init("sni", "SNI", section: "传输"),
                     .init("alpn", "ALPN", hint: "h3", section: "传输"),
+                    .init("congestion-controller", "拥塞控制", section: "传输",
+                          options: ["", "cubic", "bbr", "new_reno"]),
+                    .init("udp-relay-mode", "UDP 中继模式", section: "选项",
+                          options: ["", "native", "quic"]),
+                    .init("reduce-rtt", "0-RTT 握手", toggle: true, section: "选项"),
+                    .init("disable-sni", "禁用 SNI", toggle: true, section: "选项"),
                     .init("skip-cert-verify", "跳过证书校验", toggle: true,
                           section: "传输", help: skipCertHelp),
                 ]
 
-            case "hysteria2":
+            case "hysteria2", "hy2":
                 return [
                     .init("server", "服务器", section: "服务器"),
-                    .init("port", "端口", hint: "443", section: "服务器"),
+                    .init("port", "端口", hint: "443（或填端口跳跃）", section: "服务器"),
                     .init("password", "密码", secret: true, section: "服务器"),
                     .init("sni", "SNI", section: "传输"),
                     .init("obfs", "混淆", section: "传输",
@@ -997,6 +1048,8 @@ struct Profile: Equatable {
                           hint: "gecko 可选，默认 1200", section: "传输"),
                     .init("skip-cert-verify", "跳过证书校验", toggle: true,
                           section: "传输", help: skipCertHelp),
+                    .init("up", "上行速率", hint: "100 Mbps（可选）", section: "选项"),
+                    .init("down", "下行速率", hint: "100 Mbps（可选）", section: "选项"),
                     .init("ports", "端口跳跃", hint: "20000-30000,443（可选）", section: "选项"),
                     .init("hop-interval", "跳跃间隔", hint: "秒，默认 30", section: "选项"),
                     .init("mtu", "MTU（QUIC 包上限）", hint: "默认 1200（1200-1452）", section: "选项"),
@@ -1068,8 +1121,33 @@ struct Profile: Equatable {
                     .init("port", "端口", hint: "443", section: "服务器"),
                     .init("password", "密码", secret: true, section: "服务器"),
                     .init("sni", "SNI", section: "传输"),
+                    .init("client-fingerprint", "TLS 指纹", section: "传输",
+                          options: clientFingerprintOptions),
                     .init("skip-cert-verify", "跳过证书校验", toggle: true,
                           section: "传输", help: skipCertHelp),
+                    .init("udp", "支持 UDP", toggle: true, section: "选项",
+                          help: udpHelp),
+                ]
+
+            case "trusttunnel":
+                return [
+                    .init("server", "服务器", section: "服务器"),
+                    .init("port", "端口", hint: "443", section: "服务器"),
+                    .init("username", "用户名", section: "服务器"),
+                    .init("password", "密码", secret: true, section: "服务器"),
+                    .init("quic", "启用 QUIC", toggle: true, section: "传输",
+                          help: "默认使用 HTTP/2，开启后改走 QUIC / HTTP/3。"),
+                    .init("sni", "SNI", section: "传输"),
+                    .init("alpn", "ALPN", hint: "h2 / h3（可选）", section: "传输"),
+                    .init("client-fingerprint", "TLS 指纹", section: "传输",
+                          options: clientFingerprintOptions),
+                    .init("skip-cert-verify", "跳过证书校验", toggle: true,
+                          section: "传输", help: skipCertHelp),
+                    .init("udp", "支持 UDP", toggle: true, section: "选项",
+                          help: udpHelp),
+                    .init("max-connections", "最大连接数", hint: "可选", section: "选项"),
+                    .init("min-streams", "最小流数", hint: "可选", section: "选项"),
+                    .init("max-streams", "最大流数", hint: "可选", section: "选项"),
                 ]
 
             case "ssh":
@@ -1090,9 +1168,12 @@ struct Profile: Equatable {
                 return [
                     .init("server", "服务器", section: "服务器"),
                     .init("port", "端口", hint: "443", section: "服务器"),
-                    .init("private-key", "私钥", secret: true, section: "服务器"),
-                    .init("public-key", "服务端公钥", hint: "base64 PKIX，用于 pin",
-                          section: "服务器"),
+                    .init("username", "用户名", section: "服务器"),
+                    .init("password", "密码", secret: true, section: "服务器"),
+                    .init("private-key", "私钥", hint: "可选（mTLS / WARP）",
+                          secret: true, section: "服务器"),
+                    .init("public-key", "服务端公钥",
+                          hint: "可选（base64 PKIX pin）", section: "服务器"),
                     .init("uri", "CONNECT-IP URI",
                           hint: "L3：https://cloudflareaccess.com", section: "服务器"),
                     .init("network", "模式", section: "传输",
@@ -1128,6 +1209,7 @@ struct Profile: Equatable {
                 ("socks5-tls", "SOCKS5-TLS"),
                 ("ssh", "SSH"),
                 ("masque", "MASQUE"),
+                ("trusttunnel", "TrustTunnel"),
             ]),
             ("社区代理协议", [
                 ("ss", "Shadowsocks"),
@@ -1142,6 +1224,7 @@ struct Profile: Equatable {
                 ("anytls", "AnyTLS"),
                 ("sudoku", "Sudoku"),
                 ("mieru", "Mieru"),
+                ("shadowquic", "ShadowQUIC"),
             ]),
             ("VPN 协议", [
                 ("wireguard", "WireGuard"),
@@ -1149,7 +1232,6 @@ struct Profile: Equatable {
                 ("zerotier", "ZeroTier"),
                 ("easytier", "EasyTier"),
                 ("openvpn", "OpenVPN"),
-                ("sdp", "SDP"),
             ]),
         ]
 
@@ -1200,14 +1282,8 @@ struct Profile: Equatable {
         /// 另一个组（它的成员表）。之前解析时把它就地展开成成员并塞进
         /// `use`，原引用关系丢失，保存回去就变成了完全不同的配置。
         var includeOtherGroups: [String] = []
-        /// 只要匹配这个正则的成员（mihomo 的 filter）
+        /// 成员过滤正则（支持负向前瞻 `(?!...)` 表示排除）
         var filter: String = ""
-        /// 排除匹配这个正则的成员（mihomo 的 exclude-filter）
-        ///
-        /// 机场会在订阅里塞「剩余流量：3.11 TB」「套餐到期：长期有效」这类
-        /// 假节点，它们不可拨号。不排除的话 url-test/fallback 可能选中它们，
-        /// 表现是「节点都在，但代理全不通」。
-        var excludeFilter: String = ""
         /// mihomo 分组测速参数：url / interval / timeout。
         var testURL: String = ""
         var interval: Int = 300
@@ -1229,6 +1305,22 @@ struct Profile: Equatable {
         var preferASN: Bool = false
         /// 自动切换防抖容差（毫秒；0 表示使用默认阈值）。
         var tolerance: Int = 0
+        /// Surge `include-all-proxies`：把配置中定义的所有代理都加入此策略组。
+        var includeAllProxies: Bool = false
+        /// Surge `hidden`：策略组仍然生效，但不在策略选择列表中显示。
+        var hidden: Bool = false
+        /// Surge `no-alert`：自动切换节点时不发送系统通知。
+        var noAlert: Bool = false
+        /// 策略页面分组名称（同分组的代理组在策略页归为一组展示）。
+        var category: String = ""
+        /// 负载均衡策略（round-robin / consistent-hashing / sticky-sessions）。
+        var strategy: String = ""
+        /// 健康检查期望 HTTP 状态码（如 `204`、`200/302`、`200-299`）。
+        var expectedStatus: String = ""
+        /// 连续失败达到此次数才判定节点不可用（0 表示默认 1 次）。
+        var maxFailedTimes: Int = 0
+        /// 代理组图标（SF Symbol 名称，空串使用默认图标）。
+        var icon: String = ""
         var id: String { name }
 
         /// smart 是动态评分组：域名/ASN/全局三级 EWMA + 真实流量反馈 + 指数退避 + 防抖，
@@ -1310,6 +1402,25 @@ struct ProfileRule: Equatable {
     /// 逻辑规则的子条件（只有 AND/OR/NOT 有）。子条件由同一套解析器递归
     /// 解析，因此可以嵌套；子条件不能再带策略。
     var children: [ProfileRule] = []
+
+    /// 禁用规则的前缀标记。以 `#` 开头，天然被注释跳过且不会与普通注释冲突。
+    static let disabledPrefix = "#!disabled "
+
+    static func isDisabledLine(_ line: String) -> Bool {
+        line.trimmingCharacters(in: .whitespaces).hasPrefix(disabledPrefix)
+    }
+
+    static func activeRuleLine(_ line: String) -> String {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix(disabledPrefix) else { return trimmed }
+        return String(trimmed.dropFirst(disabledPrefix.count)).trimmingCharacters(in: .whitespaces)
+    }
+
+    static func setDisabled(_ disabled: Bool, on line: String) -> String {
+        let active = activeRuleLine(line)
+        guard !active.isEmpty else { return line }
+        return disabled ? "\(disabledPrefix)\(active)" : active
+    }
 
     /// 解析一行规则。格式非法返回 nil。
     static func parse(_ line: String) -> ProfileRule? {

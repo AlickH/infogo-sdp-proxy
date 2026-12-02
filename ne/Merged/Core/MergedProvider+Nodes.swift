@@ -1,7 +1,6 @@
 import Foundation
 import Network
 import NetworkExtension
-import Tsbridge
 
 extension MergedProvider {
     /// 按节点规格创建引擎。index 是该 kind 内的序号：
@@ -12,10 +11,10 @@ extension MergedProvider {
         case "sdp":
             return nil   // SDP 走进程内 SDPDialer，不再是 hev/L3
         case "wg":
-            let handle = index == 0 ? 0 : TsbridgeWgNewDevice()
+            let handle = index == 0 ? 0 : WGDeviceRegistry.shared.allocateHandle()
             return WGEngine(name: id, handle: handle)
         case "ts":
-            let handle = index == 0 ? 0 : TsbridgeNewDevice()
+            let handle = index == 0 ? 0 : NativeTSRuntime.allocateHandle()
             return TSEngine(name: id, handle: handle, packetFlow: packetFlow)
         case "zt":
             // Go 桥是单例，与 TS 不同：只允许一个 ZeroTier 网络同时运行
@@ -46,6 +45,30 @@ extension MergedProvider {
     /// 以前热更新直接重建引擎集合、把 __stream__ 落下，swapEngines 就会
     /// 停止它；而 MergedProvider 仍持有同一个实例并继续解析出 .stream
     /// 出站，结果包进了已 stop 的引擎，被静默丢弃。
+    static func quicBlockPolicies(profile: Profile) -> Set<String> {
+        let onValues: Set<String> = ["true", "1", "yes", "on"]
+        var out = Set<String>()
+        for p in profile.proxies {
+            let v = (p.fields["block-quic"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+            if onValues.contains(v) {
+                out.insert(p.name)
+            }
+        }
+        return out
+    }
+
+    static func udpDisabledPolicies(profile: Profile) -> Set<String> {
+        let offValues: Set<String> = ["false", "0", "no", "off"]
+        var out = Set<String>()
+        for p in profile.proxies {
+            let v = (p.fields["udp"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+            if offValues.contains(v) {
+                out.insert(p.name)
+            }
+        }
+        return out
+    }
+
     func registerStreamProxies(profile: Profile,
                                        cfg: [String: Any]) -> StreamProxyEngine? {
         let streamNodes = profile.proxies.filter { Self.isStreamProxy($0) }
@@ -62,6 +85,8 @@ extension MergedProvider {
         streamEngine = engine
         let surge = SurgeRuntimeConfig.resolve(cfg: cfg, profile: profile)
         engine.setUDPNotSupportedBehaviour(surge.udpPolicyNotSupportedBehaviour)
+        engine.setQUICBlock(mode: surge.blockQUICMode, policies: Self.quicBlockPolicies(profile: profile))
+        engine.setUDPDisabledPolicies(Self.udpDisabledPolicies(profile: profile))
         engine.setUDPTimeouts(UDPTimeoutConfig.parse(cfg["udpTimeouts"] as? [String: Any]))
         engine.clearProbeOverrides()
         engine.setDefaultProbeConfig(url: surge.proxyTestURL, timeout: surge.testTimeout)
@@ -128,6 +153,25 @@ extension MergedProvider {
                 for member in g.proxies where streamNodes.contains(where: { $0.name == member }) {
                     engine.setProbeTimeout(policy: member, timeout: TimeInterval(g.timeout))
                 }
+            }
+            if !g.expectedStatus.isEmpty {
+                for member in g.proxies where streamNodes.contains(where: { $0.name == member }) {
+                    engine.setProbeExpectedStatus(g.expectedStatus, for: member)
+                }
+            }
+        }
+        // 节点级 test-url / test-timeout 覆盖所属组与全局默认值（节点 > 组 > 全局）。
+        for proxy in streamNodes {
+            if let rawURL = proxy.fields["test-url"]?.trimmingCharacters(in: .whitespaces),
+               !rawURL.isEmpty,
+               let url = URL(string: rawURL),
+               let host = url.host, !host.isEmpty {
+                let port = url.port ?? (url.scheme?.lowercased() == "http" ? 80 : 443)
+                engine.setProbeTarget(policy: proxy.name, host: host, port: port)
+            }
+            if let rawTimeout = proxy.fields["test-timeout"]?.trimmingCharacters(in: .whitespaces),
+               let timeout = Double(rawTimeout), timeout > 0 {
+                engine.setProbeTimeout(policy: proxy.name, timeout: timeout)
             }
         }
         return engine
@@ -349,6 +393,19 @@ extension MergedProvider {
         return NSDictionary(dictionary: lhs).isEqual(to: rhs)
     }
 
+    /// Tailscale 启动级字段（controlURL / authKey / stateDir / ephemeral / mtu）
+    /// 变化时必须重建 tsnet.Server；其余运行期选项（hostname / routes / exit-node 等）
+    /// 可走 EditPrefs 热更新，不必断线重建。
+    static func tsNeedsRebuild(old: [String: Any]?, new: [String: Any]) -> Bool {
+        guard let old else { return false }
+        let keys = ["controlURL", "authKey", "stateDir", "ephemeral", "mtu"]
+        return keys.contains { key in
+            let a = old[key].map { "\($0)" } ?? ""
+            let b = new[key].map { "\($0)" } ?? ""
+            return a != b
+        }
+    }
+
     /// 从配置档案的 proxies 生成节点规格。
     ///
     /// **proxies 是唯一真相源**：配了几个代理就建几个引擎，代理名既是
@@ -547,7 +604,8 @@ extension MergedProvider {
                 out["amnezia"] = awg
             }
         case "masque", "masque-l4":
-            for key in ["server", "port", "private-key", "public-key",
+            for key in ["server", "port", "username", "password",
+                        "private-key", "public-key",
                         "sni", "servername", "uri", "ip", "ipv6",
                         "network", "skip-cert-verify", "udp",
                         "congestion-controller", "cwnd", "bbr-profile",
@@ -571,14 +629,20 @@ extension MergedProvider {
                 out["ephemeral"] = raw.lowercased() == "true" || raw == "1"
             }
             out["routes"] = list("routes")
+            out["dns"] = list("dns")
             if let v = int("mtu") { out["mtu"] = v }
-            // mihomo TailscaleOption：exit node / 接受对端子网路由 / DNS。
-            // YAML 是连字符，但设置 UI 可能写 camelCase，两种都认。
+            if let v = int("idle-keepalive") ?? int("idleKeepalive") { out["idle-keepalive"] = v }
+            // Tailscale 全量选项（含高级面板 11 项：DERP Only / 双栈 IPv6 优先 / 允许对端访问 / 通告路由等）
             for (yaml, camel) in [("exit-node", "exitNode"),
                                   ("exit-node-allow-lan-access", "exitNodeAllowLANAccess"),
                                   ("advertise-exit-node", "advertiseExitNode"),
+                                  ("advertise-routes", "advertiseRoutes"),
                                   ("accept-routes", "acceptRoutes"),
-                                  ("accept-dns", "acceptDNS")] {
+                                  ("accept-dns", "acceptDNS"),
+                                  ("derp-only", "derpOnly"),
+                                  ("prefer-ipv6", "preferIPv6"),
+                                  ("allow-peer-access", "allowPeerAccess"),
+                                  ("auto-magicdns-rule", "autoMagicDNSRule")] {
                 if let v = fields[yaml] ?? fields[camel] { out[yaml] = v }
             }
         case "et":

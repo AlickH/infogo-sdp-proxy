@@ -13,28 +13,72 @@ struct PolicyPane: View {
     @ObservedObject var store = ProfileStore.shared
 
     @State private var editing: Profile.ProxyGroup?
-    @State private var folded = false
+    @State private var foldedSections: Set<String> = []
+    @State private var latency: [String: Int] = [:]
+    @State private var smartStats: [String: MergedTunnel.SmartNodeStat] = [:]
 
     private let minimumCardWidth: CGFloat = 210
 
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                TileSectionHeader(title: "策略组", count: store.effective.proxyGroups.count) {
-                    TileFoldButton(folded: folded) {
-                        withAnimation(.easeInOut(duration: 0.2)) { folded.toggle() }
-                    }
-                }
+    private struct GroupSection: Identifiable {
+        let id: String
+        let title: String
+        let groups: [Profile.ProxyGroup]
+    }
 
-                if store.effective.proxyGroups.isEmpty {
-                    Text("还没有策略组。在配置文件的 proxy-groups 里定义，或用配置面板导入。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, 8)
+    private func groupSections(from groups: [Profile.ProxyGroup]) -> [GroupSection] {
+        let hasCategories = groups.contains { !$0.category.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if !hasCategories {
+            return [GroupSection(id: "__default__", title: "策略组", groups: groups)]
+        }
+        var out: [GroupSection] = []
+        let uncategorized = groups.filter { $0.category.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if !uncategorized.isEmpty {
+            out.append(GroupSection(id: "__default__", title: "策略组", groups: uncategorized))
+        }
+        var seen = Set<String>()
+        for g in groups {
+            let cat = g.category.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cat.isEmpty, seen.insert(cat).inserted else { continue }
+            let members = groups.filter { $0.category.trimmingCharacters(in: .whitespacesAndNewlines) == cat }
+            out.append(GroupSection(id: cat, title: cat, groups: members))
+        }
+        return out
+    }
+
+    var body: some View {
+        let visibleGroups = store.effective.proxyGroups.filter { !$0.hidden }
+        let sections = groupSections(from: visibleGroups)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                if visibleGroups.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        TileSectionHeader(title: "策略组", count: 0) {}
+                        Text("还没有策略组。在配置文件的 proxy-groups 里定义，或用配置面板导入。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 8)
+                    }
                 } else {
-                    TileFlow(minimumCardWidth: minimumCardWidth, folded: folded) {
-                        ForEach(store.effective.proxyGroups) { group in
-                            groupCard(group)
+                    ForEach(sections) { section in
+                        let isFolded = foldedSections.contains(section.id)
+                        VStack(alignment: .leading, spacing: 12) {
+                            TileSectionHeader(title: section.title, count: section.groups.count) {
+                                TileFoldButton(folded: isFolded) {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        if isFolded {
+                                            foldedSections.remove(section.id)
+                                        } else {
+                                            foldedSections.insert(section.id)
+                                        }
+                                    }
+                                }
+                            }
+
+                            TileFlow(minimumCardWidth: minimumCardWidth, folded: isFolded) {
+                                ForEach(section.groups) { group in
+                                    groupCard(group)
+                                }
+                            }
                         }
                     }
                 }
@@ -53,7 +97,11 @@ struct PolicyPane: View {
         // 调试快照：折叠态
         .onReceive(SnapshotTour.shared.$policyFold) { want in
             guard let want else { return }
-            folded = want
+            if want {
+                foldedSections = Set(sections.map(\.id))
+            } else {
+                foldedSections.removeAll()
+            }
         }
         .sheet(item: $editing) { group in
             PolicyGroupSheet(
@@ -66,19 +114,36 @@ struct PolicyPane: View {
                 onClose: { editing = nil }
             )
         }
+        .onAppear {
+            refreshStats()
+        }
+        .onChange(of: editing?.name) { _, newValue in
+            if newValue == nil {
+                refreshStats()
+            }
+        }
+    }
+
+    private func refreshStats() {
+        MergedTunnel.probeLatencies(measure: false) { result in
+            if !result.isEmpty { latency = result }
+        }
+        MergedTunnel.fetchSmartStats { stats in
+            smartStats = stats
+        }
     }
 
     private func groupCard(_ group: Profile.ProxyGroup) -> some View {
         let exit = currentExit(group)
         return MetricTileCard(
-            icon: "arrow.triangle.branch",
+            icon: iconFor(group),
             gradient: gradientFor(group),
-            title: exit,
+            title: group.name,
             topTrailing: {
-                MetricTileUnitText(text: "\(group.typeLabel) · \(group.proxies.count)")
+                MetricTileUnitText(text: "\(groupTypeTitle(group.type)) · \(group.proxies.count)")
             },
             bottomLeading: {
-                MetricTileCaptionText(text: group.name)
+                MetricTileCaptionText(text: exit)
             },
             bottomTrailing: {
                 TileDisclosureArrow()
@@ -91,31 +156,100 @@ struct PolicyPane: View {
         }
     }
 
-    /// 组类型决定卡片颜色：select 手动选、fallback 顺序取、其余（url-test /
-    /// smart）自动评分。策略组的类型只有这几种，按类型分色就够了。
+    private func groupTypeTitle(_ type: String) -> String {
+        switch type.lowercased() {
+        case "select": return "手动选择"
+        case "url-test": return "自动测速"
+        case "fallback": return "故障转移"
+        case "smart": return "智能选优"
+        case "load-balance": return "负载均衡"
+        default: return type.uppercased()
+        }
+    }
+
+    private func iconFor(_ group: Profile.ProxyGroup) -> String {
+        if !group.icon.isEmpty { return group.icon }
+        switch group.type.lowercased() {
+        case "select": return "hand.tap"
+        case "url-test": return "bolt.fill"
+        case "fallback": return "arrow.down.forward.circle"
+        case "smart": return "sparkles"
+        case "load-balance": return "arrow.left.arrow.right"
+        default: return "arrow.triangle.branch"
+        }
+    }
+
+    /// 组类型决定卡片颜色：select 蓝、url-test 绿、fallback 橙、smart 青、load-balance 蓝。
     private func gradientFor(_ group: Profile.ProxyGroup) -> LinearGradient {
         switch group.type.lowercased() {
         case "select": return MetricTileGradient.blue
+        case "url-test": return MetricTileGradient.green
         case "fallback": return MetricTileGradient.orange
-        default: return MetricTileGradient.teal
+        case "smart": return MetricTileGradient.teal
+        default: return MetricTileGradient.blue
         }
     }
 
     private func currentExit(_ group: Profile.ProxyGroup) -> String {
+        let isForcedNonSelect = (group.type.lowercased() != "select")
+            && !(MergedTunnel.shared.selection(for: group.name) ?? "").isEmpty
+        guard let picked = rawSelectedMember(of: group) else { return "没有成员" }
+        let leaf = resolveLeafNode(startingFrom: picked, visited: [group.name.lowercased()])
+        let label = leaf.map { "\(picked) · \($0)" } ?? picked
+        return isForcedNonSelect ? "强制：\(label)" : label
+    }
+
+    private func rawSelectedMember(of group: Profile.ProxyGroup) -> String? {
         if let forced = MergedTunnel.shared.selection(for: group.name), !forced.isEmpty {
-            return "强制：\(forced)"
+            return forced
         }
+        guard !group.proxies.isEmpty else { return nil }
         switch group.type.lowercased() {
         case "select":
-            let picked = group.proxies.first ?? ""
-            return picked.isEmpty ? "没有成员" : picked
+            return group.proxies.first
         case "fallback":
-            return group.proxies.isEmpty ? "没有成员" : "按顺序取第一个健康"
+            let healthy = group.proxies.first { m in
+                (smartStats[m]?.cooldownSec ?? 0) == 0
+            }
+            return healthy ?? group.proxies.first
         case "smart":
-            return group.proxies.isEmpty ? "没有成员" : "按智能评分自动选"
+            if !smartStats.isEmpty {
+                let healthy = group.proxies.compactMap { m -> (String, Int)? in
+                    guard let st = smartStats[m], st.cooldownSec == 0 else { return nil }
+                    return (m, st.scoreMs)
+                }
+                if let best = healthy.min(by: { $0.1 < $1.1 })?.0 {
+                    return best
+                }
+            }
+            if let bestByLat = group.proxies
+                .compactMap({ m in latency[m].map { (m, $0) } })
+                .min(by: { $0.1 < $1.1 })?.0 {
+                return bestByLat
+            }
+            return group.proxies.first
+        case "url-test":
+            if let best = group.proxies
+                .compactMap({ m in latency[m].map { (m, $0) } })
+                .min(by: { $0.1 < $1.1 })?.0 {
+                return best
+            }
+            return group.proxies.first
         default:
-            return group.proxies.isEmpty ? "没有成员" : "按延迟自动选"
+            return group.proxies.first
         }
+    }
+
+    private func resolveLeafNode(startingFrom member: String, visited: Set<String>) -> String? {
+        let key = member.lowercased()
+        guard !visited.contains(key),
+              let subGroup = store.effective.proxyGroups.first(where: {
+                  $0.name.caseInsensitiveCompare(member) == .orderedSame
+              }),
+              let next = rawSelectedMember(of: subGroup) else {
+            return nil
+        }
+        return resolveLeafNode(startingFrom: next, visited: visited.union([key])) ?? next
     }
 }
 
@@ -138,8 +272,9 @@ struct PolicyGroupSheet: View {
     @State private var forced: String = ""
     /// 成员协议类型：建一次表给整张网格用，不能每张卡自己遍历全量节点。
     @State private var types: [String: String] = [:]
-    /// 供 ProxyCardGrid 计算列数用的可用宽度。
-    @State private var contentWidth: CGFloat = 0
+    @State private var subGroupNames: Set<String> = []
+    @State private var sortByLatency = false
+    @State private var hideUnavailable = false
 
     private var isSelect: Bool { group.type.lowercased() == "select" }
     private var isSmart: Bool { group.type.lowercased() == "smart" }
@@ -164,7 +299,57 @@ struct PolicyGroupSheet: View {
         forced.isEmpty ? (group.proxies.first ?? "") : forced
     }
 
+    private var displayedMembers: [String] {
+        var list = group.proxies
+        if hideUnavailable {
+            list = list.filter { member in
+                if isCurrent(member) { return true }
+                if member == "DIRECT" || member == "REJECT" { return true }
+                return latency[member] != nil
+            }
+        }
+        if sortByLatency {
+            list.sort { a, b in
+                let la = latency[a] ?? Int.max
+                let lb = latency[b] ?? Int.max
+                if la != lb { return la < lb }
+                return false
+            }
+        }
+        return list
+    }
+
+    private var probeTargetPolicies: [String] {
+        let groupsByName = Dictionary(
+            ProfileStore.shared.effective.proxyGroups.map { ($0.name.lowercased(), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var visited = Set<String>()
+        var result: [String] = []
+        var seenLeaf = Set<String>()
+
+        func collect(_ members: [String]) {
+            for m in members {
+                let upper = m.uppercased()
+                if upper == "DIRECT" || upper == "REJECT" { continue }
+                let key = m.lowercased()
+                if let sub = groupsByName[key] {
+                    if visited.insert(key).inserted {
+                        collect(sub.proxies)
+                    }
+                } else if seenLeaf.insert(m).inserted {
+                    result.append(m)
+                }
+            }
+        }
+        visited.insert(group.name.lowercased())
+        collect(group.proxies)
+        return result
+    }
+
     private func probe() {
+        let previous = latency
+        latency.removeAll()
         probing = true
         probed = true
         // NE 的 probe 消息只会在全部测完后回一次；测速过程中轮询 latency
@@ -172,13 +357,18 @@ struct PolicyGroupSheet: View {
         pollTimer?.invalidate()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
             MergedTunnel.probeLatencies(measure: false) { partial in
-                if !partial.isEmpty { latency = partial }
+                let changed = partial.filter { previous[$0.key] != $0.value }
+                if !changed.isEmpty {
+                    for (k, v) in changed {
+                        latency[k] = v
+                    }
+                }
             }
         }
-        MergedTunnel.probeLatencies(measure: true) { result in
+        MergedTunnel.probeLatencies(measure: true, policies: probeTargetPolicies) { result in
             pollTimer?.invalidate()
             pollTimer = nil
-            if !result.isEmpty { latency = result }
+            latency = result
             if isSmart { loadSmartStats() }
             probing = false
         }
@@ -216,60 +406,45 @@ struct PolicyGroupSheet: View {
         return (isSelect && member == selection) || member == autoBest
     }
 
-    /// 成员卡：与代理卡片同一套写法，玻璃直接加在卡片内容上。
+    /// 成员卡：与代理页/策略页一致的渐变色瓦片样式。
     private func memberCard(_ member: String) -> some View {
         let current = isCurrent(member)
-        let shape = RoundedRectangle(cornerRadius: AppCornerRadius.nestedCard, style: .continuous)
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: 6) {
-                Text(member)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
+        let shape = RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous)
+        return MetricTileCard(
+            icon: memberIcon(member),
+            gradient: memberGradient(member, selected: current),
+            title: member,
+            topTrailing: {
+                if let ms = latency[member] {
+                    MetricTileUnitText(text: "\(ms) ms")
+                } else if probing {
+                    ProbingDotsText()
+                } else if probed {
+                    MetricTileUnitText(text: "—")
+                }
+            },
+            bottomLeading: {
+                MetricTileCaptionText(text: memberSubtitle(member))
+            },
+            bottomTrailing: {
                 if current {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.subheadline)
-                        .foregroundStyle(Color.accentColor)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
                 }
             }
-            .frame(minHeight: 40, alignment: .topLeading)
-            .padding(6)
-
-            OverviewCardSeparator()
-
-            HStack(spacing: 6) {
-                if let type = types[member] {
-                    ProxyMetadataTag(text: type.uppercased(),
-                                     backgroundColor: GlassCardTintPalette.networkActivityBlue)
-                }
-                if isSmart, let st = smartStats[member] {
-                    smartTags(st)
-                }
-                Spacer(minLength: 0)
-                latencyTag(member)
-            }
-            .padding(6)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        // 选中项单独描一圈强调色：这是「当前出口」的语义标记，不是玻璃的
-        // 装饰，材质本身不提供这个信息。其余描边交给玻璃。
+        )
         .overlay {
             if current {
-                shape.strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1.5)
+                shape.strokeBorder(.white.opacity(0.65), lineWidth: 1.5)
             }
         }
-        .glassSurfaceCard(cornerRadius: AppCornerRadius.nestedCard)
         .contentShape(shape)
         .onTapGesture {
             guard isSelect else { return }
             onForce(member)
             forced = member
         }
-        // 每次重绘都要层叠嵌套表格里的玻璃，逐个视图建 modifier 是一致的；
-        // 数量多时由网格的惰性容器负责，不会一次全建。
         .contextMenu {
             if member != selection {
                 Button("强制使用「\(member)」") {
@@ -284,6 +459,84 @@ struct PolicyGroupSheet: View {
                 }
             }
         }
+    }
+
+    private func memberIcon(_ member: String) -> String {
+        switch member.uppercased() {
+        case "DIRECT": return "arrow.up.right.circle"
+        case "REJECT": return "hand.raised"
+        default:
+            return subGroupNames.contains(member) ? "arrow.down.circle" : "network"
+        }
+    }
+
+    private func memberGradient(_ member: String, selected: Bool) -> LinearGradient {
+        let kind: ProxyFamily?
+        switch member.uppercased() {
+        case "DIRECT":
+            kind = .vpn
+        case "REJECT":
+            kind = .other
+        default:
+            if subGroupNames.contains(member) {
+                kind = .other
+            } else if let type = types[member] {
+                kind = ProxyFamily.of(type)
+            } else {
+                kind = .standard
+            }
+        }
+        switch kind {
+        case .standard, .none:
+            return selected
+                ? LinearGradient(colors: [Color(red: 0.07, green: 0.40, blue: 0.78),
+                                          Color(red: 0.02, green: 0.28, blue: 0.68)],
+                                 startPoint: .top, endPoint: .bottom)
+                : MetricTileGradient.blue
+        case .community:
+            return selected
+                ? LinearGradient(colors: [Color(red: 0.07, green: 0.48, blue: 0.50),
+                                          Color(red: 0.02, green: 0.36, blue: 0.40)],
+                                 startPoint: .top, endPoint: .bottom)
+                : MetricTileGradient.teal
+        case .vpn:
+            return selected
+                ? LinearGradient(colors: [Color(red: 0.14, green: 0.54, blue: 0.26),
+                                          Color(red: 0.07, green: 0.42, blue: 0.16)],
+                                 startPoint: .top, endPoint: .bottom)
+                : MetricTileGradient.green
+        case .other:
+            return selected
+                ? LinearGradient(colors: [Color(red: 0.78, green: 0.42, blue: 0.10),
+                                          Color(red: 0.68, green: 0.28, blue: 0.03)],
+                                 startPoint: .top, endPoint: .bottom)
+                : MetricTileGradient.orange
+        }
+    }
+
+    private func memberSubtitle(_ member: String) -> String {
+        var parts: [String] = []
+        switch member.uppercased() {
+        case "DIRECT": parts.append("直连")
+        case "REJECT": parts.append("拒绝")
+        default:
+            if subGroupNames.contains(member) {
+                parts.append("代理组")
+            } else if let type = types[member] {
+                parts.append(type.uppercased())
+            } else {
+                parts.append("节点")
+            }
+        }
+        if isSmart, let st = smartStats[member] {
+            if st.cooldownSec > 0 {
+                parts.append("冷却 \(st.cooldownSec)s")
+            } else if st.samples > 0 {
+                let score = displaySmartScore(st.scoreMs)
+                parts.append("\(st.successRate)% · 评分 \(score)")
+            }
+        }
+        return parts.joined(separator: " · ")
     }
 
     @ViewBuilder
@@ -338,41 +591,71 @@ struct PolicyGroupSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(group.name)
+                        .font(.headline)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    Text("\(groupTypeChinese) · \(group.proxies.count) 个成员")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        sortByLatency.toggle()
+                    } label: {
+                        Label("按延迟排序", systemImage: "arrow.up.arrow.down")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(sortByLatency ? .accentColor : nil)
+                    .controlSize(.small)
+
+                    Button {
+                        hideUnavailable.toggle()
+                    } label: {
+                        Label("仅显示可用", systemImage: "line.3.horizontal.decrease.circle")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(hideUnavailable ? .accentColor : nil)
+                    .controlSize(.small)
+
+                    Spacer(minLength: 0)
+
+                    if isSmart {
+                        Button {
+                            resetSmartStats()
+                        } label: {
+                            Label(resettingSmart ? "重置中…" : "重置智能统计",
+                                  systemImage: "arrow.counterclockwise")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(resettingSmart)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+            Divider()
+
             // 不要在这里套 GeometryReader：它会撑满可用空间且不按内容定高，
             // ScrollView 因此拿不到内容总高度，表现就是「滚不动」。
-            // 宽度改用 onGeometryChange 读取，布局仍由 VStack 正常撑开。
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 8) {
-                        Text(subtitle)
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                        Spacer(minLength: 0)
-                        if isSmart {
-                            Button(resettingSmart ? "重置中…" : "重置智能统计") {
-                                resetSmartStats()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(resettingSmart)
-                        }
-                    }
-
-                    ProxyCardGrid(
-                        availableWidth: max(0, contentWidth - 32),
-                        minimumCardWidth: 220,
-                        itemCount: group.proxies.count,
-                        contentHorizontalPadding: 0
-                    ) {
-                        ForEach(Array(group.proxies.enumerated()), id: \.element) { _, member in
+                    let visibleMembers = displayedMembers
+                    TileFlow(minimumCardWidth: 200, folded: false) {
+                        ForEach(Array(visibleMembers.enumerated()), id: \.element) { _, member in
                             memberCard(member)
                         }
                     }
-                    .padding(.vertical, -16)
 
                     Text(isSelect
                          ? "点一个成员把它设为该组当前出口；右键可强制或取消强制。"
-                         : "\(group.type) 组默认自动选择出口；右键可强制指定某个节点。")
+                         : "\(groupTypeChinese)组默认自动选择出口；右键可强制指定某个节点。")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
@@ -380,12 +663,6 @@ struct PolicyGroupSheet: View {
                 .padding(.horizontal, 16)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .onGeometryChange(for: CGFloat.self) { proxy in
-                proxy.size.width
-            } action: { width in
-                contentWidth = width
-            }
-            .scrollClipDisabled()
         }
         .sheetChrome(confirmTitle: probing ? "测速中…" : "测速",
                      onCancel: onClose,
@@ -399,21 +676,32 @@ struct PolicyGroupSheet: View {
                 map[p.name] = p.type
             }
             types = map
+            subGroupNames = Set(ProfileStore.shared.effective.proxyGroups.map(\.name))
         }
         .onDisappear {
             pollTimer?.invalidate()
             pollTimer = nil
         }
-        .frame(width: 640, height: 560)
+        .frame(width: 480, height: 460)
     }
 
-    private var subtitle: String {
-        var parts = ["\(group.typeLabel) · \(group.proxies.count) 个成员"]
-        if let forced = MergedTunnel.shared.selection(for: group.name), !forced.isEmpty {
-            parts.append("强制：\(forced)")
-        } else if isSelect, !selection.isEmpty {
-            parts.append("当前：\(selection)")
+    private var groupTypeChinese: String {
+        switch group.type.lowercased() {
+        case "select": return "手动选择"
+        case "url-test": return "自动测速"
+        case "fallback": return "故障转移"
+        case "smart": return "智能选优"
+        case "load-balance": return "负载均衡"
+        default: return group.type.uppercased()
         }
-        return parts.joined(separator: " · ")
+    }
+}
+
+private struct ProbingDotsText: View {
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.35)) { context in
+            let step = Int(context.date.timeIntervalSinceReferenceDate / 0.35) % 3 + 1
+            MetricTileUnitText(text: String(repeating: ".", count: step))
+        }
     }
 }

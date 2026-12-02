@@ -418,11 +418,12 @@ final class LatencyStore: @unchecked Sendable {
         return out
     }
 
-    /// 该节点是否在失败冷却期内。
-    func isFailing(_ engine: String, isUDP: Bool = false) -> Bool {
+    /// 该节点是否在失败冷却期内（连续失败次数需达到 `maxFailedTimes`）。
+    func isFailing(_ engine: String, isUDP: Bool = false, maxFailedTimes: Int = 1) -> Bool {
         let now = DispatchTime.now().uptimeNanoseconds
         lock.lock(); defer { lock.unlock() }
         guard let st = (isUDP ? udpFailures[engine] : failures[engine]) else { return false }
+        guard st.consecutive >= max(1, maxFailedTimes) else { return false }
         return now &- st.atNs < st.cooldownNs
     }
 
@@ -958,7 +959,8 @@ extension LatencyStore {
     }
 
     /// url-test 策略组选择：过滤 failing 节点，带 tolerance 容差防抖；全 failing 时退回最低 RTT。
-    func selectURLTest(group: String, members: [String], toleranceMs: Int = 50) -> String? {
+    func selectURLTest(group: String, members: [String], toleranceMs: Int = 50,
+                       maxFailedTimes: Int = 1) -> String? {
         guard !members.isEmpty else { return nil }
         let nowNs = DispatchTime.now().uptimeNanoseconds
         lock.lock()
@@ -972,6 +974,7 @@ extension LatencyStore {
 
         func failing(_ m: String) -> Bool {
             guard let f = failures[m] else { return false }
+            guard f.consecutive >= max(1, maxFailedTimes) else { return false }
             return nowNs >= f.atNs && (nowNs - f.atNs) < f.cooldownNs
         }
 

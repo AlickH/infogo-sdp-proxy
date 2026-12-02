@@ -147,6 +147,11 @@ final class LocalProxyServer: @unchecked Sendable {
     var excludeSimpleHostnames: Bool = false
     /// Surge `udp-policy-not-supported-behaviour`：节点不支持 UDP 时的兜底行为。
     var udpNotSupportedBehaviour: UDPNotSupportedBehaviour = .reject
+    /// Surge `block-quic`：全局 QUIC 屏蔽模式及按策略屏蔽的节点名集合。
+    var quicBlockMode: QUICBlockMode = .perPolicy
+    var quicBlockPolicies: Set<String> = []
+    /// 显式禁用 UDP 转发的节点名集合（`udp = false`）。
+    var udpDisabledPolicies: Set<String> = []
     /// 缓存 Basic 认证期望值，避免每个 HTTP 请求重复做 Base64 编码。
     var cachedBasicAuth: String?
 
@@ -182,6 +187,9 @@ final class LocalProxyServer: @unchecked Sendable {
                    skipProxy: [String] = [], directRoutes: [String] = [],
                    excludeSimpleHostnames: Bool = false,
                    udpNotSupportedBehaviour: UDPNotSupportedBehaviour = .reject,
+                   quicBlockMode: QUICBlockMode = .perPolicy,
+                   quicBlockPolicies: Set<String> = [],
+                   udpDisabledPolicies: Set<String> = [],
                    resolveDirect: ((String) -> UInt32?)? = nil) {
         let compiledSkip = SkipMatcher(skipProxy: skipProxy, directRoutes: directRoutes)
         lock.lock()
@@ -192,6 +200,9 @@ final class LocalProxyServer: @unchecked Sendable {
         self.skipMatcher = compiledSkip
         self.excludeSimpleHostnames = excludeSimpleHostnames
         self.udpNotSupportedBehaviour = udpNotSupportedBehaviour
+        self.quicBlockMode = quicBlockMode
+        self.quicBlockPolicies = quicBlockPolicies
+        self.udpDisabledPolicies = udpDisabledPolicies
         lock.unlock()
         resolveLock.lock()
         self.resolveDirect = resolveDirect

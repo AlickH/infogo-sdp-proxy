@@ -15,7 +15,8 @@ import (
 	"tailscale.com/types/views"
 )
 
-func boolPtr(v bool) *bool { return &v }
+func boolPtr(v bool) *bool   { return &v }
+func strPtr(v string) *string { return &v }
 
 func TestPrefsOptionsJSON(t *testing.T) {
 	var o prefsOptions
@@ -23,7 +24,7 @@ func TestPrefsOptionsJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &o); err != nil {
 		t.Fatal(err)
 	}
-	if o.ExitNode != "exit1" || o.ExitNodeAllowLANAccess == nil || !*o.ExitNodeAllowLANAccess {
+	if o.ExitNode == nil || *o.ExitNode != "exit1" || o.ExitNodeAllowLANAccess == nil || !*o.ExitNodeAllowLANAccess {
 		t.Fatalf("options = %+v", o)
 	}
 	if o.AcceptRoutes == nil || *o.AcceptRoutes != false {
@@ -37,6 +38,17 @@ func TestPrefsOptionsJSON(t *testing.T) {
 	}
 	if !(prefsOptions{}).empty() {
 		t.Fatal("空配置应为 empty")
+	}
+
+	var clearExit prefsOptions
+	if err := json.Unmarshal([]byte(`{"exitNode":""}`), &clearExit); err != nil {
+		t.Fatal(err)
+	}
+	if clearExit.ExitNode == nil || *clearExit.ExitNode != "" {
+		t.Fatalf("显式清空 exitNode 应保留空指针语义: %+v", clearExit.ExitNode)
+	}
+	if clearExit.empty() {
+		t.Fatal("显式清空 exitNode 不应判定为 empty")
 	}
 }
 
@@ -71,13 +83,13 @@ func TestPrefsOptionsValidateHostname(t *testing.T) {
 func TestPrefsOptionsValidate(t *testing.T) {
 	valid := []string{"100.64.0.9", "exit1", "exit1.tail1234.ts.net", "auto:any", ""}
 	for _, target := range valid {
-		if err := (prefsOptions{ExitNode: target}).validate(); err != nil {
+		if err := (prefsOptions{ExitNode: strPtr(target)}).validate(); err != nil {
 			t.Fatalf("%q 应为合法 exit node: %v", target, err)
 		}
 	}
 	invalid := []string{"auto:", "bad name", "a/b", "."}
 	for _, target := range invalid {
-		if err := (prefsOptions{ExitNode: target}).validate(); err == nil {
+		if err := (prefsOptions{ExitNode: strPtr(target)}).validate(); err == nil {
 			t.Fatalf("%q 应被拒绝", target)
 		}
 	}
@@ -173,15 +185,30 @@ func TestVerifyPrefs(t *testing.T) {
 		t.Fatal("exit node 未解析（ID 为空）应报错")
 	}
 	autoPrefs := &ipn.Prefs{AutoExitNode: ipn.ExitNodeExpression("any")}
-	if err := verifyPrefs(autoPrefs, prefsOptions{ExitNode: "auto:any"}, "", "any"); err != nil {
+	if err := verifyPrefs(autoPrefs, prefsOptions{ExitNode: strPtr("auto:any")}, "", "any"); err != nil {
 		t.Fatalf("auto exit node 应通过: %v", err)
 	}
-	if err := verifyPrefs(autoPrefs, prefsOptions{ExitNode: "auto:any"}, "", "other"); err == nil {
+	if err := verifyPrefs(autoPrefs, prefsOptions{ExitNode: strPtr("auto:any")}, "", "other"); err == nil {
 		t.Fatal("auto exit node 不匹配应报错")
 	}
 	bad := &ipn.Prefs{ExitNodeID: unresolvedExitID}
-	if err := verifyPrefs(bad, prefsOptions{ExitNode: "exit-b"}, "nExitNode1", ""); err == nil {
+	if err := verifyPrefs(bad, prefsOptions{ExitNode: strPtr("exit-b")}, "nExitNode1", ""); err == nil {
 		t.Fatal("exit node 停在 auto:any（黑洞）应报错")
+	}
+	if err := verifyPrefs(&ipn.Prefs{}, prefsOptions{ExitNode: strPtr("")}, "", ""); err != nil {
+		t.Fatalf("已清除的 exit node 应通过校验: %v", err)
+	}
+	if err := verifyPrefs(p, prefsOptions{ExitNode: strPtr("")}, "", ""); err == nil {
+		t.Fatal("未清除的 exit node 应报错")
+	}
+
+	advPrefs := &ipn.Prefs{}
+	advPrefs.SetAdvertiseExitNode(true)
+	if err := verifyPrefs(advPrefs, prefsOptions{AdvertiseExitNode: boolPtr(true)}, "", ""); err != nil {
+		t.Fatalf("advertise-exit-node=true 应通过: %v", err)
+	}
+	if err := verifyPrefs(advPrefs, prefsOptions{AdvertiseExitNode: boolPtr(false)}, "", ""); err == nil {
+		t.Fatal("advertise-exit-node 不匹配应报错")
 	}
 }
 

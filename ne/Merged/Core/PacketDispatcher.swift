@@ -514,7 +514,9 @@ final class PacketDispatcher: @unchecked Sendable {
                                       subnetMasks: addrs.map { cidrMask($0) })
             // 规则网段每处都要用，只取一次；RuleEngine 里已缓存，不必重扫规则表。
             let ruleTunnelCIDRs = lock.withLock { ruleEngine?.tunnelIPv4RuleCIDRs ?? [] }
+            let l3TunnelCIDRs = list.filter { !$0.terminatesFlows }.flatMap(\.routes) + ruleTunnelCIDRs
             var routes: [NEIPv4Route] = []
+            var seenIncluded = Set<String>()
             if takeover.installsDefaultRoute {
                 // 全接管：必须使用标准默认路由 NEIPv4Route.default()（0.0.0.0/0），不能用 0/1 + 128/1。
                 // macOS 只有在 utun 声明 0.0.0.0/0 时，才会把物理网卡（en0）的原默认路由降级为
@@ -522,10 +524,16 @@ final class PacketDispatcher: @unchecked Sendable {
                 // （UGScg），所有绑定物理网卡（IP_BOUND_IF = en0）的直连与外联 socket 查表会
                 // 返回 not in table（ENETUNREACH / Network is unreachable）。
                 routes.append(NEIPv4Route.default())
+                // 同时把 L3 隧道（WG/Tailnet 等）的精细网段与规则网段放进 includedRoutes，
+                // 确保按最长前缀匹配优先于 excludedRoutes 里更宽泛的 /8、/16 私网段。
+                for cidr in l3TunnelCIDRs where !cidr.contains(":") {
+                    guard seenIncluded.insert(cidr).inserted else { continue }
+                    routes.append(NEIPv4Route(destinationAddress: cidrHost(cidr),
+                                              subnetMask: cidrMask(cidr)))
+                }
             } else {
                 // 非默认路由：接管引擎声明的网段 + 用户规则里显式指向 L3 隧道的 IP-CIDR 网段。
                 // 直连真实 IP 的公网流量不进隧道，靠 DNS 假 IP 把域名流量拉进来。
-                var seenIncluded = Set<String>()
                 for cidr in list.flatMap(\.routes) + ruleTunnelCIDRs where !cidr.contains(":") {
                     guard seenIncluded.insert(cidr).inserted else { continue }
                     routes.append(NEIPv4Route(destinationAddress: cidrHost(cidr),
@@ -1471,12 +1479,22 @@ final class PacketDispatcher: @unchecked Sendable {
         // 延迟探测/读取：App 的「测速」按钮用。必须放在引擎前缀分发之前，
         // 否则会被当成发给某个引擎的普通命令。
         if let text = String(data: data, encoding: .utf8),
-           text == "probe" || text == "latency" {
+           text == "probe" || text == "latency" || text.hasPrefix("probe-nodes:") {
             guard let stream = list.compactMap({ $0 as? StreamProxyEngine }).first else {
                 completion(nil); return
             }
             if text == "probe" {
                 stream.probeAll { completion(stream.latencyJSON().data(using: .utf8)) }
+            } else if text.hasPrefix("probe-nodes:") {
+                let payload = String(text.dropFirst("probe-nodes:".count))
+                let names = (try? JSONDecoder().decode([String].self, from: Data(payload.utf8))) ?? []
+                if names.isEmpty {
+                    stream.probeAll { completion(stream.latencyJSON().data(using: .utf8)) }
+                } else {
+                    stream.probeAll(autoGroupMembers: Set(names)) {
+                        completion(stream.latencyJSON().data(using: .utf8))
+                    }
+                }
             } else {
                 completion(stream.latencyJSON().data(using: .utf8))
             }
@@ -1491,7 +1509,10 @@ final class PacketDispatcher: @unchecked Sendable {
             }
             if text == "rule-hits-reset" {
                 RuleHitStore.shared.reset()
-                Diag.log("rule", "规则匹配计数已重置")
+                if let hitsURL = SharedStore.ruleHitsURL {
+                    RuleHitStore.shared.save(to: hitsURL, force: true)
+                }
+                Diag.log("rule", "规则命中计数已重置")
                 completion("{}".data(using: .utf8))
                 return
             }

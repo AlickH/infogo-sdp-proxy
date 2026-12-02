@@ -413,11 +413,15 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     func applyHostnameLive(_ hostname: String) {
         let trimmed = hostname.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return }
+        let targetName = !tsEngineName.isEmpty
+            ? tsEngineName
+            : (MergedTunnel.shared.proxyNames(ofType: "tailscale").first ?? "")
         guard let session = manager?.connection as? NETunnelProviderSession,
               manager?.connection.status == .connected,
-              !tsEngineName.isEmpty else { return }
-        let payload = #"{"hostname":"\#(trimmed)"}"#
-        let cmd = MergedTunnel.command(tsEngineName, "prefs \(payload)")
+              !targetName.isEmpty,
+              let jsonData = try? JSONSerialization.data(withJSONObject: ["hostname": trimmed]),
+              let payload = String(data: jsonData, encoding: .utf8) else { return }
+        let cmd = MergedTunnel.command(targetName, "prefs \(payload)")
         try? session.sendProviderMessage(cmd) { [weak self] data in
             guard let reply = data.flatMap({ String(data: $0, encoding: .utf8) }) else { return }
             DispatchQueue.main.async {
@@ -672,10 +676,14 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         }
         tsEngineName = tsName
         autoOpenLogin = true
+        let overrideConfig = pendingLoginConfig
         pendingLoginConfig = nil
+        if let overrideConfig, !overrideConfig.hostname.isEmpty {
+            applyHostnameLive(overrideConfig.hostname)
+        }
         let needsStart = backendState.isEmpty
             || backendState == "NoState" || backendState == "Stopped"
-        if needsStart, activeConfig?.valid == true {
+        if needsStart, (overrideConfig?.valid ?? activeConfig?.valid) == true {
             configureAndStart()
         } else {
             MergedVPN.shared.applyConfigLive()
@@ -770,13 +778,13 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     private func handleRuntime(_ data: Data?) {
         guard let data = data,
               let st = try? JSONDecoder().decode(TSRuntimeStatus.self, from: data) else { return }
-        backendState = st.backendState
-        selfIPs = st.selfIPs
-        tailnet = st.tailnet
-        loginURL = st.authURL
+        if backendState != st.backendState { backendState = st.backendState }
+        if selfIPs != st.selfIPs { selfIPs = st.selfIPs }
+        if tailnet != st.tailnet { tailnet = st.tailnet }
+        if loginURL != st.authURL { loginURL = st.authURL }
         // NE 的状态 JSON 里 peers 来自 Go map 遍历，顺序每次轮询都不同；
         // 不排序的话列表每 2 秒重排一次。在线节点优先，其余按名字/IP。
-        peers = st.peers.sorted { lhs, rhs in
+        let sortedPeers = st.peers.sorted { lhs, rhs in
             if lhs.online != rhs.online { return lhs.online }
             let a = lhs.name.isEmpty ? lhs.ip : lhs.name
             let b = rhs.name.isEmpty ? rhs.ip : rhs.name
@@ -784,10 +792,12 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
             if order != .orderedSame { return order == .orderedAscending }
             return lhs.ip < rhs.ip
         }
+        if peers != sortedPeers { peers = sortedPeers }
 
         let online = st.peers.filter { $0.online }.count
         let direct = st.peers.filter { $0.direct }.count
-        trafficText = "RX \(Self.bytes(st.rxBytes)) / TX \(Self.bytes(st.txBytes))"
+        let nextTraffic = "RX \(Self.bytes(st.rxBytes)) / TX \(Self.bytes(st.txBytes))"
+        if trafficText != nextTraffic { trafficText = nextTraffic }
 
         let line = "[NET] backend=\(st.backendState) ip=\(selfIP) peers=\(st.peers.count) online=\(online) direct=\(direct) tailnet=\(st.tailnet)"
         // 在线节点的 IP 一并记下来，方便直接 ping 验证数据面是否通
@@ -890,7 +900,8 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    /// 把当前配置写成扩展能读的节点配置。
+    /// 把当前配置写成扩展能读的节点配置（只写入 `profile.yaml` 节点，不在
+    /// `ne-config.json` 留存静态覆盖，避免后续表单保存被旧值盖掉）。
     ///
     /// 档案里还没有 Tailscale 节点时补建一个：扩展只从 `profile.proxies`
     /// 建引擎，没有节点就没有 TS 引擎。
@@ -899,13 +910,12 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     ///   「删不掉」。
     @discardableResult
     private func writeNodeConfig(_ cfg: TSConfig, createIfMissing: Bool = false) -> String? {
-        // 只传扩展真正会读的键（tsnet 引擎只支持这些）
         var providerConfig: [String: Any] = [
             "controlURL": cfg.controlURL,
             "authKey": cfg.authKey,
             "hostname": cfg.hostname,
             "routes": splitList(cfg.routes),
-            "acceptDNS": cfg.acceptDNS,
+            "accept-dns": cfg.acceptDNS ? "true" : "false",
         ]
         if let mtu = Int(cfg.mtu), mtu >= 576 { providerConfig["mtu"] = mtu }
 
@@ -921,7 +931,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
             log("档案里没有 Tailscale 节点，跳过配置下发")
             return nil
         }
-        MergedTunnel.shared.setNodeConfig(name, config: providerConfig)
+        MergedTunnel.shared.clearRuntimeConfig(name)
         return name
     }
 

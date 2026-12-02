@@ -1,0 +1,410 @@
+import Foundation
+
+/// 原生多 Peer WireGuard 设备（替代 `tsbridge` 中的 `amneziawg-go` / `wireguard-go`）。
+///
+/// 设计亮点：
+/// - **可插拔传输层**：默认使用 `WGUDPTransport`；Phase 2 Tailscale 直接注入 `TSMagicTransport`（DERP + DISCO）
+/// - **零 cgo 跨界**：裸 IP 包直接进出，无 32 包帧拼装拷贝
+/// - **支持 per-peer WARP `reserved`** 与 **AmneziaWG v3** 全量混淆
+/// - **兼容 UAPI 状态输出**（`statusUAPI()`），无缝对接现有 `WGEngine.logStatus` 与诊断工具
+final class NativeWGDevice: @unchecked Sendable {
+    private let lock = NSLock()
+    private var localKey: WGCrypto.KeyPair
+    private var cookieChecker: WGCookieChecker
+    private let transport: WGTransport
+    private var obfuscator: WGAmneziaCodec?
+    private var globalReserved: (UInt8, UInt8, UInt8)?
+
+    private var peersByPubKey: [Data: WGPeer] = [:]
+    private var indexTable: [UInt32: WGPeer] = [:]
+    private let routingTable = WGRoutingTable<WGPeer>()
+
+    private var outboundHandler: ((Data) -> Void)?
+    private var timerSource: DispatchSourceTimer?
+    private var running = false
+
+    // 诊断计数
+    private var decryptedCount: UInt64 = 0
+    private var droppedInboundCount: UInt64 = 0
+
+    init(privateKeyBytes: Data,
+         transport: WGTransport = WGUDPTransport(),
+         amneziaConfig: WGAmneziaConfig? = nil,
+         globalReserved: (UInt8, UInt8, UInt8)? = nil) throws {
+        let kp = try WGCrypto.KeyPair(privateKeyBytes: privateKeyBytes)
+        self.localKey = kp
+        self.cookieChecker = WGCookieChecker(localPublicKey: kp.publicKey)
+        self.transport = transport
+        self.globalReserved = globalReserved
+        if let amneziaConfig, amneziaConfig.isEnabled {
+            self.obfuscator = try WGAmneziaCodec(config: amneziaConfig)
+        }
+    }
+
+    deinit {
+        stop()
+    }
+
+    var publicKey: Data {
+        lock.lock(); defer { lock.unlock() }
+        return localKey.publicKey
+    }
+
+    // MARK: - Peer 管理（支持动态增删，供标准 WG 与 Tailscale MapResponse 共用）
+
+    @discardableResult
+    func upsertPeer(publicKey: Data,
+                    presharedKey: Data = WGCrypto.zeroKey,
+                    endpoint: WGEndpoint? = nil,
+                    allowedIPs: [String] = [],
+                    persistentKeepalive: TimeInterval = 0,
+                    reserved: (UInt8, UInt8, UInt8)? = nil,
+                    replaceAllowedIPs: Bool = true) -> WGPeer {
+        lock.lock()
+        let peer: WGPeer
+        if let existing = peersByPubKey[publicKey] {
+            peer = existing
+            peer.presharedKey = presharedKey
+            if let endpoint { peer.endpoint = endpoint }
+            peer.persistentKeepalive = persistentKeepalive
+            if let reserved { peer.reserved = reserved }
+        } else {
+            peer = WGPeer(
+                publicKey: publicKey,
+                presharedKey: presharedKey,
+                endpoint: endpoint,
+                persistentKeepalive: persistentKeepalive,
+                reserved: reserved
+            )
+            peersByPubKey[publicKey] = peer
+        }
+        lock.unlock()
+
+        if replaceAllowedIPs {
+            routingTable.removeAll(for: peer)
+        }
+        for cidr in allowedIPs {
+            if let prefix = WGRoutingTable<WGPeer>.Prefix(cidr: cidr) {
+                routingTable.insert(prefix: prefix, value: peer)
+            }
+        }
+        return peer
+    }
+
+    func removePeer(publicKey: Data) {
+        lock.lock()
+        let peer = peersByPubKey.removeValue(forKey: publicKey)
+        if let peer {
+            let indices = peer.resetSessions()
+            for idx in indices { indexTable.removeValue(forKey: idx) }
+        }
+        lock.unlock()
+        if let peer {
+            routingTable.removeAll(for: peer)
+        }
+    }
+
+    func removeAllPeers() {
+        lock.lock()
+        peersByPubKey.removeAll()
+        indexTable.removeAll()
+        lock.unlock()
+        routingTable.removeAll()
+    }
+
+    func peer(forPublicKey pubKey: Data) -> WGPeer? {
+        lock.lock(); defer { lock.unlock() }
+        return peersByPubKey[pubKey]
+    }
+
+    // MARK: - 生命周期
+
+    func start(onDecryptedPacket: @escaping (Data) -> Void) throws {
+        lock.lock()
+        guard !running else { lock.unlock(); return }
+        self.outboundHandler = onDecryptedPacket
+        self.running = true
+        let initialPeers = Array(peersByPubKey.values)
+        lock.unlock()
+
+        try transport.start { [weak self] datagram, endpoint in
+            self?.handleWireDatagram(datagram, from: endpoint)
+        }
+
+        // 启动 250ms 统一计时器
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 0.25, repeating: 0.25, leeway: .milliseconds(50))
+        timer.setEventHandler { [weak self] in
+            self?.tickTimers()
+        }
+        lock.lock()
+        timerSource = timer
+        lock.unlock()
+        timer.resume()
+
+        // 对配置了 persistentKeepalive 的 Peer 立刻发起一次握手
+        for peer in initialPeers where peer.persistentKeepalive > 0 {
+            initiateHandshake(for: peer)
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        guard running else { lock.unlock(); return }
+        running = false
+        let timer = timerSource
+        timerSource = nil
+        outboundHandler = nil
+        lock.unlock()
+
+        timer?.cancel()
+        transport.stop()
+    }
+
+    // MARK: - 数据面：OS → 隧道（加密出站）
+
+    func deliverInboundIPPacket(_ ipPacket: Data) {
+        guard let peer = routingTable.lookupDestination(in: ipPacket) else {
+            lock.lock(); droppedInboundCount &+= 1; lock.unlock()
+            return
+        }
+        let action = peer.encapsulate(ipPacket)
+        if let ep = action.endpoint {
+            for pkt in action.datagrams {
+                sendWirePacket(pkt, to: ep, peer: peer)
+            }
+        }
+        if action.needsHandshakeInitiation {
+            initiateHandshake(for: peer)
+        }
+    }
+
+    // MARK: - 数据面：网络 → OS（解密入站）
+
+    private func handleWireDatagram(_ rawDatagram: Data, from endpoint: WGEndpoint) {
+        guard rawDatagram.count >= 4 else { return }
+
+        // 1. AmneziaWG 反混淆（如启用）
+        var datagram = rawDatagram
+        if let obf = obfuscator {
+            guard let deobf = obf.decodeInbound(rawDatagram) else { return }
+            datagram = deobf
+        }
+
+        // 2. 清除 WARP reserved 字节（WireGuard 标准类型头 1..3 字节恒为 0）
+        if datagram.count >= 4, (datagram[1] != 0 || datagram[2] != 0 || datagram[3] != 0) {
+            datagram[1] = 0
+            datagram[2] = 0
+            datagram[3] = 0
+        }
+
+        let msgType = datagram.readLE32(at: 0)
+        switch msgType {
+        case WGConstants.msgInitiation:
+            handleInitiation(datagram, from: endpoint)
+        case WGConstants.msgResponse:
+            handleResponse(datagram, from: endpoint)
+        case WGConstants.msgCookieReply:
+            handleCookieReply(datagram)
+        case WGConstants.msgTransport:
+            handleTransport(datagram, from: endpoint)
+        default:
+            break
+        }
+    }
+
+    private func handleInitiation(_ datagram: Data, from endpoint: WGEndpoint) {
+        lock.lock()
+        let lk = localKey
+        let cc = cookieChecker
+        lock.unlock()
+
+        guard let parsed = try? WGNoiseHandshake.consumeInitiation(
+            datagram, localKey: lk, cookieChecker: cc
+        ) else { return }
+
+        lock.lock()
+        guard let peer = peersByPubKey[parsed.peerStaticPublicKey] else {
+            lock.unlock()
+            return
+        }
+        let localIdx = allocateIndexLocked(for: peer)
+        lock.unlock()
+
+        guard let res = peer.handleInitiation(parsed, from: endpoint, localIndex: localIdx) else {
+            lock.lock(); indexTable.removeValue(forKey: localIdx); lock.unlock()
+            return
+        }
+        if !res.removedIndices.isEmpty {
+            lock.lock()
+            for idx in res.removedIndices { indexTable.removeValue(forKey: idx) }
+            lock.unlock()
+        }
+        sendWirePacket(res.response, to: endpoint, peer: peer)
+    }
+
+    private func handleResponse(_ datagram: Data, from endpoint: WGEndpoint) {
+        guard datagram.count == WGConstants.responseSize else { return }
+        let receiverIdx = datagram.readLE32(at: 8)
+        lock.lock()
+        guard let peer = indexTable[receiverIdx] else { lock.unlock(); return }
+        let lk = localKey
+        let cc = cookieChecker
+        lock.unlock()
+
+        guard let res = peer.handleResponse(
+            datagram, from: endpoint, localKey: lk, cookieChecker: cc
+        ) else { return }
+
+        if !res.removedIndices.isEmpty {
+            lock.lock()
+            for idx in res.removedIndices { indexTable.removeValue(forKey: idx) }
+            lock.unlock()
+        }
+        for pkt in res.outbound {
+            sendWirePacket(pkt, to: endpoint, peer: peer)
+        }
+    }
+
+    private func handleCookieReply(_ datagram: Data) {
+        guard datagram.count == WGConstants.cookieReplySize else { return }
+        let receiverIdx = datagram.readLE32(at: 4)
+        lock.lock()
+        let peer = indexTable[receiverIdx]
+        lock.unlock()
+        _ = peer?.cookieGenerator.consumeCookieReply(datagram)
+    }
+
+    private func handleTransport(_ datagram: Data, from endpoint: WGEndpoint) {
+        guard datagram.count >= WGConstants.minTransportSize else { return }
+        let receiverIdx = datagram.readLE32(at: 4)
+        lock.lock()
+        guard let peer = indexTable[receiverIdx] else { lock.unlock(); return }
+        let handler = outboundHandler
+        lock.unlock()
+
+        guard let res = peer.handleTransport(
+            datagram, from: endpoint, receiverIndex: receiverIdx
+        ) else { return }
+
+        if !res.removedIndices.isEmpty {
+            lock.lock()
+            for idx in res.removedIndices { indexTable.removeValue(forKey: idx) }
+            lock.unlock()
+        }
+        for pkt in res.flushedOutbound {
+            sendWirePacket(pkt, to: endpoint, peer: peer)
+        }
+        if let plaintext = res.plaintext {
+            // RPF 校验：解密后的包源 IP 必须属于该 Peer 的 AllowedIPs
+            guard let sourcePeer = routingTable.lookupSource(in: plaintext),
+                  sourcePeer === peer else {
+                return
+            }
+            lock.lock(); decryptedCount &+= 1; lock.unlock()
+            handler?(plaintext)
+        }
+    }
+
+    // MARK: - 握手、发送与定时器
+
+    private func initiateHandshake(for peer: WGPeer) {
+        lock.lock()
+        let lk = localKey
+        let localIdx = allocateIndexLocked(for: peer)
+        let obf = obfuscator
+        lock.unlock()
+
+        guard let (initiation, ep) = peer.beginHandshake(localKey: lk, localIndex: localIdx) else {
+            lock.lock(); indexTable.removeValue(forKey: localIdx); lock.unlock()
+            return
+        }
+        if let obf {
+            for preamble in obf.makeHandshakePreambles() {
+                transport.send(preamble, to: ep)
+            }
+        }
+        sendWirePacket(initiation, to: ep, peer: peer)
+    }
+
+    private func sendWirePacket(_ packet: Data, to endpoint: WGEndpoint, peer: WGPeer) {
+        var wire = packet
+        // WARP reserved：优先用 Peer 独立 reserved，其次回退设备级 globalReserved
+        if let res = peer.reserved ?? globalReserved, wire.count >= 4 {
+            wire[1] = res.0
+            wire[2] = res.1
+            wire[3] = res.2
+        }
+        if let obf = obfuscator {
+            wire = obf.encodeOutbound(wire)
+        }
+        transport.send(wire, to: endpoint)
+    }
+
+    private func tickTimers() {
+        lock.lock()
+        guard running else { lock.unlock(); return }
+        let peers = Array(peersByPubKey.values)
+        lock.unlock()
+
+        let now = Date()
+        for peer in peers {
+            let action = peer.tick(now: now)
+            if !action.expiredIndices.isEmpty {
+                lock.lock()
+                for idx in action.expiredIndices { indexTable.removeValue(forKey: idx) }
+                lock.unlock()
+            }
+            if let ka = action.sendKeepalive, let ep = action.endpoint {
+                sendWirePacket(ka, to: ep, peer: peer)
+            }
+            if action.needsNewHandshake {
+                initiateHandshake(for: peer)
+            }
+        }
+    }
+
+    private func allocateIndexLocked(for peer: WGPeer) -> UInt32 {
+        while true {
+            let candidate = UInt32.random(in: 1...UInt32.max)
+            if indexTable[candidate] == nil {
+                indexTable[candidate] = peer
+                return candidate
+            }
+        }
+    }
+
+    // MARK: - UAPI 兼容状态输出（对接 WGEngine.logStatus / App 诊断）
+
+    func statusUAPI() -> String {
+        lock.lock()
+        let peers = Array(peersByPubKey.values)
+        lock.unlock()
+
+        var lines: [String] = []
+        for peer in peers {
+            let snap = peer.snapshot()
+            lines.append("public_key=\(snap.publicKeyHex)")
+            lines.append("preshared_key=\(snap.presharedKeyHex)")
+            if let ep = snap.endpoint {
+                lines.append("endpoint=\(ep)")
+            }
+            lines.append("last_handshake_time_sec=\(snap.lastHandshakeUnixSec)")
+            lines.append("last_handshake_time_nsec=\(snap.lastHandshakeUnixNsec)")
+            lines.append("rx_bytes=\(snap.rxBytes)")
+            lines.append("tx_bytes=\(snap.txBytes)")
+            if snap.persistentKeepaliveSec > 0 {
+                lines.append("persistent_keepalive_interval=\(snap.persistentKeepaliveSec)")
+            }
+            for prefix in routingTable.prefixes(for: peer) {
+                lines.append("allowed_ip=\(prefix.cidrString)")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    func metrics() -> (decrypted: UInt64, droppedInbound: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        return (decryptedCount, droppedInboundCount)
+    }
+}

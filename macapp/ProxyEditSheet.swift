@@ -19,8 +19,10 @@ struct ProxyEditSheet: View {
     @State private var name = ""
 
     @State private var fields: [String: String] = [:]
+    @State private var maps: [String: [String: String]] = [:]
     @State private var error = ""
     @State private var showWGImport = false
+    @State private var showAdvanced = false
 
     private var schema: [Profile.Proxy.Field] { Profile.Proxy.schema(for: type) }
     private var required: Set<String> { Profile.Proxy.requiredKeys(for: type) }
@@ -53,10 +55,14 @@ struct ProxyEditSheet: View {
     var body: some View {
         if type.lowercased() == "sdp" {
             if let app = AppModel.shared {
-                SDPAuthSheet(app: app,
-                             hasNode: store.mergedProxies.contains {
-                                 $0.type.lowercased() == "sdp"
-                             })
+                let targetName = existingName
+                    ?? store.mergedProxies.first(where: { $0.type.lowercased() == "sdp" })?.name
+                    ?? "sdp"
+                let existingToken = store.mergedProxies
+                    .first(where: { $0.name == targetName })?
+                    .fields["token"] ?? ""
+                let hasAuth = !existingToken.isEmpty && app.engine.token != nil
+                SDPAuthSheet(app: app, nodeName: targetName, hasAuth: hasAuth)
             } else {
                 Text("SDP 登录不可用").frame(width: 360, height: 200)
             }
@@ -66,12 +72,78 @@ struct ProxyEditSheet: View {
     }
 
     private var isTailscale: Bool { type.lowercased() == "tailscale" }
+    private var lowerType: String { type.lowercased() }
 
-    /// Tailscale 是否已登录，用来决定 sheet 要不要给节点列表留高度。
-    ///
-    /// 观察 `TSManager` 本身而不是外层 `AppModel`：`AppModel` 每秒都在发布
-    /// 状态，观察它会让整个表单跟着重绘；这里只关心登录态这一项。
-    @ObservedObject private var tsObserver = AppModel.shared?.ts ?? TSManager()
+    private var supportsNetOptions: Bool {
+        ["http", "https", "socks5", "socks5-tls", "trojan", "anytls", "openvpn"].contains(lowerType)
+    }
+
+    private var supportsProbeOverride: Bool {
+        !["wireguard", "tailscale", "sdp", "zerotier", "easytier", "openvpn", "masque"].contains(lowerType)
+    }
+
+    private var supportsChaining: Bool {
+        ["http", "https", "socks5", "socks5-tls", "ss", "shadowsocks",
+         "trojan", "vmess", "vless", "anytls", "snell", "gost"].contains(lowerType)
+    }
+
+    private var supportsHTTPHeaders: Bool {
+        lowerType == "http" || lowerType == "https"
+    }
+
+    private var supportsAdvancedTLS: Bool {
+        ["https", "socks5-tls", "trojan", "vmess", "vless", "anytls", "trusttunnel"].contains(lowerType)
+            || (lowerType == "socks5" && Self.isOn(fields["tls"] ?? ""))
+    }
+
+    private var hasAdvancedSection: Bool {
+        supportsHTTPHeaders || supportsAdvancedTLS
+    }
+
+    private var hasUnderlyingProxy: Bool {
+        !(fields["underlying-proxy"] ?? "").trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    private var schemaHasALPN: Bool {
+        schema.contains(where: { $0.key == "alpn" })
+    }
+
+    private var advancedConfiguredCount: Int {
+        var count = 0
+        if supportsHTTPHeaders {
+            count += (maps["headers"] ?? [:]).filter { !$0.key.isEmpty && !$0.value.isEmpty }.count
+        }
+        if supportsAdvancedTLS {
+            for key in ["fingerprint", "certificate", "name-cert-verify"] {
+                if !(fields[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    count += 1
+                }
+            }
+            if !schemaHasALPN,
+               !(fields["alpn"] ?? "").trimmingCharacters(in: .whitespaces).isEmpty {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    private var underlyingProxyChoices: [(value: String, label: String)] {
+        let currentSelf = name.trimmingCharacters(in: .whitespaces)
+        var items: [(String, String)] = [("", "不使用")]
+        for p in store.mergedProxies {
+            if p.name == currentSelf || p.name == existingName { continue }
+            items.append((p.name, p.name))
+        }
+        for g in store.effectiveProfile().proxyGroups {
+            if g.name == currentSelf || g.name == existingName { continue }
+            items.append((g.name, "\(g.name)（策略组）"))
+        }
+        let current = (fields["underlying-proxy"] ?? "").trimmingCharacters(in: .whitespaces)
+        if !current.isEmpty, !items.contains(where: { $0.0 == current }) {
+            items.append((current, "\(current)（当前）"))
+        }
+        return items
+    }
 
     /// 表单本体（各类型共用）。
     private var formFields: some View {
@@ -79,7 +151,10 @@ struct ProxyEditSheet: View {
             Section {
                 TextField("名称", text: $name, prompt: Text("必填"))
                     .font(.system(size: 12))
-
+                    .disabled(readOnly)
+            } header: {
+                Text("名称")
+            } footer: {
                 if type.lowercased() == "wireguard", !readOnly {
                     actionRow {
                         Button {
@@ -87,15 +162,13 @@ struct ProxyEditSheet: View {
                         } label: {
                             Label("从 .conf 粘贴导入", systemImage: "doc.on.clipboard")
                         }
+                        .buttonStyle(.bordered)
                         .help("支持 wg-quick 的 [Interface] / [Peer] 两段；导入会覆盖下方 WireGuard 字段。")
                     }
-                }
-
-                if isTailscale, let app = AppModel.shared {
+                } else if isTailscale, let app = AppModel.shared {
                     TailscaleAuthRow(app: app, ts: app.ts, buildConfig: buildTailscaleConfig)
+                        .disabled(readOnly)
                 }
-            } header: {
-                Text("名称")
             }
 
             ForEach(sections) { section in
@@ -105,6 +178,134 @@ struct ProxyEditSheet: View {
                     }
                 } header: {
                     Text(section.title)
+                }
+            }
+
+            if supportsNetOptions {
+                Section {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Picker("IPv4 & IPv6", selection: binding("ip-version")) {
+                            Text("双栈").tag("")
+                            Text("仅 IPv4").tag("ipv4")
+                            Text("仅 IPv6").tag("ipv6")
+                            Text("IPv4 优先").tag("ipv4-prefer")
+                            Text("IPv6 优先").tag("ipv6-prefer")
+                        }
+                        .pickerStyle(.menu)
+                        .font(.system(size: 12))
+                        Text("该选项仅影响和代理服务器间的连接，仅当服务器主机名为域名时有意义。若配置了跳板代理，由于在跳板远端进行 DNS 解析，该选项无效。")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    .disabled(readOnly || hasUnderlyingProxy)
+
+                    TextField("出站网卡", text: binding("interface-name"), prompt: Text("默认（自动，如 en0）"))
+                        .font(.system(size: 12, design: .monospaced))
+                        .disabled(readOnly || hasUnderlyingProxy)
+                } header: {
+                    Text("出口控制")
+                }
+            }
+
+            if supportsProbeOverride {
+                Section {
+                    TextField("覆盖全局测试 URL", text: binding("test-url"), prompt: Text("http(s)://"))
+                        .font(.system(size: 12, design: .monospaced))
+                        .disabled(readOnly)
+                    TextField("测试超时", text: binding("test-timeout"), prompt: Text("默认，秒"))
+                        .font(.system(size: 12, design: .monospaced))
+                        .disabled(readOnly)
+                } header: {
+                    Text("测试设置")
+                }
+            }
+
+            if supportsChaining {
+                Section {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Picker("跳板代理", selection: binding("underlying-proxy")) {
+                            ForEach(underlyingProxyChoices, id: \.value) { item in
+                                Text(item.label).tag(item.value)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .font(.system(size: 12))
+                        Text("使用一个代理连接另一个代理，该功能又被称为代理链或跳板代理。")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    .disabled(readOnly)
+                } header: {
+                    Text("通过另一个代理连接")
+                }
+            }
+
+            Section {
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("不提示错误", isOn: Binding(
+                        get: { Self.isOn(fields["no-error-alert"] ?? "") },
+                        set: { fields["no-error-alert"] = $0 ? "true" : "" }
+                    ))
+                    .font(.system(size: 12))
+                    .toggleStyle(.switch)
+                    Text("遇到错误时不显示通知")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                .disabled(readOnly)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("允许 UDP 转发", isOn: Binding(
+                        get: {
+                            let raw = (fields["udp"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+                            return !["false", "0", "no", "off"].contains(raw)
+                        },
+                        set: { fields["udp"] = $0 ? "" : "false" }
+                    ))
+                    .font(.system(size: 12))
+                    .toggleStyle(.switch)
+                    Text("关闭后该代理的 UDP 流量将按全局「UDP 回退行为」处理。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                .disabled(readOnly)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("阻止 QUIC", isOn: Binding(
+                        get: { Self.isOn(fields["block-quic"] ?? "") },
+                        set: { fields["block-quic"] = $0 ? "true" : "" }
+                    ))
+                    .font(.system(size: 12))
+                    .toggleStyle(.switch)
+                    Text("全局 QUIC 屏蔽模式为「按代理设置」时，阻止经由此代理的 QUIC 流量。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                .disabled(readOnly)
+            }
+
+            if hasAdvancedSection {
+                Section {
+                    Button {
+                        showAdvanced = true
+                    } label: {
+                        HStack {
+                            Text("高级")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            if advancedConfiguredCount > 0 {
+                                Text("已配置 \(advancedConfiguredCount) 项")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
 
@@ -119,24 +320,25 @@ struct ProxyEditSheet: View {
 
     private var formBody: some View {
         // 统一用系统 sheetChrome：面板高度、底栏、边距都由系统决定。
-        // Tailscale 的节点列表是运行时状态，放在表单外面，不跟配置字段一起
-        // 套一层卡片。
-        VStack(spacing: 0) {
-            formFields
-            if isTailscale, let app = AppModel.shared {
-                TailnetPeerList(ts: app.ts)
-            }
-        }
-        .sheetChrome(confirmTitle: readOnly ? "完成" : "保存",
-                     onCancel: { dismiss() },
-                     onConfirm: { if !readOnly { save() } })
-        // 高度只在 Tailscale **已登录**时才加：那块是节点列表，未登录时
-        // 它不渲染，固定加高只会留一片空白，看着比其它节点卡片长一截。
-        .frame(width: 480, height: isTailscale && tsObserver.loggedIn ? 560 : 460)
-        .sheet(isPresented: $showWGImport) {
+        formFields
+            .sheetChrome(confirmTitle: readOnly ? "完成" : "保存",
+                         onCancel: { dismiss() },
+                         onConfirm: { if !readOnly { save() } })
+            .frame(width: 480, height: 460)
+            .sheet(isPresented: $showWGImport) {
             WireGuardImportSheet(
                 onImport: importWireGuard,
                 onCancel: { showWGImport = false }
+            )
+        }
+        .sheet(isPresented: $showAdvanced) {
+            ProxyAdvancedSheet(
+                fields: $fields,
+                maps: $maps,
+                showHTTPHeaders: supportsHTTPHeaders,
+                showTLS: supportsAdvancedTLS,
+                showALPN: supportsAdvancedTLS && !schemaHasALPN,
+                readOnly: readOnly
             )
         }
         .onAppear(perform: load)
@@ -193,7 +395,7 @@ struct ProxyEditSheet: View {
 
     private func fieldControl(_ f: Profile.Proxy.Field) -> some View {
         row(f) {
-            if f.key == "exit-node" {
+            if isTailscale && f.key == "exit-node" {
                 Picker(f.label, selection: binding(f.key)) {
                     ForEach(exitNodeChoices, id: \.value) { item in
                         Text(item.label).tag(item.value)
@@ -279,8 +481,10 @@ struct ProxyEditSheet: View {
            let p = store.mergedProxies.first(where: { $0.name == existingName }) {
             name = p.name
             fields = p.fields
+            maps = p.maps
         } else {
             name = NativeProxyTypes.entry(for: type)?.title ?? type
+            maps = [:]
         }
     }
 
@@ -293,12 +497,85 @@ struct ProxyEditSheet: View {
             error = "\(label)不能为空"
             return
         }
+        let lowerType = type.lowercased()
+        if lowerType == "mieru",
+           (fields["port"] ?? "").isEmpty,
+           (fields["port-range"] ?? "").isEmpty {
+            error = "端口或端口范围至少填一项"
+            return
+        }
+        if (lowerType == "hysteria2" || lowerType == "hy2"),
+           (fields["port"] ?? "").isEmpty,
+           (fields["ports"] ?? "").isEmpty {
+            error = "端口或端口跳跃至少填一项"
+            return
+        }
 
         var cleaned = fields
         cleaned.removeValue(forKey: "name")
         cleaned.removeValue(forKey: "type")
         for k in toggleKeys where cleaned[k]?.isEmpty == true {
             cleaned.removeValue(forKey: k)
+        }
+
+        let commonOptionalKeys = [
+            "ip-version", "interface-name", "test-url", "test-timeout",
+            "underlying-proxy", "no-error-alert",
+            "fingerprint", "certificate", "private-key", "name-cert-verify", "alpn"
+        ]
+        for k in commonOptionalKeys {
+            let v = (cleaned[k] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if v.isEmpty {
+                cleaned.removeValue(forKey: k)
+            } else {
+                cleaned[k] = v
+            }
+        }
+
+        if let testURL = cleaned["test-url"] {
+            guard let parsed = URL(string: testURL),
+                  let scheme = parsed.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = parsed.host, !host.isEmpty else {
+                error = "测试 URL 必须以 http:// 或 https:// 开头"
+                return
+            }
+        }
+        if let rawTimeout = cleaned["test-timeout"] {
+            guard let timeout = Double(rawTimeout), timeout > 0 else {
+                error = "测试超时必须是大于 0 的数字"
+                return
+            }
+        }
+        if (cleaned["certificate"] == nil) != (cleaned["private-key"] == nil) {
+            error = "TLS 客户端证书与私钥必须成对填写"
+            return
+        }
+        if let rawFP = cleaned["fingerprint"] {
+            let normalized = rawFP.replacingOccurrences(of: ":", with: "").lowercased()
+            guard normalized.count == 64, normalized.allSatisfy({ $0.isHexDigit }) else {
+                error = "证书固定指纹必须是 64 位十六进制 SHA-256"
+                return
+            }
+        }
+
+        if cleaned["underlying-proxy"] != nil {
+            cleaned.removeValue(forKey: "ip-version")
+            cleaned.removeValue(forKey: "interface-name")
+        }
+        if lowerType == "http" {
+            cleaned.removeValue(forKey: "fingerprint")
+            cleaned.removeValue(forKey: "certificate")
+            cleaned.removeValue(forKey: "private-key")
+            cleaned.removeValue(forKey: "name-cert-verify")
+        }
+
+        var cleanedMaps: [String: [String: String]] = [:]
+        for (k, sub) in maps {
+            let filtered = sub.filter { !$0.key.trimmingCharacters(in: .whitespaces).isEmpty && !$0.value.isEmpty }
+            if !filtered.isEmpty {
+                cleanedMaps[k] = filtered
+            }
         }
 
         // 订阅档案不允许从界面改：内容来自远端，下次拉取就覆盖。
@@ -310,16 +587,17 @@ struct ProxyEditSheet: View {
 
         // 本地档案：直接改主配置并写回 .flm 文件。用户看到的就是文件内容，
         // 不会出现「界面上有、文件里没有」。
-        var updated = Profile.Proxy(name: trimmed, type: type, fields: cleaned)
-        if let existingName, existingName != trimmed {
-            store.deleteProxy(existingName)
+        let updated = Profile.Proxy(name: trimmed, type: type, fields: cleaned, maps: cleanedMaps)
+        if let existingName {
+            _ = store.renameProxy(from: existingName, to: updated)
+            if existingName != trimmed {
+                MergedTunnel.shared.clearRuntimeConfig(existingName)
+            }
+        } else {
+            _ = store.upsertProxy(updated)
         }
-        _ = store.upsertProxy(updated)
-        // Tailscale 已登录时改设备名要立刻推到控制面：只写配置文件的话，
-        // 界面显示新名字、实际节点名还是旧的，用户会以为改了。
-        if isTailscale, let hostname = cleaned["hostname"], !hostname.isEmpty {
-            AppModel.shared?.ts.applyHostnameLive(hostname)
-        }
+        MergedTunnel.shared.clearRuntimeConfig(trimmed)
+        MergedVPN.shared.applyConfigLive()
         dismiss()
     }
 
@@ -331,8 +609,12 @@ struct ProxyEditSheet: View {
         if let c = fields["controlURL"] ?? fields["control-url"], !c.isEmpty {
             cfg.controlURL = c
         }
+        if let a = fields["authKey"] ?? fields["auth-key"], !a.isEmpty {
+            cfg.authKey = a
+        }
         if let h = fields["hostname"], !h.isEmpty { cfg.hostname = h }
         if let r = fields["routes"], !r.isEmpty { cfg.routes = r }
+        if let d = fields["accept-dns"], !d.isEmpty { cfg.acceptDNS = Self.isOn(d) }
         if let m = fields["mtu"], !m.isEmpty { cfg.mtu = m }
         return cfg
     }
@@ -362,6 +644,7 @@ private struct TailscaleAuthRow: View {
                     Button("退出 Tailscale 登录", role: .destructive) {
                         app.logoutTS()
                     }
+                    .buttonStyle(.bordered)
                 } else {
                     Button {
                         if ts.loginURL.isEmpty {
@@ -379,6 +662,7 @@ private struct TailscaleAuthRow: View {
                     } label: {
                         Label(buttonTitle, systemImage: "person.badge.key")
                     }
+                    .buttonStyle(.bordered)
                     .disabled(requestingLink)
                 }
             }
@@ -394,7 +678,7 @@ private struct TailscaleAuthRow: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.trailing)
             } else if !ts.loggedIn {
-                Text("与上方 Auth Key 二选一；授权链接由 Tailscale 控制面下发。")
+                Text("与下方 Auth Key 二选一；授权链接由 Tailscale 控制面下发。")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.trailing)
@@ -428,60 +712,44 @@ private struct TailscaleAuthRow: View {
 /// 已登录后的 Tailnet 节点列表。
 ///
 /// 不放进 Form 的 Section：它是运行时状态，不该再套一层配置卡片的包裹。
-private struct TailnetPeerList: View {
+/// Tailnet 节点列表独立弹窗：由 Tailscale 卡片按钮触发。
+struct TailnetPeersSheet: View {
     @ObservedObject var ts: TSManager
-    @State private var expanded = true
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        if ts.loggedIn {
-            VStack(spacing: 0) {
-                Divider()
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        Text("Tailnet 节点 \(ts.peers.count)")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 8)
-                        if !ts.tailnet.isEmpty {
-                            Text(ts.tailnet)
-                                .font(.system(size: 10))
-                                .foregroundStyle(.tertiary)
-                        }
-                        Button {
-                            withAnimation(.snappy(duration: 0.2)) {
-                                expanded.toggle()
-                            }
-                        } label: {
-                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 20, height: 20)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help(expanded ? "收起节点列表" : "展开节点列表")
-                    }
-                    if expanded {
-                        if ts.peers.isEmpty {
-                            Text("隧道连接后会在这里列出 Tailnet 节点")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                        } else {
-                            ScrollView {
-                                VStack(spacing: 0) {
-                                    ForEach(ts.peers) { p in
-                                        peerRow(p)
-                                        if p.id != ts.peers.last?.id { Divider() }
-                                    }
-                                }
-                            }
-                            .frame(height: min(CGFloat(ts.peers.count) * 30, 210))
-                        }
+        Form {
+            Section {
+                if !ts.loggedIn {
+                    Text("请先在 Tailscale 配置中完成登录")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                } else if ts.peers.isEmpty {
+                    Text("隧道连接后会在这里列出 Tailnet 节点")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(ts.peers) { p in
+                        peerRow(p)
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+            } header: {
+                HStack {
+                    Text("Tailnet 节点（\(ts.peers.count)）")
+                    Spacer()
+                    if !ts.tailnet.isEmpty {
+                        Text(ts.tailnet)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
+        }
+        .formStyle(.grouped)
+        .sheetChrome(confirmTitle: "完成", onCancel: { dismiss() }, onConfirm: { dismiss() })
+        .frame(width: 480, height: 460)
+        .onAppear {
+            ts.refresh()
         }
     }
 
@@ -492,7 +760,7 @@ private struct TailnetPeerList: View {
                 .fill(p.online ? Color.green : Color.secondary.opacity(0.35))
                 .frame(width: 6, height: 6)
             Text(p.name.isEmpty ? p.ip : p.name)
-                .font(.system(size: 11))
+                .font(.system(size: 12))
                 .lineLimit(1)
             if !p.os.isEmpty {
                 Text(p.os)
@@ -504,7 +772,7 @@ private struct TailnetPeerList: View {
             }
             Spacer(minLength: 8)
             Text(p.ip)
-                .font(.system(size: 10, design: .monospaced))
+                .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .textSelection(.enabled)
@@ -513,26 +781,29 @@ private struct TailnetPeerList: View {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(p.ip, forType: .string)
             } label: {
-                Image(systemName: "doc.on.doc").font(.system(size: 9))
+                Image(systemName: "doc.on.doc").font(.system(size: 10))
             }
             .buttonStyle(.borderless)
             .help("复制 IP：\(p.ip)")
             .disabled(p.ip.isEmpty)
             Text(p.direct ? "直连" : (p.online ? "中继" : "离线"))
-                .font(.system(size: 10))
+                .font(.system(size: 11))
                 .foregroundStyle(p.direct ? .green : .secondary)
         }
-        .frame(height: 30)
+        .frame(height: 24)
     }
 }
 
-/// SDP 的「添加」不是填表，而是走 SDP 登录（扫码）流程。
-/// 登录成功后把 gateway/serverName/token 写成 profile 里的本地 sdp 节点。
+/// SDP 节点的扫码认证与状态面板。
+/// 仅在配置文件中存在 `XXX = sdp` 条目时展示；点击节点卡打开后，若尚未认证则
+/// 自动进入扫码流程，认证成功后把 gateway/serverName/token 回写到节点 `nodeName`。
 struct SDPAuthSheet: View {
     @ObservedObject var app: AppModel
-    let hasNode: Bool
+    let nodeName: String
+    let hasAuth: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var error = ""
+    @State private var awaitingWriteBack = false
 
     var body: some View {
         VStack(spacing: 12) {
@@ -550,9 +821,10 @@ struct SDPAuthSheet: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-            } else if hasNode {
+            } else if hasAuth || (app.engine.token != nil && app.state == "connected") {
                 Form {
                     Section("状态") {
+                        LabeledContent("节点", value: nodeName)
                         LabeledContent("状态", value: stateText)
                         LabeledContent("账号", value: app.username.isEmpty ? "-" : app.username)
                         LabeledContent("会话", value: app.sessionOK ? "正常" : "异常")
@@ -580,11 +852,6 @@ struct SDPAuthSheet: View {
                 }
                 .formStyle(.grouped)
                 .frame(maxWidth: .infinity)
-            } else if app.engine.token != nil && app.state != "scanning" {
-                Text("已登录 SDP").font(.headline)
-                Text(app.engine.cfg.serverName).font(.caption).foregroundStyle(.secondary)
-                Button("创建 SDP 节点") { create() }
-                    .keyboardShortcut(.defaultAction)
             } else if !app.qrURL.isEmpty {
                 QRContainer(url: app.qrURL, onScanned: {})
                     .frame(width: 300, height: 352)
@@ -601,18 +868,40 @@ struct SDPAuthSheet: View {
             }
         }
         .frame(width: 480, height: 460)
-        .sheetChrome(confirmTitle: isScanning ? "刷新" : (hasNode ? "重新登录" : "创建"),
+        .sheetChrome(confirmTitle: isScanning ? "刷新" : (hasAuth ? "重新登录" : "写回配置"),
                      onCancel: { dismiss() },
                      // 状态/资源面板不编辑任何内容，左侧按钮的语义是「完成」而不是
                      // 「取消」；扫码流程里才是取消。
-                     cancelTitle: (hasNode && !isScanning) ? "完成" : "取消",
+                     cancelTitle: (hasAuth && !isScanning) ? "完成" : "取消",
                      onConfirm: {
-                         if isScanning { app.refreshQR() }
-                         else if hasNode { app.relogin() }
-                         else { create() }
+                         if isScanning {
+                             app.refreshQR()
+                         } else if hasAuth {
+                             awaitingWriteBack = true
+                             app.relogin()
+                         } else {
+                             writeBackAuth()
+                             dismiss()
+                         }
                      })
         .onAppear {
-            if app.engine.token == nil { app.relogin() }
+            if !hasAuth {
+                if app.engine.token != nil && app.state == "connected" {
+                    writeBackAuth()
+                } else {
+                    awaitingWriteBack = true
+                    if !isScanning {
+                        app.relogin()
+                    }
+                }
+            }
+        }
+        .onChange(of: app.state) { _, newState in
+            if awaitingWriteBack, newState == "connected",
+               let token = app.engine.token, !token.isEmpty {
+                awaitingWriteBack = false
+                writeBackAuth()
+            }
         }
     }
 
@@ -630,21 +919,22 @@ struct SDPAuthSheet: View {
         }
     }
 
-    private func create() {
+    private func writeBackAuth() {
         guard let token = app.engine.token, !token.isEmpty else {
             error = "请先用 SDP App 扫码登录"
             return
         }
         let gateway = app.engine.cfg.gateway
             .split(separator: ",").first.map(String.init) ?? ""
-        let fields = [
-            "gateway": gateway,
-            "serverName": app.engine.cfg.serverName,
-            "token": token,
-        ]
+        var mergedFields = ProfileStore.shared.mergedProxies
+            .first(where: { $0.name == nodeName })?.fields ?? [:]
+        mergedFields["gateway"] = gateway
+        mergedFields["serverName"] = app.engine.cfg.serverName
+        mergedFields["token"] = token
         ProfileStore.shared.upsertLocalProxy(
-            Profile.Proxy(name: "sdp", type: "sdp", fields: fields))
-        dismiss()
+            Profile.Proxy(name: nodeName, type: "sdp", fields: mergedFields))
+        MergedTunnel.shared.setNodeConfig(nodeName, config: app.buildNEConfig())
+        MergedVPN.shared.applyConfigLive()
     }
 }
 
@@ -722,6 +1012,166 @@ private struct WireGuardImportSheet: View {
             error = message
         } else {
             onCancel()
+        }
+    }
+}
+
+/// 代理高级设置（HTTPS Header 与 TLS 证书/校验/ALPN）。
+private struct ProxyAdvancedSheet: View {
+    @Binding var fields: [String: String]
+    @Binding var maps: [String: [String: String]]
+    let showHTTPHeaders: Bool
+    let showTLS: Bool
+    let showALPN: Bool
+    let readOnly: Bool
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var headerRows: [HeaderRow] = []
+
+    private struct HeaderRow: Identifiable, Equatable {
+        let id = UUID()
+        var key: String
+        var value: String
+    }
+
+    var body: some View {
+        Form {
+            if showHTTPHeaders {
+                Section {
+                    if headerRows.isEmpty {
+                        Text("暂无自定义 HTTP Header")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach($headerRows) { $row in
+                            HStack(spacing: 6) {
+                                TextField("Header 名称", text: $row.key, prompt: Text("如 User-Agent"))
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .frame(width: 140)
+                                    .disabled(readOnly)
+                                TextField("值", text: $row.value, prompt: Text("Header 值"))
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .disabled(readOnly)
+                                if !readOnly {
+                                    Button {
+                                        headerRows.removeAll { $0.id == row.id }
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                        }
+                    }
+                    if !readOnly {
+                        Button {
+                            headerRows.append(HeaderRow(key: "", value: ""))
+                        } label: {
+                            Label("添加 HTTP Header", systemImage: "plus")
+                                .font(.system(size: 12))
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                } header: {
+                    Text("HTTPS")
+                }
+            }
+
+            if showTLS {
+                Section {
+                    VStack(alignment: .leading, spacing: 2) {
+                        TextField("证书固定", text: trimmedBinding("fingerprint"),
+                                  prompt: Text("SHA256 指纹（64 位十六进制）"))
+                            .font(.system(size: 12, design: .monospaced))
+                            .disabled(readOnly)
+                        Text("可选的 HEX 值，只接受特定的服务器证书（DER SHA-256），替代标准的 X.509 验证。")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    TextField("TLS 客户端证书", text: rawBinding("certificate"),
+                              prompt: Text("PEM 内容或证书文件路径（可选）"))
+                        .font(.system(size: 12, design: .monospaced))
+                        .disabled(readOnly)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        TextField("TLS 客户端私钥", text: rawBinding("private-key"),
+                                  prompt: Text("PEM 内容或私钥文件路径（可选）"))
+                            .font(.system(size: 12, design: .monospaced))
+                            .disabled(readOnly)
+                        Text("mTLS 客户端证书与私钥必须成对填写。")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        TextField("证书验证主机名", text: trimmedBinding("name-cert-verify"),
+                                  prompt: Text("与 SNI 相同"))
+                            .font(.system(size: 12, design: .monospaced))
+                            .disabled(readOnly)
+                        Text("使用此主机名而非 SNI 验证服务器证书。")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if showALPN {
+                        VStack(alignment: .leading, spacing: 2) {
+                            TextField("ALPN", text: trimmedBinding("alpn"),
+                                      prompt: Text("可选，以逗号分隔（如 h2,http/1.1）"))
+                                .font(.system(size: 12, design: .monospaced))
+                                .disabled(readOnly)
+                            Text("以逗号分隔，必须与服务器支持的协议一致。")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("TLS")
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .sheetChrome(confirmTitle: "完成",
+                     onCancel: { dismiss() },
+                     onConfirm: {
+                         if !readOnly { syncHeadersToMaps() }
+                         dismiss()
+                     })
+        .frame(width: 480, height: 460)
+        .onAppear {
+            let current = maps["headers"] ?? [:]
+            headerRows = current.keys.sorted().map { HeaderRow(key: $0, value: current[$0] ?? "") }
+        }
+        .onChange(of: headerRows) { _, _ in
+            if !readOnly { syncHeadersToMaps() }
+        }
+    }
+
+    private func trimmedBinding(_ key: String) -> Binding<String> {
+        Binding(get: { fields[key] ?? "" },
+                set: { fields[key] = $0.trimmingCharacters(in: .whitespaces) })
+    }
+
+    private func rawBinding(_ key: String) -> Binding<String> {
+        Binding(get: { fields[key] ?? "" },
+                set: { fields[key] = $0 })
+    }
+
+    private func syncHeadersToMaps() {
+        var next: [String: String] = [:]
+        for row in headerRows {
+            let k = row.key.trimmingCharacters(in: .whitespaces)
+            let v = row.value.trimmingCharacters(in: .whitespaces)
+            if !k.isEmpty, !v.isEmpty {
+                next[k] = v
+            }
+        }
+        if next.isEmpty {
+            maps.removeValue(forKey: "headers")
+        } else {
+            maps["headers"] = next
         }
     }
 }

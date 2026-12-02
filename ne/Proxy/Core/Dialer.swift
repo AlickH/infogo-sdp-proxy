@@ -494,11 +494,33 @@ final class DialerRegistry: @unchecked Sendable {
         }
     }
 
+    /// 校验 HTTP 状态码是否满足 expected-status（支持 `204`、`200/302`、`200-299`）。
+    static func matchesExpectedStatus(_ code: Int, spec: String) -> Bool {
+        let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        for part in trimmed.split(separator: "/") {
+            let item = part.trimmingCharacters(in: .whitespaces)
+            if item.contains("-") {
+                let bounds = item.split(separator: "-", maxSplits: 1)
+                if bounds.count == 2,
+                   let lo = Int(bounds[0].trimmingCharacters(in: .whitespaces)),
+                   let hi = Int(bounds[1].trimmingCharacters(in: .whitespaces)),
+                   code >= lo && code <= hi {
+                    return true
+                }
+            } else if let exact = Int(item), code == exact {
+                return true
+            }
+        }
+        return false
+    }
+
     /// 用原生拨号器做真实端到端 HTTP 探测（HEAD /generate_204），验证代理协议握手与落地连通性。
     /// 没有该策略返回 false；超时或未收到合法 HTTP 响应回调 nil。
     @discardableResult
     func probe(policy: String, host: String, port: UInt16,
                timeout: TimeInterval = 5,
+               expectedStatus: String = "",
                completion: @escaping @Sendable (Double?) -> Void) -> Bool {
         guard let dialer = dialer(for: policy) else { return false }
         // 统一经代理连目标发明文 HTTP 204 探针（含 HY2/TUIC 与链式节点）：
@@ -506,8 +528,7 @@ final class DialerRegistry: @unchecked Sendable {
         // - 消除 TCP 节点只测中转机裸握手、无法验证鉴权与落地连通性的问题。
         let probeHost = host.isEmpty ? "www.gstatic.com" : host
         let probePort: UInt16 = (port == 0 || port == 443) ? 80 : port
-        let start = DispatchTime.now()
-        let queue = DispatchQueue.global(qos: .utility)
+        let queue = DispatchQueue.global(qos: .userInitiated)
 
         final class ProbeBox: @unchecked Sendable {
             private let lock = NSLock()
@@ -561,6 +582,7 @@ final class DialerRegistry: @unchecked Sendable {
                 completion(nil)
             case .success(let stream):
                 guard box.attach(stream) else { return }
+                let httpStart = DispatchTime.now()
                 let req = Data("HEAD /generate_204 HTTP/1.1\r\nHost: \(probeHost)\r\nConnection: close\r\n\r\n".utf8)
                 stream.send(req) { sendErr in
                     if sendErr != nil {
@@ -585,7 +607,16 @@ final class DialerRegistry: @unchecked Sendable {
                             completion(nil)
                             return
                         }
-                        let ns = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
+                        if !expectedStatus.isEmpty {
+                            let headerStr = String(decoding: data, as: UTF8.self)
+                            if let spaceIdx = headerStr.firstIndex(of: " "),
+                               let code = Int(headerStr[headerStr.index(after: spaceIdx)...].prefix(3)),
+                               !Self.matchesExpectedStatus(code, spec: expectedStatus) {
+                                completion(nil)
+                                return
+                            }
+                        }
+                        let ns = DispatchTime.now().uptimeNanoseconds - httpStart.uptimeNanoseconds
                         let ms = max(1.0, Double(ns) / 1_000_000)
                         completion(ms)
                     }

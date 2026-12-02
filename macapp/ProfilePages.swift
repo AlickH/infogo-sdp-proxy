@@ -16,6 +16,12 @@ enum ProfileRoute: Hashable {
     case mitm
     /// 解密抓包：浏览 MITM 落盘会话、导出 HAR。
     case capture
+    /// `[General]` 分项二级页面
+    case generalLocalProxy
+    case generalBypass
+    case generalFakeIP
+    case generalTesting
+    case generalHTTPMisc
 }
 
 /// 主窗口的导航栈。设置页与列表页都要往里 push，所以放到环境里。

@@ -19,7 +19,8 @@ import Foundation
 ///
 /// ## 生命周期
 ///
-/// 计数存在 NE 进程里，一直累计，只有 `reset()` 或 NE 重启才清零。
+/// 计数存在 NE 进程里并持久化到 App Group 下的 `rule-hits.json`，
+/// 只有 `reset()` 才清零；VPN 断开、NE 重启或 App 重装后仍可恢复累计值。
 /// 连接表本身是短期状态：连接结束（FIN/RST）或空闲超时即移除，
 /// 免得长跑进程把表撑大。
 final class RuleHitStore: @unchecked Sendable {
@@ -46,6 +47,7 @@ final class RuleHitStore: @unchecked Sendable {
     private var connections: [ConnKey: Connection] = [:]
     /// 最近一次清理时间，避免每个包都做一次全表扫描。
     private var lastSweepNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    private var dirty = false
     private let lock = NSLock()
 
     private init() {}
@@ -81,6 +83,7 @@ final class RuleHitStore: @unchecked Sendable {
 
         connections[key] = Connection(rule: rule, lastSeenNs: now)
         counts[rule, default: 0] &+= 1
+        dirty = true
         sweepIfNeededLocked(now: now)
         return true
     }
@@ -93,11 +96,51 @@ final class RuleHitStore: @unchecked Sendable {
         connections.removeValue(forKey: key)
     }
 
-    /// 清零全部计数与连接表。由 UI 的「重置规则匹配计数」触发。
+    /// 清零全部计数与连接表。由 UI 的「重置规则命中计数」触发。
     func reset() {
         lock.lock(); defer { lock.unlock() }
         counts.removeAll()
         connections.removeAll()
+        dirty = true
+    }
+
+    func load(from url: URL) {
+        guard let data = try? Data(contentsOf: url),
+              let loaded = try? JSONDecoder().decode([String: UInt64].self, from: data) else {
+            return
+        }
+        lock.lock(); defer { lock.unlock() }
+        for (rule, count) in loaded where count > 0 {
+            counts[rule, default: 0] &+= count
+        }
+    }
+
+    @discardableResult
+    func save(to url: URL, force: Bool = false) -> Bool {
+        let snap: [String: UInt64]
+        lock.lock()
+        if !force && !dirty {
+            lock.unlock()
+            return false
+        }
+        snap = counts
+        dirty = false
+        lock.unlock()
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(snap) else {
+            lock.lock(); dirty = true; lock.unlock()
+            return false
+        }
+        do {
+            try data.write(to: url, options: .atomic)
+            SharedStore.secure(url)
+            return true
+        } catch {
+            lock.lock(); dirty = true; lock.unlock()
+            return false
+        }
     }
 
     func snapshot() -> [String: UInt64] {

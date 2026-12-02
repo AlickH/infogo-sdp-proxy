@@ -119,11 +119,31 @@ extension StreamProxyEngine {
             .flatMap { GeoIPStore.shared.autonomousSystem(of: $0)?.number }
         let flowStart = Date()
 
+        func failSetup() {
+            if effectiveIsProxy {
+                LatencyStore.shared.recordFailure(policy, host: targetHost, asn: targetASN, isUDP: true)
+            }
+            udpLock.lock()
+            pendingUDP.removeValue(forKey: key)
+            udpLock.unlock()
+            if let reply = RejectResponder.response(for: firstPacket) {
+                outbound?(reply)
+            }
+        }
+
+        if shouldBlockQUIC(port: firstUDP.destinationPort, policy: policy) {
+            Diag.log("proxy", "QUIC 已屏蔽(\(quicBlockMode.rawValue)) \(targetHost):\(firstUDP.destinationPort) [\(policy)]")
+            effectiveIsProxy = false
+            failSetup()
+            return
+        }
+
         let transport: UDPFlowTransport?
         if policy == Self.directPolicy {
             transport = DirectUDPTransport(host: targetHost, port: firstUDP.destinationPort)
         } else if let dialer = DialerRegistry.shared.dialer(for: policy) {
-            if let udpT = dialer.udpTransport(host: targetHost,
+            if !isUDPDisabled(policy: policy),
+               let udpT = dialer.udpTransport(host: targetHost,
                                               port: firstUDP.destinationPort,
                                               queue: Self.udpTransportQueue) {
                 transport = udpT
@@ -143,18 +163,6 @@ extension StreamProxyEngine {
             }
         } else {
             transport = nil
-        }
-
-        func failSetup() {
-            if effectiveIsProxy {
-                LatencyStore.shared.recordFailure(policy, host: targetHost, asn: targetASN, isUDP: true)
-            }
-            udpLock.lock()
-            pendingUDP.removeValue(forKey: key)
-            udpLock.unlock()
-            if let reply = RejectResponder.response(for: firstPacket) {
-                outbound?(reply)
-            }
         }
 
         guard let transport else {

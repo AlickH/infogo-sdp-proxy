@@ -29,6 +29,47 @@ extension MergedProvider {
         return { policy in ctxResolver(policy, nil) }
     }
 
+    private final class AutoSwitchTracker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastMember: [String: String] = [:]
+        private var lastNotifiedAt: [String: TimeInterval] = [:]
+
+        func record(group: Profile.ProxyGroup, member: String, reason: String) {
+            guard !group.noAlert else { return }
+            let now = Date().timeIntervalSince1970
+            let prev: String?
+            lock.lock()
+            prev = lastMember[group.name]
+            lastMember[group.name] = member
+            if let prev, prev != member {
+                let minInterval: TimeInterval = (group.type.lowercased() == "smart") ? 15 : 3
+                if let last = lastNotifiedAt[group.name], now - last < minInterval {
+                    lock.unlock()
+                    return
+                }
+                lastNotifiedAt[group.name] = now
+            } else {
+                lock.unlock()
+                return
+            }
+            lock.unlock()
+
+            guard let from = prev, SharedStore.policySwitchNotificationsEnabled else { return }
+            let event = PolicySwitchEvent(
+                id: UUID().uuidString,
+                group: group.name,
+                groupType: group.type.lowercased(),
+                from: from,
+                to: member,
+                reason: reason,
+                timestamp: now
+            )
+            DispatchQueue.global(qos: .utility).async {
+                SharedStore.appendPolicySwitchEvent(event)
+            }
+        }
+    }
+
     /// 带连接上下文的策略解析器：支持 smart 组按「主域名 → 目标 ASN → 全局节点」三级评分选点。
     static func makeContextResolver(profile: Profile,
                                     engines: [TunnelEngine],
@@ -56,6 +97,17 @@ extension MergedProvider {
         let streamNames = Set(profile.proxies.filter { isStreamProxy($0) }.map(\.name))
         let lbLock = NSLock()
         var lbCursor = 0
+        var lbSticky: [String: (member: String, expiresAt: TimeInterval)] = [:]
+        let autoSwitchTracker = AutoSwitchTracker()
+
+        func fnv1a64(_ s: String) -> UInt64 {
+            var hash: UInt64 = 14695981039346656037
+            for b in s.utf8 {
+                hash ^= UInt64(b)
+                hash &*= 1099511628211
+            }
+            return hash
+        }
 
         // 策略解析只有一条规则：从被引用的策略一路递归到最终出站。
         // 组可以选择另一个组，组也可以选择具体节点；不再在解析失败时
@@ -84,12 +136,12 @@ extension MergedProvider {
             }
         }
 
-        func isHealthy(_ out: Outbound) -> Bool {
+        func isHealthy(_ out: Outbound, maxFailedTimes: Int = 1) -> Bool {
             switch out {
             case .tunnel(let e): return e.health() != false
             case .stream(_, let policy):
                 return LatencyStore.shared.latency(for: policy) != nil
-                    && !LatencyStore.shared.isFailing(policy)
+                    && !LatencyStore.shared.isFailing(policy, maxFailedTimes: maxFailedTimes)
             case .direct, .reject: return true
             }
         }
@@ -119,6 +171,7 @@ extension MergedProvider {
 
             let members = group.proxies.filter { !Profile.isInfoNode($0) }
 
+            let maxFail = group.maxFailedTimes > 0 ? group.maxFailedTimes : 1
             switch group.type.lowercased() {
             case "persistent":
                 let persistedKey = "sdp.merged.persistent." + key
@@ -140,7 +193,7 @@ extension MergedProvider {
             case "load-balance":
                 var candidates: [(String, Outbound)] = []
                 for member in members {
-                    if let out = resolveMember(member, &path, ctx), isHealthy(out) {
+                    if let out = resolveMember(member, &path, ctx), isHealthy(out, maxFailedTimes: maxFail) {
                         candidates.append((member, out))
                     }
                 }
@@ -155,10 +208,38 @@ extension MergedProvider {
                     Diag.log("rule", "load-balance「\(group.name)」没有可用成员")
                     return nil
                 }
-                lbLock.lock()
-                let pick = candidates[lbCursor % candidates.count]
-                lbCursor &+= 1
-                lbLock.unlock()
+                let strat = group.strategy.lowercased()
+                let targetKey: String = {
+                    if let d = ctx?.domain, !d.isEmpty { return d.lowercased() }
+                    let ip = ctx?.realIP ?? ctx?.destination ?? 0
+                    return String(ip)
+                }()
+                let pick: (String, Outbound)
+                if strat == "consistent-hashing" {
+                    let idx = Int(fnv1a64(targetKey) % UInt64(candidates.count))
+                    pick = candidates[idx]
+                } else if strat == "sticky-sessions" {
+                    let sKey = "\(group.name)|\(ctx?.source ?? 0)|\(targetKey)"
+                    let now = Date().timeIntervalSince1970
+                    lbLock.lock()
+                    if let cached = lbSticky[sKey], cached.expiresAt > now,
+                       let match = candidates.first(where: { $0.0 == cached.member }) {
+                        pick = match
+                    } else {
+                        let idx = Int(fnv1a64(targetKey) % UInt64(candidates.count))
+                        pick = candidates[idx]
+                        if lbSticky.count > 512 {
+                            lbSticky = lbSticky.filter { $0.value.expiresAt > now }
+                        }
+                        lbSticky[sKey] = (pick.0, now + 300)
+                    }
+                    lbLock.unlock()
+                } else {
+                    lbLock.lock()
+                    pick = candidates[lbCursor % candidates.count]
+                    lbCursor &+= 1
+                    lbLock.unlock()
+                }
                 Diag.log("rule", "load-balance「\(group.name)」→「\(pick.0)」")
                 return pick.1
 
@@ -167,12 +248,14 @@ extension MergedProvider {
                 for member in members {
                     guard let out = resolveMember(member, &path, ctx) else { continue }
                     if firstResolvable == nil { firstResolvable = (member, out) }
-                    if isHealthy(out) {
+                    if isHealthy(out, maxFailedTimes: maxFail) {
+                        autoSwitchTracker.record(group: group, member: member, reason: "故障转移")
                         return out
                     }
                 }
                 if let first = firstResolvable {
                     Diag.log("rule", "fallback「\(group.name)」尚无健康记录，回退首个可用成员「\(first.0)」")
+                    autoSwitchTracker.record(group: group, member: first.0, reason: "故障转移")
                     return first.1
                 }
                 Diag.log("rule", "fallback「\(group.name)」没有可用成员")
@@ -193,7 +276,7 @@ extension MergedProvider {
                     // Smart 组只允许代理成员（与服务端语义一致）：DIRECT/
                     // REJECT 没有可比较的延迟与失败状态。
                     guard let name = policyName(of: out) else { continue }
-                    guard !LatencyStore.shared.isFailing(name, isUDP: isUDP) else { continue }
+                    guard !LatencyStore.shared.isFailing(name, isUDP: isUDP, maxFailedTimes: maxFail) else { continue }
                     let factor = priority?.multiplier(for: member) ?? 1.0
                     let score = LatencyStore.shared.smartScore(
                         for: name,
@@ -249,6 +332,11 @@ extension MergedProvider {
                         return explored.out
                     }
                 }
+                autoSwitchTracker.record(
+                    group: group,
+                    member: chosen.member,
+                    reason: "智能选优 · \(Int(chosen.score * 1000))ms"
+                )
                 return chosen.out
 
             case "url-test":
@@ -265,14 +353,21 @@ extension MergedProvider {
                 let tol = group.tolerance > 0 ? group.tolerance : 50
                 let candidateNames = resolved.map(\.policy)
                 if let pickedPolicy = LatencyStore.shared.selectURLTest(
-                    group: group.name, members: candidateNames, toleranceMs: tol),
+                    group: group.name, members: candidateNames, toleranceMs: tol,
+                    maxFailedTimes: maxFail),
                    let match = resolved.first(where: { $0.policy == pickedPolicy }) {
-                    if let rtt = LatencyStore.shared.latency(for: pickedPolicy) {
+                    let rtt = LatencyStore.shared.latency(for: pickedPolicy)
+                    if let rtt {
                         Diag.log("rule", "url-test「\(group.name)」→「\(match.member)」RTT \(Int(rtt * 1000))ms")
                     }
+                    let reason = rtt.map { "自动测速 · \(Int($0 * 1000))ms" } ?? "自动测速"
+                    autoSwitchTracker.record(group: group, member: match.member, reason: reason)
                     return match.out
                 }
-                if let first { return first.1 }
+                if let first {
+                    autoSwitchTracker.record(group: group, member: first.0, reason: "自动测速")
+                    return first.1
+                }
                 Diag.log("rule", "url-test「\(group.name)」没有可用成员")
                 return nil
 

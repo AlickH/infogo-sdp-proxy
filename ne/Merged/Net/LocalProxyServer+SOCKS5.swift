@@ -654,9 +654,11 @@ extension LocalProxyServer {
     /// `dialHost` 是本地解析后的 IP 字面量（出口只能拿 IP 建连）。
     func udpTransport(routeHost: String, dialHost: String,
                               port: UInt16) -> UDPFlowTransport? {
-        let (engine, matcher, excludeSimple, udpBehaviour): (RuleEngine?, SkipMatcher, Bool, UDPNotSupportedBehaviour) = {
+        let (engine, matcher, excludeSimple, udpBehaviour, quicMode, quicPolicies, udpDisabled):
+            (RuleEngine?, SkipMatcher, Bool, UDPNotSupportedBehaviour, QUICBlockMode, Set<String>, Set<String>) = {
             lock.lock(); defer { lock.unlock() }
-            return (ruleEngine, skipMatcher, excludeSimpleHostnames, udpNotSupportedBehaviour)
+            return (ruleEngine, skipMatcher, excludeSimpleHostnames,
+                    udpNotSupportedBehaviour, quicBlockMode, quicBlockPolicies, udpDisabledPolicies)
         }()
         if matcher.matches(routeHost) {
             return DirectUDPTransport(host: dialHost, port: port)
@@ -686,16 +688,26 @@ extension LocalProxyServer {
                  + " 出口 \(outbound?.displayName ?? "DIRECT")")
         switch outbound {
         case .direct, .none:
+            if port == 443 && quicMode == .all {
+                Diag.log("proxy", "[SOCKS5-UDP] QUIC 已屏蔽(all) \(routeHost):\(port)")
+                return nil
+            }
             return DirectUDPTransport(host: dialHost, port: port)
         case .reject:
             Diag.log("proxy", "[SOCKS5-UDP] 规则拒绝 \(routeHost):\(port)")
             return nil
         case .stream(_, let policy):
+            if port == 443 && (quicMode == .all || quicMode == .allProxy
+                               || (quicMode == .perPolicy && quicPolicies.contains(policy))) {
+                Diag.log("proxy", "[SOCKS5-UDP] QUIC 已屏蔽(\(quicMode.rawValue)) \(routeHost):\(port) [\(policy)]")
+                return nil
+            }
             guard let dialer = DialerRegistry.shared.dialer(for: policy) else {
                 Diag.log("proxy", "[SOCKS5-UDP] 策略 \(policy) 没有拨号器")
                 return nil
             }
-            guard let t = dialer.udpTransport(host: dialHost, port: port, queue: .global()) else {
+            guard !udpDisabled.contains(policy),
+                  let t = dialer.udpTransport(host: dialHost, port: port, queue: .global()) else {
                 if udpBehaviour == .direct {
                     Diag.log("proxy", "[SOCKS5-UDP] 策略 \(policy) 不支持 UDP，按配置 DIRECT 直连 \(dialHost):\(port)")
                     return DirectUDPTransport(host: dialHost, port: port)

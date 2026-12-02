@@ -89,6 +89,20 @@ typedef void (^MASQUEReadCompletion)(NSData * _Nullable data, BOOL eof,
            congestionControl:(nullable NSString *)congestionControl
                         cwnd:(NSInteger)cwnd
                   bbrProfile:(nullable NSString *)bbrProfile;
+
+/// 支持 HTTP Proxy-Authorization Basic 认证（username / password）。
+- (instancetype)initWithHost:(NSString *)host
+                        port:(uint16_t)port
+                         sni:(nullable NSString *)sni
+                  privateKey:(nullable NSString *)privateKey
+                   publicKey:(nullable NSString *)publicKey
+              skipCertVerify:(BOOL)skipCertVerify
+                     network:(nullable NSString *)network
+           congestionControl:(nullable NSString *)congestionControl
+                        cwnd:(NSInteger)cwnd
+                  bbrProfile:(nullable NSString *)bbrProfile
+                    username:(nullable NSString *)username
+                    password:(nullable NSString *)password;
 - (instancetype)init NS_UNAVAILABLE;
 
 /// 是否还能开新流（握手完成、连接未失效）。

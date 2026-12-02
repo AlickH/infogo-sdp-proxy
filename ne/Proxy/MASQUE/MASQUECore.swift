@@ -298,6 +298,7 @@ final class MQCoreConnectionImpl: NSObject, MQCoreConnection,
     private let certificateDER: Data?
     private let pinnedKeyDER: Data?
     private let skipVerify: Bool
+    private let proxyAuthorization: String?
     private let options: MASQUEOptions
     private let configError: Error?
 
@@ -316,7 +317,8 @@ final class MQCoreConnectionImpl: NSObject, MQCoreConnection,
                   privateKey: String?, publicKey: String?,
                   skipCertVerify: Bool, network: String?,
                   congestionControl: String?, cwnd: Int,
-                  bbrProfile: String?) {
+                  bbrProfile: String?,
+                  username: String?, password: String?) {
         self.host = host
         self.port = port
         let sniValue = (sni ?? "").trimmingCharacters(in: .whitespaces)
@@ -327,6 +329,14 @@ final class MQCoreConnectionImpl: NSObject, MQCoreConnection,
         }
         self.network = (network ?? "").lowercased()
         self.skipVerify = skipCertVerify
+        let user = (username ?? "").trimmingCharacters(in: .whitespaces)
+        let pass = password ?? ""
+        if !user.isEmpty || !pass.isEmpty {
+            let token = Data("\(user):\(pass)".utf8).base64EncodedString()
+            self.proxyAuthorization = "Basic \(token)"
+        } else {
+            self.proxyAuthorization = nil
+        }
 
         // C 层 API 也能直接构造连接（自检工具），所以这里再解析一次选项：
         // 无效值必须在建连前失败，不能带病往下走。
@@ -592,7 +602,8 @@ final class MQCoreConnectionImpl: NSObject, MQCoreConnection,
                 privateKeyDER: self.privateKeyDER,
                 certificateDER: self.certificateDER,
                 pinnedKeyDER: self.pinnedKeyDER,
-                skipVerify: self.skipVerify)
+                skipVerify: self.skipVerify,
+                proxyAuthorization: self.proxyAuthorization)
         } else {
             transport = MASQUEH3Transport(
                 host: self.host, port: self.port, sni: self.sni,
@@ -600,6 +611,7 @@ final class MQCoreConnectionImpl: NSObject, MQCoreConnection,
                 certificateDER: self.certificateDER,
                 pinnedKeyDER: self.pinnedKeyDER,
                 skipVerify: self.skipVerify,
+                proxyAuthorization: self.proxyAuthorization,
                 options: self.options)
         }
         self.transport = transport

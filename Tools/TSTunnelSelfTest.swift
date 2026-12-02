@@ -171,6 +171,17 @@ struct TSTunnelSelfTest {
               && bridgeJSON?["exitNodeAllowLANAccess"] as? Bool == true
               && bridgeJSON?["acceptRoutes"] as? Bool == false
               && bridgeJSON?["acceptDNS"] as? Bool == false)
+        let clearExit = TSOptions.parse(config: ["exit-node": ""])
+        check("显式空 exit-node 保留清空意图", clearExit.exitNode == "" && clearExit.validate() == nil)
+        let clearJSON = clearExit.bridgeJSON().flatMap {
+            try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
+        }
+        check("显式空 exit-node 序列化为 exitNode=\"\"", clearJSON?["exitNode"] as? String == "")
+        let reconciled = TSOptions.parse(config: [:]).reconciledForLiveUpdate()
+        check("reconciledForLiveUpdate 补齐默认撤销值",
+              reconciled.exitNode == "" && reconciled.acceptRoutes == false
+              && reconciled.acceptDNS == true && reconciled.advertiseExitNode == false
+              && reconciled.exitNodeAllowLANAccess == false)
 
         // accept-routes=false：对端路一律不进 NE includedRoutes
         let base = ["100.64.0.0/10"]

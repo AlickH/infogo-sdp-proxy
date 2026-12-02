@@ -473,8 +473,30 @@ final class OverviewProbeStore {
         }
     }
 
-    func refreshLatencies() {
-        guard !isProbingLatency else { return }
+    private var latencyTask: Task<Void, Never>?
+    private var availabilityTask: Task<Void, Never>?
+    private var networkTask: Task<Void, Never>?
+    private var vpnReconnectProbeTask: Task<Void, Never>?
+    private var latencyGeneration = 0
+    private var availabilityGeneration = 0
+    private var networkGeneration = 0
+
+    func scheduleRefreshAfterVPNConnect() {
+        vpnReconnectProbeTask?.cancel()
+        vpnReconnectProbeTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled, let self else { return }
+            self.refreshLatencies(force: true)
+            self.refreshAvailabilities(force: true)
+            self.refreshNetworkInfo(force: true)
+        }
+    }
+
+    func refreshLatencies(force: Bool = false) {
+        if !force, isProbingLatency { return }
+        latencyTask?.cancel()
+        latencyGeneration &+= 1
+        let gen = latencyGeneration
         isProbingLatency = true
         let snapshot = latencyItems
         for idx in latencyItems.indices {
@@ -482,18 +504,20 @@ final class OverviewProbeStore {
             latencyItems[idx].testing = true
             latencyItems[idx].failed = false
         }
-        Task {
+        latencyTask = Task {
             await withTaskGroup(of: Void.self) { group in
                 for item in snapshot {
                     group.addTask {
                         for _ in 0..<OverviewConnectivityProbe.latencyRounds {
+                            if Task.isCancelled { return }
                             let ms = await OverviewConnectivityProbe
                                 .latencyMilliseconds(urlString: item.url)
-                            await self.appendLatencySample(ms, id: item.id)
+                            await self.appendLatencySample(ms, id: item.id, generation: gen)
                         }
                     }
                 }
             }
+            guard self.latencyGeneration == gen else { return }
             for idx in self.latencyItems.indices {
                 self.latencyItems[idx].testing = false
                 self.latencyItems[idx].failed = self.latencyItems[idx].samples
@@ -504,7 +528,8 @@ final class OverviewProbeStore {
     }
 
     /// 每轮结束立即写入，详情页的柱子是随采样逐根长出来的。
-    func appendLatencySample(_ ms: Int, id: String) {
+    func appendLatencySample(_ ms: Int, id: String, generation: Int? = nil) {
+        if let generation, generation != latencyGeneration { return }
         guard let idx = latencyItems.firstIndex(where: { $0.id == id }) else { return }
         latencyItems[idx].samples.append(ms)
         if latencyItems[idx].samples.count > OverviewConnectivityProbe.latencyRounds {
@@ -513,15 +538,18 @@ final class OverviewProbeStore {
         }
     }
 
-    func refreshAvailabilities() {
-        guard !isProbingAvailability else { return }
+    func refreshAvailabilities(force: Bool = false) {
+        if !force, isProbingAvailability { return }
+        availabilityTask?.cancel()
+        availabilityGeneration &+= 1
+        let gen = availabilityGeneration
         isProbingAvailability = true
         hasProbedAvailability = true
         let snapshot = availabilityItems
         for idx in availabilityItems.indices {
             availabilityItems[idx].testing = true
         }
-        Task {
+        availabilityTask = Task {
             await withTaskGroup(of: (String, OverviewConnectivityProbe.AvailabilityResult).self) { group in
                 for item in snapshot {
                     group.addTask {
@@ -530,9 +558,11 @@ final class OverviewProbeStore {
                     }
                 }
                 for await (id, result) in group {
+                    if self.availabilityGeneration != gen { return }
                     self.applyAvailability(result, id: id)
                 }
             }
+            guard self.availabilityGeneration == gen else { return }
             for idx in self.availabilityItems.indices {
                 self.availabilityItems[idx].testing = false
             }
@@ -549,17 +579,21 @@ final class OverviewProbeStore {
         availabilityItems[idx].testing = false
     }
 
-    func refreshNetworkInfo() {
-        guard !isProbingNetwork else { return }
+    func refreshNetworkInfo(force: Bool = false) {
+        if !force, isProbingNetwork { return }
+        networkTask?.cancel()
+        networkGeneration &+= 1
+        let gen = networkGeneration
         isProbingNetwork = true
         for idx in networkInfos.indices {
             networkInfos[idx].loading = true
             networkInfos[idx].failed = false
         }
-        Task {
+        networkTask = Task {
             async let domestic = Self.fetchDomesticIP()
             async let global = Self.fetchGlobalIP()
             let (domRes, gloRes) = await (domestic, global)
+            guard self.networkGeneration == gen else { return }
             if networkInfos.count >= 2 {
                 networkInfos[0].loading = false
                 if let domRes {
@@ -726,20 +760,8 @@ struct OverviewPane: View {
             }
         }
         .onAppear {
-            NEStateStore.shared.addObserver()
-            OverviewTrafficStore.shared.startObserving(vpnOn: model.vpnOn)
             let sources = OverviewSubscriptionHelper.sources(from: ProfileStore.shared)
             OverviewProbeStore.shared.refreshInitialIfNeeded(subscriptionSources: sources)
-        }
-        .onDisappear {
-            OverviewTrafficStore.shared.stopObserving()
-            NEStateStore.shared.removeObserver()
-        }
-        .onReceive(model.$vpnOn.removeDuplicates()) { on in
-            OverviewTrafficStore.shared.updateVPNState(on)
-            OverviewProbeStore.shared.refreshLatencies()
-            OverviewProbeStore.shared.refreshAvailabilities()
-            OverviewProbeStore.shared.refreshNetworkInfo()
         }
     }
 

@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import UserNotifications
 
 /// App 侧统一的 NE 状态观察器（单一数据源，替代各面板各自启 2s Timer 主线程读盘）。
 ///
@@ -133,5 +134,119 @@ final class NEStateStore: ObservableObject {
             guard stat(path, &st) == 0 else { return "missing" }
             return "\(st.st_ino):\(st.st_size):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
         }
+    }
+}
+
+/// 策略组自动切换系统通知管理：监听 NE 发出的 Darwin 通知，读取共享事件并弹出系统通知。
+@MainActor
+final class PolicySwitchNotifier: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
+    static let shared = PolicySwitchNotifier()
+
+    @Published private(set) var isEnabled: Bool = SharedStore.policySwitchNotificationsEnabled
+    @Published private(set) var authorizationStatus: UNAuthorizationStatus = .notDetermined
+
+    private var started = false
+    private var startedAt: Double = Date().timeIntervalSince1970
+    private var seenIDs = Set<String>()
+
+    private override init() {
+        super.init()
+    }
+
+    func start() {
+        guard !started else { return }
+        started = true
+        startedAt = Date().timeIntervalSince1970
+
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+
+        let darwinCenter = CFNotificationCenterGetDarwinNotifyCenter()
+        CFNotificationCenterAddObserver(
+            darwinCenter,
+            Unmanaged.passUnretained(self).toOpaque(),
+            { _, _, _, _, _ in
+                Task { @MainActor in
+                    PolicySwitchNotifier.shared.handleIncomingEvents()
+                }
+            },
+            SharedStore.policySwitchNotificationName as CFString,
+            nil,
+            .deliverImmediately
+        )
+
+        refreshAuthorizationStatus(requestIfNeeded: isEnabled)
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        isEnabled = enabled
+        SharedStore.policySwitchNotificationsEnabled = enabled
+        if enabled {
+            requestAuthorization()
+        } else {
+            refreshAuthorizationStatus(requestIfNeeded: false)
+        }
+    }
+
+    func refreshAuthorizationStatus(requestIfNeeded: Bool = false) {
+        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+            let status = settings.authorizationStatus
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.authorizationStatus = status
+                if requestIfNeeded && status == .notDetermined {
+                    self.requestAuthorization()
+                }
+            }
+        }
+    }
+
+    private func requestAuthorization() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.refreshAuthorizationStatus(requestIfNeeded: false)
+            }
+        }
+    }
+
+    func handleIncomingEvents() {
+        guard isEnabled, SharedStore.policySwitchNotificationsEnabled else { return }
+        let events = SharedStore.readPolicySwitchEvents()
+        guard !events.isEmpty else { return }
+
+        let groups = ProfileStore.shared.profile.proxyGroups
+        for event in events {
+            guard event.timestamp >= startedAt - 2 else { continue }
+            guard !seenIDs.contains(event.id) else { continue }
+            if seenIDs.count > 200 {
+                seenIDs.removeAll()
+            }
+            seenIDs.insert(event.id)
+
+            if groups.first(where: { $0.name == event.group })?.noAlert == true {
+                continue
+            }
+
+            let content = UNMutableNotificationContent()
+            content.title = "策略切换 · \(event.group)"
+            content.subtitle = event.reason
+            content.body = "\(event.from) → \(event.to)"
+            content.sound = .default
+
+            let request = UNNotificationRequest(
+                identifier: "policy-switch-\(event.id)",
+                content: content,
+                trigger: nil
+            )
+            UNUserNotificationCenter.current().add(request)
+        }
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound])
     }
 }
