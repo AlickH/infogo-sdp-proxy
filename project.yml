@@ -500,6 +500,10 @@ targets:
       # GeoIP 数据不再随包内置——由 GeoIPRefresher 在运行时下载 MMDB。
       - path: "Vendor/SpotierCore/NOTICE.md"
         buildPhase: resources
+      # appex 也要带图标：系统与活动监视器按 appex bundle 自己的
+      # CFBundleIconFile 取图，缺了 FlameNE 那一行就是空白。
+      - path: "assets/AppIcon.icon"
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.alick.flame.tunnel
@@ -509,6 +513,7 @@ targets:
         EXECUTABLE_NAME: FlameNE
         PRODUCT_MODULE_NAME: FlameNE
         INFOPLIST_FILE: ne/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_ENTITLEMENTS: ne/FlameNE.entitlements
         SWIFT_OBJC_BRIDGING_HEADER: ne/bridge.h
         # BoringTLS（mTLS/ECH/pinning）只在定义该条件时编译；未定义时

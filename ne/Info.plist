@@ -10,6 +10,12 @@
 	<string>com.alick.flame.tunnel</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
+	<!-- 扩展进程在系统界面（活动监视器、系统设置）里用的图标，
+	     取 appex bundle 自己的 CFBundleIconFile -->
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIconName</key>
+	<string>AppIcon</string>
 	<key>CFBundleName</key>
 	<string>Flame NE</string>
 	<key>CFBundlePackageType</key>
