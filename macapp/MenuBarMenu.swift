@@ -32,24 +32,38 @@ enum MenuBarProcessLauncher {
         return locked
     }
 
-    /// 直接 spawn 自己并显式传 `--menubar`。
+    /// 用 posix_spawn 拉起自身并显式传 `--menubar`。
     ///
-    /// 不能用 `NSWorkspace.openApplication`：App 已经运行时它会丢掉
-    /// `configuration.arguments`，子进程拿不到 `--menubar` 就按普通启动
-    /// 走进 SwiftUI 主窗口，而它启动时又会调一次 ensureRunning，于是
-    /// 无限开窗。
+    /// 不能用 `NSWorkspace.openApplication`：App 已运行时它会丢掉
+    /// `configuration.arguments`，子进程收不到 `--menubar` 就按普通启动进
+    /// SwiftUI 主窗口，而它启动时又调一次 ensureRunning，会无限开窗。
     @MainActor
     static func ensureRunning() {
         guard !isRunning(), let executable = Bundle.main.executableURL else { return }
-        let agent = Process()
-        agent.executableURL = executable
-        agent.arguments = ["--menubar"]
-        agent.standardOutput = FileHandle.nullDevice
-        agent.standardError = FileHandle.nullDevice
-        do {
-            try agent.run()
-        } catch {
-            NSLog("[Flame] 菜单栏进程启动失败: \(error)")
+
+        var argv: [UnsafeMutablePointer<CChar>?] = [
+            strdup("FlameNU"),
+            strdup("--menubar"),
+            nil,
+        ]
+        var envp: [UnsafeMutablePointer<CChar>?] = ProcessInfo.processInfo.environment
+            .map { strdup("\($0.key)=\($0.value)") }
+        envp.append(nil)
+        defer {
+            for arg in argv where arg != nil { free(arg) }
+            for item in envp where item != nil { free(item) }
+        }
+
+        var actions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)
+        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
+
+        var pid: pid_t = 0
+        let status = posix_spawn(&pid, executable.path, &actions, nil, &argv, &envp)
+        if status != 0 {
+            NSLog("[Flame] 菜单栏进程启动失败: errno \(status)")
         }
     }
 }
