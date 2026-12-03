@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 
 /// 一条 MITM 连接上的 HTTP/1.1 事务循环。
 ///

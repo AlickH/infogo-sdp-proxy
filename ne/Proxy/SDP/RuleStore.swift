@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 
 struct Rule {
     var pattern: String   // 域名 / IP / CIDR / IP 段

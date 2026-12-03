@@ -1,4 +1,5 @@
 import SwiftUI
+import FlameShared
 import AppKit
 import Combine
 

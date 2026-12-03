@@ -9,16 +9,16 @@ import Foundation
 ///   `RULE-SET,名称,策略`；文件是 YAML 的 `payload:` 或纯文本
 ///
 /// 两者解析后都归一到「一组不带策略的规则行」，由引用处补上策略。
-struct RuleSet: Equatable {
+public struct RuleSet: Equatable {
     /// 来源标识：http(s) URL 或本地绝对路径
-    let source: String
+    public let source: String
     /// 解析出的规则行，形如 `DOMAIN-SUFFIX,example.com`
-    var entries: [String] = []
+    public var entries: [String] = []
     /// 本地缓存路径（下载后存放的位置）
-    var cachePath: String?
+    public var cachePath: String?
 
     /// 缓存有效期。规则集通常每天更新一次，6 小时足够新。
-    static let cacheTTL: TimeInterval = 6 * 3600
+    public static let cacheTTL: TimeInterval = 6 * 3600
 }
 
 // MARK: - 预处理索引
@@ -29,22 +29,22 @@ struct RuleSet: Equatable {
 /// 规则集在下载/刷新时构建成索引并落到 `<缓存文件>.idx`（见
 /// `RuleSetLoader.cachedIndex`）。扩展启动时直接读索引，不再解析原文，
 /// 也不常驻十几万个域名 String；匹配是零字符串分配的字节比较。
-final class RuleSetIndex: @unchecked Sendable {
-    enum Kind: UInt8 {
+public final class RuleSetIndex: @unchecked Sendable {
+    public enum Kind: UInt8 {
         case domain = 0
         case domainSuffix = 1
     }
 
-    static let magic: [UInt8] = Array("FLRIDX".utf8)
-    static let version: UInt8 = 1
+    public static let magic: [UInt8] = Array("FLRIDX".utf8)
+    public static let version: UInt8 = 1
     /// magic(6) + version(1) + reserved(1) + mtime(8) + size(8) +
     /// fingerprint(8) + count(4) + extrasLen(4) + blobLen(4) + reserved(4)
     private static let headerSize = 48
 
-    let count: Int
-    let fingerprint: UInt64
+    public let count: Int
+    public let fingerprint: UInt64
     /// 不能进域名索引的规则行（不含策略），如 `IP-CIDR,10.0.0.0/8`。
-    let extras: [String]
+    public let extras: [String]
 
     private let bytes: [UInt8]
     private let offsetsStart: Int
@@ -85,14 +85,14 @@ final class RuleSetIndex: @unchecked Sendable {
         }
     }
 
-    convenience init?(data: Data, mtime: Double, size: UInt64) {
+    public convenience init?(data: Data, mtime: Double, size: UInt64) {
         self.init(bytes: [UInt8](data), mtime: mtime, size: size)
     }
 
-    var serialized: [UInt8] { bytes }
+    public var serialized: [UInt8] { bytes }
 
     /// 从规则行构建索引。`mtime`/`size` 是规则集缓存文件的，用来判断索引是否过期。
-    static func build(fromLines lines: [String], mtime: Double, size: UInt64) -> RuleSetIndex? {
+    public static func build(fromLines lines: [String], mtime: Double, size: UInt64) -> RuleSetIndex? {
         var entries: [(kind: UInt8, domain: [UInt8])] = []
         entries.reserveCapacity(lines.count)
         var extras: [String] = []
@@ -164,7 +164,7 @@ final class RuleSetIndex: @unchecked Sendable {
     }
 
     /// `host` 已由调用方归一成小写、无尾点（见 `MatchContext.domain`）。
-    func contains(_ host: String) -> Bool {
+    public func contains(_ host: String) -> Bool {
         guard count > 0 else { return false }
         let target = Array(host.utf8)
         if search(target[...], kind: Kind.domain.rawValue) { return true }
@@ -256,10 +256,10 @@ final class RuleSetIndex: @unchecked Sendable {
 }
 
 /// 规则集的解析与缓存。
-enum RuleSetLoader {
+public enum RuleSetLoader {
 
     /// 缓存目录
-    static var cacheDirectory: URL? {
+    public static var cacheDirectory: URL? {
         guard let base = SharedStore.dataDirectory else { return nil }
         let dir = base.appendingPathComponent("rulesets", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -267,7 +267,7 @@ enum RuleSetLoader {
     }
 
     /// 把来源标识映射成缓存文件名（URL 不能直接当文件名）
-    static func cacheFile(for source: String) -> URL? {
+    public static func cacheFile(for source: String) -> URL? {
         guard let dir = cacheDirectory else { return nil }
         // 用稳定的哈希：同一 URL 每次落到同一文件
         var hash: UInt64 = 1469598103934665603
@@ -308,7 +308,7 @@ enum RuleSetLoader {
         "DOMAIN,localhost",
     ]
 
-    static func cached(source: String, behavior: String = "classical") -> [String] {
+    public static func cached(source: String, behavior: String = "classical") -> [String] {
         if source.trimmingCharacters(in: .whitespaces).uppercased() == "LAN" {
             return builtinLANRules
         }
@@ -334,7 +334,7 @@ enum RuleSetLoader {
     }
 
     /// 缓存是否过期
-    static func isStale(source: String) -> Bool {
+    public static func isStale(source: String) -> Bool {
         if source.trimmingCharacters(in: .whitespaces).uppercased() == "LAN" {
             return false
         }
@@ -347,7 +347,7 @@ enum RuleSetLoader {
     }
 
     /// 预处理索引的落盘路径（与规则集缓存文件一一对应）。
-    static func indexFile(for source: String) -> URL? {
+    public static func indexFile(for source: String) -> URL? {
         guard let file = cacheFile(for: source) else { return nil }
         return URL(fileURLWithPath: file.path + ".idx")
     }
@@ -355,7 +355,7 @@ enum RuleSetLoader {
     /// 读预处理索引；缺失或与缓存文件不匹配时用原文重建并落盘。
     ///
     /// 扩展启动时走这里，不再解析规则集原文、也不常驻域名 String。
-    static func cachedIndex(source: String, behavior: String = "classical") -> RuleSetIndex? {
+    public static func cachedIndex(source: String, behavior: String = "classical") -> RuleSetIndex? {
         if source.trimmingCharacters(in: .whitespaces).uppercased() == "LAN" {
             return builtinIndex
         }
@@ -391,7 +391,7 @@ enum RuleSetLoader {
     private static let builtinIndex: RuleSetIndex? = RuleSetIndex.build(
         fromLines: builtinLANRules, mtime: 0, size: 0)
 
-    static func load(source: String, behavior: String = "classical") -> [String] {
+    public static func load(source: String, behavior: String = "classical") -> [String] {
         if source.trimmingCharacters(in: .whitespaces).uppercased() == "LAN" {
             return builtinLANRules
         }
@@ -466,7 +466,7 @@ enum RuleSetLoader {
     /// 解析规则集文本。同时接受两种格式：
     /// - Surge `.list`：纯文本，每行 `TYPE,VALUE`
     /// - Clash YAML：`payload:` 下的列表项
-    static func parse(_ text: String, behavior: String = "classical") -> [String] {
+    public static func parse(_ text: String, behavior: String = "classical") -> [String] {
         // 规则集同样不可信；限制大小和行数，防止无限输入。
         guard text.utf8.count <= 8 * 1024 * 1024 else { return [] }
         var out: [String] = []
@@ -539,7 +539,7 @@ enum RuleSetLoader {
 extension Profile {
     /// 收集配置中全部需要下载/刷新的外部规则集来源：包括 Clash `rule-providers`
     /// 以及 Surge 风格直接写在 `rules` / `sub-rules` 里的 `RULE-SET` / `DOMAIN-SET` URL。
-    func allRuleSetSources(extraRules: [String] = []) -> [(source: String, behavior: String)] {
+    public func allRuleSetSources(extraRules: [String] = []) -> [(source: String, behavior: String)] {
         var result: [(source: String, behavior: String)] = []
         var seen = Set<String>()
         for (_, p) in ruleProviders.sorted(by: { $0.key < $1.key }) {

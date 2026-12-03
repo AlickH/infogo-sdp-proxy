@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 
 /// wg-quick 文本（`[Interface]` / `[Peer]`）的解析结果。
 ///

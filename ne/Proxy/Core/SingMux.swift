@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 
 /// 错误的可读文本：去掉 `DialerError` 自带的「连接失败：」等前缀，避免
 /// 多层包装后出现 `sing-mux 读失败：连接失败：transport(...)` 这种嵌套。

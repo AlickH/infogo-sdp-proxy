@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 import Network
 
 /// VLESS 客户端：TCP 命令，支持三种外层形态

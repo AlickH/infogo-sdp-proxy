@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 
 /// 一次匹配请求带来的全部可用条件。
 ///

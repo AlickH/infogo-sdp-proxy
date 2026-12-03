@@ -1,26 +1,26 @@
 import Foundation
 
-struct ResourceEntry: Codable {
-    var domain: String
-    var resid: String
-    var ports: String?
+public struct ResourceEntry: Codable {
+    public var domain: String
+    public var resid: String
+    public var ports: String?
 }
 
-struct SDPConfig: Codable {
-    var gateway: String
-    var serverName: String
-    var serverBase: String
-    var deviceID: String
-    var token: String?
-    var tokenTimestamp: Int64?
-    var listen: String
-    var httpListen: String
-    var uiListen: String
-    var resources: [ResourceEntry]?
-    var learnedResources: [String: String]?
-    var directDomains: [String]?
+public struct SDPConfig: Codable {
+    public var gateway: String
+    public var serverName: String
+    public var serverBase: String
+    public var deviceID: String
+    public var token: String?
+    public var tokenTimestamp: Int64?
+    public var listen: String
+    public var httpListen: String
+    public var uiListen: String
+    public var resources: [ResourceEntry]?
+    public var learnedResources: [String: String]?
+    public var directDomains: [String]?
 
-    enum CodingKeys: String, CodingKey {
+    public enum CodingKeys: String, CodingKey {
         case gateway
         case serverName = "server_name"
         case serverBase = "server_base"
@@ -36,21 +36,21 @@ struct SDPConfig: Codable {
     }
 
     /// 配置文件位于 App Group 容器内（沙箱下唯一可写位置）
-    static var defaultPath: String { SharedStore.configPath }
+    public static var defaultPath: String { SharedStore.configPath }
 
-    static func load(path: String = SDPConfig.defaultPath) throws -> SDPConfig {
+    public static func load(path: String = SDPConfig.defaultPath) throws -> SDPConfig {
         let data = try Data(contentsOf: URL(fileURLWithPath: path))
         return try JSONDecoder().decode(SDPConfig.self, from: data)
     }
 
-    func save(path: String = SDPConfig.defaultPath) throws {
+    public func save(path: String = SDPConfig.defaultPath) throws {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         try enc.encode(self).write(to: URL(fileURLWithPath: path), options: .atomic)
     }
 
     /// 解析 listen 形式 "127.0.0.1:11095"
-    static func splitHostPort(_ s: String) -> (String, UInt16) {
+    public static func splitHostPort(_ s: String) -> (String, UInt16) {
         let parts = s.split(separator: ":")
         if parts.count == 2, let p = UInt16(parts[1]) {
             return (String(parts[0]), p)

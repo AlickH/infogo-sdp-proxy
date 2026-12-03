@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 
 /// 显式 HTTP 代理路径上的 USER-AGENT 判定。
 ///

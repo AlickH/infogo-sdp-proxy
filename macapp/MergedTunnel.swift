@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 import NetworkExtension
 
 /// 合并后的唯一 VPN 配置持有者。

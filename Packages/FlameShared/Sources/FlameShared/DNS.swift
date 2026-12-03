@@ -1,8 +1,8 @@
 import Foundation
 
 /// 极简 DNS 解析（UDP），默认走 223.5.5.5，避开系统 fake-IP
-enum PublicDNS {
-    static func resolveIPv4(_ host: String, server: String = "223.5.5.5", timeout: TimeInterval = 3) -> String? {
+public enum PublicDNS {
+    public static func resolveIPv4(_ host: String, server: String = "223.5.5.5", timeout: TimeInterval = 3) -> String? {
         // 若本身是 IP，直接返回
         if isIPv4(host) { return host }
         guard let query = buildQuery(host) else { return nil }
@@ -34,7 +34,7 @@ enum PublicDNS {
         return parseA(resp)
     }
 
-    static func isIPv4(_ s: String) -> Bool {
+    public static func isIPv4(_ s: String) -> Bool {
         var a = in_addr()
         return inet_pton(AF_INET, s, &a) == 1
     }

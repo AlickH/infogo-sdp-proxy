@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 import Security
 
 /// mihomo Mekya 传输（本轮只接 VMess 的 `network: mekya`）。

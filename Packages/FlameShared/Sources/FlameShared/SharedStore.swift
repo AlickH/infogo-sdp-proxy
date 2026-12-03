@@ -11,9 +11,9 @@ import CryptoKit
 /// 所有落盘数据（配置、日志、各功能设置）都放在 **App Group 容器**里。
 /// 启用沙箱后这是 UI 与扩展同时可写的唯一位置：沙箱进程不能写
 /// `~/.sdp-proxy/` 或 `/tmp/`，只有 group container 两边都能访问。
-enum SharedStore {
+public enum SharedStore {
     /// App Group 标识。entitlement 里声明的值必须与此完全一致。
-    static let groupID = "KLU8GF65GP.com.alick.flame"
+    public static let groupID = "KLU8GF65GP.com.alick.flame"
 
     /// App Group 容器根目录（UI 沙箱与扩展沙箱都能访问）。
     ///
@@ -24,7 +24,7 @@ enum SharedStore {
     private static let cachedDirectory: URL? = FileManager.default.containerURL(
         forSecurityApplicationGroupIdentifier: groupID)
 
-    static var directory: URL? { cachedDirectory }
+    public static var directory: URL? { cachedDirectory }
 
     /// 数据子目录：配置、日志、各功能设置都放这里。
     private static let cachedDataDirectory: URL? = {
@@ -33,29 +33,29 @@ enum SharedStore {
         return dir
     }()
 
-    static var dataDirectory: URL? { cachedDataDirectory }
+    public static var dataDirectory: URL? { cachedDataDirectory }
 
     /// 给某个文件名生成容器内路径；容器不可用时返回 nil。
-    static func fileURL(_ name: String) -> URL? {
+    public static func fileURL(_ name: String) -> URL? {
         dataDirectory?.appendingPathComponent(name)
     }
 
     /// 常用数据文件路径（字符串形式，供现有按路径编程的代码使用）
-    static var configPath: String { fileURL("sdp-config.json")?.path ?? "" }
-    static var appLogPath: String { fileURL("app.log")?.path ?? "" }
-    static var tsConfigPath: String { fileURL("tailscale.json")?.path ?? "" }
-    static var tsLogPath: String { fileURL("tailscale.log")?.path ?? "" }
+    public static var configPath: String { fileURL("sdp-config.json")?.path ?? "" }
+    public static var appLogPath: String { fileURL("app.log")?.path ?? "" }
+    public static var tsConfigPath: String { fileURL("tailscale.json")?.path ?? "" }
+    public static var tsLogPath: String { fileURL("tailscale.log")?.path ?? "" }
     /// UI 诊断日志（原来是 /tmp/sdpvpn.log，沙箱下不可写）
-    static var vpnLogPath: String { fileURL("vpn.log")?.path ?? "" }
+    public static var vpnLogPath: String { fileURL("vpn.log")?.path ?? "" }
 
     /// 扩展读取的运行配置（UI 写）
-    static var configURL: URL? { fileURL("ne-config.json") }
+    public static var configURL: URL? { fileURL("ne-config.json") }
     /// 扩展自述状态（扩展写，UI 只读，仅用于展示引擎细节）
-    static var stateURL: URL? { fileURL("state.json") }
+    public static var stateURL: URL? { fileURL("state.json") }
     /// 规则命中计数持久化文件（NE 定期与退出时落盘，启动时加载；UI 离线时兜底读取）。
-    static var ruleHitsURL: URL? { fileURL("rule-hits.json") }
+    public static var ruleHitsURL: URL? { fileURL("rule-hits.json") }
 
-    static func readRuleHits() -> [String: Int] {
+    public static func readRuleHits() -> [String: Int] {
         guard let url = ruleHitsURL,
               let data = try? Data(contentsOf: url),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Int] else {
@@ -64,7 +64,7 @@ enum SharedStore {
         return obj
     }
 
-    static func clearRuleHits() {
+    public static func clearRuleHits() {
         guard let url = ruleHitsURL else { return }
         try? Data("{}".utf8).write(to: url, options: .atomic)
         secure(url)
@@ -74,12 +74,12 @@ enum SharedStore {
 
     /// 配置文件/令牌文件只允许当前用户读写。App Group 目录本身是
     /// 用户私有的，但文件默认仍是 0644；其它本地用户不应读到 privateKey/token。
-    static func secure(_ url: URL) {
+    public static func secure(_ url: URL) {
         try? FileManager.default.setAttributes([.posixPermissions: 0o600],
                                                ofItemAtPath: url.path)
     }
 
-    static func writeConfig(_ payload: [String: Any]) {
+    public static func writeConfig(_ payload: [String: Any]) {
         guard let url = configURL,
               let data = try? JSONSerialization.data(withJSONObject: payload,
                                                      options: [.sortedKeys]) else { return }
@@ -92,7 +92,7 @@ enum SharedStore {
     /// 使用 sortedKeys 让同一份字典得到稳定字节序；读端只关心内容，不关心
     /// 键顺序。返回 true 表示实际写入。
     @discardableResult
-    static func writeConfigIfChanged(_ payload: [String: Any]) -> Bool {
+    public static func writeConfigIfChanged(_ payload: [String: Any]) -> Bool {
         guard let url = configURL,
               let data = try? JSONSerialization.data(withJSONObject: payload,
                                                      options: [.sortedKeys]) else {
@@ -109,7 +109,7 @@ enum SharedStore {
     }
 
     /// 给订阅/规则集缓存写 sidecar 元数据：来源、更新时间、字节数、SHA-256。
-    static func writeCacheMeta(for file: URL, source: String, text: String) {
+    public static func writeCacheMeta(for file: URL, source: String, text: String) {
         let data = Data(text.utf8)
         let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let payload: [String: Any] = [
@@ -125,7 +125,7 @@ enum SharedStore {
         secure(url)
     }
 
-    static func readConfig() -> [String: Any]? {
+    public static func readConfig() -> [String: Any]? {
         guard let url = configURL, let data = try? Data(contentsOf: url),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return nil }
@@ -135,7 +135,7 @@ enum SharedStore {
     // MARK: - 状态（NE 写，UI 读）
 
     /// 用原子写：读端永远看到完整 JSON，不会读到写了一半的内容。
-    static func writeState(_ payload: [String: Any]) {
+    public static func writeState(_ payload: [String: Any]) {
         guard let url = stateURL,
               let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
         try? data.write(to: url, options: .atomic)
@@ -143,7 +143,7 @@ enum SharedStore {
     }
 
     /// 读取扩展写的状态。原子写的 rename 窗口里可能瞬时读失败，重试一次。
-    static func readState() -> [String: Any]? {
+    public static func readState() -> [String: Any]? {
         guard let url = stateURL else { return nil }
         for _ in 0..<2 {
             if let data = try? Data(contentsOf: url),
@@ -154,7 +154,7 @@ enum SharedStore {
         return nil
     }
 
-    static func clearState() {
+    public static func clearState() {
         if let url = stateURL { try? FileManager.default.removeItem(at: url) }
     }
 
@@ -162,9 +162,9 @@ enum SharedStore {
 
     /// 敏感字段文件。`profile.yaml` 只写普通配置，password / privateKey /
     /// token 等值单独存这里（0600），扩展读回配置后按代理名+字段合并。
-    static var secretsURL: URL? { fileURL("secrets.json") }
+    public static var secretsURL: URL? { fileURL("secrets.json") }
 
-    static func readSecrets() -> Data? {
+    public static func readSecrets() -> Data? {
         guard let url = secretsURL else { return nil }
         return try? Data(contentsOf: url)
     }
@@ -173,7 +173,7 @@ enum SharedStore {
     /// 返回是否写成功：调用方据此决定要不要继续写 profile.yaml，
     /// 避免出现「配置文件更新了、对应敏感值没落盘」的半套状态。
     @discardableResult
-    static func writeSecrets(_ data: Data) -> Bool {
+    public static func writeSecrets(_ data: Data) -> Bool {
         guard let url = secretsURL else { return false }
         do {
             try data.write(to: url, options: .atomic)
@@ -190,7 +190,7 @@ extension ProfileSecrets {
     /// 读同目录的 secrets.json。首次运行（文件不存在）返回空集合；
     /// 内容损坏时记录日志并返回空——配置会以「缺敏感值」的形式暴露出来，
     /// 但不能因为一个文件坏了就让整份配置载入失败。
-    static func load() -> ProfileSecrets {
+    public static func load() -> ProfileSecrets {
         guard let data = SharedStore.readSecrets() else { return ProfileSecrets() }
         do {
             return try JSONDecoder().decode(ProfileSecrets.self, from: data)
@@ -202,7 +202,7 @@ extension ProfileSecrets {
 
     /// 写 secrets.json（原子写 + 0600）。返回是否写成功。
     @discardableResult
-    func save() -> Bool {
+    public func save() -> Bool {
         let encoder = JSONEncoder()
         // 同一份内容得到稳定字节序，便于诊断时逐行比对
         encoder.outputFormatting = [.sortedKeys]
@@ -215,23 +215,33 @@ extension ProfileSecrets {
 }
 
 /// 策略组自动切换事件（NE 写入 App Group 容器后通过 Darwin 通知唤醒 App 发送系统通知）。
-struct PolicySwitchEvent: Codable, Sendable {
-    let id: String
-    let group: String
-    let groupType: String
-    let from: String
-    let to: String
-    let reason: String
-    let timestamp: Double
+public struct PolicySwitchEvent: Codable, Sendable {
+    public let id: String
+    public let group: String
+    public let groupType: String
+    public let from: String
+    public let to: String
+    public let reason: String
+    public let timestamp: Double
+
+    public init(id: String, group: String, groupType: String, from: String, to: String, reason: String, timestamp: Double) {
+        self.id = id
+        self.group = group
+        self.groupType = groupType
+        self.from = from
+        self.to = to
+        self.reason = reason
+        self.timestamp = timestamp
+    }
 }
 
 extension SharedStore {
-    static let policySwitchNotificationName = "KLU8GF65GP.com.alick.flame.policy-switch"
-    static var policySwitchEventsURL: URL? { fileURL("policy-switch-events.json") }
+    public static let policySwitchNotificationName = "KLU8GF65GP.com.alick.flame.policy-switch"
+    public static var policySwitchEventsURL: URL? { fileURL("policy-switch-events.json") }
     private static let policySwitchLock = NSLock()
 
     /// 全局开关：是否在代理组自动切换时发送系统通知（默认开启）。
-    static var policySwitchNotificationsEnabled: Bool {
+    public static var policySwitchNotificationsEnabled: Bool {
         get {
             guard let defaults = UserDefaults(suiteName: groupID),
                   defaults.object(forKey: "policySwitchNotificationsEnabled") != nil else {
@@ -245,7 +255,7 @@ extension SharedStore {
     }
 
     /// 写入一条策略切换事件并广播 Darwin 通知（线程安全，保留最近 120 秒内最多 20 条）。
-    static func appendPolicySwitchEvent(_ event: PolicySwitchEvent) {
+    public static func appendPolicySwitchEvent(_ event: PolicySwitchEvent) {
         guard let url = policySwitchEventsURL else { return }
         policySwitchLock.lock()
         let cutoff = Date().timeIntervalSince1970 - 120
@@ -273,7 +283,7 @@ extension SharedStore {
     }
 
     /// 读取最近写入的策略切换事件。
-    static func readPolicySwitchEvents() -> [PolicySwitchEvent] {
+    public static func readPolicySwitchEvents() -> [PolicySwitchEvent] {
         guard let url = policySwitchEventsURL else { return [] }
         policySwitchLock.lock()
         defer { policySwitchLock.unlock() }

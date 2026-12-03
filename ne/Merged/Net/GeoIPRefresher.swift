@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 import zlib
 
 /// NE 侧的 GeoIP 数据库自动刷新。

@@ -1,7 +1,7 @@
 import Foundation
 
 /// 配置文件格式：默认 Surge `.conf`（扁平分段），同时完整兼容 Clash/mihomo YAML。
-enum ProfileFormat: Equatable {
+public enum ProfileFormat: Equatable {
     case surge
     case yaml
     /// base64 编码的分享链接列表（`hysteria2://…`、`vless://…` 每行一条）。
@@ -9,7 +9,7 @@ enum ProfileFormat: Equatable {
 }
 
 /// 统一配置编解码入口：自动探测 Surge `.conf` 或 Clash/mihomo YAML。
-enum ProfileCodec {
+public enum ProfileCodec {
     private static let surgeSectionHeaders: Set<String> = [
         "[general]", "[proxy]", "[proxy group]", "[rule]",
         "[mitm]", "[url rewrite]", "[header rewrite]", "[host]",
@@ -51,15 +51,15 @@ enum ProfileCodec {
     /// 同时认 Surge 的 `#!MANAGED-CONFIG`：机场给的托管配置带着它，导入时
     /// 要能认出来「这是订阅、不能手改」，否则会被当成普通本地配置，之后
     /// 再也不更新。写出去一律用我们自己的名字。
-    static let subscriptionMarkers = ["#!SUBSCRIBED-CONFIG", "#!MANAGED-CONFIG"]
+    public static let subscriptionMarkers = ["#!SUBSCRIBED-CONFIG", "#!MANAGED-CONFIG"]
 
     /// 行首的订阅标记（没有则 nil）。
-    static func subscriptionMarker(in line: String) -> String? {
+    public static func subscriptionMarker(in line: String) -> String? {
         subscriptionMarkers.first { line.hasPrefix($0) }
     }
 
     /// 自动探测文本是否为 Surge `.conf` 格式。
-    static func detectFormat(_ text: String) -> ProfileFormat {
+    public static func detectFormat(_ text: String) -> ProfileFormat {
         // base64 分享链接列表按 YAML 之外的第三类处理：它没有分段头也没有
         // YAML 顶层键，靠探测内容形状识别。
         if ShareLinkParser.looksLikeShareLinks(text) { return .shareLinks }
@@ -88,7 +88,7 @@ enum ProfileCodec {
     }
 
     /// 自动识别并解析配置文本（Surge `.conf` 或 Clash/mihomo YAML）。
-    static func parse(_ text: String) -> Profile {
+    public static func parse(_ text: String) -> Profile {
         switch detectFormat(text) {
         case .surge:
             return ProfileSurge.parse(text)
@@ -115,7 +115,7 @@ enum ProfileCodec {
     }
 
     /// 按指定格式序列化配置（默认 Surge `.conf`）。
-    static func serialize(_ profile: Profile, format: ProfileFormat = .surge) -> String {
+    public static func serialize(_ profile: Profile, format: ProfileFormat = .surge) -> String {
         switch format {
         case .surge, .shareLinks:
             // 自有格式就是分段样式：分享链接转过来之后一律按它存，
@@ -127,7 +127,7 @@ enum ProfileCodec {
     }
 
     /// 保持与参考文本一致的格式进行序列化（编辑已有配置时避免无端切换用户格式）。
-    static func serialize(_ profile: Profile, matching referenceText: String) -> String {
+    public static func serialize(_ profile: Profile, matching referenceText: String) -> String {
         let trimmed = referenceText.trimmingCharacters(in: .whitespacesAndNewlines)
         let format: ProfileFormat = trimmed.isEmpty ? .surge : detectFormat(trimmed)
         return serialize(profile, format: format)
@@ -143,26 +143,26 @@ enum ProfileCodec {
 /// 转换一定是有损的：模型表达不了的内容（例如 Surge 的 `[Ponte]`）会消失。
 /// 因此返回 `losses`，由预览界面明确告诉用户丢了什么——静默丢失是最难
 /// 自己发现的问题。
-struct ProfileImportResult {
+public struct ProfileImportResult {
     /// 转换后的文本（自有样式）
-    let text: String
+    public let text: String
     /// 转换后的模型
-    let profile: Profile
+    public let profile: Profile
     /// 原文格式
-    let sourceFormat: ProfileFormat
+    public let sourceFormat: ProfileFormat
     /// 原文里有、转换后表达不了的内容，逐条说明
-    let losses: [String]
+    public let losses: [String]
 
-    var hasLosses: Bool { !losses.isEmpty }
+    public var hasLosses: Bool { !losses.isEmpty }
 }
 
-enum ProfileImporter {
+public enum ProfileImporter {
     /// 把外部配置文本转成本项目样式。
     ///
     /// - Parameter subscribeURL: 订阅来源地址。非空时首行写
     ///   `#!SUBSCRIBED-CONFIG`，表示这份配置由远端托管。
     /// - Parameter interval: 订阅拉取周期（秒）。
-    static func convert(_ raw: String,
+    public static func convert(_ raw: String,
                         subscribeURL: String? = nil,
                         interval: Int = 86400,
                         strict: Bool = false) -> ProfileImportResult {
@@ -235,7 +235,7 @@ enum ProfileImporter {
 /// - `[Sub-Rule <Name>]`：rematch 子规则表（无损往返）
 /// - `[MITM]`：`enable`、`h2`、`skip-server-cert-verify`、`auto-quic-block`、`hostname`
 /// - `[URL Rewrite]`：`<regex> <replacement> <302|307|header|reject>`
-enum ProfileSurge {
+public enum ProfileSurge {
     private struct WireGuardSection {
         var privateKey: String = ""
         var selfIP: String = ""
@@ -247,7 +247,7 @@ enum ProfileSurge {
 
     // MARK: - 解析
 
-    static func parse(_ text: String) -> Profile {
+    public static func parse(_ text: String) -> Profile {
         var profile = Profile()
         var currentSection = ""
         var wgSections: [String: WireGuardSection] = [:]
@@ -414,7 +414,7 @@ enum ProfileSurge {
 
     // MARK: - 序列化
 
-    static func serialize(_ profile: Profile) -> String {
+    public static func serialize(_ profile: Profile) -> String {
         var sections: [String] = []
 
         // 1. [General]

@@ -19,6 +19,8 @@ packages:
   GlyphixTextFx:
     url: https://github.com/ktiays/GlyphixTextFx.git
     from: "2.0.0"
+  FlameShared:
+    path: Packages/FlameShared
 
 settings:
   base:
@@ -74,7 +76,6 @@ targets:
       - path: "macapp/GeoIPSettingsPage.swift"
       - path: "macapp/FaviconFetcher.swift"
       - path: "macapp/RequestsPane.swift"
-      - path: "Shared"
       - path: "macapp/CardKit.swift"
       - path: "macapp/OverviewCharts.swift"
       - path: "macapp/OverviewTopologyChart.swift"
@@ -190,6 +191,7 @@ targets:
         embed: true
       - target: FlameHelper
       - package: GlyphixTextFx
+      - package: FlameShared
 
   # ---------------------------------------------------------------------------
   # FlameHelper: 沙箱外的辅助进程，写「端口 → App」映射
@@ -215,15 +217,14 @@ targets:
       # 不需要 ne/main.swift 里的 NEProvider.startSystemExtensionMode()。
       #
       # 显式文件清单，与手工维护的 pbxproj 一一对应。ne/ 下除 main.swift 与
-      # hev_shim.c（经 bridge.h 引入）外全部编入；另含 Vendor/SpotierCore 与
-      # 14 个 App/NE 共用的 macapp/Core 文件（TokenRefresher / PolicyRefresher
-      # 在 NE 内续期与拉资源表，依赖 ApiClient / TLSHTTP / SessionNum）。
+      # hev_shim.c（经 bridge.h 引入）外全部编入；另含 Vendor/SpotierCore；
+      # App 与 NE 共享的纯模型与配置解析通过本地静态包 FlameShared 引入。
       - path: "ne/Merged/Rule/MMDB.swift"
       - path: "ne/Merged/Net/RequestLog.swift"
       - path: "ne/Merged/Net/GeoIPRefresher.swift"
       - path: "ne/Proxy/Core/ProviderRefresher.swift"
       - path: "ne/Proxy/SDP/PolicyRefresher.swift"
-      - path: "Shared"
+      - path: "ne/Proxy/Core/Streams.swift"
       - path: "ne/Proxy/SDP/TokenRefresher.swift"
       - path: "ne/Proxy/Core/AESECB.swift"
       - path: "ne/Proxy/AnyTLS/AnyTLSDialer.swift"
@@ -544,3 +545,5 @@ targets:
           - "$(inherited)"
           - "Vendor/SDPTransport.xcframework/macos-arm64"
         ENABLE_HARDENED_RUNTIME: "YES"
+    dependencies:
+      - package: FlameShared

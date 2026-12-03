@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 import Network
 
 /// 流式代理引擎：HTTP / SOCKS5 / Trojan / VMess / SS / Hysteria2 ……

@@ -1,4 +1,5 @@
 import SwiftUI
+import FlameShared
 import AppKit
 
 /// 解密抓包：浏览 MITM 落盘会话、查看单条事务、导出 HAR。

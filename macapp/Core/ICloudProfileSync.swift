@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 import Combine
 #if canImport(AppKit)
 import AppKit

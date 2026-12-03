@@ -1,4 +1,5 @@
 import SwiftUI
+import FlameShared
 import AppKit
 
 /// 代理节点的参数表单。

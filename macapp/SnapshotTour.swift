@@ -1,4 +1,5 @@
 import SwiftUI
+import FlameShared
 import AppKit
 
 /// 进程内窗口快照 + 分页巡览。

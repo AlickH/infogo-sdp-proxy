@@ -1,19 +1,19 @@
 import Foundation
 
 /// 订阅 HTTP 响应头 `Subscription-Userinfo` 解析结果。
-struct SubscriptionUserinfo: Codable, Equatable, Sendable {
-    let upload: Int64
-    let download: Int64
-    let total: Int64
-    let expire: TimeInterval?
+public struct SubscriptionUserinfo: Codable, Equatable, Sendable {
+    public let upload: Int64
+    public let download: Int64
+    public let total: Int64
+    public let expire: TimeInterval?
 
-    var used: Int64 { max(0, upload + download) }
-    var remaining: Int64 { max(0, total - used) }
-    var percentage: Double {
+    public var used: Int64 { max(0, upload + download) }
+    public var remaining: Int64 { max(0, total - used) }
+    public var percentage: Double {
         total > 0 ? (Double(used) / Double(total) * 10_000).rounded() / 100 : 0
     }
 
-    static func parse(header: String) -> SubscriptionUserinfo? {
+    public static func parse(header: String) -> SubscriptionUserinfo? {
         var upload: Int64 = 0
         var download: Int64 = 0
         var total: Int64 = 0
@@ -50,7 +50,7 @@ struct SubscriptionUserinfo: Codable, Equatable, Sendable {
 ///
 /// 缓存策略与 RuleSetLoader 一致：6 小时 TTL，下载失败回退旧缓存。
 /// 节点列表变动不频繁，没必要每次读配置都拉一遍。
-enum ProxyProviderLoader {
+public enum ProxyProviderLoader {
 
     private static let cachedDirectory: URL? = {
         guard let base = SharedStore.dataDirectory else { return nil }
@@ -60,7 +60,7 @@ enum ProxyProviderLoader {
     }()
 
     /// 缓存目录
-    static var cacheDirectory: URL? { cachedDirectory }
+    public static var cacheDirectory: URL? { cachedDirectory }
 
     private struct MemoryCacheEntry {
         let modified: Date?
@@ -94,7 +94,7 @@ enum ProxyProviderLoader {
     private static let memoryCache = MemoryCacheStore()
 
     /// 同一来源固定落到同一文件
-    static func cacheFile(for source: String) -> URL? {
+    public static func cacheFile(for source: String) -> URL? {
         guard let dir = cacheDirectory else { return nil }
         var hash: UInt64 = 1469598103934665603
         for b in source.utf8 {
@@ -104,24 +104,24 @@ enum ProxyProviderLoader {
         return dir.appendingPathComponent(String(hash, radix: 16) + ".yaml")
     }
 
-    static func userinfoFile(for source: String) -> URL? {
+    public static func userinfoFile(for source: String) -> URL? {
         guard let yaml = cacheFile(for: source) else { return nil }
         return yaml.deletingPathExtension().appendingPathExtension("userinfo.json")
     }
 
-    static func cachedUserinfo(url: String) -> SubscriptionUserinfo? {
+    public static func cachedUserinfo(url: String) -> SubscriptionUserinfo? {
         guard let file = userinfoFile(for: url),
               let data = try? Data(contentsOf: file) else { return nil }
         return try? JSONDecoder().decode(SubscriptionUserinfo.self, from: data)
     }
 
-    static func saveUserinfo(_ info: SubscriptionUserinfo, for url: String) {
+    public static func saveUserinfo(_ info: SubscriptionUserinfo, for url: String) {
         guard let file = userinfoFile(for: url),
               let data = try? JSONEncoder().encode(info) else { return }
         try? data.write(to: file, options: .atomic)
     }
 
-    static func extractUserinfo(from response: URLResponse?) -> SubscriptionUserinfo? {
+    public static func extractUserinfo(from response: URLResponse?) -> SubscriptionUserinfo? {
         guard let http = response as? HTTPURLResponse else { return nil }
         for (k, v) in http.allHeaderFields {
             if let ks = k as? String, ks.lowercased() == "subscription-userinfo",
@@ -141,12 +141,12 @@ enum ProxyProviderLoader {
         return URLSession(configuration: cfg)
     }
 
-    static func hasCache(url: String) -> Bool {
+    public static func hasCache(url: String) -> Bool {
         guard let file = cacheFile(for: url) else { return false }
         return FileManager.default.fileExists(atPath: file.path)
     }
 
-    static func fetchUserinfo(url: String) async -> SubscriptionUserinfo? {
+    public static func fetchUserinfo(url: String) async -> SubscriptionUserinfo? {
         guard let u = URL(string: url) else { return cachedUserinfo(url: url) }
         var req = URLRequest(url: u)
         req.setValue("clash.meta", forHTTPHeaderField: "User-Agent")
@@ -167,7 +167,7 @@ enum ProxyProviderLoader {
     /// DNS 接管正在初始化，网络处于半可用状态，4 个订阅全部超时。
     /// 由 App 进程负责拉取并缓存（它有完整网络，且不受隧道影响），
     /// 扩展只读缓存——启动也快，不阻塞引擎构建。
-    static func cached(url: String) -> [Profile.Proxy] {
+    public static func cached(url: String) -> [Profile.Proxy] {
         guard let file = cacheFile(for: url) else { return [] }
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: file.path) else {
             memoryCache.remove(path: file.path)
@@ -189,7 +189,7 @@ enum ProxyProviderLoader {
     }
 
     /// 缓存是否过期（App 用它决定要不要刷新）
-    static func isStale(url: String, interval: Int = 0) -> Bool {
+    public static func isStale(url: String, interval: Int = 0) -> Bool {
         guard let file = cacheFile(for: url),
               let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
               let modified = attrs[.modificationDate] as? Date else {
@@ -199,20 +199,20 @@ enum ProxyProviderLoader {
         return Date().timeIntervalSince(modified) >= ttl
     }
 
-    struct RefreshResult: Sendable {
-        let proxies: [Profile.Proxy]
-        let succeeded: Bool
-        let errorMessage: String?
+    public struct RefreshResult: Sendable {
+        public let proxies: [Profile.Proxy]
+        public let succeeded: Bool
+        public let errorMessage: String?
     }
 
     /// **拉取并写缓存**。App 侧用这个。
-    static func refresh(name: String, url: String,
+    public static func refresh(name: String, url: String,
                         filter: String = "") -> [Profile.Proxy] {
         refreshWithStatus(name: name, url: url, filter: filter).proxies
     }
 
     /// 拉取并写缓存，同时返回成功/失败与错误信息。
-    static func refreshWithStatus(name: String, url: String,
+    public static func refreshWithStatus(name: String, url: String,
                                   filter: String = "") -> RefreshResult {
         let fetched = fetch(url)
         guard let text = fetched.text else {
@@ -296,7 +296,7 @@ enum ProxyProviderLoader {
     /// 解析 provider 内容。兼容两种常见形态：
     /// - Clash：顶层有 `proxies:` 列表
     /// - 纯节点列表：每行就是 `- name: ...`（少见）
-    static func parse(name: String, text: String, quiet: Bool = false) -> [Profile.Proxy] {
+    public static func parse(name: String, text: String, quiet: Bool = false) -> [Profile.Proxy] {
         let parsed = ProfileCodec.parse(text)
         if !quiet {
             NSLog("[provider] %@", "\(name) 展开 \(parsed.proxies.count) 个节点")

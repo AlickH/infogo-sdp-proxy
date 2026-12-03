@@ -1,4 +1,5 @@
 import CryptoKit
+import FlameShared
 import Foundation
 
 /// WebSocket 传输层（RFC 6455），给 trojan / vless / vmess 的 `network: ws` 用。

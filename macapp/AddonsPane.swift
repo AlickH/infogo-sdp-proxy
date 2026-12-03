@@ -1,4 +1,5 @@
 import SwiftUI
+import FlameShared
 
 extension Notification.Name {
     /// 工具栏「+」请求新建扩展，由扩展页弹表单。

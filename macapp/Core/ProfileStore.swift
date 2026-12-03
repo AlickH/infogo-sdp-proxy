@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 import Combine
 
 /// 配置档案的读写。

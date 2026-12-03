@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 import Network
 
 /// 原生代理拨号器。

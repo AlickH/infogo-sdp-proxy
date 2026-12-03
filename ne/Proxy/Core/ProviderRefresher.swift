@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 
 /// 订阅源与规则集的定期刷新。
 ///

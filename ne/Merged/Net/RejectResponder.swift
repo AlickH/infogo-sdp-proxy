@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 
 /// 为 REJECT 构造回包。
 ///

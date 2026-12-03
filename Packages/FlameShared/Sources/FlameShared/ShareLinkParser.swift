@@ -9,9 +9,9 @@ import Foundation
 ///
 /// 只解析能用原生 dialer 拨起来的协议；解不出来的行跳过而不是整份失败：
 /// 订阅里常混着机场自己的标记节点，丢掉一条不该让整份配置不可用。
-enum ShareLinkParser {
+public enum ShareLinkParser {
     /// 内容是否像 base64 分享链接列表（而不是 YAML / Surge 分段）。
-    static func looksLikeShareLinks(_ text: String) -> Bool {
+    public static func looksLikeShareLinks(_ text: String) -> Bool {
         guard let decoded = decodeBase64(text) else { return false }
         return decoded.split(whereSeparator: \.isNewline)
             .contains { line in
@@ -22,7 +22,7 @@ enum ShareLinkParser {
     }
 
     /// 解析成节点列表。非分享链接格式返回 nil（由上层继续尝试其它格式）。
-    static func parse(_ text: String) -> [Profile.Proxy]? {
+    public static func parse(_ text: String) -> [Profile.Proxy]? {
         guard let decoded = decodeBase64(text) else { return nil }
         var proxies: [Profile.Proxy] = []
         var seen = Set<String>()

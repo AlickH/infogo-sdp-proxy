@@ -1,4 +1,5 @@
 import AppKit
+import FlameShared
 import Combine
 import Foundation
 import Darwin

@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 import Network
 
 /// 假 IP 与域名的双向映射。

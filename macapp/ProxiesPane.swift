@@ -1,4 +1,5 @@
 import SwiftUI
+import FlameShared
 import Combine
 
 /// 代理页：两类内容，上下两个区块排列。

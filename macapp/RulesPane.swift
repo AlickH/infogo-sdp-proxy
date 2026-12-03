@@ -1,4 +1,5 @@
 import SwiftUI
+import FlameShared
 import AppKit
 
 /// 规则页：分流规则的列表与编辑。

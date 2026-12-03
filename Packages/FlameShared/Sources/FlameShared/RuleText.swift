@@ -5,8 +5,8 @@ import Foundation
 /// 原先这里还导出 `surge.list` / `clash.list` 供外部代理软件订阅（配合本地
 /// SOCKS5 端口做「与 Surge 共存」）。App 现在自己完成分流，那套用法已废弃，
 /// 导出随之删除；剩下的只是主 App 生成路由表时要用的地址工具。
-enum RuleText {
-    static func ipRangeToCIDRs(_ start: String, _ end: String) -> [String] {
+public enum RuleText {
+    public static func ipRangeToCIDRs(_ start: String, _ end: String) -> [String] {
         guard let s = ipv4ToUInt(start), let e = ipv4ToUInt(end) else { return [] }
         var lo = min(s, e), hi = max(s, e)
         var out: [String] = []

@@ -1,4 +1,5 @@
 import SwiftUI
+import FlameShared
 import Combine
 import Observation
 

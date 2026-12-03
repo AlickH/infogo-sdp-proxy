@@ -6,7 +6,7 @@ import Foundation
 /// 映射列表、字符串列表，没有锚点、多文档、复杂类型。为此引一个
 /// 通用库反而要处理它支持而我们用不到的边界。这里只实现实际出现的
 /// 结构，遇到不认识的键原样跳过（不报错、不丢失）。
-enum ProfileYAML {
+public enum ProfileYAML {
 
     /// 块式嵌套 map 的键：这些键的下一层缩进是 map 的字段。
     ///
@@ -28,7 +28,7 @@ enum ProfileYAML {
 
     // MARK: - 读
 
-    static func parse(_ text: String) -> Profile {
+    public static func parse(_ text: String) -> Profile {
         // 订阅是不可信输入：限制总大小，避免一份超大 YAML 拖垮主线程/NE。
         guard text.utf8.count <= 16 * 1024 * 1024 else { return Profile() }
         var profile = Profile()
@@ -792,7 +792,7 @@ enum ProfileYAML {
         }
     }
 
-    static func parseFlowMapList(_ s: String) -> [[String: Any]] {
+    public static func parseFlowMapList(_ s: String) -> [[String: Any]] {
         var body = s.trimmingCharacters(in: .whitespaces)
         if body.hasPrefix("[") { body.removeFirst() }
         if body.hasSuffix("]") { body.removeLast() }
@@ -821,7 +821,7 @@ enum ProfileYAML {
     /// 结果 REALITY 节点用**空 shortId** 握手，服务端认证不过就转发到伪装
     /// 站点、回真实证书，表现为「REALITY 认证失败：收到真实证书」。配置里
     /// 带 shortId 的节点（订阅里很常见）全都会这样失败。
-    static func parseFlowMap(_ s: String, depth: Int = 0) -> [String: Any] {
+    public static func parseFlowMap(_ s: String, depth: Int = 0) -> [String: Any] {
         guard depth < 8, s.utf8.count <= 1024 * 1024 else { return [:] }
         var body = s.trimmingCharacters(in: .whitespaces)
         if body.hasPrefix("{") { body.removeFirst() }
@@ -855,7 +855,7 @@ enum ProfileYAML {
     ///
     /// 与行内 map 一样按引号外的顶层逗号切分；列表项本身也可能是 map
     /// （`peers: [{...}, {...}]`），由调用方先判断形态再选这里或 `parseFlowMapList`。
-    static func parseFlowList(_ s: String) -> [String] {
+    public static func parseFlowList(_ s: String) -> [String] {
         guard s.utf8.count <= 1024 * 1024 else { return [] }
         var body = s.trimmingCharacters(in: .whitespaces)
         if body.hasPrefix("[") { body.removeFirst() }
@@ -936,9 +936,9 @@ enum ProfileYAML {
     /// 扁平 key（`headers.Host` / `headers.X-Foo`），类型不变，下游所有
     /// `maps["ws-opts"]["path"]` 之类的读取都不需要改；只有传输层在取
     /// headers 时按前缀还原（见 WebSocketOptions）。
-    enum FlowMap {
+    public enum FlowMap {
         /// 嵌套 map → 扁平 key。只保留字符串值，深度上限 4 层。
-        static func flatten(_ map: [String: Any], prefix: String = "",
+        public static func flatten(_ map: [String: Any], prefix: String = "",
                             depth: Int = 0) -> [String: String] {
             guard depth < 4 else { return [:] }
             var out: [String: String] = [:]
@@ -960,7 +960,7 @@ enum ProfileYAML {
         }
 
         /// 扁平 key 按第一段分组：`headers.Host` → ("headers", ["Host": ...])。
-        static func groups(_ flat: [String: String]) -> [(String, [String: String])] {
+        public static func groups(_ flat: [String: String]) -> [(String, [String: String])] {
             var out: [String: [String: String]] = [:]
             for (key, value) in flat {
                 guard let dot = key.firstIndex(of: ".") else { continue }
@@ -974,7 +974,7 @@ enum ProfileYAML {
 
         /// 行内 map 里的标量值。含分隔符或首尾空格时必须加引号，否则
         /// 序列化 → 解析一次结构就被切碎（headers 的值里出现逗号很常见）。
-        static func scalar(_ value: String) -> String {
+        public static func scalar(_ value: String) -> String {
             let needsQuote = value.contains(",") || value.contains("{")
                 || value.contains("}") || value.contains("[") || value.contains("]")
                 || value.contains("#")
@@ -991,7 +991,7 @@ enum ProfileYAML {
 
         /// 行内 map 的文本：`{ a: 1, b: 2 }`，第二层 map 递归成
         /// `{ headers: { Host: x } }`。
-        static func inline(_ map: [String: String]) -> String {
+        public static func inline(_ map: [String: String]) -> String {
             let flat = map.filter { !$0.key.contains(".") }
             var parts = flat.sorted { $0.key < $1.key }
                 .map { "\($0.key): \(scalar($0.value))" }
@@ -1007,7 +1007,7 @@ enum ProfileYAML {
 
     // MARK: - 写
 
-    static func serialize(_ profile: Profile) -> String {
+    public static func serialize(_ profile: Profile) -> String {
         var out: [String] = []
 
         out.append("proxies:")
@@ -1179,15 +1179,15 @@ enum ProfileYAML {
 /// 三类容器与 `Profile.Proxy` 一一对应：`fields`（标量字段）、`maps`
 /// （行内 map，如 plugin-opts）、`mapLists`（map 列表，如 wireguard 的
 /// peers）。`maps` / `mapLists` 只保存被摘掉的那部分键，普通键留在 YAML 里。
-struct ProxySecrets: Codable, Equatable {
+public struct ProxySecrets: Codable, Equatable {
     /// 字段名 → 值
-    var fields: [String: String] = [:]
+    public var fields: [String: String] = [:]
     /// map 名 → 被摘掉的键值
-    var maps: [String: [String: String]] = [:]
+    public var maps: [String: [String: String]] = [:]
     /// map 列表名 → 与原文同序的「每项被摘掉的键值」
-    var mapLists: [String: [[String: String]]] = [:]
+    public var mapLists: [String: [[String: String]]] = [:]
 
-    var isEmpty: Bool { fields.isEmpty && maps.isEmpty && mapLists.isEmpty }
+    public var isEmpty: Bool { fields.isEmpty && maps.isEmpty && mapLists.isEmpty }
 }
 
 /// `secrets.json` 的内容：按**代理名 + 字段**保存当前生效档案的敏感值。
@@ -1195,12 +1195,12 @@ struct ProxySecrets: Codable, Equatable {
 /// 为什么不按档案分别存：档案原文在 `profiles/<id>.yaml` 里是完整的
 /// （含敏感值），只有扩展读的 `profile.yaml` 是脱敏派生版，所以这里
 /// 只需要、也只有当前生效档案的这一份。切换档案时由 ProfileStore 重写。
-struct ProfileSecrets: Codable, Equatable {
-    static let currentVersion = 1
+public struct ProfileSecrets: Codable, Equatable {
+    public static let currentVersion = 1
     /// 格式版本，便于以后迁移
-    var version: Int = ProfileSecrets.currentVersion
+    public var version: Int = ProfileSecrets.currentVersion
     /// 代理名 → 该节点的敏感值
-    var proxies: [String: ProxySecrets] = [:]
+    public var proxies: [String: ProxySecrets] = [:]
 }
 
 extension Profile {
@@ -1209,7 +1209,7 @@ extension Profile {
     /// 名单覆盖界面 schema 里标了 `secret` 的字段，以及订阅里实际出现的
     /// 凭据字段（uuid / secret / cursor 等）。同一个语义在 Clash 配置里
     /// 有驼峰和连字符两种写法，两种都列：订阅是外部输入，写法不受我们控制。
-    static let sensitiveFieldKeys: Set<String> = [
+    public static let sensitiveFieldKeys: Set<String> = [
         "password", "passwd",
         "privateKey", "private-key", "private-key-passphrase",
         "token",
@@ -1228,18 +1228,18 @@ extension Profile {
 
     /// 整个 map 都算敏感的键。plugin-opts 的内容由插件解释（kcptun 的
     /// key、obfs 的密码都在里面），逐键判断容易漏，整体搬走。
-    static let sensitiveMapNames: Set<String> = ["plugin-opts"]
+    public static let sensitiveMapNames: Set<String> = ["plugin-opts"]
 
     /// ws/http/xhttp 的嵌套 headers 里算凭据的头名。
     ///
     /// 这些值会随请求发出去（用户可能把 token 写进 Authorization），
     /// 不能留在可读的 profile.yaml 里，跟着其它敏感字段一起进 secrets.json。
-    static let sensitiveHeaderNames: Set<String> = [
+    public static let sensitiveHeaderNames: Set<String> = [
         "authorization", "proxy-authorization", "cookie", "set-cookie",
         "x-api-key", "x-auth-token",
     ]
 
-    static func isSensitiveField(_ key: String) -> Bool {
+    public static func isSensitiveField(_ key: String) -> Bool {
         if sensitiveFieldKeys.contains(key) { return true }
         // 扁平编码的嵌套头：`headers.Authorization`
         guard key.hasPrefix("headers.") else { return false }
@@ -1253,7 +1253,7 @@ extension Profile {
     /// 里面。拆出来的部分由调用方写进 `secrets.json`（0600）；扩展解析
     /// `profile.yaml` 后再用 `mergingSecrets` 合并回节点的
     /// fields / maps / mapLists。
-    func splitSecrets() -> (profile: Profile, secrets: ProfileSecrets) {
+    public func splitSecrets() -> (profile: Profile, secrets: ProfileSecrets) {
         var clean = self
         var secrets = ProfileSecrets()
         for i in clean.proxies.indices {
@@ -1307,7 +1307,7 @@ extension Profile {
     ///
     /// 只在 YAML 里**没有**这个值时补：档案原文（profiles/*.yaml）里
     /// 用户刚改过的值优先，不能被旧的 secrets 覆盖。
-    func mergingSecrets(_ secrets: ProfileSecrets) -> Profile {
+    public func mergingSecrets(_ secrets: ProfileSecrets) -> Profile {
         guard !secrets.proxies.isEmpty else { return self }
         var out = self
         for i in out.proxies.indices {

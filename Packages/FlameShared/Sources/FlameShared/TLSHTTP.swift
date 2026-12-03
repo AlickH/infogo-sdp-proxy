@@ -2,20 +2,20 @@ import Foundation
 import Network
 import Security
 
-struct HTTPResponse {
-    var status: Int
-    var headers: [String: String]
-    var body: Data
+public struct HTTPResponse {
+    public var status: Int
+    public var headers: [String: String]
+    public var body: Data
 }
 
-enum HTTPError: Error, CustomStringConvertible {
+public enum HTTPError: Error, CustomStringConvertible {
     case connect(String)
     case send(String)
     case recv(String)
     case timeout
     case badResponse(String)
 
-    var description: String {
+    public var description: String {
         switch self {
         case .connect(let s): return "连接失败: \(s)"
         case .send(let s): return "发送失败: \(s)"
@@ -27,8 +27,8 @@ enum HTTPError: Error, CustomStringConvertible {
 }
 
 /// 裸 TLS HTTP/1.1 客户端：可指定连接 IP 与 SNI，绕过系统 DNS/fake-IP
-enum TLSHTTP {
-    static func request(
+public enum TLSHTTP {
+    public static func request(
         method: String,
         host: String,
         port: UInt16,

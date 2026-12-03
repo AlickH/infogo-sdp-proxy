@@ -1,4 +1,5 @@
 import SwiftUI
+import FlameShared
 
 /// 跨策略组共享的测速与智能统计缓存：所有策略组卡片与详情 sheet 共享同一份叶子节点测速数据，
 /// 避免每次打开 sheet 被清空或组间不共享。

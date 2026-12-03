@@ -1,4 +1,5 @@
 import SwiftUI
+import FlameShared
 
 /// 通用设置：与单条隧道/节点无关的全局项。
 ///

@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 
 /// 配置档案的一条记录。
 struct ProfileEntry: Codable, Identifiable, Equatable {

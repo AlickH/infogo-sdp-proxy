@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 import NetworkExtension
 
 /// 原生 Swift + C Tailscale 运行时（实现 `TailscaleRuntime`，彻底替代 `Tools/TSBridgeRuntime.swift` 与 `tsnet`）。

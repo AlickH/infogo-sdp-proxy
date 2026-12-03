@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 import NetworkExtension
 
 /// 单条 packet flow 上的「包分类器」。

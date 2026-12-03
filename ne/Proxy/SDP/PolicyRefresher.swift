@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 
 /// 企业内网资源表的拉取与维护。
 ///

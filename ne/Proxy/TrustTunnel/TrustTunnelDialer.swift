@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 
 /// 原生 TrustTunnel 客户端（HTTP/2 / HTTP/3 CONNECT）。
 ///

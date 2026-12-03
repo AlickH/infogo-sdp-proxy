@@ -1,4 +1,5 @@
 import CryptoKit
+import FlameShared
 import Foundation
 
 /// mihomo 的 TLSMirror 客户端（VMess 的 `tlsmirror-opts`）。

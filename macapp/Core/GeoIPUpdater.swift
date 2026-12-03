@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 import zlib
 
 /// MaxMind GeoLite2 数据库的下载与解包。

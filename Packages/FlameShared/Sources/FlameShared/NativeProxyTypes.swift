@@ -9,16 +9,16 @@ import Foundation
 /// 那边是真正的实现（metatype），这边只是给界面用的描述；不一致会导致
 /// 菜单里能选、但拨号没有实现（或反之）。扩展启动时会做一次一致性校验
 /// 并写日志。
-enum NativeProxyTypes {
-    struct Entry {
-        let type: String        // Clash 类型名（小写）
-        let title: String       // 菜单显示名
-        let hint: String        // 建好后提示用户要填什么
+public enum NativeProxyTypes {
+    public struct Entry: Sendable {
+        public let type: String        // Clash 类型名（小写）
+        public let title: String       // 菜单显示名
+        public let hint: String        // 建好后提示用户要填什么
     }
 
     /// 声明顺序是迁移历史（先做完的在前），**不是**菜单顺序：菜单按协议档
     /// 分组、组内按显示名排序。新增一项直接追加在末尾即可。
-    static let all: [Entry] = [
+    public static let all: [Entry] = [
         .init(type: "socks5", title: "SOCKS5",
               hint: "填 server / port，可选 username / password"),
         .init(type: "socks5-tls", title: "SOCKS5 over TLS",
@@ -80,11 +80,11 @@ enum NativeProxyTypes {
     /// zerotier/easytier/openvpn）。它们仍出现在菜单里，但 catalogMismatch
     /// 不能把它们当成「仅菜单」。hysteria/hysteria2/snell 已经是原生
     /// ProxyDialer，不再列在这里。
-    static let goNative: Set<String> = [
+    public static let goNative: Set<String> = [
         "wireguard", "tailscale", "zerotier", "easytier", "openvpn",
     ]
 
-    static func entry(for type: String) -> Entry? {
+    public static func entry(for type: String) -> Entry? {
         all.first { $0.type == type.lowercased() }
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 import Security
 
 /// MITM 根证书的安装与信任管理（主 App 侧）。

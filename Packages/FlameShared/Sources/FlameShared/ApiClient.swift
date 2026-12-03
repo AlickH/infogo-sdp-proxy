@@ -1,21 +1,21 @@
 import Foundation
 
-struct APIResp {
-    var errCode: String
-    var errMsg: String
-    var data: Any?
-    var raw: Data
+public struct APIResp {
+    public var errCode: String
+    public var errMsg: String
+    public var data: Any?
+    public var raw: Data
 }
 
 /// SDP 服务端 API 客户端（自定义 DNS + SNI + Session-Num）
-final class SDPApiClient {
-    let base: String
+public final class SDPApiClient {
+    public let base: String
     private let host: String
     private let port: UInt16
     private let scheme: String
-    var token: String?
+    public var token: String?
 
-    init(base: String, token: String? = nil) {
+    public init(base: String, token: String? = nil) {
         self.base = base
         self.token = token
         let url = URL(string: base)!
@@ -24,7 +24,7 @@ final class SDPApiClient {
         self.port = UInt16(url.port ?? (scheme == "https" ? 443 : 80))
     }
 
-    func call(method: String, path: String, params: [String: String]) async throws -> APIResp {
+    public func call(method: String, path: String, params: [String: String]) async throws -> APIResp {
         let ts = Int(Date().timeIntervalSince1970 * 1000)
         var baseURL = "\(base)\(path)?local_lguage_set=zh&cache=\(ts)"
         let keys = params.keys.sorted()
@@ -97,7 +97,7 @@ final class SDPApiClient {
     }
 
     /// 获取服务端基础信息（登录页构造用）
-    func serverInfo() async throws -> [String: Any] {
+    public func serverInfo() async throws -> [String: Any] {
         let r = try await call(method: "GET",
                                path: "/access/1.0/linux/json/server/info",
                                params: ["basIP": "", "firsturl": "", "version": "6039.3746"])

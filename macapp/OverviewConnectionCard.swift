@@ -1,4 +1,5 @@
 import SwiftUI
+import FlameShared
 
 // MARK: - 0. 连接控制（固定首卡，不参与排序与显隐）
 

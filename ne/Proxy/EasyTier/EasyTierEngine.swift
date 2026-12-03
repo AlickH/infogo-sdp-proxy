@@ -1,4 +1,5 @@
 import Darwin
+import FlameShared
 import Foundation
 import NetworkExtension
 

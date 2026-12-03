@@ -1,4 +1,5 @@
 import SwiftUI
+import FlameShared
 import AppKit
 
 /// 主窗口的侧边栏条目。

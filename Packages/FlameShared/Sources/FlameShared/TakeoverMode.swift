@@ -11,7 +11,7 @@ import Foundation
 /// | `standard`  | 子路由（非默认）  | 关      |
 ///
 /// 未保存过配置时是 `full`（TUN 模式）。
-enum TakeoverMode: String, CaseIterable, Sendable {
+public enum TakeoverMode: String, CaseIterable, Sendable {
     /// 默认路由：用分割默认路由接管全部 IPv4 流量。
     ///
     /// 不漏流量，但所有包都进用户态处理，且可能影响局域网发现类应用
@@ -32,10 +32,10 @@ enum TakeoverMode: String, CaseIterable, Sendable {
     case standard
 
     /// 配置文件里的键名。改它会让已保存的配置失效。
-    var configValue: String { rawValue }
+    public var configValue: String { rawValue }
 
     /// UI 标题（下拉菜单里显示）。
-    var title: String {
+    public var title: String {
         switch self {
         case .full: return "TUN 模式"
         case .proxyFirst: return "系统代理优先"
@@ -44,7 +44,7 @@ enum TakeoverMode: String, CaseIterable, Sendable {
     }
 
     /// UI 说明。选中的模式在下方逐行展示。
-    var explanation: String {
+    public var explanation: String {
         switch self {
         case .full:
             return "以默认路由通过 TUN 设备接管全局网络流量。"
@@ -56,7 +56,7 @@ enum TakeoverMode: String, CaseIterable, Sendable {
     }
 
     /// 补充说明：这条模式的代价/限制。UI 用次要样式展示。
-    var caveat: String? {
+    public var caveat: String? {
         switch self {
         case .full:
             return "所有流量均经用户态处理，局域网发现类应用（如 HomeKit）可能受影响。"
@@ -68,28 +68,28 @@ enum TakeoverMode: String, CaseIterable, Sendable {
     }
 
     /// 是否下发系统代理。
-    var appliesSystemProxy: Bool { self == .proxyFirst }
+    public var appliesSystemProxy: Bool { self == .proxyFirst }
 
     /// 是否用分割默认路由全接管（`full` 与 `proxyFirst` 均启用全局 TUN 兜底）。
-    var installsDefaultRoute: Bool { self == .full || self == .proxyFirst }
+    public var installsDefaultRoute: Bool { self == .full || self == .proxyFirst }
 
     /// 解析配置值，未知或缺省时回退到 `full`（TUN 模式）。
-    static func parse(_ raw: String?) -> TakeoverMode {
+    public static func parse(_ raw: String?) -> TakeoverMode {
         guard let raw, let mode = TakeoverMode(rawValue: raw) else { return .full }
         return mode
     }
 }
 
 /// 出站路由模式：App 与 NE 共用（规则 / 全局 / 直连）。
-enum RoutingMode: String, CaseIterable, Identifiable, Sendable {
+public enum RoutingMode: String, CaseIterable, Identifiable, Sendable {
     case rule = "rule"
     case global = "global"
     case direct = "direct"
 
-    var id: String { rawValue }
-    var configValue: String { rawValue }
+    public var id: String { rawValue }
+    public var configValue: String { rawValue }
 
-    var title: String {
+    public var title: String {
         switch self {
         case .rule: return "规则"
         case .global: return "全局"
@@ -97,7 +97,7 @@ enum RoutingMode: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    var menuTitle: String {
+    public var menuTitle: String {
         switch self {
         case .rule: return "规则模式"
         case .global: return "全局代理"
@@ -105,7 +105,7 @@ enum RoutingMode: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    var explanation: String {
+    public var explanation: String {
         switch self {
         case .rule: return "按分流规则决定每个请求的出站节点。"
         case .global: return "所有流量统一经选定的全局代理出口转发。"
@@ -113,7 +113,7 @@ enum RoutingMode: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    var symbol: String {
+    public var symbol: String {
         switch self {
         case .rule: return "arrow.triangle.branch"
         case .global: return "globe"
@@ -121,7 +121,7 @@ enum RoutingMode: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    static func parse(_ raw: String?) -> RoutingMode {
+    public static func parse(_ raw: String?) -> RoutingMode {
         guard let raw else { return .direct }
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "rule": return .rule

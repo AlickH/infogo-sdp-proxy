@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 import Darwin
 
 /// 把引擎自己的「外联目标」解析成真实 IP，并作为 `excludedRoutes` 交给内核。

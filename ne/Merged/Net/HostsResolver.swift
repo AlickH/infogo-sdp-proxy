@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 import Darwin
 
 /// Surge `[Host]` 与 `read-etc-hosts` 解析器（带 `/etc/hosts` mtime 缓存）。

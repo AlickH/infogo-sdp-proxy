@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 import AppKit
 import NetworkExtension
 import Combine

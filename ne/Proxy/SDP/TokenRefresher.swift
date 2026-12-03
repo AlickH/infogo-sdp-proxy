@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 
 /// SDP 登录 token 的续期。
 ///

@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 import Combine
 
 /// 纯 Swift 核心引擎：登录 / 会话 / 资源策略 / 状态机

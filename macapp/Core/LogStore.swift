@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 import Combine
 
 /// 统一日志条目。

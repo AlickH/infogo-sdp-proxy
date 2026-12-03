@@ -1,4 +1,5 @@
 import SwiftUI
+import FlameShared
 import WebKit
 
 /// 二维码视图：直接加载官方登录页

@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 
 /// 每条规则被命中的**连接**数。
 ///

@@ -21,10 +21,10 @@ import Foundation
 /// 隐式概念。要哪些网段走哪条隧道，就在 rules 里写出来。
 /// 规则集声明。`behavior` 决定 payload 是 `TYPE,VALUE`（classical）
 /// 还是裸域名（domain）/裸 CIDR（ipcidr），不保留它就无法解析后两种。
-struct RuleProvider: Equatable {
-    var url: String
-    var behavior: String = "classical"
-    var interval: Int = 86400
+public struct RuleProvider: Equatable, Sendable {
+    public var url: String
+    public var behavior: String = "classical"
+    public var interval: Int = 86400
 }
 
 /// Surge 风格的四种内置拒绝策略。
@@ -35,15 +35,15 @@ struct RuleProvider: Equatable {
 ///   非 HTTP 流量按普通拒绝处理；同样受高频自动升级为 `REJECT-DROP` 保护。
 /// - `drop` (`REJECT-DROP`): 静默丢弃连接/数据包，不回 RST/ICMP/HTTP 响应，缓解重试风暴。
 /// - `noDrop` (`REJECT-NO-DROP`): 始终立即拒绝，绝不因高频触发而自动升级为 `REJECT-DROP`。
-enum RejectPolicy: String, CaseIterable, Equatable, Hashable, Sendable {
+public enum RejectPolicy: String, CaseIterable, Equatable, Hashable, Sendable {
     case reject = "REJECT"
     case tinygif = "REJECT-TINYGIF"
     case drop = "REJECT-DROP"
     case noDrop = "REJECT-NO-DROP"
 
-    static let allNames: [String] = allCases.map(\.rawValue)
+    public static let allNames: [String] = allCases.map(\.rawValue)
 
-    static func parse(_ raw: String?) -> RejectPolicy? {
+    public static func parse(_ raw: String?) -> RejectPolicy? {
         guard let raw else { return nil }
         switch raw.trimmingCharacters(in: .whitespaces).uppercased() {
         case "REJECT": return .reject
@@ -54,22 +54,22 @@ enum RejectPolicy: String, CaseIterable, Equatable, Hashable, Sendable {
         }
     }
 
-    static func isRejectPolicy(_ raw: String?) -> Bool {
+    public static func isRejectPolicy(_ raw: String?) -> Bool {
         parse(raw) != nil
     }
 
-    static func isBuiltinPolicy(_ raw: String?) -> Bool {
+    public static func isBuiltinPolicy(_ raw: String?) -> Bool {
         guard let raw else { return false }
         let upper = raw.trimmingCharacters(in: .whitespaces).uppercased()
         return upper == "DIRECT" || parse(upper) != nil
     }
 }
 
-enum UDPNotSupportedBehaviour: String, Equatable, Sendable {
+public enum UDPNotSupportedBehaviour: String, Equatable, Sendable {
     case reject = "REJECT"
     case direct = "DIRECT"
 
-    static func parse(_ raw: String?) -> UDPNotSupportedBehaviour? {
+    public static func parse(_ raw: String?) -> UDPNotSupportedBehaviour? {
         guard let raw else { return nil }
         switch raw.trimmingCharacters(in: .whitespaces).uppercased() {
         case "DIRECT": return .direct
@@ -79,78 +79,80 @@ enum UDPNotSupportedBehaviour: String, Equatable, Sendable {
     }
 }
 
-struct Profile: Equatable {
+public struct Profile: Equatable, Sendable {
+    public init() {}
+
     /// Surge `[General]` 段落中与本机网络行为直接对应的配置项。
-    struct GeneralSettings: Equatable {
-        var dnsServers: [String] = []
-        var encryptedDNSServers: [String] = []
-        var skipProxy: [String] = []
-        var httpListen: String? = nil
-        var socks5Listen: String? = nil
-        var allowWiFiAccess: Bool? = nil
-        var tunExcludedRoutes: [String] = []
-        var proxyTestURL: String? = nil
-        var internetTestURL: String? = nil
-        var testTimeout: Int? = nil
-        var geoipMaxmindURL: String? = nil
-        var readEtcHosts: Bool? = nil
-        var excludeSimpleHostnames: Bool? = nil
-        var udpPolicyNotSupportedBehaviour: String? = nil
-        var blockQUICMode: String? = nil
-        var hijackDNS: [String] = []
-        var logLevel: String? = nil
+    public struct GeneralSettings: Equatable, Sendable {
+        public var dnsServers: [String] = []
+        public var encryptedDNSServers: [String] = []
+        public var skipProxy: [String] = []
+        public var httpListen: String? = nil
+        public var socks5Listen: String? = nil
+        public var allowWiFiAccess: Bool? = nil
+        public var tunExcludedRoutes: [String] = []
+        public var proxyTestURL: String? = nil
+        public var internetTestURL: String? = nil
+        public var testTimeout: Int? = nil
+        public var geoipMaxmindURL: String? = nil
+        public var readEtcHosts: Bool? = nil
+        public var excludeSimpleHostnames: Bool? = nil
+        public var udpPolicyNotSupportedBehaviour: String? = nil
+        public var blockQUICMode: String? = nil
+        public var hijackDNS: [String] = []
+        public var logLevel: String? = nil
         /// 完整 IPv6 支持：开启后查 AAAA 记录，否则只在直连 IPv6 地址时可用。
-        var ipv6: Bool? = nil
+        public var ipv6: Bool? = nil
         /// VIF 的 IPv6 模式：`disabled` / `auto` / `always`。
-        var ipv6VIF: String? = nil
+        public var ipv6VIF: String? = nil
         /// 本地代理服务的账号（Clash `authentication: user:pass`）。
         ///
         /// 与 Surge 的 `password@` 不同：Surge 只有密码，Clash 是完整的
         /// 用户名密码。分开存，序列化到 Surge 时只用密码——这样不会把一个
         /// 用户名伪装成密码，导入回 Clash 也还能拼回去。
-        var localProxyUser: String = ""
-        var localProxyPassword: String = ""
+        public var localProxyUser: String = ""
+        public var localProxyPassword: String = ""
         /// 热点下也允许局域网访问代理服务（iOS）。
-        var allowHotspotAccess: Bool? = nil
+        public var allowHotspotAccess: Bool? = nil
         /// 高系统负载时优先处理 UDP（俗称游戏模式）。
-        var udpPriority: Bool? = nil
+        public var udpPriority: Bool? = nil
         /// 走代理时用本地 DNS 结果连目标，而不是在远端再解析一次。
-        var useLocalHostItemForProxy: Bool? = nil
+        public var useLocalHostItemForProxy: Bool? = nil
         /// 这些域名返回真实 IP 而不是 fake-ip。
-        var alwaysRealIP: [String] = []
+        public var alwaysRealIP: [String] = []
         /// Wi-Fi 质量差时启用蜂窝辅助。
-        var wifiAssist: Bool? = nil
+        public var wifiAssist: Bool? = nil
         /// Wi-Fi 与蜂窝同时使用（需无限流量）。
-        var allHybrid: Bool? = nil
+        public var allHybrid: Bool? = nil
         /// 这些主机名强制按 HTTP 处理，以便抓包/改写/脚本生效。
-        var forceHTTPEngineHosts: [String] = []
+        public var forceHTTPEngineHosts: [String] = []
         /// 这些主机跳过协议嗅探，保持原始 TCP。
-        var rawTCPHosts: [String] = []
+        public var rawTCPHosts: [String] = []
         /// 强制走 TUN 虚拟网卡的 CIDR 路由（`tun-included-routes`）。
-        var tunIncludedRoutes: [String] = []
+        public var tunIncludedRoutes: [String] = []
         /// 命中 REJECT 规则的明文 HTTP 请求是否返回错误提示页（`show-error-page-for-reject`）。
-        var showErrorPageForReject: Bool? = nil
+        public var showErrorPageForReject: Bool? = nil
         /// 自定义 DNS 不可用时是否回退系统 DNS（`dns-fallback-system`）。
-        var dnsFallbackSystem: Bool? = nil
+        public var dnsFallbackSystem: Bool? = nil
         /// Surge HTTP API / mihomo external-controller（`secret@host:port` 或 `host:port`）。
-        var httpAPI: String? = nil
+        public var httpAPI: String? = nil
         /// 是否启用 HTTP API Web 控制台（`http-api-web-dashboard`）。
-        var httpAPIWebDashboard: Bool? = nil
+        public var httpAPIWebDashboard: Bool? = nil
         /// mihomo `tcp-concurrent`：并发竞速连接多个解析 IP。
-        var tcpConcurrent: Bool? = nil
+        public var tcpConcurrent: Bool? = nil
         /// mihomo `unified-delay`：统一采用端到端 HTTP 往返测速。
-        var unifiedDelay: Bool? = nil
+        public var unifiedDelay: Bool? = nil
         /// mihomo `find-process-mode`：`strict` / `always` / `off`。
-        var findProcessMode: String? = nil
+        public var findProcessMode: String? = nil
         /// mihomo `keep-alive-interval`：TCP 保活间隔（秒）。
-        var keepAliveInterval: Int? = nil
+        public var keepAliveInterval: Int? = nil
         /// mihomo `global-client-fingerprint`：全局 TLS 指纹伪装。
-        var globalClientFingerprint: String? = nil
+        public var globalClientFingerprint: String? = nil
         /// mihomo `geodata-mode`：使用 GeoIP/GeoSite `.dat` 数据格式。
-        var geodataMode: Bool? = nil
-        var hasGeneralSection: Bool = false
+        public var geodataMode: Bool? = nil
+        public var hasGeneralSection: Bool = false
 
-        var hasAnyValue: Bool {
+        public var hasAnyValue: Bool {
             hasGeneralSection
                 || !dnsServers.isEmpty
                 || !encryptedDNSServers.isEmpty
@@ -194,7 +196,7 @@ struct Profile: Equatable {
         }
 
         /// `ipv6-vif` 的合法取值。旧写法 `off` 归一成 `disabled`。
-        static func normalizeIPv6VIF(_ raw: String) -> String? {
+        public static func normalizeIPv6VIF(_ raw: String) -> String? {
             switch raw.trimmingCharacters(in: .whitespaces).lowercased() {
             case "disabled", "off": return "disabled"
             case "auto": return "auto"
@@ -203,7 +205,7 @@ struct Profile: Equatable {
             }
         }
 
-        static func isValidIPv4(_ raw: String) -> Bool {
+        public static func isValidIPv4(_ raw: String) -> Bool {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
             let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
             guard parts.count == 4 else { return false }
@@ -217,7 +219,7 @@ struct Profile: Equatable {
             return true
         }
 
-        static func isValidIPv4CIDR(_ raw: String) -> Bool {
+        public static func isValidIPv4CIDR(_ raw: String) -> Bool {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
             let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
             guard parts.count == 2,
@@ -230,7 +232,7 @@ struct Profile: Equatable {
             return true
         }
 
-        static func parseListenAddress(_ raw: String) -> (host: String, port: Int, isWildcard: Bool)? {
+        public static func parseListenAddress(_ raw: String) -> (host: String, port: Int, isWildcard: Bool)? {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else { return nil }
             let host: String
@@ -260,7 +262,7 @@ struct Profile: Equatable {
             return (host, port, isWildcard)
         }
 
-        static func isValidHTTPURL(_ raw: String) -> Bool {
+        public static func isValidHTTPURL(_ raw: String) -> Bool {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
             guard let comps = URLComponents(string: trimmed),
                   let scheme = comps.scheme?.lowercased(),
@@ -271,7 +273,7 @@ struct Profile: Equatable {
             return true
         }
 
-        static func isValidHijackDNSEntry(_ raw: String) -> Bool {
+        public static func isValidHijackDNSEntry(_ raw: String) -> Bool {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else { return false }
             if trimmed == "*" || isValidIPv4(trimmed) {
@@ -288,7 +290,7 @@ struct Profile: Equatable {
             return host == "*" || isValidIPv4(host)
         }
 
-        static func normalizeLogLevel(_ raw: String) -> String? {
+        public static func normalizeLogLevel(_ raw: String) -> String? {
             let lower = raw.trimmingCharacters(in: .whitespaces).lowercased()
             switch lower {
             case "verbose", "info", "notify", "warning", "error":
@@ -300,11 +302,11 @@ struct Profile: Equatable {
             }
         }
 
-        static func normalizeUDPNotSupportedBehaviour(_ raw: String) -> String? {
+        public static func normalizeUDPNotSupportedBehaviour(_ raw: String) -> String? {
             UDPNotSupportedBehaviour.parse(raw)?.rawValue
         }
 
-        static func isSimpleHostname(_ raw: String) -> Bool {
+        public static func isSimpleHostname(_ raw: String) -> Bool {
             var s = raw.trimmingCharacters(in: .whitespaces)
             if s.hasSuffix(".") {
                 s.removeLast()
@@ -320,50 +322,54 @@ struct Profile: Equatable {
     }
 
     /// Surge `[Host]` 单条映射。
-    struct HostEntry: Equatable, Sendable {
-        var host: String
-        var value: String
+    public struct HostEntry: Equatable, Sendable {
+        public var host: String
+        public var value: String
+        public init(host: String, value: String) {
+            self.host = host
+            self.value = value
+        }
     }
 
     /// Surge `[MITM]` 段落配置。
-    struct MITMProfileSettings: Equatable {
-        var enabled: Bool? = nil
-        var h2: Bool? = nil
-        var skipServerCertVerify: Bool? = nil
-        var autoQUICBlock: Bool? = nil
-        var hostnames: [String]? = nil
+    public struct MITMProfileSettings: Equatable, Sendable {
+        public var enabled: Bool? = nil
+        public var h2: Bool? = nil
+        public var skipServerCertVerify: Bool? = nil
+        public var autoQUICBlock: Bool? = nil
+        public var hostnames: [String]? = nil
         /// 明确排除解密的主机（`hostname-disabled`）。
-        var disabledHostnames: [String] = []
+        public var disabledHostnames: [String] = []
         /// `tcp-connection`：是否对没有解密的主机也透传 TCP。
-        var tcpConnection: Bool? = nil
+        public var tcpConnection: Bool? = nil
         /// 证书口令与证书本身（`ca-passphrase` / `ca-p12`）。
         ///
         /// 这两项决定「自带证书能不能用」：丢了就只能退回默认根证书，
         /// 已安装的用户侧配置全部失效，因此必须原样往返。
-        var caPassphrase: String = ""
-        var caP12: String = ""
-        var hasMITMSection: Bool = false
+        public var caPassphrase: String = ""
+        public var caP12: String = ""
+        public var hasMITMSection: Bool = false
     }
 
     /// Surge `[Header Rewrite]` 单条规则。
     ///
     /// 形如 `http-request <regex> header-replace <Header> "<value>"`。与
     /// `[URL Rewrite]` 同属改写段，但作用在请求头上，不能混进 urlRewrites。
-    struct HeaderRewriteRule: Equatable {
+    public struct HeaderRewriteRule: Equatable, Sendable {
         /// `http-request` / `http-response`
-        var direction: String
-        var pattern: String
+        public var direction: String
+        public var pattern: String
         /// `header-replace` / `header-add` / `header-del`
-        var action: String
-        var headerName: String
-        var value: String
+        public var action: String
+        public var headerName: String
+        public var value: String
     }
 
     /// Surge `[URL Rewrite]` 单条规则（`<pattern> <replacement> <mode>`）。
-    struct URLRewriteRule: Equatable {
-        var pattern: String
-        var replacement: String
-        var mode: String
+    public struct URLRewriteRule: Equatable, Sendable {
+        public var pattern: String
+        public var replacement: String
+        public var mode: String
     }
 
     /// 订阅配置标记（`#!SUBSCRIBED-CONFIG`）。
@@ -378,76 +384,76 @@ struct Profile: Equatable {
     /// 用我们自己的名字而不直接沿用 `MANAGED-CONFIG`：那是 Surge 的标记，
     /// 混用会让「这份文件归谁管」含糊。导入时仍认那个写法（见
     /// `ProfileCodec.subscriptionMarkers`），写出去只用 `SUBSCRIBED-CONFIG`。
-    struct ManagedConfig: Equatable {
-        var url: String
+    public struct ManagedConfig: Equatable, Sendable {
+        public var url: String
         /// 拉取间隔（秒），缺省 86400
-        var interval: Int = 86400
+        public var interval: Int = 86400
         /// 到期后必须更新成功，否则不接受旧配置
-        var strict: Bool = false
+        public var strict: Bool = false
     }
 
-    var managed: ManagedConfig? = nil
+    public var managed: ManagedConfig? = nil
 
-    var general = GeneralSettings()
-    var hosts: [HostEntry] = []
-    var mitm = MITMProfileSettings()
-    var urlRewrites: [URLRewriteRule] = []
-    var headerRewrites: [HeaderRewriteRule] = []
-    var proxies: [Proxy] = []
-    var proxyGroups: [ProxyGroup] = []
+    public var general = GeneralSettings()
+    public var hosts: [HostEntry] = []
+    public var mitm = MITMProfileSettings()
+    public var urlRewrites: [URLRewriteRule] = []
+    public var headerRewrites: [HeaderRewriteRule] = []
+    public var proxies: [Proxy] = []
+    public var proxyGroups: [ProxyGroup] = []
     /// Clash 的 rule-providers 声明：名称 → 来源。
     /// Surge 风格直接写在规则里的 `RULE-SET,URL,策略` 不需要这一项。
-    var ruleProviders: [String: RuleProvider] = [:]
+    public var ruleProviders: [String: RuleProvider] = [:]
     /// Clash 的 proxy-providers 声明：名称 → 订阅源。
     ///
     /// 用途是「把一组节点从远端订阅展开成 proxies」。组里写
     /// `use: [名称]` 就引用这里的来源，运行时拉取并展开。
-    var proxyProviders: [String: ProxyProvider] = [:]
+    public var proxyProviders: [String: ProxyProvider] = [:]
 
     /// 一个订阅源。除地址外还带自己的过滤与更新周期——机场订阅里
     /// 常混着「剩余流量」这类假节点，靠 filter 挡掉。
-    struct ProxyProvider: Equatable, Identifiable {
-        var name: String
-        var url: String
+    public struct ProxyProvider: Equatable, Identifiable, Sendable {
+        public var name: String
+        public var url: String
         /// 节点过滤正则（支持负向前瞻 `(?!...)` 表示排除）
-        var filter: String = ""
+        public var filter: String = ""
         /// 更新间隔（秒），与 Clash 的 interval 一致
-        var interval: Int = 3600
+        public var interval: Int = 3600
         /// 追加到该订阅节点列表末尾的**本机节点名**。
         ///
         /// mihomo 的 strategy group 支持 `proxies` 与 `use` 并存（成员相加），
         /// 但订阅本身没有这个能力。这里把它补上：订阅 = 远端节点 + 本地追加，
         /// 合起来才是最终生效的列表。
-        var append: [String] = []
+        public var append: [String] = []
         /// 批量覆写：为订阅拉回来的节点名统一加前缀/后缀
-        var overridePrefix: String = ""
-        var overrideSuffix: String = ""
+        public var overridePrefix: String = ""
+        public var overrideSuffix: String = ""
         /// 批量覆写：统一开启/关闭 UDP、阻止 QUIC、或指定前置代理
-        var overrideUDP: Bool? = nil
-        var overrideBlockQUIC: Bool? = nil
-        var overrideDialerProxy: String = ""
-        var id: String { name }
+        public var overrideUDP: Bool? = nil
+        public var overrideBlockQUIC: Bool? = nil
+        public var overrideDialerProxy: String = ""
+        public var id: String { name }
     }
     /// 规则原文，形如 `DOMAIN-SUFFIX,google.com,SDP`。
     /// 保留字符串而不是解析后的结构，是因为要支持用户在文本框里直接编辑。
-    var rules: [String] = []
+    public var rules: [String] = []
 
     /// 子规则列表（mihomo 顶层 `sub-rules:`）：名字 → 规则原文列表。
     ///
     /// 与 mihomo 一致，这是一张**独立**的规则表：`rematch` 出站的
     /// `target-sub-rule` 命中后，重匹配改用这张表里的规则，而不是主 rules。
     /// 名字在配置里是精确字符串（不区分大小写的按键归一化会改变引用语义）。
-    var subRules: [String: [String]] = [:]
+    public var subRules: [String: [String]] = [:]
 
     /// YAML 解析时发现的结构性问题（如重复的 `sub-rules` 名字）。
     ///
     /// 解析器对订阅这种不可信输入不抛错（整份丢弃比跳过一行更糟），
     /// 但问题必须有去处：扩展侧启动时据此明确失败，App 侧保存校验也会读。
-    var parseIssues: [String] = []
+    public var parseIssues: [String] = []
 
     /// 规则与全局模式可选的出口：DIRECT / REJECT 系列固定在最前，之后是
     /// 策略组、代理节点。
-    var outboundChoices: [String] {
+    public var outboundChoices: [String] {
         var list = ["DIRECT"] + RejectPolicy.allNames
         list.append(contentsOf: proxyGroups.map(\.name))
         list.append(contentsOf: proxies.map(\.name))
@@ -456,7 +462,7 @@ struct Profile: Equatable {
 
     /// 把出口名解析成配置里实际存在的名字（大小写不敏感）。
     /// nil 表示配置里没有这个出口。
-    func resolvedOutbound(named raw: String) -> String? {
+    public func resolvedOutbound(named raw: String) -> String? {
         let name = raw.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty else { return nil }
         if let group = proxyGroups.first(where: {
@@ -471,7 +477,7 @@ struct Profile: Equatable {
 
     /// 全局模式「自动」时用的出口：优先 GLOBAL / PROXY 组，否则第一个
     /// 策略组，再否则第一个节点。
-    var defaultGlobalProxyTarget: String? {
+    public var defaultGlobalProxyTarget: String? {
         proxyGroups.first {
             let n = $0.name.lowercased()
             return n == "global" || n == "proxy"
@@ -481,7 +487,7 @@ struct Profile: Equatable {
     /// 是否是一份空配置（什么都没写）。
     ///
     /// 用来判断 Addon 文件是否为空，空文件不该参与合并。
-    var isEmpty: Bool {
+    public var isEmpty: Bool {
         proxies.isEmpty && proxyGroups.isEmpty && rules.isEmpty
             && proxyProviders.isEmpty && ruleProviders.isEmpty
             && subRules.isEmpty && hosts.isEmpty
@@ -510,7 +516,7 @@ struct Profile: Equatable {
     ///
     /// 返回的 `addonProxyNames` / `addonGroupNames` 供界面打「扩展」标签；
     /// 规则按「Addon 里有这一行」判断。
-    func merging(addon: Profile) -> (profile: Profile,
+    public func merging(addon: Profile) -> (profile: Profile,
                                      addonProxyNames: Set<String>,
                                      addonGroupNames: Set<String>,
                                      addonRules: Set<String>) {
@@ -560,7 +566,7 @@ struct Profile: Equatable {
     ///
     /// - Parameter loader: (provider 名称, URL) → 节点列表。抽成闭包是为了
     ///   让调用方决定来源（生产用 ProxyProviderLoader，测试可注入固定值）。
-    func expanded(loader: (String, String) -> [Proxy]) -> Profile {
+    public func expanded(loader: (String, String) -> [Proxy]) -> Profile {
         guard !proxyProviders.isEmpty || proxyGroups.contains(where: { !$0.use.isEmpty })
         else { return self }
 
@@ -663,7 +669,7 @@ struct Profile: Equatable {
     ///
     /// masque 不在这里：它的 L3/L4 形态由节点的 `network` 决定（扩展侧
     /// `isStreamProxy` / `resolveNodes` 分流），界面不按 kind 单列卡片。
-    static func engineKind(forType type: String) -> String? {
+    public static func engineKind(forType type: String) -> String? {
         switch type.lowercased() {
         case "sdp": return "sdp"
         case "wireguard", "wg": return "wg"
@@ -674,14 +680,14 @@ struct Profile: Equatable {
     }
 
     /// 将「命中正则」与「排除正则」合并为单条 ICU 正则（使用负向前瞻）。
-    static func combineFilter(include: String, exclude: String) -> String {
+    public static func combineFilter(include: String, exclude: String) -> String {
         if exclude.isEmpty { return include }
         if include.isEmpty { return "^(?!.*(?:\(exclude))).*" }
         return "^(?!.*(?:\(exclude)))(?=.*(?:\(include))).*"
     }
 
     /// 按正则过滤节点列表。组与订阅源共用同一套语义。
-    static func applyFilter(_ nodes: [Proxy], filter: String) -> [Proxy] {
+    public static func applyFilter(_ nodes: [Proxy], filter: String) -> [Proxy] {
         guard !filter.isEmpty, let re = try? NSRegularExpression(pattern: filter) else {
             return nodes
         }
@@ -690,14 +696,14 @@ struct Profile: Equatable {
         }
     }
 
-    struct Proxy: Equatable, Identifiable {
-        var name: String
+    public struct Proxy: Equatable, Identifiable, Sendable {
+        public var name: String
         /// clash 的类型名。隧道类（sdp/wireguard/tailscale）与流式代理类
         /// （http/socks5/trojan/vmess…）都走这个字段，具体由
         /// MergedProvider.engineKind 决定用哪种引擎。
-        var type: String
+        public var type: String
         /// 原始字段，各类型自己解释
-        var fields: [String: String] = [:]
+        public var fields: [String: String] = [:]
         /// 嵌套字段，如 reality-opts / ws-opts / grpc-opts。
         ///
         /// 订阅里这些是内联 map（`reality-opts: { public-key: x }`），
@@ -706,15 +712,15 @@ struct Profile: Equatable {
         ///
         /// 第三层 map（`ws-opts.headers`）用扁平 key 编码（`headers.Host`），
         /// 保持这里的类型不变；见 ProfileYAML.FlowMap。
-        var maps: [String: [String: String]] = [:]
+        public var maps: [String: [String: String]] = [:]
         /// 由若干 map 组成的列表，如 WireGuard 的多个 peer：
         ///
         ///     peers: [{ public-key: x, endpoint: a:1 }, { public-key: y, ... }]
         ///
         /// 用行内流式写法：块式（每项单独几行）在手写解析器里要再开一层
         /// 缩进状态，风险高；流式写法 mihomo 同样能解析。
-        var mapLists: [String: [[String: String]]] = [:]
-        var id: String { name }
+        public var mapLists: [String: [[String: String]]] = [:]
+        public var id: String { name }
 
         /// 该类型有哪些字段、分别叫什么、是不是敏感值。
         /// 界面据此渲染，新增类型只要在这里补一行。
@@ -723,7 +729,7 @@ struct Profile: Equatable {
         /// 不在这里另立一份键集合——两份清单迟早对不上。
 
         /// 没有显式 `section` 的字段归入这一段（表单里最后一张卡片）。
-        static let defaultSection = "选项"
+        public static let defaultSection = "选项"
 
         /// 开关行共用的灰色说明，省得每个协议各写一遍。
         private static let skipCertHelp = "只在服务端证书不受信任时打开。"
@@ -737,7 +743,7 @@ struct Profile: Equatable {
         ///
         /// 单独列而不是塞进 `Field`：schema 要给几十种类型各写一遍，
         /// 必填是少数几个关键字段，集中在这里一眼能看全。
-        static func requiredKeys(for type: String) -> Set<String> {
+        public static func requiredKeys(for type: String) -> Set<String> {
             switch type.lowercased() {
             case "wireguard", "wg":
                 return ["privateKey", "address", "peerPublicKey", "endpoint"]
@@ -761,7 +767,7 @@ struct Profile: Equatable {
             }
         }
 
-        static func schema(for type: String) -> [Field] {
+        public static func schema(for type: String) -> [Field] {
             switch type.lowercased() {
             case "wireguard", "wg":
                 return [
@@ -1285,7 +1291,7 @@ struct Profile: Equatable {
 
         /// 界面上可选的代理类型。与 MergedProvider.engineKind 支持的
         /// 类型列表保持一致——那边是权威，这里只是展示用的分组。
-        static let typeGroups: [(String, [(String, String)])] = [
+        public static let typeGroups: [(String, [(String, String)])] = [
             ("标准代理协议", [
                 ("http", "HTTP"),
                 ("https", "HTTPS"),
@@ -1323,24 +1329,24 @@ struct Profile: Equatable {
         ///
         /// 表单怎么做由这里的声明决定：`toggle` 是开关、`options` 是下拉、
         /// `section` 决定归到哪张卡片、`help` 是控件下方的灰色说明。
-        struct Field: Identifiable {
-            let key: String
-            let label: String
-            var hint: String = ""
-            var secret: Bool = false
+        public struct Field: Identifiable, Sendable {
+            public let key: String
+            public let label: String
+            public var hint: String = ""
+            public var secret: Bool = false
             /// true 时渲染成开关；开写 "true"，关写空（`defaultOn` 时写 "false"）。
-            var toggle: Bool = false
+            public var toggle: Bool = false
             /// 开关默认就是打开的。dialer 对这类字段「不写就是开」，
             /// 空串无法表达「关」，所以关闭时必须显式写 "false"。
-            var defaultOn: Bool = false
+            public var defaultOn: Bool = false
             /// 分组标题；nil 归入最后的「选项」段。
-            var section: String? = nil
+            public var section: String? = nil
             /// 控件下方的说明文字。
-            var help: String? = nil
+            public var help: String? = nil
             /// 非空时渲染成下拉菜单；空串表示默认 / 不设置。
-            var options: [String] = []
-            var id: String { key }
-            init(_ key: String, _ label: String,
+            public var options: [String] = []
+            public var id: String { key }
+            public init(_ key: String, _ label: String,
                  hint: String = "", secret: Bool = false,
                  toggle: Bool = false, defaultOn: Bool = false,
                  section: String? = nil, options: [String] = [],
@@ -1352,70 +1358,70 @@ struct Profile: Equatable {
         }
     }
 
-    struct ProxyGroup: Equatable, Identifiable {
-        var name: String
+    public struct ProxyGroup: Equatable, Identifiable, Sendable {
+        public var name: String
         /// select / url-test / fallback / smart
-        var type: String
+        public var type: String
         /// 直接写出的成员名
-        var proxies: [String] = []
+        public var proxies: [String] = []
         /// 引用 proxy-providers 的名称，运行时展开成具体节点
-        var use: [String] = []
+        public var use: [String] = []
         /// Surge `include-other-group`：引用**其他策略组**的名字。
         ///
         /// 与 `use` 是两回事：`use` 引用订阅源（一批节点），这里引用的是
         /// 另一个组（它的成员表）。之前解析时把它就地展开成成员并塞进
         /// `use`，原引用关系丢失，保存回去就变成了完全不同的配置。
-        var includeOtherGroups: [String] = []
+        public var includeOtherGroups: [String] = []
         /// 成员过滤正则（支持负向前瞻 `(?!...)` 表示排除）
-        var filter: String = ""
+        public var filter: String = ""
         /// mihomo 分组测速参数：url / interval / timeout。
-        var testURL: String = ""
-        var interval: Int = 300
-        var hasExplicitInterval: Bool = false
-        var timeout: Int = 5
-        var hasExplicitTimeout: Bool = false
-        var lazy: Bool = true
+        public var testURL: String = ""
+        public var interval: Int = 300
+        public var hasExplicitInterval: Bool = false
+        public var timeout: Int = 5
+        public var hasExplicitTimeout: Bool = false
+        public var lazy: Bool = true
         /// Surge 式组级 underlying-proxy：组内每个成员都通过这个前置代理。
-        var underlyingProxy: String = ""
+        public var underlyingProxy: String = ""
         /// mihomo 式组级 dialer-proxy：组内每个成员都通过这个前置代理。
         ///
         /// 注意：mihomo 上游**禁止**在组上写 dialer-proxy（只打 error 不生效，
         /// 见 `adapter/outboundgroup/parser.go`）；这里是本项目的兼容扩展，
         /// 语义与 underlying-proxy 的组级继承一致：成员自己配了就以成员为准。
-        var dialerProxy: String = ""
+        public var dialerProxy: String = ""
         /// Smart 组策略优先级（mihomo/vernesong 语法：`HK:0.8;JP:0.9;US:1.3`，<1 提高优先级，>1 降低优先级）。
-        var policyPriority: String = ""
+        public var policyPriority: String = ""
         /// Smart 组是否倾向按目标 ASN 匹配历史表现（mihomo `prefer-asn`）。
-        var preferASN: Bool = false
+        public var preferASN: Bool = false
         /// 自动切换防抖容差（毫秒；0 表示使用默认阈值）。
-        var tolerance: Int = 0
+        public var tolerance: Int = 0
         /// Surge `include-all-proxies`：把配置中定义的所有代理都加入此策略组。
-        var includeAllProxies: Bool = false
+        public var includeAllProxies: Bool = false
         /// Surge `hidden`：策略组仍然生效，但不在策略选择列表中显示。
-        var hidden: Bool = false
+        public var hidden: Bool = false
         /// Surge `no-alert`：自动切换节点时不发送系统通知。
-        var noAlert: Bool = false
+        public var noAlert: Bool = false
         /// 策略页面分组名称（同分组的代理组在策略页归为一组展示）。
-        var category: String = ""
+        public var category: String = ""
         /// 负载均衡策略（round-robin / consistent-hashing / sticky-sessions）。
-        var strategy: String = ""
+        public var strategy: String = ""
         /// 健康检查期望 HTTP 状态码（如 `204`、`200/302`、`200-299`）。
-        var expectedStatus: String = ""
+        public var expectedStatus: String = ""
         /// 连续失败达到此次数才判定节点不可用（0 表示默认 1 次）。
-        var maxFailedTimes: Int = 0
+        public var maxFailedTimes: Int = 0
         /// 代理组图标（SF Symbol 名称，空串使用默认图标）。
-        var icon: String = ""
-        var id: String { name }
+        public var icon: String = ""
+        public var id: String { name }
 
         /// smart 是动态评分组：域名/ASN/全局三级 EWMA + 真实流量反馈 + 指数退避 + 防抖，
         /// 见 `SmartGroupRanking`。
-        var isAutoSelect: Bool {
+        public var isAutoSelect: Bool {
             let t = type.lowercased()
             return t == "url-test" || t == "fallback" || t == "smart" || t == "load-balance"
         }
 
         /// 界面上显示的组类型标签。
-        var typeLabel: String {
+        public var typeLabel: String {
             type.lowercased() == "smart" ? "SMART(智能选优)" : type.uppercased()
         }
     }
@@ -1425,8 +1431,8 @@ struct Profile: Equatable {
 
 /// 一条解析后的规则。策略是**名字**，可能是代理名、策略组名、
 /// 或 DIRECT / REJECT——具体指向谁由运行时按名字解析。
-struct ProfileRule: Equatable {
-    enum Kind: String {
+public struct ProfileRule: Equatable, Sendable {
+    public enum Kind: String, Sendable {
         case domain = "DOMAIN"
         case domainSuffix = "DOMAIN-SUFFIX"
         case domainKeyword = "DOMAIN-KEYWORD"
@@ -1476,38 +1482,38 @@ struct ProfileRule: Equatable {
         case match = "MATCH"
     }
 
-    let kind: Kind
+    public let kind: Kind
     /// 域名 / CIDR / 端口；MATCH 为空
-    let value: String
+    public let value: String
     /// 策略名：代理名、策略组名、DIRECT 或 REJECT
-    let policy: String
+    public let policy: String
     /// clash 的 no-resolve 选项，当前不影响行为（我们本来就不预解析）
-    let noResolve: Bool
+    public let noResolve: Bool
     /// 逻辑规则的子条件（只有 AND/OR/NOT 有）。子条件由同一套解析器递归
     /// 解析，因此可以嵌套；子条件不能再带策略。
-    var children: [ProfileRule] = []
+    public var children: [ProfileRule] = []
 
     /// 禁用规则的前缀标记。以 `#` 开头，天然被注释跳过且不会与普通注释冲突。
-    static let disabledPrefix = "#!disabled "
+    public static let disabledPrefix = "#!disabled "
 
-    static func isDisabledLine(_ line: String) -> Bool {
+    public static func isDisabledLine(_ line: String) -> Bool {
         line.trimmingCharacters(in: .whitespaces).hasPrefix(disabledPrefix)
     }
 
-    static func activeRuleLine(_ line: String) -> String {
+    public static func activeRuleLine(_ line: String) -> String {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard trimmed.hasPrefix(disabledPrefix) else { return trimmed }
         return String(trimmed.dropFirst(disabledPrefix.count)).trimmingCharacters(in: .whitespaces)
     }
 
-    static func setDisabled(_ disabled: Bool, on line: String) -> String {
+    public static func setDisabled(_ disabled: Bool, on line: String) -> String {
         let active = activeRuleLine(line)
         guard !active.isEmpty else { return line }
         return disabled ? "\(disabledPrefix)\(active)" : active
     }
 
     /// 解析一行规则。格式非法返回 nil。
-    static func parse(_ line: String) -> ProfileRule? {
+    public static func parse(_ line: String) -> ProfileRule? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { return nil }
         // 逻辑规则的子条件里带逗号，不能按裸逗号切：括号内的逗号属于 payload。
@@ -1617,7 +1623,7 @@ struct ProfileRule: Equatable {
 
     /// REMATCH-NAME 的 VALUE 拆成名字列表：`alpha/beta` → ["alpha", "beta"]。
     /// 任一段为空（`alpha//beta`、空串）返回空数组，调用方据此判为非法。
-    static func rematchNames(_ raw: String) -> [String] {
+    public static func rematchNames(_ raw: String) -> [String] {
         let names = raw.split(separator: "/", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespaces) }
         guard !names.isEmpty, names.allSatisfy({ !$0.isEmpty }) else { return [] }
@@ -1633,7 +1639,7 @@ extension Profile {
     ///
     /// 订阅自己的 `exclude-filter` 能挡掉大部分，但很多机场不写；这里给一层
     /// 兜底：按名字特征识别，只在自动选择（url-test/fallback/smart）时跳过。
-    static func isInfoNode(_ name: String) -> Bool {
+    public static func isInfoNode(_ name: String) -> Bool {
         let n = name.lowercased()
         let keys = ["剩余流量", "套餐到期", "到期时间", "过期时间", "官网", "重置",
                     "流量重置", "expire", "traffic", "reset"]
@@ -1644,13 +1650,13 @@ extension Profile {
 
 extension Profile {
     /// 重复代理名。规则/组引用会变得不可预测，保存前必须拒绝。
-    var duplicateProxyNames: [String] {
+    public var duplicateProxyNames: [String] {
         var seen = Set<String>(), out = Set<String>()
         for p in proxies where !seen.insert(p.name).inserted { out.insert(p.name) }
         return out.sorted()
     }
 
-    var duplicateGroupNames: [String] {
+    public var duplicateGroupNames: [String] {
         var seen = Set<String>(), out = Set<String>()
         for g in proxyGroups where !seen.insert(g.name).inserted { out.insert(g.name) }
         return out.sorted()
