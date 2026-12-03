@@ -22,9 +22,10 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
-	<!-- 主窗口形态：需要 Dock 图标与菜单栏，不再是纯菜单栏应用 -->
+	<!-- 双进程：bundle 本身是菜单栏常驻（agent 不占 Dock），主窗口进程
+	     在窗口 onAppear 时用 setActivationPolicy(.regular) 提升为前台。 -->
 	<key>LSUIElement</key>
-	<false/>
+	<true/>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
