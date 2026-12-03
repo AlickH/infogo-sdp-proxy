@@ -3,8 +3,8 @@ import Network
 
 /// NE 侧实时流量统计（运行期内存聚合，零磁盘 IO）：
 /// - 记录隧道启动时间、全局实时/峰值速率；
-/// - 按物理网络接口（Wi-Fi / Ethernet、蜂窝网络等）统计总量、实时速率与峰值速率；
-/// - 按最终出站策略统计总量、实时速率、峰值速率与 24 小时分时流量柱状图。
+/// - 按物理网络接口（Wi-Fi / Ethernet、蜂窝网络等）统计总量、实时速率、峰值速率与 24 小时分时柱状图；
+/// - 按最终出站策略统计总量、实时速率、峰值速率与 24 小时分时柱状图。
 final class TrafficStatsStore: @unchecked Sendable {
     static let shared = TrafficStatsStore()
 
@@ -19,7 +19,7 @@ final class TrafficStatsStore: @unchecked Sendable {
         var peakOut: Double = 0
     }
 
-    private struct PolicyCounter {
+    private struct HourlyCounter {
         var stats = Counter()
         /// 当天 24 小时（0...23）每小时总流量字节数（上行 + 下行）。
         var hourly: [UInt64] = Array(repeating: 0, count: 24)
@@ -38,14 +38,15 @@ final class TrafficStatsStore: @unchecked Sendable {
     private var globalPeakOut: Double = 0
     private var lastTickAt: Date?
 
-    private var interfaces: [String: Counter] = [:]
+    private var interfaces: [String: HourlyCounter] = [:]
     private var activeInterfaceKey: String = "Wi-Fi / Ethernet"
-    private var policies: [String: PolicyCounter] = [:]
+    private var policies: [String: HourlyCounter] = [:]
 
     private init() {}
 
     /// 隧道启动时重置全部统计。
     func reset(startedAt: Date = Date()) {
+        let (today, _) = Self.dayAndHour(for: startedAt)
         lock.lock(); defer { lock.unlock() }
         self.startedAt = startedAt
         globalTotalIn = 0
@@ -60,7 +61,11 @@ final class TrafficStatsStore: @unchecked Sendable {
         interfaces.removeAll(keepingCapacity: true)
         policies.removeAll(keepingCapacity: true)
         activeInterfaceKey = Self.currentInterfaceLabel()
-        interfaces[activeInterfaceKey] = Counter()
+        interfaces[activeInterfaceKey] = HourlyCounter(
+            stats: Counter(),
+            hourly: Array(repeating: 0, count: 24),
+            dayOrdinal: today
+        )
     }
 
     /// 由 `RequestLog` 在单条连接流量增长时增量上报（O(1)）。
@@ -71,7 +76,7 @@ final class TrafficStatsStore: @unchecked Sendable {
         let (day, hour) = Self.dayAndHour(for: now)
 
         lock.lock(); defer { lock.unlock() }
-        var entry = policies[name] ?? PolicyCounter(stats: Counter(), hourly: Array(repeating: 0, count: 24), dayOrdinal: day)
+        var entry = policies[name] ?? HourlyCounter(stats: Counter(), hourly: Array(repeating: 0, count: 24), dayOrdinal: day)
         if entry.dayOrdinal != day {
             entry.hourly = Array(repeating: 0, count: 24)
             entry.dayOrdinal = day
@@ -85,6 +90,7 @@ final class TrafficStatsStore: @unchecked Sendable {
     /// 每秒由 `MergedProvider.diagTimer` 调用一次：更新全局、各网络接口及各策略的瞬时速率与峰值。
     func tick(globalUp: UInt64, globalDown: UInt64, now: Date = Date()) {
         let ifaceKey = Self.currentInterfaceLabel()
+        let (day, hour) = Self.dayAndHour(for: now)
         lock.lock(); defer { lock.unlock() }
 
         let dt: Double
@@ -110,22 +116,27 @@ final class TrafficStatsStore: @unchecked Sendable {
         if globalRateOut > globalPeakOut { globalPeakOut = globalRateOut }
 
         if interfaces[ifaceKey] == nil {
-            interfaces[ifaceKey] = Counter()
+            interfaces[ifaceKey] = HourlyCounter(stats: Counter(), hourly: Array(repeating: 0, count: 24), dayOrdinal: day)
         }
         for key in Array(interfaces.keys) {
-            guard var c = interfaces[key] else { continue }
-            if key == ifaceKey {
-                c.totalIn &+= dIn
-                c.totalOut &+= dOut
-                c.rateIn = Double(dIn) / dt
-                c.rateOut = Double(dOut) / dt
-                if c.rateIn > c.peakIn { c.peakIn = c.rateIn }
-                if c.rateOut > c.peakOut { c.peakOut = c.rateOut }
-            } else {
-                c.rateIn = 0
-                c.rateOut = 0
+            guard var entry = interfaces[key] else { continue }
+            if entry.dayOrdinal != day {
+                entry.hourly = Array(repeating: 0, count: 24)
+                entry.dayOrdinal = day
             }
-            interfaces[key] = c
+            if key == ifaceKey {
+                entry.stats.totalIn &+= dIn
+                entry.stats.totalOut &+= dOut
+                entry.hourly[hour] &+= (dIn &+ dOut)
+                entry.stats.rateIn = Double(dIn) / dt
+                entry.stats.rateOut = Double(dOut) / dt
+                if entry.stats.rateIn > entry.stats.peakIn { entry.stats.peakIn = entry.stats.rateIn }
+                if entry.stats.rateOut > entry.stats.peakOut { entry.stats.peakOut = entry.stats.rateOut }
+            } else {
+                entry.stats.rateIn = 0
+                entry.stats.rateOut = 0
+            }
+            interfaces[key] = entry
         }
 
         // 2. 各策略瞬时速率与峰值
@@ -156,16 +167,18 @@ final class TrafficStatsStore: @unchecked Sendable {
             return a < b
         }
         let ifaceList: [[String: Any]] = sortedIfaces.compactMap { key in
-            guard let c = interfaces[key] else { return nil }
+            guard let entry = interfaces[key] else { return nil }
+            let hourly = (entry.dayOrdinal == today) ? entry.hourly : Array(repeating: UInt64(0), count: 24)
             return [
                 "name": key,
                 "active": key == activeInterfaceKey,
-                "totalIn": c.totalIn,
-                "totalOut": c.totalOut,
-                "rateIn": c.rateIn,
-                "rateOut": c.rateOut,
-                "peakIn": c.peakIn,
-                "peakOut": c.peakOut,
+                "totalIn": entry.stats.totalIn,
+                "totalOut": entry.stats.totalOut,
+                "rateIn": entry.stats.rateIn,
+                "rateOut": entry.stats.rateOut,
+                "peakIn": entry.stats.peakIn,
+                "peakOut": entry.stats.peakOut,
+                "hourly": hourly,
             ]
         }
 

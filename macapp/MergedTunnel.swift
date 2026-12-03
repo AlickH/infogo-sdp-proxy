@@ -1187,6 +1187,7 @@ final class MergedTunnel: @unchecked Sendable {
         let rateOut: Double
         let peakIn: Double
         let peakOut: Double
+        let hourly: [UInt64]
 
         var totalBytes: UInt64 { totalIn &+ totalOut }
         var isIdle: Bool { rateIn < 1 && rateOut < 1 }
@@ -1277,7 +1278,12 @@ final class MergedTunnel: @unchecked Sendable {
                     let currentHour = (obj["currentHour"] as? NSNumber)?.intValue ?? Calendar.current.component(.hour, from: now)
                     let rawIfaces = obj["interfaces"] as? [[String: Any]] ?? []
                     let interfaces: [InterfaceTrafficStat] = rawIfaces.map { item in
-                        InterfaceTrafficStat(
+                        let hourlyNums = item["hourly"] as? [NSNumber] ?? []
+                        var hourly = hourlyNums.prefix(24).map(\.uint64Value)
+                        if hourly.count < 24 {
+                            hourly.append(contentsOf: repeatElement(UInt64(0), count: 24 - hourly.count))
+                        }
+                        return InterfaceTrafficStat(
                             name: item["name"] as? String ?? "Wi-Fi / Ethernet",
                             active: (item["active"] as? NSNumber)?.boolValue ?? false,
                             totalIn: (item["totalIn"] as? NSNumber)?.uint64Value ?? 0,
@@ -1285,7 +1291,8 @@ final class MergedTunnel: @unchecked Sendable {
                             rateIn: (item["rateIn"] as? NSNumber)?.doubleValue ?? 0,
                             rateOut: (item["rateOut"] as? NSNumber)?.doubleValue ?? 0,
                             peakIn: (item["peakIn"] as? NSNumber)?.doubleValue ?? 0,
-                            peakOut: (item["peakOut"] as? NSNumber)?.doubleValue ?? 0
+                            peakOut: (item["peakOut"] as? NSNumber)?.doubleValue ?? 0,
+                            hourly: hourly
                         )
                     }
                     let rawPolicies = obj["policies"] as? [[String: Any]] ?? []
