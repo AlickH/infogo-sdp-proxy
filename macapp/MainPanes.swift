@@ -2435,9 +2435,12 @@ private struct AvailabilityContent: View {
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
                         }
-                        .frame(width: 96, alignment: .leading)
+                        // 名字列平时固定 96pt 保证逐行对齐；窗口压到最窄时整行最小
+                        // 宽度会超过瀑布流列宽，这里允许它收缩，余下列宽不变。
+                        .frame(minWidth: 0, idealWidth: 96, maxWidth: 96, alignment: .leading)
 
-                        Spacer(minLength: 8)
+                        // 列间距先让位：极窄时收到 0，把宽度留给名字列。
+                        Spacer(minLength: 0)
 
                         HStack(spacing: 6) {
                             Image(systemName: overviewAvailabilitySymbol(item.status))
@@ -2458,7 +2461,7 @@ private struct AvailabilityContent: View {
                         }
                         .frame(width: 78, alignment: .leading)
 
-                        Spacer(minLength: 8)
+                        Spacer(minLength: 0)
 
                         Text(overviewRegionFlag(item.regionCode))
                             .font(.callout)
