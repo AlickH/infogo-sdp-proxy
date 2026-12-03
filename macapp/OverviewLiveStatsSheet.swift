@@ -2,8 +2,8 @@ import SwiftUI
 import FlameShared
 
 // MARK: - 网络活动「实时统计」Sheet
-// - 顶部：4 张代理风格 MetricTileCard（运行时长 / 开始时间 / 流量 / 速度）
-// - 网络接口 & 策略：统一采用「网络活动」卡片三段式布局（上标题 | 中图表 | 下速度与总量统计）
+// - 顶部：4 张代理风格小卡片（空心图标 + 首页同款 OverviewNumericText 数字/单位样式与滚动动画）
+// - 网络接口 & 策略：统一采用「网络活动」三段式布局（上标题 | 中 24h 图表 | 下速度与总量统计）
 
 struct OverviewLiveStatsSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -61,14 +61,22 @@ struct OverviewLiveStatsSheet: View {
                 }
                 .padding(18)
             }
-            .navigationTitle("实时统计")
             .toolbar {
+                ToolbarItem(placement: .principal) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "waveform.path.ecg")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Text("实时统计")
+                            .font(.headline)
+                    }
+                }
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
             }
         }
-        .frame(width: 580, height: 660)
+        .frame(width: 600, height: 660)
         .onExitCommand { dismiss() }
         .task {
             await pollLoop()
@@ -86,76 +94,185 @@ struct OverviewLiveStatsSheet: View {
         }
     }
 
-    // MARK: - 1. 顶部 4 张代理风格小卡片（2×2 网格，复用 MetricTileCard）
+    // MARK: - 1. 顶部 4 张代理风格小卡片（2×2 网格，空心图标 + 首页同款数字/单位滚动动画）
 
     private func summaryCards(_ stats: MergedTunnel.LiveTrafficStats) -> some View {
         let elapsed = max(0, stats.now.timeIntervalSince(stats.startedAt))
         let startMeta = LiveStatsFormat.startTimeParts(stats.startedAt, now: stats.now)
+        let totalFmt = OverviewFormat.splitBytes(stats.totalBytes)
+        let downTotalFmt = OverviewFormat.splitBytes(stats.totalIn)
+        let upTotalFmt = OverviewFormat.splitBytes(stats.totalOut)
+        let downRateFmt = OverviewFormat.splitRate(stats.rateIn)
+        let upRateFmt = OverviewFormat.splitRate(stats.rateOut)
+        let downPeakFmt = OverviewFormat.splitRate(stats.peakIn)
+        let upPeakFmt = OverviewFormat.splitRate(stats.peakOut)
+
         let columns = [
             GridItem(.flexible(), spacing: 12),
             GridItem(.flexible(), spacing: 12),
         ]
         return LazyVGrid(columns: columns, spacing: 12) {
-            MetricTileCard(
-                icon: "clock.fill",
+            // 1. 运行时长
+            LiveStatsSummaryTile(
+                icon: "clock",
                 gradient: MetricTileGradient.blue,
-                title: LiveStatsFormat.duration(elapsed),
-                topTrailing: {
-                    MetricTileUnitText(text: "运行时长")
-                },
-                bottomLeading: {
-                    MetricTileCaptionText(text: "隧道运行中")
-                },
-                bottomTrailing: { EmptyView() }
-            )
-            .frame(height: 108)
+                topTrailingText: "运行时长"
+            ) {
+                OverviewNumericText(
+                    text: LiveStatsFormat.duration(elapsed),
+                    font: .system(size: 17, weight: .bold),
+                    color: .white
+                )
+                .equatable()
+                .lineLimit(1)
+            } bottom: {
+                MetricTileCaptionText(text: "隧道运行中")
+            }
 
-            MetricTileCard(
+            // 2. 开始时间
+            LiveStatsSummaryTile(
                 icon: "calendar.badge.clock",
                 gradient: MetricTileGradient.teal,
-                title: startMeta.clock,
-                topTrailing: {
-                    MetricTileUnitText(text: "开始时间")
-                },
-                bottomLeading: {
-                    MetricTileCaptionText(text: startMeta.dayLabel)
-                },
-                bottomTrailing: { EmptyView() }
-            )
-            .frame(height: 108)
+                topTrailingText: "开始时间"
+            ) {
+                OverviewNumericText(
+                    text: startMeta.clock,
+                    font: .system(size: 18, weight: .bold),
+                    color: .white
+                )
+                .equatable()
+                .lineLimit(1)
+            } bottom: {
+                MetricTileCaptionText(text: startMeta.dayLabel)
+            }
 
-            MetricTileCard(
-                icon: "arrow.up.arrow.down.circle.fill",
+            // 3. 流量
+            LiveStatsSummaryTile(
+                icon: "arrow.up.arrow.down.circle",
                 gradient: MetricTileGradient.green,
-                title: LiveStatsFormat.bytes(stats.totalBytes),
-                topTrailing: {
-                    MetricTileUnitText(text: "流量")
-                },
-                bottomLeading: {
-                    MetricTileCaptionText(
-                        text: "↓ \(LiveStatsFormat.bytes(stats.totalIn))  ↑ \(LiveStatsFormat.bytes(stats.totalOut))"
+                topTrailingText: "流量"
+            ) {
+                animatedValueUnit(
+                    value: totalFmt.value,
+                    unit: totalFmt.unit,
+                    valueFont: .system(size: 18, weight: .bold),
+                    unitFont: .subheadline.weight(.light),
+                    valueColor: .white,
+                    unitColor: .white.opacity(0.80)
+                )
+            } bottom: {
+                HStack(spacing: 10) {
+                    inlineDirectionalMetric(
+                        arrow: "↓",
+                        value: downTotalFmt.value,
+                        unit: downTotalFmt.unit,
+                        valueFont: .caption.weight(.semibold),
+                        unitFont: .caption2.weight(.light),
+                        valueColor: .white.opacity(0.92),
+                        unitColor: .white.opacity(0.76)
                     )
-                    .monospacedDigit()
-                },
-                bottomTrailing: { EmptyView() }
-            )
-            .frame(height: 108)
+                    inlineDirectionalMetric(
+                        arrow: "↑",
+                        value: upTotalFmt.value,
+                        unit: upTotalFmt.unit,
+                        valueFont: .caption.weight(.semibold),
+                        unitFont: .caption2.weight(.light),
+                        valueColor: .white.opacity(0.92),
+                        unitColor: .white.opacity(0.76)
+                    )
+                }
+            }
 
-            MetricTileCard(
+            // 4. 速度（同一行下载 + 上传，底部峰值下载 + 上传）
+            LiveStatsSummaryTile(
                 icon: "speedometer",
                 gradient: MetricTileGradient.orange,
-                title: "↓ \(LiveStatsFormat.rate(stats.rateIn))",
-                topTrailing: {
-                    MetricTileUnitText(text: "速度")
-                },
-                bottomLeading: {
-                    MetricTileCaptionText(text: "↑ \(LiveStatsFormat.rate(stats.rateOut))")
-                        .monospacedDigit()
-                },
-                bottomTrailing: { EmptyView() }
-            )
-            .frame(height: 108)
+                topTrailingText: "速度"
+            ) {
+                HStack(spacing: 12) {
+                    inlineDirectionalMetric(
+                        arrow: "↓",
+                        value: downRateFmt.value,
+                        unit: downRateFmt.unit,
+                        valueFont: .system(size: 15, weight: .bold),
+                        unitFont: .caption.weight(.light),
+                        valueColor: .white,
+                        unitColor: .white.opacity(0.80)
+                    )
+                    inlineDirectionalMetric(
+                        arrow: "↑",
+                        value: upRateFmt.value,
+                        unit: upRateFmt.unit,
+                        valueFont: .system(size: 15, weight: .bold),
+                        unitFont: .caption.weight(.light),
+                        valueColor: .white,
+                        unitColor: .white.opacity(0.80)
+                    )
+                }
+            } bottom: {
+                HStack(spacing: 8) {
+                    Text("峰值")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.74))
+                    inlineDirectionalMetric(
+                        arrow: "↓",
+                        value: downPeakFmt.value,
+                        unit: downPeakFmt.unit,
+                        valueFont: .caption.weight(.semibold),
+                        unitFont: .caption2.weight(.light),
+                        valueColor: .white.opacity(0.92),
+                        unitColor: .white.opacity(0.76)
+                    )
+                    inlineDirectionalMetric(
+                        arrow: "↑",
+                        value: upPeakFmt.value,
+                        unit: upPeakFmt.unit,
+                        valueFont: .caption.weight(.semibold),
+                        unitFont: .caption2.weight(.light),
+                        valueColor: .white.opacity(0.92),
+                        unitColor: .white.opacity(0.76)
+                    )
+                }
+            }
         }
+    }
+
+    private func animatedValueUnit(
+        value: String,
+        unit: String,
+        valueFont: Font,
+        unitFont: Font,
+        valueColor: Color,
+        unitColor: Color
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 2) {
+            OverviewNumericText(text: value, font: valueFont, color: valueColor)
+                .equatable()
+            OverviewNumericText(text: unit, font: unitFont, color: unitColor)
+                .equatable()
+        }
+        .lineLimit(1)
+    }
+
+    private func inlineDirectionalMetric(
+        arrow: String,
+        value: String,
+        unit: String,
+        valueFont: Font,
+        unitFont: Font,
+        valueColor: Color,
+        unitColor: Color
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 2) {
+            Text(arrow)
+                .font(unitFont)
+                .foregroundStyle(unitColor)
+            OverviewNumericText(text: value, font: valueFont, color: valueColor)
+                .equatable()
+            OverviewNumericText(text: unit, font: unitFont, color: unitColor)
+                .equatable()
+        }
+        .lineLimit(1)
     }
 
     // MARK: - 2. 网络接口区块（三段式：上标题 | 中图表 | 下速度与统计）
@@ -262,13 +379,54 @@ struct OverviewLiveStatsSheet: View {
 
     private func policyIcon(for name: String) -> String {
         let upper = name.uppercased()
-        if upper == "DIRECT" { return "arrow.up.right.circle.fill" }
-        if upper.hasPrefix("REJECT") { return "hand.raised.fill" }
+        if upper == "DIRECT" { return "arrow.up.right.circle" }
+        if upper.hasPrefix("REJECT") { return "hand.raised" }
         return "network"
     }
 }
 
-// MARK: - 网络活动风格三段式统计卡（上标题 | 中24小时图表 | 下左速度 + 右占比环与统计）
+// MARK: - 顶部代理风格小卡片（与 MetricTileCard 参数一致，支持自定义动态数字内容）
+
+private struct LiveStatsSummaryTile<Primary: View, Bottom: View>: View {
+    let icon: String
+    let gradient: LinearGradient
+    let topTrailingText: String
+    @ViewBuilder let primary: () -> Primary
+    @ViewBuilder let bottom: () -> Bottom
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 22, height: 22)
+
+                Spacer(minLength: 0)
+
+                MetricTileUnitText(text: topTrailingText)
+            }
+            .frame(height: 22)
+
+            Spacer(minLength: 10)
+
+            primary()
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            bottom()
+                .frame(maxWidth: .infinity, minHeight: 16, alignment: .leading)
+                .padding(.top, 4)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, minHeight: 108, maxHeight: 108, alignment: .leading)
+        .background {
+            RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous)
+                .fill(gradient)
+        }
+    }
+}
+
+// MARK: - 网络活动风格三段式统计卡（上标题 | 中 24h 图表 | 下左速度 + 右占比环与统计）
 
 private struct LiveStatsActivityCard: View {
     let title: String
@@ -295,10 +453,13 @@ private struct LiveStatsActivityCard: View {
     }
 
     var body: some View {
+        let totalFmt = OverviewFormat.splitBytes(totalBytes)
         let upRateFmt = OverviewFormat.splitRate(rateOut)
         let downRateFmt = OverviewFormat.splitRate(rateIn)
         let upTotalFmt = OverviewFormat.splitBytes(totalOut)
         let downTotalFmt = OverviewFormat.splitBytes(totalIn)
+        let downPeakFmt = OverviewFormat.splitRate(peakIn)
+        let upPeakFmt = OverviewFormat.splitRate(peakOut)
 
         LiveStatsAdaptiveCard {
             VStack(spacing: 0) {
@@ -333,10 +494,21 @@ private struct LiveStatsActivityCard: View {
 
                     Spacer(minLength: 8)
 
-                    Text(LiveStatsFormat.bytes(totalBytes))
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.primary)
-                        .monospacedDigit()
+                    HStack(alignment: .firstTextBaseline, spacing: 2) {
+                        OverviewNumericText(
+                            text: totalFmt.value,
+                            font: .subheadline.weight(.bold),
+                            color: .primary
+                        )
+                        .equatable()
+                        OverviewNumericText(
+                            text: totalFmt.unit,
+                            font: .caption.weight(.light),
+                            color: .secondary
+                        )
+                        .equatable()
+                    }
+                    .lineLimit(1)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 11)
@@ -357,13 +529,13 @@ private struct LiveStatsActivityCard: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .center, spacing: 12) {
                         VStack(alignment: .leading, spacing: 6) {
-                            compactMetricRow(
+                            animatedMetricRow(
                                 systemImage: "arrow.up.circle",
                                 tint: Self.uploadTint,
                                 value: upRateFmt.value,
                                 unit: upRateFmt.unit
                             )
-                            compactMetricRow(
+                            animatedMetricRow(
                                 systemImage: "arrow.down.circle",
                                 tint: Self.downloadTint,
                                 value: downRateFmt.value,
@@ -384,13 +556,13 @@ private struct LiveStatsActivityCard: View {
                             .equatable()
 
                             VStack(alignment: .leading, spacing: 6) {
-                                compactMetricRow(
+                                animatedMetricRow(
                                     systemImage: "arrow.up.circle.fill",
                                     tint: Self.uploadTint,
                                     value: upTotalFmt.value,
                                     unit: upTotalFmt.unit
                                 )
-                                compactMetricRow(
+                                animatedMetricRow(
                                     systemImage: "arrow.down.circle.fill",
                                     tint: Self.downloadTint,
                                     value: downTotalFmt.value,
@@ -400,16 +572,47 @@ private struct LiveStatsActivityCard: View {
                         }
                     }
 
-                    HStack(spacing: 10) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("峰值")
+                            .font(.caption2)
                             .foregroundStyle(.tertiary)
-                        Text("↓ \(LiveStatsFormat.rate(peakIn))")
-                            .foregroundStyle(.secondary)
-                        Text("↑ \(LiveStatsFormat.rate(peakOut))")
-                            .foregroundStyle(.secondary)
+                        HStack(alignment: .firstTextBaseline, spacing: 2) {
+                            Text("↓")
+                                .font(.caption2.weight(.light))
+                                .foregroundStyle(.tertiary)
+                            OverviewNumericText(
+                                text: downPeakFmt.value,
+                                font: .caption2.weight(.semibold),
+                                color: .secondary
+                            )
+                            .equatable()
+                            OverviewNumericText(
+                                text: downPeakFmt.unit,
+                                font: .caption2.weight(.light),
+                                color: .secondary.opacity(0.80)
+                            )
+                            .equatable()
+                        }
+                        HStack(alignment: .firstTextBaseline, spacing: 2) {
+                            Text("↑")
+                                .font(.caption2.weight(.light))
+                                .foregroundStyle(.tertiary)
+                            OverviewNumericText(
+                                text: upPeakFmt.value,
+                                font: .caption2.weight(.semibold),
+                                color: .secondary
+                            )
+                            .equatable()
+                            OverviewNumericText(
+                                text: upPeakFmt.unit,
+                                font: .caption2.weight(.light),
+                                color: .secondary.opacity(0.80)
+                            )
+                            .equatable()
+                        }
                         Spacer(minLength: 0)
                     }
-                    .font(.caption2.monospacedDigit())
+                    .lineLimit(1)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 11)
@@ -417,22 +620,26 @@ private struct LiveStatsActivityCard: View {
         }
     }
 
-    private func compactMetricRow(systemImage: String, tint: Color, value: String, unit: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 5) {
+    private func animatedMetricRow(systemImage: String, tint: Color, value: String, unit: String) -> some View {
+        HStack(spacing: 5) {
             Image(systemName: systemImage)
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: 14, weight: .bold))
                 .foregroundStyle(tint)
-                .frame(width: 14)
             HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text(value)
-                    .font(.system(size: 13.5, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Text(unit)
-                    .font(.system(size: 10.5, weight: .regular))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                OverviewNumericText(
+                    text: value,
+                    font: .subheadline.weight(.semibold),
+                    color: .primary
+                )
+                .equatable()
+                OverviewNumericText(
+                    text: unit,
+                    font: .caption.weight(.light),
+                    color: .secondary
+                )
+                .equatable()
             }
+            .lineLimit(1)
         }
     }
 }
@@ -593,10 +800,6 @@ private enum LiveStatsFormat {
         return (clock, dayLabel)
     }
 
-    static func bytes(_ value: UInt64) -> String {
-        format(Double(value), units: ["B", "KB", "MB", "GB", "TB"])
-    }
-
     static func shortBytes(_ value: UInt64) -> String {
         let units = ["B", "KB", "MB", "GB", "TB"]
         var v = Double(value)
@@ -609,25 +812,5 @@ private enum LiveStatsFormat {
             return String(format: "%.0f %@", v, units[idx])
         }
         return String(format: "%.1f %@", v, units[idx])
-    }
-
-    static func rate(_ bytesPerSec: Double) -> String {
-        format(max(0, bytesPerSec), units: ["B/s", "KB/s", "MB/s", "GB/s"])
-    }
-
-    private static func format(_ raw: Double, units: [String]) -> String {
-        var v = raw
-        var idx = 0
-        while v >= 1024 && idx < units.count - 1 {
-            v /= 1024
-            idx += 1
-        }
-        if idx == 0 {
-            return String(format: "%.0f %@", v, units[0])
-        }
-        if v >= 100 {
-            return String(format: "%.1f %@", v, units[idx])
-        }
-        return String(format: "%.2f %@", v, units[idx])
     }
 }
