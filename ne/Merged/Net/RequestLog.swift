@@ -117,13 +117,14 @@ final class RequestLog: @unchecked Sendable {
         if ringCount < capacity { ringCount += 1 }
     }
 
-    /// 被规则拒绝（REJECT）的连接。
+    /// 被规则拒绝（REJECT / REJECT-TINYGIF / REJECT-DROP / REJECT-NO-DROP）的连接。
     func noteRejected(host: String, port: UInt16, rule: String?,
-                      group: String? = nil, proto: String? = nil,
+                      group: String? = nil, policy: String = "REJECT",
+                      proto: String? = nil,
                       localAddress: String? = nil, remoteAddress: String? = nil,
                       country: String? = nil) {
         noteTerminal(host: host, port: port, rule: rule, group: group,
-                     policy: "REJECT", kind: "reject", proto: proto,
+                     policy: policy, kind: "reject", proto: proto,
                      localAddress: localAddress, remoteAddress: remoteAddress,
                      country: country)
     }

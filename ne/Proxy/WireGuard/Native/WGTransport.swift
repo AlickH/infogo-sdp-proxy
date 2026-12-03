@@ -43,14 +43,21 @@ protocol WGTransport: AnyObject, Sendable {
     func stop()
 }
 
-/// 标准 WireGuard BSD UDP 传输层（支持 IPv4/IPv6 双栈、域名解析、零拷贝收发循环）。
+/// 标准 WireGuard BSD UDP 传输层（支持 IPv4/IPv6 双栈、非阻塞事件驱动收发、异步域名解析与 sockaddr 缓存）。
 final class WGUDPTransport: WGTransport, @unchecked Sendable {
     private let listenPort: UInt16
     private let lock = NSLock()
+    private let ioQueue = DispatchQueue(label: "com.alick.flame.wg.udp", qos: .userInitiated)
+    private let dnsQueue = DispatchQueue(label: "com.alick.flame.wg.dns", qos: .utility)
     private var fd4: Int32 = -1
     private var fd6: Int32 = -1
+    private var source4: DispatchSourceRead?
+    private var source6: DispatchSourceRead?
+    private var _boundPort4: UInt16 = 0
+    private var _boundPort6: UInt16 = 0
     private var running = false
-    private var resolvedCache: [String: ResolvedAddr] = [:]
+    private var resolvedCache: [WGEndpoint: ResolvedAddr] = [:]
+    private var resolvingKeys: Set<WGEndpoint> = []
 
     private struct ResolvedAddr {
         let storage: sockaddr_storage
@@ -67,6 +74,16 @@ final class WGUDPTransport: WGTransport, @unchecked Sendable {
         stop()
     }
 
+    var boundPort4: UInt16 {
+        lock.lock(); defer { lock.unlock() }
+        return _boundPort4
+    }
+
+    var boundPort6: UInt16 {
+        lock.lock(); defer { lock.unlock() }
+        return _boundPort6
+    }
+
     func start(onReceive: @escaping @Sendable (Data, WGEndpoint) -> Void) throws {
         lock.lock()
         if running {
@@ -77,19 +94,34 @@ final class WGUDPTransport: WGTransport, @unchecked Sendable {
         let s6 = try? Self.openUDPSocket(family: AF_INET6, port: listenPort)
         self.fd4 = s4
         self.fd6 = s6 ?? -1
+        self._boundPort4 = Self.queryBoundPort(fd: s4, family: AF_INET)
+        self._boundPort6 = s6.map { Self.queryBoundPort(fd: $0, family: AF_INET6) } ?? 0
         self.running = true
+
+        let src4 = makeReadSource(fd: s4, onReceive: onReceive)
+        self.source4 = src4
+        let src6 = s6.flatMap { $0 >= 0 ? makeReadSource(fd: $0, onReceive: onReceive) : nil }
+        self.source6 = src6
         lock.unlock()
 
-        startReadLoop(fd: s4, isV6: false, onReceive: onReceive)
-        if let s6, s6 >= 0 {
-            startReadLoop(fd: s6, isV6: true, onReceive: onReceive)
-        }
+        src4.resume()
+        src6?.resume()
     }
 
     func send(_ datagram: Data, to endpoint: WGEndpoint) {
         guard case let .udp(host, port) = endpoint else { return }
-        guard let target = resolve(host: host, port: port) else { return }
+        if let target = resolveCachedOrLiteral(endpoint: endpoint, host: host, port: port) {
+            sendRaw(datagram, to: target)
+            return
+        }
+        // 首次遇到域名：异步解析完成后再发送，绝不阻塞发包线程
+        resolveAsync(endpoint: endpoint, host: host, port: port) { [weak self] resolved in
+            guard let self, let resolved else { return }
+            self.sendRaw(datagram, to: resolved)
+        }
+    }
 
+    private func sendRaw(_ datagram: Data, to target: ResolvedAddr) {
         lock.lock()
         let fd = target.isV6 ? fd6 : fd4
         let isRunning = running
@@ -112,28 +144,44 @@ final class WGUDPTransport: WGTransport, @unchecked Sendable {
         lock.lock()
         guard running else { lock.unlock(); return }
         running = false
+        let src4 = source4; source4 = nil
+        let src6 = source6; source6 = nil
         let s4 = fd4; fd4 = -1
         let s6 = fd6; fd6 = -1
+        _boundPort4 = 0
+        _boundPort6 = 0
         resolvedCache.removeAll()
+        resolvingKeys.removeAll()
         lock.unlock()
 
-        if s4 >= 0 {
-            Darwin.shutdown(s4, SHUT_RDWR)
+        if let src4 {
+            src4.cancel()
+        } else if s4 >= 0 {
             Darwin.close(s4)
         }
-        if s6 >= 0 {
-            Darwin.shutdown(s6, SHUT_RDWR)
+        if let src6 {
+            src6.cancel()
+        } else if s6 >= 0 {
             Darwin.close(s6)
         }
     }
 
-    private func startReadLoop(fd: Int32, isV6: Bool,
-                               onReceive: @escaping @Sendable (Data, WGEndpoint) -> Void) {
-        let label = isV6 ? "com.alick.flame.wg.udp6" : "com.alick.flame.wg.udp4"
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var buf = [UInt8](repeating: 0, count: 65536)
-            var addr = sockaddr_storage()
-            while let self = self {
+    func clearResolvedCache() {
+        lock.lock()
+        resolvedCache.removeAll()
+        resolvingKeys.removeAll()
+        lock.unlock()
+    }
+
+    private func makeReadSource(fd: Int32,
+                                onReceive: @escaping @Sendable (Data, WGEndpoint) -> Void) -> DispatchSourceRead {
+        let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: ioQueue)
+        var buf = [UInt8](repeating: 0, count: 65536)
+        var addr = sockaddr_storage()
+        var v4EndpointCache: [UInt64: WGEndpoint] = [:]
+        src.setEventHandler { [weak self] in
+            guard let self else { return }
+            while true {
                 self.lock.lock()
                 let active = self.running
                 self.lock.unlock()
@@ -147,29 +195,71 @@ final class WGUDPTransport: WGTransport, @unchecked Sendable {
                         }
                     }
                 }
-                if n <= 0 {
-                    if errno == EINTR { continue }
+                if n > 0 {
+                    let ep: WGEndpoint?
+                    if Int32(addr.ss_family) == AF_INET {
+                        let key64: UInt64 = withUnsafePointer(to: &addr) {
+                            $0.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
+                                (UInt64(sin.pointee.sin_addr.s_addr) << 16) | UInt64(sin.pointee.sin_port)
+                            }
+                        }
+                        if let cached = v4EndpointCache[key64] {
+                            ep = cached
+                        } else if let built = Self.endpoint(from: addr) {
+                            if v4EndpointCache.count >= 256 { v4EndpointCache.removeAll(keepingCapacity: true) }
+                            v4EndpointCache[key64] = built
+                            ep = built
+                        } else {
+                            ep = nil
+                        }
+                    } else {
+                        ep = Self.endpoint(from: addr)
+                    }
+                    if let ep {
+                        let data = Data(bytes: buf, count: n)
+                        onReceive(data, ep)
+                    }
+                    continue
+                }
+                if n == 0 {
                     break
                 }
-                if let ep = Self.endpoint(from: addr) {
-                    let data = Data(bytes: buf, count: n)
-                    onReceive(data, ep)
+                let err = errno
+                if err == EAGAIN || err == EWOULDBLOCK {
+                    break
                 }
+                if err == EINTR || err == ECONNREFUSED || err == ENETUNREACH || err == EHOSTUNREACH || err == ENOBUFS {
+                    continue
+                }
+                break
             }
-            _ = label
         }
+        src.setCancelHandler {
+            Darwin.close(fd)
+        }
+        return src
     }
 
-    private func resolve(host: String, port: UInt16) -> ResolvedAddr? {
-        let key = "\(host):\(port)"
+    private func resolveCachedOrLiteral(endpoint: WGEndpoint, host: String, port: UInt16) -> ResolvedAddr? {
+        let now = Date()
         lock.lock()
-        if let cached = resolvedCache[key], Date().timeIntervalSince(cached.resolvedAt) < 300 {
+        if let cached = resolvedCache[endpoint] {
+            let age = now.timeIntervalSince(cached.resolvedAt)
+            if age < 300 {
+                lock.unlock()
+                if age >= 240 {
+                    resolveAsync(endpoint: endpoint, host: host, port: port, completion: nil)
+                }
+                return cached
+            }
             lock.unlock()
+            // 缓存已过期：先返回旧地址并在后台平滑续期，避免阻塞发包热路径
+            resolveAsync(endpoint: endpoint, host: host, port: port, completion: nil)
             return cached
         }
         lock.unlock()
 
-        // 先尝试 IPv4 / IPv6 字面量快速路径
+        // IPv4 / IPv6 字面量快速路径
         var v4 = in_addr()
         if host.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
             var sin = sockaddr_in()
@@ -180,8 +270,8 @@ final class WGUDPTransport: WGTransport, @unchecked Sendable {
             var storage = sockaddr_storage()
             memcpy(&storage, &sin, MemoryLayout<sockaddr_in>.size)
             let res = ResolvedAddr(storage: storage, length: socklen_t(MemoryLayout<sockaddr_in>.size),
-                                   isV6: false, resolvedAt: Date())
-            lock.lock(); resolvedCache[key] = res; lock.unlock()
+                                   isV6: false, resolvedAt: now)
+            lock.lock(); resolvedCache[endpoint] = res; lock.unlock()
             return res
         }
 
@@ -195,12 +285,38 @@ final class WGUDPTransport: WGTransport, @unchecked Sendable {
             var storage = sockaddr_storage()
             memcpy(&storage, &sin6, MemoryLayout<sockaddr_in6>.size)
             let res = ResolvedAddr(storage: storage, length: socklen_t(MemoryLayout<sockaddr_in6>.size),
-                                   isV6: true, resolvedAt: Date())
-            lock.lock(); resolvedCache[key] = res; lock.unlock()
+                                   isV6: true, resolvedAt: now)
+            lock.lock(); resolvedCache[endpoint] = res; lock.unlock()
             return res
         }
 
-        // 域名解析（优先 IPv4）
+        return nil
+    }
+
+    private func resolveAsync(endpoint: WGEndpoint, host: String, port: UInt16,
+                              completion: (@Sendable (ResolvedAddr?) -> Void)?) {
+        lock.lock()
+        if resolvingKeys.contains(endpoint) && completion == nil {
+            lock.unlock()
+            return
+        }
+        resolvingKeys.insert(endpoint)
+        lock.unlock()
+
+        dnsQueue.async { [weak self] in
+            guard let self else { completion?(nil); return }
+            let resolved = Self.resolveBlocking(host: host, port: port)
+            self.lock.lock()
+            self.resolvingKeys.remove(endpoint)
+            if let resolved {
+                self.resolvedCache[endpoint] = resolved
+            }
+            self.lock.unlock()
+            completion?(resolved)
+        }
+    }
+
+    private static func resolveBlocking(host: String, port: UInt16) -> ResolvedAddr? {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_DGRAM
@@ -225,14 +341,12 @@ final class WGUDPTransport: WGTransport, @unchecked Sendable {
         guard let target = chosen, let sa = target.pointee.ai_addr else { return nil }
         var storage = sockaddr_storage()
         memcpy(&storage, sa, Int(target.pointee.ai_addrlen))
-        let resolved = ResolvedAddr(
+        return ResolvedAddr(
             storage: storage,
             length: target.pointee.ai_addrlen,
             isV6: target.pointee.ai_family == AF_INET6,
             resolvedAt: Date()
         )
-        lock.lock(); resolvedCache[key] = resolved; lock.unlock()
-        return resolved
     }
 
     private static func openUDPSocket(family: Int32, port: UInt16) throws -> Int32 {
@@ -242,10 +356,23 @@ final class WGUDPTransport: WGTransport, @unchecked Sendable {
         }
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
-        // 扩大收发缓冲区以提升高吞吐场景表现
-        var bufSize: Int32 = 4 * 1024 * 1024
-        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
-        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+        // 扩大收发缓冲区以提升高吞吐场景表现（按系统上限阶梯回退）
+        for targetSize: Int32 in [7 * 1024 * 1024, 4 * 1024 * 1024, 2 * 1024 * 1024, 1 * 1024 * 1024] {
+            var sz = targetSize
+            if setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, socklen_t(MemoryLayout<Int32>.size)) == 0 {
+                break
+            }
+        }
+        for targetSize: Int32 in [7 * 1024 * 1024, 4 * 1024 * 1024, 2 * 1024 * 1024, 1 * 1024 * 1024] {
+            var sz = targetSize
+            if setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, socklen_t(MemoryLayout<Int32>.size)) == 0 {
+                break
+            }
+        }
 
         if family == AF_INET6 {
             setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, socklen_t(MemoryLayout<Int32>.size))
@@ -278,6 +405,30 @@ final class WGUDPTransport: WGTransport, @unchecked Sendable {
             }
         }
         return fd
+    }
+
+    private static func queryBoundPort(fd: Int32, family: Int32) -> UInt16 {
+        var storage = sockaddr_storage()
+        var len = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let rc = withUnsafeMutablePointer(to: &storage) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.getsockname(fd, sa, &len)
+            }
+        }
+        guard rc == 0 else { return 0 }
+        if family == AF_INET {
+            return withUnsafePointer(to: &storage) {
+                $0.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                    UInt16(bigEndian: $0.pointee.sin_port)
+                }
+            }
+        } else {
+            return withUnsafePointer(to: &storage) {
+                $0.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) {
+                    UInt16(bigEndian: $0.pointee.sin6_port)
+                }
+            }
+        }
     }
 
     private static func endpoint(from storage: sockaddr_storage) -> WGEndpoint? {

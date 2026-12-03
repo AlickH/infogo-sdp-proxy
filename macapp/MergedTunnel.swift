@@ -15,6 +15,8 @@ final class MergedTunnel: @unchecked Sendable {
     /// 与旧的 SystemExtension（.ne/.wg/.ts）不同的全新 bundle ID，
     /// 避免和 sysextd 数据库里残留的旧记录撞 ID 导致 app extension 无法注册。
     static let extensionID = "com.alick.flame.tunnel"
+    /// 跨进程（菜单栏常驻进程 ↔ 主窗口进程）同步出站模式与全局出口的 Darwin 通知名。
+    static let routingChangedNotification = "com.alick.flame.routingChanged"
 
     private static let configsKey = "sdp.merged.configs"
     /// 用户指定的直连网段：命中这些网段的流量不进任何隧道，直接走物理网卡。
@@ -102,6 +104,45 @@ final class MergedTunnel: @unchecked Sendable {
     private var _surgeRuntime: SurgeRuntimeOptions
 
     private init() {
+        _configs = [:]
+        _directRoutes = []
+        _rules = []
+        _skipProxy = []
+        _userSkipProxy = []
+        _selections = [:]
+        _takeoverMode = .full
+        _routingMode = .rule
+        _globalProxy = ""
+        _dnsMode = "system"
+        _dnsServers = []
+        _dnsEncrypted = []
+        _userDNSMode = "system"
+        _userDNSServers = []
+        _userDNSEncrypted = []
+        _dnsDeadline = 2
+        _dnsCooldown = 30
+        _dnsFallbackPhysical = false
+        _dnsPolicy = []
+        _dnsFallback = []
+        _dnsFallbackGeoIP = false
+        _dnsFallbackCIDRs = []
+        _dnsFallbackDomains = []
+        _localHTTPPort = 11096
+        _localSOCKSPort = 11095
+        _localAllowLAN = false
+        _localUser = ""
+        _localPass = ""
+        _surgeRuntime = SurgeRuntimeOptions()
+        loadAllFromDefaultsLocked()
+    }
+
+    /// 从共享 UserDefaults 重新同步全部字段（菜单栏进程与主窗口进程分离时防止互相覆盖旧值）。
+    func reloadFromDefaults() {
+        lock.lock(); defer { lock.unlock() }
+        loadAllFromDefaultsLocked()
+    }
+
+    private func loadAllFromDefaultsLocked() {
         let d = UserDefaults.standard
         _configs = (d.dictionary(forKey: Self.configsKey) as? [String: [String: Any]]) ?? [:]
         _directRoutes = d.stringArray(forKey: Self.directKey) ?? []
@@ -109,7 +150,6 @@ final class MergedTunnel: @unchecked Sendable {
         _skipProxy = d.stringArray(forKey: Self.skipProxyKey) ?? []
         _userSkipProxy = d.stringArray(forKey: Self.userSkipProxyKey) ?? _skipProxy
         _selections = (d.dictionary(forKey: Self.selectionsKey) as? [String: String]) ?? [:]
-        // 先读新键；没有则迁移旧布尔（true → proxyFirst），缺省为 full（TUN 模式）。
         if let raw = d.string(forKey: Self.takeoverModeKey) {
             _takeoverMode = TakeoverMode.parse(raw)
         } else {
@@ -693,10 +733,13 @@ final class MergedTunnel: @unchecked Sendable {
     }
 
     func setRoutingMode(_ mode: RoutingMode) {
-        lock.lock(); defer { lock.unlock() }
-        guard _routingMode != mode else { return }
+        lock.lock()
+        loadAllFromDefaultsLocked()
+        guard _routingMode != mode else { lock.unlock(); return }
         _routingMode = mode
         persistLocked()
+        lock.unlock()
+        postRoutingChangedNotification()
     }
 
     var globalProxy: String {
@@ -706,10 +749,23 @@ final class MergedTunnel: @unchecked Sendable {
 
     func setGlobalProxy(_ target: String) {
         let trimmed = target.trimmingCharacters(in: .whitespaces)
-        lock.lock(); defer { lock.unlock() }
-        guard _globalProxy != trimmed else { return }
+        lock.lock()
+        loadAllFromDefaultsLocked()
+        guard _globalProxy != trimmed else { lock.unlock(); return }
         _globalProxy = trimmed
         persistLocked()
+        lock.unlock()
+        postRoutingChangedNotification()
+    }
+
+    private func postRoutingChangedNotification() {
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            CFNotificationName(Self.routingChangedNotification as CFString),
+            nil,
+            nil,
+            true
+        )
     }
 
     /// 迁移：删掉旧架构里 .wg / .ts 两条 VPN 配置。

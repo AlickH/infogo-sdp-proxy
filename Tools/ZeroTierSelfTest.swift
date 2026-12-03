@@ -173,6 +173,25 @@ struct ZeroTierSelfTest {
         ]) { badError = $0 }
         check("非法 orbit 让 start 明确失败", badError != nil && badMock.configuration == nil)
 
+        print("[6] allowManaged / allowGlobal / allowDefault / allowDNS")
+        let policyStatus = """
+        {"running":true,"online":true,"assigned":["10.147.17.121/24"],
+         "routes":["10.147.17.0/24","8.8.8.0/24","0.0.0.0/0 via 10.147.17.1"],
+         "dns":["10.147.17.53"],"dnsDomain":"zt.example"}
+        """
+        let pEngine = ZeroTierEngine(name: "zt-policy", transport: Mock(status: policyStatus))
+        pEngine.prepare(config: ["routes": ["10.200.0.0/16"], "allowManaged": false, "allowDNS": false])
+        check("allowManaged=false 忽略托管 IP 与托管路由", pEngine.managedIPv4 == nil && pEngine.routes == ["10.200.0.0/16"])
+        check("allowDNS=false 忽略控制器 DNS", pEngine.dnsServers.isEmpty && pEngine.dnsMatchDomain.isEmpty)
+
+        pEngine.prepare(config: ["allowManaged": true, "allowGlobal": false, "allowDefault": false, "allowDNS": true])
+        check("默认禁止公网与默认路由", pEngine.routes == ["10.147.17.0/24", "10.147.17.121/24"])
+        check("allowDNS=true 接受控制器 DNS", pEngine.dnsServers == ["10.147.17.53"] && pEngine.dnsMatchDomain == "zt.example")
+
+        pEngine.prepare(config: ["allowManaged": true, "allowGlobal": true, "allowDefault": true])
+        check("allowGlobal+allowDefault 放行公网与 0.0.0.0/0",
+              pEngine.routes == ["0.0.0.0/0", "10.147.17.0/24", "10.147.17.121/24", "8.8.8.0/24"])
+
         print("通过 \(passed) 项，失败 \(failed) 项")
         exit(failed == 0 ? 0 : 1)
     }

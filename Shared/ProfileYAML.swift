@@ -743,6 +743,50 @@ enum ProfileYAML {
                 profile.general.localProxyUser = String(item[..<colon])
                 profile.general.localProxyPassword = String(item[item.index(after: colon)...])
             }
+        case "ipv6":
+            profile.general.ipv6 = (trimmed.lowercased() == "true")
+        case "log-level":
+            if let norm = Profile.GeneralSettings.normalizeLogLevel(trimmed) {
+                profile.general.logLevel = norm
+            }
+        case "tcp-concurrent":
+            profile.general.tcpConcurrent = (trimmed.lowercased() == "true")
+        case "unified-delay":
+            profile.general.unifiedDelay = (trimmed.lowercased() == "true")
+        case "find-process-mode":
+            let v = trimmed.lowercased()
+            if ["strict", "always", "off"].contains(v) {
+                profile.general.findProcessMode = v
+            }
+        case "keep-alive-interval":
+            if let n = Int(trimmed), n > 0 {
+                profile.general.keepAliveInterval = n
+            }
+        case "global-client-fingerprint":
+            let v = trimmed.lowercased()
+            if ["chrome", "firefox", "safari", "ios", "android", "edge", "random", "none"].contains(v) {
+                profile.general.globalClientFingerprint = v
+            }
+        case "geodata-mode":
+            profile.general.geodataMode = (trimmed.lowercased() == "true")
+        case "external-controller":
+            let addr = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            if !addr.isEmpty {
+                if let existing = profile.general.httpAPI, existing.hasSuffix("@") {
+                    profile.general.httpAPI = existing + addr
+                } else {
+                    profile.general.httpAPI = addr
+                }
+            }
+        case "secret":
+            let sec = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            if !sec.isEmpty {
+                if let existing = profile.general.httpAPI, !existing.isEmpty, !existing.contains("@") {
+                    profile.general.httpAPI = "\(sec)@\(existing)"
+                } else if profile.general.httpAPI == nil {
+                    profile.general.httpAPI = "\(sec)@"
+                }
+            }
         default:
             break
         }
@@ -1039,8 +1083,10 @@ enum ProfileYAML {
             if !g.icon.isEmpty {
                 out.append("    icon: \(quoted(g.icon))")
             }
-            if !g.strategy.isEmpty && g.strategy != "round-robin" {
-                out.append("    strategy: \(g.strategy)")
+            let isSmartRR = g.type.lowercased() == "smart" && g.strategy.lowercased() == "round-robin"
+            let isLBNonDefault = g.type.lowercased() == "load-balance" && !g.strategy.isEmpty && g.strategy.lowercased() != "round-robin"
+            if isSmartRR || isLBNonDefault {
+                out.append("    strategy: \(g.strategy.lowercased())")
             }
             if !g.expectedStatus.isEmpty {
                 out.append("    expected-status: \(quoted(g.expectedStatus))")

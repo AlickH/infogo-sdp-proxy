@@ -156,17 +156,29 @@ extension PacketDispatcher {
                         continue
                     }
                     switch outbound6 {
-                    case .reject:
-                        // IPv4/IPv6 都回 RST / ICMP，客户端立刻断开，
-                        // 不会一直重试到自己的超时。
-                        if let reply = RejectResponder.response(for: packet) {
+                    case .reject(let requestedPolicy):
+                        let host6 = domain6 ?? IPv6Prefix.string(dst6)
+                        let effectivePolicy: RejectPolicy
+                        if wasPinned6 {
+                            effectivePolicy = requestedPolicy
+                        } else {
+                            effectivePolicy = RejectAutoDropTracker.shared.effectiveMode(
+                                for: requestedPolicy, host: host6)
+                            if effectivePolicy != requestedPolicy, let connKey6 {
+                                self.rememberFlow(connKey6, .reject(effectivePolicy), now: batchNow)
+                            }
+                        }
+                        // REJECT-DROP（或高频自动升级）静默丢弃；其余立即回 RST / ICMP。
+                        if effectivePolicy != .drop,
+                           let reply = RejectResponder.response(for: packet) {
                             self.writeToFlow(reply)
                         }
                         RequestLog.shared.noteRejected(
-                            host: domain6 ?? IPv6Prefix.string(dst6),
+                            host: host6,
                             port: IPv6Prefix.destinationPort(of: packet) ?? 0,
                             rule: matchedRuleSource6,
                             group: RuleEngine.groupName(fromRule: matchedRuleSource6),
+                            policy: effectivePolicy.rawValue,
                             proto: IPv6Prefix.ipProtocol(of: packet) == 17 ? "UDP" : "TCP",
                             remoteAddress: IPv6Prefix.string(dst6),
                             country: TunnelRequestLog.countryCode(for: realIP6String))
@@ -393,22 +405,32 @@ extension PacketDispatcher {
 
                 // DIRECT / REJECT 不走引擎：它们直接决定这个包的归宿。
                 switch outbound {
-                case .reject:
-                    // 回 RST / ICMP 而不是静默丢弃。
-                    //
-                    // 只丢包时客户端会一直重试到自己超时（十几秒），
-                    // 界面卡着不动、用户以为死机。明确的拒绝能立刻断开，
-                    // 与「目标不可达」的行为一致。
-                    if let reply = RejectResponder.response(for: outgoing) {
+                case .reject(let requestedPolicy):
+                    let rejectHost = domain ?? IPPrefix.string(outgoingDst)
+                    let effectivePolicy: RejectPolicy
+                    if wasPinned {
+                        effectivePolicy = requestedPolicy
+                    } else {
+                        effectivePolicy = RejectAutoDropTracker.shared.effectiveMode(
+                            for: requestedPolicy, host: rejectHost)
+                        if effectivePolicy != requestedPolicy, let connKey {
+                            self.rememberFlow4(connKey, .reject(effectivePolicy), now: batchNow)
+                            lastPinnedKey4 = connKey
+                            lastPinnedOut4 = .reject(effectivePolicy)
+                        }
+                    }
+                    // REJECT-DROP（或高频自动升级）静默丢弃包，缓解客户端激进重试风暴；
+                    // 其余立即回 RST / ICMP，客户端快速断开。
+                    if effectivePolicy != .drop,
+                       let reply = RejectResponder.response(for: outgoing) {
                         self.writeToFlow(reply)
                     }
-                    // 被拒绝的连接也要能在「最近请求」里看到——排查
-                    // 「这个网站为什么打不开」时，最常见的答案就在这里。
                     RequestLog.shared.noteRejected(
-                        host: domain ?? IPPrefix.string(outgoingDst),
+                        host: rejectHost,
                         port: hdr.dstPort ?? 0,
                         rule: matchedRuleSource,
                         group: RuleEngine.groupName(fromRule: matchedRuleSource),
+                        policy: effectivePolicy.rawValue,
                         proto: protocolHint(packet: outgoing, header: hdr).proto ?? "TCP",
                         localAddress: "\(IPPrefix.string(hdr.src)):\(hdr.srcPort ?? 0)",
                         remoteAddress: "\(IPPrefix.string(outgoingDst)):\(hdr.dstPort ?? 0)",

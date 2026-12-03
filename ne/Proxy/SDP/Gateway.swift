@@ -183,7 +183,10 @@ enum Gateway {
         try await tunnel.send(auth)
         let ar = try await tunnel.receiveExactly(2)
         guard ar[0] == 0x80 else { throw GatewayError.auth("认证响应异常: \(ar.hex)") }
-        if ar[1] == 0x21 { throw GatewayError.auth("token 无效") }
+        if ar[1] == 0x21 {
+            SharedToken.markExpired(reason: "gateway_0x21")
+            throw GatewayError.auth("token 无效")
+        }
 
         // 3) CONNECT
         let infoJSON: [String: Any] = [

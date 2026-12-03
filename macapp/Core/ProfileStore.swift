@@ -452,13 +452,13 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
 
         // 规则里引用的策略必须存在
         let known = Set(parsed.proxies.map(\.name) + parsed.proxyGroups.map(\.name)
-                        + ["DIRECT", "REJECT"])
+                        + ["DIRECT"] + RejectPolicy.allNames)
         for line in parsed.rules {
             guard let r = ProfileRule.parse(line) else {
                 problems.append("无法解析的规则：\(line)")
                 continue
             }
-            if !known.contains(r.policy) {
+            if !known.contains(r.policy) && !RejectPolicy.isBuiltinPolicy(r.policy) {
                 problems.append("规则引用了不存在的策略「\(r.policy)」：\(line)")
             }
         }

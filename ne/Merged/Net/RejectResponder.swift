@@ -306,4 +306,88 @@ enum RejectResponder {
         p[i + 2] = UInt8((v >> 8) & 0xFF)
         p[i + 3] = UInt8(v & 0xFF)
     }
+
+    // MARK: - HTTP 拒绝响应（403 / REJECT-TINYGIF）
+
+    /// 标准 1×1 透明 GIF89a（43 字节），供 `REJECT-TINYGIF` 返回。
+    static let tinyGIFBytes = Data([
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00,
+        0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xFF, 0xFF, 0xFF, 0x21, 0xF9, 0x04, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44,
+        0x01, 0x00, 0x3B,
+    ])
+
+    static let tinyGIFHTTPResponse: Data = {
+        let head = "HTTP/1.1 200 OK\r\n"
+            + "Content-Type: image/gif\r\n"
+            + "Content-Length: \(tinyGIFBytes.count)\r\n"
+            + "Connection: close\r\n\r\n"
+        return Data(head.utf8) + tinyGIFBytes
+    }()
+
+    static let forbiddenHTTPResponse = Data(
+        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8
+    )
+}
+
+/// 同主机高频 REJECT 自动升级为 REJECT-DROP 的滑窗追踪器。
+///
+/// 对齐 Surge 语义：
+/// - 30 秒内同一主机触发 `REJECT` / `REJECT-TINYGIF` 达到 50 次，自动升级为 `REJECT-DROP`；
+/// - `REJECT-DROP` 始终静默丢弃；
+/// - `REJECT-NO-DROP` 始终立即拒绝，绝不自动升级。
+final class RejectAutoDropTracker: @unchecked Sendable {
+    static let shared = RejectAutoDropTracker()
+
+    static let windowSeconds: TimeInterval = 30
+    static let threshold = 50
+    private static let maxHosts = 2048
+
+    private let lock = NSLock()
+    private var hitsByHost: [String: [TimeInterval]] = [:]
+
+    private init() {}
+
+    /// 记录一次命中并返回实际应执行的拒绝策略。
+    func effectiveMode(for requested: RejectPolicy, host: String,
+                       now: TimeInterval = Date().timeIntervalSince1970) -> RejectPolicy {
+        switch requested {
+        case .drop:
+            return .drop
+        case .noDrop:
+            return .noDrop
+        case .reject, .tinygif:
+            let key = host.trimmingCharacters(in: .whitespaces).lowercased()
+            guard !key.isEmpty else { return requested }
+            let cutoff = now - Self.windowSeconds
+            lock.lock()
+            var stamps = hitsByHost[key] ?? []
+            if let firstValid = stamps.firstIndex(where: { $0 >= cutoff }) {
+                if firstValid > 0 { stamps.removeFirst(firstValid) }
+            } else if !stamps.isEmpty {
+                stamps.removeAll(keepingCapacity: true)
+            }
+            stamps.append(now)
+            hitsByHost[key] = stamps
+            let count = stamps.count
+            if hitsByHost.count > Self.maxHosts {
+                hitsByHost = hitsByHost.filter { ($0.value.last ?? 0) >= cutoff }
+            }
+            lock.unlock()
+            return count >= Self.threshold ? .drop : requested
+        }
+    }
+
+    /// 只读查询某主机当前是否已处于高频自动 DROP 状态（供 DNS 阶段判定）。
+    func isAutoDropped(host: String, now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+        let key = host.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !key.isEmpty else { return false }
+        let cutoff = now - Self.windowSeconds
+        lock.lock(); defer { lock.unlock() }
+        guard let stamps = hitsByHost[key] else { return false }
+        let validCount = stamps.reversed().prefix(while: { $0 >= cutoff }).count
+        return validCount >= Self.threshold
+    }
 }

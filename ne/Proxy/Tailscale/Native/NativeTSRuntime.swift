@@ -40,6 +40,7 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
     private var derpOnly = false
     private var idleKeepaliveSeconds: TimeInterval = 0
     private var idleTimer: DispatchSourceTimer?
+    private var activeProbeStack: WGNetstack?
     private var stopped = false
 
     init(packetFlow: NEPacketTunnelFlow, handle: Int32 = 0, ownsFlow: Bool = false) {
@@ -87,7 +88,11 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
         let transport = TSMagicTransport(nodeKey: store.nodeKey, discoKey: store.discoKey, derpOnly: opts.derpOnly)
         let device: NativeWGDevice
         do {
-            device = try NativeWGDevice(privateKeyBytes: store.nodeKey.privateKeyData, transport: transport)
+            device = try NativeWGDevice(
+                privateKeyBytes: store.nodeKey.privateKeyData,
+                transport: transport,
+                allowEndpointRoaming: false
+            )
         } catch {
             completion(error)
             return
@@ -95,6 +100,9 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
 
         let ctrlCfg = makeControlConfig(from: configuration, opts: opts)
         let ctrl = TSControlClient(stateStore: store, config: ctrlCfg)
+        transport.onEndpointsChanged = { [weak ctrl] eps, homeDERP in
+            ctrl?.updateEndpoints(eps, preferredDERP: homeDERP)
+        }
 
         lock.lock()
         self.stateStore = store
@@ -112,6 +120,9 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
         do {
             try device.start { [weak self] plaintext in
                 guard let self else { return }
+                if let probe = self.activeProbeStackSnapshot(), probe.handleInboundIPPacket(plaintext) {
+                    return
+                }
                 guard self.inboundFilter.shouldAllowInbound(plaintext) else { return }
                 self.emitOutbound(plaintext)
             }
@@ -188,7 +199,15 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
               let stack = WGNetstack(localAddress: selfIP, dnsServers: [], mtu: 1280, sendIPPacket: { pkt in
                   dev.deliverInboundIPPacket(pkt)
               }) else { return nil }
-        defer { stack.stop() }
+        lock.lock()
+        activeProbeStack = stack
+        lock.unlock()
+        defer {
+            lock.lock()
+            if activeProbeStack === stack { activeProbeStack = nil }
+            lock.unlock()
+            stack.stop()
+        }
         let start = Date()
         let sema = DispatchSemaphore(value: 0)
         final class Box: @unchecked Sendable { var ok = false }
@@ -286,7 +305,14 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
 
         guard let store else { return }
         let newTransport = TSMagicTransport(nodeKey: store.nodeKey, discoKey: store.discoKey, derpOnly: derpOnlyFlag)
-        guard let newDevice = try? NativeWGDevice(privateKeyBytes: store.nodeKey.privateKeyData, transport: newTransport) else {
+        newTransport.onEndpointsChanged = { [weak ctrl] eps, homeDERP in
+            ctrl?.updateEndpoints(eps, preferredDERP: homeDERP)
+        }
+        guard let newDevice = try? NativeWGDevice(
+            privateKeyBytes: store.nodeKey.privateKeyData,
+            transport: newTransport,
+            allowEndpointRoaming: false
+        ) else {
             return
         }
         lock.lock()
@@ -296,9 +322,44 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
         lock.unlock()
         try? newDevice.start { [weak self] plaintext in
             guard let self else { return }
+            if let probe = self.activeProbeStackSnapshot(), probe.handleInboundIPPacket(plaintext) {
+                return
+            }
             guard self.inboundFilter.shouldAllowInbound(plaintext) else { return }
             self.emitOutbound(plaintext)
         }
+    }
+
+    private func activeProbeStackSnapshot() -> WGNetstack? {
+        lock.lock(); defer { lock.unlock() }
+        return activeProbeStack
+    }
+
+    var activeDERPOutboundTargets: [String] {
+        lock.lock()
+        let dm = netMap.derpMap
+        let home = magicTransport?.currentHomeRegion ?? 0
+        let peers = Array(netMap.peers.values)
+        lock.unlock()
+
+        guard let regions = dm?.Regions else { return [] }
+        var regionIDs = Set<Int>()
+        if home > 0 { regionIDs.insert(home) }
+        for p in peers {
+            if let r = p.effectiveHomeDERP, r > 0 { regionIDs.insert(r) }
+        }
+        var out: [String] = []
+        for rid in regionIDs.sorted() {
+            guard let nodes = regions["\(rid)"]?.Nodes else { continue }
+            for n in nodes where n.STUNOnly != true {
+                let port = n.DERPPort ?? 443
+                let host = n.HostName
+                let formatted = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+                let target = "\(formatted):\(port)"
+                if !out.contains(target) { out.append(target) }
+            }
+        }
+        return out
     }
 
     func loginInteractive() {

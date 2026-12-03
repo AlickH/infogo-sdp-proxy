@@ -12,7 +12,8 @@ final class WGRoutingTable<Value: AnyObject>: @unchecked Sendable {
         init?(cidr: String) {
             let trimmed = cidr.trimmingCharacters(in: .whitespaces)
             let parts = trimmed.split(separator: "/", maxSplits: 1)
-            let host = String(parts[0])
+            guard let first = parts.first else { return nil }
+            let host = String(first)
 
             var v4 = in_addr()
             if host.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {

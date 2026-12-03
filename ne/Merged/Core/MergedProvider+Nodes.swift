@@ -703,6 +703,16 @@ extension MergedProvider {
             if let raw = fields["tcp-fallback"] ?? fields["tcpFallback"] {
                 out["tcpFallback"] = raw.lowercased() == "true" || raw == "1"
             }
+            for (hyphen, camel) in [
+                ("allow-managed", "allowManaged"),
+                ("allow-global", "allowGlobal"),
+                ("allow-default", "allowDefault"),
+                ("allow-dns", "allowDNS"),
+            ] {
+                if let raw = fields[hyphen] ?? fields[camel] {
+                    out[camel] = raw.lowercased() == "true" || raw == "1"
+                }
+            }
             // mihomo ZeroTierOption.Orbit：[[{world,seed}]] 嵌套列表。
             // 块式 YAML 由 mapLists 收集；行内 "world:seed,..." 字符串由引擎解析。
             if let orbit = mapLists["orbit"], !orbit.isEmpty {

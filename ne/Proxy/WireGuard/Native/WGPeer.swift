@@ -13,6 +13,7 @@ final class WGPeer: @unchecked Sendable {
     let cookieGenerator: WGCookieGenerator
 
     private let lock = NSLock()
+    private let allowEndpointRoaming: Bool
     private var _presharedKey: Data
     private var _endpoint: WGEndpoint?
     private var _persistentKeepalive: TimeInterval
@@ -34,6 +35,7 @@ final class WGPeer: @unchecked Sendable {
     private var lastPacketReceivedAt: Date = .distantPast
     private var lastDataSentAt: Date = .distantPast
     private var lastDataReceivedAt: Date = .distantPast
+    private var firstUnansweredDataSentAt: Date?
     private var handshakeAttempts: Int = 0
     private var _rxBytes: UInt64 = 0
     private var _txBytes: UInt64 = 0
@@ -42,10 +44,12 @@ final class WGPeer: @unchecked Sendable {
          presharedKey: Data = WGCrypto.zeroKey,
          endpoint: WGEndpoint? = nil,
          persistentKeepalive: TimeInterval = 0,
-         reserved: (UInt8, UInt8, UInt8)? = nil) {
+         reserved: (UInt8, UInt8, UInt8)? = nil,
+         allowEndpointRoaming: Bool = true) {
         self.publicKey = publicKey
         self.publicKeyHex = WGCrypto.hex(from: publicKey)
         self.cookieGenerator = WGCookieGenerator(peerPublicKey: publicKey)
+        self.allowEndpointRoaming = allowEndpointRoaming
         self._presharedKey = presharedKey.count == 32 ? presharedKey : WGCrypto.zeroKey
         self._endpoint = endpoint
         self._persistentKeepalive = max(0, persistentKeepalive)
@@ -124,30 +128,47 @@ final class WGPeer: @unchecked Sendable {
     /// 封装一个出向明文 IP 包。如果当前无有效会话则入队并请求发起握手。
     func encapsulate(_ ipPacket: Data, now: Date = Date()) -> OutboundAction {
         lock.lock()
-        defer { lock.unlock() }
-
+        let activeKP: WGKeypair?
         if let kp = currentKeypair, now.timeIntervalSince(kp.createdAt) < WGConstants.rejectAfterTime {
+            activeKP = kp
+        } else {
+            activeKP = nil
+        }
+        let ep = _endpoint
+        lock.unlock()
+
+        if let kp = activeKP {
             do {
+                // 在锁外执行 ChaCha20-Poly1305 加密，避免双向满速时阻塞收包线程
                 let wire = try kp.sealTransport(ipPacket)
+                lock.lock()
                 _txBytes &+= UInt64(wire.count)
                 lastPacketSentAt = now
                 lastDataSentAt = now
+                if firstUnansweredDataSentAt == nil {
+                    firstUnansweredDataSentAt = now
+                }
                 let shouldRekey = kp.isInitiator
                     && (now.timeIntervalSince(kp.createdAt) >= WGConstants.rekeyAfterTime
                         || kp.currentSendCounter >= WGConstants.rekeyAfterMessages)
                     && activeHandshake == nil
-                return OutboundAction(datagrams: [wire], endpoint: _endpoint, needsHandshakeInitiation: shouldRekey)
+                let currentEP = _endpoint
+                lock.unlock()
+                return OutboundAction(datagrams: [wire], endpoint: currentEP, needsHandshakeInitiation: shouldRekey)
             } catch {
                 // Counter 耗尽等情况，回退到重新握手
             }
         }
 
+        lock.lock()
         if stagedPackets.count >= Self.maxStagedPackets {
             stagedPackets.removeFirst()
         }
         stagedPackets.append(ipPacket)
         let shouldStart = activeHandshake == nil
-        return OutboundAction(datagrams: [], endpoint: _endpoint, needsHandshakeInitiation: shouldStart)
+        let fallbackEP = _endpoint ?? ep
+        lock.unlock()
+        return OutboundAction(datagrams: [], endpoint: fallbackEP, needsHandshakeInitiation: shouldStart)
     }
 
     /// 构造一个新的 Handshake Initiation。
@@ -196,8 +217,11 @@ final class WGPeer: @unchecked Sendable {
                 cookieGen: cookieGenerator
             )
             lastHandshakeTimestamp = parsed.timestamp
-            _endpoint = endpoint
+            if allowEndpointRoaming {
+                _endpoint = endpoint
+            }
             lastPacketReceivedAt = now
+            firstUnansweredDataSentAt = nil
             _rxBytes &+= UInt64(WGConstants.initiationSize)
             _txBytes &+= UInt64(resp.count)
             lastPacketSentAt = now
@@ -232,8 +256,11 @@ final class WGPeer: @unchecked Sendable {
             )
             activeHandshake = nil
             handshakeAttempts = 0
-            _endpoint = endpoint
+            if allowEndpointRoaming {
+                _endpoint = endpoint
+            }
             lastPacketReceivedAt = now
+            firstUnansweredDataSentAt = nil
             lastHandshakeCompletedAt = now
             _rxBytes &+= UInt64(datagram.count)
 
@@ -279,8 +306,6 @@ final class WGPeer: @unchecked Sendable {
                          receiverIndex: UInt32,
                          now: Date = Date()) -> (plaintext: Data?, flushedOutbound: [Data], removedIndices: [UInt32])? {
         lock.lock()
-        defer { lock.unlock() }
-
         let kp: WGKeypair
         var promotedFromNext = false
         if let cur = currentKeypair, cur.localIndex == receiverIndex {
@@ -291,13 +316,17 @@ final class WGPeer: @unchecked Sendable {
             kp = nxt
             promotedFromNext = true
         } else {
+            lock.unlock()
             return nil
         }
 
         guard now.timeIntervalSince(kp.createdAt) < WGConstants.rejectAfterTime else {
+            lock.unlock()
             return nil
         }
+        lock.unlock()
 
+        // 在锁外执行 ChaCha20-Poly1305 解密与重放窗口检查
         let plaintext: Data?
         do {
             plaintext = try kp.openTransport(datagram)
@@ -305,17 +334,23 @@ final class WGPeer: @unchecked Sendable {
             return nil
         }
 
-        // 认证通过后才允许 Endpoint 漫游（符合 WireGuard 规范）
-        _endpoint = endpoint
+        lock.lock()
+        defer { lock.unlock() }
+
+        // 认证通过后才允许 Endpoint 漫游（Tailscale .virtual 模式下禁用覆写）
+        if allowEndpointRoaming {
+            _endpoint = endpoint
+        }
         _rxBytes &+= UInt64(datagram.count)
         lastPacketReceivedAt = now
+        firstUnansweredDataSentAt = nil
         if plaintext != nil {
             lastDataReceivedAt = now
         }
 
         var removed: [UInt32] = []
         var flushed: [Data] = []
-        if promotedFromNext {
+        if promotedFromNext && nextKeypair === kp {
             if let oldPrev = previousKeypair { removed.append(oldPrev.localIndex) }
             previousKeypair = currentKeypair
             currentKeypair = kp
@@ -330,6 +365,9 @@ final class WGPeer: @unchecked Sendable {
                         _txBytes &+= UInt64(wire.count)
                         lastPacketSentAt = now
                         lastDataSentAt = now
+                        if firstUnansweredDataSentAt == nil {
+                            firstUnansweredDataSentAt = now
+                        }
                         flushed.append(wire)
                     }
                 }
@@ -408,8 +446,9 @@ final class WGPeer: @unchecked Sendable {
             }
             // 发过数据但超过 15s（KeepaliveTimeout + RekeyTimeout）未收到任何包 → 触发重新握手
             if !needsHandshake, activeHandshake == nil,
-               lastDataSentAt > lastPacketReceivedAt,
-               now.timeIntervalSince(lastPacketReceivedAt) >= (WGConstants.keepaliveTimeout + WGConstants.rekeyTimeout) {
+               let firstSent = firstUnansweredDataSentAt,
+               now.timeIntervalSince(firstSent) >= (WGConstants.keepaliveTimeout + WGConstants.rekeyTimeout) {
+                firstUnansweredDataSentAt = now
                 needsHandshake = true
             }
         } else if _persistentKeepalive > 0, activeHandshake == nil, _endpoint != nil {

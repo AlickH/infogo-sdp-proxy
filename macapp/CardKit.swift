@@ -26,6 +26,22 @@ enum AppCornerRadius {
     static let tile: CGFloat = 20
 }
 
+/// 表格列顺序与显隐的持久化存储（落盘 UserDefaults，避免 `@SceneStorage` 关窗或重启后丢失）。
+enum TableCustomizationStorage {
+    static func load<Row>(_ type: Row.Type = Row.self, key: String) -> TableColumnCustomization<Row> {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let decoded = try? JSONDecoder().decode(TableColumnCustomization<Row>.self, from: data) else {
+            return TableColumnCustomization<Row>()
+        }
+        return decoded
+    }
+
+    static func save<Row>(_ customization: TableColumnCustomization<Row>, key: String) {
+        guard let data = try? JSONEncoder().encode(customization) else { return }
+        UserDefaults.standard.set(data, forKey: key)
+    }
+}
+
 // MARK: - 分组列表卡片
 
 extension View {
@@ -303,61 +319,120 @@ struct MetricTileCard<TopTrailing: View, BottomLeading: View, BottomTrailing: Vi
     let gradient: LinearGradient
     /// 主标题：节点名 / 组名 / 当前出口。
     let title: String
+    let compact: Bool
+    let adaptive: Bool
+    let isSelected: Bool
     let topTrailing: () -> TopTrailing
     let bottomLeading: () -> BottomLeading
     let bottomTrailing: () -> BottomTrailing
 
+    @Environment(\.colorScheme) private var colorScheme
+
     init(icon: String,
          gradient: LinearGradient,
          title: String,
+         compact: Bool = false,
+         adaptive: Bool = false,
+         isSelected: Bool = false,
          @ViewBuilder topTrailing: @escaping () -> TopTrailing,
          @ViewBuilder bottomLeading: @escaping () -> BottomLeading,
          @ViewBuilder bottomTrailing: @escaping () -> BottomTrailing) {
         self.icon = icon
         self.gradient = gradient
         self.title = title
+        self.compact = compact
+        self.adaptive = adaptive
+        self.isSelected = isSelected
         self.topTrailing = topTrailing
         self.bottomLeading = bottomLeading
         self.bottomTrailing = bottomTrailing
     }
 
     var body: some View {
+        let radius: CGFloat = compact ? 10 : AppCornerRadius.tile
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: 8) {
+            HStack(alignment: .top, spacing: compact ? 5 : 8) {
                 Image(systemName: icon)
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 22, height: 22)
+                    .font(.system(size: compact ? 14 : 20, weight: .semibold))
+                    .foregroundStyle(adaptive ? (isSelected ? Color.accentColor : Color.secondary) : Color.white)
+                    .frame(width: compact ? 16 : 22, height: compact ? 16 : 22)
 
                 Spacer(minLength: 0)
 
                 topTrailing()
             }
-            .frame(height: 22)
+            .frame(height: compact ? 16 : 22)
 
-            Spacer(minLength: 12)
+            Spacer(minLength: compact ? 6 : 12)
 
             Text(title)
-                .font(.system(size: 17, weight: .bold))
-                .foregroundStyle(.white)
+                .font(.system(size: compact ? 12.5 : 17, weight: .bold))
+                .foregroundStyle(adaptive ? Color.primary : Color.white)
                 .lineLimit(2)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            HStack(spacing: 6) {
+            HStack(spacing: compact ? 4 : 6) {
                 bottomLeading()
                     .frame(maxWidth: .infinity, alignment: .leading)
                 bottomTrailing()
                     .fixedSize()
             }
-            .frame(minHeight: 16)
-            .padding(.top, 4)
+            .frame(height: compact ? 13 : 16)
+            .padding(.top, compact ? 3 : 4)
         }
-        .padding(14)
+        .padding(compact ? 9 : 14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
-            RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous)
-                .fill(gradient)
+            if adaptive {
+                let isDark = (colorScheme == .dark)
+                let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+                let fillGradient: LinearGradient = {
+                    if isSelected {
+                        return LinearGradient(
+                            colors: [
+                                Color.accentColor.opacity(isDark ? 0.30 : 0.20),
+                                Color.accentColor.opacity(isDark ? 0.14 : 0.09),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    } else if isDark {
+                        return LinearGradient(
+                            colors: [Color(white: 0.23), Color(white: 0.165)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    } else {
+                        return LinearGradient(
+                            colors: [
+                                Color(red: 0.965, green: 0.970, blue: 0.980),
+                                Color(red: 0.922, green: 0.932, blue: 0.952),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    }
+                }()
+                let baseColor = isSelected ? (isDark ? Color(white: 0.17) : Color.white) : Color.clear
+                let borderColor: Color = isSelected
+                    ? Color.accentColor
+                    : (isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.08))
+                let shadowColor: Color = isDark ? Color.black.opacity(0.22) : Color.black.opacity(0.05)
+
+                shape
+                    .fill(baseColor)
+                    .overlay {
+                        shape.fill(fillGradient)
+                    }
+                    .overlay {
+                        shape.strokeBorder(borderColor, lineWidth: isSelected ? 1.5 : 0.75)
+                    }
+                    .shadow(color: shadowColor, radius: 2, y: 1)
+            } else {
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .fill(gradient)
+            }
         }
     }
 }
@@ -409,6 +484,7 @@ struct TileDisclosureArrow: View {
         Image(systemName: "arrow.right.circle")
             .font(.system(size: 14, weight: .regular))
             .foregroundStyle(.white.opacity(0.75))
+            .frame(width: 16, height: 16)
     }
 }
 
@@ -685,8 +761,8 @@ struct OverviewCardGradient {
         bottom: Color(red: 0.13, green: 0.66, blue: 0.33)
     )
     static let slate = OverviewCardGradient(
-        top: Color(red: 0.47, green: 0.53, blue: 0.62),
-        bottom: Color(red: 0.35, green: 0.40, blue: 0.49)
+        top: Color(red: 0.31, green: 0.37, blue: 0.48),
+        bottom: Color(red: 0.20, green: 0.25, blue: 0.35)
     )
     static let blue = OverviewCardGradient(
         top: Color(red: 0.16, green: 0.63, blue: 1.00),
@@ -745,11 +821,13 @@ struct OverviewGlassCapsuleButton: View {
             HStack(spacing: 3) {
                 Text(title)
                     .font(.caption.weight(.semibold))
+                    .lineLimit(1)
                 if let systemImage {
                     Image(systemName: systemImage)
                         .font(.caption2.weight(.bold))
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(.white)
             .padding(.horizontal, 9)
             .frame(height: height)
@@ -760,6 +838,7 @@ struct OverviewGlassCapsuleButton: View {
             }
         }
         .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -775,8 +854,9 @@ struct OverviewCardHeader<Accessory: View>: View {
                 .font(.headline.weight(.bold))
                 .foregroundStyle(.white)
                 .lineLimit(1)
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
             accessory()
+                .layoutPriority(1)
         }
         .frame(maxWidth: .infinity, minHeight: OverviewCardStyle.headerMinHeight, alignment: .leading)
         .padding(.leading, OverviewCardStyle.headerLeadingPadding)
@@ -825,8 +905,23 @@ struct OverviewGlassCard<Accessory: View, Content: View>: View {
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
         .frame(maxWidth: .infinity, alignment: .topLeading)
+        .overviewClip(
+            clipsContent,
+            in: RoundedRectangle(cornerRadius: OverviewCardStyle.cornerRadius, style: .continuous)
+        )
         .background {
             OverviewGradientGlassSurface(gradient: gradient)
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func overviewClip<S: Shape>(_ shouldClip: Bool, in shape: S) -> some View {
+        if shouldClip {
+            self.clipShape(shape)
+        } else {
+            self
         }
     }
 }
@@ -2221,6 +2316,7 @@ struct OverviewNumericText: View, Equatable {
     let color: Color
 
     @Environment(\.fontResolutionContext) private var fontResolutionContext
+    @Environment(\.self) private var colorEnv
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.text == rhs.text && lhs.font == rhs.font && lhs.color == rhs.color
@@ -2228,6 +2324,13 @@ struct OverviewNumericText: View, Equatable {
 
     var body: some View {
         let resolvedFont = font.monospacedDigit().resolve(in: fontResolutionContext).ctFont as NSFont
+        let resolvedColor = color.resolve(in: colorEnv)
+        let nsColor = NSColor(
+            srgbRed: CGFloat(resolvedColor.red),
+            green: CGFloat(resolvedColor.green),
+            blue: CGFloat(resolvedColor.blue),
+            alpha: 1.0
+        )
         Text(text)
             .font(font)
             .monospacedDigit()
@@ -2236,10 +2339,174 @@ struct OverviewNumericText: View, Equatable {
                 GlyphixNumericLabelRepresentable(
                     text: text,
                     nsFont: resolvedFont,
-                    nsColor: NSColor(color)
+                    nsColor: nsColor
                 )
+                .opacity(Double(resolvedColor.opacity))
                 .allowsHitTesting(false)
             }
+    }
+}
+
+/// 透明占位菜单图标：用于 macOS `Menu` 中无图标的普通项，使其标题与带图标项（如勾选、操作图标）严格对齐同一列。
+enum MenuBlankIcon {
+    static let image: Image = {
+        let img = NSImage(size: NSSize(width: 14, height: 14))
+        img.isTemplate = true
+        return Image(nsImage: img)
+    }()
+}
+
+/// Core Animation 火焰呼吸图标叶：用 CALayer + CAAnimationGroup 在渲染服务侧执行呼吸动画，
+/// 彻底替代 SwiftUI `.symbolEffect(.pulse)`，避免每帧唤醒主线程 SwiftUI 视图树。
+struct OverviewFlamePulseIcon: View, Equatable {
+    let isActive: Bool
+
+    var body: some View {
+        OverviewFlamePulseRepresentable(isActive: isActive)
+            .frame(width: 28, height: 28)
+            .allowsHitTesting(false)
+    }
+}
+
+private struct OverviewFlamePulseRepresentable: NSViewRepresentable {
+    let isActive: Bool
+
+    func makeNSView(context: Context) -> OverviewFlamePulseNSView {
+        let view = OverviewFlamePulseNSView()
+        view.apply(isActive: isActive)
+        return view
+    }
+
+    func updateNSView(_ nsView: OverviewFlamePulseNSView, context: Context) {
+        nsView.apply(isActive: isActive)
+    }
+}
+
+private final class OverviewFlamePulseNSView: NSView {
+    private let iconLayer = CALayer()
+    private var currentActive: Bool?
+    private var lastScale: CGFloat = 0
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setup()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setup()
+    }
+
+    private func setup() {
+        wantsLayer = true
+        layer?.masksToBounds = false
+        iconLayer.contentsGravity = .center
+        iconLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        layer?.addSublayer(iconLayer)
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        iconLayer.bounds = bounds
+        iconLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        CATransaction.commit()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            iconLayer.removeAnimation(forKey: "flamePulse")
+        } else if let active = currentActive {
+            let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            if scale != lastScale {
+                renderSymbol(isActive: active, scale: scale)
+            }
+            updateAnimation(isActive: active)
+        }
+    }
+
+    func apply(isActive: Bool) {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        if currentActive != isActive || scale != lastScale {
+            currentActive = isActive
+            renderSymbol(isActive: isActive, scale: scale)
+        }
+        updateAnimation(isActive: isActive)
+    }
+
+    private func renderSymbol(isActive: Bool, scale: CGFloat) {
+        lastScale = scale
+        let symbolName = isActive ? "flame.fill" : "flame"
+        let tint: NSColor = isActive
+            ? NSColor(srgbRed: 1.0, green: 0.34, blue: 0.34, alpha: 1.0)
+            : NSColor.white.withAlphaComponent(0.55)
+        let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+            .applying(.init(paletteColors: [tint]))
+        guard let symbolImage = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config) else {
+            return
+        }
+        let imgSize = symbolImage.size
+        let pixelW = max(1, Int(ceil(imgSize.width * scale)))
+        let pixelH = max(1, Int(ceil(imgSize.height * scale)))
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelW,
+            pixelsHigh: pixelH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return
+        }
+        rep.size = imgSize
+        NSGraphicsContext.saveGraphicsState()
+        if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.current = ctx
+            symbolImage.draw(
+                in: NSRect(origin: .zero, size: imgSize),
+                from: .zero,
+                operation: .sourceOver,
+                fraction: 1.0
+            )
+        }
+        NSGraphicsContext.restoreGraphicsState()
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        iconLayer.contentsScale = scale
+        iconLayer.contents = rep.cgImage
+        CATransaction.commit()
+    }
+
+    private func updateAnimation(isActive: Bool) {
+        guard isActive, window != nil else {
+            iconLayer.removeAnimation(forKey: "flamePulse")
+            return
+        }
+        guard iconLayer.animation(forKey: "flamePulse") == nil else { return }
+
+        let opacityAnim = CABasicAnimation(keyPath: "opacity")
+        opacityAnim.fromValue = 1.0
+        opacityAnim.toValue = 0.36
+
+        let scaleAnim = CABasicAnimation(keyPath: "transform.scale")
+        scaleAnim.fromValue = 1.0
+        scaleAnim.toValue = 1.08
+
+        let group = CAAnimationGroup()
+        group.animations = [opacityAnim, scaleAnim]
+        group.duration = 1.15
+        group.autoreverses = true
+        group.repeatCount = .infinity
+        group.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        iconLayer.add(group, forKey: "flamePulse")
     }
 }
 
@@ -2488,7 +2755,7 @@ struct OverviewLatencyRangeBar: View {
     let statistics: OverviewLatencyStatistics?
     var itemID: String = ""
     var coordinateSpaceName: String = "overviewLatencyCard"
-    var onTapAverage: ((OverviewLatencyTooltipState) -> Void)? = nil
+    var onHoverAverage: ((String, OverviewLatencyTooltipState?) -> Void)? = nil
     private let minimumSegmentWidth: CGFloat = 6
     private let rangeBoundaries = [0, 50, 100, 200, 500, 1_000, 1_500, 2_000]
 
@@ -2528,32 +2795,35 @@ struct OverviewLatencyRangeBar: View {
                 .compositingGroup()
 
                 if let statistics {
-                    Button {
-                        let frame = proxy.frame(in: .named(coordinateSpaceName))
-                        onTapAverage?(
-                            OverviewLatencyTooltipState(
-                                id: itemID,
-                                value: statistics.avg,
-                                position: CGPoint(x: frame.minX + avgPos, y: frame.midY - 22)
-                            )
-                        )
-                    } label: {
-                        Circle()
-                            .fill(.white)
-                            .frame(width: 10, height: 10)
-                            .frame(width: 28, height: 28)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .position(x: avgPos, y: proxy.size.height / 2)
-                    .animation(.smooth(duration: 0.35), value: statistics)
-                    .accessibilityLabel(Text("平均延迟"))
-                    .accessibilityValue(Text("\(statistics.avg) ms"))
+                    Circle()
+                        .fill(.white)
+                        .frame(width: 10, height: 10)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
+                        .onHover { hovering in
+                            if hovering {
+                                let frame = proxy.frame(in: .named(coordinateSpaceName))
+                                onHoverAverage?(
+                                    itemID,
+                                    OverviewLatencyTooltipState(
+                                        id: itemID,
+                                        value: statistics.avg,
+                                        position: CGPoint(x: frame.minX + avgPos, y: frame.midY - 22)
+                                    )
+                                )
+                            } else {
+                                onHoverAverage?(itemID, nil)
+                            }
+                        }
+                        .position(x: avgPos, y: proxy.size.height / 2)
+                        .animation(.smooth(duration: 0.35), value: statistics)
+                        .accessibilityLabel(Text("平均延迟"))
+                        .accessibilityValue(Text("\(statistics.avg) ms"))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         }
-        .frame(height: 24)
+        .frame(height: 22)
     }
 
     private func barColor(_ millis: Int) -> Color {
@@ -2598,10 +2868,19 @@ struct OverviewRouteFlow: Identifiable, Equatable {
 struct OverviewTopologyChart: View, @MainActor Equatable {
     let flows: [OverviewRouteFlow]
     var exitLabelWidthRatio: CGFloat = 0.14
+    var labelFontSize: CGFloat = 6.5
+    var labelFontWeight: Font.Weight = .light
+    var usePrimaryLabelColor: Bool = false
     @State private var selectedRouteID: String?
+    @State private var hoveredSegmentID: String?
+    @State private var hoverPoint: CGPoint?
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.flows == rhs.flows && lhs.exitLabelWidthRatio == rhs.exitLabelWidthRatio
+        lhs.flows == rhs.flows
+            && lhs.exitLabelWidthRatio == rhs.exitLabelWidthRatio
+            && lhs.labelFontSize == rhs.labelFontSize
+            && lhs.labelFontWeight == rhs.labelFontWeight
+            && lhs.usePrimaryLabelColor == rhs.usePrimaryLabelColor
     }
 
     var body: some View {
@@ -2644,11 +2923,11 @@ struct OverviewTopologyChart: View, @MainActor Equatable {
                         .opacity(nodeOpacity(for: node.id, highlightedNodeIDs: highlightedNodeIDs))
 
                     Text(node.title)
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .lineLimit(node.lineLimit)
+                        .font(.system(size: labelFontSize, weight: labelFontWeight))
+                        .lineLimit(1)
                         .truncationMode(.tail)
                         .multilineTextAlignment(.leading)
-                        .foregroundStyle(.white)
+                        .foregroundStyle(usePrimaryLabelColor ? Color.primary : Color.white)
                         .frame(width: node.labelWidth, alignment: node.labelAlignment)
                         .position(x: node.labelRect.midX, y: node.labelRect.midY)
                         .opacity(nodeOpacity(for: node.id, highlightedNodeIDs: highlightedNodeIDs))
@@ -2659,11 +2938,61 @@ struct OverviewTopologyChart: View, @MainActor Equatable {
                         .fill(Color.white.opacity(0.001))
                         .contentShape(segment.path)
                         .onTapGesture {
-                            selectedRouteID = (selectedRouteID == segment.routeID) ? nil : segment.routeID
+                            if selectedRouteID == segment.routeID {
+                                selectedRouteID = nil
+                                hoveredSegmentID = nil
+                            } else {
+                                selectedRouteID = segment.routeID
+                                hoveredSegmentID = segment.id
+                            }
                         }
+                }
+
+                if let selectedRouteID,
+                   let hoveredSegmentID,
+                   let seg = layout.segments.first(where: { $0.id == hoveredSegmentID && $0.routeID == selectedRouteID }) {
+                    let anchor = hoverPoint ?? seg.midPoint
+                    let marginX = min(proxy.size.width * 0.25, 90)
+                    let clampedX = min(max(anchor.x, marginX), max(proxy.size.width - marginX, marginX))
+                    let clampedY = min(max(anchor.y - 24, 22), max(proxy.size.height - 22, 22))
+                    let fullFlow = "\(seg.sourceTitle) → \(seg.targetTitle)"
+                    let flowTitle = fullFlow.count > 36 ? String(fullFlow.prefix(35)) + "…" : fullFlow
+
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(flowTitle)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text("连接数: \(seg.count)")
+                            .font(.system(size: 9.5, weight: .regular).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .fixedSize()
+                    .glassEffect(.regular, in: .rect(cornerRadius: 10, style: .continuous))
+                    .position(x: clampedX, y: clampedY)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+            .onContinuousHover(coordinateSpace: .local) { phase in
+                switch phase {
+                case .active(let location):
+                    hoverPoint = location
+                    if let selectedRouteID {
+                        hoveredSegmentID = layout.segments
+                            .first(where: { $0.routeID == selectedRouteID && $0.path.contains(location) })?.id
+                    } else {
+                        hoveredSegmentID = nil
+                    }
+                case .ended:
+                    hoverPoint = nil
+                    hoveredSegmentID = nil
+                }
+            }
         }
     }
 
@@ -2698,6 +3027,16 @@ private struct OverviewTopologyLayout {
         let controlOffset: CGFloat
         let sourceNodeID: String
         let targetNodeID: String
+        let sourceTitle: String
+        let targetTitle: String
+        let count: Int
+
+        var midPoint: CGPoint {
+            CGPoint(
+                x: (startTop.x + endTop.x) / 2,
+                y: (startTop.y + startBottom.y + endTop.y + endBottom.y) / 4
+            )
+        }
 
         var path: Path {
             var path = Path()
@@ -2726,6 +3065,7 @@ private struct OverviewTopologyLayout {
         let targetLayer: TopologyColumn
         let targetKey: String
         let scaledValue: Double
+        let count: Int
     }
 
     private struct ColumnItem {
@@ -2759,7 +3099,7 @@ private struct OverviewTopologyLayout {
         let labelAlignment: Alignment
         let value: Double
         var minY: CGFloat
-        let height: CGFloat
+        var height: CGFloat
         var midY: CGFloat { minY + height / 2 }
     }
 
@@ -2811,25 +3151,29 @@ private struct OverviewTopologyLayout {
         let midItems = (chainItems + directExitItems).sorted {
             $0.sortRank != $1.sortRank ? $0.sortRank < $1.sortRank : $0.title.localizedStandardCompare($1.title) == .orderedAscending
         }
-        let thicknessScale = Self.minimumScale(columns: [sourceItems, ruleItems, midItems, leafExitItems], availableHeight: availableHeight, laneGap: laneGap)
+        let maxNodesInColumn = max(sourceItems.count, ruleItems.count, midItems.count, leafExitItems.count)
+        let effectiveLaneGap: CGFloat = maxNodesInColumn > 1
+            ? min(laneGap, (availableHeight * 0.28) / CGFloat(maxNodesInColumn - 1))
+            : laneGap
+        let thicknessScale = Self.minimumScale(columns: [sourceItems, ruleItems, midItems, leafExitItems], availableHeight: availableHeight, laneGap: effectiveLaneGap)
         var columns = [
             Self.makeInitialFrames(items: sourceItems, scale: thicknessScale),
             Self.makeInitialFrames(items: ruleItems, scale: thicknessScale),
             Self.makeInitialFrames(items: midItems, scale: thicknessScale),
             Self.makeInitialFrames(items: leafExitItems, scale: thicknessScale),
         ]
-        Self.resolveCollisions(columns: &columns, laneGap: laneGap, availableHeight: availableHeight)
+        Self.resolveCollisions(columns: &columns, laneGap: effectiveLaneGap, availableHeight: availableHeight)
         let edgeLayouts = Self.makeEdgeLayouts(edges: edges, exitDepths: exitDepths, scale: thicknessScale)
         var alpha: CGFloat = 1
         for _ in 0..<32 {
             alpha *= 0.99
             Self.relaxRightToLeft(columns: &columns, edgeLayouts: edgeLayouts, alpha: alpha)
-            Self.resolveCollisions(columns: &columns, laneGap: laneGap, availableHeight: availableHeight)
+            Self.resolveCollisions(columns: &columns, laneGap: effectiveLaneGap, availableHeight: availableHeight)
             Self.relaxLeftToRight(columns: &columns, edgeLayouts: edgeLayouts, alpha: alpha)
-            Self.resolveCollisions(columns: &columns, laneGap: laneGap, availableHeight: availableHeight)
+            Self.resolveCollisions(columns: &columns, laneGap: effectiveLaneGap, availableHeight: availableHeight)
         }
         for columnIndex in columns.indices {
-            Self.distributeColumnVertically(frames: &columns[columnIndex], availableHeight: availableHeight, laneGap: laneGap)
+            Self.distributeColumnVertically(frames: &columns[columnIndex], availableHeight: availableHeight, laneGap: effectiveLaneGap)
         }
 
         let sourceFrames = columns[0]
@@ -2837,10 +3181,10 @@ private struct OverviewTopologyLayout {
         let midFrames = columns[2]
         let exitFrames = columns[3]
 
-        nodes = Self.makeNodes(frames: sourceFrames, x: sourceX, nextX: ruleX, barWidth: barWidth, availableWidth: size.width, externalExitLabels: false)
-            + Self.makeNodes(frames: ruleFrames, x: ruleX, nextX: chainX, barWidth: barWidth, availableWidth: size.width, externalExitLabels: false)
-            + Self.makeNodes(frames: midFrames, x: chainX, nextX: exitX, barWidth: barWidth, availableWidth: size.width, externalExitLabels: false)
-            + Self.makeNodes(frames: exitFrames, x: exitX, nextX: size.width, barWidth: barWidth, availableWidth: size.width, externalExitLabels: true)
+        nodes = Self.makeNodes(frames: sourceFrames, x: sourceX, nextX: ruleX, barWidth: barWidth, availableWidth: size.width, availableHeight: availableHeight, externalExitLabels: false)
+            + Self.makeNodes(frames: ruleFrames, x: ruleX, nextX: chainX, barWidth: barWidth, availableWidth: size.width, availableHeight: availableHeight, externalExitLabels: false)
+            + Self.makeNodes(frames: midFrames, x: chainX, nextX: exitX, barWidth: barWidth, availableWidth: size.width, availableHeight: availableHeight, externalExitLabels: false)
+            + Self.makeNodes(frames: exitFrames, x: exitX, nextX: size.width, barWidth: barWidth, availableWidth: size.width, availableHeight: availableHeight, externalExitLabels: true)
 
         let frameMaps: [TopologyColumn: [String: NodeFrame]] = [
             .source: Dictionary(uniqueKeysWithValues: sourceFrames.map { ($0.id, $0) }),
@@ -2876,7 +3220,10 @@ private struct OverviewTopologyLayout {
                     opacity: 0.52,
                     controlOffset: controlOffset,
                     sourceNodeID: edgeLayout.sourceNodeID,
-                    targetNodeID: edgeLayout.targetNodeID
+                    targetNodeID: edgeLayout.targetNodeID,
+                    sourceTitle: edgeLayout.edge.sourceKey,
+                    targetTitle: edgeLayout.edge.targetKey,
+                    count: edgeLayout.edge.count
                 )
             )
         }
@@ -2893,14 +3240,14 @@ private struct OverviewTopologyLayout {
             let scaledValue = log10(Double(flow.count) + 1) * 10
             if flow.chainEntry.isEmpty {
                 return [
-                    Edge(id: "\(flow.id)-source-rule", routeID: flow.id, sourceLayer: .source, sourceKey: flow.source, targetLayer: .rule, targetKey: flow.rule, scaledValue: scaledValue),
-                    Edge(id: "\(flow.id)-rule-exit", routeID: flow.id, sourceLayer: .rule, sourceKey: flow.rule, targetLayer: .exit, targetKey: flow.chainExit, scaledValue: scaledValue),
+                    Edge(id: "\(flow.id)-source-rule", routeID: flow.id, sourceLayer: .source, sourceKey: flow.source, targetLayer: .rule, targetKey: flow.rule, scaledValue: scaledValue, count: flow.count),
+                    Edge(id: "\(flow.id)-rule-exit", routeID: flow.id, sourceLayer: .rule, sourceKey: flow.rule, targetLayer: .exit, targetKey: flow.chainExit, scaledValue: scaledValue, count: flow.count),
                 ]
             }
             return [
-                Edge(id: "\(flow.id)-source-rule", routeID: flow.id, sourceLayer: .source, sourceKey: flow.source, targetLayer: .rule, targetKey: flow.rule, scaledValue: scaledValue),
-                Edge(id: "\(flow.id)-rule-chain", routeID: flow.id, sourceLayer: .rule, sourceKey: flow.rule, targetLayer: .chain, targetKey: flow.chainEntry, scaledValue: scaledValue),
-                Edge(id: "\(flow.id)-chain-exit", routeID: flow.id, sourceLayer: .chain, sourceKey: flow.chainEntry, targetLayer: .exit, targetKey: flow.chainExit, scaledValue: scaledValue),
+                Edge(id: "\(flow.id)-source-rule", routeID: flow.id, sourceLayer: .source, sourceKey: flow.source, targetLayer: .rule, targetKey: flow.rule, scaledValue: scaledValue, count: flow.count),
+                Edge(id: "\(flow.id)-rule-chain", routeID: flow.id, sourceLayer: .rule, sourceKey: flow.rule, targetLayer: .chain, targetKey: flow.chainEntry, scaledValue: scaledValue, count: flow.count),
+                Edge(id: "\(flow.id)-chain-exit", routeID: flow.id, sourceLayer: .chain, sourceKey: flow.chainEntry, targetLayer: .exit, targetKey: flow.chainExit, scaledValue: scaledValue, count: flow.count),
             ]
         }
     }
@@ -2946,9 +3293,10 @@ private struct OverviewTopologyLayout {
             guard !items.isEmpty else { return nil }
             let total = items.reduce(0.0) { $0 + $1.value }
             guard total > 0 else { return nil }
-            return (availableHeight - CGFloat(max(items.count - 1, 0)) * laneGap) / CGFloat(total)
+            let usable = max(availableHeight - CGFloat(max(items.count - 1, 0)) * laneGap, 1)
+            return usable / CGFloat(total)
         }
-        return max(scales.min() ?? 1, 1)
+        return max(scales.min() ?? 1, 0.01)
     }
 
     private static func makeInitialFrames(items: [ColumnItem], scale: CGFloat) -> [NodeFrame] {
@@ -3012,6 +3360,20 @@ private struct OverviewTopologyLayout {
                         let dy = columns[columnIndex][nodeIndex].minY + columns[columnIndex][nodeIndex].height + laneGap - currentY
                         if dy > 0 { columns[columnIndex][nodeIndex].minY -= dy }
                         currentY = columns[columnIndex][nodeIndex].minY
+                    }
+                }
+                if let firstMinY = columns[columnIndex].first?.minY, firstMinY < 0 {
+                    let shift = -firstMinY
+                    for nodeIndex in columns[columnIndex].indices {
+                        columns[columnIndex][nodeIndex].minY += shift
+                    }
+                    let bottom = columns[columnIndex].last.map { $0.minY + $0.height } ?? availableHeight
+                    if bottom > availableHeight, bottom > 0 {
+                        let ratio = availableHeight / bottom
+                        for nodeIndex in columns[columnIndex].indices {
+                            columns[columnIndex][nodeIndex].minY *= ratio
+                            columns[columnIndex][nodeIndex].height = max(columns[columnIndex][nodeIndex].height * ratio, 1)
+                        }
                     }
                 }
             }
@@ -3100,24 +3462,23 @@ private struct OverviewTopologyLayout {
         nextX: CGFloat,
         barWidth: CGFloat,
         availableWidth: CGFloat,
+        availableHeight: CGFloat,
         externalExitLabels: Bool
     ) -> [Node] {
         frames.map { frame in
+            let labelHeight: CGFloat = 12
+            let lineLimit: Int = 1
+            let labelX = x + barWidth / 2 + (externalExitLabels ? 6 : 8)
             let labelWidth: CGFloat
-            let labelHeight: CGFloat
-            let lineLimit: Int
             if externalExitLabels {
-                labelWidth = max(min(availableWidth * 0.14, availableWidth - x - 8), 1)
-                labelHeight = 24
-                lineLimit = 2
+                labelWidth = max(availableWidth - labelX - 2, 1)
             } else {
                 labelWidth = max(nextX - x - 16, 1)
-                labelHeight = 14
-                lineLimit = 1
             }
-            let labelX = x + barWidth / 2 + 8
             let barRect = CGRect(x: x - barWidth / 2, y: frame.minY, width: barWidth, height: frame.height)
-            let labelRect = CGRect(x: labelX, y: frame.midY - labelHeight / 2, width: labelWidth, height: labelHeight)
+            let rawLabelY = frame.midY - labelHeight / 2
+            let clampedLabelY = min(max(rawLabelY, 0), max(availableHeight - labelHeight, 0))
+            let labelRect = CGRect(x: labelX, y: clampedLabelY, width: labelWidth, height: labelHeight)
             let title = externalExitLabels ? frame.title : (frame.title.count > 20 ? String(frame.title.prefix(20)) + "..." : frame.title)
             return Node(id: frame.id, title: title, color: frame.color, barRect: barRect,
                         labelRect: labelRect, labelWidth: labelWidth, labelAlignment: frame.labelAlignment, lineLimit: lineLimit)
@@ -3348,12 +3709,18 @@ struct OverviewLatencyDetailSheet: View {
             item: item,
             isSelected: probes.selectedLatencyIDs.contains(item.id),
             onToggle: { probes.setLatencySelected(item.id, selected: $0) },
-            onTapBar: { value, frame in
-                barTip = value.map {
-                    OverviewLatencyBarTip(
-                        value: $0,
-                        position: CGPoint(x: frame.midX, y: max(20, frame.minY - 12))
-                    )
+            onHoverBar: { barIndex, value, frame in
+                let tipID = "\(item.id)-\(barIndex)"
+                withAnimation(.easeInOut(duration: 0.12)) {
+                    if let value, let frame {
+                        barTip = OverviewLatencyBarTip(
+                            id: tipID,
+                            value: value,
+                            position: CGPoint(x: frame.midX, y: max(20, frame.minY - 12))
+                        )
+                    } else if barTip?.id == tipID {
+                        barTip = nil
+                    }
                 }
             }
         )
@@ -3361,6 +3728,7 @@ struct OverviewLatencyDetailSheet: View {
 }
 
 private struct OverviewLatencyBarTip {
+    let id: String
     let value: Int
     let position: CGPoint
 }
@@ -3369,7 +3737,7 @@ private struct OverviewLatencyTargetCard: View {
     let item: OverviewProbeStore.LatencyItem
     let isSelected: Bool
     let onToggle: (Bool) -> Void
-    let onTapBar: (Int?, CGRect) -> Void
+    let onHoverBar: (Int, Int?, CGRect?) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -3392,7 +3760,7 @@ private struct OverviewLatencyTargetCard: View {
                 .padding(.top, 6)
 
             VStack(alignment: .leading, spacing: 4) {
-                OverviewLatencySampleBars(values: item.samples, onTapBar: onTapBar)
+                OverviewLatencySampleBars(values: item.samples, onHoverBar: onHoverBar)
                     .frame(height: 48)
 
                 HStack(spacing: 0) {
@@ -3433,7 +3801,7 @@ private struct OverviewLatencyTargetCard: View {
 
 private struct OverviewLatencySampleBars: View {
     let values: [Int]
-    let onTapBar: (Int?, CGRect) -> Void
+    let onHoverBar: (Int, Int?, CGRect?) -> Void
     private let rounds = 10
     private let barSpacing: CGFloat = 4
 
@@ -3443,16 +3811,18 @@ private struct OverviewLatencySampleBars: View {
                 GeometryReader { proxy in
                     let value = value(at: index)
                     let height = barHeight(value, available: proxy.size.height)
-                    Button {
-                        onTapBar(value, proxy.frame(in: .named(overviewConnectivityCoordinateSpace)))
-                    } label: {
-                        RoundedRectangle(cornerRadius: 2, style: .continuous)
-                            .fill(barColor(value))
-                            .frame(height: height)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(barColor(value))
+                        .frame(height: height)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                        .contentShape(Rectangle())
+                        .onHover { hovering in
+                            if hovering, let value {
+                                onHoverBar(index, value, proxy.frame(in: .named(overviewConnectivityCoordinateSpace)))
+                            } else {
+                                onHoverBar(index, nil, nil)
+                            }
+                        }
                 }
             }
         }

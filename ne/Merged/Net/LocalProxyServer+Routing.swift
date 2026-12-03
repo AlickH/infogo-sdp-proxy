@@ -331,9 +331,9 @@ extension LocalProxyServer {
         if let uaRules,
            let action = UserAgentRules.decision(uaRules, userAgent: userAgent) {
             switch action {
-            case .reject:
-                Diag.log("proxy", "[UA规则] \(host):\(port) UA=\(userAgent ?? "-") → 拒绝")
-                throw LocalProxyError.rejected
+            case .reject(let rejectPolicy):
+                Diag.log("proxy", "[UA规则] \(host):\(port) UA=\(userAgent ?? "-") → \(rejectPolicy.rawValue)")
+                throw LocalProxyError.rejected(rejectPolicy)
             case .direct:
                 Diag.log("proxy", "[UA规则] \(host):\(port) → 直连")
                 return .direct
@@ -369,8 +369,8 @@ extension LocalProxyServer {
         switch outbound {
         case .direct:
             return .direct
-        case .reject:
-            throw LocalProxyError.rejected
+        case .reject(let rejectPolicy):
+            throw LocalProxyError.rejected(rejectPolicy)
         case .stream(_, let policy):
             return .stream(policy: policy, group: group, ip: ip)
         case .tunnel(let engine):
@@ -399,11 +399,14 @@ extension LocalProxyServer {
                                              group: group, realIP: ip),
                         true, group, policy)
             }
-        } catch LocalProxyError.rejected {
+        } catch LocalProxyError.rejected(let requestedPolicy) {
+            let effective = RejectAutoDropTracker.shared.effectiveMode(
+                for: requestedPolicy, host: host)
             // 系统代理这条路上的拒绝同样要能在「最近请求」里看到。
             RequestLog.shared.noteRejected(host: host, port: port, rule: nil,
+                                           policy: effective.rawValue,
                                            proto: "TCP", remoteAddress: nil)
-            throw LocalProxyError.rejected
+            throw LocalProxyError.rejected(effective)
         }
     }
 
@@ -446,41 +449,185 @@ extension LocalProxyServer {
     func dialStreamProxy(policy: String, host: String, port: UInt16,
                          group: String? = nil, realIP: UInt32? = nil) async throws -> ProxyStream {
         let asn = realIP.flatMap { GeoIPStore.shared.autonomousSystem(of: $0)?.number }
-        var currentPolicy = policy
-        var tried: Set<String> = []
-        var lastError: Error = LocalProxyError.noDialer
+        guard let initialDialer = DialerRegistry.shared.dialer(for: policy) else {
+            Diag.log("proxy", "策略「\(policy)」没有原生实现；该应用请走 TUN")
+            throw LocalProxyError.noDialer
+        }
 
-        for attempt in 0...2 {
-            tried.insert(currentPolicy)
-            guard let dialer = DialerRegistry.shared.dialer(for: currentPolicy) else {
-                Diag.log("proxy", "策略「\(currentPolicy)」没有原生实现；该应用请走 TUN")
-                throw LocalProxyError.noDialer
-            }
+        // 若未开启 Smart 故障转移，保持简单单路拨号。
+        guard let group else {
             let start = Date()
             do {
                 let stream: ProxyStream = try await withCheckedThrowingContinuation { cont in
-                    dialer.connect(host: host, port: port, queue: .global()) { result in
+                    initialDialer.connect(host: host, port: port, queue: .global()) { result in
                         cont.resume(with: result)
                     }
                 }
-                let connectMs = max(1, Int(Date().timeIntervalSince(start) * 1000))
-                LatencyStore.shared.recordSuccess(
-                    currentPolicy, connectMs: connectMs, host: host, asn: asn)
+                _ = start
                 return stream
             } catch {
-                lastError = error
-                LatencyStore.shared.recordFailure(currentPolicy, host: host, asn: asn)
-                if attempt < 2, let group,
-                   let next = nextSmartFailover(group: group, domain: host,
-                                                realIP: realIP, excluding: tried) {
-                    Diag.log("proxy", "[本地代理] smart 透明故障转移 \(host):\(port) \(currentPolicy) → \(next)")
-                    currentPolicy = next
-                    continue
-                }
-                throw lastError
+                LatencyStore.shared.recordFailure(policy, host: host, asn: asn)
+                throw error
             }
         }
-        throw lastError
+
+        // 支持 Smart 组并发竞速备份（Backup Connector）：主节点慢握手时并行拉起备用节点。
+        final class LocalDialRace: @unchecked Sendable {
+            private let lock = NSLock()
+            private let host: String
+            private let port: UInt16
+            private let group: String
+            private let realIP: UInt32?
+            private let asn: UInt64?
+            private let nextFailover: @Sendable (String, String?, UInt32?, Set<String>) -> String?
+            private let cont: CheckedContinuation<ProxyStream, Error>
+            private let queue = DispatchQueue.global(qos: .userInitiated)
+            private var tried: Set<String> = []
+            private var inFlight = 0
+            private var retriesUsed = 0
+            private let maxRetries = 2
+            private var settled = false
+            private var slowTimer: DispatchWorkItem?
+            private var lastError: Error = LocalProxyError.noDialer
+
+            init(host: String, port: UInt16, group: String, realIP: UInt32?, asn: UInt64?,
+                 nextFailover: @escaping @Sendable (String, String?, UInt32?, Set<String>) -> String?,
+                 cont: CheckedContinuation<ProxyStream, Error>) {
+                self.host = host
+                self.port = port
+                self.group = group
+                self.realIP = realIP
+                self.asn = asn
+                self.nextFailover = nextFailover
+                self.cont = cont
+            }
+
+            private func cancelSlowTimer() {
+                lock.lock()
+                let t = slowTimer
+                slowTimer = nil
+                lock.unlock()
+                t?.cancel()
+            }
+
+            func launch(policyName: String, dialer: any ProxyDialer, isPrimary: Bool) {
+                let attemptStart = Date()
+                let shouldStart: Bool = {
+                    lock.lock(); defer { lock.unlock() }
+                    guard !settled else { return false }
+                    tried.insert(policyName)
+                    inFlight += 1
+                    return true
+                }()
+                guard shouldStart else { return }
+
+                if isPrimary {
+                    let thresholdSec: TimeInterval = {
+                        if let expected = LatencyStore.shared.expectedConnectLatency(for: policyName) {
+                            return min(3.0, max(0.35, expected * 1.8 + 0.15))
+                        }
+                        return 1.5
+                    }()
+                    let timer = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        let excluding: Set<String>? = {
+                            self.lock.lock(); defer { self.lock.unlock() }
+                            guard !self.settled, self.retriesUsed < self.maxRetries else { return nil }
+                            return self.tried
+                        }()
+                        guard let excluding,
+                              let nextPolicy = self.nextFailover(self.group, self.host, self.realIP, excluding),
+                              let nextDialer = DialerRegistry.shared.dialer(for: nextPolicy) else {
+                            return
+                        }
+                        let reserved: Bool = {
+                            self.lock.lock(); defer { self.lock.unlock() }
+                            guard !self.settled, self.retriesUsed < self.maxRetries else { return false }
+                            self.retriesUsed += 1
+                            return true
+                        }()
+                        guard reserved else { return }
+                        Diag.log("proxy", "[本地代理] smart 并发竞速备份（>\(String(format: "%.1f", thresholdSec))s）\(self.host):\(self.port) \(policyName) → \(nextPolicy)")
+                        self.launch(policyName: nextPolicy, dialer: nextDialer, isPrimary: false)
+                    }
+                    lock.lock()
+                    slowTimer = timer
+                    lock.unlock()
+                    queue.asyncAfter(deadline: .now() + thresholdSec, execute: timer)
+                }
+
+                dialer.connect(host: host, port: port, queue: queue) { [self] result in
+                    if isPrimary { self.cancelSlowTimer() }
+                    switch result {
+                    case .success(let stream):
+                        let won: Bool = {
+                            self.lock.lock(); defer { self.lock.unlock() }
+                            self.inFlight = max(0, self.inFlight - 1)
+                            if self.settled { return false }
+                            self.settled = true
+                            return true
+                        }()
+                        guard won else {
+                            stream.cancel()
+                            return
+                        }
+                        self.cancelSlowTimer()
+                        self.cont.resume(returning: stream)
+                    case .failure(let error):
+                        LatencyStore.shared.recordFailure(policyName, host: self.host, asn: self.asn)
+                        enum Action { case ignore, retry(Set<String>), waitOthers, giveUp }
+                        let action: Action = {
+                            self.lock.lock(); defer { self.lock.unlock() }
+                            self.lastError = error
+                            self.inFlight = max(0, self.inFlight - 1)
+                            if self.settled { return .ignore }
+                            if self.retriesUsed < self.maxRetries {
+                                self.retriesUsed += 1
+                                return .retry(self.tried)
+                            }
+                            if self.inFlight > 0 { return .waitOthers }
+                            self.settled = true
+                            return .giveUp
+                        }()
+                        switch action {
+                        case .retry(let excluding):
+                            if let nextPolicy = self.nextFailover(self.group, self.host, self.realIP, excluding),
+                               let nextDialer = DialerRegistry.shared.dialer(for: nextPolicy) {
+                                Diag.log("proxy", "[本地代理] smart 透明故障转移 \(self.host):\(self.port) \(policyName) → \(nextPolicy)")
+                                self.launch(policyName: nextPolicy, dialer: nextDialer, isPrimary: false)
+                                return
+                            }
+                            let finalErr: Error? = {
+                                self.lock.lock(); defer { self.lock.unlock() }
+                                if self.settled { return nil }
+                                if self.inFlight > 0 { return nil }
+                                self.settled = true
+                                return self.lastError
+                            }()
+                            if let finalErr {
+                                self.cancelSlowTimer()
+                                self.cont.resume(throwing: finalErr)
+                            }
+                        case .giveUp:
+                            self.cancelSlowTimer()
+                            self.cont.resume(throwing: error)
+                        case .waitOthers, .ignore:
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        return try await withCheckedThrowingContinuation { cont in
+            let race = LocalDialRace(
+                host: host, port: port, group: group, realIP: realIP, asn: asn,
+                nextFailover: { [weak self] g, d, ip, excl in
+                    self?.nextSmartFailover(group: g, domain: d, realIP: ip, excluding: excl)
+                },
+                cont: cont)
+            race.launch(policyName: policy, dialer: initialDialer, isPrimary: true)
+        }
     }
 
     func dialStream(policy: String, host: String, port: UInt16,

@@ -1,91 +1,262 @@
-import SwiftUI
 import AppKit
+import Combine
+import Foundation
+import Darwin
 
-/// 菜单栏下拉菜单（系统原生菜单）。
+/// 菜单栏常驻进程协调器：通过 App Group 内的文件锁保证全机最多只有一个 `--menubar` 进程。
+enum MenuBarProcessLauncher {
+    private static var lockURL: URL? {
+        SharedStore.dataDirectory?.appendingPathComponent("menubar.lock")
+    }
+
+    static func acquireLock() -> Int32? {
+        guard let path = lockURL?.path else { return nil }
+        let fd = open(path, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else { return nil }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            return fd
+        }
+        close(fd)
+        return nil
+    }
+
+    static func isRunning() -> Bool {
+        guard let path = lockURL?.path else { return false }
+        let fd = open(path, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else { return false }
+        let locked = (flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK)
+        if !locked {
+            flock(fd, LOCK_UN)
+        }
+        close(fd)
+        return locked
+    }
+
+    @MainActor
+    static func ensureRunning() {
+        guard !isRunning() else { return }
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        config.activates = false
+        config.arguments = ["--menubar"]
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { _, _ in }
+    }
+}
+
+/// 纯 AppKit 菜单栏常驻进程（`Flame --menubar`）。
 ///
-/// `.menu` 样式的原生菜单——点一下弹出系统菜单，和 Surge 一致。
-///
-/// 这里只放最常用的开关；配置、日志、资源列表都在主窗口里。
-struct MenuBarMenu: View {
-    @ObservedObject var model: AppModel
-    @ObservedObject private var profileStore = ProfileStore.shared
-    let openMainWindow: () -> Void
+/// 不触碰 SwiftUI、Metal、Swift Charts、WebKit 或 Liquid Glass，
+/// 关闭主窗口后主 UI 进程直接退出 100% 释放内存，只留本进程常驻菜单栏。
+@MainActor
+enum MenuBarAgentApp {
+    private static var strongDelegate: MenuBarAgentDelegate?
 
-    var body: some View {
-        // 总开关：读 model.vpnOn（与主界面同一来源）
-        Button {
-            model.setVPNWanted(!model.vpnOn)
-        } label: {
-            Text(model.vpnOn ? "断开 VPN（\(model.vpnStatus)）" : "连接 VPN")
+    static func run() {
+        guard let lockFD = MenuBarProcessLauncher.acquireLock() else {
+            exit(0)
         }
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = MenuBarAgentDelegate(lockFD: lockFD)
+        strongDelegate = delegate
+        app.delegate = delegate
+        app.run()
+    }
+}
 
-        Divider()
+@MainActor
+private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let lockFD: Int32
+    private var statusItem: NSStatusItem?
+    private let menu = NSMenu()
+    private var cancellables = Set<AnyCancellable>()
 
-        Picker("出站模式", selection: Binding(
-            get: { model.routingMode },
-            set: { model.setRoutingMode($0) }
-        )) {
-            ForEach(RoutingMode.allCases) { mode in
-                Text(mode.menuTitle).tag(mode)
+    init(lockFD: Int32) {
+        self.lockFD = lockFD
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        menu.delegate = self
+        item.menu = menu
+        statusItem = item
+        updateIcon(connected: MergedVPN.shared.connectedDate != nil)
+
+        MergedVPN.shared.$connectedDate
+            .receive(on: RunLoop.main)
+            .sink { [weak self] date in
+                self?.updateIcon(connected: date != nil)
             }
-        }
-        .pickerStyle(.inline)
+            .store(in: &cancellables)
 
-        if model.routingMode == .global && !model.globalProxyChoices.isEmpty {
-            let currentTarget = model.effectiveGlobalProxyTarget ?? "无"
-            Menu("全局出口：\(currentTarget)") {
-                Button {
-                    model.setGlobalProxy("")
-                } label: {
-                    let autoTitle = "自动（\(model.defaultGlobalProxyTarget ?? "无")）"
-                    if model.globalProxy.isEmpty {
-                        Label(autoTitle, systemImage: "checkmark")
-                    } else {
-                        Text(autoTitle)
-                    }
+        MergedVPN.shared.restore(allowAutoStart: false)
+        PolicySwitchNotifier.shared.start()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openMainWindow()
+        return false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        flock(lockFD, LOCK_UN)
+        close(lockFD)
+    }
+
+    private func updateIcon(connected: Bool) {
+        guard let button = statusItem?.button else { return }
+        let symbol = connected ? "flame.fill" : "flame"
+        let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "Flame")
+        img?.isTemplate = true
+        button.image = img
+    }
+
+    // MARK: - NSMenuDelegate
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let vpn = MergedVPN.shared
+        vpn.syncRoutingFromTunnel()
+
+        let vpnTitle = vpn.on ? "断开 VPN（\(vpn.statusText)）" : "连接 VPN"
+        let toggleItem = NSMenuItem(title: vpnTitle, action: #selector(toggleVPN), keyEquivalent: "")
+        toggleItem.target = self
+        menu.addItem(toggleItem)
+
+        menu.addItem(.separator())
+
+        let modeHeader = NSMenuItem(title: "出站模式", action: nil, keyEquivalent: "")
+        modeHeader.isEnabled = false
+        menu.addItem(modeHeader)
+
+        for mode in RoutingMode.allCases {
+            let item = NSMenuItem(title: mode.menuTitle, action: #selector(selectRoutingMode(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = (vpn.routingMode == mode) ? .on : .off
+            menu.addItem(item)
+        }
+
+        if vpn.routingMode == .global {
+            let info = Self.loadGlobalProxyInfo()
+            if !info.choices.isEmpty {
+                let explicit = vpn.globalProxy.trimmingCharacters(in: .whitespaces)
+                let matchedExplicit = info.choices.first { $0.caseInsensitiveCompare(explicit) == .orderedSame }
+                let currentTarget = matchedExplicit ?? info.defaultTarget ?? "无"
+
+                let sub = NSMenu()
+                let autoTitle = "自动（\(info.defaultTarget ?? "无")）"
+                let autoItem = NSMenuItem(title: autoTitle, action: #selector(selectGlobalProxy(_:)), keyEquivalent: "")
+                autoItem.target = self
+                autoItem.representedObject = ""
+                autoItem.state = explicit.isEmpty ? .on : .off
+                sub.addItem(autoItem)
+                sub.addItem(.separator())
+
+                for name in info.choices {
+                    let choiceItem = NSMenuItem(title: name, action: #selector(selectGlobalProxy(_:)), keyEquivalent: "")
+                    choiceItem.target = self
+                    choiceItem.representedObject = name
+                    choiceItem.state = (!explicit.isEmpty && explicit.caseInsensitiveCompare(name) == .orderedSame) ? .on : .off
+                    sub.addItem(choiceItem)
                 }
-                Divider()
-                ForEach(model.globalProxyChoices, id: \.self) { name in
-                    Button {
-                        model.setGlobalProxy(name)
-                    } label: {
-                        if model.globalProxy.caseInsensitiveCompare(name) == .orderedSame {
-                            Label(name, systemImage: "checkmark")
-                        } else {
-                            Text(name)
-                        }
-                    }
-                }
+
+                let parent = NSMenuItem(title: "全局出口：\(currentTarget)", action: nil, keyEquivalent: "")
+                parent.submenu = sub
+                menu.addItem(parent)
             }
         }
 
-        Divider()
+        menu.addItem(.separator())
 
-        Button {
-            openMainWindow()
-            NSApp.activate(ignoringOtherApps: true)
-        } label: {
-            Text("打开主窗口…")
-        }
-        .keyboardShortcut("o")
+        let openItem = NSMenuItem(title: "打开主窗口…", action: #selector(openMainWindow), keyEquivalent: "o")
+        openItem.target = self
+        menu.addItem(openItem)
 
-        Divider()
+        menu.addItem(.separator())
 
-        Button {
-            model.setVPNWanted(false)
-            // 给 stopVPNTunnel 一点时间落地；用户明确选择“退出并断开”。
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                NSApp.terminate(nil)
+        let quitDisconnect = NSMenuItem(title: "退出并断开 VPN", action: #selector(quitAndDisconnect), keyEquivalent: "")
+        quitDisconnect.target = self
+        menu.addItem(quitDisconnect)
+
+        let quitKeep = NSMenuItem(title: "退出界面（VPN 保持运行）", action: #selector(quitKeepVPN), keyEquivalent: "q")
+        quitKeep.target = self
+        menu.addItem(quitKeep)
+    }
+
+    // MARK: - Actions
+
+    @objc private func toggleVPN() {
+        let vpn = MergedVPN.shared
+        vpn.setWanted(!vpn.on)
+    }
+
+    @objc private func selectRoutingMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String else { return }
+        MergedVPN.shared.setRoutingMode(RoutingMode.parse(raw))
+    }
+
+    @objc private func selectGlobalProxy(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? String else { return }
+        MergedVPN.shared.setGlobalProxy(target)
+    }
+
+    @objc private func openMainWindow() {
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        if let bid = Bundle.main.bundleIdentifier {
+            let siblings = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+            if let uiApp = siblings.first(where: { $0.processIdentifier != myPID && $0.activationPolicy == .regular }) {
+                uiApp.activate(options: [.activateAllWindows])
+                return
             }
-        } label: {
-            Text("退出并断开 VPN")
         }
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        config.activates = true
+        config.arguments = ["--ui"]
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { _, _ in }
+    }
 
-        Button {
+    private func terminateSiblingUIProcesses() {
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        guard let bid = Bundle.main.bundleIdentifier else { return }
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+        where app.processIdentifier != myPID {
+            app.terminate()
+        }
+    }
+
+    @objc private func quitAndDisconnect() {
+        terminateSiblingUIProcesses()
+        MergedVPN.shared.setWanted(false)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
             NSApp.terminate(nil)
-        } label: {
-            Text("退出界面（VPN 保持运行）")
         }
-        .keyboardShortcut("q")
+    }
+
+    @objc private func quitKeepVPN() {
+        terminateSiblingUIProcesses()
+        NSApp.terminate(nil)
+    }
+
+    /// 仅在用户处于全局模式并点击菜单栏时按需解析一次配置，用完即释放，不常驻内存。
+    private static func loadGlobalProxyInfo() -> (choices: [String], defaultTarget: String?) {
+        guard let url = SharedStore.dataDirectory?.appendingPathComponent("profile.yaml"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else {
+            return ([], nil)
+        }
+        let raw = ProfileCodec.parse(text)
+        let effective = raw.expanded { _, providerURL in ProxyProviderLoader.cached(url: providerURL) }
+        var seen = Set<String>()
+        var out: [String] = []
+        for name in effective.proxyGroups.map(\.name) + effective.proxies.map(\.name) {
+            if seen.insert(name).inserted { out.append(name) }
+        }
+        return (out, effective.defaultGlobalProxyTarget)
     }
 }

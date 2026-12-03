@@ -139,6 +139,27 @@ private func runIPLinkTests(_ t: ZTTestRunner) {
     _ = linkA.handleIncomingEthernet(srcMAC: macB, etherType: ZTIPLink.etherTypeARP, payload: arpReply)
     t.check(boxA.sentFrames.count == 2 && boxA.sentFrames[1].0 == macB && boxA.sentFrames[1].1 == ZTIPLink.etherTypeIPv4,
             "ZTIPLink flushes queued IPv4 packet upon ARP reply")
+
+    // 托管 via 路由：访问 192.168.50.10 时应向网关 10.147.20.2 发 ARP（直接命中已有 ARP 缓存并单播给 B）
+    linkA.updateManagedRoutes(["192.168.50.0/24 via 10.147.20.2"])
+    var viaPkt = Data(count: 20)
+    viaPkt[0] = 0x45; viaPkt[3] = 20; viaPkt[8] = 64; viaPkt[9] = 1
+    viaPkt[12] = 10; viaPkt[13] = 147; viaPkt[14] = 20; viaPkt[15] = 1
+    viaPkt[16] = 192; viaPkt[17] = 168; viaPkt[18] = 50; viaPkt[19] = 10
+    _ = linkA.sendIPPacket(viaPkt)
+    t.check(boxA.sentFrames.count == 3 && boxA.sentFrames[2].0 == macB && boxA.sentFrames[2].1 == ZTIPLink.etherTypeIPv4,
+            "ZTIPLink resolves managed via-route gateway ARP instead of destination IP")
+
+    // VL1 分片与重组闭环（> 1432B 报文自动分片并还原）
+    let bigPayload = Data((0..<2600).map { UInt8($0 & 0xFF) })
+    let bigPkt = ZTPacket(destination: addrB, source: addrA, verb: .frame, payload: bigPayload)
+    let frags = ZTNode.fragmentPacket(bigPkt.data)
+    t.check(frags.count == 2 && frags[0].count == ZTNode.maxUDPPayload && frags[1][13] == 0xFF,
+            "ZTNode splits >1432B packet into VL1 fragments")
+    var asmTable: [UInt64: ZTNode.FragmentAssembly] = [:]
+    let p0 = ZTNode.reassembleFragmentParts(into: &asmTable, data: frags[0])
+    let p1 = ZTNode.reassembleFragmentParts(into: &asmTable, data: frags[1])
+    t.check(p0 == nil && p1 == bigPkt.data, "ZTNode reassembles VL1 fragments into exact original packet")
 }
 
 @main

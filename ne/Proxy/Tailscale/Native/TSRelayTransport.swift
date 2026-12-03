@@ -24,10 +24,15 @@ final class TSDERPClient: @unchecked Sendable {
     private let lock = NSLock()
     private var conn: NWConnection?
     private var recvBuf = Data()
+    private var recvOffset = 0
     private var upgraded = false
     private var ready = false
     private var stopped = false
     private var keepAliveTimer: DispatchSourceTimer?
+    private var pendingFrames: [(dst: Data, payload: Data, enqueuedAt: Date)] = []
+    private var inFlightSends = 0
+    private static let maxPendingFrames = 64
+    private static let maxInFlightSends = 128
 
     private var onReady: ((Int) -> Void)?
     private var onPacket: ((Data, Data) -> Void)?
@@ -55,6 +60,9 @@ final class TSDERPClient: @unchecked Sendable {
         self.upgraded = false
         self.ready = false
         self.recvBuf.removeAll(keepingCapacity: true)
+        self.recvOffset = 0
+        self.pendingFrames.removeAll()
+        self.inFlightSends = 0
         lock.unlock()
 
         let nwPort = NWEndpoint.Port(rawValue: port) ?? .https
@@ -81,15 +89,34 @@ final class TSDERPClient: @unchecked Sendable {
     func sendPacket(_ payload: Data, toNodeKey dstNodeKey: Data) {
         guard dstNodeKey.count == 32 else { return }
         lock.lock()
+        guard !stopped else { lock.unlock(); return }
         let isReady = ready
         let c = conn
+        if !isReady {
+            let now = Date()
+            pendingFrames.removeAll { now.timeIntervalSince($0.enqueuedAt) > 5.0 }
+            if pendingFrames.count >= Self.maxPendingFrames {
+                pendingFrames.removeFirst()
+            }
+            pendingFrames.append((dst: dstNodeKey, payload: payload, enqueuedAt: now))
+            lock.unlock()
+            return
+        }
+        guard let c, inFlightSends < Self.maxInFlightSends else {
+            lock.unlock()
+            return
+        }
+        inFlightSends += 1
         lock.unlock()
-        guard isReady, let c else { return }
 
+        sendPacketFrame(c, payload: payload, toNodeKey: dstNodeKey, alreadyCounted: true)
+    }
+
+    private func sendPacketFrame(_ c: NWConnection, payload: Data, toNodeKey dstNodeKey: Data, alreadyCounted: Bool) {
         var body = Data(capacity: 32 + payload.count)
         body.append(dstNodeKey)
         body.append(payload)
-        sendFrame(c, type: Self.frameSendPacket, payload: body)
+        sendFrame(c, type: Self.frameSendPacket, payload: body, countInFlight: alreadyCounted)
     }
 
     func stop() {
@@ -99,6 +126,7 @@ final class TSDERPClient: @unchecked Sendable {
         ready = false
         let c = conn; conn = nil
         let t = keepAliveTimer; keepAliveTimer = nil
+        pendingFrames.removeAll()
         onReady = nil; onPacket = nil; onDisconnect = nil
         lock.unlock()
 
@@ -133,10 +161,10 @@ final class TSDERPClient: @unchecked Sendable {
         recvBuf.append(chunk)
         if !upgraded {
             let sep = Data([0x0D, 0x0A, 0x0D, 0x0A])
-            guard let range = recvBuf.range(of: sep) else { return }
-            let headerBytes = recvBuf.subdata(in: recvBuf.startIndex..<range.lowerBound)
+            guard let range = recvBuf.range(of: sep, in: recvOffset..<recvBuf.endIndex) else { return }
+            let headerBytes = recvBuf.subdata(in: recvOffset..<range.lowerBound)
             let headerStr = String(data: headerBytes, encoding: .utf8) ?? ""
-            recvBuf.removeSubrange(recvBuf.startIndex..<range.upperBound)
+            recvOffset = range.upperBound
             guard headerStr.contains(" 101 ") else {
                 handleClose(NSError(domain: "TSRelay", code: 101, userInfo: [NSLocalizedDescriptionKey: "relay upgrade rejected"]))
                 return
@@ -144,18 +172,26 @@ final class TSDERPClient: @unchecked Sendable {
             upgraded = true
         }
 
-        while recvBuf.count >= 5 {
-            let base = recvBuf.startIndex
+        while recvBuf.count - recvOffset >= 5 {
+            let base = recvBuf.startIndex + recvOffset
             let frameType = recvBuf[base]
             let len = (UInt32(recvBuf[base + 1]) << 24)
                     | (UInt32(recvBuf[base + 2]) << 16)
                     | (UInt32(recvBuf[base + 3]) << 8)
                     | UInt32(recvBuf[base + 4])
             let total = 5 + Int(len)
-            guard recvBuf.count >= total else { break }
+            guard recvBuf.count - recvOffset >= total else { break }
             let payload = Data(recvBuf[(base + 5)..<(base + total)])
-            recvBuf.removeFirst(total)
+            recvOffset += total
             handleFrame(type: frameType, payload: payload, conn: c)
+        }
+
+        if recvOffset == recvBuf.count {
+            recvBuf.removeAll(keepingCapacity: true)
+            recvOffset = 0
+        } else if recvOffset >= 65536 {
+            recvBuf.removeSubrange(0..<recvOffset)
+            recvOffset = 0
         }
     }
 
@@ -167,13 +203,24 @@ final class TSDERPClient: @unchecked Sendable {
             sendClientInfo(conn: c, serverPub: serverPub)
 
         case Self.frameServerInfo:
+            let now = Date()
             lock.lock()
             let wasReady = ready
             ready = true
             let cb = onReady
+            let queued = pendingFrames.filter { now.timeIntervalSince($0.enqueuedAt) <= 5.0 }
+            pendingFrames.removeAll()
+            var flushBatch: [(dst: Data, payload: Data)] = []
+            for item in queued where inFlightSends < Self.maxInFlightSends {
+                inFlightSends += 1
+                flushBatch.append((item.dst, item.payload))
+            }
             lock.unlock()
             if preferred {
                 sendFrame(c, type: Self.frameNotePreferred, payload: Data([1]))
+            }
+            for item in flushBatch {
+                sendPacketFrame(c, payload: item.payload, toNodeKey: item.dst, alreadyCounted: true)
             }
             startKeepAlive(c)
             if !wasReady { cb?(regionID) }
@@ -210,7 +257,7 @@ final class TSDERPClient: @unchecked Sendable {
         sendFrame(c, type: Self.frameClientInfo, payload: body)
     }
 
-    private func sendFrame(_ c: NWConnection, type: UInt8, payload: Data) {
+    private func sendFrame(_ c: NWConnection, type: UInt8, payload: Data, countInFlight: Bool = false) {
         var frame = Data(capacity: 5 + payload.count)
         frame.append(type)
         let len = UInt32(payload.count)
@@ -219,7 +266,13 @@ final class TSDERPClient: @unchecked Sendable {
         frame.append(UInt8((len >> 8) & 0xFF))
         frame.append(UInt8(len & 0xFF))
         frame.append(payload)
-        c.send(content: frame, completion: .contentProcessed { _ in })
+        c.send(content: frame, completion: .contentProcessed { [weak self] _ in
+            if countInFlight, let self {
+                self.lock.lock()
+                if self.inFlightSends > 0 { self.inFlightSends -= 1 }
+                self.lock.unlock()
+            }
+        })
     }
 
     private func startKeepAlive(_ c: NWConnection) {

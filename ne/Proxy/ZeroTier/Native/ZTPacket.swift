@@ -100,86 +100,82 @@ struct ZTPacket: Sendable {
     /// 原始 LZ4 块压缩（无帧头/无长度前缀，对齐 `Packet.Compress()`）。
     mutating func compressIfSmaller() {
         guard !isCompressed, data.count > Self.payloadOffset else { return }
-        let src = Array(data[(data.startIndex + Self.payloadOffset)..<data.endIndex])
-        let dstCap = src.count + 64
-        var dst = [UInt8](repeating: 0, count: dstCap)
-        let n = src.withUnsafeBufferPointer { sPtr in
-            dst.withUnsafeMutableBufferPointer { dPtr in
-                compression_encode_buffer(dPtr.baseAddress!, dstCap, sPtr.baseAddress!, src.count, nil, COMPRESSION_LZ4_RAW)
+        let payloadLen = data.count - Self.payloadOffset
+        let dstCap = payloadLen + 64
+        let compressedLen = withUnsafeTemporaryAllocation(of: UInt8.self, capacity: dstCap) { dstPtr in
+            let n = data.withUnsafeBytes { rawPtr in
+                let srcBase = rawPtr.bindMemory(to: UInt8.self).baseAddress! + Self.payloadOffset
+                return compression_encode_buffer(dstPtr.baseAddress!, dstCap, srcBase, payloadLen, nil, COMPRESSION_LZ4_RAW)
             }
+            guard n > 0, n < payloadLen else { return 0 }
+            data.withUnsafeMutableBytes { rawOut in
+                let outBase = rawOut.bindMemory(to: UInt8.self).baseAddress! + Self.payloadOffset
+                memcpy(outBase, dstPtr.baseAddress!, n)
+            }
+            return n
         }
-        if n > 0, n < src.count {
-            var rebuilt = Data(data.prefix(Self.payloadOffset))
-            rebuilt.append(contentsOf: dst[0..<n])
-            rebuilt[Self.verbOffset] |= Self.verbCompressed
-            self.data = rebuilt
+        if compressedLen > 0 {
+            data.removeLast(payloadLen - compressedLen)
+            data[data.startIndex + Self.verbOffset] |= Self.verbCompressed
         }
     }
 
     /// 原始 LZ4 块解压（对齐 `Packet.Uncompress()`）。
     mutating func uncompress() throws {
         guard isCompressed else { return }
-        let src = Array(data[(data.startIndex + Self.payloadOffset)..<data.endIndex])
+        let srcLen = data.count - Self.payloadOffset
         let maxOut = Self.maxSize - Self.payloadOffset
-        var dst = [UInt8](repeating: 0, count: maxOut)
-        let n = src.withUnsafeBufferPointer { sPtr in
-            dst.withUnsafeMutableBufferPointer { dPtr in
-                compression_decode_buffer(dPtr.baseAddress!, maxOut, sPtr.baseAddress!, src.count, nil, COMPRESSION_LZ4_RAW)
+        let decodedLen = withUnsafeTemporaryAllocation(of: UInt8.self, capacity: maxOut) { dstPtr in
+            let n = data.withUnsafeBytes { rawPtr in
+                let srcBase = rawPtr.bindMemory(to: UInt8.self).baseAddress! + Self.payloadOffset
+                return compression_decode_buffer(dstPtr.baseAddress!, maxOut, srcBase, srcLen, nil, COMPRESSION_LZ4_RAW)
             }
+            guard n > 0 else { return 0 }
+            data.replaceSubrange((data.startIndex + Self.payloadOffset)..<data.endIndex,
+                                 with: UnsafeBufferPointer(start: dstPtr.baseAddress!, count: n))
+            return n
         }
-        guard n > 0 else { throw ZTError.invalidPacket }
-        var rebuilt = Data(data.prefix(Self.payloadOffset))
-        rebuilt.append(contentsOf: dst[0..<n])
-        rebuilt[Self.verbOffset] &= ~Self.verbCompressed
-        self.data = rebuilt
-    }
-
-    /// ZeroTier 传统密钥混淆（绑定不可变头部与报文总长）。
-    private func mangleKey(_ key32: Data) -> [UInt8] {
-        var out = Array(key32.prefix(32))
-        let base = data.startIndex
-        for i in 0..<18 { out[i] ^= data[base + i] }
-        out[18] ^= data[base + Self.flagsOffset] & 0xF8
-        out[19] ^= UInt8(data.count & 0xFF)
-        out[20] ^= UInt8((data.count >> 8) & 0xFF)
-        return out
+        guard decodedLen > 0 else { throw ZTError.invalidPacket }
+        data[data.startIndex + Self.verbOffset] &= ~Self.verbCompressed
     }
 
     /// 封装：Salsa20/12 + Poly1305（`encrypt=false` 仅做 Poly1305 认证，用于明文 HELLO）。
     mutating func armor(sharedKey: Data, encrypt: Bool = true) throws {
         guard sharedKey.count >= 32, data.count >= Self.minSize else { throw ZTError.invalidPacket }
         cipher = encrypt ? .c25519Poly1305Salsa2012 : .c25519Poly1305None
-        let mangled = mangleKey(sharedKey)
-        let nonce8 = Array(data[data.startIndex..<(data.startIndex + 8)])
         let bodyLen = data.count - Self.verbOffset
-        var stream = [UInt8](repeating: 0, count: 64 + bodyLen)
+        let totalLen = data.count
 
-        mangled.withUnsafeBufferPointer { kPtr in
-            nonce8.withUnsafeBufferPointer { nPtr in
-                stream.withUnsafeMutableBufferPointer { sPtr in
-                    native_salsa20_xor(kPtr.baseAddress!, nPtr.baseAddress!, 0, 12, sPtr.baseAddress!, sPtr.baseAddress!, sPtr.count)
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 32 + 64 + bodyLen + 16) { tmp in
+            let mangled = tmp.baseAddress!
+            let stream = mangled + 32
+            let tag = stream + 64 + bodyLen
+            memset(stream, 0, 64 + bodyLen)
+
+            _ = sharedKey.withUnsafeBytes { skPtr in
+                memcpy(mangled, skPtr.baseAddress!, 32)
+            }
+            data.withUnsafeMutableBytes { dRaw in
+                let dPtr = dRaw.bindMemory(to: UInt8.self).baseAddress!
+                for i in 0..<18 { mangled[i] ^= dPtr[i] }
+                mangled[18] ^= dPtr[Self.flagsOffset] & 0xF8
+                mangled[19] ^= UInt8(totalLen & 0xFF)
+                mangled[20] ^= UInt8((totalLen >> 8) & 0xFF)
+
+                native_salsa20_xor(mangled, dPtr, 0, 12, stream, stream, 64 + bodyLen)
+
+                let bodyPtr = dPtr + Self.verbOffset
+                if encrypt {
+                    let ks = stream + 64
+                    for i in 0..<bodyLen {
+                        bodyPtr[i] ^= ks[i]
+                    }
                 }
-            }
-        }
 
-        if encrypt {
-            let base = data.startIndex + Self.verbOffset
-            for i in 0..<bodyLen {
-                data[base + i] ^= stream[64 + i]
+                native_poly1305_mac(stream, bodyPtr, bodyLen, tag)
+                memcpy(dPtr + Self.macOffset, tag, 8)
             }
         }
-
-        var tag = [UInt8](repeating: 0, count: 16)
-        let bodyBytes = Array(data[(data.startIndex + Self.verbOffset)..<data.endIndex])
-        stream.withUnsafeBufferPointer { sPtr in
-            bodyBytes.withUnsafeBufferPointer { bPtr in
-                tag.withUnsafeMutableBufferPointer { tPtr in
-                    native_poly1305_mac(sPtr.baseAddress!, bPtr.baseAddress!, bPtr.count, tPtr.baseAddress!)
-                }
-            }
-        }
-        let macStart = data.startIndex + Self.macOffset
-        for i in 0..<8 { data[macStart + i] = tag[i] }
     }
 
     /// 解封并校验 Poly1305 认证标签。
@@ -189,40 +185,44 @@ struct ZTPacket: Sendable {
         guard suite == .c25519Poly1305None || suite == .c25519Poly1305Salsa2012 else {
             throw ZTError.unsupportedCipher
         }
-        let mangled = mangleKey(sharedKey)
-        let nonce8 = Array(data[data.startIndex..<(data.startIndex + 8)])
         let bodyLen = data.count - Self.verbOffset
-        var stream = [UInt8](repeating: 0, count: 64 + bodyLen)
+        let totalLen = data.count
 
-        mangled.withUnsafeBufferPointer { kPtr in
-            nonce8.withUnsafeBufferPointer { nPtr in
-                stream.withUnsafeMutableBufferPointer { sPtr in
-                    native_salsa20_xor(kPtr.baseAddress!, nPtr.baseAddress!, 0, 12, sPtr.baseAddress!, sPtr.baseAddress!, sPtr.count)
+        let macOK: Bool = withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 32 + 64 + bodyLen + 16) { tmp in
+            let mangled = tmp.baseAddress!
+            let stream = mangled + 32
+            let tag = stream + 64 + bodyLen
+            memset(stream, 0, 64 + bodyLen)
+
+            _ = sharedKey.withUnsafeBytes { skPtr in
+                memcpy(mangled, skPtr.baseAddress!, 32)
+            }
+            return data.withUnsafeMutableBytes { dRaw in
+                let dPtr = dRaw.bindMemory(to: UInt8.self).baseAddress!
+                for i in 0..<18 { mangled[i] ^= dPtr[i] }
+                mangled[18] ^= dPtr[Self.flagsOffset] & 0xF8
+                mangled[19] ^= UInt8(totalLen & 0xFF)
+                mangled[20] ^= UInt8((totalLen >> 8) & 0xFF)
+
+                native_salsa20_xor(mangled, dPtr, 0, 12, stream, stream, 64 + bodyLen)
+
+                let bodyPtr = dPtr + Self.verbOffset
+                native_poly1305_mac(stream, bodyPtr, bodyLen, tag)
+
+                var diff: UInt8 = 0
+                for i in 0..<8 { diff |= dPtr[Self.macOffset + i] ^ tag[i] }
+                guard diff == 0 else { return false }
+
+                if suite == .c25519Poly1305Salsa2012 {
+                    let ks = stream + 64
+                    for i in 0..<bodyLen {
+                        bodyPtr[i] ^= ks[i]
+                    }
                 }
+                return true
             }
         }
-
-        var tag = [UInt8](repeating: 0, count: 16)
-        let bodyBytes = Array(data[(data.startIndex + Self.verbOffset)..<data.endIndex])
-        stream.withUnsafeBufferPointer { sPtr in
-            bodyBytes.withUnsafeBufferPointer { bPtr in
-                tag.withUnsafeMutableBufferPointer { tPtr in
-                    native_poly1305_mac(sPtr.baseAddress!, bPtr.baseAddress!, bPtr.count, tPtr.baseAddress!)
-                }
-            }
-        }
-
-        let macStart = data.startIndex + Self.macOffset
-        var diff: UInt8 = 0
-        for i in 0..<8 { diff |= data[macStart + i] ^ tag[i] }
-        guard diff == 0 else { throw ZTError.invalidPacket }
-
-        if suite == .c25519Poly1305Salsa2012 {
-            let base = data.startIndex + Self.verbOffset
-            for i in 0..<bodyLen {
-                data[base + i] ^= stream[64 + i]
-            }
-        }
+        guard macOK else { throw ZTError.invalidPacket }
     }
 }
 

@@ -17,11 +17,19 @@ final class ZTIPLink: @unchecked Sendable {
     let localAddress: ZTAddress
     let localMAC: Data
 
+    private struct ManagedViaRoute {
+        let network: UInt32
+        let mask: UInt32
+        let prefixLen: Int
+        let gatewayIP: UInt32
+    }
+
     private let lock = NSLock()
     private let sendFrame: (Data, UInt16, Data) -> Void
     private var localIPv4: UInt32 = 0
     private var arpTable: [UInt32: (mac: Data, updatedAt: Date)] = [:]
     private var pendingIPv4: [UInt32: [Data]] = [:]
+    private var managedViaRoutes: [ManagedViaRoute] = []
 
     init(networkID: UInt64,
          localAddress: ZTAddress,
@@ -83,6 +91,42 @@ final class ZTIPLink: @unchecked Sendable {
         }
     }
 
+    /// 解析形如 `"192.168.10.0/24 via 10.147.20.1"` 的托管路由，命中时对网关 IP 做 ARP。
+    func updateManagedRoutes(_ routes: [String]) {
+        var parsed: [ManagedViaRoute] = []
+        for raw in routes {
+            let parts = raw.split(separator: " ").map(String.init)
+            guard parts.count == 3, parts[1].lowercased() == "via" else { continue }
+            let cidrParts = parts[0].split(separator: "/", maxSplits: 1)
+            guard let targetStr = cidrParts.first else { continue }
+            let bits = cidrParts.count == 2 ? (Int(cidrParts[1]) ?? -1) : 32
+            guard (0...32).contains(bits) else { continue }
+            var tAddr = in_addr()
+            var gAddr = in_addr()
+            guard String(targetStr).withCString({ inet_pton(AF_INET, $0, &tAddr) }) == 1,
+                  parts[2].withCString({ inet_pton(AF_INET, $0, &gAddr) }) == 1 else { continue }
+            let mask: UInt32 = bits == 0 ? 0 : (0xFFFF_FFFF << (32 - bits))
+            let net = UInt32(bigEndian: tAddr.s_addr) & mask
+            parsed.append(ManagedViaRoute(
+                network: net,
+                mask: mask,
+                prefixLen: bits,
+                gatewayIP: UInt32(bigEndian: gAddr.s_addr)
+            ))
+        }
+        parsed.sort { $0.prefixLen > $1.prefixLen }
+        lock.lock()
+        managedViaRoutes = parsed
+        lock.unlock()
+    }
+
+    private func nextHopIPv4Locked(for dstIP: UInt32) -> UInt32 {
+        for r in managedViaRoutes where (dstIP & r.mask) == r.network {
+            return r.gatewayIP
+        }
+        return dstIP
+    }
+
     /// 本机 L3 IP 包 → 封装成以太网帧（若缺 ARP 映射则先发 ARP Request 并排队）。
     func sendIPPacket(_ ipPacket: Data) -> Bool {
         guard !ipPacket.isEmpty else { return false }
@@ -96,19 +140,20 @@ final class ZTIPLink: @unchecked Sendable {
                 return true
             }
             lock.lock()
-            let cached = arpTable[dstIP]
+            let nextHopIP = nextHopIPv4Locked(for: dstIP)
+            let cached = arpTable[nextHopIP]
             let srcIP = localIPv4 != 0 ? localIPv4 : readBE32(ipPacket, base + 12)
             if let entry = cached, Date().timeIntervalSince(entry.updatedAt) < 300 {
                 lock.unlock()
                 sendFrame(entry.mac, Self.etherTypeIPv4, ipPacket)
                 return true
             }
-            var q = pendingIPv4[dstIP] ?? []
+            var q = pendingIPv4[nextHopIP] ?? []
             if q.count < 16 { q.append(ipPacket) }
-            pendingIPv4[dstIP] = q
+            pendingIPv4[nextHopIP] = q
             lock.unlock()
 
-            sendARPRequest(srcIP: srcIP, targetIP: dstIP)
+            sendARPRequest(srcIP: srcIP, targetIP: nextHopIP)
             return true
         } else if ver == 6 {
             guard ipPacket.count >= 40 else { return false }

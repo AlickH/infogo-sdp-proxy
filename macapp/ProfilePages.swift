@@ -16,12 +16,32 @@ enum ProfileRoute: Hashable {
     case mitm
     /// 解密抓包：浏览 MITM 落盘会话、导出 HAR。
     case capture
-    /// `[General]` 分项二级页面
-    case generalLocalProxy
-    case generalBypass
-    case generalFakeIP
-    case generalTesting
-    case generalHTTPMisc
+    /// `[General]` 单项二级页面
+    case generalItem(GeneralItemKind)
+}
+
+enum GeneralItemKind: String, Hashable, CaseIterable {
+    case httpListen
+    case socks5Listen
+    case skipProxy
+    case tunExcludedRoutes
+    case tunIncludedRoutes
+    case httpAPI
+    case encryptedDNSServers
+    case alwaysRealIP
+    case hijackDNS
+    case proxyTestURL
+    case internetTestURL
+    case testTimeout
+    case ipv6VIF
+    case keepAliveInterval
+    case udpNotSupportedBehaviour
+    case blockQUIC
+    case forceHTTPEngineHosts
+    case alwaysRawTCPHosts
+    case globalClientFingerprint
+    case findProcessMode
+    case logLevel
 }
 
 /// 主窗口的导航栈。设置页与列表页都要往里 push，所以放到环境里。
@@ -581,6 +601,152 @@ struct ProfileEditorPage: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("返回后这些改动会丢失。")
+        }
+    }
+
+    private func save() {
+        guard editable else { return }
+        _ = store.replace(text: text, profileID: entryID)
+        savedText = text
+        if entryID == store.activeID { model.applyProfileChange() }
+    }
+
+    private func refresh() {
+        fetching = true
+        store.fetchSubscription(id: entryID) { _ in
+            fetching = false
+            text = store.exportText(entryID) ?? text
+            problems = store.validate(text)
+            if entryID == store.activeID { model.applyProfileChange() }
+        }
+    }
+}
+
+/// 概览页卡片菜单唤起的配置内容编辑/查看弹窗。
+struct ProfileEditorSheet: View {
+    let entryID: String
+    @ObservedObject var model: AppModel
+    @ObservedObject var store = ProfileStore.shared
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var text = ""
+    @State private var problems: [String] = []
+    @State private var fetching = false
+    @State private var savedText = ""
+    @State private var confirmingDiscard = false
+
+    private var entry: ProfileEntry? { store.entries.first { $0.id == entryID } }
+    private var editable: Bool {
+        guard let entry else { return false }
+        if ProfileStore.hasSubscriptionMarker(text) { return false }
+        return entry.editableAsText
+    }
+    private var hasUnsavedChanges: Bool { editable && text != savedText }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "doc.text")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text(hasUnsavedChanges
+                     ? "\(entry?.name ?? "配置") •"
+                     : (entry?.name ?? "配置"))
+                    .font(.headline)
+                    .lineLimit(1)
+                if !editable {
+                    Text("只读")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            if !problems.isEmpty {
+                HStack(spacing: 4) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text(problems.first ?? "").lineLimit(1)
+                    Spacer()
+                }
+                .font(.system(size: 10))
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                Divider()
+            }
+
+            YAMLEditor(text: $text, isEditable: editable, topInset: 0)
+                .onChange(of: text) { _, _ in problems = store.validate(text) }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                Button("关闭") {
+                    if hasUnsavedChanges { confirmingDiscard = true } else { dismiss() }
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Spacer()
+
+                if editable, ProfileCodec.detectFormat(text) != .surge {
+                    Button("转为 Surge 格式") {
+                        let parsed = ProfileCodec.parse(text)
+                        text = ProfileCodec.serialize(parsed, format: .surge)
+                        problems = store.validate(text)
+                    }
+                }
+
+                if entry?.mode == .subscription {
+                    Button {
+                        refresh()
+                    } label: {
+                        Label(fetching ? "更新中…" : "更新订阅",
+                              systemImage: "arrow.clockwise")
+                    }
+                    .disabled(fetching)
+                }
+
+                if editable {
+                    Button("保存") {
+                        save()
+                        dismiss()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!hasUnsavedChanges)
+                    .keyboardShortcut("s", modifiers: .command)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .frame(width: 780, height: 580)
+        .onAppear {
+            text = store.exportText(entryID) ?? ""
+            savedText = text
+            problems = store.validate(text)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .profileContentChanged)) { note in
+            guard let id = note.userInfo?["id"] as? String, id == entryID else { return }
+            text = store.exportText(entryID) ?? text
+            savedText = text
+            problems = store.validate(text)
+        }
+        .confirmationDialog("有未保存的改动", isPresented: $confirmingDiscard) {
+            Button("保存并关闭") {
+                save()
+                dismiss()
+            }
+            Button("丢弃改动", role: .destructive) { dismiss() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("关闭后这些改动会丢失。")
         }
     }
 

@@ -133,12 +133,27 @@ enum ProxyProviderLoader {
         return nil
     }
 
+    private static func makeEphemeralSession(timeout: TimeInterval) -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = timeout + 5
+        return URLSession(configuration: cfg)
+    }
+
+    static func hasCache(url: String) -> Bool {
+        guard let file = cacheFile(for: url) else { return false }
+        return FileManager.default.fileExists(atPath: file.path)
+    }
+
     static func fetchUserinfo(url: String) async -> SubscriptionUserinfo? {
         guard let u = URL(string: url) else { return cachedUserinfo(url: url) }
         var req = URLRequest(url: u)
         req.setValue("clash.meta", forHTTPHeaderField: "User-Agent")
         req.timeoutInterval = 15
-        if let (_, response) = try? await URLSession.shared.data(for: req),
+        let session = makeEphemeralSession(timeout: 15)
+        defer { session.finishTasksAndInvalidate() }
+        if let (_, response) = try? await session.data(for: req),
            let info = extractUserinfo(from: response) {
             saveUserinfo(info, for: url)
             return info
@@ -248,7 +263,9 @@ enum ProxyProviderLoader {
         var req = URLRequest(url: u)
         req.setValue("clash.meta", forHTTPHeaderField: "User-Agent")
         req.timeoutInterval = 20
-        let task = URLSession.shared.dataTask(with: req) { data, response, error in
+        let session = makeEphemeralSession(timeout: 20)
+        defer { session.finishTasksAndInvalidate() }
+        let task = session.dataTask(with: req) { data, response, error in
             defer { sem.signal() }
             if let info = extractUserinfo(from: response) {
                 saveUserinfo(info, for: url)

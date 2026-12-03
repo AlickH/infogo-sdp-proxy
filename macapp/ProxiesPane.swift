@@ -22,6 +22,7 @@ struct ProxiesPane: View {
     /// 状态轮询把整页重绘并卡住刷新图标动画；改为仅监听 `selfIPs` 变化。
     private let ts = AppModel.shared?.ts
     @State private var tailscaleIP: String? = ProxiesPane.extractTailscaleIP(AppModel.shared?.ts.selfIPs ?? [])
+    @State private var sdpNeedsRelogin: Bool = ProxiesPane.computeSDPNeedsRelogin()
 
     /// 折叠态按「区块 + 协议档」分别记：只折叠 VPN 那一块，不该把标准代理
     /// 一起收起来。
@@ -60,7 +61,11 @@ struct ProxiesPane: View {
         .onReceive(ts?.$selfIPs.removeDuplicates().eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { ips in
             tailscaleIP = Self.extractTailscaleIP(ips)
         }
+        .onReceive(sdpReloginPublisher) { needs in
+            sdpNeedsRelogin = needs
+        }
         .onAppear {
+            sdpNeedsRelogin = Self.computeSDPNeedsRelogin()
             if let ts {
                 tailscaleIP = Self.extractTailscaleIP(ts.selfIPs)
                 if store.mergedProxies.contains(where: {
@@ -75,6 +80,8 @@ struct ProxiesPane: View {
             switch sheet {
             case .editProxy(let name):
                 ProxyEditSheet(type: typeOfProxy(name), existingName: name)
+            case .reloginSDP(let name):
+                ProxyEditSheet(type: "sdp", existingName: name, forceRelogin: true)
             case .viewProxy(let name):
                 ProxyEditSheet(type: typeOfProxy(name), existingName: name, readOnly: true)
             case .viewProvider(let name):
@@ -195,7 +202,9 @@ struct ProxiesPane: View {
         let fromSubscription = store.isSubscriptionProxy(p.name)
         let subtitle = proxySubtitle(p)
         let family = ProxyFamily.of(p.type)
-        let isTS = p.type.lowercased() == "tailscale" || p.type.lowercased() == "ts"
+        let lowerType = p.type.lowercased()
+        let isTS = lowerType == "tailscale" || lowerType == "ts"
+        let isSDP = lowerType == "sdp"
         return MetricTileCard(
             icon: family.icon,
             gradient: family.gradient,
@@ -222,11 +231,29 @@ struct ProxiesPane: View {
                         Image(systemName: "list.bullet")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(.white.opacity(0.9))
-                            .frame(width: 22, height: 22)
+                            .frame(width: 16, height: 16)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
                     .help("查看 Tailnet 节点列表")
+                } else if isSDP && sdpNeedsRelogin {
+                    Button {
+                        sheet = .reloginSDP(p.name)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("重新登录")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7)
+                        .frame(height: 16)
+                        .background(Color.red.opacity(0.85), in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("SDP 会话已失效，点击扫码重新登录")
                 } else {
                     TileDisclosureArrow()
                 }
@@ -239,6 +266,9 @@ struct ProxiesPane: View {
         .contextMenu {
             if isTS {
                 Button("查看 Tailnet 节点…") { sheet = .tailnetPeers }
+            }
+            if isSDP {
+                Button("重新登录…") { sheet = .reloginSDP(p.name) }
             }
             if isSubscriptionNode(p.name) {
                 Button("查看订阅节点…") { sheet = .viewProxy(p.name) }
@@ -343,9 +373,10 @@ struct ProxiesPane: View {
         }
     }
 
-    /// 七张 sheet 合成一个枚举：同时只会有一张打开。
+    /// 弹窗枚举：同时只会有一张打开。
     private enum Sheet: Identifiable {
         case editProxy(String)
+        case reloginSDP(String)
         case viewProxy(String)
         case viewProvider(String)
         case editProvider(String)
@@ -356,6 +387,7 @@ struct ProxiesPane: View {
         var id: String {
             switch self {
             case .editProxy(let name): return "editProxy:\(name)"
+            case .reloginSDP(let name): return "reloginSDP:\(name)"
             case .viewProxy(let name): return "viewProxy:\(name)"
             case .viewProvider(let name): return "viewProvider:\(name)"
             case .editProvider(let name): return "editProvider:\(name)"
@@ -364,6 +396,31 @@ struct ProxiesPane: View {
             case .tailnetPeers: return "tailnetPeers"
             }
         }
+    }
+
+    private var sdpReloginPublisher: AnyPublisher<Bool, Never> {
+        guard let app = AppModel.shared else {
+            return Empty().eraseToAnyPublisher()
+        }
+        return app.$state
+            .combineLatest(app.$sessionOK)
+            .map { state, sessionOK in
+                Self.evaluateSDPNeedsRelogin(state: state, sessionOK: sessionOK)
+            }
+            .removeDuplicates()
+            .eraseToAnyPublisher()
+    }
+
+    private static func computeSDPNeedsRelogin() -> Bool {
+        guard let app = AppModel.shared else { return SharedToken.isExpired() }
+        return evaluateSDPNeedsRelogin(state: app.state, sessionOK: app.sessionOK)
+    }
+
+    private static func evaluateSDPNeedsRelogin(state: String, sessionOK: Bool) -> Bool {
+        if SharedToken.isExpired() { return true }
+        if state == "offline" || state == "login_required" { return true }
+        if state == "scanning" || state == "checking" { return false }
+        return !sessionOK
     }
 
     private func typeOfProxy(_ name: String) -> String {
@@ -541,7 +598,7 @@ private struct ProviderRefreshButton: View, Equatable {
             Image(systemName: "arrow.trianglehead.2.clockwise.rotate.90")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.white.opacity(0.9))
-                .frame(width: 22, height: 22)
+                .frame(width: 16, height: 16)
                 .rotationEffect(.degrees(turns * 360))
                 .contentShape(Rectangle())
         }
@@ -876,6 +933,7 @@ struct ProxyGroupEditSheet: View {
     @State private var tolerance = 0
     @State private var lazy = true
     @State private var preferASN = false
+    @State private var smartRoundRobin = false
     @State private var strategy = "round-robin"
     @State private var expectedStatus = ""
     @State private var maxFailedTimes = 0
@@ -910,7 +968,7 @@ struct ProxyGroupEditSheet: View {
         let currentSet = Set(members)
         let selfName = groupName.trimmingCharacters(in: .whitespaces)
         var items: [(String, String)] = []
-        for builtin in ["DIRECT", "REJECT"] where !currentSet.contains(builtin) {
+        for builtin in (["DIRECT"] + RejectPolicy.allNames) where !currentSet.contains(builtin) {
             items.append((builtin, builtin))
         }
         for p in store.mergedProxies where !currentSet.contains(p.name) {
@@ -952,7 +1010,7 @@ struct ProxyGroupEditSheet: View {
         var seen = Set<String>()
 
         func append(_ name: String) {
-            guard name != "DIRECT", name != "REJECT", !Profile.isInfoNode(name) else { return }
+            guard !RejectPolicy.isBuiltinPolicy(name), !Profile.isInfoNode(name) else { return }
             if seen.insert(name).inserted {
                 result.append(name)
             }
@@ -1317,6 +1375,16 @@ struct ProxyGroupEditSheet: View {
                                 .font(.system(size: 10))
                                 .foregroundStyle(.secondary)
                         }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Toggle("启用轮询模式（Round-Robin）", isOn: $smartRoundRobin)
+                                .font(.system(size: 12))
+                                .toggleStyle(.switch)
+                                .disabled(readOnly)
+                            Text("关闭时默认粘性会话（同站点固定最优节点）；开启后在高分健康节点间按连接轮询分发，适合多线程下载、批量请求等场景。注意：银行/支付、AI 服务、流媒体、游戏等对出口 IP 变化敏感的场景不建议开启，容易触发风控验证或掉登录态。")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -1524,6 +1592,7 @@ struct ProxyGroupEditSheet: View {
             tolerance = max(0, g.tolerance)
             lazy = g.lazy
             preferASN = g.preferASN
+            smartRoundRobin = (g.type.lowercased() == "smart" && g.strategy.lowercased() == "round-robin")
             strategy = g.strategy.isEmpty ? "round-robin" : g.strategy.lowercased()
             expectedStatus = g.expectedStatus
             maxFailedTimes = max(0, g.maxFailedTimes)
@@ -1612,7 +1681,13 @@ struct ProxyGroupEditSheet: View {
         updated.tolerance = max(0, tolerance)
         updated.lazy = lazy
         updated.preferASN = preferASN
-        updated.strategy = (groupType == "load-balance" && strategy != "round-robin") ? strategy : ""
+        if groupType == "smart" {
+            updated.strategy = smartRoundRobin ? "round-robin" : ""
+        } else if groupType == "load-balance" && strategy != "round-robin" {
+            updated.strategy = strategy
+        } else {
+            updated.strategy = ""
+        }
         updated.expectedStatus = expectedStatus.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.maxFailedTimes = max(0, maxFailedTimes)
         updated.icon = icon.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -496,9 +496,22 @@ final class LocalProxyServer: @unchecked Sendable {
                                    groupName: meta.group,
                                    policyName: meta.policy)
             } catch {
-                let rejected = (error as? LocalProxyError) == .rejected
+                if case LocalProxyError.rejected(let rejectPolicy) = error {
+                    Diag.log("proxy", "[\(methodLabel)] 被规则拒绝（\(rejectPolicy.rawValue)）")
+                    switch rejectPolicy {
+                    case .drop:
+                        // 静默丢弃：不发送任何 HTTP 响应，等待客户端超时或主动断开
+                        try? await Task.sleep(nanoseconds: 30_000_000_000)
+                    case .tinygif where methodLabel == "HTTP":
+                        try? await client.send(RejectResponder.tinyGIFHTTPResponse)
+                    case .tinygif, .reject, .noDrop:
+                        try? await client.send(RejectResponder.forbiddenHTTPResponse)
+                    }
+                    conn.cancel()
+                    return
+                }
                 let needsTunnel = (error as? LocalProxyError) == .needsTunnel
-                Diag.log("proxy", "[\(methodLabel)] \(rejected ? "被规则拒绝" : needsTunnel ? "目标属于隧道引擎" : "失败")：\(error)")
+                Diag.log("proxy", "[\(methodLabel)] \(needsTunnel ? "目标属于隧道引擎" : "失败")：\(error)")
                 let status = Self.httpStatus(for: error)
                 try? await client.send(Data(("HTTP/1.1 " + status + "\r\n\r\n").utf8))
                 conn.cancel()
@@ -508,9 +521,9 @@ final class LocalProxyServer: @unchecked Sendable {
 
 }
 
-enum LocalProxyError: Error {
+enum LocalProxyError: Error, Equatable {
     case badRequest
-    case rejected
+    case rejected(RejectPolicy)
     /// 目标属于隧道类引擎，无法从这条路径接管
     case needsTunnel
     case noDialer
@@ -526,7 +539,38 @@ func relayStreams(_ client: ByteStream, _ upstream: ByteStream,
         return nil
     }
     if let a = unwrap(client), let b = unwrap(upstream) {
-        await ProxyStreamRelay.run(a, b, isProxy: isProxy, groupName: groupName, policyName: policyName)
+        let start = Date()
+        let onFirstByte: (@Sendable () -> Void)?
+        let onNoDataTimeout: (@Sendable () -> Void)?
+        let onZeroReplyClose: (@Sendable () -> Void)?
+        let noDataTimeout: TimeInterval
+        if isProxy, let policy = policyName {
+            noDataTimeout = 8.0
+            onFirstByte = {
+                let ms = max(1, Int(Date().timeIntervalSince(start) * 1000))
+                LatencyStore.shared.recordSuccess(policy, connectMs: ms)
+                LatencyStore.shared.recordFirstByte(policy, firstByteMs: ms)
+            }
+            onNoDataTimeout = {
+                Diag.log("proxy", "[本地代理] TCP 建连后 8s 无回包，记录失败样本 [\(policy)]")
+                LatencyStore.shared.recordFailure(policy)
+            }
+            onZeroReplyClose = {
+                Diag.log("proxy", "[本地代理] TCP 发出数据后 0 回包断连，记录失败样本 [\(policy)]")
+                LatencyStore.shared.recordFailure(policy)
+            }
+        } else {
+            noDataTimeout = 0
+            onFirstByte = nil
+            onNoDataTimeout = nil
+            onZeroReplyClose = nil
+        }
+        await ProxyStreamRelay.run(
+            a, b, isProxy: isProxy, groupName: groupName, policyName: policyName,
+            noDataTimeoutSeconds: noDataTimeout,
+            onFirstByte: onFirstByte,
+            onNoDataTimeout: onNoDataTimeout,
+            onZeroReplyClose: onZeroReplyClose)
     } else {
         await relay(client, upstream)
     }

@@ -216,6 +216,37 @@ private func runControlTypesTests(_ t: TestRunner) {
     t.check(dec?.Peers?.first?.effectiveHomeDERP == 4, "NodeInfo parses legacy DERP region ID")
 }
 
+private func runSTUNAndDERPTests(_ t: TestRunner) {
+    let txID = Data(repeating: 0x5A, count: 12)
+    let req = TSMagicTransport.buildSTUNBindingRequest(txID: txID)
+    t.check(req.count == 20 && req[0] == 0x00 && req[1] == 0x01, "STUN Binding Request 20B format valid")
+
+    // 构造 RFC 5389 Binding Success Response + XOR-MAPPED-ADDRESS (1.2.3.4:54321)
+    var resp = Data([0x01, 0x01, 0x00, 0x0C, 0x21, 0x12, 0xA4, 0x42])
+    resp.append(txID)
+    let xPort: UInt16 = 54321 ^ 0x2112
+    resp.append(contentsOf: [0x00, 0x20, 0x00, 0x08, 0x00, 0x01, UInt8(xPort >> 8), UInt8(xPort & 0xFF)])
+    let xIP: [UInt8] = [UInt8(1 ^ 0x21), UInt8(2 ^ 0x12), UInt8(3 ^ 0xA4), UInt8(4 ^ 0x42)]
+    resp.append(contentsOf: xIP)
+
+    let parsed = TSMagicTransport.parseSTUNResponse(resp)
+    t.check(parsed?.txID == txID && parsed?.mappedEndpoint == "1.2.3.4:54321",
+            "STUN XOR-MAPPED-ADDRESS IPv4 parse succeeds")
+
+    let lanEP = WGEndpoint.udp(host: "192.168.1.10", port: 51820)
+    let wanEP = WGEndpoint.udp(host: "203.0.113.5", port: 51820)
+    let now = Date()
+    let keepLAN = TSMagicTransport.shouldSwitchDirectPath(
+        current: lanEP, currentRTT: 0.002, lastPong: now,
+        candidate: wanEP, candidateRTT: 0.040, now: now
+    )
+    let upgradeToLAN = TSMagicTransport.shouldSwitchDirectPath(
+        current: wanEP, currentRTT: 0.040, lastPong: now,
+        candidate: lanEP, candidateRTT: 0.002, now: now
+    )
+    t.check(!keepLAN && upgradeToLAN, "DISCO Pong RTT prefers lower-latency LAN path over slower WAN path")
+}
+
 @main
 struct NativeTSSelfTest {
     static func main() {
@@ -226,6 +257,7 @@ struct NativeTSSelfTest {
         runMagicDNSTests(t)
         runInboundFilterTests(t)
         runControlTypesTests(t)
+        runSTUNAndDERPTests(t)
         print("\n=== NativeTS SelfTest Summary: \(t.passed) passed, \(t.failed) failed ===")
         if t.failed > 0 { exit(1) }
     }

@@ -103,6 +103,7 @@ final class Engine: ObservableObject, @unchecked Sendable {
         if token != nil {
             let ok = await checkSession()
             if ok {
+                SharedToken.clearExpired()
                 state = "connected"
                 sessionOK = true
                 await fetchPolicyForDisplay()
@@ -110,6 +111,7 @@ final class Engine: ObservableObject, @unchecked Sendable {
                 log("[会话] 已连接")
                 return
             }
+            SharedToken.markExpired(reason: "startup_check")
             log("[会话] token 失效，需要重新扫码")
         }
         state = "login_required"
@@ -363,6 +365,11 @@ final class Engine: ObservableObject, @unchecked Sendable {
                                         params: ["deviceid": cfg.deviceID, "listType": "0", "queryStr": ""])
             let tokenValid = tr.errCode != "21120055"
             let ok = (sessionStatus == "0" || sessionStatus == "8") && tokenValid
+            if ok {
+                SharedToken.clearExpired()
+            } else {
+                SharedToken.markExpired(reason: "session_check")
+            }
             log("[会话] 检查: \(ok ? "正常" : "失效")")
             DispatchQueue.main.async {
                 self.sessionOK = ok
@@ -465,6 +472,17 @@ final class Engine: ObservableObject, @unchecked Sendable {
     }
 
     // MARK: - 退出登录
+
+    func markOfflineFromNE() {
+        DispatchQueue.main.async {
+            guard self.sessionOK || self.state == "connected" else { return }
+            self.sessionOK = false
+            if self.state == "connected" {
+                self.state = "offline"
+            }
+            self.log("[会话] 扩展检测到 token 已失效，需要重新登录")
+        }
+    }
 
     func logout() async {
         pollTask?.cancel()

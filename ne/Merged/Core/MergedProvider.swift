@@ -166,8 +166,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         let nodeSpecs = Self.resolveNodes(profile: profile, cfg: cfg)
         lastEngineConfigs = [:]
         for spec in nodeSpecs { lastEngineConfigs[spec.id] = spec.config }
-        autoGroupMembers = Self.collectAutoGroupMembers(profile: profile)
-        autoGroupSpecs = Self.collectAutoGroupSpecs(profile: profile)
+        let initialSelections = (cfg["selections"] as? [String: String]) ?? [:]
+        autoGroupMembers = Self.collectAutoGroupMembers(profile: profile, selections: initialSelections)
+        autoGroupSpecs = Self.collectAutoGroupSpecs(profile: profile, selections: initialSelections)
         Diag.log("merged", "启动节点: " + nodeSpecs.map { "\($0.id)/\($0.kind)" }.joined(separator: " ") +
                  " pid=\(getpid())")
         var built = buildEngines(nodeSpecs)
@@ -293,7 +294,6 @@ final class MergedProvider: NEPacketTunnelProvider {
             Diag.log("rule", "无用户规则，按引擎路由 + 兜底引擎分发")
         }
         d.setRuleEngine(ruleEngine)
-        let initialSelections = (cfg["selections"] as? [String: String]) ?? [:]
         lastSelections = initialSelections
         lastRouteMode = Self.routingMode(cfg)
         lastGlobalProxy = (cfg["globalProxy"] as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
@@ -382,13 +382,23 @@ final class MergedProvider: NEPacketTunnelProvider {
         // DispatchSourceTimer 触发 libdispatch SIGTRAP 崩溃。
 
         diagTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        diagTimer?.schedule(deadline: .now() + 1, repeating: 1)
+        diagTimer?.schedule(deadline: .now() + 0.1, repeating: 1)
         let observer = NotificationCenter.default.addObserver(
             forName: .neProvidersRefreshed, object: nil, queue: nil) { [weak self] _ in
                 guard let self else { return }
-                // 清掉输入指纹，强制下一轮重建规则表
-                self.lastRuleInputs = ""
-                self.refreshRuleTable()
+                let cfg = SharedStore.readConfig() ?? [:]
+                if self.streamEngine != nil {
+                    let profile = Self.loadProfile()
+                    _ = self.registerStreamProxies(profile: profile, cfg: cfg)
+                    self.lastRuleInputs = ""
+                    self.refreshRuleTable()
+                    self.groupProbeScheduler.reset()
+                } else if let json = try? JSONSerialization.data(withJSONObject: cfg),
+                          let text = String(data: json, encoding: .utf8) {
+                    self.applyConfiguration(text) { _ in
+                        self.groupProbeScheduler.reset()
+                    }
+                }
             }
         lifecycleLock.lock()
         if let oldObs = providerRefreshObserver {
@@ -404,22 +414,24 @@ final class MergedProvider: NEPacketTunnelProvider {
                 self.publishState()
             }
             self.probeTick += 1
-            if self.probeTick % 2 == 0 {
+            if self.probeTick == 1 || self.probeTick % 2 == 0 {
                 // 先更新各引擎的健康状态，再据此重建规则表——顺序不能反，
                 // 否则这一轮重建用的是上一轮的健康结论。
                 for e in self.engines { e.logStatus("periodic") }
                 // 流式上游在这一层探测：按组级 interval / lazy 调度并跨组去重
-                let dueNodes = self.groupProbeScheduler.dueNodes(
-                    groups: self.autoGroupSpecs,
-                    defaultInterval: 40,
-                    now: Date(),
-                    hitTimestamp: { LatencyStore.shared.lastGroupHitTimestamp($0) }
-                )
-                if !dueNodes.isEmpty {
-                    let filtered = dueNodes.filter {
-                        !StreamProxyEngine.probeExcludedTypes.contains(DialerRegistry.shared.type(of: $0))
+                if let streamEngine = self.streamEngine {
+                    let dueNodes = self.groupProbeScheduler.dueNodes(
+                        groups: self.autoGroupSpecs,
+                        defaultInterval: 40,
+                        now: Date(),
+                        hitTimestamp: { LatencyStore.shared.lastGroupHitTimestamp($0) }
+                    )
+                    if !dueNodes.isEmpty {
+                        let filtered = dueNodes.filter {
+                            !StreamProxyEngine.probeExcludedTypes.contains(DialerRegistry.shared.type(of: $0))
+                        }
+                        streamEngine.probeNodes(filtered)
                     }
-                    self.streamEngine?.probeNodes(filtered)
                 }
                 self.refreshRuleTable()
                 self.dispatcher?.sweepFakeIPs()
@@ -879,8 +891,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         lastRouteMode = newRouteMode
         lastGlobalProxy = newGlobalProxy
         lastRuleInputs = ruleInputFingerprint(profile: profile, cfg: cfg)
-        autoGroupMembers = Self.collectAutoGroupMembers(profile: profile)
-        autoGroupSpecs = Self.collectAutoGroupSpecs(profile: profile)
+        autoGroupMembers = Self.collectAutoGroupMembers(profile: profile, selections: newSelections)
+        autoGroupSpecs = Self.collectAutoGroupSpecs(profile: profile, selections: newSelections)
         if modeChanged {
             d.clearPinnedFlows()
             if disconnectOnPolicyChange {
@@ -1263,6 +1275,9 @@ extension MergedProvider: ExternalControllerBackend {
         var out: [String: Any] = [
             "DIRECT": ["name": "DIRECT", "type": "Direct", "history": [], "udp": true],
             "REJECT": ["name": "REJECT", "type": "Reject", "history": [], "udp": true],
+            "REJECT-TINYGIF": ["name": "REJECT-TINYGIF", "type": "Reject", "history": [], "udp": true],
+            "REJECT-DROP": ["name": "REJECT-DROP", "type": "RejectDrop", "history": [], "udp": true],
+            "REJECT-NO-DROP": ["name": "REJECT-NO-DROP", "type": "Reject", "history": [], "udp": true],
         ]
         for p in profile.proxies {
             var history: [[String: Any]] = []

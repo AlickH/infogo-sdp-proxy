@@ -9,6 +9,13 @@ final class ZeroTierRuntime: ZeroTierTransport, @unchecked Sendable {
     private let startQueue = DispatchQueue(label: "zerotier.native.start")
     private var node: ZTNode?
     private var generation: UInt64 = 0
+    private var configUpdateHandler: (() -> Void)?
+
+    func setConfigUpdateHandler(_ handler: @escaping () -> Void) {
+        lock.lock()
+        configUpdateHandler = handler
+        lock.unlock()
+    }
 
     func start(configuration: [String: Any],
                packetHandler: @escaping (Data) -> Void,
@@ -44,9 +51,18 @@ final class ZeroTierRuntime: ZeroTierTransport, @unchecked Sendable {
                     planet = try ZTWorld.defaultPlanet()
                 }
                 let port = UInt16(max(0, min(65535, (configuration["primaryPort"] as? Int) ?? 0)))
+                let tcpFallback = (configuration["tcpFallback"] as? Bool) ?? false
+                let extraRoots = self.loadMoonRoots(orbits: configuration["orbit"] as? [[String: String]], stateDir: stateDir)
 
-                let ztNode = ZTNode(identity: identity, networkID: networkID, planet: planet, listenPort: port)
-                try ztNode.start(onIPPacket: packetHandler, onConfigUpdated: { _ in })
+                let ztNode = ZTNode(identity: identity, networkID: networkID, planet: planet,
+                                    listenPort: port, extraRoots: extraRoots, tcpFallback: tcpFallback)
+                try ztNode.start(onIPPacket: packetHandler, onConfigUpdated: { [weak self] _ in
+                    guard let self else { return }
+                    self.lock.lock()
+                    let cb = self.configUpdateHandler
+                    self.lock.unlock()
+                    cb?()
+                })
 
                 self.lock.lock()
                 let stillValid = (self.generation == gen)
@@ -107,6 +123,22 @@ final class ZeroTierRuntime: ZeroTierTransport, @unchecked Sendable {
             try? secret.write(to: fileURL, atomically: true, encoding: .utf8)
         }
         return created
+    }
+
+    private func loadMoonRoots(orbits: [[String: String]]?, stateDir: String) -> [ZTWorldRoot] {
+        guard let orbits, !orbits.isEmpty else { return [] }
+        let moonsDir = URL(fileURLWithPath: stateDir, isDirectory: true).appendingPathComponent("moons.d", isDirectory: true)
+        var roots: [ZTWorldRoot] = []
+        for entry in orbits {
+            guard let worldID = entry["worldID"]?.lowercased(), !worldID.isEmpty else { continue }
+            let moonFile = moonsDir.appendingPathComponent("\(worldID).moon")
+            if let data = try? Data(contentsOf: moonFile),
+               let (world, _) = try? ZTWorld.parseWorld(data),
+               world.type == .moon {
+                roots.append(contentsOf: world.roots)
+            }
+        }
+        return roots
     }
 }
 

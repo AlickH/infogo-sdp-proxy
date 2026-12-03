@@ -109,9 +109,11 @@ final class TokenRefresher: @unchecked Sendable {
             params: ["deviceid": deviceID, "listType": "0", "queryStr": ""])
 
         if res.errCode == "21120055" {
+            SharedToken.markExpired(reason: "21120055")
             Diag.log("token", "服务端判定 token 失效，需要重新登录")
             throw RefresherError.tokenExpired
         }
+        SharedToken.clearExpired()
         Diag.log("token", "检查正常")
     }
 }

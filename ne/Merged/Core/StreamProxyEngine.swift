@@ -790,8 +790,8 @@ final class StreamProxyEngine: TunnelEngine {
                     timeout: to,
                     expectedStatus: expected
                 ) { ms in
-                    LatencyStore.shared.report(engine: policy,
-                                               rtt: ms.map { $0 / 1000.0 })
+                    LatencyStore.shared.reportStreamProbe(policy: policy,
+                                                          rtt: ms.map { $0 / 1000.0 })
                     self.onOneFinished()
                 }
                 if !started {
@@ -832,10 +832,9 @@ final class StreamProxyEngine: TunnelEngine {
         batch.start()
     }
 
-    /// 延迟快照（策略名 → 秒），供 App 的「测速」面板读取。
+    /// 延迟快照（策略名 → 毫秒；-1 表示最近一次测速超时），供 App 的「测速」面板读取。
     func latencyJSON() -> String {
-        let snap = LatencyStore.shared.snapshot()
-        let ms = snap.mapValues { Int(($0 * 1000).rounded()) }
+        let ms = LatencyStore.shared.displaySnapshot()
         guard let data = try? JSONSerialization.data(withJSONObject: ms) else { return "{}" }
         return String(data: data, encoding: .utf8) ?? "{}"
     }

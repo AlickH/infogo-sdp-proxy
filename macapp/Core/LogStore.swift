@@ -91,6 +91,12 @@ final class LogStore: ObservableObject, @unchecked Sendable {
         }
     }
 
+    func clearMemoryCache() {
+        guard !isVisible else { return }
+        if !entries.isEmpty { entries.removeAll() }
+        lastCounts.removeAll()
+    }
+
     /// 上次统计到的各来源行数，用来判断是否真的需要重建
     private var lastCounts: [String: Int] = [:]
 

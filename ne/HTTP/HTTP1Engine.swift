@@ -146,26 +146,73 @@ enum HTTP1Engine {
                     $0.policy = hit.policy
                 }
             }
-            if hit.policy.uppercased() == "REJECT" {
-                _ = try? await client.send(Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+            if let rejectPolicy = RejectPolicy.parse(hit.policy) {
+                let effective = RejectAutoDropTracker.shared.effectiveMode(for: rejectPolicy, host: host)
                 if let transactionID {
-                    // 403 是我们自己生成的响应，不把头当源站响应存；只留请求头，
-                    // 用来判断「客户端到底发了什么请求被拦」。
-                    storeHeaders(transactionID: transactionID,
-                                 store: options.store,
-                                 headerStore: options.headerStore,
-                                 request: head.headers.map { (name: $0.name, value: $0.value) },
-                                 response: [])
-                    options.store?.finish(transactionID,
-                                          response: .init(status: 403, contentType: nil,
-                                                          declaredLength: 0, isChunked: false),
-                                          bytesUp: 0, bytesDown: 0,
-                                          error: "被规则拒绝")
-                    storeCapture(transactionID: transactionID, store: options.store,
-                                 capture: options.capture, log: options.log)
+                    options.store?.update(transactionID) {
+                        $0.policy = effective.rawValue
+                    }
                 }
-                client.cancel()
-                return
+                switch effective {
+                case .drop:
+                    if let transactionID {
+                        storeHeaders(transactionID: transactionID,
+                                     store: options.store,
+                                     headerStore: options.headerStore,
+                                     request: head.headers.map { (name: $0.name, value: $0.value) },
+                                     response: [])
+                        options.store?.finish(transactionID,
+                                              response: nil,
+                                              bytesUp: 0, bytesDown: 0,
+                                              error: "被规则静默丢弃（\(effective.rawValue)）")
+                        storeCapture(transactionID: transactionID, store: options.store,
+                                     capture: options.capture, log: options.log)
+                    }
+                    // 静默丢弃：不回 HTTP 响应，等待客户端超时或断开（上限 30 秒）
+                    try? await Task.sleep(nanoseconds: 30_000_000_000)
+                    client.cancel()
+                    return
+                case .tinygif:
+                    let payload = RejectResponder.tinyGIFHTTPResponse
+                    _ = try? await client.send(payload)
+                    if let transactionID {
+                        storeHeaders(transactionID: transactionID,
+                                     store: options.store,
+                                     headerStore: options.headerStore,
+                                     request: head.headers.map { (name: $0.name, value: $0.value) },
+                                     response: [])
+                        options.store?.finish(transactionID,
+                                              response: .init(status: 200, contentType: "image/gif",
+                                                              declaredLength: RejectResponder.tinyGIFBytes.count,
+                                                              isChunked: false),
+                                              bytesUp: 0, bytesDown: UInt64(payload.count),
+                                              error: nil)
+                        storeCapture(transactionID: transactionID, store: options.store,
+                                     capture: options.capture, log: options.log)
+                    }
+                    client.cancel()
+                    return
+                case .reject, .noDrop:
+                    _ = try? await client.send(RejectResponder.forbiddenHTTPResponse)
+                    if let transactionID {
+                        // 403 是我们自己生成的响应，不把头当源站响应存；只留请求头，
+                        // 用来判断「客户端到底发了什么请求被拦」。
+                        storeHeaders(transactionID: transactionID,
+                                     store: options.store,
+                                     headerStore: options.headerStore,
+                                     request: head.headers.map { (name: $0.name, value: $0.value) },
+                                     response: [])
+                        options.store?.finish(transactionID,
+                                              response: .init(status: 403, contentType: nil,
+                                                              declaredLength: 0, isChunked: false),
+                                              bytesUp: 0, bytesDown: 0,
+                                              error: "被规则拒绝（\(effective.rawValue)）")
+                        storeCapture(transactionID: transactionID, store: options.store,
+                                     capture: options.capture, log: options.log)
+                    }
+                    client.cancel()
+                    return
+                }
             }
             // 规则策略作为请求级出口覆盖传给上游工厂：DIRECT 强制直连，
             // 代理名由工厂按 DialerRegistry 解析；解析不到时工厂回退连接默认

@@ -46,6 +46,13 @@ final class ProviderRefresher: @unchecked Sendable {
                            interval: Self.interval, firstDelay: 60) { [weak self] in
             self?.tick()
         }
+        let profile = MergedProvider.loadProfile()
+        if profile.proxyProviders.values.contains(where: { !ProxyProviderLoader.hasCache(url: $0.url) }) {
+            Diag.log("provider", "检测到未缓存的远程订阅，2s 后首次拉取")
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) { [weak self] in
+                self?.tick()
+            }
+        }
     }
 
     private func tick() {

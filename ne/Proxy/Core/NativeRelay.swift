@@ -67,6 +67,12 @@ final class NativeRelay: @unchecked Sendable {
     var onFirstByte: (() -> Void)?
     private var firstByteReported = false
 
+    /// 建连后发出首个上行载荷、若在此时间内未收到任何下行回包则触发无响应回调（0 表示关闭）。
+    var noDataTimeoutSeconds: TimeInterval = 0
+    var onNoDataTimeout: (() -> Void)?
+    private var noDataTimer: DispatchWorkItem?
+    private var noDataTimeoutFired = false
+
     /// 连接结束（无论正常关闭还是失败）时回调一次。
     /// 调用方据此把「进行中」改成「已结束」并补上流量。
     var onFinish: ((_ down: UInt64, _ up: UInt64) -> Void)?
@@ -141,6 +147,37 @@ final class NativeRelay: @unchecked Sendable {
     private var toConnAvailable: Int { toConn.count - toConnOffset }
     private var toFDAvailable: Int { toFD.count - toFDOffset }
 
+    func noteInitialPayloadSent() {
+        queue.async { [weak self] in
+            self?.armNoDataTimerIfNeeded()
+        }
+    }
+
+    private func armNoDataTimerIfNeeded() {
+        guard noDataTimeoutSeconds > 0,
+              onNoDataTimeout != nil,
+              !firstByteReported,
+              !closed,
+              noDataTimer == nil,
+              !noDataTimeoutFired else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  !self.closed,
+                  !self.firstByteReported,
+                  !self.noDataTimeoutFired else { return }
+            self.noDataTimeoutFired = true
+            self.noDataTimer = nil
+            self.onNoDataTimeout?()
+        }
+        noDataTimer = work
+        queue.asyncAfter(deadline: .now() + noDataTimeoutSeconds, execute: work)
+    }
+
+    private func cancelNoDataTimer() {
+        noDataTimer?.cancel()
+        noDataTimer = nil
+    }
+
     // MARK: - fd → conn
 
     private func pumpFDToConn() {
@@ -157,6 +194,7 @@ final class NativeRelay: @unchecked Sendable {
                             Data(bytes: raw.baseAddress!, count: min(n, 2048))
                         }
                         onFirstPayload?(head)
+                        armNoDataTimerIfNeeded()
                     }
                     reportTraffic()
                     if toConnAvailable == 0 && inFlightBytes < Self.maxInFlight {
@@ -296,6 +334,7 @@ final class NativeRelay: @unchecked Sendable {
                     self.bytesDown &+= UInt64(data.count)
                     if !self.firstByteReported {
                         self.firstByteReported = true
+                        self.cancelNoDataTimer()
                         self.onFirstByte?()
                     }
                     self.reportTraffic()
@@ -582,6 +621,7 @@ final class NativeRelay: @unchecked Sendable {
     func close() {
         guard !closed else { return }
         closed = true
+        cancelNoDataTimer()
         let down = bytesDown, up = bytesUp
         Self.activeLock.lock()
         Self.completedBytesUp &+= up

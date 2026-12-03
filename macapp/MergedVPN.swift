@@ -134,8 +134,8 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     ///
     /// 必须载入偏好才能拿到 `connection` 对象——`NEVPNStatusDidChange`
     /// 的即时状态就是从这里读的。载入本身不写任何东西，也不会重建会话。
-    func restore() {
-        note("restore() autoStart=\(autoStart)")
+    func restore(allowAutoStart: Bool = true) {
+        note("restore(allowAutoStart=\(allowAutoStart)) autoStart=\(autoStart)")
         loadManager { [weak self] mgr in
             guard let self else { return }
             self.attachStatusObserver()
@@ -146,6 +146,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                 return
             }
             self.apply(status: mgr.connection.status)
+            guard allowAutoStart else { return }
             // 代理设置要在所有「是否拉起隧道」分支之前同步：隧道已在运行时
             // 走的是「仅显示状态」那条 return，放在后面就永远执行不到。
             self.syncProxySettingsIfNeeded(mgr)
@@ -778,6 +779,15 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         globalProxy = trimmed
         MergedTunnel.shared.setGlobalProxy(trimmed)
         note("全局出口 → \(trimmed.isEmpty ? "自动" : trimmed)")
+    }
+
+    /// 从另一进程修改后同步最新的出站模式与全局出口。
+    func syncRoutingFromTunnel() {
+        MergedTunnel.shared.reloadFromDefaults()
+        let mode = MergedTunnel.shared.routingMode
+        let gp = MergedTunnel.shared.globalProxy
+        if routingMode != mode { routingMode = mode }
+        if globalProxy != gp { globalProxy = gp }
     }
 
     /// 把 OnDemand 规则写进 manager（不 save，调用方决定何时保存）。

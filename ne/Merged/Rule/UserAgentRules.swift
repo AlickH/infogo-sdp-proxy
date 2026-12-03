@@ -24,8 +24,8 @@ enum UserAgentRules {
         case direct
         /// 交由隧道继续处理（代理名 / 策略组名）：具体走哪条由扩展按目的地址决定
         case tunnel
-        /// 直接拒绝：客户端拿到 403，不再建立上游连接
-        case reject
+        /// 直接拒绝：按具体 REJECT 策略处置（403 / 透明 GIF / 静默丢弃）
+        case reject(RejectPolicy)
     }
 
     /// 一条已解析的 UA 规则。
@@ -44,10 +44,12 @@ enum UserAgentRules {
             guard let r = ProfileRule.parse(line), r.kind == .userAgent else { continue }
             let policy = r.policy.uppercased()
             let action: Action
-            switch policy {
-            case "DIRECT": action = .direct
-            case "REJECT": action = .reject
-            default: action = .tunnel          // 代理名 / 策略组名
+            if policy == "DIRECT" {
+                action = .direct
+            } else if let rejectPolicy = RejectPolicy.parse(policy) {
+                action = .reject(rejectPolicy)
+            } else {
+                action = .tunnel          // 代理名 / 策略组名
             }
             rules.append(Rule(pattern: r.value, action: action))
         }

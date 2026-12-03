@@ -12,6 +12,8 @@ struct ProxyEditSheet: View {
     var existingName: String?
     /// 订阅节点只读：字段不可改，底栏只有「关闭」。
     var readOnly: Bool = false
+    /// SDP 节点打开时直接进入重新扫码登录流程。
+    var forceRelogin: Bool = false
 
     @ObservedObject var store = ProfileStore.shared
     @Environment(\.dismiss) private var dismiss
@@ -61,8 +63,8 @@ struct ProxyEditSheet: View {
                 let existingToken = store.mergedProxies
                     .first(where: { $0.name == targetName })?
                     .fields["token"] ?? ""
-                let hasAuth = !existingToken.isEmpty && app.engine.token != nil
-                SDPAuthSheet(app: app, nodeName: targetName, hasAuth: hasAuth)
+                let hasAuth = !existingToken.isEmpty && app.engine.token != nil && !forceRelogin
+                SDPAuthSheet(app: app, nodeName: targetName, hasAuth: hasAuth, forceRelogin: forceRelogin)
             } else {
                 Text("SDP 登录不可用").frame(width: 360, height: 200)
             }
@@ -801,6 +803,7 @@ struct SDPAuthSheet: View {
     @ObservedObject var app: AppModel
     let nodeName: String
     let hasAuth: Bool
+    var forceRelogin: Bool = false
     @Environment(\.dismiss) private var dismiss
     @State private var error = ""
     @State private var awaitingWriteBack = false
@@ -885,7 +888,12 @@ struct SDPAuthSheet: View {
                          }
                      })
         .onAppear {
-            if !hasAuth {
+            if forceRelogin {
+                awaitingWriteBack = true
+                if !isScanning {
+                    app.relogin()
+                }
+            } else if !hasAuth {
                 if app.engine.token != nil && app.state == "connected" {
                     writeBackAuth()
                 } else {

@@ -12,6 +12,7 @@ final class NativeWGDevice: @unchecked Sendable {
     private var localKey: WGCrypto.KeyPair
     private var cookieChecker: WGCookieChecker
     private let transport: WGTransport
+    private let allowEndpointRoaming: Bool
     private var obfuscator: WGAmneziaCodec?
     private var globalReserved: (UInt8, UInt8, UInt8)?
 
@@ -30,11 +31,13 @@ final class NativeWGDevice: @unchecked Sendable {
     init(privateKeyBytes: Data,
          transport: WGTransport = WGUDPTransport(),
          amneziaConfig: WGAmneziaConfig? = nil,
-         globalReserved: (UInt8, UInt8, UInt8)? = nil) throws {
+         globalReserved: (UInt8, UInt8, UInt8)? = nil,
+         allowEndpointRoaming: Bool = true) throws {
         let kp = try WGCrypto.KeyPair(privateKeyBytes: privateKeyBytes)
         self.localKey = kp
         self.cookieChecker = WGCookieChecker(localPublicKey: kp.publicKey)
         self.transport = transport
+        self.allowEndpointRoaming = allowEndpointRoaming
         self.globalReserved = globalReserved
         if let amneziaConfig, amneziaConfig.isEnabled {
             self.obfuscator = try WGAmneziaCodec(config: amneziaConfig)
@@ -74,7 +77,8 @@ final class NativeWGDevice: @unchecked Sendable {
                 presharedKey: presharedKey,
                 endpoint: endpoint,
                 persistentKeepalive: persistentKeepalive,
-                reserved: reserved
+                reserved: reserved,
+                allowEndpointRoaming: allowEndpointRoaming
             )
             peersByPubKey[publicKey] = peer
         }

@@ -39,6 +39,14 @@ final class ProxyStreamRelay: @unchecked Sendable {
     let isProxy: Bool
     let groupName: String?
     let policyName: String?
+    private let noDataTimeoutSeconds: TimeInterval
+    private var onFirstByte: (@Sendable () -> Void)?
+    private var onNoDataTimeout: (@Sendable () -> Void)?
+    private var onZeroReplyClose: (@Sendable () -> Void)?
+    private var firstUpSeen = false
+    private var firstDownSeen = false
+    private var noDataTimer: DispatchWorkItem?
+    private var noDataTimeoutFired = false
     private(set) var bytesUp: UInt64 = 0
     private(set) var bytesDown: UInt64 = 0
 
@@ -142,6 +150,10 @@ final class ProxyStreamRelay: @unchecked Sendable {
 
     init(_ a: ProxyStream, _ b: ProxyStream,
          isProxy: Bool = true, groupName: String? = nil, policyName: String? = nil,
+         noDataTimeoutSeconds: TimeInterval = 0,
+         onFirstByte: (@Sendable () -> Void)? = nil,
+         onNoDataTimeout: (@Sendable () -> Void)? = nil,
+         onZeroReplyClose: (@Sendable () -> Void)? = nil,
          queue: DispatchQueue = DispatchQueue(label: "com.alick.flame.stream.relay",
                                               qos: .userInitiated)) {
         self.a = a
@@ -151,13 +163,26 @@ final class ProxyStreamRelay: @unchecked Sendable {
         self.isProxy = isProxy
         self.groupName = groupName
         self.policyName = policyName
+        self.noDataTimeoutSeconds = noDataTimeoutSeconds
+        self.onFirstByte = onFirstByte
+        self.onNoDataTimeout = onNoDataTimeout
+        self.onZeroReplyClose = onZeroReplyClose
         self.queue = queue
     }
 
     /// 异步等待双向转发结束（两端正常半关闭或任一端出错）。
     static func run(_ a: ProxyStream, _ b: ProxyStream,
-                    isProxy: Bool = true, groupName: String? = nil, policyName: String? = nil) async {
-        let relay = ProxyStreamRelay(a, b, isProxy: isProxy, groupName: groupName, policyName: policyName)
+                    isProxy: Bool = true, groupName: String? = nil, policyName: String? = nil,
+                    noDataTimeoutSeconds: TimeInterval = 0,
+                    onFirstByte: (@Sendable () -> Void)? = nil,
+                    onNoDataTimeout: (@Sendable () -> Void)? = nil,
+                    onZeroReplyClose: (@Sendable () -> Void)? = nil) async {
+        let relay = ProxyStreamRelay(
+            a, b, isProxy: isProxy, groupName: groupName, policyName: policyName,
+            noDataTimeoutSeconds: noDataTimeoutSeconds,
+            onFirstByte: onFirstByte,
+            onNoDataTimeout: onNoDataTimeout,
+            onZeroReplyClose: onZeroReplyClose)
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             let once = OnceFlag()
             relay.start {
@@ -235,8 +260,19 @@ final class ProxyStreamRelay: @unchecked Sendable {
                     relay.activityLock.unlock()
                     if dir === relay.ab {
                         relay.bytesUp &+= UInt64(data.count)
+                        if !relay.firstUpSeen {
+                            relay.firstUpSeen = true
+                            relay.armNoDataTimerIfNeeded()
+                        }
                     } else {
                         relay.bytesDown &+= UInt64(data.count)
+                        if !relay.firstDownSeen {
+                            relay.firstDownSeen = true
+                            relay.cancelNoDataTimer()
+                            let cb = relay.onFirstByte
+                            relay.onFirstByte = nil
+                            cb?()
+                        }
                     }
                     relay.sendChunk(data, on: dir)
                 }
@@ -280,6 +316,10 @@ final class ProxyStreamRelay: @unchecked Sendable {
         if ab.sendFinished && ba.sendFinished {
             // 两端均已收到 EOF 且在途数据全部送出：立刻结束 await，给最后一个 FIN 50ms 排空窗口再 cancel。
             closed = true
+            fireZeroReplyCloseIfNeeded()
+            onFirstByte = nil
+            onNoDataTimeout = nil
+            onZeroReplyClose = nil
             Self.activeLock.lock()
             Self.completedBytesUp &+= bytesUp
             Self.completedBytesDown &+= bytesDown
@@ -298,9 +338,48 @@ final class ProxyStreamRelay: @unchecked Sendable {
         }
     }
 
+    private func armNoDataTimerIfNeeded() {
+        guard noDataTimeoutSeconds > 0,
+              onNoDataTimeout != nil,
+              !firstDownSeen,
+              !closed,
+              noDataTimer == nil,
+              !noDataTimeoutFired else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  !self.closed,
+                  !self.firstDownSeen,
+                  !self.noDataTimeoutFired else { return }
+            self.noDataTimeoutFired = true
+            self.noDataTimer = nil
+            let cb = self.onNoDataTimeout
+            self.onNoDataTimeout = nil
+            cb?()
+        }
+        noDataTimer = work
+        queue.asyncAfter(deadline: .now() + noDataTimeoutSeconds, execute: work)
+    }
+
+    private func cancelNoDataTimer() {
+        noDataTimer?.cancel()
+        noDataTimer = nil
+    }
+
+    private func fireZeroReplyCloseIfNeeded() {
+        guard bytesUp > 0, bytesDown == 0, !noDataTimeoutFired else { return }
+        let cb = onZeroReplyClose
+        onZeroReplyClose = nil
+        cb?()
+    }
+
     private func close() {
         guard !closed else { return }
         closed = true
+        cancelNoDataTimer()
+        fireZeroReplyCloseIfNeeded()
+        onFirstByte = nil
+        onNoDataTimeout = nil
+        onZeroReplyClose = nil
         Self.activeLock.lock()
         Self.completedBytesUp &+= bytesUp
         Self.completedBytesDown &+= bytesDown

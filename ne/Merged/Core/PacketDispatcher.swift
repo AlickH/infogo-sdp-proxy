@@ -1189,9 +1189,16 @@ final class PacketDispatcher: @unchecked Sendable {
         switch result {
         case .tunnel, .stream:
             return .proxy
-        case .reject:
+        case .reject(let mode):
+            // REJECT-DROP（或高频自动升级为 DROP 的主机）需要把连接拉进 TUN 后在数据面静默丢弃，
+            // 不能在 DNS 层回 0.0.0.0（否则客户端立即收到连接失败并触发激进重试风暴）。
+            let shouldDrop = mode == .drop
+                || ((mode == .reject || mode == .tinygif)
+                    && RejectAutoDropTracker.shared.isAutoDropped(host: domain))
+            if shouldDrop {
+                return .proxy
+            }
             // 拦截：回 0.0.0.0，应用立刻连不上。
-            // 给真实 IP 再在数据面拦是补救，连接已经建立起来了。
             return .reject
         case .direct, nil:
             // 全局 TUN 接管且存在直连终结引擎时，DIRECT 流量同样经 utun → hev → DirectEgress，

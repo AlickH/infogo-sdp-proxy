@@ -534,14 +534,14 @@ enum Outbound {
     /// 一节点一引擎从根上不成立。
     case stream(TunnelEngine, policy: String)
     case direct
-    case reject
+    case reject(RejectPolicy)
 
     var displayName: String {
         switch self {
         case .tunnel(let e): return e.name
         case .stream(_, let p): return p
         case .direct: return "DIRECT"
-        case .reject: return "REJECT"
+        case .reject(let mode): return mode.rawValue
         }
     }
 

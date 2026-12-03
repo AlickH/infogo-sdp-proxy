@@ -56,25 +56,42 @@ final class ZeroTierEngine: TunnelEngine {
         let statusRoutes = (status["routes"] as? [String]) ?? []
         let assigned = (status["assigned"] as? [String]) ?? []
 
+        let allowManaged = (config["allowManaged"] as? Bool) ?? true
+        let allowGlobal = (config["allowGlobal"] as? Bool) ?? false
+        let allowDefault = (config["allowDefault"] as? Bool) ?? false
+        let allowDNS = (config["allowDNS"] as? Bool) ?? true
+
         var merged: [String] = []
-        for raw in configRoutes + statusRoutes {
-            // 状态里的路由格式是 "10.0.0.0/24 via 10.0.0.1"，只取前缀
+        for raw in configRoutes {
             let prefix = raw.split(separator: " ").first.map(String.init) ?? raw
             guard prefix.contains("/"), !prefix.contains(":") else { continue }
             if !merged.contains(prefix) { merged.append(prefix) }
         }
+        if allowManaged {
+            for raw in statusRoutes {
+                // 状态里的路由格式是 "10.0.0.0/24 via 10.0.0.1"，只取前缀
+                let prefix = raw.split(separator: " ").first.map(String.init) ?? raw
+                guard prefix.contains("/"), !prefix.contains(":") else { continue }
+                if prefix == "0.0.0.0/0" {
+                    guard allowDefault else { continue }
+                } else if !Self.isPrivateIPv4Prefix(prefix) {
+                    guard allowGlobal else { continue }
+                }
+                if !merged.contains(prefix) { merged.append(prefix) }
+            }
+        }
         let nextManaged: String?
-        if let cidr = assigned.first(where: { !$0.contains(":") }) {
+        if allowManaged, let cidr = assigned.first(where: { !$0.contains(":") }) {
             nextManaged = cidr.split(separator: "/").first.map(String.init)
             if !merged.contains(cidr) { merged.append(cidr) }
         } else {
             nextManaged = nil
         }
         let configuredDNS = ((config["dns"] as? [String]) ?? []).compactMap(Self.ipv4DNSAddress)
-        let statusDNS = ((status["dns"] as? [String]) ?? []).compactMap(Self.ipv4DNSAddress)
+        let statusDNS = allowDNS ? ((status["dns"] as? [String]) ?? []).compactMap(Self.ipv4DNSAddress) : []
         let nextDNS = configuredDNS.isEmpty ? statusDNS : configuredDNS
         let nextDNSDomain = (config["dnsDomain"] as? String)
-            ?? (status["dnsDomain"] as? String) ?? ""
+            ?? (allowDNS ? (status["dnsDomain"] as? String) : nil) ?? ""
         let nextMTU: Int
         if let value = config["mtu"] as? Int, value >= 576 {
             nextMTU = min(value, 1280)
@@ -161,6 +178,9 @@ final class ZeroTierEngine: TunnelEngine {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
 
+        transport.setConfigUpdateHandler { [weak self] in
+            self?.refreshFromStatus()
+        }
         transport.start(configuration: bridge, packetHandler: { [weak self] packet in
             self?.outbound?(packet)
         }, completion: { [weak self] error in
@@ -234,6 +254,22 @@ final class ZeroTierEngine: TunnelEngine {
         var addr = in_addr()
         guard host.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else { return nil }
         return host
+    }
+
+    static func isPrivateIPv4Prefix(_ cidr: String) -> Bool {
+        let ipPart = cidr.split(separator: "/").first.map(String.init) ?? cidr
+        var addr = in_addr()
+        guard ipPart.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else { return false }
+        let ip = UInt32(bigEndian: addr.s_addr)
+        let b0 = (ip >> 24) & 0xFF
+        let b1 = (ip >> 16) & 0xFF
+        if b0 == 10 { return true }                              // 10.0.0.0/8
+        if b0 == 172 && (16...31).contains(b1) { return true }   // 172.16.0.0/12
+        if b0 == 192 && b1 == 168 { return true }                // 192.168.0.0/16
+        if b0 == 100 && (64...127).contains(b1) { return true }  // 100.64.0.0/10
+        if b0 == 127 { return true }                             // 127.0.0.0/8
+        if b0 == 169 && b1 == 254 { return true }                // 169.254.0.0/16
+        return false
     }
 
     func handleMessage(_ message: Data, completion: @escaping (Data?) -> Void) {

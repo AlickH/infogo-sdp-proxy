@@ -328,7 +328,7 @@ struct RoutingRule {
         self.policy = policy
         let key = policy?.lowercased()
         self.policyKey = key
-        self.isStaticDirectOrReject = (key == "direct" || key == "reject")
+        self.isStaticDirectOrReject = RejectPolicy.isBuiltinPolicy(key)
         self.rematch = rematch
     }
 
@@ -779,7 +779,7 @@ final class RuleEngine {
                         .joined(separator: " → ")
                     Diag.log("rule", "[REMATCH] 环检测：\(path)；按兜底拒绝"
                              + "（mihomo 返回 nop 适配器，效果同样是连接立即关闭）")
-                    return RoutingRule(match: .final, outbound: .reject,
+                    return RoutingRule(match: .final, outbound: .reject(.reject),
                                        source: "REMATCH-CYCLE(\(path))")
                 }
                 chain.append(key)
@@ -1268,11 +1268,14 @@ final class RuleEngine {
             let outName = (item["outbound"] as? String)?.lowercased() ?? ""
 
             let outbound: Outbound?
-            switch outName {
-            case "direct": outbound = .direct
-            case "reject": outbound = .reject
-            default:
-                if let e = byName[outName] { outbound = .tunnel(e) } else { outbound = nil }
+            if outName == "direct" {
+                outbound = .direct
+            } else if let rejectPolicy = RejectPolicy.parse(outName) {
+                outbound = .reject(rejectPolicy)
+            } else if let e = byName[outName] {
+                outbound = .tunnel(e)
+            } else {
+                outbound = nil
             }
             guard let outbound else {
                 Diag.log("rule", "忽略规则(未知出站 \(outName)): \(type) \(value)")

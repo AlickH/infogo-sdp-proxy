@@ -11,4 +11,9 @@ protocol ZeroTierTransport: AnyObject {
     func deliverInboundPacket(_ packet: Data) -> Error?
     func statusJSON() -> Data?
     func stop()
+    func setConfigUpdateHandler(_ handler: @escaping () -> Void)
+}
+
+extension ZeroTierTransport {
+    func setConfigUpdateHandler(_ handler: @escaping () -> Void) {}
 }

@@ -264,9 +264,10 @@ final class WGEngine: TunnelEngine {
                     guard list.count == 3 else {
                         throw WGConfigError.invalid("peers[\(index)].reserved 必须是 3 个整数")
                     }
-                    throw WGConfigError.invalid(
-                        "peers[\(index)].reserved 不受支持：Go 桥的 reserved 是 per-device 全局改写，"
-                        + "无法按 peer 区分；请改用顶层 reserved（仅单 peer 语义等价）")
+                    for v in list where !(0...255).contains(v) {
+                        throw WGConfigError.invalid("peers[\(index)].reserved 元素越界: \(v)")
+                    }
+                    lines.append("reserved=\(list[0]),\(list[1]),\(list[2])")
                 }
 
                 // mihomo 多 peer 模式要求每个 peer 自己的 allowed-ips。

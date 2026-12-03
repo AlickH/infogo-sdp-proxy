@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Network
 
 /// Tailscale Magicsock 传输层（实现 `WGTransport` 协议，直接挂载在 `NativeWGDevice` 上）。
 final class TSMagicTransport: WGTransport, @unchecked Sendable {
@@ -18,12 +19,27 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
     struct PeerPathState: Sendable {
         var directEndpoint: WGEndpoint?
         var directLastPong: Date = .distantPast
+        var directRTT: TimeInterval?
+        var lastProbeSentAt: Date = .distantPast
         var isDirect: Bool { directEndpoint != nil && Date().timeIntervalSince(directLastPong) < 30 }
+    }
+
+    private struct STUNProbe {
+        let regionID: Int
+        let sentAt: Date
+    }
+
+    private struct DiscoPingProbe {
+        let nodeKey: Data
+        let endpoint: WGEndpoint
+        let sentAt: Date
     }
 
     private let nodeKey: WGCrypto.KeyPair
     private let discoKey: WGCrypto.KeyPair
     private let lock = NSLock()
+
+    var onEndpointsChanged: (@Sendable ([String], Int) -> Void)?
 
     private var derpOnly: Bool
     private var derpMap: TSControlTypes.DERPMap?
@@ -32,12 +48,21 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
 
     private var peersByNodeKey: [Data: PeerPathInfo] = [:]
     private var peersByDiscoKey: [Data: PeerPathInfo] = [:]
+    private var nodeKeyByHex: [String: Data] = [:]
     private var pathStates: [Data: PeerPathState] = [:]
     private var sharedDiscoKeys: [Data: Data] = [:]
+    private var pendingDiscoPings: [Data: DiscoPingProbe] = [:]
+    private var lastInitiation: [Data: (datagram: Data, sentAt: Date)] = [:]
 
     private let udpTransport = WGUDPTransport(listenPort: 0)
     private var wgReceiveHandler: (@Sendable (Data, WGEndpoint) -> Void)?
     private var localEndpoints: [String] = []
+    private var stunPublicEndpoints: Set<String> = []
+    private var pendingSTUN: [Data: STUNProbe] = [:]
+    private var regionRTTs: [Int: TimeInterval] = [:]
+    private var stunTimer: DispatchSourceTimer?
+    private var pathMonitor: NWPathMonitor?
+    private var sawInitialPath = false
     private var running = false
 
     init(nodeKey: WGCrypto.KeyPair, discoKey: WGCrypto.KeyPair, derpOnly: Bool = false) {
@@ -70,16 +95,25 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
             chosen = pref
         } else if homeRegionID > 0 {
             chosen = homeRegionID
+        } else if let bestByRTT = regionRTTs.min(by: { $0.value < $1.value })?.key {
+            chosen = bestByRTT
         } else {
             let sortedIDs = (map.Regions?.values.map(\.RegionID) ?? []).sorted()
             chosen = sortedIDs.first ?? 1
         }
+        let changedHome = (chosen != self.homeRegionID)
         self.homeRegionID = chosen
         let isRunning = running
+        let eps = localEndpoints
+        let cb = onEndpointsChanged
         lock.unlock()
 
         if isRunning {
             ensureDERPConnected(regionID: chosen, preferred: true)
+            probeSTUNAllRegions(map: map)
+            if changedHome {
+                cb?(eps, chosen)
+            }
         }
     }
 
@@ -87,8 +121,10 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         lock.lock()
         peersByNodeKey.removeAll()
         peersByDiscoKey.removeAll()
+        nodeKeyByHex.removeAll()
         for p in peers {
             peersByNodeKey[p.nodePublicKey] = p
+            nodeKeyByHex[WGCrypto.hex(from: p.nodePublicKey)] = p.nodePublicKey
             if let dk = p.discoPublicKey {
                 peersByDiscoKey[dk] = p
                 if sharedDiscoKeys[dk] == nil,
@@ -113,34 +149,126 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         self.wgReceiveHandler = onReceive
         self.running = true
         let home = homeRegionID
+        let map = derpMap
         lock.unlock()
 
         try? udpTransport.start { [weak self] datagram, srcEP in
             self?.handleUDPDatagram(datagram, from: srcEP)
         }
+        refreshLocalEndpoints()
+
+        let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        t.schedule(deadline: .now() + 25, repeating: 30)
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.refreshLocalEndpoints()
+            self.lock.lock()
+            let curMap = self.derpMap
+            self.lock.unlock()
+            if let curMap { self.probeSTUNAllRegions(map: curMap) }
+        }
+        lock.lock()
+        stunTimer?.cancel()
+        stunTimer = t
+        sawInitialPath = false
+        lock.unlock()
+        t.resume()
+
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            let isFirst = !self.sawInitialPath
+            self.sawInitialPath = true
+            let curMap = self.derpMap
+            let active = self.running
+            if !isFirst && active {
+                self.stunPublicEndpoints.removeAll()
+                self.regionRTTs.removeAll()
+            }
+            self.lock.unlock()
+            guard !isFirst, active else { return }
+            self.udpTransport.clearResolvedCache()
+            self.refreshLocalEndpoints(forceNotify: true)
+            if let curMap { self.probeSTUNAllRegions(map: curMap) }
+        }
+        lock.lock()
+        pathMonitor?.cancel()
+        pathMonitor = monitor
+        lock.unlock()
+        monitor.start(queue: DispatchQueue.global(qos: .utility))
+
         if home > 0 {
             ensureDERPConnected(regionID: home, preferred: true)
+        }
+        if let map {
+            probeSTUNAllRegions(map: map)
         }
     }
 
     func send(_ datagram: Data, to endpoint: WGEndpoint) {
-        guard case let .virtual(nodeKeyHex) = endpoint,
-              let dstNodeKey = WGCrypto.data(fromHex: nodeKeyHex),
-              dstNodeKey.count == 32 else {
+        let resolvedDstKey: Data?
+        if case let .virtual(nodeKeyHex) = endpoint {
+            lock.lock()
+            let cached = nodeKeyByHex[nodeKeyHex]
+            lock.unlock()
+            if let cached {
+                resolvedDstKey = cached
+            } else if let raw = WGCrypto.data(fromHex: nodeKeyHex), raw.count == 32 {
+                resolvedDstKey = raw
+            } else {
+                resolvedDstKey = nil
+            }
+        } else {
+            resolvedDstKey = nil
+        }
+
+        guard let dstNodeKey = resolvedDstKey else {
             udpTransport.send(datagram, to: endpoint)
             return
         }
 
+        let now = Date()
         lock.lock()
         let onlyDERP = derpOnly
         let pState = pathStates[dstNodeKey]
         let info = peersByNodeKey[dstNodeKey]
         let home = homeRegionID
+        let shouldRenewDirect = !onlyDERP
+            && (pState?.isDirect == true)
+            && pState?.directEndpoint != nil
+            && now.timeIntervalSince(pState?.directLastPong ?? .distantPast) >= 15
+            && now.timeIntervalSince(pState?.lastProbeSentAt ?? .distantPast) >= 5
+        if shouldRenewDirect {
+            pathStates[dstNodeKey]?.lastProbeSentAt = now
+        }
         lock.unlock()
 
         if !onlyDERP, let state = pState, state.isDirect, let directEP = state.directEndpoint {
             udpTransport.send(datagram, to: directEP)
+            if shouldRenewDirect, let info, let discoPub = info.discoPublicKey {
+                lock.lock()
+                let shared = sharedDiscoKeys[discoPub]
+                lock.unlock()
+                if let shared, let (ping, txID) = buildDiscoPing(sharedKey: shared) {
+                    lock.lock()
+                    pendingDiscoPings[txID] = DiscoPingProbe(nodeKey: dstNodeKey, endpoint: directEP, sentAt: now)
+                    lock.unlock()
+                    udpTransport.send(ping, to: directEP)
+                }
+            }
             return
+        }
+
+        // 缓存最近一次在途 WG Handshake Initiation，切入直连时立即重发避免 5s 冷却
+        if datagram.count == 148,
+           datagram[datagram.startIndex] == 1,
+           datagram[datagram.startIndex + 1] == 0,
+           datagram[datagram.startIndex + 2] == 0,
+           datagram[datagram.startIndex + 3] == 0 {
+            lock.lock()
+            lastInitiation[dstNodeKey] = (datagram, now)
+            lock.unlock()
         }
 
         let targetRegion = (info?.homeDERP ?? 0) > 0 ? info!.homeDERP : home
@@ -153,18 +281,39 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         }
 
         if !onlyDERP, let info, let discoPub = info.discoPublicKey {
-            probeDirectPath(peer: info, discoPub: discoPub, targetRegion: targetRegion)
+            let canProbe: Bool
+            lock.lock()
+            let lastProbe = pathStates[dstNodeKey]?.lastProbeSentAt ?? .distantPast
+            if now.timeIntervalSince(lastProbe) >= 3 {
+                var st = pathStates[dstNodeKey] ?? PeerPathState()
+                st.lastProbeSentAt = now
+                pathStates[dstNodeKey] = st
+                canProbe = true
+            } else {
+                canProbe = false
+            }
+            lock.unlock()
+            if canProbe {
+                probeDirectPath(peer: info, discoPub: discoPub, targetRegion: targetRegion)
+            }
         }
     }
 
     func stop() {
         lock.lock()
         running = false
+        let t = stunTimer; stunTimer = nil
+        let mon = pathMonitor; pathMonitor = nil
         let clients = Array(derpClients.values)
         derpClients.removeAll()
+        pendingSTUN.removeAll()
+        pendingDiscoPings.removeAll()
+        lastInitiation.removeAll()
         wgReceiveHandler = nil
         lock.unlock()
 
+        t?.cancel()
+        mon?.cancel()
         udpTransport.stop()
         for c in clients { c.stop() }
     }
@@ -218,6 +367,10 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
     }
 
     private func handleUDPDatagram(_ datagram: Data, from srcEP: WGEndpoint) {
+        if let stun = Self.parseSTUNResponse(datagram) {
+            handleSTUNResponse(stun)
+            return
+        }
         if isDiscoPacket(datagram) {
             handleDiscoPacket(datagram, fromUDP: srcEP, viaDERPSource: nil)
             return
@@ -260,17 +413,26 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
             if let pong = buildDiscoPong(txID: txID, srcEP: srcEP, sharedKey: shared) {
                 udpTransport.send(pong, to: srcEP)
             }
-            recordDirectPath(nodeKey: peer.nodePublicKey, endpoint: srcEP)
+            recordDirectPath(nodeKey: peer.nodePublicKey, endpoint: srcEP, rtt: nil)
 
         case Self.discoPong:
             guard body.count >= 30, let srcEP else { return }
-            recordDirectPath(nodeKey: peer.nodePublicKey, endpoint: srcEP)
+            let txID = Data(body.prefix(12))
+            let now = Date()
+            lock.lock()
+            let probe = pendingDiscoPings.removeValue(forKey: txID)
+            lock.unlock()
+            let rtt = probe.map { now.timeIntervalSince($0.sentAt) }
+            recordDirectPath(nodeKey: peer.nodePublicKey, endpoint: srcEP, rtt: rtt)
 
         case Self.discoCallMeMaybe:
             var off = body.startIndex
             while off + 18 <= body.endIndex {
                 if let ep = parseAddrPort18(Data(body[off..<(off + 18)])) {
-                    if let ping = buildDiscoPing(sharedKey: shared) {
+                    if let (ping, txID) = buildDiscoPing(sharedKey: shared) {
+                        lock.lock()
+                        pendingDiscoPings[txID] = DiscoPingProbe(nodeKey: peer.nodePublicKey, endpoint: ep, sentAt: Date())
+                        lock.unlock()
                         udpTransport.send(ping, to: ep)
                     }
                 }
@@ -282,23 +444,61 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         _ = viaDERPSource
     }
 
-    private func recordDirectPath(nodeKey: Data, endpoint: WGEndpoint) {
+    static func shouldSwitchDirectPath(current: WGEndpoint?,
+                                       currentRTT: TimeInterval?,
+                                       lastPong: Date,
+                                       candidate: WGEndpoint,
+                                       candidateRTT: TimeInterval?,
+                                       now: Date = Date()) -> Bool {
+        guard let current, now.timeIntervalSince(lastPong) < 30 else { return true }
+        if current == candidate { return true }
+        guard let candRTT = candidateRTT else { return false }
+        guard let curRTT = currentRTT else { return true }
+        return candRTT < curRTT * 0.9
+    }
+
+    private func recordDirectPath(nodeKey: Data, endpoint: WGEndpoint, rtt: TimeInterval?) {
+        let now = Date()
+        var resendInit: Data? = nil
         lock.lock()
         var st = pathStates[nodeKey] ?? PeerPathState()
-        st.directEndpoint = endpoint
-        st.directLastPong = Date()
-        pathStates[nodeKey] = st
+        let wasDirect = st.isDirect
+        if Self.shouldSwitchDirectPath(
+            current: st.directEndpoint,
+            currentRTT: st.directRTT,
+            lastPong: st.directLastPong,
+            candidate: endpoint,
+            candidateRTT: rtt,
+            now: now
+        ) {
+            st.directEndpoint = endpoint
+            st.directLastPong = now
+            if let rtt { st.directRTT = rtt }
+            pathStates[nodeKey] = st
+            if !wasDirect, let cached = lastInitiation[nodeKey], now.timeIntervalSince(cached.sentAt) < 5.0 {
+                resendInit = cached.datagram
+            }
+        }
         lock.unlock()
+
+        if let resendInit {
+            udpTransport.send(resendInit, to: endpoint)
+        }
     }
 
     private func probeDirectPath(peer: PeerPathInfo, discoPub: Data, targetRegion: Int) {
+        let now = Date()
         lock.lock()
         let shared = sharedDiscoKeys[discoPub]
         let client = derpClients[targetRegion]
+        pendingDiscoPings = pendingDiscoPings.filter { now.timeIntervalSince($0.value.sentAt) < 10 }
         lock.unlock()
         guard let shared else { return }
-        if let ping = buildDiscoPing(sharedKey: shared) {
-            for ep in peer.candidateEndpoints {
+        for ep in peer.candidateEndpoints {
+            if let (ping, txID) = buildDiscoPing(sharedKey: shared) {
+                lock.lock()
+                pendingDiscoPings[txID] = DiscoPingProbe(nodeKey: peer.nodePublicKey, endpoint: ep, sentAt: now)
+                lock.unlock()
                 udpTransport.send(ping, to: ep)
             }
         }
@@ -307,13 +507,15 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         }
     }
 
-    private func buildDiscoPing(sharedKey: Data) -> Data? {
+    private func buildDiscoPing(sharedKey: Data) -> (packet: Data, txID: Data)? {
+        let txID = WGCrypto.randomBytes(12)
         var inner = Data(capacity: 2 + 12 + 32)
         inner.append(Self.discoPing)
         inner.append(0)
-        inner.append(WGCrypto.randomBytes(12))
+        inner.append(txID)
         inner.append(nodeKey.publicKey)
-        return sealDisco(inner, sharedKey: sharedKey)
+        let sealed = sealDisco(inner, sharedKey: sharedKey)
+        return (sealed, txID)
     }
 
     private func buildDiscoPong(txID: Data, srcEP: WGEndpoint, sharedKey: Data) -> Data? {
@@ -387,5 +589,191 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         var buf = [UInt8](repeating: 0, count: Int(INET6_ADDRSTRLEN))
         inet_ntop(AF_INET6, &v6, &buf, socklen_t(INET6_ADDRSTRLEN))
         return .udp(host: String(decoding: buf.prefix(while: { $0 != 0 }), as: UTF8.self), port: port)
+    }
+
+    // MARK: - STUN 探测、Home DERP 选优与本地端点采集
+
+    struct STUNResponse: Sendable {
+        let txID: Data
+        let mappedEndpoint: String
+    }
+
+    static func buildSTUNBindingRequest(txID: Data) -> Data {
+        precondition(txID.count == 12)
+        var req = Data(capacity: 20)
+        req.append(contentsOf: [0x00, 0x01]) // Binding Request
+        req.append(contentsOf: [0x00, 0x00]) // Length = 0
+        req.append(contentsOf: [0x21, 0x12, 0xA4, 0x42]) // Magic Cookie
+        req.append(txID)
+        return req
+    }
+
+    static func parseSTUNResponse(_ data: Data) -> STUNResponse? {
+        guard data.count >= 20 else { return nil }
+        let b = data.startIndex
+        guard data[b] == 0x01, data[b + 1] == 0x01 else { return nil } // Binding Success Response
+        guard data[b + 4] == 0x21, data[b + 5] == 0x12, data[b + 6] == 0xA4, data[b + 7] == 0x42 else {
+            return nil
+        }
+        let msgLen = (Int(data[b + 2]) << 8) | Int(data[b + 3])
+        guard data.count >= 20 + msgLen else { return nil }
+        let txID = Data(data[(b + 8)..<(b + 20)])
+
+        var off = b + 20
+        let end = b + 20 + msgLen
+        while off + 4 <= end {
+            let attrType = (UInt16(data[off]) << 8) | UInt16(data[off + 1])
+            let attrLen = (Int(data[off + 2]) << 8) | Int(data[off + 3])
+            off += 4
+            guard off + attrLen <= end else { break }
+
+            if attrType == 0x0020 || attrType == 0x0001 { // XOR-MAPPED-ADDRESS / MAPPED-ADDRESS
+                let isXOR = (attrType == 0x0020)
+                if attrLen >= 8 {
+                    let family = data[off + 1]
+                    var port = (UInt16(data[off + 2]) << 8) | UInt16(data[off + 3])
+                    if isXOR { port ^= 0x2112 }
+                    if family == 0x01, attrLen >= 8, port > 0 {
+                        var ipBytes = [data[off + 4], data[off + 5], data[off + 6], data[off + 7]]
+                        if isXOR {
+                            ipBytes[0] ^= 0x21; ipBytes[1] ^= 0x12; ipBytes[2] ^= 0xA4; ipBytes[3] ^= 0x42
+                        }
+                        let ep = "\(ipBytes[0]).\(ipBytes[1]).\(ipBytes[2]).\(ipBytes[3]):\(port)"
+                        return STUNResponse(txID: txID, mappedEndpoint: ep)
+                    } else if family == 0x02, attrLen >= 20, port > 0 {
+                        var v6Bytes = Array(data[(off + 4)..<(off + 20)])
+                        if isXOR {
+                            let cookie: [UInt8] = [0x21, 0x12, 0xA4, 0x42] + Array(txID)
+                            for i in 0..<16 { v6Bytes[i] ^= cookie[i] }
+                        }
+                        var v6 = in6_addr()
+                        withUnsafeMutableBytes(of: &v6) { dst in
+                            _ = v6Bytes.withUnsafeBytes { memcpy(dst.baseAddress!, $0.baseAddress!, 16) }
+                        }
+                        var buf = [UInt8](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                        inet_ntop(AF_INET6, &v6, &buf, socklen_t(INET6_ADDRSTRLEN))
+                        let host = String(decoding: buf.prefix(while: { $0 != 0 }), as: UTF8.self)
+                        return STUNResponse(txID: txID, mappedEndpoint: "[\(host)]:\(port)")
+                    }
+                }
+            }
+            let padded = (attrLen + 3) & ~3
+            off += padded
+        }
+        return nil
+    }
+
+    private func probeSTUNAllRegions(map: TSControlTypes.DERPMap) {
+        guard let regions = map.Regions else { return }
+        let now = Date()
+        var targets: [(regionID: Int, host: String, port: UInt16)] = []
+        for (_, region) in regions {
+            guard let node = region.Nodes?.first else { continue }
+            let stunPort = UInt16(node.STUNPort ?? 3478)
+            guard stunPort > 0 else { continue }
+            let host = node.IPv4 ?? node.HostName
+            targets.append((region.RegionID, host, stunPort))
+        }
+        guard !targets.isEmpty else { return }
+
+        lock.lock()
+        pendingSTUN = pendingSTUN.filter { now.timeIntervalSince($0.value.sentAt) < 10 }
+        lock.unlock()
+
+        for t in targets {
+            let txID = WGCrypto.randomBytes(12)
+            lock.lock()
+            pendingSTUN[txID] = STUNProbe(regionID: t.regionID, sentAt: now)
+            lock.unlock()
+            let req = Self.buildSTUNBindingRequest(txID: txID)
+            udpTransport.send(req, to: .udp(host: t.host, port: t.port))
+        }
+    }
+
+    private func handleSTUNResponse(_ resp: STUNResponse) {
+        let now = Date()
+        lock.lock()
+        guard let probe = pendingSTUN.removeValue(forKey: resp.txID) else {
+            lock.unlock()
+            return
+        }
+        let rtt = now.timeIntervalSince(probe.sentAt)
+        regionRTTs[probe.regionID] = rtt
+        let bestRegion = regionRTTs.min(by: { $0.value < $1.value })?.key ?? homeRegionID
+        let homeChanged = (bestRegion > 0 && bestRegion != homeRegionID)
+        if homeChanged {
+            homeRegionID = bestRegion
+        }
+        let addedPublic = stunPublicEndpoints.insert(resp.mappedEndpoint).inserted
+        lock.unlock()
+
+        if homeChanged {
+            ensureDERPConnected(regionID: bestRegion, preferred: true)
+        }
+        if addedPublic || homeChanged {
+            refreshLocalEndpoints(forceNotify: true)
+        }
+    }
+
+    private func refreshLocalEndpoints(forceNotify: Bool = false) {
+        let p4 = udpTransport.boundPort4
+        let p6 = udpTransport.boundPort6
+        var eps: [String] = []
+        if p4 > 0 || p6 > 0 {
+            var ifap: UnsafeMutablePointer<ifaddrs>?
+            if getifaddrs(&ifap) == 0, let first = ifap {
+                defer { freeifaddrs(first) }
+                var cur: UnsafeMutablePointer<ifaddrs>? = first
+                while let ptr = cur {
+                    let ifa = ptr.pointee
+                    cur = ifa.ifa_next
+                    guard let addr = ifa.ifa_addr else { continue }
+                    let name = String(cString: ifa.ifa_name)
+                    if name.hasPrefix("lo") || name.hasPrefix("utun") { continue }
+                    let flags = Int32(ifa.ifa_flags)
+                    guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+                    let family = Int32(addr.pointee.sa_family)
+                    if family == AF_INET, p4 > 0 {
+                        var sin = sockaddr_in()
+                        memcpy(&sin, addr, MemoryLayout<sockaddr_in>.size)
+                        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                        var inAddr = sin.sin_addr
+                        inet_ntop(AF_INET, &inAddr, &buf, socklen_t(INET_ADDRSTRLEN))
+                        let ip = String(cString: buf)
+                        if !ip.hasPrefix("169.254.") && !ip.hasPrefix("100.64.") {
+                            let ep = "\(ip):\(p4)"
+                            if !eps.contains(ep) { eps.append(ep) }
+                        }
+                    } else if family == AF_INET6, p6 > 0 {
+                        var sin6 = sockaddr_in6()
+                        memcpy(&sin6, addr, MemoryLayout<sockaddr_in6>.size)
+                        let bytes = withUnsafeBytes(of: &sin6.sin6_addr) { Array($0) }
+                        // 跳过 link-local (fe80::/10) 与 Tailscale ULA (fd7a::/16)
+                        if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 { continue }
+                        if bytes[0] == 0xfd && bytes[1] == 0x7a { continue }
+                        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                        var in6 = sin6.sin6_addr
+                        inet_ntop(AF_INET6, &in6, &buf, socklen_t(INET6_ADDRSTRLEN))
+                        let ip = String(cString: buf)
+                        let ep = "[\(ip)]:\(p6)"
+                        if !eps.contains(ep) { eps.append(ep) }
+                    }
+                }
+            }
+        }
+
+        lock.lock()
+        for pub in stunPublicEndpoints.sorted() where !eps.contains(pub) {
+            eps.insert(pub, at: 0)
+        }
+        let changed = (eps != localEndpoints)
+        localEndpoints = eps
+        let home = homeRegionID
+        let cb = onEndpointsChanged
+        lock.unlock()
+
+        if changed || forceNotify {
+            cb?(eps, home)
+        }
     }
 }

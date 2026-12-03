@@ -27,6 +27,44 @@ struct RuleProvider: Equatable {
     var interval: Int = 86400
 }
 
+/// Surge 风格的四种内置拒绝策略。
+///
+/// - `reject` (`REJECT`): 立即拒绝（TCP 回 RST / UDP 回 ICMP unreachable / HTTP 回 403）；
+///   同主机在 30 秒内触发 ≥ 50 次时自动升级为 `REJECT-DROP`。
+/// - `tinygif` (`REJECT-TINYGIF`): HTTP 请求返回 200 OK + 1×1 透明 GIF；
+///   非 HTTP 流量按普通拒绝处理；同样受高频自动升级为 `REJECT-DROP` 保护。
+/// - `drop` (`REJECT-DROP`): 静默丢弃连接/数据包，不回 RST/ICMP/HTTP 响应，缓解重试风暴。
+/// - `noDrop` (`REJECT-NO-DROP`): 始终立即拒绝，绝不因高频触发而自动升级为 `REJECT-DROP`。
+enum RejectPolicy: String, CaseIterable, Equatable, Hashable, Sendable {
+    case reject = "REJECT"
+    case tinygif = "REJECT-TINYGIF"
+    case drop = "REJECT-DROP"
+    case noDrop = "REJECT-NO-DROP"
+
+    static let allNames: [String] = allCases.map(\.rawValue)
+
+    static func parse(_ raw: String?) -> RejectPolicy? {
+        guard let raw else { return nil }
+        switch raw.trimmingCharacters(in: .whitespaces).uppercased() {
+        case "REJECT": return .reject
+        case "REJECT-TINYGIF": return .tinygif
+        case "REJECT-DROP": return .drop
+        case "REJECT-NO-DROP": return .noDrop
+        default: return nil
+        }
+    }
+
+    static func isRejectPolicy(_ raw: String?) -> Bool {
+        parse(raw) != nil
+    }
+
+    static func isBuiltinPolicy(_ raw: String?) -> Bool {
+        guard let raw else { return false }
+        let upper = raw.trimmingCharacters(in: .whitespaces).uppercased()
+        return upper == "DIRECT" || parse(upper) != nil
+    }
+}
+
 enum UDPNotSupportedBehaviour: String, Equatable, Sendable {
     case reject = "REJECT"
     case direct = "DIRECT"
@@ -88,6 +126,28 @@ struct Profile: Equatable {
         var forceHTTPEngineHosts: [String] = []
         /// 这些主机跳过协议嗅探，保持原始 TCP。
         var rawTCPHosts: [String] = []
+        /// 强制走 TUN 虚拟网卡的 CIDR 路由（`tun-included-routes`）。
+        var tunIncludedRoutes: [String] = []
+        /// 命中 REJECT 规则的明文 HTTP 请求是否返回错误提示页（`show-error-page-for-reject`）。
+        var showErrorPageForReject: Bool? = nil
+        /// 自定义 DNS 不可用时是否回退系统 DNS（`dns-fallback-system`）。
+        var dnsFallbackSystem: Bool? = nil
+        /// Surge HTTP API / mihomo external-controller（`secret@host:port` 或 `host:port`）。
+        var httpAPI: String? = nil
+        /// 是否启用 HTTP API Web 控制台（`http-api-web-dashboard`）。
+        var httpAPIWebDashboard: Bool? = nil
+        /// mihomo `tcp-concurrent`：并发竞速连接多个解析 IP。
+        var tcpConcurrent: Bool? = nil
+        /// mihomo `unified-delay`：统一采用端到端 HTTP 往返测速。
+        var unifiedDelay: Bool? = nil
+        /// mihomo `find-process-mode`：`strict` / `always` / `off`。
+        var findProcessMode: String? = nil
+        /// mihomo `keep-alive-interval`：TCP 保活间隔（秒）。
+        var keepAliveInterval: Int? = nil
+        /// mihomo `global-client-fingerprint`：全局 TLS 指纹伪装。
+        var globalClientFingerprint: String? = nil
+        /// mihomo `geodata-mode`：使用 GeoIP/GeoSite `.dat` 数据格式。
+        var geodataMode: Bool? = nil
         var hasGeneralSection: Bool = false
 
         var hasAnyValue: Bool {
@@ -99,6 +159,7 @@ struct Profile: Equatable {
                 || socks5Listen != nil
                 || allowWiFiAccess != nil
                 || !tunExcludedRoutes.isEmpty
+                || !tunIncludedRoutes.isEmpty
                 || proxyTestURL != nil
                 || internetTestURL != nil
                 || testTimeout != nil
@@ -120,6 +181,16 @@ struct Profile: Equatable {
                 || allHybrid != nil
                 || !forceHTTPEngineHosts.isEmpty
                 || !rawTCPHosts.isEmpty
+                || showErrorPageForReject != nil
+                || dnsFallbackSystem != nil
+                || httpAPI != nil
+                || httpAPIWebDashboard != nil
+                || tcpConcurrent != nil
+                || unifiedDelay != nil
+                || findProcessMode != nil
+                || keepAliveInterval != nil
+                || globalClientFingerprint != nil
+                || geodataMode != nil
         }
 
         /// `ipv6-vif` 的合法取值。旧写法 `off` 归一成 `disabled`。
@@ -374,10 +445,10 @@ struct Profile: Equatable {
     /// 但问题必须有去处：扩展侧启动时据此明确失败，App 侧保存校验也会读。
     var parseIssues: [String] = []
 
-    /// 规则与全局模式可选的出口：DIRECT / REJECT 固定在最前，之后是
+    /// 规则与全局模式可选的出口：DIRECT / REJECT 系列固定在最前，之后是
     /// 策略组、代理节点。
     var outboundChoices: [String] {
-        var list = ["DIRECT", "REJECT"]
+        var list = ["DIRECT"] + RejectPolicy.allNames
         list.append(contentsOf: proxyGroups.map(\.name))
         list.append(contentsOf: proxies.map(\.name))
         return list
@@ -748,11 +819,24 @@ struct Profile: Equatable {
                 return [
                     .init("network", "网络 ID", hint: "16 位十六进制", section: "服务器"),
                     .init("identity-secret", "身份密钥", secret: true, section: "服务器"),
-                    .init("routes", "路由", hint: "10.147.17.0/24，可逗号分隔", section: "路由"),
+                    .init("orbit", "Moon 节点", hint: "world:seed，可逗号分隔", section: "服务器",
+                          help: "加入自建 Moon 根服务器；支持 worldID:seedID 逗号分隔。"),
+                    .init("planet", "Planet 文件路径", hint: "可选，自建 Planet 路径", section: "服务器",
+                          help: "留空使用官方 Earth Planet；自建根服务器时填写自定义 planet 文件路径。"),
+                    .init("routes", "静态路由", hint: "10.147.17.0/24，可逗号分隔", section: "路由"),
+                    .init("dns", "自定义 DNS", hint: "10.147.17.53，可逗号分隔", section: "路由"),
+                    .init("allow-managed", "允许托管 IP 与路由", toggle: true, defaultOn: true, section: "路由",
+                          help: "接受控制器下发的虚拟 IP 与托管内网路由（等价官方 allowManaged）。"),
+                    .init("allow-global", "允许公网路由", toggle: true, defaultOn: false, section: "路由",
+                          help: "允许控制器下发非私有（公网）IP 段路由（等价官方 allowGlobal）。"),
+                    .init("allow-default", "允许默认出口路由", toggle: true, defaultOn: false, section: "路由",
+                          help: "允许控制器下发 0.0.0.0/0 默认路由走出口节点（等价官方 allowDefault）。"),
+                    .init("allow-dns", "使用 ZeroTier DNS", toggle: true, defaultOn: true, section: "路由",
+                          help: "接受控制器推送的 DNS 服务器与搜索域（等价官方 allowDNS）。"),
                     .init("mtu", "MTU", hint: "1280", section: "选项"),
                     .init("primary-port", "主端口", hint: "9993", section: "选项"),
                     .init("tcp-fallback", "TCP 回退", toggle: true, section: "选项",
-                          help: "UDP 不通时改用 TCP 连 Planet 服务器。"),
+                          help: "UDP 不通时改用 TCP 443 连 Planet 服务器。"),
                 ]
             case "easytier", "et":
                 return [
@@ -1327,7 +1411,7 @@ struct Profile: Equatable {
         /// 见 `SmartGroupRanking`。
         var isAutoSelect: Bool {
             let t = type.lowercased()
-            return t == "url-test" || t == "smart"
+            return t == "url-test" || t == "fallback" || t == "smart" || t == "load-balance"
         }
 
         /// 界面上显示的组类型标签。

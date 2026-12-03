@@ -150,13 +150,16 @@ final class TSEngine: TunnelEngine {
         let newDNSMatchDomain = (status["tailnet"] as? String) ?? ""
         let rawControl = (config["controlURL"] as? String) ?? (config["control-url"] as? String) ?? ""
         let control = rawControl.isEmpty ? TSControlClient.Config().controlURL : rawControl
-        let newOutboundTargets: [String]
+        var newOutboundTargets: [String]
         if let url = URL(string: control), let host = url.host {
             let port = url.port ?? (url.scheme?.lowercased() == "http" ? 80 : 443)
             let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
             newOutboundTargets = ["\(formattedHost):\(port)"]
         } else {
             newOutboundTargets = []
+        }
+        for derpTarget in runtime.activeDERPOutboundTargets where !newOutboundTargets.contains(derpTarget) {
+            newOutboundTargets.append(derpTarget)
         }
         let newTopology = Self.topology(of: status)
 

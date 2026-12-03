@@ -339,6 +339,8 @@ final class UDPFlow: @unchecked Sendable {
     private let lock = NSLock()
     private var closed = false
     private var repliedOnce = false
+    private var txPacketsWithoutReply = 0
+    private static let noReplyDatagramThreshold = 6
     private var firstReplyTimer: DispatchWorkItem?
     private var _lastActivity = Date()
     private var _idleTimeout: TimeInterval
@@ -449,6 +451,8 @@ final class UDPFlow: @unchecked Sendable {
     func send(_ payload: Data, dstIP: [UInt8], dstPort: UInt16,
               targetHost: String, realIP: String? = nil,
               timeoutCandidate: TimeInterval? = nil) -> Error? {
+        var fireBlackhole: (() -> Void)?
+        var timerToCancel: DispatchWorkItem?
         lock.lock()
         if closed { lock.unlock(); return nil }
         _lastActivity = Date()
@@ -461,7 +465,21 @@ final class UDPFlow: @unchecked Sendable {
                 recordPeerLocked(host: realIP, port: dstPort, dstIP: dstIP, dstPort: dstPort)
             }
         }
+        if !repliedOnce && onFirstReplyTimeout != nil {
+            txPacketsWithoutReply += 1
+            if txPacketsWithoutReply >= Self.noReplyDatagramThreshold {
+                fireBlackhole = onFirstReplyTimeout
+                onFirstReplyTimeout = nil
+                timerToCancel = firstReplyTimer
+                firstReplyTimer = nil
+            }
+        }
         lock.unlock()
+        timerToCancel?.cancel()
+        if let fireBlackhole {
+            Diag.log("proxy", "UDP 连续发出 \(Self.noReplyDatagramThreshold) 个包无回包，记录失败样本 \(targetHost):\(targetPort)")
+            fireBlackhole()
+        }
         return transport.send(payload, host: targetHost, port: dstPort)
     }
 

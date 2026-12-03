@@ -13,7 +13,8 @@ struct WGAmneziaConfig: Sendable {
 
         init?(string: String) {
             let parts = string.split(separator: "-", maxSplits: 1)
-            guard let a = UInt32(parts[0].trimmingCharacters(in: .whitespaces)) else { return nil }
+            guard let first = parts.first,
+                  let a = UInt32(first.trimmingCharacters(in: .whitespaces)) else { return nil }
             if parts.count == 2 {
                 guard let b = UInt32(parts[1].trimmingCharacters(in: .whitespaces)), b >= a else { return nil }
                 self.lo = a

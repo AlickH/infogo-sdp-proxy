@@ -97,6 +97,7 @@ extension MergedProvider {
         let streamNames = Set(profile.proxies.filter { isStreamProxy($0) }.map(\.name))
         let lbLock = NSLock()
         var lbCursor = 0
+        var smartRRCursor: [String: Int] = [:]
         var lbSticky: [String: (member: String, expiresAt: TimeInterval)] = [:]
         let autoSwitchTracker = AutoSwitchTracker()
 
@@ -119,7 +120,7 @@ extension MergedProvider {
             guard !raw.isEmpty else { return nil }
             let key = raw.lowercased()
             if key == "direct" { return .direct }
-            if key == "reject" { return .reject }
+            if let rejectPolicy = RejectPolicy.parse(key) { return .reject(rejectPolicy) }
             if let e = byName[key] { return .tunnel(e) }
             if streamNames.contains(raw), let st = stream {
                 return .stream(st, policy: raw)
@@ -136,12 +137,21 @@ extension MergedProvider {
             }
         }
 
-        func isHealthy(_ out: Outbound, maxFailedTimes: Int = 1) -> Bool {
+        func isConfirmedHealthy(_ out: Outbound, maxFailedTimes: Int = 1) -> Bool {
             switch out {
             case .tunnel(let e): return e.health() != false
             case .stream(_, let policy):
                 return LatencyStore.shared.latency(for: policy) != nil
                     && !LatencyStore.shared.isFailing(policy, maxFailedTimes: maxFailedTimes)
+            case .direct, .reject: return true
+            }
+        }
+
+        func isNotFailing(_ out: Outbound, maxFailedTimes: Int = 1) -> Bool {
+            switch out {
+            case .tunnel(let e): return e.health() != false
+            case .stream(_, let policy):
+                return !LatencyStore.shared.isFailing(policy, maxFailedTimes: maxFailedTimes)
             case .direct, .reject: return true
             }
         }
@@ -154,6 +164,7 @@ extension MergedProvider {
                 Diag.log("rule", "策略组循环引用：\(group.name)")
                 return nil
             }
+            LatencyStore.shared.recordGroupHit(group.name)
             var path = visited
             path.insert(key)
 
@@ -176,33 +187,64 @@ extension MergedProvider {
             case "persistent":
                 let persistedKey = "sdp.merged.persistent." + key
                 let defaults = UserDefaults(suiteName: "KLU8GF65GP.com.alick.flame")
+                var savedCandidate: Outbound?
                 if let saved = defaults?.string(forKey: persistedKey),
                    let out = resolveMember(saved, &path, ctx) {
-                    return out
+                    if isNotFailing(out, maxFailedTimes: maxFail) {
+                        return out
+                    }
+                    savedCandidate = out
                 }
+                var notFailingFirst: (String, Outbound)?
+                var firstResolvable: (String, Outbound)?
                 for member in members {
-                    if let out = resolveMember(member, &path, ctx) {
+                    guard let out = resolveMember(member, &path, ctx) else { continue }
+                    if firstResolvable == nil { firstResolvable = (member, out) }
+                    if isConfirmedHealthy(out, maxFailedTimes: maxFail) {
                         defaults?.set(member, forKey: persistedKey)
                         Diag.log("rule", "persistent「\(group.name)」→「\(member)」")
                         return out
                     }
+                    if notFailingFirst == nil && isNotFailing(out, maxFailedTimes: maxFail) {
+                        notFailingFirst = (member, out)
+                    }
+                }
+                if let fallbackPick = notFailingFirst {
+                    defaults?.set(fallbackPick.0, forKey: persistedKey)
+                    Diag.log("rule", "persistent「\(group.name)」→「\(fallbackPick.0)」")
+                    return fallbackPick.1
+                }
+                if let savedCandidate {
+                    return savedCandidate
+                }
+                if let first = firstResolvable {
+                    defaults?.set(first.0, forKey: persistedKey)
+                    Diag.log("rule", "persistent「\(group.name)」全部失败，回退「\(first.0)」")
+                    return first.1
                 }
                 Diag.log("rule", "persistent「\(group.name)」没有可用成员")
                 return nil
 
             case "load-balance":
-                var candidates: [(String, Outbound)] = []
+                var confirmedCandidates: [(String, Outbound)] = []
+                var notFailingCandidates: [(String, Outbound)] = []
+                var allResolvable: [(String, Outbound)] = []
                 for member in members {
-                    if let out = resolveMember(member, &path, ctx), isHealthy(out, maxFailedTimes: maxFail) {
-                        candidates.append((member, out))
+                    guard let out = resolveMember(member, &path, ctx) else { continue }
+                    allResolvable.append((member, out))
+                    if isConfirmedHealthy(out, maxFailedTimes: maxFail) {
+                        confirmedCandidates.append((member, out))
+                    } else if isNotFailing(out, maxFailedTimes: maxFail) {
+                        notFailingCandidates.append((member, out))
                     }
                 }
-                if candidates.isEmpty {
-                    for member in members {
-                        if let out = resolveMember(member, &path, ctx) {
-                            candidates.append((member, out))
-                        }
-                    }
+                let candidates: [(String, Outbound)]
+                if !confirmedCandidates.isEmpty {
+                    candidates = confirmedCandidates
+                } else if !notFailingCandidates.isEmpty {
+                    candidates = notFailingCandidates
+                } else {
+                    candidates = allResolvable
                 }
                 guard !candidates.isEmpty else {
                     Diag.log("rule", "load-balance「\(group.name)」没有可用成员")
@@ -244,17 +286,26 @@ extension MergedProvider {
                 return pick.1
 
             case "fallback":
+                var notFailingFirst: (String, Outbound)?
                 var firstResolvable: (String, Outbound)?
                 for member in members {
                     guard let out = resolveMember(member, &path, ctx) else { continue }
                     if firstResolvable == nil { firstResolvable = (member, out) }
-                    if isHealthy(out, maxFailedTimes: maxFail) {
+                    if isConfirmedHealthy(out, maxFailedTimes: maxFail) {
                         autoSwitchTracker.record(group: group, member: member, reason: "故障转移")
                         return out
                     }
+                    if notFailingFirst == nil && isNotFailing(out, maxFailedTimes: maxFail) {
+                        notFailingFirst = (member, out)
+                    }
+                }
+                if let unprobed = notFailingFirst {
+                    Diag.log("rule", "fallback「\(group.name)」切换至未失败成员「\(unprobed.0)」")
+                    autoSwitchTracker.record(group: group, member: unprobed.0, reason: "故障转移")
+                    return unprobed.1
                 }
                 if let first = firstResolvable {
-                    Diag.log("rule", "fallback「\(group.name)」尚无健康记录，回退首个可用成员「\(first.0)」")
+                    Diag.log("rule", "fallback「\(group.name)」全部成员均失败，回退首个可用成员「\(first.0)」")
                     autoSwitchTracker.record(group: group, member: first.0, reason: "故障转移")
                     return first.1
                 }
@@ -268,7 +319,8 @@ extension MergedProvider {
                 let asn = targetIP.flatMap { GeoIPStore.shared.autonomousSystem(of: $0)?.number }
                 let priority = smartPriorities[key]
                 let now = Date()
-                var ranked: [(member: String, name: String, out: Outbound, score: Double)] = []
+                var confirmedRanked: [(member: String, name: String, out: Outbound, score: Double)] = []
+                var unprobedRanked: [(member: String, name: String, out: Outbound, score: Double)] = []
                 var fallback: (String, Outbound)?
                 for member in members {
                     guard let out = resolveMember(member, &path, ctx) else { continue }
@@ -286,8 +338,14 @@ extension MergedProvider {
                         priorityFactor: factor,
                         isUDP: isUDP,
                         now: now)
-                    ranked.append((member, name, out, score))
+                    let entry = (member, name, out, score)
+                    if isConfirmedHealthy(out, maxFailedTimes: maxFail) {
+                        confirmedRanked.append(entry)
+                    } else {
+                        unprobedRanked.append(entry)
+                    }
                 }
+                let ranked = confirmedRanked.isEmpty ? unprobedRanked : confirmedRanked
                 guard let best = ranked.min(by: { $0.score < $1.score }) else {
                     if let fallback {
                         Diag.log("rule", "smart「\(group.name)」没有健康成员，回退「\(fallback.0)」")
@@ -297,6 +355,24 @@ extension MergedProvider {
                     return nil
                 }
                 let protoTag = isUDP ? "udp" : "tcp"
+                if group.strategy.lowercased() == "round-robin" {
+                    let sorted = ranked.sorted { $0.score < $1.score }
+                    let band = max(best.score * 2.0, best.score + 0.25)
+                    let bandPool = sorted.filter { $0.score <= band }
+                    let pool = bandPool.isEmpty ? sorted : bandPool
+                    lbLock.lock()
+                    let idx = smartRRCursor[key, default: 0] % pool.count
+                    smartRRCursor[key] = idx &+ 1
+                    lbLock.unlock()
+                    let chosen = pool[idx]
+                    Diag.log("rule", "smart-rr「\(group.name)」[\(protoTag)]→「\(chosen.member)」 分数 \(String(format: "%.0f", chosen.score * 1000))ms")
+                    autoSwitchTracker.record(
+                        group: group,
+                        member: chosen.member,
+                        reason: "智能轮询 · \(Int(chosen.score * 1000))ms"
+                    )
+                    return chosen.out
+                }
                 let scopeKey = site ?? (asn.map { "as\($0)" } ?? "*")
                 let stickyKey = "\(key)|\(protoTag)|\(scopeKey)"
                 let sticky = LatencyStore.shared.smartStickySelection(for: stickyKey)
@@ -509,9 +585,7 @@ extension MergedProvider {
             let names = profile.proxies.map { "\($0.name)(\($0.type))" }.joined(separator: " ")
             Diag.log("rule", "配置里的代理: \(names)")
         }
-        let dynamicPolicies = Set(profile.proxyGroups
-            .filter { let t = $0.type.lowercased(); return t == "load-balance" || t == "smart" }
-            .map { $0.name.lowercased() })
+        let dynamicPolicies = Self.dynamicPolicyNames(profile: profile)
         return RuleEngine.build(ruleLines: lines, engines: engines,
                                 providers: profile.ruleProviders,
                                 subRules: profile.subRules,
@@ -714,20 +788,96 @@ extension MergedProvider {
     nonisolated(unsafe) static var profileCache: (mtime: Date, profile: Profile)?
     static let profileCacheLock = NSLock()
 
-    /// 收集所有**自动选择组**引用的节点名。
-    ///
-    /// 只看 `url-test` / `fallback` / `smart`：这三类的出口由延迟决定，
-    /// 测速才有意义。`select` 是手动选择，加载延迟不改变行为。
-    ///
-    /// 组的 `use:`（订阅源）在这里无法展开成具体节点名——那些名字在
-    /// `profile.proxies` 里不存在（订阅节点由 proxy-providers 运行时展开）。
-    /// 所以对 `use:` 只能退化为「按订阅源整体放行」，由调用方再判断。
-    static func collectAutoGroupMembers(profile: Profile) -> Set<String> {
-        var members = Set<String>()
-        for group in profile.proxyGroups where group.isAutoSelect {
-            for name in group.proxies { members.insert(name) }
+    /// 收集需要实时按连接上下文解析（绕过 3 秒静态缓存）的策略组名：
+    /// 包含所有 `load-balance` / `smart` 组，以及任何直接或间接引用它们的父级策略组。
+    static func dynamicPolicyNames(profile: Profile) -> Set<String> {
+        var dynamic = Set(profile.proxyGroups
+            .filter {
+                let t = $0.type.lowercased()
+                return t == "load-balance" || t == "smart"
+            }
+            .map { $0.name.lowercased() })
+        var changed = true
+        while changed {
+            changed = false
+            for g in profile.proxyGroups {
+                let k = g.name.lowercased()
+                guard !dynamic.contains(k) else { continue }
+                if g.proxies.contains(where: { dynamic.contains($0.lowercased()) }) {
+                    dynamic.insert(k)
+                    changed = true
+                }
+            }
         }
-        return members
+        return dynamic
+    }
+
+    /// 递归展开策略组成员到实际需要测速的叶子节点名（按配置与当前选择剪枝）。
+    private static func expandProbeLeaves(members: [String],
+                                          groupsByKey: [String: Profile.ProxyGroup],
+                                          selections: [String: String],
+                                          visited: inout Set<String>,
+                                          out: inout [String],
+                                          seen: inout Set<String>) {
+        var buckets: [[String]] = []
+        for raw in members {
+            let member = raw.trimmingCharacters(in: .whitespaces)
+            guard !member.isEmpty, !Profile.isInfoNode(member) else { continue }
+            if RejectPolicy.isBuiltinPolicy(member) { continue }
+            let key = member.lowercased()
+            if let sub = groupsByKey[key] {
+                var branchVisited = visited
+                guard branchVisited.insert(key).inserted else { continue }
+                var bucket: [String] = []
+                var branchSeen = Set<String>()
+                if let picked = selections.first(where: { $0.key.caseInsensitiveCompare(member) == .orderedSame })?.value
+                    .trimmingCharacters(in: .whitespaces),
+                   !picked.isEmpty {
+                    expandProbeLeaves(members: [picked], groupsByKey: groupsByKey, selections: selections,
+                                      visited: &branchVisited, out: &bucket, seen: &branchSeen)
+                } else if sub.type.lowercased() == "select" {
+                    if let first = sub.proxies.first(where: { !Profile.isInfoNode($0) }) {
+                        expandProbeLeaves(members: [first], groupsByKey: groupsByKey, selections: selections,
+                                          visited: &branchVisited, out: &bucket, seen: &branchSeen)
+                    }
+                } else {
+                    expandProbeLeaves(members: sub.proxies, groupsByKey: groupsByKey, selections: selections,
+                                      visited: &branchVisited, out: &bucket, seen: &branchSeen)
+                }
+                if !bucket.isEmpty { buckets.append(bucket) }
+            } else {
+                buckets.append([member])
+            }
+        }
+        let maxLen = buckets.map(\.count).max() ?? 0
+        for idx in 0..<maxLen {
+            for bucket in buckets where idx < bucket.count {
+                let leaf = bucket[idx]
+                if seen.insert(leaf).inserted {
+                    out.append(leaf)
+                }
+            }
+        }
+    }
+
+    /// 收集所有**自动选择组**递归展开后的叶子节点名。
+    ///
+    /// 看 `url-test` / `fallback` / `smart` / `load-balance`：这四类的出口由健康或延迟决定，
+    /// 测速才有意义；嵌套子组会递归展开到实际生效或候选的叶子节点。
+    static func collectAutoGroupMembers(profile: Profile,
+                                        selections: [String: String] = [:]) -> Set<String> {
+        let groupsByKey = Dictionary(
+            profile.proxyGroups.map { ($0.name.lowercased(), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var out: [String] = []
+        var seen = Set<String>()
+        for group in profile.proxyGroups where group.isAutoSelect {
+            var visited: Set<String> = [group.name.lowercased()]
+            expandProbeLeaves(members: group.proxies, groupsByKey: groupsByKey, selections: selections,
+                              visited: &visited, out: &out, seen: &seen)
+        }
+        return Set(out)
     }
 
     static func loadProfile() -> Profile {
@@ -851,6 +1001,8 @@ extension MergedProvider {
 
         // 组选择随配置下发（ne-config.json 的 selections 字段）
         let selections = (cfg["selections"] as? [String: String]) ?? [:]
+        autoGroupMembers = Self.collectAutoGroupMembers(profile: profile, selections: selections)
+        autoGroupSpecs = Self.collectAutoGroupSpecs(profile: profile, selections: selections)
         let failover = Self.makeSmartFailoverResolver(profile: profile, selections: selections)
         streamEngine?.setSmartFailoverResolver(failover)
         LocalProxyServer.shared.setSmartFailoverResolver(failover)
@@ -858,9 +1010,7 @@ extension MergedProvider {
                                                   selections: selections, stream: streamEngine)
         let resolve: (String) -> Outbound? = { resolveCtx($0, nil) }
         let lines = Self.effectiveRuleLines(profile: profile, cfg: cfg)
-        let dynamicPolicies = Set(profile.proxyGroups
-            .filter { let t = $0.type.lowercased(); return t == "load-balance" || t == "smart" }
-            .map { $0.name.lowercased() })
+        let dynamicPolicies = Self.dynamicPolicyNames(profile: profile)
         guard let rebuilt = RuleEngine.build(ruleLines: lines, engines: engineList,
                                              providers: profile.ruleProviders,
                                              subRules: profile.subRules,
@@ -1105,7 +1255,7 @@ extension MergedProvider {
         for raw in p.rules {
             guard let r = ProfileRule.parse(raw) else { continue }
             let policy = r.policy
-            if policy.uppercased() == "DIRECT" || policy.uppercased() == "REJECT" { continue }
+            if RejectPolicy.isBuiltinPolicy(policy) { continue }
             if !known.contains(policy) { missingRules[policy, default: 0] += 1 }
         }
         var missingGroupMembers: [String: Int] = [:]
@@ -1158,15 +1308,25 @@ extension MergedProvider {
         }
     }
 
-    static func collectAutoGroupSpecs(profile: Profile) -> [GroupProbeScheduler.GroupSpec] {
-        profile.proxyGroups.compactMap { g in
+    static func collectAutoGroupSpecs(profile: Profile,
+                                      selections: [String: String] = [:]) -> [GroupProbeScheduler.GroupSpec] {
+        let groupsByKey = Dictionary(
+            profile.proxyGroups.map { ($0.name.lowercased(), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return profile.proxyGroups.compactMap { g in
             let t = g.type.lowercased()
-            guard t == "url-test" || t == "fallback" || t == "smart" else { return nil }
+            guard t == "url-test" || t == "fallback" || t == "smart" || t == "load-balance" else { return nil }
             let interval: TimeInterval = g.hasExplicitInterval ? TimeInterval(g.interval) : 0
+            var visited: Set<String> = [g.name.lowercased()]
+            var leaves: [String] = []
+            var seen = Set<String>()
+            expandProbeLeaves(members: g.proxies, groupsByKey: groupsByKey, selections: selections,
+                              visited: &visited, out: &leaves, seen: &seen)
             return GroupProbeScheduler.GroupSpec(
                 name: g.name,
                 type: t,
-                members: g.proxies,
+                members: leaves,
                 interval: interval,
                 lazy: g.lazy
             )

@@ -145,12 +145,61 @@ struct SmartGroupSelfTest {
         store.resetSmartStats()
         check("resetSmartStats 清空失败冷却", !store.isFailing("node-reset"))
 
+        // 流式探测超时：清除旧样本、记录展示超时(-1)、标记失败；恢复后清掉失败并更新毫秒
+        store.reportStreamProbe(policy: "stream-timeout", rtt: 0.050)
+        check("流式测速成功写入样本与展示缓存",
+              store.latency(for: "stream-timeout") == 0.050
+              && store.displaySnapshot()["stream-timeout"] == 50
+              && !store.isFailing("stream-timeout"))
+        store.reportStreamProbe(policy: "stream-timeout", rtt: nil)
+        check("流式测速超时清除样本、展示为-1并标记失败",
+              store.latency(for: "stream-timeout") == nil
+              && store.displaySnapshot()["stream-timeout"] == -1
+              && store.isFailing("stream-timeout"))
+        store.reportStreamProbe(policy: "stream-timeout", rtt: 0.045)
+        check("流式测速恢复后清除失败并更新为45ms",
+              store.latency(for: "stream-timeout") == 0.045
+              && store.displaySnapshot()["stream-timeout"] == 45
+              && !store.isFailing("stream-timeout"))
+
+        // url-test 在节点超时后自动跳过并选下一个健康节点
+        store.reportStreamProbe(policy: "u1", rtt: 0.030)
+        store.reportStreamProbe(policy: "u2", rtt: 0.080)
+        check("url-test 初始选择更快的 u1",
+              store.selectURLTest(group: "G-URL", members: ["u1", "u2"]) == "u1")
+        store.reportStreamProbe(policy: "u1", rtt: nil)
+        check("url-test 在 u1 超时后自动切换至 u2",
+              store.selectURLTest(group: "G-URL", members: ["u1", "u2"]) == "u2")
+
+        // GroupProbeScheduler 支持 url-test / fallback / smart / load-balance 且遵守 lazy
+        let scheduler = GroupProbeScheduler()
+        let specs = [
+            GroupProbeScheduler.GroupSpec(name: "g-url", type: "url-test", members: ["n1"], interval: 30, lazy: false),
+            GroupProbeScheduler.GroupSpec(name: "g-fb", type: "fallback", members: ["n2"], interval: 30, lazy: false),
+            GroupProbeScheduler.GroupSpec(name: "g-sm", type: "smart", members: ["n3"], interval: 30, lazy: false),
+            GroupProbeScheduler.GroupSpec(name: "g-lb", type: "load-balance", members: ["n4"], interval: 30, lazy: false),
+            GroupProbeScheduler.GroupSpec(name: "g-lazy", type: "fallback", members: ["n5"], interval: 30, lazy: true),
+        ]
+        let coldDue = scheduler.dueNodes(groups: specs, now: now, hitTimestamp: { _ in nil })
+        check("冷启动调度覆盖 4 种自动/健康组",
+              Set(["n1", "n2", "n3", "n4", "n5"]).isSubset(of: Set(coldDue)))
+        let later = now.addingTimeInterval(35)
+        let lazySkipDue = scheduler.dueNodes(groups: specs, now: later, hitTimestamp: { _ in nil })
+        check("lazy 组无命中时跳过后续调度", !lazySkipDue.contains("n5") && lazySkipDue.contains("n4"))
+        store.recordGroupHit("g-lazy", now: later.addingTimeInterval(20))
+        let lazyHitDue = scheduler.dueNodes(groups: specs, now: later.addingTimeInterval(35),
+                                            hitTimestamp: { store.lastGroupHitTimestamp($0) })
+        check("lazy 组命中后恢复调度", lazyHitDue.contains("n5"))
+
         // 清理，避免污染同进程的其它用例
         store.forget(engine: "node-fail")
         store.forget(engine: "node-backoff")
         store.forget(engine: "node-a")
         store.forget(engine: "node-b")
         store.forget(engine: "node-reset")
+        store.forget(engine: "stream-timeout")
+        store.forget(engine: "u1")
+        store.forget(engine: "u2")
 
         print("  \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }

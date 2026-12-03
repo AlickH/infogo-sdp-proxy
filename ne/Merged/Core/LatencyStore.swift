@@ -97,6 +97,8 @@ final class LatencyStore: @unchecked Sendable {
     }
 
     private var samples: [String: Sample] = [:]
+    /// 最近一次展示用测速结果（毫秒；-1 表示最近一次探测超时/失败），不随 600s 选路过期而清空。
+    private var displayLatencies: [String: Int] = [:]
     /// 最近一次拨号失败的节点与分阶段退避状态（单调时钟纳秒），TCP/UDP 独立记录。
     private var failures: [String: FailureState] = [:]
     private var udpFailures: [String: FailureState] = [:]
@@ -126,9 +128,9 @@ final class LatencyStore: @unchecked Sendable {
         1_800_000_000_000,
     ]
 
-    /// 样本超过这个时间就不再可信（网络状况会变）
-    static let staleInterval: TimeInterval = 120
-    private static let staleIntervalNs: UInt64 = 120_000_000_000
+    /// 样本超过这个时间就不再可信（网络状况会变；10 分钟以覆盖 interval=300/600 的策略组）
+    static let staleInterval: TimeInterval = 600
+    private static let staleIntervalNs: UInt64 = 600_000_000_000
 
     /// 持久化保留期（14 天，对齐 vernesong/mihomo）。
     static let retentionInterval: TimeInterval = 14 * 24 * 3600
@@ -160,7 +162,27 @@ final class LatencyStore: @unchecked Sendable {
         let now = DispatchTime.now().uptimeNanoseconds
         lock.lock(); defer { lock.unlock() }
         samples[engine] = Sample(rtt: rtt, atNs: now)
+        displayLatencies[engine] = max(0, Int((rtt * 1000).rounded()))
         failures.removeValue(forKey: engine)
+    }
+
+    /// 流式代理探测上报：与 L3 引擎不同，流式节点每次测速都是真实端到端探测；
+    /// 超时（rtt == nil）必须清除旧样本、记录展示超时（-1）并触发失败标记，
+    /// 以便 fallback / url-test / smart / load-balance / persistent 立即感知不可用。
+    func reportStreamProbe(policy: String, rtt: Double?) {
+        if let rtt {
+            let now = DispatchTime.now().uptimeNanoseconds
+            lock.lock(); defer { lock.unlock() }
+            samples[policy] = Sample(rtt: rtt, atNs: now)
+            displayLatencies[policy] = max(0, Int((rtt * 1000).rounded()))
+            failures.removeValue(forKey: policy)
+            return
+        }
+        lock.lock()
+        samples.removeValue(forKey: policy)
+        displayLatencies[policy] = -1
+        lock.unlock()
+        recordFailure(policy)
     }
 
     /// 拨号失败时记一笔，连续失败按分阶段指数拉长冷却期，同时拉低节点与站点/ASN 成功率，
@@ -290,6 +312,9 @@ final class LatencyStore: @unchecked Sendable {
             }
         } else {
             failures.removeValue(forKey: engine)
+            if displayLatencies[engine] == -1 {
+                displayLatencies.removeValue(forKey: engine)
+            }
             lastSuccess[engine] = now
             Self.applySuccessLocked(to: &nodeStats[engine], latencySec: observedSec, nowTs: nowTs)
             if let site {
@@ -416,6 +441,13 @@ final class LatencyStore: @unchecked Sendable {
             out[k] = v.rtt
         }
         return out
+    }
+
+    /// 供 UI 展示的最新测速结果快照（策略名 → 毫秒；-1 表示最近一次探测超时/失败），
+    /// 不随 600s 选路过期而清空。
+    func displaySnapshot() -> [String: Int] {
+        lock.lock(); defer { lock.unlock() }
+        return displayLatencies
     }
 
     /// 该节点是否在失败冷却期内（连续失败次数需达到 `maxFailedTimes`）。
@@ -1020,13 +1052,13 @@ final class GroupProbeScheduler: @unchecked Sendable {
                   now: Date = Date(),
                   hitTimestamp: (String) -> Date?) -> [String] {
         var seen = Set<String>()
-        var result: [String] = []
+        var buckets: [[String]] = []
         lock.lock()
         defer { lock.unlock() }
 
         for g in groups {
             let t = g.type.lowercased()
-            guard t == "url-test" || t == "fallback" || t == "smart" else { continue }
+            guard t == "url-test" || t == "fallback" || t == "smart" || t == "load-balance" else { continue }
             let interval = g.interval > 0 ? g.interval : defaultInterval
             let isDue: Bool
             if let last = lastProbeAt[g.name] {
@@ -1046,7 +1078,16 @@ final class GroupProbeScheduler: @unchecked Sendable {
             }
             guard isDue else { continue }
             lastProbeAt[g.name] = now
-            for m in g.members where !m.isEmpty {
+            let members = g.members.filter { !$0.isEmpty }
+            if !members.isEmpty {
+                buckets.append(members)
+            }
+        }
+        var result: [String] = []
+        let maxLen = buckets.map(\.count).max() ?? 0
+        for idx in 0..<maxLen {
+            for bucket in buckets where idx < bucket.count {
+                let m = bucket[idx]
                 if seen.insert(m).inserted {
                     result.append(m)
                 }

@@ -10,8 +10,37 @@ import Foundation
 /// 回调由 `OverviewProbeStore` 在主线程消费，所以这里只负责发请求与解析。
 enum OverviewConnectivityProbe {
     static let latencyRounds = 10
-    static let latencyTimeout: TimeInterval = 2
+    static let latencyTimeout: TimeInterval = 4
     static let availabilityTimeout: TimeInterval = 8
+
+    private static let sessionLock = NSLock()
+    private nonisolated(unsafe) static var _session: URLSession = makeEphemeralSession()
+
+    private static func makeEphemeralSession() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.timeoutIntervalForRequest = availabilityTimeout
+        cfg.timeoutIntervalForResource = availabilityTimeout + 2
+        return URLSession(configuration: cfg)
+    }
+
+    private static var probeSession: URLSession {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        return _session
+    }
+
+    /// 隧道切换后重置探测会话，避免复用切隧道前的旧连接或 QUIC 路径缓存。
+    static func resetSession() {
+        sessionLock.lock()
+        let old = _session
+        _session = makeEphemeralSession()
+        sessionLock.unlock()
+        old.finishTasksAndInvalidate()
+    }
 
     struct AvailabilityResult {
         let status: OverviewProbeStore.AvailabilityItem.Status
@@ -29,7 +58,7 @@ enum OverviewConnectivityProbe {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         let startedAt = Date()
         do {
-            _ = try await URLSession.shared.data(for: request)
+            _ = try await probeSession.data(for: request)
             return max(1, Int(Date().timeIntervalSince(startedAt) * 1000))
         } catch {
             return 0
@@ -67,10 +96,10 @@ enum OverviewConnectivityProbe {
     private static func chatGPT() async -> AvailabilityResult {
         let startedAt = Date()
         do {
-            let (data, response) = try await URLSession.shared.data(
-                for: request("https://chat.openai.com/cdn-cgi/trace"))
+            let (data, response, ttfb) = try await fetchWithTTFB(
+                request("https://chat.openai.com/cdn-cgi/trace"))
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                return result(.unavailable, startedAt: startedAt)
+                return AvailabilityResult(status: .unavailable, millis: ttfb, regionCode: nil)
             }
             let trace = String(decoding: data, as: UTF8.self)
             let location = trace
@@ -86,7 +115,7 @@ enum OverviewConnectivityProbe {
                 status = .unavailable
             }
             return AvailabilityResult(status: status,
-                                      millis: millis(since: startedAt),
+                                      millis: ttfb,
                                       regionCode: location)
         } catch {
             return result(status(for: error), startedAt: startedAt)
@@ -96,17 +125,17 @@ enum OverviewConnectivityProbe {
     private static func netflix() async -> AvailabilityResult {
         let startedAt = Date()
         do {
-            let (_, response) = try await URLSession.shared.data(
-                for: request("https://www.netflix.com/title/81280792"))
+            let (_, response, ttfb) = try await fetchWithTTFB(
+                request("https://www.netflix.com/title/81280792"))
             guard let http = response as? HTTPURLResponse else {
-                return result(.error, startedAt: startedAt)
+                return AvailabilityResult(status: .error, millis: ttfb, regionCode: nil)
             }
             let status: OverviewProbeStore.AvailabilityItem.Status = switch http.statusCode {
             case 200: .available
             case 403, 404: .unavailable
             default: .error
             }
-            return result(status, startedAt: startedAt)
+            return AvailabilityResult(status: status, millis: ttfb, regionCode: nil)
         } catch {
             return result(status(for: error), startedAt: startedAt)
         }
@@ -125,9 +154,9 @@ enum OverviewConnectivityProbe {
             req.setValue("ZGlzbmV5JmJyb3dzZXImMS4wLjA.Cu56AgSfBTDag5NiRA81oLHkDZfu5L3CKadnefEAY84",
                          forHTTPHeaderField: "Authorization")
             req.httpBody = Data(body.utf8)
-            let (data, response) = try await URLSession.shared.data(for: req)
+            let (data, response, ttfb) = try await fetchWithTTFB(req)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                return result(.unavailable, startedAt: startedAt)
+                return AvailabilityResult(status: .unavailable, millis: ttfb, regionCode: nil)
             }
             let payload = String(decoding: data, as: UTF8.self)
             let status: OverviewProbeStore.AvailabilityItem.Status
@@ -139,7 +168,7 @@ enum OverviewConnectivityProbe {
                 status = .unavailable
             }
             return AvailabilityResult(status: status,
-                                      millis: millis(since: startedAt),
+                                      millis: ttfb,
                                       regionCode: payload.slice(after: "\"countryCode\":\"", before: "\""))
         } catch {
             return result(status(for: error), startedAt: startedAt)
@@ -149,10 +178,10 @@ enum OverviewConnectivityProbe {
     private static func youtubePremium() async -> AvailabilityResult {
         let startedAt = Date()
         do {
-            let (data, response) = try await URLSession.shared.data(
-                for: request("https://www.youtube.com/premium"))
+            let (data, response, ttfb) = try await fetchWithTTFB(
+                request("https://www.youtube.com/premium"))
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                return result(.unavailable, startedAt: startedAt)
+                return AvailabilityResult(status: .unavailable, millis: ttfb, regionCode: nil)
             }
             let html = String(decoding: data, as: UTF8.self)
             let status: OverviewProbeStore.AvailabilityItem.Status
@@ -162,7 +191,7 @@ enum OverviewConnectivityProbe {
                 status = .error
             }
             return AvailabilityResult(status: status,
-                                      millis: millis(since: startedAt),
+                                      millis: ttfb,
                                       regionCode: html.slice(after: "\"countryCode\":\"", before: "\""))
         } catch {
             return result(status(for: error), startedAt: startedAt)
@@ -172,10 +201,10 @@ enum OverviewConnectivityProbe {
     private static func primeVideo() async -> AvailabilityResult {
         let startedAt = Date()
         do {
-            let (data, response) = try await URLSession.shared.data(
-                for: request("https://www.primevideo.com"))
+            let (data, response, ttfb) = try await fetchWithTTFB(
+                request("https://www.primevideo.com"))
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                return result(.unavailable, startedAt: startedAt)
+                return AvailabilityResult(status: .unavailable, millis: ttfb, regionCode: nil)
             }
             let html = String(decoding: data, as: UTF8.self)
             let regionCode = html.slice(after: "\"currentTerritory\":\"", before: "\"")
@@ -188,7 +217,7 @@ enum OverviewConnectivityProbe {
                 status = .error
             }
             return AvailabilityResult(status: status,
-                                      millis: millis(since: startedAt),
+                                      millis: ttfb,
                                       regionCode: regionCode)
         } catch {
             return result(status(for: error), startedAt: startedAt)
@@ -198,10 +227,10 @@ enum OverviewConnectivityProbe {
     private static func hboMax() async -> AvailabilityResult {
         let startedAt = Date()
         do {
-            let (data, response) = try await URLSession.shared.data(
-                for: request("https://www.max.com/"))
+            let (data, response, ttfb) = try await fetchWithTTFB(
+                request("https://www.max.com/"))
             guard let http = response as? HTTPURLResponse else {
-                return result(.error, startedAt: startedAt)
+                return AvailabilityResult(status: .error, millis: ttfb, regionCode: nil)
             }
             let html = String(decoding: data, as: UTF8.self)
             let regionCode = http.value(forHTTPHeaderField: "Set-Cookie")?
@@ -219,7 +248,7 @@ enum OverviewConnectivityProbe {
                 status = .error
             }
             return AvailabilityResult(status: status,
-                                      millis: millis(since: startedAt),
+                                      millis: ttfb,
                                       regionCode: regionCode)
         } catch {
             return result(status(for: error), startedAt: startedAt)
@@ -229,10 +258,10 @@ enum OverviewConnectivityProbe {
     private static func huluJapan() async -> AvailabilityResult {
         let startedAt = Date()
         do {
-            let (_, response) = try await URLSession.shared.data(
-                for: request("https://id.hulu.jp/"))
+            let (_, response, ttfb) = try await fetchWithTTFB(
+                request("https://id.hulu.jp/"))
             guard let http = response as? HTTPURLResponse else {
-                return result(.error, startedAt: startedAt)
+                return AvailabilityResult(status: .error, millis: ttfb, regionCode: nil)
             }
             let finalURL = http.url?.absoluteString ?? ""
             let status: OverviewProbeStore.AvailabilityItem.Status
@@ -243,7 +272,7 @@ enum OverviewConnectivityProbe {
             } else {
                 status = .error
             }
-            return result(status, startedAt: startedAt)
+            return AvailabilityResult(status: status, millis: ttfb, regionCode: nil)
         } catch {
             return result(status(for: error), startedAt: startedAt)
         }
@@ -257,15 +286,15 @@ enum OverviewConnectivityProbe {
             req.httpMethod = "POST"
             req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             req.httpBody = Data(body.utf8)
-            let (data, response) = try await URLSession.shared.data(for: req)
+            let (data, response, ttfb) = try await fetchWithTTFB(req)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                return result(.unavailable, startedAt: startedAt)
+                return AvailabilityResult(status: .unavailable, millis: ttfb, regionCode: nil)
             }
             guard
                 let payload = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                 let statusCode = payload["status"] as? Int
             else {
-                return result(.error, startedAt: startedAt)
+                return AvailabilityResult(status: .error, millis: ttfb, regionCode: nil)
             }
             let regionCode = payload["country"] as? String
             let isCountryLaunched = payload["is_country_launched"] as? Bool
@@ -279,7 +308,7 @@ enum OverviewConnectivityProbe {
                 status = .error
             }
             return AvailabilityResult(status: status,
-                                      millis: millis(since: startedAt),
+                                      millis: ttfb,
                                       regionCode: regionCode)
         } catch {
             return result(status(for: error), startedAt: startedAt)
@@ -289,9 +318,9 @@ enum OverviewConnectivityProbe {
     private static func tikTok() async -> AvailabilityResult {
         let startedAt = Date()
         do {
-            async let homepage = URLSession.shared.data(for: request("https://www.tiktok.com/"))
-            async let region = URLSession.shared.data(for: tikTokRegionRequest())
-            let ((_, homepageResponse), (regionData, regionResponse)) = try await (homepage, region)
+            async let homepage = fetchWithTTFB(request("https://www.tiktok.com/"))
+            async let region = fetchWithTTFB(tikTokRegionRequest())
+            let ((_, homepageResponse, _), (regionData, regionResponse, regionTTFB)) = try await (homepage, region)
             guard
                 let homepageHTTP = homepageResponse as? HTTPURLResponse,
                 let regionHTTP = regionResponse as? HTTPURLResponse,
@@ -301,7 +330,7 @@ enum OverviewConnectivityProbe {
                 let data = payload["data"] as? [String: Any],
                 let regionCode = (data["store_region"] as? String)?.uppercased()
             else {
-                return result(.error, startedAt: startedAt)
+                return AvailabilityResult(status: .error, millis: regionTTFB, regionCode: nil)
             }
             let finalURL = homepageHTTP.url?.absoluteString ?? ""
             let isUnavailableLanding = finalURL.contains("/about")
@@ -310,7 +339,7 @@ enum OverviewConnectivityProbe {
             let status: OverviewProbeStore.AvailabilityItem.Status =
                 isUnavailableLanding ? .unavailable : .available
             return AvailabilityResult(status: status,
-                                      millis: millis(since: startedAt),
+                                      millis: regionTTFB,
                                       regionCode: regionCode)
         } catch {
             return result(status(for: error), startedAt: startedAt)
@@ -320,10 +349,10 @@ enum OverviewConnectivityProbe {
     private static func claude() async -> AvailabilityResult {
         let startedAt = Date()
         do {
-            let (data, response) = try await URLSession.shared.data(
-                for: request("https://claude.ai/cdn-cgi/trace"))
+            let (data, response, ttfb) = try await fetchWithTTFB(
+                request("https://claude.ai/cdn-cgi/trace"))
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                return result(.unavailable, startedAt: startedAt)
+                return AvailabilityResult(status: .unavailable, millis: ttfb, regionCode: nil)
             }
             let trace = String(decoding: data, as: UTF8.self)
             let regionCode = trace
@@ -339,7 +368,7 @@ enum OverviewConnectivityProbe {
                 status = .error
             }
             return AvailabilityResult(status: status,
-                                      millis: millis(since: startedAt),
+                                      millis: ttfb,
                                       regionCode: regionCode)
         } catch {
             return result(status(for: error), startedAt: startedAt)
@@ -347,6 +376,39 @@ enum OverviewConnectivityProbe {
     }
 
     // MARK: 工具
+
+    private final class TTFBMetricsCollector: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var _ttfbMillis: Int?
+
+        var ttfbMillis: Int? {
+            lock.lock()
+            defer { lock.unlock() }
+            return _ttfbMillis
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+            guard let tx = metrics.transactionMetrics.last(where: { $0.resourceFetchType == .networkLoad })
+                    ?? metrics.transactionMetrics.last,
+                  let responseStart = tx.responseStartDate else {
+                return
+            }
+            let start = tx.requestStartDate ?? tx.fetchStartDate
+            guard let start else { return }
+            let ms = max(1, Int(responseStart.timeIntervalSince(start) * 1000))
+            lock.lock()
+            _ttfbMillis = ms
+            lock.unlock()
+        }
+    }
+
+    private static func fetchWithTTFB(_ request: URLRequest) async throws -> (Data, URLResponse, Int) {
+        let startedAt = Date()
+        let collector = TTFBMetricsCollector()
+        let (data, response) = try await probeSession.data(for: request, delegate: collector)
+        let ms = collector.ttfbMillis ?? max(1, millis(since: startedAt))
+        return (data, response, ms)
+    }
 
     private static func request(_ urlString: String) -> URLRequest {
         var request = URLRequest(url: URL(string: urlString)!)

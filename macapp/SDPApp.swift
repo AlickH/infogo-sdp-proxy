@@ -3,20 +3,25 @@ import AppKit
 import WebKit
 import Combine
 
-// SDP 代理 - 纯 Swift 实现（MenuBarExtra + 本地 SOCKS5/HTTP 代理）
+// SDP 代理 - 双进程架构：纯 AppKit 菜单栏常驻进程（--menubar）+ 按需启停的 SwiftUI 主窗口进程
 
 @main
+enum FlameEntryPoint {
+    static func main() {
+        if CommandLine.arguments.contains("--menubar") {
+            MenuBarAgentApp.run()
+        } else {
+            SDPApp.main()
+        }
+    }
+}
+
 struct SDPApp: App {
     @NSApplicationDelegateAdaptor(SDPAppDelegate.self) private var appDelegate
     @StateObject private var model = AppModel()
 
-    /// 启动时打开主窗口。SwiftUI 的 `Window(id:)` 场景不会自动创建，
-    /// 必须显式 `openWindow`；放在 label 的 onAppear 里是最早能拿到环境的时机。
-    @Environment(\.openWindow) private var openWindow
-
     var body: some Scene {
         mainWindow
-        menuBar
     }
 
     init() {
@@ -26,10 +31,7 @@ struct SDPApp: App {
 
     @SceneBuilder
     private var mainWindow: some Scene {
-        // 主窗口：带侧边栏的完整界面（Surge 那种形态）
-        // 用 WindowGroup 而非 Window：WindowGroup 在 App 启动时会自动创建
-        // 首个窗口；Window 需要显式 openWindow，而启动阶段拿不到那个环境值。
-        Window("Flame", id: "main") {
+        WindowGroup("Flame", id: "main") {
             MainWindowView(model: model)
                 .onAppear {
                     SDPAppDelegate.showInDock()
@@ -39,39 +41,6 @@ struct SDPApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {}
         }
-    }
-
-    @SceneBuilder
-    private var menuBar: some Scene {
-        // menubar：系统原生下拉菜单（与 Surge 一致）。
-        // 详细设置都在主窗口里，这里只保留最常用的开关。
-        MenuBarExtra {
-            MenuBarMenu(model: model, openMainWindow: {
-                SDPAppDelegate.showInDock()
-                openWindow(id: "main")
-            })
-        } label: {
-            MenuBarIcon(connected: model.vpnConnectedDate != nil)
-                .onAppear {
-                    // menubar 的 label 一定会在启动时渲染，是注入 opener 的
-                    // 最早时机。Window 场景不会自动创建，必须靠它显式打开。
-                    SDPAppDelegate.openWindowAction = {
-                        SDPAppDelegate.showInDock()
-                        openWindow(id: "main")
-                    }
-                }
-        }
-        .menuBarExtraStyle(.menu)
-    }
-}
-
-struct MenuBarIcon: View {
-    let connected: Bool
-
-    var body: some View {
-        Image(systemName: connected ? "flame.fill" : "flame")
-            .contentTransition(.symbolEffect(.replace))
-            .animation(.default, value: connected)
     }
 }
 
@@ -160,6 +129,33 @@ final class AppModel: ObservableObject, @unchecked Sendable {
             }
             .store(in: &cancellables)
 
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque(),
+            { _, _, _, _, _ in
+                DispatchQueue.main.async {
+                    AppModel.shared?.handleSDPAuthStateNotification()
+                }
+            },
+            SharedToken.authStateNotificationName as CFString,
+            nil,
+            .deliverImmediately
+        )
+
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque(),
+            { _, _, _, _, _ in
+                DispatchQueue.main.async {
+                    MergedVPN.shared.syncRoutingFromTunnel()
+                    AppModel.shared?.syncVPNState()
+                }
+            },
+            MergedTunnel.routingChangedNotification as CFString,
+            nil,
+            .deliverImmediately
+        )
+
         Task { @MainActor in
             await engine.start()
             syncFromEngine()
@@ -231,12 +227,22 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         set { UserDefaults.standard.set(newValue, forKey: Self.lastNEConfigKeyKey) }
     }
 
+    func handleSDPAuthStateNotification() {
+        if SharedToken.isExpired() {
+            engine.markOfflineFromNE()
+            syncFromEngine()
+        }
+    }
+
     func syncFromEngine() {
         let previous = lastSyncedState
         lastSyncedState = engine.state
-        if state != engine.state { state = engine.state }
+        let neExpired = SharedToken.isExpired()
+        let effectiveState = (neExpired && engine.state == "connected") ? "offline" : engine.state
+        let effectiveSessionOK = neExpired ? false : engine.sessionOK
+        if state != effectiveState { state = effectiveState }
         if username != engine.username { username = engine.username }
-        if sessionOK != engine.sessionOK { sessionOK = engine.sessionOK }
+        if sessionOK != effectiveSessionOK { sessionOK = effectiveSessionOK }
         if qrURL != engine.qrURL { qrURL = engine.qrURL }
         if loginError != engine.loginError { loginError = engine.loginError }
         let liveToken = engine.token ?? ""
@@ -559,13 +565,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 // MARK: - 应用退出清理
 
 final class SDPAppDelegate: NSObject, NSApplicationDelegate {
-    /// 由 SwiftUI 层注入：打开主窗口的动作。
-    /// `Window` 场景不会随 App 启动自动创建，必须显式调用它。
-    /// 只在主队列读写（注入在 onAppear，调用在启动回调），与文件里其它
-    /// UI 全局状态一致，故显式放行 Swift 6 的静态可变状态检查。
-    nonisolated(unsafe) static var openWindowAction: (() -> Void)?
-    private var windowCloseObserver: NSObjectProtocol?
-
     @MainActor
     static func showInDock() {
         if NSApp.activationPolicy() != .regular {
@@ -574,35 +573,15 @@ final class SDPAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    @MainActor
-    static func updateDockVisibilityAfterWindowClose() {
-        DispatchQueue.main.async {
-            let hasVisibleMainWindow = NSApp.windows.contains {
-                $0.isVisible && $0.canBecomeMain && $0.level == .normal
-            }
-            if !hasVisibleMainWindow && NSApp.activationPolicy() != .accessory {
-                NSApp.setActivationPolicy(.accessory)
-            }
-        }
-    }
-
     /// 支持 `--ts-login` 启动参数：启动后直接走一遍「一键登录 Tailscale」，
     /// 方便脚本化安装/排障（等价于在 Tailscale 节点编辑页点一次「登录」）。
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // 主窗口形态：启动时把 App 带到前台，窗口才会显示出来。
-        // 纯菜单栏应用不需要这一步，改成 Window 场景后必须显式激活。
         NSApp.setActivationPolicy(.regular)
-        PolicySwitchNotifier.shared.start()
-        windowCloseObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.willCloseNotification,
-            object: nil,
-            queue: .main
-        ) { _ in
-            Task { @MainActor in
-                Self.updateDockVisibilityAfterWindowClose()
-            }
-        }
         let args = CommandLine.arguments
+        // 确保纯 AppKit 菜单栏常驻进程已启动（关窗后主 UI 进程退出，菜单栏继续低内存常驻）。
+        if !args.contains("--no-menubar") {
+            MenuBarProcessLauncher.ensureRunning()
+        }
         // 脚本化测试：等价于在面板里把 VPN 总开关打开（首次会创建配置）。
         if args.contains("--vpn-remove") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
@@ -633,23 +612,18 @@ final class SDPAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// 关闭主窗口直接退出 UI 进程，100% 归还 SwiftUI / Metal / Liquid Glass 内存；
+    /// 菜单栏常驻进程与 FlameNE 扩展继续运行。
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        false
+        true
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         Self.showInDock()
-        if !flag {
-            Self.openWindowAction?()
-        }
         return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let observer = windowCloseObserver {
-            NotificationCenter.default.removeObserver(observer)
-            windowCloseObserver = nil
-        }
         AppModel.shared?.shutdownSynchronously()
     }
 }

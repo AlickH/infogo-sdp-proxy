@@ -19,26 +19,27 @@ struct RulesPane: View {
     // 单元格观察它。页面若在 body 里读到计数对象，3 秒一次的刷新就会把
     // 整张表重建。
 
-    private enum Scope: Hashable {
-        case rules
-        case providers
-    }
-
-    @State private var scope: Scope = .rules
     @State private var search = ""
     @State private var searchOpen = false
     @State private var editing: RuleDraft?
     /// 订阅配置里的规则：刷新会被整份覆盖，只能查看不能改。
     @State private var viewing: String?
-    /// 规则集刷新中的名字
-    @State private var refreshingProviders: Set<String> = []
     @State private var ruleSelection = Set<RuleRow.ID>()
-    @State private var providerSelection = Set<RuleProviderRow.ID>()
-    /// 列的显示与顺序，随窗口恢复。
-    @SceneStorage("sdp.rules.columnCustomization")
-    private var ruleColumns = TableColumnCustomization<RuleRow>()
-    @SceneStorage("sdp.ruleProviders.columnCustomization")
-    private var providerColumns = TableColumnCustomization<RuleProviderRow>()
+    /// 列的显示与顺序，持久化到 UserDefaults（关窗重开与重启均保留）。
+    private static let ruleColumnsKey = "sdp.rules.columnCustomization"
+    @State private var ruleColumns = TableCustomizationStorage.load(
+        RuleRow.self, key: RulesPane.ruleColumnsKey
+    )
+
+    private var ruleColumnsBinding: Binding<TableColumnCustomization<RuleRow>> {
+        Binding(
+            get: { ruleColumns },
+            set: { newValue in
+                ruleColumns = newValue
+                TableCustomizationStorage.save(newValue, key: Self.ruleColumnsKey)
+            }
+        )
+    }
 
     /// 判断一条规则能不能就地编辑：订阅档案里的规则由远端维护；扩展来的
     /// 规则要改请去「扩展」页，不在这里改写主配置。
@@ -48,7 +49,27 @@ struct RulesPane: View {
 
     private var rules: [String] { store.mergedRules }
 
-    private var outboundChoices: [String] { store.effective.outboundChoices }
+    private var rulePolicyChoices: RulePolicyChoices {
+        let builtins = ["DIRECT"] + RejectPolicy.allNames
+        var seen = Set(builtins)
+        var groups: [String] = []
+        for g in store.effective.proxyGroups where seen.insert(g.name).inserted {
+            groups.append(g.name)
+        }
+        var proxies: [String] = []
+        // 规则里不列出远端订阅展开的节点（节点随时可能被机场增删导致规则失效），
+        // 仅保留当前配置显式定义的本地代理与扩展代理。
+        if !store.activeIsSubscription {
+            for p in store.profile.proxies where seen.insert(p.name).inserted {
+                proxies.append(p.name)
+            }
+        }
+        for p in store.effective.proxies
+        where store.addonProxyNames.contains(p.name) && seen.insert(p.name).inserted {
+            proxies.append(p.name)
+        }
+        return RulePolicyChoices(builtins: builtins, groups: groups, proxies: proxies)
+    }
 
     /// 全局模式当前生效出口，口径与 `AppModel.effectiveGlobalProxyTarget` 相同。
     private var effectiveGlobalProxyTarget: String? {
@@ -59,42 +80,18 @@ struct RulesPane: View {
         return store.effective.defaultGlobalProxyTarget
     }
 
-    private var ruleProviders: [(name: String, provider: RuleProvider)] {
-        store.profile.ruleProviders
-            .sorted { $0.key < $1.key }
-            .map { (name: $0.key, provider: $0.value) }
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             if vpn.routingMode != .rule {
                 routingModeBanner
             }
-            switch scope {
-            case .rules:
-                rulesTable
-            case .providers:
-                providersTable
-            }
+            rulesTable
             footer
         }
         .searchable(text: $search,
                     isPresented: $searchOpen,
                     placement: .toolbar,
-                    prompt: Text(scope == .rules ? "搜索规则 / 类型 / 策略" : "搜索规则集"))
-        .toolbar {
-            // 作用域切换放工具栏：macOS 26 的工具栏分段控件就是这种胶囊
-            // 外观，与请求页一致，也不再占首屏高度。
-            ToolbarItem(placement: .principal) {
-                Picker("", selection: $scope) {
-                    Text("规则 (\(rules.count))").tag(Scope.rules)
-                    Text("规则集 (\(ruleProviders.count))").tag(Scope.providers)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-            }
-        }
+                    prompt: Text("搜索规则 / 类型 / 策略"))
         // 计数存在 NE 里，页面上要能看到它在涨：进页面拉一次，之后每 3 秒
         // 刷新一次。刷新只写 RuleHitCounter，不重建本视图。
         .onAppear { RuleHitCounter.shared.start() }
@@ -107,23 +104,13 @@ struct RulesPane: View {
         .onChange(of: searchOpen) { _, open in
             if !open { search = "" }
         }
-        // 两个作用域过滤的对象不同，换作用域时旧关键字没有意义。
-        .onChange(of: scope) { _, _ in search = "" }
-        // 调试快照：由 SnapshotTour 切到「规则集」那一屏
-        .onReceive(SnapshotTour.shared.$rulesScope) { want in
-            switch want {
-            case "providers": scope = .providers
-            case "rules": scope = .rules
-            default: break
-            }
-        }
         .onReceive(NotificationCenter.default.publisher(for: .ruleResetHits)) { _ in
             RuleHitCounter.shared.reset()
         }
         .onReceive(NotificationCenter.default.publisher(for: .ruleAdd)) { _ in
             var d = RuleDraft()
             d.type = "DOMAIN-SUFFIX"
-            d.policy = outboundChoices.first ?? "DIRECT"
+            d.policy = rulePolicyChoices.builtins.first ?? "DIRECT"
             editing = d
         }
         .sheet(item: Binding(
@@ -151,7 +138,7 @@ struct RulesPane: View {
         .sheet(item: $editing) { draft in
             RuleEditSheet(
                 draft: draft,
-                outboundChoices: outboundChoices,
+                policyChoices: rulePolicyChoices,
                 onSave: { saved in
                     apply(saved, at: draft.index)
                     editing = nil
@@ -188,9 +175,7 @@ struct RulesPane: View {
     /// 重排展示会让人误以为规则也跟着换序；顺序只能靠拖动本地规则来改。
     private var footer: some View {
         HStack(spacing: 0) {
-            Text(scope == .rules
-                 ? "按顺序匹配，首条命中。拖动本地规则可调整优先级；MATCH 是兜底。"
-                 : "规则集从远端拉取，更新后立即生效。")
+            Text("按顺序匹配，首条命中。拖动本地规则可调整优先级；MATCH 是兜底。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
             Spacer(minLength: 0)
@@ -228,7 +213,7 @@ struct RulesPane: View {
         } else {
             Table(of: RuleRow.self,
                   selection: $ruleSelection,
-                  columnCustomization: $ruleColumns) {
+                  columnCustomization: ruleColumnsBinding) {
                 TableColumn("启用") { row in
                     Toggle("", isOn: Binding(
                         get: { row.isEnabled },
@@ -451,117 +436,7 @@ struct RulesPane: View {
         ruleSelection = []
     }
 
-    // MARK: - 规则集表
 
-    @ViewBuilder
-    private var providersTable: some View {
-        let rows = filteredProviders
-        if rows.isEmpty {
-            emptyState(title: search.isEmpty ? "暂无规则集" : "没有匹配的规则集",
-                       detail: search.isEmpty ? "在配置的 rule-providers 里声明后出现在这里"
-                                              : "换个关键字再试")
-        } else {
-            Table(rows, selection: $providerSelection, columnCustomization: $providerColumns) {
-                TableColumn("名称") { row in
-                    Text(row.name)
-                        .font(.system(size: 12, weight: .medium, design: .monospaced))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .width(min: 140, ideal: 260).customizationID(RuleProvidersColumn.name.rawValue)
-
-                TableColumn("匹配方式") { row in
-                    Text(row.behavior)
-                        .font(.system(size: 11, design: .monospaced))
-                        .lineLimit(1)
-                }
-                .width(min: 80, ideal: 120).customizationID(RuleProvidersColumn.behavior.rawValue)
-
-                TableColumn("条数") { row in
-                    providerCountCell(row)
-                }
-                .width(min: 56, ideal: 72).customizationID(RuleProvidersColumn.count.rawValue)
-
-                TableColumn("更新间隔") { row in
-                    Text("每 \(row.intervalHours) 小时")
-                        .font(.system(size: 11))
-                        .lineLimit(1)
-                }
-                .width(min: 80, ideal: 110).customizationID(RuleProvidersColumn.interval.rawValue)
-            }
-            .contextMenu(forSelectionType: RuleProviderRow.ID.self) { ids in
-                providerMenu(ids)
-            } primaryAction: { ids in
-                refreshProviders(ids)
-            }
-        }
-    }
-
-    /// 刷新期间「条数」列显示转圈——刷新完成后这个数字才会变。
-    @ViewBuilder
-    private func providerCountCell(_ row: RuleProviderRow) -> some View {
-        if refreshingProviders.contains(row.name) {
-            ProgressView()
-                .controlSize(.mini)
-                .frame(maxWidth: .infinity, alignment: .trailing)
-        } else {
-            numberCell("\(row.count)", tint: row.count == 0 ? .red : .primary)
-        }
-    }
-
-    private var allProviderRows: [RuleProviderRow] {
-        ruleProviders.map { entry in
-            RuleProviderRow(
-                id: entry.name,
-                name: entry.name,
-                behavior: entry.provider.behavior,
-                count: RuleSetLoader.cached(source: entry.provider.url,
-                                             behavior: entry.provider.behavior).count,
-                intervalHours: max(1, entry.provider.interval / 3600),
-                url: entry.provider.url
-            )
-        }
-    }
-
-    private var filteredProviders: [RuleProviderRow] {
-        let rows = allProviderRows
-        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return rows }
-        return rows.filter {
-            $0.name.lowercased().contains(q)
-                || $0.behavior.lowercased().contains(q)
-                || $0.url.lowercased().contains(q)
-        }
-    }
-
-    @ViewBuilder
-    private func providerMenu(_ ids: Set<RuleProviderRow.ID>) -> some View {
-        if let id = ids.first,
-           let row = allProviderRows.first(where: { $0.id == id }) {
-            Button("立即更新") { refreshProvider(name: row.name) }
-                .disabled(refreshingProviders.contains(row.name))
-            Button("复制链接") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(row.url, forType: .string)
-            }
-        }
-    }
-
-    private func refreshProviders(_ ids: Set<RuleProviderRow.ID>) {
-        for name in ids {
-            refreshProvider(name: name)
-        }
-    }
-
-    private func refreshProvider(name: String) {
-        guard let p = store.profile.ruleProviders[name] else { return }
-        guard !refreshingProviders.contains(name) else { return }
-        refreshingProviders.insert(name)
-        DispatchQueue.global(qos: .utility).async {
-            _ = RuleSetLoader.load(source: p.url, behavior: p.behavior)
-            DispatchQueue.main.async { refreshingProviders.remove(name) }
-        }
-    }
 
     // MARK: - 变更
 
@@ -686,16 +561,6 @@ struct RuleRow: Identifiable {
     let setCount: Int?
 }
 
-/// 一个 rule-provider 在表格里的样子。
-struct RuleProviderRow: Identifiable {
-    let id: String
-    let name: String
-    let behavior: String
-    let count: Int
-    let intervalHours: Int
-    let url: String
-}
-
 /// 拖动中的规则行。载荷只带合并规则表里的位置：本地规则排在合并列表最前，
 /// 这个位置同时就是 `localRules` 的下标。
 ///
@@ -725,10 +590,6 @@ struct RuleDragItem: Transferable {
 /// 对应回具体列，改了名字等于丢配置。
 enum RulesColumn: String, CaseIterable {
     case enabled, value, type, policy, source, setCount, hits
-}
-
-enum RuleProvidersColumn: String, CaseIterable {
-    case name, behavior, count, interval
 }
 
 // MARK: - 命中计数
@@ -848,9 +709,19 @@ private struct RuleViewBox: Identifiable {
     var id: String { line }
 }
 
+struct RulePolicyChoices {
+    let builtins: [String]
+    let groups: [String]
+    let proxies: [String]
+
+    func contains(_ policy: String) -> Bool {
+        builtins.contains(policy) || groups.contains(policy) || proxies.contains(policy)
+    }
+}
+
 struct RuleEditSheet: View {
     @State var draft: RuleDraft
-    let outboundChoices: [String]
+    let policyChoices: RulePolicyChoices
     var onSave: (RuleDraft) -> Void
     var onCancel: () -> Void
 
@@ -949,12 +820,33 @@ struct RuleEditSheet: View {
 
                 Section {
                     Picker("策略", selection: $draft.policy) {
-                        ForEach(outboundChoices, id: \.self) { o in
-                            Text(o).tag(o)
+                        if !draft.policy.isEmpty && !policyChoices.contains(draft.policy) {
+                            Section("当前") {
+                                Text(draft.policy).tag(draft.policy)
+                            }
+                        }
+                        Section("内置策略") {
+                            ForEach(policyChoices.builtins, id: \.self) { o in
+                                Text(o).tag(o)
+                            }
+                        }
+                        if !policyChoices.groups.isEmpty {
+                            Section("策略组") {
+                                ForEach(policyChoices.groups, id: \.self) { o in
+                                    Text(o).tag(o)
+                                }
+                            }
+                        }
+                        if !policyChoices.proxies.isEmpty {
+                            Section("代理节点") {
+                                ForEach(policyChoices.proxies, id: \.self) { o in
+                                    Text(o).tag(o)
+                                }
+                            }
                         }
                     }
                 } footer: {
-                    Text("可以是代理名、策略组名，或 DIRECT / REJECT")
+                    Text("可选择内置策略、策略组或本地代理节点")
                         .foregroundStyle(.secondary)
                 }
 

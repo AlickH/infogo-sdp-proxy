@@ -68,7 +68,7 @@ extension LocalProxyServer {
                 if box.requiresAuth {
                     guard methods.contains(2) else {
                         try? await client.send(Data([5, 0xFF]))
-                        throw LocalProxyError.rejected
+                        throw LocalProxyError.rejected(.noDrop)
                     }
                     try await client.send(Data([5, 2]))
                     // RFC 1929：VER(1) ULEN USER PLEN PASS
@@ -80,13 +80,13 @@ extension LocalProxyServer {
                     guard String(data: userData, encoding: .utf8) == box.username,
                           String(data: passData, encoding: .utf8) == box.password else {
                         try? await client.send(Data([1, 1]))
-                        throw LocalProxyError.rejected
+                        throw LocalProxyError.rejected(.noDrop)
                     }
                     try await client.send(Data([1, 0]))
                 } else {
                     guard methods.contains(0) else {
                         try? await client.send(Data([5, 0xFF]))
-                        throw LocalProxyError.rejected
+                        throw LocalProxyError.rejected(.noDrop)
                     }
                     try await client.send(Data([5, 0]))
                 }
@@ -149,9 +149,18 @@ extension LocalProxyServer {
                                    groupName: meta.group,
                                    policyName: meta.policy)
             } catch {
-                let rejected = (error as? LocalProxyError) == .rejected
+                if case LocalProxyError.rejected(let rejectPolicy) = error {
+                    Diag.log("proxy", "[SOCKS5] 拒绝（\(rejectPolicy.rawValue)）")
+                    if rejectPolicy == .drop {
+                        try? await Task.sleep(nanoseconds: 30_000_000_000)
+                    } else {
+                        try? await client.send(Data([5, Self.socks5Reply(for: error), 0, 1, 0, 0, 0, 0, 0, 0]))
+                    }
+                    conn.cancel()
+                    return
+                }
                 let needsTunnel = (error as? LocalProxyError) == .needsTunnel
-                Diag.log("proxy", "[SOCKS5] \(rejected ? "拒绝" : needsTunnel ? "目标属于隧道引擎" : "失败")：\(error)")
+                Diag.log("proxy", "[SOCKS5] \(needsTunnel ? "目标属于隧道引擎" : "失败")：\(error)")
                 try? await client.send(Data([5, Self.socks5Reply(for: error), 0, 1, 0, 0, 0, 0, 0, 0]))
                 conn.cancel()
             }
@@ -693,8 +702,10 @@ extension LocalProxyServer {
                 return nil
             }
             return DirectUDPTransport(host: dialHost, port: port)
-        case .reject:
-            Diag.log("proxy", "[SOCKS5-UDP] 规则拒绝 \(routeHost):\(port)")
+        case .reject(let rejectPolicy):
+            let effective = RejectAutoDropTracker.shared.effectiveMode(
+                for: rejectPolicy, host: routeHost)
+            Diag.log("proxy", "[SOCKS5-UDP] 规则拒绝（\(effective.rawValue)）\(routeHost):\(port)")
             return nil
         case .stream(_, let policy):
             if port == 443 && (quicMode == .all || quicMode == .allProxy

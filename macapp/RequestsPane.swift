@@ -26,14 +26,38 @@ struct RequestsPane: View {
     /// 已完成的历史记录噪音太大。
     @State private var scope: Scope = .active
     @State private var selection = Set<RequestRow.ID>()
-    /// 列的显示与顺序。系统表格自带这套交互（拖动列头排序、表头右键隐藏列），
-    /// 状态放在 SceneStorage 里，随窗口恢复。
-    @SceneStorage("sdp.requests.columnCustomization")
-    private var columnCustomization = TableColumnCustomization<RequestRow>()
-    /// 默认最新在前；点列头按列排序。
-    @State private var sortOrder: [KeyPathComparator<RequestRow>] = [
-        KeyPathComparator(\RequestRow.startedAt, order: .reverse),
-    ]
+    /// 列的显示与顺序，持久化到 UserDefaults（关窗重开与重启均保留）。
+    private static let columnCustomizationKey = "sdp.requests.columnCustomization"
+    private static let appColumnExplicitKey = "sdp.requests.appColumnExplicit"
+    @State private var columnCustomization = TableCustomizationStorage.load(
+        RequestRow.self, key: RequestsPane.columnCustomizationKey
+    )
+    /// 默认最新在前；点列头按列排序，持久化到 UserDefaults。
+    @State private var sortOrder: [KeyPathComparator<RequestRow>] = RequestSortStorage.load()
+
+    private var columnCustomizationBinding: Binding<TableColumnCustomization<RequestRow>> {
+        Binding(
+            get: { columnCustomization },
+            set: { newValue in
+                if attribution.isAvailable,
+                   newValue[visibility: "app"] != columnCustomization[visibility: "app"] {
+                    UserDefaults.standard.set(true, forKey: Self.appColumnExplicitKey)
+                }
+                columnCustomization = newValue
+                TableCustomizationStorage.save(newValue, key: Self.columnCustomizationKey)
+            }
+        )
+    }
+
+    private var sortOrderBinding: Binding<[KeyPathComparator<RequestRow>]> {
+        Binding(
+            get: { sortOrder },
+            set: { newValue in
+                sortOrder = newValue
+                RequestSortStorage.save(newValue)
+            }
+        )
+    }
 
     private enum Scope: String, CaseIterable {
         case active = "进行中"
@@ -50,8 +74,8 @@ struct RequestsPane: View {
             } else {
                 // 表格而不是卡片：请求记录可能上百条，Table 背后是 NSTableView，
                 // 只为可见行建视图，列头和排序也是系统给的——与活动监视器同一种形态。
-                Table(rows, selection: $selection, sortOrder: $sortOrder,
-                      columnCustomization: $columnCustomization) {
+                Table(rows, selection: $selection, sortOrder: sortOrderBinding,
+                      columnCustomization: columnCustomizationBinding) {
                     requestColumns
                 }
                 .contextMenu(forSelectionType: RequestRow.ID.self) { ids in
@@ -91,6 +115,8 @@ struct RequestsPane: View {
             attribution.removeObserver()
             search = ""
             searchOpen = false
+            FaviconStore.shared.clearMemoryCache()
+            AppIconCache.clear()
         }
         // 只有 helper 写出映射表时才显示「应用程序」列。
         .onChange(of: attribution.isAvailable) { _, _ in
@@ -107,9 +133,13 @@ struct RequestsPane: View {
         }
     }
 
-    /// 「应用程序」列的显隐：没有 mapping.json 时整列不出现。
+    /// 「应用程序」列的显隐：没有 mapping.json 时整列不出现；helper 可用时仅在用户未手动隐藏时自动显示。
     private func applyAppColumnVisibility() {
-        columnCustomization[visibility: "app"] = attribution.isAvailable ? .visible : .hidden
+        if !attribution.isAvailable {
+            columnCustomization[visibility: "app"] = .hidden
+        } else if !UserDefaults.standard.bool(forKey: Self.appColumnExplicitKey) {
+            columnCustomization[visibility: "app"] = .visible
+        }
     }
 
     /// 列定义拆成几个小组：`TableColumnBuilder` 一次最多 10 列，
@@ -505,6 +535,55 @@ enum RequestsColumn: String, CaseIterable {
          state, duration
 }
 
+/// 请求表格排序状态持久化（按列名 + 升降序存入 UserDefaults）。
+private enum RequestSortStorage {
+    private static let columnKey = "sdp.requests.sortColumn"
+    private static let ascendingKey = "sdp.requests.sortAscending"
+
+    static func load() -> [KeyPathComparator<RequestRow>] {
+        let col = UserDefaults.standard.string(forKey: columnKey) ?? "startedAt"
+        let asc = UserDefaults.standard.object(forKey: ascendingKey) as? Bool ?? false
+        let order: SortOrder = asc ? .forward : .reverse
+        switch col {
+        case "target": return [KeyPathComparator(\RequestRow.target, order: order)]
+        case "port": return [KeyPathComparator(\RequestRow.port, order: order)]
+        case "remote": return [KeyPathComparator(\RequestRow.remoteText, order: order)]
+        case "country": return [KeyPathComparator(\RequestRow.countryText, order: order)]
+        case "proto": return [KeyPathComparator(\RequestRow.protoText, order: order)]
+        case "policy": return [KeyPathComparator(\RequestRow.policyText, order: order)]
+        case "downloadRate": return [KeyPathComparator(\RequestRow.downloadRate, order: order)]
+        case "uploadRate": return [KeyPathComparator(\RequestRow.uploadRate, order: order)]
+        case "bytesIn": return [KeyPathComparator(\RequestRow.bytesIn, order: order)]
+        case "bytesOut": return [KeyPathComparator(\RequestRow.bytesOut, order: order)]
+        case "state": return [KeyPathComparator(\RequestRow.state, order: order)]
+        case "duration": return [KeyPathComparator(\RequestRow.duration, order: order)]
+        default: return [KeyPathComparator(\RequestRow.startedAt, order: order)]
+        }
+    }
+
+    static func save(_ comparators: [KeyPathComparator<RequestRow>]) {
+        guard let first = comparators.first else { return }
+        let col: String
+        switch first.keyPath {
+        case \RequestRow.target: col = "target"
+        case \RequestRow.port: col = "port"
+        case \RequestRow.remoteText: col = "remote"
+        case \RequestRow.countryText: col = "country"
+        case \RequestRow.protoText: col = "proto"
+        case \RequestRow.policyText: col = "policy"
+        case \RequestRow.downloadRate: col = "downloadRate"
+        case \RequestRow.uploadRate: col = "uploadRate"
+        case \RequestRow.bytesIn: col = "bytesIn"
+        case \RequestRow.bytesOut: col = "bytesOut"
+        case \RequestRow.state: col = "state"
+        case \RequestRow.duration: col = "duration"
+        default: col = "startedAt"
+        }
+        UserDefaults.standard.set(col, forKey: columnKey)
+        UserDefaults.standard.set(first.order == .forward, forKey: ascendingKey)
+    }
+}
+
 // MARK: - 连接归属
 
 /// 一条连接归属到的 App。
@@ -603,7 +682,13 @@ final class AppAttributionStore: ObservableObject {
 final class FaviconStore {
     static let shared = FaviconStore()
 
-    private(set) var icons: [String: NSImage] = [:]
+    /// 小容量内存热缓存（上限 64 张）：只兜底当前视口与上下滚屏，避免滚动时重复同步磁盘解码；
+    /// 系统内存紧张时自动回收，离开请求页或关主窗口时主动清空，磁盘缓存保留 500 张。
+    private let memoryCache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 64
+        return c
+    }()
     /// 按域名定向推送，避免任意站点图标加载完成时广播给表格中所有可见行重绘。
     let updatedHost = PassthroughSubject<String, Never>()
 
@@ -612,8 +697,6 @@ final class FaviconStore {
     /// 查明"这个域名在 443 上根本没有网页"的集合：CDN、调度、邮件这类基础
     /// 设施域名。它们没有图标是必然的，和"有网页但没做 favicon"不是一回事。
     private var infrastructureHosts: Set<String> = []
-    /// 最近使用时间：内存与磁盘的淘汰都按它算。
-    private var lastUsed: [String: Date] = [:]
     private static let maxEntries = 500
 
     private nonisolated let session: URLSession = {
@@ -626,28 +709,16 @@ final class FaviconStore {
 
     private let cacheDirectory: URL? = FaviconStore.makeCacheDirectory()
 
-    private init() {
-        guard let dir = cacheDirectory,
-              let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path)
-        else { return }
-        for name in names where name.hasSuffix(".img") {
-            let path = dir.appendingPathComponent(name).path
-            guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-                  let modified = attrs[.modificationDate] as? Date else { continue }
-            lastUsed[String(name.dropLast(4))] = modified
-        }
-    }
+    private init() {}
 
     func icon(for host: String) -> NSImage? {
         let key = Self.key(host)
-        if let image = icons[key] {
-            lastUsed[key] = Date()
+        if let image = memoryCache.object(forKey: key as NSString) {
             return image
         }
         guard let url = fileURL(for: key),
               let image = NSImage(contentsOf: url), image.size.width > 0 else { return nil }
-        icons[key] = image
-        lastUsed[key] = Date()
+        memoryCache.setObject(image, forKey: key as NSString)
         return image
     }
 
@@ -762,20 +833,14 @@ final class FaviconStore {
     /// `data` 是站点原始字节（PNG / ICO），直接落盘，不重新编码。
     private func store(_ image: NSImage, data: Data, for host: String) {
         let key = Self.key(host)
-        icons[key] = image
-        lastUsed[key] = Date()
-        evictInMemoryIfNeeded()
+        memoryCache.setObject(image, forKey: key as NSString)
         writeToDisk(data, host: key)
         updatedHost.send(key)
     }
 
-    private func evictInMemoryIfNeeded() {
-        guard icons.count > Self.maxEntries else { return }
-        let overflow = icons.count - Self.maxEntries
-        for key in lastUsed.sorted(by: { $0.value < $1.value }).prefix(overflow).map(\.key) {
-            icons.removeValue(forKey: key)
-            lastUsed.removeValue(forKey: key)
-        }
+    /// 离开请求页或主窗口关闭时释放内存中的图标缓存（磁盘缓存保留，重开可秒读）。
+    func clearMemoryCache() {
+        memoryCache.removeAllObjects()
     }
 
     private static func makeCacheDirectory() -> URL? {
@@ -925,8 +990,12 @@ private struct HostIcon: View {
 
 /// 应用图标：按可执行路径取系统图标，缓存一份。
 @MainActor
-private enum AppIconCache {
+enum AppIconCache {
     static var icons: [String: NSImage] = [:]
+
+    static func clear() {
+        icons.removeAll()
+    }
 
     static func icon(for path: String) -> NSImage? {
         if let cached = icons[path] { return cached }
@@ -1105,6 +1174,11 @@ final class RequestsStore: ObservableObject {
     func removeObserver() {
         observerCount = max(0, observerCount - 1)
         if observerCount == 0 { stop() }
+    }
+
+    func clearMemoryCache() {
+        guard observerCount == 0 else { return }
+        if !rows.isEmpty { rows.removeAll() }
     }
 
     func refresh() {

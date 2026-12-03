@@ -592,13 +592,13 @@ extension StreamProxyEngine {
                     }()
                     guard shouldStart else { return }
 
-                    // 慢握手保护：仅对主尝试启用，按节点历史均值 × 1.5 动态计算阈值（1.2s...4.0s，无历史默认 3.0s）。
+                    // 慢握手并发竞速备份（Surge 风格）：仅对主尝试启用，按节点历史均值 × 1.8 + 0.15s 动态计算阈值（0.35s...3.0s，无历史默认 1.5s）。
                     if isPrimary, canFailover, let groupName, let failover {
                         let slowThresholdSec: TimeInterval = {
                             if let expected = LatencyStore.shared.expectedConnectLatency(for: policyName) {
-                                return min(4.0, max(1.2, expected * 1.5))
+                                return min(3.0, max(0.35, expected * 1.8 + 0.15))
                             }
-                            return 3.0
+                            return 1.5
                         }()
                         let timer = DispatchWorkItem { [weak self] in
                             guard let self else { return }
@@ -639,8 +639,6 @@ extension StreamProxyEngine {
                         switch result {
                         case .success(let stream):
                             let connectMs = Int(Date().timeIntervalSince(attemptStart) * 1000)
-                            LatencyStore.shared.recordSuccess(
-                                policyName, connectMs: connectMs, host: self.target, asn: self.targetASN)
                             let won: Bool = {
                                 self.lock.lock(); defer { self.lock.unlock() }
                                 self.inFlight = max(0, self.inFlight - 1)
@@ -670,11 +668,29 @@ extension StreamProxyEngine {
                             let port = self.port
                             let reqID = self.reqID
                             let targetASN = self.targetASN
+                            let engineName = self.engineName
                             let releaseSlot = self.releaseSlot
+                            final class NoDataFlag: @unchecked Sendable {
+                                private let lock = NSLock()
+                                private var fired = false
+                                func markFired() { lock.lock(); fired = true; lock.unlock() }
+                                var hasFired: Bool { lock.lock(); defer { lock.unlock() }; return fired }
+                            }
+                            let noDataFlag = NoDataFlag()
                             relay.onFirstByte = {
-                                let ms = Int(Date().timeIntervalSince(attemptStart) * 1000)
+                                let ms = max(1, Int(Date().timeIntervalSince(attemptStart) * 1000))
                                 RequestLog.shared.markFirstByte(reqID, milliseconds: ms)
+                                LatencyStore.shared.recordSuccess(
+                                    policyName, connectMs: connectMs, host: target, asn: targetASN)
+                                LatencyStore.shared.recordFirstByte(
+                                    policyName, firstByteMs: ms, host: target, asn: targetASN)
                                 Diag.log("timing", "\(target):\(port) 首字节=\(ms)ms")
+                            }
+                            relay.noDataTimeoutSeconds = 8.0
+                            relay.onNoDataTimeout = {
+                                noDataFlag.markFired()
+                                Diag.log("proxy", "\(engineName) TCP 建连后 8s 无回包，记录失败样本 \(target):\(port) [\(policyName)]")
+                                LatencyStore.shared.recordFailure(policyName, host: target, asn: targetASN)
                             }
                             RequestLog.shared.setRelayID(reqID, relay.id.uuidString)
                             relay.onFirstPayload = { data in
@@ -682,6 +698,10 @@ extension StreamProxyEngine {
                                     reqID, ProtocolSniffer.sniff(payload: data, isTCP: true, port: port))
                             }
                             relay.onFinish = { down, up in
+                                if up > 0 && down == 0 && !noDataFlag.hasFired {
+                                    Diag.log("proxy", "\(engineName) TCP 发出数据后 0 回包断连，记录失败样本 \(target):\(port) [\(policyName)]")
+                                    LatencyStore.shared.recordFailure(policyName, host: target, asn: targetASN)
+                                }
                                 RequestLog.shared.finish(reqID, bytesIn: down,
                                                          bytesOut: up, error: nil)
                                 LatencyStore.shared.recordTransfer(
@@ -698,6 +718,7 @@ extension StreamProxyEngine {
                             relay.start()
                             if !self.initialBytes.isEmpty {
                                 stream.send(self.initialBytes) { _ in }
+                                relay.noteInitialPayloadSent()
                             }
                         case .failure(let e):
                             LatencyStore.shared.recordFailure(policyName, host: self.target, asn: self.targetASN)

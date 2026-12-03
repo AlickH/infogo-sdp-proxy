@@ -504,6 +504,39 @@ enum ProfileSurge {
             if !g.rawTCPHosts.isEmpty {
                 lines.append("always-raw-tcp-hosts = \(g.rawTCPHosts.joined(separator: ", "))")
             }
+            if !g.tunIncludedRoutes.isEmpty {
+                lines.append("tun-included-routes = \(g.tunIncludedRoutes.joined(separator: ", "))")
+            }
+            if let v = g.showErrorPageForReject {
+                lines.append("show-error-page-for-reject = \(v ? "true" : "false")")
+            }
+            if let v = g.dnsFallbackSystem {
+                lines.append("dns-fallback-system = \(v ? "true" : "false")")
+            }
+            if let v = g.httpAPI, !v.isEmpty {
+                lines.append("http-api = \(v)")
+            }
+            if let v = g.httpAPIWebDashboard {
+                lines.append("http-api-web-dashboard = \(v ? "true" : "false")")
+            }
+            if let v = g.tcpConcurrent {
+                lines.append("tcp-concurrent = \(v ? "true" : "false")")
+            }
+            if let v = g.unifiedDelay {
+                lines.append("unified-delay = \(v ? "true" : "false")")
+            }
+            if let v = g.findProcessMode, !v.isEmpty {
+                lines.append("find-process-mode = \(v)")
+            }
+            if let v = g.keepAliveInterval, v > 0 {
+                lines.append("keep-alive-interval = \(v)")
+            }
+            if let v = g.globalClientFingerprint, !v.isEmpty {
+                lines.append("global-client-fingerprint = \(v)")
+            }
+            if let v = g.geodataMode {
+                lines.append("geodata-mode = \(v ? "true" : "false")")
+            }
             sections.append(lines.joined(separator: "\n"))
         }
 
@@ -716,8 +749,11 @@ enum ProfileSurge {
             if let b = parseBool(unquote(value)) {
                 general.allowWiFiAccess = b
             }
-        case "tun-excluded-routes":
+        case "tun-excluded-routes", "bypass-tun":
             mergeSurgeList(value, into: &general.tunExcludedRoutes,
+                           filter: Profile.GeneralSettings.isValidIPv4CIDR)
+        case "tun-included-routes":
+            mergeSurgeList(value, into: &general.tunIncludedRoutes,
                            filter: Profile.GeneralSettings.isValidIPv4CIDR)
         case "proxy-test-url":
             let v = unquote(value).trimmingCharacters(in: .whitespaces)
@@ -800,6 +836,50 @@ enum ProfileSurge {
         case "always-raw-tcp-hosts":
             mergeSurgeList(value, into: &general.rawTCPHosts,
                            filter: { !$0.isEmpty })
+        case "show-error-page-for-reject":
+            if let b = parseBool(unquote(value)) {
+                general.showErrorPageForReject = b
+            }
+        case "dns-fallback-system":
+            if let b = parseBool(unquote(value)) {
+                general.dnsFallbackSystem = b
+            }
+        case "http-api":
+            let v = unquote(value).trimmingCharacters(in: .whitespaces)
+            if !v.isEmpty {
+                general.httpAPI = v
+            }
+        case "http-api-web-dashboard":
+            if let b = parseBool(unquote(value)) {
+                general.httpAPIWebDashboard = b
+            }
+        case "tcp-concurrent":
+            if let b = parseBool(unquote(value)) {
+                general.tcpConcurrent = b
+            }
+        case "unified-delay":
+            if let b = parseBool(unquote(value)) {
+                general.unifiedDelay = b
+            }
+        case "find-process-mode":
+            let v = unquote(value).trimmingCharacters(in: .whitespaces).lowercased()
+            if ["strict", "always", "off"].contains(v) {
+                general.findProcessMode = v
+            }
+        case "keep-alive-interval":
+            let v = unquote(value).trimmingCharacters(in: .whitespaces)
+            if let n = Int(v), n > 0 {
+                general.keepAliveInterval = n
+            }
+        case "global-client-fingerprint":
+            let v = unquote(value).trimmingCharacters(in: .whitespaces).lowercased()
+            if ["chrome", "firefox", "safari", "ios", "android", "edge", "random", "none"].contains(v) {
+                general.globalClientFingerprint = v
+            }
+        case "geodata-mode":
+            if let b = parseBool(unquote(value)) {
+                general.geodataMode = b
+            }
         default:
             break
         }
@@ -1399,7 +1479,9 @@ enum ProfileSurge {
         if g.noAlert { parts.append("no-alert=true") }
         if !g.category.isEmpty { parts.append("category=\(quoteIfNeeded(g.category))") }
         if !g.icon.isEmpty { parts.append("icon=\(quoteIfNeeded(g.icon))") }
-        if !g.strategy.isEmpty && g.strategy != "round-robin" { parts.append("strategy=\(g.strategy)") }
+        let isSmartRR = g.type.lowercased() == "smart" && g.strategy.lowercased() == "round-robin"
+        let isLBNonDefault = g.type.lowercased() == "load-balance" && !g.strategy.isEmpty && g.strategy.lowercased() != "round-robin"
+        if isSmartRR || isLBNonDefault { parts.append("strategy=\(g.strategy.lowercased())") }
         if !g.expectedStatus.isEmpty { parts.append("expected-status=\(quoteIfNeeded(g.expectedStatus))") }
         if g.maxFailedTimes > 0 { parts.append("max-failed-times=\(g.maxFailedTimes)") }
         if !g.lazy { parts.append("lazy=false") }

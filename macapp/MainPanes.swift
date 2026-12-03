@@ -39,6 +39,8 @@ final class OverviewTrafficStore {
     /// 量化到千分位（0...1000）：总流量比例未变化 0.1% 时不触发 Swift Charts 圆环重绘。
     var ratioUpPermille: Int = 500
     var activeConnectionCount: Int = 0
+    var memoryValue: String = "0.00"
+    var memoryUnit: String = "B"
     var memorySummaryText: String = "0.00 B"
 
     @ObservationIgnored private var lastUpBytes: UInt64?
@@ -73,6 +75,11 @@ final class OverviewTrafficStore {
         stopSampling()
     }
 
+    func clearSamples() {
+        guard pollTask == nil else { return }
+        if !trafficSamples.isEmpty { trafficSamples = [] }
+    }
+
     private func resetForDisconnect() {
         stopSampling()
         if !trafficSamples.isEmpty { trafficSamples = [] }
@@ -86,6 +93,8 @@ final class OverviewTrafficStore {
         if activeUDP != 0 { activeUDP = 0 }
         if activeConnectionCount != 0 { activeConnectionCount = 0 }
         if memoryBytes != 0 { memoryBytes = 0 }
+        if memoryValue != "0.00" { memoryValue = "0.00" }
+        if memoryUnit != "B" { memoryUnit = "B" }
         if memorySummaryText != "0.00 B" { memorySummaryText = "0.00 B" }
         lastUpBytes = nil
         lastDownBytes = nil
@@ -175,6 +184,8 @@ final class OverviewTrafficStore {
         if activeConnectionCount != totalActive { activeConnectionCount = totalActive }
         if memoryBytes != mem { memoryBytes = mem }
         let memFmt = OverviewFormat.splitBytes(mem)
+        if memoryValue != memFmt.value { memoryValue = memFmt.value }
+        if memoryUnit != memFmt.unit { memoryUnit = memFmt.unit }
         let memText = "\(memFmt.value) \(memFmt.unit)"
         if memorySummaryText != memText { memorySummaryText = memText }
 
@@ -287,7 +298,7 @@ final class OverviewProbeStore {
     struct NetworkIdentity: Identifiable {
         let id: String
         let title: String
-        let source: String
+        var source: String
         let symbolName: String
         var ip: String = ""
         var location: String = ""
@@ -342,9 +353,32 @@ final class OverviewProbeStore {
         .init(id: "tiktok", name: "TikTok", assetName: "TikTok"),
         .init(id: "claude", name: "Claude", assetName: "Claude"),
     ]
+    enum DomesticIPSource: String, CaseIterable, Identifiable, Sendable {
+        case ipip = "ipip.net"
+        case ip138 = "iP138.com"
+        case ipCN = "IP.cn 查询网"
+
+        var id: String { rawValue }
+        var displayName: String { rawValue }
+    }
+
+    enum GlobalIPSource: String, CaseIterable, Identifiable, Sendable {
+        case ipSB = "ip.sb"
+        case cloudflare = "Cloudflare"
+        case ipInfo = "IPinfo.io"
+        case ipWhois = "ipwho.is"
+        case ipAPI = "ipapi.is"
+
+        var id: String { rawValue }
+        var displayName: String { rawValue }
+    }
+
+    var domesticIPSource: DomesticIPSource = .ipip
+    var globalIPSource: GlobalIPSource = .ipSB
+
     var networkInfos: [NetworkIdentity] = [
-        .init(id: "domestic", title: "国内", source: "myip.ipip.net", symbolName: "house"),
-        .init(id: "global", title: "海外", source: "ipwho.is", symbolName: "globe.asia.australia"),
+        .init(id: "domestic", title: "国内", source: DomesticIPSource.ipip.displayName, symbolName: "house"),
+        .init(id: "global", title: "海外", source: GlobalIPSource.ipSB.displayName, symbolName: "globe.asia.australia"),
     ]
 
     /// 详情页里勾选的目标才会出现在首页卡片上，顺序同样由详情页决定。
@@ -355,15 +389,28 @@ final class OverviewProbeStore {
     private static let latencySelectionKey = "sdp.overview.latencySelection"
     private static let availabilityOrderKey = "sdp.overview.availabilityOrder"
     private static let availabilitySelectionKey = "sdp.overview.availabilitySelection"
+    private static let domesticIPSourceKey = "sdp.overview.domesticIPSource"
+    private static let globalIPSourceKey = "sdp.overview.globalIPSource"
 
     @ObservationIgnored private var isProbingLatency = false
     @ObservationIgnored private var isProbingAvailability = false
     @ObservationIgnored private var hasProbedAvailability = false
-    @ObservationIgnored private var isProbingNetwork = false
+    @ObservationIgnored private var isProbingDomesticNetwork = false
+    @ObservationIgnored private var isProbingGlobalNetwork = false
     @ObservationIgnored private var globalCountryCode: String?
 
     private init() {
         let d = UserDefaults.standard
+        if let rawDom = d.string(forKey: Self.domesticIPSourceKey),
+           let savedDom = DomesticIPSource(rawValue: rawDom) {
+            domesticIPSource = savedDom
+        }
+        if let rawGlo = d.string(forKey: Self.globalIPSourceKey),
+           let savedGlo = GlobalIPSource(rawValue: rawGlo) {
+            globalIPSource = savedGlo
+        }
+        networkInfos[0].source = domesticIPSource.displayName
+        networkInfos[1].source = globalIPSource.displayName
         latencyItems = Self.applyOrder(latencyItems,
                                        order: d.stringArray(forKey: Self.latencyOrderKey),
                                        id: \.id)
@@ -374,6 +421,24 @@ final class OverviewProbeStore {
             ?? ["baidu", "apple", "youtube"])
         selectedAvailabilityIDs = Set(d.stringArray(forKey: Self.availabilitySelectionKey)
             ?? ["chatgpt", "netflix", "youtube"])
+    }
+
+    func selectDomesticIPSource(_ source: DomesticIPSource) {
+        domesticIPSource = source
+        UserDefaults.standard.set(source.rawValue, forKey: Self.domesticIPSourceKey)
+        if !networkInfos.isEmpty {
+            networkInfos[0].source = source.displayName
+        }
+        refreshDomesticNetworkInfo(force: true)
+    }
+
+    func selectGlobalIPSource(_ source: GlobalIPSource) {
+        globalIPSource = source
+        UserDefaults.standard.set(source.rawValue, forKey: Self.globalIPSourceKey)
+        if networkInfos.count >= 2 {
+            networkInfos[1].source = source.displayName
+        }
+        refreshGlobalNetworkInfo(force: true)
     }
 
     /// 按保存过的顺序排列；不认识的条目保持原相对顺序排在后面。
@@ -458,38 +523,42 @@ final class OverviewProbeStore {
     }
 
     func refreshInitialIfNeeded(subscriptionSources: [(name: String, url: String)]) {
-        if latencyItems.allSatisfy({ $0.samples.isEmpty && !$0.testing }) {
-            refreshLatencies()
-        }
-        if !hasProbedAvailability {
-            refreshAvailabilities()
-        }
-        if networkInfos.allSatisfy({ $0.ip.isEmpty && !$0.loading }) {
-            refreshNetworkInfo()
-        }
         loadCachedProviderTraffics(sources: subscriptionSources)
-        if providerTraffics.isEmpty && !subscriptionSources.isEmpty {
-            refreshProviderTraffics(sources: subscriptionSources)
-        }
     }
 
     private var latencyTask: Task<Void, Never>?
     private var availabilityTask: Task<Void, Never>?
-    private var networkTask: Task<Void, Never>?
-    private var vpnReconnectProbeTask: Task<Void, Never>?
+    private var domesticNetworkTask: Task<Void, Never>?
+    private var globalNetworkTask: Task<Void, Never>?
+    private var providerTask: Task<Void, Never>?
+    private var vpnConnectProbeTask: Task<Void, Never>?
     private var latencyGeneration = 0
     private var availabilityGeneration = 0
-    private var networkGeneration = 0
+    private var domesticNetworkGeneration = 0
+    private var globalNetworkGeneration = 0
+    private var providerGeneration = 0
 
-    func scheduleRefreshAfterVPNConnect() {
-        vpnReconnectProbeTask?.cancel()
-        vpnReconnectProbeTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1))
+    func refreshOnVPNConnect() {
+        vpnConnectProbeTask?.cancel()
+        vpnConnectProbeTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
             guard !Task.isCancelled, let self else { return }
+            self.vpnConnectProbeTask = nil
+            OverviewConnectivityProbe.resetSession()
+            let sources = OverviewSubscriptionHelper.sources(from: ProfileStore.shared)
+            if !sources.isEmpty {
+                self.loadCachedProviderTraffics(sources: sources)
+                self.refreshProviderTraffics(sources: sources, force: true)
+            }
+            self.refreshNetworkInfo(force: true)
             self.refreshLatencies(force: true)
             self.refreshAvailabilities(force: true)
-            self.refreshNetworkInfo(force: true)
         }
+    }
+
+    func cancelVPNConnectRefresh() {
+        vpnConnectProbeTask?.cancel()
+        vpnConnectProbeTask = nil
     }
 
     func refreshLatencies(force: Bool = false) {
@@ -505,14 +574,33 @@ final class OverviewProbeStore {
             latencyItems[idx].failed = false
         }
         latencyTask = Task {
+            let maxConcurrency = 4
             await withTaskGroup(of: Void.self) { group in
-                for item in snapshot {
+                var nextIndex = 0
+                while nextIndex < min(maxConcurrency, snapshot.count) {
+                    let item = snapshot[nextIndex]
+                    nextIndex += 1
                     group.addTask {
                         for _ in 0..<OverviewConnectivityProbe.latencyRounds {
                             if Task.isCancelled { return }
                             let ms = await OverviewConnectivityProbe
                                 .latencyMilliseconds(urlString: item.url)
                             await self.appendLatencySample(ms, id: item.id, generation: gen)
+                        }
+                    }
+                }
+                for await _ in group {
+                    if Task.isCancelled { return }
+                    if nextIndex < snapshot.count {
+                        let item = snapshot[nextIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            for _ in 0..<OverviewConnectivityProbe.latencyRounds {
+                                if Task.isCancelled { return }
+                                let ms = await OverviewConnectivityProbe
+                                    .latencyMilliseconds(urlString: item.url)
+                                await self.appendLatencySample(ms, id: item.id, generation: gen)
+                            }
                         }
                     }
                 }
@@ -550,8 +638,12 @@ final class OverviewProbeStore {
             availabilityItems[idx].testing = true
         }
         availabilityTask = Task {
+            let maxConcurrency = 3
             await withTaskGroup(of: (String, OverviewConnectivityProbe.AvailabilityResult).self) { group in
-                for item in snapshot {
+                var nextIndex = 0
+                while nextIndex < min(maxConcurrency, snapshot.count) {
+                    let item = snapshot[nextIndex]
+                    nextIndex += 1
                     group.addTask {
                         let result = await OverviewConnectivityProbe.availability(id: item.id)
                         return (item.id, result)
@@ -560,6 +652,14 @@ final class OverviewProbeStore {
                 for await (id, result) in group {
                     if self.availabilityGeneration != gen { return }
                     self.applyAvailability(result, id: id)
+                    if nextIndex < snapshot.count {
+                        let item = snapshot[nextIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            let result = await OverviewConnectivityProbe.availability(id: item.id)
+                            return (item.id, result)
+                        }
+                    }
                 }
             }
             guard self.availabilityGeneration == gen else { return }
@@ -580,41 +680,66 @@ final class OverviewProbeStore {
     }
 
     func refreshNetworkInfo(force: Bool = false) {
-        if !force, isProbingNetwork { return }
-        networkTask?.cancel()
-        networkGeneration &+= 1
-        let gen = networkGeneration
-        isProbingNetwork = true
-        for idx in networkInfos.indices {
-            networkInfos[idx].loading = true
-            networkInfos[idx].failed = false
-        }
-        networkTask = Task {
-            async let domestic = Self.fetchDomesticIP()
-            async let global = Self.fetchGlobalIP()
-            let (domRes, gloRes) = await (domestic, global)
-            guard self.networkGeneration == gen else { return }
-            if networkInfos.count >= 2 {
-                networkInfos[0].loading = false
-                if let domRes {
-                    networkInfos[0].ip = domRes.ip
-                    networkInfos[0].location = domRes.location
-                    networkInfos[0].failed = false
-                } else {
-                    networkInfos[0].failed = true
-                }
+        refreshDomesticNetworkInfo(force: force)
+        refreshGlobalNetworkInfo(force: force)
+    }
 
-                networkInfos[1].loading = false
-                if let gloRes {
-                    networkInfos[1].ip = gloRes.ip
-                    networkInfos[1].location = gloRes.location
-                    networkInfos[1].failed = false
-                    self.globalCountryCode = gloRes.countryCode
+    func refreshDomesticNetworkInfo(force: Bool = false) {
+        if !force, isProbingDomesticNetwork { return }
+        domesticNetworkTask?.cancel()
+        domesticNetworkGeneration &+= 1
+        let gen = domesticNetworkGeneration
+        let source = domesticIPSource
+        isProbingDomesticNetwork = true
+        if !networkInfos.isEmpty {
+            networkInfos[0].source = source.displayName
+            networkInfos[0].loading = true
+            networkInfos[0].failed = false
+        }
+        domesticNetworkTask = Task {
+            let domRes = await Self.fetchDomesticIP(source: source)
+            guard self.domesticNetworkGeneration == gen else { return }
+            if !self.networkInfos.isEmpty {
+                self.networkInfos[0].loading = false
+                if let domRes {
+                    self.networkInfos[0].ip = domRes.ip
+                    self.networkInfos[0].location = domRes.location
+                    self.networkInfos[0].failed = false
                 } else {
-                    networkInfos[1].failed = true
+                    self.networkInfos[0].failed = true
                 }
             }
-            self.isProbingNetwork = false
+            self.isProbingDomesticNetwork = false
+        }
+    }
+
+    func refreshGlobalNetworkInfo(force: Bool = false) {
+        if !force, isProbingGlobalNetwork { return }
+        globalNetworkTask?.cancel()
+        globalNetworkGeneration &+= 1
+        let gen = globalNetworkGeneration
+        let source = globalIPSource
+        isProbingGlobalNetwork = true
+        if networkInfos.count >= 2 {
+            networkInfos[1].source = source.displayName
+            networkInfos[1].loading = true
+            networkInfos[1].failed = false
+        }
+        globalNetworkTask = Task {
+            let gloRes = await Self.fetchGlobalIP(source: source)
+            guard self.globalNetworkGeneration == gen else { return }
+            if self.networkInfos.count >= 2 {
+                self.networkInfos[1].loading = false
+                if let gloRes {
+                    self.networkInfos[1].ip = gloRes.ip
+                    self.networkInfos[1].location = gloRes.location
+                    self.networkInfos[1].failed = false
+                    self.globalCountryCode = gloRes.countryCode
+                } else {
+                    self.networkInfos[1].failed = true
+                }
+            }
+            self.isProbingGlobalNetwork = false
         }
     }
 
@@ -626,56 +751,175 @@ final class OverviewProbeStore {
         return URLSession(configuration: cfg)
     }
 
-    private static func fetchDomesticIP() async -> (ip: String, location: String)? {
-        guard let url = URL(string: "https://myip.ipip.net/json") else { return nil }
-        var req = URLRequest(url: url, timeoutInterval: 6)
-        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+    private static func applyBrowserHeaders(to request: inout URLRequest) {
+        request.setValue(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+            forHTTPHeaderField: "User-Agent"
+        )
+        request.setValue("zh-CN,zh-Hans;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+    }
+
+    private static func extractFirstMatch(pattern: String, in text: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              match.numberOfRanges > 1,
+              let range = Range(match.range(at: 1), in: text) else {
+            return ""
+        }
+        return String(text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func cleanedLocation(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func fetchDomesticIP(source: DomesticIPSource) async -> (ip: String, location: String)? {
         let session = makeSession(timeout: 6)
         defer { session.finishTasksAndInvalidate() }
-        do {
-            let (data, _) = try await session.data(for: req)
-            guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+        switch source {
+        case .ipip:
+            guard let url = URL(string: "https://myip.ipip.net/json?t=\(Int(Date().timeIntervalSince1970))") else { return nil }
+            var req = URLRequest(url: url, timeoutInterval: 6)
+            applyBrowserHeaders(to: &req)
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            guard let (data, resp) = try? await session.data(for: req),
+                  let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let inner = obj["data"] as? [String: Any],
+                  let ip = (inner["ip"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !ip.isEmpty else { return nil }
+            let locArr = (inner["location"] as? [String]) ?? []
+            let loc = locArr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            return (ip, loc.isEmpty ? "国内" : loc)
+        case .ip138:
+            guard let url = URL(string: "https://2026.ip138.com/") else { return nil }
+            var req = URLRequest(url: url, timeoutInterval: 6)
+            applyBrowserHeaders(to: &req)
+            guard let (data, resp) = try? await session.data(for: req),
+                  let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
+            let html = String(decoding: data, as: UTF8.self)
+            let ip = extractFirstMatch(pattern: "您的IP地址是[：:]\\s*\\[?\\s*([0-9a-fA-F:.]+)", in: html)
+            let loc = cleanedLocation(extractFirstMatch(pattern: "来自[：:]\\s*([^<\\n\\r]+)", in: html))
+            guard !ip.isEmpty else { return nil }
+            return (ip, loc.isEmpty ? "国内" : loc)
+        case .ipCN:
+            guard let pageURL = URL(string: "https://www.ip.cn/") else { return nil }
+            var pageReq = URLRequest(url: pageURL, timeoutInterval: 6)
+            applyBrowserHeaders(to: &pageReq)
+            guard let (pageData, pageResp) = try? await session.data(for: pageReq),
+                  let pageHTTP = pageResp as? HTTPURLResponse, (200..<300).contains(pageHTTP.statusCode) else { return nil }
+            let html = String(decoding: pageData, as: UTF8.self)
+            let ticket = extractFirstMatch(pattern: "var\\s+_ticket\\s*=\\s*\"([^\"]+)\"", in: html)
+            guard !ticket.isEmpty,
+                  let jsonURL = URL(string: "https://my.ip.cn/json/?ticket=\(ticket)") else { return nil }
+            var jsonReq = URLRequest(url: jsonURL, timeoutInterval: 6)
+            applyBrowserHeaders(to: &jsonReq)
+            jsonReq.setValue("application/json", forHTTPHeaderField: "Accept")
+            guard let (data, resp) = try? await session.data(for: jsonReq),
+                  let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["status"] as? Bool) == true,
                   let inner = obj["data"] as? [String: Any],
                   let ip = inner["ip"] as? String, !ip.isEmpty else { return nil }
-            let locArr = (inner["location"] as? [String]) ?? []
-            let loc = locArr.filter { !$0.isEmpty }.joined(separator: " ")
-            return (ip, loc.isEmpty ? "国内" : loc)
-        } catch {
-            return nil
+            let parts = [
+                inner["country"] as? String ?? "",
+                inner["province"] as? String ?? "",
+                inner["city"] as? String ?? "",
+                inner["district"] as? String ?? "",
+                inner["isp"] as? String ?? ""
+            ].filter { !$0.isEmpty }
+            return (ip, parts.isEmpty ? "国内" : cleanedLocation(parts.joined(separator: " ")))
         }
     }
 
-    private static func fetchGlobalIP() async -> (ip: String, location: String, countryCode: String?)? {
+    private static func fetchGlobalIP(source: GlobalIPSource) async -> (ip: String, location: String, countryCode: String?)? {
         let session = makeSession(timeout: 6)
         defer { session.finishTasksAndInvalidate() }
-        if let url = URL(string: "https://ipwho.is/") {
+        switch source {
+        case .ipSB:
+            guard let url = URL(string: "https://api-ipv4.ip.sb/geoip?t=\(Int(Date().timeIntervalSince1970))") else { return nil }
+            let req = URLRequest(url: url, timeoutInterval: 6)
+            guard let (data, resp) = try? await session.data(for: req),
+                  let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let ip = obj["ip"] as? String, !ip.isEmpty else { return nil }
+            let country = obj["country"] as? String ?? ""
+            let region = obj["region"] as? String ?? ""
+            let city = obj["city"] as? String ?? ""
+            let code = obj["country_code"] as? String
+            let org = (obj["organization"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? (obj["asn_organization"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? (obj["isp"] as? String ?? "")
+            let loc = cleanedLocation([country, region, city, org].filter { !$0.isEmpty }.joined(separator: " "))
+            return (ip, loc.isEmpty ? "海外" : loc, code)
+        case .cloudflare:
+            guard let url = URL(string: "https://1.1.1.1/cdn-cgi/trace") else { return nil }
             var req = URLRequest(url: url, timeoutInterval: 6)
-            req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-            if let (data, _) = try? await session.data(for: req),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let ip = obj["ip"] as? String, !ip.isEmpty {
-                let country = obj["country"] as? String ?? ""
-                let code = obj["country_code"] as? String
-                let city = obj["city"] as? String ?? ""
-                let isp = (obj["connection"] as? [String: Any])?["isp"] as? String ?? ""
-                let loc = [country, city, isp].filter { !$0.isEmpty }.joined(separator: " · ")
-                return (ip, loc.isEmpty ? "海外" : loc, code)
+            applyBrowserHeaders(to: &req)
+            guard let (data, resp) = try? await session.data(for: req),
+                  let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let text = String(data: data, encoding: .utf8) else { return nil }
+            var ip = ""
+            var loc = ""
+            var colo = ""
+            for line in text.split(whereSeparator: \.isNewline) {
+                if line.hasPrefix("ip=") { ip = String(line.dropFirst(3)) }
+                else if line.hasPrefix("loc=") { loc = String(line.dropFirst(4)) }
+                else if line.hasPrefix("colo=") { colo = String(line.dropFirst(5)) }
             }
+            guard !ip.isEmpty else { return nil }
+            let desc = [loc, colo, "Cloudflare"].filter { !$0.isEmpty }.joined(separator: " ")
+            return (ip, desc, loc.isEmpty ? nil : loc)
+        case .ipInfo:
+            guard let url = URL(string: "https://ipinfo.io/json") else { return nil }
+            let req = URLRequest(url: url, timeoutInterval: 6)
+            guard let (data, resp) = try? await session.data(for: req),
+                  let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let ip = obj["ip"] as? String, !ip.isEmpty else { return nil }
+            let country = obj["country"] as? String ?? ""
+            let region = obj["region"] as? String ?? ""
+            let city = obj["city"] as? String ?? ""
+            let org = obj["org"] as? String ?? ""
+            let loc = [country, region, city, org].filter { !$0.isEmpty }.joined(separator: " ")
+            return (ip, loc.isEmpty ? "海外" : loc, country.isEmpty ? nil : country)
+        case .ipWhois:
+            guard let url = URL(string: "https://ipwho.is?t=\(Int(Date().timeIntervalSince1970))") else { return nil }
+            let req = URLRequest(url: url, timeoutInterval: 6)
+            guard let (data, resp) = try? await session.data(for: req),
+                  let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["success"] as? Bool) == true,
+                  let ip = obj["ip"] as? String, !ip.isEmpty else { return nil }
+            let country = obj["country"] as? String ?? ""
+            let region = obj["region"] as? String ?? ""
+            let city = obj["city"] as? String ?? ""
+            let code = obj["country_code"] as? String
+            let conn = obj["connection"] as? [String: Any]
+            let org = (conn?["org"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? (conn?["isp"] as? String ?? "")
+            let loc = cleanedLocation([country, region, city, org].filter { !$0.isEmpty }.joined(separator: " "))
+            return (ip, loc.isEmpty ? "海外" : loc, code)
+        case .ipAPI:
+            guard let url = URL(string: "https://api.ipapi.is?t=\(Int(Date().timeIntervalSince1970))") else { return nil }
+            let req = URLRequest(url: url, timeoutInterval: 6)
+            guard let (data, resp) = try? await session.data(for: req),
+                  let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let ip = obj["ip"] as? String, !ip.isEmpty else { return nil }
+            let locObj = obj["location"] as? [String: Any]
+            let asnObj = obj["asn"] as? [String: Any]
+            let country = locObj?["country"] as? String ?? ""
+            let state = locObj?["state"] as? String ?? ""
+            let city = locObj?["city"] as? String ?? ""
+            let code = locObj?["country_code"] as? String
+            let org = asnObj?["org"] as? String ?? ""
+            let loc = cleanedLocation([country, state, city, org].filter { !$0.isEmpty }.joined(separator: " "))
+            return (ip, loc.isEmpty ? "海外" : loc, code)
         }
-        if let url = URL(string: "https://1.1.1.1/cdn-cgi/trace") {
-            var req = URLRequest(url: url, timeoutInterval: 6)
-            if let (data, _) = try? await session.data(for: req),
-               let text = String(data: data, encoding: .utf8) {
-                var ip = ""
-                var loc = ""
-                for line in text.split(whereSeparator: \.isNewline) {
-                    if line.hasPrefix("ip=") { ip = String(line.dropFirst(3)) }
-                    if line.hasPrefix("loc=") { loc = String(line.dropFirst(4)) }
-                }
-                if !ip.isEmpty { return (ip, loc.isEmpty ? "Cloudflare" : loc, loc.isEmpty ? nil : loc) }
-            }
-        }
-        return nil
     }
 
     func loadCachedProviderTraffics(sources: [(name: String, url: String)]) {
@@ -696,10 +940,13 @@ final class OverviewProbeStore {
         }
     }
 
-    func refreshProviderTraffics(sources: [(name: String, url: String)]) {
-        guard !refreshingProviders else { return }
+    func refreshProviderTraffics(sources: [(name: String, url: String)], force: Bool = false) {
+        if !force, refreshingProviders { return }
+        providerTask?.cancel()
+        providerGeneration &+= 1
+        let gen = providerGeneration
         refreshingProviders = true
-        Task {
+        providerTask = Task {
             let fetched = await withTaskGroup(of: (Int, SubscriptionUserinfo?).self) { group in
                 for (idx, src) in sources.enumerated() {
                     group.addTask {
@@ -712,6 +959,7 @@ final class OverviewProbeStore {
                 }
                 return dict
             }
+            guard self.providerGeneration == gen else { return }
             var next: [ProviderTrafficSummary] = []
             for (idx, src) in sources.enumerated() {
                 if let info = fetched[idx], info.total > 0 {
@@ -727,9 +975,179 @@ final class OverviewProbeStore {
                     ))
                 }
             }
-            self.providerTraffics = next
+            if !next.isEmpty || self.providerTraffics.isEmpty {
+                self.providerTraffics = next
+            }
             self.refreshingProviders = false
         }
+    }
+}
+
+/// 概览页卡片标识与布局配置（显隐 + 排序）。
+enum OverviewCardID: String, CaseIterable, Identifiable, Codable, Sendable {
+    case networkActivity
+    case recentRequests
+    case capabilities
+    case latency
+    case availability
+    case proxyTraffic
+    case networkInfo
+    case routeFlows
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .networkActivity: return "网络活动"
+        case .recentRequests: return "最近请求"
+        case .capabilities: return "能力开关"
+        case .latency: return "延迟"
+        case .availability: return "可用性"
+        case .proxyTraffic: return "代理流量"
+        case .networkInfo: return "网络信息"
+        case .routeFlows: return "连接流向"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .networkActivity: return "waveform.path.ecg"
+        case .recentRequests: return "list.bullet.rectangle"
+        case .capabilities: return "switch.2"
+        case .latency: return "speedometer"
+        case .availability: return "checkmark.seal"
+        case .proxyTraffic: return "paperplane"
+        case .networkInfo: return "network"
+        case .routeFlows: return "water.waves"
+        }
+    }
+}
+
+@Observable @MainActor
+final class OverviewCardLayoutStore {
+    static let shared = OverviewCardLayoutStore()
+
+    struct CardItem: Identifiable, Equatable, Codable {
+        let id: OverviewCardID
+        var isVisible: Bool
+    }
+
+    private static let storageKey = "sdp.overview.cardLayout"
+    var items: [CardItem]
+
+    var visibleCards: [OverviewCardID] {
+        items.filter(\.isVisible).map(\.id)
+    }
+
+    private init() {
+        if let data = UserDefaults.standard.data(forKey: Self.storageKey),
+           let decoded = try? JSONDecoder().decode([CardItem].self, from: data) {
+            var seen = Set<OverviewCardID>()
+            var normalized = decoded.filter { seen.insert($0.id).inserted }
+            for card in OverviewCardID.allCases where seen.insert(card).inserted {
+                normalized.append(CardItem(id: card, isVisible: true))
+            }
+            self.items = normalized
+        } else {
+            self.items = OverviewCardID.allCases.map { CardItem(id: $0, isVisible: true) }
+        }
+    }
+
+    func setVisible(_ id: OverviewCardID, _ visible: Bool) {
+        guard let idx = items.firstIndex(where: { $0.id == id }),
+              items[idx].isVisible != visible else { return }
+        items[idx].isVisible = visible
+        save()
+    }
+
+    func move(fromOffsets source: IndexSet, toOffset destination: Int) {
+        items.move(fromOffsets: source, toOffset: destination)
+        save()
+    }
+
+    func reset() {
+        items = OverviewCardID.allCases.map { CardItem(id: $0, isVisible: true) }
+        save()
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(items) {
+            UserDefaults.standard.set(data, forKey: Self.storageKey)
+        }
+    }
+}
+
+struct OverviewCardLayoutPopover: View {
+    private let store = OverviewCardLayoutStore.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("概览卡片")
+                    .font(.headline)
+                Spacer()
+                Button("恢复默认") {
+                    store.reset()
+                }
+                .font(.caption)
+                .buttonStyle(.borderless)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+
+            Text("拖动调整顺序，开关控制显示")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 12)
+
+            List {
+                ForEach(store.items) { item in
+                    HStack(spacing: 8) {
+                        Image(systemName: "line.3.horizontal")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.tertiary)
+                        Image(systemName: item.id.systemImage)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 16)
+                        Text(item.id.title)
+                            .font(.subheadline)
+                        Spacer(minLength: 8)
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { item.isVisible },
+                                set: { store.setVisible(item.id, $0) }
+                            )
+                        )
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                    }
+                    .padding(.vertical, 2)
+                    .listRowInsets(EdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10))
+                    .listRowBackground(Color.clear)
+                }
+                .onMove { source, destination in
+                    store.move(fromOffsets: source, toOffset: destination)
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .frame(height: CGFloat(store.items.count) * 34 + 8)
+            .background(
+                Color.primary.opacity(0.045),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.75)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal, 12)
+            .padding(.bottom, 12)
+        }
+        .frame(width: 260)
     }
 }
 
@@ -739,20 +1157,18 @@ struct OverviewPane: View {
     let model: AppModel
     var onNavigate: ((MainSection) -> Void)? = nil
     var onOpenRoute: ((ProfileRoute) -> Void)? = nil
+    private let cardLayout = OverviewCardLayoutStore.shared
 
     var body: some View {
+        let visible = cardLayout.visibleCards
         GeometryReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     OverviewMasonryLayout(columnCount: columnCount(for: proxy.size.width), spacing: 16) {
-                        OverviewNetworkActivityCard(onNavigate: onNavigate)
-                        OverviewRecentRequestsCard(onNavigate: onNavigate)
-                        OverviewCapabilitiesCard(onNavigate: onNavigate, onOpenRoute: onOpenRoute)
-                        OverviewLatencyCard()
-                        OverviewAvailabilityCard()
-                        OverviewProxyTrafficCard(onNavigate: onNavigate)
-                        OverviewNetworkInfoCard()
-                        OverviewRouteFlowsCard()
+                        OverviewConnectionCard(model: model)
+                        ForEach(visible) { id in
+                            cardView(for: id)
+                        }
                     }
                 }
                 .padding(.horizontal, AppPageLayout.horizontalPadding)
@@ -762,6 +1178,28 @@ struct OverviewPane: View {
         .onAppear {
             let sources = OverviewSubscriptionHelper.sources(from: ProfileStore.shared)
             OverviewProbeStore.shared.refreshInitialIfNeeded(subscriptionSources: sources)
+        }
+    }
+
+    @ViewBuilder
+    private func cardView(for id: OverviewCardID) -> some View {
+        switch id {
+        case .networkActivity:
+            OverviewNetworkActivityCard(onNavigate: onNavigate)
+        case .recentRequests:
+            OverviewRecentRequestsCard(onNavigate: onNavigate)
+        case .capabilities:
+            OverviewCapabilitiesCard(onNavigate: onNavigate, onOpenRoute: onOpenRoute)
+        case .latency:
+            OverviewLatencyCard()
+        case .availability:
+            OverviewAvailabilityCard()
+        case .proxyTraffic:
+            OverviewProxyTrafficCard(onNavigate: onNavigate)
+        case .networkInfo:
+            OverviewNetworkInfoCard()
+        case .routeFlows:
+            OverviewRouteFlowsCard()
         }
     }
 
@@ -856,7 +1294,21 @@ private enum OverviewCardHelpers {
             let source = localRaw.split(separator: ":").first.map(String.init) ?? localRaw
             let ruleRaw = r.rule ?? "MATCH"
             let ruleParts = ruleRaw.split(separator: ",", maxSplits: 2)
-            let ruleLabel = ruleParts.count >= 2 ? "\(ruleParts[0]): \(ruleParts[1])" : ruleRaw
+            let ruleLabel: String
+            if ruleParts.count >= 2 {
+                let kind = ruleParts[0].trimmingCharacters(in: .whitespaces)
+                var val = ruleParts[1].trimmingCharacters(in: .whitespaces)
+                if val.hasPrefix("http://") || val.hasPrefix("https://") {
+                    if let url = URL(string: val), !url.lastPathComponent.isEmpty, url.lastPathComponent != "/" {
+                        val = url.lastPathComponent
+                    } else if let last = val.split(separator: "/").last, !last.isEmpty {
+                        val = String(last)
+                    }
+                }
+                ruleLabel = "\(kind): \(val)"
+            } else {
+                ruleLabel = ruleRaw
+            }
             let chain = r.group ?? ""
             let exit = r.exit
             let key = "\(source)|\(ruleLabel)|\(chain)|\(exit)"
@@ -870,6 +1322,491 @@ private enum OverviewCardHelpers {
             .sorted { $0.count > $1.count }
             .prefix(24)
             .map { $0 }
+    }
+}
+
+// MARK: - 0. 连接控制（固定首卡，不参与排序与显隐）
+
+private struct OverviewConnectionCard: View {
+    @ObservedObject var model: AppModel
+    @State private var showingProfileEditor = false
+
+    private static let activeTimerCyan = Color(red: 0.35, green: 0.94, blue: 1.0)
+    private static let cardGradient = LinearGradient(
+        colors: [
+            Color(red: 0.11, green: 0.13, blue: 0.17).opacity(0.90),
+            Color(red: 0.02, green: 0.02, blue: 0.03).opacity(0.95),
+        ],
+        startPoint: .top,
+        endPoint: .bottom
+    )
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .center, spacing: 8) {
+                Button {
+                    model.setVPNWanted(!model.vpnOn)
+                } label: {
+                    HStack(alignment: .center, spacing: 8) {
+                        OverviewFlamePulseIcon(isActive: model.vpnOn)
+                            .equatable()
+                            .background(
+                                Circle()
+                                    .fill(Color.white.opacity(0.14))
+                            )
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+                            )
+
+                        Text(model.vpnOn ? "已启动" : "点击启动")
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 4)
+
+                if model.vpnOn, let connectedDate = model.vpnConnectedDate {
+                    OverviewDurationText(
+                        connectedDate: connectedDate,
+                        color: Self.activeTimerCyan
+                    )
+                    .shadow(color: Self.activeTimerCyan.opacity(0.45), radius: 5, x: 0, y: 0)
+                } else {
+                    Text("00:00:00")
+                        .font(.system(size: 16, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.white.opacity(0.42))
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: OverviewCardStyle.headerMinHeight, alignment: .leading)
+            .padding(.leading, OverviewCardStyle.headerLeadingPadding)
+            .padding(.trailing, OverviewCardStyle.headerTrailingPadding)
+            .padding(.top, OverviewCardStyle.headerTopPadding)
+            .padding(.bottom, OverviewCardStyle.headerBottomPadding)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.20))
+                .frame(height: 0.5)
+
+            OverviewRoutingArcSwitcher(
+                mode: model.routingMode,
+                onSelect: { newMode in
+                    withAnimation(.spring(response: 0.38, dampingFraction: 0.78)) {
+                        model.setRoutingMode(newMode)
+                    }
+                }
+            )
+            .padding(.horizontal, OverviewCardStyle.contentHorizontalPadding)
+            .padding(.vertical, 10)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.20))
+                .frame(height: 0.5)
+
+            HStack(alignment: .center, spacing: 8) {
+                OverviewConnectionProfileMenuLeaf(
+                    model: model,
+                    onEditProfile: { showingProfileEditor = true }
+                )
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    Text("按需连接")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.82))
+                        .lineLimit(1)
+                    Toggle("", isOn: Binding(
+                        get: { model.vpnOnDemand },
+                        set: { model.setVPNonDemand($0) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+            }
+            .frame(minHeight: 20)
+            .padding(.horizontal, OverviewCardStyle.contentHorizontalPadding)
+            .padding(.top, 12)
+            .padding(.bottom, OverviewCardStyle.contentBottomPadding)
+        }
+        .foregroundStyle(.white)
+        .environment(\.colorScheme, .dark)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .clipShape(RoundedRectangle(cornerRadius: OverviewCardStyle.cornerRadius, style: .continuous))
+        .background {
+            let shape = RoundedRectangle(cornerRadius: OverviewCardStyle.cornerRadius, style: .continuous)
+            shape
+                .fill(Self.cardGradient)
+                .glassEffect(.clear, in: shape)
+                .allowsHitTesting(false)
+        }
+        .sheet(isPresented: $showingProfileEditor) {
+            ProfileEditorSheet(entryID: ProfileStore.shared.activeID, model: model)
+        }
+    }
+}
+
+/// 独立的配置菜单叶：单独观察 ProfileStore，避免配置列表变动牵连顶栏与圆弧重算。
+private struct OverviewConnectionProfileMenuLeaf: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject private var profileStore = ProfileStore.shared
+    var onEditProfile: () -> Void
+
+    var body: some View {
+        Menu {
+            ForEach(profileStore.entries) { entry in
+                Button {
+                    if ProfileStore.shared.switchTo(entry.id) {
+                        model.applyProfileChange()
+                    }
+                } label: {
+                    if entry.id == profileStore.activeID {
+                        Label(entry.name, systemImage: "checkmark")
+                            .labelStyle(.titleAndIcon)
+                    } else {
+                        Label {
+                            Text(entry.name)
+                        } icon: {
+                            MenuBlankIcon.image
+                        }
+                        .labelStyle(.titleAndIcon)
+                    }
+                }
+                .labelStyle(.titleAndIcon)
+            }
+
+            if model.routingMode == .global && !model.globalProxyChoices.isEmpty {
+                Divider()
+                Menu {
+                    Picker("全局出口", selection: globalProxyBinding) {
+                        Text("自动（\(model.defaultGlobalProxyTarget ?? "无")）")
+                            .tag("")
+                        ForEach(model.globalProxyChoices, id: \.self) { name in
+                            Text(name).tag(name)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                } label: {
+                    Label("全局出口：\(currentGlobalProxyLabel)", systemImage: "point.3.connected.trianglepath.dotted")
+                        .labelStyle(.titleAndIcon)
+                }
+                .labelStyle(.titleAndIcon)
+            }
+
+            Divider()
+            Button {
+                onEditProfile()
+            } label: {
+                Label("编辑配置", systemImage: "square.and.pencil")
+                    .labelStyle(.titleAndIcon)
+            }
+            .labelStyle(.titleAndIcon)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "doc.text")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(.white)
+                HStack(spacing: 4) {
+                    Text(activeProfileName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.72))
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+    }
+
+    private var activeProfileName: String {
+        profileStore.entries.first { $0.id == profileStore.activeID }?.name ?? "默认配置"
+    }
+
+    private var currentGlobalProxyLabel: String {
+        let current = globalProxyBinding.wrappedValue
+        if current.isEmpty {
+            return "自动（\(model.defaultGlobalProxyTarget ?? "无")）"
+        }
+        return current
+    }
+
+    private var globalProxyBinding: Binding<String> {
+        let choices = model.globalProxyChoices
+        return Binding(
+            get: {
+                let current = model.globalProxy
+                if current.isEmpty { return "" }
+                return choices.first { $0.caseInsensitiveCompare(current) == .orderedSame } ?? ""
+            },
+            set: { model.setGlobalProxy($0) }
+        )
+    }
+}
+
+private struct OverviewRoutingArcSwitcher: View {
+    let mode: RoutingMode
+    var onSelect: (RoutingMode) -> Void
+
+    private static let modes: [RoutingMode] = [.direct, .rule, .global]
+
+    private var selectedIndex: Int {
+        Self.modes.firstIndex(of: mode) ?? 1
+    }
+
+    private func color(for mode: RoutingMode) -> Color {
+        switch mode {
+        case .direct: return .green
+        case .rule: return Color(red: 0.32, green: 0.88, blue: 1.0)
+        case .global: return .orange
+        }
+    }
+
+    var body: some View {
+        let activeColor = color(for: mode)
+
+        GeometryReader { geo in
+            let width = geo.size.width
+            let height = max(geo.size.height, 1)
+            let trackLineWidth: CGFloat = 12
+            let activeLineWidth: CGFloat = 12.5
+            let horizontalInset: CGFloat = 14
+            let halfChord = max(width / 2 - horizontalInset, 24)
+            let arcTopY: CGFloat = 26
+            let maxSagitta = max(height - arcTopY - 10, 26)
+            let sagitta = min(max(halfChord * 0.36, 30), maxSagitta)
+            let radius = (halfChord * halfChord + sagitta * sagitta) / (2 * sagitta)
+            let halfAngleDeg = asin(min(max(Double(halfChord / radius), 0), 1)) * 180.0 / .pi
+            let trackStartDeg = -90.0 - halfAngleDeg
+            let trackEndDeg = -90.0 + halfAngleDeg
+            let segmentSpanDeg = (trackEndDeg - trackStartDeg) / 3.0
+            let activeStartDeg = trackStartDeg + Double(selectedIndex) * segmentSpanDeg
+            let activeEndDeg = activeStartDeg + segmentSpanDeg
+            let center = CGPoint(x: width / 2, y: arcTopY + radius)
+            let arcBottomY = arcTopY + sagitta
+
+            ZStack {
+                OverviewRoutingArcSectorShape(
+                    center: center,
+                    radius: radius,
+                    capRadius: activeLineWidth / 2,
+                    apexY: arcBottomY,
+                    startDeg: activeStartDeg,
+                    endDeg: activeEndDeg
+                )
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            activeColor.opacity(0.42),
+                            activeColor.opacity(0.18),
+                            activeColor.opacity(0.04),
+                        ],
+                        startPoint: UnitPoint(x: 0.5, y: arcTopY / height),
+                        endPoint: UnitPoint(x: 0.5, y: arcBottomY / height)
+                    )
+                )
+
+                OverviewRoutingArcStrokeShape(
+                    center: center,
+                    radius: radius,
+                    startDeg: trackStartDeg,
+                    endDeg: trackEndDeg
+                )
+                .stroke(
+                    Color(red: 0.24, green: 0.31, blue: 0.43).opacity(0.85),
+                    style: StrokeStyle(lineWidth: trackLineWidth, lineCap: .round)
+                )
+
+                OverviewRoutingArcStrokeShape(
+                    center: center,
+                    radius: radius,
+                    startDeg: activeStartDeg,
+                    endDeg: activeEndDeg
+                )
+                .stroke(
+                    activeColor,
+                    style: StrokeStyle(lineWidth: activeLineWidth, lineCap: .round)
+                )
+                .shadow(color: activeColor.opacity(0.55), radius: 6, x: 0, y: 0)
+
+                ForEach(Array(Self.modes.enumerated()), id: \.element.id) { index, item in
+                    let midDeg = trackStartDeg + (Double(index) + 0.5) * segmentSpanDeg
+                    let rad = midDeg * .pi / 180.0
+                    let labelRadius = radius + 18
+                    let ix = center.x + CGFloat(cos(rad)) * labelRadius
+                    let iy = center.y + CGFloat(sin(rad)) * labelRadius
+                    let isSelected = item == mode
+
+                    HStack(spacing: 3) {
+                        Image(systemName: item.symbol)
+                            .font(.system(size: 13.5, weight: .bold))
+                        Text(item.title)
+                            .font(.system(size: 11.5, weight: isSelected ? .bold : .semibold))
+                    }
+                    .foregroundStyle(isSelected ? color(for: item) : Color.white.opacity(0.62))
+                    .rotationEffect(.degrees(midDeg + 90))
+                    .position(x: ix, y: iy)
+                    .allowsHitTesting(false)
+                }
+
+                HStack(spacing: 0) {
+                    ForEach(Self.modes) { item in
+                        Button {
+                            onSelect(item)
+                        } label: {
+                            Color.clear
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .animation(.spring(response: 0.38, dampingFraction: 0.78), value: mode)
+        }
+        .frame(height: 90)
+    }
+}
+
+private struct OverviewRoutingArcSectorShape: Shape {
+    let center: CGPoint
+    let radius: CGFloat
+    let capRadius: CGFloat
+    let apexY: CGFloat
+    var startDeg: Double
+    var endDeg: Double
+
+    var animatableData: AnimatablePair<Double, Double> {
+        get { AnimatablePair(startDeg, endDeg) }
+        set {
+            startDeg = newValue.first
+            endDeg = newValue.second
+        }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let apex = CGPoint(x: center.x, y: apexY)
+        let startRad = startDeg * .pi / 180.0
+        let endRad = endDeg * .pi / 180.0
+        let leftCapCenter = CGPoint(
+            x: center.x + CGFloat(cos(startRad)) * radius,
+            y: center.y + CGFloat(sin(startRad)) * radius
+        )
+        let rightCapCenter = CGPoint(
+            x: center.x + CGFloat(cos(endRad)) * radius,
+            y: center.y + CGFloat(sin(endRad)) * radius
+        )
+
+        // 从底部顶点 apex 分别求到左右两个圆头圆的外切点（屏幕坐标 +y 向下：左切点逆时针偏移 -α，右切点顺时针偏移 +α）
+        let leftTangent = outerTangentPoint(from: apex, toCircleAt: leftCapCenter, radius: capRadius, sign: -1)
+        let rightTangent = outerTangentPoint(from: apex, toCircleAt: rightCapCenter, radius: capRadius, sign: 1)
+
+        path.move(to: apex)
+        path.addLine(to: leftTangent)
+        path.addLine(to: leftCapCenter)
+        path.addArc(
+            center: center,
+            radius: radius,
+            startAngle: .degrees(startDeg),
+            endAngle: .degrees(endDeg),
+            clockwise: false
+        )
+        path.addLine(to: rightTangent)
+        path.closeSubpath()
+        return path
+    }
+
+    private func outerTangentPoint(
+        from apex: CGPoint,
+        toCircleAt capCenter: CGPoint,
+        radius r: CGFloat,
+        sign: Double
+    ) -> CGPoint {
+        let dx = Double(capCenter.x - apex.x)
+        let dy = Double(capCenter.y - apex.y)
+        let dist = hypot(dx, dy)
+        guard dist > Double(r) + 1e-4, r > 0 else { return capCenter }
+        let baseAngle = atan2(dy, dx)
+        let offset = asin(min(max(Double(r) / dist, 0), 1))
+        let tangentAngle = baseAngle + sign * offset
+        let tangentLen = sqrt(max(0, dist * dist - Double(r * r)))
+        return CGPoint(
+            x: apex.x + CGFloat(cos(tangentAngle) * tangentLen),
+            y: apex.y + CGFloat(sin(tangentAngle) * tangentLen)
+        )
+    }
+}
+
+private struct OverviewRoutingArcStrokeShape: Shape {
+    let center: CGPoint
+    let radius: CGFloat
+    var startDeg: Double
+    var endDeg: Double
+
+    var animatableData: AnimatablePair<Double, Double> {
+        get { AnimatablePair(startDeg, endDeg) }
+        set {
+            startDeg = newValue.first
+            endDeg = newValue.second
+        }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.addArc(
+            center: center,
+            radius: radius,
+            startAngle: .degrees(startDeg),
+            endAngle: .degrees(endDeg),
+            clockwise: false
+        )
+        return path
+    }
+}
+
+/// 独立的连接时长叶：用 OverviewNumericText + 1s 定时器，不牵连卡片其他区域重算。
+private struct OverviewDurationText: View {
+    let connectedDate: Date
+    let color: Color
+    @State private var durationText: String = "00:00:00"
+
+    var body: some View {
+        OverviewNumericText(
+            text: durationText,
+            font: .system(size: 16, weight: .bold),
+            color: color
+        )
+        .equatable()
+        .onAppear {
+            durationText = Self.formattedDuration(from: connectedDate, to: Date())
+        }
+        .task(id: connectedDate) {
+            while !Task.isCancelled {
+                let next = Self.formattedDuration(from: connectedDate, to: Date())
+                if next != durationText { durationText = next }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    private static func formattedDuration(from start: Date, to now: Date) -> String {
+        let total = max(0, Int(now.timeIntervalSince(start)))
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let seconds = total % 60
+        return String(format: "%02d:%02d:%02d", hours, minutes, seconds)
     }
 }
 
@@ -1010,8 +1947,8 @@ private struct OverviewRecentRequestsCard: View {
     }
 }
 
-/// 卡片内容壳：折线图、活跃连接数与内存文案拆为独立叶视图，
-/// sparklineFrameID 每秒推进时不会牵连未变化的连接数与底部文本重算。
+/// 卡片内容壳：折线图、连接/内存双行指标与请求状态环形图拆为独立叶视图，
+/// sparklineFrameID 每秒推进时不会牵连未变化的连接数、内存与环形图重算。
 private struct RecentRequestsContent: View {
     var body: some View {
         VStack(spacing: 12) {
@@ -1024,13 +1961,12 @@ private struct RecentRequestsContent: View {
                     .zIndex(0)
             }
 
-            HStack(spacing: 8) {
-                Image(systemName: "arrow.left.arrow.right.circle")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(.white)
-                RecentRequestsActiveCountLeaf()
+            HStack(alignment: .center, spacing: 12) {
+                RecentRequestsLeftMetricsLeaf()
+
                 Spacer(minLength: 8)
-                RecentRequestsMetaLeaf()
+
+                RecentRequestsStatusLeaf()
             }
             .padding(.horizontal, 14)
         }
@@ -1047,7 +1983,7 @@ private struct RecentRequestsSparklineLeaf: View {
             pulseTint: Color(red: 1.0, green: 0.88, blue: 0.45),
             scaleStyle: .count,
             minimumScale: 10,
-            height: 76,
+            height: 84,
             frameID: traffic.sparklineFrameID,
             sampleInterval: traffic.sparklineSampleInterval,
             isPaused: !traffic.isVPNActive
@@ -1056,27 +1992,117 @@ private struct RecentRequestsSparklineLeaf: View {
     }
 }
 
-private struct RecentRequestsActiveCountLeaf: View {
+private struct RecentRequestsLeftMetricsLeaf: View {
     private let traffic = OverviewTrafficStore.shared
 
     var body: some View {
-        OverviewNumericText(
-            text: "\(traffic.activeConnectionCount)",
-            font: .title3.weight(.semibold),
-            color: .white
-        )
-        .equatable()
+        VStack(alignment: .leading, spacing: 8) {
+            OverviewCardHelpers.metricPair(
+                systemImage: "arrow.left.arrow.right.circle",
+                tint: .white,
+                value: "\(traffic.activeConnectionCount)",
+                unit: "连接"
+            )
+            OverviewCardHelpers.metricPair(
+                systemImage: "memorychip",
+                tint: Color(red: 1.0, green: 0.88, blue: 0.45),
+                value: traffic.memoryValue,
+                unit: traffic.memoryUnit
+            )
+        }
     }
 }
 
-private struct RecentRequestsMetaLeaf: View {
-    private let traffic = OverviewTrafficStore.shared
+private struct RecentRequestsStatusLeaf: View {
+    private struct StatusCounts: Equatable {
+        var active: Int = 0
+        var completed: Int = 0
+        var blocked: Int = 0
+        var failed: Int = 0
+
+        var total: Int { active + completed + blocked + failed }
+
+        static func compute(from rows: [RequestRow]) -> StatusCounts {
+            var c = StatusCounts()
+            for row in rows {
+                switch row.state {
+                case .active: c.active += 1
+                case .completed: c.completed += 1
+                case .rejected, .blocked: c.blocked += 1
+                case .failed: c.failed += 1
+                }
+            }
+            return c
+        }
+    }
+
+    private static let activeColor = Color(red: 0.45, green: 0.94, blue: 1.0)
+    private static let completedColor = Color.white
+    private static let blockedColor = Color(red: 1.0, green: 0.86, blue: 0.40)
+    private static let failedColor = Color(red: 1.0, green: 0.50, blue: 0.50)
+
+    @State private var counts = StatusCounts()
 
     var body: some View {
-        Text("最近 \(traffic.recentRequestCount) 条 · 内存 \(traffic.memorySummaryText)")
-            .font(.caption)
-            .foregroundStyle(.white.opacity(0.78))
-            .monospacedDigit()
+        let segments: [(value: Double, color: Color)] = counts.total > 0
+            ? [
+                (Double(counts.active), Self.activeColor),
+                (Double(counts.completed), Self.completedColor),
+                (Double(counts.blocked), Self.blockedColor),
+                (Double(counts.failed), Self.failedColor),
+            ]
+            : [(1, Color.white.opacity(0.28))]
+
+        HStack(alignment: .center, spacing: 10) {
+            OverviewRatioRing(segments: segments)
+                .equatable()
+
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+                GridRow {
+                    statusItem(label: "进行中", count: counts.active, tint: Self.activeColor)
+                    statusItem(label: "已完成", count: counts.completed, tint: Self.completedColor)
+                }
+                GridRow {
+                    statusItem(label: "拦截", count: counts.blocked, tint: Self.blockedColor)
+                    statusItem(label: "失败", count: counts.failed, tint: Self.failedColor)
+                }
+            }
+        }
+        .onAppear {
+            RequestsStore.shared.addObserver()
+            refreshCounts()
+        }
+        .onDisappear {
+            RequestsStore.shared.removeObserver()
+        }
+        .onReceive(RequestsStore.shared.$revision) { _ in
+            refreshCounts()
+        }
+    }
+
+    private func refreshCounts() {
+        let next = StatusCounts.compute(from: RequestsStore.shared.rows)
+        if next != counts { counts = next }
+    }
+
+    private func statusItem(label: String, count: Int, tint: Color) -> some View {
+        HStack(alignment: .center, spacing: 4) {
+            Circle()
+                .fill(tint)
+                .frame(width: 6, height: 6)
+            Text(label)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.80))
+                .lineLimit(1)
+            OverviewNumericText(
+                text: "\(count)",
+                font: .system(size: 11.5, weight: .semibold),
+                color: .white
+            )
+            .equatable()
+            .lineLimit(1)
+        }
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -1321,12 +2347,12 @@ private struct LatencyCardContent: View {
                             statistics: item.statistics,
                             itemID: item.id,
                             coordinateSpaceName: "overviewLatencyCard",
-                            onTapAverage: { next in
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    if latencyTooltip?.id == next.id {
-                                        latencyTooltip = nil
-                                    } else {
+                            onHoverAverage: { id, next in
+                                withAnimation(.easeInOut(duration: 0.15)) {
+                                    if let next {
                                         latencyTooltip = next
+                                    } else if latencyTooltip?.id == id {
+                                        latencyTooltip = nil
                                     }
                                 }
                             }
@@ -1335,19 +2361,12 @@ private struct LatencyCardContent: View {
 
                         OverviewCardHelpers.latencyBoundText(item.statistics?.max)
                     }
+                    .frame(height: 22)
                     if index < items.count - 1 {
                         Rectangle()
                             .fill(Color.white.opacity(0.18))
                             .frame(height: 0.5)
                             .padding(.vertical, 8)
-                    }
-                }
-            }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if latencyTooltip != nil {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        latencyTooltip = nil
                     }
                 }
             }
@@ -1408,7 +2427,7 @@ private struct AvailabilityContent: View {
             }
             VStack(spacing: 0) {
                 ForEach(Array(probes.selectedAvailabilityItems.enumerated()), id: \.element.id) { index, item in
-                    HStack(alignment: .center, spacing: 12) {
+                    HStack(alignment: .center, spacing: 8) {
                         HStack(spacing: 6) {
                             OverviewServiceAssetIcon(assetName: item.assetName)
                             Text(item.name)
@@ -1416,12 +2435,15 @@ private struct AvailabilityContent: View {
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
                         }
-                        .frame(width: 84, alignment: .leading)
+                        .frame(width: 96, alignment: .leading)
+
+                        Spacer(minLength: 8)
 
                         HStack(spacing: 6) {
                             Image(systemName: overviewAvailabilitySymbol(item.status))
-                                .font(.system(size: 13, weight: .bold))
+                                .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(overviewAvailabilityCardTint(item.status))
+                                .frame(width: 14, height: 14)
                             if item.testing {
                                 OverviewAvailabilityTestingText(
                                     font: .subheadline.weight(.semibold),
@@ -1434,7 +2456,9 @@ private struct AvailabilityContent: View {
                                     .lineLimit(1)
                             }
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(width: 78, alignment: .leading)
+
+                        Spacer(minLength: 8)
 
                         Text(overviewRegionFlag(item.regionCode))
                             .font(.callout)
@@ -1442,6 +2466,7 @@ private struct AvailabilityContent: View {
 
                         OverviewCardHelpers.latencyBoundText(item.ms)
                     }
+                    .frame(height: 22)
                     if index < probes.selectedAvailabilityItems.count - 1 {
                         Rectangle()
                             .fill(Color.white.opacity(0.18))
@@ -1469,7 +2494,7 @@ private struct OverviewProxyTrafficCard: View {
             HStack(spacing: 4) {
                 OverviewGlassCapsuleButton(title: "刷新", systemImage: "tachometer") {
                     let sources = OverviewSubscriptionHelper.sources(from: ProfileStore.shared)
-                    OverviewProbeStore.shared.refreshProviderTraffics(sources: sources)
+                    OverviewProbeStore.shared.refreshProviderTraffics(sources: sources, force: true)
                 }
                 OverviewGlassCapsuleButton(title: "代理") {
                     onNavigate?(.proxies)
@@ -1712,9 +2737,48 @@ private struct NetworkInfoContent: View {
                             Image(systemName: info.symbolName)
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(.white)
-                            Text(info.source)
-                                .font(.subheadline.weight(.semibold))
+                            Menu {
+                                if info.id == "domestic" {
+                                    ForEach(OverviewProbeStore.DomesticIPSource.allCases) { src in
+                                        Button {
+                                            probes.selectDomesticIPSource(src)
+                                        } label: {
+                                            if probes.domesticIPSource == src {
+                                                Label(src.displayName, systemImage: "checkmark")
+                                            } else {
+                                                Text(src.displayName)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    ForEach(OverviewProbeStore.GlobalIPSource.allCases) { src in
+                                        Button {
+                                            probes.selectGlobalIPSource(src)
+                                        } label: {
+                                            if probes.globalIPSource == src {
+                                                Label(src.displayName, systemImage: "checkmark")
+                                            } else {
+                                                Text(src.displayName)
+                                            }
+                                        }
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(info.source)
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.75))
+                                }
                                 .foregroundStyle(.white)
+                                .contentShape(Rectangle())
+                            }
+                            .menuStyle(.button)
+                            .buttonStyle(.plain)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
                             Spacer(minLength: 8)
                             Text(info.title)
                                 .font(.caption.weight(.semibold))
@@ -1736,6 +2800,8 @@ private struct NetworkInfoContent: View {
                                 .font(.title3.weight(.bold))
                                 .foregroundStyle(.white)
                                 .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                                 .textSelection(.enabled)
                         }
 
@@ -1765,7 +2831,11 @@ private struct OverviewRouteFlowsCard: View {
         OverviewGlassCard(
             title: "连接流向",
             systemImage: "water.waves",
-            gradient: .sand
+            gradient: .slate,
+            contentHorizontalPadding: 1,
+            contentTopPadding: 0,
+            contentBottomPadding: 1,
+            clipsContent: true
         ) {
             HStack(spacing: 4) {
                 OverviewGlassCapsuleButton(
@@ -1811,6 +2881,15 @@ private struct OverviewRouteFlowsCard: View {
                     OverviewTopologyChart(flows: cachedTopologyFlows)
                         .equatable()
                         .frame(maxWidth: .infinity, minHeight: 220, maxHeight: 260)
+                        .clipShape(
+                            UnevenRoundedRectangle(
+                                topLeadingRadius: 0,
+                                bottomLeadingRadius: OverviewCardStyle.cornerRadius - 1,
+                                bottomTrailingRadius: OverviewCardStyle.cornerRadius - 1,
+                                topTrailingRadius: 0,
+                                style: .continuous
+                            )
+                        )
                 }
             }
             .onAppear {
@@ -1856,15 +2935,19 @@ private struct OverviewRouteFlowsCard: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    OverviewTopologyChart(flows: flows, exitLabelWidthRatio: 0.12)
-                        .equatable()
-                        .padding(12)
-                        .background(OverviewCardGradient.sand.linearGradient,
-                                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    OverviewTopologyChart(
+                        flows: flows,
+                        exitLabelWidthRatio: 0.16,
+                        labelFontSize: 8.5,
+                        labelFontWeight: .regular,
+                        usePrimaryLabelColor: true
+                    )
+                    .equatable()
+                    .padding(4)
                 }
             }
             .padding(18)
-            .frame(minWidth: 720, minHeight: 480)
+            .frame(minWidth: 1020, idealWidth: 1120, minHeight: 680, idealHeight: 740)
             .onAppear {
                 flows = OverviewCardHelpers.buildTopologyFlows(from: RequestsStore.shared.rows)
             }

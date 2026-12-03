@@ -100,6 +100,9 @@ struct NativeWGSelfTest {
         awg.headerProtectionKey = WGCrypto.randomBytes(32)
         try testLoopbackEndToEnd(name: "AmneziaWG v3 + HeaderProtection", reserved: nil, amnezia: awg)
 
+        print("=== 8. 边界安全、15s 重握手与禁用 Roaming 测试 ===")
+        try testEdgeCasesAndTimers()
+
         print("\n总计: \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }
@@ -304,5 +307,88 @@ struct NativeWGSelfTest {
         let uapi = devA.statusUAPI()
         check(uapi.contains("last_handshake_time_sec=") && !uapi.contains("last_handshake_time_sec=0\n"),
               "[\(name)] UAPI 状态正确记录握手时间戳与收发字节")
+    }
+
+    static func testEdgeCasesAndTimers() throws {
+        // 1. 空字符串边界不再越界崩溃
+        check(WGRoutingTable<AnyObject>.Prefix(cidr: "") == nil, "Prefix(cidr: \"\") 安全返回 nil")
+        check(WGRoutingTable<AnyObject>.Prefix(cidr: "/") == nil, "Prefix(cidr: \"/\") 安全返回 nil")
+        check(WGAmneziaConfig.UInt32Range(string: "") == nil, "UInt32Range(string: \"\") 安全返回 nil")
+        check(WGAmneziaConfig.UInt32Range(string: "-") == nil, "UInt32Range(string: \"-\") 安全返回 nil")
+
+        // 2. allowEndpointRoaming=false 保护 .virtual 端点不被覆写
+        let aKey = WGCrypto.KeyPair.generate()
+        let bKey = WGCrypto.KeyPair.generate()
+        let peer = WGPeer(
+            publicKey: bKey.publicKey,
+            endpoint: .virtual(id: "peer-b"),
+            allowEndpointRoaming: false
+        )
+        let (initMsg, _) = try WGNoiseHandshake.createInitiation(
+            localKey: bKey,
+            peerPublicKey: aKey.publicKey,
+            localIndex: 77,
+            cookieGen: WGCookieGenerator(peerPublicKey: aKey.publicKey)
+        )
+        let parsed = try WGNoiseHandshake.consumeInitiation(
+            initMsg,
+            localKey: aKey,
+            cookieChecker: WGCookieChecker(localPublicKey: aKey.publicKey)
+        )
+        let res = peer.handleInitiation(parsed, from: .udp(host: "1.2.3.4", port: 9999), localIndex: 88)
+        check(res != nil && peer.endpoint == .virtual(id: "peer-b"),
+              "allowEndpointRoaming=false 保持 .virtual 端点不被覆写")
+
+        // 3. 15s 无回包重握手计时器：空闲 20s 后刚发首包不应立刻重握手
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        let peer2 = WGPeer(publicKey: bKey.publicKey, endpoint: .udp(host: "127.0.0.1", port: 51820))
+        let (init2, st2) = try WGNoiseHandshake.createInitiation(
+            localKey: aKey,
+            peerPublicKey: bKey.publicKey,
+            localIndex: 101,
+            cookieGen: WGCookieGenerator(peerPublicKey: bKey.publicKey)
+        )
+        _ = init2
+        let p2Parsed = try WGNoiseHandshake.consumeInitiation(
+            try WGNoiseHandshake.createInitiation(
+                localKey: aKey,
+                peerPublicKey: bKey.publicKey,
+                localIndex: 101,
+                cookieGen: WGCookieGenerator(peerPublicKey: bKey.publicKey)
+            ).0,
+            localKey: bKey,
+            cookieChecker: WGCookieChecker(localPublicKey: bKey.publicKey)
+        )
+        _ = st2
+        let (resp2, _) = try WGNoiseHandshake.createResponse(
+            from: p2Parsed,
+            localIndex: 202,
+            presharedKey: WGCrypto.zeroKey,
+            cookieGen: WGCookieGenerator(peerPublicKey: aKey.publicKey)
+        )
+        // 用 beginHandshake + handleResponse 建立会话
+        _ = peer2.beginHandshake(localKey: aKey, localIndex: 101, now: t0)
+        // 若直接走完整 loopback 更清晰：用两个 peer 握手后测 tick
+        _ = resp2
+        let tA = LoopbackWGTransport(endpoint: .udp(host: "127.0.0.1", port: 51830))
+        let tB = LoopbackWGTransport(endpoint: .udp(host: "127.0.0.1", port: 51831))
+        tA.peerTransport = tB; tB.peerTransport = tA
+        let devA = try NativeWGDevice(privateKeyBytes: aKey.privateKeyData, transport: tA)
+        let devB = try NativeWGDevice(privateKeyBytes: bKey.privateKeyData, transport: tB)
+        devA.upsertPeer(publicKey: bKey.publicKey, endpoint: tB.localEndpoint, allowedIPs: ["10.89.0.2/32"])
+        devB.upsertPeer(publicKey: aKey.publicKey, endpoint: tA.localEndpoint, allowedIPs: ["10.89.0.1/32"])
+        try devA.start { _ in }
+        try devB.start { _ in }
+        defer { devA.stop(); devB.stop() }
+
+        let pkt = makeIPv4Packet(src: [10, 89, 0, 1], dst: [10, 89, 0, 2], payload: Data("hi".utf8))
+        devA.deliverInboundIPPacket(pkt)
+        let pA = devA.peer(forPublicKey: bKey.publicKey)!
+        let afterIdle = Date().addingTimeInterval(20)
+        _ = pA.encapsulate(pkt, now: afterIdle)
+        let tickSoon = pA.tick(now: afterIdle.addingTimeInterval(0.25))
+        check(!tickSoon.needsNewHandshake, "空闲 20s 后刚发包，0.25s 后不误触发重握手")
+        let tickTimeout = pA.tick(now: afterIdle.addingTimeInterval(16.0))
+        check(tickTimeout.needsNewHandshake, "发包后持续 16s 无任何回包，正确触发重握手")
     }
 }
