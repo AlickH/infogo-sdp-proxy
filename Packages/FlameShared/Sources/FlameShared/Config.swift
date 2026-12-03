@@ -1,12 +1,18 @@
 import Foundation
 
-public struct ResourceEntry: Codable {
+public struct ResourceEntry: Codable, Sendable {
     public var domain: String
     public var resid: String
     public var ports: String?
+
+    public init(domain: String, resid: String, ports: String? = nil) {
+        self.domain = domain
+        self.resid = resid
+        self.ports = ports
+    }
 }
 
-public struct SDPConfig: Codable {
+public struct SDPConfig: Codable, Sendable {
     public var gateway: String
     public var serverName: String
     public var serverBase: String
@@ -19,6 +25,34 @@ public struct SDPConfig: Codable {
     public var resources: [ResourceEntry]?
     public var learnedResources: [String: String]?
     public var directDomains: [String]?
+
+    public init(
+        gateway: String,
+        serverName: String,
+        serverBase: String,
+        deviceID: String,
+        token: String? = nil,
+        tokenTimestamp: Int64? = nil,
+        listen: String,
+        httpListen: String,
+        uiListen: String,
+        resources: [ResourceEntry]? = nil,
+        learnedResources: [String: String]? = nil,
+        directDomains: [String]? = nil
+    ) {
+        self.gateway = gateway
+        self.serverName = serverName
+        self.serverBase = serverBase
+        self.deviceID = deviceID
+        self.token = token
+        self.tokenTimestamp = tokenTimestamp
+        self.listen = listen
+        self.httpListen = httpListen
+        self.uiListen = uiListen
+        self.resources = resources
+        self.learnedResources = learnedResources
+        self.directDomains = directDomains
+    }
 
     public enum CodingKeys: String, CodingKey {
         case gateway

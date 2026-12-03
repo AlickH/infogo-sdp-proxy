@@ -25,6 +25,12 @@ public struct RuleProvider: Equatable, Sendable {
     public var url: String
     public var behavior: String = "classical"
     public var interval: Int = 86400
+
+    public init(url: String, behavior: String = "classical", interval: Int = 86400) {
+        self.url = url
+        self.behavior = behavior
+        self.interval = interval
+    }
 }
 
 /// Surge 风格的四种内置拒绝策略。
@@ -390,6 +396,12 @@ public struct Profile: Equatable, Sendable {
         public var interval: Int = 86400
         /// 到期后必须更新成功，否则不接受旧配置
         public var strict: Bool = false
+
+        public init(url: String, interval: Int = 86400, strict: Bool = false) {
+            self.url = url
+            self.interval = interval
+            self.strict = strict
+        }
     }
 
     public var managed: ManagedConfig? = nil
@@ -433,6 +445,30 @@ public struct Profile: Equatable, Sendable {
         public var overrideBlockQUIC: Bool? = nil
         public var overrideDialerProxy: String = ""
         public var id: String { name }
+
+        public init(
+            name: String,
+            url: String,
+            filter: String = "",
+            interval: Int = 3600,
+            append: [String] = [],
+            overridePrefix: String = "",
+            overrideSuffix: String = "",
+            overrideUDP: Bool? = nil,
+            overrideBlockQUIC: Bool? = nil,
+            overrideDialerProxy: String = ""
+        ) {
+            self.name = name
+            self.url = url
+            self.filter = filter
+            self.interval = interval
+            self.append = append
+            self.overridePrefix = overridePrefix
+            self.overrideSuffix = overrideSuffix
+            self.overrideUDP = overrideUDP
+            self.overrideBlockQUIC = overrideBlockQUIC
+            self.overrideDialerProxy = overrideDialerProxy
+        }
     }
     /// 规则原文，形如 `DOMAIN-SUFFIX,google.com,SDP`。
     /// 保留字符串而不是解析后的结构，是因为要支持用户在文本框里直接编辑。
@@ -721,6 +757,20 @@ public struct Profile: Equatable, Sendable {
         /// 缩进状态，风险高；流式写法 mihomo 同样能解析。
         public var mapLists: [String: [[String: String]]] = [:]
         public var id: String { name }
+
+        public init(
+            name: String,
+            type: String,
+            fields: [String: String] = [:],
+            maps: [String: [String: String]] = [:],
+            mapLists: [String: [[String: String]]] = [:]
+        ) {
+            self.name = name
+            self.type = type
+            self.fields = fields
+            self.maps = maps
+            self.mapLists = mapLists
+        }
 
         /// 该类型有哪些字段、分别叫什么、是不是敏感值。
         /// 界面据此渲染，新增类型只要在这里补一行。
@@ -1412,6 +1462,60 @@ public struct Profile: Equatable, Sendable {
         /// 代理组图标（SF Symbol 名称，空串使用默认图标）。
         public var icon: String = ""
         public var id: String { name }
+
+        public init(
+            name: String,
+            type: String,
+            proxies: [String] = [],
+            use: [String] = [],
+            includeOtherGroups: [String] = [],
+            filter: String = "",
+            testURL: String = "",
+            interval: Int = 300,
+            hasExplicitInterval: Bool = false,
+            timeout: Int = 5,
+            hasExplicitTimeout: Bool = false,
+            lazy: Bool = true,
+            underlyingProxy: String = "",
+            dialerProxy: String = "",
+            policyPriority: String = "",
+            preferASN: Bool = false,
+            tolerance: Int = 0,
+            includeAllProxies: Bool = false,
+            hidden: Bool = false,
+            noAlert: Bool = false,
+            category: String = "",
+            strategy: String = "",
+            expectedStatus: String = "",
+            maxFailedTimes: Int = 0,
+            icon: String = ""
+        ) {
+            self.name = name
+            self.type = type
+            self.proxies = proxies
+            self.use = use
+            self.includeOtherGroups = includeOtherGroups
+            self.filter = filter
+            self.testURL = testURL
+            self.interval = interval
+            self.hasExplicitInterval = hasExplicitInterval
+            self.timeout = timeout
+            self.hasExplicitTimeout = hasExplicitTimeout
+            self.lazy = lazy
+            self.underlyingProxy = underlyingProxy
+            self.dialerProxy = dialerProxy
+            self.policyPriority = policyPriority
+            self.preferASN = preferASN
+            self.tolerance = tolerance
+            self.includeAllProxies = includeAllProxies
+            self.hidden = hidden
+            self.noAlert = noAlert
+            self.category = category
+            self.strategy = strategy
+            self.expectedStatus = expectedStatus
+            self.maxFailedTimes = maxFailedTimes
+            self.icon = icon
+        }
 
         /// smart 是动态评分组：域名/ASN/全局三级 EWMA + 真实流量反馈 + 指数退避 + 防抖，
         /// 见 `SmartGroupRanking`。
