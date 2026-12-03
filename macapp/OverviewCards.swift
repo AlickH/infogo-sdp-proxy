@@ -195,7 +195,7 @@ private struct RecentRequestsLeftMetricsLeaf: View {
             )
             OverviewCardHelpers.metricPair(
                 systemImage: "memorychip",
-                tint: Color(red: 1.0, green: 0.88, blue: 0.45),
+                tint: .white,
                 value: traffic.memoryValue,
                 unit: traffic.memoryUnit
             )
