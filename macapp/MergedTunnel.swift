@@ -1176,6 +1176,158 @@ final class MergedTunnel: @unchecked Sendable {
         }
     }
 
+    /// 实时统计快照（经 `sendProviderMessage("traffic-stats")` 内存直传）。
+    struct InterfaceTrafficStat: Identifiable, Equatable, Sendable {
+        var id: String { name }
+        let name: String
+        let active: Bool
+        let totalIn: UInt64
+        let totalOut: UInt64
+        let rateIn: Double
+        let rateOut: Double
+        let peakIn: Double
+        let peakOut: Double
+
+        var totalBytes: UInt64 { totalIn &+ totalOut }
+        var isIdle: Bool { rateIn < 1 && rateOut < 1 }
+    }
+
+    struct PolicyTrafficStat: Identifiable, Equatable, Sendable {
+        var id: String { name }
+        let name: String
+        let totalIn: UInt64
+        let totalOut: UInt64
+        let rateIn: Double
+        let rateOut: Double
+        let peakIn: Double
+        let peakOut: Double
+        let hourly: [UInt64]
+
+        var totalBytes: UInt64 { totalIn &+ totalOut }
+        var totalRate: Double { rateIn + rateOut }
+        var isIdle: Bool { rateIn < 1 && rateOut < 1 }
+    }
+
+    struct LiveTrafficStats: Equatable, Sendable {
+        let startedAt: Date
+        let now: Date
+        let currentHour: Int
+        let totalIn: UInt64
+        let totalOut: UInt64
+        let rateIn: Double
+        let rateOut: Double
+        let peakIn: Double
+        let peakOut: Double
+        let interfaces: [InterfaceTrafficStat]
+        let policies: [PolicyTrafficStat]
+
+        var totalBytes: UInt64 { totalIn &+ totalOut }
+    }
+
+    /// 异步向 NE 拉取「实时统计」完整快照（运行时长、网络接口、各策略总量/实时/峰值/24 小时分时柱状图）。
+    static func fetchTrafficStats() async -> LiveTrafficStats? {
+        let manager: NETunnelProviderManager?
+        if let cached = getCachedLiveManager(), cached.connection.status == .connected {
+            manager = cached
+        } else {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                NETunnelProviderManager.loadAllFromPreferences { managers, _ in
+                    let found = managers?.first(where: {
+                        ($0.protocolConfiguration as? NETunnelProviderProtocol)?
+                            .providerBundleIdentifier == Self.extensionID
+                    })
+                    setCachedLiveManager(found)
+                    cont.resume()
+                }
+            }
+            manager = getCachedLiveManager()
+        }
+
+        guard let manager,
+              manager.connection.status == .connected,
+              let session = manager.connection as? NETunnelProviderSession else {
+            return nil
+        }
+
+        final class OnceResume: @unchecked Sendable {
+            private let lock = NSLock()
+            private var resumed = false
+            private let cont: CheckedContinuation<LiveTrafficStats?, Never>
+            init(_ cont: CheckedContinuation<LiveTrafficStats?, Never>) { self.cont = cont }
+            func resume(_ value: LiveTrafficStats?) {
+                lock.lock()
+                if resumed { lock.unlock(); return }
+                resumed = true
+                lock.unlock()
+                cont.resume(returning: value)
+            }
+        }
+
+        return await withCheckedContinuation { cont in
+            let gate = OnceResume(cont)
+            do {
+                try session.sendProviderMessage(Data("traffic-stats".utf8)) { data in
+                    guard let data,
+                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                        gate.resume(nil)
+                        return
+                    }
+                    let startedAt = Date(timeIntervalSince1970: (obj["startedAt"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970)
+                    let now = Date(timeIntervalSince1970: (obj["now"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970)
+                    let currentHour = (obj["currentHour"] as? NSNumber)?.intValue ?? Calendar.current.component(.hour, from: now)
+                    let rawIfaces = obj["interfaces"] as? [[String: Any]] ?? []
+                    let interfaces: [InterfaceTrafficStat] = rawIfaces.map { item in
+                        InterfaceTrafficStat(
+                            name: item["name"] as? String ?? "Wi-Fi / Ethernet",
+                            active: (item["active"] as? NSNumber)?.boolValue ?? false,
+                            totalIn: (item["totalIn"] as? NSNumber)?.uint64Value ?? 0,
+                            totalOut: (item["totalOut"] as? NSNumber)?.uint64Value ?? 0,
+                            rateIn: (item["rateIn"] as? NSNumber)?.doubleValue ?? 0,
+                            rateOut: (item["rateOut"] as? NSNumber)?.doubleValue ?? 0,
+                            peakIn: (item["peakIn"] as? NSNumber)?.doubleValue ?? 0,
+                            peakOut: (item["peakOut"] as? NSNumber)?.doubleValue ?? 0
+                        )
+                    }
+                    let rawPolicies = obj["policies"] as? [[String: Any]] ?? []
+                    let policies: [PolicyTrafficStat] = rawPolicies.map { item in
+                        let hourlyNums = item["hourly"] as? [NSNumber] ?? []
+                        var hourly = hourlyNums.prefix(24).map(\.uint64Value)
+                        if hourly.count < 24 {
+                            hourly.append(contentsOf: repeatElement(UInt64(0), count: 24 - hourly.count))
+                        }
+                        return PolicyTrafficStat(
+                            name: item["name"] as? String ?? "",
+                            totalIn: (item["totalIn"] as? NSNumber)?.uint64Value ?? 0,
+                            totalOut: (item["totalOut"] as? NSNumber)?.uint64Value ?? 0,
+                            rateIn: (item["rateIn"] as? NSNumber)?.doubleValue ?? 0,
+                            rateOut: (item["rateOut"] as? NSNumber)?.doubleValue ?? 0,
+                            peakIn: (item["peakIn"] as? NSNumber)?.doubleValue ?? 0,
+                            peakOut: (item["peakOut"] as? NSNumber)?.doubleValue ?? 0,
+                            hourly: hourly
+                        )
+                    }
+                    let stats = LiveTrafficStats(
+                        startedAt: startedAt,
+                        now: now,
+                        currentHour: currentHour,
+                        totalIn: (obj["totalIn"] as? NSNumber)?.uint64Value ?? 0,
+                        totalOut: (obj["totalOut"] as? NSNumber)?.uint64Value ?? 0,
+                        rateIn: (obj["rateIn"] as? NSNumber)?.doubleValue ?? 0,
+                        rateOut: (obj["rateOut"] as? NSNumber)?.doubleValue ?? 0,
+                        peakIn: (obj["peakIn"] as? NSNumber)?.doubleValue ?? 0,
+                        peakOut: (obj["peakOut"] as? NSNumber)?.doubleValue ?? 0,
+                        interfaces: interfaces,
+                        policies: policies
+                    )
+                    gate.resume(stats)
+                }
+            } catch {
+                invalidateLiveSessionCache()
+                gate.resume(nil)
+            }
+        }
+    }
+
     /// 不带引擎名的命令：扩展会广播给所有引擎，取第一个非空回复。
     /// 用于「节点名由用户随便改」的场景（例如 Tailscale 节点叫「测试TS」），
     /// 避免命令前缀写死导致消息被静默丢弃。

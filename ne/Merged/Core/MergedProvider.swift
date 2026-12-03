@@ -134,6 +134,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 直连出口/DNS 上游要绑物理网卡。必须在建隧道之前解析：
         // 隧道一起来，全局 IPv4 主接口可能就变成 utun 了。
         PhysicalPath.shared.start()
+        TrafficStatsStore.shared.reset()
         ProxyTransport.defaultPhysicalInterface = { PhysicalPath.shared.interface }
         DnsProxy.installDoHH2Factory { host, port, iface, onClose in
             DoHHTTP2ClientSession(host: host, port: port, iface: iface, onClose: onClose)
@@ -409,6 +410,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         lifecycleLock.unlock()
         diagTimer?.setEventHandler { [weak self] in
             guard let self else { return }
+            let liveBytes = self.currentTrafficBytes()
+            TrafficStatsStore.shared.tick(globalUp: liveBytes.up, globalDown: liveBytes.down)
             // 实时速率与连接数已走内存 IPC（live-metrics），state.json 改为每 5 秒写一次，
             // 避免每秒全量序列化 + 原子写盘 + chmod 消耗 CPU 并频繁唤醒主 App 读盘。
             if self.probeTick == 0 || self.probeTick % 5 == 0 {
@@ -575,6 +578,9 @@ final class MergedProvider: NEPacketTunnelProvider {
                     "memoryBytes": mem,
                     "requestCount": RequestLog.shared.count,
                 ]))
+                return
+            case "traffic-stats":
+                completionHandler?(Self.jsonReply(TrafficStatsStore.shared.snapshot()))
                 return
             case "requests":
                 // 实时请求列表（含瞬时速率）：只在内存里，不落到 state.json。

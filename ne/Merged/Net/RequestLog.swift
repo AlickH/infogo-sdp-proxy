@@ -169,9 +169,20 @@ final class RequestLog: @unchecked Sendable {
     /// 长连接（IMAP、WebSocket、HTTP keep-alive）可能几分钟都不结束，
     /// 只等 `finish` 会让界面一直是 0。这里单独提供「更新但不算结束」的入口。
     func updateTraffic(_ id: UUID, bytesIn: UInt64, bytesOut: UInt64) {
-        lock.lock(); defer { lock.unlock() }
-        guard let i = indexByID[id] else { return }
-        ring[i]?.bytes = (bytesIn, bytesOut)
+        let delta: (policy: String, dIn: UInt64, dOut: UInt64)?
+        lock.lock()
+        if let i = indexByID[id], let entry = ring[i] {
+            let dIn = bytesIn >= entry.bytes.in ? (bytesIn - entry.bytes.in) : 0
+            let dOut = bytesOut >= entry.bytes.out ? (bytesOut - entry.bytes.out) : 0
+            ring[i]?.bytes = (bytesIn, bytesOut)
+            delta = (dIn > 0 || dOut > 0) ? (Self.statsPolicyName(for: entry), dIn, dOut) : nil
+        } else {
+            delta = nil
+        }
+        lock.unlock()
+        if let delta {
+            TrafficStatsStore.shared.recordPolicyDelta(policy: delta.policy, deltaIn: delta.dIn, deltaOut: delta.dOut)
+        }
     }
 
     /// 代理/直连拨号完成。
@@ -212,13 +223,35 @@ final class RequestLog: @unchecked Sendable {
 
     /// 更新流量与结束状态。
     func finish(_ id: UUID, bytesIn: UInt64, bytesOut: UInt64, error: String?) {
-        lock.lock(); defer { lock.unlock() }
+        let delta: (policy: String, dIn: UInt64, dOut: UInt64)?
+        lock.lock()
         // 记录可能已被容量挤掉，找不到就直接返回——请求记录是诊断用的，
         // 不该为了它给转发路径增加失败分支。
-        guard let i = indexByID[id] else { return }
-        ring[i]?.bytes = (bytesIn, bytesOut)
-        ring[i]?.endedAt = Date()
-        ring[i]?.error = error
+        if let i = indexByID[id], let entry = ring[i] {
+            let dIn = bytesIn >= entry.bytes.in ? (bytesIn - entry.bytes.in) : 0
+            let dOut = bytesOut >= entry.bytes.out ? (bytesOut - entry.bytes.out) : 0
+            ring[i]?.bytes = (bytesIn, bytesOut)
+            ring[i]?.endedAt = Date()
+            ring[i]?.error = error
+            delta = (dIn > 0 || dOut > 0) ? (Self.statsPolicyName(for: entry), dIn, dOut) : nil
+        } else {
+            delta = nil
+        }
+        lock.unlock()
+        if let delta {
+            TrafficStatsStore.shared.recordPolicyDelta(policy: delta.policy, deltaIn: delta.dIn, deltaOut: delta.dOut)
+        }
+    }
+
+    private static func statsPolicyName(for entry: Entry) -> String {
+        if let p = entry.policy?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
+            return p
+        }
+        if entry.kind.lowercased() == "direct" { return "DIRECT" }
+        if let g = entry.group?.trimmingCharacters(in: .whitespacesAndNewlines), !g.isEmpty {
+            return g
+        }
+        return entry.kind.uppercased()
     }
 
     // MARK: - 容量

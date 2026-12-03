@@ -4,6 +4,7 @@ import SwiftUI
 
 struct OverviewNetworkActivityCard: View {
     var onNavigate: ((MainSection) -> Void)?
+    @State private var showingLiveStats = false
 
     var body: some View {
         OverviewGlassCard(
@@ -13,11 +14,14 @@ struct OverviewNetworkActivityCard: View {
             contentHorizontalPadding: 0,
             contentTopPadding: 0
         ) {
-            OverviewGlassCapsuleButton(title: "统计") {
-                onNavigate?(.requests)
+            OverviewGlassCapsuleButton(title: "实时统计") {
+                showingLiveStats = true
             }
         } content: {
             NetworkActivityContent()
+        }
+        .sheet(isPresented: $showingLiveStats) {
+            OverviewLiveStatsSheet()
         }
     }
 }
