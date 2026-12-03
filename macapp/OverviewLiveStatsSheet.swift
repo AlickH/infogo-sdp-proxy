@@ -85,72 +85,76 @@ struct OverviewLiveStatsSheet: View {
         }
     }
 
-    // MARK: - 1. 顶部 2×2 总览卡片（蓝色代理卡片渐变）
+    // MARK: - 1. 顶部 4 张代理风格小卡片（2×2 网格，复用 MetricTileCard）
 
     private func summaryCard(_ stats: MergedTunnel.LiveTrafficStats) -> some View {
         let elapsed = max(0, stats.now.timeIntervalSince(stats.startedAt))
         let startMeta = LiveStatsFormat.startTimeParts(stats.startedAt, now: stats.now)
-        return VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .top, spacing: 16) {
-                summaryCell(
-                    label: "运行时长",
-                    primary: LiveStatsFormat.duration(elapsed),
-                    secondary: nil
-                )
-                summaryCell(
-                    label: "开始时间",
-                    primary: startMeta.clock,
-                    secondary: startMeta.dayLabel
-                )
-            }
+        let columns = [
+            GridItem(.flexible(), spacing: 12),
+            GridItem(.flexible(), spacing: 12),
+        ]
+        return LazyVGrid(columns: columns, spacing: 12) {
+            MetricTileCard(
+                icon: "clock.fill",
+                gradient: MetricTileGradient.blue,
+                title: LiveStatsFormat.duration(elapsed),
+                topTrailing: {
+                    MetricTileUnitText(text: "运行时长")
+                },
+                bottomLeading: {
+                    MetricTileCaptionText(text: "隧道运行中")
+                },
+                bottomTrailing: { EmptyView() }
+            )
+            .frame(height: 108)
 
-            Rectangle()
-                .fill(Color.white.opacity(0.18))
-                .frame(height: 0.5)
+            MetricTileCard(
+                icon: "calendar.badge.clock",
+                gradient: MetricTileGradient.teal,
+                title: startMeta.clock,
+                topTrailing: {
+                    MetricTileUnitText(text: "开始时间")
+                },
+                bottomLeading: {
+                    MetricTileCaptionText(text: startMeta.dayLabel)
+                },
+                bottomTrailing: { EmptyView() }
+            )
+            .frame(height: 108)
 
-            HStack(alignment: .top, spacing: 16) {
-                summaryCell(
-                    label: "流量",
-                    primary: LiveStatsFormat.bytes(stats.totalBytes),
-                    secondary: "↓ \(LiveStatsFormat.bytes(stats.totalIn))   ↑ \(LiveStatsFormat.bytes(stats.totalOut))"
-                )
-                summaryCell(
-                    label: "速度",
-                    primary: "↓ \(LiveStatsFormat.rate(stats.rateIn))",
-                    secondary: "↑ \(LiveStatsFormat.rate(stats.rateOut))"
-                )
-            }
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .foregroundStyle(.white)
-        .background {
-            RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous)
-                .fill(MetricTileGradient.blue)
-                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.10), radius: 6, y: 2)
-        }
-    }
-
-    private func summaryCell(label: String, primary: String, secondary: String?) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.white.opacity(0.76))
-            Text(primary)
-                .font(.title2.weight(.bold))
-                .foregroundStyle(.white)
-                .monospacedDigit()
-                .lineLimit(1)
-                .minimumScaleFactor(0.78)
-            if let secondary {
-                Text(secondary)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.82))
+            MetricTileCard(
+                icon: "arrow.up.arrow.down.circle.fill",
+                gradient: MetricTileGradient.green,
+                title: LiveStatsFormat.bytes(stats.totalBytes),
+                topTrailing: {
+                    MetricTileUnitText(text: "流量")
+                },
+                bottomLeading: {
+                    MetricTileCaptionText(
+                        text: "↓ \(LiveStatsFormat.bytes(stats.totalIn))  ↑ \(LiveStatsFormat.bytes(stats.totalOut))"
+                    )
                     .monospacedDigit()
-                    .lineLimit(1)
-            }
+                },
+                bottomTrailing: { EmptyView() }
+            )
+            .frame(height: 108)
+
+            MetricTileCard(
+                icon: "speedometer",
+                gradient: MetricTileGradient.orange,
+                title: "↓ \(LiveStatsFormat.rate(stats.rateIn))",
+                topTrailing: {
+                    MetricTileUnitText(text: "速度")
+                },
+                bottomLeading: {
+                    MetricTileCaptionText(text: "↑ \(LiveStatsFormat.rate(stats.rateOut))")
+                        .monospacedDigit()
+                },
+                bottomTrailing: { EmptyView() }
+            )
+            .frame(height: 108)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - 2. 网络接口区块
