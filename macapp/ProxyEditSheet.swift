@@ -402,7 +402,10 @@ struct ProxyEditSheet: View {
     private var exitNodeChoices: [(value: String, label: String)] {
         let ts = AppModel.shared?.ts
         let peers = ts?.peers.filter(\.exitNodeOption) ?? []
-        var items: [(String, String)] = [("", "不使用")]
+        var items: [(String, String)] = [
+            ("", "不使用"),
+            ("auto:any", "自动选择（最优出口）"),
+        ]
         for peer in peers {
             let name = peer.name.isEmpty ? peer.ip : peer.name
             items.append((peer.ip.isEmpty ? peer.name : peer.ip,
@@ -410,7 +413,7 @@ struct ProxyEditSheet: View {
         }
         if let current = fields["exit-node"], !current.isEmpty,
            !items.contains(where: { $0.0 == current }) {
-            // 当前值不在列表里（节点离线、或手填过）：仍然列出来，
+            // 当前值不在列表里（节点离线、或手填过如 auto:us）：仍然列出来，
             // 否则 Picker 没有匹配项会把值清空。
             items.append((current, "\(current)（当前）"))
         }

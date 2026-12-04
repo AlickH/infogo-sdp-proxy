@@ -95,11 +95,13 @@ final class WGCookieChecker: @unchecked Sendable {
 }
 
 /// 发起方在途握手状态。
-struct WGHandshakeState: Sendable {
+struct WGHandshakeState: @unchecked Sendable {
     let localIndex: UInt32
     let chainingKey: Data
     let hash: Data
     let ephemeral: WGCrypto.KeyPair
+    let isHybrid: Bool
+    let localKEM: MLKEM768.PrivateKey?
     let createdAt: Date
 }
 
@@ -108,6 +110,7 @@ final class WGKeypair: @unchecked Sendable {
     let localIndex: UInt32
     let remoteIndex: UInt32
     let isInitiator: Bool
+    let isHybrid: Bool
     let createdAt: Date
 
     private let sendKey: SymmetricKey
@@ -122,12 +125,14 @@ final class WGKeypair: @unchecked Sendable {
          sendKey: Data,
          receiveKey: Data,
          isInitiator: Bool,
+         isHybrid: Bool = false,
          createdAt: Date = Date()) {
         self.localIndex = localIndex
         self.remoteIndex = remoteIndex
         self.sendKey = SymmetricKey(data: sendKey)
         self.receiveKey = SymmetricKey(data: receiveKey)
         self.isInitiator = isInitiator
+        self.isHybrid = isHybrid
         self.createdAt = createdAt
     }
 
@@ -228,24 +233,30 @@ final class WGKeypair: @unchecked Sendable {
     }
 }
 
-/// WireGuard `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` 完整握手实现（含非零 PSK）。
+/// WireGuard `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` 与 Tailscale v1.106 后量子混合握手
+/// `Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s` 完整实现（对齐 tailscale/wireguard-go）。
 enum WGNoiseHandshake {
     private static let construction = Data("Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s".utf8)
+    private static let hybridConstruction = Data("Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s".utf8)
     private static let identifier = Data("WireGuard v1 zx2c4 Jason@zx2c4.com".utf8)
 
     private static let initialChainKey: Data = WGCrypto.hash(construction)
     private static let initialHash: Data = WGCrypto.hash(initialChainKey, identifier)
+    private static let hybridInitialChainKey: Data = WGCrypto.hash(hybridConstruction)
+    private static let hybridInitialHash: Data = WGCrypto.hash(hybridInitialChainKey, identifier)
 
-    /// 构造 Handshake Initiation（Type 1，148 字节）。
+    /// 构造 Handshake Initiation（标准 Type 1 为 148 字节；混合后量子 ML-KEM-768 为 1348 字节）。
     static func createInitiation(
         localKey: WGCrypto.KeyPair,
         peerPublicKey: Data,
         localIndex: UInt32,
-        cookieGen: WGCookieGenerator
+        cookieGen: WGCookieGenerator,
+        hybrid: Bool = false
     ) throws -> (Data, WGHandshakeState) {
-        var ck = initialChainKey
-        var hash = WGCrypto.hash(initialHash, peerPublicKey)
+        var ck = hybrid ? hybridInitialChainKey : initialChainKey
+        var hash = WGCrypto.hash(hybrid ? hybridInitialHash : initialHash, peerPublicKey)
 
+        let localKEM: MLKEM768.PrivateKey? = hybrid ? try MLKEM768.PrivateKey() : nil
         let ephemeral = WGCrypto.KeyPair.generate()
         let ephPub = ephemeral.publicKey
         ck = WGCrypto.kdf1(ck, ephPub)
@@ -254,20 +265,38 @@ enum WGNoiseHandshake {
         // DH(e, s_r)
         let (ck1, key1) = WGCrypto.kdf2(ck, try ephemeral.sharedSecret(with: peerPublicKey))
         ck = ck1
-        let encryptedStatic = try WGCrypto.aeadSeal(key: key1, plaintext: localKey.publicKey, aad: hash)
-        hash = WGCrypto.hash(hash, encryptedStatic)
+
+        let encryptedKEM: Data?
+        let encryptedStatic: Data
+        if let kem = localKEM {
+            let ekBytes = kem.publicKey.rawRepresentation
+            let encKEM = try WGCrypto.aeadSeal(key: key1, counter: 0, plaintext: ekBytes, aad: hash)
+            hash = WGCrypto.hash(hash, encKEM)
+            encryptedKEM = encKEM
+
+            // 混合模式下 static key 使用 OneNonce（counter = 1，对齐 tailscale/wireguard-go）
+            encryptedStatic = try WGCrypto.aeadSeal(key: key1, counter: 1, plaintext: localKey.publicKey, aad: hash)
+            hash = WGCrypto.hash(hash, encryptedStatic)
+        } else {
+            encryptedKEM = nil
+            encryptedStatic = try WGCrypto.aeadSeal(key: key1, counter: 0, plaintext: localKey.publicKey, aad: hash)
+            hash = WGCrypto.hash(hash, encryptedStatic)
+        }
 
         // DH(s_i, s_r)
         let (ck2, key2) = WGCrypto.kdf2(ck, try localKey.sharedSecret(with: peerPublicKey))
         ck = ck2
         let ts = WGCrypto.tai64n()
-        let encryptedTimestamp = try WGCrypto.aeadSeal(key: key2, plaintext: ts, aad: hash)
+        let encryptedTimestamp = try WGCrypto.aeadSeal(key: key2, counter: 0, plaintext: ts, aad: hash)
         hash = WGCrypto.hash(hash, encryptedTimestamp)
 
-        var msg = Data(capacity: WGConstants.initiationSize)
+        var msg = Data(capacity: hybrid ? WGConstants.hybridInitiationSize : WGConstants.initiationSize)
         msg.appendLE32(WGConstants.msgInitiation)
         msg.appendLE32(localIndex)
         msg.append(ephPub)
+        if let encryptedKEM {
+            msg.append(encryptedKEM)
+        }
         msg.append(encryptedStatic)
         msg.append(encryptedTimestamp)
         msg.append(Data(repeating: 0, count: 32)) // mac1 + mac2 placeholder
@@ -278,16 +307,20 @@ enum WGNoiseHandshake {
             chainingKey: ck,
             hash: hash,
             ephemeral: ephemeral,
+            isHybrid: hybrid,
+            localKEM: localKEM,
             createdAt: Date()
         )
         return (msg, state)
     }
 
     /// 处理收到的 Handshake Initiation（Type 1），返回发送方静态公钥、对端索引、时间戳与响应构造所需的中间态。
-    struct ParsedInitiation {
+    struct ParsedInitiation: @unchecked Sendable {
         let senderIndex: UInt32
         let peerStaticPublicKey: Data
         let peerEphemeralPublicKey: Data
+        let hasKEM: Bool
+        let peerKEM: MLKEM768.PublicKey?
         let timestamp: Data
         let chainingKey: Data
         let hash: Data
@@ -298,8 +331,9 @@ enum WGNoiseHandshake {
         localKey: WGCrypto.KeyPair,
         cookieChecker: WGCookieChecker
     ) throws -> ParsedInitiation {
-        guard message.count == WGConstants.initiationSize,
-              message.readLE32(at: 0) == WGConstants.msgInitiation else {
+        let isHybrid = (message.count == WGConstants.hybridInitiationSize)
+        guard (message.count == WGConstants.initiationSize || isHybrid),
+              (message.readLE32(at: 0) & WGConstants.messageTypeMask) == WGConstants.msgInitiation else {
             throw WGError.malformedPacket("非法 Handshake Initiation")
         }
         guard cookieChecker.checkMAC1(message) else {
@@ -309,18 +343,44 @@ enum WGNoiseHandshake {
         let base = message.startIndex
         let senderIndex = message.readLE32(at: 4)
         let peerEphemeral = Data(message[(base + 8)..<(base + 40)])
-        let encryptedStatic = Data(message[(base + 40)..<(base + 88)])
-        let encryptedTimestamp = Data(message[(base + 88)..<(base + 116)])
+        var off = base + 40
 
-        var ck = initialChainKey
-        var hash = WGCrypto.hash(initialHash, localKey.publicKey)
+        let encryptedKEM: Data?
+        if isHybrid {
+            let kemEnd = off + WGConstants.kemEncapsulationKeySize + WGCrypto.aeadTagSize
+            encryptedKEM = Data(message[off..<kemEnd])
+            off = kemEnd
+        } else {
+            encryptedKEM = nil
+        }
+        let encryptedStatic = Data(message[off..<(off + 48)])
+        off += 48
+        let encryptedTimestamp = Data(message[off..<(off + 28)])
+
+        var ck = isHybrid ? hybridInitialChainKey : initialChainKey
+        var hash = WGCrypto.hash(isHybrid ? hybridInitialHash : initialHash, localKey.publicKey)
 
         hash = WGCrypto.hash(hash, peerEphemeral)
         ck = WGCrypto.kdf1(ck, peerEphemeral)
 
         let (ck1, key1) = WGCrypto.kdf2(ck, try localKey.sharedSecret(with: peerEphemeral))
         ck = ck1
-        let peerStatic = try WGCrypto.aeadOpen(key: key1, ciphertextAndTag: encryptedStatic, aad: hash)
+
+        let peerKEM: MLKEM768.PublicKey?
+        let peerStatic: Data
+        if let encryptedKEM {
+            let kemBytes = try WGCrypto.aeadOpen(key: key1, counter: 0, ciphertextAndTag: encryptedKEM, aad: hash)
+            guard kemBytes.count == WGConstants.kemEncapsulationKeySize else {
+                throw WGError.handshakeRejected("解密对端 ML-KEM 公钥长度非法")
+            }
+            peerKEM = try MLKEM768.PublicKey(rawRepresentation: kemBytes)
+            hash = WGCrypto.hash(hash, encryptedKEM)
+
+            peerStatic = try WGCrypto.aeadOpen(key: key1, counter: 1, ciphertextAndTag: encryptedStatic, aad: hash)
+        } else {
+            peerKEM = nil
+            peerStatic = try WGCrypto.aeadOpen(key: key1, counter: 0, ciphertextAndTag: encryptedStatic, aad: hash)
+        }
         guard peerStatic.count == 32 else {
             throw WGError.handshakeRejected("解密对端公钥长度非法")
         }
@@ -328,7 +388,7 @@ enum WGNoiseHandshake {
 
         let (ck2, key2) = WGCrypto.kdf2(ck, try localKey.sharedSecret(with: peerStatic))
         ck = ck2
-        let ts = try WGCrypto.aeadOpen(key: key2, ciphertextAndTag: encryptedTimestamp, aad: hash)
+        let ts = try WGCrypto.aeadOpen(key: key2, counter: 0, ciphertextAndTag: encryptedTimestamp, aad: hash)
         guard ts.count == 12 else {
             throw WGError.handshakeRejected("解密时间戳长度非法")
         }
@@ -338,13 +398,15 @@ enum WGNoiseHandshake {
             senderIndex: senderIndex,
             peerStaticPublicKey: peerStatic,
             peerEphemeralPublicKey: peerEphemeral,
+            hasKEM: isHybrid,
+            peerKEM: peerKEM,
             timestamp: ts,
             chainingKey: ck,
             hash: hash
         )
     }
 
-    /// 构造 Handshake Response（Type 2，92 字节）并生成 Responder 会话密钥。
+    /// 构造 Handshake Response（标准 Type 2 为 92 字节；混合后量子 ML-KEM-768 为 1196 字节）并生成 Responder 会话密钥。
     static func createResponse(
         from initiation: ParsedInitiation,
         localIndex: UInt32,
@@ -357,19 +419,41 @@ enum WGNoiseHandshake {
 
         var hash = WGCrypto.hash(initiation.hash, ephPub)
         var ck = WGCrypto.kdf1(initiation.chainingKey, ephPub)
-        ck = WGCrypto.kdf1(ck, try ephemeral.sharedSecret(with: initiation.peerEphemeralPublicKey))
+        let ssEE = try ephemeral.sharedSecret(with: initiation.peerEphemeralPublicKey)
+
+        let encryptedKEMCT: Data?
+        if initiation.hasKEM {
+            guard let remoteKEM = initiation.peerKEM else {
+                throw WGError.handshakeRejected("混合握手缺少对端 ML-KEM 公钥")
+            }
+            let (ckKEM, kemKey) = WGCrypto.kdf2(ck, ssEE)
+            ck = ckKEM
+            let enc = try remoteKEM.encapsulate()
+            let encCT = try WGCrypto.aeadSeal(key: kemKey, counter: 0, plaintext: enc.encapsulated, aad: hash)
+            hash = WGCrypto.hash(hash, encCT)
+            let kemSS = enc.sharedSecret.withUnsafeBytes { Data($0) }
+            ck = WGCrypto.kdf1(ck, kemSS)
+            encryptedKEMCT = encCT
+        } else {
+            ck = WGCrypto.kdf1(ck, ssEE)
+            encryptedKEMCT = nil
+        }
+
         ck = WGCrypto.kdf1(ck, try ephemeral.sharedSecret(with: initiation.peerStaticPublicKey))
 
         let (ckNext, tau, key) = WGCrypto.kdf3(ck, psk)
         ck = ckNext
         hash = WGCrypto.hash(hash, tau)
-        let encryptedNothing = try WGCrypto.aeadSeal(key: key, plaintext: Data(), aad: hash)
+        let encryptedNothing = try WGCrypto.aeadSeal(key: key, counter: 0, plaintext: Data(), aad: hash)
 
-        var msg = Data(capacity: WGConstants.responseSize)
+        var msg = Data(capacity: initiation.hasKEM ? WGConstants.hybridResponseSize : WGConstants.responseSize)
         msg.appendLE32(WGConstants.msgResponse)
         msg.appendLE32(localIndex)
         msg.appendLE32(initiation.senderIndex)
         msg.append(ephPub)
+        if let encryptedKEMCT {
+            msg.append(encryptedKEMCT)
+        }
         msg.append(encryptedNothing)
         msg.append(Data(repeating: 0, count: 32))
         cookieGen.addMACs(to: &msg)
@@ -381,7 +465,8 @@ enum WGNoiseHandshake {
             remoteIndex: initiation.senderIndex,
             sendKey: t2,
             receiveKey: t1,
-            isInitiator: false
+            isInitiator: false,
+            isHybrid: initiation.hasKEM
         )
         return (msg, keypair)
     }
@@ -394,9 +479,13 @@ enum WGNoiseHandshake {
         presharedKey: Data,
         cookieChecker: WGCookieChecker
     ) throws -> WGKeypair {
-        guard message.count == WGConstants.responseSize,
-              message.readLE32(at: 0) == WGConstants.msgResponse else {
+        let isHybrid = (message.count == WGConstants.hybridResponseSize)
+        guard (message.count == WGConstants.responseSize || isHybrid),
+              (message.readLE32(at: 0) & WGConstants.messageTypeMask) == WGConstants.msgResponse else {
             throw WGError.malformedPacket("非法 Handshake Response")
+        }
+        guard isHybrid == state.isHybrid, isHybrid == (state.localKEM != nil) else {
+            throw WGError.handshakeRejected("Response 握手模式与预期不匹配")
         }
         guard cookieChecker.checkMAC1(message) else {
             throw WGError.handshakeRejected("Response MAC1 校验失败")
@@ -409,18 +498,42 @@ enum WGNoiseHandshake {
         }
 
         let peerEphemeral = Data(message[(base + 12)..<(base + 44)])
-        let encryptedNothing = Data(message[(base + 44)..<(base + 60)])
+        var off = base + 44
+        let encryptedKEMCT: Data?
+        if isHybrid {
+            let kemEnd = off + WGConstants.kemCiphertextSize + WGCrypto.aeadTagSize
+            encryptedKEMCT = Data(message[off..<kemEnd])
+            off = kemEnd
+        } else {
+            encryptedKEMCT = nil
+        }
+        let encryptedNothing = Data(message[off..<(off + 16)])
         let psk = presharedKey.count == 32 ? presharedKey : WGCrypto.zeroKey
 
         var hash = WGCrypto.hash(state.hash, peerEphemeral)
         var ck = WGCrypto.kdf1(state.chainingKey, peerEphemeral)
-        ck = WGCrypto.kdf1(ck, try state.ephemeral.sharedSecret(with: peerEphemeral))
+        let ssEE = try state.ephemeral.sharedSecret(with: peerEphemeral)
+
+        if let encryptedKEMCT, let localKEM = state.localKEM {
+            let (ckKEM, kemKey) = WGCrypto.kdf2(ck, ssEE)
+            ck = ckKEM
+            let ct = try WGCrypto.aeadOpen(key: kemKey, counter: 0, ciphertextAndTag: encryptedKEMCT, aad: hash)
+            guard ct.count == WGConstants.kemCiphertextSize else {
+                throw WGError.handshakeRejected("解密 ML-KEM 密文长度非法")
+            }
+            hash = WGCrypto.hash(hash, encryptedKEMCT)
+            let kemSS = try localKEM.decapsulate(ct).withUnsafeBytes { Data($0) }
+            ck = WGCrypto.kdf1(ck, kemSS)
+        } else {
+            ck = WGCrypto.kdf1(ck, ssEE)
+        }
+
         ck = WGCrypto.kdf1(ck, try localKey.sharedSecret(with: peerEphemeral))
 
         let (ckNext, tau, key) = WGCrypto.kdf3(ck, psk)
         ck = ckNext
         hash = WGCrypto.hash(hash, tau)
-        _ = try WGCrypto.aeadOpen(key: key, ciphertextAndTag: encryptedNothing, aad: hash)
+        _ = try WGCrypto.aeadOpen(key: key, counter: 0, ciphertextAndTag: encryptedNothing, aad: hash)
 
         let (t1, t2) = WGCrypto.kdf2(ck, Data())
         // Initiator: send = t1, receive = t2
@@ -429,7 +542,8 @@ enum WGNoiseHandshake {
             remoteIndex: remoteIndex,
             sendKey: t1,
             receiveKey: t2,
-            isInitiator: true
+            isInitiator: true,
+            isHybrid: isHybrid
         )
     }
 }

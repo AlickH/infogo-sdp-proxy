@@ -18,6 +18,7 @@ final class WGPeer: @unchecked Sendable {
     private var _endpoint: WGEndpoint?
     private var _persistentKeepalive: TimeInterval
     private var _reserved: (UInt8, UInt8, UInt8)?
+    private var _hybridHandshake: Bool
 
     // 会话三槽：current = 当前发包/收包用；previous = 旧密钥宽限期收包；next = responder 待激活
     private var currentKeypair: WGKeypair?
@@ -45,7 +46,8 @@ final class WGPeer: @unchecked Sendable {
          endpoint: WGEndpoint? = nil,
          persistentKeepalive: TimeInterval = 0,
          reserved: (UInt8, UInt8, UInt8)? = nil,
-         allowEndpointRoaming: Bool = true) {
+         allowEndpointRoaming: Bool = true,
+         hybridHandshake: Bool = false) {
         self.publicKey = publicKey
         self.publicKeyHex = WGCrypto.hex(from: publicKey)
         self.cookieGenerator = WGCookieGenerator(peerPublicKey: publicKey)
@@ -54,6 +56,7 @@ final class WGPeer: @unchecked Sendable {
         self._endpoint = endpoint
         self._persistentKeepalive = max(0, persistentKeepalive)
         self._reserved = reserved
+        self._hybridHandshake = hybridHandshake
     }
 
     var endpoint: WGEndpoint? {
@@ -76,6 +79,18 @@ final class WGPeer: @unchecked Sendable {
         set { lock.lock(); _reserved = newValue; lock.unlock() }
     }
 
+    var hybridHandshake: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _hybridHandshake }
+        set {
+            lock.lock()
+            if _hybridHandshake != newValue {
+                _hybridHandshake = newValue
+                activeHandshake = nil
+            }
+            lock.unlock()
+        }
+    }
+
     struct Snapshot: Sendable {
         let publicKeyHex: String
         let presharedKeyHex: String
@@ -85,6 +100,7 @@ final class WGPeer: @unchecked Sendable {
         let rxBytes: UInt64
         let txBytes: UInt64
         let persistentKeepaliveSec: Int
+        let isHybrid: Bool
     }
 
     func snapshot() -> Snapshot {
@@ -101,7 +117,8 @@ final class WGPeer: @unchecked Sendable {
             lastHandshakeUnixNsec: nsec,
             rxBytes: _rxBytes,
             txBytes: _txBytes,
-            persistentKeepaliveSec: Int(_persistentKeepalive)
+            persistentKeepaliveSec: Int(_persistentKeepalive),
+            isHybrid: currentKeypair?.isHybrid ?? false
         )
     }
 
@@ -183,7 +200,8 @@ final class WGPeer: @unchecked Sendable {
                 localKey: localKey,
                 peerPublicKey: publicKey,
                 localIndex: localIndex,
-                cookieGen: cookieGenerator
+                cookieGen: cookieGenerator,
+                hybrid: _hybridHandshake
             )
             activeHandshake = state
             handshakeAttempts += 1
@@ -205,6 +223,11 @@ final class WGPeer: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
+        // 校验握手模式与预期一致（对齐 tailscale/wireguard-go ConsumeMessageInitiation）
+        guard parsed.hasKEM == _hybridHandshake else {
+            return nil
+        }
+
         // 防重放：TAI64N 必须严格递增
         if let prev = lastHandshakeTimestamp, !prev.lexicographicallyPrecedes(parsed.timestamp) {
             return nil
@@ -222,7 +245,7 @@ final class WGPeer: @unchecked Sendable {
             }
             lastPacketReceivedAt = now
             firstUnansweredDataSentAt = nil
-            _rxBytes &+= UInt64(WGConstants.initiationSize)
+            _rxBytes &+= UInt64(parsed.hasKEM ? WGConstants.hybridInitiationSize : WGConstants.initiationSize)
             _txBytes &+= UInt64(resp.count)
             lastPacketSentAt = now
 

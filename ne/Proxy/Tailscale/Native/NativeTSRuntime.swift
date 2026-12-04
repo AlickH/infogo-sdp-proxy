@@ -59,10 +59,17 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
     func deliver(_ packet: Data) {
         inboundFilter.recordOutbound(packet)
 
-        // 拦截本地 MagicDNS 查询（100.100.100.100:53）直接由本地表应答
-        if acceptDNS, let reply = magicDNS.handleOutboundPacket(packet) {
-            emitOutbound(reply)
-            return
+        // 拦截本地 MagicDNS 查询（100.100.100.100:53）：支持本地记录、ExtraRecords、PTR 与 Split DNS 异步转发
+        if acceptDNS {
+            switch magicDNS.handleOutboundPacketResult(packet) {
+            case .immediateReply(let reply):
+                emitOutbound(reply)
+                return
+            case .forwardedAsync:
+                return
+            case .notMagicDNS:
+                break
+            }
         }
 
         lock.lock()
@@ -99,10 +106,21 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
             return
         }
 
+        magicDNS.setAsyncReplyHandler { [weak self] reply in
+            self?.emitOutbound(reply)
+        }
         let ctrlCfg = makeControlConfig(from: configuration, opts: opts)
         let ctrl = TSControlClient(stateStore: store, config: ctrlCfg)
         transport.onEndpointsChanged = { [weak ctrl] eps, homeDERP in
             ctrl?.updateEndpoints(eps, preferredDERP: homeDERP)
+        }
+        transport.onHomeDERPChanged = { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            let apply = self.applySettingsRef
+            self.lock.unlock()
+            let dummy = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "100.100.100.100")
+            apply?(dummy) { _ in }
         }
 
         lock.lock()
@@ -250,10 +268,16 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
             let name = (p.Name ?? p.Hostinfo?.Hostname ?? ip).trimmingCharacters(in: CharacterSet(charactersIn: "."))
             let pubData = TSControlTypes.rawKeyData(p.Key)
             let directInfo = pubData.flatMap { transport?.peerDirectStatus(nodeKey: $0) }
+            var isHybridPQ = false
+            var wgProtocol = ""
             if let pubData, let wgPeer = dev?.peer(forPublicKey: pubData) {
                 let snap = wgPeer.snapshot()
                 totalRx &+= snap.rxBytes
                 totalTx &+= snap.txBytes
+                isHybridPQ = snap.isHybrid
+                if snap.lastHandshakeUnixSec > 0 {
+                    wgProtocol = snap.isHybrid ? "wg-v1-ts-pqh-v1" : "wg-v1"
+                }
             }
             if let pr = p.PrimaryRoutes {
                 for r in pr where !peerRoutes.contains(r) { peerRoutes.append(r) }
@@ -266,6 +290,8 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
                 "os": p.Hostinfo?.OS ?? "",
                 "relay": (directInfo?.direct == true) ? "" : (directInfo?.relayCode ?? ""),
                 "exitNodeOption": p.isExitNodeOption,
+                "protocol": wgProtocol,
+                "hybridPQ": isHybridPQ,
             ])
         }
 
@@ -429,6 +455,7 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
         let exitTarget = (currentConfig["exit-node"] as? String) ?? (currentConfig["exitNode"] as? String) ?? ""
         lock.unlock()
 
+        inboundFilter.updatePacketFilter(snapshot.packetFilter)
         if let dm = snapshot.derpMap {
             transport?.updateDERPMap(dm)
         }
@@ -442,7 +469,11 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
         var matchedExitID: String?
         var matchedExitIPs: [String] = []
         let normExit = exitTarget.trimmingCharacters(in: .whitespaces).lowercased()
+        let autoExitTargetPubKey: Data? = normExit.hasPrefix("auto:")
+            ? Self.selectAutoExitNode(expr: String(normExit.dropFirst(5)), peers: Array(snapshot.peers.values), transport: transport)
+            : nil
 
+        let selfAllowsHybrid = !(snapshot.selfNode?.hasCap(TSControlTypes.disableHybridHandshakesCap) ?? false)
         for (_, peer) in snapshot.peers {
             guard let pubData = TSControlTypes.rawKeyData(peer.Key) else { continue }
             let pubHex = WGCrypto.hex(from: pubData)
@@ -467,10 +498,16 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
                 dnsEntries.append((name: peerName, ips: peerPlainIPs))
             }
 
-            // Exit Node 匹配（IP 或 MagicDNS 名）
+            // Exit Node 匹配（支持精确 IP、MagicDNS 名、以及 auto:any / auto:<country|city>）
             if !normExit.isEmpty, peer.isExitNodeOption {
                 let shortName = peerName.split(separator: ".").first.map(String.init)?.lowercased() ?? ""
-                if peerPlainIPs.contains(normExit) || peerName.lowercased() == normExit || shortName == normExit {
+                let isMatched: Bool
+                if let autoPub = autoExitTargetPubKey {
+                    isMatched = (pubData == autoPub)
+                } else {
+                    isMatched = peerPlainIPs.contains(normExit) || peerName.lowercased() == normExit || shortName == normExit
+                }
+                if isMatched {
                     allowed.append("0.0.0.0/0")
                     allowed.append("::/0")
                     matchedExitID = peer.StableID ?? peer.ID.map(String.init) ?? pubHex
@@ -482,7 +519,8 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
                 publicKey: pubData,
                 endpoint: .virtual(id: pubHex),
                 allowedIPs: allowed,
-                persistentKeepalive: 25
+                persistentKeepalive: 25,
+                hybridHandshake: selfAllowsHybrid && peer.supportsHybridHandshake
             )
         }
 
@@ -492,7 +530,35 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
         lock.unlock()
 
         transport?.updatePeers(pathInfos)
-        magicDNS.update(suffix: snapshot.tailnet, entries: dnsEntries, preferIPv6: prefV6)
+        magicDNS.update(suffix: snapshot.tailnet, entries: dnsEntries, preferIPv6: prefV6, dnsConfig: snapshot.dnsConfig)
+    }
+
+    /// 对齐官方 `auto:any` / `auto:<country|city>` Exit Node 选择策略：优先在线、直连、Location.Priority 高的对端。
+    private static func selectAutoExitNode(expr: String,
+                                           peers: [TSControlTypes.NodeInfo],
+                                           transport: TSMagicTransport?) -> Data? {
+        let needle = expr.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !needle.isEmpty else { return nil }
+        let candidates = peers.filter { p in
+            guard p.isExitNodeOption, p.Online == true, TSControlTypes.rawKeyData(p.Key) != nil else { return false }
+            if needle == "any" { return true }
+            guard let loc = p.Hostinfo?.Location else { return false }
+            let fields = [loc.CountryCode, loc.Country, loc.CityCode, loc.City]
+                .compactMap { $0?.lowercased() }
+            return fields.contains(needle)
+        }
+        let best = candidates.max { lhs, rhs in
+            let lPub = TSControlTypes.rawKeyData(lhs.Key)
+            let rPub = TSControlTypes.rawKeyData(rhs.Key)
+            let lDirect = lPub.map { transport?.peerDirectStatus(nodeKey: $0).direct == true } ?? false
+            let rDirect = rPub.map { transport?.peerDirectStatus(nodeKey: $0).direct == true } ?? false
+            if lDirect != rDirect { return !lDirect && rDirect }
+            let lPrio = lhs.Hostinfo?.Location?.Priority ?? 0
+            let rPrio = rhs.Hostinfo?.Location?.Priority ?? 0
+            if lPrio != rPrio { return lPrio < rPrio }
+            return (lhs.ID ?? 0) > (rhs.ID ?? 0)
+        }
+        return best.flatMap { TSControlTypes.rawKeyData($0.Key) }
     }
 
     private func emitOutbound(_ packet: Data) {

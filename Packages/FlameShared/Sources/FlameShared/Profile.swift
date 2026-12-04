@@ -834,29 +834,28 @@ public struct Profile: Equatable, Sendable {
                     .init("reserved", "Reserved", hint: "1,2,3（可选 3 字节）", section: "选项"),
                 ]
             case "tailscale", "ts":
-                // 控制服务器不在面板里暴露：交互式登录走 Tailscale 官方控制面
-                // （tsnet 默认 controlplane.tailscale.com，授权链接由控制面下发，
-                // 客户端无法自己构造）。只有自建 Headscale 才需要改，直接在
-                // profile.yaml 里写 controlURL 即可。
                 return [
                     .init("hostname", "设备名", section: "服务器"),
                     .init("authKey", "Auth Key", secret: true, section: "服务器"),
+                    .init("control-url", "控制服务器", hint: "https://controlplane.tailscale.com",
+                          section: "服务器",
+                          help: "留空使用 Tailscale 官方控制面；自建 Headscale 时填写服务地址。"),
                     .init("mtu", "MTU", hint: "1280", section: "网络"),
+                    .init("prefer-ipv6", "IPv6 优先", toggle: true, section: "网络",
+                          help: "MagicDNS 对双栈节点优先返回 IPv6（AAAA），单栈 IPv4 节点不受影响。"),
+                    .init("derp-only", "仅使用 DERP 中继", toggle: true, section: "网络",
+                          help: "禁用 DISCO 直连打洞，所有流量强制经 DERP 中继转发。"),
                     .init("routes", "接受网段", hint: "100.64.0.0/10", section: "路由",
                           help: "额外并入 utun 的网段；100.64.0.0/10 默认就有。"),
                     .init("accept-routes", "接受子网路由", toggle: true, section: "路由",
-                          help: "访问对端广告的子网（如 192.168.31.0/24）时必须打开，"
-                              + "否则 tsnet 不会把包转给该对端。"),
+                          help: "访问对端通告的子网（如 192.168.31.0/24）时必须打开。"),
+                    .init("advertise-routes", "通告子网路由", hint: "192.168.1.0/24（逗号分隔）",
+                          section: "路由",
+                          help: "把本机可达的局域网段通告给 tailnet；需在管理后台批准生效。"),
                     .init("accept-dns", "使用 Tailscale DNS", toggle: true, defaultOn: true, section: "路由",
-                          help: "开启后由 MagicDNS（100.100.100.100）解析 tailnet 内的名字。"),
-                    // 出口节点：填节点名 / Tailscale IP / 自动表达式（auto:any）。
-                    // 引擎侧有完整实现（SetExitNodeIP + 等待 ExitNodeStatus），
-                    // 之前只是没有配置入口，用户填不了。
+                          help: "开启后由 MagicDNS（100.100.100.100）解析 tailnet 域名、ExtraRecords、PTR 与 Split DNS。"),
                     .init("exit-node", "出口节点", section: "出口",
-                          help: "所有流量经这个节点出网。列表来自 tailnet 里已开启出口节点的设备。"),
-                    // 本机成为出口节点：广告 0.0.0.0/0 与 ::/0，其它设备才能在
-                    // 自己的「出口节点」列表里看到本机。开启后还要去管理后台
-                    // 的 Machines → Edit route settings 勾选 "Use as exit node"。
+                          help: "所有流量经所选节点出网；选择「自动选择」时优先在线直连且优先级最高的出口节点。"),
                     .init("advertise-exit-node", "本机作为出口节点", toggle: true,
                           section: "出口",
                           help: "开启并保存后，到管理后台的该设备 → Edit route settings 勾选 "
@@ -864,6 +863,12 @@ public struct Profile: Equatable, Sendable {
                     .init("exit-node-allow-lan-access", "出口节点允许局域网", toggle: true,
                           section: "出口",
                           help: "经出口节点时仍可访问本机所在局域网。"),
+                    .init("allow-peer-access", "允许对端访问", toggle: true, defaultOn: true,
+                          section: "选项",
+                          help: "关闭即启用 Shields Up：拒绝其他节点主动入站连接，仅放行本机发起会话的回包。"),
+                    .init("idle-keepalive", "空闲断开秒数", hint: "0（默认常连）",
+                          section: "选项",
+                          help: "超过指定秒数无任何收发流量时自动休眠停止；留空或 0 表示保持常连。"),
                 ]
             case "sdp":
                 return [

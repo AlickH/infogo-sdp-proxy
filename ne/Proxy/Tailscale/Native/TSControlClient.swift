@@ -18,11 +18,12 @@ final class TSControlClient: @unchecked Sendable {
         var routableIPs: [String] = []
     }
 
-    struct NetMapSnapshot: Sendable {
+    struct NetMapSnapshot: Codable, Sendable {
         var selfIPs: [String] = []
         var tailnet: String = ""
         var derpMap: TSControlTypes.DERPMap?
         var dnsConfig: TSControlTypes.DNSConfig?
+        var packetFilter: [TSControlTypes.FilterRule]? = nil
         var peers: [Int64: TSControlTypes.NodeInfo] = [:]
         var selfNode: TSControlTypes.NodeInfo?
     }
@@ -63,6 +64,8 @@ final class TSControlClient: @unchecked Sendable {
     private var backendState = "Stopped"
     private var lastAuthURL = ""
     private var registerInFlight = false
+    private var reconnectAttempt = 0
+    private var retryAfterDelay: TimeInterval? = nil
 
     init(stateStore: TSStateStore, config: Config) {
         self.stateStore = stateStore
@@ -94,12 +97,25 @@ final class TSControlClient: @unchecked Sendable {
     }
 
     func start(onEvent: @escaping @Sendable (Event) -> Void) {
+        let cachedMap: NetMapSnapshot? = stateStore.isLoggedIn ? stateStore.loadNetMapCache() : nil
         lock.lock()
         eventHandler = onEvent
         running = true
-        backendState = "Starting"
+        reconnectAttempt = 0
+        retryAfterDelay = nil
+        if let cachedMap, !cachedMap.selfIPs.isEmpty {
+            netMap = cachedMap
+            backendState = "Running"
+        } else {
+            backendState = "Starting"
+        }
+        let initialState = backendState
         lock.unlock()
-        emit(.stateChanged("Starting"))
+        emit(.stateChanged(initialState))
+        if let cachedMap, !cachedMap.selfIPs.isEmpty {
+            Diag.log("ts", "命中本地 NetMap 缓存: peers=\(cachedMap.peers.count) selfIPs=\(cachedMap.selfIPs.joined(separator: ","))")
+            emit(.netMapUpdated(cachedMap))
+        }
         queue.async { [weak self] in self?.connectControlPlane() }
     }
 
@@ -398,7 +414,7 @@ final class TSControlClient: @unchecked Sendable {
         let info = Bundle.main.infoDictionary
         let shortVer = (info?["CFBundleShortVersionString"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "2.0.0"
         let buildVer = (info?["CFBundleVersion"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "200"
-        return "1.104.7-Flame-macOS-\(shortVer)-\(buildVer)"
+        return "1.106.4-Flame-macOS-\(shortVer)-\(buildVer)"
     }
 
     private func makeHostinfo() -> TSControlTypes.Hostinfo {
@@ -468,6 +484,19 @@ final class TSControlClient: @unchecked Sendable {
                 }
                 if let errMsg = resp.Error, !errMsg.isEmpty {
                     self.emit(.error(errMsg))
+                    return
+                }
+                if resp.NodeKeyExpired == true {
+                    self.lock.lock()
+                    self.backendState = "NeedsLogin"
+                    let authURL = resp.AuthURL ?? ""
+                    if !authURL.isEmpty { self.lastAuthURL = authURL }
+                    self.lock.unlock()
+                    Diag.log("ts", "NodeKey 已过期，需要重新授权登录")
+                    self.emit(.stateChanged("NeedsLogin"))
+                    if !authURL.isEmpty {
+                        self.emit(.authURL(authURL))
+                    }
                     return
                 }
                 if resp.MachineAuthorized == true {
@@ -668,6 +697,11 @@ final class TSControlClient: @unchecked Sendable {
                     }
                 }
             case 0x01: // HEADERS
+                if let retrySec = Self.extractRetryAfterSeconds(fromH2Headers: payload) {
+                    lock.lock()
+                    retryAfterDelay = retrySec
+                    lock.unlock()
+                }
                 if (flags & 0x01) != 0, let cb = streamCompletions.removeValue(forKey: sid) {
                     let body = streamBodies.removeValue(forKey: sid) ?? Data()
                     cb(.success(body))
@@ -704,14 +738,19 @@ final class TSControlClient: @unchecked Sendable {
             guard mapFrameBuffer.count >= 4 + size else { break }
             let jsonBytes = Data(mapFrameBuffer[(base + 4)..<(base + 4 + size)])
             mapFrameBuffer.removeFirst(4 + size)
-            if let msg = try? JSONDecoder().decode(TSControlTypes.MapResponse.self, from: jsonBytes) {
+            do {
+                let msg = try JSONDecoder().decode(TSControlTypes.MapResponse.self, from: jsonBytes)
                 applyMapResponse(msg)
+            } catch {
+                Diag.log("ts", "MapResponse JSON 解码失败 (size=\(size)): \(error)")
             }
         }
     }
 
     private func applyMapResponse(_ resp: TSControlTypes.MapResponse) {
-        if resp.KeepAlive == true && resp.Node == nil && resp.Peers == nil && resp.PeersChanged == nil && resp.DERPMap == nil {
+        if resp.KeepAlive == true && resp.Node == nil && resp.Peers == nil
+            && resp.PeersChanged == nil && resp.PeersChangedPatch == nil
+            && resp.PeersRemoved == nil && resp.DERPMap == nil {
             return
         }
         lock.lock()
@@ -730,6 +769,9 @@ final class TSControlClient: @unchecked Sendable {
         if let dns = resp.DNSConfig {
             netMap.dnsConfig = dns
         }
+        if let pf = resp.PacketFilter {
+            netMap.packetFilter = pf
+        }
         if let peers = resp.Peers {
             var dict: [Int64: TSControlTypes.NodeInfo] = [:]
             for p in peers {
@@ -742,14 +784,33 @@ final class TSControlClient: @unchecked Sendable {
                 if let id = p.ID { netMap.peers[id] = p }
             }
         }
+        if let patches = resp.PeersChangedPatch {
+            for patch in patches {
+                guard var peer = netMap.peers[patch.NodeID] else { continue }
+                if let region = patch.DERPRegion, region > 0 {
+                    peer.HomeDERP = region
+                    peer.DERP = "127.3.3.40:\(region)"
+                }
+                if let cap = patch.Cap, cap > 0 { peer.Cap = cap }
+                if let capMap = patch.CapMap { peer.CapMap = capMap }
+                if let eps = patch.Endpoints, !eps.isEmpty { peer.Endpoints = eps }
+                if let key = patch.Key, !key.isEmpty { peer.Key = key }
+                if let disco = patch.DiscoKey, !disco.isEmpty { peer.DiscoKey = disco }
+                if let online = patch.Online { peer.Online = online }
+                netMap.peers[patch.NodeID] = peer
+            }
+        }
         if let removed = resp.PeersRemoved {
             for id in removed { netMap.peers.removeValue(forKey: id) }
         }
+        reconnectAttempt = 0
+        retryAfterDelay = nil
         let snapshot = netMap
         lock.unlock()
 
         if !snapshot.selfIPs.isEmpty {
             stateStore.markLoggedIn(selfIPs: snapshot.selfIPs, tailnet: snapshot.tailnet)
+            stateStore.saveNetMapCache(snapshot)
         }
         emit(.netMapUpdated(snapshot))
     }
@@ -800,6 +861,28 @@ final class TSControlClient: @unchecked Sendable {
         out.append(UInt8(rem))
     }
 
+    /// 从 HTTP/2 HEADERS 原始载荷中提取字面量 `retry-after` 秒数（用于 429/503 退避）。
+    private static func extractRetryAfterSeconds(fromH2Headers payload: Data) -> TimeInterval? {
+        let needle = Data("retry-after".utf8)
+        guard let range = payload.range(of: needle) else { return nil }
+        var idx = range.upperBound
+        if idx < payload.endIndex { idx += 1 }
+        var digits = ""
+        while idx < payload.endIndex && digits.count < 6 {
+            let ch = payload[idx]
+            if ch >= 0x30 && ch <= 0x39 {
+                digits.append(Character(UnicodeScalar(ch)))
+                idx += 1
+            } else if digits.isEmpty {
+                idx += 1
+            } else {
+                break
+            }
+        }
+        guard let sec = Double(digits), sec > 0 else { return nil }
+        return min(sec, 120.0)
+    }
+
     private func scheduleReconnect(reason: String) {
         lock.lock()
         guard running else { lock.unlock(); return }
@@ -807,10 +890,18 @@ final class TSControlClient: @unchecked Sendable {
         noiseSession = nil
         mapStreamID = nil
         registerInFlight = false
+        let attempt = reconnectAttempt
+        reconnectAttempt = min(attempt + 1, 6)
+        let serverDelay = retryAfterDelay
+        retryAfterDelay = nil
         lock.unlock()
         old?.cancel()
         emit(.error(reason))
-        queue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+        // 指数退避 + 抖动（1s → 2s → 4s → 8s → 16s → 30s），若服务端返回 Retry-After 则取较大值
+        let baseDelay = min(30.0, pow(2.0, Double(attempt)))
+        let jitter = Double.random(in: 0...0.5)
+        let delay = max(baseDelay + jitter, serverDelay ?? 0)
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
             self?.connectControlPlane()
         }
     }

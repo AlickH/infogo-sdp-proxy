@@ -114,7 +114,28 @@ final class TSStateStore: @unchecked Sendable {
         state.tailnet = ""
         saveLocked()
         syncLegacyMarkerLocked(loggedIn: false)
+        let cachePath = (stateDir as NSString).appendingPathComponent("native-ts-netmap-cache.json")
+        try? FileManager.default.removeItem(atPath: cachePath)
         lock.unlock()
+    }
+
+    /// 本地 NetMap 缓存（对齐 Tailscale v1.104 netmapcache），加速启动并在控制面短暂不可达时保持连通。
+    func saveNetMapCache(_ snapshot: TSControlClient.NetMapSnapshot) {
+        let path = (stateDir as NSString).appendingPathComponent("native-ts-netmap-cache.json")
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        lock.lock()
+        try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        lock.unlock()
+    }
+
+    func loadNetMapCache() -> TSControlClient.NetMapSnapshot? {
+        let path = (stateDir as NSString).appendingPathComponent("native-ts-netmap-cache.json")
+        lock.lock()
+        let data = try? Data(contentsOf: URL(fileURLWithPath: path))
+        lock.unlock()
+        guard let data else { return nil }
+        return try? JSONDecoder().decode(TSControlClient.NetMapSnapshot.self, from: data)
     }
 
     private func saveLocked() {

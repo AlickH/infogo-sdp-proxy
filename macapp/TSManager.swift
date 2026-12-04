@@ -75,11 +75,17 @@ struct TSPeer: Decodable, Equatable, Identifiable {
     /// 这个对端可以作为出口节点被选用。官方客户端的「Exit Nodes」菜单
     /// 就是按这个标志筛可选项的。
     var exitNodeOption = false
+    /// 握手协议标识（如 "wg-v1-ts-pqh-v1" / "wg-v1"）。
+    var wgProtocol = ""
+    /// 是否正在使用 ML-KEM-768 混合后量子握手会话。
+    var hybridPQ = false
 
     init() {}
 
     enum CodingKeys: String, CodingKey {
         case name, ip, online, direct, os, relay, exitNodeOption
+        case wgProtocol = "protocol"
+        case hybridPQ
     }
 
     init(from decoder: Decoder) throws {
@@ -91,6 +97,8 @@ struct TSPeer: Decodable, Equatable, Identifiable {
         os = try c.decodeIfPresent(String.self, forKey: .os) ?? ""
         relay = try c.decodeIfPresent(String.self, forKey: .relay) ?? ""
         exitNodeOption = try c.decodeIfPresent(Bool.self, forKey: .exitNodeOption) ?? false
+        wgProtocol = try c.decodeIfPresent(String.self, forKey: .wgProtocol) ?? ""
+        hybridPQ = try c.decodeIfPresent(Bool.self, forKey: .hybridPQ) ?? false
     }
 }
 

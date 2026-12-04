@@ -1,7 +1,9 @@
+import CryptoKit
 import Foundation
 import Network
+import Security
 
-/// Tailscale DERP v2 中继连接客户端（TLS + 帧编解码）。
+/// Tailscale DERP v2 中继连接客户端（TLS + 帧编解码，兼容自建 DERP 的 IP 直连、InsecureForTests 与 sha256-raw 证书指纹校验）。
 final class TSDERPClient: @unchecked Sendable {
     private static let serverKeyPrefix = Data([0x44, 0x45, 0x52, 0x50, 0xF0, 0x9F, 0x94, 0x91])
     private static let frameServerKey: UInt8 = 0x01
@@ -11,12 +13,17 @@ final class TSDERPClient: @unchecked Sendable {
     private static let frameRecvPacket: UInt8 = 0x05
     private static let frameKeepAlive: UInt8 = 0x06
     private static let frameNotePreferred: UInt8 = 0x07
+    private static let framePeerGone: UInt8 = 0x08
+    private static let framePeerPresent: UInt8 = 0x09
     private static let framePing: UInt8 = 0x12
     private static let framePong: UInt8 = 0x13
 
     let regionID: Int
     let host: String
+    let dialHost: String
     let port: UInt16
+    private let certName: String?
+    private let insecureForTests: Bool
     private let nodeKey: WGCrypto.KeyPair
     private let preferred: Bool
 
@@ -36,12 +43,23 @@ final class TSDERPClient: @unchecked Sendable {
 
     private var onReady: ((Int) -> Void)?
     private var onPacket: ((Data, Data) -> Void)?
+    private var onPeerGone: ((Data) -> Void)?
     private var onDisconnect: ((Error?) -> Void)?
 
-    init(regionID: Int, host: String, port: UInt16 = 443, nodeKey: WGCrypto.KeyPair, preferred: Bool = false) {
+    init(regionID: Int,
+         host: String,
+         dialHost: String? = nil,
+         port: UInt16 = 443,
+         certName: String? = nil,
+         insecureForTests: Bool = false,
+         nodeKey: WGCrypto.KeyPair,
+         preferred: Bool = false) {
         self.regionID = regionID
         self.host = host
-        self.port = port
+        self.dialHost = (dialHost?.isEmpty == false) ? dialHost! : host
+        self.port = port > 0 ? port : 443
+        self.certName = certName
+        self.insecureForTests = insecureForTests
         self.nodeKey = nodeKey
         self.preferred = preferred
         self.queue = DispatchQueue(label: "ts.relay.\(regionID)", qos: .userInitiated)
@@ -51,10 +69,12 @@ final class TSDERPClient: @unchecked Sendable {
 
     func start(onReady: @escaping (Int) -> Void,
                onPacket: @escaping (Data, Data) -> Void,
+               onPeerGone: ((Data) -> Void)? = nil,
                onDisconnect: @escaping (Error?) -> Void) {
         lock.lock()
         self.onReady = onReady
         self.onPacket = onPacket
+        self.onPeerGone = onPeerGone
         self.onDisconnect = onDisconnect
         self.stopped = false
         self.upgraded = false
@@ -66,7 +86,47 @@ final class TSDERPClient: @unchecked Sendable {
         lock.unlock()
 
         let nwPort = NWEndpoint.Port(rawValue: port) ?? .https
-        let c = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tls)
+        let tls = NWProtocolTLS.Options()
+        let sni: String
+        if let cn = certName, !cn.isEmpty, !cn.hasPrefix("sha256-raw:") {
+            sni = cn
+        } else {
+            sni = host
+        }
+        sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, sni)
+
+        let expectedSHA256Hex: String?
+        if let cn = certName, cn.hasPrefix("sha256-raw:") {
+            expectedSHA256Hex = String(cn.dropFirst("sha256-raw:".count)).lowercased()
+        } else {
+            expectedSHA256Hex = nil
+        }
+
+        if insecureForTests || expectedSHA256Hex != nil {
+            let skipVerify = insecureForTests
+            sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, trust, complete in
+                if skipVerify {
+                    complete(true)
+                    return
+                }
+                guard let expected = expectedSHA256Hex else {
+                    complete(false)
+                    return
+                }
+                let secTrust = sec_trust_copy_ref(trust).takeRetainedValue()
+                guard let chain = SecTrustCopyCertificateChain(secTrust) as? [SecCertificate],
+                      let leaf = chain.first else {
+                    complete(false)
+                    return
+                }
+                let der = SecCertificateCopyData(leaf) as Data
+                let digestHex = SHA256.hash(data: der).map { String(format: "%02x", $0) }.joined()
+                complete(digestHex == expected)
+            }, queue)
+        }
+
+        let params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+        let c = NWConnection(host: NWEndpoint.Host(dialHost), port: nwPort, using: params)
         lock.lock(); self.conn = c; lock.unlock()
 
         c.stateUpdateHandler = { [weak self] state in
@@ -233,6 +293,18 @@ final class TSDERPClient: @unchecked Sendable {
             let cb = onPacket
             lock.unlock()
             cb?(srcKey, body)
+
+        case Self.framePeerGone:
+            if payload.count >= 32 {
+                let goneKey = Data(payload.prefix(32))
+                lock.lock()
+                let cb = onPeerGone
+                lock.unlock()
+                cb?(goneKey)
+            }
+
+        case Self.framePeerPresent:
+            break
 
         case Self.framePing:
             if payload.count >= 8 {

@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Network
+import SystemConfiguration
 
 /// Tailscale Magicsock 传输层（实现 `WGTransport` 协议，直接挂载在 `NativeWGDevice` 上）。
 final class TSMagicTransport: WGTransport, @unchecked Sendable {
@@ -40,6 +41,7 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
     private let lock = NSLock()
 
     var onEndpointsChanged: (@Sendable ([String], Int) -> Void)?
+    var onHomeDERPChanged: (@Sendable (Int) -> Void)?
 
     private var derpOnly: Bool
     private var derpMap: TSControlTypes.DERPMap?
@@ -53,6 +55,7 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
     private var sharedDiscoKeys: [Data: Data] = [:]
     private var pendingDiscoPings: [Data: DiscoPingProbe] = [:]
     private var lastInitiation: [Data: (datagram: Data, sentAt: Date)] = [:]
+    private var lastCallMeMaybeSentAt: [Data: Date] = [:]
 
     private let udpTransport = WGUDPTransport(listenPort: 0)
     private var wgReceiveHandler: (@Sendable (Data, WGEndpoint) -> Void)?
@@ -61,6 +64,7 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
     private var pendingSTUN: [Data: STUNProbe] = [:]
     private var regionRTTs: [Int: TimeInterval] = [:]
     private var stunTimer: DispatchSourceTimer?
+    private var homeFallbackTimer: DispatchSourceTimer?
     private var pathMonitor: NWPathMonitor?
     private var sawInitialPath = false
     private var running = false
@@ -90,42 +94,146 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
     func updateDERPMap(_ map: TSControlTypes.DERPMap, preferredRegionID: Int? = nil) {
         lock.lock()
         self.derpMap = map
+        // 若旧 homeRegionID 已不在最新 DERPMap 中或不可用，则清空等待重新测速
+        if homeRegionID > 0 {
+            let existing = map.Regions?["\(homeRegionID)"]
+            if existing == nil || existing?.canServeDERP != true || existing?.Avoid == true {
+                homeRegionID = 0
+            }
+        }
         let chosen: Int
-        if let pref = preferredRegionID, pref > 0 {
+        if let pref = preferredRegionID, pref > 0, map.Regions?["\(pref)"]?.canServeDERP == true {
             chosen = pref
         } else if homeRegionID > 0 {
             chosen = homeRegionID
-        } else if let bestByRTT = regionRTTs.min(by: { $0.value < $1.value })?.key {
+        } else if let bestByRTT = bestDERPRegionLocked(map: map)?.regionID {
             chosen = bestByRTT
         } else {
-            let sortedIDs = (map.Regions?.values.map(\.RegionID) ?? []).sorted()
-            chosen = sortedIDs.first ?? 1
+            // 尚未收到 STUN RTT 时不盲选 Region 1 (nyc)，先发起探测并设短兜底定时器
+            chosen = 0
         }
-        let changedHome = (chosen != self.homeRegionID)
-        self.homeRegionID = chosen
+        let changedHome = (chosen > 0 && chosen != self.homeRegionID)
+        if chosen > 0 {
+            self.homeRegionID = chosen
+        }
         let isRunning = running
         let eps = localEndpoints
         let cb = onEndpointsChanged
+        let homeCb = onHomeDERPChanged
         lock.unlock()
 
         if isRunning {
-            ensureDERPConnected(regionID: chosen, preferred: true)
             probeSTUNAllRegions(map: map)
-            if changedHome {
-                cb?(eps, chosen)
+            if chosen > 0 {
+                ensureDERPConnected(regionID: chosen, preferred: true)
+                if changedHome {
+                    cb?(eps, chosen)
+                    homeCb?(chosen)
+                }
+            } else {
+                scheduleHomeFallbackIfNeeded()
             }
         }
     }
 
+    private func bestDERPRegionLocked(map: TSControlTypes.DERPMap) -> (regionID: Int, rtt: TimeInterval)? {
+        guard let regions = map.Regions else { return nil }
+        var best: (Int, TimeInterval)?
+        for (rid, rtt) in regionRTTs {
+            guard let reg = regions["\(rid)"], reg.canServeDERP, reg.Avoid != true else { continue }
+            if best == nil || rtt < best!.1 {
+                best = (rid, rtt)
+            }
+        }
+        if let best { return best }
+        for (rid, rtt) in regionRTTs {
+            guard let reg = regions["\(rid)"], reg.canServeDERP else { continue }
+            if best == nil || rtt < best!.1 {
+                best = (rid, rtt)
+            }
+        }
+        return best
+    }
+
+    private func scheduleHomeFallbackIfNeeded() {
+        lock.lock()
+        guard running, homeRegionID == 0, homeFallbackTimer == nil else {
+            lock.unlock()
+            return
+        }
+        let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        homeFallbackTimer = t
+        lock.unlock()
+
+        t.schedule(deadline: .now() + 0.8)
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let stillNoHome = self.running && self.homeRegionID == 0
+            let map = self.derpMap
+            self.lock.unlock()
+            if stillNoHome, let map {
+                // 0.8s 内 STUN 未返回时，自动启动基于物理网卡的 TCP 直连测速（绕过 utun，1 RTT 对齐官方 /derp/latency-check 思路）
+                self.probeDERPTCPFallback(map: map)
+            }
+            // 再等待 1.5s，若 TCP 测速也未选出则执行最终兜底
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                self.homeFallbackTimer?.cancel()
+                self.homeFallbackTimer = nil
+                guard self.running, self.homeRegionID == 0, let map = self.derpMap, let regions = map.Regions else {
+                    self.lock.unlock()
+                    return
+                }
+                let fallbackID: Int
+                if let best = self.bestDERPRegionLocked(map: map)?.regionID {
+                    fallbackID = best
+                } else {
+                    let usable = regions.values.filter { $0.canServeDERP && $0.Avoid != true }
+                    let custom = usable.filter { $0.RegionID >= 900 }.sorted { $0.RegionID < $1.RegionID }
+                    if let firstCustom = custom.first {
+                        fallbackID = firstCustom.RegionID
+                    } else if let firstUsable = usable.sorted(by: { $0.RegionID < $1.RegionID }).first {
+                        fallbackID = firstUsable.RegionID
+                    } else {
+                        fallbackID = regions.values.map(\.RegionID).sorted().first ?? 1
+                    }
+                }
+                self.homeRegionID = fallbackID
+                let code = regions["\(fallbackID)"]?.RegionCode ?? "derp-\(fallbackID)"
+                let eps = self.localEndpoints
+                let cb = self.onEndpointsChanged
+                let homeCb = self.onHomeDERPChanged
+                self.lock.unlock()
+
+                Diag.log("ts", "STUN/TCP 兜底选择 HomeDERP -> region=\(fallbackID)(\(code))")
+                self.ensureDERPConnected(regionID: fallbackID, preferred: true)
+                cb?(eps, fallbackID)
+                homeCb?(fallbackID)
+            }
+        }
+        t.resume()
+    }
+
     func updatePeers(_ peers: [PeerPathInfo]) {
         lock.lock()
+        let prevPeers = peersByNodeKey
+        var activeNodeKeys = Set<Data>()
+        var activeDiscoKeys = Set<Data>()
         peersByNodeKey.removeAll()
         peersByDiscoKey.removeAll()
         nodeKeyByHex.removeAll()
         for p in peers {
+            activeNodeKeys.insert(p.nodePublicKey)
             peersByNodeKey[p.nodePublicKey] = p
             nodeKeyByHex[WGCrypto.hex(from: p.nodePublicKey)] = p.nodePublicKey
+            // 对端 DiscoKey 轮换时重置直连状态，促使立即重新打洞
+            if let old = prevPeers[p.nodePublicKey], old.discoPublicKey != p.discoPublicKey {
+                pathStates.removeValue(forKey: p.nodePublicKey)
+            }
             if let dk = p.discoPublicKey {
+                activeDiscoKeys.insert(dk)
                 peersByDiscoKey[dk] = p
                 if sharedDiscoKeys[dk] == nil,
                    let sk = try? TSNaClBox.sharedKey(myPrivate: discoKey, peerPublic: dk) {
@@ -133,6 +241,11 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
                 }
             }
         }
+        // 清理已移除对端的遗留状态，避免长期运行内存增长
+        pathStates = pathStates.filter { activeNodeKeys.contains($0.key) }
+        lastInitiation = lastInitiation.filter { activeNodeKeys.contains($0.key) }
+        lastCallMeMaybeSentAt = lastCallMeMaybeSentAt.filter { activeNodeKeys.contains($0.key) }
+        sharedDiscoKeys = sharedDiscoKeys.filter { activeDiscoKeys.contains($0.key) }
         lock.unlock()
     }
 
@@ -156,11 +269,13 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
             self?.handleUDPDatagram(datagram, from: srcEP)
         }
         refreshLocalEndpoints()
+        requestNATPMPMapping()
 
         let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         t.schedule(deadline: .now() + 25, repeating: 30)
         t.setEventHandler { [weak self] in
             guard let self else { return }
+            self.udpTransport.rebindPhysicalInterface()
             self.refreshLocalEndpoints()
             self.lock.lock()
             let curMap = self.derpMap
@@ -188,8 +303,10 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
             }
             self.lock.unlock()
             guard !isFirst, active else { return }
+            self.udpTransport.rebindPhysicalInterface()
             self.udpTransport.clearResolvedCache()
             self.refreshLocalEndpoints(forceNotify: true)
+            self.requestNATPMPMapping()
             if let curMap { self.probeSTUNAllRegions(map: curMap) }
         }
         lock.lock()
@@ -260,12 +377,9 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
             return
         }
 
-        // 缓存最近一次在途 WG Handshake Initiation，切入直连时立即重发避免 5s 冷却
-        if datagram.count == 148,
-           datagram[datagram.startIndex] == 1,
-           datagram[datagram.startIndex + 1] == 0,
-           datagram[datagram.startIndex + 2] == 0,
-           datagram[datagram.startIndex + 3] == 0 {
+        // 缓存最近一次在途 WG Handshake Initiation（兼容 148B 标准握手与 1348B 后量子混合握手），切入直连时立即重发避免 5s 冷却
+        if (datagram.count == WGConstants.initiationSize || datagram.count == WGConstants.hybridInitiationSize),
+           (datagram.readLE32(at: 0) & WGConstants.messageTypeMask) == WGConstants.msgInitiation {
             lock.lock()
             lastInitiation[dstNodeKey] = (datagram, now)
             lock.unlock()
@@ -303,16 +417,19 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         lock.lock()
         running = false
         let t = stunTimer; stunTimer = nil
+        let ft = homeFallbackTimer; homeFallbackTimer = nil
         let mon = pathMonitor; pathMonitor = nil
         let clients = Array(derpClients.values)
         derpClients.removeAll()
         pendingSTUN.removeAll()
         pendingDiscoPings.removeAll()
         lastInitiation.removeAll()
+        lastCallMeMaybeSentAt.removeAll()
         wgReceiveHandler = nil
         lock.unlock()
 
         t?.cancel()
+        ft?.cancel()
         mon?.cancel()
         udpTransport.stop()
         for c in clients { c.stop() }
@@ -327,16 +444,29 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
             lock.unlock()
             return
         }
-        let port = UInt16(node.DERPPort ?? 443)
-        let client = TSDERPClient(regionID: regionID, host: node.HostName, port: port,
-                                  nodeKey: nodeKey, preferred: preferred)
+        let client = TSDERPClient(
+            regionID: regionID,
+            host: node.HostName,
+            dialHost: node.effectiveIPv4,
+            port: node.effectiveDERPPort,
+            certName: node.CertName,
+            insecureForTests: node.InsecureForTests == true,
+            nodeKey: nodeKey,
+            preferred: preferred
+        )
         derpClients[regionID] = client
         lock.unlock()
 
         client.start(
             onReady: { _ in },
             onPacket: { [weak self] srcNodeKey, payload in
-                self?.handleDERPPacket(srcNodeKey: srcNodeKey, payload: payload)
+                self?.handleDERPPacket(srcNodeKey: srcNodeKey, payload: payload, regionID: regionID)
+            },
+            onPeerGone: { [weak self] goneNodeKey in
+                guard let self else { return }
+                self.lock.lock()
+                self.lastInitiation.removeValue(forKey: goneNodeKey)
+                self.lock.unlock()
             },
             onDisconnect: { [weak self] _ in
                 guard let self else { return }
@@ -355,9 +485,9 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         )
     }
 
-    private func handleDERPPacket(srcNodeKey: Data, payload: Data) {
+    private func handleDERPPacket(srcNodeKey: Data, payload: Data, regionID: Int) {
         if isDiscoPacket(payload) {
-            handleDiscoPacket(payload, fromUDP: nil, viaDERPSource: srcNodeKey)
+            handleDiscoPacket(payload, fromUDP: nil, viaDERPSource: srcNodeKey, viaDERPRegion: regionID)
             return
         }
         lock.lock()
@@ -372,7 +502,7 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
             return
         }
         if isDiscoPacket(datagram) {
-            handleDiscoPacket(datagram, fromUDP: srcEP, viaDERPSource: nil)
+            handleDiscoPacket(datagram, fromUDP: srcEP, viaDERPSource: nil, viaDERPRegion: nil)
             return
         }
         lock.lock()
@@ -385,7 +515,7 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         data.count >= 6 + 32 + 24 + 16 && data.prefix(6) == Self.discoMagic
     }
 
-    private func handleDiscoPacket(_ packet: Data, fromUDP srcEP: WGEndpoint?, viaDERPSource: Data?) {
+    private func handleDiscoPacket(_ packet: Data, fromUDP srcEP: WGEndpoint?, viaDERPSource: Data?, viaDERPRegion: Int?) {
         let base = packet.startIndex
         let senderDiscoPub = Data(packet[(base + 6)..<(base + 38)])
         let nonce = Data(packet[(base + 38)..<(base + 62)])
@@ -397,7 +527,7 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         let onlyDERP = derpOnly
         lock.unlock()
 
-        guard !onlyDERP, let peer, let shared,
+        guard let peer, let shared,
               let plain = TSNaClBox.open(ciphertextWithTag: boxed, nonce24: nonce, sharedKey: shared),
               plain.count >= 2 else {
             return
@@ -408,15 +538,31 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
 
         switch msgType {
         case Self.discoPing:
-            guard body.count >= 12, let srcEP else { return }
+            guard body.count >= 12 else { return }
             let txID = Data(body.prefix(12))
-            if let pong = buildDiscoPong(txID: txID, srcEP: srcEP, sharedKey: shared) {
-                udpTransport.send(pong, to: srcEP)
+            if let srcEP {
+                guard !onlyDERP else { return }
+                if let pong = buildDiscoPong(txID: txID, srcEP: srcEP, sharedKey: shared) {
+                    udpTransport.send(pong, to: srcEP)
+                }
+                recordDirectPath(nodeKey: peer.nodePublicKey, endpoint: srcEP, rtt: nil)
+            } else if let regionID = viaDERPRegion, regionID > 0 {
+                // 对齐官方 magicsock：经 DERP 收到的 DISCO Ping（如 `tailscale ping`）经由 DERP 回 Pong，
+                // Pong.Src 填 DerpMagicIPAddr (127.3.3.40) + regionID。
+                let derpSrc = WGEndpoint.udp(host: "127.3.3.40", port: UInt16(clamping: regionID))
+                if let pong = buildDiscoPong(txID: txID, srcEP: derpSrc, sharedKey: shared) {
+                    let dstKey = viaDERPSource ?? peer.nodePublicKey
+                    let replyRegion = peer.homeDERP > 0 ? peer.homeDERP : regionID
+                    ensureDERPConnected(regionID: replyRegion, preferred: replyRegion == currentHomeRegion)
+                    lock.lock()
+                    let client = derpClients[replyRegion] ?? derpClients[regionID]
+                    lock.unlock()
+                    client?.sendPacket(pong, toNodeKey: dstKey)
+                }
             }
-            recordDirectPath(nodeKey: peer.nodePublicKey, endpoint: srcEP, rtt: nil)
 
         case Self.discoPong:
-            guard body.count >= 30, let srcEP else { return }
+            guard !onlyDERP, body.count >= 30, let srcEP else { return }
             let txID = Data(body.prefix(12))
             let now = Date()
             lock.lock()
@@ -425,23 +571,85 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
             let rtt = probe.map { now.timeIntervalSince($0.sentAt) }
             recordDirectPath(nodeKey: peer.nodePublicKey, endpoint: srcEP, rtt: rtt)
 
+            // 从 Pong.Src (body[12..<30]) 学习对端看到的本机公网映射地址（即使 STUN 3478 被网络屏蔽也能拿到公网端点供双 NAT 打洞）
+            if let reflected = parseAddrPort18(Data(body[body.startIndex + 12 ..< body.startIndex + 30])),
+               case let .udp(host, port) = reflected,
+               Self.isPublicUnicastIP(host), port > 0 {
+                let epStr = reflected.description
+                lock.lock()
+                let inserted = stunPublicEndpoints.insert(epStr).inserted
+                lock.unlock()
+                if inserted {
+                    Diag.log("ts", "从 DISCO Pong 学习到本机公网映射地址 -> \(epStr)")
+                    refreshLocalEndpoints(forceNotify: true)
+                }
+            }
+
         case Self.discoCallMeMaybe:
+            guard !onlyDERP else { return }
+            let now = Date()
             var off = body.startIndex
             while off + 18 <= body.endIndex {
                 if let ep = parseAddrPort18(Data(body[off..<(off + 18)])) {
                     if let (ping, txID) = buildDiscoPing(sharedKey: shared) {
                         lock.lock()
-                        pendingDiscoPings[txID] = DiscoPingProbe(nodeKey: peer.nodePublicKey, endpoint: ep, sentAt: Date())
+                        pendingDiscoPings[txID] = DiscoPingProbe(nodeKey: peer.nodePublicKey, endpoint: ep, sentAt: now)
                         lock.unlock()
                         udpTransport.send(ping, to: ep)
                     }
                 }
                 off += 18
             }
+            // 若当前尚未直连，回发一次 CallMeMaybe 让对端同步拿到本机最新公网映射端口（双向同时打洞）
+            let shouldReciprocate: Bool
+            let targetRegion: Int
+            lock.lock()
+            let isAlreadyDirect = pathStates[peer.nodePublicKey]?.isDirect == true
+            let lastCMM = lastCallMeMaybeSentAt[peer.nodePublicKey] ?? .distantPast
+            if !isAlreadyDirect && now.timeIntervalSince(lastCMM) >= 3.0 {
+                lastCallMeMaybeSentAt[peer.nodePublicKey] = now
+                shouldReciprocate = true
+            } else {
+                shouldReciprocate = false
+            }
+            targetRegion = peer.homeDERP > 0 ? peer.homeDERP : homeRegionID
+            lock.unlock()
+            if shouldReciprocate, targetRegion > 0, let cmm = buildDiscoCallMeMaybe(sharedKey: shared) {
+                ensureDERPConnected(regionID: targetRegion, preferred: targetRegion == currentHomeRegion)
+                lock.lock()
+                let client = derpClients[targetRegion]
+                lock.unlock()
+                client?.sendPacket(cmm, toNodeKey: peer.nodePublicKey)
+            }
         default:
             break
         }
-        _ = viaDERPSource
+    }
+
+    private static func isPublicUnicastIP(_ host: String) -> Bool {
+        var v4 = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+            let ip = UInt32(bigEndian: v4.s_addr)
+            let a = (ip >> 24) & 0xFF
+            let b = (ip >> 16) & 0xFF
+            if a == 0 || a == 10 || a == 127 { return false }
+            if a == 100 && (b >= 64 && b <= 127) { return false } // CGNAT
+            if a == 169 && b == 254 { return false }              // link-local
+            if a == 172 && (b >= 16 && b <= 31) { return false }  // RFC1918
+            if a == 192 && b == 168 { return false }              // RFC1918
+            if a >= 224 { return false }                          // multicast/reserved
+            return true
+        }
+        var v6 = in6_addr()
+        if host.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 {
+            let bytes = withUnsafeBytes(of: &v6) { Array($0) }
+            if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 { return false } // link-local
+            if (bytes[0] & 0xfe) == 0xfc { return false }                     // ULA fc00::/7
+            if bytes[0] == 0xff { return false }                              // multicast
+            if bytes.prefix(15).allSatisfy({ $0 == 0 }) { return false }      // :: / ::1
+            return true
+        }
+        return false
     }
 
     static func shouldSwitchDirectPath(current: WGEndpoint?,
@@ -664,14 +872,15 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
     }
 
     private func probeSTUNAllRegions(map: TSControlTypes.DERPMap) {
+        udpTransport.rebindPhysicalInterface()
         guard let regions = map.Regions else { return }
         let now = Date()
         var targets: [(regionID: Int, host: String, port: UInt16)] = []
         for (_, region) in regions {
-            guard let node = region.Nodes?.first else { continue }
-            let stunPort = UInt16(node.STUNPort ?? 3478)
-            guard stunPort > 0 else { continue }
-            let host = node.IPv4 ?? node.HostName
+            guard let node = region.Nodes?.first(where: { $0.effectiveSTUNPort != nil }),
+                  let stunPort = node.effectiveSTUNPort else { continue }
+            let host = node.effectiveDialHost
+            guard !host.isEmpty else { continue }
             targets.append((region.RegionID, host, stunPort))
         }
         guard !targets.isEmpty else { return }
@@ -699,20 +908,167 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         }
         let rtt = now.timeIntervalSince(probe.sentAt)
         regionRTTs[probe.regionID] = rtt
-        let bestRegion = regionRTTs.min(by: { $0.value < $1.value })?.key ?? homeRegionID
-        let homeChanged = (bestRegion > 0 && bestRegion != homeRegionID)
-        if homeChanged {
-            homeRegionID = bestRegion
+        let map = derpMap
+        var homeChanged = false
+        var chosenRegion = homeRegionID
+        var chosenRTT = rtt
+        var chosenCode = ""
+        if let map, let best = bestDERPRegionLocked(map: map) {
+            let currentRTT = homeRegionID > 0 ? regionRTTs[homeRegionID] : nil
+            let shouldSwitch: Bool
+            if homeRegionID == 0 || currentRTT == nil {
+                shouldSwitch = true
+            } else if best.regionID != homeRegionID, let cur = currentRTT {
+                // 迟滞阈值 15ms，避免多个近邻 DERP 之间频繁抖动
+                shouldSwitch = (best.rtt + 0.015 < cur)
+            } else {
+                shouldSwitch = false
+            }
+            if shouldSwitch {
+                homeRegionID = best.regionID
+                chosenRegion = best.regionID
+                chosenRTT = best.rtt
+                chosenCode = map.Regions?["\(best.regionID)"]?.RegionCode ?? "derp-\(best.regionID)"
+                homeChanged = true
+                homeFallbackTimer?.cancel()
+                homeFallbackTimer = nil
+            }
         }
         let addedPublic = stunPublicEndpoints.insert(resp.mappedEndpoint).inserted
+        let homeCb = onHomeDERPChanged
         lock.unlock()
 
         if homeChanged {
-            ensureDERPConnected(regionID: bestRegion, preferred: true)
+            Diag.log("ts", "STUN 选优 HomeDERP -> region=\(chosenRegion)(\(chosenCode)) rtt=\(Int(chosenRTT * 1000))ms public=\(resp.mappedEndpoint)")
+            ensureDERPConnected(regionID: chosenRegion, preferred: true)
+            homeCb?(chosenRegion)
         }
         if addedPublic || homeChanged {
             refreshLocalEndpoints(forceNotify: true)
         }
+    }
+
+    /// STUN（UDP 3478）全部无响应时，通过物理网卡直连 TCP 建连测量 DERP 延迟（1 RTT，比 HTTPS /derp/latency-check 更快且完全绕过 utun）。
+    private func probeDERPTCPFallback(map: TSControlTypes.DERPMap) {
+        guard let regions = map.Regions else { return }
+        let usable = regions.values.filter { $0.canServeDERP && $0.Avoid != true }
+        let custom = usable.filter { $0.RegionID >= 900 }.sorted { $0.RegionID < $1.RegionID }
+        let official = usable.filter { $0.RegionID < 900 }.sorted { $0.RegionID < $1.RegionID }.prefix(6)
+        let candidates = Array(custom) + Array(official)
+        guard !candidates.isEmpty else { return }
+
+        let probeQueue = DispatchQueue.global(qos: .utility)
+        for region in candidates {
+            guard let node = region.Nodes?.first(where: { $0.STUNOnly != true }) else { continue }
+            let host = node.effectiveDialHost
+            guard !host.isEmpty else { continue }
+            let port = node.effectiveDERPPort
+            let rid = region.RegionID
+            let code = region.RegionCode ?? "derp-\(rid)"
+            let sentAt = Date()
+            DirectEgress.dial(host: host, port: port, queue: probeQueue) { [weak self] result in
+                guard let self else { return }
+                guard case let .success(stream) = result else { return }
+                stream.cancel()
+                let rtt = Date().timeIntervalSince(sentAt)
+                self.recordTCPDERPProbeRTT(regionID: rid, code: code, rtt: rtt)
+            }
+        }
+    }
+
+    private func recordTCPDERPProbeRTT(regionID: Int, code: String, rtt: TimeInterval) {
+        lock.lock()
+        guard running else { lock.unlock(); return }
+        regionRTTs[regionID] = rtt
+        guard let map = derpMap, let best = bestDERPRegionLocked(map: map) else {
+            lock.unlock()
+            return
+        }
+        let currentRTT = homeRegionID > 0 ? regionRTTs[homeRegionID] : nil
+        let shouldSwitch: Bool
+        if homeRegionID == 0 || currentRTT == nil {
+            shouldSwitch = true
+        } else if best.regionID != homeRegionID, let cur = currentRTT {
+            shouldSwitch = (best.rtt + 0.015 < cur)
+        } else {
+            shouldSwitch = false
+        }
+        var homeChanged = false
+        var chosenRegion = homeRegionID
+        var chosenCode = code
+        if shouldSwitch {
+            homeRegionID = best.regionID
+            chosenRegion = best.regionID
+            chosenCode = map.Regions?["\(best.regionID)"]?.RegionCode ?? "derp-\(best.regionID)"
+            homeChanged = true
+            homeFallbackTimer?.cancel()
+            homeFallbackTimer = nil
+        }
+        let homeCb = onHomeDERPChanged
+        lock.unlock()
+
+        if homeChanged {
+            Diag.log("ts", "TCP 选优 HomeDERP -> region=\(chosenRegion)(\(chosenCode)) rtt=\(Int(best.rtt * 1000))ms")
+            ensureDERPConnected(regionID: chosenRegion, preferred: true)
+            homeCb?(chosenRegion)
+            refreshLocalEndpoints(forceNotify: true)
+        }
+    }
+
+    /// 轻量 NAT-PMP (RFC 6886) 自动端口映射：向默认网关 UDP:5351 请求公网 IP 与本机 WireGuard UDP 端口映射。
+    private func requestNATPMPMapping() {
+        let localPort = udpTransport.boundPort4
+        guard localPort > 0 else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self, let gw = Self.defaultIPv4Gateway() else { return }
+            guard let transport = DirectUDPTransport(host: gw, port: 5351) else { return }
+            defer { transport.close() }
+
+            // Step 1: External Address Request (version=0, op=0)
+            let extReq = Data([0x00, 0x00])
+            guard transport.send(extReq, host: gw, port: 5351) == nil,
+                  let extResp = transport.receive(),
+                  extResp.payload.count >= 12,
+                  extResp.payload[0] == 0x00, extResp.payload[1] == 0x80,
+                  extResp.payload[2] == 0x00, extResp.payload[3] == 0x00 else { return }
+            let extIP = "\(extResp.payload[8]).\(extResp.payload[9]).\(extResp.payload[10]).\(extResp.payload[11])"
+            guard Self.isPublicUnicastIP(extIP) else { return }
+
+            // Step 2: Map UDP Port Request (version=0, op=1, internalPort, externalPort, lifetime=3600s)
+            var mapReq = Data(capacity: 12)
+            mapReq.append(contentsOf: [0x00, 0x01, 0x00, 0x00])
+            mapReq.append(UInt8(localPort >> 8)); mapReq.append(UInt8(localPort & 0xFF))
+            mapReq.append(UInt8(localPort >> 8)); mapReq.append(UInt8(localPort & 0xFF))
+            let lifetime: UInt32 = 3600
+            mapReq.append(UInt8((lifetime >> 24) & 0xFF))
+            mapReq.append(UInt8((lifetime >> 16) & 0xFF))
+            mapReq.append(UInt8((lifetime >> 8) & 0xFF))
+            mapReq.append(UInt8(lifetime & 0xFF))
+            guard transport.send(mapReq, host: gw, port: 5351) == nil,
+                  let mapResp = transport.receive(),
+                  mapResp.payload.count >= 16,
+                  mapResp.payload[0] == 0x00, mapResp.payload[1] == 0x81,
+                  mapResp.payload[2] == 0x00, mapResp.payload[3] == 0x00 else { return }
+            let mappedPort = (UInt16(mapResp.payload[10]) << 8) | UInt16(mapResp.payload[11])
+            guard mappedPort > 0 else { return }
+            let ep = "\(extIP):\(mappedPort)"
+            self.lock.lock()
+            let inserted = self.stunPublicEndpoints.insert(ep).inserted
+            self.lock.unlock()
+            if inserted {
+                Diag.log("ts", "NAT-PMP 端口映射成功 -> \(ep) (local=\(localPort), gw=\(gw))")
+                self.refreshLocalEndpoints(forceNotify: true)
+            }
+        }
+    }
+
+    private static func defaultIPv4Gateway() -> String? {
+        guard let store = SCDynamicStoreCreate(nil, "FlameTSNATPMP" as CFString, nil, nil),
+              let dict = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? [String: Any],
+              let router = dict["Router"] as? String, !router.isEmpty else {
+            return nil
+        }
+        return router
     }
 
     private func refreshLocalEndpoints(forceNotify: Bool = false) {

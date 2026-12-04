@@ -46,11 +46,13 @@ protocol WGTransport: AnyObject, Sendable {
 /// 标准 WireGuard BSD UDP 传输层（支持 IPv4/IPv6 双栈、非阻塞事件驱动收发、异步域名解析与 sockaddr 缓存）。
 final class WGUDPTransport: WGTransport, @unchecked Sendable {
     private let listenPort: UInt16
+    private let bindToPhysicalInterface: Bool
     private let lock = NSLock()
     private let ioQueue = DispatchQueue(label: "com.alick.flame.wg.udp", qos: .userInitiated)
     private let dnsQueue = DispatchQueue(label: "com.alick.flame.wg.dns", qos: .utility)
     private var fd4: Int32 = -1
     private var fd6: Int32 = -1
+    private var boundIfIndex: UInt32 = 0
     private var source4: DispatchSourceRead?
     private var source6: DispatchSourceRead?
     private var _boundPort4: UInt16 = 0
@@ -66,8 +68,9 @@ final class WGUDPTransport: WGTransport, @unchecked Sendable {
         let resolvedAt: Date
     }
 
-    init(listenPort: UInt16 = 0) {
+    init(listenPort: UInt16 = 0, bindToPhysicalInterface: Bool = true) {
         self.listenPort = listenPort
+        self.bindToPhysicalInterface = bindToPhysicalInterface
     }
 
     deinit {
@@ -84,14 +87,31 @@ final class WGUDPTransport: WGTransport, @unchecked Sendable {
         return _boundPort6
     }
 
+    /// 将已打开的 UDP socket 重新绑定到当前物理网卡（绕过本机 utun 默认路由，防止 STUN/DISCO/WG 报文回环进代理）。
+    func rebindPhysicalInterface() {
+        guard bindToPhysicalInterface else { return }
+        let idx = PhysicalPath.shared.index
+        guard idx != 0 else { return }
+        lock.lock()
+        let s4 = fd4
+        let s6 = fd6
+        let changed = (idx != boundIfIndex)
+        if changed { boundIfIndex = idx }
+        lock.unlock()
+        guard changed else { return }
+        if s4 >= 0 { _ = PhysicalPath.bind(s4, family: AF_INET) }
+        if s6 >= 0 { _ = PhysicalPath.bind(s6, family: AF_INET6) }
+    }
+
     func start(onReceive: @escaping @Sendable (Data, WGEndpoint) -> Void) throws {
         lock.lock()
         if running {
             lock.unlock()
             return
         }
-        let s4 = try Self.openUDPSocket(family: AF_INET, port: listenPort)
-        let s6 = try? Self.openUDPSocket(family: AF_INET6, port: listenPort)
+        let s4 = try Self.openUDPSocket(family: AF_INET, port: listenPort, bindToPhysical: bindToPhysicalInterface)
+        let s6 = try? Self.openUDPSocket(family: AF_INET6, port: listenPort, bindToPhysical: bindToPhysicalInterface)
+        self.boundIfIndex = bindToPhysicalInterface ? PhysicalPath.shared.index : 0
         self.fd4 = s4
         self.fd6 = s6 ?? -1
         self._boundPort4 = Self.queryBoundPort(fd: s4, family: AF_INET)
@@ -349,13 +369,17 @@ final class WGUDPTransport: WGTransport, @unchecked Sendable {
         )
     }
 
-    private static func openUDPSocket(family: Int32, port: UInt16) throws -> Int32 {
+    private static func openUDPSocket(family: Int32, port: UInt16, bindToPhysical: Bool) throws -> Int32 {
         let fd = Darwin.socket(family, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else {
             throw WGError.invalidConfig("创建 UDP socket 失败: errno=\(errno)")
         }
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        if bindToPhysical {
+            // 绑定物理网卡（IP_BOUND_IF / IPV6_BOUND_IF），避免 TUN 模式下公网 STUN / DISCO / WG 报文被自己的 utun 截获
+            _ = PhysicalPath.bind(fd, family: family)
+        }
         let flags = Darwin.fcntl(fd, F_GETFL, 0)
         if flags >= 0 {
             _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)

@@ -62,7 +62,8 @@ final class NativeWGDevice: @unchecked Sendable {
                     allowedIPs: [String] = [],
                     persistentKeepalive: TimeInterval = 0,
                     reserved: (UInt8, UInt8, UInt8)? = nil,
-                    replaceAllowedIPs: Bool = true) -> WGPeer {
+                    replaceAllowedIPs: Bool = true,
+                    hybridHandshake: Bool = false) -> WGPeer {
         lock.lock()
         let peer: WGPeer
         if let existing = peersByPubKey[publicKey] {
@@ -71,6 +72,7 @@ final class NativeWGDevice: @unchecked Sendable {
             if let endpoint { peer.endpoint = endpoint }
             peer.persistentKeepalive = persistentKeepalive
             if let reserved { peer.reserved = reserved }
+            peer.hybridHandshake = hybridHandshake
         } else {
             peer = WGPeer(
                 publicKey: publicKey,
@@ -78,7 +80,8 @@ final class NativeWGDevice: @unchecked Sendable {
                 endpoint: endpoint,
                 persistentKeepalive: persistentKeepalive,
                 reserved: reserved,
-                allowEndpointRoaming: allowEndpointRoaming
+                allowEndpointRoaming: allowEndpointRoaming,
+                hybridHandshake: hybridHandshake
             )
             peersByPubKey[publicKey] = peer
         }
@@ -195,14 +198,17 @@ final class NativeWGDevice: @unchecked Sendable {
             datagram = deobf
         }
 
-        // 2. 清除 WARP reserved 字节（WireGuard 标准类型头 1..3 字节恒为 0）
-        if datagram.count >= 4, (datagram[1] != 0 || datagram[2] != 0 || datagram[3] != 0) {
+        // 2. 仅在配置了 WARP reserved 时清除 1..3 字节，避免破坏 Tailscale 握手重试位（bit 31）的 MAC1 校验
+        let needsReservedStrip: Bool = lock.withLock {
+            globalReserved != nil || peersByPubKey.values.contains { $0.reserved != nil }
+        }
+        if needsReservedStrip, datagram.count >= 4, (datagram[1] != 0 || datagram[2] != 0 || datagram[3] != 0) {
             datagram[1] = 0
             datagram[2] = 0
             datagram[3] = 0
         }
 
-        let msgType = datagram.readLE32(at: 0)
+        let msgType = datagram.readLE32(at: 0) & WGConstants.messageTypeMask
         switch msgType {
         case WGConstants.msgInitiation:
             handleInitiation(datagram, from: endpoint)
@@ -248,7 +254,7 @@ final class NativeWGDevice: @unchecked Sendable {
     }
 
     private func handleResponse(_ datagram: Data, from endpoint: WGEndpoint) {
-        guard datagram.count == WGConstants.responseSize else { return }
+        guard datagram.count == WGConstants.responseSize || datagram.count == WGConstants.hybridResponseSize else { return }
         let receiverIdx = datagram.readLE32(at: 8)
         lock.lock()
         guard let peer = indexTable[receiverIdx] else { lock.unlock(); return }

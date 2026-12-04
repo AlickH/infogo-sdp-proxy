@@ -84,8 +84,18 @@ enum WGConstants {
     static let msgCookieReply: UInt32 = 3
     static let msgTransport: UInt32 = 4
 
+    /// Tailscale 握手重试标记（Type 小端 32 位字段最高位，对齐 tailscale/wireguard-go）。
+    static let handshakeRetryMask: UInt32 = 1 << 31
+    static let messageTypeMask: UInt32 = ~handshakeRetryMask
+
+    /// NIST FIPS 203 ML-KEM-768 密钥与密文尺寸。
+    static let kemEncapsulationKeySize = 1184
+    static let kemCiphertextSize = 1088
+
     static let initiationSize = 148
+    static let hybridInitiationSize = initiationSize + kemEncapsulationKeySize + 16 // 1348
     static let responseSize = 92
+    static let hybridResponseSize = responseSize + kemCiphertextSize + 16           // 1196
     static let cookieReplySize = 64
     static let transportHeaderSize = 16
     static let minTransportSize = transportHeaderSize + 16 // empty keepalive + poly1305 tag
