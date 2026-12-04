@@ -52,10 +52,13 @@ final class ZeroTierRuntime: ZeroTierTransport, @unchecked Sendable {
                 }
                 let port = UInt16(max(0, min(65535, (configuration["primaryPort"] as? Int) ?? 0)))
                 let tcpFallback = (configuration["tcpFallback"] as? Bool) ?? false
-                let extraRoots = self.loadMoonRoots(orbits: configuration["orbit"] as? [[String: String]], stateDir: stateDir)
+                let orbits = configuration["orbit"] as? [[String: String]]
+                let extraRoots = self.loadMoonRoots(orbits: orbits, stateDir: stateDir)
+                let orbitSeeds = self.parseOrbitSeeds(orbits: orbits)
 
                 let ztNode = ZTNode(identity: identity, networkID: networkID, planet: planet,
-                                    listenPort: port, extraRoots: extraRoots, tcpFallback: tcpFallback)
+                                    listenPort: port, extraRoots: extraRoots, orbitSeeds: orbitSeeds,
+                                    stateDir: stateDir, tcpFallback: tcpFallback)
                 try ztNode.start(onIPPacket: packetHandler, onConfigUpdated: { [weak self] _ in
                     guard let self else { return }
                     self.lock.lock()
@@ -130,7 +133,7 @@ final class ZeroTierRuntime: ZeroTierTransport, @unchecked Sendable {
         let moonsDir = URL(fileURLWithPath: stateDir, isDirectory: true).appendingPathComponent("moons.d", isDirectory: true)
         var roots: [ZTWorldRoot] = []
         for entry in orbits {
-            guard let worldID = entry["worldID"]?.lowercased(), !worldID.isEmpty else { continue }
+            guard let worldID = (entry["world"] ?? entry["worldID"])?.lowercased(), !worldID.isEmpty else { continue }
             let moonFile = moonsDir.appendingPathComponent("\(worldID).moon")
             if let data = try? Data(contentsOf: moonFile),
                let (world, _) = try? ZTWorld.parseWorld(data),
@@ -139,6 +142,19 @@ final class ZeroTierRuntime: ZeroTierTransport, @unchecked Sendable {
             }
         }
         return roots
+    }
+
+    private func parseOrbitSeeds(orbits: [[String: String]]?) -> [(worldID: UInt64, seed: ZTAddress)] {
+        guard let orbits, !orbits.isEmpty else { return [] }
+        var out: [(UInt64, ZTAddress)] = []
+        for entry in orbits {
+            guard let wStr = (entry["world"] ?? entry["worldID"])?.lowercased(),
+                  let wID = UInt64(wStr, radix: 16), wID != 0,
+                  let sStr = entry["seed"]?.lowercased(),
+                  let seed = ZTAddress(hex: sStr) else { continue }
+            out.append((wID, seed))
+        }
+        return out
     }
 }
 

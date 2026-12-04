@@ -1,22 +1,38 @@
+import Darwin
 import Foundation
-import Network
 
-/// ZeroTier VL1/VL2 原生节点引擎（对齐 `zerotier-go/node.go`）。
+/// ZeroTier VL1/VL2 原生节点引擎（对齐 `zerotier-go/node.go` 与 ZeroTierOne）。
 ///
 /// 负责：
-/// - Planet / Moon 根服务器连接与 `HELLO` / `OK` / `WHOIS` / `ECHO` / `RENDEZVOUS` 信令
-/// - `NETWORK_CONFIG_REQUEST` / `NETWORK_CONFIG` 分片重组与配置应用
+/// - Planet / Moon 根服务器全端点连接（IPv4/IPv6 多端点探测 + RTT 选优）与 `HELLO` / `OK` / `WHOIS` / `ECHO` / `RENDEZVOUS` / `PUSH_DIRECT_PATHS` 信令
+/// - `NETWORK_CONFIG_REQUEST` / `NETWORK_CONFIG` 分片重组、本地磁盘缓存预热与配置应用
+/// - 经物理网卡直连（`DirectEgress.dial`）的 TCP 443 回退中继（全控制/数据面统一走回退）
+/// - Per-peer VL1 `packetID` 防重放窗口与新节点 2 MiB PoW 身份校验
 /// - `FRAME` / `EXT_FRAME` / `MULTICAST_FRAME` 虚拟以太网帧收发
-/// - 配合 `ZTIPLink` 实现零冲突 L2↔L3 透明适配
 final class ZTNode: @unchecked Sendable {
     struct PeerState {
         var identity: ZTIdentity
         var sharedKey: Data
         var directEndpoint: WGEndpoint?
+        var candidateEndpoints: [WGEndpoint] = []
         var lastReceive: Date = .distantPast
+        var rtt: TimeInterval? = nil
         var isRoot: Bool = false
         var lastComSentAt: Date = .distantPast
         var lastComRevision: UInt64 = 0
+        var recentPacketIDs: Set<UInt64> = []
+        var recentPacketOrder: [UInt64] = []
+
+        mutating func acceptPacketID(_ id: UInt64) -> Bool {
+            if recentPacketIDs.contains(id) { return false }
+            recentPacketIDs.insert(id)
+            recentPacketOrder.append(id)
+            if recentPacketOrder.count > 256 {
+                let evicted = recentPacketOrder.removeFirst()
+                recentPacketIDs.remove(evicted)
+            }
+            return true
+        }
     }
 
     private struct ConfigAssembly {
@@ -37,13 +53,17 @@ final class ZTNode: @unchecked Sendable {
     let networkID: UInt64
     let planet: ZTWorld
     private let listenPort: UInt16
+    private let orbitSeeds: [(worldID: UInt64, seed: ZTAddress)]
+    private let stateDir: String?
     private let tcpFallbackEnabled: Bool
     private let lock = NSLock()
+    private let tcpQueue = DispatchQueue(label: "com.alick.flame.zt.tcpfallback", qos: .utility)
 
     private let udp: WGUDPTransport
     private var peers: [ZTAddress: PeerState] = [:]
     private var rootAddresses: [ZTAddress] = []
     private var multicastMembers: Set<ZTAddress> = []
+    private var pendingHellos: [UInt64: (addr: ZTAddress, sentAt: Date)] = [:]
     private var config: ZTNetworkConfig?
     private var assemblies: [UInt64: ConfigAssembly] = [:]
     private var fragAssemblies: [UInt64: FragmentAssembly] = [:]
@@ -51,9 +71,10 @@ final class ZTNode: @unchecked Sendable {
     private var onIPPacket: ((Data) -> Void)?
     private var onConfigUpdated: ((ZTNetworkConfig) -> Void)?
     private var timer: DispatchSourceTimer?
-    private var tcpFallbackConn: NWConnection?
+    private var tcpFallbackStream: ProxyStream?
     private var tcpFallbackRxBuf = Data()
     private var tcpFallbackReady = false
+    private var tcpFallbackConnecting = false
     private var startedAt = Date()
     private var running = false
     private var lastConfigRequest: Date = .distantPast
@@ -65,20 +86,31 @@ final class ZTNode: @unchecked Sendable {
          planet: ZTWorld,
          listenPort: UInt16 = 0,
          extraRoots: [ZTWorldRoot] = [],
+         orbitSeeds: [(worldID: UInt64, seed: ZTAddress)] = [],
+         stateDir: String? = nil,
          tcpFallback: Bool = false) {
         self.identity = identity
         self.networkID = networkID
         self.planet = planet
         self.listenPort = listenPort
+        self.orbitSeeds = orbitSeeds
+        self.stateDir = stateDir
         self.tcpFallbackEnabled = tcpFallback
         self.udp = WGUDPTransport(listenPort: listenPort)
 
         for root in planet.roots + extraRoots {
             if let key = try? identity.agree(with: root.identity) {
+                // 优先把 IPv4 端点排在前面作为初始首选，同时保留全部 IPv4/IPv6 端点供探测切换
+                let v4First = root.endpoints.sorted { lhs, rhs in
+                    let lV6 = lhs.description.hasPrefix("[")
+                    let rV6 = rhs.description.hasPrefix("[")
+                    return !lV6 && rV6
+                }
                 peers[root.identity.address] = PeerState(
                     identity: root.identity,
                     sharedKey: key,
-                    directEndpoint: root.endpoints.first,
+                    directEndpoint: v4First.first,
+                    candidateEndpoints: v4First,
                     lastReceive: .distantPast,
                     isRoot: true
                 )
@@ -93,6 +125,7 @@ final class ZTNode: @unchecked Sendable {
 
     func start(onIPPacket: @escaping (Data) -> Void,
                onConfigUpdated: @escaping (ZTNetworkConfig) -> Void) throws {
+        let cachedCfg = loadCachedNetworkConfig()
         lock.lock()
         self.onIPPacket = onIPPacket
         self.onConfigUpdated = onConfigUpdated
@@ -102,13 +135,25 @@ final class ZTNode: @unchecked Sendable {
             self?.sendEthernetFrame(dstMAC: dstMAC, etherType: etherType, payload: payload)
         }
         self.ipLink = link
+        if let cachedCfg {
+            self.config = cachedCfg
+        }
         lock.unlock()
+
+        if let cachedCfg {
+            link.updateAssignedAddresses(cachedCfg.assigned)
+            link.updateManagedRoutes(cachedCfg.routes)
+            onConfigUpdated(cachedCfg)
+        }
 
         try udp.start { [weak self] datagram, srcEP in
             self?.handleDatagram(datagram, from: srcEP)
         }
 
         sendHelloToRoots()
+        for entry in orbitSeeds {
+            sendWhois(target: entry.seed)
+        }
         requestNetworkConfigIfNeeded(force: true)
 
         let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
@@ -124,9 +169,11 @@ final class ZTNode: @unchecked Sendable {
         lock.lock()
         running = false
         let t = timer; timer = nil
-        let tcp = tcpFallbackConn; tcpFallbackConn = nil
+        let tcp = tcpFallbackStream; tcpFallbackStream = nil
         tcpFallbackReady = false
+        tcpFallbackConnecting = false
         tcpFallbackRxBuf.removeAll()
+        pendingHellos.removeAll()
         onIPPacket = nil
         onConfigUpdated = nil
         ipLink = nil
@@ -152,15 +199,27 @@ final class ZTNode: @unchecked Sendable {
         let cfg = config
         let now = Date()
         let peerList = peers.values.filter { !$0.isRoot || now.timeIntervalSince($0.lastReceive) < 120 }
-        let online = peers.values.contains { $0.isRoot && now.timeIntervalSince($0.lastReceive) < 120 }
+        let online = peers.values.contains { $0.isRoot && now.timeIntervalSince($0.lastReceive) < 120 } || tcpFallbackReady
+        var rootEPs: [String] = []
+        for addr in rootAddresses {
+            guard let p = peers[addr] else { continue }
+            for ep in p.candidateEndpoints {
+                let s = ep.description
+                if !rootEPs.contains(s) { rootEPs.append(s) }
+            }
+        }
         lock.unlock()
 
         let peersArr: [[String: Any]] = peerList.map { p in
-            [
+            var item: [String: Any] = [
                 "address": p.identity.address.description,
                 "role": p.isRoot ? "PLANET" : "LEAF",
                 "direct": p.directEndpoint != nil && now.timeIntervalSince(p.lastReceive) < 60,
             ]
+            if let rtt = p.rtt {
+                item["latencyMs"] = Int(rtt * 1000)
+            }
+            return item
         }
         return [
             "address": identity.address.description,
@@ -171,8 +230,34 @@ final class ZTNode: @unchecked Sendable {
             "mtu": cfg?.mtu ?? 1280,
             "dns": cfg?.dnsServers ?? [],
             "dnsDomain": cfg?.dnsDomain ?? "",
+            "rootEndpoints": rootEPs,
             "peers": peersArr,
         ]
+    }
+
+    // MARK: - 本地 NetworkConfig 磁盘缓存
+
+    private var configCacheURL: URL? {
+        guard let stateDir, !stateDir.isEmpty else { return nil }
+        return URL(fileURLWithPath: stateDir, isDirectory: true)
+            .appendingPathComponent(String(format: "network-%016llx.config", networkID))
+    }
+
+    private func loadCachedNetworkConfig() -> ZTNetworkConfig? {
+        guard let url = configCacheURL,
+              let raw = try? Data(contentsOf: url),
+              let parsed = try? ZTNetworkConfig.parse(raw),
+              parsed.networkID == networkID,
+              parsed.issuedTo == identity.address else {
+            return nil
+        }
+        return parsed
+    }
+
+    private func saveCachedNetworkConfig(_ raw: Data) {
+        guard let url = configCacheURL else { return }
+        try? raw.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
     // MARK: - 定时保活与配置拉取
@@ -187,9 +272,10 @@ final class ZTNode: @unchecked Sendable {
             if let last = peers[$0]?.lastReceive { return now.timeIntervalSince(last) < 60 }
             return false
         }
-        let shouldStartTCPFallback = tcpFallbackEnabled && !udpRootAlive && tcpFallbackConn == nil
+        let shouldStartTCPFallback = tcpFallbackEnabled && !udpRootAlive && tcpFallbackStream == nil && !tcpFallbackConnecting
             && now.timeIntervalSince(startedAt) >= 5
         fragAssemblies = fragAssemblies.filter { now.timeIntervalSince($0.value.updatedAt) < 10 }
+        pendingHellos = pendingHellos.filter { now.timeIntervalSince($0.value.sentAt) < 15 }
         lock.unlock()
         guard alive else { return }
         if shouldStartTCPFallback {
@@ -211,10 +297,18 @@ final class ZTNode: @unchecked Sendable {
     private func sendHelloToRoots() {
         lock.lock()
         let roots = rootAddresses.compactMap { peers[$0] }
+        let now = Date()
         lock.unlock()
         for root in roots {
-            if let ep = root.directEndpoint {
+            let alive = now.timeIntervalSince(root.lastReceive) < 60
+            if alive, let ep = root.directEndpoint {
                 sendHello(to: root, endpoint: ep)
+            } else {
+                // 根服务器失联或初次握手时并发探测全部 IPv4/IPv6 端点
+                let eps = root.candidateEndpoints.isEmpty ? (root.directEndpoint.map { [$0] } ?? []) : root.candidateEndpoints
+                for ep in eps {
+                    sendHello(to: root, endpoint: ep)
+                }
             }
         }
     }
@@ -238,6 +332,39 @@ final class ZTNode: @unchecked Sendable {
 
     // MARK: - VL1 报文构造与发送
 
+    private func shouldUseTCPFallback(forDirectEndpoint ep: WGEndpoint?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard tcpFallbackEnabled && tcpFallbackReady else { return false }
+        let now = Date()
+        let udpRootAlive = rootAddresses.contains {
+            if let last = peers[$0]?.lastReceive { return now.timeIntervalSince(last) < 60 }
+            return false
+        }
+        if udpRootAlive { return false }
+        if case .virtual = ep { return true }
+        return true
+    }
+
+    private func sendWire(_ data: Data, to endpoint: WGEndpoint) {
+        if shouldUseTCPFallback(forDirectEndpoint: endpoint) {
+            sendOverTCPFallback(data)
+            return
+        }
+        udp.send(data, to: endpoint)
+    }
+
+    private func bestRootRelayEndpointLocked() -> WGEndpoint? {
+        let now = Date()
+        let healthyRoots = rootAddresses.compactMap { peers[$0] }.filter {
+            $0.directEndpoint != nil && now.timeIntervalSince($0.lastReceive) < 120
+        }
+        if let fastest = healthyRoots.min(by: { ($0.rtt ?? 10.0) < ($1.rtt ?? 10.0) }) {
+            return fastest.directEndpoint
+        }
+        return rootAddresses.compactMap { peers[$0]?.directEndpoint }.first
+    }
+
     private func sendHello(to peer: PeerState, endpoint: WGEndpoint) {
         var body = Data()
         body.append(12) // protocol version
@@ -250,7 +377,10 @@ final class ZTNode: @unchecked Sendable {
 
         var pkt = ZTPacket(destination: peer.identity.address, source: identity.address, verb: .hello, payload: body)
         if (try? pkt.armor(sharedKey: peer.sharedKey, encrypt: false)) != nil {
-            udp.send(pkt.data, to: endpoint)
+            lock.lock()
+            pendingHellos[pkt.packetID] = (peer.identity.address, Date())
+            lock.unlock()
+            sendWire(pkt.data, to: endpoint)
         }
     }
 
@@ -263,7 +393,7 @@ final class ZTNode: @unchecked Sendable {
             var pkt = ZTPacket(destination: root.identity.address, source: identity.address,
                                verb: .whois, payload: target.bytes)
             if (try? pkt.armor(sharedKey: root.sharedKey, encrypt: true)) != nil {
-                udp.send(pkt.data, to: ep)
+                sendWire(pkt.data, to: ep)
             }
         }
     }
@@ -399,7 +529,6 @@ final class ZTNode: @unchecked Sendable {
     }
 
     private func sendNetworkCredentials(comRaw: Data, to peer: PeerState) {
-        // VERB_NETWORK_CREDENTIALS: [1B flags=0] [comRaw]
         var body = Data(capacity: 1 + comRaw.count)
         body.append(0)
         body.append(comRaw)
@@ -466,8 +595,8 @@ final class ZTNode: @unchecked Sendable {
         for fragNo in 1..<totalFrags {
             let end = min(off + contChunkSize, wire.count)
             var frag = Data(capacity: 15 + (end - off))
-            frag.append(wire[wire.startIndex..<(wire.startIndex + 8)])   // packetID
-            frag.append(wire[(wire.startIndex + 8)..<(wire.startIndex + 13)]) // dest
+            frag.append(wire[wire.startIndex..<(wire.startIndex + 8)])
+            frag.append(wire[(wire.startIndex + 8)..<(wire.startIndex + 13)])
             frag.append(0xFF) // ZT_PACKET_FRAGMENT_INDICATOR
             frag.append(UInt8(((fragNo & 0x0F) << 4) | (totalFrags & 0x0F)))
             frag.append(wire[(wire.startIndex + off)..<(wire.startIndex + end)])
@@ -483,7 +612,7 @@ final class ZTNode: @unchecked Sendable {
         let wireParts = pkt.data.count > Self.maxUDPPayload ? Self.fragmentPacket(pkt.data) : [pkt.data]
 
         lock.lock()
-        let relayEP = rootAddresses.compactMap { peers[$0]?.directEndpoint }.first
+        let relayEP = bestRootRelayEndpointLocked()
         let udpRootAlive = rootAddresses.contains {
             if let last = peers[$0]?.lastReceive { return Date().timeIntervalSince(last) < 60 }
             return false
@@ -505,7 +634,6 @@ final class ZTNode: @unchecked Sendable {
     // MARK: - VL1 入站报文处理
 
     private func handleDatagram(_ data: Data, from srcEP: WGEndpoint) {
-        // 处理 VL1 续传分片报文（ZeroTier Fragment Indicator: byte[13] == 0xFF）
         if data.count >= 16,
            let dest = ZTAddress(bytes: Data(data[8..<13])),
            dest == identity.address,
@@ -525,7 +653,6 @@ final class ZTNode: @unchecked Sendable {
         }
         let srcAddr = pkt.source
 
-        // 特殊处理明文 HELLO（可能来自尚未缓存身份的新对端）
         if pkt.cipher == .c25519Poly1305None && pkt.verb == .hello {
             handleCleartextHello(&pkt, from: srcEP)
             return
@@ -542,9 +669,14 @@ final class ZTNode: @unchecked Sendable {
         guard (try? pkt.dearmor(sharedKey: peer.sharedKey)) != nil,
               (try? pkt.uncompress()) != nil else { return }
 
+        // Per-peer 防重放校验（仅在 Poly1305 认证通过后记录 packetID）
         lock.lock()
+        guard peers[srcAddr]?.acceptPacketID(pkt.packetID) == true else {
+            lock.unlock()
+            return
+        }
         peers[srcAddr]?.lastReceive = Date()
-        if pkt.hops == 0 {
+        if pkt.hops == 0, case .udp = srcEP {
             peers[srcAddr]?.directEndpoint = srcEP
         }
         lock.unlock()
@@ -563,7 +695,6 @@ final class ZTNode: @unchecked Sendable {
         case .error:
             if payload.count >= 10 {
                 let errCode = payload[payload.startIndex + 9]
-                // 0x05 = ERROR_NEED_MEMBERSHIP_CERTIFICATE
                 if errCode == 0x05 {
                     lock.lock()
                     let com = config?.comRaw
@@ -575,7 +706,6 @@ final class ZTNode: @unchecked Sendable {
             }
 
         case .networkCredentials:
-            // 对端主动推送 COM 证书；记录其最近活跃时间并允许继续通信
             break
 
         case .rendezvous:
@@ -628,14 +758,29 @@ final class ZTNode: @unchecked Sendable {
         guard (try? pkt.dearmor(sharedKey: sharedKey)) != nil else { return }
 
         lock.lock()
-        let isRoot = peers[senderID.address]?.isRoot ?? false
-        let updated = PeerState(identity: senderID, sharedKey: sharedKey,
-                                directEndpoint: pkt.hops == 0 ? srcEP : peers[senderID.address]?.directEndpoint,
-                                lastReceive: Date(), isRoot: isRoot)
-        peers[senderID.address] = updated
+        let alreadyKnown = (peers[senderID.address] != nil)
+        lock.unlock()
+        // 对陌生节点先做 2 MiB PoW 地址合法性校验，防止伪造身份污染对端表
+        if !alreadyKnown {
+            guard (try? senderID.validate()) != nil else { return }
+        }
+
+        lock.lock()
+        var state = peers[senderID.address] ?? PeerState(identity: senderID, sharedKey: sharedKey)
+        state.identity = senderID
+        state.sharedKey = sharedKey
+        if pkt.hops == 0, case .udp = srcEP {
+            state.directEndpoint = srcEP
+        }
+        state.lastReceive = Date()
+        guard state.acceptPacketID(pkt.packetID) else {
+            lock.unlock()
+            return
+        }
+        peers[senderID.address] = state
         lock.unlock()
 
-        replyOK(inRePacketID: pkt.packetID, inReVerb: .hello, to: updated, endpoint: srcEP)
+        replyOK(inRePacketID: pkt.packetID, inReVerb: .hello, to: state, endpoint: srcEP)
     }
 
     private func replyOK(inRePacketID: UInt64, inReVerb: ZTVerb, to peer: PeerState, endpoint: WGEndpoint) {
@@ -649,17 +794,31 @@ final class ZTNode: @unchecked Sendable {
         }
         var pkt = ZTPacket(destination: peer.identity.address, source: identity.address, verb: .ok, payload: body)
         if (try? pkt.armor(sharedKey: peer.sharedKey, encrypt: true)) != nil {
-            udp.send(pkt.data, to: endpoint)
+            sendWire(pkt.data, to: endpoint)
         }
     }
 
     private func handleOK(payload: Data, from srcAddr: ZTAddress) {
         guard payload.count >= 9 else { return }
         let inReVerb = ZTVerb(rawValue: payload[payload.startIndex]) ?? .nop
+        let inRePacketID = readBE64(payload, 1)
         let rest = Data(payload.dropFirst(9))
         switch inReVerb {
+        case .hello:
+            let now = Date()
+            lock.lock()
+            if let probe = pendingHellos.removeValue(forKey: inRePacketID), probe.addr == srcAddr {
+                let sample = now.timeIntervalSince(probe.sentAt)
+                if let prev = peers[srcAddr]?.rtt {
+                    peers[srcAddr]?.rtt = prev * 0.7 + sample * 0.3
+                } else {
+                    peers[srcAddr]?.rtt = sample
+                }
+            }
+            lock.unlock()
         case .whois:
             if let (peerID, _) = try? ZTIdentity.parseBinary(rest, offset: 0),
+               (try? peerID.validate()) != nil,
                let sharedKey = try? identity.agree(with: peerID) {
                 lock.lock()
                 if peers[peerID.address] == nil {
@@ -672,9 +831,8 @@ final class ZTNode: @unchecked Sendable {
                 }
             }
         case .networkConfigRequest:
-            handleNetworkConfigChunk(payload: rest, packetID: readBE64(payload, 1))
+            handleNetworkConfigChunk(payload: rest, packetID: inRePacketID)
         case .multicastGather:
-            // 格式: [8B nwid][6B mac][4B adi][4B totalCount][2B numMembers][5B*N memberAddrs]
             if rest.count >= 24 {
                 let count = Int(readBE16(rest, 22))
                 var off = 24
@@ -701,7 +859,6 @@ final class ZTNode: @unchecked Sendable {
         default:
             break
         }
-        _ = srcAddr
     }
 
     private func handleNetworkConfigChunk(payload: Data, packetID: UInt64) {
@@ -744,6 +901,7 @@ final class ZTNode: @unchecked Sendable {
         lock.unlock()
 
         if let fullRaw = finishedData, let parsed = try? ZTNetworkConfig.parse(fullRaw) {
+            saveCachedNetworkConfig(fullRaw)
             lock.lock()
             self.config = parsed
             let link = self.ipLink
@@ -757,19 +915,29 @@ final class ZTNode: @unchecked Sendable {
         }
     }
 
+    /// 对齐官方 ZeroTierOne `VERB_RENDEZVOUS`: `[1B flags][5B peerAddr][2B port BE][1B addrLen(4|16)][addrBytes]`。
     private func handleRendezvous(payload: Data) {
-        // RENDEZVOUS: [1B flags][5B targetAddr][2B len?][InetAddress...]
-        guard payload.count >= 14 else { return }
-        guard let targetAddr = ZTAddress(bytes: Data(payload[1..<6])) else { return }
-        var pos = 8
+        guard payload.count >= 13 else { return }
+        let base = payload.startIndex
+        guard let targetAddr = ZTAddress(bytes: Data(payload[(base + 1)..<(base + 6)])) else { return }
+        let port = readBE16(payload, 6)
+        let addrLen = Int(payload[base + 8])
         var candidateEP: WGEndpoint?
-        while pos < payload.count {
-            if let (ep, consumed) = try? ZTWorld.parseInetAddress(payload, offset: pos) {
-                pos += consumed
-                if let ep { candidateEP = ep; break }
-            } else {
-                break
+        if port > 0 && addrLen == 4 && payload.count >= 13 {
+            let b = base + 9
+            let host = "\(payload[b]).\(payload[b + 1]).\(payload[b + 2]).\(payload[b + 3])"
+            candidateEP = .udp(host: host, port: port)
+        } else if port > 0 && addrLen == 16 && payload.count >= 25 {
+            var addr6 = in6_addr()
+            withUnsafeMutableBytes(of: &addr6) { dst in
+                payload.copyBytes(to: dst.bindMemory(to: UInt8.self), from: (base + 9)..<(base + 25))
             }
+            var buf = [UInt8](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            inet_ntop(AF_INET6, &addr6, &buf, socklen_t(INET6_ADDRSTRLEN))
+            let host = String(decoding: buf.prefix(while: { $0 != 0 }), as: UTF8.self)
+            candidateEP = .udp(host: host, port: port)
+        } else if let (ep, _) = try? ZTWorld.parseInetAddress(payload, offset: 8), let ep {
+            candidateEP = ep
         }
         guard let ep = candidateEP else { return }
         lock.lock()
@@ -782,28 +950,48 @@ final class ZTNode: @unchecked Sendable {
         }
     }
 
+    /// 对齐官方 ZeroTierOne `VERB_PUSH_DIRECT_PATHS`: `[2B count][entries: 1B flags, 1B extLen, ext, 1B addrType(4|6), 1B addrLen, addrBytes, 2B port BE]`。
     private func handlePushDirectPaths(payload: Data, from srcAddr: ZTAddress) {
         guard payload.count >= 2 else { return }
+        let base = payload.startIndex
         let count = Int(readBE16(payload, 0))
         var pos = 2
         var eps: [WGEndpoint] = []
-        for _ in 0..<count {
-            guard pos < payload.count else { break }
-            // [1B pathType][1B flags][InetAddress...]
-            if pos + 2 >= payload.count { break }
+        for _ in 0..<min(count, 16) {
+            guard pos + 4 <= payload.count else { break }
+            let extLen = Int(payload[base + pos + 1])
+            pos += 2 + extLen
+            guard pos + 2 <= payload.count else { break }
+            let addrType = payload[base + pos]
+            let addrLen = Int(payload[base + pos + 1])
             pos += 2
-            if let (ep, consumed) = try? ZTWorld.parseInetAddress(payload, offset: pos) {
-                pos += consumed
-                if let ep { eps.append(ep) }
-            } else {
-                break
+            guard pos + addrLen <= payload.count else { break }
+            if addrType == 4 && addrLen == 6 {
+                let b = base + pos
+                let host = "\(payload[b]).\(payload[b + 1]).\(payload[b + 2]).\(payload[b + 3])"
+                let port = (UInt16(payload[b + 4]) << 8) | UInt16(payload[b + 5])
+                if port > 0 { eps.append(.udp(host: host, port: port)) }
+            } else if addrType == 6 && addrLen == 18 {
+                let b = base + pos
+                var addr6 = in6_addr()
+                withUnsafeMutableBytes(of: &addr6) { dst in
+                    payload.copyBytes(to: dst.bindMemory(to: UInt8.self), from: b..<(b + 16))
+                }
+                var buf = [UInt8](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                inet_ntop(AF_INET6, &addr6, &buf, socklen_t(INET6_ADDRSTRLEN))
+                let host = String(decoding: buf.prefix(while: { $0 != 0 }), as: UTF8.self)
+                let port = (UInt16(payload[b + 16]) << 8) | UInt16(payload[b + 17])
+                if port > 0 { eps.append(.udp(host: host, port: port)) }
             }
+            pos += addrLen
         }
         lock.lock()
         let peer = peers[srcAddr]
         lock.unlock()
-        if let peer, let first = eps.first {
-            sendHello(to: peer, endpoint: first)
+        if let peer {
+            for ep in eps.prefix(4) {
+                sendHello(to: peer, endpoint: ep)
+            }
         }
     }
 
@@ -854,60 +1042,62 @@ final class ZTNode: @unchecked Sendable {
         return Self.reassembleFragmentParts(into: &fragAssemblies, data: data)
     }
 
-    // MARK: - TCP Fallback Relay (443)
+    // MARK: - TCP Fallback Relay (443，经 DirectEgress 物理网卡直连，绕过 utun)
 
     private func startTCPFallback() {
         lock.lock()
-        guard running, tcpFallbackConn == nil else { lock.unlock(); return }
+        guard running, tcpFallbackStream == nil, !tcpFallbackConnecting else { lock.unlock(); return }
         let rootHost: String? = rootAddresses.compactMap { addr in
             if case let .udp(host, _) = peers[addr]?.directEndpoint { return host }
             return nil
         }.first
-        lock.unlock()
-        guard let rootHost else { return }
-
-        let conn = NWConnection(host: NWEndpoint.Host(rootHost), port: 443, using: .tcp)
-        lock.lock()
-        tcpFallbackConn = conn
+        guard let rootHost else { lock.unlock(); return }
+        tcpFallbackConnecting = true
         tcpFallbackReady = false
         tcpFallbackRxBuf.removeAll()
         lock.unlock()
 
-        conn.stateUpdateHandler = { [weak self] state in
+        DirectEgress.dial(host: rootHost, port: 443, queue: tcpQueue) { [weak self] result in
             guard let self else { return }
-            switch state {
-            case .ready:
-                self.lock.lock(); self.tcpFallbackReady = true; self.lock.unlock()
-                self.receiveTCPFallbackLoop(conn)
-                self.sendHelloToRoots()
-            case .failed, .cancelled:
+            switch result {
+            case .failure:
                 self.lock.lock()
-                if self.tcpFallbackConn === conn {
-                    self.tcpFallbackConn = nil
-                    self.tcpFallbackReady = false
-                }
+                self.tcpFallbackConnecting = false
+                self.tcpFallbackReady = false
                 self.lock.unlock()
-            default:
-                break
+            case .success(let stream):
+                self.lock.lock()
+                guard self.running else {
+                    self.tcpFallbackConnecting = false
+                    self.lock.unlock()
+                    stream.cancel()
+                    return
+                }
+                self.tcpFallbackStream = stream
+                self.tcpFallbackConnecting = false
+                self.tcpFallbackReady = true
+                self.lock.unlock()
+                self.receiveTCPFallbackLoop(stream)
+                self.sendHelloToRoots()
+                self.requestNetworkConfigIfNeeded(force: true)
             }
         }
-        conn.start(queue: DispatchQueue.global(qos: .utility))
     }
 
     private func sendOverTCPFallback(_ packet: Data) {
         lock.lock()
-        let conn = tcpFallbackConn
+        let stream = tcpFallbackStream
         let ready = tcpFallbackReady
         lock.unlock()
-        guard ready, let conn, packet.count <= 65535 else { return }
+        guard ready, let stream, packet.count <= 65535 else { return }
         var framed = Data(capacity: 5 + packet.count)
         framed.append(contentsOf: [0x17, 0x03, 0x03, UInt8((packet.count >> 8) & 0xFF), UInt8(packet.count & 0xFF)])
         framed.append(packet)
-        conn.send(content: framed, completion: .contentProcessed { _ in })
+        stream.send(framed) { _ in }
     }
 
-    private func receiveTCPFallbackLoop(_ conn: NWConnection) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, err in
+    private func receiveTCPFallbackLoop(_ stream: ProxyStream) {
+        stream.receive(maximumLength: 65536) { [weak self] data, isDone, err in
             guard let self else { return }
             if let data, !data.isEmpty {
                 var packets: [Data] = []
@@ -925,14 +1115,20 @@ final class ZTNode: @unchecked Sendable {
                     self.handleDatagram(p, from: .virtual(id: "tcp-fallback"))
                 }
             }
-            if err != nil || isComplete {
-                conn.cancel()
+            if err != nil || isDone {
+                stream.cancel()
+                self.lock.lock()
+                if self.tcpFallbackStream === stream {
+                    self.tcpFallbackStream = nil
+                    self.tcpFallbackReady = false
+                }
+                self.lock.unlock()
                 return
             }
             self.lock.lock()
-            let active = self.running && self.tcpFallbackConn === conn
+            let active = self.running && self.tcpFallbackStream === stream
             self.lock.unlock()
-            if active { self.receiveTCPFallbackLoop(conn) }
+            if active { self.receiveTCPFallbackLoop(stream) }
         }
     }
 

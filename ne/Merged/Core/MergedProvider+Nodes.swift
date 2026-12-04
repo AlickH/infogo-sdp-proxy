@@ -699,6 +699,9 @@ extension MergedProvider {
             if let v = fields["planet"] ?? fields["planetPath"] { out["planetPath"] = v }
             out["routes"] = list("routes")
             out["dns"] = list("dns")
+            if let v = fields["dns-domain"] ?? fields["dnsDomain"], !v.isEmpty {
+                out["dnsDomain"] = v
+            }
             if let v = int("mtu") { out["mtu"] = v }
             if let v = int("primary-port") ?? int("primaryPort") { out["primaryPort"] = v }
             if let raw = fields["tcp-fallback"] ?? fields["tcpFallback"] {

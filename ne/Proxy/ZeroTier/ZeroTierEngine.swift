@@ -100,6 +100,15 @@ final class ZeroTierEngine: TunnelEngine {
         } else {
             nextMTU = 1280
         }
+        var nextOutbound = (status["rootEndpoints"] as? [String]) ?? []
+        if nextOutbound.isEmpty, let planet = try? ZTWorld.defaultPlanet() {
+            for r in planet.roots {
+                for ep in r.endpoints {
+                    let s = ep.description
+                    if !nextOutbound.contains(s) { nextOutbound.append(s) }
+                }
+            }
+        }
 
         lock.lock()
         lastConfig = config
@@ -108,6 +117,7 @@ final class ZeroTierEngine: TunnelEngine {
         dnsServers = nextDNS
         dnsMatchDomain = nextDNSDomain
         mtu = nextMTU
+        outboundTargets = nextOutbound
         lock.unlock()
     }
 

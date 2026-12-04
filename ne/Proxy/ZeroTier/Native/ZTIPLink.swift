@@ -27,7 +27,9 @@ final class ZTIPLink: @unchecked Sendable {
     private let lock = NSLock()
     private let sendFrame: (Data, UInt16, Data) -> Void
     private var localIPv4: UInt32 = 0
+    private var localIPv6: Data? = nil
     private var arpTable: [UInt32: (mac: Data, updatedAt: Date)] = [:]
+    private var ndpTable: [Data: (mac: Data, updatedAt: Date)] = [:]
     private var pendingIPv4: [UInt32: [Data]] = [:]
     private var managedViaRoutes: [ManagedViaRoute] = []
 
@@ -79,16 +81,28 @@ final class ZTIPLink: @unchecked Sendable {
     }
 
     func updateAssignedAddresses(_ cidrs: [String]) {
+        var foundV4: UInt32 = 0
+        var foundV6: Data? = nil
         for raw in cidrs {
             let ipStr = raw.split(separator: "/").first.map(String.init) ?? raw
-            var addr = in_addr()
-            if ipStr.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 {
-                lock.lock()
-                localIPv4 = UInt32(bigEndian: addr.s_addr)
-                lock.unlock()
-                return
+            if foundV4 == 0 {
+                var addr = in_addr()
+                if ipStr.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 {
+                    foundV4 = UInt32(bigEndian: addr.s_addr)
+                    continue
+                }
+            }
+            if foundV6 == nil {
+                var addr6 = in6_addr()
+                if ipStr.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 {
+                    foundV6 = withUnsafeBytes(of: &addr6) { Data($0) }
+                }
             }
         }
+        lock.lock()
+        if foundV4 != 0 { localIPv4 = foundV4 }
+        if let foundV6 { localIPv6 = foundV6 }
+        lock.unlock()
     }
 
     /// 解析形如 `"192.168.10.0/24 via 10.147.20.1"` 的托管路由，命中时对网关 IP 做 ARP。
@@ -157,13 +171,27 @@ final class ZTIPLink: @unchecked Sendable {
             return true
         } else if ver == 6 {
             guard ipPacket.count >= 40 else { return false }
-            sendFrame(Self.broadcastMAC, Self.etherTypeIPv6, ipPacket)
+            let base = ipPacket.startIndex
+            let dstIP6 = Data(ipPacket[(base + 24)..<(base + 40)])
+            if dstIP6[0] == 0xFF {
+                let mcastMAC = Data([0x33, 0x33, dstIP6[12], dstIP6[13], dstIP6[14], dstIP6[15]])
+                sendFrame(mcastMAC, Self.etherTypeIPv6, ipPacket)
+                return true
+            }
+            lock.lock()
+            let cached = ndpTable[dstIP6]
+            lock.unlock()
+            if let entry = cached, Date().timeIntervalSince(entry.updatedAt) < 300 {
+                sendFrame(entry.mac, Self.etherTypeIPv6, ipPacket)
+            } else {
+                sendFrame(Self.broadcastMAC, Self.etherTypeIPv6, ipPacket)
+            }
             return true
         }
         return false
     }
 
-    /// 收到对端 L2 帧 → 若为 ARP 则学习/应答并冲刷排队包；若为 IPv4/IPv6 则返回裸 IP 包。
+    /// 收到对端 L2 帧 → 若为 ARP 则学习/应答并冲刷排队包；若为 IPv4/IPv6 则学习 MAC 并返回裸 IP 包。
     func handleIncomingEthernet(srcMAC: Data, etherType: UInt16, payload: Data) -> Data? {
         switch etherType {
         case Self.etherTypeARP:
@@ -178,10 +206,81 @@ final class ZTIPLink: @unchecked Sendable {
             return payload
         case Self.etherTypeIPv6:
             guard payload.count >= 40, (payload[payload.startIndex] >> 4) == 6 else { return nil }
+            let base = payload.startIndex
+            if srcMAC.count == 6 {
+                let srcIP6 = Data(payload[(base + 8)..<(base + 24)])
+                lock.lock()
+                ndpTable[srcIP6] = (mac: srcMAC, updatedAt: Date())
+                lock.unlock()
+            }
+            if payload[base + 6] == 58, payload.count >= 64, payload[base + 40] == 135 {
+                handleNDPNeighborSolicitation(payload, srcMAC: srcMAC)
+                return nil
+            }
             return payload
         default:
             return nil
         }
+    }
+
+    private func handleNDPNeighborSolicitation(_ pkt: Data, srcMAC: Data) {
+        guard srcMAC.count == 6, pkt.count >= 64 else { return }
+        let base = pkt.startIndex
+        let targetIP6 = Data(pkt[(base + 48)..<(base + 64)])
+        lock.lock()
+        let myIP6 = localIPv6
+        lock.unlock()
+        guard let myIP6, myIP6 == targetIP6 else { return }
+        let requesterIP6 = Data(pkt[(base + 8)..<(base + 24)])
+        let dstIP6 = requesterIP6.allSatisfy({ $0 == 0 })
+            ? Data([0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+            : requesterIP6
+
+        var icmp = Data(capacity: 32)
+        icmp.append(136)
+        icmp.append(0)
+        icmp.append(contentsOf: [0, 0])
+        icmp.append(contentsOf: [0x60, 0x00, 0x00, 0x00])
+        icmp.append(myIP6)
+        icmp.append(2); icmp.append(1)
+        icmp.append(localMAC)
+
+        let csum = Self.icmpv6Checksum(src: myIP6, dst: dstIP6, payload: icmp)
+        icmp[2] = UInt8(csum >> 8)
+        icmp[3] = UInt8(csum & 0xFF)
+
+        var ip6 = Data(capacity: 40 + icmp.count)
+        ip6.append(contentsOf: [0x60, 0x00, 0x00, 0x00])
+        appendBE16(&ip6, UInt16(icmp.count))
+        ip6.append(58)
+        ip6.append(255)
+        ip6.append(myIP6)
+        ip6.append(dstIP6)
+        ip6.append(icmp)
+        sendFrame(srcMAC, Self.etherTypeIPv6, ip6)
+    }
+
+    private static func icmpv6Checksum(src: Data, dst: Data, payload: Data) -> UInt16 {
+        var sum: UInt32 = 0
+        func addBytes(_ d: Data) {
+            var i = d.startIndex
+            while i + 1 < d.endIndex {
+                sum += (UInt32(d[i]) << 8) | UInt32(d[i + 1])
+                i += 2
+            }
+            if i < d.endIndex {
+                sum += UInt32(d[i]) << 8
+            }
+        }
+        addBytes(src)
+        addBytes(dst)
+        let len = UInt32(payload.count)
+        sum += (len >> 16) & 0xFFFF
+        sum += len & 0xFFFF
+        sum += 58
+        addBytes(payload)
+        while (sum >> 16) != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
+        return ~UInt16(sum & 0xFFFF)
     }
 
     private func handleARP(payload: Data) {

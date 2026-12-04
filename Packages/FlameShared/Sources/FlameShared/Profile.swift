@@ -886,6 +886,8 @@ public struct Profile: Equatable, Sendable {
                           help: "留空使用官方 Earth Planet；自建根服务器时填写自定义 planet 文件路径。"),
                     .init("routes", "静态路由", hint: "10.147.17.0/24，可逗号分隔", section: "路由"),
                     .init("dns", "自定义 DNS", hint: "10.147.17.53，可逗号分隔", section: "路由"),
+                    .init("dns-domain", "DNS 搜索域", hint: "可选，如 zt.local", section: "路由",
+                          help: "自定义 ZeroTier DNS 搜索域；留空则使用控制器推送的域。"),
                     .init("allow-managed", "允许托管 IP 与路由", toggle: true, defaultOn: true, section: "路由",
                           help: "接受控制器下发的虚拟 IP 与托管内网路由（等价官方 allowManaged）。"),
                     .init("allow-global", "允许公网路由", toggle: true, defaultOn: false, section: "路由",
