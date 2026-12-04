@@ -23,10 +23,16 @@ struct OverviewPane: View {
                 .padding(.horizontal, AppPageLayout.horizontalPadding)
                 .padding(.vertical, 16)
             }
+            .onScrollPhaseChange { _, newPhase in
+                OverviewScrollCoordinator.shared.isScrolling = newPhase.isScrolling
+            }
         }
         .onAppear {
             let sources = OverviewSubscriptionHelper.sources(from: ProfileStore.shared)
             OverviewProbeStore.shared.refreshInitialIfNeeded(subscriptionSources: sources)
+        }
+        .onDisappear {
+            OverviewScrollCoordinator.shared.isScrolling = false
         }
     }
 
@@ -136,7 +142,7 @@ enum OverviewCardHelpers {
         }
     }
 
-    static func buildTopologyFlows(from requests: [RequestRow]) -> [OverviewRouteFlow] {
+    nonisolated static func buildTopologyFlows(from requests: [RequestRow]) -> [OverviewRouteFlow] {
         var counts: [String: (source: String, rule: String, chain: String, exit: String, count: Int)] = [:]
         for r in requests {
             let localRaw = r.localAddress ?? "127.0.0.1"

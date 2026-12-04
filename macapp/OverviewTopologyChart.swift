@@ -1,12 +1,44 @@
 import SwiftUI
 
-struct OverviewRouteFlow: Identifiable, Equatable {
+struct OverviewRouteFlow: Identifiable, Equatable, Sendable {
     let id: String
     let source: String
     let rule: String
     let chainEntry: String
     let chainExit: String
     let count: Int
+}
+
+@MainActor
+private final class OverviewTopologyLayoutCache {
+    private var lastFlows: [OverviewRouteFlow] = []
+    private var lastSize: CGSize = .zero
+    private var lastExitLabelWidthRatio: CGFloat = -1
+    private var cached: OverviewTopologyLayout?
+
+    func layout(
+        flows: [OverviewRouteFlow],
+        size: CGSize,
+        exitLabelWidthRatio: CGFloat
+    ) -> OverviewTopologyLayout {
+        if let cached,
+           abs(lastSize.width - size.width) < 0.5,
+           abs(lastSize.height - size.height) < 0.5,
+           abs(lastExitLabelWidthRatio - exitLabelWidthRatio) < 0.0001,
+           lastFlows == flows {
+            return cached
+        }
+        let next = OverviewTopologyLayout(
+            flows: flows,
+            size: size,
+            exitLabelWidthRatio: exitLabelWidthRatio
+        )
+        lastFlows = flows
+        lastSize = size
+        lastExitLabelWidthRatio = exitLabelWidthRatio
+        cached = next
+        return next
+    }
 }
 
 struct OverviewTopologyChart: View, @MainActor Equatable {
@@ -16,8 +48,7 @@ struct OverviewTopologyChart: View, @MainActor Equatable {
     var labelFontWeight: Font.Weight = .light
     var usePrimaryLabelColor: Bool = false
     @State private var selectedRouteID: String?
-    @State private var hoveredSegmentID: String?
-    @State private var hoverPoint: CGPoint?
+    @State private var layoutCache = OverviewTopologyLayoutCache()
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.flows == rhs.flows
@@ -29,7 +60,7 @@ struct OverviewTopologyChart: View, @MainActor Equatable {
 
     var body: some View {
         GeometryReader { proxy in
-            let layout = OverviewTopologyLayout(
+            let layout = layoutCache.layout(
                 flows: flows,
                 size: proxy.size,
                 exitLabelWidthRatio: exitLabelWidthRatio
@@ -58,6 +89,7 @@ struct OverviewTopologyChart: View, @MainActor Equatable {
                         )
                     }
                 }
+                .allowsHitTesting(false)
 
                 ForEach(layout.nodes) { node in
                     Rectangle()
@@ -65,6 +97,7 @@ struct OverviewTopologyChart: View, @MainActor Equatable {
                         .frame(width: node.barRect.width, height: node.barRect.height)
                         .position(x: node.barRect.midX, y: node.barRect.midY)
                         .opacity(nodeOpacity(for: node.id, highlightedNodeIDs: highlightedNodeIDs))
+                        .allowsHitTesting(false)
 
                     Text(node.title)
                         .font(.system(size: labelFontSize, weight: labelFontWeight))
@@ -75,74 +108,100 @@ struct OverviewTopologyChart: View, @MainActor Equatable {
                         .frame(width: node.labelWidth, alignment: node.labelAlignment)
                         .position(x: node.labelRect.midX, y: node.labelRect.midY)
                         .opacity(nodeOpacity(for: node.id, highlightedNodeIDs: highlightedNodeIDs))
+                        .allowsHitTesting(false)
                 }
 
-                ForEach(layout.segments.reversed()) { segment in
-                    segment.path
-                        .fill(Color.white.opacity(0.001))
-                        .contentShape(segment.path)
-                        .onTapGesture {
-                            if selectedRouteID == segment.routeID {
-                                selectedRouteID = nil
-                                hoveredSegmentID = nil
-                            } else {
-                                selectedRouteID = segment.routeID
-                                hoveredSegmentID = segment.id
-                            }
-                        }
-                }
-
-                if let selectedRouteID,
-                   let hoveredSegmentID,
-                   let seg = layout.segments.first(where: { $0.id == hoveredSegmentID && $0.routeID == selectedRouteID }) {
-                    let anchor = hoverPoint ?? seg.midPoint
-                    let marginX = min(proxy.size.width * 0.25, 90)
-                    let clampedX = min(max(anchor.x, marginX), max(proxy.size.width - marginX, marginX))
-                    let clampedY = min(max(anchor.y - 24, 22), max(proxy.size.height - 22, 22))
-                    let fullFlow = "\(seg.sourceTitle) → \(seg.targetTitle)"
-                    let flowTitle = fullFlow.count > 36 ? String(fullFlow.prefix(35)) + "…" : fullFlow
-
-                    VStack(alignment: .leading, spacing: 1.5) {
-                        Text(flowTitle)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Text("连接数: \(seg.count)")
-                            .font(.system(size: 9.5, weight: .regular).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .fixedSize()
-                    .glassEffect(.regular, in: .rect(cornerRadius: 10, style: .continuous))
-                    .position(x: clampedX, y: clampedY)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-                }
+                OverviewTopologyHoverOverlay(
+                    layout: layout,
+                    size: proxy.size,
+                    selectedRouteID: $selectedRouteID
+                )
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
-            .onContinuousHover(coordinateSpace: .local) { phase in
-                switch phase {
-                case .active(let location):
-                    hoverPoint = location
-                    if let selectedRouteID {
-                        hoveredSegmentID = layout.segments
-                            .first(where: { $0.routeID == selectedRouteID && $0.path.contains(location) })?.id
-                    } else {
-                        hoveredSegmentID = nil
-                    }
-                case .ended:
-                    hoverPoint = nil
-                    hoveredSegmentID = nil
-                }
-            }
         }
     }
 
     private func nodeOpacity(for nodeID: String, highlightedNodeIDs: Set<String>) -> Double {
         guard selectedRouteID != nil else { return 1 }
         return highlightedNodeIDs.contains(nodeID) ? 1 : 0.28
+    }
+}
+
+/// 独立的交互与提示框覆盖层：持有 hoverPoint / hoveredSegmentID，
+/// 仅在已选中某条路径时响应悬停移动，避免滚动或鼠标划过时重算桑基布局与重绘 Canvas。
+private struct OverviewTopologyHoverOverlay: View {
+    let layout: OverviewTopologyLayout
+    let size: CGSize
+    @Binding var selectedRouteID: String?
+    @State private var hoveredSegmentID: String?
+    @State private var hoverPoint: CGPoint?
+
+    var body: some View {
+        ZStack {
+            ForEach(layout.segments.reversed()) { segment in
+                segment.path
+                    .fill(Color.white.opacity(0.001))
+                    .contentShape(segment.path)
+                    .onTapGesture {
+                        if selectedRouteID == segment.routeID {
+                            selectedRouteID = nil
+                            hoveredSegmentID = nil
+                            hoverPoint = nil
+                        } else {
+                            selectedRouteID = segment.routeID
+                            hoveredSegmentID = segment.id
+                        }
+                    }
+            }
+
+            if let selectedRouteID,
+               let hoveredSegmentID,
+               let seg = layout.segments.first(where: { $0.id == hoveredSegmentID && $0.routeID == selectedRouteID }) {
+                let anchor = hoverPoint ?? seg.midPoint
+                let marginX = min(size.width * 0.25, 90)
+                let clampedX = min(max(anchor.x, marginX), max(size.width - marginX, marginX))
+                let clampedY = min(max(anchor.y - 24, 22), max(size.height - 22, 22))
+                let fullFlow = "\(seg.sourceTitle) → \(seg.targetTitle)"
+                let flowTitle = fullFlow.count > 36 ? String(fullFlow.prefix(35)) + "…" : fullFlow
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(flowTitle)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text("连接数: \(seg.count)")
+                        .font(.system(size: 9.5, weight: .regular).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .fixedSize()
+                .glassEffect(.regular, in: .rect(cornerRadius: 10, style: .continuous))
+                .position(x: clampedX, y: clampedY)
+                .allowsHitTesting(false)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onContinuousHover(coordinateSpace: .local) { phase in
+            guard let selectedRouteID, !OverviewScrollCoordinator.shared.isScrolling else {
+                if hoverPoint != nil { hoverPoint = nil }
+                if hoveredSegmentID != nil { hoveredSegmentID = nil }
+                return
+            }
+            switch phase {
+            case .active(let location):
+                hoverPoint = location
+                let nextID = layout.segments
+                    .first(where: { $0.routeID == selectedRouteID && $0.path.contains(location) })?.id
+                if nextID != hoveredSegmentID {
+                    hoveredSegmentID = nextID
+                }
+            case .ended:
+                if hoverPoint != nil { hoverPoint = nil }
+                if hoveredSegmentID != nil { hoveredSegmentID = nil }
+            }
+        }
     }
 }
 
@@ -174,30 +233,63 @@ private struct OverviewTopologyLayout {
         let sourceTitle: String
         let targetTitle: String
         let count: Int
+        let path: Path
+
+        init(
+            id: String,
+            routeID: String,
+            startTop: CGPoint,
+            startBottom: CGPoint,
+            endTop: CGPoint,
+            endBottom: CGPoint,
+            startColor: Color,
+            endColor: Color,
+            opacity: Double,
+            controlOffset: CGFloat,
+            sourceNodeID: String,
+            targetNodeID: String,
+            sourceTitle: String,
+            targetTitle: String,
+            count: Int
+        ) {
+            self.id = id
+            self.routeID = routeID
+            self.startTop = startTop
+            self.startBottom = startBottom
+            self.endTop = endTop
+            self.endBottom = endBottom
+            self.startColor = startColor
+            self.endColor = endColor
+            self.opacity = opacity
+            self.controlOffset = controlOffset
+            self.sourceNodeID = sourceNodeID
+            self.targetNodeID = targetNodeID
+            self.sourceTitle = sourceTitle
+            self.targetTitle = targetTitle
+            self.count = count
+
+            var p = Path()
+            p.move(to: startTop)
+            p.addCurve(
+                to: endTop,
+                control1: CGPoint(x: startTop.x + controlOffset, y: startTop.y),
+                control2: CGPoint(x: endTop.x - controlOffset, y: endTop.y)
+            )
+            p.addLine(to: endBottom)
+            p.addCurve(
+                to: startBottom,
+                control1: CGPoint(x: endBottom.x - controlOffset, y: endBottom.y),
+                control2: CGPoint(x: startBottom.x + controlOffset, y: startBottom.y)
+            )
+            p.closeSubpath()
+            self.path = p
+        }
 
         var midPoint: CGPoint {
             CGPoint(
                 x: (startTop.x + endTop.x) / 2,
                 y: (startTop.y + startBottom.y + endTop.y + endBottom.y) / 4
             )
-        }
-
-        var path: Path {
-            var path = Path()
-            path.move(to: startTop)
-            path.addCurve(
-                to: endTop,
-                control1: CGPoint(x: startTop.x + controlOffset, y: startTop.y),
-                control2: CGPoint(x: endTop.x - controlOffset, y: endTop.y)
-            )
-            path.addLine(to: endBottom)
-            path.addCurve(
-                to: startBottom,
-                control1: CGPoint(x: endBottom.x - controlOffset, y: endBottom.y),
-                control2: CGPoint(x: startBottom.x + controlOffset, y: startBottom.y)
-            )
-            path.closeSubpath()
-            return path
         }
     }
 

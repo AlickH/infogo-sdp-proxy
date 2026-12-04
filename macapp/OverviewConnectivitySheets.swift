@@ -7,10 +7,13 @@ import SwiftUI
 // 开关决定它是否出现在首页卡片上，排序由详情页工具栏里的排序页完成。
 // 结构与 Mipa 的 OverviewLatencySheet / OverviewAvailabilitySheet 一致。
 
-private let overviewConnectivityMinCardWidth: CGFloat = 260
+private let overviewConnectivityMinCardWidth: CGFloat = 200
 private let overviewConnectivityCardSpacing: CGFloat = 12
 private let overviewConnectivityCoordinateSpace = "overviewConnectivitySheet"
-private let overviewConnectivityCardHeight: CGFloat = 140
+// sheet 固定 480pt、左右各 16pt 内边距、2 列 12pt 间距 → 卡片宽 218pt。
+// 高度取宽度的黄金分割（1/1.618 ≈ 0.618），避免卡片看起来偏高。
+private let overviewConnectivityCardWidth: CGFloat = (480 - 32 - overviewConnectivityCardSpacing) / 2
+private let overviewConnectivityCardHeight: CGFloat = (overviewConnectivityCardWidth / 1.618).rounded()
 private let overviewConnectivityColumns = [
     GridItem(.adaptive(minimum: overviewConnectivityMinCardWidth),
              spacing: overviewConnectivityCardSpacing,
@@ -162,7 +165,7 @@ struct OverviewLatencyDetailSheet: View {
                 }
             }
         }
-        .frame(width: 780, height: 560)
+        .frame(width: 480, height: 460)
         .onExitCommand { dismiss() }
         .onAppear { probes.refreshLatencies() }
     }
@@ -185,7 +188,7 @@ struct OverviewLatencyDetailSheet: View {
             }
             probes.reorderLatencies(sources: difference.sources, before: beforeID)
         }
-        .padding(18)
+        .padding(16)
     }
 
     @ViewBuilder
@@ -215,7 +218,7 @@ struct OverviewLatencyDetailSheet: View {
                     }
             }
         }
-        .padding(18)
+        .padding(16)
     }
 
     private func card(_ item: OverviewProbeStore.LatencyItem) -> some View {
@@ -288,9 +291,9 @@ private struct OverviewLatencyTargetCard: View {
                 .frame(height: 18)
                 .monospacedDigit()
             }
-            .padding(.top, 12)
+            .padding(.top, 10)
             .padding(.horizontal, 12)
-            .padding(.bottom, 12)
+            .padding(.bottom, 10)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
         }
         .foregroundStyle(.white)
@@ -411,7 +414,7 @@ struct OverviewAvailabilityDetailSheet: View {
                 }
             }
         }
-        .frame(width: 780, height: 560)
+        .frame(width: 480, height: 460)
         .onExitCommand { dismiss() }
         .onAppear { probes.refreshAvailabilities() }
     }
@@ -434,7 +437,7 @@ struct OverviewAvailabilityDetailSheet: View {
             }
             probes.reorderAvailabilities(sources: difference.sources, before: beforeID)
         }
-        .padding(18)
+        .padding(16)
     }
 
     @ViewBuilder
@@ -464,7 +467,7 @@ struct OverviewAvailabilityDetailSheet: View {
                     }
             }
         }
-        .padding(18)
+        .padding(16)
     }
 
     private func card(_ item: OverviewProbeStore.AvailabilityItem) -> some View {

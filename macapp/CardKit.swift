@@ -239,6 +239,8 @@ enum MetricTileGradient {
     static let green = pair(0.30, 0.78, 0.42, 0.18, 0.66, 0.30)
     static let orange = pair(1.00, 0.64, 0.22, 0.94, 0.44, 0.08)
     static let coral = pair(0.98, 0.42, 0.42, 0.94, 0.28, 0.33)
+    /// 基于 #7D8795 的上浅下深灰蓝渐变（用于网络接口、策略与节点卡片）
+    static let slate = pair(0.52, 0.56, 0.62, 0.43, 0.47, 0.53)
 
     private static func pair(_ r1: Double, _ g1: Double, _ b1: Double,
                              _ r2: Double, _ g2: Double, _ b2: Double) -> LinearGradient {
@@ -353,7 +355,7 @@ struct MetricTileCard<TopTrailing: View, BottomLeading: View, BottomTrailing: Vi
             HStack(alignment: .top, spacing: compact ? 5 : 8) {
                 Image(systemName: icon)
                     .font(.system(size: compact ? 14 : 20, weight: .semibold))
-                    .foregroundStyle(adaptive ? (isSelected ? Color.accentColor : Color.secondary) : Color.white)
+                    .foregroundStyle(adaptive ? (isSelected ? Color.white : Color.white.opacity(0.90)) : Color.white)
                     .frame(width: compact ? 16 : 22, height: compact ? 16 : 22)
 
                 Spacer(minLength: 0)
@@ -366,7 +368,7 @@ struct MetricTileCard<TopTrailing: View, BottomLeading: View, BottomTrailing: Vi
 
             Text(title)
                 .font(.system(size: compact ? 12.5 : 17, weight: .bold))
-                .foregroundStyle(adaptive ? Color.primary : Color.white)
+                .foregroundStyle(Color.white)
                 .lineLimit(2)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -382,52 +384,27 @@ struct MetricTileCard<TopTrailing: View, BottomLeading: View, BottomTrailing: Vi
         }
         .padding(compact ? 9 : 14)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .environment(\.colorScheme, adaptive ? .dark : colorScheme)
         .background {
             if adaptive {
-                let isDark = (colorScheme == .dark)
                 let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-                let fillGradient: LinearGradient = {
-                    if isSelected {
-                        return LinearGradient(
-                            colors: [
-                                Color.accentColor.opacity(isDark ? 0.30 : 0.20),
-                                Color.accentColor.opacity(isDark ? 0.14 : 0.09),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    } else if isDark {
-                        return LinearGradient(
-                            colors: [Color(white: 0.23), Color(white: 0.165)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    } else {
-                        return LinearGradient(
-                            colors: [
-                                Color(red: 0.965, green: 0.970, blue: 0.980),
-                                Color(red: 0.922, green: 0.932, blue: 0.952),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    }
-                }()
-                let baseColor = isSelected ? (isDark ? Color(white: 0.17) : Color.white) : Color.clear
-                let borderColor: Color = isSelected
-                    ? Color.accentColor
-                    : (isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.08))
-                let shadowColor: Color = isDark ? Color.black.opacity(0.22) : Color.black.opacity(0.05)
 
                 shape
-                    .fill(baseColor)
+                    .fill(MetricTileGradient.slate)
                     .overlay {
-                        shape.fill(fillGradient)
+                        if isSelected {
+                            shape.fill(
+                                LinearGradient(
+                                    colors: [
+                                        Color.accentColor.opacity(0.36),
+                                        Color.accentColor.opacity(0.20),
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                        }
                     }
-                    .overlay {
-                        shape.strokeBorder(borderColor, lineWidth: isSelected ? 1.5 : 0.75)
-                    }
-                    .shadow(color: shadowColor, radius: 2, y: 1)
             } else {
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
                     .fill(gradient)
@@ -674,6 +651,7 @@ struct ProxyMetadataTag: View {
     let text: String
     var backgroundColor = Color.secondary
     var monospacedDigits = false
+    var font: Font = .caption2.weight(.semibold)
 
     var body: some View {
         Group {
@@ -687,6 +665,7 @@ struct ProxyMetadataTag: View {
         .lineLimit(1)
         .appSolidTag(
             tint: backgroundColor,
+            font: font,
             cornerRadius: 6,
             horizontalPadding: 6,
             verticalPadding: 2
@@ -747,7 +726,15 @@ enum OverviewCardStyle {
     static let contentBottomPadding: CGFloat = 14
 }
 
-struct OverviewCardGradient {
+/// 概览页滚动状态协调器（非可观察属性，仅在悬停/定时刷新回调中同步读取，避免触发视图树重算）。
+@MainActor
+final class OverviewScrollCoordinator {
+    static let shared = OverviewScrollCoordinator()
+    var isScrolling: Bool = false
+    private init() {}
+}
+
+struct OverviewCardGradient: Equatable {
     let top: Color
     let bottom: Color
 
@@ -959,7 +946,7 @@ struct OverviewMasonryLayout: Layout {
         var width: CGFloat = -1
         var columnCount: Int = 0
         var subviewCount: Int = 0
-        var result: (columnWidth: CGFloat, height: CGFloat, items: [(index: Int, origin: CGPoint)])?
+        var result: (columnWidth: CGFloat, height: CGFloat, items: [(index: Int, origin: CGPoint, height: CGFloat)])?
     }
 
     func makeCache(subviews: Subviews) -> Cache {
@@ -984,12 +971,12 @@ struct OverviewMasonryLayout: Layout {
             subviews[item.index].place(
                 at: CGPoint(x: bounds.minX + item.origin.x, y: bounds.minY + item.origin.y),
                 anchor: .topLeading,
-                proposal: ProposedViewSize(width: layout.columnWidth, height: nil)
+                proposal: ProposedViewSize(width: layout.columnWidth, height: item.height)
             )
         }
     }
 
-    private func cachedLayout(width: CGFloat, subviews: Subviews, cache: inout Cache) -> (columnWidth: CGFloat, height: CGFloat, items: [(index: Int, origin: CGPoint)]) {
+    private func cachedLayout(width: CGFloat, subviews: Subviews, cache: inout Cache) -> (columnWidth: CGFloat, height: CGFloat, items: [(index: Int, origin: CGPoint, height: CGFloat)]) {
         if let result = cache.result,
            abs(cache.width - width) < 0.5,
            cache.columnCount == columnCount,
@@ -1004,17 +991,17 @@ struct OverviewMasonryLayout: Layout {
         return result
     }
 
-    private func resolveLayout(width: CGFloat, subviews: Subviews) -> (columnWidth: CGFloat, height: CGFloat, items: [(index: Int, origin: CGPoint)]) {
+    private func resolveLayout(width: CGFloat, subviews: Subviews) -> (columnWidth: CGFloat, height: CGFloat, items: [(index: Int, origin: CGPoint, height: CGFloat)]) {
         let cols = max(min(columnCount, max(subviews.count, 1)), 1)
         let colWidth = (width - CGFloat(cols - 1) * spacing) / CGFloat(cols)
         var heights = Array(repeating: CGFloat.zero, count: cols)
-        var items: [(index: Int, origin: CGPoint)] = []
+        var items: [(index: Int, origin: CGPoint, height: CGFloat)] = []
         items.reserveCapacity(subviews.count)
         for index in subviews.indices {
             let col = heights.enumerated().min { $0.element < $1.element }?.offset ?? 0
             let y = heights[col] == 0 ? 0 : heights[col] + spacing
             let size = subviews[index].sizeThatFits(ProposedViewSize(width: colWidth, height: nil))
-            items.append((index: index, origin: CGPoint(x: CGFloat(col) * (colWidth + spacing), y: y)))
+            items.append((index: index, origin: CGPoint(x: CGFloat(col) * (colWidth + spacing), y: y), height: size.height))
             heights[col] = y + size.height
         }
         return (colWidth, heights.max() ?? 0, items)
