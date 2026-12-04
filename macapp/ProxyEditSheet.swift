@@ -121,8 +121,12 @@ struct ProxyEditSheet: View {
             || (lowerType == "socks5" && Self.isOn(fields["tls"] ?? ""))
     }
 
+    private var supportsAmneziaWG: Bool {
+        lowerType == "wireguard" || lowerType == "wg"
+    }
+
     private var hasAdvancedSection: Bool {
-        supportsHTTPHeaders || supportsAdvancedTLS
+        supportsHTTPHeaders || supportsAdvancedTLS || supportsAmneziaWG
     }
 
     private var hasUnderlyingProxy: Bool {
@@ -148,6 +152,9 @@ struct ProxyEditSheet: View {
                !(fields["alpn"] ?? "").trimmingCharacters(in: .whitespaces).isEmpty {
                 count += 1
             }
+        }
+        if supportsAmneziaWG {
+            count += (maps["amnezia-wg-option"] ?? [:]).filter { !$0.key.isEmpty && !$0.value.isEmpty }.count
         }
         return count
     }
@@ -363,6 +370,7 @@ struct ProxyEditSheet: View {
                 showHTTPHeaders: supportsHTTPHeaders,
                 showTLS: supportsAdvancedTLS,
                 showALPN: supportsAdvancedTLS && !schemaHasALPN,
+                showAmneziaWG: supportsAmneziaWG,
                 readOnly: readOnly
             )
         }
@@ -1056,6 +1064,7 @@ private struct ProxyAdvancedSheet: View {
     let showHTTPHeaders: Bool
     let showTLS: Bool
     let showALPN: Bool
+    let showAmneziaWG: Bool
     let readOnly: Bool
 
     @Environment(\.dismiss) private var dismiss
@@ -1164,6 +1173,67 @@ private struct ProxyAdvancedSheet: View {
                     Text("TLS")
                 }
             }
+
+            if showAmneziaWG {
+                Section {
+                    HStack(spacing: 8) {
+                        TextField("Jc", text: amneziaBinding("jc"), prompt: Text("垃圾包数"))
+                        TextField("Jmin", text: amneziaBinding("jmin"), prompt: Text("最小字节"))
+                        TextField("Jmax", text: amneziaBinding("jmax"), prompt: Text("最大字节"))
+                    }
+                    .font(.system(size: 12, design: .monospaced))
+                    .disabled(readOnly)
+
+                    HStack(spacing: 8) {
+                        TextField("S1", text: amneziaBinding("s1"), prompt: Text("S1"))
+                        TextField("S2", text: amneziaBinding("s2"), prompt: Text("S2"))
+                        TextField("S3", text: amneziaBinding("s3"), prompt: Text("S3"))
+                        TextField("S4", text: amneziaBinding("s4"), prompt: Text("S4"))
+                    }
+                    .font(.system(size: 12, design: .monospaced))
+                    .disabled(readOnly)
+
+                    HStack(spacing: 8) {
+                        TextField("H1", text: amneziaBinding("h1"), prompt: Text("1 或区间"))
+                        TextField("H2", text: amneziaBinding("h2"), prompt: Text("2 或区间"))
+                    }
+                    .font(.system(size: 12, design: .monospaced))
+                    .disabled(readOnly)
+
+                    HStack(spacing: 8) {
+                        TextField("H3", text: amneziaBinding("h3"), prompt: Text("3 或区间"))
+                        TextField("H4", text: amneziaBinding("h4"), prompt: Text("4 或区间"))
+                    }
+                    .font(.system(size: 12, design: .monospaced))
+                    .disabled(readOnly)
+
+                    TextField("头部保护密钥", text: amneziaBinding("header_protection_key"),
+                              prompt: Text("32 字节 Base64（需 s1..s4 >= 12）"))
+                        .font(.system(size: 12, design: .monospaced))
+                        .disabled(readOnly)
+
+                    TextField("内容额外填充", text: amneziaBinding("content_padding_addition"),
+                              prompt: Text("字节数或区间，如 0-64"))
+                        .font(.system(size: 12, design: .monospaced))
+                        .disabled(readOnly)
+
+                    TextField("前导包 I1", text: amneziaBinding("i1"),
+                              prompt: Text("可选，如 <b 0x...><r 16>"))
+                        .font(.system(size: 12, design: .monospaced))
+                        .disabled(readOnly)
+
+                    Toggle("禁用 Cookie 校验", isOn: amneziaBoolBinding("disable_cookies"))
+                        .font(.system(size: 12))
+                        .toggleStyle(.switch)
+                        .disabled(readOnly)
+                } header: {
+                    Text("AmneziaWG v3 混淆")
+                } footer: {
+                    Text("全部留空则使用标准 WireGuard 协议；填写后自动写入 amnezia-wg-option。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
         .formStyle(.grouped)
         .sheetChrome(confirmTitle: "完成",
@@ -1180,6 +1250,48 @@ private struct ProxyAdvancedSheet: View {
         .onChange(of: headerRows) { _, _ in
             if !readOnly { syncHeadersToMaps() }
         }
+    }
+
+    private func amneziaBinding(_ key: String) -> Binding<String> {
+        Binding(
+            get: { maps["amnezia-wg-option"]?[key] ?? "" },
+            set: {
+                let v = $0.trimmingCharacters(in: .whitespaces)
+                var sub = maps["amnezia-wg-option"] ?? [:]
+                if v.isEmpty {
+                    sub.removeValue(forKey: key)
+                } else {
+                    sub[key] = v
+                }
+                if sub.isEmpty {
+                    maps.removeValue(forKey: "amnezia-wg-option")
+                } else {
+                    maps["amnezia-wg-option"] = sub
+                }
+            }
+        )
+    }
+
+    private func amneziaBoolBinding(_ key: String) -> Binding<Bool> {
+        Binding(
+            get: {
+                let raw = (maps["amnezia-wg-option"]?[key] ?? "").lowercased()
+                return raw == "true" || raw == "1"
+            },
+            set: {
+                var sub = maps["amnezia-wg-option"] ?? [:]
+                if $0 {
+                    sub[key] = "true"
+                } else {
+                    sub.removeValue(forKey: key)
+                }
+                if sub.isEmpty {
+                    maps.removeValue(forKey: "amnezia-wg-option")
+                } else {
+                    maps["amnezia-wg-option"] = sub
+                }
+            }
+        )
     }
 
     private func trimmedBinding(_ key: String) -> Binding<String> {
