@@ -26,6 +26,10 @@
 	     在窗口 onAppear 时用 setActivationPolicy(.regular) 提升为前台。 -->
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSLocationUsageDescription</key>
+	<string>用于在「实时统计」里显示当前 Wi-Fi 名称（macOS 将 Wi-Fi 名称视为位置信息）。只在本机读取并显示，不获取坐标、不上传。</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>用于在「实时统计」里显示当前 Wi-Fi 名称（macOS 将 Wi-Fi 名称视为位置信息）。只在本机读取并显示，不获取坐标、不上传。</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

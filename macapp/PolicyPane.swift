@@ -988,19 +988,43 @@ struct PolicyGroupSheet: View {
     @State private var probingPolicies: Set<String> = []
     @State private var pollTimer: Timer?
     /// 缓存当前强制选择：每行都去 MergedTunnel 取锁会让滚动变卡。
-    @State private var forced: String = ""
+    @State private var forced: String
     /// 成员协议类型：建一次表给整张网格用，不能每张卡自己遍历全量节点。
-    @State private var types: [String: String] = [:]
-    @State private var subGroupNames: Set<String> = []
+    private let types: [String: String]
+    private let subGroupNames: Set<String>
+    private let groupsByKey: [String: Profile.ProxyGroup]
     @State private var sortByLatency = false
     @State private var hideUnavailable = false
 
+    init(
+        group: Profile.ProxyGroup,
+        isGlobalGroup: Bool = false,
+        onForce: @escaping (String) -> Void,
+        onClear: @escaping () -> Void,
+        onClose: @escaping () -> Void
+    ) {
+        self.group = group
+        self.isGlobalGroup = isGlobalGroup
+        self.onForce = onForce
+        self.onClear = onClear
+        self.onClose = onClose
+        let initialForced = isGlobalGroup
+            ? MergedVPN.shared.globalProxy
+            : (MergedTunnel.shared.selection(for: group.name) ?? "")
+        _forced = State(initialValue: initialForced)
+        let effective = ProfileStore.shared.effective
+        var map: [String: String] = [:]
+        map.reserveCapacity(effective.proxies.count)
+        for p in effective.proxies {
+            map[p.name] = p.type
+        }
+        self.types = map
+        self.subGroupNames = Set(effective.proxyGroups.map(\.name))
+        self.groupsByKey = PolicyGroupResolver.groupsDictionary(from: effective.proxyGroups)
+    }
+
     private var isSelect: Bool { group.type.lowercased() == "select" }
     private var isSmart: Bool { group.type.lowercased() == "smart" }
-
-    private var groupsByKey: [String: Profile.ProxyGroup] {
-        PolicyGroupResolver.groupsDictionary(from: ProfileStore.shared.effective.proxyGroups)
-    }
 
     private func memberLatency(_ member: String) -> Int? {
         PolicyGroupResolver.resolvedLatency(
@@ -1070,15 +1094,37 @@ struct PolicyGroupSheet: View {
 
     private func probe() {
         let targets = probeTargetPolicies
+        let previousLatencies = Dictionary(
+            uniqueKeysWithValues: targets.compactMap { name in
+                PolicyLatencyCache.shared.latencies[name].map { (name, $0) }
+            }
+        )
         probing = true
         probingPolicies = Set(targets)
-        // NE 的 probe 消息只会在全部测完后回一次；测速过程中轮询 latency
-        // 快照，让成员卡片一个一个更新结果，同时保留既有其他组的测速结果。
+        // NE 的 probe 消息只会在全部测完后回一次；测速过程中高频轮询 latency 快照，
+        // 谁先出结果就把谁从 probingPolicies 移出，让卡片测完一个显示一个。
+        final class PollState: @unchecked Sendable {
+            var clearedSeen = Set<String>()
+        }
+        let pollState = PollState()
         pollTimer?.invalidate()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
             MergedTunnel.probeLatencies(measure: false) { partial in
                 Task { @MainActor in
                     PolicyLatencyCache.shared.mergeLatencies(partial)
+                    for target in targets where probingPolicies.contains(target) {
+                        if let newVal = partial[target] {
+                            // 新版 NE 会在开测前清掉展示延迟（clearedSeen 命中）；
+                            // 尚未重启的旧版 NE 则通过「之前无值或数值变化」提前揭晓。
+                            if pollState.clearedSeen.contains(target)
+                                || previousLatencies[target] == nil
+                                || previousLatencies[target] != newVal {
+                                probingPolicies.remove(target)
+                            }
+                        } else {
+                            pollState.clearedSeen.insert(target)
+                        }
+                    }
                 }
             }
         }
@@ -1146,19 +1192,20 @@ struct PolicyGroupSheet: View {
             isSelected: current,
             topTrailing: {
                 if isProbingMember(member) {
-                    ProbingDotsText(compact: true, adaptive: true)
+                    ProbingDotsText(compact: true, adaptive: false)
                 } else if let ms = memberLatency(member) {
-                    let color: Color = ms < 0 ? .red : (ms < 100 ? .green : (ms < 300 ? .orange : .red))
-                    Text(ms >= 0 ? "\(ms) ms" : "超时")
-                        .font(.system(size: 10, weight: .medium).monospacedDigit())
-                        .foregroundStyle(color)
-                        .lineLimit(1)
+                    ProxyMetadataTag(
+                        text: ms >= 0 ? "\(ms) ms" : "超时",
+                        backgroundColor: memberLatencyBadgeTint(ms),
+                        monospacedDigits: true,
+                        font: .system(size: 9.5, weight: .medium).monospacedDigit()
+                    )
                 }
             },
             bottomLeading: {
                 Text(memberSubtitle(member))
                     .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.white.opacity(0.80))
                     .lineLimit(1)
                     .truncationMode(.tail)
             },
@@ -1166,7 +1213,7 @@ struct PolicyGroupSheet: View {
                 if current {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(.white)
                 }
             }
         )
@@ -1197,6 +1244,15 @@ struct PolicyGroupSheet: View {
                 }
             }
         }
+    }
+
+    /// 延迟角标底色。成员卡是中间调的灰蓝底，浅红字对比度只有约 1.8:1；
+    /// 改成深底＋白字后对比度 ≥ 5:1，慢速/超时也仍然保持红色语义。
+    private func memberLatencyBadgeTint(_ ms: Int) -> Color {
+        if ms < 0 { return Color(red: 0.62, green: 0.15, blue: 0.16) }
+        if ms < 100 { return Color(red: 0.09, green: 0.45, blue: 0.24) }
+        if ms < 300 { return Color(red: 0.55, green: 0.36, blue: 0.06) }
+        return Color(red: 0.62, green: 0.15, blue: 0.16)
     }
 
     private func memberIcon(_ member: String) -> String {
@@ -1287,7 +1343,7 @@ struct PolicyGroupSheet: View {
                 parts.append("冷却 \(st.cooldownSec)s")
             } else if st.samples > 0 {
                 let score = displaySmartScore(st.scoreMs)
-                parts.append("\(st.successRate)% · 评分 \(score)")
+                parts.append("评分 \(score)")
             }
         }
         return parts.joined(separator: " · ")
@@ -1430,14 +1486,7 @@ struct PolicyGroupSheet: View {
                      cancelTitle: "关闭",
                      onConfirm: { probe() })
         .onAppear {
-            loadSelection()
             loadCached()
-            var map: [String: String] = [:]
-            for p in ProfileStore.shared.effective.proxies {
-                map[p.name] = p.type
-            }
-            types = map
-            subGroupNames = Set(ProfileStore.shared.effective.proxyGroups.map(\.name))
         }
         .onDisappear {
             pollTimer?.invalidate()

@@ -727,9 +727,22 @@ struct ProviderNodesSheet: View {
     let name: String
     @Environment(\.dismiss) private var dismiss
 
-    @State private var nodes: [Profile.Proxy] = []
-    @State private var localProxies: [Profile.Proxy] = []
-    @State private var appended: Set<String> = []
+    private let nodes: [Profile.Proxy]
+    private let localProxies: [Profile.Proxy]
+    @State private var appended: Set<String>
+
+    init(name: String) {
+        self.name = name
+        let store = ProfileStore.shared
+        self.localProxies = store.profile.proxies
+        if let p = store.profile.proxyProviders[name] {
+            self.nodes = Profile.applyFilter(ProxyProviderLoader.cached(url: p.url), filter: p.filter)
+            _appended = State(initialValue: Set(p.append))
+        } else {
+            self.nodes = []
+            _appended = State(initialValue: [])
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -781,16 +794,6 @@ struct ProviderNodesSheet: View {
         }
         .sheetChrome(onCancel: { dismiss() }, onConfirm: { dismiss() })
         .frame(width: 560, height: 620)
-        .onAppear(perform: load)
-    }
-
-    private func load() {
-        let store = ProfileStore.shared
-        localProxies = store.profile.proxies
-        guard let p = store.profile.proxyProviders[name] else { return }
-        nodes = Profile.applyFilter(ProxyProviderLoader.cached(url: p.url),
-                                    filter: p.filter)
-        appended = Set(p.append)
     }
 
     private func save() {
@@ -810,11 +813,27 @@ struct ProviderEditSheet: View {
     var name: String? = nil
     @Environment(\.dismiss) private var dismiss
 
-    @State private var providerName = ""
-    @State private var url = ""
-    @State private var filter = ""
-    @State private var intervalMinutes = 60
+    @State private var providerName: String
+    @State private var url: String
+    @State private var filter: String
+    @State private var intervalMinutes: Int
     @State private var error = ""
+
+    init(name: String? = nil) {
+        self.name = name
+        if let existingName = name,
+           let p = ProfileStore.shared.profile.proxyProviders[existingName] {
+            _providerName = State(initialValue: existingName)
+            _url = State(initialValue: p.url)
+            _filter = State(initialValue: p.filter)
+            _intervalMinutes = State(initialValue: max(1, p.interval / 60))
+        } else {
+            _providerName = State(initialValue: name ?? "")
+            _url = State(initialValue: "")
+            _filter = State(initialValue: "")
+            _intervalMinutes = State(initialValue: 60)
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -851,14 +870,6 @@ struct ProviderEditSheet: View {
         }
         .sheetChrome(confirmTitle: "保存", onCancel: { dismiss() }, onConfirm: { save() })
         .frame(width: 560, height: name == nil ? 440 : 400)
-        .onAppear {
-            guard let existingName = name else { return }
-            providerName = existingName
-            guard let p = ProfileStore.shared.profile.proxyProviders[existingName] else { return }
-            url = p.url
-            filter = p.filter
-            intervalMinutes = max(1, p.interval / 60)
-        }
     }
 
     private func save() {
@@ -910,43 +921,170 @@ struct ProxyGroupEditSheet: View {
     @ObservedObject private var store = ProfileStore.shared
     @Environment(\.dismiss) private var dismiss
 
-    @State private var groupName = ""
-    @State private var groupType = "select"
-    @State private var members: [String] = []
-    @State private var includeAllProxies = false
-    @State private var includeOtherGroups: [String] = []
-    @State private var useExternalList = false
-    @State private var externalURL = ""
-    @State private var filter = ""
-    @State private var intervalMinutes = 60
-    @State private var underlyingProxy = ""
-    @State private var hidden = false
-    @State private var noAlert = false
-    @State private var category = ""
+    @State private var groupName: String
+    @State private var groupType: String
+    @State private var members: [String]
+    @State private var includeAllProxies: Bool
+    @State private var includeOtherGroups: [String]
+    @State private var useExternalList: Bool
+    @State private var externalURL: String
+    @State private var filter: String
+    @State private var intervalMinutes: Int
+    @State private var underlyingProxy: String
+    @State private var hidden: Bool
+    @State private var noAlert: Bool
+    @State private var category: String
     @State private var showNewCategoryAlert = false
     @State private var newCategoryDraft = ""
-    @State private var policyPriority = ""
+    @State private var policyPriority: String
     @State private var showPolicyPriority = false
-    @State private var testURL = ""
-    @State private var intervalSeconds = 300
-    @State private var timeoutSeconds = 5
-    @State private var hasExplicitTimeout = false
-    @State private var tolerance = 0
-    @State private var lazy = true
-    @State private var preferASN = false
-    @State private var smartRoundRobin = false
-    @State private var strategy = "round-robin"
-    @State private var expectedStatus = ""
-    @State private var maxFailedTimes = 0
-    @State private var icon = ""
-    @State private var overridePrefix = ""
-    @State private var overrideSuffix = ""
-    @State private var overrideUDPMode = "default"
-    @State private var overrideBlockQUICMode = "default"
-    @State private var overrideDialerProxy = ""
+    @State private var testURL: String
+    @State private var intervalSeconds: Int
+    @State private var timeoutSeconds: Int
+    @State private var hasExplicitTimeout: Bool
+    @State private var tolerance: Int
+    @State private var lazy: Bool
+    @State private var preferASN: Bool
+    @State private var smartRoundRobin: Bool
+    @State private var strategy: String
+    @State private var expectedStatus: String
+    @State private var maxFailedTimes: Int
+    @State private var icon: String
+    @State private var overridePrefix: String
+    @State private var overrideSuffix: String
+    @State private var overrideUDPMode: String
+    @State private var overrideBlockQUICMode: String
+    @State private var overrideDialerProxy: String
     @State private var showProviderOverride = false
     @State private var error = ""
     @State private var showIncludeGroups = false
+
+    init(existingName: String? = nil) {
+        self.existingName = existingName
+        let profile = ProfileStore.shared.profile
+        var initGroupName = ""
+        var initGroupType = "select"
+        var initMembers: [String] = []
+        var initIncludeAllProxies = false
+        var initIncludeOtherGroups: [String] = []
+        var initUseExternalList = false
+        var initExternalURL = ""
+        var initFilter = ""
+        var initIntervalMinutes = 60
+        var initUnderlyingProxy = ""
+        var initHidden = false
+        var initNoAlert = false
+        var initCategory = ""
+        var initPolicyPriority = ""
+        var initTestURL = ""
+        var initIntervalSeconds = 300
+        var initTimeoutSeconds = 5
+        var initHasExplicitTimeout = false
+        var initTolerance = 0
+        var initLazy = true
+        var initPreferASN = false
+        var initSmartRoundRobin = false
+        var initStrategy = "round-robin"
+        var initExpectedStatus = ""
+        var initMaxFailedTimes = 0
+        var initIcon = ""
+        var initOverridePrefix = ""
+        var initOverrideSuffix = ""
+        var initOverrideUDPMode = "default"
+        var initOverrideBlockQUICMode = "default"
+        var initOverrideDialerProxy = ""
+
+        if let existingName {
+            if let g = profile.proxyGroups.first(where: { $0.name == existingName }) {
+                initGroupName = g.name
+                initGroupType = ["select", "url-test", "fallback", "smart", "load-balance"].contains(g.type.lowercased())
+                    ? g.type.lowercased() : "select"
+                initIncludeAllProxies = g.includeAllProxies
+                if g.includeAllProxies {
+                    let proxyNames = Set(profile.proxies.map(\.name))
+                    initMembers = g.proxies.filter { !proxyNames.contains($0) }
+                } else {
+                    initMembers = g.proxies
+                }
+                initIncludeOtherGroups = g.includeOtherGroups
+                initUnderlyingProxy = g.underlyingProxy
+                initHidden = g.hidden
+                initNoAlert = g.noAlert
+                initCategory = g.category
+                initPolicyPriority = g.policyPriority
+                initTestURL = g.testURL
+                initIntervalSeconds = max(10, g.interval)
+                initTimeoutSeconds = max(1, g.timeout)
+                initHasExplicitTimeout = g.hasExplicitTimeout
+                initTolerance = max(0, g.tolerance)
+                initLazy = g.lazy
+                initPreferASN = g.preferASN
+                initSmartRoundRobin = (g.type.lowercased() == "smart" && g.strategy.lowercased() == "round-robin")
+                initStrategy = g.strategy.isEmpty ? "round-robin" : g.strategy.lowercased()
+                initExpectedStatus = g.expectedStatus
+                initMaxFailedTimes = max(0, g.maxFailedTimes)
+                initIcon = g.icon
+                initFilter = g.filter
+
+                let providerKey = g.use.first ?? (profile.proxyProviders[g.name] != nil ? g.name : nil)
+                if let providerKey, let p = profile.proxyProviders[providerKey] {
+                    initUseExternalList = true
+                    initExternalURL = p.url
+                    if initFilter.isEmpty { initFilter = p.filter }
+                    initIntervalMinutes = max(1, p.interval / 60)
+                    initOverridePrefix = p.overridePrefix
+                    initOverrideSuffix = p.overrideSuffix
+                    initOverrideUDPMode = p.overrideUDP.map { $0 ? "true" : "false" } ?? "default"
+                    initOverrideBlockQUICMode = p.overrideBlockQUIC.map { $0 ? "true" : "false" } ?? "default"
+                    initOverrideDialerProxy = p.overrideDialerProxy
+                }
+            } else if let p = profile.proxyProviders[existingName] {
+                initGroupName = p.name
+                initGroupType = "select"
+                initUseExternalList = true
+                initExternalURL = p.url
+                initFilter = p.filter
+                initIntervalMinutes = max(1, p.interval / 60)
+                initOverridePrefix = p.overridePrefix
+                initOverrideSuffix = p.overrideSuffix
+                initOverrideUDPMode = p.overrideUDP.map { $0 ? "true" : "false" } ?? "default"
+                initOverrideBlockQUICMode = p.overrideBlockQUIC.map { $0 ? "true" : "false" } ?? "default"
+                initOverrideDialerProxy = p.overrideDialerProxy
+            }
+        }
+
+        _groupName = State(initialValue: initGroupName)
+        _groupType = State(initialValue: initGroupType)
+        _members = State(initialValue: initMembers)
+        _includeAllProxies = State(initialValue: initIncludeAllProxies)
+        _includeOtherGroups = State(initialValue: initIncludeOtherGroups)
+        _useExternalList = State(initialValue: initUseExternalList)
+        _externalURL = State(initialValue: initExternalURL)
+        _filter = State(initialValue: initFilter)
+        _intervalMinutes = State(initialValue: initIntervalMinutes)
+        _underlyingProxy = State(initialValue: initUnderlyingProxy)
+        _hidden = State(initialValue: initHidden)
+        _noAlert = State(initialValue: initNoAlert)
+        _category = State(initialValue: initCategory)
+        _policyPriority = State(initialValue: initPolicyPriority)
+        _testURL = State(initialValue: initTestURL)
+        _intervalSeconds = State(initialValue: initIntervalSeconds)
+        _timeoutSeconds = State(initialValue: initTimeoutSeconds)
+        _hasExplicitTimeout = State(initialValue: initHasExplicitTimeout)
+        _tolerance = State(initialValue: initTolerance)
+        _lazy = State(initialValue: initLazy)
+        _preferASN = State(initialValue: initPreferASN)
+        _smartRoundRobin = State(initialValue: initSmartRoundRobin)
+        _strategy = State(initialValue: initStrategy)
+        _expectedStatus = State(initialValue: initExpectedStatus)
+        _maxFailedTimes = State(initialValue: initMaxFailedTimes)
+        _icon = State(initialValue: initIcon)
+        _overridePrefix = State(initialValue: initOverridePrefix)
+        _overrideSuffix = State(initialValue: initOverrideSuffix)
+        _overrideUDPMode = State(initialValue: initOverrideUDPMode)
+        _overrideBlockQUICMode = State(initialValue: initOverrideBlockQUICMode)
+        _overrideDialerProxy = State(initialValue: initOverrideDialerProxy)
+    }
 
     private var readOnly: Bool { store.activeIsSubscription }
 
@@ -1563,7 +1701,6 @@ struct ProxyGroupEditSheet: View {
         } message: {
             Text("输入用于策略页面归类的分组名称。")
         }
-        .onAppear(perform: load)
     }
 
     private func load() {

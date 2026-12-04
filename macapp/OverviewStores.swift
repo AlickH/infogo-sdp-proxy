@@ -27,6 +27,8 @@ final class OverviewTrafficStore {
     var memoryBytes: UInt64 = 0
     var recentRequestCount: Int = 0
     var isVPNActive: Bool = false
+    /// NE 隧道启动时间（与「实时统计」同源，用于统一概览卡片「已启动」计时起点）。
+    var tunnelStartedAt: Date? = nil
 
     // 展示层去重字段：只有文本或量化比例真正变化时才写入，让每个细粒度叶视图只观察自己的展示值。
     var upRateValue: String = "0.00"
@@ -83,6 +85,7 @@ final class OverviewTrafficStore {
 
     private func resetForDisconnect() {
         stopSampling()
+        if tunnelStartedAt != nil { tunnelStartedAt = nil }
         if !trafficSamples.isEmpty { trafficSamples = [] }
         if currentUpRate != 0 { currentUpRate = 0 }
         if currentDownRate != 0 { currentDownRate = 0 }
@@ -125,6 +128,14 @@ final class OverviewTrafficStore {
     private func pollOnce() async {
         guard isVPNActive else { return }
         if let m = await MergedTunnel.fetchLiveMetrics() {
+            if let neStart = m.startedAt {
+                if tunnelStartedAt != neStart { tunnelStartedAt = neStart }
+            } else if tunnelStartedAt == nil {
+                // 兼容尚未重启的旧 NE：向 traffic-stats 取一次 startedAt 对齐起点。
+                if let stats = await MergedTunnel.fetchTrafficStats() {
+                    tunnelStartedAt = stats.startedAt
+                }
+            }
             applyLiveSample(
                 up: m.up,
                 down: m.down,
@@ -132,6 +143,7 @@ final class OverviewTrafficStore {
                 activeUDP: m.activeUDP,
                 memoryBytes: m.memoryBytes,
                 requestCount: m.requestCount,
+                activeRequestCount: m.activeRequestCount,
                 timestamp: m.updatedAt
             )
             return
@@ -154,6 +166,7 @@ final class OverviewTrafficStore {
             activeUDP: udp,
             memoryBytes: mem,
             requestCount: RequestsStore.shared.rows.count,
+            activeRequestCount: nil,
             timestamp: ts
         )
     }
@@ -165,6 +178,7 @@ final class OverviewTrafficStore {
         activeUDP udp: Int,
         memoryBytes mem: UInt64,
         requestCount: Int,
+        activeRequestCount: Int?,
         timestamp: Double
     ) {
         if recentRequestCount != requestCount { recentRequestCount = requestCount }
@@ -181,8 +195,17 @@ final class OverviewTrafficStore {
         if ratioUpPermille != nextPermille { ratioUpPermille = nextPermille }
         if activeTCP != tcp { activeTCP = tcp }
         if activeUDP != udp { activeUDP = udp }
-        let totalActive = tcp + udp
-        if activeConnectionCount != totalActive { activeConnectionCount = totalActive }
+        // 统一「最近请求」卡片折线图与下方连接/活跃数的统计口径：优先使用 RequestsStore 实时活跃请求数。
+        let requests = RequestsStore.shared
+        let unifiedActive: Int
+        if requests.hasObservers && requests.hasLoadedOnce {
+            unifiedActive = requests.activeCount
+        } else if let reqActive = activeRequestCount {
+            unifiedActive = reqActive
+        } else {
+            unifiedActive = tcp + udp
+        }
+        if activeConnectionCount != unifiedActive { activeConnectionCount = unifiedActive }
         if memoryBytes != mem { memoryBytes = mem }
         let memFmt = OverviewFormat.splitBytes(mem)
         if memoryValue != memFmt.value { memoryValue = memFmt.value }
@@ -216,7 +239,7 @@ final class OverviewTrafficStore {
             lastStateUpdatedAt = timestamp
         }
 
-        connectionCounts.append(Double(tcp + udp))
+        connectionCounts.append(Double(unifiedActive))
         if connectionCounts.count > maxSamples {
             connectionCounts.removeFirst(connectionCounts.count - maxSamples)
         }

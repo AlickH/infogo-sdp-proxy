@@ -323,6 +323,10 @@ final class UDPFlow: @unchecked Sendable {
     let isEndpointIndependent: Bool
     let groupName: String?
     var onClose: (() -> Void)?
+    /// 流量增量回调（节流 0.5s），供 RequestLog 刷新进行中 UDP 会话的字节数与速率。
+    var onTraffic: ((_ bytesIn: UInt64, _ bytesOut: UInt64) -> Void)?
+    /// 会话关闭回调（带累计下行/上行字节数与可选错误），供 RequestLog.finish 使用。
+    var onFinish: ((_ bytesIn: UInt64, _ bytesOut: UInt64, _ error: String?) -> Void)?
     /// 收到首个上游回包时触发一次（用于 Smart 组记录真实 UDP 首包 RTT）。
     var onFirstReply: (() -> Void)?
     /// 首包发出后超时仍未收到任何上游回包时触发一次（用于识别 UDP 黑洞节点）。
@@ -344,6 +348,10 @@ final class UDPFlow: @unchecked Sendable {
     private var firstReplyTimer: DispatchWorkItem?
     private var _lastActivity = Date()
     private var _idleTimeout: TimeInterval
+    private var bytesIn: UInt64 = 0
+    private var bytesOut: UInt64 = 0
+    private var lastTrafficReportAt: TimeInterval = 0
+    private static let trafficReportInterval: TimeInterval = 0.5
 
     /// EI 模式下「上游视角地址 → 应用视角目的地址」映射（上限 512 项，LRU 淘汰）。
     private static let maxPeerEntries = 512
@@ -480,7 +488,31 @@ final class UDPFlow: @unchecked Sendable {
             Diag.log("proxy", "UDP 连续发出 \(Self.noReplyDatagramThreshold) 个包无回包，记录失败样本 \(targetHost):\(targetPort)")
             fireBlackhole()
         }
-        return transport.send(payload, host: targetHost, port: dstPort)
+        let err = transport.send(payload, host: targetHost, port: dstPort)
+        if err == nil && !payload.isEmpty {
+            reportTraffic(inDelta: 0, outDelta: UInt64(payload.count))
+        }
+        return err
+    }
+
+    private func reportTraffic(inDelta: UInt64, outDelta: UInt64) {
+        var callback: ((UInt64, UInt64) -> Void)?
+        var snapshotIn: UInt64 = 0
+        var snapshotOut: UInt64 = 0
+        lock.lock()
+        bytesIn &+= inDelta
+        bytesOut &+= outDelta
+        if !closed, let cb = onTraffic {
+            let now = Date().timeIntervalSinceReferenceDate
+            if now - lastTrafficReportAt >= Self.trafficReportInterval {
+                lastTrafficReportAt = now
+                callback = cb
+                snapshotIn = bytesIn
+                snapshotOut = bytesOut
+            }
+        }
+        lock.unlock()
+        callback?(snapshotIn, snapshotOut)
     }
 
     private func recordPeerLocked(host: String, port: UInt16, dstIP: [UInt8], dstPort: UInt16) {
@@ -574,19 +606,28 @@ final class UDPFlow: @unchecked Sendable {
             payload: reply.payload
         ) else { return }
         outbound(packet)
+        if !reply.payload.isEmpty {
+            reportTraffic(inDelta: UInt64(reply.payload.count), outDelta: 0)
+        }
     }
 
-    func close() {
+    func close(error: String? = nil) {
         lock.lock()
         if closed { lock.unlock(); return }
         closed = true
         let timerToCancel = firstReplyTimer
         firstReplyTimer = nil
+        let finishCb = onFinish
+        let finalIn = bytesIn
+        let finalOut = bytesOut
+        onTraffic = nil
+        onFinish = nil
         onFirstReply = nil
         onFirstReplyTimeout = nil
         lock.unlock()
         timerToCancel?.cancel()
         transport.close()
+        finishCb?(finalIn, finalOut, error)
         onClose?()
     }
 }

@@ -17,6 +17,10 @@
 	     ~/.sdp-proxy 或 /tmp。 -->
 	<key>com.apple.security.app-sandbox</key>
 	<true/>
+	<!-- 读取 Wi-Fi 名称（SSID）：macOS 将 SSID 视作位置信息，需要定位能力强；
+	     授权后只用于在「实时统计」里显示网络名，不取坐标。 -->
+	<key>com.apple.security.personal-information.location</key>
+	<true/>
 	<key>com.apple.security.application-groups</key>
 	<array>
 		<string>KLU8GF65GP.com.alick.flame</string>

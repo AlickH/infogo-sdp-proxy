@@ -450,6 +450,19 @@ final class LatencyStore: @unchecked Sendable {
         return displayLatencies
     }
 
+    /// 手动新一轮测速开始前清空本轮目标的展示延迟（不动选路用 `samples`），
+    /// 让前端轮询能准确识别「测完一个、显示一个」，不会把上一轮旧值误当成新结果。
+    func clearDisplayLatencies(for policies: [String]? = nil) {
+        lock.lock(); defer { lock.unlock() }
+        if let policies {
+            for p in policies {
+                displayLatencies.removeValue(forKey: p)
+            }
+        } else {
+            displayLatencies.removeAll(keepingCapacity: true)
+        }
+    }
+
     /// 该节点是否在失败冷却期内（连续失败次数需达到 `maxFailedTimes`）。
     func isFailing(_ engine: String, isUDP: Bool = false, maxFailedTimes: Int = 1) -> Bool {
         let now = DispatchTime.now().uptimeNanoseconds

@@ -535,6 +535,12 @@ final class MergedProvider: NEPacketTunnelProvider {
                 completionHandler?(Self.jsonReply(["closed": closeConnection(id: id)]))
                 return
             }
+            if text.hasPrefix("set-wifi-ssid:") {
+                let ssid = String(text.dropFirst("set-wifi-ssid:".count))
+                TrafficStatsStore.shared.setWiFiSSID(ssid)
+                completionHandler?(Self.jsonReply(["ok": true]))
+                return
+            }
             switch text {
             case "capture-start":
                 let name = mitmRuntime?.startCaptureSession() ?? ""
@@ -571,12 +577,14 @@ final class MergedProvider: NEPacketTunnelProvider {
                 let streamMetrics = streamEngine?.metrics() ?? [:]
                 completionHandler?(Self.jsonReply([
                     "updatedAt": Date().timeIntervalSince1970,
+                    "startedAt": TrafficStatsStore.shared.startedAtTimestamp,
                     "up": traffic.up,
                     "down": traffic.down,
                     "activeTcpConnections": streamMetrics["activeTcpConnections"] ?? 0,
                     "activeUDPFlows": streamMetrics["activeUDPFlows"] ?? 0,
                     "memoryBytes": mem,
                     "requestCount": RequestLog.shared.count,
+                    "activeRequestCount": RequestLog.shared.activeCount,
                 ]))
                 return
             case "traffic-stats":

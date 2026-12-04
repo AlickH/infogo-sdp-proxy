@@ -13,221 +13,202 @@ import Combine
 ///
 /// 用 `Table` 展示：列头、排序、行复用都由系统表格承载，形态与活动监视器
 /// 一致。请求记录可能上百条，卡片式列表一次铺开所有内容既慢又难扫读。
-struct RequestsPane: View {
-    /// 最近请求是运行时数据：由 RequestsStore 直接问 NE，
-    /// 不再经过 `state.json`。
-    @ObservedObject private var store = RequestsStore.shared
-    @ObservedObject private var attribution = AppAttributionStore.shared
+private enum RequestsScope: String, CaseIterable {
+    case active = "活跃"
+    case completed = "完成"
+    case blocked = "拦截"
+    case failed = "失败"
+    case all = "全部"
+}
 
-    /// 搜索词与搜索框展开状态。系统 .searchable 在工具栏上只显示一个
-    /// 搜索图标，点击后由系统接管展开与聚焦。
+@MainActor
+private final class RequestsScopeModel: ObservableObject {
+    @Published var scope: RequestsScope = .active
+}
+
+/// 请求页外壳：不观察 RequestsScopeModel / RequestsStore / AppAttributionStore，
+/// 切 Tab 与每秒数据刷新均不会触发 .toolbar / .searchable / .navigationTitle 重估，
+/// 彻底避免 SwiftUI 干扰 macOS 26 工具栏 NSSegmentedControl 的液态玻璃滑动动画。
+struct RequestsPane: View {
     @State private var search = ""
     @State private var searchOpen = false
-    /// 进行中 / 已完成。默认看进行中——排查「现在为什么连不上」时，
-    /// 已完成的历史记录噪音太大。
-    @State private var scope: Scope = .active
-    @State private var selection = Set<RequestRow.ID>()
-    /// 列的显示与顺序，持久化到 UserDefaults（关窗重开与重启均保留）。
-    private static let columnCustomizationKey = "sdp.requests.columnCustomization"
-    private static let appColumnExplicitKey = "sdp.requests.appColumnExplicit"
-    @State private var columnCustomization = TableCustomizationStorage.load(
-        RequestRow.self, key: RequestsPane.columnCustomizationKey
-    )
-    /// 默认最新在前；点列头按列排序，持久化到 UserDefaults。
-    @State private var sortOrder: [KeyPathComparator<RequestRow>] = RequestSortStorage.load()
-
-    private var columnCustomizationBinding: Binding<TableColumnCustomization<RequestRow>> {
-        Binding(
-            get: { columnCustomization },
-            set: { newValue in
-                if attribution.isAvailable,
-                   newValue[visibility: "app"] != columnCustomization[visibility: "app"] {
-                    UserDefaults.standard.set(true, forKey: Self.appColumnExplicitKey)
-                }
-                columnCustomization = newValue
-                TableCustomizationStorage.save(newValue, key: Self.columnCustomizationKey)
-            }
-        )
-    }
-
-    private var sortOrderBinding: Binding<[KeyPathComparator<RequestRow>]> {
-        Binding(
-            get: { sortOrder },
-            set: { newValue in
-                sortOrder = newValue
-                RequestSortStorage.save(newValue)
-            }
-        )
-    }
-
-    private enum Scope: String, CaseIterable {
-        case active = "进行中"
-        case completed = "已完成"
-        case blocked = "拦截与失败"
-        case all = "全部"
-    }
+    @State private var scopeModel = RequestsScopeModel()
 
     var body: some View {
-        let rows = filtered.sorted(using: sortOrder)
-        Group {
-            if rows.isEmpty {
-                emptyState
-            } else {
-                // 表格而不是卡片：请求记录可能上百条，Table 背后是 NSTableView，
-                // 只为可见行建视图，列头和排序也是系统给的——与活动监视器同一种形态。
-                Table(rows, selection: $selection, sortOrder: sortOrderBinding,
-                      columnCustomization: columnCustomizationBinding) {
-                    requestColumns
+        RequestsTableContainer(scopeModel: scopeModel, search: search)
+            .navigationTitle("最近请求")
+            .searchable(text: $search,
+                        isPresented: $searchOpen,
+                        placement: .toolbar,
+                        prompt: "搜索目标 / 地址 / 策略")
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    RequestsScopeSegmentedControl(model: scopeModel)
                 }
-                .contextMenu(forSelectionType: RequestRow.ID.self) { ids in
-                    if let id = ids.first,
-                       let row = store.rows.first(where: { $0.id == id }) {
-                        rowMenu(row)
-                    }
-                }
+            }
+            .onChange(of: searchOpen) { _, open in
+                if !open { search = "" }
+            }
+            .onDisappear {
+                search = ""
+                searchOpen = false
+            }
+    }
+}
+
+private struct RequestsScopeSegmentedControl: NSViewRepresentable {
+    let model: RequestsScopeModel
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(model: model)
+    }
+
+    func makeNSView(context: Context) -> NSSegmentedControl {
+        let labels = RequestsScope.allCases.map(\.rawValue)
+        let control = NSSegmentedControl(
+            labels: labels,
+            trackingMode: .selectOne,
+            target: context.coordinator,
+            action: #selector(Coordinator.changed(_:))
+        )
+        control.segmentStyle = .automatic
+        control.selectedSegment = RequestsScope.allCases.firstIndex(of: model.scope) ?? 0
+        control.setContentHuggingPriority(.required, for: .horizontal)
+        control.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return control
+    }
+
+    func updateNSView(_ nsView: NSSegmentedControl, context: Context) {
+        context.coordinator.model = model
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var model: RequestsScopeModel
+
+        init(model: RequestsScopeModel) {
+            self.model = model
+        }
+
+        @objc func changed(_ sender: NSSegmentedControl) {
+            let idx = sender.selectedSegment
+            guard idx >= 0, idx < RequestsScope.allCases.count else { return }
+            let next = RequestsScope.allCases[idx]
+            guard model.scope != next else { return }
+            // 推迟到下一轮 RunLoop 再更新表格，让 NSSegmentedControl 的液态玻璃滑块动画先顺利起步。
+            DispatchQueue.main.async { [weak model] in
+                guard let model, model.scope != next else { return }
+                model.scope = next
             }
         }
-        .navigationTitle("最近请求")
-        .searchable(text: $search,
-                    isPresented: $searchOpen,
-                    placement: .toolbar,
-                    prompt: "搜索目标 / 地址 / 策略")
-        .toolbar {
-            // 作用域切换放工具栏：macOS 26 的工具栏分段控件就是这种胶囊
-            // 外观，和列表内容分开后也不再占首屏高度。
-            ToolbarItem(placement: .principal) {
-                Picker("", selection: $scope) {
-                    ForEach(Scope.allCases, id: \.self) { s in
-                        Text("\(s.rawValue) (\(counts.value(for: s)))").tag(s)
-                    }
+    }
+}
+
+private struct RequestsScopeCounts: Equatable {
+    let active: Int
+    let completed: Int
+    let blocked: Int
+    let failed: Int
+    let all: Int
+
+    static let empty = RequestsScopeCounts(active: 0, completed: 0, blocked: 0, failed: 0, all: 0)
+}
+
+private struct RequestsScopeBuckets {
+    let active: [RequestRow]
+    let completed: [RequestRow]
+    let blocked: [RequestRow]
+    let failed: [RequestRow]
+    let all: [RequestRow]
+    let counts: RequestsScopeCounts
+
+    static let empty = RequestsScopeBuckets(
+        active: [], completed: [], blocked: [], failed: [], all: [], counts: .empty
+    )
+
+    func rows(for scope: RequestsScope) -> [RequestRow] {
+        switch scope {
+        case .active: return active
+        case .completed: return completed
+        case .blocked: return blocked
+        case .failed: return failed
+        case .all: return all
+        }
+    }
+}
+
+private struct RequestsTableContainer: View {
+    @ObservedObject var scopeModel: RequestsScopeModel
+    let search: String
+
+    @ObservedObject private var store = RequestsStore.shared
+    @State private var buckets = RequestsScopeBuckets.empty
+    @State private var loadTask: Task<Void, Never>?
+    @State private var prefetchTask: Task<Void, Never>?
+    @State private var sortOrder: [KeyPathComparator<RequestRow>] = RequestSortStorage.load()
+
+    private var scope: RequestsScope { scopeModel.scope }
+
+    var body: some View {
+        let currentScope = scope
+        let rows = buckets.rows(for: currentScope)
+        VStack(spacing: 0) {
+            // 预建 5 张原生 NSTableView（与活动监视器一致）：切 Tab 仅切显隐（< 0.1ms），零 reloadData 与 AutoLayout 开销。
+            RequestsNativeTableView(
+                buckets: buckets,
+                scope: currentScope,
+                sortOrder: sortOrder,
+                onSortChange: { nextOrder in
+                    sortOrder = nextOrder
+                    RequestSortStorage.save(nextOrder)
+                    rebuildBuckets()
+                },
+                actionEnvironment: environment
+            )
+            .overlay {
+                if rows.isEmpty {
+                    emptyState
+                        .allowsHitTesting(false)
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
             }
+
+            statusBar
         }
         .onAppear {
-            store.addObserver()
-            attribution.addObserver()
-            applyAppColumnVisibility()
+            rebuildBuckets()
+            loadTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(180))
+                guard !Task.isCancelled else { return }
+                store.addObserver()
+                AppAttributionStore.shared.addObserver()
+            }
         }
         .onDisappear {
+            loadTask?.cancel()
+            loadTask = nil
+            prefetchTask?.cancel()
+            prefetchTask = nil
             store.removeObserver()
-            attribution.removeObserver()
-            search = ""
-            searchOpen = false
-            FaviconStore.shared.clearMemoryCache()
-            AppIconCache.clear()
+            AppAttributionStore.shared.removeObserver()
         }
-        // 只有 helper 写出映射表时才显示「应用程序」列。
-        .onChange(of: attribution.isAvailable) { _, _ in
-            applyAppColumnVisibility()
-        }
-        // 图标按列表内容预取：表格只为滚进视口的行建视图，等 onAppear 才拉
-        // 的话首屏必然是占位图标，数据到了再替换一次。
         .onChange(of: store.revision) { _, _ in
-            FaviconStore.shared.prefetch(Array(filtered.prefix(60).map(\.host)))
+            rebuildBuckets()
+            FaviconStore.shared.prefetch(Array(buckets.rows(for: scope).prefix(60).map(\.host)))
         }
-        // 收起搜索就清空关键字，否则框收起了过滤还在悄悄生效。
-        .onChange(of: searchOpen) { _, open in
-            if !open { search = "" }
+        .onChange(of: search) { _, _ in
+            rebuildBuckets()
         }
-    }
-
-    /// 「应用程序」列的显隐：没有 mapping.json 时整列不出现；helper 可用时仅在用户未手动隐藏时自动显示。
-    private func applyAppColumnVisibility() {
-        if !attribution.isAvailable {
-            columnCustomization[visibility: "app"] = .hidden
-        } else if !UserDefaults.standard.bool(forKey: Self.appColumnExplicitKey) {
-            columnCustomization[visibility: "app"] = .visible
-        }
-    }
-
-    /// 列定义拆成几个小组：`TableColumnBuilder` 一次最多 10 列，
-    /// 拆开后嵌套的每一组都算一个元素。
-    @TableColumnBuilder<RequestRow, KeyPathComparator<RequestRow>>
-    private var requestColumns: some TableColumnContent<RequestRow, KeyPathComparator<RequestRow>> {
-        TableColumn("目标", value: \.target) { targetCell($0) }
-            .width(min: 160, ideal: 240).customizationID(RequestsColumn.target.rawValue)
-        TableColumn("端口", value: \.port) { portCell($0) }
-            .width(min: 44, ideal: 56).customizationID(RequestsColumn.port.rawValue)
-        TableColumn("应用程序") { appCell($0) }
-            .width(min: 90, ideal: 120)
-            .customizationID("app")
-        TableColumn("对端", value: \.remoteText) { remoteCell($0) }
-            .width(min: 100, ideal: 150).customizationID(RequestsColumn.remote.rawValue)
-        TableColumn("国家/地区", value: \.countryText) { countryCell($0) }
-            .width(min: 84, ideal: 112).customizationID(RequestsColumn.country.rawValue)
-        TableColumn("协议", value: \.protoText) { protoCell($0) }
-            .width(min: 48, ideal: 64).customizationID(RequestsColumn.proto.rawValue)
-        TableColumn("策略", value: \.policyText) { policyCell($0) }
-            .width(min: 80, ideal: 140).customizationID(RequestsColumn.policy.rawValue)
-        rateColumns
-        byteColumns
-        metaColumns
-    }
-
-    @TableColumnBuilder<RequestRow, KeyPathComparator<RequestRow>>
-    private var rateColumns: some TableColumnContent<RequestRow, KeyPathComparator<RequestRow>> {
-        TableColumn("下载速率", value: \.downloadRate) { downloadRateCell($0) }
-            .width(min: 62, ideal: 84).customizationID(RequestsColumn.downloadRate.rawValue)
-        TableColumn("上传速率", value: \.uploadRate) { uploadRateCell($0) }
-            .width(min: 62, ideal: 84).customizationID(RequestsColumn.uploadRate.rawValue)
-    }
-
-    @TableColumnBuilder<RequestRow, KeyPathComparator<RequestRow>>
-    private var byteColumns: some TableColumnContent<RequestRow, KeyPathComparator<RequestRow>> {
-        TableColumn("已下载", value: \.bytesIn) { bytesInCell($0) }
-            .width(min: 60, ideal: 80).customizationID(RequestsColumn.bytesIn.rawValue)
-        TableColumn("已上传", value: \.bytesOut) { bytesOutCell($0) }
-            .width(min: 60, ideal: 80).customizationID(RequestsColumn.bytesOut.rawValue)
-    }
-
-    @TableColumnBuilder<RequestRow, KeyPathComparator<RequestRow>>
-    private var metaColumns: some TableColumnContent<RequestRow, KeyPathComparator<RequestRow>> {
-        TableColumn("状态", value: \.state) { statusCell($0) }
-            .width(min: 62, ideal: 78).customizationID(RequestsColumn.state.rawValue)
-        TableColumn("耗时", value: \.duration) { durationCell($0) }
-            .width(min: 52, ideal: 70).customizationID(RequestsColumn.duration.rawValue)
-    }
-
-    // MARK: - 行右键菜单
-
-    /// 菜单按"当前这条记录具备什么"拼接：每个动作自己声明可用条件，
-    /// 不可用的直接不出现（而不是显示成灰项）。
-    ///
-    /// 这样连接级动作（打断、加规则、开 MitM、复制 URL）和以后请求级动作
-    /// （cURL、重放、HAR）能共用同一套机制：只要上下文里多一个事务对象，
-    /// 需要事务的动作就自动出现，不需要的照旧。
-    private func rowMenu(_ row: RequestRow) -> some View {
-        let context = RequestActionContext(
-            host: row.host,
-            port: row.port,
-            url: row.url,
-            exit: row.exit,
-            relayID: row.relayID,
-            state: row.state,
-            method: nil
-        )
-        return menu(for: context)
-    }
-
-    @ViewBuilder
-    private func menu(for context: RequestActionContext) -> some View {
-        let actions = RequestAction.allCases.filter { $0.isAvailable(context) }
-        ForEach(Array(actions.enumerated()), id: \.element) { index, action in
-            if index > 0, actions[index - 1].group != action.group {
-                Divider()
-            }
-            Button(role: action.role) {
-                action.perform(context, environment)
-            } label: {
-                Label(action.title(context), systemImage: action.systemImage)
+        // 切 Tab 后延后 250ms 再触发后台预取，避免在 200ms 液态玻璃滑动动画期间密集回主线程刷新图标。
+        .onChange(of: scopeModel.scope) { _, newScope in
+            prefetchTask?.cancel()
+            prefetchTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+                FaviconStore.shared.prefetch(Array(buckets.rows(for: newScope).prefix(60).map(\.host)))
             }
         }
     }
 
-    /// 动作需要的副作用统一从这里拿，动作本身只读上下文。
     private var environment: RequestActionEnvironment {
         RequestActionEnvironment(
             refresh: { store.refresh() },
@@ -251,9 +232,6 @@ struct RequestsPane: View {
         )
     }
 
-    /// 把某个目标加成一条本地规则，放在本地规则最前面（优先级最高）。
-    ///
-    /// 出口沿用这条连接当时用的出口：加规则的目的通常是"以后也走这条"。
     private static func addRule(host: String, exit: String) {
         let policy = exit.isEmpty ? "DIRECT" : exit
         let line = PublicDNS.isIPv4(host)
@@ -267,190 +245,33 @@ struct RequestsPane: View {
         MergedVPN.shared.applyConfigLive()
     }
 
-    // MARK: - 单元格
-
-    /// 隧道/过滤扩展自身持有的回环连接会被映射到这些进程，展示时按未知处理。
-    private static func isRelayProcess(_ app: AppAttribution) -> Bool {
-        let name = app.name ?? ""
-        let path = app.path ?? ""
-        return name == "FlameNE" || name == "Flame" || name == "FlameHelper"
-            || path.contains("Flame.app/Contents")
-    }
-
-    @ViewBuilder
-    private func appCell(_ row: RequestRow) -> some View {
-        if let port = row.localPort, let app = attribution.ports[port],
-           !Self.isRelayProcess(app) {
-            HStack(spacing: 6) {
-                AppIconView(path: app.path)
-                Text(app.name ?? app.bundleID ?? "未知应用")
-                    .font(.system(size: 11))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-        } else {
-            Text("—")
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
+    private var statusBar: some View {
+        let c = buckets.counts
+        return HStack(spacing: 12) {
+            countText("活跃", c.active, .accentColor)
+            countText("完成", c.completed, .green)
+            countText("拦截", c.blocked, .orange)
+            countText("失败", c.failed, .red)
+            Spacer(minLength: 8)
+            Text("共 \(c.all) 条")
+                .foregroundStyle(.secondary)
+        }
+        .font(.system(size: 10.5, weight: .medium))
+        .monospacedDigit()
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(.quaternary.opacity(0.25))
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
         }
     }
 
-    private func targetCell(_ row: RequestRow) -> some View {
-        HStack(spacing: 6) {
-            HostIcon(host: row.host)
-            Text(row.target)
-                .font(.system(size: 12, weight: .medium, design: .monospaced))
-                .lineLimit(1)
-                .truncationMode(.middle)
+    private func countText(_ label: String, _ value: Int, _ tint: Color) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(tint).frame(width: 5, height: 5)
+            Text(label).foregroundStyle(.secondary)
+            Text("\(value)").foregroundStyle(.primary)
         }
-    }
-
-    /// 端口单独成列：混在目标里时 `host:port` 随域名长短跳动，扫读时对不齐。
-    private func portCell(_ row: RequestRow) -> some View {
-        Text("\(row.port)")
-            .font(.system(size: 11, design: .monospaced))
-            .lineLimit(1)
-            .frame(maxWidth: .infinity, alignment: .trailing)
-    }
-
-    private func remoteCell(_ row: RequestRow) -> some View {
-        Text(row.remoteText)
-            .font(.system(size: 11, design: .monospaced))
-            .lineLimit(1)
-    }
-
-    /// 国家单独成列：旗帜挤在对端地址前面时，地址本身反而看不出属于哪个国家。
-    /// 查不到归属（任播段缺失、私网、假 IP）时显示「—」，不猜。
-    private func countryCell(_ row: RequestRow) -> some View {
-        HStack(spacing: 5) {
-            if let flag = row.flagText {
-                Text(flag).font(.system(size: 11))
-            }
-            if row.countryCode == nil {
-                Text(row.countryText)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-            } else {
-                Text(row.countryText)
-                    .font(.system(size: 11))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-        }
-    }
-
-    private func protoCell(_ row: RequestRow) -> some View {
-        Text(row.protoText)
-            .font(.system(size: 11, design: .monospaced))
-            .lineLimit(1)
-    }
-
-    private func policyCell(_ row: RequestRow) -> some View {
-        Text(row.policyText)
-            .font(.system(size: 11))
-            .lineLimit(1)
-            .truncationMode(.tail)
-    }
-
-    private func kindCell(_ row: RequestRow) -> some View {
-        Text(row.kindLabel)
-            .font(.system(size: 11))
-            .foregroundStyle(.secondary)
-    }
-
-    /// 数值列右对齐，个位/十位对齐后上下扫读更快。
-    private func numberCell(_ text: String, tint: Color = .primary) -> some View {
-        Text(text)
-            .font(.system(size: 11))
-            .monospacedDigit()
-            .foregroundStyle(tint)
-            .lineLimit(1)
-            .frame(maxWidth: .infinity, alignment: .trailing)
-    }
-
-    private func downloadRateCell(_ row: RequestRow) -> some View {
-        numberCell(row.downloadRateText)
-    }
-
-    private func uploadRateCell(_ row: RequestRow) -> some View {
-        numberCell(row.uploadRateText)
-    }
-
-    private func bytesInCell(_ row: RequestRow) -> some View {
-        numberCell(row.bytesInText)
-    }
-
-    private func bytesOutCell(_ row: RequestRow) -> some View {
-        numberCell(row.bytesOutText)
-    }
-
-    private func statusCell(_ row: RequestRow) -> some View {
-        let symbol: String
-        let tint: Color
-        let text: String
-        switch row.state {
-        case .active:
-            symbol = "arrow.left.arrow.right.circle"; tint = .accentColor; text = "进行中"
-        case .completed:
-            symbol = "checkmark.circle"; tint = .green; text = "已完成"
-        case .rejected:
-            symbol = "nosign"; tint = .red; text = "已拒绝"
-        case .blocked:
-            symbol = "circle.slash"; tint = .orange; text = "已阻断"
-        case .failed:
-            symbol = "exclamationmark.triangle.fill"; tint = .red; text = "失败"
-        }
-        return HStack(spacing: 4) {
-            Image(systemName: symbol)
-                .font(.system(size: 10))
-                .foregroundStyle(tint)
-            Text(text)
-                .font(.system(size: 11))
-                .lineLimit(1)
-        }
-    }
-
-    private func durationCell(_ row: RequestRow) -> some View {
-        numberCell(row.durationText)
-    }
-
-    // MARK: - 顶部
-
-    private struct ScopeCounts {
-        let active: Int
-        let completed: Int
-        let blocked: Int
-        let all: Int
-
-        func value(for scope: Scope) -> Int {
-            switch scope {
-            case .active: return active
-            case .completed: return completed
-            case .blocked: return blocked
-            case .all: return all
-            }
-        }
-    }
-
-    private var allRows: [RequestRow] { store.rows }
-
-
-    private var counts: ScopeCounts {
-        var active = 0
-        var blocked = 0
-        for row in allRows {
-            switch row.state {
-            case .active: active += 1
-            case .rejected, .blocked, .failed: blocked += 1
-            case .completed: break
-            }
-        }
-        let total = allRows.count
-        return ScopeCounts(active: active,
-                           completed: total - active - blocked,
-                           blocked: blocked,
-                           all: total)
     }
 
     private var emptyState: some View {
@@ -472,39 +293,1029 @@ struct RequestsPane: View {
 
     private var emptyTitle: String {
         switch scope {
-        case .active: return "当前没有进行中的连接"
-        case .completed: return "暂无已完成的连接"
-        case .blocked: return "没有被拦截或失败的连接"
+        case .active: return "当前没有活跃的连接"
+        case .completed: return "暂无完成的连接"
+        case .blocked: return "没有被拦截的连接"
+        case .failed: return "没有失败的连接"
         case .all: return "暂无请求"
         }
     }
 
-    // MARK: - 过滤
-
-    private var filtered: [RequestRow] {
-        var list = allRows
-        switch scope {
-        case .active: list = list.filter { $0.state == .active }
-        case .completed: list = list.filter { $0.state == .completed }
-        case .blocked:
-            list = list.filter {
-                $0.state == .rejected || $0.state == .blocked || $0.state == .failed
+    private func rebuildBuckets() {
+        let source = store.rows
+        var activeCount = 0
+        var blockedCount = 0
+        var failedCount = 0
+        for row in source {
+            switch row.state {
+            case .active: activeCount += 1
+            case .rejected, .blocked: blockedCount += 1
+            case .failed: failedCount += 1
+            case .completed: break
             }
-        case .all: break
         }
+        let totalCount = source.count
+        let counts = RequestsScopeCounts(
+            active: activeCount,
+            completed: totalCount - activeCount - blockedCount - failedCount,
+            blocked: blockedCount,
+            failed: failedCount,
+            all: totalCount
+        )
+
         let q = search.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return list }
-        return list.filter { row in
-            row.target.lowercased().contains(q)
-                || "\(row.port)".contains(q)
-                || row.countryText.lowercased().contains(q)
-                || (row.countryCode?.lowercased().contains(q) ?? false)
-                || row.remoteText.lowercased().contains(q)
-                || row.policyText.lowercased().contains(q)
-                || row.protoText.lowercased().contains(q)
-                || row.kindLabel.lowercased().contains(q)
-                || (row.error?.lowercased().contains(q) ?? false)
+        let matched: [RequestRow]
+        if q.isEmpty {
+            matched = source
+        } else {
+            matched = source.filter { row in
+                row.target.lowercased().contains(q)
+                    || "\(row.port)".contains(q)
+                    || row.countryText.lowercased().contains(q)
+                    || (row.countryCode?.lowercased().contains(q) ?? false)
+                    || row.remoteText.lowercased().contains(q)
+                    || row.policyText.lowercased().contains(q)
+                    || row.protoText.lowercased().contains(q)
+                    || row.kindLabel.lowercased().contains(q)
+                    || (row.error?.lowercased().contains(q) ?? false)
+            }
         }
+
+        let sortedAll = Self.sortRows(matched, by: sortOrder)
+        var activeRows: [RequestRow] = []
+        var completedRows: [RequestRow] = []
+        var blockedRows: [RequestRow] = []
+        var failedRows: [RequestRow] = []
+        activeRows.reserveCapacity(activeCount)
+        completedRows.reserveCapacity(max(0, totalCount - activeCount - blockedCount - failedCount))
+        blockedRows.reserveCapacity(blockedCount)
+        failedRows.reserveCapacity(failedCount)
+        for row in sortedAll {
+            switch row.state {
+            case .active: activeRows.append(row)
+            case .completed: completedRows.append(row)
+            case .rejected, .blocked: blockedRows.append(row)
+            case .failed: failedRows.append(row)
+            }
+        }
+
+        buckets = RequestsScopeBuckets(
+            active: activeRows,
+            completed: completedRows,
+            blocked: blockedRows,
+            failed: failedRows,
+            all: sortedAll,
+            counts: counts
+        )
+    }
+
+    /// 手写强类型比较闭包替代动态 KeyPathComparator，大幅降低每秒全量排序开销。
+    private static func sortRows(_ rows: [RequestRow], by comparators: [KeyPathComparator<RequestRow>]) -> [RequestRow] {
+        guard let first = comparators.first else { return rows }
+        let asc = (first.order == .forward)
+        switch first.keyPath {
+        case \RequestRow.target:
+            return rows.sorted { asc ? ($0.target < $1.target) : ($0.target > $1.target) }
+        case \RequestRow.port:
+            return rows.sorted { asc ? ($0.port < $1.port) : ($0.port > $1.port) }
+        case \RequestRow.remoteText:
+            return rows.sorted { asc ? ($0.remoteText < $1.remoteText) : ($0.remoteText > $1.remoteText) }
+        case \RequestRow.countryText:
+            return rows.sorted { asc ? ($0.countryText < $1.countryText) : ($0.countryText > $1.countryText) }
+        case \RequestRow.protoText:
+            return rows.sorted { asc ? ($0.protoText < $1.protoText) : ($0.protoText > $1.protoText) }
+        case \RequestRow.policyText:
+            return rows.sorted { asc ? ($0.policyText < $1.policyText) : ($0.policyText > $1.policyText) }
+        case \RequestRow.downloadRate:
+            return rows.sorted { asc ? ($0.downloadRate < $1.downloadRate) : ($0.downloadRate > $1.downloadRate) }
+        case \RequestRow.uploadRate:
+            return rows.sorted { asc ? ($0.uploadRate < $1.uploadRate) : ($0.uploadRate > $1.uploadRate) }
+        case \RequestRow.bytesIn:
+            return rows.sorted { asc ? ($0.bytesIn < $1.bytesIn) : ($0.bytesIn > $1.bytesIn) }
+        case \RequestRow.bytesOut:
+            return rows.sorted { asc ? ($0.bytesOut < $1.bytesOut) : ($0.bytesOut > $1.bytesOut) }
+        case \RequestRow.state:
+            return rows.sorted { asc ? ($0.state < $1.state) : ($0.state > $1.state) }
+        case \RequestRow.duration:
+            return rows.sorted { asc ? ($0.duration < $1.duration) : ($0.duration > $1.duration) }
+        default:
+            return rows.sorted { asc ? ($0.startedAt < $1.startedAt) : ($0.startedAt > $1.startedAt) }
+        }
+    }
+}
+
+// MARK: - 原生 AppKit 5-Tab NSTableView（与活动监视器一致：预建 5 张表，切 Tab 仅切显隐，零 AutoLayout 单元格）
+
+private struct RequestsNativeTableView: NSViewRepresentable {
+    let buckets: RequestsScopeBuckets
+    let scope: RequestsScope
+    let sortOrder: [KeyPathComparator<RequestRow>]
+    let onSortChange: ([KeyPathComparator<RequestRow>]) -> Void
+    let actionEnvironment: RequestActionEnvironment
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onSortChange: onSortChange, actionEnvironment: actionEnvironment)
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let container = NSView()
+        let coordinator = context.coordinator
+        coordinator.container = container
+
+        for tabScope in RequestsScope.allCases {
+            let scrollView = NSScrollView()
+            scrollView.hasVerticalScroller = true
+            scrollView.hasHorizontalScroller = true
+            scrollView.autohidesScrollers = true
+            scrollView.borderType = .noBorder
+            scrollView.drawsBackground = false
+            scrollView.autoresizingMask = [.width, .height]
+            scrollView.frame = container.bounds
+            scrollView.isHidden = (tabScope != scope)
+
+            let tableView = NSTableView()
+            tableView.style = .fullWidth
+            tableView.usesAlternatingRowBackgroundColors = true
+            tableView.rowHeight = 26
+            tableView.intercellSpacing = NSSize(width: 8, height: 0)
+            tableView.allowsColumnReordering = true
+            tableView.allowsColumnResizing = true
+            tableView.allowsMultipleSelection = true
+            tableView.allowsEmptySelection = true
+            tableView.columnAutoresizingStyle = .noColumnAutoresizing
+            tableView.headerView = NSTableHeaderView()
+
+            for spec in Coordinator.columnSpecs {
+                let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(spec.id))
+                col.title = spec.title
+                col.minWidth = spec.minWidth
+                col.width = spec.idealWidth
+                col.resizingMask = [.userResizingMask]
+                if let sortKey = spec.sortKey {
+                    col.sortDescriptorPrototype = NSSortDescriptor(key: sortKey, ascending: true)
+                }
+                tableView.addTableColumn(col)
+            }
+
+            // 仅主 Tab 持久化列布局，切 Tab 时同步其余表的列宽/显隐，避免 5 份 autosave 互相覆盖。
+            if tabScope == .active {
+                tableView.autosaveName = "sdp.requests.nativeTable"
+                tableView.autosaveTableColumns = true
+            }
+
+            let tabData = Coordinator.TabState(scope: tabScope, scrollView: scrollView, tableView: tableView)
+            tableView.dataSource = coordinator
+            tableView.delegate = coordinator
+
+            let rowMenu = NSMenu()
+            rowMenu.delegate = coordinator
+            tableView.menu = rowMenu
+            tabData.rowMenu = rowMenu
+
+            let headerMenu = NSMenu()
+            headerMenu.delegate = coordinator
+            tableView.headerView?.menu = headerMenu
+            tabData.headerMenu = headerMenu
+
+            coordinator.tabs[tabScope] = tabData
+            coordinator.tableToScope[ObjectIdentifier(tableView)] = tabScope
+
+            scrollView.documentView = tableView
+            container.addSubview(scrollView)
+        }
+
+        coordinator.syncColumnsFromPrimary()
+        coordinator.applyInitialSortDescriptor(from: sortOrder)
+        coordinator.applyAppColumnVisibility(available: AppAttributionStore.shared.isAvailable)
+        coordinator.startObserving()
+        coordinator.apply(buckets: buckets, scope: scope)
+        return container
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.onSortChange = onSortChange
+        coordinator.actionEnvironment = actionEnvironment
+        coordinator.apply(buckets: buckets, scope: scope)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
+        struct ColumnSpec {
+            let id: String
+            let title: String
+            let minWidth: CGFloat
+            let idealWidth: CGFloat
+            let sortKey: String?
+        }
+
+        final class TabState {
+            let scope: RequestsScope
+            let scrollView: NSScrollView
+            let tableView: NSTableView
+            weak var rowMenu: NSMenu?
+            weak var headerMenu: NSMenu?
+            var rows: [RequestRow] = []
+            var hasInitialLoad = false
+            var needsRefresh = false
+
+            init(scope: RequestsScope, scrollView: NSScrollView, tableView: NSTableView) {
+                self.scope = scope
+                self.scrollView = scrollView
+                self.tableView = tableView
+            }
+        }
+
+        static let columnSpecs: [ColumnSpec] = [
+            .init(id: RequestsColumn.target.rawValue, title: "目标", minWidth: 160, idealWidth: 240, sortKey: "target"),
+            .init(id: RequestsColumn.port.rawValue, title: "端口", minWidth: 44, idealWidth: 56, sortKey: "port"),
+            .init(id: "app", title: "应用程序", minWidth: 90, idealWidth: 120, sortKey: nil),
+            .init(id: RequestsColumn.remote.rawValue, title: "对端", minWidth: 100, idealWidth: 150, sortKey: "remote"),
+            .init(id: RequestsColumn.country.rawValue, title: "国家/地区", minWidth: 84, idealWidth: 112, sortKey: "country"),
+            .init(id: RequestsColumn.proto.rawValue, title: "协议", minWidth: 48, idealWidth: 64, sortKey: "proto"),
+            .init(id: RequestsColumn.policy.rawValue, title: "策略", minWidth: 80, idealWidth: 140, sortKey: "policy"),
+            .init(id: RequestsColumn.downloadRate.rawValue, title: "下载速率", minWidth: 62, idealWidth: 84, sortKey: "downloadRate"),
+            .init(id: RequestsColumn.uploadRate.rawValue, title: "上传速率", minWidth: 62, idealWidth: 84, sortKey: "uploadRate"),
+            .init(id: RequestsColumn.bytesIn.rawValue, title: "已下载", minWidth: 60, idealWidth: 80, sortKey: "bytesIn"),
+            .init(id: RequestsColumn.bytesOut.rawValue, title: "已上传", minWidth: 60, idealWidth: 80, sortKey: "bytesOut"),
+            .init(id: RequestsColumn.state.rawValue, title: "状态", minWidth: 62, idealWidth: 78, sortKey: "state"),
+            .init(id: RequestsColumn.duration.rawValue, title: "耗时", minWidth: 52, idealWidth: 70, sortKey: "duration"),
+        ]
+
+        private static let appColumnExplicitKey = "sdp.requests.appColumnExplicit"
+
+        weak var container: NSView?
+        var tabs: [RequestsScope: TabState] = [:]
+        var tableToScope: [ObjectIdentifier: RequestsScope] = [:]
+
+        var onSortChange: ([KeyPathComparator<RequestRow>]) -> Void
+        var actionEnvironment: RequestActionEnvironment
+
+        private var latestBuckets: RequestsScopeBuckets = .empty
+        private var currentScope: RequestsScope = .active
+        private var suppressSortCallback = false
+        private var cancellables = Set<AnyCancellable>()
+        private var pendingMenuRow: RequestRow?
+        private var deferredRefreshTask: Task<Void, Never>?
+        private var prewarmTask: Task<Void, Never>?
+        private var isTransitioningTab = false
+
+        init(
+            onSortChange: @escaping ([KeyPathComparator<RequestRow>]) -> Void,
+            actionEnvironment: RequestActionEnvironment
+        ) {
+            self.onSortChange = onSortChange
+            self.actionEnvironment = actionEnvironment
+        }
+
+        deinit {
+            deferredRefreshTask?.cancel()
+            prewarmTask?.cancel()
+        }
+
+        func startObserving() {
+            FaviconStore.shared.updatedHost
+                .sink { [weak self] updatedKey in
+                    self?.refreshVisibleFavicons(matching: updatedKey)
+                }
+                .store(in: &cancellables)
+
+            AppIconCache.updatedPath
+                .sink { [weak self] _ in
+                    self?.refreshVisibleAppCells()
+                }
+                .store(in: &cancellables)
+
+            AppAttributionStore.shared.$ports
+                .sink { [weak self] ports in
+                    guard let self else { return }
+                    self.applyAppColumnVisibility(available: !ports.isEmpty)
+                    self.refreshVisibleAppCells()
+                }
+                .store(in: &cancellables)
+        }
+
+        func apply(buckets: RequestsScopeBuckets, scope newScope: RequestsScope) {
+            latestBuckets = buckets
+            let scopeChanged = (newScope != currentScope)
+
+            if scopeChanged {
+                // 切 Tab：仅切换预建 NSScrollView 的显隐（< 0.1ms），动画期间零 reloadData！
+                if let oldTab = tabs[currentScope] {
+                    oldTab.scrollView.isHidden = true
+                }
+                currentScope = newScope
+                if let newTab = tabs[newScope] {
+                    newTab.scrollView.isHidden = false
+                    newTab.needsRefresh = true
+                }
+                isTransitioningTab = true
+                deferredRefreshTask?.cancel()
+                deferredRefreshTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(260))
+                    guard !Task.isCancelled, let self else { return }
+                    self.isTransitioningTab = false
+                    if let activeTab = self.tabs[self.currentScope], activeTab.needsRefresh {
+                        self.reloadTab(activeTab, with: self.latestBuckets.rows(for: self.currentScope))
+                    }
+                }
+                return
+            }
+
+            // 处于 260ms 玻璃滑动窗口内时暂缓非关键刷新，避免抢占主线程。
+            if isTransitioningTab {
+                tabs[currentScope]?.needsRefresh = true
+                return
+            }
+
+            // 标记非当前 Tab 为待刷新；仅刷新当前可见 Tab。
+            for (s, tab) in tabs where s != currentScope {
+                tab.needsRefresh = true
+            }
+            if let activeTab = tabs[currentScope] {
+                reloadTab(activeTab, with: buckets.rows(for: currentScope))
+            }
+
+            // 首次拿到数据后，空闲时逐个预热其余 4 个 Tab，让第一次切到任意 Tab 也直接命中已建好的视图。
+            if !buckets.all.isEmpty, prewarmTask == nil {
+                let uninitialized = RequestsScope.allCases.filter { s in
+                    s != currentScope && (tabs[s]?.hasInitialLoad == false)
+                }
+                if !uninitialized.isEmpty {
+                    prewarmTask = Task { @MainActor [weak self] in
+                        for s in uninitialized {
+                            try? await Task.sleep(for: .milliseconds(120))
+                            guard !Task.isCancelled, let self else { return }
+                            if self.isTransitioningTab { continue }
+                            if let tab = self.tabs[s], !tab.hasInitialLoad {
+                                self.reloadTab(tab, with: self.latestBuckets.rows(for: s))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private func reloadTab(_ tab: TabState, with newRows: [RequestRow]) {
+            tab.needsRefresh = false
+            tab.hasInitialLoad = true
+            let tableView = tab.tableView
+
+            if newRows == tab.rows { return }
+
+            // 行数与行序 ID 未变时仅增量刷新变化行，零整表重建。
+            if newRows.count == tab.rows.count {
+                var sameOrder = true
+                var changed = IndexSet()
+                for i in 0..<newRows.count {
+                    if newRows[i].id != tab.rows[i].id {
+                        sameOrder = false
+                        break
+                    }
+                    if newRows[i] != tab.rows[i] {
+                        changed.insert(i)
+                    }
+                }
+                if sameOrder {
+                    tab.rows = newRows
+                    if !changed.isEmpty {
+                        let cols = IndexSet(integersIn: 0..<tableView.numberOfColumns)
+                        tableView.reloadData(forRowIndexes: changed, columnIndexes: cols)
+                    }
+                    return
+                }
+            }
+
+            let selectedIDs = Set(tableView.selectedRowIndexes.compactMap { idx in
+                idx < tab.rows.count ? tab.rows[idx].id : nil
+            })
+            tab.rows = newRows
+            tableView.reloadData()
+
+            if !selectedIDs.isEmpty {
+                var restored = IndexSet()
+                for (i, r) in tab.rows.enumerated() where selectedIDs.contains(r.id) {
+                    restored.insert(i)
+                }
+                if !restored.isEmpty {
+                    tableView.selectRowIndexes(restored, byExtendingSelection: false)
+                }
+            }
+        }
+
+        func syncColumnsFromPrimary() {
+            guard let primary = tabs[.active]?.tableView else { return }
+            for (s, tab) in tabs where s != .active {
+                let tv = tab.tableView
+                for pCol in primary.tableColumns {
+                    if let col = tv.tableColumn(withIdentifier: pCol.identifier) {
+                        col.width = pCol.width
+                        col.isHidden = pCol.isHidden
+                    }
+                }
+            }
+        }
+
+        func applyInitialSortDescriptor(from comparators: [KeyPathComparator<RequestRow>]) {
+            guard let first = comparators.first else { return }
+            let key: String
+            switch first.keyPath {
+            case \RequestRow.target: key = "target"
+            case \RequestRow.port: key = "port"
+            case \RequestRow.remoteText: key = "remote"
+            case \RequestRow.countryText: key = "country"
+            case \RequestRow.protoText: key = "proto"
+            case \RequestRow.policyText: key = "policy"
+            case \RequestRow.downloadRate: key = "downloadRate"
+            case \RequestRow.uploadRate: key = "uploadRate"
+            case \RequestRow.bytesIn: key = "bytesIn"
+            case \RequestRow.bytesOut: key = "bytesOut"
+            case \RequestRow.state: key = "state"
+            case \RequestRow.duration: key = "duration"
+            default: return
+            }
+            let desc = [NSSortDescriptor(key: key, ascending: first.order == .forward)]
+            suppressSortCallback = true
+            for tab in tabs.values {
+                tab.tableView.sortDescriptors = desc
+            }
+            suppressSortCallback = false
+        }
+
+        func applyAppColumnVisibility(available: Bool) {
+            let explicit = UserDefaults.standard.bool(forKey: Self.appColumnExplicitKey)
+            for tab in tabs.values {
+                guard let col = tab.tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("app")) else {
+                    continue
+                }
+                if !available {
+                    if !col.isHidden { col.isHidden = true }
+                } else if !explicit {
+                    if col.isHidden { col.isHidden = false }
+                }
+            }
+        }
+
+        private func refreshVisibleFavicons(matching hostKey: String) {
+            guard !isTransitioningTab, let tab = tabs[currentScope] else { return }
+            let tableView = tab.tableView
+            let colIdx = tableView.column(withIdentifier: NSUserInterfaceItemIdentifier(RequestsColumn.target.rawValue))
+            guard colIdx >= 0 else { return }
+            let visible = tableView.rows(in: tableView.visibleRect)
+            guard visible.length > 0 else { return }
+            for rowIdx in visible.location..<(visible.location + visible.length) {
+                guard rowIdx < tab.rows.count, tab.rows[rowIdx].host.lowercased() == hostKey else { continue }
+                if let cell = tableView.view(atColumn: colIdx, row: rowIdx, makeIfNecessary: false) as? RequestTargetCellView {
+                    cell.updateIcon(host: tab.rows[rowIdx].host)
+                }
+            }
+        }
+
+        private func refreshVisibleAppCells() {
+            guard !isTransitioningTab, let tab = tabs[currentScope] else { return }
+            let tableView = tab.tableView
+            let colIdx = tableView.column(withIdentifier: NSUserInterfaceItemIdentifier("app"))
+            guard colIdx >= 0, !tableView.tableColumns[colIdx].isHidden else { return }
+            let visible = tableView.rows(in: tableView.visibleRect)
+            guard visible.length > 0 else { return }
+            for rowIdx in visible.location..<(visible.location + visible.length) {
+                guard rowIdx < tab.rows.count else { continue }
+                if let cell = tableView.view(atColumn: colIdx, row: rowIdx, makeIfNecessary: false) as? RequestAppCellView {
+                    cell.configure(localPort: tab.rows[rowIdx].localPort)
+                }
+            }
+        }
+
+        private func rowsFor(_ tableView: NSTableView) -> [RequestRow] {
+            guard let s = tableToScope[ObjectIdentifier(tableView)], let tab = tabs[s] else { return [] }
+            return tab.rows
+        }
+
+        // MARK: NSTableViewDataSource
+
+        func numberOfRows(in tableView: NSTableView) -> Int {
+            rowsFor(tableView).count
+        }
+
+        func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
+            guard !suppressSortCallback, let first = tableView.sortDescriptors.first, let key = first.key else {
+                return
+            }
+            suppressSortCallback = true
+            for tab in tabs.values where tab.tableView !== tableView {
+                tab.tableView.sortDescriptors = tableView.sortDescriptors
+            }
+            suppressSortCallback = false
+
+            let order: SortOrder = first.ascending ? .forward : .reverse
+            let comparator: KeyPathComparator<RequestRow>
+            switch key {
+            case "target": comparator = KeyPathComparator(\RequestRow.target, order: order)
+            case "port": comparator = KeyPathComparator(\RequestRow.port, order: order)
+            case "remote": comparator = KeyPathComparator(\RequestRow.remoteText, order: order)
+            case "country": comparator = KeyPathComparator(\RequestRow.countryText, order: order)
+            case "proto": comparator = KeyPathComparator(\RequestRow.protoText, order: order)
+            case "policy": comparator = KeyPathComparator(\RequestRow.policyText, order: order)
+            case "downloadRate": comparator = KeyPathComparator(\RequestRow.downloadRate, order: order)
+            case "uploadRate": comparator = KeyPathComparator(\RequestRow.uploadRate, order: order)
+            case "bytesIn": comparator = KeyPathComparator(\RequestRow.bytesIn, order: order)
+            case "bytesOut": comparator = KeyPathComparator(\RequestRow.bytesOut, order: order)
+            case "state": comparator = KeyPathComparator(\RequestRow.state, order: order)
+            case "duration": comparator = KeyPathComparator(\RequestRow.duration, order: order)
+            default: comparator = KeyPathComparator(\RequestRow.startedAt, order: order)
+            }
+            onSortChange([comparator])
+        }
+
+        // MARK: NSTableViewDelegate
+
+        func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+            let tabRows = rowsFor(tableView)
+            guard let colID = tableColumn?.identifier.rawValue, row < tabRows.count else { return nil }
+            let item = tabRows[row]
+
+            switch colID {
+            case RequestsColumn.target.rawValue:
+                let id = NSUserInterfaceItemIdentifier("cell.target")
+                let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? RequestTargetCellView)
+                    ?? RequestTargetCellView(identifier: id)
+                cell.configure(host: item.host, target: item.target)
+                return cell
+
+            case "app":
+                let id = NSUserInterfaceItemIdentifier("cell.app")
+                let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? RequestAppCellView)
+                    ?? RequestAppCellView(identifier: id)
+                cell.configure(localPort: item.localPort)
+                return cell
+
+            case RequestsColumn.state.rawValue:
+                let id = NSUserInterfaceItemIdentifier("cell.state")
+                let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? RequestStatusCellView)
+                    ?? RequestStatusCellView(identifier: id)
+                cell.configure(state: item.state)
+                return cell
+
+            case RequestsColumn.port.rawValue:
+                let cell = textCell(tableView, id: "cell.monoRight", font: Self.mono11, alignment: .right, lineBreak: .byClipping)
+                cell.label.stringValue = String(item.port)
+                cell.label.textColor = .labelColor
+                return cell
+
+            case RequestsColumn.remote.rawValue:
+                let cell = textCell(tableView, id: "cell.monoLeft", font: Self.mono11, alignment: .left, lineBreak: .byTruncatingTail)
+                cell.label.stringValue = item.remoteText
+                cell.label.textColor = .labelColor
+                return cell
+
+            case RequestsColumn.proto.rawValue:
+                let cell = textCell(tableView, id: "cell.monoLeft", font: Self.mono11, alignment: .left, lineBreak: .byTruncatingTail)
+                cell.label.stringValue = item.protoText
+                cell.label.textColor = .labelColor
+                return cell
+
+            case RequestsColumn.country.rawValue:
+                let cell = textCell(tableView, id: "cell.textLeft", font: Self.sys11, alignment: .left, lineBreak: .byTruncatingTail)
+                if let flag = item.flagText, !flag.isEmpty {
+                    cell.label.stringValue = "\(flag) \(item.countryText)"
+                } else {
+                    cell.label.stringValue = item.countryText
+                }
+                cell.label.textColor = item.countryCode == nil ? .tertiaryLabelColor : .labelColor
+                return cell
+
+            case RequestsColumn.policy.rawValue:
+                let cell = textCell(tableView, id: "cell.textLeft", font: Self.sys11, alignment: .left, lineBreak: .byTruncatingTail)
+                cell.label.stringValue = item.policyText
+                cell.label.textColor = .labelColor
+                return cell
+
+            case RequestsColumn.downloadRate.rawValue:
+                let cell = textCell(tableView, id: "cell.numRight", font: Self.digit11, alignment: .right, lineBreak: .byClipping)
+                cell.label.stringValue = item.downloadRateText
+                cell.label.textColor = .labelColor
+                return cell
+
+            case RequestsColumn.uploadRate.rawValue:
+                let cell = textCell(tableView, id: "cell.numRight", font: Self.digit11, alignment: .right, lineBreak: .byClipping)
+                cell.label.stringValue = item.uploadRateText
+                cell.label.textColor = .labelColor
+                return cell
+
+            case RequestsColumn.bytesIn.rawValue:
+                let cell = textCell(tableView, id: "cell.numRight", font: Self.digit11, alignment: .right, lineBreak: .byClipping)
+                cell.label.stringValue = item.bytesInText
+                cell.label.textColor = .labelColor
+                return cell
+
+            case RequestsColumn.bytesOut.rawValue:
+                let cell = textCell(tableView, id: "cell.numRight", font: Self.digit11, alignment: .right, lineBreak: .byClipping)
+                cell.label.stringValue = item.bytesOutText
+                cell.label.textColor = .labelColor
+                return cell
+
+            case RequestsColumn.duration.rawValue:
+                let cell = textCell(tableView, id: "cell.numRight", font: Self.digit11, alignment: .right, lineBreak: .byClipping)
+                cell.label.stringValue = item.durationText
+                cell.label.textColor = .labelColor
+                return cell
+
+            default:
+                return nil
+            }
+        }
+
+        private static let mono11 = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        private static let sys11 = NSFont.systemFont(ofSize: 11, weight: .regular)
+        private static let digit11 = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+
+        private func textCell(
+            _ tableView: NSTableView,
+            id rawID: String,
+            font: NSFont,
+            alignment: NSTextAlignment,
+            lineBreak: NSLineBreakMode
+        ) -> RequestTextCellView {
+            let id = NSUserInterfaceItemIdentifier(rawID)
+            if let reused = tableView.makeView(withIdentifier: id, owner: nil) as? RequestTextCellView {
+                return reused
+            }
+            return RequestTextCellView(identifier: id, font: font, alignment: alignment, lineBreak: lineBreak)
+        }
+
+        // MARK: NSMenuDelegate（行右键菜单 & 表头显隐列菜单）
+
+        func menuNeedsUpdate(_ menu: NSMenu) {
+            menu.removeAllItems()
+            guard let activeTab = tabs[currentScope] else { return }
+
+            if activeTab.headerMenu === menu {
+                for spec in Self.columnSpecs {
+                    guard let col = activeTab.tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(spec.id)) else {
+                        continue
+                    }
+                    let item = NSMenuItem(title: spec.title, action: #selector(toggleColumnVisibility(_:)), keyEquivalent: "")
+                    item.target = self
+                    item.representedObject = spec.id
+                    item.state = col.isHidden ? .off : .on
+                    if spec.id == RequestsColumn.target.rawValue {
+                        item.isEnabled = false
+                    }
+                    menu.addItem(item)
+                }
+                return
+            }
+
+            if activeTab.rowMenu === menu {
+                let tv = activeTab.tableView
+                let clicked = tv.clickedRow
+                let rowIdx = (clicked >= 0 && clicked < activeTab.rows.count) ? clicked : tv.selectedRow
+                guard rowIdx >= 0, rowIdx < activeTab.rows.count else {
+                    pendingMenuRow = nil
+                    return
+                }
+                let row = activeTab.rows[rowIdx]
+                pendingMenuRow = row
+                let ctx = RequestActionContext(
+                    host: row.host,
+                    port: row.port,
+                    url: row.url,
+                    exit: row.exit,
+                    relayID: row.relayID,
+                    state: row.state,
+                    method: nil
+                )
+                let actions = RequestAction.allCases.filter { $0.isAvailable(ctx) }
+                for (idx, action) in actions.enumerated() {
+                    if idx > 0 && actions[idx - 1].group != action.group {
+                        menu.addItem(.separator())
+                    }
+                    let item = NSMenuItem(title: action.title(ctx), action: #selector(performRowAction(_:)), keyEquivalent: "")
+                    item.target = self
+                    item.representedObject = action
+                    item.image = NSImage(systemSymbolName: action.systemImage, accessibilityDescription: nil)
+                    menu.addItem(item)
+                }
+            }
+        }
+
+        @objc private func toggleColumnVisibility(_ sender: NSMenuItem) {
+            guard let colID = sender.representedObject as? String,
+                  let activeCol = tabs[currentScope]?.tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(colID)) else {
+                return
+            }
+            let nextHidden = !activeCol.isHidden
+            for tab in tabs.values {
+                tab.tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(colID))?.isHidden = nextHidden
+            }
+            if colID == "app", AppAttributionStore.shared.isAvailable {
+                UserDefaults.standard.set(true, forKey: Self.appColumnExplicitKey)
+            }
+        }
+
+        @objc private func performRowAction(_ sender: NSMenuItem) {
+            guard let action = sender.representedObject as? RequestAction,
+                  let row = pendingMenuRow else { return }
+            let ctx = RequestActionContext(
+                host: row.host,
+                port: row.port,
+                url: row.url,
+                exit: row.exit,
+                relayID: row.relayID,
+                state: row.state,
+                method: nil
+            )
+            action.perform(ctx, actionEnvironment)
+        }
+    }
+}
+
+// MARK: - 原生表格复用单元格（纯 Frame 布局，零 NSLayoutConstraint 引擎开销）
+
+private final class RequestTextCellView: NSTableCellView {
+    let label: NSTextField
+
+    init(identifier: NSUserInterfaceItemIdentifier, font: NSFont, alignment: NSTextAlignment, lineBreak: NSLineBreakMode) {
+        self.label = NSTextField(labelWithString: "")
+        super.init(frame: .zero)
+        self.identifier = identifier
+        label.font = font
+        label.alignment = alignment
+        label.lineBreakMode = lineBreak
+        label.maximumNumberOfLines = 1
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        let h: CGFloat = 15
+        let y = floor((bounds.height - h) / 2)
+        label.frame = NSRect(x: 2, y: y, width: max(0, bounds.width - 4), height: h)
+    }
+}
+
+private final class RequestTargetCellView: NSTableCellView {
+    private let badge = FaviconBadgeNSView()
+    private let label = NSTextField(labelWithString: "")
+    private var currentHost: String = ""
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+
+        label.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
+        label.lineBreakMode = .byTruncatingMiddle
+        label.maximumNumberOfLines = 1
+        label.textColor = .labelColor
+
+        addSubview(badge)
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        let badgeY = floor((bounds.height - 20) / 2)
+        badge.frame = NSRect(x: 2, y: badgeY, width: 20, height: 20)
+        let labelH: CGFloat = 16
+        let labelY = floor((bounds.height - labelH) / 2)
+        label.frame = NSRect(x: 28, y: labelY, width: max(0, bounds.width - 30), height: labelH)
+    }
+
+    @MainActor
+    func configure(host: String, target: String) {
+        currentHost = host
+        label.stringValue = target
+        updateIcon(host: host)
+    }
+
+    @MainActor
+    func updateIcon(host: String) {
+        guard host == currentHost else { return }
+        if let entry = FaviconStore.shared.entry(for: host) {
+            badge.apply(entry: entry, isInfrastructure: false)
+        } else {
+            badge.apply(entry: nil, isInfrastructure: FaviconStore.shared.isInfrastructure(host))
+            FaviconStore.shared.loadIfNeeded(host, urgent: true)
+        }
+    }
+}
+
+/// 20×20 站点图标：favicon 缩小至 80%（16×16）居中，非透明图取边缘背景色填充，透明图保持透明。
+private final class FaviconBadgeNSView: NSView {
+    private let imageView = NSImageView(frame: NSRect(x: 2, y: 2, width: 16, height: 16))
+    private let symbolView = NSImageView(frame: NSRect(x: 2, y: 2, width: 16, height: 16))
+    private var lastEntry: CachedFavicon?
+    private var lastInfra = false
+
+    private static let globeSymbol: NSImage? = {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        return NSImage(systemSymbolName: "globe", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+    }()
+
+    private static let serverSymbol: NSImage? = {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        return NSImage(systemSymbolName: "server.rack", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+    }()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+
+        imageView.imageScaling = .scaleProportionallyUpOrDown
+        addSubview(imageView)
+
+        symbolView.imageScaling = .scaleNone
+        addSubview(symbolView)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors(entry: lastEntry, isInfrastructure: lastInfra)
+    }
+
+    func apply(entry: CachedFavicon?, isInfrastructure: Bool) {
+        lastEntry = entry
+        lastInfra = isInfrastructure
+        if let entry {
+            imageView.image = entry.image
+            imageView.isHidden = false
+            symbolView.isHidden = true
+        } else {
+            imageView.image = nil
+            imageView.isHidden = true
+            symbolView.image = isInfrastructure ? Self.serverSymbol : Self.globeSymbol
+            symbolView.isHidden = false
+        }
+        applyColors(entry: entry, isInfrastructure: isInfrastructure)
+    }
+
+    private func applyColors(entry: CachedFavicon?, isInfrastructure: Bool) {
+        let name = effectiveAppearance.name
+        let isDark = (name == .darkAqua || name == .vibrantDark || name == .accessibilityHighContrastDarkAqua || name == .accessibilityHighContrastVibrantDark)
+        if let entry {
+            if let bg = entry.backgroundNSColor {
+                layer?.backgroundColor = bg.cgColor
+                layer?.borderColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.14 : 0.10).cgColor
+                layer?.borderWidth = 0.5
+            } else {
+                layer?.backgroundColor = nil
+                layer?.borderWidth = 0
+            }
+        } else {
+            let bgColor: NSColor
+            if isDark {
+                bgColor = NSColor(white: 0.11, alpha: 1.0)
+            } else if isInfrastructure {
+                bgColor = NSColor(white: 0.84, alpha: 1.0)
+            } else {
+                bgColor = NSColor(hue: 0.59, saturation: 0.56, brightness: 0.90, alpha: 1.0)
+            }
+            layer?.backgroundColor = bgColor.cgColor
+            layer?.borderColor = NSColor.white.withAlphaComponent(isDark ? 0.14 : 0.24).cgColor
+            layer?.borderWidth = 0.5
+            symbolView.contentTintColor = isDark
+                ? NSColor.white.withAlphaComponent(0.62)
+                : NSColor.white.withAlphaComponent(0.95)
+        }
+    }
+}
+
+private final class RequestAppCellView: NSTableCellView {
+    private let iconView = NSImageView()
+    private let label = NSTextField(labelWithString: "")
+
+    private static let dashedAppSymbol: NSImage? = {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
+        return NSImage(systemSymbolName: "app.dashed", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+    }()
+
+    private static func isRelayProcess(_ app: AppAttribution) -> Bool {
+        let name = app.name ?? ""
+        let path = app.path ?? ""
+        return name == "FlameNE" || name == "Flame" || name == "FlameHelper"
+            || path.contains("Flame.app/Contents")
+    }
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        label.font = NSFont.systemFont(ofSize: 11)
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+
+        addSubview(iconView)
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        let iconY = floor((bounds.height - 14) / 2)
+        iconView.frame = NSRect(x: 2, y: iconY, width: 14, height: 14)
+        let labelH: CGFloat = 15
+        let labelY = floor((bounds.height - labelH) / 2)
+        label.frame = NSRect(x: 22, y: labelY, width: max(0, bounds.width - 24), height: labelH)
+    }
+
+    @MainActor
+    func configure(localPort: UInt16?) {
+        if let port = localPort,
+           let app = AppAttributionStore.shared.ports[port],
+           !Self.isRelayProcess(app) {
+            iconView.isHidden = false
+            if let path = app.path {
+                if let icon = AppIconCache.icon(for: path) {
+                    iconView.image = icon
+                    iconView.contentTintColor = nil
+                } else {
+                    iconView.image = Self.dashedAppSymbol
+                    iconView.contentTintColor = .tertiaryLabelColor
+                    AppIconCache.loadIfNeeded(for: path)
+                }
+            } else {
+                iconView.image = Self.dashedAppSymbol
+                iconView.contentTintColor = .tertiaryLabelColor
+            }
+            label.stringValue = app.name ?? app.bundleID ?? "未知应用"
+            label.textColor = .labelColor
+        } else {
+            iconView.image = nil
+            iconView.isHidden = true
+            label.stringValue = "—"
+            label.textColor = .tertiaryLabelColor
+        }
+    }
+}
+
+private final class RequestStatusCellView: NSTableCellView {
+    private let iconView = NSImageView()
+    private let label = NSTextField(labelWithString: "")
+
+    private struct StatusStyle {
+        let image: NSImage?
+        let tint: NSColor
+        let text: String
+    }
+
+    /// 5 种状态图标静态预生成，避免每次单元格复用在主线程重复创建 SF Symbol。
+    private static let styles: [RequestRow.State: StatusStyle] = {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .regular)
+        func make(_ symbol: String, _ tint: NSColor, _ text: String) -> StatusStyle {
+            let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+                .withSymbolConfiguration(cfg)
+            return StatusStyle(image: img, tint: tint, text: text)
+        }
+        return [
+            .active: make("arrow.left.arrow.right.circle", .controlAccentColor, "活跃"),
+            .completed: make("checkmark.circle", .systemGreen, "完成"),
+            .rejected: make("nosign", .systemRed, "已拒绝"),
+            .blocked: make("circle.slash", .systemOrange, "已阻断"),
+            .failed: make("exclamationmark.triangle.fill", .systemRed, "失败"),
+        ]
+    }()
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+
+        iconView.imageScaling = .scaleNone
+        label.font = NSFont.systemFont(ofSize: 11)
+        label.lineBreakMode = .byClipping
+        label.maximumNumberOfLines = 1
+        label.textColor = .labelColor
+
+        addSubview(iconView)
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        let iconY = floor((bounds.height - 14) / 2)
+        iconView.frame = NSRect(x: 2, y: iconY, width: 14, height: 14)
+        let labelH: CGFloat = 15
+        let labelY = floor((bounds.height - labelH) / 2)
+        label.frame = NSRect(x: 19, y: labelY, width: max(0, bounds.width - 21), height: labelH)
+    }
+
+    func configure(state: RequestRow.State) {
+        guard let style = Self.styles[state] else { return }
+        iconView.image = style.image
+        iconView.contentTintColor = style.tint
+        label.stringValue = style.text
     }
 }
 
@@ -679,15 +1490,27 @@ final class AppAttributionStore: ObservableObject {
 ///
 /// 图标落盘在 App Group 容器里：重启 App 不用重拉。条数超上限按最近使用
 /// 时间淘汰，不再整体清空。IP 字面量与同一次运行内已失败的域名不重复拉。
+final class CachedFavicon: @unchecked Sendable {
+    let image: NSImage
+    /// nil 表示图标本身是透明背景（展示时保持透明）；非 nil 为边缘采样出的主背景色。
+    let backgroundNSColor: NSColor?
+    var backgroundColor: Color? { backgroundNSColor.map(Color.init(nsColor:)) }
+
+    init(image: NSImage, backgroundNSColor: NSColor?) {
+        self.image = image
+        self.backgroundNSColor = backgroundNSColor
+    }
+}
+
 @MainActor
 final class FaviconStore {
     static let shared = FaviconStore()
 
-    /// 小容量内存热缓存（上限 64 张）：只兜底当前视口与上下滚屏，避免滚动时重复同步磁盘解码；
-    /// 系统内存紧张时自动回收，离开请求页或关主窗口时主动清空，磁盘缓存保留 500 张。
-    private let memoryCache: NSCache<NSString, NSImage> = {
-        let c = NSCache<NSString, NSImage>()
-        c.countLimit = 64
+    /// 内存热缓存（上限 256 张）：缓存解码后的图像与采样背景色，主线程只读内存，
+    /// 不做同步磁盘 I/O 与解码；系统内存紧张时自动回收，离开请求页时主动清空，磁盘保留 500 张。
+    private let memoryCache: NSCache<NSString, CachedFavicon> = {
+        let c = NSCache<NSString, CachedFavicon>()
+        c.countLimit = 256
         return c
     }()
     /// 按域名定向推送，避免任意站点图标加载完成时广播给表格中所有可见行重绘。
@@ -695,6 +1518,8 @@ final class FaviconStore {
 
     private var requested: Set<String> = []
     private var failed: Set<String> = []
+    private var missingOnDisk: Set<String> = []
+    private var diskLoading: Set<String> = []
     /// 查明"这个域名在 443 上根本没有网页"的集合：CDN、调度、邮件这类基础
     /// 设施域名。它们没有图标是必然的，和"有网页但没做 favicon"不是一回事。
     private var infrastructureHosts: Set<String> = []
@@ -712,15 +1537,47 @@ final class FaviconStore {
 
     private init() {}
 
-    func icon(for host: String) -> NSImage? {
+    /// 仅读内存热缓存（O(1)，零主线程磁盘 I/O）。未命中时请调用 `loadIfNeeded(_:urgent:)`。
+    func entry(for host: String) -> CachedFavicon? {
         let key = Self.key(host)
-        if let image = memoryCache.object(forKey: key as NSString) {
-            return image
+        return memoryCache.object(forKey: key as NSString)
+    }
+
+    func icon(for host: String) -> NSImage? {
+        entry(for: host)?.image
+    }
+
+    /// 异步加载图标：先查内存，再后台读磁盘缓存并采样背景色，磁盘未命中才走网络抓取。
+    func loadIfNeeded(_ host: String, urgent: Bool = false) {
+        let key = Self.key(host)
+        guard !key.isEmpty,
+              memoryCache.object(forKey: key as NSString) == nil else { return }
+
+        if !missingOnDisk.contains(key), let url = fileURL(for: key) {
+            guard !diskLoading.contains(key) else { return }
+            diskLoading.insert(key)
+            Task.detached(priority: urgent ? .userInitiated : .utility) {
+                let decoded: CachedFavicon? = {
+                    guard let image = NSImage(contentsOf: url), image.size.width > 0 else { return nil }
+                    let bg = Self.sampleBackgroundNSColor(from: image)
+                    return CachedFavicon(image: image, backgroundNSColor: bg)
+                }()
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.diskLoading.remove(key)
+                    if let decoded {
+                        self.memoryCache.setObject(decoded, forKey: key as NSString)
+                        self.updatedHost.send(key)
+                    } else {
+                        self.missingOnDisk.insert(key)
+                        self.request(host, urgent: urgent)
+                    }
+                }
+            }
+            return
         }
-        guard let url = fileURL(for: key),
-              let image = NSImage(contentsOf: url), image.size.width > 0 else { return nil }
-        memoryCache.setObject(image, forKey: key as NSString)
-        return image
+
+        request(host, urgent: urgent)
     }
 
     /// 待处理的域名。整站探测按可注册主域名合并，见 `domainProbe`。
@@ -757,8 +1614,8 @@ final class FaviconStore {
     ///
     /// 只排最近若干条：更远的行等滚到再抓，抢在前面只会挤占可见行的时间。
     func prefetch(_ hosts: [String]) {
-        for host in hosts where icon(for: host) == nil && !requested.contains(Self.key(host)) {
-            request(host)
+        for host in hosts where icon(for: host) == nil {
+            loadIfNeeded(host, urgent: false)
         }
     }
 
@@ -780,11 +1637,19 @@ final class FaviconStore {
         return pendingHosts.removeFirst()
     }
 
+    private nonisolated static func decodeFavicon(from data: Data) -> CachedFavicon? {
+        guard let image = NSImage(data: data), image.size.width > 0 else { return nil }
+        let bg = sampleBackgroundNSColor(from: image)
+        return CachedFavicon(image: image, backgroundNSColor: bg)
+    }
+
     private func load(host: String) async {
         // 一级：这个域名自己的图标（两个请求）。带图标的子域名在这里命中。
         if let data = await FaviconFetcher.ownIconData(for: host, session: session),
-           let image = NSImage(data: data), image.size.width > 0 {
-            store(image, data: data, for: host)
+           let cached = await Task.detached(priority: .utility, operation: {
+               Self.decodeFavicon(from: data)
+           }).value {
+            store(cached, data: data, for: host)
             return
         }
         // 二级：所属站点的图标，按可注册主域名共享，同一站点只查一次。
@@ -793,12 +1658,14 @@ final class FaviconStore {
         let domain = FaviconFetcher.registrableDomain(of: host) ?? host
         switch await domainProbe(domain) {
         case .icon(let data):
-            guard let image = NSImage(data: data), image.size.width > 0 else {
+            guard let cached = await Task.detached(priority: .utility, operation: {
+                Self.decodeFavicon(from: data)
+            }).value else {
                 failed.insert(host)
                 return
             }
-            store(image, data: data, for: domain)
-            if domain != host { store(image, data: data, for: host) }
+            store(cached, data: data, for: domain)
+            if domain != host { store(cached, data: data, for: host) }
         case .siteWithoutIcon:
             failed.insert(host)
             updatedHost.send(Self.key(host))
@@ -831,12 +1698,99 @@ final class FaviconStore {
 
     private static func key(_ host: String) -> String { host.lowercased() }
 
-    /// `data` 是站点原始字节（PNG / ICO），直接落盘，不重新编码。
-    private func store(_ image: NSImage, data: Data, for host: String) {
+    /// `cached` 已在后台完成图像解码与背景色采样，主线程仅写入内存缓存并通知可见行。
+    private func store(_ cached: CachedFavicon, data: Data, for host: String) {
         let key = Self.key(host)
-        memoryCache.setObject(image, forKey: key as NSString)
-        writeToDisk(data, host: key)
+        missingOnDisk.remove(key)
+        memoryCache.setObject(cached, forKey: key as NSString)
+        if let url = fileURL(for: key), let dir = cacheDirectory {
+            let maxEntries = Self.maxEntries
+            Task.detached(priority: .utility) {
+                try? data.write(to: url, options: .atomic)
+                Self.evictDiskIfNeeded(in: dir, maxEntries: maxEntries)
+            }
+        }
         updatedHost.send(key)
+    }
+
+    /// 从 16×16 缩略位图边缘采样 favicon 背景色：若四角或 ≥25% 边缘透明则返回 nil（保持透明）。
+    private nonisolated static func sampleBackgroundNSColor(from image: NSImage) -> NSColor? {
+        let dim = 16
+        var pixels = [UInt8](repeating: 0, count: dim * dim * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: dim,
+            height: dim,
+            bitsPerComponent: 8,
+            bytesPerRow: dim * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+
+        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return nil
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: dim, height: dim))
+
+        func pixel(x: Int, y: Int) -> (r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
+            let offset = (y * dim + x) * 4
+            return (pixels[offset], pixels[offset + 1], pixels[offset + 2], pixels[offset + 3])
+        }
+
+        let corners = [pixel(x: 0, y: 0), pixel(x: dim - 1, y: 0), pixel(x: 0, y: dim - 1), pixel(x: dim - 1, y: dim - 1)]
+        if corners.allSatisfy({ $0.a < 128 }) {
+            return nil
+        }
+
+        var transparentCount = 0
+        var totalBorder = 0
+        var buckets: [Int: (count: Int, rSum: Int, gSum: Int, bSum: Int)] = [:]
+
+        func sample(x: Int, y: Int) {
+            totalBorder += 1
+            let p = pixel(x: x, y: y)
+            if p.a < 128 {
+                transparentCount += 1
+                return
+            }
+            guard p.a >= 200 else { return }
+            let alpha = Double(p.a) / 255.0
+            let r = min(255, Int((Double(p.r) / alpha).rounded()))
+            let g = min(255, Int((Double(p.g) / alpha).rounded()))
+            let b = min(255, Int((Double(p.b) / alpha).rounded()))
+            let key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)
+            var cur = buckets[key] ?? (0, 0, 0, 0)
+            cur.count += 1
+            cur.rSum += r
+            cur.gSum += g
+            cur.bSum += b
+            buckets[key] = cur
+        }
+
+        for x in 0..<dim {
+            sample(x: x, y: 0)
+            sample(x: x, y: dim - 1)
+        }
+        for y in 1..<(dim - 1) {
+            sample(x: 0, y: y)
+            sample(x: dim - 1, y: y)
+        }
+
+        if totalBorder > 0 && Double(transparentCount) / Double(totalBorder) >= 0.25 {
+            return nil
+        }
+        guard let best = buckets.values.max(by: { $0.count < $1.count }), best.count > 0 else {
+            return nil
+        }
+        return NSColor(
+            srgbRed: CGFloat(best.rSum) / CGFloat(best.count) / 255.0,
+            green: CGFloat(best.gSum) / CGFloat(best.count) / 255.0,
+            blue: CGFloat(best.bSum) / CGFloat(best.count) / 255.0,
+            alpha: 1.0
+        )
     }
 
     /// 离开请求页或主窗口关闭时释放内存中的图标缓存（磁盘缓存保留，重开可秒读）。
@@ -856,38 +1810,27 @@ final class FaviconStore {
         cacheDirectory?.appendingPathComponent(key + ".img")
     }
 
-    private func writeToDisk(_ data: Data, host: String) {
-        guard let url = fileURL(for: host) else { return }
-        try? data.write(to: url, options: .atomic)
-        evictDiskIfNeeded()
-    }
-
-    private func evictDiskIfNeeded() {
-        guard let dir = cacheDirectory,
-              let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path)
+    private nonisolated static func evictDiskIfNeeded(in dir: URL, maxEntries: Int) {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path)
         else { return }
         let images = names.filter { $0.hasSuffix(".img") }
-        guard images.count > Self.maxEntries else { return }
+        guard images.count > maxEntries else { return }
         let dated = images.compactMap { name -> (String, Date)? in
             let path = dir.appendingPathComponent(name).path
             guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
                   let modified = attrs[.modificationDate] as? Date else { return nil }
             return (path, modified)
         }.sorted { $0.1 < $1.1 }
-        for (path, _) in dated.prefix(images.count - Self.maxEntries) {
+        for (path, _) in dated.prefix(images.count - maxEntries) {
             try? FileManager.default.removeItem(atPath: path)
         }
     }
 }
 
-/// 目标前面的站点图标。
-///
-/// 底和侧边栏的 `IconTile` 是同一套画法（20×20、圆角 6、continuous）：
-/// 上下渐变底 + 顶部高光 + 0.5pt 边缘亮边 + 一点投影；亮暗色各自一套底色，
-/// 透明 favicon 不会在暗色下变成一块灰板。favicon 自己按这个圆角矩形裁切。
+/// 目标前面的站点图标：favicon 缩小至 80% 居中，非透明图取边缘主背景色填充，透明图保持透明。
 private struct HostIcon: View {
     let host: String
-    @State private var image: NSImage?
+    @State private var entry: CachedFavicon?
 
     /// 缓存按域名小写索引，定向推送也用它比对。
     private var key: String { host.lowercased() }
@@ -895,127 +1838,135 @@ private struct HostIcon: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private static let size: CGFloat = 20
+    private static let faviconSize: CGFloat = 16
     private static let cornerRadius: CGFloat = 6
 
     init(host: String) {
         self.host = host
-        self._image = State(initialValue: FaviconStore.shared.icon(for: host))
+        self._entry = State(initialValue: FaviconStore.shared.entry(for: host))
     }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
-        return shape
-            .fill(LinearGradient(colors: base, startPoint: .top, endPoint: .bottom))
-            .overlay {
-                shape.fill(LinearGradient(
-                    colors: [.white.opacity(glossOpacity), .clear],
-                    startPoint: .top,
-                    endPoint: .bottom
-                ))
-            }
-            .overlay {
-                if let image {
-                    Image(nsImage: image)
-                        .resizable()
-                        .interpolation(.high)
-                        .scaledToFill()
-                } else {
-                    Image(systemName: placeholderSymbol)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(glyph)
+        return ZStack {
+            if let entry {
+                if let bg = entry.backgroundColor {
+                    bg
                 }
+                Image(nsImage: entry.image)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: Self.faviconSize, height: Self.faviconSize)
+            } else {
+                LinearGradient(colors: base, startPoint: .top, endPoint: .bottom)
+                Image(systemName: placeholderSymbol)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(glyph)
             }
-            .frame(width: Self.size, height: Self.size)
-            .clipShape(shape)
-            .overlay {
-                shape.strokeBorder(
-                    LinearGradient(
-                        colors: [.white.opacity(rimTop), .white.opacity(rimBottom)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.5
-                )
+        }
+        .frame(width: Self.size, height: Self.size)
+        .clipShape(shape)
+        .overlay {
+            if entry == nil {
+                shape.strokeBorder(Color.white.opacity(usesDarkStyle ? 0.14 : 0.24), lineWidth: 0.5)
+            } else if entry?.backgroundColor != nil {
+                shape.strokeBorder(Color.primary.opacity(usesDarkStyle ? 0.14 : 0.10), lineWidth: 0.5)
             }
-            .shadow(color: .black.opacity(usesDarkStyle ? 0.30 : 0.12), radius: 1, y: 0.6)
-            .onAppear {
-                if let cached = FaviconStore.shared.icon(for: host) {
-                    image = cached
-                } else {
-                    FaviconStore.shared.request(host, urgent: true)
-                }
+        }
+        .onAppear {
+            if let cached = FaviconStore.shared.entry(for: host) {
+                entry = cached
+            } else {
+                FaviconStore.shared.loadIfNeeded(host, urgent: true)
             }
-            .onChange(of: host) { _, newHost in
-                image = FaviconStore.shared.icon(for: newHost)
-                if image == nil {
-                    FaviconStore.shared.request(newHost, urgent: true)
-                }
+        }
+        .onChange(of: host) { _, newHost in
+            entry = FaviconStore.shared.entry(for: newHost)
+            if entry == nil {
+                FaviconStore.shared.loadIfNeeded(newHost, urgent: true)
             }
-            .onReceive(FaviconStore.shared.updatedHost.filter { $0 == key }) { _ in
-                image = FaviconStore.shared.icon(for: host)
-            }
+        }
+        .onReceive(FaviconStore.shared.updatedHost.filter { $0 == key }) { _ in
+            entry = FaviconStore.shared.entry(for: host)
+        }
     }
 
     private var usesDarkStyle: Bool { colorScheme == .dark }
 
-    private var hasIcon: Bool { image != nil }
-
     /// 没有网页的域名（CDN / 调度 / 邮件）用服务器图标，有网页但没做 favicon
     /// 的站点用地球。两者都不显示图标，但含义完全不同——前者本来就没有。
     private var isInfrastructure: Bool {
-        image == nil && FaviconStore.shared.isInfrastructure(host)
+        entry == nil && FaviconStore.shared.isInfrastructure(host)
     }
 
     private var placeholderSymbol: String {
         isInfrastructure ? "server.rack" : "globe"
     }
 
-    /// 有 favicon 的行用中性底色（亮色浅灰、暗色近黑），只当图标有透明
-    /// 区域时露出来；没有 favicon 的占位块在亮色下用蓝色，和侧边栏蓝色
-    /// 图标同一组色相。基础设施域名不用强调色，它们是背景噪音而不是内容。
     private var base: [Color] {
         if usesDarkStyle { return [Color(white: 0.13), Color(white: 0.06)] }
-        if hasIcon { return [Color(white: 0.93), Color(white: 0.84)] }
         if isInfrastructure { return [Color(white: 0.88), Color(white: 0.78)] }
         return [Color(hue: 0.58, saturation: 0.52, brightness: 0.96),
                 Color(hue: 0.60, saturation: 0.62, brightness: 0.82)]
     }
 
-    private var glossOpacity: Double { usesDarkStyle ? 0.06 : 0.10 }
-    private var rimTop: Double { usesDarkStyle ? 0.16 : 0.32 }
-    private var rimBottom: Double { usesDarkStyle ? 0.02 : 0.04 }
     private var glyph: Color {
         usesDarkStyle ? .white.opacity(0.62) : .white.opacity(0.95)
     }
 }
 
-/// 应用图标：按可执行路径取系统图标，缓存一份。
+/// 应用图标：按可执行路径取系统图标，主线程只读内存缓存，后台异步解析文件系统与系统图标。
 @MainActor
 enum AppIconCache {
     static var icons: [String: NSImage] = [:]
+    static let updatedPath = PassthroughSubject<String, Never>()
+    private static var missingPaths: Set<String> = []
+    private static var loadingPaths: Set<String> = []
 
     static func clear() {
         icons.removeAll()
+        missingPaths.removeAll()
+        loadingPaths.removeAll()
     }
 
+    /// 仅读内存缓存（O(1)，零主线程文件系统查询）。未命中时调用 `loadIfNeeded(for:)`。
     static func icon(for path: String) -> NSImage? {
-        if let cached = icons[path] { return cached }
-        let target: String
-        if let bundle = bundlePath(forExecutable: path) {
-            target = bundle
-        } else if FileManager.default.fileExists(atPath: path) {
-            target = path
-        } else {
-            return nil
+        icons[path]
+    }
+
+    static func loadIfNeeded(for path: String) {
+        guard icons[path] == nil,
+              !missingPaths.contains(path),
+              !loadingPaths.contains(path) else { return }
+        loadingPaths.insert(path)
+        Task.detached(priority: .userInitiated) {
+            let resolved: NSImage? = {
+                let target: String
+                if let bundle = Self.bundlePath(forExecutable: path) {
+                    target = bundle
+                } else if FileManager.default.fileExists(atPath: path) {
+                    target = path
+                } else {
+                    return nil
+                }
+                return NSWorkspace.shared.icon(forFile: target)
+            }()
+            await MainActor.run {
+                loadingPaths.remove(path)
+                if let resolved {
+                    if icons.count >= 200 { icons.removeAll() }
+                    icons[path] = resolved
+                    updatedPath.send(path)
+                } else {
+                    missingPaths.insert(path)
+                }
+            }
         }
-        if icons.count >= 200 { icons.removeAll() }
-        let icon = NSWorkspace.shared.icon(forFile: target)
-        icons[path] = icon
-        return icon
     }
 
     /// `/Applications/Safari.app/Contents/MacOS/Safari` → `/Applications/Safari.app`。
-    static func bundlePath(forExecutable path: String) -> String? {
+    nonisolated static func bundlePath(forExecutable path: String) -> String? {
         guard let range = path.range(of: ".app/") else { return nil }
         let bundle = String(path[..<range.lowerBound]) + ".app"
         return FileManager.default.fileExists(atPath: bundle) ? bundle : nil
@@ -1158,13 +2109,20 @@ enum RequestAction: CaseIterable {
 final class RequestsStore: ObservableObject {
     static let shared = RequestsStore()
 
-    @Published private(set) var rows: [RequestRow] = []
-    /// 内容真的变了才自增，供「连接流向」这类派生视图决定要不要重算。
+    /// 非 @Published：随 revision 原子更新，避免每次 1 秒刷新触发视图重算两遍。
+    private(set) var rows: [RequestRow] = []
+    /// 当前活跃请求数（与 rows 中 state == .active 严格一致，供概览折线图与连接数共用）。
+    private(set) var activeCount: Int = 0
+    /// 是否已完成至少一次来自 NE 的请求拉取。
+    private(set) var hasLoadedOnce: Bool = false
+    /// 内容真的变了才自增，供请求页与「连接流向」等视图决定要不要重算。
     @Published private(set) var revision: UInt64 = 0
 
     private var observerCount = 0
     private var timer: Timer?
     private var inFlight = false
+
+    var hasObservers: Bool { observerCount > 0 }
 
     func addObserver() {
         observerCount += 1
@@ -1180,6 +2138,8 @@ final class RequestsStore: ObservableObject {
     func clearMemoryCache() {
         guard observerCount == 0 else { return }
         if !rows.isEmpty { rows.removeAll() }
+        activeCount = 0
+        hasLoadedOnce = false
     }
 
     func refresh() {
@@ -1187,13 +2147,29 @@ final class RequestsStore: ObservableObject {
         inFlight = true
         MergedTunnel.fetchRequests { [weak self] list in
             guard let self else { return }
-            self.inFlight = false
             // nil = 隧道没连（问不到），保留上一次的内容。
-            guard let list else { return }
-            let next = list.compactMap(RequestRow.init)
-            guard next != self.rows else { return }
-            self.rows = next
-            self.revision &+= 1
+            guard let list else {
+                self.inFlight = false
+                return
+            }
+            nonisolated(unsafe) let raw = list
+            Task.detached(priority: .utility) {
+                let next = raw.compactMap(RequestRow.init)
+                let nextActive = next.reduce(into: 0) { count, row in
+                    if row.state == .active { count += 1 }
+                }
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.inFlight = false
+                    self.hasLoadedOnce = true
+                    if self.activeCount != nextActive {
+                        self.activeCount = nextActive
+                    }
+                    guard next != self.rows else { return }
+                    self.rows = next
+                    self.revision &+= 1
+                }
+            }
         }
     }
 
@@ -1217,7 +2193,7 @@ final class RequestsStore: ObservableObject {
 ///
 /// state.json 里是 `[String: Any]`：直接拿去渲染的话，每列都要重复做类型
 /// 转换，也没法按列排序。先解析成值类型，表格才能按列比较、按 id 复用行。
-struct RequestRow: Identifiable, Equatable {
+struct RequestRow: Identifiable, Equatable, Sendable {
     let id: String
     /// 原始主机名（不含端口），右键菜单按它加规则/开 MitM/复制 URL
     let host: String

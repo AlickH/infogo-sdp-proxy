@@ -187,23 +187,55 @@ private struct RecentRequestsSparklineLeaf: View {
 }
 
 private struct RecentRequestsLeftMetricsLeaf: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            RecentRequestsActiveConnectionsLeaf()
+            RecentRequestsMemoryLeaf()
+        }
+    }
+}
+
+/// 与右侧「活跃」统一使用 RequestsStore 中 state == .active 的口径，
+/// 保证卡片左右数字一致，也与点进「请求 → 活跃」列表严格对齐。
+private struct RecentRequestsActiveConnectionsLeaf: View {
+    @State private var activeCount = 0
+
+    var body: some View {
+        OverviewCardHelpers.metricPair(
+            systemImage: "arrow.left.arrow.right.circle",
+            tint: .white,
+            value: "\(activeCount)",
+            unit: "连接"
+        )
+        .onAppear {
+            RequestsStore.shared.addObserver()
+            refreshActiveCount()
+        }
+        .onDisappear {
+            RequestsStore.shared.removeObserver()
+        }
+        .onReceive(RequestsStore.shared.$revision) { _ in
+            guard !OverviewScrollCoordinator.shared.isScrolling else { return }
+            refreshActiveCount()
+        }
+    }
+
+    private func refreshActiveCount() {
+        let next = RequestsStore.shared.activeCount
+        if next != activeCount { activeCount = next }
+    }
+}
+
+private struct RecentRequestsMemoryLeaf: View {
     private let traffic = OverviewTrafficStore.shared
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            OverviewCardHelpers.metricPair(
-                systemImage: "arrow.left.arrow.right.circle",
-                tint: .white,
-                value: "\(traffic.activeConnectionCount)",
-                unit: "连接"
-            )
-            OverviewCardHelpers.metricPair(
-                systemImage: "memorychip",
-                tint: .white,
-                value: traffic.memoryValue,
-                unit: traffic.memoryUnit
-            )
-        }
+        OverviewCardHelpers.metricPair(
+            systemImage: "memorychip",
+            tint: .white,
+            value: traffic.memoryValue,
+            unit: traffic.memoryUnit
+        )
     }
 }
 
@@ -253,8 +285,8 @@ private struct RecentRequestsStatusLeaf: View {
 
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
                 GridRow {
-                    statusItem(label: "进行中", count: counts.active, tint: Self.activeColor)
-                    statusItem(label: "已完成", count: counts.completed, tint: Self.completedColor)
+                    statusItem(label: "活跃", count: counts.active, tint: Self.activeColor)
+                    statusItem(label: "完成", count: counts.completed, tint: Self.completedColor)
                 }
                 GridRow {
                     statusItem(label: "拦截", count: counts.blocked, tint: Self.blockedColor)
@@ -270,6 +302,7 @@ private struct RecentRequestsStatusLeaf: View {
             RequestsStore.shared.removeObserver()
         }
         .onReceive(RequestsStore.shared.$revision) { _ in
+            guard !OverviewScrollCoordinator.shared.isScrolling else { return }
             refreshCounts()
         }
     }
@@ -542,12 +575,14 @@ private struct LatencyCardContent: View {
                             itemID: item.id,
                             coordinateSpaceName: "overviewLatencyCard",
                             onHoverAverage: { id, next in
-                                withAnimation(.easeInOut(duration: 0.15)) {
-                                    if let next {
-                                        latencyTooltip = next
-                                    } else if latencyTooltip?.id == id {
-                                        latencyTooltip = nil
-                                    }
+                                if OverviewScrollCoordinator.shared.isScrolling {
+                                    if latencyTooltip != nil { latencyTooltip = nil }
+                                    return
+                                }
+                                if let next {
+                                    latencyTooltip = next
+                                } else if latencyTooltip?.id == id {
+                                    latencyTooltip = nil
                                 }
                             }
                         )
@@ -569,7 +604,6 @@ private struct LatencyCardContent: View {
                 OverviewLatencyTooltipView(value: tip.value)
                     .fixedSize()
                     .position(x: tip.position.x, y: tip.position.y)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
                     .allowsHitTesting(false)
                     .zIndex(20)
             }
@@ -1092,7 +1126,7 @@ struct OverviewRouteFlowsCard: View {
                 RequestsStore.shared.removeObserver()
             }
             .onReceive(RequestsStore.shared.$revision) { _ in
-                guard !paused else { return }
+                guard !paused, !OverviewScrollCoordinator.shared.isScrolling else { return }
                 refreshIfChanged(force: false)
             }
             .onChange(of: paused) { _, isPaused in
@@ -1105,8 +1139,13 @@ struct OverviewRouteFlowsCard: View {
             let now = Date()
             if !force, now.timeIntervalSince(lastFlowsUpdatedAt) < minRefreshInterval { return }
             lastFlowsUpdatedAt = now
-            let next = OverviewCardHelpers.buildTopologyFlows(from: RequestsStore.shared.rows)
-            if next != cachedTopologyFlows { cachedTopologyFlows = next }
+            let rows = RequestsStore.shared.rows
+            DispatchQueue.global(qos: .utility).async {
+                let next = OverviewCardHelpers.buildTopologyFlows(from: rows)
+                DispatchQueue.main.async {
+                    if next != cachedTopologyFlows { cachedTopologyFlows = next }
+                }
+            }
         }
     }
 

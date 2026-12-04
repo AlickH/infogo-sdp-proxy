@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import SystemConfiguration
 
 /// NE 侧实时流量统计（运行期内存聚合，零磁盘 IO）：
 /// - 记录隧道启动时间、全局实时/峰值速率；
@@ -39,10 +40,61 @@ final class TrafficStatsStore: @unchecked Sendable {
     private var lastTickAt: Date?
 
     private var interfaces: [String: HourlyCounter] = [:]
+    private var interfaceMeta: [String: (bsdName: String, kind: String, ssid: String)] = [:]
     private var activeInterfaceKey: String = "Wi-Fi / Ethernet"
+    private var currentWiFiSSID: String = ""
     private var policies: [String: HourlyCounter] = [:]
 
     private init() {}
+
+    /// 隧道启动时间戳（供 `live-metrics` 与 `traffic-stats` 统一口径）。
+    var startedAtTimestamp: TimeInterval {
+        lock.lock(); defer { lock.unlock() }
+        return startedAt.timeIntervalSince1970
+    }
+
+    /// 由主 App 上报当前 Wi-Fi SSID：按不同 SSID 拆分 Wi-Fi 统计，切换 Wi-Fi 时保留历史记录。
+    func setWiFiSSID(_ rawSSID: String, now: Date = Date()) {
+        let cleaned = rawSSID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let (today, _) = Self.dayAndHour(for: now)
+        lock.lock(); defer { lock.unlock() }
+        guard currentWiFiSSID != cleaned else { return }
+        currentWiFiSSID = cleaned
+
+        let iface = Self.currentInterface(wifiSSID: cleaned)
+        guard iface.kind == "wifi" else { return }
+        let newKey = iface.label
+        let fallbackKey = "Wi-Fi (\(iface.bsdName))"
+
+        // 刚启动尚未收到 SSID 时，数据先落在 `Wi-Fi (en0)`；首次拿到 SSID 直接原地更名，避免出现空白幽灵卡。
+        if !cleaned.isEmpty,
+           activeInterfaceKey == fallbackKey,
+           interfaces[newKey] == nil,
+           let existing = interfaces.removeValue(forKey: fallbackKey) {
+            interfaceMeta.removeValue(forKey: fallbackKey)
+            interfaces[newKey] = existing
+            interfaceMeta[newKey] = (iface.bsdName, iface.kind, iface.ssid)
+            activeInterfaceKey = newKey
+            return
+        }
+
+        if newKey != activeInterfaceKey {
+            if var prev = interfaces[activeInterfaceKey] {
+                prev.stats.rateIn = 0
+                prev.stats.rateOut = 0
+                interfaces[activeInterfaceKey] = prev
+            }
+            activeInterfaceKey = newKey
+            interfaceMeta[newKey] = (iface.bsdName, iface.kind, iface.ssid)
+            if interfaces[newKey] == nil {
+                interfaces[newKey] = HourlyCounter(
+                    stats: Counter(),
+                    hourly: Array(repeating: 0, count: 24),
+                    dayOrdinal: today
+                )
+            }
+        }
+    }
 
     /// 隧道启动时重置全部统计。
     func reset(startedAt: Date = Date()) {
@@ -59,8 +111,11 @@ final class TrafficStatsStore: @unchecked Sendable {
         globalPeakOut = 0
         lastTickAt = nil
         interfaces.removeAll(keepingCapacity: true)
+        interfaceMeta.removeAll(keepingCapacity: true)
         policies.removeAll(keepingCapacity: true)
-        activeInterfaceKey = Self.currentInterfaceLabel()
+        let iface = Self.currentInterface(wifiSSID: currentWiFiSSID)
+        activeInterfaceKey = iface.label
+        interfaceMeta[iface.label] = (iface.bsdName, iface.kind, iface.ssid)
         interfaces[activeInterfaceKey] = HourlyCounter(
             stats: Counter(),
             hourly: Array(repeating: 0, count: 24),
@@ -89,9 +144,10 @@ final class TrafficStatsStore: @unchecked Sendable {
 
     /// 每秒由 `MergedProvider.diagTimer` 调用一次：更新全局、各网络接口及各策略的瞬时速率与峰值。
     func tick(globalUp: UInt64, globalDown: UInt64, now: Date = Date()) {
-        let ifaceKey = Self.currentInterfaceLabel()
         let (day, hour) = Self.dayAndHour(for: now)
         lock.lock(); defer { lock.unlock() }
+        let iface = Self.currentInterface(wifiSSID: currentWiFiSSID)
+        let ifaceKey = iface.label
 
         let dt: Double
         if let prev = lastTickAt {
@@ -101,6 +157,7 @@ final class TrafficStatsStore: @unchecked Sendable {
         }
         lastTickAt = now
         activeInterfaceKey = ifaceKey
+        interfaceMeta[ifaceKey] = (iface.bsdName, iface.kind, iface.ssid)
 
         // 1. 全局与活跃网络接口增量
         let dIn = globalDown >= lastGlobalIn ? (globalDown - lastGlobalIn) : 0
@@ -159,18 +216,24 @@ final class TrafficStatsStore: @unchecked Sendable {
         let (today, currentHour) = Self.dayAndHour(for: now)
         lock.lock(); defer { lock.unlock() }
 
-        let ifaceOrder = ["Wi-Fi / Ethernet", "蜂窝网络", "其他接口"]
         let sortedIfaces = interfaces.keys.sorted { a, b in
-            let ia = ifaceOrder.firstIndex(of: a) ?? ifaceOrder.count
-            let ib = ifaceOrder.firstIndex(of: b) ?? ifaceOrder.count
-            if ia != ib { return ia < ib }
+            let aActive = (a == activeInterfaceKey)
+            let bActive = (b == activeInterfaceKey)
+            if aActive != bActive { return aActive }
+            let aTotal = (interfaces[a]?.stats.totalIn ?? 0) &+ (interfaces[a]?.stats.totalOut ?? 0)
+            let bTotal = (interfaces[b]?.stats.totalIn ?? 0) &+ (interfaces[b]?.stats.totalOut ?? 0)
+            if aTotal != bTotal { return aTotal > bTotal }
             return a < b
         }
         let ifaceList: [[String: Any]] = sortedIfaces.compactMap { key in
             guard let entry = interfaces[key] else { return nil }
             let hourly = (entry.dayOrdinal == today) ? entry.hourly : Array(repeating: UInt64(0), count: 24)
+            let meta = interfaceMeta[key]
             return [
                 "name": key,
+                "bsdName": meta?.bsdName ?? "",
+                "kind": meta?.kind ?? "other",
+                "ssid": meta?.ssid ?? "",
                 "active": key == activeInterfaceKey,
                 "totalIn": entry.stats.totalIn,
                 "totalOut": entry.stats.totalOut,
@@ -219,18 +282,46 @@ final class TrafficStatsStore: @unchecked Sendable {
         ]
     }
 
-    private static func currentInterfaceLabel() -> String {
+    /// 当前物理出口接口：展示名（同时作为统计聚合 key）、BSD 名、类别与 Wi-Fi SSID。
+    ///
+    /// 类别只按系统可见信息判定：`bridge*` 是本机开热点后的共享桥，
+    /// 有线口里显示名带 iPhone/USB 的是 iPhone 个人热点，其余为普通以太网。
+    static func currentInterface(wifiSSID: String = "") -> (label: String, bsdName: String, kind: String, ssid: String) {
         guard let iface = PhysicalPath.shared.interface else {
-            return "Wi-Fi / Ethernet"
+            return ("其他接口", "", "other", "")
         }
+        let bsd = iface.name
         switch iface.type {
-        case .wifi, .wiredEthernet:
-            return "Wi-Fi / Ethernet"
+        case .wifi:
+            if !wifiSSID.isEmpty {
+                return ("Wi-Fi · \(wifiSSID)", bsd, "wifi", wifiSSID)
+            }
+            return ("Wi-Fi (\(bsd))", bsd, "wifi", "")
         case .cellular:
-            return "蜂窝网络"
+            return ("蜂窝网络 (\(bsd))", bsd, "cellular", "")
+        case .wiredEthernet:
+            if bsd.hasPrefix("bridge") {
+                return ("热点共享 (\(bsd))", bsd, "hotspot", "")
+            }
+            let display = Self.systemInterfaceDisplayNames()[bsd] ?? ""
+            if display.localizedCaseInsensitiveContains("iPhone")
+                || display.localizedCaseInsensitiveContains("USB") {
+                return ("个人热点 (\(bsd))", bsd, "hotspot", "")
+            }
+            return ("以太网 (\(bsd))", bsd, "ethernet", "")
         default:
-            return "其他接口"
+            return ("其他接口 (\(bsd))", bsd, "other", "")
         }
+    }
+
+    private static func systemInterfaceDisplayNames() -> [String: String] {
+        guard let list = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] else { return [:] }
+        var names: [String: String] = [:]
+        for item in list {
+            guard let bsd = SCNetworkInterfaceGetBSDName(item) as String? else { continue }
+            names[bsd] = SCNetworkInterfaceGetLocalizedDisplayName(item) as String? ?? ""
+        }
+        return names
     }
 
     private static func dayAndHour(for date: Date) -> (day: Int, hour: Int) {

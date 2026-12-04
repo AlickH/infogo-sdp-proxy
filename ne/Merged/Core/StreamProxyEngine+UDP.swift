@@ -113,6 +113,17 @@ extension StreamProxyEngine {
 
         let destination = firstUDP.destinationString
         let targetHost = udpTargetHost(policy: policy, domain: domain, realIP: realIP, destination: destination)
+        let displayHost = domain ?? realIP ?? destination
+        let localAddress = firstUDP.isIPv6
+            ? "[\(firstUDP.sourceString)]:\(firstUDP.sourcePort)"
+            : "\(firstUDP.sourceString):\(firstUDP.sourcePort)"
+        let remoteAddress = realIP ?? destination
+        let sniffedProto = ProtocolSniffer.sniff(
+            payload: firstUDP.payload,
+            isTCP: false,
+            port: firstUDP.destinationPort
+        ) ?? "UDP"
+        let groupName = RuleEngine.groupName(fromRule: rule)
 
         var effectiveIsProxy = (policy != Self.directPolicy)
         let asnHost = realIP ?? destination
@@ -134,6 +145,12 @@ extension StreamProxyEngine {
 
         if shouldBlockQUIC(port: firstUDP.destinationPort, policy: policy) {
             Diag.log("proxy", "QUIC 已屏蔽(\(quicBlockMode.rawValue)) \(targetHost):\(firstUDP.destinationPort) [\(policy)]")
+            RequestLog.shared.noteBlocked(
+                host: displayHost, port: firstUDP.destinationPort,
+                policy: "QUIC-BLOCK", proto: "QUIC", rule: rule,
+                remoteAddress: remoteAddress,
+                country: Self.countryText(for: remoteAddress)
+            )
             effectiveIsProxy = false
             failSetup()
             return
@@ -168,12 +185,19 @@ extension StreamProxyEngine {
 
         guard let transport else {
             Diag.log("proxy", "UDP 无可用 transport \(targetHost):\(firstUDP.destinationPort)")
+            RequestLog.shared.noteRejected(
+                host: displayHost, port: firstUDP.destinationPort,
+                rule: rule, group: groupName, policy: policy,
+                proto: sniffedProto,
+                localAddress: localAddress,
+                remoteAddress: remoteAddress,
+                country: Self.countryText(for: remoteAddress)
+            )
             failSetup()
             return
         }
         let flowIdleTimeout = udpTimeouts.timeout(forPort: firstUDP.destinationPort)
         let fakeAllocator = snapshotFakeIPAllocator()
-        let groupName = RuleEngine.groupName(fromRule: rule)
         guard let created = UDPFlow(
             key: key, transport: transport, targetHost: targetHost,
             targetPort: firstUDP.destinationPort, targetIP: firstUDP.destination,
@@ -194,18 +218,6 @@ extension StreamProxyEngine {
             return
         }
 
-        if effectiveIsProxy {
-            created.onFirstReply = {
-                let rttMs = max(1, Int(Date().timeIntervalSince(flowStart) * 1000))
-                LatencyStore.shared.recordSuccess(
-                    policy, firstByteMs: rttMs, host: targetHost, asn: targetASN, isUDP: true)
-            }
-            created.onFirstReplyTimeout = {
-                LatencyStore.shared.recordFailure(
-                    policy, host: targetHost, asn: targetASN, isUDP: true)
-            }
-        }
-
         udpLock.lock()
         let pending = pendingUDP.removeValue(forKey: key)
         if stopped || pending == nil || udpFlows[key] != nil {
@@ -222,6 +234,40 @@ extension StreamProxyEngine {
         }
         udpFlows[key] = created
         udpLock.unlock()
+
+        let reqID = RequestLog.shared.begin(
+            host: displayHost,
+            port: firstUDP.destinationPort,
+            rule: rule,
+            group: groupName,
+            policy: effectiveIsProxy ? policy : Self.directDisplayName,
+            kind: effectiveIsProxy ? "stream" : "direct",
+            proto: sniffedProto,
+            localAddress: localAddress,
+            remoteAddress: remoteAddress,
+            country: Self.countryText(for: remoteAddress)
+        )
+        let isProxyFlow = effectiveIsProxy
+        created.onFirstReply = {
+            let rttMs = max(1, Int(Date().timeIntervalSince(flowStart) * 1000))
+            RequestLog.shared.markFirstByte(reqID, milliseconds: rttMs)
+            if isProxyFlow {
+                LatencyStore.shared.recordSuccess(
+                    policy, firstByteMs: rttMs, host: targetHost, asn: targetASN, isUDP: true)
+            }
+        }
+        if isProxyFlow {
+            created.onFirstReplyTimeout = {
+                LatencyStore.shared.recordFailure(
+                    policy, host: targetHost, asn: targetASN, isUDP: true)
+            }
+        }
+        created.onTraffic = { down, up in
+            RequestLog.shared.updateTraffic(reqID, bytesIn: down, bytesOut: up)
+        }
+        created.onFinish = { down, up, err in
+            RequestLog.shared.finish(reqID, bytesIn: down, bytesOut: up, error: err)
+        }
 
         created.start()
         for item in pending?.queued ?? [] {
@@ -242,7 +288,7 @@ extension StreamProxyEngine {
                     LatencyStore.shared.recordFailure(policy, host: itemHost, asn: targetASN, isUDP: true)
                 }
                 Diag.log("proxy", "UDP 发送失败 \(key): \(error.localizedDescription)")
-                created.close()
+                created.close(error: error.localizedDescription)
                 break
             }
         }

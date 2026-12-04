@@ -1016,6 +1016,8 @@ final class MergedTunnel: @unchecked Sendable {
     /// 走 `sendProviderMessage` 而不是读 state.json：请求记录是运行时数据，
     /// 不需要持久化，也不该让界面等文件监听那 150ms 防抖。
     /// 隧道没连（问不到）时回调 nil；确实没有请求时回调空数组。
+    /// 注意：NEIPC 的 replyHandler 在主线程回调，必须先切到后台队列再做 JSON 反序列化与
+    /// ObjC→Swift 字典桥接，避免每秒在主线程同步解析阻塞动画。
     static func fetchRequests(completion: @escaping ([[String: Any]]?) -> Void) {
         nonisolated(unsafe) let reply = completion
         let send: (NETunnelProviderManager?) -> Void = { mgr in
@@ -1028,13 +1030,15 @@ final class MergedTunnel: @unchecked Sendable {
             }
             do {
                 try session.sendProviderMessage(Data("requests".utf8)) { data in
-                    guard let data,
-                          let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
-                    else {
+                    guard let data else {
                         DispatchQueue.main.async { reply(nil) }
                         return
                     }
-                    DispatchQueue.main.async { reply(list) }
+                    DispatchQueue.global(qos: .utility).async {
+                        let list = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
+                        nonisolated(unsafe) let parsed = list
+                        DispatchQueue.main.async { reply(parsed) }
+                    }
                 }
             } catch {
                 invalidateLiveSessionCache()
@@ -1085,12 +1089,14 @@ final class MergedTunnel: @unchecked Sendable {
     /// NE 实时运行指标（经 `sendProviderMessage("live-metrics")` 内存直传，绕开 `state.json` 写盘与文件监听防抖）。
     struct LiveMetrics: Sendable {
         let updatedAt: Double
+        let startedAt: Date?
         let up: UInt64
         let down: UInt64
         let activeTCP: Int
         let activeUDP: Int
         let memoryBytes: UInt64
         let requestCount: Int
+        let activeRequestCount: Int?
     }
 
     private static let liveSessionLock = NSLock()
@@ -1158,14 +1164,18 @@ final class MergedTunnel: @unchecked Sendable {
                         gate.resume(nil)
                         return
                     }
+                    let startedAtTs = (obj["startedAt"] as? NSNumber)?.doubleValue
+                    let startedAt = (startedAtTs != nil && startedAtTs! > 0) ? Date(timeIntervalSince1970: startedAtTs!) : nil
                     let metrics = LiveMetrics(
                         updatedAt: (obj["updatedAt"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970,
+                        startedAt: startedAt,
                         up: (obj["up"] as? NSNumber)?.uint64Value ?? 0,
                         down: (obj["down"] as? NSNumber)?.uint64Value ?? 0,
                         activeTCP: (obj["activeTcpConnections"] as? NSNumber)?.intValue ?? 0,
                         activeUDP: (obj["activeUDPFlows"] as? NSNumber)?.intValue ?? 0,
                         memoryBytes: (obj["memoryBytes"] as? NSNumber)?.uint64Value ?? 0,
-                        requestCount: (obj["requestCount"] as? NSNumber)?.intValue ?? 0
+                        requestCount: (obj["requestCount"] as? NSNumber)?.intValue ?? 0,
+                        activeRequestCount: (obj["activeRequestCount"] as? NSNumber)?.intValue
                     )
                     gate.resume(metrics)
                 }
@@ -1176,10 +1186,52 @@ final class MergedTunnel: @unchecked Sendable {
         }
     }
 
+    private static let wifiSSIDLock = NSLock()
+    nonisolated(unsafe) private static var lastReportedWiFiSSID: String? = nil
+
+    /// 上报当前 Wi-Fi SSID 给 NE，用于按 SSID 拆分网络接口统计。
+    static func reportWiFiSSID(_ ssid: String?, force: Bool = false) {
+        let cleaned = (ssid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        wifiSSIDLock.lock()
+        if !force, lastReportedWiFiSSID == cleaned {
+            wifiSSIDLock.unlock()
+            return
+        }
+        lastReportedWiFiSSID = cleaned
+        wifiSSIDLock.unlock()
+
+        let send: (NETunnelProviderManager?) -> Void = { mgr in
+            guard let mgr,
+                  let session = mgr.connection as? NETunnelProviderSession,
+                  mgr.connection.status == .connected else {
+                return
+            }
+            try? session.sendProviderMessage(Data("set-wifi-ssid:\(cleaned)".utf8)) { _ in }
+        }
+        if let cached = getCachedLiveManager(), cached.connection.status == .connected {
+            send(cached)
+            return
+        }
+        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
+            let found = managers?.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
+                    .providerBundleIdentifier == Self.extensionID
+            })
+            setCachedLiveManager(found)
+            send(found)
+        }
+    }
+
     /// 实时统计快照（经 `sendProviderMessage("traffic-stats")` 内存直传）。
     struct InterfaceTrafficStat: Identifiable, Equatable, Sendable {
         var id: String { name }
         let name: String
+        /// 物理接口 BSD 名（en0 / bridge100 / en5 …）；未知时为空。
+        let bsdName: String
+        /// wifi / ethernet / hotspot / cellular / other
+        let kind: String
+        /// Wi-Fi SSID（NE 已按 SSID 拆分时非空）。
+        let ssid: String?
         let active: Bool
         let totalIn: UInt64
         let totalOut: UInt64
@@ -1283,8 +1335,12 @@ final class MergedTunnel: @unchecked Sendable {
                         if hourly.count < 24 {
                             hourly.append(contentsOf: repeatElement(UInt64(0), count: 24 - hourly.count))
                         }
+                        let rawSSID = (item["ssid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                         return InterfaceTrafficStat(
                             name: item["name"] as? String ?? "Wi-Fi / Ethernet",
+                            bsdName: item["bsdName"] as? String ?? "",
+                            kind: item["kind"] as? String ?? "other",
+                            ssid: (rawSSID?.isEmpty == false) ? rawSSID : nil,
                             active: (item["active"] as? NSNumber)?.boolValue ?? false,
                             totalIn: (item["totalIn"] as? NSNumber)?.uint64Value ?? 0,
                             totalOut: (item["totalOut"] as? NSNumber)?.uint64Value ?? 0,

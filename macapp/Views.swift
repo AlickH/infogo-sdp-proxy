@@ -10,19 +10,34 @@ import SwiftUI
 //   确认  `.confirmationAction`（右侧，回车触发）
 //   其它  `.primaryAction`，多个时用 `Menu` 收起来
 
-extension View {
-    /// 给 sheet 内容套上系统底部按钮。不传 `onConfirm` 就只有取消。
-    ///
-    /// 用不透明返回类型 + 单一函数，不用泛型重载：带默认值的泛型形参在
-    /// 调用处推不出类型，而可选闭包又允许「返回 View 的闭包被当成 Void」
-    /// 这一隐式转换，两个重载会互相歧义。
-    func sheetChrome(confirmTitle: String = "完成",
-                     onCancel: @escaping () -> Void,
-                     cancelTitle: String = "取消",
-                     onConfirm: (() -> Void)? = nil,
-                     @ViewBuilder actions: () -> some View = { EmptyView() }) -> some View {
+/// 统一 Sheet 容器组件：所有表单/列表弹窗共用同一套系统 `.toolbar` 框架，外部只传入内容视图与按钮动作。
+struct AppSheetContainer<Content: View, Actions: View>: View {
+    let cancelTitle: String
+    let confirmTitle: String
+    let onCancel: () -> Void
+    let onConfirm: (() -> Void)?
+    let actions: Actions
+    let content: Content
+
+    init(
+        cancelTitle: String = "取消",
+        confirmTitle: String = "完成",
+        onCancel: @escaping () -> Void,
+        onConfirm: (() -> Void)? = nil,
+        @ViewBuilder actions: () -> Actions,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.cancelTitle = cancelTitle
+        self.confirmTitle = confirmTitle
+        self.onCancel = onCancel
+        self.onConfirm = onConfirm
+        self.actions = actions()
+        self.content = content()
+    }
+
+    var body: some View {
         NavigationStack {
-            self.toolbar {
+            content.toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(cancelTitle, action: onCancel)
                 }
@@ -32,8 +47,46 @@ extension View {
                             .keyboardShortcut(.defaultAction)
                     }
                 }
-                ToolbarItem(placement: .primaryAction) { actions() }
+                ToolbarItem(placement: .primaryAction) { actions }
             }
+        }
+    }
+}
+
+extension AppSheetContainer where Actions == EmptyView {
+    init(
+        cancelTitle: String = "取消",
+        confirmTitle: String = "完成",
+        onCancel: @escaping () -> Void,
+        onConfirm: (() -> Void)? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.init(
+            cancelTitle: cancelTitle,
+            confirmTitle: confirmTitle,
+            onCancel: onCancel,
+            onConfirm: onConfirm,
+            actions: { EmptyView() },
+            content: content
+        )
+    }
+}
+
+extension View {
+    /// 给 sheet 内容套上统一的 `AppSheetContainer` 底栏（不传 `onConfirm` 就只有取消）。
+    func sheetChrome(confirmTitle: String = "完成",
+                     onCancel: @escaping () -> Void,
+                     cancelTitle: String = "取消",
+                     onConfirm: (() -> Void)? = nil,
+                     @ViewBuilder actions: () -> some View = { EmptyView() }) -> some View {
+        AppSheetContainer(
+            cancelTitle: cancelTitle,
+            confirmTitle: confirmTitle,
+            onCancel: onCancel,
+            onConfirm: onConfirm,
+            actions: actions
+        ) {
+            self
         }
     }
 }

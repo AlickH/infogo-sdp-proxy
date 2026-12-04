@@ -89,6 +89,7 @@ struct MainWindowView: View {
     @StateObject private var nav = Navigation()
     /// 换页时的淡入（NavigationStack 在 macOS 上默认没有过渡动画）。
     @State private var pageFade: Double = 1
+    @State private var showWiFiLocationPrompt = false
     @ObservedObject private var tour = SnapshotTour.shared
     /// 规则页的编辑面板状态提升到窗口层：工具栏按钮要能打开它
     /// 配置面板（代理详情 + 规则）
@@ -239,6 +240,21 @@ struct MainWindowView: View {
         .onAppear {
             NEStateStore.shared.addObserver()
             OverviewTrafficStore.shared.startObserving(vpnOn: model.vpnOn)
+            WiFiName.shared.startMonitoring()
+            if WiFiName.shared.shouldAutoPrompt {
+                showWiFiLocationPrompt = true
+            }
+        }
+        .alert("显示 Wi-Fi 名称需要定位权限", isPresented: $showWiFiLocationPrompt) {
+            Button("允许") {
+                WiFiName.shared.markPromptAnswered()
+                WiFiName.shared.requestAccess()
+            }
+            Button("不允许", role: .cancel) {
+                WiFiName.shared.markPromptAnswered()
+            }
+        } message: {
+            Text("macOS 把 Wi-Fi 名称当作位置信息，读取当前网络名需要定位权限。权限只用于在本机显示名称，不获取坐标、也不上传。")
         }
         .onDisappear {
             OverviewTrafficStore.shared.stopObserving()
@@ -246,6 +262,9 @@ struct MainWindowView: View {
         }
         .onReceive(model.$vpnOn.removeDuplicates()) { on in
             OverviewTrafficStore.shared.updateVPNState(on)
+            if on {
+                WiFiName.shared.refresh(forceReport: true)
+            }
         }
         .onReceive(model.$vpnConnectedDate.removeDuplicates()) { connectedDate in
             if connectedDate != nil {

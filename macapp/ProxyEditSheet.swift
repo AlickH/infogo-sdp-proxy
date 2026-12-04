@@ -19,13 +19,35 @@ struct ProxyEditSheet: View {
     @ObservedObject var store = ProfileStore.shared
     @Environment(\.dismiss) private var dismiss
 
-    @State private var name = ""
-
-    @State private var fields: [String: String] = [:]
-    @State private var maps: [String: [String: String]] = [:]
+    @State private var name: String
+    @State private var fields: [String: String]
+    @State private var maps: [String: [String: String]]
     @State private var error = ""
     @State private var showWGImport = false
     @State private var showAdvanced = false
+    private let cachedProxyNames: [String]
+    private let cachedGroupNames: [String]
+
+    init(type: String, existingName: String? = nil, readOnly: Bool = false, forceRelogin: Bool = false) {
+        self.type = type
+        self.existingName = existingName
+        self.readOnly = readOnly
+        self.forceRelogin = forceRelogin
+        let store = ProfileStore.shared
+        let merged = store.mergedProxies
+        self.cachedProxyNames = merged.map(\.name)
+        self.cachedGroupNames = store.effective.proxyGroups.map(\.name)
+        if let existingName,
+           let p = merged.first(where: { $0.name == existingName }) {
+            _name = State(initialValue: p.name)
+            _fields = State(initialValue: p.fields)
+            _maps = State(initialValue: p.maps)
+        } else {
+            _name = State(initialValue: NativeProxyTypes.entry(for: type)?.title ?? type)
+            _fields = State(initialValue: [:])
+            _maps = State(initialValue: [:])
+        }
+    }
 
     private var schema: [Profile.Proxy.Field] { Profile.Proxy.schema(for: type) }
     private var required: Set<String> { Profile.Proxy.requiredKeys(for: type) }
@@ -133,13 +155,13 @@ struct ProxyEditSheet: View {
     private var underlyingProxyChoices: [(value: String, label: String)] {
         let currentSelf = name.trimmingCharacters(in: .whitespaces)
         var items: [(String, String)] = [("", "不使用")]
-        for p in store.mergedProxies {
-            if p.name == currentSelf || p.name == existingName { continue }
-            items.append((p.name, p.name))
+        for pName in cachedProxyNames {
+            if pName == currentSelf || pName == existingName { continue }
+            items.append((pName, pName))
         }
-        for g in store.effectiveProfile().proxyGroups {
-            if g.name == currentSelf || g.name == existingName { continue }
-            items.append((g.name, "\(g.name)（策略组）"))
+        for gName in cachedGroupNames {
+            if gName == currentSelf || gName == existingName { continue }
+            items.append((gName, "\(gName)（策略组）"))
         }
         let current = (fields["underlying-proxy"] ?? "").trimmingCharacters(in: .whitespaces)
         if !current.isEmpty, !items.contains(where: { $0.0 == current }) {
@@ -344,7 +366,6 @@ struct ProxyEditSheet: View {
                 readOnly: readOnly
             )
         }
-        .onAppear(perform: load)
     }
 
     /// 名称下方的操作按钮：靠右对齐，不单独占一段。

@@ -320,6 +320,17 @@ final class RequestLog: @unchecked Sendable {
         return ringCount
     }
 
+    var activeCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        var n = 0
+        var idx = (ringHead + capacity - 1) % capacity
+        for _ in 0..<ringCount {
+            if let e = ring[idx], e.endedAt == nil { n += 1 }
+            idx = (idx + capacity - 1) % capacity
+        }
+        return n
+    }
+
     /// 最近的记录，最新的在前；每条另带瞬时上下行速率。
     ///
     /// 速率由「本次字节数 − 上次调用时的字节数」除以时间差得到，所以调用方

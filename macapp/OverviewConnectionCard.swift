@@ -46,19 +46,11 @@ struct OverviewConnectionCard: View {
 
                 Spacer(minLength: 4)
 
-                if model.vpnOn, let connectedDate = model.vpnConnectedDate {
-                    OverviewDurationText(
-                        connectedDate: connectedDate,
-                        color: Self.activeTimerCyan
-                    )
-                    .shadow(color: Self.activeTimerCyan.opacity(0.45), radius: 5, x: 0, y: 0)
-                } else {
-                    Text("00:00:00")
-                        .font(.system(size: 16, weight: .bold))
-                        .monospacedDigit()
-                        .foregroundStyle(Color.white.opacity(0.42))
-                        .lineLimit(1)
-                }
+                OverviewConnectionDurationLeaf(
+                    vpnOn: model.vpnOn,
+                    fallbackConnectedDate: model.vpnConnectedDate,
+                    color: Self.activeTimerCyan
+                )
             }
             .frame(maxWidth: .infinity, minHeight: OverviewCardStyle.headerMinHeight, alignment: .leading)
             .padding(.leading, OverviewCardStyle.headerLeadingPadding)
@@ -449,6 +441,26 @@ private struct OverviewRoutingArcStrokeShape: Shape {
             clockwise: false
         )
         return path
+    }
+}
+
+/// 独立的连接时长叶：优先使用 NE 的 `tunnelStartedAt`（与「实时统计」同源），仅在首帧未就绪时回退系统 `connectedDate`。
+private struct OverviewConnectionDurationLeaf: View {
+    let vpnOn: Bool
+    let fallbackConnectedDate: Date?
+    let color: Color
+    private let traffic = OverviewTrafficStore.shared
+
+    var body: some View {
+        if vpnOn, let startDate = traffic.tunnelStartedAt ?? fallbackConnectedDate {
+            OverviewDurationText(connectedDate: startDate, color: color)
+        } else {
+            Text("00:00:00")
+                .font(.system(size: 16, weight: .bold))
+                .monospacedDigit()
+                .foregroundStyle(Color.white.opacity(0.42))
+                .lineLimit(1)
+        }
     }
 }
 

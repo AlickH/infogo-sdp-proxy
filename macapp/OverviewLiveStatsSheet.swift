@@ -19,6 +19,12 @@ struct OverviewLiveStatsSheet: View {
     @State private var stats: MergedTunnel.LiveTrafficStats?
     @State private var sortMode: PolicySort = .traffic
     @State private var isLoading = true
+    @State private var showWiFiPrompt = false
+    private let scrollState = LiveStatsScrollState()
+
+    private var activeInterfaceBSD: String {
+        stats?.interfaces.first(where: { $0.active })?.bsdName ?? ""
+    }
 
     private var sortedPolicies: [MergedTunnel.PolicyTrafficStat] {
         guard let list = stats?.policies else { return [] }
@@ -45,8 +51,8 @@ struct OverviewLiveStatsSheet: View {
                 VStack(alignment: .leading, spacing: 20) {
                     if let stats {
                         summaryCards(stats)
-                        interfacesSection(stats.interfaces)
-                        policiesSection(sortedPolicies)
+                        interfacesSection(stats.interfaces, now: stats.now)
+                        policiesSection(sortedPolicies, now: stats.now)
                     } else if isLoading {
                         ProgressView("正在读取实时统计…")
                             .frame(maxWidth: .infinity, minHeight: 280)
@@ -59,7 +65,10 @@ struct OverviewLiveStatsSheet: View {
                         .frame(maxWidth: .infinity, minHeight: 320)
                     }
                 }
-                .padding(18)
+                .padding(16)
+            }
+            .onScrollPhaseChange { _, newPhase in
+                scrollState.isScrolling = newPhase.isScrolling
             }
             .toolbar {
                 ToolbarItem(placement: .principal) {
@@ -76,8 +85,27 @@ struct OverviewLiveStatsSheet: View {
                 }
             }
         }
-        .frame(width: 600, height: 660)
+        .frame(width: 480, height: 460)
         .onExitCommand { dismiss() }
+        .onAppear { WiFiName.shared.refresh(forceReport: true) }
+        .onChange(of: activeInterfaceBSD) { WiFiName.shared.refresh(forceReport: true) }
+        .alert("显示 Wi-Fi 名称需要定位权限", isPresented: $showWiFiPrompt) {
+            if WiFiName.shared.isAuthorized {
+                Button("好", role: .cancel) {}
+            } else if WiFiName.shared.status == .denied || WiFiName.shared.status == .restricted {
+                Button("打开系统设置") {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } else {
+                Button("允许") { WiFiName.shared.requestAccess() }
+                Button("不允许", role: .cancel) {}
+            }
+        } message: {
+            Text("macOS 把 Wi-Fi 名称当作位置信息，读取当前网络名需要定位权限。权限只用于在本机显示名称，不获取坐标、也不上传。")
+        }
         .task {
             await pollLoop()
         }
@@ -85,10 +113,14 @@ struct OverviewLiveStatsSheet: View {
 
     private func pollLoop() async {
         while !Task.isCancelled {
-            let latest = await MergedTunnel.fetchTrafficStats()
-            await MainActor.run {
-                self.stats = latest
-                self.isLoading = false
+            if !scrollState.isScrolling || stats == nil {
+                let latest = await MergedTunnel.fetchTrafficStats()
+                await MainActor.run {
+                    if !scrollState.isScrolling || self.stats == nil {
+                        self.stats = latest
+                        self.isLoading = false
+                    }
+                }
             }
             try? await Task.sleep(for: .seconds(1))
         }
@@ -120,7 +152,7 @@ struct OverviewLiveStatsSheet: View {
             ) {
                 OverviewNumericText(
                     text: LiveStatsFormat.duration(elapsed),
-                    font: .system(size: 17, weight: .bold),
+                    font: .system(size: 18, weight: .bold),
                     color: .white
                 )
                 .equatable()
@@ -183,37 +215,36 @@ struct OverviewLiveStatsSheet: View {
                 }
             }
 
-            // 4. 速度（同一行下载 + 上传，底部峰值下载 + 上传）
+            // 4. 速度（同一行下载 + 上传，底部峰值用无圈箭头 + 白色「峰值」tag 置于速度之后）
             LiveStatsSummaryTile(
                 icon: "speedometer",
                 gradient: MetricTileGradient.orange,
                 topTrailingText: "速度"
             ) {
-                HStack(spacing: 12) {
-                    inlineDirectionalMetric(
-                        arrow: "↓",
+                HStack(spacing: 10) {
+                    inlineSymbolDirectionalMetric(
+                        systemImage: "arrow.down.circle",
                         value: downRateFmt.value,
                         unit: downRateFmt.unit,
-                        valueFont: .system(size: 15, weight: .bold),
+                        iconFont: .system(size: 15, weight: .bold),
+                        valueFont: .system(size: 18, weight: .bold),
                         unitFont: .caption.weight(.light),
                         valueColor: .white,
                         unitColor: .white.opacity(0.80)
                     )
-                    inlineDirectionalMetric(
-                        arrow: "↑",
+                    inlineSymbolDirectionalMetric(
+                        systemImage: "arrow.up.circle",
                         value: upRateFmt.value,
                         unit: upRateFmt.unit,
-                        valueFont: .system(size: 15, weight: .bold),
+                        iconFont: .system(size: 15, weight: .bold),
+                        valueFont: .system(size: 18, weight: .bold),
                         unitFont: .caption.weight(.light),
                         valueColor: .white,
                         unitColor: .white.opacity(0.80)
                     )
                 }
             } bottom: {
-                HStack(spacing: 8) {
-                    Text("峰值")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.74))
+                HStack(spacing: 6) {
                     inlineDirectionalMetric(
                         arrow: "↓",
                         value: downPeakFmt.value,
@@ -232,6 +263,13 @@ struct OverviewLiveStatsSheet: View {
                         valueColor: .white.opacity(0.92),
                         unitColor: .white.opacity(0.76)
                     )
+                    Text("峰值")
+                        .font(.system(size: 8.5, weight: .light))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .padding(.horizontal, 4)
+                        .frame(height: 12)
+                        .background(.white.opacity(0.22), in: RoundedRectangle(cornerRadius: 3.5, style: .continuous))
+                        .lineLimit(1)
                 }
             }
         }
@@ -275,9 +313,33 @@ struct OverviewLiveStatsSheet: View {
         .lineLimit(1)
     }
 
+    private func inlineSymbolDirectionalMetric(
+        systemImage: String,
+        value: String,
+        unit: String,
+        iconFont: Font,
+        valueFont: Font,
+        unitFont: Font,
+        valueColor: Color,
+        unitColor: Color
+    ) -> some View {
+        HStack(alignment: .center, spacing: 3) {
+            Image(systemName: systemImage)
+                .font(iconFont)
+                .foregroundStyle(valueColor)
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                OverviewNumericText(text: value, font: valueFont, color: valueColor)
+                    .equatable()
+                OverviewNumericText(text: unit, font: unitFont, color: unitColor)
+                    .equatable()
+            }
+        }
+        .lineLimit(1)
+    }
+
     // MARK: - 2. 网络接口区块（三段式：上标题 | 中图表 | 下速度与统计）
 
-    private func interfacesSection(_ interfaces: [MergedTunnel.InterfaceTrafficStat]) -> some View {
+    private func interfacesSection(_ interfaces: [MergedTunnel.InterfaceTrafficStat], now: Date) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             TileSectionHeader(title: "网络接口", count: interfaces.count) {}
 
@@ -292,9 +354,18 @@ struct OverviewLiveStatsSheet: View {
             } else {
                 LazyVStack(spacing: 12) {
                     ForEach(interfaces) { iface in
+                        // NE 已按 SSID 拆分时直接使用 iface.name（Wi-Fi · <SSID>）；
+                        // 仅当 NE 尚未携带 SSID 且为当前活跃 Wi-Fi 时才回退用前端 WiFiName 拼接，避免覆盖历史 Wi-Fi 名称。
+                        let fallbackSSID: String? = (iface.kind == "wifi" && iface.ssid == nil && iface.active)
+                            ? WiFiName.shared.ssid
+                            : nil
+                        let showNamePrompt = (iface.kind == "wifi" && iface.active && iface.ssid == nil && WiFiName.shared.ssid == nil)
                         LiveStatsActivityCard(
                             title: iface.name,
-                            systemImage: iface.name.contains("蜂窝") ? "antenna.radiowaves.left.and.right" : "wifi",
+                            systemImage: iface.kind == "cellular" ? "antenna.radiowaves.left.and.right" : "wifi",
+                            kind: iface.kind,
+                            ssid: fallbackSSID,
+                            onRequestWiFiName: showNamePrompt ? { showWiFiPrompt = true } : nil,
                             badgeText: iface.active ? "活跃" : "空闲",
                             badgeActive: iface.active,
                             totalBytes: iface.totalBytes,
@@ -305,6 +376,7 @@ struct OverviewLiveStatsSheet: View {
                             peakIn: iface.peakIn,
                             peakOut: iface.peakOut,
                             hourlyBytes: iface.hourly,
+                            currentHour: Calendar.current.component(.hour, from: now),
                             barTint: Color(red: 0.16, green: 0.62, blue: 1.0)
                         )
                     }
@@ -315,7 +387,7 @@ struct OverviewLiveStatsSheet: View {
 
     // MARK: - 3. 策略区块（三段式：上标题 | 中图表 | 下速度与统计）
 
-    private func policiesSection(_ policies: [MergedTunnel.PolicyTrafficStat]) -> some View {
+    private func policiesSection(_ policies: [MergedTunnel.PolicyTrafficStat], now: Date) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             TileSectionHeader(title: "策略", count: policies.count) {
                 Menu {
@@ -369,6 +441,7 @@ struct OverviewLiveStatsSheet: View {
                             peakIn: policy.peakIn,
                             peakOut: policy.peakOut,
                             hourlyBytes: policy.hourly,
+                            currentHour: Calendar.current.component(.hour, from: now),
                             barTint: Color(red: 0.16, green: 0.62, blue: 1.0)
                         )
                     }
@@ -431,6 +504,9 @@ private struct LiveStatsSummaryTile<Primary: View, Bottom: View>: View {
 private struct LiveStatsActivityCard: View {
     let title: String
     let systemImage: String
+    var kind: String = "other"
+    var ssid: String?
+    var onRequestWiFiName: (() -> Void)?
     let badgeText: String?
     let badgeActive: Bool
     let totalBytes: UInt64
@@ -441,10 +517,12 @@ private struct LiveStatsActivityCard: View {
     let peakIn: Double
     let peakOut: Double
     let hourlyBytes: [UInt64]
+    let currentHour: Int
     let barTint: Color
 
-    private static let uploadTint = Color(red: 0.24, green: 0.68, blue: 1.0)
-    private static let downloadTint = Color(red: 1.0, green: 0.68, blue: 0.20)
+    private static let uploadTint = Color(red: 0.44, green: 0.84, blue: 1.0)
+    private static let downloadTint = Color(red: 1.0, green: 0.80, blue: 0.32)
+    private static let activeBadgeTint = Color(red: 0.45, green: 0.96, blue: 0.58)
 
     private var upRatioPermille: Double {
         let sum = Double(totalIn) + Double(totalOut)
@@ -466,69 +544,84 @@ private struct LiveStatsActivityCard: View {
                 // 1. 顶部标题栏
                 HStack(alignment: .center, spacing: 8) {
                     Circle()
-                        .fill(barTint.opacity(0.16))
+                        .fill(Color.white.opacity(0.20))
                         .frame(width: 26, height: 26)
                         .overlay {
                             Image(systemName: systemImage)
                                 .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(barTint)
+                                .foregroundStyle(.white)
                         }
 
-                    Text(title)
+                    Text(ssid.map { "Wi-Fi · \($0)" } ?? title)
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(.white)
                         .lineLimit(1)
                         .truncationMode(.tail)
 
                     if let badgeText {
                         Text(badgeText)
                             .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(badgeActive ? Color.green : Color.secondary)
+                            .foregroundStyle(badgeActive ? Self.activeBadgeTint : Color.white.opacity(0.78))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(
-                                (badgeActive ? Color.green : Color.secondary).opacity(0.14),
+                                (badgeActive ? Self.activeBadgeTint : Color.white).opacity(0.18),
                                 in: Capsule()
                             )
+                    }
+
+                    if kind == "wifi", ssid == nil, let onRequestWiFiName {
+                        Button(action: onRequestWiFiName) {
+                            HStack(spacing: 3) {
+                                Image(systemName: "wifi")
+                                    .font(.system(size: 9, weight: .semibold))
+                                Text("名称")
+                                    .font(.system(size: 10, weight: .medium))
+                            }
+                            .foregroundStyle(.white.opacity(0.88))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.white.opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("显示当前 Wi-Fi 名称需要定位权限")
                     }
 
                     Spacer(minLength: 8)
 
                     HStack(alignment: .firstTextBaseline, spacing: 2) {
-                        OverviewNumericText(
-                            text: totalFmt.value,
-                            font: .subheadline.weight(.bold),
-                            color: .primary
-                        )
-                        .equatable()
-                        OverviewNumericText(
-                            text: totalFmt.unit,
-                            font: .caption.weight(.light),
-                            color: .secondary
-                        )
-                        .equatable()
+                        Text(totalFmt.value)
+                            .font(.subheadline.weight(.bold))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                        Text(totalFmt.unit)
+                            .font(.caption.weight(.light))
+                            .foregroundStyle(.white.opacity(0.78))
                     }
                     .lineLimit(1)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 11)
 
-                Divider()
-                    .opacity(0.55)
+                Rectangle()
+                    .fill(Color.white.opacity(0.18))
+                    .frame(height: 0.5)
 
                 // 2. 中间 24 小时分时柱状图
-                PolicyHourlyBarChart(hourlyBytes: hourlyBytes, barTint: barTint)
+                PolicyHourlyBarChart(hourlyBytes: hourlyBytes, currentHour: currentHour, barTint: Self.uploadTint)
+                    .equatable()
                     .padding(.horizontal, 14)
                     .padding(.top, 12)
                     .padding(.bottom, 10)
 
-                Divider()
-                    .opacity(0.55)
+                Rectangle()
+                    .fill(Color.white.opacity(0.18))
+                    .frame(height: 0.5)
 
-                // 3. 底部：左侧实时速度（↑/↓）+ 右侧占比环与总量（↑/↓），底部附峰值
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .center, spacing: 12) {
-                        VStack(alignment: .leading, spacing: 6) {
+                // 3. 底部：实时 + 峰值 + 占比环（与网络活动同尺寸）+ 合计，上方带列标题行（与数字左对齐，右侧区块居右）
+                HStack(alignment: .bottom, spacing: 10) {
+                    HStack(alignment: .bottom, spacing: 12) {
+                        metricColumn(title: "实时") {
                             animatedMetricRow(
                                 systemImage: "arrow.up.circle",
                                 tint: Self.uploadTint,
@@ -542,152 +635,128 @@ private struct LiveStatsActivityCard: View {
                                 unit: downRateFmt.unit
                             )
                         }
+                        .frame(minWidth: 96, alignment: .leading)
 
-                        Spacer(minLength: 8)
-
-                        HStack(alignment: .center, spacing: 12) {
-                            OverviewRatioRing(
-                                segments: [
-                                    (upRatioPermille, Self.uploadTint),
-                                    (max(0, 1000 - upRatioPermille), Self.downloadTint),
-                                ],
-                                size: 36
+                        metricColumn(title: "峰值") {
+                            animatedMetricRow(
+                                systemImage: "arrow.up.circle",
+                                tint: Self.uploadTint,
+                                value: upPeakFmt.value,
+                                unit: upPeakFmt.unit
                             )
-                            .equatable()
-
-                            VStack(alignment: .leading, spacing: 6) {
-                                animatedMetricRow(
-                                    systemImage: "arrow.up.circle.fill",
-                                    tint: Self.uploadTint,
-                                    value: upTotalFmt.value,
-                                    unit: upTotalFmt.unit
-                                )
-                                animatedMetricRow(
-                                    systemImage: "arrow.down.circle.fill",
-                                    tint: Self.downloadTint,
-                                    value: downTotalFmt.value,
-                                    unit: downTotalFmt.unit
-                                )
-                            }
+                            animatedMetricRow(
+                                systemImage: "arrow.down.circle",
+                                tint: Self.downloadTint,
+                                value: downPeakFmt.value,
+                                unit: downPeakFmt.unit
+                            )
                         }
                     }
 
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("峰值")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                        HStack(alignment: .firstTextBaseline, spacing: 2) {
-                            Text("↓")
-                                .font(.caption2.weight(.light))
-                                .foregroundStyle(.tertiary)
-                            OverviewNumericText(
-                                text: downPeakFmt.value,
-                                font: .caption2.weight(.semibold),
-                                color: .secondary
+                    Spacer(minLength: 8)
+
+                    HStack(alignment: .bottom, spacing: 12) {
+                        OverviewRatioRing(
+                            segments: [
+                                (upRatioPermille, Self.uploadTint),
+                                (max(0, 1000 - upRatioPermille), Self.downloadTint),
+                            ]
+                        )
+                        .equatable()
+
+                        metricColumn(title: "合计") {
+                            animatedMetricRow(
+                                systemImage: "arrow.up.circle.fill",
+                                tint: Self.uploadTint,
+                                value: upTotalFmt.value,
+                                unit: upTotalFmt.unit
                             )
-                            .equatable()
-                            OverviewNumericText(
-                                text: downPeakFmt.unit,
-                                font: .caption2.weight(.light),
-                                color: .secondary.opacity(0.80)
+                            animatedMetricRow(
+                                systemImage: "arrow.down.circle.fill",
+                                tint: Self.downloadTint,
+                                value: downTotalFmt.value,
+                                unit: downTotalFmt.unit
                             )
-                            .equatable()
                         }
-                        HStack(alignment: .firstTextBaseline, spacing: 2) {
-                            Text("↑")
-                                .font(.caption2.weight(.light))
-                                .foregroundStyle(.tertiary)
-                            OverviewNumericText(
-                                text: upPeakFmt.value,
-                                font: .caption2.weight(.semibold),
-                                color: .secondary
-                            )
-                            .equatable()
-                            OverviewNumericText(
-                                text: upPeakFmt.unit,
-                                font: .caption2.weight(.light),
-                                color: .secondary.opacity(0.80)
-                            )
-                            .equatable()
-                        }
-                        Spacer(minLength: 0)
                     }
-                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 11)
             }
         }
     }
 
+    private static let metricIconWidth: CGFloat = 16
+    private static let metricIconSpacing: CGFloat = 5
+
+    private func metricColumn<Rows: View>(title: String, @ViewBuilder rows: () -> Rows) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.white.opacity(0.72))
+                .padding(.leading, Self.metricIconWidth + Self.metricIconSpacing)
+            VStack(alignment: .leading, spacing: 8) {
+                rows()
+            }
+            .frame(minHeight: 46, alignment: .center)
+        }
+    }
+
     private func animatedMetricRow(systemImage: String, tint: Color, value: String, unit: String) -> some View {
-        HStack(spacing: 5) {
+        HStack(spacing: Self.metricIconSpacing) {
             Image(systemName: systemImage)
                 .font(.system(size: 14, weight: .bold))
                 .foregroundStyle(tint)
+                .frame(width: Self.metricIconWidth, alignment: .center)
             HStack(alignment: .firstTextBaseline, spacing: 2) {
-                OverviewNumericText(
-                    text: value,
-                    font: .subheadline.weight(.semibold),
-                    color: .primary
-                )
-                .equatable()
-                OverviewNumericText(
-                    text: unit,
-                    font: .caption.weight(.light),
-                    color: .secondary
-                )
-                .equatable()
+                Text(value)
+                    .font(.subheadline.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.white)
+                Text(unit)
+                    .font(.caption.weight(.light))
+                    .foregroundStyle(.white.opacity(0.78))
             }
             .lineLimit(1)
         }
     }
 }
 
-// MARK: - 代理卡片同款自适应表面（与 MetricTileCard adaptive 一致）
+// MARK: - 网络接口与策略卡片表面（基于 #7D8795 的灰蓝渐变，与节点卡片一致）
 
 private struct LiveStatsAdaptiveCard<Content: View>: View {
-    @Environment(\.colorScheme) private var colorScheme
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        let isDark = (colorScheme == .dark)
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        let fillGradient = isDark
-            ? LinearGradient(
-                colors: [Color(white: 0.22), Color(white: 0.155)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            : LinearGradient(
-                colors: [
-                    Color(red: 0.965, green: 0.970, blue: 0.980),
-                    Color(red: 0.922, green: 0.932, blue: 0.952),
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        let borderColor: Color = isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.08)
-        let shadowColor: Color = isDark ? Color.black.opacity(0.22) : Color.black.opacity(0.05)
 
         content()
+            .environment(\.colorScheme, .dark)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
-                shape
-                    .fill(fillGradient)
-                    .overlay {
-                        shape.strokeBorder(borderColor, lineWidth: 0.75)
-                    }
-                    .shadow(color: shadowColor, radius: 2, y: 1)
+                shape.fill(MetricTileGradient.slate)
             }
     }
 }
 
-// MARK: - 24 小时分时柱状图（0 时 / 6 时 / 12 时 / 18 时 + 右侧最大值与半值参考线）
+/// 非可观察滚动状态盒：滚动期间跳过 1Hz 全表刷新，且切换时不触发 SwiftUI 视图树重算。
+@MainActor
+private final class LiveStatsScrollState {
+    var isScrolling = false
+}
 
-private struct PolicyHourlyBarChart: View {
+// MARK: - 24 小时分时圆圈折线图（单 Canvas 绘制，零 GeometryReader 与离屏 compositingGroup）
+
+private struct PolicyHourlyBarChart: View, Equatable {
     let hourlyBytes: [UInt64]
-    var barTint: Color = Color(red: 0.16, green: 0.62, blue: 1.0)
+    let currentHour: Int
+    var barTint: Color = Color(red: 0.44, green: 0.84, blue: 1.0)
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.hourlyBytes == rhs.hourlyBytes && lhs.currentHour == rhs.currentHour
+    }
 
     private var ceilingBytes: UInt64 {
         hourlyBytes.max() ?? 0
@@ -696,63 +765,125 @@ private struct PolicyHourlyBarChart: View {
     var body: some View {
         let ceiling = ceilingBytes
         let chartHeight: CGFloat = 56
+        let ringDiameter: CGFloat = 5
+        let ringRadius: CGFloat = ringDiameter / 2
+        let ringStroke: CGFloat = 1.4
+        let lineWidth: CGFloat = 1.8
+        let topLabel = ceiling > 0 ? LiveStatsFormat.shortBytes(ceiling) : " "
+        let midLabel = ceiling > 0 ? LiveStatsFormat.shortBytes(ceiling / 2) : " "
 
         VStack(alignment: .leading, spacing: 5) {
-            ZStack(alignment: .bottom) {
-                VStack(spacing: 0) {
-                    dashedGuideLine(label: ceiling > 0 ? LiveStatsFormat.shortBytes(ceiling) : nil)
-                    Spacer(minLength: 0)
-                    dashedGuideLine(label: ceiling > 0 ? LiveStatsFormat.shortBytes(ceiling / 2) : nil)
-                    Spacer(minLength: 0)
+            HStack(alignment: .top, spacing: 4) {
+                Canvas { ctx, size in
+                    let width = size.width
+                    let height = size.height
+                    let horizontalInset = ringRadius + 1
+                    let verticalInset = ringRadius + 2
+                    let usableW = max(1, width - horizontalInset * 2)
+                    let usableH = max(1, height - verticalInset * 2)
+                    let points: [CGPoint] = (0..<24).map { hour in
+                        let value = hour < hourlyBytes.count ? hourlyBytes[hour] : 0
+                        let ratio: CGFloat = ceiling > 0 ? CGFloat(value) / CGFloat(ceiling) : 0
+                        let x = horizontalInset + usableW * CGFloat(hour) / 23.0
+                        let y = (height - verticalInset) - ratio * usableH
+                        return CGPoint(x: x, y: y)
+                    }
+                    let strokeTint = ceiling > 0 ? barTint : barTint.opacity(0.42)
+                    let elapsedHour = min(max(currentHour, 0), 23)
+
+                    // 1. 水平参考虚线（顶部 / 中间）
+                    var hGuide = Path()
+                    hGuide.move(to: CGPoint(x: 0, y: 0.5))
+                    hGuide.addLine(to: CGPoint(x: width, y: 0.5))
+                    hGuide.move(to: CGPoint(x: 0, y: height * 0.5))
+                    hGuide.addLine(to: CGPoint(x: width, y: height * 0.5))
+                    ctx.stroke(hGuide, with: .color(.white.opacity(0.24)),
+                               style: StrokeStyle(lineWidth: 0.6, dash: [2, 3]))
+
+                    // 2. 垂直参考虚线（0 / 6 / 12 / 18 时）
+                    var vGuide = Path()
+                    for hour in [0, 6, 12, 18] {
+                        let x = horizontalInset + usableW * CGFloat(hour) / 23.0
+                        vGuide.move(to: CGPoint(x: x, y: 0))
+                        vGuide.addLine(to: CGPoint(x: x, y: height))
+                    }
+                    ctx.stroke(vGuide, with: .color(.white.opacity(0.16)),
+                               style: StrokeStyle(lineWidth: 0.6, dash: [2, 3]))
+
+                    // 3. 折线段（两端各缩进圆点半径，自然留出空心圆心，无需离屏 compositingGroup）
+                    func addTrimmedSegment(to path: inout Path, from a: CGPoint, to b: CGPoint) {
+                        let dx = b.x - a.x
+                        let dy = b.y - a.y
+                        let dist = hypot(dx, dy)
+                        let trim = ringRadius + ringStroke * 0.25
+                        guard dist > trim * 2 else { return }
+                        let ux = dx / dist
+                        let uy = dy / dist
+                        path.move(to: CGPoint(x: a.x + ux * trim, y: a.y + uy * trim))
+                        path.addLine(to: CGPoint(x: b.x - ux * trim, y: b.y - uy * trim))
+                    }
+
+                    var actualLine = Path()
+                    if elapsedHour > 0 {
+                        for i in 0..<elapsedHour {
+                            addTrimmedSegment(to: &actualLine, from: points[i], to: points[i + 1])
+                        }
+                    }
+                    ctx.stroke(actualLine, with: .color(strokeTint),
+                               style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
+
+                    if elapsedHour < 23 {
+                        var futureLine = Path()
+                        for i in elapsedHour..<23 {
+                            addTrimmedSegment(to: &futureLine, from: points[i], to: points[i + 1])
+                        }
+                        ctx.stroke(futureLine, with: .color(.white.opacity(0.22)),
+                                   style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
+                    }
+
+                    // 4. 空心圆点
+                    var actualCircles = Path()
+                    for i in 0...elapsedHour {
+                        let pt = points[i]
+                        actualCircles.addEllipse(in: CGRect(x: pt.x - ringRadius, y: pt.y - ringRadius, width: ringDiameter, height: ringDiameter))
+                    }
+                    ctx.stroke(actualCircles, with: .color(strokeTint), lineWidth: ringStroke)
+
+                    if elapsedHour < 23 {
+                        var futureCircles = Path()
+                        for i in (elapsedHour + 1)...23 {
+                            let pt = points[i]
+                            futureCircles.addEllipse(in: CGRect(x: pt.x - ringRadius, y: pt.y - ringRadius, width: ringDiameter, height: ringDiameter))
+                        }
+                        ctx.stroke(futureCircles, with: .color(.white.opacity(0.22)), lineWidth: ringStroke)
+                    }
                 }
                 .frame(height: chartHeight)
 
-                HStack(alignment: .bottom, spacing: 0) {
-                    ForEach(0..<24, id: \.self) { hour in
-                        let value = hour < hourlyBytes.count ? hourlyBytes[hour] : 0
-                        let ratio: CGFloat = ceiling > 0 ? CGFloat(value) / CGFloat(ceiling) : 0
-                        let barH = max(4.5, ratio * (chartHeight - 4))
-                        Capsule(style: .continuous)
-                            .fill(value > 0 ? barTint : barTint.opacity(0.35))
-                            .frame(width: 5, height: barH)
-                            .frame(maxWidth: .infinity, maxHeight: chartHeight, alignment: .bottom)
-                    }
+                VStack(alignment: .trailing, spacing: 0) {
+                    Text(topLabel)
+                        .font(.system(size: 9.5).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.72))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    Text(midLabel)
+                        .font(.system(size: 9.5).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.72))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
                 }
-                .padding(.trailing, 46)
+                .frame(width: 42, height: chartHeight, alignment: .trailing)
             }
-            .frame(height: chartHeight)
 
             HStack(spacing: 0) {
                 ForEach([0, 6, 12, 18], id: \.self) { h in
                     Text("\(h)时")
                         .font(.system(size: 9.5).monospacedDigit())
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.white.opacity(0.72))
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .padding(.trailing, 46)
-        }
-    }
-
-    private func dashedGuideLine(label: String?) -> some View {
-        HStack(spacing: 6) {
-            GeometryReader { geo in
-                Path { path in
-                    path.move(to: CGPoint(x: 0, y: 0.5))
-                    path.addLine(to: CGPoint(x: geo.size.width, y: 0.5))
-                }
-                .stroke(
-                    Color.secondary.opacity(0.24),
-                    style: StrokeStyle(lineWidth: 0.6, dash: [2, 3])
-                )
-            }
-            .frame(height: 1)
-
-            Text(label ?? " ")
-                .font(.system(size: 9.5).monospacedDigit())
-                .foregroundStyle(.tertiary)
-                .frame(width: 42, alignment: .trailing)
-                .lineLimit(1)
         }
     }
 }
@@ -760,6 +891,18 @@ private struct PolicyHourlyBarChart: View {
 // MARK: - 格式化工具
 
 private enum LiveStatsFormat {
+    private static let clockFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm"
+        return df
+    }()
+
+    private static let monthDayFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "M月d日"
+        return df
+    }()
+
     static func duration(_ seconds: TimeInterval) -> String {
         let total = max(0, Int(seconds))
         let days = total / 86400
@@ -770,7 +913,7 @@ private enum LiveStatsFormat {
             return "\(days) 天 \(hours) 小时 \(minutes) 分钟"
         }
         if hours > 0 {
-            return "\(hours) 小时 \(minutes) 分钟"
+            return "\(hours) 小时 \(minutes) 分钟 \(secs) 秒"
         }
         if minutes > 0 {
             return "\(minutes) 分钟 \(secs) 秒"
@@ -779,8 +922,6 @@ private enum LiveStatsFormat {
     }
 
     static func startTimeParts(_ start: Date, now: Date) -> (clock: String, dayLabel: String) {
-        let clockFormatter = DateFormatter()
-        clockFormatter.dateFormat = "HH:mm"
         let clock = clockFormatter.string(from: start)
 
         let cal = Calendar.current
@@ -793,9 +934,7 @@ private enum LiveStatsFormat {
         case 1: dayLabel = "昨天"
         case 2: dayLabel = "前天"
         default:
-            let df = DateFormatter()
-            df.dateFormat = "M月d日"
-            dayLabel = df.string(from: start)
+            dayLabel = monthDayFormatter.string(from: start)
         }
         return (clock, dayLabel)
     }
