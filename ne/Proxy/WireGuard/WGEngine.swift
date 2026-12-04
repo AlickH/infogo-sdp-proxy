@@ -599,7 +599,7 @@ final class WGEngine: TunnelEngine {
         apply(plan)
         let runID = beginRun()
         do {
-            try WGDeviceRegistry.shared.start(handle: handle, uapi: plan.uapi) { [weak self] bytes in
+            try WGDeviceRegistry.shared.start(handle: handle, uapi: plan.uapi, mtu: plan.mtu) { [weak self] bytes in
                 guard let self, !self.stopped, self.generation == runID, !bytes.isEmpty else { return }
                 if WGProbe.shared.handleReply(bytes, engine: self.name) { return }
                 self.outbound?(bytes)

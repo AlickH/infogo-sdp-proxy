@@ -49,6 +49,11 @@ struct WGAmneziaConfig: Sendable {
     var contentPaddingAddition: UInt32Range? = nil
     var randomTrailers: Bool = false
     var disableCookies: Bool = false
+    var rekeyAfterTime: UInt32Range? = nil
+    var rekeyTimeout: UInt32Range? = nil
+    var rejectAfterTime: UInt32Range? = nil
+    var keepaliveTimeout: UInt32Range? = nil
+    var maxHandshakeAttempts: UInt32Range? = nil
 
     var isEnabled: Bool {
         jc > 0 || s1 > 0 || s2 > 0 || s3 > 0 || s4 > 0
@@ -56,6 +61,8 @@ struct WGAmneziaConfig: Sendable {
             || h3 != UInt32Range(3, 3) || h4 != UInt32Range(4, 4)
             || !iPackets.isEmpty || headerProtectionKey != nil
             || contentPaddingAddition != nil || randomTrailers || disableCookies
+            || rekeyAfterTime != nil || rekeyTimeout != nil || rejectAfterTime != nil
+            || keepaliveTimeout != nil || maxHandshakeAttempts != nil
     }
 }
 
@@ -121,12 +128,13 @@ final class WGAmneziaCodec: @unchecked Sendable {
             return packet
         }
 
-        var bytes = [UInt8]()
-        bytes.reserveCapacity(padLen + packet.count)
+        var bytes = [UInt8](repeating: 0, count: padLen + packet.count)
         if padLen > 0 {
-            for _ in 0..<padLen { bytes.append(UInt8.random(in: 0...255)) }
+            bytes.withUnsafeMutableBytes { ptr in
+                if let base = ptr.baseAddress { arc4random_buf(base, padLen) }
+            }
         }
-        bytes.append(contentsOf: packet)
+        packet.copyBytes(to: &bytes[padLen], count: packet.count)
 
         let newType = headerRange.pick()
         bytes[padLen + 0] = UInt8(newType & 0xFF)
@@ -144,9 +152,16 @@ final class WGAmneziaCodec: @unchecked Sendable {
         return Data(bytes)
     }
 
+    /// 按 AmneziaWG `content_padding_addition` 计算本次传输报文额外填充字节数。
+    func extraTransportPadding() -> Int {
+        guard let range = config.contentPaddingAddition else { return 0 }
+        return Int(range.pick())
+    }
+
     func decodeInbound(_ datagram: Data) -> Data? {
         guard config.isEnabled else { return datagram }
-        let bytes = [UInt8](datagram)
+        let count = datagram.count
+        let base = datagram.startIndex
         let candidates: [(pad: Int, range: WGAmneziaConfig.UInt32Range, stdType: UInt32, expectedMin: Int)] = [
             (config.s4, config.h4, WGConstants.msgTransport, WGConstants.minTransportSize),
             (config.s1, config.h1, WGConstants.msgInitiation, WGConstants.initiationSize),
@@ -155,22 +170,24 @@ final class WGAmneziaCodec: @unchecked Sendable {
         ]
 
         for c in candidates {
-            guard bytes.count >= c.pad + c.expectedMin else { continue }
-            var work = bytes
+            guard count >= c.pad + c.expectedMin else { continue }
+            let rawType: UInt32
             if let hpKey = config.headerProtectionKey, c.pad >= 12 {
-                let nonce12 = Data(work[0..<12])
-                let protectEnd = min(work.count, c.pad + 4)
-                if protectEnd > 12 {
-                    WGCrypto.rawChaCha20XOR(key: hpKey, nonce12: nonce12, data: &work, range: 12..<protectEnd)
-                }
+                // 仅解密前 pad+4 字节用于识别消息类型，避免拷贝整个 UDP 报文
+                let prefixLen = c.pad + 4
+                var prefix = Array(datagram[base..<(base + prefixLen)])
+                let nonce12 = Data(prefix[0..<12])
+                WGCrypto.rawChaCha20XOR(key: hpKey, nonce12: nonce12, data: &prefix, range: 12..<prefixLen)
+                rawType = UInt32(prefix[c.pad])
+                    | (UInt32(prefix[c.pad + 1]) << 8)
+                    | (UInt32(prefix[c.pad + 2]) << 16)
+                    | (UInt32(prefix[c.pad + 3]) << 24)
+            } else {
+                rawType = datagram.readLE32(at: c.pad)
             }
-            let rawType = UInt32(work[c.pad])
-                | (UInt32(work[c.pad + 1]) << 8)
-                | (UInt32(work[c.pad + 2]) << 16)
-                | (UInt32(work[c.pad + 3]) << 24)
             guard c.range.contains(rawType) else { continue }
 
-            var stripped = Data(work[c.pad..<work.count])
+            var stripped = Data(datagram[(base + c.pad)..<datagram.endIndex])
             stripped[0] = UInt8(c.stdType & 0xFF)
             stripped[1] = UInt8((c.stdType >> 8) & 0xFF)
             stripped[2] = UInt8((c.stdType >> 16) & 0xFF)

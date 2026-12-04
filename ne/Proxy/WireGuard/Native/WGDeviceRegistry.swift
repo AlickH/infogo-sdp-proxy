@@ -32,13 +32,14 @@ final class WGDeviceRegistry: @unchecked Sendable {
     }
 
     /// 用 UAPI 字符串启动指定句柄的原生 WireGuard 设备。
-    func start(handle: Int32, uapi: String, onOutbound: @escaping (Data) -> Void) throws {
+    func start(handle: Int32, uapi: String, mtu: Int = 0, onOutbound: @escaping (Data) -> Void) throws {
         let parsed = try parseUAPI(uapi)
         let device = try NativeWGDevice(
             privateKeyBytes: parsed.privateKey,
             transport: WGUDPTransport(listenPort: parsed.listenPort),
             amneziaConfig: parsed.amnezia.isEnabled ? parsed.amnezia : nil,
-            globalReserved: parsed.reserved
+            globalReserved: parsed.reserved,
+            mtu: mtu
         )
         for p in parsed.peers {
             device.upsertPeer(
@@ -231,6 +232,16 @@ final class WGDeviceRegistry: @unchecked Sendable {
                     out.amnezia.randomTrailers = (val == "true" || val == "1")
                 case "disable_cookies":
                     out.amnezia.disableCookies = (val == "true" || val == "1")
+                case "rekey_after_time":
+                    out.amnezia.rekeyAfterTime = WGAmneziaConfig.UInt32Range(string: val)
+                case "rekey_timeout":
+                    out.amnezia.rekeyTimeout = WGAmneziaConfig.UInt32Range(string: val)
+                case "reject_after_time":
+                    out.amnezia.rejectAfterTime = WGAmneziaConfig.UInt32Range(string: val)
+                case "keepalive_timeout":
+                    out.amnezia.keepaliveTimeout = WGAmneziaConfig.UInt32Range(string: val)
+                case "max_handshake_attempts":
+                    out.amnezia.maxHandshakeAttempts = WGAmneziaConfig.UInt32Range(string: val)
                 default:
                     break
                 }

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Network
 
 /// 抽象的对端传输地址。
 /// - 标准 WireGuard 使用 `.udp(host, port)`
@@ -58,6 +59,8 @@ final class WGUDPTransport: WGTransport, @unchecked Sendable {
     private var _boundPort4: UInt16 = 0
     private var _boundPort6: UInt16 = 0
     private var running = false
+    private var pathMonitor: NWPathMonitor?
+    private var sawInitialPath = false
     private var resolvedCache: [WGEndpoint: ResolvedAddr] = [:]
     private var resolvingKeys: Set<WGEndpoint> = []
 
@@ -122,10 +125,31 @@ final class WGUDPTransport: WGTransport, @unchecked Sendable {
         self.source4 = src4
         let src6 = s6.flatMap { $0 >= 0 ? makeReadSource(fd: $0, onReceive: onReceive) : nil }
         self.source6 = src6
+        self.sawInitialPath = false
+        let monitor: NWPathMonitor?
+        if bindToPhysicalInterface {
+            let mon = NWPathMonitor()
+            mon.pathUpdateHandler = { [weak self] _ in
+                guard let self else { return }
+                self.lock.lock()
+                let isFirst = !self.sawInitialPath
+                self.sawInitialPath = true
+                let active = self.running
+                self.lock.unlock()
+                guard !isFirst, active else { return }
+                self.rebindPhysicalInterface()
+                self.clearResolvedCache()
+            }
+            self.pathMonitor = mon
+            monitor = mon
+        } else {
+            monitor = nil
+        }
         lock.unlock()
 
         src4.resume()
         src6?.resume()
+        monitor?.start(queue: dnsQueue)
     }
 
     func send(_ datagram: Data, to endpoint: WGEndpoint) {
@@ -166,6 +190,7 @@ final class WGUDPTransport: WGTransport, @unchecked Sendable {
         running = false
         let src4 = source4; source4 = nil
         let src6 = source6; source6 = nil
+        let mon = pathMonitor; pathMonitor = nil
         let s4 = fd4; fd4 = -1
         let s6 = fd6; fd6 = -1
         _boundPort4 = 0
@@ -174,6 +199,7 @@ final class WGUDPTransport: WGTransport, @unchecked Sendable {
         resolvingKeys.removeAll()
         lock.unlock()
 
+        mon?.cancel()
         if let src4 {
             src4.cancel()
         } else if s4 >= 0 {

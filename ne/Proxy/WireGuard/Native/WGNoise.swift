@@ -75,13 +75,20 @@ final class WGCookieGenerator: @unchecked Sendable {
     }
 }
 
-/// WireGuard Cookie 校验器（收包侧：校验发往本机的握手包 mac1）。
+/// WireGuard Cookie 校验器（收包侧：校验 mac1 / mac2 并在高负载时签发 Type 3 Cookie Reply，对齐 wireguard-go `device/cookie.go`）。
 final class WGCookieChecker: @unchecked Sendable {
     private static let labelMAC1 = Data("mac1----".utf8)
+    private static let labelCookie = Data("cookie--".utf8)
+
+    private let lock = NSLock()
     private let mac1Key: Data
+    private let cookieEncryptionKey: Data
+    private var secret: Data = WGCrypto.randomBytes(32)
+    private var secretSetAt: Date = Date()
 
     init(localPublicKey: Data) {
         self.mac1Key = WGCrypto.hash(Self.labelMAC1, localPublicKey)
+        self.cookieEncryptionKey = WGCrypto.hash(Self.labelCookie, localPublicKey)
     }
 
     func checkMAC1(_ message: Data) -> Bool {
@@ -91,6 +98,51 @@ final class WGCookieChecker: @unchecked Sendable {
         let expected = WGCrypto.mac16(key: mac1Key, message.prefix(smac1))
         let actual = Data(message[(message.startIndex + smac1)..<(message.startIndex + smac2)])
         return WGCrypto.constantTimeEquals(expected, actual)
+    }
+
+    private func currentCookie(forSource sourceBytes: Data, now: Date = Date()) -> Data {
+        lock.lock()
+        if now.timeIntervalSince(secretSetAt) > WGConstants.cookieRefreshTime {
+            secret = WGCrypto.randomBytes(32)
+            secretSetAt = now
+        }
+        let sec = secret
+        lock.unlock()
+        return WGCrypto.mac16(key: sec, sourceBytes)
+    }
+
+    /// 校验握手报文末尾 16 字节 mac2（用于高负载 DoS 保护）。
+    func checkMAC2(_ message: Data, sourceBytes: Data, now: Date = Date()) -> Bool {
+        guard message.count >= 32 else { return false }
+        let smac2 = message.count - 16
+        let cookie = currentCookie(forSource: sourceBytes, now: now)
+        let expected = WGCrypto.mac16(key: cookie, message.prefix(smac2))
+        let actual = Data(message[(message.startIndex + smac2)..<message.endIndex])
+        return WGCrypto.constantTimeEquals(expected, actual)
+    }
+
+    /// 构造 64 字节 Type 3 Cookie Reply 报文（XChaCha20-Poly1305，AAD = 收到的 mac1）。
+    func createCookieReply(for message: Data, sourceBytes: Data, receiverIndex: UInt32, now: Date = Date()) -> Data? {
+        guard message.count >= 32 else { return nil }
+        let smac2 = message.count - 16
+        let smac1 = smac2 - 16
+        let mac1 = Data(message[(message.startIndex + smac1)..<(message.startIndex + smac2)])
+        let cookie = currentCookie(forSource: sourceBytes, now: now)
+        let nonce24 = WGCrypto.randomBytes(24)
+        guard let encryptedCookie = try? WGCrypto.xChaChaSeal(
+            key: cookieEncryptionKey,
+            nonce24: nonce24,
+            plaintext: cookie,
+            aad: mac1
+        ), encryptedCookie.count == 32 else {
+            return nil
+        }
+        var reply = Data(capacity: WGConstants.cookieReplySize)
+        reply.appendLE32(WGConstants.msgCookieReply)
+        reply.appendLE32(receiverIndex)
+        reply.append(nonce24)
+        reply.append(encryptedCookie)
+        return reply
     }
 }
 
@@ -142,8 +194,8 @@ final class WGKeypair: @unchecked Sendable {
         return sendCounter
     }
 
-    /// 封装裸 IP 包为 WireGuard Type 4 传输报文（自动按 16 字节对齐填充；空载荷为 Keepalive）。
-    func sealTransport(_ plaintext: Data, extraPadding: Int = 0) throws -> Data {
+    /// 封装裸 IP 包为 WireGuard Type 4 传输报文（自动按 16 字节对齐并在 MTU 内封顶；空载荷为 Keepalive）。
+    func sealTransport(_ plaintext: Data, mtu: Int = 0, extraPadding: Int = 0) throws -> Data {
         sendLock.lock()
         let counter = sendCounter
         guard counter < WGConstants.rejectAfterMessages else {
@@ -153,13 +205,16 @@ final class WGKeypair: @unchecked Sendable {
         sendCounter &+= 1
         sendLock.unlock()
 
-        // 按 WireGuard 规范对非空明文做 16 字节对齐（对齐 wireguard-go `calculatePaddingSize`）
+        // 对齐 wireguard-go `calculatePaddingSize(packetSize, mtu)`：16 字节对齐但不撑爆 MTU
         var padded = plaintext
         if !padded.isEmpty {
-            let rem = padded.count % WGConstants.paddingMultiple
-            let padLen = (rem == 0 ? 0 : (WGConstants.paddingMultiple - rem)) + max(0, extraPadding)
-            if padLen > 0 {
-                padded.append(contentsOf: repeatElement(UInt8(0), count: padLen))
+            let lastUnit = mtu > 0 ? min(padded.count, mtu) : padded.count
+            let paddedSize = (lastUnit + (WGConstants.paddingMultiple - 1)) & ~(WGConstants.paddingMultiple - 1)
+            let alignPad = max(0, (mtu > 0 ? min(paddedSize, mtu) : paddedSize) - padded.count)
+            let extra = max(0, extraPadding)
+            let totalPad = mtu > 0 ? min(alignPad + extra, max(0, mtu - padded.count)) : (alignPad + extra)
+            if totalPad > 0 {
+                padded.append(contentsOf: repeatElement(UInt8(0), count: totalPad))
             }
         }
 

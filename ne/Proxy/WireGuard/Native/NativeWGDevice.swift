@@ -13,8 +13,15 @@ final class NativeWGDevice: @unchecked Sendable {
     private var cookieChecker: WGCookieChecker
     private let transport: WGTransport
     private let allowEndpointRoaming: Bool
+    private let mtu: Int
+    private let peerTimers: WGPeer.TimerConfig
     private var obfuscator: WGAmneziaCodec?
     private var globalReserved: (UInt8, UInt8, UInt8)?
+    private var hasAnyReserved: Bool = false
+
+    private var initWindowStart: Date = .distantPast
+    private var initWindowCount: Int = 0
+    private static let underLoadThresholdPerSec = 50
 
     private var peersByPubKey: [Data: WGPeer] = [:]
     private var indexTable: [UInt32: WGPeer] = [:]
@@ -32,13 +39,25 @@ final class NativeWGDevice: @unchecked Sendable {
          transport: WGTransport = WGUDPTransport(),
          amneziaConfig: WGAmneziaConfig? = nil,
          globalReserved: (UInt8, UInt8, UInt8)? = nil,
-         allowEndpointRoaming: Bool = true) throws {
+         allowEndpointRoaming: Bool = true,
+         mtu: Int = 0) throws {
         let kp = try WGCrypto.KeyPair(privateKeyBytes: privateKeyBytes)
         self.localKey = kp
         self.cookieChecker = WGCookieChecker(localPublicKey: kp.publicKey)
         self.transport = transport
         self.allowEndpointRoaming = allowEndpointRoaming
+        self.mtu = max(0, mtu)
         self.globalReserved = globalReserved
+        self.hasAnyReserved = (globalReserved != nil)
+        var tCfg = WGPeer.TimerConfig()
+        if let amneziaConfig {
+            if let r = amneziaConfig.rekeyAfterTime { tCfg.rekeyAfterTime = TimeInterval(r.pick()) }
+            if let r = amneziaConfig.rekeyTimeout { tCfg.rekeyTimeout = TimeInterval(r.pick()) }
+            if let r = amneziaConfig.rejectAfterTime { tCfg.rejectAfterTime = TimeInterval(r.pick()) }
+            if let r = amneziaConfig.keepaliveTimeout { tCfg.keepaliveTimeout = TimeInterval(r.pick()) }
+            if let r = amneziaConfig.maxHandshakeAttempts { tCfg.maxHandshakeAttempts = max(1, Int(r.pick())) }
+        }
+        self.peerTimers = tCfg
         if let amneziaConfig, amneziaConfig.isEnabled {
             self.obfuscator = try WGAmneziaCodec(config: amneziaConfig)
         }
@@ -81,10 +100,12 @@ final class NativeWGDevice: @unchecked Sendable {
                 persistentKeepalive: persistentKeepalive,
                 reserved: reserved,
                 allowEndpointRoaming: allowEndpointRoaming,
-                hybridHandshake: hybridHandshake
+                hybridHandshake: hybridHandshake,
+                timers: peerTimers
             )
             peersByPubKey[publicKey] = peer
         }
+        if reserved != nil { hasAnyReserved = true }
         lock.unlock()
 
         if replaceAllowedIPs {
@@ -105,6 +126,7 @@ final class NativeWGDevice: @unchecked Sendable {
             let indices = peer.resetSessions()
             for idx in indices { indexTable.removeValue(forKey: idx) }
         }
+        hasAnyReserved = (globalReserved != nil) || peersByPubKey.values.contains { $0.reserved != nil }
         lock.unlock()
         if let peer {
             routingTable.removeAll(for: peer)
@@ -115,6 +137,7 @@ final class NativeWGDevice: @unchecked Sendable {
         lock.lock()
         peersByPubKey.removeAll()
         indexTable.removeAll()
+        hasAnyReserved = (globalReserved != nil)
         lock.unlock()
         routingTable.removeAll()
     }
@@ -175,7 +198,8 @@ final class NativeWGDevice: @unchecked Sendable {
             lock.lock(); droppedInboundCount &+= 1; lock.unlock()
             return
         }
-        let action = peer.encapsulate(ipPacket)
+        let extraPad = obfuscator?.extraTransportPadding() ?? 0
+        let action = peer.encapsulate(ipPacket, mtu: mtu, extraPadding: extraPad)
         if let ep = action.endpoint {
             for pkt in action.datagrams {
                 sendWirePacket(pkt, to: ep, peer: peer)
@@ -199,9 +223,7 @@ final class NativeWGDevice: @unchecked Sendable {
         }
 
         // 2. 仅在配置了 WARP reserved 时清除 1..3 字节，避免破坏 Tailscale 握手重试位（bit 31）的 MAC1 校验
-        let needsReservedStrip: Bool = lock.withLock {
-            globalReserved != nil || peersByPubKey.values.contains { $0.reserved != nil }
-        }
+        let needsReservedStrip: Bool = lock.withLock { hasAnyReserved }
         if needsReservedStrip, datagram.count >= 4, (datagram[1] != 0 || datagram[2] != 0 || datagram[3] != 0) {
             datagram[1] = 0
             datagram[2] = 0
@@ -224,10 +246,34 @@ final class NativeWGDevice: @unchecked Sendable {
     }
 
     private func handleInitiation(_ datagram: Data, from endpoint: WGEndpoint) {
+        let now = Date()
         lock.lock()
         let lk = localKey
         let cc = cookieChecker
+        let cookiesDisabled = (obfuscator?.config.disableCookies == true)
+        if now.timeIntervalSince(initWindowStart) >= 1.0 {
+            initWindowStart = now
+            initWindowCount = 1
+        } else {
+            initWindowCount += 1
+        }
+        let underLoad = !cookiesDisabled && (initWindowCount > Self.underLoadThresholdPerSec)
         lock.unlock()
+
+        // 高负载 DoS 防护（对齐 wireguard-go）：要求有效 mac2，否则回发 Type 3 Cookie Reply 并跳过昂贵 X25519
+        if underLoad {
+            guard cc.checkMAC1(datagram) else { return }
+            let srcBytes = Data(endpoint.description.utf8)
+            if !cc.checkMAC2(datagram, sourceBytes: srcBytes, now: now) {
+                let senderIdx = datagram.count >= 8 ? datagram.readLE32(at: 4) : 0
+                if let cookieReply = cc.createCookieReply(for: datagram, sourceBytes: srcBytes, receiverIndex: senderIdx, now: now) {
+                    var wire = cookieReply
+                    if let obf = obfuscator { wire = obf.encodeOutbound(wire) }
+                    transport.send(wire, to: endpoint)
+                }
+                return
+            }
+        }
 
         guard let parsed = try? WGNoiseHandshake.consumeInitiation(
             datagram, localKey: lk, cookieChecker: cc
@@ -241,7 +287,7 @@ final class NativeWGDevice: @unchecked Sendable {
         let localIdx = allocateIndexLocked(for: peer)
         lock.unlock()
 
-        guard let res = peer.handleInitiation(parsed, from: endpoint, localIndex: localIdx) else {
+        guard let res = peer.handleInitiation(parsed, from: endpoint, localIndex: localIdx, now: now) else {
             lock.lock(); indexTable.removeValue(forKey: localIdx); lock.unlock()
             return
         }
@@ -294,7 +340,7 @@ final class NativeWGDevice: @unchecked Sendable {
         lock.unlock()
 
         guard let res = peer.handleTransport(
-            datagram, from: endpoint, receiverIndex: receiverIdx
+            datagram, from: endpoint, receiverIndex: receiverIdx, mtu: mtu
         ) else { return }
 
         if !res.removedIndices.isEmpty {
@@ -304,6 +350,9 @@ final class NativeWGDevice: @unchecked Sendable {
         }
         for pkt in res.flushedOutbound {
             sendWirePacket(pkt, to: endpoint, peer: peer)
+        }
+        if res.needsRekey {
+            initiateHandshake(for: peer)
         }
         if let plaintext = res.plaintext {
             // RPF 校验：解密后的包源 IP 必须属于该 Peer 的 AllowedIPs

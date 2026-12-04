@@ -77,14 +77,22 @@ final class WGRoutingTable<Value: AnyObject>: @unchecked Sendable {
         weak var value: Value?
     }
 
-    private let lock = NSLock()
+    private var rwlock = pthread_rwlock_t()
     private var rootV4 = TrieNode()
     private var rootV6 = TrieNode()
     private var entries: [(Prefix, Value)] = []
 
+    init() {
+        pthread_rwlock_init(&rwlock, nil)
+    }
+
+    deinit {
+        pthread_rwlock_destroy(&rwlock)
+    }
+
     func insert(prefix: Prefix, value: Value) {
-        lock.lock()
-        defer { lock.unlock() }
+        pthread_rwlock_wrlock(&rwlock)
+        defer { pthread_rwlock_unlock(&rwlock) }
 
         let root = prefix.isIPv6 ? rootV6 : rootV4
         var node = root
@@ -105,23 +113,23 @@ final class WGRoutingTable<Value: AnyObject>: @unchecked Sendable {
     }
 
     func removeAll(for value: Value) {
-        lock.lock()
-        defer { lock.unlock() }
+        pthread_rwlock_wrlock(&rwlock)
+        defer { pthread_rwlock_unlock(&rwlock) }
         entries.removeAll { $0.1 === value }
         rebuildLocked()
     }
 
     func removeAll() {
-        lock.lock()
-        defer { lock.unlock() }
+        pthread_rwlock_wrlock(&rwlock)
+        defer { pthread_rwlock_unlock(&rwlock) }
         entries.removeAll()
         rootV4 = TrieNode()
         rootV6 = TrieNode()
     }
 
     func prefixes(for value: Value) -> [Prefix] {
-        lock.lock()
-        defer { lock.unlock() }
+        pthread_rwlock_rdlock(&rwlock)
+        defer { pthread_rwlock_unlock(&rwlock) }
         return entries.compactMap { $0.1 === value ? $0.0 : nil }
     }
 
@@ -152,8 +160,8 @@ final class WGRoutingTable<Value: AnyObject>: @unchecked Sendable {
     }
 
     private func lookupIPv4(_ data: Data, offset: Int) -> Value? {
-        lock.lock()
-        defer { lock.unlock() }
+        pthread_rwlock_rdlock(&rwlock)
+        defer { pthread_rwlock_unlock(&rwlock) }
         var node: TrieNode? = rootV4
         var best: Value? = rootV4.value
         for bitIdx in 0..<32 {
@@ -167,8 +175,8 @@ final class WGRoutingTable<Value: AnyObject>: @unchecked Sendable {
     }
 
     private func lookupIPv6(_ data: Data, offset: Int) -> Value? {
-        lock.lock()
-        defer { lock.unlock() }
+        pthread_rwlock_rdlock(&rwlock)
+        defer { pthread_rwlock_unlock(&rwlock) }
         var node: TrieNode? = rootV6
         var best: Value? = rootV6.value
         for bitIdx in 0..<128 {

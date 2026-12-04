@@ -226,11 +226,31 @@ enum WGCrypto {
         return diff == 0
     }
 
+    private static let taiLock = NSLock()
+    private nonisolated(unsafe) static var lastTaiSecs: UInt64 = 0
+    private nonisolated(unsafe) static var lastTaiNanos: UInt32 = 0
+
+    /// 进程内严格单调递增 TAI64N（对齐 wireguard-go `tai64n.Now()`，防止时钟回拨或同纳秒碰撞被对端拒收）。
     static func tai64n(_ date: Date = Date()) -> Data {
         let secs = date.timeIntervalSince1970
-        let whole = UInt64(secs.rounded(.down))
-        let nanos = UInt32(((secs - Double(whole)) * 1_000_000_000).rounded(.down))
-        let tai = whole &+ 0x4000_0000_0000_000A
+        let whole = secs >= 0 ? UInt64(secs.rounded(.down)) : 0
+        var nanos = UInt32(min(999_999_999, max(0, Int(((secs - Double(whole)) * 1_000_000_000).rounded(.down)))))
+        var tai = whole &+ 0x4000_0000_0000_000A
+
+        taiLock.lock()
+        if tai < lastTaiSecs || (tai == lastTaiSecs && nanos <= lastTaiNanos) {
+            tai = lastTaiSecs
+            if lastTaiNanos >= 999_999_999 {
+                tai &+= 1
+                nanos = 0
+            } else {
+                nanos = lastTaiNanos + 1
+            }
+        }
+        lastTaiSecs = tai
+        lastTaiNanos = nanos
+        taiLock.unlock()
+
         var out = Data(count: 12)
         out.withUnsafeMutableBytes { ptr in
             var taiBE = tai.bigEndian
@@ -242,11 +262,14 @@ enum WGCrypto {
     }
 
     static func randomBytes(_ count: Int) -> Data {
-        var bytes = [UInt8](repeating: 0, count: count)
-        for i in 0..<count {
-            bytes[i] = UInt8.random(in: 0...255)
+        guard count > 0 else { return Data() }
+        var bytes = Data(count: count)
+        bytes.withUnsafeMutableBytes { ptr in
+            if let base = ptr.baseAddress {
+                arc4random_buf(base, count)
+            }
         }
-        return Data(bytes)
+        return bytes
     }
 
     static func data(fromHex hex: String) -> Data? {
