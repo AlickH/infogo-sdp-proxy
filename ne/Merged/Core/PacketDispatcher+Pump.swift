@@ -139,18 +139,17 @@ extension PacketDispatcher {
                             + "\(outbound6?.displayName ?? "无出站,丢弃") 域名=\(domain6 ?? "-")")
                     }
                     guard let outbound6 else { continue }
-                    // 与 IPv4 同一条策略：代理域的 QUIC（UDP 443）回 ICMPv6
-                    // unreachable，让客户端立刻回退 TCP，别等 QUIC 超时。
-                    if case .stream = outbound6,
-                       IPv6Prefix.ipProtocol(of: packet) == 17,
-                       IPv6Prefix.destinationPort(of: packet) == 443 {
+                    // QUIC 阻断：仅对命中 MITM 自动屏蔽名单的域名在此层拦截；
+                    // 常规代理域的 QUIC 交由 StreamProxyEngine 按 blockQUICMode 与节点 UDP 能力决定。
+                    if IPv6Prefix.ipProtocol(of: packet) == 17,
+                       let dp6 = IPv6Prefix.destinationPort(of: packet),
+                       let host6 = domain6, let quicBlock, quicBlock(host6, dp6) {
                         if let reply = RejectResponder.response(for: packet) {
                             self.writeToFlow(reply)
                         }
-                        Diag.log("quic", "阻断代理域 QUICv6 "
-                                 + "\(IPv6Prefix.string(dst6)):443")
+                        Diag.log("quic", "阻断 MITM 命中域 QUICv6 \(host6):\(dp6)")
                         RequestLog.shared.noteBlocked(
-                            host: domain6 ?? IPv6Prefix.string(dst6), port: 443,
+                            host: host6, port: dp6,
                             policy: "QUIC-BLOCK", proto: "QUIC",
                             remoteAddress: IPv6Prefix.string(dst6),
                             country: TunnelRequestLog.countryCode(for: realIP6String))
@@ -375,33 +374,20 @@ extension PacketDispatcher {
                         rule: ruleSource)
                 }
 
-                // QUIC 阻断：代理域的 UDP 443 始终回 ICMP unreachable；若开启 MITM
-                // 自动屏蔽 QUIC，命中 MITM 主机名列表的 UDP 443/目标端口（含 DIRECT）
-                // 也同样阻断，迫使客户端回退 HTTP/2 或 HTTP/1.1 以被 MITM 解密。
-                if hdr.proto == 17, let dp = hdr.dstPort {
-                    if case .stream = outbound, dp == 443 {
-                        if let reply = RejectResponder.response(for: outgoing) {
-                            self.writeToFlow(reply)
-                        }
-                        Diag.log("quic", "阻断代理域 QUIC \(IPPrefix.string(dst)):443")
-                        RequestLog.shared.noteBlocked(
-                            host: domain ?? IPPrefix.string(dst), port: dp,
-                            policy: "QUIC-BLOCK", proto: "QUIC",
-                            remoteAddress: IPPrefix.string(dst),
-                            country: TunnelRequestLog.countryCode(for: realIPString))
-                        continue
+                // QUIC 阻断：命中 MITM 自动屏蔽名单的域名在此层拦截（含 DIRECT），
+                // 迫使客户端回退 HTTP/2 或 HTTP/1.1 以被 MITM 解密；
+                // 常规代理域的 QUIC 交由 StreamProxyEngine 按 blockQUICMode 与节点 UDP 能力决定。
+                if hdr.proto == 17, let dp = hdr.dstPort,
+                   let host = domain, let quicBlock, quicBlock(host, dp) {
+                    if let reply = RejectResponder.response(for: outgoing) {
+                        self.writeToFlow(reply)
                     }
-                    if let host = domain, let quicBlock, quicBlock(host, dp) {
-                        if let reply = RejectResponder.response(for: outgoing) {
-                            self.writeToFlow(reply)
-                        }
-                        Diag.log("quic", "阻断 MITM 命中域 QUIC \(host):\(dp)")
-                        RequestLog.shared.noteBlocked(
-                            host: host, port: dp, policy: "QUIC-BLOCK", proto: "QUIC",
-                            remoteAddress: IPPrefix.string(dst),
-                            country: TunnelRequestLog.countryCode(for: realIPString))
-                        continue
-                    }
+                    Diag.log("quic", "阻断 MITM 命中域 QUIC \(host):\(dp)")
+                    RequestLog.shared.noteBlocked(
+                        host: host, port: dp, policy: "QUIC-BLOCK", proto: "QUIC",
+                        remoteAddress: IPPrefix.string(dst),
+                        country: TunnelRequestLog.countryCode(for: realIPString))
+                    continue
                 }
 
                 // DIRECT / REJECT 不走引擎：它们直接决定这个包的归宿。

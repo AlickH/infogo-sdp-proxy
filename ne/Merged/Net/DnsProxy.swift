@@ -1104,6 +1104,15 @@ final class DnsProxy: @unchecked Sendable {
         // 代理域只有 IPv4 fake-IP。AAAA 若返回真实 IPv6，应用会优先走 v6，
         // 既绕过 fake-IP 规则，又可能在 TUN 里干等超时才回退 IPv4。
         // 直接返回 NODATA，让应用使用 A 记录。
+        // 代理域的 HTTPS(65) 记录若原样返回，其中的 ipv4hint/ipv6hint 会让浏览器直接连真实 IP
+        // 绕过 fake-IP（且在本地 DNS 污染时拿到错误 IP 导致证书异常），alpn=h3 也会强推 QUIC。
+        // 统一回 NODATA，让客户端严格走 A 记录的 fake-IP。
+        if qtype == 65, decision == .proxy,
+           let nodata = DnsMessage.noDataResponse(query) {
+            Diag.log("dns", "\(domain) HTTPS → NODATA（代理域避免 ipv4hint/ipv6hint 绕过 fake-IP）")
+            completion(nodata)
+            return true
+        }
         if qtype == 28, decision == .proxy {
             if isFakeIPv6Enabled {
                 // 策略性伪造的 AAAA 响应不进入 DNSResponseCache。
