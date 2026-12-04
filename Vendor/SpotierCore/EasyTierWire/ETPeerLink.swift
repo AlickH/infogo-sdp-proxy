@@ -33,7 +33,14 @@ final class ETPeerLink: @unchecked Sendable {
     var rxPackets = 0
     var txPackets = 0
     var lastPingSentAt: Date?
+    var lastReceivedAt: Date = Date()
     var pingSequence: UInt64 = 0
+    private var pendingPings: [UInt64: Date] = [:]
+
+    /// 对齐官方 peer_conn.rs：长时间无任何收包/Pong 视为半开僵尸链路，主动关闭触发重连。
+    func isTimedOut(now: Date = Date(), timeout: TimeInterval = 15) -> Bool {
+        now.timeIntervalSince(lastReceivedAt) > timeout
+    }
 
     init(
         tunnel: ETWireTunnel,
@@ -271,6 +278,7 @@ final class ETPeerLink: @unchecked Sendable {
         while !closed {
             do {
                 let packet = try tunnel.readPacket()
+                lastReceivedAt = Date()
                 rxBytes += Int(packet.header.length) + ETPeerHeader.size
                 rxPackets += 1
                 handle(packet)
@@ -294,8 +302,21 @@ final class ETPeerLink: @unchecked Sendable {
                 flags: 0
             )
         case ETPacketType.pong.rawValue:
-            if let sentAt = lastPingSentAt {
-                latencyMicroseconds = Int(Date().timeIntervalSince(sentAt) * 1_000_000)
+            let now = Date()
+            let sentAt: Date?
+            if packet.payload.count >= 8 {
+                let seq = packet.payload.etReadLE64(at: 0)
+                sendLock.lock()
+                sentAt = pendingPings.removeValue(forKey: seq)
+                sendLock.unlock()
+            } else {
+                sentAt = lastPingSentAt
+            }
+            if let sentAt {
+                let sampleUs = max(1, Int(now.timeIntervalSince(sentAt) * 1_000_000))
+                latencyMicroseconds = latencyMicroseconds == 0
+                    ? sampleUs
+                    : (latencyMicroseconds * 3 + sampleUs) / 4
             }
         case ETPacketType.handshake.rawValue:
             break
@@ -360,10 +381,19 @@ final class ETPeerLink: @unchecked Sendable {
 
     /// Ping（不加密）。
     func sendPing() {
+        let now = Date()
+        sendLock.lock()
         pingSequence &+= 1
+        let seq = pingSequence
+        pendingPings[seq] = now
+        if pendingPings.count > 16 {
+            let cutoff = now.addingTimeInterval(-30)
+            pendingPings = pendingPings.filter { $0.value >= cutoff }
+        }
+        lastPingSentAt = now
+        sendLock.unlock()
         var payload = Data()
-        payload.append(contentsOf: withUnsafeBytes(of: pingSequence.littleEndian) { Array($0) })
-        lastPingSentAt = Date()
+        payload.append(contentsOf: withUnsafeBytes(of: seq.littleEndian) { Array($0) })
         try? sendRaw(type: ETPacketType.ping.rawValue, to: remotePeerID, payload: payload, flags: 0)
     }
 

@@ -223,10 +223,9 @@ final class ETWebSocketTunnel: ETWireTunnel, @unchecked Sendable {
             frame.append(UInt8(payload.count & 0xFF))
         } else {
             frame.append(maskBit | 127)
-            var length = UInt64(payload.count)
-            for _ in 0..<8 {
-                frame.append(UInt8(length & 0xFF))
-                length >>= 8
+            let length = UInt64(payload.count)
+            for shift in stride(from: 56, through: 0, by: -8) {
+                frame.append(UInt8((length >> UInt64(shift)) & 0xFF))
             }
         }
         if isClient {

@@ -455,11 +455,24 @@ enum ETDirectConnector {
         var values: [UInt32] = []
         var pointer: UnsafeMutablePointer<ifaddrs>? = first
         while let info = pointer {
-            if let address = info.pointee.ifa_addr, address.pointee.sa_family == UInt8(AF_INET) {
+            let flags = Int32(info.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0
+            let name = String(cString: info.pointee.ifa_name)
+            let isVirtual = name.hasPrefix("utun") || name.hasPrefix("tun")
+                || name.hasPrefix("lo") || name.hasPrefix("awdl")
+                || name.hasPrefix("llw") || name.hasPrefix("anpi")
+            if isUp && !isVirtual,
+               let address = info.pointee.ifa_addr, address.pointee.sa_family == UInt8(AF_INET) {
                 let value = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
                     UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
                 }
-                if value != 0 { values.append(value) }
+                let firstOctet = (value >> 24) & 0xFF
+                let secondOctet = (value >> 16) & 0xFF
+                // 过滤 0.0.0.0、127.0.0.0/8（环回）、169.254.0.0/16（链路本地）、198.18.0.0/15（FakeIP/TUN）
+                let isInvalid = value == 0 || firstOctet == 127
+                    || (firstOctet == 169 && secondOctet == 254)
+                    || (firstOctet == 198 && (secondOctet == 18 || secondOctet == 19))
+                if !isInvalid { values.append(value) }
             }
             pointer = info.pointee.ifa_next
         }

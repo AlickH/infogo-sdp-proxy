@@ -111,10 +111,35 @@ func etUDPResolve(host: String, port: UInt16, passive: Bool) throws -> sockaddr_
     return storage
 }
 
+private func etUDPIsLoopback(_ address: sockaddr_storage) -> Bool {
+    var copy = address
+    if Int32(address.ss_family) == AF_INET {
+        return withUnsafePointer(to: &copy) {
+            $0.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                (UInt32(bigEndian: $0.pointee.sin_addr.s_addr) >> 24) == 127
+            }
+        }
+    }
+    if Int32(address.ss_family) == AF_INET6 {
+        return withUnsafePointer(to: &copy) {
+            $0.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) {
+                var addr = $0.pointee.sin6_addr
+                return withUnsafeBytes(of: &addr) { raw in
+                    raw.prefix(15).allSatisfy { $0 == 0 } && raw[15] == 1
+                }
+            }
+        }
+    }
+    return false
+}
+
 func etUDPOpenSocket(address: sockaddr_storage) throws -> Int32 {
     let descriptor = socket(Int32(address.ss_family), SOCK_DGRAM, IPPROTO_UDP)
     guard descriptor >= 0 else {
         throw ETWireError.socketFailure("创建 UDP socket 失败：\(String(cString: strerror(errno)))")
+    }
+    if !etUDPIsLoopback(address) {
+        _ = PhysicalPath.bind(descriptor, family: Int32(address.ss_family))
     }
     var bufferSize: Int32 = 1 << 20
     setsockopt(descriptor, SOL_SOCKET, SO_RCVBUF, &bufferSize,
@@ -217,7 +242,11 @@ final class ETUDPConnection: ETWireTunnel, @unchecked Sendable {
             throw ETWireError.socketFailure("UDP Syn 发送失败")
         }
 
+        var handshakeTimeout = timeval(tv_sec: 0, tv_usec: 500_000)
+        setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &handshakeTimeout,
+                   socklen_t(MemoryLayout<timeval>.size))
         let deadline = Date().addingTimeInterval(timeout)
+        var lastSynAt = Date()
         var buffer = [UInt8](repeating: 0, count: etUDPReceiveBufferSize)
         while Date() < deadline {
             var sender = sockaddr_storage()
@@ -228,7 +257,15 @@ final class ETUDPConnection: ETWireTunnel, @unchecked Sendable {
                 }
             }
             if count < 0 {
-                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK {
+                    // 对齐官方 tunnel/udp.rs：每 500ms 重传 Syn，避免单次丢包导致 5s 超时
+                    let now = Date()
+                    if now.timeIntervalSince(lastSynAt) >= 0.5 && now < deadline {
+                        _ = etUDPSend(descriptor: descriptor, data: syn, address: remote)
+                        lastSynAt = now
+                    }
+                    continue
+                }
                 Darwin.close(descriptor)
                 throw ETWireError.socketFailure(
                     "UDP 等待 Sack 失败：\(String(cString: strerror(errno)))"
@@ -245,6 +282,9 @@ final class ETUDPConnection: ETWireTunnel, @unchecked Sendable {
                   payload.etReadLE64(at: 0) == magic else {
                 continue
             }
+            var readTimeout = timeval(tv_sec: 1, tv_usec: 0)
+            setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &readTimeout,
+                       socklen_t(MemoryLayout<timeval>.size))
             let connection = ETUDPConnection(
                 descriptor: descriptor,
                 connID: connID,

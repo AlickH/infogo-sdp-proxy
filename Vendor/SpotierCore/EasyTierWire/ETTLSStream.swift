@@ -58,9 +58,14 @@ final class ETTLSStream: ETByteStream, @unchecked Sendable {
             { _, _, complete in complete(true) },
             queue
         )
-        // 官方客户端对没有域名的 URL 用 "localhost" 作 SNI，避免按 IP 被墙。
-        sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, "localhost")
+        // 官方客户端：host 为域名时用作 SNI（兼容反代/CDN），裸 IP 时用 "localhost"。
+        let sni = Self.isIPLiteral(host) ? "localhost" : host
+        sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, sni)
         let parameters = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+        if host != "127.0.0.1" && host != "::1" && host.lowercased() != "localhost",
+           let iface = PhysicalPath.shared.interface {
+            parameters.requiredInterface = iface
+        }
         let endpoint = NWEndpoint.hostPort(
             host: NWEndpoint.Host(host),
             port: NWEndpoint.Port(rawValue: port)!
@@ -85,6 +90,15 @@ final class ETTLSStream: ETByteStream, @unchecked Sendable {
             queue: queue,
             remoteDescription: "wss://\(host):\(port)"
         )
+    }
+
+    private static func isIPLiteral(_ host: String) -> Bool {
+        let trimmed = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        var v4 = in_addr()
+        if trimmed.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 { return true }
+        var v6 = in6_addr()
+        if trimmed.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 { return true }
+        return false
     }
 
     // MARK: - ETByteStream

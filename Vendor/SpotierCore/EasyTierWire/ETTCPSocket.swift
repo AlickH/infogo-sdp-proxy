@@ -111,6 +111,9 @@ final class ETTCPSocket: @unchecked Sendable {
             }
             var noSigPipe: Int32 = 1
             setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            if host != "127.0.0.1" && host != "::1" && host.lowercased() != "localhost" {
+                _ = PhysicalPath.bind(descriptor, family: info.pointee.ai_family)
+            }
 
             let flags = fcntl(descriptor, F_GETFL, 0)
             _ = fcntl(descriptor, F_SETFL, flags | O_NONBLOCK)
@@ -125,18 +128,10 @@ final class ETTCPSocket: @unchecked Sendable {
                 candidate = info.pointee.ai_next
                 continue
             }
-            var writeSet = fd_set()
-            var readSet = fd_set()
-            Self.fdZero(&writeSet)
-            Self.fdZero(&readSet)
-            Self.fdSet(descriptor, &writeSet)
-            Self.fdSet(descriptor, &readSet)
-            var tv = timeval(
-                tv_sec: Int(timeout),
-                tv_usec: Int32((timeout - Double(Int(timeout))) * 1_000_000)
-            )
-            let selectResult = select(descriptor + 1, &readSet, &writeSet, nil, &tv)
-            if selectResult > 0 {
+            var pfd = pollfd(fd: descriptor, events: Int16(POLLOUT | POLLIN), revents: 0)
+            let timeoutMs = max(1, Int32(timeout * 1000))
+            let pollResult = Darwin.poll(&pfd, 1, timeoutMs)
+            if pollResult > 0 {
                 var socketError: Int32 = 0
                 var length = socklen_t(MemoryLayout<Int32>.size)
                 getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &socketError, &length)
@@ -145,8 +140,10 @@ final class ETTCPSocket: @unchecked Sendable {
                     return descriptor
                 }
                 lastError = String(cString: strerror(socketError))
-            } else {
+            } else if pollResult == 0 {
                 lastError = "连接超时"
+            } else {
+                lastError = String(cString: strerror(errno))
             }
             Darwin.close(descriptor)
             candidate = info.pointee.ai_next

@@ -48,6 +48,9 @@ final class UDPSocket: @unchecked Sendable {
 
         var reuse: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        if host != "127.0.0.1" {
+            _ = PhysicalPath.bind(fd, family: AF_INET)
+        }
         if reusePort {
             // 只有显式允许时才开 SO_REUSEPORT：它与「同一端口再绑一个 socket」
             // 共享接收队列，不能作为默认行为。

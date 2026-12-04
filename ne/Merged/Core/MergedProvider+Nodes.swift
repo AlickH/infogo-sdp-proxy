@@ -310,6 +310,15 @@ extension MergedProvider {
         for proxy in profile.proxies {
             add(proxy.fields["server"])
             add(proxy.fields["endpoint"])
+            let lowerType = proxy.type.lowercased()
+            if lowerType == "easytier" || lowerType == "et" {
+                for raw in csv(proxy.fields["peers"]) + csv(proxy.fields["stun-servers"]) {
+                    let text = raw.contains("://") ? raw : "tcp://\(raw)"
+                    if let host = URL(string: text)?.host, !host.isEmpty {
+                        add(host)
+                    }
+                }
+            }
         }
         return Array(hosts)
     }
@@ -656,6 +665,9 @@ extension MergedProvider {
                 out["virtualIPv4"] = v
             }
             if let v = fields["virtual-ipv6"] ?? fields["virtualIPv6"] { out["virtualIPv6"] = v }
+            if let v = fields["encryption-algorithm"] ?? fields["encryptionAlgorithm"] {
+                out["encryptionAlgorithm"] = v
+            }
             out["peers"] = list("peers")
             out["listeners"] = list("listeners")
             out["mappedListeners"] = list("mapped-listeners")
@@ -663,6 +675,15 @@ extension MergedProvider {
             let adv = list("advertised-routes")
             out["advertisedRoutes"] = adv.isEmpty ? list("proxy-networks") : adv
             out["exitNodes"] = list("exit-nodes")
+            let stuns = list("stun-servers")
+            if !stuns.isEmpty { out["stunServers"] = stuns }
+            let trustedKeys = list("trusted-peer-public-keys")
+            if !trustedKeys.isEmpty {
+                out["trustedPeerPublicKeys"] = trustedKeys
+            } else {
+                let altKeys = list("peer-public-key")
+                if !altKeys.isEmpty { out["trustedPeerPublicKeys"] = altKeys }
+            }
             if let v = int("mtu") { out["mtu"] = v }
             if let raw = fields["magic-dns-zone"] ?? fields["magicDNSZone"] ?? fields["tld-dns-zone"] {
                 out["magicDNSZone"] = raw
@@ -671,21 +692,24 @@ extension MergedProvider {
                 ?? fields["local-private-key"] {
                 out["secureModePrivateKey"] = raw
             }
-            for (key, camel, hyphen) in [
-                ("enable-exit-node", "enableExitNode", "enable-exit-node"),
-                ("disable-p2p", "disableP2P", "disable-p2p"),
-                ("p2p-only", "p2pOnly", "p2p-only"),
-                ("disable-udp-hole-punching", "disableUDPHolePunching", "disable-udp-hole-punching"),
-                ("magic-dns", "magicDNS", "magic-dns"),
-                ("secure-mode", "secureMode", "secure-mode"),
-                ("enable-kcp-proxy", "enableKCPProxy", "enable-kcp-proxy"),
-                ("disable-kcp-input", "disableKCPInput", "disable-kcp-input"),
-                ("disable-relay-kcp", "disableRelayKCP", "disable-relay-kcp"),
+            for (camel, hyphen) in [
+                ("enableExitNode", "enable-exit-node"),
+                ("disableP2P", "disable-p2p"),
+                ("p2pOnly", "p2p-only"),
+                ("disableUDPHolePunching", "disable-udp-hole-punching"),
+                ("disableTCPHolePunching", "disable-tcp-hole-punching"),
+                ("magicDNS", "magic-dns"),
+                ("secureMode", "secure-mode"),
+                ("enableKCPProxy", "enable-kcp-proxy"),
+                ("disableKCPInput", "disable-kcp-input"),
+                ("disableRelayKCP", "disable-relay-kcp"),
+                ("dhcp", "dhcp"),
+                ("latencyFirst", "latency-first"),
+                ("disableEncryption", "disable-encryption"),
             ] {
                 if let raw = fields[hyphen] ?? fields[camel] {
                     out[camel] = raw.lowercased() == "true" || raw == "1"
                 }
-                _ = key
             }
             if out["magicDNS"] == nil, let raw = fields["accept-dns"] {
                 out["magicDNS"] = raw.lowercased() == "true" || raw == "1"

@@ -1180,9 +1180,17 @@ final class ETWireEngine: @unchecked Sendable {
                 return route.peerID
             }
         }
-        // 出口节点：未命中任何路由时走配置的出口。
-        for exit in exitNodes {
-            if let peer = routes.values.first(where: { $0.ipv4 == exit }) {
+        // 出口节点：未命中任何路由时走配置的出口（支持虚拟 IPv4 / 节点名 hostname / Peer ID）。
+        for rawExit in exitNodes {
+            let exit = rawExit.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !exit.isEmpty else { continue }
+            if let peer = routes.values.first(where: { route in
+                route.peerID != localPeerID && (
+                    route.ipv4 == exit
+                    || (!route.hostname.isEmpty && route.hostname.caseInsensitiveCompare(exit) == .orderedSame)
+                    || String(route.peerID) == exit
+                )
+            }) {
                 return peer.peerID
             }
         }
@@ -1759,10 +1767,17 @@ final class ETWireEngine: @unchecked Sendable {
     private func tick() {
         guard case .running = status else { return }
         tickCount &+= 1
+        let now = Date()
         stateLock.lock()
         let currentLinks = Array(links.values)
         stateLock.unlock()
         for link in currentLinks {
+            if link.isTimedOut(now: now, timeout: 15) {
+                log("链路心跳超时（>15s 无响应），主动断开 peer=\(link.remotePeerID) \(link.remoteDescription)")
+                link.close()
+                linkClosed(link)
+                continue
+            }
             link.sendPing()
         }
         if tickCount % 5 == 0 {
@@ -2051,7 +2066,13 @@ final class ETWireEngine: @unchecked Sendable {
     // MARK: - 日志/工具
 
     func log(_ message: String) {
-        print("[easytier-wire] \(message)")
+        Diag.log("easytier", message)
+        stateLock.lock()
+        events.append(message)
+        if events.count > 100 {
+            events.removeFirst(events.count - 100)
+        }
+        stateLock.unlock()
     }
 
     private static func sanitizeHostname(_ value: String) -> String {

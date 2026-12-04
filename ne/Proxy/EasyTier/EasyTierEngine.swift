@@ -112,6 +112,15 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
         }
         var seen = Set<String>()
         routes = merged.filter { seen.insert($0).inserted }.sorted()
+        var targets: [String] = []
+        var seenTarget = Set<String>()
+        let stuns = Self.stringList(config, "stunServers", "stun-servers")
+        for raw in Self.stringList(config, "peers") + (stuns.isEmpty ? Self.defaultSTUNServers : stuns) {
+            if let hp = Self.hostPort(from: raw), seenTarget.insert(hp).inserted {
+                targets.append(hp)
+            }
+        }
+        outboundTargets = targets
         if let value = Self.int(config, "mtu") {
             mtu = min(max(value, 576), 9000)
         }
@@ -279,6 +288,8 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
             p2pOnly: Self.bool(config, "p2pOnly", "p2p-only"),
             disableUDPHolePunching: Self.bool(config, "disableUDPHolePunching",
                                               "disable-udp-hole-punching"),
+            disableTCPHolePunching: Self.bool(config, "disableTCPHolePunching",
+                                              "disable-tcp-hole-punching"),
             magicDNS: Self.bool(config, "magicDNS", "magic-dns", "accept-dns"),
             magicDNSZone: Self.string(config, "magicDNSZone", "magic-dns-zone", "tld-dns-zone")
                 ?? MeshEngineConfiguration.defaultMagicDNSZone,
@@ -417,6 +428,15 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
     private static func hostPart(_ value: String?) -> String? {
         guard let value, !value.isEmpty else { return nil }
         return value.split(separator: "/").first.map(String.init)
+    }
+
+    private static func hostPort(from raw: String) -> String? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if !text.contains("://") { text = "tcp://\(text)" }
+        guard let url = URL(string: text), let host = url.host, !host.isEmpty else { return nil }
+        let port = url.port ?? 11010
+        return host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
     }
 
     private static func normalizedCIDR(_ raw: String) -> String? {
