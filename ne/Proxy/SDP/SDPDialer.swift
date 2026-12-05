@@ -80,23 +80,45 @@ enum SDPDialerLog {
 final class SDPTunnelStream: ProxyStream, @unchecked Sendable {
     private let tunnel: Tunnel
     private let inner: NWConnectionStream
+    private let queue: DispatchQueue
+    private let failureLock = NSLock()
+    private var _onFailure: ((Error) -> Void)?
+
     var onFailure: ((Error) -> Void)? {
-        get { inner.onFailure }
-        set { inner.onFailure = newValue }
+        get {
+            failureLock.lock(); defer { failureLock.unlock() }
+            return _onFailure
+        }
+        set {
+            failureLock.lock()
+            _onFailure = newValue
+            failureLock.unlock()
+            if let handler = newValue {
+                let q = queue
+                inner.onFailure = { err in q.async { handler(err) } }
+            } else {
+                inner.onFailure = nil
+            }
+        }
     }
 
     init(tunnel: Tunnel, queue: DispatchQueue) {
         self.tunnel = tunnel
+        self.queue = queue
         self.inner = NWConnectionStream(tunnel.conn, prefix: tunnel.takePending())
     }
 
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
-        inner.send(data, completion: completion)
+        let q = queue
+        inner.send(data) { err in q.async { completion(err) } }
     }
 
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
-        inner.receive(maximumLength: maximumLength, completion: completion)
+        let q = queue
+        inner.receive(maximumLength: maximumLength) { data, done, err in
+            q.async { completion(data, done, err) }
+        }
     }
 
     func finishSend() {

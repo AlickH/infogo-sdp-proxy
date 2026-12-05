@@ -228,8 +228,9 @@ final class TSInboundFilter: @unchecked Sendable {
                 remoteIP: parsed.srcIP,
                 remotePort: parsed.srcPort
             )
+            let ttl: TimeInterval = parsed.proto == 6 ? 3600 : 180
             lock.lock()
-            let isReturn = outboundFlows[key].map { Date().timeIntervalSince($0) < 180 } ?? false
+            let isReturn = outboundFlows[key].map { Date().timeIntervalSince($0) < ttl } ?? false
             if isReturn { outboundFlows[key] = Date() }
             lock.unlock()
             if isReturn { return true }

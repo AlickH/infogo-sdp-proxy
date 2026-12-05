@@ -146,13 +146,7 @@ extension StreamProxyEngine {
     }
 
 
-    /// 16 分片串行连接队列池：替代每条 TCP 连接 new 一个 DispatchQueue，消除并发风暴下的队列对象与线程开销。
-    private static let connQueueShards: [DispatchQueue] = (0..<16).map {
-        DispatchQueue(label: "com.alick.flame.proxy.conn.\($0)", qos: .userInitiated)
-    }
-    static func sharedConnQueue(shard key: UInt64) -> DispatchQueue {
-        connQueueShards[Int(key & 15)]
-    }
+
 
     /// 尝试占用一个流槽位；false 表示已达上限。
     ///
@@ -254,7 +248,7 @@ extension StreamProxyEngine {
                     case .failure:
                         releaseSlot()
                     case .success(let target):
-                        let connQueue = Self.sharedConnQueue(shard: UInt64(bitPattern: Int64(client)))
+                        let connQueue = DispatchQueue(label: "com.alick.sdp.proxy.conn.\(client)")
                         connQueue.async {
                             weakEngine?.continueAfterSocksHandshake(
                                 client: client,
@@ -1267,7 +1261,7 @@ extension StreamProxyEngine {
 
         let h = takeFiveTupleHint(srcIP: srcIP, srcPort: srcPort, dstIP: dstIP, dstPort: dstPort)
         let target = h?.domain ?? h?.realIP ?? dstIP
-        let connQueue = Self.sharedConnQueue(shard: stream.connID)
+        let connQueue = DispatchQueue(label: "com.alick.flame.lwip.conn.\(stream.connID)", qos: .userInitiated)
 
         if h?.policy == Self.directPolicy {
             let directHost: String

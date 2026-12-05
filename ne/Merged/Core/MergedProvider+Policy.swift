@@ -954,7 +954,9 @@ extension MergedProvider {
         let groupPart = profile.proxyGroups
             .map { "\($0.name):\($0.type):\($0.proxies.joined(separator: "+")):\($0.use.joined(separator: "+"))" }
             .joined(separator: ";")
-        let enginePart = engines.map(\.name).sorted().joined(separator: ",")
+        let enginePart = engines
+            .map { "\($0.name):\($0.routes.sorted().joined(separator: "+"))" }
+            .sorted().joined(separator: ",")
         let subRulePart = profile.subRules.keys.sorted()
             .map { "\($0)=\((profile.subRules[$0] ?? []).joined(separator: "/"))" }
             .joined(separator: ";")
@@ -964,26 +966,44 @@ extension MergedProvider {
             .joined(separator: ",")
         let modePart = Self.routingMode(cfg).rawValue
         let globalPart = (cfg["globalProxy"] as? String) ?? ""
-        // 把 rulesets 缓存目录的 mtime 纳入指纹：主 App 下载完内联 RULE-SET / DOMAIN-SET
-        // 后目录修改时间变化，NE 下一次 2 秒轮询就能立刻重建规则表，无需重启隧道。
-        let ruleSetStamp: Int = {
-            guard let dir = RuleSetLoader.cacheDirectory,
-                  let attrs = try? FileManager.default.attributesOfItem(atPath: dir.path),
-                  let mtime = attrs[.modificationDate] as? Date else { return 0 }
-            return Int(mtime.timeIntervalSince1970)
-        }()
+        let ruleSetStamp = Self.ruleSetCacheStamp()
         return "\(profile.rules.count)|\(profile.rules.hashValue)|"
              + "\(subRulePart.hashValue)|\(rematchPart)|"
              + "\(groupPart.hashValue)|\(selPart)|\(enginePart)|"
              + "\(modePart)|\(globalPart)|\(ruleSetStamp)"
     }
 
+    /// 汇总 rulesets 目录本身及其所有子文件的最新 mtime，避免 APFS 原地覆写文件时目录 mtime 不变导致漏刷。
+    private static func ruleSetCacheStamp() -> Double {
+        guard let dir = RuleSetLoader.cacheDirectory else { return 0 }
+        let fm = FileManager.default
+        var latest = ((try? fm.attributesOfItem(atPath: dir.path))?[.modificationDate] as? Date)?
+            .timeIntervalSinceReferenceDate ?? 0
+        if let items = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for item in items {
+                if let mtime = (try? item.resourceValues(forKeys: [.contentModificationDateKey]))?
+                    .contentModificationDate?.timeIntervalSinceReferenceDate,
+                   mtime > latest {
+                    latest = mtime
+                }
+            }
+        }
+        return latest
+    }
+
     private func quickRuleRefreshStamp(engineList: [TunnelEngine]) -> String {
         let fm = FileManager.default
         let pMtime = Self.cachedProfileURL.flatMap { (try? fm.attributesOfItem(atPath: $0.path))?[.modificationDate] as? Date }?.timeIntervalSinceReferenceDate ?? 0
         let cMtime = SharedStore.configURL.flatMap { (try? fm.attributesOfItem(atPath: $0.path))?[.modificationDate] as? Date }?.timeIntervalSinceReferenceDate ?? 0
-        let rMtime = RuleSetLoader.cacheDirectory.flatMap { (try? fm.attributesOfItem(atPath: $0.path))?[.modificationDate] as? Date }?.timeIntervalSinceReferenceDate ?? 0
-        return "\(pMtime)|\(cMtime)|\(rMtime)|\(engineList.count)"
+        let rMtime = Self.ruleSetCacheStamp()
+        let engineSig = engineList
+            .map { "\($0.name):\($0.routes.sorted().joined(separator: "+"))" }
+            .sorted().joined(separator: ",")
+        return "\(pMtime)|\(cMtime)|\(rMtime)|\(engineSig)"
     }
 
     func refreshRuleTable() {

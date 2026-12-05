@@ -22,7 +22,7 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         var directLastPong: Date = .distantPast
         var directRTT: TimeInterval?
         var lastProbeSentAt: Date = .distantPast
-        var isDirect: Bool { directEndpoint != nil && Date().timeIntervalSince(directLastPong) < 30 }
+        var isDirect: Bool { directEndpoint != nil && Date().timeIntervalSince(directLastPong) < 45 }
     }
 
     private struct STUNProbe {
@@ -67,6 +67,7 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
     private var homeFallbackTimer: DispatchSourceTimer?
     private var pathMonitor: NWPathMonitor?
     private var sawInitialPath = false
+    private var lastPhysicalPathKey = ""
     private var running = false
 
     init(nodeKey: WGCrypto.KeyPair, discoKey: WGCrypto.KeyPair, derpOnly: Bool = false) {
@@ -272,11 +273,12 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         requestNATPMPMapping()
 
         let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        t.schedule(deadline: .now() + 25, repeating: 30)
+        t.schedule(deadline: .now() + 20, repeating: 20)
         t.setEventHandler { [weak self] in
             guard let self else { return }
             self.udpTransport.rebindPhysicalInterface()
             self.refreshLocalEndpoints()
+            self.renewActiveDirectPaths()
             self.lock.lock()
             let curMap = self.derpMap
             self.lock.unlock()
@@ -286,23 +288,32 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         stunTimer?.cancel()
         stunTimer = t
         sawInitialPath = false
+        lastPhysicalPathKey = ""
         lock.unlock()
         t.resume()
 
         let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [weak self] _ in
+        monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
+            let physIfs = path.availableInterfaces
+                .map(\.name)
+                .filter { !$0.hasPrefix("utun") && !$0.hasPrefix("lo") && !$0.hasPrefix("awdl") && !$0.hasPrefix("llw") }
+                .sorted()
+                .joined(separator: ",")
+            let pathKey = "\(path.status)|\(PhysicalPath.shared.index)|\(physIfs)"
             self.lock.lock()
             let isFirst = !self.sawInitialPath
             self.sawInitialPath = true
+            let changed = (pathKey != self.lastPhysicalPathKey)
+            self.lastPhysicalPathKey = pathKey
             let curMap = self.derpMap
             let active = self.running
-            if !isFirst && active {
+            if !isFirst && active && changed {
                 self.stunPublicEndpoints.removeAll()
                 self.regionRTTs.removeAll()
             }
             self.lock.unlock()
-            guard !isFirst, active else { return }
+            guard !isFirst, active, changed else { return }
             self.udpTransport.rebindPhysicalInterface()
             self.udpTransport.clearResolvedCache()
             self.refreshLocalEndpoints(forceNotify: true)
@@ -723,6 +734,33 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
 
         if let resendInit {
             udpTransport.send(resendInit, to: endpoint)
+        }
+    }
+
+    /// 后台空闲期间为当前已直连对端定期发送 DISCO Ping，保持直连路径与 NAT 映射不过期。
+    private func renewActiveDirectPaths() {
+        let now = Date()
+        var targets: [(nodeKey: Data, endpoint: WGEndpoint, sharedKey: Data)] = []
+        lock.lock()
+        guard running, !derpOnly else { lock.unlock(); return }
+        for (nodeKey, state) in pathStates {
+            guard state.isDirect,
+                  let ep = state.directEndpoint,
+                  now.timeIntervalSince(state.directLastPong) >= 15,
+                  now.timeIntervalSince(state.lastProbeSentAt) >= 5,
+                  let discoPub = peersByNodeKey[nodeKey]?.discoPublicKey,
+                  let shared = sharedDiscoKeys[discoPub] else { continue }
+            pathStates[nodeKey]?.lastProbeSentAt = now
+            targets.append((nodeKey, ep, shared))
+        }
+        lock.unlock()
+        for t in targets {
+            if let (ping, txID) = buildDiscoPing(sharedKey: t.sharedKey) {
+                lock.lock()
+                pendingDiscoPings[txID] = DiscoPingProbe(nodeKey: t.nodeKey, endpoint: t.endpoint, sentAt: now)
+                lock.unlock()
+                udpTransport.send(ping, to: t.endpoint)
+            }
         }
     }
 

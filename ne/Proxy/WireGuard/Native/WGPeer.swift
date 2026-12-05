@@ -514,6 +514,17 @@ final class WGPeer: @unchecked Sendable {
                     _txBytes &+= UInt64(ka.count)
                 }
             }
+            // 对齐 wireguard-go keepKeyFresh：持久保活或发送 Keepalive 时同样提前触发 Rekey，
+            // 避免后台长连接无出向业务包时拖到 180s 被硬清 currentKeypair 造成丢包断流。
+            if !needsHandshake, activeHandshake == nil,
+               (_persistentKeepalive > 0 || keepalivePacket != nil) {
+                let age = now.timeIntervalSince(cur.createdAt)
+                let responderRekeyTime = max(timers.rekeyAfterTime, timers.rejectAfterTime - timers.keepaliveTimeout - timers.rekeyTimeout)
+                let timeReached = cur.isInitiator ? (age >= timers.rekeyAfterTime) : (age >= responderRekeyTime)
+                if timeReached || cur.currentSendCounter >= WGConstants.rekeyAfterMessages {
+                    needsHandshake = true
+                }
+            }
             // 发过数据但超过 15s（KeepaliveTimeout + RekeyTimeout）未收到任何包 → 触发重新握手
             if !needsHandshake, activeHandshake == nil,
                let firstSent = firstUnansweredDataSentAt,
