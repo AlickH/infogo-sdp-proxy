@@ -173,12 +173,20 @@ enum EndpointResolver {
                 if getnameinfo(sa, cur.pointee.ai_addrlen, &buf, socklen_t(buf.count),
                                nil, 0, NI_NUMERICHOST) == 0 {
                     let ip = String(cString: buf)
-                    if !ip.isEmpty { ips.append(ip) }
+                    // 跳过 Fake-IP (198.18.0.0/15)，避免写入 excludedRoutes 与 endpoint-cache.json
+                    if !ip.isEmpty, !isFakeIP(ip) { ips.append(ip) }
                 }
             }
             node = cur.pointee.ai_next
         }
         return ips
+    }
+
+    private static func isFakeIP(_ s: String) -> Bool {
+        var a = in_addr()
+        guard s.withCString({ inet_pton(AF_INET, $0, &a) }) == 1 else { return false }
+        let ip = UInt32(bigEndian: a.s_addr)
+        return (ip & 0xFFFE_0000) == 0xC612_0000
     }
 
     private static func isIPv4(_ s: String) -> Bool {

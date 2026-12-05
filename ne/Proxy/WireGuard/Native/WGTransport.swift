@@ -363,18 +363,34 @@ final class WGUDPTransport: WGTransport, @unchecked Sendable {
 
         dnsQueue.async { [weak self] in
             guard let self else { completion?(nil); return }
-            let resolved = Self.resolveBlocking(host: host, port: port)
+            let resolved = Self.resolveBlocking(host: host, port: port, bindToPhysical: self.bindToPhysicalInterface)
             self.lock.lock()
             self.resolvingKeys.remove(endpoint)
             if let resolved {
                 self.resolvedCache[endpoint] = resolved
             }
             self.lock.unlock()
+            if let resolved, let ep = Self.endpoint(from: resolved.storage) {
+                Diag.log("wg", "解析端点 \(host):\(port) → \(ep.description)")
+            } else {
+                Diag.log("wg", "解析端点失败 \(host):\(port)")
+            }
             completion?(resolved)
         }
     }
 
-    private static func resolveBlocking(host: String, port: UInt16) -> ResolvedAddr? {
+    /// 解析域名端点：优先通过绑定物理网卡（IP_BOUND_IF）的直连 DNS 查询，
+    /// 彻底绕过本机 utun / Fake-IP 代理；若直连 DNS 不可用（如内网域名或 /etc/hosts），
+    /// 再回退系统 getaddrinfo 并过滤 198.18.0.0/15 Fake-IP。
+    private static func resolveBlocking(host: String, port: UInt16, bindToPhysical: Bool) -> ResolvedAddr? {
+        if bindToPhysical {
+            for server in ["223.5.5.5", "119.29.29.29", "1.1.1.1"] {
+                if let ip = resolveIPv4OverPhysical(host: host, dnsServer: server, timeout: 1.5),
+                   let res = makeIPv4ResolvedAddr(ip: ip, port: port) {
+                    return res
+                }
+            }
+        }
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_DGRAM
@@ -412,6 +428,107 @@ final class WGUDPTransport: WGTransport, @unchecked Sendable {
             isV6: target.pointee.ai_family == AF_INET6,
             resolvedAt: Date()
         )
+    }
+
+    private static func makeIPv4ResolvedAddr(ip: UInt32, port: UInt16) -> ResolvedAddr? {
+        // 拒绝 Fake-IP (198.18.0.0/15) 与未指定/环回地址
+        if (ip & 0xFFFE_0000) == 0xC612_0000 || ip == 0 { return nil }
+        var sin = sockaddr_in()
+        sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        sin.sin_family = sa_family_t(AF_INET)
+        sin.sin_port = port.bigEndian
+        sin.sin_addr = in_addr(s_addr: ip.bigEndian)
+        var storage = sockaddr_storage()
+        memcpy(&storage, &sin, MemoryLayout<sockaddr_in>.size)
+        return ResolvedAddr(
+            storage: storage,
+            length: socklen_t(MemoryLayout<sockaddr_in>.size),
+            isV6: false,
+            resolvedAt: Date()
+        )
+    }
+
+    private static func resolveIPv4OverPhysical(host: String, dnsServer: String, timeout: TimeInterval) -> UInt32? {
+        var txID = UInt16.random(in: 1...UInt16.max)
+        var query = Data(capacity: 64)
+        query.append(UInt8(txID >> 8))
+        query.append(UInt8(txID & 0xFF))
+        query.append(contentsOf: [0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        for label in host.split(separator: ".") {
+            let bytes = Array(label.utf8)
+            guard !bytes.isEmpty, bytes.count < 64 else { return nil }
+            query.append(UInt8(bytes.count))
+            query.append(contentsOf: bytes)
+        }
+        query.append(0x00)
+        query.append(contentsOf: [0x00, 0x01, 0x00, 0x01]) // A, IN
+
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        _ = PhysicalPath.bind(fd, family: AF_INET)
+
+        let sec = Int(timeout)
+        let usec = Int32((timeout - Double(sec)) * 1_000_000)
+        var tv = timeval(tv_sec: sec, tv_usec: usec)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var sin = sockaddr_in()
+        sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        sin.sin_family = sa_family_t(AF_INET)
+        sin.sin_port = UInt16(53).bigEndian
+        guard dnsServer.withCString({ inet_pton(AF_INET, $0, &sin.sin_addr) }) == 1 else { return nil }
+
+        let sent = withUnsafePointer(to: &sin) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                query.withUnsafeBytes { buf in
+                    Darwin.sendto(fd, buf.baseAddress, buf.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+        guard sent == query.count else { return nil }
+
+        var resp = [UInt8](repeating: 0, count: 1500)
+        let n = Darwin.recv(fd, &resp, resp.count, 0)
+        guard n > 12 else { return nil }
+        guard UInt16(resp[0]) << 8 | UInt16(resp[1]) == txID else { return nil }
+
+        var i = 12
+        func skipName() -> Bool {
+            var steps = 0
+            while i < n && steps < 64 {
+                steps += 1
+                let len = Int(resp[i])
+                if len == 0 { i += 1; return true }
+                if (len & 0xC0) == 0xC0 {
+                    guard i + 2 <= n else { return false }
+                    i += 2
+                    return true
+                }
+                i += 1 + len
+            }
+            return false
+        }
+        guard skipName(), i + 4 <= n else { return nil }
+        i += 4
+        let ancount = Int(resp[6]) << 8 | Int(resp[7])
+        for _ in 0..<ancount {
+            guard skipName(), i + 10 <= n else { break }
+            let rtype = Int(resp[i]) << 8 | Int(resp[i + 1])
+            let rdlen = Int(resp[i + 8]) << 8 | Int(resp[i + 9])
+            i += 10
+            guard i + rdlen <= n else { break }
+            if rtype == 1 && rdlen == 4 {
+                let ip = (UInt32(resp[i]) << 24) | (UInt32(resp[i + 1]) << 16)
+                    | (UInt32(resp[i + 2]) << 8) | UInt32(resp[i + 3])
+                if (ip & 0xFFFE_0000) != 0xC612_0000 && ip != 0 {
+                    txID = 0
+                    return ip
+                }
+            }
+            i += rdlen
+        }
+        return nil
     }
 
     private static func openUDPSocket(family: Int32, port: UInt16, bindToPhysical: Bool) throws -> Int32 {
