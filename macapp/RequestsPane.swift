@@ -2378,91 +2378,124 @@ final class RequestsStore: ObservableObject {
             group.leave()
         }
 
-        group.notify(queue: .global(qos: .utility)) { [weak self] in
+        group.notify(queue: .main) { [weak self] in
             let (reqData, mitmData) = box.snapshot()
             guard reqData != nil || mitmData != nil else {
-                Task { @MainActor [weak self] in self?.inFlight = false }
+                MainActor.assumeIsolated { self?.inFlight = false }
                 return
             }
-            let now = Date().timeIntervalSince1970
-            var next: [RequestRow] = []
-            var nextEndedCache: [String: RequestRow] = [:]
-            var counts = RequestStatusCounts()
-            var topoHasher = Hasher()
-            var reqDecodedOK = false
-
-            if let reqData,
-               let decoded = try? JSONDecoder().decode([RawRequestRecord].self, from: reqData) {
-                reqDecodedOK = true
-                next.reserveCapacity(decoded.count)
-                nextEndedCache.reserveCapacity(min(decoded.count, 512))
-                for raw in decoded {
-                    let row: RequestRow
-                    let started = raw.startedAt ?? 0
-                    let port = raw.port ?? 0
-                    let rowID = "\(started)|\(raw.host)|\(port)"
-                    if raw.endedAt != nil,
-                       let cached = existingEnded[rowID],
-                       cached.bytesIn == (raw.bytesIn ?? 0),
-                       cached.bytesOut == (raw.bytesOut ?? 0) {
-                        row = cached
-                    } else {
-                        row = RequestRow(raw, now: now)
-                    }
-                    next.append(row)
-                    if row.ended {
-                        nextEndedCache[row.id] = row
-                    }
-                    switch row.state {
-                    case .active: counts.active += 1
-                    case .completed: counts.completed += 1
-                    case .rejected, .blocked: counts.blocked += 1
-                    case .failed: counts.failed += 1
-                    }
-                    topoHasher.combine(row.localAddress ?? "")
-                    topoHasher.combine(row.rule ?? "")
-                    topoHasher.combine(row.group ?? "")
-                    topoHasher.combine(row.exit)
+            Task.detached(priority: .utility) { [weak self] in
+                let parsed = Self.decodeRefreshPayload(
+                    reqData: reqData,
+                    mitmData: mitmData,
+                    existingEnded: existingEnded
+                )
+                await MainActor.run { [weak self] in
+                    self?.applyRefreshPayload(parsed)
                 }
             }
-            let topoFP = UInt64(bitPattern: Int64(topoHasher.finalize()))
+        }
+    }
 
-            var nextMITM: [RequestRow]? = nil
-            if let mitmData,
-               let decodedMITM = try? JSONDecoder().decode([RawMITMTransactionRecord].self, from: mitmData) {
-                nextMITM = decodedMITM.map { RequestRow(mitm: $0, now: now) }
-            }
+    private struct DecodedRefreshPayload: Sendable {
+        let reqDecodedOK: Bool
+        let next: [RequestRow]
+        let nextEndedCache: [String: RequestRow]
+        let counts: RequestStatusCounts
+        let topoFP: UInt64
+        let nextMITM: [RequestRow]?
+    }
 
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.inFlight = false
-                self.hasLoadedOnce = true
-                var changed = false
-                if reqDecodedOK {
-                    self.endedRowCache = nextEndedCache
-                    if self.activeCount != counts.active {
-                        self.activeCount = counts.active
-                    }
-                    if self.statusCounts != counts {
-                        self.statusCounts = counts
-                    }
-                    if next != self.rows {
-                        self.rows = next
-                        changed = true
-                    }
-                    if topoFP != self.lastTopologyFingerprint {
-                        self.lastTopologyFingerprint = topoFP
-                        self.topologyRevision &+= 1
-                    }
+    private nonisolated static func decodeRefreshPayload(
+        reqData: Data?,
+        mitmData: Data?,
+        existingEnded: [String: RequestRow]
+    ) -> DecodedRefreshPayload {
+        let now = Date().timeIntervalSince1970
+        var next: [RequestRow] = []
+        var nextEndedCache: [String: RequestRow] = [:]
+        var counts = RequestStatusCounts()
+        var topoHasher = Hasher()
+        var reqDecodedOK = false
+
+        if let reqData,
+           let decoded = try? JSONDecoder().decode([RawRequestRecord].self, from: reqData) {
+            reqDecodedOK = true
+            next.reserveCapacity(decoded.count)
+            nextEndedCache.reserveCapacity(min(decoded.count, 512))
+            for raw in decoded {
+                let row: RequestRow
+                let started = raw.startedAt ?? 0
+                let port = raw.port ?? 0
+                let rowID = "\(started)|\(raw.host)|\(port)"
+                if raw.endedAt != nil,
+                   let cached = existingEnded[rowID],
+                   cached.bytesIn == (raw.bytesIn ?? 0),
+                   cached.bytesOut == (raw.bytesOut ?? 0) {
+                    row = cached
+                } else {
+                    row = RequestRow(raw, now: now)
                 }
-                if let nextMITM, nextMITM != self.mitmRows {
-                    self.mitmRows = nextMITM
-                    changed = true
+                next.append(row)
+                if row.ended {
+                    nextEndedCache[row.id] = row
                 }
-                if changed {
-                    self.revision &+= 1
+                switch row.state {
+                case .active: counts.active += 1
+                case .completed: counts.completed += 1
+                case .rejected, .blocked: counts.blocked += 1
+                case .failed: counts.failed += 1
                 }
+                topoHasher.combine(row.localAddress ?? "")
+                topoHasher.combine(row.rule ?? "")
+                topoHasher.combine(row.group ?? "")
+                topoHasher.combine(row.exit)
             }
+        }
+        let topoFP = UInt64(bitPattern: Int64(topoHasher.finalize()))
+
+        var nextMITM: [RequestRow]? = nil
+        if let mitmData,
+           let decodedMITM = try? JSONDecoder().decode([RawMITMTransactionRecord].self, from: mitmData) {
+            nextMITM = decodedMITM.map { RequestRow(mitm: $0, now: now) }
+        }
+        return DecodedRefreshPayload(
+            reqDecodedOK: reqDecodedOK,
+            next: next,
+            nextEndedCache: nextEndedCache,
+            counts: counts,
+            topoFP: topoFP,
+            nextMITM: nextMITM
+        )
+    }
+
+    private func applyRefreshPayload(_ parsed: DecodedRefreshPayload) {
+        self.inFlight = false
+        self.hasLoadedOnce = true
+        var changed = false
+        if parsed.reqDecodedOK {
+            self.endedRowCache = parsed.nextEndedCache
+            if self.activeCount != parsed.counts.active {
+                self.activeCount = parsed.counts.active
+            }
+            if self.statusCounts != parsed.counts {
+                self.statusCounts = parsed.counts
+            }
+            if parsed.next != self.rows {
+                self.rows = parsed.next
+                changed = true
+            }
+            if parsed.topoFP != self.lastTopologyFingerprint {
+                self.lastTopologyFingerprint = parsed.topoFP
+                self.topologyRevision &+= 1
+            }
+        }
+        if let nextMITM = parsed.nextMITM, nextMITM != self.mitmRows {
+            self.mitmRows = nextMITM
+            changed = true
+        }
+        if changed {
+            self.revision &+= 1
         }
     }
 
