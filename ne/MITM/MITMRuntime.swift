@@ -404,6 +404,8 @@ final class MITMRuntime: @unchecked Sendable {
                                                        String?) async throws -> ProxyStream) async -> Bool {
         guard let tlsServer else { return false }
         let capture = captureSnapshot()
+        var previewPolicy = self.capture.headerPolicy
+        previewPolicy.enabled = true
         let context = MITMInterceptor.Context(
             host: host,
             port: port,
@@ -412,6 +414,7 @@ final class MITMRuntime: @unchecked Sendable {
             store: transactions,
             bodyStore: capture.1,
             headerStore: capture.2,
+            previewHeaderPolicy: previewPolicy,
             capture: capture.0,
             rewrites: rewriteRules,
             script: script,

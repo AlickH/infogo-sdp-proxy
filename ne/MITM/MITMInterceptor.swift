@@ -42,6 +42,8 @@ enum MITMInterceptor {
         /// body/头抓取；nil 表示不抓。
         let bodyStore: BodyStore?
         let headerStore: HeaderStore?
+        /// 内存预览的头脱敏策略（默认开启脱敏）。
+        var previewHeaderPolicy: HeaderPolicy = HeaderPolicy(enabled: true, maskSensitive: true)
         /// 磁盘抓包会话；nil 表示只留内存最近事务。
         let capture: CaptureRecorder?
         /// 改写规则；nil 表示不改写。
@@ -209,6 +211,7 @@ enum MITMInterceptor {
                     store: context.store,
                     bodyStore: context.bodyStore,
                     headerStore: context.headerStore,
+                    previewHeaderPolicy: context.previewHeaderPolicy,
                     capture: context.capture,
                     rewrites: context.rewrites,
                     script: context.script,

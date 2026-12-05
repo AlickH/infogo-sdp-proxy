@@ -609,6 +609,10 @@ final class MergedProvider: NEPacketTunnelProvider {
                 // 实时请求列表（含瞬时速率）：只在内存里，不落到 state.json。
                 completionHandler?(Self.jsonReply(RequestLog.shared.liveSnapshot()))
                 return
+            case "mitm-transactions":
+                // 实时 MITM 事务列表（最近 200 条，含 hasPreview 标记）。
+                completionHandler?(Self.jsonReply(mitmRuntime?.transactions.snapshot(limit: 200) ?? []))
+                return
             case "smart-stats":
                 completionHandler?(Self.jsonReply(LatencyStore.shared.smartSnapshot()))
                 return
@@ -663,6 +667,17 @@ final class MergedProvider: NEPacketTunnelProvider {
                 }
                 return
             default:
+                if text.hasPrefix("mitm-transaction-detail:") || text.hasPrefix("mitm-transaction-detail ") {
+                    let rawID = String(text.dropFirst("mitm-transaction-detail:".count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let uuid = UUID(uuidString: rawID),
+                       let detail = mitmRuntime?.transactions.detailSnapshot(uuid) {
+                        completionHandler?(Self.jsonReply(detail))
+                    } else {
+                        completionHandler?(Self.jsonReply(["error": "not_found"]))
+                    }
+                    return
+                }
                 if text.hasPrefix("mitm-export-p12:") {
                     let password = String(text.dropFirst("mitm-export-p12:".count))
                     let result: Result<Data, Error>

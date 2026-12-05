@@ -1034,6 +1034,74 @@ final class MergedTunnel: @unchecked Sendable {
         }
     }
 
+    /// 查询 NE 内存里的实时 MITM 事务列表（最近 200 条）。
+    static func fetchMITMTransactionsData(completion: @escaping @Sendable (Data?) -> Void) {
+        let send: (NETunnelProviderManager?) -> Void = { mgr in
+            guard let mgr,
+                  let session = mgr.connection as? NETunnelProviderSession,
+                  mgr.connection.status == .connected else {
+                invalidateLiveSessionCache()
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            do {
+                try session.sendProviderMessage(Data("mitm-transactions".utf8)) { data in
+                    completion(data)
+                }
+            } catch {
+                invalidateLiveSessionCache()
+                DispatchQueue.main.async { completion(nil) }
+            }
+        }
+        if let cached = getCachedLiveManager(), cached.connection.status == .connected {
+            send(cached)
+            return
+        }
+        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
+            let found = managers?.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
+                    .providerBundleIdentifier == extensionID
+            })
+            setCachedLiveManager(found)
+            send(found)
+        }
+    }
+
+    /// 按需拉取单条实时 MITM 事务详情（脱敏头 + 前 128 KiB body 预览）。
+    static func fetchMITMTransactionDetail(id: String,
+                                           completion: @escaping @Sendable (Data?) -> Void) {
+        let payload = Data("mitm-transaction-detail:\(id)".utf8)
+        let send: (NETunnelProviderManager?) -> Void = { mgr in
+            guard let mgr,
+                  let session = mgr.connection as? NETunnelProviderSession,
+                  mgr.connection.status == .connected else {
+                invalidateLiveSessionCache()
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            do {
+                try session.sendProviderMessage(payload) { data in
+                    completion(data)
+                }
+            } catch {
+                invalidateLiveSessionCache()
+                DispatchQueue.main.async { completion(nil) }
+            }
+        }
+        if let cached = getCachedLiveManager(), cached.connection.status == .connected {
+            send(cached)
+            return
+        }
+        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
+            let found = managers?.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
+                    .providerBundleIdentifier == extensionID
+            })
+            setCachedLiveManager(found)
+            send(found)
+        }
+    }
+
     private static func sendRuleHitsMessage(_ body: String,
                                             completion: @escaping ([String: Int]) -> Void) {
         // 回调是 @Sendable，非 Sendable 的 completion 需要显式放行

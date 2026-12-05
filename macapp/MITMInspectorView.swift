@@ -1,0 +1,616 @@
+import SwiftUI
+import AppKit
+
+/// 实时 MITM 事务详情（由 NE `mitm-transaction-detail:<uuid>` 返回）。
+struct MITMTransactionDetailPayload: Decodable, Sendable {
+    let id: String
+    let method: String
+    let scheme: String
+    let host: String
+    let port: Int
+    let path: String
+    let url: String?
+    let startedAt: Double?
+    let endedAt: Double?
+    let durationMs: Int?
+    let ttfbMs: Int?
+    let bytesUp: Int?
+    let bytesDown: Int?
+    let status: Int?
+    let contentType: String?
+    let contentLength: Int?
+    let chunked: Bool?
+    let rule: String?
+    let policy: String?
+    let error: String?
+    let notes: [String]?
+    let hasPreview: Bool?
+    let requestHeaders: [HeaderField]?
+    let responseHeaders: [HeaderField]?
+    let redactedNames: [String]?
+    let requestBodyBase64: String?
+    let requestBodySize: Int?
+    let requestBodyOriginalSize: Int?
+    let requestBodyTruncated: Bool?
+    let requestContentType: String?
+    let requestContentEncoding: String?
+    let requestChunked: Bool?
+    let responseBodyBase64: String?
+    let responseBodySize: Int?
+    let responseBodyOriginalSize: Int?
+    let responseBodyTruncated: Bool?
+    let responseContentType: String?
+    let responseContentEncoding: String?
+    let responseChunked: Bool?
+
+    var fullURL: String {
+        if let url, !url.isEmpty { return url }
+        let defaultPort = scheme == "https" ? 443 : 80
+        let authority = port == defaultPort ? host : "\(host):\(port)"
+        return "\(scheme)://\(authority)\(path)"
+    }
+
+    var requestBodyData: Data? {
+        requestBodyBase64.flatMap { Data(base64Encoded: $0) }
+    }
+
+    var responseBodyData: Data? {
+        responseBodyBase64.flatMap { Data(base64Encoded: $0) }
+    }
+}
+
+/// 后台解码后的单条事务展示快照（RequestsPane 与 CapturePane 共用）。
+struct DecodedHTTPBodySnapshot: Equatable, Sendable {
+    let formatted: HTTPBodyDecoder.FormattedBody
+    let originalSize: Int
+    let truncated: Bool
+    let contentType: String?
+    let contentEncoding: String?
+}
+
+/// 共享的头部列表展示组件。
+struct MITMHeadersSectionView: View {
+    let title: String
+    let fields: [HeaderField]
+    let redactedNames: Set<String>
+
+    var body: some View {
+        if !fields.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("\(fields.count)")
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    if !redactedNames.isEmpty {
+                        Text("已脱敏敏感头")
+                            .font(.system(size: 9))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.orange)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(Array(fields.enumerated()), id: \.offset) { _, field in
+                        HStack(alignment: .top, spacing: 6) {
+                            Text(field.name + ":")
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                            Text(field.value)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(redactedNames.contains(field.name.lowercased()) ? .orange : .primary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+            }
+        }
+    }
+}
+
+/// 共享的 Query 参数展示组件。
+struct MITMQuerySectionView: View {
+    let items: [HTTPBodyDecoder.NameValue]
+
+    var body: some View {
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text("Query 参数")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("\(items.count)")
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(items) { item in
+                        HStack(alignment: .top, spacing: 6) {
+                            Text(item.name + ":")
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                            Text(item.value)
+                                .font(.system(size: 10, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+            }
+        }
+    }
+}
+
+/// 共享的解码正文展示组件（JSON / Form / 文本 / 图片 / Hex，保留 128K 字符截断防卡顿）。
+struct MITMDecodedBodySectionView: View {
+    enum ViewMode: String, CaseIterable, Identifiable {
+        case formatted = "格式化"
+        case raw = "原文"
+        case hex = "Hex"
+
+        var id: String { rawValue }
+    }
+
+    let title: String
+    let snapshot: DecodedHTTPBodySnapshot?
+    let onCopyBody: ((String) -> Void)?
+
+    @State private var mode: ViewMode = .formatted
+
+    /// 界面单次文本预览上限，避免大响应体在 SwiftUI Text 中排版阻塞主线程。
+    static let previewCharLimit = 128 * 1024
+
+    init(title: String, snapshot: DecodedHTTPBodySnapshot?, onCopyBody: ((String) -> Void)? = nil) {
+        self.title = title
+        self.snapshot = snapshot
+        self.onCopyBody = onCopyBody
+    }
+
+    var body: some View {
+        if let snapshot, snapshot.formatted.kind != .empty {
+            let body = snapshot.formatted
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.system(size: 11, weight: .semibold))
+                    kindBadge(body.kind)
+                    if body.wasChunked {
+                        tagBadge("chunked", color: .blue)
+                    }
+                    ForEach(body.appliedEncodings, id: \.self) { enc in
+                        tagBadge(enc, color: .purple)
+                    }
+                    if snapshot.truncated {
+                        tagBadge("已截断", color: .orange)
+                    }
+                    Text(sizeSummary(snapshot))
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if let textToCopy = copyableText(body), let onCopyBody {
+                        Button("复制正文") {
+                            onCopyBody(textToCopy)
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.system(size: 10))
+                    }
+                    Picker("", selection: $mode) {
+                        ForEach(ViewMode.allCases) { m in
+                            Text(m.rawValue).tag(m)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 150)
+                }
+
+                if let note = body.note, !note.isEmpty {
+                    Text(note)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.orange)
+                }
+
+                contentView(body)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func contentView(_ body: HTTPBodyDecoder.FormattedBody) -> some View {
+        switch mode {
+        case .formatted:
+            switch body.kind {
+            case .image(let format):
+                imagePreview(data: body.decodedData, format: format)
+            case .form where !body.formItems.isEmpty:
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(body.formItems) { item in
+                        HStack(alignment: .top, spacing: 6) {
+                            Text(item.name + ":")
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                            Text(item.value)
+                                .font(.system(size: 10, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+            case .json, .text, .form:
+                if let text = body.formattedText ?? body.rawText {
+                    clippedMonospaceText(text, totalBytes: body.decodedSize)
+                } else {
+                    hexView(body)
+                }
+            case .binary:
+                hexView(body)
+            case .empty:
+                EmptyView()
+            }
+        case .raw:
+            if let raw = body.rawText {
+                clippedMonospaceText(raw, totalBytes: body.decodedSize)
+            } else {
+                Text("（非 UTF-8 文本，可切换至 Hex 模式查看）")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+            }
+        case .hex:
+            hexView(body)
+        }
+    }
+
+    @ViewBuilder
+    private func imagePreview(data: Data, format: String) -> some View {
+        if let nsImage = NSImage(data: data) {
+            VStack(alignment: .leading, spacing: 6) {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 360, maxHeight: 260)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.1), lineWidth: 0.5))
+                Text("\(format) 图片 · \(Int(nsImage.size.width)) × \(Int(nsImage.size.height)) · \(byteText(data.count))")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(8)
+            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+        } else {
+            Text("（\(format) 图片解码失败，共 \(byteText(data.count))）")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func clippedMonospaceText(_ text: String, totalBytes: Int) -> some View {
+        let isClipped = text.count > Self.previewCharLimit
+        let display = isClipped ? String(text.prefix(Self.previewCharLimit)) : text
+        VStack(alignment: .leading, spacing: 4) {
+            Text(display)
+                .font(.system(size: 10, design: .monospaced))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+            if isClipped {
+                Text("（正文共 \(byteText(totalBytes))，界面仅预览前 128K 字符防卡顿）")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func hexView(_ body: HTTPBodyDecoder.FormattedBody) -> some View {
+        let hex = body.hexPreview ?? HTTPBodyDecoder.hexDump(body.decodedData)
+        Text(hex)
+            .font(.system(size: 10, design: .monospaced))
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
+            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func kindBadge(_ kind: HTTPBodyDecoder.ContentKind) -> some View {
+        let label: String
+        let color: Color
+        switch kind {
+        case .json: label = "JSON"; color = .green
+        case .form: label = "Form"; color = .teal
+        case .text: label = "Text"; color = .secondary
+        case .image(let fmt): label = fmt; color = .indigo
+        case .binary: label = "Binary"; color = .gray
+        case .empty: label = ""; color = .secondary
+        }
+        return tagBadge(label, color: color)
+    }
+
+    private func tagBadge(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 9, weight: .medium, design: .monospaced))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(color.opacity(0.14), in: Capsule())
+            .foregroundStyle(color)
+    }
+
+    private func sizeSummary(_ snapshot: DecodedHTTPBodySnapshot) -> String {
+        let decoded = byteText(snapshot.formatted.decodedSize)
+        if snapshot.formatted.rawSize != snapshot.formatted.decodedSize {
+            return "\(byteText(snapshot.formatted.rawSize)) → \(decoded)"
+        }
+        if snapshot.originalSize > snapshot.formatted.rawSize {
+            return "\(decoded) / 总计 \(byteText(snapshot.originalSize))"
+        }
+        return decoded
+    }
+
+    private func copyableText(_ body: HTTPBodyDecoder.FormattedBody) -> String? {
+        switch mode {
+        case .formatted: return body.formattedText ?? body.rawText ?? body.hexPreview
+        case .raw: return body.rawText ?? body.hexPreview
+        case .hex: return body.hexPreview ?? HTTPBodyDecoder.hexDump(body.decodedData)
+        }
+    }
+
+    private func byteText(_ bytes: Int) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .binary)
+    }
+}
+
+/// 实时 MITM 事务详情抽屉（叶视图隔离：仅随选中 ID 按需 IPC 加载与后台解码，不随每秒列表刷新重绘）。
+struct MITMTransactionInspectorView: View {
+    let transactionID: String
+    let fallbackSummary: String
+    let onClose: () -> Void
+    let onCopyText: (String) -> Void
+
+    @State private var loading = true
+    @State private var loadError: String?
+    @State private var detail: MITMTransactionDetailPayload?
+    @State private var queryItems: [HTTPBodyDecoder.NameValue] = []
+    @State private var requestBody: DecodedHTTPBodySnapshot?
+    @State private var responseBody: DecodedHTTPBodySnapshot?
+    @State private var generation = 0
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("MITM 请求详情")
+                    .font(.system(size: 11.5, weight: .semibold))
+                Spacer()
+                Button {
+                    loadDetail()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.borderless)
+                .help("重新拉取详情")
+                Button {
+                    onClose()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.borderless)
+                .help("关闭详情面板")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.quaternary.opacity(0.2))
+
+            Divider()
+
+            if loading && detail == nil {
+                VStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在拉取并解码…")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let detail {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        headerSummary(detail)
+                        MITMQuerySectionView(items: queryItems)
+                        MITMHeadersSectionView(
+                            title: "请求头",
+                            fields: detail.requestHeaders ?? [],
+                            redactedNames: Set(detail.redactedNames ?? [])
+                        )
+                        MITMHeadersSectionView(
+                            title: "响应头",
+                            fields: detail.responseHeaders ?? [],
+                            redactedNames: Set(detail.redactedNames ?? [])
+                        )
+                        MITMDecodedBodySectionView(
+                            title: "请求正文",
+                            snapshot: requestBody,
+                            onCopyBody: onCopyText
+                        )
+                        MITMDecodedBodySectionView(
+                            title: "响应正文",
+                            snapshot: responseBody,
+                            onCopyBody: onCopyText
+                        )
+                        if detail.hasPreview == false {
+                            Text("该事务的内存预览已被淘汰（超出最近 200 条或 8 MiB 预算）")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                VStack(spacing: 8) {
+                    Text(loadError ?? "无法加载事务详情")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    if !fallbackSummary.isEmpty {
+                        Text(fallbackSummary)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(20)
+            }
+        }
+        .onAppear { loadDetail() }
+        .onChange(of: transactionID) { _, _ in loadDetail() }
+    }
+
+    private func headerSummary(_ d: MITMTransactionDetailPayload) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(d.method)
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
+                    .foregroundStyle(Color.accentColor)
+                if let status = d.status {
+                    Text("\(status)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(statusColor(status))
+                }
+                Text(d.fullURL)
+                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .textSelection(.enabled)
+                    .lineLimit(3)
+            }
+            HStack(spacing: 10) {
+                if let duration = d.durationMs {
+                    Text("耗时 \(duration)ms")
+                }
+                if let ttfb = d.ttfbMs {
+                    Text("TTFB \(ttfb)ms")
+                }
+                if let up = d.bytesUp {
+                    Text("↗ \(ByteCountFormatter.string(fromByteCount: Int64(up), countStyle: .binary))")
+                }
+                if let down = d.bytesDown {
+                    Text("↘ \(ByteCountFormatter.string(fromByteCount: Int64(down), countStyle: .binary))")
+                }
+                if let ct = d.contentType, !ct.isEmpty {
+                    Text(ct)
+                }
+            }
+            .font(.system(size: 10, design: .monospaced))
+            .foregroundStyle(.secondary)
+            if let rule = d.rule, !rule.isEmpty {
+                Text("规则：\(rule) → \(d.policy ?? "-")")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+            if let notes = d.notes, !notes.isEmpty {
+                Text(notes.joined(separator: " · "))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+            if let error = d.error, !error.isEmpty {
+                Text(error)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+
+    private func loadDetail() {
+        generation += 1
+        let gen = generation
+        loading = true
+        loadError = nil
+        let targetID = transactionID
+
+        MergedTunnel.fetchMITMTransactionDetail(id: targetID) { data in
+            guard let data else {
+                Task { @MainActor in
+                    guard gen == generation else { return }
+                    loading = false
+                    loadError = "隧道未连接，无法拉取 MITM 事务详情"
+                }
+                return
+            }
+            Task.detached(priority: .userInitiated) {
+                guard let decoded = try? JSONDecoder().decode(MITMTransactionDetailPayload.self, from: data) else {
+                    await MainActor.run {
+                        guard gen == generation else { return }
+                        loading = false
+                        loadError = "事务已过期或不在内存缓存中"
+                    }
+                    return
+                }
+                let q = HTTPBodyDecoder.parseQuery(fromURLString: decoded.fullURL)
+                let reqSnap: DecodedHTTPBodySnapshot? = decoded.requestBodyData.map { raw in
+                    let formatted = HTTPBodyDecoder.format(
+                        raw,
+                        contentType: decoded.requestContentType,
+                        transferEncoding: decoded.requestChunked == true ? "chunked" : nil,
+                        contentEncoding: decoded.requestContentEncoding,
+                        isChunkedHint: decoded.requestChunked == true
+                    )
+                    return DecodedHTTPBodySnapshot(
+                        formatted: formatted,
+                        originalSize: decoded.requestBodyOriginalSize ?? raw.count,
+                        truncated: decoded.requestBodyTruncated ?? false,
+                        contentType: decoded.requestContentType,
+                        contentEncoding: decoded.requestContentEncoding
+                    )
+                }
+                let respSnap: DecodedHTTPBodySnapshot? = decoded.responseBodyData.map { raw in
+                    let formatted = HTTPBodyDecoder.format(
+                        raw,
+                        contentType: decoded.responseContentType ?? decoded.contentType,
+                        transferEncoding: decoded.responseChunked == true ? "chunked" : nil,
+                        contentEncoding: decoded.responseContentEncoding,
+                        isChunkedHint: decoded.responseChunked == true
+                    )
+                    return DecodedHTTPBodySnapshot(
+                        formatted: formatted,
+                        originalSize: decoded.responseBodyOriginalSize ?? raw.count,
+                        truncated: decoded.responseBodyTruncated ?? false,
+                        contentType: decoded.responseContentType ?? decoded.contentType,
+                        contentEncoding: decoded.responseContentEncoding
+                    )
+                }
+                await MainActor.run {
+                    guard gen == generation else { return }
+                    detail = decoded
+                    queryItems = q
+                    requestBody = reqSnap
+                    responseBody = respSnap
+                    loading = false
+                }
+            }
+        }
+    }
+
+    private func statusColor(_ status: Int) -> Color {
+        switch status {
+        case 200..<300: return .green
+        case 300..<400: return .blue
+        case 400..<500: return .orange
+        default: return .red
+        }
+    }
+}

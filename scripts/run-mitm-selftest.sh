@@ -18,6 +18,7 @@ xcrun swiftc -swift-version 6 -O -suppress-warnings \
     ne/Merged/Rule/WildcardMatch.swift \
     ne/Merged/Rule/HTTPRuleEngine.swift \
     ne/HTTP/HTTP1Head.swift \
+    ne/HTTP/HTTPBodyDecoder.swift \
     ne/HTTP/HTTPTransaction.swift \
     ne/Capture/TransactionStore.swift \
     ne/Capture/CaptureFilter.swift \
@@ -30,6 +31,7 @@ xcrun swiftc -swift-version 6 -O -suppress-warnings \
     ne/MITM/MITMConfig.swift \
     ne/Pipeline/RewriteConfig.swift \
     Tools/MITMSelfTest.swift \
+    Tools/MITMSelfTest+Upgrade.swift \
     -o "$BIN"
 
 "$BIN"

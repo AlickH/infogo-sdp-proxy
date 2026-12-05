@@ -59,6 +59,8 @@ enum HTTP1Engine {
         var bodyStore: BodyStore?
         /// 头存储（含敏感头脱敏）；nil 表示不存头。
         var headerStore: HeaderStore?
+        /// 内存预览的敏感头脱敏策略（默认开启脱敏）。
+        var previewHeaderPolicy: HeaderPolicy = HeaderPolicy(enabled: true, maskSensitive: true)
         /// 磁盘抓包会话；nil 表示只留内存最近事务。事务结束（含 body/头落盘）
         /// 之后整条记录交给它，由它决定过滤、限额与落盘。
         var capture: CaptureRecorder?
@@ -130,12 +132,17 @@ enum HTTP1Engine {
         let transactionID = options.store?.begin(connectionID: options.connectionID,
                                                  sequence: options.sequence,
                                                  request: requestSnapshot)
-        let requestBodyBuffer = options.bodyStore.map {
-            BodyCaptureBuffer(limit: $0.singleBodyLimit)
+        // 即使未开启磁盘落盘，也保留前 128 KiB body 预览给内存 TransactionStore。
+        let previewBodyLimit: Int?
+        if let bodyStore = options.bodyStore {
+            previewBodyLimit = max(bodyStore.singleBodyLimit, TransactionStore.defaultPreviewSingleBodyLimit)
+        } else if options.store != nil {
+            previewBodyLimit = TransactionStore.defaultPreviewSingleBodyLimit
+        } else {
+            previewBodyLimit = nil
         }
-        let responseBodyBuffer = options.bodyStore.map {
-            BodyCaptureBuffer(limit: $0.singleBodyLimit)
-        }
+        let requestBodyBuffer = previewBodyLimit.map { BodyCaptureBuffer(limit: $0) }
+        let responseBodyBuffer = previewBodyLimit.map { BodyCaptureBuffer(limit: $0) }
 
         // 2. HTTP 规则：命中 REJECT 就不建上游连接。
         var egressOverride: String?
@@ -157,11 +164,18 @@ enum HTTP1Engine {
                 switch effective {
                 case .drop:
                     if let transactionID {
+                        let reqHeaders = head.headers.map { (name: $0.name, value: $0.value) }
                         storeHeaders(transactionID: transactionID,
                                      store: options.store,
                                      headerStore: options.headerStore,
-                                     request: head.headers.map { (name: $0.name, value: $0.value) },
+                                     request: reqHeaders,
                                      response: [])
+                        options.store?.storePreview(
+                            transactionID,
+                            requestHeaders: reqHeaders,
+                            responseHeaders: [],
+                            headerPolicy: options.previewHeaderPolicy
+                        )
                         options.store?.finish(transactionID,
                                               response: nil,
                                               bytesUp: 0, bytesDown: 0,
@@ -177,11 +191,21 @@ enum HTTP1Engine {
                     let payload = RejectResponder.tinyGIFHTTPResponse
                     _ = try? await client.send(payload)
                     if let transactionID {
+                        let reqHeaders = head.headers.map { (name: $0.name, value: $0.value) }
                         storeHeaders(transactionID: transactionID,
                                      store: options.store,
                                      headerStore: options.headerStore,
-                                     request: head.headers.map { (name: $0.name, value: $0.value) },
+                                     request: reqHeaders,
                                      response: [])
+                        options.store?.storePreview(
+                            transactionID,
+                            requestHeaders: reqHeaders,
+                            responseHeaders: [(name: "Content-Type", value: "image/gif")],
+                            responseBody: RejectResponder.tinyGIFBytes,
+                            responseBodyOriginalSize: RejectResponder.tinyGIFBytes.count,
+                            responseContentType: "image/gif",
+                            headerPolicy: options.previewHeaderPolicy
+                        )
                         options.store?.finish(transactionID,
                                               response: .init(status: 200, contentType: "image/gif",
                                                               declaredLength: RejectResponder.tinyGIFBytes.count,
@@ -196,13 +220,20 @@ enum HTTP1Engine {
                 case .reject, .noDrop:
                     _ = try? await client.send(RejectResponder.forbiddenHTTPResponse)
                     if let transactionID {
+                        let reqHeaders = head.headers.map { (name: $0.name, value: $0.value) }
                         // 403 是我们自己生成的响应，不把头当源站响应存；只留请求头，
                         // 用来判断「客户端到底发了什么请求被拦」。
                         storeHeaders(transactionID: transactionID,
                                      store: options.store,
                                      headerStore: options.headerStore,
-                                     request: head.headers.map { (name: $0.name, value: $0.value) },
+                                     request: reqHeaders,
                                      response: [])
+                        options.store?.storePreview(
+                            transactionID,
+                            requestHeaders: reqHeaders,
+                            responseHeaders: [],
+                            headerPolicy: options.previewHeaderPolicy
+                        )
                         options.store?.finish(transactionID,
                                               response: .init(status: 403, contentType: nil,
                                                               declaredLength: 0, isChunked: false),
@@ -271,12 +302,25 @@ enum HTTP1Engine {
                 let headData = Data(headerLines.joined(separator: "\r\n").utf8)
                 try? await client.send(headData + body)
                 if let transactionID {
+                    let reqHeaders = requestHead.headers.map { (name: $0.name, value: $0.value) }
+                    let respHeaders: [(name: String, value: String)] = [
+                        (name: "Content-Type", value: local.contentType),
+                        (name: "Content-Length", value: "\(body.count)"),
+                        (name: "Connection", value: "close"),
+                    ]
                     storeHeaders(transactionID: transactionID, store: options.store,
                                  headerStore: options.headerStore,
-                                 request: requestHead.headers.map {
-                                     (name: $0.name, value: $0.value)
-                                 },
+                                 request: reqHeaders,
                                  response: [])
+                    options.store?.storePreview(
+                        transactionID,
+                        requestHeaders: reqHeaders,
+                        responseHeaders: respHeaders,
+                        responseBody: body,
+                        responseBodyOriginalSize: body.count,
+                        responseContentType: local.contentType,
+                        headerPolicy: options.previewHeaderPolicy
+                    )
                     options.store?.finish(
                         transactionID,
                         response: .init(status: local.status,
@@ -327,11 +371,18 @@ enum HTTP1Engine {
             options.log("上游连接失败 \(dialHost):\(dialPort)：\(error)")
             _ = try? await client.send(Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
             if let transactionID {
+                let reqHeaders = requestHead.headers.map { (name: $0.name, value: $0.value) }
                 storeHeaders(transactionID: transactionID,
                              store: options.store,
                              headerStore: options.headerStore,
-                             request: head.headers.map { (name: $0.name, value: $0.value) },
+                             request: reqHeaders,
                              response: [])
+                options.store?.storePreview(
+                    transactionID,
+                    requestHeaders: reqHeaders,
+                    responseHeaders: [],
+                    headerPolicy: options.previewHeaderPolicy
+                )
                 options.store?.finish(transactionID, response: nil,
                                       bytesUp: 0, bytesDown: 0,
                                       error: "上游连接失败：\(error)")
@@ -503,13 +554,30 @@ enum HTTP1Engine {
             options.store?.finish(transactionID, response: snapshot,
                                   bytesUp: requestBytesUp + earlyBodyBytes + bytesUp,
                                   bytesDown: headBytesDown + bytesDown)
+            let reqHeaders = requestHead.headers.map { (name: $0.name, value: $0.value) }
+            let respHeaders = (responseHead?.headers ?? []).map { (name: $0.name, value: $0.value) }
+            let reqChunked = requestHead.value("Transfer-Encoding")?.lowercased().contains("chunked") == true
+            options.store?.storePreview(
+                transactionID,
+                requestHeaders: reqHeaders,
+                responseHeaders: respHeaders,
+                requestBody: (requestBodyBuffer?.bytesSeen ?? 0) > 0 ? requestBodyBuffer?.data : nil,
+                requestBodyOriginalSize: requestBodyBuffer?.bytesSeen ?? 0,
+                requestContentType: requestHead.value("Content-Type"),
+                requestContentEncoding: requestHead.value("Content-Encoding"),
+                requestChunked: reqChunked,
+                responseBody: (responseBodyBuffer?.bytesSeen ?? 0) > 0 ? responseBodyBuffer?.data : nil,
+                responseBodyOriginalSize: responseBodyBuffer?.bytesSeen ?? 0,
+                responseContentType: responseHead?.contentType,
+                responseContentEncoding: responseHead?.value("Content-Encoding"),
+                responseChunked: responseHead?.isChunked ?? false,
+                headerPolicy: options.previewHeaderPolicy
+            )
             storeHeaders(transactionID: transactionID,
                          store: options.store,
                          headerStore: options.headerStore,
-                         request: requestHead.headers.map { (name: $0.name, value: $0.value) },
-                         response: (responseHead?.headers ?? []).map {
-                             (name: $0.name, value: $0.value)
-                         })
+                         request: reqHeaders,
+                         response: respHeaders)
             storeBodies(transactionID: transactionID,
                         store: options.store,
                         bodyStore: options.bodyStore,

@@ -13,7 +13,7 @@ struct MITMSelfTest {
     private static var passed = 0
     private static var failed = 0
 
-    private static func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
+    static func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
         if ok {
             passed += 1
             print("  PASS  \(name)")
@@ -43,6 +43,10 @@ struct MITMSelfTest {
         testHeaderStore()
         print("== 配置解析 ==")
         testConfigParsing()
+        print("== HTTPBodyDecoder 解码与格式化 ==")
+        testHTTPBodyDecoder()
+        print("== TransactionStore 预览缓存与 FIFO 淘汰 ==")
+        testTransactionPreviewEviction()
         print("")
         print(failed == 0 ? "全部通过（\(passed)）" : "失败 \(failed) / 通过 \(passed)")
         exit(failed == 0 ? 0 : 1)
