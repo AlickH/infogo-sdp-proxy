@@ -125,7 +125,10 @@ final class TSDERPClient: @unchecked Sendable {
             }, queue)
         }
 
-        let params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let params = NWParameters(tls: tls, tcp: tcp)
+        ProxyTransport.applyDefaultPhysicalInterface(to: params, host: dialHost)
         let c = NWConnection(host: NWEndpoint.Host(dialHost), port: nwPort, using: params)
         lock.lock(); self.conn = c; lock.unlock()
 

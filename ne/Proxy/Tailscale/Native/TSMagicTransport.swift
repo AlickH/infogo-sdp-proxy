@@ -346,11 +346,18 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         }
 
         let now = Date()
+        let isHandshakeInit = (datagram.count == WGConstants.initiationSize || datagram.count == WGConstants.hybridInitiationSize)
+            && (datagram.readLE32(at: 0) & WGConstants.messageTypeMask) == WGConstants.msgInitiation
         lock.lock()
         let onlyDERP = derpOnly
         let pState = pathStates[dstNodeKey]
         let info = peersByNodeKey[dstNodeKey]
         let home = homeRegionID
+        if isHandshakeInit {
+            // 缓存最近一次在途 WG Handshake Initiation（兼容 148B 标准握手与 1348B 后量子混合握手），
+            // DERP 就绪或切入直连时立即重发，消除冷启动 5s 握手冷却。
+            lastInitiation[dstNodeKey] = (datagram, now)
+        }
         let shouldRenewDirect = !onlyDERP
             && (pState?.isDirect == true)
             && pState?.directEndpoint != nil
@@ -361,8 +368,18 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         }
         lock.unlock()
 
+        let targetRegion = (info?.homeDERP ?? 0) > 0 ? info!.homeDERP : home
         if !onlyDERP, let state = pState, state.isDirect, let directEP = state.directEndpoint {
             udpTransport.send(datagram, to: directEP)
+            // 对齐官方 magicsock：Handshake Initiation 同时经 DERP 双发，
+            // 避免 NAT 映射失效或半开时卡在 30s 直连缓存窗口内无法重握。
+            if isHandshakeInit, targetRegion > 0 {
+                ensureDERPConnected(regionID: targetRegion, preferred: targetRegion == home)
+                lock.lock()
+                let client = derpClients[targetRegion]
+                lock.unlock()
+                client?.sendPacket(datagram, toNodeKey: dstNodeKey)
+            }
             if shouldRenewDirect, let info, let discoPub = info.discoPublicKey {
                 lock.lock()
                 let shared = sharedDiscoKeys[discoPub]
@@ -377,15 +394,6 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
             return
         }
 
-        // 缓存最近一次在途 WG Handshake Initiation（兼容 148B 标准握手与 1348B 后量子混合握手），切入直连时立即重发避免 5s 冷却
-        if (datagram.count == WGConstants.initiationSize || datagram.count == WGConstants.hybridInitiationSize),
-           (datagram.readLE32(at: 0) & WGConstants.messageTypeMask) == WGConstants.msgInitiation {
-            lock.lock()
-            lastInitiation[dstNodeKey] = (datagram, now)
-            lock.unlock()
-        }
-
-        let targetRegion = (info?.homeDERP ?? 0) > 0 ? info!.homeDERP : home
         if targetRegion > 0 {
             ensureDERPConnected(regionID: targetRegion, preferred: targetRegion == home)
             lock.lock()
@@ -458,7 +466,9 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         lock.unlock()
 
         client.start(
-            onReady: { _ in },
+            onReady: { [weak self] readyRegion in
+                self?.flushPendingInitiations(forRegion: readyRegion)
+            },
             onPacket: { [weak self] srcNodeKey, payload in
                 self?.handleDERPPacket(srcNodeKey: srcNodeKey, payload: payload, regionID: regionID)
             },
@@ -483,6 +493,28 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
                 }
             }
         )
+    }
+
+    /// DERP 通道就绪时，立即补发 5 秒内因冷启动（尚未选出 HomeDERP 或 DERP 未就绪）滞留的 WG Handshake Initiation。
+    private func flushPendingInitiations(forRegion regionID: Int) {
+        let now = Date()
+        var toSend: [(Data, Data)] = []
+        lock.lock()
+        let client = derpClients[regionID]
+        let home = homeRegionID
+        for (nodeKey, cached) in lastInitiation {
+            guard now.timeIntervalSince(cached.sentAt) < 5.0 else { continue }
+            let peerHome = peersByNodeKey[nodeKey]?.homeDERP ?? 0
+            let effectiveRegion = peerHome > 0 ? peerHome : home
+            if effectiveRegion == regionID {
+                toSend.append((nodeKey, cached.datagram))
+            }
+        }
+        lock.unlock()
+        guard let client, !toSend.isEmpty else { return }
+        for (nodeKey, initPkt) in toSend {
+            client.sendPacket(initPkt, toNodeKey: nodeKey)
+        }
     }
 
     private func handleDERPPacket(srcNodeKey: Data, payload: Data, regionID: Int) {
