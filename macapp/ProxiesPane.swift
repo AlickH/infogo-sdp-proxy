@@ -215,23 +215,7 @@ struct ProxiesPane: View {
             },
             bottomLeading: {
                 if isSDP && sdpNeedsRelogin {
-                    Button {
-                        sheet = .reloginSDP(p.name)
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 9.5, weight: .bold))
-                            Text("重新登录")
-                                .font(.system(size: 10, weight: .semibold))
-                        }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 7)
-                        .frame(height: 16)
-                        .background(Color.red.opacity(0.85), in: Capsule())
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .help("SDP 会话已失效，点击扫码重新登录")
+                    MetricTileCaptionText(text: "需要重新登录")
                 } else {
                     HStack(spacing: 6) {
                         MetricTileCaptionText(text: subtitle.isEmpty ? "—" : subtitle)
