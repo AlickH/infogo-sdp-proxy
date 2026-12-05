@@ -785,8 +785,9 @@ public struct Profile: Equatable, Sendable {
         private static let skipCertHelp = "只在服务端证书不受信任时打开。"
         private static let udpHelp = "允许通过该节点转发 UDP。"
         private static let clientFingerprintOptions = [
-            "", "chrome", "chrome-133", "firefox-120",
-            "firefox-148", "safari-16", "safari-26",
+            "", "chrome", "firefox", "safari", "random",
+            "chrome-133", "firefox-120", "firefox-148",
+            "safari-16", "safari-26",
         ]
 
         /// 该类型下哪些字段是必填的。
@@ -966,6 +967,9 @@ public struct Profile: Equatable, Sendable {
                 ]
                 if type.lowercased() == "https" {
                     f.append(.init("sni", "SNI", section: "传输"))
+                    f.append(.init("fingerprint", "证书指纹 (SHA-256)",
+                                   hint: "64 位十六进制（可选，固定服务端证书）",
+                                   section: "传输"))
                     f.append(.init("skip-cert-verify", "跳过证书校验", toggle: true,
                                    section: "传输", help: skipCertHelp))
                 }
@@ -980,6 +984,9 @@ public struct Profile: Equatable, Sendable {
                 ]
                 if type.lowercased() == "socks5-tls" {
                     f.append(.init("sni", "SNI", section: "传输"))
+                    f.append(.init("fingerprint", "证书指纹 (SHA-256)",
+                                   hint: "64 位十六进制（可选，固定服务端证书）",
+                                   section: "传输"))
                     f.append(.init("skip-cert-verify", "跳过证书校验", toggle: true,
                                    section: "传输", help: skipCertHelp))
                 }
@@ -1056,12 +1063,18 @@ public struct Profile: Equatable, Sendable {
                     .init("network", "传输", section: "传输",
                           options: ["", "tcp", "ws", "grpc", "h2", "httpupgrade", "http"]),
                     .init("ws-path", "WS 路径", hint: "/", section: "传输"),
+                    .init("ws-host", "WS Host", hint: "可选，覆盖 Host 头", section: "传输"),
+                    .init("grpc-service-name", "gRPC Service Name", hint: "可选", section: "传输"),
                     .init("sni", "SNI", section: "传输"),
                     .init("alpn", "ALPN", hint: "h2,http/1.1（可选）", section: "传输"),
+                    .init("fingerprint", "证书指纹 (SHA-256)", hint: "64 位十六进制（可选，固定服务端证书）",
+                          section: "传输"),
                     .init("client-fingerprint", "TLS 指纹", section: "传输",
                           options: clientFingerprintOptions),
                     .init("skip-cert-verify", "跳过证书校验", toggle: true,
                           section: "传输", help: skipCertHelp),
+                    .init("udp", "支持 UDP", toggle: true, defaultOn: true, section: "选项",
+                          help: udpHelp),
                 ]
 
             case "vless":
@@ -1200,10 +1213,14 @@ public struct Profile: Equatable, Sendable {
                     .init("password", "密码", secret: true, section: "服务器"),
                     .init("sni", "SNI", section: "传输"),
                     .init("alpn", "ALPN", hint: "h3", section: "传输"),
+                    .init("fingerprint", "证书指纹 (SHA-256)", hint: "64 位十六进制（可选，固定服务端证书）",
+                          section: "传输"),
                     .init("congestion-controller", "拥塞控制", section: "传输",
-                          options: ["", "cubic", "bbr", "new_reno"]),
+                          options: ["", "bbr", "cubic", "new_reno"]),
                     .init("udp-relay-mode", "UDP 中继模式", section: "选项",
                           options: ["", "native", "quic"]),
+                    .init("udp-over-stream", "UDP over Stream", toggle: true, section: "选项"),
+                    .init("heartbeat-interval", "心跳间隔", hint: "毫秒，默认 10000", section: "选项"),
                     .init("reduce-rtt", "0-RTT 握手", toggle: true, section: "选项"),
                     .init("disable-sni", "禁用 SNI", toggle: true, section: "选项"),
                     .init("skip-cert-verify", "跳过证书校验", toggle: true,
@@ -1247,10 +1264,17 @@ public struct Profile: Equatable, Sendable {
                     .init("auth-str", "Auth（明文）", secret: true, section: "服务器"),
                     .init("sni", "SNI", section: "传输"),
                     .init("alpn", "ALPN", hint: "默认 hysteria，可逗号分隔", section: "传输"),
+                    .init("fingerprint", "证书指纹 (SHA-256)", hint: "64 位十六进制（可选，固定服务端证书）",
+                          section: "传输"),
+                    .init("obfs", "混淆密码", hint: "可选", secret: true, section: "传输"),
                     .init("skip-cert-verify", "跳过证书校验", toggle: true,
                           section: "传输", help: skipCertHelp),
                     .init("up", "上行速率", hint: "100 Mbps", section: "选项"),
                     .init("down", "下行速率", hint: "100 Mbps", section: "选项"),
+                    .init("ports", "端口跳跃", hint: "20000-30000,443（可选）", section: "选项"),
+                    .init("hop-interval", "跳跃间隔", hint: "秒或区间，如 30 或 30-60", section: "选项"),
+                    .init("udp", "支持 UDP", toggle: true, defaultOn: true, section: "选项",
+                          help: udpHelp),
                 ]
 
             case "openvpn":
@@ -1303,6 +1327,9 @@ public struct Profile: Equatable, Sendable {
                     .init("port", "端口", hint: "443", section: "服务器"),
                     .init("password", "密码", secret: true, section: "服务器"),
                     .init("sni", "SNI", section: "传输"),
+                    .init("alpn", "ALPN", hint: "可选，逗号分隔", section: "传输"),
+                    .init("fingerprint", "证书指纹 (SHA-256)", hint: "64 位十六进制（可选，固定服务端证书）",
+                          section: "传输"),
                     .init("client-fingerprint", "TLS 指纹", section: "传输",
                           options: clientFingerprintOptions),
                     .init("skip-cert-verify", "跳过证书校验", toggle: true,
@@ -1321,6 +1348,8 @@ public struct Profile: Equatable, Sendable {
                           help: "默认使用 HTTP/2，开启后改走 QUIC / HTTP/3。"),
                     .init("sni", "SNI", section: "传输"),
                     .init("alpn", "ALPN", hint: "h2 / h3（可选）", section: "传输"),
+                    .init("fingerprint", "证书指纹 (SHA-256)", hint: "64 位十六进制（可选，固定服务端证书）",
+                          section: "传输"),
                     .init("client-fingerprint", "TLS 指纹", section: "传输",
                           options: clientFingerprintOptions),
                     .init("skip-cert-verify", "跳过证书校验", toggle: true,

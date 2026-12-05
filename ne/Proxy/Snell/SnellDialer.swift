@@ -680,6 +680,7 @@ final class SnellConnection: @unchecked Sendable {
         if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
             tcp.noDelay = true
         }
+        ProxyTransport.applyDefaultPhysicalInterface(to: params, host: config.server)
         let conn = NWConnection(host: NWEndpoint.Host(config.server),
                                 port: nwPort, using: params)
         try waitReady(conn: conn, timeout: timeout)

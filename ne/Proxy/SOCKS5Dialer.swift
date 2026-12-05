@@ -304,6 +304,9 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
         while let info = cursor {
             let fd = socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
             if fd >= 0 {
+                ProxyTransport.bindDefaultPhysicalInterface(
+                    fd: fd, addr: info.pointee.ai_addr, family: info.pointee.ai_family,
+                    explicitInterface: net.interfaceName)
                 if Darwin.connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 {
                     var tv = timeval(tv_sec: 1, tv_usec: 0)
                     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv,

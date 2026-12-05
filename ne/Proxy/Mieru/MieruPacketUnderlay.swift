@@ -879,6 +879,10 @@ enum MieruPacketClient {
         while let info = candidate {
             let fd = socket(info.pointee.ai_family, info.pointee.ai_socktype,
                             info.pointee.ai_protocol)
+            if fd >= 0 {
+                ProxyTransport.bindDefaultPhysicalInterface(
+                    fd: fd, addr: info.pointee.ai_addr, family: info.pointee.ai_family)
+            }
             if fd < 0 {
                 lastError = "socket errno=\(errno)"
             } else if Darwin.connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 {

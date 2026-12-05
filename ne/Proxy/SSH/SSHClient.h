@@ -24,6 +24,10 @@ typedef void (^SSHReceiveCompletion)(NSData * _Nullable data, BOOL eof,
 NS_SWIFT_SENDABLE
 @interface SSHClient : NSObject
 
+/// 注入默认物理出口网卡索引提供者（由 MergedProvider 注入 PhysicalPath.shared.index）。
+/// 公网目标自动绑定 IP_BOUND_IF / IPV6_BOUND_IF，避免 TUN 模式下回环进 utun。
++ (void)setDefaultPhysicalInterfaceProvider:(uint32_t (^ _Nullable)(void))provider;
+
 - (instancetype)initWithServer:(NSString *)server
                           port:(uint16_t)port
                       username:(NSString *)username

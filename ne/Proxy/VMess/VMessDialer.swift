@@ -181,8 +181,8 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         // uTLS ClientHello ID，这里只有 chrome 与实现一致。
         if let fingerprint = config["client-fingerprint"],
            !fingerprint.trimmingCharacters(in: .whitespaces).isEmpty,
-           fingerprint.trimmingCharacters(in: .whitespaces).lowercased() != "chrome" {
-            return "Restls 的 client-fingerprint 只支持 chrome（收到 \(fingerprint)）"
+           ClientFingerprint.normalize(fingerprint) == nil {
+            return "Restls 的 client-fingerprint=\(fingerprint) 未实现"
         }
         return nil
     }
@@ -500,15 +500,13 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         if Self.jlsError(config: config, maps: maps, reality: reality) != nil {
             return false
         }
+        if NetOptions.parse(config: config).error != nil { return false }
         if reality != nil {
             guard network == "tcp" || network.isEmpty else { return false }
             if tlsModifiers.needsBoringTLS { return false }
             if let fingerprint = config["client-fingerprint"],
                !fingerprint.trimmingCharacters(in: .whitespaces).isEmpty {
-                // REALITY 的 ClientHello 是 Chrome 形态：只认 chrome，其它
-                // 指纹不能假装实现。
-                guard fingerprint.trimmingCharacters(in: .whitespaces).lowercased()
-                        == "chrome" else { return false }
+                guard ClientFingerprint.normalize(fingerprint) != nil else { return false }
             }
         }
         // HTTP/1.1 obfs（mihomo/Xray 的 `network: http`）：首包是 HTTP 请求
@@ -610,6 +608,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     private let mkcpOptions: MKCPOptions?
     /// network=mekya 的 Mekya 参数（nil = 不是 mekya 节点，或参数不合法）。
     private let mekyaOptions: MekyaOptions?
+    private let net: NetOptions
     private let configError: String?
 
     init(name: String, config: [String: String],
@@ -661,9 +660,8 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
                 realityError = "vmess REALITY 的 TLS 不支持 mTLS/ECH/pinning/name-cert-verify"
             } else if let fingerprint = config["client-fingerprint"],
                       !fingerprint.trimmingCharacters(in: .whitespaces).isEmpty,
-                      fingerprint.trimmingCharacters(in: .whitespaces).lowercased()
-                        != "chrome" {
-                realityError = "vmess REALITY 的 client-fingerprint 只支持 chrome（收到 \(fingerprint)）"
+                      ClientFingerprint.normalize(fingerprint) == nil {
+                realityError = "vmess REALITY 的 client-fingerprint=\(fingerprint) 未实现"
             } else {
                 realityError = nil
             }
@@ -678,7 +676,11 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         self.mkcpOptions = mkcp.options
         let mekya = Self.mekyaConfig(config: config, maps: maps)
         self.mekyaOptions = mekya.options
-        if let modifier = Self.unsupportedModifier(config: config, maps: maps) {
+        let netParsed = NetOptions.parse(config: config)
+        self.net = netParsed.options
+        if let netError = netParsed.error {
+            self.configError = "vmess 网络选项无效：\(netError)"
+        } else if let modifier = Self.unsupportedModifier(config: config, maps: maps) {
             self.configError = "vmess 暂不支持修饰器 \(modifier)"
         } else if let realityError {
             self.configError = realityError
@@ -1055,9 +1057,9 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
             let base = GRPCBaseFactory(
                 key: TransportLayer.grpcBaseKey(server: server, port: port,
                                                 tls: pooledTLSOptions),
-                open: { [server, port, pooledTLSOptions] baseQueue, done in
+                open: { [server, port, pooledTLSOptions, net] baseQueue, done in
                     ProxyTransport.connectStream(server: server, port: port,
-                                                 tls: pooledTLSOptions,
+                                                 tls: pooledTLSOptions, net: net,
                                                  queue: baseQueue, completion: done)
                 })
             TransportLayer.openPooledGRPC(
@@ -1140,7 +1142,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         }
         let tlsOptions = tls
         ProxyTransport.connectStream(server: server, port: port, tls: tlsOptions,
-                                     queue: queue) { result in
+                                     net: net, queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))

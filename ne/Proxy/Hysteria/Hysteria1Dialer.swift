@@ -36,6 +36,8 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
     private let obfsPassword: String
     private let ports: [UInt16]
     private let hopSeconds: Double
+    private let fingerprint: String
+    private let net: NetOptions
     private let configError: String?
 
     private let lock = NSLock()
@@ -122,8 +124,22 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
             error = "hysteria 需要 up/down（例如 \"100 Mbps\"）"
         }
 
-        if error == nil, let modifier = Self.unsupportedTLSModifier(config, type: "hysteria v1") {
-            error = modifier
+        var parsedFingerprint = ""
+        let rawFingerprint = Hysteria2Dialer.trimmed(config["fingerprint"])
+        if error == nil, !rawFingerprint.isEmpty {
+            let normalized = rawFingerprint.replacingOccurrences(of: ":", with: "").lowercased()
+            if normalized.count == 64 && normalized.allSatisfy({ $0.isHexDigit }) {
+                parsedFingerprint = normalized
+            } else {
+                error = "hysteria v1 fingerprint 必须是 32 字节（sha256）十六进制"
+            }
+        }
+        let netParsed = NetOptions.parse(config: config)
+        if error == nil, let netError = netParsed.error {
+            error = "hysteria v1 网络选项无效：\(netError)"
+        }
+        if error == nil, !Hysteria2Dialer.trimmed(config["client-fingerprint"]).isEmpty {
+            error = "hysteria v1 尚未实现 client-fingerprint（不能静默忽略）"
         }
         self.server = server
         self.port = port > 0 ? port : (parsedPorts.first ?? 0)
@@ -138,6 +154,8 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
         self.obfsPassword = obfs
         self.ports = parsedPorts
         self.hopSeconds = hopSeconds
+        self.fingerprint = error == nil ? parsedFingerprint : ""
+        self.net = netParsed.options
         self.configError = error
     }
 
@@ -215,7 +233,9 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
             auth: auth, upBps: upBps, downBps: downBps,
             alpn: alpn, fastOpen: fastOpen,
             obfsType: obfsType, obfsPassword: obfsPassword,
-            ports: ports, hopSeconds: hopSeconds)
+            ports: ports, hopSeconds: hopSeconds,
+            fingerprint: fingerprint,
+            interfaceName: net.interfaceName, ipVersion: net.ipVersion.rawValue)
         client = fresh
         return fresh
     }
@@ -317,16 +337,8 @@ final class Hysteria1UDPTransport: UDPFlowTransport, @unchecked Sendable {
         let isClosed = closed
         lock.unlock()
         if isClosed { return DialerError.transport("hysteria1 UDP 会话已关闭") }
-        var failure: Error?
-        let semaphore = DispatchSemaphore(value: 0)
-        session.send(payload, host: host, port: port) { error in
-            failure = error
-            semaphore.signal()
-        }
-        if semaphore.wait(timeout: .now() + 5) == .timedOut {
-            return DialerError.transport("hysteria1 UDP 发送超时")
-        }
-        return failure
+        session.send(payload, host: host, port: port) { _ in }
+        return nil
     }
 
     func receive() -> (payload: Data, address: String)? {

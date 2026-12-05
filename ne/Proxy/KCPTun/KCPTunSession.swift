@@ -66,8 +66,10 @@ final class KCPTunSession: @unchecked Sendable {
             finishHandshake(DialerError.badConfig("kcptun 端口非法"))
             return
         }
+        let params = NWParameters.udp
+        ProxyTransport.applyDefaultPhysicalInterface(to: params, host: options.host)
         let conn = NWConnection(host: NWEndpoint.Host(options.host), port: port,
-                                using: .udp)
+                                using: params)
         connection = conn
         conn.stateUpdateHandler = { [weak self] state in
             guard let self else { return }

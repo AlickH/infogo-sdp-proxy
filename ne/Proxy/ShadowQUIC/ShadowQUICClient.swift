@@ -58,10 +58,11 @@ final class ShadowQUICConnection: @unchecked Sendable {
     init(host: String, port: UInt16, sni: String?, alpn: String?,
          username: String, password: String,
          upBps: UInt64 = 0, downBps: UInt64 = 0,
-         congestionControl: QUICCongestionControlKind = .newReno,
+         congestionControl: QUICCongestionControlKind = .bbr,
          sessionCache: QUICSessionCache? = nil,
          enableEarlyData: Bool = false,
-         maxDatagramFrameSize: UInt64 = 1400) {
+         maxDatagramFrameSize: UInt64 = 1400,
+         interfaceName: String = "", ipVersion: String = "dual") {
         let protocols = (alpn ?? "").split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
@@ -72,6 +73,8 @@ final class ShadowQUICConnection: @unchecked Sendable {
 
         var configuration = SwiftQUICConnection.Configuration(alpn: serverALPN)
         configuration.serverName = serverName
+        configuration.interfaceName = interfaceName
+        configuration.ipVersion = ipVersion
         configuration.handshakeTimeout = 15
         configuration.idleTimeout = 60
         // 1400 = QUIC 包长上限（加上 IP/UDP 头仍在 1500 MTU 内），与

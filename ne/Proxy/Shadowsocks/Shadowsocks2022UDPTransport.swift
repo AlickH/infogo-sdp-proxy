@@ -45,10 +45,12 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
         self.sessionID = sid
         self.sendSubkey = Shadowsocks2022Stream.deriveSubkey(
             psk: psk, salt: sid, length: method.keyLength)
+        let params = NWParameters.udp
+        ProxyTransport.applyDefaultPhysicalInterface(to: params, host: server)
         self.connection = NWConnection(
             host: NWEndpoint.Host(server),
             port: NWEndpoint.Port(rawValue: port)!,
-            using: .udp)
+            using: params)
         connection.start(queue: queue)
         readNext()
     }

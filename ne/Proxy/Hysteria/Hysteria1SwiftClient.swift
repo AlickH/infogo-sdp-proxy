@@ -43,6 +43,9 @@ final class Hysteria1SwiftClient: @unchecked Sendable {
     private let obfsPassword: String
     private let hopPorts: [UInt16]
     private let hopSeconds: Double
+    private let fingerprint: String
+    private let interfaceName: String
+    private let ipVersion: String
 
     private let queue: DispatchQueue = {
         let queue = DispatchQueue(label: "com.alick.sdp.hysteria1.swift")
@@ -74,7 +77,8 @@ final class Hysteria1SwiftClient: @unchecked Sendable {
     init(server: String, port: UInt16, sni: String, insecure: Bool, auth: Data,
          upBps: UInt64, downBps: UInt64, alpn: [String], fastOpen: Bool,
          obfsType: String, obfsPassword: String,
-         ports: [UInt16], hopSeconds: Double) {
+         ports: [UInt16], hopSeconds: Double,
+         fingerprint: String = "", interfaceName: String = "", ipVersion: String = "dual") {
         self.server = server
         self.port = port
         self.sni = sni
@@ -88,6 +92,9 @@ final class Hysteria1SwiftClient: @unchecked Sendable {
         self.obfsPassword = obfsPassword
         self.hopPorts = ports
         self.hopSeconds = hopSeconds
+        self.fingerprint = fingerprint
+        self.interfaceName = interfaceName
+        self.ipVersion = ipVersion
         // 官方 v1 的 addrIndex 随机：初始连接就落在 ports 列表里的随机一个。
         self.currentPort = ports.randomElement() ?? port
     }
@@ -143,6 +150,9 @@ final class Hysteria1SwiftClient: @unchecked Sendable {
             alpn: alpn.isEmpty ? ["hysteria"] : alpn)
         config.serverName = sni.isEmpty ? nil : sni
         config.insecure = insecure
+        config.pinnedCertificateSHA256 = fingerprint.isEmpty ? nil : fingerprint
+        config.interfaceName = interfaceName
+        config.ipVersion = ipVersion
         config.initialMaxData = 32 * 1024 * 1024
         config.initialMaxStreamData = 16 * 1024 * 1024
         config.maxDatagramSize = 1400

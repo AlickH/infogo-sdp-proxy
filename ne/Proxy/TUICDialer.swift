@@ -76,9 +76,9 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
                 .trimmingCharacters(in: .whitespaces).lowercased()
             let ccKind: QUICCongestionControlKind = {
                 switch ccRaw {
-                case "bbr": return .bbr
+                case "cubic": return .cubic
                 case "newreno", "new_reno", "new-reno": return .newReno
-                default: return .cubic
+                default: return .bbr
                 }
             }()
             let reduceRTT = config.bool("reduce-rtt")
@@ -86,21 +86,32 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
             let heartbeatMs = Double((config["heartbeat-interval"] ?? "").trimmingCharacters(in: .whitespaces))
             let heartbeatInterval = max(1.0, (heartbeatMs ?? 10_000.0) / 1000.0)
             let stack = (config["quic-stack"] ?? "swift").lowercased()
-            // ECH（mihomo ech-opts）：QUIC TLS 走 QUICTLSBridge 时才能设置
-            // SSL_set1_ech_config_list；Network.framework 的 QUIC 没有自定义
-            // ClientHello 的入口，配了 ECH 必须明确拒绝。
             let ech = QUICEchOptions.parse(maps: maps)
             let clientCert = QUICClientCertificate.parse(config: config)
-            if relayMode == nil {
-                error = "tuic 不支持的 udp-relay-mode=\(udpRelayMode)（只支持 native/quic）"
-            } else if let echError = ech.configError {
-                error = "tuic \(echError)"
-            } else if let certError = clientCert.error {
-                error = "tuic \(certError)"
-            } else if ech.enabled, stack == "network" {
-                error = "tuic quic-stack=network 不支持 ech-opts："
-                    + "Network.framework 的 QUIC 不暴露 ClientHello，无法设置 "
-                    + "ECHConfigList；请用 quic-stack=swift"
+            let netParsed = NetOptions.parse(config: config)
+            var parsedFingerprint = ""
+            let rawFingerprint = (config["fingerprint"] ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rawFingerprint.isEmpty {
+                let norm = rawFingerprint.replacingOccurrences(of: ":", with: "").lowercased()
+                if norm.count == 64 && norm.allSatisfy({ $0.isHexDigit }) {
+                    parsedFingerprint = norm
+                } else {
+                    error = "tuic fingerprint 必须是 32 字节（sha256）十六进制"
+                }
+            }
+            if error == nil {
+                if relayMode == nil {
+                    error = "tuic 不支持的 udp-relay-mode=\(udpRelayMode)（只支持 native/quic）"
+                } else if let echError = ech.configError {
+                    error = "tuic \(echError)"
+                } else if let certError = clientCert.error {
+                    error = "tuic \(certError)"
+                } else if let netError = netParsed.error {
+                    error = "tuic 网络选项无效：\(netError)"
+                } else if (ech.enabled || !parsedFingerprint.isEmpty || netParsed.options.hasOptions), stack == "network" {
+                    error = "tuic quic-stack=network 不支持 ech-opts/fingerprint/网络选项；请用 quic-stack=swift"
+                }
             }
             if error == nil, let relayMode {
                 if stack == "network" {
@@ -116,6 +127,9 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
                                             skipVerify: skipVerify,
                                             echConfigList: ech.configList,
                                             clientCertificate: clientCert,
+                                            fingerprint: parsedFingerprint,
+                                            interfaceName: netParsed.options.interfaceName,
+                                            ipVersion: netParsed.options.ipVersion.rawValue,
                                             udpRelayMode: relayMode,
                                             congestionControl: ccKind,
                                             cwndPackets: cwndPackets,
@@ -125,8 +139,6 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
                     error = "tuic 不支持的 quic-stack=\(stack)"
                 }
             }
-            // Network.framework 的 QUIC 没有独立 SNI / 禁 SNI 配置，显式拒绝而不是
-            // 悄悄用 server 当 SNI。
             if error == nil, stack == "network", (disableSNI || (!sni.isEmpty && sni != server)) {
                 error = "tuic quic-stack=network 不支持 disable-sni 或独立 SNI；请用 swift"
             }
@@ -141,13 +153,9 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
         if udpOverStream && (uotVersion != 1 && uotVersion != 2) {
             error = "tuic udp-over-stream-version=\(rawUOTVersion) 不支持（只支持 1/2）"
         }
-        // 这些 TLS 选项当前没有接入；不能静默当普通 TLS 连接。
-        // ech-opts 已接线（见上面的 QUICEchOptions），不在这个列表里。
-        for key in ["fingerprint", "client-fingerprint"] {
-            if let value = config[key], !value.trimmingCharacters(in: .whitespaces).isEmpty {
-                error = "tuic 尚未实现 \(key)"
-                break
-            }
+        if error == nil, let value = config["client-fingerprint"],
+           !value.trimmingCharacters(in: .whitespaces).isEmpty {
+            error = "tuic 尚未实现 client-fingerprint"
         }
         self.udpOverStream = udpOverStream
         self.udpOverStreamVersion = uotVersion
@@ -225,11 +233,11 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
             let sni = (config["sni"] ?? "").trimmingCharacters(in: .whitespaces)
             if disableSNI || (!sni.isEmpty && sni != server) { return false }
         }
-        for key in ["fingerprint", "client-fingerprint"] {
-            if let value = config[key], !value.trimmingCharacters(in: .whitespaces).isEmpty {
-                return false
-            }
+        if let value = config["client-fingerprint"],
+           !value.trimmingCharacters(in: .whitespaces).isEmpty {
+            return false
         }
+        if NetOptions.parse(config: config).error != nil { return false }
         // ech-opts 已实现（swift 栈生效；network 栈/非法字段由 init 给出明确
         // 拒绝原因，这里返回 true 让节点注册、拨号时报错，而不是泛泛地说
         // 「该变体没有原生实现」）。
@@ -377,6 +385,9 @@ actor TUICSwiftCore: TUICCoreHandle {
     private let echConfigList: Data?
     /// mTLS 客户端证书；空表示不做客户端认证。
     private let clientCertificate: QUICClientCertificate
+    private let fingerprint: String
+    private let interfaceName: String
+    private let ipVersion: String
     private let udpRelayMode: TUICUDPRelayMode
     private let congestionControl: QUICCongestionControlKind
     private let cwndPackets: Int
@@ -397,8 +408,9 @@ actor TUICSwiftCore: TUICCoreHandle {
     init(host: String, port: UInt16, sniHost: String, sni: String, uuid: Data, password: String,
          alpn: [String], skipVerify: Bool, echConfigList: Data?,
          clientCertificate: QUICClientCertificate,
+         fingerprint: String = "", interfaceName: String = "", ipVersion: String = "dual",
          udpRelayMode: TUICUDPRelayMode = .native,
-         congestionControl: QUICCongestionControlKind = .cubic,
+         congestionControl: QUICCongestionControlKind = .bbr,
          cwndPackets: Int = 0,
          heartbeatInterval: TimeInterval = 10,
          reduceRTT: Bool = false) {
@@ -411,6 +423,9 @@ actor TUICSwiftCore: TUICCoreHandle {
         self.skipVerify = skipVerify
         self.echConfigList = echConfigList
         self.clientCertificate = clientCertificate
+        self.fingerprint = fingerprint
+        self.interfaceName = interfaceName
+        self.ipVersion = ipVersion
         self.udpRelayMode = udpRelayMode
         self.congestionControl = congestionControl
         self.cwndPackets = cwndPackets
@@ -657,6 +672,9 @@ actor TUICSwiftCore: TUICCoreHandle {
         config.serverName = serverName
         config.insecure = skipVerify
         config.echConfigList = echConfigList
+        config.pinnedCertificateSHA256 = fingerprint.isEmpty ? nil : fingerprint
+        config.interfaceName = interfaceName
+        config.ipVersion = ipVersion
         if !clientCertificate.isEmpty {
             config.clientCertificatePEM = clientCertificate.certificatePEM
             config.clientPrivateKeyPEM = clientCertificate.privateKeyPEM
@@ -1138,19 +1156,11 @@ final class TUICUDPFlow: UDPFlowTransport, @unchecked Sendable {
         lock.unlock()
         if isClosed { return DialerError.transport("tuic UDP 已关闭") }
         guard let backend else { return DialerError.transport("tuic UDP 已释放") }
-        let box = ErrorBox()
-        let sem = DispatchSemaphore(value: 0)
+        let assoc = assocID
         Task {
-            do {
-                try await backend.sendUDP(payload, host: host, port: port,
-                                          assocID: assocID)
-            } catch {
-                box.set(error)
-            }
-            sem.signal()
+            try? await backend.sendUDP(payload, host: host, port: port, assocID: assoc)
         }
-        sem.wait()
-        return box.get()
+        return nil
     }
 
     func receive() -> (payload: Data, address: String)? {

@@ -9,6 +9,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <string.h>
+#include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -16,6 +17,37 @@
 #include <mutex>
 
 namespace {
+
+static uint32_t (^gSSHPhysicalIfProvider)(void) = nil;
+
+static bool ssh_is_public_sockaddr(const struct sockaddr *addr) {
+    if (!addr) return false;
+    if (addr->sa_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+        uint32_t v = ntohl(sin->sin_addr.s_addr);
+        uint32_t a = (v >> 24) & 0xFF;
+        uint32_t b = (v >> 16) & 0xFF;
+        if (a == 0 || a == 10 || a == 127) return false;
+        if (a == 100 && (b >= 64 && b <= 127)) return false;
+        if (a == 169 && b == 254) return false;
+        if (a == 172 && (b >= 16 && b <= 31)) return false;
+        if (a == 192 && b == 168) return false;
+        if (a >= 224) return false;
+        return true;
+    }
+    if (addr->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)addr;
+        const uint8_t *raw = sin6->sin6_addr.s6_addr;
+        bool allZero = true;
+        for (int i = 0; i < 15; i++) if (raw[i] != 0) { allZero = false; break; }
+        if (allZero && (raw[15] == 0 || raw[15] == 1)) return false;
+        if ((raw[0] & 0xFE) == 0xFC) return false;
+        if (raw[0] == 0xFE && (raw[1] & 0xC0) == 0x80) return false;
+        if (raw[0] == 0xFF) return false;
+        return true;
+    }
+    return false;
+}
 
 const NSUInteger SSHReadChunk = 64 * 1024;
 const NSUInteger SSHWriteChunk = 64 * 1024;
@@ -110,6 +142,10 @@ static void *SSHClientThreadMain(void *context);
 
     // 仅 I/O 线程
     int _blockDirections;
+}
+
++ (void)setDefaultPhysicalInterfaceProvider:(uint32_t (^ _Nullable)(void))provider {
+    gSSHPhysicalIfProvider = [provider copy];
 }
 
 - (instancetype)initWithServer:(NSString *)server
@@ -392,6 +428,16 @@ static void *SSHClientThreadMain(void *context);
         }
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+        if (gSSHPhysicalIfProvider && ssh_is_public_sockaddr(ai->ai_addr)) {
+            uint32_t ifIdx = gSSHPhysicalIfProvider();
+            if (ifIdx > 0) {
+                if (ai->ai_family == AF_INET) {
+                    setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifIdx, sizeof(ifIdx));
+                } else if (ai->ai_family == AF_INET6) {
+                    setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &ifIdx, sizeof(ifIdx));
+                }
+            }
+        }
 
         int flags = fcntl(fd, F_GETFL, 0);
         if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);

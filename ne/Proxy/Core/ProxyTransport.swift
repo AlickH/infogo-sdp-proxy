@@ -286,7 +286,9 @@ struct NetOptions: Sendable, Equatable {
     /// DirectEgress），语义自动一致。
     static let supportedTypes: Set<String> = [
         "socks5", "socks5-tls", "socks", "http", "https", "trojan",
-        "vless", "hysteria2", "hy2",
+        "vless", "hysteria2", "hy2", "hysteria",
+        "ss", "shadowsocks", "vmess", "ssr", "shadowsocksr",
+        "tuic", "shadowquic", "anytls", "trusttunnel",
     ]
 
     /// 注册阶段的统一校验（`StreamProxyEngine.register` 与自检共用）。
@@ -552,9 +554,10 @@ enum ClientFingerprint {
 }
 
 enum ProxyTransport {
-    /// 默认物理出口网卡提供者（由 MergedProvider 注入 `PhysicalPath.shared.interface`）。
+    /// 默认物理出口网卡提供者（由 MergedProvider 注入 `PhysicalPath.shared.interface` / `.index`）。
     /// 当节点未指定 `interface-name` 且目标为公网 IP 时自动绑定，避免外联依赖脆弱的 `/32` 排除路由。
     nonisolated(unsafe) static var defaultPhysicalInterface: (@Sendable () -> NWInterface?)?
+    nonisolated(unsafe) static var defaultPhysicalInterfaceIndex: (@Sendable () -> UInt32)?
 
     /// 判断是否为公网 IPv4（排除回环、RFC1918 私网、CGNAT 100.64/10、链路本地），
     /// 防止把经 WG/Tailnet 内网可达的代理服务器错误绑到物理网卡。
@@ -571,6 +574,112 @@ enum ProxyTransport {
         if a == 192 && b == 168 { return false }
         if a >= 224 { return false }
         return true
+    }
+
+    private static func isPublicIPv6(_ host: String) -> Bool {
+        var addr = in6_addr()
+        guard host.withCString({ inet_pton(AF_INET6, $0, &addr) }) == 1 else { return false }
+        return withUnsafeBytes(of: addr) { raw in
+            guard raw.count == 16 else { return false }
+            var allZero = true
+            for i in 0..<15 where raw[i] != 0 { allZero = false; break }
+            if allZero && (raw[15] == 0 || raw[15] == 1) { return false }
+            if (raw[0] & 0xFE) == 0xFC { return false }
+            if raw[0] == 0xFE && (raw[1] & 0xC0) == 0x80 { return false }
+            if raw[0] == 0xFF { return false }
+            return true
+        }
+    }
+
+    private static func isPublicSockaddr(_ addr: UnsafePointer<sockaddr>) -> Bool {
+        let family = Int32(addr.pointee.sa_family)
+        if family == AF_INET {
+            let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+            let v = UInt32(bigEndian: sin.sin_addr.s_addr)
+            let a = (v >> 24) & 0xFF
+            let b = (v >> 16) & 0xFF
+            if a == 0 || a == 10 || a == 127 { return false }
+            if a == 100 && (b >= 64 && b <= 127) { return false }
+            if a == 169 && b == 254 { return false }
+            if a == 172 && (b >= 16 && b <= 31) { return false }
+            if a == 192 && b == 168 { return false }
+            if a >= 224 { return false }
+            return true
+        }
+        if family == AF_INET6 {
+            var sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+            return withUnsafeBytes(of: &sin6.sin6_addr) { raw in
+                guard raw.count == 16 else { return false }
+                var allZero = true
+                for i in 0..<15 where raw[i] != 0 { allZero = false; break }
+                if allZero && (raw[15] == 0 || raw[15] == 1) { return false }
+                if (raw[0] & 0xFE) == 0xFC { return false }
+                if raw[0] == 0xFE && (raw[1] & 0xC0) == 0x80 { return false }
+                if raw[0] == 0xFF { return false }
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isLoopbackOrUnspecified(_ addr: UnsafePointer<sockaddr>) -> Bool {
+        let family = Int32(addr.pointee.sa_family)
+        if family == AF_INET {
+            let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+            let v = UInt32(bigEndian: sin.sin_addr.s_addr)
+            return ((v >> 24) & 0xFF) == 127 || v == 0
+        }
+        if family == AF_INET6 {
+            var sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+            return withUnsafeBytes(of: &sin6.sin6_addr) { raw in
+                guard raw.count == 16 else { return false }
+                for i in 0..<15 where raw[i] != 0 { return false }
+                return raw[15] == 0 || raw[15] == 1
+            }
+        }
+        return false
+    }
+
+    /// 为直连 NWConnection（UDP/TCP）绑定默认物理网卡，避免 TUN 模式下公网目标回环进 utun。
+    static func applyDefaultPhysicalInterface(to params: NWParameters, host: String,
+                                              net: NetOptions = NetOptions()) {
+        let bare = NetOptions.bareAddress(host)
+        if !net.interfaceName.isEmpty {
+            _ = net.applyInterface(to: params, destination: bare)
+            return
+        }
+        guard !NetOptions.skipsInterfaceBinding(bare), let iface = defaultPhysicalInterface?() else {
+            return
+        }
+        if IPv4Address(bare) != nil {
+            if isPublicIPv4(bare) { params.requiredInterface = iface }
+        } else if IPv6Address(bare) != nil {
+            if isPublicIPv6(bare) { params.requiredInterface = iface }
+        } else if let v4 = resolvedIPv4(bare) {
+            if isPublicIPv4(v4) { params.requiredInterface = iface }
+        } else {
+            params.requiredInterface = iface
+        }
+    }
+
+    /// 为直连 POSIX socket 绑定物理网卡（IP_BOUND_IF / IPV6_BOUND_IF），避免 TUN 回环。
+    static func bindDefaultPhysicalInterface(fd: Int32, addr: UnsafePointer<sockaddr>?,
+                                             family: Int32, explicitInterface: String = "") {
+        guard let addr else { return }
+        var bindIdx: UInt32 = 0
+        if !explicitInterface.isEmpty {
+            let idx = if_nametoindex(explicitInterface)
+            if idx > 0 && !isLoopbackOrUnspecified(addr) { bindIdx = idx }
+        } else if let idx = defaultPhysicalInterfaceIndex?(), idx > 0, isPublicSockaddr(addr) {
+            bindIdx = idx
+        }
+        guard bindIdx > 0 else { return }
+        var idx = bindIdx
+        if family == AF_INET {
+            setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
+        } else if family == AF_INET6 {
+            setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
+        }
     }
 
     /// 建一条到代理服务器的连接，TCP 就绪（TLS 则握手完成）后回调。

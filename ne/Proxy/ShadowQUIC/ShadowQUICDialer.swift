@@ -28,6 +28,7 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
     private let downBps: UInt64
     private let congestionControl: QUICCongestionControlKind
     private let zeroRTT: Bool
+    private let net: NetOptions
     private let configError: String?
     /// true = UDP over stream（CommandAssociateStream 0x04）；
     /// false = QUIC DATAGRAM（CommandAssociateDatagram 0x03，mihomo 默认）。
@@ -120,11 +121,14 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
             error = udpError
         }
 
-        var congestionControl = cc ?? .cubic
+        var congestionControl = cc ?? .bbr
         if up > 0 || down > 0 || cc == .brutal {
             congestionControl = .brutal
         }
-
+        let netParsed = NetOptions.parse(config: config)
+        if error == nil, let netError = netParsed.error {
+            error = "shadowquic 网络选项无效：\(netError)"
+        }
         if error == nil, let modifier = Self.unsupportedTLSModifier(config, type: "shadowquic") {
             error = modifier
         }
@@ -139,6 +143,7 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         self.downBps = down
         self.congestionControl = congestionControl
         self.zeroRTT = zeroRTT
+        self.net = netParsed.options
         self.udpOverStream = udpOptions.overStream
         self.maxDatagramFrameSize = udpOptions.maxDatagramFrameSize
         self.configError = error
@@ -169,6 +174,7 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
             return false
         }
         if Self.parseUDPOptions(config).error != nil { return false }
+        if NetOptions.parse(config: config).error != nil { return false }
         return true
     }
 
@@ -446,7 +452,9 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
                                          congestionControl: congestionControl,
                                          sessionCache: Self.sessionCache,
                                          enableEarlyData: zeroRTT,
-                                         maxDatagramFrameSize: maxDatagramFrameSize)
+                                         maxDatagramFrameSize: maxDatagramFrameSize,
+                                         interfaceName: net.interfaceName,
+                                         ipVersion: net.ipVersion.rawValue)
         if keepAliveMillis > 0 {
             fresh.setKeepAliveInterval(keepAliveMillis)
         }
@@ -489,12 +497,12 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
 
     static func parseCongestionControl(_ raw: String) -> QUICCongestionControlKind? {
         switch raw.trimmingCharacters(in: .whitespaces).lowercased() {
-        case "", "newreno", "new_reno":
+        case "", "bbr", "bbr_meta_v1", "bbr_meta_v2":
+            return .bbr
+        case "newreno", "new_reno":
             return .newReno
         case "cubic":
             return .cubic
-        case "bbr", "bbr_meta_v1", "bbr_meta_v2":
-            return .bbr
         case "brutal":
             return .brutal
         default:

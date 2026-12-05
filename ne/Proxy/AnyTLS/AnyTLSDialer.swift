@@ -53,8 +53,9 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
         let securityModes = [shadow.options != nil, restls.options != nil,
                              jls.options != nil].filter { $0 }.count
         if securityModes > 1 { return false }
-        // client-fingerprint=chrome：只接普通 TLS 路径；只支持 chrome，其它
-        // 指纹、以及需要另一条 TLS 引擎的修饰器组合在注册期明确拒绝。
+        if NetOptions.parse(config: config).error != nil { return false }
+        // client-fingerprint：支持常见浏览器短名归一化，仅接普通 TLS 路径；
+        // 与其他外层安全模式或 BoringTLS 修饰器组合在注册期明确拒绝。
         if clientFingerprintError(config: config, maps: maps, tls: tls) != nil {
             return false
         }
@@ -81,11 +82,8 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
         let raw = (config["client-fingerprint"] ?? "")
             .trimmingCharacters(in: .whitespaces)
         guard !raw.isEmpty else { return nil }
-        let value = raw.lowercased()
-        guard value == "chrome" || value == "firefox-120"
-            || value == "safari-16" || value == "chrome-133"
-            || value == "firefox-148" || value == "safari-26" else {
-            return "anytls client-fingerprint=\(raw) 未实现（只支持 chrome / firefox-120 / safari-16 / chrome-133 / firefox-148 / safari-26）"
+        guard ClientFingerprint.normalize(raw) != nil else {
+            return "anytls client-fingerprint=\(raw) 未实现（支持 chrome / firefox / safari / random 等常见指纹）"
         }
         if ShadowTLSClientOptions.parse(
             config: config, maps: maps, server: config["server"] ?? "").options != nil {
@@ -153,13 +151,16 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
         let jls = JLSClientOptions.parse(config: config, maps: maps)
         self.jls = jls.options
         let rawFingerprint = (config["client-fingerprint"] ?? "")
-            .trimmingCharacters(in: .whitespaces).lowercased()
-        self.fingerprintProfile = rawFingerprint.isEmpty ? nil : rawFingerprint
+            .trimmingCharacters(in: .whitespaces)
+        self.fingerprintProfile = ClientFingerprint.normalize(rawFingerprint)
         self.chromeFingerprint = fingerprintProfile != nil
+        let netParsed = NetOptions.parse(config: config)
         let modes = [shadow.options != nil, restls.options != nil,
                      jls.options != nil].filter { $0 }.count
         if let smuxErr = UnsupportedSmux.error(maps: maps, protocolName: "anytls") {
             self.configError = smuxErr
+        } else if let error = netParsed.error {
+            self.configError = "anytls 网络选项无效：\(error)"
         } else if let error = shadow.error {
             self.configError = "anytls shadow-tls-opts 配置无效：\(error)"
         } else if let error = restls.error {
@@ -182,6 +183,7 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
         }
         self.client = AnyTLSClient(server: server, port: port,
                                    passwordDigest: passwordDigest, tls: tls,
+                                   net: netParsed.options,
                                    chromeFingerprint: chromeFingerprint,
                                    fingerprintProfile: fingerprintProfile,
                                    shadowTLS: shadow.options,
@@ -424,12 +426,14 @@ final class AnyTLSClient: @unchecked Sendable {
     private let restls: RestlsClientOptions?
     /// JLS 外层（nil = 普通 TLS / ShadowTLS / Restls）。
     private let jls: JLSClientOptions?
+    private let net: NetOptions
     private let lock = NSLock()
     private var sessions: [AnyTLSMultiplexSession] = []
     private var sharedPaddingScheme: String?
     private var sweepTimer: DispatchSourceTimer?
 
     init(server: String, port: UInt16, passwordDigest: Data, tls: ProxyTLS,
+         net: NetOptions = NetOptions(),
          chromeFingerprint: Bool, fingerprintProfile: String?,
          shadowTLS: ShadowTLSClientOptions?, restls: RestlsClientOptions?,
          jls: JLSClientOptions?) {
@@ -437,6 +441,7 @@ final class AnyTLSClient: @unchecked Sendable {
         self.port = port
         self.passwordDigest = passwordDigest
         self.tls = tls
+        self.net = net
         self.chromeFingerprint = chromeFingerprint
         self.fingerprintProfile = fingerprintProfile
         self.shadowTLS = shadowTLS
@@ -553,7 +558,7 @@ final class AnyTLSClient: @unchecked Sendable {
             let serverHost = server
             let serverPort = port
             ProxyTransport.connectStream(server: serverHost, port: serverPort,
-                                         tls: tls, queue: queue) { result in
+                                         tls: tls, net: net, queue: queue) { result in
                 #if BORING_TLS
                 if echRequested, case .success(let stream) = result,
                    let boring = stream as? BoringTLSStream {

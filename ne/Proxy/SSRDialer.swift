@@ -49,6 +49,8 @@ final class SSRDialer: ProxyDialer, @unchecked Sendable {
     private let obfsName: String
     private let obfsParam: String
     private let config: [String: String]
+    private let net: NetOptions
+    private let netConfigError: String?
 
     /// SSR 的 auth_* 协议要求同一客户端在多条连接间复用 clientID，
     /// connectionID 单调递增（服务端按它做重放保护）。按拨号器共享。
@@ -71,6 +73,9 @@ final class SSRDialer: ProxyDialer, @unchecked Sendable {
         let obfs = (config["obfs"] ?? "plain").lowercased()
         self.obfsName = obfs.isEmpty ? "plain" : obfs
         self.obfsParam = config["obfs-param"] ?? config["obfs_param"] ?? ""
+        let netParsed = NetOptions.parse(config: config)
+        self.net = netParsed.options
+        self.netConfigError = netParsed.error
     }
 
     static func keyLength(for cipher: String) -> Int {
@@ -91,6 +96,7 @@ final class SSRDialer: ProxyDialer, @unchecked Sendable {
 
     static func supports(config: [String: String],
                          maps: [String: [String: String]] = [:]) -> Bool {
+        if NetOptions.parse(config: config).error != nil { return false }
         guard !(config["server"] ?? "").isEmpty,
               let port = UInt16(config["port"] ?? ""), port > 0,
               !(config["password"] ?? "").isEmpty,
@@ -117,6 +123,10 @@ final class SSRDialer: ProxyDialer, @unchecked Sendable {
     func connect(host: String, port targetPort: UInt16,
                  queue: DispatchQueue,
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        if let netConfigError {
+            completion(.failure(DialerError.badConfig("ssr 网络选项无效：\(netConfigError)")))
+            return
+        }
         guard !server.isEmpty, port > 0 else {
             completion(.failure(DialerError.badConfig("ssr 需要 server 与 port")))
             return
@@ -161,7 +171,7 @@ final class SSRDialer: ProxyDialer, @unchecked Sendable {
             obfsHost: server,
             obfsPort: port,
             auth: auth)
-        ProxyTransport.connect(server: server, port: port, tls: nil, queue: queue) { result in
+        ProxyTransport.connect(server: server, port: port, tls: nil, net: net, queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))
@@ -2253,10 +2263,12 @@ final class SSRUDPTransport: UDPFlowTransport, @unchecked Sendable {
          queue: DispatchQueue) {
         self.key = key
         self.codec = codec
+        let params = NWParameters.udp
+        ProxyTransport.applyDefaultPhysicalInterface(to: params, host: server)
         self.connection = NWConnection(
             host: NWEndpoint.Host(server),
             port: NWEndpoint.Port(rawValue: port)!,
-            using: .udp)
+            using: params)
         connection.start(queue: queue)
         readNext()
     }

@@ -28,10 +28,12 @@ final class ShadowsocksUDPTransport: UDPFlowTransport, @unchecked Sendable {
         self.masterKey = ShadowsocksStream.masterKey(password: password,
                                                      keyLength: method.keyLength)
         self.queue = queue
+        let params = NWParameters.udp
+        ProxyTransport.applyDefaultPhysicalInterface(to: params, host: server)
         self.connection = NWConnection(
             host: NWEndpoint.Host(server),
             port: NWEndpoint.Port(rawValue: port)!,
-            using: .udp)
+            using: params)
         connection.start(queue: queue)
         readNext()
     }

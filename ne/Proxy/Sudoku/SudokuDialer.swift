@@ -1286,6 +1286,7 @@ final class ByteTCP: SudokuByteStream, @unchecked Sendable {
         if let tcpOptions = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
             tcpOptions.noDelay = true
         }
+        ProxyTransport.applyDefaultPhysicalInterface(to: params, host: host)
         conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
     }
 

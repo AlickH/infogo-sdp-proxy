@@ -258,6 +258,7 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
         if UnsupportedSmux.isEnabled(maps: maps) { return false }
+        if NetOptions.parse(config: config).error != nil { return false }
         let plan = pluginPlan(config: config, maps: maps)
         if case .unsupported = plan { return false }
         let name = config["cipher"] ?? config["method"] ?? ""
@@ -299,6 +300,8 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
     private let kcptunEnabled: Bool
     private let pluginPlan: SSPluginPlan
     private let uot: SSUOTSettings
+    private let net: NetOptions
+    private let netConfigError: String?
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
@@ -314,6 +317,9 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
         self.kcptunEnabled = KCPTunOptions.isEnabled(config: config)
         self.pluginPlan = Self.pluginPlan(config: config, maps: maps)
         self.uot = SSUOTSettings.parse(config: config)
+        let netParsed = NetOptions.parse(config: config)
+        self.net = netParsed.options
+        self.netConfigError = netParsed.error
     }
 
 #if !SHADOWTLS_DISABLED
@@ -514,6 +520,10 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
     func connect(host: String, port targetPort: UInt16,
                  queue: DispatchQueue,
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        if let netConfigError {
+            completion(.failure(DialerError.badConfig("ss 网络选项无效：\(netConfigError)")))
+            return
+        }
         if let smuxErr = UnsupportedSmux.error(maps: maps, protocolName: "ss") {
             completion(.failure(DialerError.badConfig(smuxErr)))
             return
@@ -593,7 +603,7 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("ss 需要 server 与 port")))
             return
         }
-        ProxyTransport.connect(server: server, port: port, tls: nil, queue: queue) { result in
+        ProxyTransport.connect(server: server, port: port, tls: nil, net: net, queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))
@@ -609,7 +619,7 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
                                    targetHost: String, targetPort: UInt16,
                                    queue: DispatchQueue,
                                    completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
-        ProxyTransport.connect(server: server, port: port, tls: nil, queue: queue) { result in
+        ProxyTransport.connect(server: server, port: port, tls: nil, net: net, queue: queue) { result in
             switch result {
             case .failure(let error):
                 completion(.failure(error))
@@ -643,7 +653,7 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
             tls = ProxyTLS(serverName: name, skipVerify: skipVerify,
                            alpn: ["http/1.1"])
         }
-        ProxyTransport.connect(server: server, port: port, tls: tls, queue: queue) { result in
+        ProxyTransport.connect(server: server, port: port, tls: tls, net: net, queue: queue) { result in
             switch result {
             case .failure(let error):
                 completion(.failure(error))
