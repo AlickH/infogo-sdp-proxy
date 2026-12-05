@@ -12,7 +12,6 @@ struct OverviewSparklineChart: View, Equatable {
     let primarySamples: [Double]
     var secondarySamples: [Double] = []
     let primaryTint: Color
-    var secondaryTint: Color = .clear
     var pulseTint: Color? = nil
     var gridColor: Color = Color.white.opacity(0.16)
     var scaleStyle: OverviewSparklineScaleStyle = .byteRate
@@ -897,8 +896,10 @@ private struct OverviewTrafficDumbbellRepresentable: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: OverviewTrafficDumbbellNSView, context: Context) {
-        nsView.uploadNSColor = NSColor(uploadTint)
-        nsView.downloadNSColor = NSColor(downloadTint)
+        let upNS = NSColor(uploadTint)
+        let downNS = NSColor(downloadTint)
+        if nsView.uploadNSColor != upNS { nsView.uploadNSColor = upNS }
+        if nsView.downloadNSColor != downNS { nsView.downloadNSColor = downNS }
         nsView.minimumScale = minimumScale
         nsView.apply(samples: samples, isActive: isActive)
     }
@@ -907,9 +908,57 @@ private struct OverviewTrafficDumbbellRepresentable: NSViewRepresentable {
 /// Core Animation 胶囊流量图：用 30 组复用 CALayer + CASpringAnimation 在渲染服务侧执行弹簧动画，
 /// 完整保留弹性起伏效果，同时彻底消除 90 个 SwiftUI 动画视图与 `.drawingGroup()` 离屏光栅化开销。
 private final class OverviewTrafficDumbbellNSView: NSView {
-    var uploadNSColor: NSColor = .white
-    var downloadNSColor: NSColor = NSColor(red: 1.0, green: 0.88, blue: 0.45, alpha: 1.0)
+    var uploadNSColor: NSColor = .white { didSet { cachedPalette = nil } }
+    var downloadNSColor: NSColor = NSColor(red: 1.0, green: 0.88, blue: 0.45, alpha: 1.0) { didSet { cachedPalette = nil } }
     var minimumScale: Double = 1024
+
+    private struct ColorPalette {
+        let bothColors: [CGColor]
+        let upOnlyColors: [CGColor]
+        let downOnlyColors: [CGColor]
+        let idleSampleColors: [CGColor]
+        let emptySlotColors: [CGColor]
+        let upDotCG: CGColor
+        let downDotCG: CGColor
+        let neutralDotCG: CGColor
+        let clearCG: CGColor
+    }
+    private var cachedPalette: ColorPalette?
+
+    private func palette() -> ColorPalette {
+        if let cachedPalette { return cachedPalette }
+        let upSRGB = uploadNSColor.usingColorSpace(.sRGB) ?? uploadNSColor
+        let downSRGB = downloadNSColor.usingColorSpace(.sRGB) ?? downloadNSColor
+        let whiteSRGB = NSColor.white.usingColorSpace(.sRGB) ?? .white
+        let p = ColorPalette(
+            bothColors: [
+                upSRGB.withAlphaComponent(0.36).cgColor,
+                downSRGB.withAlphaComponent(0.36).cgColor,
+            ],
+            upOnlyColors: [
+                upSRGB.withAlphaComponent(0.38).cgColor,
+                upSRGB.withAlphaComponent(0.24).cgColor,
+            ],
+            downOnlyColors: [
+                downSRGB.withAlphaComponent(0.24).cgColor,
+                downSRGB.withAlphaComponent(0.38).cgColor,
+            ],
+            idleSampleColors: [
+                whiteSRGB.withAlphaComponent(0.48).cgColor,
+                whiteSRGB.withAlphaComponent(0.48).cgColor,
+            ],
+            emptySlotColors: [
+                whiteSRGB.withAlphaComponent(0.30).cgColor,
+                whiteSRGB.withAlphaComponent(0.30).cgColor,
+            ],
+            upDotCG: upSRGB.cgColor,
+            downDotCG: downSRGB.cgColor,
+            neutralDotCG: whiteSRGB.withAlphaComponent(0.50).cgColor,
+            clearCG: NSColor.clear.cgColor
+        )
+        cachedPalette = p
+        return p
+    }
 
     override var isFlipped: Bool { true }
 
@@ -1046,34 +1095,16 @@ private final class OverviewTrafficDumbbellNSView: NSView {
             samples.map(\.downRate).max() ?? 0
         ) * 1.15
 
-        let upSRGB = uploadNSColor.usingColorSpace(.sRGB) ?? uploadNSColor
-        let downSRGB = downloadNSColor.usingColorSpace(.sRGB) ?? downloadNSColor
-        let whiteSRGB = NSColor.white.usingColorSpace(.sRGB) ?? .white
-        let clearCG = NSColor.clear.cgColor
-
-        let bothColors: [CGColor] = [
-            upSRGB.withAlphaComponent(0.36).cgColor,
-            downSRGB.withAlphaComponent(0.36).cgColor,
-        ]
-        let upOnlyColors: [CGColor] = [
-            upSRGB.withAlphaComponent(0.38).cgColor,
-            upSRGB.withAlphaComponent(0.24).cgColor,
-        ]
-        let downOnlyColors: [CGColor] = [
-            downSRGB.withAlphaComponent(0.24).cgColor,
-            downSRGB.withAlphaComponent(0.38).cgColor,
-        ]
-        let idleSampleColors: [CGColor] = [
-            whiteSRGB.withAlphaComponent(0.48).cgColor,
-            whiteSRGB.withAlphaComponent(0.48).cgColor,
-        ]
-        let emptySlotColors: [CGColor] = [
-            whiteSRGB.withAlphaComponent(0.30).cgColor,
-            whiteSRGB.withAlphaComponent(0.30).cgColor,
-        ]
-        let upDotCG = upSRGB.cgColor
-        let downDotCG = downSRGB.cgColor
-        let neutralDotCG = whiteSRGB.withAlphaComponent(0.50).cgColor
+        let pal = palette()
+        let clearCG = pal.clearCG
+        let bothColors = pal.bothColors
+        let upOnlyColors = pal.upOnlyColors
+        let downOnlyColors = pal.downOnlyColors
+        let idleSampleColors = pal.idleSampleColors
+        let emptySlotColors = pal.emptySlotColors
+        let upDotCG = pal.upDotCG
+        let downDotCG = pal.downDotCG
+        let neutralDotCG = pal.neutralDotCG
 
         let dotBounds = CGRect(x: 0, y: 0, width: dotSize, height: dotSize)
 

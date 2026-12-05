@@ -237,9 +237,9 @@ struct MainWindowView: View {
             .navigationSplitViewColumnWidth(min: 664, ideal: 760)
         }
         .frame(minWidth: 900, minHeight: 560)
+        .background(MainWindowVisibilityBridge().allowsHitTesting(false))
         .onAppear {
             NEStateStore.shared.addObserver()
-            OverviewTrafficStore.shared.startObserving(vpnOn: model.vpnOn)
             WiFiName.shared.startMonitoring()
             if WiFiName.shared.shouldAutoPrompt {
                 showWiFiLocationPrompt = true

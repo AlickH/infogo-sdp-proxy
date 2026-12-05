@@ -22,18 +22,19 @@ struct LogsPane: View {
     @State private var sortOrder: [KeyPathComparator<LogEntry>] = [
         KeyPathComparator(\LogEntry.sortTime, order: .reverse),
     ]
+    /// 缓存过滤排序结果，避免视图因无关状态重绘时每次同步重排上千行日志。
+    @State private var displayedRows: [LogEntry] = []
 
     var body: some View {
-        let rows = filtered.sorted(using: sortOrder)
         VStack(spacing: 0) {
             filterBar
 
-            if rows.isEmpty {
+            if displayedRows.isEmpty {
                 emptyState
             } else {
                 // 表格而不是整段文本：日志最多上千行，Table 背后是 NSTableView，
                 // 只为可见行建视图，列头和排序也是系统给的。
-                Table(rows, sortOrder: $sortOrder,
+                Table(displayedRows, sortOrder: $sortOrder,
                       columnCustomization: $columnCustomization) {
                     TableColumn("时间", value: \.sortTime) { timeCell($0) }
                         .width(min: 62, ideal: 76)
@@ -50,13 +51,22 @@ struct LogsPane: View {
                 }
             }
 
-            footer(count: rows.count)
+            footer(count: displayedRows.count)
         }
         .onAppear {
             // 只有日志页可见时才允许 LogStore 读文件、解析
             LogStore.shared.isVisible = true
+            recomputeDisplayedRows()
         }
         .onDisappear { LogStore.shared.isVisible = false }
+        .onChange(of: store.entries) { _, _ in recomputeDisplayedRows() }
+        .onChange(of: selectedSources) { _, _ in recomputeDisplayedRows() }
+        .onChange(of: search) { _, _ in recomputeDisplayedRows() }
+        .onChange(of: sortOrder) { _, _ in recomputeDisplayedRows() }
+    }
+
+    private func recomputeDisplayedRows() {
+        displayedRows = filtered.sorted(using: sortOrder)
     }
 
     // MARK: - 顶部

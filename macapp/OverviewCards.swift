@@ -209,20 +209,16 @@ private struct RecentRequestsActiveConnectionsLeaf: View {
         )
         .onAppear {
             RequestsStore.shared.addObserver()
-            refreshActiveCount()
+            let next = RequestsStore.shared.statusCounts.active
+            if next != activeCount { activeCount = next }
         }
         .onDisappear {
             RequestsStore.shared.removeObserver()
         }
-        .onReceive(RequestsStore.shared.$revision) { _ in
+        .onReceive(RequestsStore.shared.$statusCounts) { counts in
             guard !OverviewScrollCoordinator.shared.isScrolling else { return }
-            refreshActiveCount()
+            if counts.active != activeCount { activeCount = counts.active }
         }
-    }
-
-    private func refreshActiveCount() {
-        let next = RequestsStore.shared.activeCount
-        if next != activeCount { activeCount = next }
     }
 }
 
@@ -240,34 +236,12 @@ private struct RecentRequestsMemoryLeaf: View {
 }
 
 private struct RecentRequestsStatusLeaf: View {
-    private struct StatusCounts: Equatable {
-        var active: Int = 0
-        var completed: Int = 0
-        var blocked: Int = 0
-        var failed: Int = 0
-
-        var total: Int { active + completed + blocked + failed }
-
-        static func compute(from rows: [RequestRow]) -> StatusCounts {
-            var c = StatusCounts()
-            for row in rows {
-                switch row.state {
-                case .active: c.active += 1
-                case .completed: c.completed += 1
-                case .rejected, .blocked: c.blocked += 1
-                case .failed: c.failed += 1
-                }
-            }
-            return c
-        }
-    }
-
     private static let activeColor = Color(red: 0.45, green: 0.94, blue: 1.0)
     private static let completedColor = Color.white
     private static let blockedColor = Color(red: 1.0, green: 0.86, blue: 0.40)
     private static let failedColor = Color(red: 1.0, green: 0.50, blue: 0.50)
 
-    @State private var counts = StatusCounts()
+    @State private var counts = RequestStatusCounts()
 
     var body: some View {
         let segments: [(value: Double, color: Color)] = counts.total > 0
@@ -296,20 +270,16 @@ private struct RecentRequestsStatusLeaf: View {
         }
         .onAppear {
             RequestsStore.shared.addObserver()
-            refreshCounts()
+            let next = RequestsStore.shared.statusCounts
+            if next != counts { counts = next }
         }
         .onDisappear {
             RequestsStore.shared.removeObserver()
         }
-        .onReceive(RequestsStore.shared.$revision) { _ in
+        .onReceive(RequestsStore.shared.$statusCounts) { next in
             guard !OverviewScrollCoordinator.shared.isScrolling else { return }
-            refreshCounts()
+            if next != counts { counts = next }
         }
-    }
-
-    private func refreshCounts() {
-        let next = StatusCounts.compute(from: RequestsStore.shared.rows)
-        if next != counts { counts = next }
     }
 
     private func statusItem(label: String, count: Int, tint: Color) -> some View {
@@ -1125,7 +1095,7 @@ struct OverviewRouteFlowsCard: View {
             .onDisappear {
                 RequestsStore.shared.removeObserver()
             }
-            .onReceive(RequestsStore.shared.$revision) { _ in
+            .onReceive(RequestsStore.shared.$topologyRevision) { _ in
                 guard !paused, !OverviewScrollCoordinator.shared.isScrolling else { return }
                 refreshIfChanged(force: false)
             }
@@ -1180,11 +1150,20 @@ struct OverviewRouteFlowsCard: View {
             .padding(18)
             .frame(minWidth: 1020, idealWidth: 1120, minHeight: 680, idealHeight: 740)
             .onAppear {
-                flows = OverviewCardHelpers.buildTopologyFlows(from: RequestsStore.shared.rows)
+                refreshFlowsAsync()
             }
-            .onReceive(RequestsStore.shared.$revision) { _ in
-                let next = OverviewCardHelpers.buildTopologyFlows(from: RequestsStore.shared.rows)
-                if next != flows { flows = next }
+            .onReceive(RequestsStore.shared.$topologyRevision) { _ in
+                refreshFlowsAsync()
+            }
+        }
+
+        private func refreshFlowsAsync() {
+            let rows = RequestsStore.shared.rows
+            DispatchQueue.global(qos: .utility).async {
+                let next = OverviewCardHelpers.buildTopologyFlows(from: rows)
+                DispatchQueue.main.async {
+                    if next != flows { flows = next }
+                }
             }
         }
     }

@@ -20,7 +20,6 @@ import GlyphixTextFx
 /// 列表保持一致。
 enum AppCornerRadius {
     static let card: CGFloat = 10
-    static let nestedCard: CGFloat = 8
     /// 代理 / 策略页的渐变卡片：Shortcuts 那种圆角方块。
     static let tile: CGFloat = 20
 }
@@ -41,36 +40,9 @@ enum TableCustomizationStorage {
     }
 }
 
-// MARK: - 分组列表卡片
-
-extension View {
-    /// `List` 里的分组卡：同一组的第一行给上圆角、最后一行给下圆角，
-    /// 拼起来是一张卡。macOS 没有 grouped 列表样式（`ListStyle.grouped`
-    /// 不可用），所以底色、圆角、行内边距自己画。
-    func listCard(isFirst: Bool = true, isLast: Bool = true) -> some View {
-        self
-            .padding(.horizontal, 14)
-            .padding(.vertical, 6)
-            .background {
-                UnevenRoundedRectangle(
-                    topLeadingRadius: isFirst ? AppCornerRadius.card : 0,
-                    bottomLeadingRadius: isLast ? AppCornerRadius.card : 0,
-                    bottomTrailingRadius: isLast ? AppCornerRadius.card : 0,
-                    topTrailingRadius: isFirst ? AppCornerRadius.card : 0
-                )
-                .fill(Color(nsColor: .underPageBackgroundColor))
-            }
-            .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
-            .listRowSeparator(.hidden)
-    }
-}
-
 /// 卡片强调色。数值与 Mipa 完全一致，别在这里调近似色。
 enum GlassCardTintPalette {
-    static let networkActivityBlue = color(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0)
     static let connectionGreen = color(145.0 / 255.0, 204.0 / 255.0, 117.0 / 255.0)
-    static let proxyTrafficOrange = color(255.0 / 255.0, 152.0 / 255.0, 0.0 / 255.0)
-    static let networkActivityPink = color(244.0 / 255.0, 114.0 / 255.0, 182.0 / 255.0)
     static let topologySource = color(0x6A / 255.0, 0x6F / 255.0, 0xC5 / 255.0)
     static let topologyRule = color(0xA8 / 255.0, 0xD4 / 255.0, 0xA0 / 255.0)
     static let topologyChain = color(0xFD / 255.0, 0xDB / 255.0, 0x8A / 255.0)
@@ -83,7 +55,6 @@ enum GlassCardTintPalette {
     static let indigo = color(0.94, 0.58, 0.75)
     static let pink = color(1.00, 0.63, 0.79)
     static let red = color(1.00, 0.63, 0.63)
-    static let gray = color(0.70, 0.72, 0.76)
 }
 
 private func color(_ red: Double, _ green: Double, _ blue: Double) -> Color {
@@ -184,14 +155,6 @@ struct IconTile: View {
 }
 
 // MARK: - 玻璃材质
-
-struct BackgroundAwareGlassTextModifier: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
-
-    func body(content: Content) -> some View {
-        content.environment(\.colorScheme, colorScheme)
-    }
-}
 
 extension View {
     /// 实心标签：底色是强调色本身，字是白色。
@@ -708,8 +671,6 @@ struct ProxyCardGrid<Content: View>: View {
 /// 页面级内边距。与 Mipa 的 `contentHorizontalPadding` 一致。
 enum AppPageLayout {
     static let horizontalPadding: CGFloat = 16
-    /// 单列列表（规则）的宽度上限：规则按顺序读，行太长要转头。
-    static let maxSingleColumnWidth: CGFloat = 980
 }
 
 // MARK: - 首页 Mipa 风格卡片组件
@@ -765,10 +726,6 @@ struct OverviewCardGradient: Equatable {
     static let purple = OverviewCardGradient(
         top: Color(red: 0.61, green: 0.38, blue: 0.92),
         bottom: Color(red: 0.45, green: 0.24, blue: 0.78)
-    )
-    static let sand = OverviewCardGradient(
-        top: Color(red: 0.84, green: 0.71, blue: 0.55),
-        bottom: Color(red: 0.70, green: 0.56, blue: 0.41)
     )
     static let rose = OverviewCardGradient(
         top: Color(red: 0.98, green: 0.36, blue: 0.44),
@@ -1008,76 +965,43 @@ struct OverviewMasonryLayout: Layout {
     }
 }
 
-struct OverviewMiniStatCard: View {
-    let title: String
-    let systemImage: String
-    let accentColor: Color
-    let value: String
-    var unit: String = ""
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Circle()
-                .fill(Color.white.opacity(0.20))
-                .frame(width: 40, height: 40)
-                .overlay {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.84))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                HStack(alignment: .firstTextBaseline, spacing: 2) {
-                    Text(value)
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(.white)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                    if !unit.isEmpty {
-                        Text(unit)
-                            .font(.caption.weight(.light))
-                            .foregroundStyle(.white.opacity(0.80))
-                            .lineLimit(1)
-                    }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-
 /// 使用 GlyphixTextFx (AppKit/CALayer 逐字形动画) 替代 SwiftUI `.contentTransition(.numericText())`，
-/// 外层用隐藏 Text 锁定精确尺寸与基线对齐，彻底绕开 SwiftUI 帧动画与 RenderBox/CGDrawingLayer 整窗唤醒。
+/// 外层用等宽数字占位隐藏 Text 锁定精确尺寸与基线对齐：数字内容变化但位数不变时占位串不变，
+/// 彻底避免每秒更新向上触发 `OverviewMasonryLayout` 全页重排。
 struct OverviewNumericText: View, Equatable {
     let text: String
     let font: Font
     let color: Color
 
     @Environment(\.fontResolutionContext) private var fontResolutionContext
-    @Environment(\.self) private var colorEnv
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.text == rhs.text && lhs.font == rhs.font && lhs.color == rhs.color
     }
 
+    private static func layoutPlaceholder(for text: String) -> String {
+        var out = String()
+        out.unicodeScalars.reserveCapacity(text.unicodeScalars.count)
+        for scalar in text.unicodeScalars {
+            if scalar.value >= 0x30 && scalar.value <= 0x39 {
+                out.unicodeScalars.append("8")
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+
     var body: some View {
         let resolvedFont = font.monospacedDigit().resolve(in: fontResolutionContext).ctFont as NSFont
-        let resolvedColor = color.resolve(in: colorEnv)
-        let nsColor = NSColor(
-            srgbRed: CGFloat(resolvedColor.red),
-            green: CGFloat(resolvedColor.green),
-            blue: CGFloat(resolvedColor.blue),
+        let resolvedNSColor = NSColor(color).usingColorSpace(.sRGB) ?? NSColor(color)
+        let opaqueColor = NSColor(
+            srgbRed: resolvedNSColor.redComponent,
+            green: resolvedNSColor.greenComponent,
+            blue: resolvedNSColor.blueComponent,
             alpha: 1.0
         )
-        Text(text)
+        Text(Self.layoutPlaceholder(for: text))
             .font(font)
             .monospacedDigit()
             .hidden()
@@ -1085,9 +1009,9 @@ struct OverviewNumericText: View, Equatable {
                 GlyphixNumericLabelRepresentable(
                     text: text,
                     nsFont: resolvedFont,
-                    nsColor: nsColor
+                    nsColor: opaqueColor
                 )
-                .opacity(Double(resolvedColor.opacity))
+                .opacity(Double(resolvedNSColor.alphaComponent))
                 .allowsHitTesting(false)
             }
     }

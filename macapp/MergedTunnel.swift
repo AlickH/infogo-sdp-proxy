@@ -463,18 +463,6 @@ final class MergedTunnel: @unchecked Sendable {
         persistLocked()
     }
 
-    /// 完整分流规则（按顺序生效）
-    var routingRules: [[String: String]] {
-        lock.lock(); defer { lock.unlock() }
-        return _rules
-    }
-
-    func setRoutingRules(_ list: [[String: String]]) {
-        lock.lock(); defer { lock.unlock() }
-        _rules = list
-        persistLocked()
-    }
-
     func setDirectRoutes(_ list: [String]) {
         lock.lock(); defer { lock.unlock() }
         _directRoutes = list
@@ -589,11 +577,6 @@ final class MergedTunnel: @unchecked Sendable {
             opts.hosts = dict["hosts"] as? [[String: String]] ?? []
             return opts
         }
-    }
-
-    var surgeRuntimeOptions: SurgeRuntimeOptions {
-        lock.lock(); defer { lock.unlock() }
-        return _surgeRuntime
     }
 
     func setSurgeRuntimeOptions(_ options: SurgeRuntimeOptions) {
@@ -1018,31 +1001,22 @@ final class MergedTunnel: @unchecked Sendable {
     /// 隧道没连（问不到）时回调 nil；确实没有请求时回调空数组。
     /// 注意：NEIPC 的 replyHandler 在主线程回调，必须先切到后台队列再做 JSON 反序列化与
     /// ObjC→Swift 字典桥接，避免每秒在主线程同步解析阻塞动画。
-    static func fetchRequests(completion: @escaping ([[String: Any]]?) -> Void) {
-        nonisolated(unsafe) let reply = completion
+    static func fetchRequestsData(completion: @escaping @Sendable (Data?) -> Void) {
         let send: (NETunnelProviderManager?) -> Void = { mgr in
             guard let mgr,
                   let session = mgr.connection as? NETunnelProviderSession,
                   mgr.connection.status == .connected else {
                 invalidateLiveSessionCache()
-                DispatchQueue.main.async { reply(nil) }
+                DispatchQueue.main.async { completion(nil) }
                 return
             }
             do {
                 try session.sendProviderMessage(Data("requests".utf8)) { data in
-                    guard let data else {
-                        DispatchQueue.main.async { reply(nil) }
-                        return
-                    }
-                    DispatchQueue.global(qos: .utility).async {
-                        let list = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
-                        nonisolated(unsafe) let parsed = list
-                        DispatchQueue.main.async { reply(parsed) }
-                    }
+                    completion(data)
                 }
             } catch {
                 invalidateLiveSessionCache()
-                DispatchQueue.main.async { reply(nil) }
+                DispatchQueue.main.async { completion(nil) }
             }
         }
         // 复用已缓存的 live manager，避免每秒一次 loadAllFromPreferences 跨进程 XPC。

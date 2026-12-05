@@ -191,14 +191,16 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    /// 0.5 秒读一次缓存的 connection.status。不发请求、不重建会话。
-    /// 这是在没有「会话持有者」身份时唯一能实时反映状态的办法。
+    /// 2 秒兜底读一次缓存的 connection.status（带 0.5s 容差以配合系统定时器合并）。
+    /// 绝大多数状态变更已由 `NEVPNStatusDidChange` 实时推送，这里只负责外部变更兜底。
     private func startStatusTimer() {
         guard statusTimer == nil else { return }
-        statusTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        let t = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self, let mgr = self.manager else { return }
             self.apply(status: mgr.connection.status)
         }
+        t.tolerance = 0.5
+        statusTimer = t
     }
 
     /// 用户点开关：唯一会启动/停止 NE 的入口。

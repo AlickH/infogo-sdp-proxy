@@ -1827,95 +1827,6 @@ final class FaviconStore {
     }
 }
 
-/// 目标前面的站点图标：favicon 缩小至 80% 居中，非透明图取边缘主背景色填充，透明图保持透明。
-private struct HostIcon: View {
-    let host: String
-    @State private var entry: CachedFavicon?
-
-    /// 缓存按域名小写索引，定向推送也用它比对。
-    private var key: String { host.lowercased() }
-
-    @Environment(\.colorScheme) private var colorScheme
-
-    private static let size: CGFloat = 20
-    private static let faviconSize: CGFloat = 16
-    private static let cornerRadius: CGFloat = 6
-
-    init(host: String) {
-        self.host = host
-        self._entry = State(initialValue: FaviconStore.shared.entry(for: host))
-    }
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
-        return ZStack {
-            if let entry {
-                if let bg = entry.backgroundColor {
-                    bg
-                }
-                Image(nsImage: entry.image)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
-                    .frame(width: Self.faviconSize, height: Self.faviconSize)
-            } else {
-                LinearGradient(colors: base, startPoint: .top, endPoint: .bottom)
-                Image(systemName: placeholderSymbol)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(glyph)
-            }
-        }
-        .frame(width: Self.size, height: Self.size)
-        .clipShape(shape)
-        .overlay {
-            if entry == nil {
-                shape.strokeBorder(Color.white.opacity(usesDarkStyle ? 0.14 : 0.24), lineWidth: 0.5)
-            } else if entry?.backgroundColor != nil {
-                shape.strokeBorder(Color.primary.opacity(usesDarkStyle ? 0.14 : 0.10), lineWidth: 0.5)
-            }
-        }
-        .onAppear {
-            if let cached = FaviconStore.shared.entry(for: host) {
-                entry = cached
-            } else {
-                FaviconStore.shared.loadIfNeeded(host, urgent: true)
-            }
-        }
-        .onChange(of: host) { _, newHost in
-            entry = FaviconStore.shared.entry(for: newHost)
-            if entry == nil {
-                FaviconStore.shared.loadIfNeeded(newHost, urgent: true)
-            }
-        }
-        .onReceive(FaviconStore.shared.updatedHost.filter { $0 == key }) { _ in
-            entry = FaviconStore.shared.entry(for: host)
-        }
-    }
-
-    private var usesDarkStyle: Bool { colorScheme == .dark }
-
-    /// 没有网页的域名（CDN / 调度 / 邮件）用服务器图标，有网页但没做 favicon
-    /// 的站点用地球。两者都不显示图标，但含义完全不同——前者本来就没有。
-    private var isInfrastructure: Bool {
-        entry == nil && FaviconStore.shared.isInfrastructure(host)
-    }
-
-    private var placeholderSymbol: String {
-        isInfrastructure ? "server.rack" : "globe"
-    }
-
-    private var base: [Color] {
-        if usesDarkStyle { return [Color(white: 0.13), Color(white: 0.06)] }
-        if isInfrastructure { return [Color(white: 0.88), Color(white: 0.78)] }
-        return [Color(hue: 0.58, saturation: 0.52, brightness: 0.96),
-                Color(hue: 0.60, saturation: 0.62, brightness: 0.82)]
-    }
-
-    private var glyph: Color {
-        usesDarkStyle ? .white.opacity(0.62) : .white.opacity(0.95)
-    }
-}
-
 /// 应用图标：按可执行路径取系统图标，主线程只读内存缓存，后台异步解析文件系统与系统图标。
 @MainActor
 enum AppIconCache {
@@ -1970,26 +1881,6 @@ enum AppIconCache {
         guard let range = path.range(of: ".app/") else { return nil }
         let bundle = String(path[..<range.lowerBound]) + ".app"
         return FileManager.default.fileExists(atPath: bundle) ? bundle : nil
-    }
-}
-
-private struct AppIconView: View {
-    let path: String?
-
-    var body: some View {
-        Group {
-            if let path, let icon = AppIconCache.icon(for: path) {
-                Image(nsImage: icon)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: 14, height: 14)
-            } else {
-                Image(systemName: "app.dashed")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
-                    .frame(width: 14, height: 14)
-            }
-        }
     }
 }
 
@@ -2102,9 +1993,40 @@ enum RequestAction: CaseIterable {
 
 /// 最近请求的单一数据源：按需轮询 NE 内存里的请求记录。
 ///
+/// 请求状态汇总计数（在后台解析 pass 顺带算出，避免概览页每秒在主线程全量扫 rows）。
+struct RequestStatusCounts: Equatable, Sendable {
+    var active: Int = 0
+    var completed: Int = 0
+    var blocked: Int = 0
+    var failed: Int = 0
+
+    var total: Int { active + completed + blocked + failed }
+}
+
+private struct RawRequestRecord: Decodable, Sendable {
+    let host: String
+    let port: Int?
+    let startedAt: Double?
+    let endedAt: Double?
+    let bytesIn: UInt64?
+    let bytesOut: UInt64?
+    let kind: String?
+    let policy: String?
+    let group: String?
+    let relayID: String?
+    let remoteAddress: String?
+    let country: String?
+    let proto: String?
+    let rateIn: Double?
+    let rateOut: Double?
+    let error: String?
+    let localAddress: String?
+    let rule: String?
+}
+
 /// 请求记录是运行时数据——进程重启即消失，不该写进 `state.json` 当持久化
 /// 状态。这里直接走 `sendProviderMessage`，顺带拿到 NE 现算的瞬时上下行
-/// 速率；引用计数保证没人看页面时零轮询。
+/// 速率；引用计数 + 窗口可见性联动保证没人看页面或窗口不可见时零轮询。
 @MainActor
 final class RequestsStore: ObservableObject {
     static let shared = RequestsStore()
@@ -2113,61 +2035,145 @@ final class RequestsStore: ObservableObject {
     private(set) var rows: [RequestRow] = []
     /// 当前活跃请求数（与 rows 中 state == .active 严格一致，供概览折线图与连接数共用）。
     private(set) var activeCount: Int = 0
+    /// 后台预聚合的状态计数，只在计数真变时发布，供概览卡片 O(1) 订阅。
+    @Published private(set) var statusCounts = RequestStatusCounts()
+    /// 拓扑结构（来源/规则/策略组/出口）真变时才自增，避免活跃连接 duration 每秒跳动触发拓扑重算。
+    @Published private(set) var topologyRevision: UInt64 = 0
     /// 是否已完成至少一次来自 NE 的请求拉取。
     private(set) var hasLoadedOnce: Bool = false
-    /// 内容真的变了才自增，供请求页与「连接流向」等视图决定要不要重算。
+    /// 内容真的变了才自增，供请求页决定要不要重算。
     @Published private(set) var revision: UInt64 = 0
 
     private var observerCount = 0
     private var timer: Timer?
     private var inFlight = false
+    private var lastTopologyFingerprint: UInt64 = 0
+    private var endedRowCache: [String: RequestRow] = [:]
+    private var visibilityObserver: NSObjectProtocol?
+
+    private init() {
+        visibilityObserver = NotificationCenter.default.addObserver(
+            forName: .appWindowVisibilityChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.syncTimerState()
+            }
+        }
+    }
 
     var hasObservers: Bool { observerCount > 0 }
 
     func addObserver() {
         observerCount += 1
-        if observerCount == 1 { start() }
-        refresh()
+        syncTimerState()
+        if AppWindowVisibility.shared.isVisible {
+            refresh()
+        }
     }
 
     func removeObserver() {
         observerCount = max(0, observerCount - 1)
-        if observerCount == 0 { stop() }
+        syncTimerState()
     }
 
     func clearMemoryCache() {
         guard observerCount == 0 else { return }
         if !rows.isEmpty { rows.removeAll() }
+        endedRowCache.removeAll()
         activeCount = 0
+        if statusCounts != RequestStatusCounts() { statusCounts = RequestStatusCounts() }
+        lastTopologyFingerprint = 0
         hasLoadedOnce = false
+    }
+
+    private func syncTimerState() {
+        if observerCount > 0 && AppWindowVisibility.shared.isVisible {
+            let wasStopped = (timer == nil)
+            start()
+            if wasStopped { refresh() }
+        } else {
+            stop()
+        }
     }
 
     func refresh() {
         guard !inFlight else { return }
         inFlight = true
-        MergedTunnel.fetchRequests { [weak self] list in
-            guard let self else { return }
+        let existingEnded = endedRowCache
+        MergedTunnel.fetchRequestsData { [weak self] data in
             // nil = 隧道没连（问不到），保留上一次的内容。
-            guard let list else {
-                self.inFlight = false
+            guard let data else {
+                Task { @MainActor [weak self] in self?.inFlight = false }
                 return
             }
-            nonisolated(unsafe) let raw = list
             Task.detached(priority: .utility) {
-                let next = raw.compactMap(RequestRow.init)
-                let nextActive = next.reduce(into: 0) { count, row in
-                    if row.state == .active { count += 1 }
+                let decoded: [RawRequestRecord]
+                do {
+                    decoded = try JSONDecoder().decode([RawRequestRecord].self, from: data)
+                } catch {
+                    await MainActor.run { [weak self] in self?.inFlight = false }
+                    return
                 }
+                let now = Date().timeIntervalSince1970
+                var next: [RequestRow] = []
+                next.reserveCapacity(decoded.count)
+                var nextEndedCache: [String: RequestRow] = [:]
+                nextEndedCache.reserveCapacity(min(decoded.count, 512))
+                var counts = RequestStatusCounts()
+                var topoHasher = Hasher()
+
+                for raw in decoded {
+                    let row: RequestRow
+                    let started = raw.startedAt ?? 0
+                    let port = raw.port ?? 0
+                    let rowID = "\(started)|\(raw.host)|\(port)"
+                    if raw.endedAt != nil,
+                       let cached = existingEnded[rowID],
+                       cached.bytesIn == (raw.bytesIn ?? 0),
+                       cached.bytesOut == (raw.bytesOut ?? 0) {
+                        row = cached
+                    } else {
+                        row = RequestRow(raw, now: now)
+                    }
+                    next.append(row)
+                    if row.ended {
+                        nextEndedCache[row.id] = row
+                    }
+                    switch row.state {
+                    case .active: counts.active += 1
+                    case .completed: counts.completed += 1
+                    case .rejected, .blocked: counts.blocked += 1
+                    case .failed: counts.failed += 1
+                    }
+                    topoHasher.combine(row.localAddress ?? "")
+                    topoHasher.combine(row.rule ?? "")
+                    topoHasher.combine(row.group ?? "")
+                    topoHasher.combine(row.exit)
+                }
+                let topoFP = UInt64(bitPattern: Int64(topoHasher.finalize()))
+
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.inFlight = false
                     self.hasLoadedOnce = true
-                    if self.activeCount != nextActive {
-                        self.activeCount = nextActive
+                    self.endedRowCache = nextEndedCache
+                    if self.activeCount != counts.active {
+                        self.activeCount = counts.active
                     }
-                    guard next != self.rows else { return }
-                    self.rows = next
-                    self.revision &+= 1
+                    if self.statusCounts != counts {
+                        self.statusCounts = counts
+                    }
+                    let rowsChanged = (next != self.rows)
+                    if rowsChanged {
+                        self.rows = next
+                        self.revision &+= 1
+                    }
+                    if topoFP != self.lastTopologyFingerprint {
+                        self.lastTopologyFingerprint = topoFP
+                        self.topologyRevision &+= 1
+                    }
                 }
             }
         }
@@ -2179,6 +2185,7 @@ final class RequestsStore: ObservableObject {
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
+        timer.tolerance = 0.15
         RunLoop.main.add(timer, forMode: .default)
         self.timer = timer
     }
@@ -2248,46 +2255,47 @@ struct RequestRow: Identifiable, Equatable, Sendable {
     /// 最终出口：节点名或 DIRECT / REJECT
     let exit: String
 
-    init?(_ r: [String: Any]) {
-        guard let host = r["host"] as? String else { return nil }
-        let port = r["port"] as? Int ?? 0
-        let started = r["startedAt"] as? Double ?? 0
-        let endedAt = r["endedAt"] as? Double
+    fileprivate init(_ r: RawRequestRecord, now: Double) {
+        let host = r.host
+        let port = r.port ?? 0
+        let started = r.startedAt ?? 0
+        let endedAt = r.endedAt
         let ended = endedAt != nil
-        let duration = max(0, (endedAt ?? Date().timeIntervalSince1970) - started)
-        let bytesIn = (r["bytesIn"] as? NSNumber)?.uint64Value ?? 0
-        let bytesOut = (r["bytesOut"] as? NSNumber)?.uint64Value ?? 0
-        let kind = r["kind"] as? String ?? ""
-        let policy = r["policy"] as? String
-        let group = r["group"] as? String
+        let rawDuration = max(0, (endedAt ?? now) - started)
+        // 活跃连接按整秒量化，避免亚秒抖动触发整表 Equatable 误判。
+        let duration = ended ? rawDuration : floor(rawDuration)
+        let bytesIn = r.bytesIn ?? 0
+        let bytesOut = r.bytesOut ?? 0
+        let kind = r.kind ?? ""
+        let policy = r.policy
+        let group = r.group
 
         self.id = "\(started)|\(host)|\(port)"
         self.host = host
         self.port = UInt16(clamping: port)
-        self.relayID = (r["relayID"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        self.relayID = r.relayID.flatMap { $0.isEmpty ? nil : $0 }
         self.target = host
-        let remote = r["remoteAddress"] as? String
-        let country = r["country"] as? String
-        self.remoteText = remote ?? ""
-        let normalizedCountry = (country?.isEmpty == false) ? country!.uppercased() : nil
+        self.remoteText = r.remoteAddress ?? ""
+        let normalizedCountry = (r.country?.isEmpty == false) ? r.country!.uppercased() : nil
         self.countryCode = normalizedCountry
-        self.countryText = normalizedCountry
-            .flatMap { Self.countryLocale.localizedString(forRegionCode: $0) } ?? "—"
-        self.flagText = normalizedCountry.map(Self.flag)
+        if let code = normalizedCountry {
+            let display = Self.countryDisplay(for: code)
+            self.countryText = display.name
+            self.flagText = display.flag
+        } else {
+            self.countryText = "—"
+            self.flagText = nil
+        }
         self.policyText = Self.policyText(policy: policy, group: group, kind: kind)
         self.kindLabel = Self.kindLabel(kind)
-        let proto = (r["proto"] as? String) ?? ""
+        let proto = r.proto ?? ""
         self.protoText = proto.isEmpty ? "—" : proto
         // 进行中的连接用 NE 现算的瞬时速率；已结束的连接没有"当前速度"，
         // 显示「累计字节 / 存续时间」的平均值更有意义。
-        let averageIn: Double = duration > 0.2 ? Double(bytesIn) / duration : 0
-        let averageOut: Double = duration > 0.2 ? Double(bytesOut) / duration : 0
-        let rateIn: Double = ended
-            ? averageIn
-            : ((r["rateIn"] as? NSNumber)?.doubleValue ?? averageIn)
-        let rateOut: Double = ended
-            ? averageOut
-            : ((r["rateOut"] as? NSNumber)?.doubleValue ?? averageOut)
+        let averageIn: Double = rawDuration > 0.2 ? Double(bytesIn) / rawDuration : 0
+        let averageOut: Double = rawDuration > 0.2 ? Double(bytesOut) / rawDuration : 0
+        let rateIn: Double = ended ? averageIn : (r.rateIn ?? averageIn)
+        let rateOut: Double = ended ? averageOut : (r.rateOut ?? averageOut)
         self.downloadRate = rateIn
         self.uploadRate = rateOut
         self.bytesIn = bytesIn
@@ -2296,7 +2304,7 @@ struct RequestRow: Identifiable, Equatable, Sendable {
         self.uploadRateText = Self.rateText(rateOut)
         self.bytesInText = Self.human(bytesIn)
         self.bytesOutText = Self.human(bytesOut)
-        let errorText = r["error"] as? String
+        let errorText = r.error
         let state: State
         if kind == "reject" {
             state = .rejected
@@ -2315,9 +2323,9 @@ struct RequestRow: Identifiable, Equatable, Sendable {
         self.ended = ended
         self.startedAt = started
         self.error = errorText
-        self.localAddress = r["localAddress"] as? String
-        self.localPort = Self.port(from: r["localAddress"] as? String)
-        let rule = r["rule"] as? String
+        self.localAddress = r.localAddress
+        self.localPort = Self.port(from: r.localAddress)
+        let rule = r.rule
         self.rule = (rule?.isEmpty ?? true) ? nil : rule
         self.group = group
         self.exit = (policy?.isEmpty == false ? policy! : kind)
@@ -2345,14 +2353,32 @@ struct RequestRow: Identifiable, Equatable, Sendable {
     /// 国家名固定用中文。界面文案本身全是中文，跟随系统语言会出现中英混排
     /// ——本机系统语言是 en-US，界面却是中文。
     private static let countryLocale = Locale(identifier: "zh_Hans")
+    private static let countryCacheLock = NSLock()
+    private nonisolated(unsafe) static var countryDisplayCache: [String: (name: String, flag: String)] = [:]
+
+    private static func countryDisplay(for code: String) -> (name: String, flag: String) {
+        countryCacheLock.lock()
+        if let hit = countryDisplayCache[code] {
+            countryCacheLock.unlock()
+            return hit
+        }
+        countryCacheLock.unlock()
+        let name = countryLocale.localizedString(forRegionCode: code) ?? "—"
+        let flagStr = flag(code)
+        countryCacheLock.lock()
+        countryDisplayCache[code] = (name, flagStr)
+        countryCacheLock.unlock()
+        return (name, flagStr)
+    }
 
     /// 国家代码 → 旗帜 emoji。用区域指示符拼，不需要图片资源。
     private static func flag(_ code: String) -> String {
         let base: UInt32 = 0x1F1E6
         guard code.count == 2 else { return "" }
         var out = ""
-        for scalar in code.uppercased().unicodeScalars {
-            guard let v = UnicodeScalar(base + scalar.value - 65) else { return "" }
+        for scalar in code.unicodeScalars {
+            guard scalar.value >= 65 && scalar.value <= 90,
+                  let v = UnicodeScalar(base + scalar.value - 65) else { return "" }
             out.unicodeScalars.append(v)
         }
         return out

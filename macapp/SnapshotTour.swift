@@ -190,10 +190,12 @@ final class SnapshotTour: ObservableObject {
         }
     }
 
+    private static let isoFormatter = ISO8601DateFormatter()
+
     /// NSLog 在统一日志里会被脱敏，这里直接写文件方便排查
     private func log(_ msg: String) {
         let path = Self.containerDir + "/snapshot.log"
-        let line = ISO8601DateFormatter().string(from: Date()) + " " + msg + "\n"
+        let line = Self.isoFormatter.string(from: Date()) + " " + msg + "\n"
         if let h = try? FileHandle(forWritingTo: URL(fileURLWithPath: path)) {
             h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close()
         } else {

@@ -160,7 +160,10 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         Task { @MainActor in
             await engine.start()
             syncFromEngine()
-            if engine.state == "login_required" {
+            // 只有当前配置确实声明了 SDP 节点时才在启动时自动拉起扫码轮询，
+            // 避免未配置 SDP 的用户后台每 2 秒无限发起 HTTP 轮询。
+            if engine.state == "login_required",
+               !MergedTunnel.shared.proxyNames(ofType: "sdp").isEmpty {
                 _ = await engine.beginLogin()
                 syncFromEngine()
             }
@@ -407,35 +410,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         MergedVPN.shared.applyConfigLive()
     }
 
-    /// 追加一条直连网段。已存在或格式非法则不添加。
-    /// 返回是否成功，供界面提示。
-    @discardableResult
-    func addDirectRoute(_ cidr: String) -> Bool {
-        let v = cidr.trimmingCharacters(in: .whitespaces)
-        guard !v.isEmpty else { return false }
-        // 只接受 IPv4 CIDR：热路径的分类器只解析 IPv4
-        let parts = v.split(separator: "/")
-        guard parts.count == 2,
-              let len = Int(parts[1]), (0...32).contains(len),
-              PublicDNS.isIPv4(String(parts[0])) else { return false }
-        var list = MergedTunnel.shared.directRoutes
-        guard !list.contains(v) else { return false }
-        list.append(v)
-        MergedTunnel.shared.setDirectRoutes(list)
-        directRoutes = list
-        // 规则变化只写共享配置，由扩展自己热应用
-        MergedVPN.shared.applyConfigLive()
-        return true
-    }
-
-    func removeDirectRoute(_ cidr: String) {
-        var list = MergedTunnel.shared.directRoutes
-        list.removeAll { $0 == cidr }
-        MergedTunnel.shared.setDirectRoutes(list)
-        directRoutes = list
-        MergedVPN.shared.applyConfigLive()
-    }
-
     /// 总开关的「按需连接」
     func setVPNonDemand(_ value: Bool) {
         MergedVPN.shared.setOnDemand(value)
@@ -541,25 +515,8 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         ]
     }
 
-    func quit() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-            NSApplication.shared.terminate(nil)
-        }
-    }
-
-    // MARK: - 系统代理
-
     private func ensureDirs() {
         _ = SharedStore.dataDirectory
-    }
-
-    func uiAddress() -> String {
-        let (_, port) = SDPConfig.splitHostPort(engine.cfg.uiListen)
-        return "127.0.0.1:\(port)"
-    }
-
-    func shutdownSynchronously() {
-        // 本地代理与规则服务都已移除：隧道由 NE 独立维持，主 App 退出不影响。
     }
 }
 
@@ -624,7 +581,5 @@ final class SDPAppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        AppModel.shared?.shutdownSynchronously()
-    }
+
 }

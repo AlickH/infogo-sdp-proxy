@@ -113,7 +113,8 @@ struct OverviewLiveStatsSheet: View {
 
     private func pollLoop() async {
         while !Task.isCancelled {
-            if !scrollState.isScrolling || stats == nil {
+            let canPoll = await MainActor.run { AppWindowVisibility.shared.isVisible }
+            if canPoll && (!scrollState.isScrolling || stats == nil) {
                 let latest = await MergedTunnel.fetchTrafficStats()
                 await MainActor.run {
                     if !scrollState.isScrolling || self.stats == nil {

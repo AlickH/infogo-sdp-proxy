@@ -55,18 +55,6 @@ enum FaviconFetcher {
     }
 
     /// 站点级的完整探测：首页声明的图标、主域名与 `www.` 的约定路径、
-    /// 聚合接口兜底。结果按**可注册主域名**共享。
-    ///
-    /// 聚合图一到就先收下并立即返回：等直连那几条注定 404 的路径超时，
-    /// 会让每个纯 CDN 域名的图标白等 4 秒。若之后直连出了更大的图，下次
-    /// 刷新时自然替换——图标不是精确数据，先有再看。
-    static func domainIconData(for domain: String, session: URLSession) async -> Data? {
-        if case .icon(let data) = await domainProbe(domain: domain, session: session) {
-            return data
-        }
-        return nil
-    }
-
     /// 整站探测：拿到图标，或者查明它为什么没有图标。
     static func domainProbe(domain: String, session: URLSession) async -> Nature {
         let direct = standardURLs(host: domain) + standardURLs(host: "www." + domain)

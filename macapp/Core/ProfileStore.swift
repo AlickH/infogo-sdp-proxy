@@ -640,10 +640,6 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         return true
     }
 
-    /// 兼容旧调用点：转到 `setRules`。
-    @discardableResult
-    func setLocalRules(_ rules: [String]) -> Bool { setRules(rules) }
-
     // MARK: - 扩展（Addon）
 
     /// 重新读取并解析所有扩展。启用状态来自索引，内容来自各自的 `.add` 文件。
@@ -1170,11 +1166,6 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         return !Self.hasSubscriptionMarker(body)
     }
 
-    /// 订阅的地址（供 UI 显示/编辑）
-    func subscriptionURL(_ id: String) -> String? {
-        entries.first { $0.id == id }.flatMap { $0.mode == .subscription ? $0.url : nil }
-    }
-
     /// 导出：写到临时目录，交给调用方弹保存面板
     func exportText(_ id: String) -> String? {
         if id == activeID { return text }
@@ -1205,10 +1196,6 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
 }
 
 extension Notification.Name {
-    /// 配置页的「保存」按钮
-    static let profileSave = Notification.Name("sdp.profile.save")
-    /// 配置页的「重新载入」按钮
-    static let profileReload = Notification.Name("sdp.profile.reload")
     /// 订阅源刷新完成
     static let providerRefreshed = Notification.Name("sdp.provider.refreshed")
     /// 某份档案的内容被后台改写（订阅拉取），`userInfo["id"]` 是档案 id

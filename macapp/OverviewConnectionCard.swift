@@ -468,7 +468,13 @@ private struct OverviewConnectionDurationLeaf: View {
 private struct OverviewDurationText: View {
     let connectedDate: Date
     let color: Color
+    private let windowVisibility = AppWindowVisibility.shared
     @State private var durationText: String = "00:00:00"
+
+    private struct TaskKey: Equatable {
+        let connectedDate: Date
+        let isVisible: Bool
+    }
 
     var body: some View {
         OverviewNumericText(
@@ -480,7 +486,8 @@ private struct OverviewDurationText: View {
         .onAppear {
             durationText = Self.formattedDuration(from: connectedDate, to: Date())
         }
-        .task(id: connectedDate) {
+        .task(id: TaskKey(connectedDate: connectedDate, isVisible: windowVisibility.isVisible)) {
+            guard windowVisibility.isVisible else { return }
             while !Task.isCancelled {
                 let next = Self.formattedDuration(from: connectedDate, to: Date())
                 if next != durationText { durationText = next }

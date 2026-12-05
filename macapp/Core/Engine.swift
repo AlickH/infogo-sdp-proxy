@@ -497,18 +497,6 @@ final class Engine: ObservableObject, @unchecked Sendable {
         log("[退出] 已断开连接")
     }
 
-    /// 记录自动发现的资源映射
-    func learn(host: String, resid: String) {
-        if cfg.learnedResources == nil { cfg.learnedResources = [:] }
-        cfg.learnedResources?[host] = resid
-        store.addLearned(host: host, resid: resid)
-        try? cfg.save(path: cfgPath)
-    }
-
-    func cancelLogin() {
-        pollTask?.cancel()
-        state = token == nil ? "login_required" : "connected"
-    }
 }
 
 extension Notification.Name {

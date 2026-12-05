@@ -1,7 +1,97 @@
 import SwiftUI
+import AppKit
 import FlameShared
 import Combine
 import Observation
+
+extension Notification.Name {
+    static let appWindowVisibilityChanged = Notification.Name("com.alick.flame.windowVisibilityChanged")
+}
+
+/// 主窗口可见性追踪器：监听 App 隐藏、窗口最小化与系统遮挡（occlusionState），
+/// 让高频轮询与计时器在窗口不可见时自动暂停、回到前台瞬间无缝恢复，零后台空转。
+@MainActor
+@Observable
+final class AppWindowVisibility {
+    static let shared = AppWindowVisibility()
+
+    private(set) var isVisible: Bool = true
+
+    @ObservationIgnored private weak var observedWindow: NSWindow?
+    @ObservationIgnored private var appObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var windowObservers: [NSObjectProtocol] = []
+
+    private init() {
+        let nc = NotificationCenter.default
+        for name in [NSApplication.didHideNotification, NSApplication.didUnhideNotification] {
+            let obs = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.recompute() }
+            }
+            appObservers.append(obs)
+        }
+    }
+
+    func attach(window: NSWindow?) {
+        guard window !== observedWindow else {
+            recompute()
+            return
+        }
+        let nc = NotificationCenter.default
+        for obs in windowObservers { nc.removeObserver(obs) }
+        windowObservers.removeAll()
+        observedWindow = window
+
+        if let window {
+            let names: [Notification.Name] = [
+                NSWindow.didChangeOcclusionStateNotification,
+                NSWindow.didMiniaturizeNotification,
+                NSWindow.didDeminiaturizeNotification,
+                NSWindow.willCloseNotification,
+            ]
+            for name in names {
+                let obs = nc.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.recompute() }
+                }
+                windowObservers.append(obs)
+            }
+        }
+        recompute()
+    }
+
+    private func recompute() {
+        let next: Bool
+        if NSApp.isHidden {
+            next = false
+        } else if let w = observedWindow {
+            next = !w.isMiniaturized && w.isVisible && w.occlusionState.contains(.visible)
+        } else {
+            next = true
+        }
+        guard next != isVisible else { return }
+        isVisible = next
+        NotificationCenter.default.post(name: .appWindowVisibilityChanged, object: nil)
+    }
+}
+
+/// 轻量级桥接视图：把当前 SwiftUI 窗口挂载给 `AppWindowVisibility`。
+struct MainWindowVisibilityBridge: NSViewRepresentable {
+    func makeNSView(context: Context) -> ObserverNSView {
+        ObserverNSView()
+    }
+
+    func updateNSView(_ nsView: ObserverNSView, context: Context) {
+        if let window = nsView.window {
+            AppWindowVisibility.shared.attach(window: window)
+        }
+    }
+
+    final class ObserverNSView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            AppWindowVisibility.shared.attach(window: window)
+        }
+    }
+}
 
 // MARK: - 概览
 
@@ -12,20 +102,10 @@ import Observation
 final class OverviewTrafficStore {
     static let shared = OverviewTrafficStore()
 
-    var uploadRates: [Double] = Array(repeating: 0, count: 24)
-    var downloadRates: [Double] = Array(repeating: 0, count: 24)
     var trafficSamples: [OverviewTrafficSample] = []
     var connectionCounts: [Double] = Array(repeating: 0, count: 24)
     var sparklineFrameID: Date = Date()
-    var sparklineSampleInterval: TimeInterval = 1.0
-    var currentUpRate: Double = 0
-    var currentDownRate: Double = 0
-    var totalUp: UInt64 = 0
-    var totalDown: UInt64 = 0
-    var activeTCP: Int = 0
-    var activeUDP: Int = 0
-    var memoryBytes: UInt64 = 0
-    var recentRequestCount: Int = 0
+    let sparklineSampleInterval: TimeInterval = 1.0
     var isVPNActive: Bool = false
     /// NE 隧道启动时间（与「实时统计」同源，用于统一概览卡片「已启动」计时起点）。
     var tunnelStartedAt: Date? = nil
@@ -41,24 +121,41 @@ final class OverviewTrafficStore {
     var totalDownUnit: String = "B"
     /// 量化到千分位（0...1000）：总流量比例未变化 0.1% 时不触发 Swift Charts 圆环重绘。
     var ratioUpPermille: Int = 500
-    var activeConnectionCount: Int = 0
     var memoryValue: String = "0.00"
     var memoryUnit: String = "B"
     var memorySummaryText: String = "0.00 B"
 
+    @ObservationIgnored private var isOverviewVisible: Bool = false
+    @ObservationIgnored private var lastTotalUp: UInt64 = 0
+    @ObservationIgnored private var lastTotalDown: UInt64 = 0
+    @ObservationIgnored private var lastActiveTCP: Int = 0
+    @ObservationIgnored private var lastActiveUDP: Int = 0
+    @ObservationIgnored private var lastMemoryBytes: UInt64 = 0
     @ObservationIgnored private var lastUpBytes: UInt64?
     @ObservationIgnored private var lastDownBytes: UInt64?
     @ObservationIgnored private var lastSampleAt: Date?
     @ObservationIgnored private var lastStateUpdatedAt: Double = 0
     @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var visibilityObserver: NSObjectProtocol?
     @ObservationIgnored private let maxSamples = 24
 
-    private init() {}
+    private init() {
+        visibilityObserver = NotificationCenter.default.addObserver(
+            forName: .appWindowVisibilityChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.syncPollingState()
+            }
+        }
+    }
 
     func startObserving(vpnOn: Bool) {
+        isOverviewVisible = true
         if isVPNActive != vpnOn { isVPNActive = vpnOn }
         if vpnOn {
-            ensurePollingLoop()
+            syncPollingState()
         } else {
             resetForDisconnect()
         }
@@ -68,57 +165,58 @@ final class OverviewTrafficStore {
         if isVPNActive != vpnOn { isVPNActive = vpnOn }
         if vpnOn {
             MergedTunnel.invalidateLiveSessionCache()
-            ensurePollingLoop()
+            syncPollingState()
         } else {
             resetForDisconnect()
         }
     }
 
     func stopObserving() {
+        isOverviewVisible = false
         stopSampling()
     }
 
-    func clearSamples() {
-        guard pollTask == nil else { return }
-        if !trafficSamples.isEmpty { trafficSamples = [] }
+    private func syncPollingState() {
+        if isVPNActive && isOverviewVisible && AppWindowVisibility.shared.isVisible {
+            ensurePollingLoop()
+        } else {
+            stopSampling()
+        }
     }
 
     private func resetForDisconnect() {
         stopSampling()
         if tunnelStartedAt != nil { tunnelStartedAt = nil }
         if !trafficSamples.isEmpty { trafficSamples = [] }
-        if currentUpRate != 0 { currentUpRate = 0 }
-        if currentDownRate != 0 { currentDownRate = 0 }
         if upRateValue != "0.00" { upRateValue = "0.00" }
         if upRateUnit != "B/s" { upRateUnit = "B/s" }
         if downRateValue != "0.00" { downRateValue = "0.00" }
         if downRateUnit != "B/s" { downRateUnit = "B/s" }
-        if activeTCP != 0 { activeTCP = 0 }
-        if activeUDP != 0 { activeUDP = 0 }
-        if activeConnectionCount != 0 { activeConnectionCount = 0 }
-        if memoryBytes != 0 { memoryBytes = 0 }
         if memoryValue != "0.00" { memoryValue = "0.00" }
         if memoryUnit != "B" { memoryUnit = "B" }
         if memorySummaryText != "0.00 B" { memorySummaryText = "0.00 B" }
+        lastTotalUp = 0
+        lastTotalDown = 0
+        lastActiveTCP = 0
+        lastActiveUDP = 0
+        lastMemoryBytes = 0
         lastUpBytes = nil
         lastDownBytes = nil
         lastSampleAt = nil
         lastStateUpdatedAt = 0
         let zeros = Array(repeating: 0.0, count: maxSamples)
-        if uploadRates != zeros { uploadRates = zeros }
-        if downloadRates != zeros { downloadRates = zeros }
         if connectionCounts != zeros { connectionCounts = zeros }
         sparklineFrameID = Date()
     }
 
     private func ensurePollingLoop() {
-        guard isVPNActive, pollTask == nil else { return }
+        guard isVPNActive, isOverviewVisible, AppWindowVisibility.shared.isVisible, pollTask == nil else { return }
         pollTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.pollOnce()
-            while !Task.isCancelled && self.isVPNActive {
+            while !Task.isCancelled && self.isVPNActive && self.isOverviewVisible && AppWindowVisibility.shared.isVisible {
                 try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled && self.isVPNActive else { break }
+                guard !Task.isCancelled && self.isVPNActive && self.isOverviewVisible && AppWindowVisibility.shared.isVisible else { break }
                 await self.pollOnce()
             }
             self.pollTask = nil
@@ -126,7 +224,7 @@ final class OverviewTrafficStore {
     }
 
     private func pollOnce() async {
-        guard isVPNActive else { return }
+        guard isVPNActive, isOverviewVisible, AppWindowVisibility.shared.isVisible else { return }
         if let m = await MergedTunnel.fetchLiveMetrics() {
             if let neStart = m.startedAt {
                 if tunnelStartedAt != neStart { tunnelStartedAt = neStart }
@@ -142,7 +240,6 @@ final class OverviewTrafficStore {
                 activeTCP: m.activeTCP,
                 activeUDP: m.activeUDP,
                 memoryBytes: m.memoryBytes,
-                requestCount: m.requestCount,
                 activeRequestCount: m.activeRequestCount,
                 timestamp: m.updatedAt
             )
@@ -152,12 +249,12 @@ final class OverviewTrafficStore {
         let store = NEStateStore.shared
         let state = store.state
         let traffic = state["traffic"] as? [String: Any] ?? [:]
-        let up = (traffic["up"] as? NSNumber)?.uint64Value ?? totalUp
-        let down = (traffic["down"] as? NSNumber)?.uint64Value ?? totalDown
+        let up = (traffic["up"] as? NSNumber)?.uint64Value ?? lastTotalUp
+        let down = (traffic["down"] as? NSNumber)?.uint64Value ?? lastTotalDown
         let stream = state["stream"] as? [String: Any] ?? [:]
-        let tcp = (stream["activeTcpConnections"] as? NSNumber)?.intValue ?? activeTCP
-        let udp = (stream["activeUDPFlows"] as? NSNumber)?.intValue ?? activeUDP
-        let mem = (state["memoryBytes"] as? NSNumber)?.uint64Value ?? memoryBytes
+        let tcp = (stream["activeTcpConnections"] as? NSNumber)?.intValue ?? lastActiveTCP
+        let udp = (stream["activeUDPFlows"] as? NSNumber)?.intValue ?? lastActiveUDP
+        let mem = (state["memoryBytes"] as? NSNumber)?.uint64Value ?? lastMemoryBytes
         let ts = (state["updatedAt"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970
         applyLiveSample(
             up: up,
@@ -165,7 +262,6 @@ final class OverviewTrafficStore {
             activeTCP: tcp,
             activeUDP: udp,
             memoryBytes: mem,
-            requestCount: RequestsStore.shared.rows.count,
             activeRequestCount: nil,
             timestamp: ts
         )
@@ -177,13 +273,14 @@ final class OverviewTrafficStore {
         activeTCP tcp: Int,
         activeUDP udp: Int,
         memoryBytes mem: UInt64,
-        requestCount: Int,
         activeRequestCount: Int?,
         timestamp: Double
     ) {
-        if recentRequestCount != requestCount { recentRequestCount = requestCount }
-        if totalUp != up { totalUp = up }
-        if totalDown != down { totalDown = down }
+        lastTotalUp = up
+        lastTotalDown = down
+        lastActiveTCP = tcp
+        lastActiveUDP = udp
+        lastMemoryBytes = mem
         let upTot = OverviewFormat.splitBytes(up)
         if totalUpValue != upTot.value { totalUpValue = upTot.value }
         if totalUpUnit != upTot.unit { totalUpUnit = upTot.unit }
@@ -193,8 +290,6 @@ final class OverviewTrafficStore {
         let sumBytes = Double(up) + Double(down)
         let nextPermille = sumBytes > 0 ? Int((Double(up) / sumBytes * 1000.0).rounded()) : 500
         if ratioUpPermille != nextPermille { ratioUpPermille = nextPermille }
-        if activeTCP != tcp { activeTCP = tcp }
-        if activeUDP != udp { activeUDP = udp }
         // 统一「最近请求」卡片折线图与下方连接/活跃数的统计口径：优先使用 RequestsStore 实时活跃请求数。
         let requests = RequestsStore.shared
         let unifiedActive: Int
@@ -205,8 +300,6 @@ final class OverviewTrafficStore {
         } else {
             unifiedActive = tcp + udp
         }
-        if activeConnectionCount != unifiedActive { activeConnectionCount = unifiedActive }
-        if memoryBytes != mem { memoryBytes = mem }
         let memFmt = OverviewFormat.splitBytes(mem)
         if memoryValue != memFmt.value { memoryValue = memFmt.value }
         if memoryUnit != memFmt.unit { memoryUnit = memFmt.unit }
@@ -263,8 +356,6 @@ final class OverviewTrafficStore {
         lastDownBytes = downBytes
         lastSampleAt = now
         if stateUpdatedAt > 0 { lastStateUpdatedAt = stateUpdatedAt }
-        if currentUpRate != upRate { currentUpRate = upRate }
-        if currentDownRate != downRate { currentDownRate = downRate }
         let upFmt = OverviewFormat.splitRate(upRate)
         if upRateValue != upFmt.value { upRateValue = upFmt.value }
         if upRateUnit != upFmt.unit { upRateUnit = upFmt.unit }
@@ -276,10 +367,6 @@ final class OverviewTrafficStore {
         if trafficSamples.count > 30 {
             trafficSamples.removeFirst(trafficSamples.count - 30)
         }
-        uploadRates.append(upRate)
-        if uploadRates.count > maxSamples { uploadRates.removeFirst(uploadRates.count - maxSamples) }
-        downloadRates.append(downRate)
-        if downloadRates.count > maxSamples { downloadRates.removeFirst(downloadRates.count - maxSamples) }
     }
 }
 

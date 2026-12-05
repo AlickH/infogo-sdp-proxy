@@ -68,19 +68,8 @@ final class Navigation: ObservableObject {
         forward.append(last)
     }
 
-    /// 重新进入刚返回的页面。
-    func forwardStep() {
-        guard let next = forward.popLast() else { return }
-        path.append(next)
-    }
-
     /// 离开当前导航语境（切换侧边栏等）时调用：旧的前进历史已经没有意义。
     func clearForward() { forward.removeAll() }
-
-    func popToRoot() {
-        path = []
-        forward.removeAll()
-    }
 }
 
 // MARK: - 配置列表

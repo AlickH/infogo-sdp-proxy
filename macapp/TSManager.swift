@@ -236,25 +236,16 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         selfIPs.first(where: { !$0.contains(":") }) ?? selfIPs.first ?? "-"
     }
 
-    var needsLogin: Bool { !loginURL.isEmpty }
-
-    /// 系统扩展只能由「位于 /Applications 的 App」激活，这是 macOS 的硬性要求。
-    /// 直接跑 dist/ 或任意目录下的 .app 都会得到
-    /// "App containing System Extension to be activated must be in /Applications folder"。
-    static var isInApplicationsFolder: Bool {
-        Bundle.main.bundleURL.resolvingSymlinksInPath().path.hasPrefix("/Applications/")
-    }
-
-    static var currentLocationHint: String {
-        Bundle.main.bundleURL.deletingLastPathComponent().path
-    }
-
     // MARK: - 日志
 
-    private func log(_ msg: String) {
+    private static let logTimeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
-        let line = "\(f.string(from: Date())) \(msg)"
+        return f
+    }()
+
+    private func log(_ msg: String) {
+        let line = "\(Self.logTimeFormatter.string(from: Date())) \(msg)"
         logs.append(line)
         if logs.count > 300 { logs.removeFirst(logs.count - 300) }
         if let data = (line + "\n").data(using: .utf8) {
@@ -314,24 +305,6 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         log("选择配置: \(configs.first(where: { $0.id == id })?.displayName ?? "-")")
         activeID = id
         persist()
-    }
-
-    func upsert(_ cfg: TSConfig) {
-        log("保存配置: \(cfg.displayName) control=\(cfg.controlURL) \(cfg.loginMode)")
-        var c = cfg
-        if c.name.isEmpty { c.name = c.displayName }
-        if let idx = configs.firstIndex(where: { $0.id == c.id }) {
-            configs[idx] = c
-        } else {
-            configs.append(c)
-        }
-        activeID = c.id
-        persist()
-    }
-
-    func removeActive() {
-        guard let id = activeID else { return }
-        remove(id)
     }
 
     /// 按 id 删除配置。
@@ -951,18 +924,3 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 }
 
-/// tsnet 的 backendState 是引擎原始枚举值（Running / NeedsLogin / ...），
-/// 直接显示会出现「Running」这种英文。统一在这里映射成中文，
-/// 避免各视图各写一份、漏掉一处就冒出英文。
-enum TSBackendState {
-    static func localized(_ state: String) -> String {
-        switch state {
-        case "Running": return "已连接"
-        case "NeedsLogin": return "需要登录"
-        case "Starting": return "正在启动"
-        case "Stopped": return "已停止"
-        case "NoState": return "未就绪"
-        default: return state
-        }
-    }
-}

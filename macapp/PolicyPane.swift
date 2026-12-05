@@ -680,10 +680,9 @@ private struct PolicyCardCustomizePopover: View {
 /// 卡片造型与代理页同一套（`MetricTileCard`）：当前出口是卡片的主标题，
 /// 组类型与成员数在右上角，组名放在底部说明行。
 struct PolicyPane: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
     @ObservedObject var store = ProfileStore.shared
-    @ObservedObject private var cache = PolicyLatencyCache.shared
-    @ObservedObject private var appearanceStore = PolicyCardAppearanceStore.shared
+    @ObservedObject private var vpn = MergedVPN.shared
 
     @State private var editing: Profile.ProxyGroup?
     @State private var customizingGroup: String?
@@ -704,7 +703,7 @@ struct PolicyPane: View {
     }
 
     private var syntheticGlobalGroup: Profile.ProxyGroup? {
-        guard model.routingMode == .global else { return nil }
+        guard vpn.routingMode == .global else { return nil }
         let choices = model.globalProxyChoices
         guard !choices.isEmpty else { return nil }
         if store.effective.proxyGroups.contains(where: {
@@ -747,7 +746,9 @@ struct PolicyPane: View {
     }
 
     var body: some View {
-        let visibleGroups = store.effective.proxyGroups.filter { !$0.hidden }
+        let allGroups = store.effective.proxyGroups
+        let groupsByKey = PolicyGroupResolver.groupsDictionary(from: allGroups)
+        let visibleGroups = allGroups.filter { !$0.hidden }
         let globalGroup = syntheticGlobalGroup
         let sections = groupSections(from: visibleGroups, globalGroup: globalGroup)
         ScrollView {
@@ -778,7 +779,15 @@ struct PolicyPane: View {
 
                             TileFlow(minimumCardWidth: minimumCardWidth, folded: isFolded) {
                                 ForEach(section.groups) { group in
-                                    groupCard(group)
+                                    PolicyGroupCardLeaf(
+                                        group: group,
+                                        isGlobal: isSyntheticGlobal(group),
+                                        groupsByKey: groupsByKey,
+                                        globalProxy: vpn.globalProxy,
+                                        effectiveGlobalTarget: model.effectiveGlobalProxyTarget,
+                                        customizingGroup: $customizingGroup,
+                                        onOpen: { editing = group }
+                                    )
                                 }
                             }
                         }
@@ -839,17 +848,31 @@ struct PolicyPane: View {
     }
 
     private func refreshStats() {
-        cache.refresh(includeSmart: true)
+        PolicyLatencyCache.shared.refresh(includeSmart: true)
     }
+}
 
-    private func groupCard(_ group: Profile.ProxyGroup) -> some View {
-        let isGlobal = isSyntheticGlobal(group)
-        let exit = currentExit(group)
+/// 策略组卡片叶视图：把延迟缓存与自定义外观的观察下沉到单卡，
+/// 避免测速期间每 0.25s/0.5s 触发整个 `PolicyPane` 分组重算与全页网格重建。
+private struct PolicyGroupCardLeaf: View {
+    let group: Profile.ProxyGroup
+    let isGlobal: Bool
+    let groupsByKey: [String: Profile.ProxyGroup]
+    let globalProxy: String
+    let effectiveGlobalTarget: String?
+    @Binding var customizingGroup: String?
+    let onOpen: () -> Void
+
+    @ObservedObject private var cache = PolicyLatencyCache.shared
+    @ObservedObject private var appearanceStore = PolicyCardAppearanceStore.shared
+
+    var body: some View {
+        let exit = currentExit()
         let isProbing = cache.probingGroups.contains(group.name)
         let typeLabel = isGlobal ? "全局模式" : groupTypeTitle(group.type)
-        return MetricTileCard(
-            icon: iconFor(group),
-            gradient: gradientFor(group),
+        MetricTileCard(
+            icon: iconName(),
+            gradient: cardGradient(),
             title: group.name,
             topTrailing: {
                 if isProbing {
@@ -866,9 +889,9 @@ struct PolicyPane: View {
             }
         )
         .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
-        .onTapGesture { editing = group }
+        .onTapGesture(perform: onOpen)
         .contextMenu {
-            Button("打开…") { editing = group }
+            Button("打开…", action: onOpen)
             Button(isProbing ? "测速中…" : "测速") { cache.probeGroup(group) }
                 .disabled(isProbing)
             Divider()
@@ -883,8 +906,8 @@ struct PolicyPane: View {
         ) {
             PolicyCardCustomizePopover(
                 groupName: group.name,
-                defaultIcon: defaultIconFor(group),
-                defaultColorID: defaultColorIDFor(group)
+                defaultIcon: defaultIcon(),
+                defaultColorID: defaultColorID()
             )
         }
     }
@@ -900,7 +923,7 @@ struct PolicyPane: View {
         }
     }
 
-    private func defaultIconFor(_ group: Profile.ProxyGroup) -> String {
+    private func defaultIcon() -> String {
         if !group.icon.isEmpty { return group.icon }
         switch group.type.lowercased() {
         case "select": return "hand.tap"
@@ -912,15 +935,15 @@ struct PolicyPane: View {
         }
     }
 
-    private func iconFor(_ group: Profile.ProxyGroup) -> String {
+    private func iconName() -> String {
         if let custom = appearanceStore.appearance(for: group.name)?.icon, !custom.isEmpty {
             return custom
         }
-        return defaultIconFor(group)
+        return defaultIcon()
     }
 
-    private func defaultColorIDFor(_ group: Profile.ProxyGroup) -> String {
-        if isSyntheticGlobal(group) { return "orange" }
+    private func defaultColorID() -> String {
+        if isGlobal { return "orange" }
         switch group.type.lowercased() {
         case "select": return "blue"
         case "url-test": return "green"
@@ -930,13 +953,12 @@ struct PolicyPane: View {
         }
     }
 
-    /// 组类型决定默认卡片颜色，自定义外观优先：select 蓝、url-test 绿、fallback 橙、smart 青、load-balance 蓝。
-    private func gradientFor(_ group: Profile.ProxyGroup) -> LinearGradient {
+    private func cardGradient() -> LinearGradient {
         if let customID = appearanceStore.appearance(for: group.name)?.colorID,
            let option = PolicyCardColorOption.find(customID) {
             return option.gradient
         }
-        if isSyntheticGlobal(group) { return MetricTileGradient.orange }
+        if isGlobal { return MetricTileGradient.orange }
         switch group.type.lowercased() {
         case "select": return MetricTileGradient.blue
         case "url-test": return MetricTileGradient.green
@@ -946,15 +968,14 @@ struct PolicyPane: View {
         }
     }
 
-    private func currentExit(_ group: Profile.ProxyGroup) -> String {
-        let groupsByKey = PolicyGroupResolver.groupsDictionary(from: store.effective.proxyGroups)
-        if isSyntheticGlobal(group) {
-            guard let target = model.effectiveGlobalProxyTarget else { return "没有成员" }
+    private func currentExit() -> String {
+        if isGlobal {
+            guard let target = effectiveGlobalTarget else { return "没有成员" }
             let leaf = PolicyGroupResolver.resolvedLeaf(
                 of: target, groupsByKey: groupsByKey,
                 latencies: cache.latencies, smartStats: cache.smartStats)
             let label = leaf.map { "\(target) · \($0)" } ?? target
-            return model.globalProxy.isEmpty ? "自动：\(label)" : label
+            return globalProxy.isEmpty ? "自动：\(label)" : label
         }
         let isForcedNonSelect = (group.type.lowercased() != "select")
             && !(MergedTunnel.shared.selection(for: group.name) ?? "").isEmpty
@@ -1137,14 +1158,6 @@ struct PolicyGroupSheet: View {
                 probingPolicies.removeAll()
                 probing = false
             }
-        }
-    }
-
-    private func loadSelection() {
-        if isGlobalGroup {
-            forced = MergedVPN.shared.globalProxy
-        } else {
-            forced = MergedTunnel.shared.selection(for: group.name) ?? ""
         }
     }
 
@@ -1349,19 +1362,6 @@ struct PolicyGroupSheet: View {
         return parts.joined(separator: " · ")
     }
 
-    @ViewBuilder
-    private func latencyTag(_ member: String) -> some View {
-        if let ms = memberLatency(member) {
-            if ms >= 0 {
-                ProxyMetadataTag(text: "\(ms) ms",
-                                 backgroundColor: latencyTint(ms),
-                                 monospacedDigits: true)
-            } else {
-                ProxyMetadataTag(text: "超时", backgroundColor: GlassCardTintPalette.red)
-            }
-        }
-    }
-
     private func latencyTint(_ ms: Int) -> Color {
         if ms < 100 { return GlassCardTintPalette.connectionGreen }
         if ms < 300 { return GlassCardTintPalette.orange }
@@ -1379,26 +1379,6 @@ struct PolicyGroupSheet: View {
         if score >= 70 { return GlassCardTintPalette.connectionGreen }
         if score >= 45 { return GlassCardTintPalette.orange }
         return GlassCardTintPalette.red
-    }
-
-    @ViewBuilder
-    private func smartTags(_ st: MergedTunnel.SmartNodeStat) -> some View {
-        if st.cooldownSec > 0 {
-            ProxyMetadataTag(text: "冷却 \(st.cooldownSec)s",
-                             backgroundColor: GlassCardTintPalette.red,
-                             monospacedDigits: true)
-        } else if st.samples > 0 {
-            let rateTint: Color = st.successRate >= 90
-                ? GlassCardTintPalette.connectionGreen
-                : (st.successRate >= 70 ? GlassCardTintPalette.orange : GlassCardTintPalette.red)
-            let score = displaySmartScore(st.scoreMs)
-            ProxyMetadataTag(text: "\(st.successRate)%",
-                             backgroundColor: rateTint,
-                             monospacedDigits: true)
-            ProxyMetadataTag(text: "评分 \(score)",
-                             backgroundColor: smartScoreTint(score),
-                             monospacedDigits: true)
-        }
     }
 
     var body: some View {
