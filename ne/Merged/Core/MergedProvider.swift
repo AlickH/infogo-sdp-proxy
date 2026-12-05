@@ -137,6 +137,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         TrafficStatsStore.shared.reset()
         ProxyTransport.defaultPhysicalInterface = { PhysicalPath.shared.interface }
         ProxyTransport.defaultPhysicalInterfaceIndex = { PhysicalPath.shared.index }
+        Gateway.configureParameters = { params, host in
+            ProxyTransport.applyDefaultPhysicalInterface(to: params, host: host)
+        }
         SwiftQUICConnection.defaultPhysicalInterface = { PhysicalPath.shared.interface }
         SwiftQUICConnection.defaultPhysicalInterfaceIndex = { PhysicalPath.shared.index }
         RealityTLSStream.setDefaultPhysicalInterfaceProvider { PhysicalPath.shared.index }

@@ -541,7 +541,7 @@ private final class HTTP3ControlStreamReader {
     private func pump() {
         // 这里必须强引用 self：控制流读取器没有被 client 的字典持有，
         // 弱引用会让它在第一次 receive 返回后就释放。
-        stream.receive(maximumLength: 65536) { [self] data, eof, error in
+        stream.receive(maximumLength: 262_144) { [self] data, eof, error in
             self.queue.async {
                 guard let client = self.client else { return }
                 masqueLog("H3 控制流 id=\(self.stream.id) recv=\(data?.count ?? -1) "

@@ -622,14 +622,15 @@ final class HTTP2Client: @unchecked Sendable {
     private func sendConnectionPreface() {
         var data = Data("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".utf8)
         var settings = Data()
-        appendSetting(&settings, .initialWindowSize, 4 * 1024 * 1024)
-        appendSetting(&settings, .maxConcurrentStreams, 16)
+        appendSetting(&settings, .initialWindowSize, 16 * 1024 * 1024)
+        appendSetting(&settings, .maxConcurrentStreams, 128)
+        appendSetting(&settings, .maxFrameSize, 65536)
         appendSetting(&settings, .enablePush, 0)
         data.append(frame(type: .settings, flags: 0, streamID: 0,
                           payload: settings))
-        // 连接级接收窗口从 65535 扩到 16 MiB。
+        // 连接级接收窗口从 65535 扩到 32 MiB。
         var windowUpdate = Data()
-        windowUpdate.appendBigEndian(UInt32(16 * 1024 * 1024 - 65535))
+        windowUpdate.appendBigEndian(UInt32(32 * 1024 * 1024 - 65535))
         data.append(frame(type: .windowUpdate, flags: 0, streamID: 0,
                           payload: windowUpdate))
         bridge.write(data) { _ in }
@@ -1208,7 +1209,7 @@ final class H2NWConnectionBridge: H2TLSBridge, @unchecked Sendable {
 
     private func readLoop() {
         guard !closed, let c = conn else { return }
-        c.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, complete, err in
+        c.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, complete, err in
             guard let self, !self.closed else { return }
             if let data, !data.isEmpty {
                 self.dataHandler?(data)

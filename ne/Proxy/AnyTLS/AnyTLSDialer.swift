@@ -1158,52 +1158,55 @@ private enum AnyTLSUOT {
         return out
     }
 
-    static func decodeAddress(_ bytes: [UInt8], offset: inout Int) -> (String, UInt16)? {
-        guard offset < bytes.count else { return nil }
-        let family = bytes[offset]
+    static func decodeAddress(_ data: Data, base: Int, offset: inout Int) -> (String, UInt16)? {
+        let total = data.count
+        guard offset < total else { return nil }
+        let family = data[base + offset]
         offset += 1
         let host: String
         switch family {
         case 0x00:
-            guard offset + 4 <= bytes.count else { return nil }
-            host = "\(bytes[offset]).\(bytes[offset+1]).\(bytes[offset+2]).\(bytes[offset+3])"
+            guard offset + 4 <= total else { return nil }
+            let p = base + offset
+            host = "\(data[p]).\(data[p+1]).\(data[p+2]).\(data[p+3])"
             offset += 4
         case 0x01:
-            guard offset + 16 <= bytes.count else { return nil }
+            guard offset + 16 <= total else { return nil }
             var addr = in6_addr()
+            let p = base + offset
             withUnsafeMutableBytes(of: &addr) { dst in
-                for i in 0..<16 { dst[i] = bytes[offset+i] }
+                for i in 0..<16 { dst[i] = data[p + i] }
             }
             var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
             inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN))
             host = String(cString: buf)
             offset += 16
         case 0x02:
-            guard offset < bytes.count else { return nil }
-            let length = Int(bytes[offset])
+            guard offset < total else { return nil }
+            let length = Int(data[base + offset])
             offset += 1
-            guard offset + length <= bytes.count else { return nil }
-            host = String(decoding: bytes[offset..<(offset + length)], as: UTF8.self)
+            guard offset + length <= total else { return nil }
+            host = String(decoding: data[(base + offset)..<(base + offset + length)], as: UTF8.self)
             offset += length
         default:
             return nil
         }
-        guard offset + 2 <= bytes.count else { return nil }
-        let port = UInt16(bytes[offset]) << 8 | UInt16(bytes[offset+1])
+        guard offset + 2 <= total else { return nil }
+        let port = UInt16(data[base + offset]) << 8 | UInt16(data[base + offset + 1])
         offset += 2
         return (host, port)
     }
 
-    static func decodePacket(_ data: inout Data) -> (payload: Data, address: String)? {
-        let bytes = [UInt8](data)
-        var offset = 0
-        guard let (host, port) = decodeAddress(bytes, offset: &offset) else { return nil }
-        guard offset + 2 <= bytes.count else { return nil }
-        let length = Int(bytes[offset]) << 8 | Int(bytes[offset+1])
-        offset += 2
-        guard offset + length <= bytes.count else { return nil }
-        let payload = Data(bytes[offset..<(offset + length)])
-        data = Data(bytes[(offset + length)...])
+    static func decodePacket(_ data: Data, offset: inout Int) -> (payload: Data, address: String)? {
+        let base = data.startIndex
+        var cursor = offset
+        guard let (host, port) = decodeAddress(data, base: base, offset: &cursor) else { return nil }
+        guard cursor + 2 <= data.count else { return nil }
+        let length = Int(data[base + cursor]) << 8 | Int(data[base + cursor + 1])
+        cursor += 2
+        guard cursor + length <= data.count else { return nil }
+        let payload = Data(data[(base + cursor)..<(base + cursor + length)])
+        offset = cursor + length
         let address = host.contains(":") && !host.hasPrefix("[")
             ? "[\(host)]:\(port)" : "\(host):\(port)"
         return (payload, address)
@@ -1224,6 +1227,7 @@ private final class AnyTLSUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private var replies: [(Data, String)] = []
     private var repliesHead = 0
     private var buffer = Data()
+    private var bufferOffset = 0
     private var requestSent = false
     private var closed = false
     private var failure: Error?
@@ -1306,18 +1310,32 @@ private final class AnyTLSUDPTransport: UDPFlowTransport, @unchecked Sendable {
         lock.lock()
         if closed { lock.unlock(); return }
         lock.unlock()
-        stream.receive(maximumLength: 65535) { [weak self] data, done, error in
+        stream.receive(maximumLength: 262_144) { [weak self] data, done, error in
             guard let self else { return }
             if let data, !data.isEmpty {
                 self.lock.lock()
-                self.buffer.append(data)
-                while let packet = AnyTLSUOT.decodePacket(&self.buffer) {
+                if self.bufferOffset == self.buffer.count {
+                    self.buffer = data
+                    self.bufferOffset = 0
+                } else {
+                    self.buffer.append(data)
+                }
+                while let packet = AnyTLSUOT.decodePacket(self.buffer, offset: &self.bufferOffset) {
                     if self.replies.count - self.repliesHead >= 1024 {
                         self.replies[self.repliesHead] = (Data(), "")
                         self.repliesHead += 1
                     }
                     self.replies.append((packet.payload, packet.address))
                     self.semaphore.signal()
+                }
+                if self.bufferOffset == self.buffer.count {
+                    if !self.buffer.isEmpty {
+                        self.buffer.removeAll(keepingCapacity: true)
+                        self.bufferOffset = 0
+                    }
+                } else if self.bufferOffset >= 65536 && self.bufferOffset * 2 >= self.buffer.count {
+                    self.buffer.removeFirst(self.bufferOffset)
+                    self.bufferOffset = 0
                 }
                 self.lock.unlock()
             }

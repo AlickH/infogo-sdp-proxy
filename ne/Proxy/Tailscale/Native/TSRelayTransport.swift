@@ -200,7 +200,7 @@ final class TSDERPClient: @unchecked Sendable {
     }
 
     private func readLoop(_ c: NWConnection) {
-        c.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+        c.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             if let data, !data.isEmpty {
                 self.processIncoming(data, conn: c)

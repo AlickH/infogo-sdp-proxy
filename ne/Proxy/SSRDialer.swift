@@ -349,6 +349,7 @@ final class SSRAuthSHA1V4: SSRProtocolClient {
     private let iv: Data
     private let auth: SSRAuthIdentity
     private var buffer = Data()
+    private var bufferOffset = 0
     private var sentHeader = false
 
     init(key: Data, iv: Data, auth: SSRAuthIdentity) {
@@ -358,30 +359,40 @@ final class SSRAuthSHA1V4: SSRProtocolClient {
     }
 
     func preEncrypt(_ data: Data) -> Data {
+        let total = data.count
+        guard total > 0 else { return Data() }
+        let base = data.startIndex
+        var offset = 0
         var out = Data()
-        var rest = data
+        out.reserveCapacity(total + (total / Self.unitLength + 2) * 32)
         if !sentHeader {
-            let headSize = SSRWire.headSize(rest, defaultValue: 30)
-            let dataLength = min(rest.count, headSize + Int.random(in: 0...31))
-            out.append(packAuthData(Data(rest.prefix(dataLength))))
-            rest = Data(rest.dropFirst(dataLength))
+            let headSize = SSRWire.headSize(data, defaultValue: 30)
+            let dataLength = min(total, headSize + Int.random(in: 0...31))
+            out.append(packAuthData(Data(data[base..<(base + dataLength)])))
+            offset = dataLength
             sentHeader = true
         }
-        while rest.count > Self.unitLength {
-            out.append(packData(Data(rest.prefix(Self.unitLength))))
-            rest = Data(rest.dropFirst(Self.unitLength))
+        while total - offset > Self.unitLength {
+            let start = base + offset
+            out.append(packData(data[start..<(start + Self.unitLength)]))
+            offset += Self.unitLength
         }
-        if !rest.isEmpty { out.append(packData(rest)) }
+        if offset < total {
+            out.append(packData(data[(base + offset)..<(base + total)]))
+        }
         return out
     }
 
     func postDecrypt(_ data: Data) throws -> Data {
-        buffer.append(data)
+        if bufferOffset == buffer.count {
+            buffer = data
+            bufferOffset = 0
+        } else {
+            buffer.append(data)
+        }
         var out = Data()
-        // Data 的 startIndex 在 removeFirst 之后**不是 0**（Foundation 会
-        // 保留原索引），所以这里一律用绝对索引，最后再把已消费部分整体
-        // 换成一份新的 Data（顺带把 startIndex 归零）。
-        var pos = buffer.startIndex
+        out.reserveCapacity(data.count)
+        var pos = buffer.startIndex + bufferOffset
         let end = buffer.endIndex
         while end - pos > 4 {
             let length = Int(SSRWire.be16(buffer, pos))
@@ -390,12 +401,12 @@ final class SSRAuthSHA1V4: SSRProtocolClient {
             }
             if end - pos < length { break }
             let crc = UInt16(truncatingIfNeeded:
-                SSRWire.crc32IEEE(Data(buffer[pos..<(pos + 2)])))
+                SSRWire.crc32IEEE(buffer[pos..<(pos + 2)]))
             let expectedCRC = UInt16(buffer[pos + 2]) | UInt16(buffer[pos + 3]) << 8
             if crc != expectedCRC { throw SSRProtocolError.crcMismatch }
             let bodyStart = pos
             let bodyEnd = pos + length - 4
-            if SSRWire.adler32(Data(buffer[bodyStart..<bodyEnd]))
+            if SSRWire.adler32(buffer[bodyStart..<bodyEnd])
                 != SSRWire.le32(buffer, bodyEnd) {
                 throw SSRProtocolError.checksumMismatch
             }
@@ -403,23 +414,31 @@ final class SSRAuthSHA1V4: SSRProtocolClient {
             let payloadStart = head < 255 ? head + 4
                 : Int(SSRWire.be16(buffer, pos + 5)) + 4
             if payloadStart > length - 4 { throw SSRProtocolError.invalidLength(length) }
-            out.append(contentsOf: buffer[(pos + payloadStart)..<bodyEnd])
+            out.append(buffer[(pos + payloadStart)..<bodyEnd])
             pos += length
         }
-        if pos > buffer.startIndex { buffer = Data(buffer[pos...]) }
+        bufferOffset = pos - buffer.startIndex
+        if bufferOffset == buffer.count {
+            buffer.removeAll(keepingCapacity: true)
+            bufferOffset = 0
+        } else if bufferOffset >= 65536 && bufferOffset * 2 >= buffer.count {
+            buffer.removeFirst(bufferOffset)
+            bufferOffset = 0
+        }
         return out
     }
 
-    private func packData(_ payload: Data) -> Data {
-        var frame = SSRWire.randomField(payload.count) + payload
-        let dataLength = frame.count + 8
+    private func packData<P: DataProtocol>(_ payload: P) -> Data {
+        let rnd = SSRWire.randomField(payload.count)
+        let dataLength = rnd.count + payload.count + 8
         let lengthBytes = SSRWire.be16(UInt16(dataLength))
         let crc = UInt16(truncatingIfNeeded: SSRWire.crc32IEEE(lengthBytes))
-        var out = Data()
+        var out = Data(capacity: dataLength)
         out.append(lengthBytes)
         out.append(UInt8(crc & 0xFF))
         out.append(UInt8(crc >> 8))
-        out.append(frame)
+        out.append(rnd)
+        out.append(contentsOf: payload)
         out.append(SSRWire.le32(SSRWire.adler32(out)))
         return out
     }
@@ -741,23 +760,52 @@ enum SSRWire {
 
     /// CRC32（IEEE，反射多项式 0xEDB88320），与 zlib/Python 的 binascii.crc32
     /// 一致。SSR 的协议帧用它做完整性前缀。
-    static func crc32IEEE(_ data: Data) -> UInt32 {
+    private static let crc32Table: [UInt32] = (0..<256).map { i -> UInt32 in
+        var c = UInt32(i)
+        for _ in 0..<8 {
+            c = (c & 1) != 0 ? (c >> 1) ^ 0xEDB8_8320 : (c >> 1)
+        }
+        return c
+    }
+
+    @inline(__always)
+    static func crc32IEEE<D: DataProtocol>(_ data: D) -> UInt32 {
         var crc: UInt32 = 0xFFFF_FFFF
-        for byte in data {
-            crc ^= UInt32(byte)
-            for _ in 0..<8 {
-                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB8_8320 : crc >> 1
+        for region in data.regions {
+            region.withUnsafeBytes { raw in
+                guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                let n = raw.count
+                var i = 0
+                while i < n {
+                    crc = crc32Table[Int((crc ^ UInt32(p[i])) & 0xFF)] ^ (crc >> 8)
+                    i += 1
+                }
             }
         }
         return crc ^ 0xFFFF_FFFF
     }
 
-    static func adler32(_ data: Data) -> UInt32 {
+    @inline(__always)
+    static func adler32<D: DataProtocol>(_ data: D) -> UInt32 {
         var a: UInt32 = 1
         var b: UInt32 = 0
-        for byte in data {
-            a = (a + UInt32(byte)) % 65521
-            b = (b + a) % 65521
+        for region in data.regions {
+            region.withUnsafeBytes { raw in
+                guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                var i = 0
+                let n = raw.count
+                while i < n {
+                    // zlib NMAX=5552：延迟取模，消除每字节两次整数除法
+                    let end = min(n, i + 5552)
+                    while i < end {
+                        a &+= UInt32(p[i])
+                        b &+= a
+                        i += 1
+                    }
+                    a %= 65521
+                    b %= 65521
+                }
+            }
         }
         return (b << 16) | a
     }

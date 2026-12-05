@@ -779,7 +779,7 @@ final class ShadowTLSV1Stream: ProxyStream, @unchecked Sendable {
     private func readBase() {
         guard !reading, !finished else { return }
         reading = true
-        base.receive(maximumLength: 65536) { [weak self] data, done, error in
+        base.receive(maximumLength: 262_144) { [weak self] data, done, error in
             guard let self else { return }
             self.work.async {
                 self.reading = false

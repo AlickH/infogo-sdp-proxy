@@ -735,8 +735,8 @@ private final class TrustTunnelH3Client: @unchecked Sendable {
         configuration.idleTimeout = 60
         configuration.handshakeTimeout = 15
         configuration.keepAliveInterval = 20
-        configuration.initialMaxData = 16 * 1024 * 1024
-        configuration.initialMaxStreamData = 4 * 1024 * 1024
+        configuration.initialMaxData = 64 * 1024 * 1024
+        configuration.initialMaxStreamData = 16 * 1024 * 1024
         // ECH：与 QUICTLSBridge 的 echConfigList 走同一条 BoringSSL 路径。
         configuration.echConfigList = echConfigList
         self.echRequested = echConfigList != nil

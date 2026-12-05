@@ -54,6 +54,16 @@ final class Tunnel: @unchecked Sendable {
         }
     }
 
+    /// 取出握手后尚未消费的残留字节（供直连 NWConnectionStream 接管零拷贝读路径）。
+    func takePending() -> Data {
+        let avail = pending.count - pendingOffset
+        guard avail > 0 else { return Data() }
+        let out: Data = pendingOffset == 0 ? pending : Data(pending[(pending.startIndex + pendingOffset)...])
+        pending = Data()
+        pendingOffset = 0
+        return out
+    }
+
     /// 读取最多 max 字节；返回 nil 表示对端关闭
     func receive(max: Int = 262_144) async throws -> Data? {
         let avail = pending.count - pendingOffset
@@ -131,6 +141,9 @@ final class Tunnel: @unchecked Sendable {
 }
 
 enum Gateway {
+    /// 可选的 NWParameters 扩展配置钩子（由 NE 层注入物理出口网卡绑定，保持 App 与 NE 解耦）。
+    nonisolated(unsafe) static var configureParameters: (@Sendable (NWParameters, String) -> Void)?
+
     /// 建立网关隧道（协议：TLS → SOCKS5 协商 → auth 帧 → CONNECT 帧）
     static func dial(
         gateway: String,
@@ -158,7 +171,10 @@ enum Gateway {
         guard let nwPort = NWEndpoint.Port(rawValue: gwPort) else {
             throw GatewayError.connect("网关端口无效: \(gwPort)")
         }
-        let params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let params = NWParameters(tls: tls, tcp: tcp)
+        Self.configureParameters?(params, ip)
         let conn = NWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: params)
         try await waitReady(conn, timeout: timeout)
 

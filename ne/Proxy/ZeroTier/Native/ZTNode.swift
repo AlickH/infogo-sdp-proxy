@@ -21,14 +21,18 @@ final class ZTNode: @unchecked Sendable {
         var lastComSentAt: Date = .distantPast
         var lastComRevision: UInt64 = 0
         var recentPacketIDs: Set<UInt64> = []
-        var recentPacketOrder: [UInt64] = []
+        var recentPacketRing: [UInt64] = []
+        var recentPacketCursor: Int = 0
 
         mutating func acceptPacketID(_ id: UInt64) -> Bool {
             if recentPacketIDs.contains(id) { return false }
             recentPacketIDs.insert(id)
-            recentPacketOrder.append(id)
-            if recentPacketOrder.count > 256 {
-                let evicted = recentPacketOrder.removeFirst()
+            if recentPacketRing.count < 256 {
+                recentPacketRing.append(id)
+            } else {
+                let evicted = recentPacketRing[recentPacketCursor]
+                recentPacketRing[recentPacketCursor] = id
+                recentPacketCursor = (recentPacketCursor + 1) & 255
                 recentPacketIDs.remove(evicted)
             }
             return true
@@ -1097,18 +1101,26 @@ final class ZTNode: @unchecked Sendable {
     }
 
     private func receiveTCPFallbackLoop(_ stream: ProxyStream) {
-        stream.receive(maximumLength: 65536) { [weak self] data, isDone, err in
+        stream.receive(maximumLength: 262_144) { [weak self] data, isDone, err in
             guard let self else { return }
             if let data, !data.isEmpty {
                 var packets: [Data] = []
                 self.lock.lock()
                 self.tcpFallbackRxBuf.append(data)
-                while self.tcpFallbackRxBuf.count >= 5 {
-                    let b = self.tcpFallbackRxBuf.startIndex
-                    let len = (Int(self.tcpFallbackRxBuf[b + 3]) << 8) | Int(self.tcpFallbackRxBuf[b + 4])
-                    guard self.tcpFallbackRxBuf.count >= 5 + len else { break }
-                    packets.append(Data(self.tcpFallbackRxBuf[(b + 5)..<(b + 5 + len)]))
-                    self.tcpFallbackRxBuf.removeFirst(5 + len)
+                var offset = 0
+                let base = self.tcpFallbackRxBuf.startIndex
+                let total = self.tcpFallbackRxBuf.count
+                while total - offset >= 5 {
+                    let pos = base + offset
+                    let len = (Int(self.tcpFallbackRxBuf[pos + 3]) << 8) | Int(self.tcpFallbackRxBuf[pos + 4])
+                    guard total - offset >= 5 + len else { break }
+                    packets.append(Data(self.tcpFallbackRxBuf[(pos + 5)..<(pos + 5 + len)]))
+                    offset += 5 + len
+                }
+                if offset == total {
+                    self.tcpFallbackRxBuf.removeAll(keepingCapacity: true)
+                } else if offset > 0 {
+                    self.tcpFallbackRxBuf.removeFirst(offset)
                 }
                 self.lock.unlock()
                 for p in packets {

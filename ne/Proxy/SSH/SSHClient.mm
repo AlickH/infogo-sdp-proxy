@@ -49,9 +49,9 @@ static bool ssh_is_public_sockaddr(const struct sockaddr *addr) {
     return false;
 }
 
-const NSUInteger SSHReadChunk = 64 * 1024;
-const NSUInteger SSHWriteChunk = 64 * 1024;
-const NSUInteger SSHInboxHighWatermark = 256 * 1024;
+const NSUInteger SSHReadChunk = 256 * 1024;
+const NSUInteger SSHWriteChunk = 256 * 1024;
+const NSUInteger SSHInboxHighWatermark = 1024 * 1024;
 const size_t SSHThreadStackSize = 256 * 1024;
 
 NSError *SSHError(NSString *message) {
@@ -130,10 +130,13 @@ static void *SSHClientThreadMain(void *context);
     int _wakeWrite;
 
     NSMutableData *_outgoing;
+    NSUInteger _outgoingOffset;
     NSMutableArray<SSHClientSendChunk *> *_sendChunks;
+    NSUInteger _sendChunksHead;
     SSHReceiveCompletion _pendingReceive;
     NSUInteger _pendingReceiveMax;
     NSMutableData *_inbox;
+    NSUInteger _inboxOffset;
     BOOL _sendEOFRequested;
     BOOL _sentEOF;
     BOOL _eofReceived;
@@ -172,8 +175,11 @@ static void *SSHClientThreadMain(void *context);
         _wakeRead = -1;
         _wakeWrite = -1;
         _outgoing = [NSMutableData data];
+        _outgoingOffset = 0;
         _sendChunks = [NSMutableArray array];
+        _sendChunksHead = 0;
         _inbox = [NSMutableData data];
+        _inboxOffset = 0;
         _blockDirections = 0;
     }
     return self;
@@ -298,10 +304,18 @@ static void *SSHClientThreadMain(void *context);
         std::lock_guard<std::mutex> guard(_mutex);
         if (_cancelled) {
             failure = SSHError(@"SSH 连接已取消");
-        } else if (_inbox.length > 0) {
-            NSUInteger take = MIN(maximumLength, _inbox.length);
-            data = [_inbox subdataWithRange:NSMakeRange(0, take)];
-            [_inbox replaceBytesInRange:NSMakeRange(0, take) withBytes:NULL length:0];
+        } else if (_inbox.length > _inboxOffset) {
+            NSUInteger avail = _inbox.length - _inboxOffset;
+            NSUInteger take = MIN(maximumLength, avail);
+            data = [NSData dataWithBytes:(const uint8_t *)_inbox.bytes + _inboxOffset length:take];
+            _inboxOffset += take;
+            if (_inboxOffset >= _inbox.length) {
+                [_inbox setLength:0];
+                _inboxOffset = 0;
+            } else if (_inboxOffset >= 65536 && _inboxOffset * 2 >= _inbox.length) {
+                [_inbox replaceBytesInRange:NSMakeRange(0, _inboxOffset) withBytes:NULL length:0];
+                _inboxOffset = 0;
+            }
             // 腾出了空间，唤醒 I/O 线程继续从通道读。
             [self wakeIOLocked];
         } else if (_eofReceived) {
@@ -511,6 +525,9 @@ static void *SSHClientThreadMain(void *context);
     if (flags >= 0) fcntl(connectedFD, F_SETFL, flags & ~O_NONBLOCK);
     int one = 1;
     setsockopt(connectedFD, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    int sockBuf = 2 * 1024 * 1024;
+    setsockopt(connectedFD, SOL_SOCKET, SO_RCVBUF, &sockBuf, sizeof(sockBuf));
+    setsockopt(connectedFD, SOL_SOCKET, SO_SNDBUF, &sockBuf, sizeof(sockBuf));
     return connectedFD;
 }
 
@@ -719,11 +736,14 @@ static void *SSHClientThreadMain(void *context) {
         receiveCompletion = _pendingReceive;
         _pendingReceive = nil;
         _pendingReceiveMax = 0;
-        for (SSHClientSendChunk *chunk in _sendChunks) {
+        for (NSUInteger i = _sendChunksHead; i < _sendChunks.count; i++) {
+            SSHClientSendChunk *chunk = _sendChunks[i];
             if (chunk.completion) [sendCompletions addObject:chunk.completion];
         }
         [_sendChunks removeAllObjects];
+        _sendChunksHead = 0;
         [_outgoing setLength:0];
+        _outgoingOffset = 0;
 
         if (didConnect && !_cancelled) failureHandler = _onFailure;
         _onFailure = nil;
@@ -772,13 +792,13 @@ static void *SSHClientThreadMain(void *context) {
                 if (_cancelled) return nil;
 
                 BOOL needReadToUnblockWrite =
-                    (_outgoing.length > 0 || (_sendEOFRequested && !_sentEOF)) &&
+                    (_outgoing.length > _outgoingOffset || (_sendEOFRequested && !_sentEOF)) &&
                     (_blockDirections & LIBSSH2_SESSION_BLOCK_INBOUND) != 0;
 
                 wantRead = (!_eofReceived && (_pendingReceive != nil ||
-                                              _inbox.length < SSHInboxHighWatermark)) ||
+                                              (_inbox.length - _inboxOffset) < SSHInboxHighWatermark)) ||
                            needReadToUnblockWrite;
-                wantWrite = _outgoing.length > 0 || (_sendEOFRequested && !_sentEOF);
+                wantWrite = _outgoing.length > _outgoingOffset || (_sendEOFRequested && !_sentEOF);
                 if ((_blockDirections & LIBSSH2_SESSION_BLOCK_INBOUND) != 0 &&
                     (_blockDirections & LIBSSH2_SESSION_BLOCK_OUTBOUND) == 0) {
                     // 写被 SSH 窗口卡住：等 POLLIN（WINDOW_ADJUST）再重试。
@@ -819,7 +839,7 @@ static void *SSHClientThreadMain(void *context) {
                 {
                     std::lock_guard<std::mutex> guard(_mutex);
                     shouldDrain = !_cancelled && !_eofReceived &&
-                                  (_pendingReceive != nil || _inbox.length < SSHInboxHighWatermark);
+                                  (_pendingReceive != nil || (_inbox.length - _inboxOffset) < SSHInboxHighWatermark);
                 }
                 if (shouldDrain) {
                     NSError *readError = [self readAvailableWithSession:session
@@ -843,7 +863,7 @@ static void *SSHClientThreadMain(void *context) {
                 BOOL hasPendingWrite = NO;
                 {
                     std::lock_guard<std::mutex> guard(_mutex);
-                    hasPendingWrite = _outgoing.length > 0;
+                    hasPendingWrite = _outgoing.length > _outgoingOffset;
                 }
                 if ((revents & POLLOUT) || ((revents & POLLIN) && hasPendingWrite)) {
                     NSError *writeError = [self writeAvailableWithSession:session
@@ -888,14 +908,15 @@ static void *SSHClientThreadMain(void *context) {
             if (_eofReceived) return nil;
 
             BOOL needReadToUnblockWrite =
-                (_outgoing.length > 0 || (_sendEOFRequested && !_sentEOF)) &&
+                (_outgoing.length > _outgoingOffset || (_sendEOFRequested && !_sentEOF)) &&
                 (_blockDirections & LIBSSH2_SESSION_BLOCK_INBOUND) != 0;
 
             if (_pendingReceive != nil) {
                 want = MIN(_pendingReceiveMax, SSHReadChunk);
             } else {
-                NSUInteger room = _inbox.length < SSHInboxHighWatermark
-                                      ? SSHInboxHighWatermark - _inbox.length
+                NSUInteger inboxAvail = _inbox.length - _inboxOffset;
+                NSUInteger room = inboxAvail < SSHInboxHighWatermark
+                                      ? SSHInboxHighWatermark - inboxAvail
                                       : 0;
                 if (room == 0 && !needReadToUnblockWrite) return nil;
                 want = MIN(SSHReadChunk, MAX(room, (NSUInteger)1));
@@ -965,9 +986,10 @@ static void *SSHClientThreadMain(void *context) {
         {
             std::lock_guard<std::mutex> guard(_mutex);
             if (_cancelled) return nil;
-            if (_outgoing.length == 0) return nil;
-            NSUInteger take = MIN(_outgoing.length, SSHWriteChunk);
-            chunk = [NSData dataWithBytes:_outgoing.bytes length:take];
+            if (_outgoing.length <= _outgoingOffset) return nil;
+            NSUInteger avail = _outgoing.length - _outgoingOffset;
+            NSUInteger take = MIN(avail, SSHWriteChunk);
+            chunk = [NSData dataWithBytes:(const uint8_t *)_outgoing.bytes + _outgoingOffset length:take];
         }
 
         ssize_t n = libssh2_channel_write(channel, (const char *)chunk.bytes, chunk.length);
@@ -997,19 +1019,34 @@ static void *SSHClientThreadMain(void *context) {
 - (void)consumeWrittenLocked:(NSUInteger)count
                    completed:(NSMutableArray<SSHSendCompletion> *)completed {
     if (count == 0) return;
-    count = MIN(count, _outgoing.length);
-    [_outgoing replaceBytesInRange:NSMakeRange(0, count) withBytes:NULL length:0];
+    NSUInteger avail = _outgoing.length - _outgoingOffset;
+    count = MIN(count, avail);
+    _outgoingOffset += count;
+    if (_outgoingOffset >= _outgoing.length) {
+        [_outgoing setLength:0];
+        _outgoingOffset = 0;
+    } else if (_outgoingOffset >= 65536 && _outgoingOffset * 2 >= _outgoing.length) {
+        [_outgoing replaceBytesInRange:NSMakeRange(0, _outgoingOffset) withBytes:NULL length:0];
+        _outgoingOffset = 0;
+    }
 
     NSUInteger left = count;
-    while (left > 0 && _sendChunks.count > 0) {
-        SSHClientSendChunk *chunk = _sendChunks.firstObject;
+    while (left > 0 && _sendChunksHead < _sendChunks.count) {
+        SSHClientSendChunk *chunk = _sendChunks[_sendChunksHead];
         NSUInteger take = MIN(left, chunk.remaining);
         chunk.remaining -= take;
         left -= take;
         if (chunk.remaining == 0) {
             if (chunk.completion) [completed addObject:chunk.completion];
-            [_sendChunks removeObjectAtIndex:0];
+            _sendChunksHead += 1;
         }
+    }
+    if (_sendChunksHead >= _sendChunks.count) {
+        [_sendChunks removeAllObjects];
+        _sendChunksHead = 0;
+    } else if (_sendChunksHead >= 64 && _sendChunksHead * 2 >= _sendChunks.count) {
+        [_sendChunks removeObjectsInRange:NSMakeRange(0, _sendChunksHead)];
+        _sendChunksHead = 0;
     }
 }
 
@@ -1019,7 +1056,7 @@ static void *SSHClientThreadMain(void *context) {
     {
         std::lock_guard<std::mutex> guard(_mutex);
         if (_cancelled) return nil;
-        needEOF = _sendEOFRequested && !_sentEOF && _outgoing.length == 0;
+        needEOF = _sendEOFRequested && !_sentEOF && _outgoing.length <= _outgoingOffset;
     }
     if (!needEOF) return nil;
 

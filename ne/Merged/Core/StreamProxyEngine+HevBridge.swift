@@ -146,6 +146,14 @@ extension StreamProxyEngine {
 
     static let relayQueue = DispatchQueue(label: "com.alick.sdp.proxy.relay")
 
+    /// 16 分片串行连接队列池：替代每条 TCP 连接 new 一个 DispatchQueue，消除并发风暴下的队列对象与线程开销。
+    private static let connQueueShards: [DispatchQueue] = (0..<16).map {
+        DispatchQueue(label: "com.alick.flame.proxy.conn.\($0)", qos: .userInitiated)
+    }
+    static func sharedConnQueue(shard key: UInt64) -> DispatchQueue {
+        connQueueShards[Int(key & 15)]
+    }
+
     /// 尝试占用一个流槽位；false 表示已达上限。
     ///
     /// 计数与日志分开：日志要写盘，不能拿着锁等 I/O。
@@ -246,7 +254,7 @@ extension StreamProxyEngine {
                     case .failure:
                         releaseSlot()
                     case .success(let target):
-                        let connQueue = DispatchQueue(label: "com.alick.sdp.proxy.conn.\(client)")
+                        let connQueue = Self.sharedConnQueue(shard: UInt64(bitPattern: Int64(client)))
                         connQueue.async {
                             weakEngine?.continueAfterSocksHandshake(
                                 client: client,
@@ -852,6 +860,7 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
     private let lock = NSLock()
 
     private var recvQueue: [Data] = []
+    private var recvQueueHead = 0
     private var recvOffset = 0
     private var recvEOF = false
     private var closed = false
@@ -865,6 +874,7 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
         let completion: (Error?) -> Void
     }
     private var pendingSends: [PendingSend] = []
+    private var pendingSendHead = 0
     private var sendFinished = false
     private var shutdownWriteIssued = false
 
@@ -885,7 +895,7 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
             return
         }
         pendingSends.append(PendingSend(data: data, offset: 0, completion: completion))
-        let needKick = (pendingSends.count == 1)
+        let needKick = (pendingSends.count - pendingSendHead == 1)
         lock.unlock()
         if needKick {
             bridge.queue.async { [weak self] in self?.drainSendsOnLwIPQueue() }
@@ -923,7 +933,7 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
         lock.lock()
         guard !sendFinished && !closed else { lock.unlock(); return }
         sendFinished = true
-        let idle = pendingSends.isEmpty
+        let idle = (pendingSendHead >= pendingSends.count)
         if idle { shutdownWriteIssued = true }
         lock.unlock()
         if idle {
@@ -938,8 +948,9 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
         let err = terminalError ?? DialerError.transport("lwIP stream cancelled")
         let rx = pendingReceive
         pendingReceive = nil
-        let txs = pendingSends
+        let txs = pendingSendHead < pendingSends.count ? Array(pendingSends[pendingSendHead...]) : []
         pendingSends.removeAll()
+        pendingSendHead = 0
         let graceful = recvEOF && sendFinished
         lock.unlock()
 
@@ -993,8 +1004,9 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
         terminalError = err
         let rx = pendingReceive
         pendingReceive = nil
-        let txs = pendingSends
+        let txs = pendingSendHead < pendingSends.count ? Array(pendingSends[pendingSendHead...]) : []
         pendingSends.removeAll()
+        pendingSendHead = 0
         let failCb = onFailure
         onFailure = nil
         lock.unlock()
@@ -1010,20 +1022,21 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
             lock.lock()
             if closed {
                 let err = terminalError ?? DialerError.transport("lwIP stream closed")
-                let txs = pendingSends
+                let txs = pendingSendHead < pendingSends.count ? Array(pendingSends[pendingSendHead...]) : []
                 pendingSends.removeAll()
+                pendingSendHead = 0
                 lock.unlock()
                 for tx in txs { tx.completion(err) }
                 return
             }
-            guard !pendingSends.isEmpty else {
+            guard pendingSendHead < pendingSends.count else {
                 let needShutdown = sendFinished && !shutdownWriteIssued
                 if needShutdown { shutdownWriteIssued = true }
                 lock.unlock()
                 if needShutdown { lwip_bridge_shutdown_write(connID) }
                 return
             }
-            let current = pendingSends[0]
+            let current = pendingSends[pendingSendHead]
             let remaining = current.data.count - current.offset
             lock.unlock()
 
@@ -1046,11 +1059,19 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
                 return
             }
             lock.lock()
-            guard !pendingSends.isEmpty else { lock.unlock(); return }
-            pendingSends[0].offset += written
-            if pendingSends[0].offset >= pendingSends[0].data.count {
-                let done = pendingSends.removeFirst()
-                let needShutdown = sendFinished && pendingSends.isEmpty && !shutdownWriteIssued
+            guard pendingSendHead < pendingSends.count else { lock.unlock(); return }
+            pendingSends[pendingSendHead].offset += written
+            if pendingSends[pendingSendHead].offset >= pendingSends[pendingSendHead].data.count {
+                let done = pendingSends[pendingSendHead]
+                pendingSendHead += 1
+                if pendingSendHead >= pendingSends.count {
+                    pendingSends.removeAll(keepingCapacity: true)
+                    pendingSendHead = 0
+                } else if pendingSendHead >= 32 && pendingSendHead * 2 >= pendingSends.count {
+                    pendingSends.removeFirst(pendingSendHead)
+                    pendingSendHead = 0
+                }
+                let needShutdown = sendFinished && pendingSendHead >= pendingSends.count && !shutdownWriteIssued
                 if needShutdown { shutdownWriteIssued = true }
                 lock.unlock()
                 done.completion(nil)
@@ -1066,11 +1087,19 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
     }
 
     private func popRecvLocked(maxLen: Int) -> Data? {
-        guard !recvQueue.isEmpty else { return nil }
-        let first = recvQueue[0]
+        guard recvQueueHead < recvQueue.count else { return nil }
+        let first = recvQueue[recvQueueHead]
         let avail = first.count - recvOffset
         if recvOffset == 0 && avail <= maxLen {
-            recvQueue.removeFirst()
+            recvQueue[recvQueueHead] = Data()
+            recvQueueHead += 1
+            if recvQueueHead >= recvQueue.count {
+                recvQueue.removeAll(keepingCapacity: true)
+                recvQueueHead = 0
+            } else if recvQueueHead >= 32 && recvQueueHead * 2 >= recvQueue.count {
+                recvQueue.removeFirst(recvQueueHead)
+                recvQueueHead = 0
+            }
             return first
         }
         let take = min(maxLen, avail)
@@ -1078,8 +1107,16 @@ final class LwIPTCPStream: ProxyStream, @unchecked Sendable {
         let slice = Data(first[start..<(start + take)])
         recvOffset += take
         if recvOffset >= first.count {
-            recvQueue.removeFirst()
+            recvQueue[recvQueueHead] = Data()
+            recvQueueHead += 1
             recvOffset = 0
+            if recvQueueHead >= recvQueue.count {
+                recvQueue.removeAll(keepingCapacity: true)
+                recvQueueHead = 0
+            } else if recvQueueHead >= 32 && recvQueueHead * 2 >= recvQueue.count {
+                recvQueue.removeFirst(recvQueueHead)
+                recvQueueHead = 0
+            }
         }
         return slice
     }
@@ -1234,7 +1271,7 @@ extension StreamProxyEngine {
 
         let h = takeFiveTupleHint(srcIP: srcIP, srcPort: srcPort, dstIP: dstIP, dstPort: dstPort)
         let target = h?.domain ?? h?.realIP ?? dstIP
-        let connQueue = DispatchQueue(label: "com.alick.flame.lwip.conn.\(stream.connID)", qos: .userInitiated)
+        let connQueue = Self.sharedConnQueue(shard: stream.connID)
 
         if h?.policy == Self.directPolicy {
             let directHost: String

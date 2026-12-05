@@ -77,6 +77,8 @@ final class ShadowQUICConnection: @unchecked Sendable {
         configuration.ipVersion = ipVersion
         configuration.handshakeTimeout = 15
         configuration.idleTimeout = 60
+        configuration.initialMaxData = 64 * 1024 * 1024
+        configuration.initialMaxStreamData = 16 * 1024 * 1024
         // 1400 = QUIC 包长上限（加上 IP/UDP 头仍在 1500 MTU 内），与
         // mihomo/hysteria2 的 QUIC 数据报尺寸一致：DATAGRAM 模式下单个 UDP
         // 载荷（含 u16 id）必须放进一个 QUIC 包，1200B 的 UDP 报文才有空间。

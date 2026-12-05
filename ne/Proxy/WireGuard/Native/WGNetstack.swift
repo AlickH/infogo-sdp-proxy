@@ -235,16 +235,25 @@ final class WGNetstack: @unchecked Sendable {
         return UInt32(bigEndian: addr.s_addr)
     }
 
+    @inline(__always)
+    private static func accumulateChecksum(_ data: Data, into sum: inout UInt32) {
+        data.withUnsafeBytes { raw in
+            guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            let n = raw.count
+            var i = 0
+            while i + 1 < n {
+                sum &+= (UInt32(p[i]) << 8) | UInt32(p[i + 1])
+                i += 2
+            }
+            if i < n {
+                sum &+= UInt32(p[i]) << 8
+            }
+        }
+    }
+
     static func checksum(_ data: Data) -> UInt16 {
         var sum: UInt32 = 0
-        var i = data.startIndex
-        while i + 1 < data.endIndex {
-            sum &+= (UInt32(data[i]) << 8) | UInt32(data[i + 1])
-            i += 2
-        }
-        if i < data.endIndex {
-            sum &+= UInt32(data[i]) << 8
-        }
+        accumulateChecksum(data, into: &sum)
         while (sum >> 16) != 0 {
             sum = (sum & 0xFFFF) &+ (sum >> 16)
         }
@@ -252,14 +261,18 @@ final class WGNetstack: @unchecked Sendable {
     }
 
     static func transportChecksum(srcIP: UInt32, dstIP: UInt32, proto: UInt8, segment: Data) -> UInt16 {
-        var pseudo = Data(capacity: 12 + segment.count)
-        pseudo.appendBE32(srcIP)
-        pseudo.appendBE32(dstIP)
-        pseudo.append(0)
-        pseudo.append(proto)
-        pseudo.appendBE16(UInt16(segment.count))
-        pseudo.append(segment)
-        return checksum(pseudo)
+        var sum: UInt32 = 0
+        sum &+= (srcIP >> 16) & 0xFFFF
+        sum &+= srcIP & 0xFFFF
+        sum &+= (dstIP >> 16) & 0xFFFF
+        sum &+= dstIP & 0xFFFF
+        sum &+= UInt32(proto)
+        sum &+= UInt32(UInt16(segment.count))
+        accumulateChecksum(segment, into: &sum)
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) &+ (sum >> 16)
+        }
+        return UInt16(~sum & 0xFFFF)
     }
 
     private static func buildDNSAQuery(host: String, txID: UInt16) -> Data {
@@ -351,7 +364,9 @@ final class NativeWGTCPConnection: @unchecked Sendable {
     private var lastSynSentAt: Date = .distantPast
 
     private var unackedBuffer = Data()
+    private var unackedOffset = 0
     private var pendingSendBuffer = Data()
+    private var pendingSendOffset = 0
     private var lastDataSentAt: Date = .distantPast
     private var rttMeasureSeq: UInt32?
     private var rttMeasureSentAt: Date?
@@ -364,6 +379,57 @@ final class NativeWGTCPConnection: @unchecked Sendable {
     private var finSentAt: Date?
 
     private var recvBuffer = Data()
+    private var recvOffset = 0
+
+    private var unackedCount: Int { unackedBuffer.count - unackedOffset }
+    private var pendingSendCount: Int { pendingSendBuffer.count - pendingSendOffset }
+    private var recvCount: Int { recvBuffer.count - recvOffset }
+
+    @inline(__always)
+    private func consumeUnackedLocked(_ n: Int) {
+        unackedOffset += n
+        if unackedOffset >= unackedBuffer.count {
+            unackedBuffer.removeAll(keepingCapacity: true)
+            unackedOffset = 0
+        } else if unackedOffset >= 65536 && unackedOffset * 2 >= unackedBuffer.count {
+            unackedBuffer.removeFirst(unackedOffset)
+            unackedOffset = 0
+        }
+    }
+
+    @inline(__always)
+    private func consumePendingSendLocked(_ n: Int) {
+        pendingSendOffset += n
+        if pendingSendOffset >= pendingSendBuffer.count {
+            pendingSendBuffer.removeAll(keepingCapacity: true)
+            pendingSendOffset = 0
+        } else if pendingSendOffset >= 65536 && pendingSendOffset * 2 >= pendingSendBuffer.count {
+            pendingSendBuffer.removeFirst(pendingSendOffset)
+            pendingSendOffset = 0
+        }
+    }
+
+    @inline(__always)
+    private func popRecvLocked(maxLen: Int) -> Data {
+        let avail = recvCount
+        let take = min(maxLen, avail)
+        if recvOffset == 0 && take == recvBuffer.count {
+            let out = recvBuffer
+            recvBuffer = Data()
+            return out
+        }
+        let start = recvBuffer.startIndex + recvOffset
+        let out = Data(recvBuffer[start..<(start + take)])
+        recvOffset += take
+        if recvOffset >= recvBuffer.count {
+            recvBuffer.removeAll(keepingCapacity: true)
+            recvOffset = 0
+        } else if recvOffset >= 65536 && recvOffset * 2 >= recvBuffer.count {
+            recvBuffer.removeFirst(recvOffset)
+            recvOffset = 0
+        }
+        return out
+    }
     private var oooSegments: [UInt32: Data] = [:]
     private var peerEOF = false
     private var pendingReceive: (maxLen: Int, completion: (Data?, Bool, Error?) -> Void)?
@@ -415,10 +481,8 @@ final class NativeWGTCPConnection: @unchecked Sendable {
 
     func receive(maximumLength: Int, completion: @escaping (Data?, Bool, Error?) -> Void) {
         lock.lock()
-        if !recvBuffer.isEmpty {
-            let take = min(max(1, maximumLength), recvBuffer.count)
-            let out = Data(recvBuffer.prefix(take))
-            recvBuffer.removeFirst(take)
+        if recvCount > 0 {
+            let out = popRecvLocked(maxLen: max(1, maximumLength))
             lock.unlock()
             completion(out, false, nil)
             return
@@ -458,6 +522,7 @@ final class NativeWGTCPConnection: @unchecked Sendable {
         let rx = pendingReceive; pendingReceive = nil
         oooSegments.removeAll()
         pendingSendBuffer.removeAll()
+        pendingSendOffset = 0
         lock.unlock()
 
         if shouldReset {
@@ -511,8 +576,8 @@ final class NativeWGTCPConnection: @unchecked Sendable {
             if (flags & Self.flagACK) != 0 {
                 sndWnd = max(1460, rawWnd << Int(sndWScale))
                 let acked = Int(ack &- sndUna)
-                if acked > 0 && acked <= unackedBuffer.count {
-                    unackedBuffer.removeFirst(acked)
+                if acked > 0 && acked <= unackedCount {
+                    consumeUnackedLocked(acked)
                     sndUna = ack
                     lastDataSentAt = now
                     dupAckCount = 0
@@ -523,14 +588,14 @@ final class NativeWGTCPConnection: @unchecked Sendable {
                         rttMeasureSentAt = nil
                     }
                 } else if let fSeq = finSeq, ack == fSeq &+ 1 {
-                    if !unackedBuffer.isEmpty {
-                        let take = min(unackedBuffer.count, Int(fSeq &- sndUna))
-                        if take > 0 { unackedBuffer.removeFirst(take) }
+                    if unackedCount > 0 {
+                        let take = min(unackedCount, Int(fSeq &- sndUna))
+                        if take > 0 { consumeUnackedLocked(take) }
                     }
                     sndUna = ack
                     finSeq = nil
                     dupAckCount = 0
-                } else if ack == sndUna && !unackedBuffer.isEmpty && payload.isEmpty {
+                } else if ack == sndUna && unackedCount > 0 && payload.isEmpty {
                     if ack == lastAckSeq {
                         dupAckCount += 1
                     } else {
@@ -538,7 +603,9 @@ final class NativeWGTCPConnection: @unchecked Sendable {
                         dupAckCount = 1
                     }
                     if dupAckCount == 3 {
-                        fastRetransmit = (sndUna, Data(unackedBuffer.prefix(mss)))
+                        let start = unackedBuffer.startIndex + unackedOffset
+                        let len = min(mss, unackedCount)
+                        fastRetransmit = (sndUna, Data(unackedBuffer[start..<(start + len)]))
                         rttMeasureSeq = nil
                     }
                 }
@@ -573,10 +640,8 @@ final class NativeWGTCPConnection: @unchecked Sendable {
 
             var rxDeliver: ((Data?, Bool, Error?) -> Void, Data?, Bool)? = nil
             if let rx = pendingReceive {
-                if !recvBuffer.isEmpty {
-                    let take = min(rx.maxLen, recvBuffer.count)
-                    let out = Data(recvBuffer.prefix(take))
-                    recvBuffer.removeFirst(take)
+                if recvCount > 0 {
+                    let out = popRecvLocked(maxLen: rx.maxLen)
                     pendingReceive = nil
                     rxDeliver = (rx.completion, out, false)
                 } else if peerEOF {
@@ -590,6 +655,7 @@ final class NativeWGTCPConnection: @unchecked Sendable {
                 state = .closed
                 oooSegments.removeAll()
                 pendingSendBuffer.removeAll()
+                pendingSendOffset = 0
             }
             lock.unlock()
 
@@ -634,8 +700,10 @@ final class NativeWGTCPConnection: @unchecked Sendable {
             }
             lock.unlock()
         case .established:
-            if !unackedBuffer.isEmpty, now.timeIntervalSince(lastDataSentAt) >= rto {
-                let retransmit = Data(unackedBuffer.prefix(mss))
+            if unackedCount > 0, now.timeIntervalSince(lastDataSentAt) >= rto {
+                let start = unackedBuffer.startIndex + unackedOffset
+                let len = min(mss, unackedCount)
+                let retransmit = Data(unackedBuffer[start..<(start + len)])
                 let seq = sndUna
                 let ack = rcvNxt
                 let wnd = advertisedRcvWindowLocked()
@@ -653,6 +721,7 @@ final class NativeWGTCPConnection: @unchecked Sendable {
                 let rx = pendingReceive; pendingReceive = nil
                 oooSegments.removeAll()
                 pendingSendBuffer.removeAll()
+                pendingSendOffset = 0
                 lock.unlock()
                 stack?.unregisterTCP(localPort: localPort)
                 rx?.completion(nil, true, nil)
@@ -681,6 +750,7 @@ final class NativeWGTCPConnection: @unchecked Sendable {
         let fail = onFailure; onFailure = nil
         oooSegments.removeAll()
         pendingSendBuffer.removeAll()
+        pendingSendOffset = 0
         lock.unlock()
 
         stack?.unregisterTCP(localPort: localPort)
@@ -716,13 +786,13 @@ final class NativeWGTCPConnection: @unchecked Sendable {
     }
 
     private func advertisedRcvWindowLocked() -> UInt16 {
-        let free = max(0, Self.maxRecvBuffer - recvBuffer.count)
+        let free = max(0, Self.maxRecvBuffer - recvCount)
         let scaled = free >> Int(Self.rcvWScale)
         return UInt16(min(65535, scaled))
     }
 
     private func appendReceiveLocked(_ data: Data) {
-        let space = Self.maxRecvBuffer - recvBuffer.count
+        let space = Self.maxRecvBuffer - recvCount
         guard space > 0 else { return }
         if data.count <= space {
             recvBuffer.append(data)
@@ -739,19 +809,19 @@ final class NativeWGTCPConnection: @unchecked Sendable {
     }
 
     private func drainSendLocked(now: Date) -> ([(UInt32, Data)], UInt32, UInt16) {
-        guard state == .established, !pendingSendBuffer.isEmpty else {
+        guard state == .established, pendingSendCount > 0 else {
             return ([], rcvNxt, advertisedRcvWindowLocked())
         }
-        let avail = max(0, sndWnd - unackedBuffer.count)
+        let avail = max(0, sndWnd - unackedCount)
         guard avail > 0 else {
             return ([], rcvNxt, advertisedRcvWindowLocked())
         }
-        let toSendCount = min(avail, pendingSendBuffer.count)
+        let toSendCount = min(avail, pendingSendCount)
         var chunks: [(UInt32, Data)] = []
         var offset = 0
         while offset < toSendCount {
             let chunkLen = min(mss, toSendCount - offset)
-            let start = pendingSendBuffer.startIndex + offset
+            let start = pendingSendBuffer.startIndex + pendingSendOffset + offset
             let slice = Data(pendingSendBuffer[start..<(start + chunkLen)])
             chunks.append((sndNxt, slice))
             if rttMeasureSeq == nil {
@@ -762,7 +832,7 @@ final class NativeWGTCPConnection: @unchecked Sendable {
             unackedBuffer.append(slice)
             offset += chunkLen
         }
-        pendingSendBuffer.removeFirst(toSendCount)
+        consumePendingSendLocked(toSendCount)
         if !chunks.isEmpty { lastDataSentAt = now }
         return (chunks, rcvNxt, advertisedRcvWindowLocked())
     }

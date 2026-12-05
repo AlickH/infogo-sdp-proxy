@@ -153,7 +153,7 @@ final class Hysteria1SwiftClient: @unchecked Sendable {
         config.pinnedCertificateSHA256 = fingerprint.isEmpty ? nil : fingerprint
         config.interfaceName = interfaceName
         config.ipVersion = ipVersion
-        config.initialMaxData = 32 * 1024 * 1024
+        config.initialMaxData = 64 * 1024 * 1024
         config.initialMaxStreamData = 16 * 1024 * 1024
         config.maxDatagramSize = 1400
         config.idleTimeout = 30

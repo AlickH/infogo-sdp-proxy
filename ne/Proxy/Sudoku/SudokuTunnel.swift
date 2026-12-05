@@ -434,7 +434,7 @@ final class SudokuTunnelConn: SudokuByteStream, @unchecked Sendable {
                 if isClosed { return }
                 if remoteEOF { return }
                 backoff = 10_000
-                if !gotAny { usleep(25_000) }
+                if !gotAny { usleep(5_000) }
             } catch SudokuHTTPError.status(let code) where code == 403 || code == 404 {
                 markFailure(SudokuCoreError.message("http tunnel 下行会话已失效（\(code)）"))
                 return

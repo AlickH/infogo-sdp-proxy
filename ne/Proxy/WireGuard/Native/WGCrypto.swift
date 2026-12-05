@@ -97,13 +97,18 @@ enum WGCrypto {
         return try aeadSeal(key: symKey, counter: counter, plaintext: plaintext, aad: aad)
     }
 
+    @inline(__always)
+    private static func makeWGNonce(_ counter: UInt64) throws -> ChaChaPoly.Nonce {
+        var raw: (UInt32, UInt32, UInt32) = (
+            0,
+            UInt32(truncatingIfNeeded: counter).littleEndian,
+            UInt32(truncatingIfNeeded: counter >> 32).littleEndian
+        )
+        return try withUnsafeBytes(of: &raw) { try ChaChaPoly.Nonce(data: $0) }
+    }
+
     static func aeadSeal(key: SymmetricKey, counter: UInt64 = 0, plaintext: Data, aad: Data) throws -> Data {
-        var nonceBytes = [UInt8](repeating: 0, count: 12)
-        var le = counter.littleEndian
-        withUnsafeBytes(of: &le) { src in
-            for i in 0..<8 { nonceBytes[4 + i] = src[i] }
-        }
-        let nonce = try ChaChaPoly.Nonce(data: nonceBytes)
+        let nonce = try makeWGNonce(counter)
         let box = try ChaChaPoly.seal(plaintext, using: key, nonce: nonce, authenticating: aad)
         var out = Data(capacity: box.ciphertext.count + 16)
         out.append(box.ciphertext)
@@ -120,12 +125,7 @@ enum WGCrypto {
         guard ciphertextAndTag.count >= aeadTagSize else {
             throw WGError.malformedPacket("AEAD 密文长度不足")
         }
-        var nonceBytes = [UInt8](repeating: 0, count: 12)
-        var le = counter.littleEndian
-        withUnsafeBytes(of: &le) { src in
-            for i in 0..<8 { nonceBytes[4 + i] = src[i] }
-        }
-        let nonce = try ChaChaPoly.Nonce(data: nonceBytes)
+        let nonce = try makeWGNonce(counter)
         let split = ciphertextAndTag.endIndex - aeadTagSize
         let box = try ChaChaPoly.SealedBox(
             nonce: nonce,

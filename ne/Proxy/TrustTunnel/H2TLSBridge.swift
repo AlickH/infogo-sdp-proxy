@@ -72,7 +72,7 @@ final class H2ProxyStreamTLSBridge: H2TLSBridge, @unchecked Sendable {
     /// （HTTP/2 连接没有「半关闭后继续用」的语义）。
     private func readMore() {
         guard !closed else { return }
-        stream?.receive(maximumLength: 64 * 1024) { [weak self] data, isDone, error in
+        stream?.receive(maximumLength: 256 * 1024) { [weak self] data, isDone, error in
             guard let self else { return }
             self.queue.async {
                 guard !self.closed else { return }

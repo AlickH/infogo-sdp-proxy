@@ -1601,6 +1601,8 @@ actor QUICTransportCore {
         cfg.interfaceName = interfaceName
         cfg.ipVersion = ipVersion
         cfg.congestionControl = .bbr
+        cfg.initialMaxData = 64 * 1024 * 1024
+        cfg.initialMaxStreamData = 16 * 1024 * 1024
         cfg.idleTimeout = 30
         cfg.keepAliveInterval = 10
         let conn = SwiftQUICConnection(host: host, port: port, configuration: cfg)

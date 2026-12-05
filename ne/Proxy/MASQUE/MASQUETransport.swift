@@ -312,8 +312,8 @@ final class MASQUEH3Transport: MASQUETransport, @unchecked Sendable {
         // 与旧 ngtcp2 栈的 keep_alive_timeout=20s 一致：CONNECT-IP 隧道可能
         // 长时间没有业务包，不能让 NAT 映射与 QUIC idle timer 先失效。
         configuration.keepAliveInterval = 20
-        configuration.initialMaxData = 32 * 1024 * 1024
-        configuration.initialMaxStreamData = 8 * 1024 * 1024
+        configuration.initialMaxData = 64 * 1024 * 1024
+        configuration.initialMaxStreamData = 16 * 1024 * 1024
         self.connection = SwiftQUICConnection(host: host, port: port,
                                               configuration: configuration)
         self.queue = connection.queue

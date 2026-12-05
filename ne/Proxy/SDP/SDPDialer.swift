@@ -76,52 +76,35 @@ enum SDPDialerLog {
 }
 
 /// 把 Gateway.dial 得到的 Tunnel 适配成 ProxyStream。
+/// 直接委托给 NWConnectionStream，彻底消除每次读写分配 Swift Task 与 CheckedContinuation 的开销。
 final class SDPTunnelStream: ProxyStream, @unchecked Sendable {
     private let tunnel: Tunnel
-    private let queue: DispatchQueue
-    var onFailure: ((Error) -> Void)?
+    private let inner: NWConnectionStream
+    var onFailure: ((Error) -> Void)? {
+        get { inner.onFailure }
+        set { inner.onFailure = newValue }
+    }
 
     init(tunnel: Tunnel, queue: DispatchQueue) {
         self.tunnel = tunnel
-        self.queue = queue
+        self.inner = NWConnectionStream(tunnel.conn, prefix: tunnel.takePending())
     }
 
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
-        nonisolated(unsafe) let cb = completion
-        let tunnel = self.tunnel
-        let queue = self.queue
-        Task {
-            do {
-                try await tunnel.send(data)
-                queue.async { cb(nil) }
-            } catch {
-                queue.async { cb(error) }
-            }
-        }
+        inner.send(data, completion: completion)
     }
 
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
-        nonisolated(unsafe) let cb = completion
-        let tunnel = self.tunnel
-        let queue = self.queue
-        Task {
-            do {
-                let data = try await tunnel.receive(max: maximumLength)
-                queue.async { cb(data, data == nil, nil) }
-            } catch {
-                queue.async { cb(nil, true, error) }
-            }
-        }
+        inner.receive(maximumLength: maximumLength, completion: completion)
     }
 
     func finishSend() {
-        nonisolated(unsafe) let conn = tunnel.conn
-        conn.send(content: Data(), isComplete: true,
-                  completion: .contentProcessed { _ in })
+        inner.finishSend()
     }
 
     func cancel() {
+        inner.cancel()
         tunnel.cancel()
     }
 }

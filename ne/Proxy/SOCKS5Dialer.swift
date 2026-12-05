@@ -308,6 +308,9 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
                     fd: fd, addr: info.pointee.ai_addr, family: info.pointee.ai_family,
                     explicitInterface: net.interfaceName)
                 if Darwin.connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 {
+                    var sockBuf: Int32 = 2 * 1024 * 1024
+                    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sockBuf, socklen_t(MemoryLayout<Int32>.size))
+                    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sockBuf, socklen_t(MemoryLayout<Int32>.size))
                     var tv = timeval(tv_sec: 1, tv_usec: 0)
                     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv,
                                socklen_t(MemoryLayout<timeval>.size))
