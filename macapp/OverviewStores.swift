@@ -18,13 +18,14 @@ final class AppWindowVisibility {
     private(set) var isVisible: Bool = true
 
     @ObservationIgnored private weak var observedWindow: NSWindow?
+    @ObservationIgnored private var hasSeenWindowVisible: Bool = false
     @ObservationIgnored private var appObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var windowObservers: [NSObjectProtocol] = []
-    @ObservationIgnored private var windowVisibleKVO: NSKeyValueObservation?
 
     private init() {
         let nc = NotificationCenter.default
         for name in [
+            NSApplication.didFinishLaunchingNotification,
             NSApplication.didHideNotification,
             NSApplication.didUnhideNotification,
             NSApplication.didBecomeActiveNotification,
@@ -44,9 +45,8 @@ final class AppWindowVisibility {
         let nc = NotificationCenter.default
         for obs in windowObservers { nc.removeObserver(obs) }
         windowObservers.removeAll()
-        windowVisibleKVO?.invalidate()
-        windowVisibleKVO = nil
         observedWindow = window
+        hasSeenWindowVisible = window?.isVisible ?? false
 
         if let window {
             let names: [Notification.Name] = [
@@ -56,7 +56,6 @@ final class AppWindowVisibility {
                 NSWindow.didBecomeKeyNotification,
                 NSWindow.didBecomeMainNotification,
                 NSWindow.didExposeNotification,
-                NSWindow.willCloseNotification,
             ]
             for name in names {
                 let obs = nc.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
@@ -64,19 +63,23 @@ final class AppWindowVisibility {
                 }
                 windowObservers.append(obs)
             }
-            // AppKit 在窗口首次 orderFront / makeKeyAndOrderFront 时没有专用通知，
-            // 通过 KVO 监听 isVisible 可在窗口上屏的精确时刻恢复采样轮询。
-            windowVisibleKVO = window.observe(\.isVisible, options: [.new]) { [weak self] _, _ in
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated { self?.recompute() }
+            let closeObs = nc.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.hasSeenWindowVisible = true
+                    self.setVisible(false)
                 }
             }
+            windowObservers.append(closeObs)
         }
         recompute()
-        // 首次启动时 viewDidMoveToWindow 早于 makeKeyAndOrderFront，窗口此时 isVisible 仍为 false；
-        // 下一轮主线程事件循环再复核一次，确保窗口上屏后立即恢复采样轮询。
+        // 首次启动时 viewDidMoveToWindow 早于 makeKeyAndOrderFront，NSWindow.isVisible 也不支持 KVO；
+        // 在窗口完成上屏后再复核两次，确保状态与真实窗口可见性一致。
         if window != nil {
             DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.recompute() }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                 MainActor.assumeIsolated { self?.recompute() }
             }
         }
@@ -87,11 +90,24 @@ final class AppWindowVisibility {
         if NSApp.isHidden {
             next = false
         } else if let w = observedWindow {
-            next = !w.isMiniaturized && w.isVisible
-                && (w.occlusionState.contains(.visible) || w.isKeyWindow || w.isMainWindow)
+            if w.isVisible {
+                hasSeenWindowVisible = true
+            }
+            if w.isMiniaturized {
+                next = false
+            } else if hasSeenWindowVisible {
+                next = w.isVisible && (w.occlusionState.contains(.visible) || w.isKeyWindow || w.isMainWindow)
+            } else {
+                // 窗口刚创建尚未 orderFront 前保持可见，避免首次启动瞬间把采样与请求轮询误判为后台暂停。
+                next = true
+            }
         } else {
             next = true
         }
+        setVisible(next)
+    }
+
+    private func setVisible(_ next: Bool) {
         guard next != isVisible else { return }
         isVisible = next
         NotificationCenter.default.post(name: .appWindowVisibilityChanged, object: nil)
@@ -161,6 +177,7 @@ final class OverviewTrafficStore {
     @ObservationIgnored private var lastSampleAt: Date?
     @ObservationIgnored private var lastStateUpdatedAt: Double = 0
     @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var pollGeneration: UInt64 = 0
     @ObservationIgnored private var visibilityObserver: NSObjectProtocol?
     @ObservationIgnored private let maxSamples = 24
 
@@ -244,15 +261,19 @@ final class OverviewTrafficStore {
 
     private func ensurePollingLoop() {
         guard isVPNActive, isOverviewVisible, AppWindowVisibility.shared.isVisible, pollTask == nil else { return }
+        pollGeneration &+= 1
+        let gen = pollGeneration
         pollTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.pollOnce()
-            while !Task.isCancelled && self.isVPNActive && self.isOverviewVisible && AppWindowVisibility.shared.isVisible {
+            while !Task.isCancelled && self.pollGeneration == gen && self.isVPNActive && self.isOverviewVisible && AppWindowVisibility.shared.isVisible {
                 try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled && self.isVPNActive && self.isOverviewVisible && AppWindowVisibility.shared.isVisible else { break }
+                guard !Task.isCancelled && self.pollGeneration == gen && self.isVPNActive && self.isOverviewVisible && AppWindowVisibility.shared.isVisible else { break }
                 await self.pollOnce()
             }
-            self.pollTask = nil
+            if self.pollGeneration == gen {
+                self.pollTask = nil
+            }
         }
     }
 
@@ -278,9 +299,10 @@ final class OverviewTrafficStore {
             )
             return
         }
-        // IPC 暂不可用时（如刚启动瞬间）回退读 NEStateStore 内存快照，不强行塞 0。
+        // IPC 暂不可用时（如刚启动瞬间）回退读 NEStateStore 内存快照；快照尚未加载时跳过，不塞假 0。
         let store = NEStateStore.shared
         let state = store.state
+        guard !state.isEmpty else { return }
         let traffic = state["traffic"] as? [String: Any] ?? [:]
         let up = (traffic["up"] as? NSNumber)?.uint64Value ?? lastTotalUp
         let down = (traffic["down"] as? NSNumber)?.uint64Value ?? lastTotalDown
@@ -373,6 +395,7 @@ final class OverviewTrafficStore {
     }
 
     func stopSampling() {
+        pollGeneration &+= 1
         pollTask?.cancel()
         pollTask = nil
     }
