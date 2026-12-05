@@ -1,138 +1,7 @@
 import SwiftUI
-import AppKit
 import FlameShared
 import Combine
 import Observation
-
-extension Notification.Name {
-    static let appWindowVisibilityChanged = Notification.Name("com.alick.flame.windowVisibilityChanged")
-}
-
-/// 主窗口可见性追踪器：监听 App 隐藏、窗口最小化与系统遮挡（occlusionState），
-/// 让高频轮询与计时器在窗口不可见时自动暂停、回到前台瞬间无缝恢复，零后台空转。
-@MainActor
-@Observable
-final class AppWindowVisibility {
-    static let shared = AppWindowVisibility()
-
-    private(set) var isVisible: Bool = true
-
-    @ObservationIgnored private weak var observedWindow: NSWindow?
-    @ObservationIgnored private var hasSeenWindowVisible: Bool = false
-    @ObservationIgnored private var appObservers: [NSObjectProtocol] = []
-    @ObservationIgnored private var windowObservers: [NSObjectProtocol] = []
-
-    private init() {
-        let nc = NotificationCenter.default
-        for name in [
-            NSApplication.didFinishLaunchingNotification,
-            NSApplication.didHideNotification,
-            NSApplication.didUnhideNotification,
-            NSApplication.didBecomeActiveNotification,
-        ] {
-            let obs = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.recompute() }
-            }
-            appObservers.append(obs)
-        }
-    }
-
-    func attach(window: NSWindow?) {
-        guard window !== observedWindow else {
-            recompute()
-            return
-        }
-        let nc = NotificationCenter.default
-        for obs in windowObservers { nc.removeObserver(obs) }
-        windowObservers.removeAll()
-        observedWindow = window
-        hasSeenWindowVisible = window?.isVisible ?? false
-
-        if let window {
-            let names: [Notification.Name] = [
-                NSWindow.didChangeOcclusionStateNotification,
-                NSWindow.didMiniaturizeNotification,
-                NSWindow.didDeminiaturizeNotification,
-                NSWindow.didBecomeKeyNotification,
-                NSWindow.didBecomeMainNotification,
-                NSWindow.didExposeNotification,
-            ]
-            for name in names {
-                let obs = nc.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.recompute() }
-                }
-                windowObservers.append(obs)
-            }
-            let closeObs = nc.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.hasSeenWindowVisible = true
-                    self.setVisible(false)
-                }
-            }
-            windowObservers.append(closeObs)
-        }
-        recompute()
-        // 首次启动时 viewDidMoveToWindow 早于 makeKeyAndOrderFront，NSWindow.isVisible 也不支持 KVO；
-        // 在窗口完成上屏后再复核两次，确保状态与真实窗口可见性一致。
-        if window != nil {
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated { self?.recompute() }
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                MainActor.assumeIsolated { self?.recompute() }
-            }
-        }
-    }
-
-    func recompute() {
-        let next: Bool
-        if NSApp.isHidden {
-            next = false
-        } else if let w = observedWindow {
-            if w.isVisible {
-                hasSeenWindowVisible = true
-            }
-            if w.isMiniaturized {
-                next = false
-            } else if hasSeenWindowVisible {
-                next = w.isVisible && (w.occlusionState.contains(.visible) || w.isKeyWindow || w.isMainWindow)
-            } else {
-                // 窗口刚创建尚未 orderFront 前保持可见，避免首次启动瞬间把采样与请求轮询误判为后台暂停。
-                next = true
-            }
-        } else {
-            next = true
-        }
-        setVisible(next)
-    }
-
-    private func setVisible(_ next: Bool) {
-        guard next != isVisible else { return }
-        isVisible = next
-        NotificationCenter.default.post(name: .appWindowVisibilityChanged, object: nil)
-    }
-}
-
-/// 轻量级桥接视图：把当前 SwiftUI 窗口挂载给 `AppWindowVisibility`。
-struct MainWindowVisibilityBridge: NSViewRepresentable {
-    func makeNSView(context: Context) -> ObserverNSView {
-        ObserverNSView()
-    }
-
-    func updateNSView(_ nsView: ObserverNSView, context: Context) {
-        if let window = nsView.window {
-            AppWindowVisibility.shared.attach(window: window)
-        }
-    }
-
-    final class ObserverNSView: NSView {
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            AppWindowVisibility.shared.attach(window: window)
-        }
-    }
-}
 
 // MARK: - 概览
 
@@ -166,7 +35,6 @@ final class OverviewTrafficStore {
     var memoryUnit: String = "B"
     var memorySummaryText: String = "0.00 B"
 
-    @ObservationIgnored private var isOverviewVisible: Bool = false
     @ObservationIgnored private var lastTotalUp: UInt64 = 0
     @ObservationIgnored private var lastTotalDown: UInt64 = 0
     @ObservationIgnored private var lastActiveTCP: Int = 0
@@ -178,26 +46,14 @@ final class OverviewTrafficStore {
     @ObservationIgnored private var lastStateUpdatedAt: Double = 0
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var pollGeneration: UInt64 = 0
-    @ObservationIgnored private var visibilityObserver: NSObjectProtocol?
     @ObservationIgnored private let maxSamples = 24
 
-    private init() {
-        visibilityObserver = NotificationCenter.default.addObserver(
-            forName: .appWindowVisibilityChanged,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.syncPollingState()
-            }
-        }
-    }
+    private init() {}
 
     func startObserving(vpnOn: Bool) {
-        isOverviewVisible = true
         if isVPNActive != vpnOn { isVPNActive = vpnOn }
         if vpnOn {
-            syncPollingState()
+            ensurePollingLoop()
         } else {
             resetForDisconnect()
         }
@@ -207,7 +63,7 @@ final class OverviewTrafficStore {
         if isVPNActive != vpnOn { isVPNActive = vpnOn }
         if vpnOn {
             MergedTunnel.invalidateLiveSessionCache()
-            syncPollingState()
+            ensurePollingLoop()
         } else {
             resetForDisconnect()
         }
@@ -217,21 +73,11 @@ final class OverviewTrafficStore {
     func onTunnelConnected() {
         if !isVPNActive { isVPNActive = true }
         MergedTunnel.invalidateLiveSessionCache()
-        AppWindowVisibility.shared.recompute()
-        syncPollingState()
+        ensurePollingLoop()
     }
 
     func stopObserving() {
-        isOverviewVisible = false
         stopSampling()
-    }
-
-    private func syncPollingState() {
-        if isVPNActive && isOverviewVisible && AppWindowVisibility.shared.isVisible {
-            ensurePollingLoop()
-        } else {
-            stopSampling()
-        }
     }
 
     private func resetForDisconnect() {
@@ -260,15 +106,15 @@ final class OverviewTrafficStore {
     }
 
     private func ensurePollingLoop() {
-        guard isVPNActive, isOverviewVisible, AppWindowVisibility.shared.isVisible, pollTask == nil else { return }
+        guard isVPNActive, pollTask == nil else { return }
         pollGeneration &+= 1
         let gen = pollGeneration
         pollTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.pollOnce()
-            while !Task.isCancelled && self.pollGeneration == gen && self.isVPNActive && self.isOverviewVisible && AppWindowVisibility.shared.isVisible {
+            while !Task.isCancelled && self.pollGeneration == gen && self.isVPNActive {
                 try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled && self.pollGeneration == gen && self.isVPNActive && self.isOverviewVisible && AppWindowVisibility.shared.isVisible else { break }
+                guard !Task.isCancelled && self.pollGeneration == gen && self.isVPNActive else { break }
                 await self.pollOnce()
             }
             if self.pollGeneration == gen {
@@ -278,7 +124,7 @@ final class OverviewTrafficStore {
     }
 
     private func pollOnce() async {
-        guard isVPNActive, isOverviewVisible, AppWindowVisibility.shared.isVisible else { return }
+        guard isVPNActive else { return }
         if let m = await MergedTunnel.fetchLiveMetrics() {
             if let neStart = m.startedAt {
                 if tunnelStartedAt != neStart { tunnelStartedAt = neStart }

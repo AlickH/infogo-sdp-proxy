@@ -2309,33 +2309,24 @@ final class RequestsStore: ObservableObject {
     private var inFlight = false
     private var lastTopologyFingerprint: UInt64 = 0
     private var endedRowCache: [String: RequestRow] = [:]
-    private var visibilityObserver: NSObjectProtocol?
 
-    private init() {
-        visibilityObserver = NotificationCenter.default.addObserver(
-            forName: .appWindowVisibilityChanged,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.syncTimerState()
-            }
-        }
-    }
+    private init() {}
 
     var hasObservers: Bool { observerCount > 0 }
 
     func addObserver() {
         observerCount += 1
-        syncTimerState()
-        if AppWindowVisibility.shared.isVisible {
-            refresh()
+        if observerCount == 1 {
+            start()
         }
+        refresh()
     }
 
     func removeObserver() {
         observerCount = max(0, observerCount - 1)
-        syncTimerState()
+        if observerCount == 0 {
+            stop()
+        }
     }
 
     func clearMemoryCache() {
@@ -2347,16 +2338,6 @@ final class RequestsStore: ObservableObject {
         if statusCounts != RequestStatusCounts() { statusCounts = RequestStatusCounts() }
         lastTopologyFingerprint = 0
         hasLoadedOnce = false
-    }
-
-    private func syncTimerState() {
-        if observerCount > 0 && AppWindowVisibility.shared.isVisible {
-            let wasStopped = (timer == nil)
-            start()
-            if wasStopped { refresh() }
-        } else {
-            stop()
-        }
     }
 
     func refresh() {
