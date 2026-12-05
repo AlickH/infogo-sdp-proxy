@@ -136,3 +136,26 @@ enum PublicDNS {
     static func resolveIPv4(_ host: String) -> String? { nil }
     static func isIPv4(_ host: String) -> Bool { false }
 }
+
+final class Once: @unchecked Sendable {
+    private var done = false
+    private let lock = NSLock()
+    func claim() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
+    }
+}
+
+enum DoHHTTP2Error: Error {
+    case alpnNotH2
+    case transport(String)
+}
+
+protocol DoHHTTP2Session: AnyObject, Sendable {
+    var isAlive: Bool { get }
+    func post(path: String, host: String, body: Data, timeout: TimeInterval,
+              completion: @escaping @Sendable (Result<Data, Error>) -> Void)
+    func close()
+}

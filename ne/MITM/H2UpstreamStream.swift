@@ -216,8 +216,11 @@ final class H2UpstreamStream: @unchecked Sendable {
         let h2Path: String
         if req.target == "*" || req.target.hasPrefix("/") {
             h2Path = req.target
+        } else if let schemeRange = req.target.range(of: "://") {
+            let rest = req.target[schemeRange.upperBound...]
+            h2Path = rest.firstIndex(of: "/").map { String(rest[$0...]) } ?? "/"
         } else {
-            h2Path = HTTP1Engine.path(of: req)
+            h2Path = "/" + req.target
         }
         var headers: [(String, String)] = [
             (":method", req.method),

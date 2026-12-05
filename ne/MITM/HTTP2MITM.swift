@@ -564,11 +564,13 @@ final class H2ServerConnection: @unchecked Sendable {
         let sequence = nextSequenceNumber()
         let options = pipeline.makeOptions(stream.authority ?? defaultHost,
                                           UUID(), sequence)
-        // 事务完成（响应写完）后把流移除，避免长期占用。
+        // 事务完成（含 502 / 403 / Map Local 仅调用 cancel 的错误路径）后先确保
+        // finishResponse 发完 END_STREAM，再标记 finished 并移除流，避免客户端干等超时。
         let decoded = stream
         Task {
             await HTTP1Engine.run(client: clientStream, options: options,
                                   upstream: pipeline.upstream)
+            await decoded.finishResponse()
             decoded.markFinished()
             _ = self.takeStream(stream.id)
         }
@@ -873,7 +875,7 @@ final class H2ServerStream: @unchecked Sendable {
         await pumpResponse()
     }
 
-    private func finishResponse() async {
+    func finishResponse() async {
         let firstTime = lock.withH2Lock { () -> Bool in
             if responseEnded { return false }
             responseEnded = true

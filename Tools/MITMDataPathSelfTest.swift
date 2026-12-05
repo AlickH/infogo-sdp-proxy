@@ -355,6 +355,38 @@ struct MITMDataPathSelfTest {
         check("h2 chunked 流式", h2Stream.detail.contains("EVENT-2"),
               h2Stream.detail)
 
+        print("== HTTP/2 全流式请求体与消费驱动背压 ==")
+        // 3 MiB > 单流 2 MiB 初始接收窗口：强制触发消费驱动 WINDOW_UPDATE 背压循环
+        let h2Upload3M = testHTTP2StreamingUpload(runtime: runtime, listener: listener,
+                                                  originPort: origin.port,
+                                                  trustPath: trustPath,
+                                                  host: "spike.example.com",
+                                                  path: "/upload-sha",
+                                                  byteCount: 3 * 1024 * 1024,
+                                                  omitContentLength: false)
+        check("h2 3MiB 超窗口流式上传（消费驱动背压）", h2Upload3M.ok, h2Upload3M.detail)
+
+        // 无 Content-Length 流式上传（H2 → HTTP1Engine chunked 注入 → H2 上游解 chunked + 即时 END_STREAM）
+        if let h2Origin {
+            let h2ToH2Post = testHTTP2StreamingUpload(runtime: runtime, listener: listener,
+                                                      originPort: h2Origin.port,
+                                                      trustPath: trustPath,
+                                                      host: "spike.example.com",
+                                                      path: "/echo",
+                                                      byteCount: 256 * 1024,
+                                                      omitContentLength: false)
+            check("h2→h2 带 Content-Length POST 即时 END_STREAM", h2ToH2Post.ok, h2ToH2Post.detail)
+
+            let h2ToH2Chunked = testHTTP2StreamingUpload(runtime: runtime, listener: listener,
+                                                         originPort: h2Origin.port,
+                                                         trustPath: trustPath,
+                                                         host: "spike.example.com",
+                                                         path: "/echo",
+                                                         byteCount: 256 * 1024,
+                                                         omitContentLength: true)
+            check("h2→h2 无 Content-Length chunked 流式上传", h2ToH2Chunked.ok, h2ToH2Chunked.detail)
+        }
+
         print("== 上游根证书 ==")
         if let originPEM = try? Data(contentsOf: workspace.root
             .appendingPathComponent("origin.pem")),
@@ -432,8 +464,7 @@ struct MITMDataPathSelfTest {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
             process.arguments = [
-                "openssl", "req", "-x509", "-newkey", "ec",
-                "-pkeyopt", "ec_paramgen_curve:P-256",
+                "openssl", "req", "-x509", "-newkey", "rsa:2048",
                 "-keyout", key, "-out", cert, "-days", "1", "-nodes",
                 "-subj", "/O=SDP Test/CN=origin.example.com",
                 // 跨域改写测试会拨 other.example.com，SAN 里要能验过。
@@ -511,8 +542,13 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
     def do_POST(self):
         length = int(self.headers.get('Content-Length') or 0)
-        body = self.rfile.read(length).decode('utf-8', 'replace')
-        out = ('POST-ECHO len=%d body=%s' % (len(body), body)).encode()
+        raw = self.rfile.read(length)
+        if self.path == '/upload-sha':
+            digest = hashlib.sha256(raw).hexdigest()
+            out = ('UPLOAD-OK len=%d sha256=%s' % (len(raw), digest)).encode()
+        else:
+            body = raw.decode('utf-8', 'replace')
+            out = ('POST-ECHO len=%d body=%s' % (len(body), body)).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'text/plain; charset=utf-8')
         self.send_header('Content-Length', str(len(out)))
@@ -822,6 +858,102 @@ print(json.dumps(out))
             ok = ok && body.contains("ORIGIN-OK")
         }
         return (ok, "rc=\(process.terminationStatus) bytes=\(data.count) body=\(body.prefix(60))")
+    }
+
+    /// 用真实 curl（nghttp2）测试 H2 流式 POST 上传（含超过单流窗口的大包体与无 Content-Length 流式场景）。
+    private static func testHTTP2StreamingUpload(runtime: MITMRuntime, listener: Listener,
+                                                 originPort: UInt16, trustPath: String,
+                                                 host: String, path: String,
+                                                 byteCount: Int,
+                                                 omitContentLength: Bool) -> (ok: Bool, detail: String) {
+        let serverServed = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            var addr = sockaddr()
+            var length = socklen_t(MemoryLayout<sockaddr>.size)
+            let clientFD = accept(listener.fd, &addr, &length)
+            guard clientFD >= 0 else { serverServed.signal(); return }
+            defer { close(clientFD) }
+            let inner = DispatchSemaphore(value: 0)
+            Task {
+                _ = await runtime.intercept(clientFD: clientFD, host: host,
+                                            port: 443, dialUpstream: { _, _, _ in
+                    try TestTCPProxyStream.connect(host: "127.0.0.1", port: originPort)
+                })
+                inner.signal()
+            }
+            inner.wait()
+            serverServed.signal()
+        }
+
+        var payload = Data(count: byteCount)
+        let pattern = Array("0123456789abcdef".utf8)
+        payload.withUnsafeMutableBytes { raw in
+            for i in 0..<byteCount { raw[i] = pattern[i & 15] }
+        }
+
+        var tempFile: URL?
+        defer { if let tempFile { try? FileManager.default.removeItem(at: tempFile) } }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+        var args = [
+            "--http2", "--max-time", "25", "-sS",
+            "--cacert", trustPath,
+            "--connect-to", "\(host):443:127.0.0.1:\(listener.port)",
+            "-X", "POST",
+        ]
+        if omitContentLength {
+            // 通过 stdin 管道传输并不带 Content-Length，触发 H2 无 Content-Length 流式上传
+            args += ["--data-binary", "@-"]
+        } else {
+            let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("h2-upload-\(UUID().uuidString).bin")
+            try? payload.write(to: tmp)
+            tempFile = tmp
+            args += ["--data-binary", "@\(tmp.path)"]
+        }
+        args.append("https://\(host):443\(path)")
+        process.arguments = args
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+        var stdinPipe: Pipe?
+        if omitContentLength {
+            let p = Pipe()
+            process.standardInput = p
+            stdinPipe = p
+        }
+        do { try process.run() } catch {
+            return (false, "curl 启动失败：\(error)")
+        }
+        if let stdinPipe {
+            let uploadData = payload
+            DispatchQueue.global().async {
+                let handle = stdinPipe.fileHandleForWriting
+                var off = 0
+                while off < uploadData.count {
+                    let end = min(off + 32 * 1024, uploadData.count)
+                    try? handle.write(contentsOf: uploadData[off..<end])
+                    off = end
+                }
+                try? handle.close()
+            }
+        }
+        let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        serverServed.wait()
+        let body = String(decoding: data, as: UTF8.self)
+        let errText = String(decoding: errData, as: UTF8.self)
+        if path == "/echo" {
+            let ok = process.terminationStatus == 0 && data == payload
+            return (ok, "rc=\(process.terminationStatus) echoBytes=\(data.count)/\(payload.count) err=\(errText.prefix(80))")
+        } else {
+            let ok = process.terminationStatus == 0 && body.contains("UPLOAD-OK len=\(byteCount)")
+            return (ok, "rc=\(process.terminationStatus) body=\(body.prefix(80)) err=\(errText.prefix(80))")
+        }
     }
 
     /// 最小 h2 客户端交互：preface → SETTINGS → HEADERS → 读响应。
