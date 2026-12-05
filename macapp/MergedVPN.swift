@@ -151,8 +151,14 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             // 代理设置要在所有「是否拉起隧道」分支之前同步：隧道已在运行时
             // 走的是「仅显示状态」那条 return，放在后面就永远执行不到。
             self.syncProxySettingsIfNeeded(mgr)
-            // 用户上一次是主动关闭：不得在下次启动时把 OnDemand 重新打开，
-            // 否则系统会立刻把隧道拉回来，表现为“关了 App 又自己连上”。
+            // 若用户开启了「按需连接」，重新启动主 App 时恢复 autoStart 与 OnDemand，
+            // 避免上一次「退出并断开」写入 autoStart=false 后导致重启 App 既不自动连接、OnDemand 也一直停用。
+            if !self.autoStart && self.onDemand {
+                self.note("已开启按需连接，启动主 App 自动恢复 VPN 与 OnDemand")
+                self.autoStart = true
+                UserDefaults.standard.set(true, forKey: Self.autoStartKey)
+            }
+            // 用户上一次是主动关闭且未开启按需连接：不得在下次启动时把 OnDemand 重新打开。
             guard self.autoStart else {
                 if mgr.isOnDemandEnabled {
                     mgr.isOnDemandEnabled = false
@@ -165,28 +171,33 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                 // 防止“手动关闭后又被系统拉回”。
                 return
             }
-            self.applyOnDemandSetting(to: mgr)
-            switch mgr.connection.status {
-            case .connected:
-                self.note("隧道已在运行，仅显示状态")
-                return
-            case .connecting:
-                // 可能是上一次实例留下的卡死会话：状态是 connecting，但
-                // provider 根本没起来，本进程也收不到任何后续事件。
-                // 这里不能直接「仅显示状态」，要布防看门狗做有界恢复。
-                self.note("恢复时隧道处于 connecting，布防看门狗判定是否卡死")
-                self.startAttempts = 0
-                self.armWatchdog(mgr, reason: "restore 时已在 connecting")
-                return
-            case .disconnecting:
-                self.note("恢复时上一次会话仍在拆除，等它结束后再拉起")
-                self.startAttempts = 0
-                self.startTunnel(mgr)
-                return
-            default:
-                self.note("隧道未运行且已开启自动启动，拉起")
-                self.startAttempts = 0
-                self.startTunnel(mgr)
+            // 先完成 OnDemand 配置同步（若需 saveToPreferences）再拉起隧道，
+            // 避免 saveToPreferences 异步重建会话把刚发出的 startVPNTunnel 冲掉。
+            nonisolated(unsafe) let targetMgr = mgr
+            self.applyOnDemandSetting(to: targetMgr) { [weak self] in
+                guard let self, self.autoStart else { return }
+                switch targetMgr.connection.status {
+                case .connected:
+                    self.note("隧道已在运行，仅显示状态")
+                    return
+                case .connecting:
+                    // 可能是上一次实例留下的卡死会话：状态是 connecting，但
+                    // provider 根本没起来，本进程也收不到任何后续事件。
+                    // 这里不能直接「仅显示状态」，要布防看门狗做有界恢复。
+                    self.note("恢复时隧道处于 connecting，布防看门狗判定是否卡死")
+                    self.startAttempts = 0
+                    self.armWatchdog(targetMgr, reason: "restore 时已在 connecting")
+                    return
+                case .disconnecting:
+                    self.note("恢复时上一次会话仍在拆除，等它结束后再拉起")
+                    self.startAttempts = 0
+                    self.startTunnel(targetMgr)
+                    return
+                default:
+                    self.note("隧道未运行且已开启自动启动，拉起")
+                    self.startAttempts = 0
+                    self.startTunnel(targetMgr)
+                }
             }
         }
     }
@@ -625,7 +636,8 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     /// 把当前 onDemand 与代理接管设置写进已加载的 manager（不一致才 save）。
-    private func applyOnDemandSetting(to mgr: NETunnelProviderManager) {
+    private func applyOnDemandSetting(to mgr: NETunnelProviderManager,
+                                      completion: (() -> Void)? = nil) {
         // **只同步 OnDemand，不同步 proxySettings。**
         //
         // 曾经这里也比对代理设置，结果形成死循环：saveToPreferences 会重建
@@ -636,7 +648,10 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         // 代理设置只在用户显式切换开关时写（见 setProxyTakeover），那是
         // 唯一需要它变化的时机。
         let hasRule = mgr.isOnDemandEnabled && !(mgr.onDemandRules ?? []).isEmpty
-        guard hasRule != onDemand else { return }
+        guard hasRule != onDemand else {
+            completion?()
+            return
+        }
         let wasConnected = mgr.connection.status == .connected
         let generation = onDemandSaveGeneration
         note("同步 OnDemand：\(hasRule)→\(onDemand)")
@@ -661,6 +676,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                 self.restartAfterOnDemandSave(mgr, wasConnected: wasConnected,
                                               generation: generation)
             }
+            completion?()
         }
     }
 

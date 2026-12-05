@@ -268,6 +268,10 @@ struct MainWindowView: View {
         }
         .onReceive(model.$vpnConnectedDate.removeDuplicates()) { connectedDate in
             if connectedDate != nil {
+                OverviewTrafficStore.shared.onTunnelConnected()
+                if RequestsStore.shared.hasObservers {
+                    RequestsStore.shared.refresh()
+                }
                 OverviewProbeStore.shared.refreshOnVPNConnect()
             } else {
                 OverviewProbeStore.shared.cancelVPNConnectRefresh()

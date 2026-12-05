@@ -1003,6 +1003,42 @@ final class MergedTunnel: @unchecked Sendable {
     /// 隧道没连（问不到）时回调 nil；确实没有请求时回调空数组。
     /// 注意：NEIPC 的 replyHandler 在主线程回调，必须先切到后台队列再做 JSON 反序列化与
     /// ObjC→Swift 字典桥接，避免每秒在主线程同步解析阻塞动画。
+    /// 带超时保护的 provider IPC 发送：避免刚连接或会话切换瞬间 `sendProviderMessage`
+    /// 丢弃 responseHandler 导致 `withCheckedContinuation` 或 `DispatchGroup` 永久挂起。
+    private static func sendProviderMessageWithTimeout(
+        _ session: NETunnelProviderSession,
+        payload: Data,
+        timeout: TimeInterval = 2.5,
+        completion: @escaping @Sendable (Data?) -> Void
+    ) {
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            private let cb: @Sendable (Data?) -> Void
+            init(_ cb: @escaping @Sendable (Data?) -> Void) { self.cb = cb }
+            func fire(_ data: Data?) {
+                lock.lock()
+                if done { lock.unlock(); return }
+                done = true
+                lock.unlock()
+                cb(data)
+            }
+        }
+        let gate = Gate(completion)
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
+            gate.fire(nil)
+        }
+        do {
+            try session.sendProviderMessage(payload) { data in
+                if data == nil { invalidateLiveSessionCache() }
+                gate.fire(data)
+            }
+        } catch {
+            invalidateLiveSessionCache()
+            gate.fire(nil)
+        }
+    }
+
     static func fetchRequestsData(completion: @escaping @Sendable (Data?) -> Void) {
         let send: (NETunnelProviderManager?) -> Void = { mgr in
             guard let mgr,
@@ -1012,14 +1048,7 @@ final class MergedTunnel: @unchecked Sendable {
                 DispatchQueue.main.async { completion(nil) }
                 return
             }
-            do {
-                try session.sendProviderMessage(Data("requests".utf8)) { data in
-                    completion(data)
-                }
-            } catch {
-                invalidateLiveSessionCache()
-                DispatchQueue.main.async { completion(nil) }
-            }
+            sendProviderMessageWithTimeout(session, payload: Data("requests".utf8), completion: completion)
         }
         // 复用已缓存的 live manager，避免每秒一次 loadAllFromPreferences 跨进程 XPC。
         if let cached = getCachedLiveManager(), cached.connection.status == .connected {
@@ -1046,14 +1075,7 @@ final class MergedTunnel: @unchecked Sendable {
                 DispatchQueue.main.async { completion(nil) }
                 return
             }
-            do {
-                try session.sendProviderMessage(Data("mitm-transactions".utf8)) { data in
-                    completion(data)
-                }
-            } catch {
-                invalidateLiveSessionCache()
-                DispatchQueue.main.async { completion(nil) }
-            }
+            sendProviderMessageWithTimeout(session, payload: Data("mitm-transactions".utf8), completion: completion)
         }
         if let cached = getCachedLiveManager(), cached.connection.status == .connected {
             send(cached)
@@ -1201,31 +1223,27 @@ final class MergedTunnel: @unchecked Sendable {
 
         return await withCheckedContinuation { cont in
             let gate = OnceResume(cont)
-            do {
-                try session.sendProviderMessage(Data("live-metrics".utf8)) { data in
-                    guard let data,
-                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                        gate.resume(nil)
-                        return
-                    }
-                    let startedAtTs = (obj["startedAt"] as? NSNumber)?.doubleValue
-                    let startedAt = (startedAtTs != nil && startedAtTs! > 0) ? Date(timeIntervalSince1970: startedAtTs!) : nil
-                    let metrics = LiveMetrics(
-                        updatedAt: (obj["updatedAt"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970,
-                        startedAt: startedAt,
-                        up: (obj["up"] as? NSNumber)?.uint64Value ?? 0,
-                        down: (obj["down"] as? NSNumber)?.uint64Value ?? 0,
-                        activeTCP: (obj["activeTcpConnections"] as? NSNumber)?.intValue ?? 0,
-                        activeUDP: (obj["activeUDPFlows"] as? NSNumber)?.intValue ?? 0,
-                        memoryBytes: (obj["memoryBytes"] as? NSNumber)?.uint64Value ?? 0,
-                        requestCount: (obj["requestCount"] as? NSNumber)?.intValue ?? 0,
-                        activeRequestCount: (obj["activeRequestCount"] as? NSNumber)?.intValue
-                    )
-                    gate.resume(metrics)
+            sendProviderMessageWithTimeout(session, payload: Data("live-metrics".utf8)) { data in
+                guard let data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    invalidateLiveSessionCache()
+                    gate.resume(nil)
+                    return
                 }
-            } catch {
-                invalidateLiveSessionCache()
-                gate.resume(nil)
+                let startedAtTs = (obj["startedAt"] as? NSNumber)?.doubleValue
+                let startedAt = (startedAtTs != nil && startedAtTs! > 0) ? Date(timeIntervalSince1970: startedAtTs!) : nil
+                let metrics = LiveMetrics(
+                    updatedAt: (obj["updatedAt"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970,
+                    startedAt: startedAt,
+                    up: (obj["up"] as? NSNumber)?.uint64Value ?? 0,
+                    down: (obj["down"] as? NSNumber)?.uint64Value ?? 0,
+                    activeTCP: (obj["activeTcpConnections"] as? NSNumber)?.intValue ?? 0,
+                    activeUDP: (obj["activeUDPFlows"] as? NSNumber)?.intValue ?? 0,
+                    memoryBytes: (obj["memoryBytes"] as? NSNumber)?.uint64Value ?? 0,
+                    requestCount: (obj["requestCount"] as? NSNumber)?.intValue ?? 0,
+                    activeRequestCount: (obj["activeRequestCount"] as? NSNumber)?.intValue
+                )
+                gate.resume(metrics)
             }
         }
     }
@@ -1362,6 +1380,10 @@ final class MergedTunnel: @unchecked Sendable {
 
         return await withCheckedContinuation { cont in
             let gate = OnceResume(cont)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.5) {
+                invalidateLiveSessionCache()
+                gate.resume(nil)
+            }
             do {
                 try session.sendProviderMessage(Data("traffic-stats".utf8)) { data in
                     guard let data,

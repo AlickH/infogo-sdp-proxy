@@ -20,6 +20,7 @@ final class AppWindowVisibility {
     @ObservationIgnored private weak var observedWindow: NSWindow?
     @ObservationIgnored private var appObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var windowObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var windowVisibleKVO: NSKeyValueObservation?
 
     private init() {
         let nc = NotificationCenter.default
@@ -43,6 +44,8 @@ final class AppWindowVisibility {
         let nc = NotificationCenter.default
         for obs in windowObservers { nc.removeObserver(obs) }
         windowObservers.removeAll()
+        windowVisibleKVO?.invalidate()
+        windowVisibleKVO = nil
         observedWindow = window
 
         if let window {
@@ -61,6 +64,13 @@ final class AppWindowVisibility {
                 }
                 windowObservers.append(obs)
             }
+            // AppKit 在窗口首次 orderFront / makeKeyAndOrderFront 时没有专用通知，
+            // 通过 KVO 监听 isVisible 可在窗口上屏的精确时刻恢复采样轮询。
+            windowVisibleKVO = window.observe(\.isVisible, options: [.new]) { [weak self] _, _ in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { self?.recompute() }
+                }
+            }
         }
         recompute()
         // 首次启动时 viewDidMoveToWindow 早于 makeKeyAndOrderFront，窗口此时 isVisible 仍为 false；
@@ -72,7 +82,7 @@ final class AppWindowVisibility {
         }
     }
 
-    private func recompute() {
+    func recompute() {
         let next: Bool
         if NSApp.isHidden {
             next = false
@@ -184,6 +194,14 @@ final class OverviewTrafficStore {
         } else {
             resetForDisconnect()
         }
+    }
+
+    /// 隧道从 connecting 真正进入 connected 时调用：刷新缓存的 NE 会话并确保轮询立刻启动。
+    func onTunnelConnected() {
+        if !isVPNActive { isVPNActive = true }
+        MergedTunnel.invalidateLiveSessionCache()
+        AppWindowVisibility.shared.recompute()
+        syncPollingState()
     }
 
     func stopObserving() {

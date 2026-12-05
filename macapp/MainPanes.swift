@@ -28,6 +28,7 @@ struct OverviewPane: View {
             }
         }
         .onAppear {
+            AppWindowVisibility.shared.recompute()
             OverviewTrafficStore.shared.startObserving(vpnOn: model.vpnOn)
             let sources = OverviewSubscriptionHelper.sources(from: ProfileStore.shared)
             OverviewProbeStore.shared.refreshInitialIfNeeded(subscriptionSources: sources)
