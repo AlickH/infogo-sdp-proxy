@@ -304,14 +304,16 @@ final class MergedTunnel: @unchecked Sendable {
         } else {
             out["rewrite"] = []
         }
+        let maskHeaders = MITMSettings.maskSensitiveHeaders
         out["capture"] = MITMSettings.isCaptureEnabled
             ? ["enabled": true,
                "limits": ["seconds": 900, "requests": 500, "bytes": 100 * 1024 * 1024],
                "bodies": ["enabled": true, "single-body": 4 * 1024 * 1024,
                           "session-total": 50 * 1024 * 1024],
-               "headers": ["enabled": true],
+               "headers": ["enabled": true, "mask-sensitive": maskHeaders],
                "retention-days": 7]
-            : ["enabled": false]
+            : ["enabled": false,
+               "headers": ["enabled": false, "mask-sensitive": maskHeaders]]
         return out
     }
 

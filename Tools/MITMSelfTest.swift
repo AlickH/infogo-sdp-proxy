@@ -47,6 +47,8 @@ struct MITMSelfTest {
         testHTTPBodyDecoder()
         print("== TransactionStore 预览缓存与 FIFO 淘汰 ==")
         testTransactionPreviewEviction()
+        print("== cURL 生成与 chunked/gzip 正文改写 ==")
+        testCURLAndBodyRewrite()
         print("")
         print(failed == 0 ? "全部通过（\(passed)）" : "失败 \(failed) / 通过 \(passed)")
         exit(failed == 0 ? 0 : 1)

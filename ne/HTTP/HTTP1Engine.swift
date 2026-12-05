@@ -336,30 +336,143 @@ enum HTTP1Engine {
             }
         }
 
-        // 2.6 脚本：URL/方法/请求头。body 暂不进脚本（流式 body 不缓冲）。
-        if let script = options.script {
-            let hostHeader = requestHead.value("Host") ?? dialHost
-            let currentURL = "\(options.scheme)://\(hostHeader)\(requestHead.target)"
-            var headers: [String: String] = [:]
-            for field in requestHead.headers { headers[field.name] = field.value }
-            if let updated = script.processRequest(.init(
-                url: currentURL, method: requestHead.method, headers: headers)) {
-                if let parsed = ParsedURL(updated.url) {
-                    var newHead = HTTP1Request(
-                        method: updated.method, target: parsed.pathAndQuery,
-                        version: requestHead.version,
-                        headers: updated.headers.map { HTTP1Field(name: $0.key, value: $0.value) },
-                        headLength: requestHead.headLength)
-                    if newHead.value("Host") == nil {
-                        newHead = newHead.settingHeader("Host", parsed.authority)
-                    }
-                    requestHead = newHead
-                    dialHost = parsed.host
-                    dialPort = parsed.port
-                    options.log("MITM 脚本改写请求：\(updated.method) \(updated.url)")
-                } else {
-                    options.log("MITM 脚本返回的 URL 非法，忽略：\(updated.url)")
+        // 紧跟头部的 body 字节（同一次 receive 里到的）不能丢（零拷贝切片）。
+        var earlyBody: Data = buffer.count > head.headLength
+            ? buffer[buffer.index(buffer.startIndex, offsetBy: head.headLength)...]
+            : Data()
+        var rewrittenRequestBody: Data?
+
+        // 2.6 请求体改写（支持 ≤ 4 MiB 的 chunked 与 gzip/deflate/br 自动解码）与 QuickJS 脚本（文本类 ≤ 512 KiB 开放 ctx.body 读写）。
+        let hasReqScript = options.script?.hasRequestScript == true
+        let needsReqBodyInspection = (requestBodyRule != nil) || hasReqScript
+        if needsReqBodyInspection {
+            let reqTE = requestHead.value("Transfer-Encoding")
+            let reqCE = requestHead.value("Content-Encoding")
+            let isReqChunked = reqTE?.lowercased().contains("chunked") == true
+            let declaredLen = requestHead.value("Content-Length").flatMap(Int.init)
+            let canBufferBody = isReqChunked || (declaredLen != nil && declaredLen! >= 0 && declaredLen! <= Self.bodyRewriteLimit)
+
+            var decodedReqBody: Data? = nil
+            var bufferedWireBody: Data? = nil
+            var bodyModified = false
+            var expectAnswered = false
+
+            if canBufferBody && (isReqChunked || (declaredLen ?? 0) > 0) {
+                if (requestHead.value("Expect") ?? "").lowercased().contains("100-continue") {
+                    try? await client.send(Self.http100Continue)
+                    expectAnswered = true
                 }
+                if isReqChunked {
+                    let (wire, complete, exceeded) = await readChunked(
+                        client, prefix: earlyBody, limit: Self.bodyRewriteLimit,
+                        label: "请求体", log: options.log)
+                    if complete && !exceeded {
+                        bufferedWireBody = wire
+                        let decoded = HTTPBodyDecoder.decodePayload(
+                            wire, transferEncoding: reqTE, contentEncoding: reqCE,
+                            isChunkedHint: true, maxOutputBytes: Self.bodyRewriteLimit)
+                        if !decoded.decompressionFailed && !decoded.sizeLimitExceeded && decoded.chunkedComplete {
+                            decodedReqBody = decoded.data
+                        } else {
+                            options.log("请求体解码跳过（chunked/压缩失败或超 4MiB）：\(decoded.note ?? "")")
+                        }
+                    } else {
+                        earlyBody = wire
+                        if expectAnswered { requestHead = requestHead.removingHeader("Expect") }
+                    }
+                } else if let declared = declaredLen {
+                    let (wire, complete) = await readExactly(
+                        client, count: declared, prefix: earlyBody, label: "请求体",
+                        log: options.log)
+                    if complete {
+                        bufferedWireBody = wire
+                        let decoded = HTTPBodyDecoder.decodePayload(
+                            wire, transferEncoding: reqTE, contentEncoding: reqCE,
+                            maxOutputBytes: Self.bodyRewriteLimit)
+                        if !decoded.decompressionFailed && !decoded.sizeLimitExceeded {
+                            decodedReqBody = decoded.data
+                        } else {
+                            options.log("请求体解压跳过：\(decoded.note ?? "")")
+                        }
+                    } else if requestBodyRule != nil {
+                        options.log("请求体不完整，无法替换（\(requestBodyRule!.id)）")
+                        _ = try? await client.send(Data(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                        if let transactionID {
+                            options.store?.finish(transactionID, response: nil,
+                                                  bytesUp: UInt64(wire.count), bytesDown: 0,
+                                                  error: "请求体不完整，无法替换（\(requestBodyRule!.id)）")
+                            storeCapture(transactionID: transactionID, store: options.store,
+                                         capture: options.capture, log: options.log)
+                        }
+                        client.cancel()
+                        return
+                    } else {
+                        earlyBody = wire
+                        if expectAnswered { requestHead = requestHead.removingHeader("Expect") }
+                    }
+                }
+            } else if canBufferBody, declaredLen == 0 {
+                decodedReqBody = Data()
+                bufferedWireBody = Data()
+            }
+
+            // 应用 body-request 替换规则
+            if let rule = requestBodyRule, let currentDecoded = decodedReqBody,
+               let payload = loadLocalPayload(rule.replace, log: options.log) {
+                let oldSize = currentDecoded.count
+                decodedReqBody = payload.body
+                bodyModified = true
+                options.log("请求体已替换（\(rule.id)）：\(oldSize)B → \(payload.body.count)B")
+            }
+
+            // 应用 QuickJS 请求脚本（含文本类 ctx.body 读写）
+            if let script = options.script, script.hasRequestScript {
+                let hostHeader = requestHead.value("Host") ?? dialHost
+                let currentURL = "\(options.scheme)://\(hostHeader)\(requestHead.target)"
+                var headers: [String: String] = [:]
+                for field in requestHead.headers { headers[field.name] = field.value }
+                let inputBodyText: String? = decodedReqBody.flatMap {
+                    MITMScriptEngine.scriptableTextBody(from: $0, contentType: requestHead.value("Content-Type"))
+                }
+                if let updated = script.processRequest(.init(
+                    url: currentURL, method: requestHead.method, headers: headers, body: inputBodyText)) {
+                    if let parsed = ParsedURL(updated.url) {
+                        var newHead = HTTP1Request(
+                            method: updated.method, target: parsed.pathAndQuery,
+                            version: requestHead.version,
+                            headers: updated.headers.map { HTTP1Field(name: $0.key, value: $0.value) },
+                            headLength: requestHead.headLength)
+                        if newHead.value("Host") == nil {
+                            newHead = newHead.settingHeader("Host", parsed.authority)
+                        }
+                        requestHead = newHead
+                        dialHost = parsed.host
+                        dialPort = parsed.port
+                        options.log("MITM 脚本改写请求：\(updated.method) \(updated.url)")
+                    } else {
+                        options.log("MITM 脚本返回的 URL 非法，忽略 URL 改动：\(updated.url)")
+                    }
+                    if let newBodyText = updated.body, newBodyText != inputBodyText {
+                        decodedReqBody = Data(newBodyText.utf8)
+                        bodyModified = true
+                        options.log("MITM 脚本改写请求正文：\(decodedReqBody?.count ?? 0)B")
+                    }
+                }
+            }
+
+            if bodyModified, let finalBody = decodedReqBody {
+                rewrittenRequestBody = finalBody
+                requestHead = requestHead
+                    .settingHeader("Content-Length", "\(finalBody.count)")
+                    .removingHeader("Transfer-Encoding")
+                    .removingHeader("Content-Encoding")
+                    .removingHeader("Expect")
+                earlyBody = Data()
+            } else if let wire = bufferedWireBody {
+                rewrittenRequestBody = wire
+                if expectAnswered { requestHead = requestHead.removingHeader("Expect") }
+                earlyBody = Data()
             }
         }
 
@@ -391,51 +504,6 @@ enum HTTP1Engine {
             }
             client.cancel()
             return
-        }
-
-        // 4. 转发请求头；紧跟头部的 body 字节（同一次 receive 里到的）不能丢（零拷贝切片）。
-        var earlyBody: Data = buffer.count > head.headLength
-            ? buffer[buffer.index(buffer.startIndex, offsetBy: head.headLength)...]
-            : Data()
-        // 请求体替换：必须在把请求头发给上游之前读完原 body，否则
-        // Content-Length 与 body 对不上。只在长度已知、≤4MiB、未压缩、
-        // 替换内容能读到时做；否则原样走下面的流式转发。
-        var rewrittenRequestBody: Data?
-        if let rule = requestBodyRule,
-           let declared = requestHead.value("Content-Length").flatMap(Int.init),
-           declared >= 0, declared <= Self.bodyRewriteLimit,
-           let payload = loadLocalPayload(rule.replace, log: options.log) {
-            // Expect: 100-continue 时客户端在等我们的 100 才发 body；
-            // 既然 body 由我们接管，就直接回 100，再把 Expect 从上游请求里去掉。
-            if (requestHead.value("Expect") ?? "").lowercased().contains("100-continue") {
-                try? await client.send(Self.http100Continue)
-            }
-            let (original, complete) = await readExactly(
-                client, count: declared, prefix: earlyBody, label: "请求体",
-                log: options.log)
-            guard complete else {
-                options.log("请求体不完整，无法替换（\(rule.id)）")
-                _ = try? await client.send(Data(
-                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
-                if let transactionID {
-                    options.store?.finish(transactionID, response: nil,
-                                          bytesUp: UInt64(original.count), bytesDown: 0,
-                                          error: "请求体不完整，无法替换（\(rule.id)）")
-                    storeCapture(transactionID: transactionID, store: options.store,
-                                 capture: options.capture, log: options.log)
-                }
-                server.cancel(); client.cancel()
-                return
-            }
-            rewrittenRequestBody = payload.body
-            requestHead = requestHead
-                .settingHeader("Content-Length", "\(payload.body.count)")
-                .removingHeader("Transfer-Encoding")
-                .removingHeader("Content-Encoding")
-                .removingHeader("Expect")
-            earlyBody = Data()
-            options.log("请求体已替换（\(rule.id)）：\(original.count)B"
-                        + " → \(payload.body.count)B")
         }
 
         // 首期强制单事务：告诉上游请求完就关，避免 keep-alive 下第二个请求
@@ -690,7 +758,137 @@ enum HTTP1Engine {
                         : finalHead.settingHeader(pair.name, pair.value)
                     rewritten = true
                 }
-                if let script {
+                let hasRespScript = script?.hasResponseScript == true
+                let hasRespBodyRule = (bodyRewrite?.enabled == true)
+                let hasResponseBodySlot = !isHeadRequest && head.status != 204 && head.status != 304
+                let canBufferResponse: Bool = {
+                    guard hasResponseBodySlot && (hasRespBodyRule || hasRespScript) else { return false }
+                    if finalHead.isChunked { return true }
+                    if let declared = finalHead.declaredLength, declared >= 0, declared <= Self.bodyRewriteLimit {
+                        return true
+                    }
+                    return false
+                }()
+
+                if canBufferResponse {
+                    let respTE = finalHead.value("Transfer-Encoding")
+                    let respCE = finalHead.value("Content-Encoding")
+                    let wireBody: Data
+                    let complete: Bool
+                    let exceeded: Bool
+                    if finalHead.isChunked {
+                        (wireBody, complete, exceeded) = await readChunked(
+                            server, prefix: bodyPrefix, limit: Self.bodyRewriteLimit,
+                            label: "响应体", log: log)
+                    } else {
+                        let declared = finalHead.declaredLength ?? 0
+                        let (readData, ok) = await readExactly(
+                            server, count: declared, prefix: bodyPrefix,
+                            label: "响应体", log: log)
+                        wireBody = readData
+                        complete = ok
+                        exceeded = false
+                    }
+
+                    if complete && !exceeded {
+                        let decoded = HTTPBodyDecoder.decodePayload(
+                            wireBody, transferEncoding: respTE, contentEncoding: respCE,
+                            isChunkedHint: finalHead.isChunked, maxOutputBytes: Self.bodyRewriteLimit)
+                        var workingBody = decoded.data
+                        var bodyModified = false
+                        let decodeOK = !decoded.decompressionFailed && !decoded.sizeLimitExceeded
+                            && (!decoded.wasChunked || decoded.chunkedComplete)
+
+                        if decodeOK, let rule = bodyRewrite, rule.enabled,
+                           let payload = loadLocalPayload(rule.replace, log: log) {
+                            let oldCount = workingBody.count
+                            workingBody = payload.body
+                            bodyModified = true
+                            log("响应体已替换（\(rule.id)）：\(oldCount)B → \(payload.body.count)B")
+                        }
+
+                        if let script, script.hasResponseScript {
+                            var headers: [String: String] = [:]
+                            for field in finalHead.headers { headers[field.name] = field.value }
+                            let inputBodyText: String? = decodeOK
+                                ? MITMScriptEngine.scriptableTextBody(from: workingBody, contentType: finalHead.contentType)
+                                : nil
+                            if let updated = script.processResponse(.init(
+                                status: finalHead.status, headers: headers, body: inputBodyText)) {
+                                finalHead = HTTP1ResponseHead(
+                                    status: updated.status, version: finalHead.version,
+                                    headers: updated.headers.map { HTTP1Field(name: $0.key, value: $0.value) },
+                                    headLength: finalHead.headLength)
+                                rewritten = true
+                                log("MITM 脚本改写响应：status=\(updated.status)")
+                                if let newBodyText = updated.body, newBodyText != inputBodyText {
+                                    workingBody = Data(newBodyText.utf8)
+                                    bodyModified = true
+                                    log("MITM 脚本改写响应正文：\(workingBody.count)B")
+                                }
+                            }
+                        }
+
+                        if bodyModified {
+                            let newHead = finalHead
+                                .settingHeader("Content-Length", "\(workingBody.count)")
+                                .removingHeader("Transfer-Encoding")
+                                .removingHeader("Content-Encoding")
+                            let headData = newHead.serialized()
+                            do {
+                                try await client.send(headData)
+                                if !workingBody.isEmpty { try await client.send(workingBody) }
+                                return (newHead,
+                                        forwardedBytes + UInt64(headData.count + workingBody.count),
+                                        workingBody, true)
+                            } catch {
+                                log("转发改写后的响应失败：\(error)")
+                                return (newHead, 0, Data(), true)
+                            }
+                        }
+
+                        // 未改动正文（例如脚本仅改头或原样放行）：已完整读完响应体，原样转发并标记 bodyHandled=true。
+                        let headData = finalHead.serialized()
+                        do {
+                            try await client.send(headData)
+                            if !wireBody.isEmpty { try await client.send(wireBody) }
+                            return (finalHead,
+                                    forwardedBytes + UInt64(headData.count + wireBody.count),
+                                    wireBody, true)
+                        } catch {
+                            log("转发响应失败：\(error)")
+                            return (finalHead, 0, Data(), true)
+                        }
+                    } else {
+                        // 超出 4 MiB 上限或流提前结束：脚本仅作用于响应头，剩余字节继续流式透传。
+                        if let script, script.hasResponseScript {
+                            var headers: [String: String] = [:]
+                            for field in finalHead.headers { headers[field.name] = field.value }
+                            if let updated = script.processResponse(.init(
+                                status: finalHead.status, headers: headers)) {
+                                finalHead = HTTP1ResponseHead(
+                                    status: updated.status, version: finalHead.version,
+                                    headers: updated.headers.map { HTTP1Field(name: $0.key, value: $0.value) },
+                                    headLength: finalHead.headLength)
+                                rewritten = true
+                                log("MITM 脚本改写响应（正文超限仅改头）：status=\(updated.status)")
+                            }
+                        }
+                        let headData = finalHead.serialized()
+                        do {
+                            try await client.send(headData)
+                            if !wireBody.isEmpty { try await client.send(wireBody) }
+                            return (finalHead,
+                                    forwardedBytes + UInt64(headData.count + wireBody.count),
+                                    wireBody, !exceeded)
+                        } catch {
+                            log("转发响应失败：\(error)")
+                            return (finalHead, 0, Data(), !exceeded)
+                        }
+                    }
+                }
+
+                if let script, script.hasResponseScript {
                     var headers: [String: String] = [:]
                     for field in finalHead.headers { headers[field.name] = field.value }
                     if let updated = script.processResponse(.init(
@@ -710,56 +908,6 @@ enum HTTP1Engine {
                     ?? (finalHead.isChunked ? "chunked" : "-")
                 log("响应 \(finalHead.status) type=\(type) len=\(length)"
                     + (rewritten ? "（头已改写）" : ""))
-
-                // 响应体替换：chunked（长度未知）、gzip/br（压缩）、超大 body
-                // 一律不做；这些情况下缓冲会破坏流式语义或撑爆内存。
-                var canRewriteBody = false
-                if let rule = bodyRewrite, rule.enabled, !isHeadRequest,
-                   head.status != 204, head.status != 304,
-                   let declared = finalHead.declaredLength,
-                   declared >= 0, declared <= Self.bodyRewriteLimit {
-                    let encoding = (finalHead.value("Content-Encoding") ?? "").lowercased()
-                    canRewriteBody = encoding.isEmpty || encoding == "identity"
-                }
-                if canRewriteBody, let rule = bodyRewrite,
-                   let declared = finalHead.declaredLength {
-                    let (originalBody, complete) = await readExactly(
-                        server, count: declared, prefix: bodyPrefix,
-                        label: "响应体", log: log)
-                    if complete, let payload = loadLocalPayload(rule.replace, log: log) {
-                        var newHead = finalHead
-                            .settingHeader("Content-Length", "\(payload.body.count)")
-                            .removingHeader("Transfer-Encoding")
-                            .removingHeader("Content-Encoding")
-                        let headData = newHead.serialized()
-                        do {
-                            try await client.send(headData)
-                            try await client.send(payload.body)
-                            log("响应体已替换（\(rule.id)）：\(originalBody.count)B"
-                                + " → \(payload.body.count)B")
-                            return (newHead,
-                                    forwardedBytes + UInt64(headData.count + payload.body.count),
-                                    payload.body, true)
-                        } catch {
-                            log("转发替换后的响应失败：\(error)")
-                            return (newHead, 0, Data(), true)
-                        }
-                    }
-                    // 上游 body 截断或替换内容读不到：按原头 + 已读字节转发，
-                    // 不能再把 Content-Length 改成新 body 的长度。
-                    log("响应体替换跳过：正文不完整或替换内容不可用（\(rule.id)）")
-                    do {
-                        let headData = finalHead.serialized()
-                        try await client.send(headData)
-                        if !originalBody.isEmpty { try await client.send(originalBody) }
-                        return (finalHead,
-                                forwardedBytes + UInt64(headData.count + originalBody.count),
-                                originalBody, true)
-                    } catch {
-                        log("转发响应失败：\(error)")
-                        return (finalHead, 0, Data(), true)
-                    }
-                }
 
                 do {
                     if rewritten {
@@ -781,12 +929,11 @@ enum HTTP1Engine {
         }
     }
 
-    /// 响应的缓冲上限。超过就继续流式转发，不改写——与 Anywhere 的
-    /// 「超过上限降级为透传」同一取舍，避免慢 peer 把内存堆在中间。
+    /// 响应/请求的缓冲上限（4 MiB）。超过就继续流式转发，不改写，避免慢 peer 把内存堆在中间。
     static let bodyRewriteLimit = 4 * 1024 * 1024
     private static let http100Continue = Data("HTTP/1.1 100 Continue\r\n\r\n".utf8)
 
-    /// 从上游读满 `count` 字节（`prefix` 是响应头同包读到的部分）。
+    /// 从流读满 `count` 字节（`prefix` 是头部同包读到的部分）。
     /// 失败/提前 EOF 返回已读部分与 `complete=false`。
     private static func readExactly(_ stream: Stream, count: Int, prefix: Data,
                                     label: String,
@@ -807,6 +954,33 @@ enum HTTP1Engine {
             }
         }
         return (body, true)
+    }
+
+    /// 读取完整 HTTP/1.1 chunked 编码正文（至终止块 `0\r\n...\r\n`），带 `limit` 字节上限保护。
+    private static func readChunked(_ stream: Stream, prefix: Data, limit: Int,
+                                    label: String,
+                                    log: @escaping @Sendable (String) -> Void)
+        async -> (wire: Data, complete: Bool, exceeded: Bool) {
+        var wire = prefix
+        while true {
+            let check = HTTPBodyDecoder.dechunk(wire)
+            if check.validPrefix && check.complete {
+                return (wire, true, false)
+            }
+            if wire.count >= limit {
+                return (wire, false, true)
+            }
+            do {
+                guard let chunk = try await stream.receive(min(64 * 1024, limit - wire.count)) else {
+                    return (wire, false, false)
+                }
+                if chunk.isEmpty { continue }
+                wire.append(chunk)
+            } catch {
+                log("读 chunked \(label)失败：\(error)")
+                return (wire, false, false)
+            }
+        }
     }
 
 

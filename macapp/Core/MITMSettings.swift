@@ -31,6 +31,7 @@ enum MITMSettings {
         static let h2 = "mitm.h2"
         static let autoQUICBlock = "mitm.autoQUICBlock"
         static let serverCerts = "mitm.serverCerts"
+        static let maskSensitiveHeaders = "mitm.maskSensitiveHeaders"
     }
 
     /// 是否启用 HTTPS 解密。默认关闭——解密是侵入性能力，必须显式打开。
@@ -82,6 +83,13 @@ enum MITMSettings {
     /// 是否把请求/响应 body、头落盘。默认关闭，只留内存里的最近事务。
     static var isCaptureEnabled: Bool {
         UserDefaults.standard.bool(forKey: Key.capture)
+    }
+
+    /// 抓包与实时预览是否对敏感头（Authorization/Cookie/Set-Cookie 等）脱敏，默认开启。
+    static var maskSensitiveHeaders: Bool {
+        UserDefaults.standard.object(forKey: Key.maskSensitiveHeaders) == nil
+            ? true
+            : UserDefaults.standard.bool(forKey: Key.maskSensitiveHeaders)
     }
 
     static func setEnabled(_ enabled: Bool) {
@@ -170,7 +178,8 @@ enum MITMSettings {
                      skipServerCertVerify: Bool = MITMSettings.skipServerCertVerify,
                      h2: Bool = MITMSettings.isH2Enabled,
                      autoQUICBlock: Bool = MITMSettings.isAutoQUICBlockEnabled,
-                     serverCertificates: [ServerCertificate] = MITMSettings.serverCertificates) {
+                     serverCertificates: [ServerCertificate] = MITMSettings.serverCertificates,
+                     maskSensitiveHeaders: Bool = MITMSettings.maskSensitiveHeaders) {
         let defaults = UserDefaults.standard
         defaults.set(enabled, forKey: Key.enabled)
         defaults.set(hostnameText, forKey: Key.hostnames)
@@ -182,6 +191,7 @@ enum MITMSettings {
         defaults.set(skipServerCertVerify, forKey: Key.skipServerCertVerify)
         defaults.set(h2, forKey: Key.h2)
         defaults.set(autoQUICBlock, forKey: Key.autoQUICBlock)
+        defaults.set(maskSensitiveHeaders, forKey: Key.maskSensitiveHeaders)
         if let data = try? JSONEncoder().encode(serverCertificates) {
             defaults.set(data, forKey: Key.serverCerts)
         }

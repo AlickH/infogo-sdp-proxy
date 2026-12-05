@@ -2,7 +2,7 @@ import SwiftUI
 import FlameShared
 import AppKit
 
-/// 解密抓包：浏览 MITM 落盘会话、查看单条事务、导出 HAR。
+/// 解密抓包：浏览 MITM 落盘会话、查看单条事务、全文搜索、重放与导出 HAR。
 ///
 /// ## 数据从哪来
 ///
@@ -25,8 +25,13 @@ struct CapturePane: View {
 
     @State private var sessions: [CaptureSessionSummary] = []
     @State private var sessionName = ""
+    @State private var activeSessionName = ""
     @State private var records: [CaptureRecord] = []
     @State private var searchText = ""
+    @State private var fullTextSearch = false
+    @State private var fullTextMatches: Set<Int>? = nil
+    @State private var fullTextScanning = false
+    @State private var fullTextGeneration = 0
     @State private var methodFilter = "全部方法"
     @State private var statusFilter: StatusFilter = .all
     @State private var selection: Int?
@@ -34,6 +39,8 @@ struct CapturePane: View {
     @State private var queryItems: [HTTPBodyDecoder.NameValue] = []
     @State private var decodedRequestBody: DecodedHTTPBodySnapshot?
     @State private var decodedResponseBody: DecodedHTTPBodySnapshot?
+    @State private var composerDraft: ReplayRequestDraft?
+    @State private var showDeleteConfirm = false
     @State private var notice: String?
     @State private var capturing = false
     @State private var captureBusy = false
@@ -59,6 +66,10 @@ struct CapturePane: View {
         return root.appendingPathComponent(sessionName, isDirectory: true)
     }
 
+    private var isSelectedSessionActive: Bool {
+        capturing && !activeSessionName.isEmpty && activeSessionName == sessionName
+    }
+
     private var filteredRecords: [CaptureRecord] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return records.filter { record in
@@ -79,13 +90,17 @@ struct CapturePane: View {
                 guard record.error != nil || record.status == nil else { return false }
             }
             if !q.isEmpty {
-                let hit = record.url.lowercased().contains(q)
+                let metaHit = record.url.lowercased().contains(q)
                     || record.method.lowercased().contains(q)
                     || (record.contentType?.lowercased().contains(q) ?? false)
                     || (record.rule?.lowercased().contains(q) ?? false)
                     || (record.error?.lowercased().contains(q) ?? false)
                     || (record.status.map(String.init)?.contains(q) ?? false)
-                if !hit { return false }
+                if fullTextSearch, let matches = fullTextMatches {
+                    if !metaHit && !matches.contains(record.sequence) { return false }
+                } else if !metaHit {
+                    return false
+                }
             }
             return true
         }
@@ -116,19 +131,31 @@ struct CapturePane: View {
             refreshCaptureStatus()
             refreshPcapStatus()
         }
+        .sheet(item: $composerDraft) { draft in
+            RequestComposerSheet(draft: draft)
+        }
+        .alert("删除抓包会话？", isPresented: $showDeleteConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) { deleteCurrentSession() }
+        } message: {
+            Text("将永久删除会话「\(sessionName)」及其落盘的请求头与正文文件，无法恢复。")
+        }
     }
 
     // MARK: - 顶部
 
     private var header: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Picker("会话", selection: $sessionName) {
                 ForEach(sessions) { session in
                     Text(label(for: session)).tag(session.name)
                 }
             }
-            .frame(maxWidth: 340)
-            .onChange(of: sessionName) { _, _ in loadRecords() }
+            .frame(maxWidth: 300)
+            .onChange(of: sessionName) { _, _ in
+                fullTextMatches = nil
+                loadRecords()
+            }
 
             if let summary = sessions.first(where: { $0.name == sessionName }) {
                 Text(summaryText(summary))
@@ -140,6 +167,7 @@ struct CapturePane: View {
                 Text(notice)
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             Button(capturing ? "停止抓包" : "开始抓包") { toggleCapture() }
                 .disabled(captureBusy)
@@ -148,6 +176,8 @@ struct CapturePane: View {
             Button("刷新") { reloadSessions() }
             Button("打开目录") { openSessionDirectory() }
                 .disabled(sessionDirectory == nil)
+            Button("删除会话") { showDeleteConfirm = true }
+                .disabled(sessionDirectory == nil || isSelectedSessionActive)
             Button(exportingHAR ? "导出中…" : "导出 HAR") { exportHAR() }
                 .disabled(records.isEmpty || exportingHAR)
         }
@@ -155,7 +185,7 @@ struct CapturePane: View {
         .padding(.vertical, 10)
     }
 
-    // MARK: - 列表筛选栏
+    // MARK: - 列表筛选栏（含会话内全文搜索）
 
     private var filterBar: some View {
         HStack(spacing: 8) {
@@ -163,12 +193,17 @@ struct CapturePane: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
-                TextField("筛选 URL / 方法 / 状态 / 类型…", text: $searchText)
+                TextField(fullTextSearch ? "全文搜索（URL / 头 / 正文）…" : "筛选 URL / 方法 / 状态 / 类型…",
+                          text: $searchText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 11))
+                if fullTextScanning {
+                    ProgressView().controlSize(.mini)
+                }
                 if !searchText.isEmpty {
                     Button {
                         searchText = ""
+                        fullTextMatches = nil
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 10))
@@ -181,13 +216,18 @@ struct CapturePane: View {
             .padding(.vertical, 4)
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
 
+            Toggle("全文", isOn: $fullTextSearch)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 10.5))
+                .help("在当前会话的请求/响应头与解码正文中全文检索")
+
             Picker("", selection: $methodFilter) {
                 ForEach(Self.methodFilterOptions, id: \.self) { m in
                     Text(m).tag(m)
                 }
             }
             .labelsHidden()
-            .frame(width: 84)
+            .frame(width: 82)
 
             Picker("", selection: $statusFilter) {
                 ForEach(StatusFilter.allCases) { s in
@@ -195,11 +235,13 @@ struct CapturePane: View {
                 }
             }
             .labelsHidden()
-            .frame(width: 84)
+            .frame(width: 82)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(.quaternary.opacity(0.15))
+        .onChange(of: searchText) { _, _ in triggerFullTextSearchIfNeeded() }
+        .onChange(of: fullTextSearch) { _, _ in triggerFullTextSearchIfNeeded() }
     }
 
     // MARK: - 记录列表
@@ -229,6 +271,14 @@ struct CapturePane: View {
             }
             .tag(record.sequence)
             .contentShape(Rectangle())
+            .contextMenu {
+                Button("复制 URL") { copyText(record.url) }
+                Button("复制响应正文") { copyResponseBody(for: record) }
+                Button("复制为 cURL") { copyAsCURL(for: record) }
+                Divider()
+                Button("一键重放") { openReplay(for: record, autoSend: true) }
+                Button("编辑重发…") { openReplay(for: record, autoSend: false) }
+            }
         }
         .onChange(of: selection) { _, _ in loadDetail() }
         .overlay {
@@ -291,9 +341,40 @@ struct CapturePane: View {
     private func detailHeader(_ detail: CaptureDetail) -> some View {
         let record = detail.record
         return VStack(alignment: .leading, spacing: 6) {
-            Text("\(record.method) \(url(of: record))")
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .textSelection(.enabled)
+            HStack(alignment: .top, spacing: 8) {
+                Text("\(record.method) \(url(of: record))")
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .textSelection(.enabled)
+                Spacer()
+                Button("复制 URL") { copyText(record.url) }
+                    .font(.system(size: 10))
+                Button("复制 cURL") { copyAsCURL(detail: detail) }
+                    .font(.system(size: 10))
+                if let respText = decodedResponseBody?.formatted.formattedText ?? decodedResponseBody?.formatted.rawText {
+                    Button("复制响应") { copyText(respText) }
+                        .font(.system(size: 10))
+                }
+                Button("重放") {
+                    composerDraft = ReplayRequestDraft(
+                        method: record.method,
+                        url: record.url,
+                        headers: detail.headers?.request ?? [],
+                        body: decodedRequestBody?.formatted.rawText,
+                        autoSend: true
+                    )
+                }
+                .font(.system(size: 10))
+                Button("编辑重发") {
+                    composerDraft = ReplayRequestDraft(
+                        method: record.method,
+                        url: record.url,
+                        headers: detail.headers?.request ?? [],
+                        body: decodedRequestBody?.formatted.rawText,
+                        autoSend: false
+                    )
+                }
+                .font(.system(size: 10))
+            }
             HStack(spacing: 10) {
                 if let status = record.status {
                     Text("状态 \(status)")
@@ -342,16 +423,181 @@ struct CapturePane: View {
         .padding(40)
     }
 
-    // MARK: - 抓包会话启停
+    // MARK: - 导出 / 重放 / 删除会话 / 全文搜索
 
-    /// 进入页面时问一次扩展：是否有活动会话（隧道重启/限额结束都会变）。
-    private func refreshCaptureStatus() {
-        MergedTunnel.captureCommand("capture-status") { text in
-            capturing = !(Self.jsonString(from: text, key: "session") ?? "").isEmpty
+    private func copyAsCURL(detail: CaptureDetail) {
+        let req = detail.record
+        let curl = HTTPBodyDecoder.buildCURL(
+            method: req.method,
+            url: req.url,
+            headers: (detail.headers?.request ?? []).map { ($0.name, $0.value) },
+            body: detail.requestBody,
+            transferEncoding: detail.headers?.requestValue("Transfer-Encoding"),
+            contentEncoding: req.requestBody?.contentEncoding ?? detail.headers?.requestValue("Content-Encoding")
+        )
+        copyText(curl)
+        notice = "已复制 cURL"
+    }
+
+    private func copyAsCURL(for record: CaptureRecord) {
+        guard let dir = sessionDirectory else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let loaded = CaptureReader.detail(of: record, in: dir)
+            let curl = HTTPBodyDecoder.buildCURL(
+                method: record.method,
+                url: record.url,
+                headers: (loaded.headers?.request ?? []).map { ($0.name, $0.value) },
+                body: loaded.requestBody,
+                transferEncoding: loaded.headers?.requestValue("Transfer-Encoding"),
+                contentEncoding: record.requestBody?.contentEncoding ?? loaded.headers?.requestValue("Content-Encoding")
+            )
+            DispatchQueue.main.async {
+                copyText(curl)
+                notice = "已复制 cURL"
+            }
         }
     }
 
-    /// 运行时开始/停止一个落盘会话，不重连隧道，也不重建引擎。
+    private func copyResponseBody(for record: CaptureRecord) {
+        guard let dir = sessionDirectory else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let loaded = CaptureReader.detail(of: record, in: dir)
+            guard let raw = loaded.responseBody, !raw.isEmpty else {
+                DispatchQueue.main.async { notice = "该记录没有响应正文" }
+                return
+            }
+            let formatted = HTTPBodyDecoder.format(
+                raw,
+                contentType: record.responseBody?.contentType ?? record.contentType,
+                transferEncoding: loaded.headers?.responseValue("Transfer-Encoding"),
+                contentEncoding: record.responseBody?.contentEncoding ?? loaded.headers?.responseValue("Content-Encoding"),
+                isChunkedHint: record.chunked == true
+            )
+            let text = formatted.formattedText ?? formatted.rawText ?? formatted.hexPreview ?? ""
+            DispatchQueue.main.async {
+                if !text.isEmpty {
+                    copyText(text)
+                    notice = "已复制响应正文"
+                } else {
+                    notice = "响应正文为空"
+                }
+            }
+        }
+    }
+
+    private func openReplay(for record: CaptureRecord, autoSend: Bool) {
+        guard let dir = sessionDirectory else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let loaded = CaptureReader.detail(of: record, in: dir)
+            var bodyStr: String? = nil
+            if let raw = loaded.requestBody, !raw.isEmpty {
+                let dec = HTTPBodyDecoder.decodePayload(
+                    raw,
+                    transferEncoding: loaded.headers?.requestValue("Transfer-Encoding"),
+                    contentEncoding: record.requestBody?.contentEncoding ?? loaded.headers?.requestValue("Content-Encoding")
+                )
+                bodyStr = String(data: dec.data, encoding: .utf8)
+            }
+            let draft = ReplayRequestDraft(
+                method: record.method,
+                url: record.url,
+                headers: loaded.headers?.request ?? [],
+                body: bodyStr,
+                autoSend: autoSend
+            )
+            DispatchQueue.main.async {
+                composerDraft = draft
+            }
+        }
+    }
+
+    private func deleteCurrentSession() {
+        guard let dir = sessionDirectory, !isSelectedSessionActive else { return }
+        let removedName = sessionName
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try FileManager.default.removeItem(at: dir)
+                DispatchQueue.main.async {
+                    notice = "已删除会话：\(removedName)"
+                    reloadSessions()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    notice = "删除失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private func triggerFullTextSearchIfNeeded() {
+        fullTextGeneration += 1
+        let gen = fullTextGeneration
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard fullTextSearch, !q.isEmpty, let dir = sessionDirectory, !records.isEmpty else {
+            fullTextMatches = nil
+            fullTextScanning = false
+            return
+        }
+        fullTextScanning = true
+        let snapshot = records
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15) {
+            var matched = Set<Int>()
+            for record in snapshot {
+                let detail = CaptureReader.detail(of: record, in: dir)
+                var hit = false
+                if let headers = detail.headers {
+                    for h in headers.request + headers.response {
+                        if h.name.lowercased().contains(q) || h.value.lowercased().contains(q) {
+                            hit = true
+                            break
+                        }
+                    }
+                }
+                if !hit, let reqBody = detail.requestBody, !reqBody.isEmpty {
+                    let dec = HTTPBodyDecoder.decodePayload(
+                        reqBody,
+                        transferEncoding: detail.headers?.requestValue("Transfer-Encoding"),
+                        contentEncoding: record.requestBody?.contentEncoding ?? detail.headers?.requestValue("Content-Encoding"),
+                        maxOutputBytes: 1024 * 1024
+                    )
+                    if let text = String(data: dec.data, encoding: .utf8),
+                       text.lowercased().contains(q) {
+                        hit = true
+                    }
+                }
+                if !hit, let respBody = detail.responseBody, !respBody.isEmpty {
+                    let dec = HTTPBodyDecoder.decodePayload(
+                        respBody,
+                        transferEncoding: detail.headers?.responseValue("Transfer-Encoding"),
+                        contentEncoding: record.responseBody?.contentEncoding ?? detail.headers?.responseValue("Content-Encoding"),
+                        isChunkedHint: record.chunked == true,
+                        maxOutputBytes: 1024 * 1024
+                    )
+                    if let text = String(data: dec.data, encoding: .utf8),
+                       text.lowercased().contains(q) {
+                        hit = true
+                    }
+                }
+                if hit { matched.insert(record.sequence) }
+            }
+            DispatchQueue.main.async {
+                guard gen == fullTextGeneration else { return }
+                fullTextMatches = matched
+                fullTextScanning = false
+            }
+        }
+    }
+
+    // MARK: - 抓包会话启停
+
+    private func refreshCaptureStatus() {
+        MergedTunnel.captureCommand("capture-status") { text in
+            let name = Self.jsonString(from: text, key: "session") ?? ""
+            activeSessionName = name
+            capturing = !name.isEmpty
+        }
+    }
+
     private func toggleCapture() {
         guard !captureBusy else { return }
         captureBusy = true
@@ -361,14 +607,17 @@ struct CapturePane: View {
             if start {
                 if let name = Self.jsonString(from: text, key: "session"), !name.isEmpty {
                     capturing = true
+                    activeSessionName = name
                     reloadSessions(selecting: name)
                     notice = "正在抓包：\(name)"
                 } else {
                     capturing = false
+                    activeSessionName = ""
                     notice = "抓包未开始：隧道未连接或会话目录不可用"
                 }
             } else {
                 capturing = false
+                activeSessionName = ""
                 reloadSessions()
                 notice = "已停止抓包"
             }
@@ -383,8 +632,6 @@ struct CapturePane: View {
         }
     }
 
-    /// pcap 与 HTTP 抓包相互独立：它只写 TUN 上的原始 IP 包，不解密、
-    /// 不解析 HTTP；地址可能是 fake-IP，域名要结合连接记录还原。
     private func togglePcap() {
         guard !pcapBusy else { return }
         pcapBusy = true
@@ -492,6 +739,7 @@ struct CapturePane: View {
                 } else {
                     loadDetail()
                 }
+                triggerFullTextSearchIfNeeded()
             }
         }
     }

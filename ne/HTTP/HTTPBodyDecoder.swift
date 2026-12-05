@@ -794,4 +794,106 @@ enum HTTPBodyDecoder {
         }
         return Double(controlCount) / Double(sample.count) > 0.15
     }
+
+    // MARK: - 3. POSIX 安全 cURL 生成器（RequestsPane / CapturePane 共用）
+
+    /// 将任意字符串安全转义为 POSIX sh 单引号字面量（`'` → `'\''`）。
+    static func posixShellQuote(_ text: String) -> String {
+        let escaped = text.replacingOccurrences(of: "'", with: "'\\''")
+        return "'\(escaped)'"
+    }
+
+    /// 生成可直接粘贴到终端执行的 POSIX 安全 cURL 命令。
+    static func buildCURL(
+        method: String,
+        url: String,
+        headers: [(name: String, value: String)],
+        body: Data? = nil,
+        transferEncoding: String? = nil,
+        contentEncoding: String? = nil
+    ) -> String {
+        let skipHeaders: Set<String> = [
+            "host", "content-length", "transfer-encoding", "connection",
+            "keep-alive", "proxy-connection", "upgrade", "te",
+        ]
+        var parts: [String] = ["curl"]
+        let upperMethod = method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let hasBody = (body?.isEmpty == false)
+        if !upperMethod.isEmpty && (upperMethod != "GET" || hasBody) {
+            parts.append("-X \(posixShellQuote(upperMethod))")
+        }
+        parts.append(posixShellQuote(url))
+
+        var hasAcceptEncoding = false
+        for field in headers {
+            let lower = field.name.lowercased()
+            if skipHeaders.contains(lower) { continue }
+            if lower == "accept-encoding" {
+                hasAcceptEncoding = true
+                continue
+            }
+            parts.append("-H \(posixShellQuote("\(field.name): \(field.value)"))")
+        }
+        if hasAcceptEncoding {
+            parts.append("--compressed")
+        }
+
+        if let rawBody = body, !rawBody.isEmpty {
+            let decoded = decodePayload(rawBody, transferEncoding: transferEncoding, contentEncoding: contentEncoding)
+            let finalBody = decoded.decompressionFailed ? rawBody : decoded.data
+            if let text = String(data: finalBody, encoding: .utf8), !looksBinary(finalBody) {
+                parts.append("--data-raw \(posixShellQuote(text))")
+            } else {
+                // 二进制正文以 hex/base64 提示避免破坏终端
+                let b64 = finalBody.base64EncodedString()
+                parts.append("--data-binary \(posixShellQuote("base64:\(b64)"))")
+            }
+        }
+        return parts.joined(separator: " \\\n  ")
+    }
+
+    // MARK: - 4. 压缩/分块正文解码后改写（供 HTTP1Engine 与单测共用）
+
+    struct BodyRewriteResult: Equatable, Sendable {
+        let headers: [(name: String, value: String)]
+        let body: Data
+        let originalDecodedSize: Int
+
+        static func == (lhs: BodyRewriteResult, rhs: BodyRewriteResult) -> Bool {
+            lhs.body == rhs.body
+                && lhs.originalDecodedSize == rhs.originalDecodedSize
+                && lhs.headers.count == rhs.headers.count
+                && zip(lhs.headers, rhs.headers).allSatisfy { $0.name == $1.name && $0.value == $1.value }
+        }
+    }
+
+    /// 对原始传输层 body（支持 chunked + gzip/deflate/br，≤ maxBytes）自动解码、
+    /// 应用转换闭包，并重算 `Content-Length`、清理失效的 `Transfer-Encoding` / `Content-Encoding`。
+    static func rewriteEncodedBody(
+        rawBody: Data,
+        headers: [(name: String, value: String)],
+        maxBytes: Int = defaultMaxDecompressedBytes,
+        transform: (Data) -> Data?
+    ) -> BodyRewriteResult? {
+        let te = headers.first { $0.name.lowercased() == "transfer-encoding" }?.value
+        let ce = headers.first { $0.name.lowercased() == "content-encoding" }?.value
+        let decoded = decodePayload(
+            rawBody,
+            transferEncoding: te,
+            contentEncoding: ce,
+            maxOutputBytes: maxBytes
+        )
+        guard !decoded.decompressionFailed, !decoded.sizeLimitExceeded else { return nil }
+        if decoded.wasChunked && !decoded.chunkedComplete { return nil }
+        guard let replaced = transform(decoded.data) else { return nil }
+
+        let dropNames: Set<String> = ["content-length", "transfer-encoding", "content-encoding", "expect"]
+        var newHeaders = headers.filter { !dropNames.contains($0.name.lowercased()) }
+        newHeaders.append((name: "Content-Length", value: "\(replaced.count)"))
+        return BodyRewriteResult(
+            headers: newHeaders,
+            body: replaced,
+            originalDecodedSize: decoded.data.count
+        )
+    }
 }

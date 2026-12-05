@@ -7,15 +7,22 @@ import Foundation
 /// 初始化失败/脚本报错时返回 nil，调用方保持原请求/响应不变（fail-open，
 /// 但会记一条日志，不做静默）。
 final class MITMScriptEngine: @unchecked Sendable {
+    /// 脚本可读写的文本正文上限：512 KiB（UTF-8）。
+    static let maxBodyBytes = 512 * 1024
+
     struct Request {
         var url: String
         var method: String
         var headers: [String: String]
+        /// 仅文本类、≤ 512 KiB 且为合法 UTF-8 时开放读写；nil 表示未提供或未改动。
+        var body: String? = nil
     }
 
     struct Response {
         var status: Int
         var headers: [String: String]
+        /// 仅文本类、≤ 512 KiB 且为合法 UTF-8 时开放读写；nil 表示未提供或未改动。
+        var body: String? = nil
     }
 
     private let queue = DispatchQueue(label: "com.alick.sdp.mitm.script")
@@ -43,16 +50,46 @@ final class MITMScriptEngine: @unchecked Sendable {
         requestRuntime != nil || responseRuntime != nil
     }
 
+    var hasRequestScript: Bool { requestRuntime != nil }
+    var hasResponseScript: Bool { responseRuntime != nil }
+
+    /// 判断解码后的正文是否符合脚本 `ctx.body` 读写条件（文本类、≤ 512 KiB、合法 UTF-8）。
+    static func scriptableTextBody(from data: Data, contentType: String?) -> String? {
+        guard data.count <= maxBodyBytes else { return nil }
+        if let ct = contentType, !ct.isEmpty {
+            let mime = ct.split(separator: ";", maxSplits: 1).first?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let textual = mime.hasPrefix("text/")
+                || mime.contains("json")
+                || mime.contains("xml")
+                || mime.contains("javascript")
+                || mime.contains("ecmascript")
+                || mime.contains("x-www-form-urlencoded")
+                || mime.contains("graphql")
+                || mime.contains("yaml")
+                || mime.contains("csv")
+            guard textual else { return nil }
+        } else if !data.isEmpty {
+            // 无 Content-Type 时拒绝含 NUL 字节的二进制载荷
+            if data.prefix(512).contains(0) { return nil }
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
     func processRequest(_ context: Request) -> Request? {
         guard let runtime = requestRuntime else { return nil }
         var result: Request?
         queue.sync {
+            var payload: [String: Any] = [
+                "url": context.url,
+                "method": context.method,
+                "headers": context.headers,
+            ]
+            if let body = context.body {
+                payload["body"] = body
+            }
             guard let obj = Self.call(runtime, "processRequest",
-                                      object: [
-                                        "url": context.url,
-                                        "method": context.method,
-                                        "headers": context.headers,
-                                      ], log: log) else { return }
+                                      object: payload, log: log) else { return }
             guard let url = obj["url"] as? String,
                   let method = obj["method"] as? String,
                   let headers = obj["headers"] as? [String: Any] else {
@@ -67,7 +104,15 @@ final class MITMScriptEngine: @unchecked Sendable {
                 }
                 normalized[key] = text
             }
-            result = Request(url: url, method: method, headers: normalized)
+            var outBody: String? = nil
+            if let returnedBody = obj["body"] as? String {
+                if returnedBody.utf8.count <= Self.maxBodyBytes {
+                    outBody = returnedBody
+                } else {
+                    log("MITM 脚本 processRequest 返回的 body 超过 512 KiB，忽略正文改动")
+                }
+            }
+            result = Request(url: url, method: method, headers: normalized, body: outBody)
         }
         return result
     }
@@ -76,11 +121,15 @@ final class MITMScriptEngine: @unchecked Sendable {
         guard let runtime = responseRuntime else { return nil }
         var result: Response?
         queue.sync {
+            var payload: [String: Any] = [
+                "status": context.status,
+                "headers": context.headers,
+            ]
+            if let body = context.body {
+                payload["body"] = body
+            }
             guard let obj = Self.call(runtime, "processResponse",
-                                      object: [
-                                        "status": context.status,
-                                        "headers": context.headers,
-                                      ], log: log) else { return }
+                                      object: payload, log: log) else { return }
             guard let status = obj["status"] as? Int,
                   let headers = obj["headers"] as? [String: Any] else {
                 log("MITM 脚本 processResponse 返回的对象字段不完整，忽略")
@@ -94,7 +143,15 @@ final class MITMScriptEngine: @unchecked Sendable {
                 }
                 normalized[key] = text
             }
-            result = Response(status: status, headers: normalized)
+            var outBody: String? = nil
+            if let returnedBody = obj["body"] as? String {
+                if returnedBody.utf8.count <= Self.maxBodyBytes {
+                    outBody = returnedBody
+                } else {
+                    log("MITM 脚本 processResponse 返回的 body 超过 512 KiB，忽略正文改动")
+                }
+            }
+            result = Response(status: status, headers: normalized, body: outBody)
         }
         return result
     }

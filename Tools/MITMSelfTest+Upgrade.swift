@@ -132,3 +132,75 @@ extension MITMSelfTest {
         check("预算淘汰最旧条目 b1", budgetStore.preview(b1) == nil && budgetStore.preview(b3) != nil)
     }
 }
+
+extension MITMSelfTest {
+    static func testCURLAndBodyRewrite() {
+        // 1. POSIX 安全转义（单引号、$VAR、反引号、换行）
+        let quoted = HTTPBodyDecoder.posixShellQuote("a'b$HOME`id`")
+        check("POSIX 单引号安全转义", quoted == "'a'\\''b$HOME`id`'", quoted)
+
+        let curl = HTTPBodyDecoder.buildCURL(
+            method: "POST",
+            url: "https://api.example.com/v1/items?q=a'b",
+            headers: [
+                ("Host", "api.example.com"),
+                ("Content-Length", "99"),
+                ("Accept-Encoding", "gzip, br"),
+                ("Content-Type", "application/json"),
+                ("X-Note", "it's $ok"),
+            ],
+            body: Data("{\"msg\":\"hi'there\"}".utf8)
+        )
+        check("cURL 包含方法与转义 URL",
+              curl.contains("-X 'POST'") && curl.contains("'https://api.example.com/v1/items?q=a'\\''b'"),
+              curl)
+        check("cURL 跳过 Host/Content-Length 并带 --compressed",
+              !curl.contains("Host:") && !curl.contains("Content-Length:") && curl.contains("--compressed"))
+        check("cURL 转义 header 与 data-raw",
+              curl.contains("-H 'X-Note: it'\\''s $ok'") && curl.contains("--data-raw '{\"msg\":\"hi'\\''there\"}'"))
+
+        // 2. chunked + gzip 正文自动解码改写并重算 Content-Length、清理 Transfer-Encoding / Content-Encoding
+        let orig = Data("{\"status\":\"old\"}".utf8)
+        if let gz = HTTPBodyDecoder.compressGzip(orig) {
+            let hex = String(gz.count, radix: 16)
+            var chunkedWire = Data("\(hex)\r\n".utf8)
+            chunkedWire.append(gz)
+            chunkedWire.append(Data("\r\n0\r\n\r\n".utf8))
+            let headers: [(name: String, value: String)] = [
+                ("Content-Type", "application/json"),
+                ("Transfer-Encoding", "chunked"),
+                ("Content-Encoding", "gzip"),
+            ]
+            let rewritten = HTTPBodyDecoder.rewriteEncodedBody(rawBody: chunkedWire, headers: headers) { decoded in
+                guard let text = String(data: decoded, encoding: .utf8) else { return nil }
+                return Data(text.replacingOccurrences(of: "old", with: "new-value").utf8)
+            }
+            if let rewritten {
+                let expected = Data("{\"status\":\"new-value\"}".utf8)
+                let names = Set(rewritten.headers.map { $0.name.lowercased() })
+                let cl = rewritten.headers.first { $0.name.lowercased() == "content-length" }?.value
+                check("chunked + gzip 改写成功", rewritten.body == expected && rewritten.originalDecodedSize == orig.count)
+                check("改写后重算 Content-Length 并清理失效编码头",
+                      cl == "\(expected.count)" && !names.contains("transfer-encoding") && !names.contains("content-encoding"),
+                      "cl=\(cl ?? "nil") names=\(names)")
+            } else {
+                check("chunked + gzip 改写成功", false)
+            }
+        }
+
+        // 3. brotli 压缩正文改写
+        if let br = HTTPBodyDecoder.compressBrotli(orig) {
+            let headers: [(name: String, value: String)] = [
+                ("Content-Type", "application/json"),
+                ("Content-Encoding", "br"),
+                ("Content-Length", "\(br.count)"),
+            ]
+            let rewritten = HTTPBodyDecoder.rewriteEncodedBody(rawBody: br, headers: headers) { _ in
+                Data("{\"ok\":1}".utf8)
+            }
+            check("br 正文解码改写并重算 Content-Length",
+                  rewritten?.body == Data("{\"ok\":1}".utf8)
+                    && rewritten?.headers.first(where: { $0.name.lowercased() == "content-length" })?.value == "8")
+        }
+    }
+}

@@ -388,13 +388,76 @@ struct MITMTransactionInspectorView: View {
     @State private var requestBody: DecodedHTTPBodySnapshot?
     @State private var responseBody: DecodedHTTPBodySnapshot?
     @State private var generation = 0
+    @State private var composerDraft: ReplayRequestDraft?
+    @State private var actionNotice: String?
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Text("MITM 请求详情")
                     .font(.system(size: 11.5, weight: .semibold))
+                if let actionNotice {
+                    Text(actionNotice)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
+                if let detail {
+                    Button("复制 URL") {
+                        onCopyText(detail.fullURL)
+                        actionNotice = "已复制 URL"
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 10))
+
+                    Button("复制 cURL") {
+                        let curl = HTTPBodyDecoder.buildCURL(
+                            method: detail.method,
+                            url: detail.fullURL,
+                            headers: (detail.requestHeaders ?? []).map { ($0.name, $0.value) },
+                            body: detail.requestBodyData,
+                            transferEncoding: detail.requestChunked == true ? "chunked" : nil,
+                            contentEncoding: detail.requestContentEncoding
+                        )
+                        onCopyText(curl)
+                        actionNotice = "已复制 cURL"
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 10))
+
+                    if let respText = responseBody?.formatted.formattedText ?? responseBody?.formatted.rawText {
+                        Button("复制响应") {
+                            onCopyText(respText)
+                            actionNotice = "已复制响应正文"
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.system(size: 10))
+                    }
+
+                    Button("重放") {
+                        composerDraft = ReplayRequestDraft(
+                            method: detail.method,
+                            url: detail.fullURL,
+                            headers: detail.requestHeaders ?? [],
+                            body: requestBody?.formatted.rawText,
+                            autoSend: true
+                        )
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 10))
+
+                    Button("编辑重发") {
+                        composerDraft = ReplayRequestDraft(
+                            method: detail.method,
+                            url: detail.fullURL,
+                            headers: detail.requestHeaders ?? [],
+                            body: requestBody?.formatted.rawText,
+                            autoSend: false
+                        )
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 10))
+                }
                 Button {
                     loadDetail()
                 } label: {
@@ -476,7 +539,13 @@ struct MITMTransactionInspectorView: View {
             }
         }
         .onAppear { loadDetail() }
-        .onChange(of: transactionID) { _, _ in loadDetail() }
+        .onChange(of: transactionID) { _, _ in
+            actionNotice = nil
+            loadDetail()
+        }
+        .sheet(item: $composerDraft) { draft in
+            RequestComposerSheet(draft: draft)
+        }
     }
 
     private func headerSummary(_ d: MITMTransactionDetailPayload) -> some View {

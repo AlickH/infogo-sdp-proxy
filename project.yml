@@ -118,6 +118,7 @@ targets:
       - path: "macapp/Core/MITMSettings.swift"
       - path: "macapp/CapturePane.swift"
       - path: "macapp/MITMInspectorView.swift"
+      - path: "macapp/RequestComposerSheet.swift"
       - path: "ne/HTTP/HTTPBodyDecoder.swift"
       - path: "ne/HTTP/HTTPTransaction.swift"
       - path: "ne/Capture/CaptureReader.swift"

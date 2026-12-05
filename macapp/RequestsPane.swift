@@ -32,6 +32,7 @@ private final class RequestsScopeModel: ObservableObject {
 private final class RequestsMITMSelectionModel: ObservableObject {
     @Published var selectedTransactionID: String? = nil
     @Published var fallbackSummary: String = ""
+    @Published var composerDraft: ReplayRequestDraft? = nil
 }
 
 /// 请求页外壳：不观察 RequestsScopeModel / RequestsStore / AppAttributionStore / MITMSelectionModel，
@@ -71,26 +72,32 @@ struct RequestsPane: View {
             search = ""
             searchOpen = false
             mitmSelection.selectedTransactionID = nil
+            mitmSelection.composerDraft = nil
         }
     }
 }
 
-/// 叶视图隔离的 MITM 详情侧栏：不订阅 RequestsStore，避免每秒请求轮询触发详情区重绘。
+/// 叶视图隔离的 MITM 详情侧栏与重放弹窗：不订阅 RequestsStore，避免每秒请求轮询触发详情区重绘。
 private struct RequestsMITMInspectorLeaf: View {
     @ObservedObject var selection: RequestsMITMSelectionModel
 
     var body: some View {
-        if let txID = selection.selectedTransactionID {
-            MITMTransactionInspectorView(
-                transactionID: txID,
-                fallbackSummary: selection.fallbackSummary,
-                onClose: { selection.selectedTransactionID = nil },
-                onCopyText: { text in
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(text, forType: .string)
-                }
-            )
-            .frame(minWidth: 360, idealWidth: 440, maxHeight: .infinity)
+        Group {
+            if let txID = selection.selectedTransactionID {
+                MITMTransactionInspectorView(
+                    transactionID: txID,
+                    fallbackSummary: selection.fallbackSummary,
+                    onClose: { selection.selectedTransactionID = nil },
+                    onCopyText: { text in
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(text, forType: .string)
+                    }
+                )
+                .frame(minWidth: 360, idealWidth: 440, maxHeight: .infinity)
+            }
+        }
+        .sheet(item: $selection.composerDraft) { draft in
+            RequestComposerSheet(draft: draft)
         }
     }
 }
@@ -261,7 +268,8 @@ private struct RequestsTableContainer: View {
     }
 
     private var environment: RequestActionEnvironment {
-        RequestActionEnvironment(
+        let selection = mitmSelection
+        return RequestActionEnvironment(
             refresh: { store.refresh() },
             close: { relayID in
                 MergedTunnel.closeConnection(relayID: relayID) { _ in store.refresh() }
@@ -279,6 +287,76 @@ private struct RequestsTableContainer: View {
             },
             openInSafari: { url in
                 NSWorkspace.shared.open(url)
+            },
+            copyResponseBody: { txID in
+                MergedTunnel.fetchMITMTransactionDetail(id: txID) { data in
+                    guard let data else { return }
+                    Task.detached(priority: .userInitiated) {
+                        guard let detail = try? JSONDecoder().decode(MITMTransactionDetailPayload.self, from: data),
+                              let raw = detail.responseBodyData, !raw.isEmpty else { return }
+                        let formatted = HTTPBodyDecoder.format(
+                            raw,
+                            contentType: detail.responseContentType ?? detail.contentType,
+                            transferEncoding: detail.responseChunked == true ? "chunked" : nil,
+                            contentEncoding: detail.responseContentEncoding,
+                            isChunkedHint: detail.responseChunked == true
+                        )
+                        guard let text = formatted.formattedText ?? formatted.rawText ?? formatted.hexPreview,
+                              !text.isEmpty else { return }
+                        await MainActor.run {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(text, forType: .string)
+                        }
+                    }
+                }
+            },
+            copyAsCURL: { txID in
+                MergedTunnel.fetchMITMTransactionDetail(id: txID) { data in
+                    guard let data else { return }
+                    Task.detached(priority: .userInitiated) {
+                        guard let detail = try? JSONDecoder().decode(MITMTransactionDetailPayload.self, from: data) else { return }
+                        let curl = HTTPBodyDecoder.buildCURL(
+                            method: detail.method,
+                            url: detail.fullURL,
+                            headers: (detail.requestHeaders ?? []).map { ($0.name, $0.value) },
+                            body: detail.requestBodyData,
+                            transferEncoding: detail.requestChunked == true ? "chunked" : nil,
+                            contentEncoding: detail.requestContentEncoding
+                        )
+                        await MainActor.run {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(curl, forType: .string)
+                        }
+                    }
+                }
+            },
+            replayRequest: { txID, autoSend in
+                MergedTunnel.fetchMITMTransactionDetail(id: txID) { data in
+                    guard let data else { return }
+                    Task.detached(priority: .userInitiated) {
+                        guard let detail = try? JSONDecoder().decode(MITMTransactionDetailPayload.self, from: data) else { return }
+                        var bodyStr: String? = nil
+                        if let raw = detail.requestBodyData, !raw.isEmpty {
+                            let dec = HTTPBodyDecoder.decodePayload(
+                                raw,
+                                transferEncoding: detail.requestChunked == true ? "chunked" : nil,
+                                contentEncoding: detail.requestContentEncoding,
+                                isChunkedHint: detail.requestChunked == true
+                            )
+                            bodyStr = String(data: dec.data, encoding: .utf8)
+                        }
+                        let draft = ReplayRequestDraft(
+                            method: detail.method,
+                            url: detail.fullURL,
+                            headers: detail.requestHeaders ?? [],
+                            body: bodyStr,
+                            autoSend: autoSend
+                        )
+                        await MainActor.run {
+                            selection.composerDraft = draft
+                        }
+                    }
+                }
             }
         )
     }
@@ -1066,7 +1144,8 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                     exit: row.exit,
                     relayID: row.relayID,
                     state: row.state,
-                    method: nil
+                    method: row.method,
+                    mitmTransactionID: row.mitmTransactionID
                 )
                 let actions = RequestAction.allCases.filter { $0.isAvailable(ctx) }
                 for (idx, action) in actions.enumerated() {
@@ -1106,7 +1185,8 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                 exit: row.exit,
                 relayID: row.relayID,
                 state: row.state,
-                method: nil
+                method: row.method,
+                mitmTransactionID: row.mitmTransactionID
             )
             action.perform(ctx, actionEnvironment)
         }
@@ -2019,6 +2099,8 @@ struct RequestActionContext {
     let state: RequestRow.State
     /// 只有 HTTP 事务才有方法名；连接级记录没有。
     let method: String?
+    /// 实时 MITM 事务 UUID；普通连接为 nil。
+    let mitmTransactionID: String?
 
     /// 可复制的地址：网页端口给 URL，其它端口给 host:port。
     var copyText: String {
@@ -2026,7 +2108,7 @@ struct RequestActionContext {
     }
 }
 
-/// 动作可以用到的副作用（刷新、断开、加规则…）。动作本身不碰 UI 和存储。
+/// 动作可以用到的副作用（刷新、断开、加规则、导出、重放…）。动作本身不碰 UI 和存储。
 struct RequestActionEnvironment {
     let refresh: () -> Void
     let close: (String) -> Void
@@ -2034,6 +2116,9 @@ struct RequestActionEnvironment {
     let enableMITM: (String) -> Void
     let copyText: (String) -> Void
     let openInSafari: (URL) -> Void
+    let copyResponseBody: (String) -> Void
+    let copyAsCURL: (String) -> Void
+    let replayRequest: (_ txID: String, _ autoSend: Bool) -> Void
 }
 
 /// 记录上可执行的动作。
@@ -2045,15 +2130,20 @@ enum RequestAction: CaseIterable {
     case addRule
     case enableMITM
     case copyURL
+    case copyResponseBody
+    case copyAsCURL
+    case replayNow
+    case editAndResend
     case openInSafari
 
-    enum Group { case connection, rule, web }
+    enum Group { case connection, rule, web, replay }
 
     var group: Group {
         switch self {
         case .closeConnection: return .connection
         case .addRule, .enableMITM: return .rule
-        case .copyURL, .openInSafari: return .web
+        case .copyURL, .copyResponseBody, .copyAsCURL, .openInSafari: return .web
+        case .replayNow, .editAndResend: return .replay
         }
     }
 
@@ -2063,6 +2153,10 @@ enum RequestAction: CaseIterable {
         case .addRule: return "plus.square"
         case .enableMITM: return "lock.open"
         case .copyURL: return "doc.on.doc"
+        case .copyResponseBody: return "doc.plaintext"
+        case .copyAsCURL: return "terminal"
+        case .replayNow: return "arrow.clockwise"
+        case .editAndResend: return "square.and.pencil"
         case .openInSafari: return "safari"
         }
     }
@@ -2077,6 +2171,10 @@ enum RequestAction: CaseIterable {
         case .addRule: return "增加代理规则"
         case .enableMITM: return "开启 MitM：\(context.host)"
         case .copyURL: return "复制 URL"
+        case .copyResponseBody: return "复制响应正文"
+        case .copyAsCURL: return "复制为 cURL"
+        case .replayNow: return "一键重放"
+        case .editAndResend: return "编辑重发…"
         case .openInSafari: return "在 Safari 中打开"
         }
     }
@@ -2092,6 +2190,8 @@ enum RequestAction: CaseIterable {
             return !context.host.isEmpty && !PublicDNS.isIPv4(context.host)
         case .copyURL:
             return !context.host.isEmpty
+        case .copyResponseBody, .copyAsCURL, .replayNow, .editAndResend:
+            return context.mitmTransactionID != nil
         case .openInSafari:
             return context.url != nil
         }
@@ -2107,6 +2207,14 @@ enum RequestAction: CaseIterable {
             env.enableMITM(context.host)
         case .copyURL:
             env.copyText(context.copyText)
+        case .copyResponseBody:
+            if let id = context.mitmTransactionID { env.copyResponseBody(id) }
+        case .copyAsCURL:
+            if let id = context.mitmTransactionID { env.copyAsCURL(id) }
+        case .replayNow:
+            if let id = context.mitmTransactionID { env.replayRequest(id, true) }
+        case .editAndResend:
+            if let id = context.mitmTransactionID { env.replayRequest(id, false) }
         case .openInSafari:
             if let url = context.url { env.openInSafari(url) }
         }

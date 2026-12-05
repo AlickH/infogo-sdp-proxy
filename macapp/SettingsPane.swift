@@ -328,6 +328,7 @@ struct MITMSettingsPage: View {
     @State private var mitmServerCerts = MITMSettings.serverCertificates
     @State private var mitmHosts = MITMSettings.hostnameText
     @State private var mitmCapture = MITMSettings.isCaptureEnabled
+    @State private var mitmMaskSensitiveHeaders = MITMSettings.maskSensitiveHeaders
     @State private var rewriteText = MITMSettings.rewriteText
     @State private var rewriteError: String?
     @State private var upstreamCAPath = MITMSettings.upstreamCAPath
@@ -416,6 +417,12 @@ struct MITMSettingsPage: View {
                         .foregroundStyle(.secondary)
                 }
                 Toggle("落盘保存请求/响应内容", isOn: $mitmCapture)
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("抓包头脱敏（隐藏敏感凭证头）", isOn: $mitmMaskSensitiveHeaders)
+                    Text("默认开启，同时作用于实时请求预览与落盘抓包；关闭后将保留原始明文请求/响应头。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
             } header: {
                 Text("选项")
             }
@@ -531,10 +538,10 @@ struct MITMSettingsPage: View {
                         .frame(minHeight: 72)
                         .overlay(RoundedRectangle(cornerRadius: 6)
                             .stroke(Color.secondary.opacity(0.25)))
-                    Text(#"function processResponse(ctx) { ctx.status=201; return ctx; }"#)
+                    Text(#"function processResponse(ctx) { ctx.status=201; ctx.body=(ctx.body||"").replace("a","b"); return ctx; }"#)
                         .font(.system(size: 9, design: .monospaced))
                         .foregroundStyle(.secondary)
-                    Text("脚本只能改 URL/方法/请求头/状态码/响应头；body 暂不进入脚本。脚本有 8MiB 内存与 100ms/次 CPU 上限。")
+                    Text("支持修改 URL/方法/请求头/状态码/响应头，以及文本类请求/响应正文 ctx.body（≤ 512 KiB、合法 UTF-8，自动解码 chunked 与 gzip/deflate/br 并重算 Content-Length）。脚本有 8MiB 内存与 100ms/次 CPU 上限。")
                         .font(.system(size: 9))
                         .foregroundStyle(.secondary)
                 }
@@ -580,6 +587,7 @@ struct MITMSettingsPage: View {
         mitmServerCerts = MITMSettings.serverCertificates
         mitmHosts = MITMSettings.hostnameText
         mitmCapture = MITMSettings.isCaptureEnabled
+        mitmMaskSensitiveHeaders = MITMSettings.maskSensitiveHeaders
         rewriteText = MITMSettings.rewriteText
         upstreamCAPath = MITMSettings.upstreamCAPath
         mitmScriptRequest = MITMSettings.scriptRequestText
@@ -601,7 +609,8 @@ struct MITMSettingsPage: View {
                           skipServerCertVerify: mitmSkipServerCertVerify,
                           h2: mitmH2,
                           autoQUICBlock: mitmAutoQUICBlock,
-                          serverCertificates: mitmServerCerts)
+                          serverCertificates: mitmServerCerts,
+                          maskSensitiveHeaders: mitmMaskSensitiveHeaders)
         MergedTunnel.shared.refreshMITMConfig()
         refreshCAStatusAsync()
     }
