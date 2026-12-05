@@ -214,30 +214,7 @@ struct ProxiesPane: View {
                 MetricTileUnitText(text: p.type.uppercased())
             },
             bottomLeading: {
-                HStack(spacing: 6) {
-                    MetricTileCaptionText(text: subtitle.isEmpty ? "—" : subtitle)
-                    // 本地配置不加标签：那是默认状态，标出来只是噪声。
-                    if fromAddon {
-                        TileCaptionTag(text: "扩展")
-                    } else if fromSubscription {
-                        TileCaptionTag(text: "订阅")
-                    }
-                }
-            },
-            bottomTrailing: {
-                if isTS {
-                    Button {
-                        sheet = .tailnetPeers
-                    } label: {
-                        Image(systemName: "list.bullet")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.9))
-                            .frame(width: 16, height: 16)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.borderless)
-                    .help("查看 Tailnet 节点列表")
-                } else if isSDP && sdpNeedsRelogin {
+                if isSDP && sdpNeedsRelogin {
                     Button {
                         sheet = .reloginSDP(p.name)
                     } label: {
@@ -255,6 +232,31 @@ struct ProxiesPane: View {
                     }
                     .buttonStyle(.plain)
                     .help("SDP 会话已失效，点击扫码重新登录")
+                } else {
+                    HStack(spacing: 6) {
+                        MetricTileCaptionText(text: subtitle.isEmpty ? "—" : subtitle)
+                        // 本地配置不加标签：那是默认状态，标出来只是噪声。
+                        if fromAddon {
+                            TileCaptionTag(text: "扩展")
+                        } else if fromSubscription {
+                            TileCaptionTag(text: "订阅")
+                        }
+                    }
+                }
+            },
+            bottomTrailing: {
+                if isTS {
+                    Button {
+                        sheet = .tailnetPeers
+                    } label: {
+                        Image(systemName: "list.bullet")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .frame(width: 16, height: 16)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .help("查看 Tailnet 节点列表")
                 } else {
                     TileDisclosureArrow()
                 }
@@ -419,8 +421,6 @@ struct ProxiesPane: View {
 
     private static func evaluateSDPNeedsRelogin(state: String, sessionOK: Bool) -> Bool {
         if SharedToken.isExpired() { return true }
-        if state == "offline" || state == "login_required" { return true }
-        if state == "scanning" || state == "checking" { return false }
         return !sessionOK
     }
 

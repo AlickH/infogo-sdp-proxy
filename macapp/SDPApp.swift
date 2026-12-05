@@ -250,9 +250,9 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         if qrURL != engine.qrURL { qrURL = engine.qrURL }
         if loginError != engine.loginError { loginError = engine.loginError }
         let liveToken = engine.token ?? ""
-        if liveToken != lastToken {
+        if engine.sessionOK, !liveToken.isEmpty, liveToken != lastToken {
             lastToken = liveToken
-            SharedToken.write(engine.token)
+            SharedToken.write(liveToken)
         }
         // 登录成功后自动接管（首次或重新登录）。
         //

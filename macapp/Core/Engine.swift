@@ -299,6 +299,8 @@ final class Engine: ObservableObject, @unchecked Sendable {
             api.token = tok
             cfg.token = tok
             try? cfg.save(path: cfgPath)
+            SharedToken.write(tok)
+            SharedToken.clearExpired()
             self.username = (d["UserName"] as? String) ?? username
             // 与 Go 版一致：登录后上报 check/success 并拉取网关列表
             let deviceID = (d["DeviceID"] as? String) ?? cfg.deviceID
@@ -384,6 +386,16 @@ final class Engine: ObservableObject, @unchecked Sendable {
             return ok
         } catch {
             log("[会话] 检查失败: \(error)")
+            if String(describing: error).contains("21120055") {
+                SharedToken.markExpired(reason: "21120055")
+                DispatchQueue.main.async {
+                    self.sessionOK = false
+                    if self.state == "connected" {
+                        self.state = "offline"
+                        self.log("[会话] 已过期，需要重新登录")
+                    }
+                }
+            }
             return false
         }
     }

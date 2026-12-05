@@ -46,9 +46,15 @@ final class TokenRefresher: @unchecked Sendable {
             do {
                 try await refreshOnce()
             } catch {
-                // 失败不清空 token：网络抖动、服务端短暂不可用都很常见，
-                // 下一次 tick 会重试。只有在服务端明确说 token 失效时才停用。
-                Diag.log("token", "续期失败：\(error.localizedDescription)")
+                // 服务端经常以 HTTP 428 + {"errcode":"21120055"} 返回过期，属于明确的 token 失效。
+                let desc = String(describing: error)
+                if desc.contains("21120055") {
+                    SharedToken.markExpired(reason: "21120055")
+                    Diag.log("token", "服务端判定 token 失效（HTTP/21120055），需要重新登录")
+                } else {
+                    // 普通网络抖动不清空 token，下一次 tick 会重试。
+                    Diag.log("token", "续期失败：\(error.localizedDescription)")
+                }
             }
         }
     }
