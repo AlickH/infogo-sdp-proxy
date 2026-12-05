@@ -64,14 +64,14 @@ extension StreamProxyEngine {
         // Array（repeating: 0），64 MiB 下载要白白分配并清零 ~3 GB 堆内存！
         let bridgeQueue = DispatchQueue(label: "com.alick.flame.hev.bridge", qos: .userInitiated)
         let recvBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: 65536)
+        var batch: [Data] = []
+        batch.reserveCapacity(64)
         let source = DispatchSource.makeReadSource(fileDescriptor: bridgeFD, queue: bridgeQueue)
         source.setEventHandler { [weak self] in
             guard let self, self.running else { return }
             let fd = self.bridgeFD
             guard fd >= 0 else { return }
             if let batchHandler = self.outboundBatch {
-                var batch: [Data] = []
-                batch.reserveCapacity(64)
                 while true {
                     let n = recv(fd, recvBuf, 65536, MSG_DONTWAIT)
                     guard n > 4 else { break }
@@ -83,6 +83,7 @@ extension StreamProxyEngine {
                 }
                 if !batch.isEmpty {
                     batchHandler(batch)
+                    batch.removeAll(keepingCapacity: true)
                 }
             } else {
                 while true {
@@ -144,7 +145,6 @@ extension StreamProxyEngine {
                 "lwipActiveConns": tcpStack == .lwipDirect ? Int(LwIPDirectBridge.shared.activeConnections()) : 0]
     }
 
-    static let relayQueue = DispatchQueue(label: "com.alick.sdp.proxy.relay")
 
     /// 16 分片串行连接队列池：替代每条 TCP 连接 new 一个 DispatchQueue，消除并发风暴下的队列对象与线程开销。
     private static let connQueueShards: [DispatchQueue] = (0..<16).map {
@@ -846,10 +846,6 @@ private extension StreamProxyEngine {
     }
 }
 
-/// 让 Diag.log 在这类里可用
-private extension StreamProxyEngine {
-    func log(_ s: String) { Diag.log("proxy", s) }
-}
 
 // MARK: - P3: lwIP raw API 直连交付（零 socketpair / 零回环 SOCKS5）
 

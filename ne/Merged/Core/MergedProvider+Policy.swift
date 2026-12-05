@@ -881,12 +881,13 @@ extension MergedProvider {
         return Set(out)
     }
 
+    private static let cachedProfileURL: URL? = {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: SharedStore.groupID)?
+            .appendingPathComponent("data/profile.yaml")
+    }()
+
     static func loadProfile() -> Profile {
-        guard let base = FileManager.default.containerURL(
-                forSecurityApplicationGroupIdentifier: SharedStore.groupID) else {
-            return Profile()
-        }
-        let url = base.appendingPathComponent("data/profile.yaml")
+        guard let url = cachedProfileURL else { return Profile() }
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let mtime = attrs[.modificationDate] as? Date else {
             return Profile()
@@ -977,11 +978,25 @@ extension MergedProvider {
              + "\(modePart)|\(globalPart)|\(ruleSetStamp)"
     }
 
+    private func quickRuleRefreshStamp(engineList: [TunnelEngine]) -> String {
+        let fm = FileManager.default
+        let pMtime = Self.cachedProfileURL.flatMap { (try? fm.attributesOfItem(atPath: $0.path))?[.modificationDate] as? Date }?.timeIntervalSinceReferenceDate ?? 0
+        let cMtime = SharedStore.configURL.flatMap { (try? fm.attributesOfItem(atPath: $0.path))?[.modificationDate] as? Date }?.timeIntervalSinceReferenceDate ?? 0
+        let rMtime = RuleSetLoader.cacheDirectory.flatMap { (try? fm.attributesOfItem(atPath: $0.path))?[.modificationDate] as? Date }?.timeIntervalSinceReferenceDate ?? 0
+        return "\(pMtime)|\(cMtime)|\(rMtime)|\(engineList.count)"
+    }
+
     func refreshRuleTable() {
         guard let d = dispatcher else { return }
-        let profile = Self.loadProfile()
         let engineList = engines
         guard !engineList.isEmpty else { return }
+        // 快速路径：profile.yaml、config.json、rulesets 目录的修改时间及引擎数均未变化时，
+        // 直接跳过每 2 秒一次的 config.json 读盘解码、rematch 全表扫描与规则指纹哈希。
+        let quickStamp = quickRuleRefreshStamp(engineList: engineList)
+        if !lastRuleInputs.isEmpty && quickStamp == lastRuleRefreshStamp {
+            return
+        }
+        let profile = Self.loadProfile()
         let cfg = SharedStore.readConfig() ?? [:]
 
         // rematch / sub-rules 写错时保留当前规则表（不要把全表换空），
@@ -991,12 +1006,14 @@ extension MergedProvider {
                 lastRematchError = error
                 Diag.log("rule", "规则表重建跳过：rematch 配置无效：\(error)")
             }
+            lastRuleRefreshStamp = quickStamp
             return
         }
         lastRematchError = nil
 
         // 输入没变就跳过：省掉三万条规则的重建与日志
         let fingerprint = ruleInputFingerprint(profile: profile, cfg: cfg)
+        lastRuleRefreshStamp = quickStamp
         guard fingerprint != lastRuleInputs else { return }
         lastRuleInputs = fingerprint
 

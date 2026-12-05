@@ -57,9 +57,9 @@ extension StreamProxyEngine {
             ? "\(policy)|\(source):\(udp.sourcePort)"
             : "\(policy)|\(source):\(udp.sourcePort)|\(destination):\(udp.destinationPort)"
         let targetHost = udpTargetHost(policy: policy, domain: domain, realIP: realIP, destination: destination)
-        let timeoutCandidate = udpTimeouts.timeout(forPort: udp.destinationPort)
 
         udpLock.lock()
+        let timeoutCandidate = udpTimeoutsLocked.timeout(forPort: udp.destinationPort)
         if let existing = udpFlows[key] {
             udpBytesUp &+= UInt64(udp.payload.count)
             udpLock.unlock()

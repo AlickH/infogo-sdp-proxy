@@ -435,8 +435,11 @@ extension RoutingRule.Match {
         case .ipCIDR6(let prefix):
             guard let v6 = ctx.destination6 else { return false }
             return prefix.contains(v6)
-        case .domainWildcard(let regex, _):
+        case .domainWildcard(let regex, let pattern):
             guard let host = ctx.domain else { return false }
+            if !pattern.contains("[") {
+                return WildcardMatch.matches(pattern, host, caseSensitive: false)
+            }
             let range = NSRange(host.startIndex..<host.endIndex, in: host)
             return regex.firstMatch(in: host, options: [], range: range) != nil
         case .protocol(let name):
@@ -651,10 +654,10 @@ final class RuleEngine {
     /// 这些策略每次命中都重新解析，不走 3 秒短缓存（load-balance / smart 需要
     /// 按连接独立选点；连接内的包已由 PacketDispatcher 的五元组钉住）。
     private let dynamicPolicies: Set<String>
-    /// 解析结果短缓存：包级热路径上不必每包都遍历策略组。
+    /// 解析结果短缓存：包级热路径上不必每包都遍历策略组（使用单调时钟纳秒避免 Date 开销）。
     private let resolveLock = NSLock()
-    private var resolveCache: [String: (Outbound, Date)] = [:]
-    private static let resolveCacheTTL: TimeInterval = 3
+    private var resolveCache: [String: (Outbound, UInt64)] = [:]
+    private static let resolveCacheTTLNs: UInt64 = 3_000_000_000
 
     /// 构造引擎。`rules` 里的 MATCH 会被摘成该列表的兜底；`subRules` 的每一项
     /// 是「子规则名 → 规则原文」，与主 rules 用同一套解析/策略解析。
@@ -708,9 +711,10 @@ final class RuleEngine {
             return resolvePolicy(policy) ?? rule.outbound
         }
 
+        let nowNs = DispatchTime.now().uptimeNanoseconds
         resolveLock.lock()
         if let c = resolveCache[key],
-           Date().timeIntervalSince(c.1) < Self.resolveCacheTTL {
+           nowNs &- c.1 < Self.resolveCacheTTLNs {
             resolveLock.unlock()
             return c.0
         }
@@ -718,7 +722,7 @@ final class RuleEngine {
 
         let out = resolvePolicy(policy) ?? rule.outbound
         resolveLock.lock()
-        resolveCache[key] = (out, Date())
+        resolveCache[key] = (out, nowNs)
         resolveLock.unlock()
         return out
     }
@@ -1232,13 +1236,6 @@ final class RuleEngine {
         }
     }
 
-    /// 取规则集内容。VALUE 是 URL 就直接用，是名称就查 rule-providers。
-    private static func ruleSetEntries(for value: String,
-                                       providers: [String: RuleProvider]) -> [String] {
-        let p = providers[value]
-        let source = p?.url ?? value
-        return RuleSetLoader.load(source: source, behavior: p?.behavior ?? "classical")
-    }
 
     // MARK: - 从配置构建
 

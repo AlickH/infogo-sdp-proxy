@@ -32,12 +32,31 @@ final class FlowWriteback {
     private let queue = DispatchQueue(label: "com.alick.sdp.flow.writeback", qos: .userInitiated)
     private var pending: [Data] = []
     private var pendingAF: [NSNumber] = []
-    private var pendingEngine: [String] = []
+    /// 游程编码的引擎归属（仅在罕见写回失败路径使用），避免每包复制/持有 String。
+    private var pendingEngineRuns: [(engine: String, count: Int)] = []
+    /// 双缓冲复用数组（仅由串行 `queue` 上的 `drain()` 访问），消除 `let copy = pending; pending.removeAll` 的 CoW 堆重分配。
+    private var drainPackets: [Data] = []
+    private var drainAF: [NSNumber] = []
+    private var drainEngineRuns: [(engine: String, count: Int)] = []
     private var scheduled = false
     private var counters = Stats()
 
     init(write: @escaping Writer) {
         self.write = write
+        pending.reserveCapacity(Self.maxChunk)
+        pendingAF.reserveCapacity(Self.maxChunk)
+        drainPackets.reserveCapacity(Self.maxChunk)
+        drainAF.reserveCapacity(Self.maxChunk)
+    }
+
+    @inline(__always)
+    private func appendEngineRunLocked(_ engine: String, count: Int) {
+        if let lastIdx = pendingEngineRuns.indices.last,
+           pendingEngineRuns[lastIdx].engine == engine {
+            pendingEngineRuns[lastIdx].count += count
+        } else {
+            pendingEngineRuns.append((engine, count))
+        }
     }
 
     /// 入队一个包。第一个包负责调度写线程；其余只做追加。
@@ -49,7 +68,7 @@ final class FlowWriteback {
         lock.lock()
         pending.append(packet)
         pendingAF.append(af)
-        pendingEngine.append(engine)
+        appendEngineRunLocked(engine, count: 1)
         counters.totalPackets += 1
         let seq = counters.totalPackets
         let needSchedule = !scheduled
@@ -68,7 +87,7 @@ final class FlowWriteback {
         lock.lock()
         pending.append(contentsOf: packets)
         pendingAF.append(contentsOf: afs)
-        for _ in 0..<packets.count { pendingEngine.append(engine) }
+        appendEngineRunLocked(engine, count: packets.count)
         counters.totalPackets += packets.count
         let seq = counters.totalPackets
         let needSchedule = !scheduled
@@ -80,6 +99,20 @@ final class FlowWriteback {
         return seq
     }
 
+    private func recordFailureLocked(range: Range<Int>, runs: [(engine: String, count: Int)]) {
+        var cursor = 0
+        for run in runs {
+            let runEnd = cursor + run.count
+            let overlapStart = max(cursor, range.lowerBound)
+            let overlapEnd = min(runEnd, range.upperBound)
+            if overlapEnd > overlapStart {
+                counters.failedByEngine[run.engine, default: 0] += (overlapEnd - overlapStart)
+            }
+            cursor = runEnd
+            if cursor >= range.upperBound { break }
+        }
+    }
+
     private func drain() {
         while true {
             lock.lock()
@@ -88,47 +121,44 @@ final class FlowWriteback {
                 lock.unlock()
                 return
             }
-            let packets = pending
-            let afs = pendingAF
-            let engines = pendingEngine
-            pending.removeAll(keepingCapacity: true)
-            pendingAF.removeAll(keepingCapacity: true)
-            pendingEngine.removeAll(keepingCapacity: true)
+            swap(&pending, &drainPackets)
+            swap(&pendingAF, &drainAF)
+            swap(&pendingEngineRuns, &drainEngineRuns)
             lock.unlock()
 
             // 分块写：单次调用上限 64。常见情况（<= 64 包）直接零拷贝透传，
             // 避免每批多构造两个 Array；totalCalls 累加合并到批次末尾单次加锁。
             var calls = 0
-            if packets.count <= Self.maxChunk {
+            let total = drainPackets.count
+            if total <= Self.maxChunk {
                 calls = 1
-                if !write(packets, afs) {
+                if !write(drainPackets, drainAF) {
                     lock.lock()
                     counters.totalCalls += 1
-                    counters.failedPackets += packets.count
-                    for eng in engines {
-                        counters.failedByEngine[eng, default: 0] += 1
-                    }
+                    counters.failedPackets += total
+                    recordFailureLocked(range: 0..<total, runs: drainEngineRuns)
                     lock.unlock()
                     calls = 0
                 }
             } else {
                 var offset = 0
-                while offset < packets.count {
-                    let end = min(offset + Self.maxChunk, packets.count)
-                    let slice = Array(packets[offset..<end])
-                    let afSlice = Array(afs[offset..<end])
+                while offset < total {
+                    let end = min(offset + Self.maxChunk, total)
+                    let slice = Array(drainPackets[offset..<end])
+                    let afSlice = Array(drainAF[offset..<end])
                     calls += 1
                     if !write(slice, afSlice) {
                         lock.lock()
                         counters.failedPackets += slice.count
-                        for i in offset..<end {
-                            counters.failedByEngine[engines[i], default: 0] += 1
-                        }
+                        recordFailureLocked(range: offset..<end, runs: drainEngineRuns)
                         lock.unlock()
                     }
                     offset = end
                 }
             }
+            drainPackets.removeAll(keepingCapacity: true)
+            drainAF.removeAll(keepingCapacity: true)
+            drainEngineRuns.removeAll(keepingCapacity: true)
             if calls > 0 {
                 lock.lock()
                 counters.totalCalls += calls

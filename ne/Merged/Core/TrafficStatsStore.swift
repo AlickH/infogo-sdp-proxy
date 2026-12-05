@@ -126,7 +126,13 @@ final class TrafficStatsStore: @unchecked Sendable {
     /// 由 `RequestLog` 在单条连接流量增长时增量上报（O(1)）。
     func recordPolicyDelta(policy: String, deltaIn: UInt64, deltaOut: UInt64, now: Date = Date()) {
         guard deltaIn > 0 || deltaOut > 0 else { return }
-        let name = policy.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name: String
+        if let first = policy.utf8.first, let last = policy.utf8.last,
+           first > 0x20, last > 0x20 {
+            name = policy
+        } else {
+            name = policy.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         guard !name.isEmpty else { return }
         let (day, hour) = Self.dayAndHour(for: now)
 
@@ -175,7 +181,7 @@ final class TrafficStatsStore: @unchecked Sendable {
         if interfaces[ifaceKey] == nil {
             interfaces[ifaceKey] = HourlyCounter(stats: Counter(), hourly: Array(repeating: 0, count: 24), dayOrdinal: day)
         }
-        for key in Array(interfaces.keys) {
+        for key in interfaces.keys {
             guard var entry = interfaces[key] else { continue }
             if entry.dayOrdinal != day {
                 entry.hourly = Array(repeating: 0, count: 24)
@@ -197,7 +203,7 @@ final class TrafficStatsStore: @unchecked Sendable {
         }
 
         // 2. 各策略瞬时速率与峰值
-        for key in Array(policies.keys) {
+        for key in policies.keys {
             guard var p = policies[key] else { continue }
             let pIn = p.stats.totalIn >= p.stats.lastTickIn ? (p.stats.totalIn - p.stats.lastTickIn) : 0
             let pOut = p.stats.totalOut >= p.stats.lastTickOut ? (p.stats.totalOut - p.stats.lastTickOut) : 0
@@ -282,6 +288,10 @@ final class TrafficStatsStore: @unchecked Sendable {
         ]
     }
 
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var cachedHourWindow: (start: TimeInterval, end: TimeInterval, day: Int, hour: Int) = (0, 0, 0, 0)
+    nonisolated(unsafe) private static var cachedDisplayNames: [String: String] = [:]
+
     /// 当前物理出口接口：展示名（同时作为统计聚合 key）、BSD 名、类别与 Wi-Fi SSID。
     ///
     /// 类别只按系统可见信息判定：`bridge*` 是本机开热点后的共享桥，
@@ -303,7 +313,7 @@ final class TrafficStatsStore: @unchecked Sendable {
             if bsd.hasPrefix("bridge") {
                 return ("热点共享 (\(bsd))", bsd, "hotspot", "")
             }
-            let display = Self.systemInterfaceDisplayNames()[bsd] ?? ""
+            let display = Self.cachedInterfaceDisplayName(for: bsd)
             if display.localizedCaseInsensitiveContains("iPhone")
                 || display.localizedCaseInsensitiveContains("USB") {
                 return ("个人热点 (\(bsd))", bsd, "hotspot", "")
@@ -314,21 +324,49 @@ final class TrafficStatsStore: @unchecked Sendable {
         }
     }
 
-    private static func systemInterfaceDisplayNames() -> [String: String] {
-        guard let list = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] else { return [:] }
-        var names: [String: String] = [:]
-        for item in list {
-            guard let bsd = SCNetworkInterfaceGetBSDName(item) as String? else { continue }
-            names[bsd] = SCNetworkInterfaceGetLocalizedDisplayName(item) as String? ?? ""
+    private static func cachedInterfaceDisplayName(for bsd: String) -> String {
+        cacheLock.lock()
+        if let hit = cachedDisplayNames[bsd] {
+            cacheLock.unlock()
+            return hit
         }
-        return names
+        cacheLock.unlock()
+
+        var names: [String: String] = [:]
+        if let list = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] {
+            for item in list {
+                guard let name = SCNetworkInterfaceGetBSDName(item) as String? else { continue }
+                names[name] = SCNetworkInterfaceGetLocalizedDisplayName(item) as String? ?? ""
+            }
+        }
+        let resolved = names[bsd] ?? ""
+        names[bsd] = resolved
+        cacheLock.lock()
+        cachedDisplayNames = names
+        cacheLock.unlock()
+        return resolved
     }
 
+    /// 按整点窗口缓存 `(day, hour)`，每小时仅调用一次 `Calendar.current`，避免每条流量更新触发 ICU 日历开销。
     private static func dayAndHour(for date: Date) -> (day: Int, hour: Int) {
+        let ts = date.timeIntervalSince1970
+        cacheLock.lock()
+        let w = cachedHourWindow
+        if ts >= w.start && ts < w.end {
+            cacheLock.unlock()
+            return (w.day, w.hour)
+        }
+        cacheLock.unlock()
+
         let cal = Calendar.current
         let comps = cal.dateComponents([.year, .month, .day, .hour], from: date)
         let day = (comps.year ?? 0) * 10000 + (comps.month ?? 0) * 100 + (comps.day ?? 0)
         let hour = min(23, max(0, comps.hour ?? 0))
+        let start = cal.date(from: comps)?.timeIntervalSince1970 ?? (floor(ts / 3600) * 3600)
+        let end = start + 3600
+        cacheLock.lock()
+        cachedHourWindow = (start, end, day, hour)
+        cacheLock.unlock()
         return (day, hour)
     }
 }

@@ -23,18 +23,19 @@ final class ProtocolSniffer: @unchecked Sendable {
 
     /// 缓存上限。与 RuleHitStore 的连接表同量级。
     private static let maxEntries = 20_000
-    /// 条目存活时间。连接结束后不再需要，靠它兜住异常断开。
-    private static let entryTTL: TimeInterval = 300
+    /// 条目存活时间（300 秒，单调时钟纳秒）。
+    private static let entryTTLNs: UInt64 = 300_000_000_000
+    private static let sweepIntervalNs: UInt64 = 30_000_000_000
 
     private struct Entry {
         let name: String?
         let host: String?
-        let at: Date
+        let atNs: UInt64
     }
 
     private var entries: [RuleHitStore.ConnKey: Entry] = [:]
     private let lock = NSLock()
-    private var lastSweep = Date()
+    private var lastSweepNs: UInt64 = DispatchTime.now().uptimeNanoseconds
 
     private init() {}
 
@@ -43,12 +44,6 @@ final class ProtocolSniffer: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard let e = entries[key] else { return nil }
         return .some(e.name)
-    }
-
-    func cachedHost(_ key: RuleHitStore.ConnKey) -> String?? {
-        lock.lock(); defer { lock.unlock() }
-        guard let e = entries[key] else { return nil }
-        return .some(e.host)
     }
 
     /// 单锁同时取已识别的协议名与主机名；未识别过返回 nil。
@@ -68,9 +63,10 @@ final class ProtocolSniffer: @unchecked Sendable {
         }
         let name = Self.sniff(payload: payload, isTCP: isTCP, port: key.dstPort)
         let host = Self.sniffHost(payload: payload, isTCP: isTCP)
+        let nowNs = DispatchTime.now().uptimeNanoseconds
         lock.lock()
-        entries[key] = Entry(name: name, host: host, at: Date())
-        sweepIfNeededLocked()
+        entries[key] = Entry(name: name, host: host, atNs: nowNs)
+        sweepIfNeededLocked(nowNs: nowNs)
         lock.unlock()
         return (name, host)
     }
@@ -311,13 +307,12 @@ final class ProtocolSniffer: @unchecked Sendable {
         return version != 0
     }
 
-    private func sweepIfNeededLocked() {
-        let now = Date()
-        guard now.timeIntervalSince(lastSweep) >= 30 else { return }
-        lastSweep = now
-        entries = entries.filter { now.timeIntervalSince($0.value.at) < Self.entryTTL }
+    private func sweepIfNeededLocked(nowNs: UInt64) {
+        guard nowNs &- lastSweepNs >= Self.sweepIntervalNs else { return }
+        lastSweepNs = nowNs
+        entries = entries.filter { nowNs &- $0.value.atNs < Self.entryTTLNs }
         if entries.count > Self.maxEntries {
-            let keep = entries.sorted { $0.value.at > $1.value.at }
+            let keep = entries.sorted { $0.value.atNs > $1.value.atNs }
                 .prefix(Self.maxEntries / 2)
             entries = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
         }

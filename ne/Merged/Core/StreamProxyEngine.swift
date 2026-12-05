@@ -103,14 +103,14 @@ final class StreamProxyEngine: TunnelEngine {
     }
 
     /// UDP 分级空闲超时配置（可通过 ne-config `udpTimeouts` 覆盖）。
-    private var _udpTimeouts = UDPTimeoutConfig()
+    var udpTimeoutsLocked = UDPTimeoutConfig()
     var udpTimeouts: UDPTimeoutConfig {
         udpLock.lock(); defer { udpLock.unlock() }
-        return _udpTimeouts
+        return udpTimeoutsLocked
     }
     func setUDPTimeouts(_ config: UDPTimeoutConfig) {
         udpLock.lock()
-        _udpTimeouts = config
+        udpTimeoutsLocked = config
         udpLock.unlock()
     }
 
@@ -641,7 +641,7 @@ final class StreamProxyEngine: TunnelEngine {
         let source = srcHost.flatMap { host in srcPort.map { "\(host):\($0)" } }
         noteHint(host: host, port: port, domain: domain, policy: policy,
                  rule: rule, realIP: realIP, source: source)
-        if let srcHost, let srcPort {
+        if tcpStack == .lwipDirect, let srcHost, let srcPort {
             noteFiveTupleHint(srcIP: srcHost, srcPort: srcPort, dstIP: host, dstPort: port,
                               domain: domain, policy: policy, rule: rule, realIP: realIP)
         }

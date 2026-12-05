@@ -22,10 +22,11 @@ final class MergedProvider: NEPacketTunnelProvider {
     let drainLock = NSLock()
     /// 上次应用的每节点配置，用于识别需要重建的 WG 节点。
     var lastEngineConfigs: [String: [String: Any]] = [:]
-    var heartbeatTimer: DispatchSourceTimer?
     /// 保护定时器、停止标志与通知观察者的生命周期锁，防止 stopTunnel 与异步回调竞态。
     let lifecycleLock = NSLock()
     var isStopped = false
+    /// 配置热更新检查是否已激活（复用 diagTimer，不再单独创建第二个 1 秒定时器）。
+    var configWatchActive = false
     var providerRefreshObserver: NSObjectProtocol?
     var pathMonitor: NWPathMonitor?
     var lastPathKey = ""
@@ -71,6 +72,8 @@ final class MergedProvider: NEPacketTunnelProvider {
     var streamEngine: StreamProxyEngine?
     /// `refreshRuleTable` 输入指纹，未变化时跳过规则重建。
     var lastRuleInputs: String = ""
+    /// `refreshRuleTable` 快速时间戳哨兵（profile/config/rulesets mtime + 引擎数），未变时跳过读盘与全量校验。
+    var lastRuleRefreshStamp: String = ""
     /// 上次记录的 rematch 配置错误，避免刷屏。
     var lastRematchError: String?
     /// 缓存给 state.json 的 smartSnapshot（每 30s 刷新一次，实时视图走 IPC smart-stats）。
@@ -401,6 +404,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                     let profile = Self.loadProfile()
                     _ = self.registerStreamProxies(profile: profile, cfg: cfg)
                     self.lastRuleInputs = ""
+                    self.lastRuleRefreshStamp = ""
                     self.refreshRuleTable()
                     self.groupProbeScheduler.reset()
                 } else if let json = try? JSONSerialization.data(withJSONObject: cfg),
@@ -418,6 +422,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         lifecycleLock.unlock()
         diagTimer?.setEventHandler { [weak self] in
             guard let self else { return }
+            if self.lifecycleLock.withLock({ self.configWatchActive && !self.isStopped }) {
+                self.consumeConfigIfChanged()
+            }
             let liveBytes = self.currentTrafficBytes()
             TrafficStatsStore.shared.tick(globalUp: liveBytes.up, globalDown: liveBytes.down)
             // 实时速率与连接数已走内存 IPC（live-metrics），state.json 改为每 5 秒写一次，
@@ -914,6 +921,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         lastRouteMode = newRouteMode
         lastGlobalProxy = newGlobalProxy
         lastRuleInputs = ruleInputFingerprint(profile: profile, cfg: cfg)
+        lastRuleRefreshStamp = ""
         autoGroupMembers = Self.collectAutoGroupMembers(profile: profile, selections: newSelections)
         autoGroupSpecs = Self.collectAutoGroupSpecs(profile: profile, selections: newSelections)
         if modeChanged {
@@ -1048,34 +1056,24 @@ final class MergedProvider: NEPacketTunnelProvider {
         }
     }
 
-    /// 仅在隧道仍处于活动态时创建并立即启动配置监控定时器，杜绝挂起态取消崩溃。
+    /// 仅在隧道仍处于活动态时启用配置热监控（复用 diagTimer，减少定时器唤醒）。
     private func startHeartbeatTimerIfActive() {
         lifecycleLock.lock()
-        defer { lifecycleLock.unlock() }
-        guard !isStopped, heartbeatTimer == nil else { return }
-        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        timer.schedule(deadline: .now() + 1, repeating: 1)
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.consumeConfigIfChanged()
-        }
-        heartbeatTimer = timer
-        timer.resume()
+        if !isStopped { configWatchActive = true }
+        lifecycleLock.unlock()
     }
 
     override func stopTunnel(with reason: NEProviderStopReason,
                              completionHandler: @escaping () -> Void) {
         lifecycleLock.lock()
         isStopped = true
-        let hb = heartbeatTimer
-        heartbeatTimer = nil
+        configWatchActive = false
         let diag = diagTimer
         diagTimer = nil
         let obs = providerRefreshObserver
         providerRefreshObserver = nil
         lifecycleLock.unlock()
 
-        hb?.cancel()
         diag?.cancel()
         if let obs { NotificationCenter.default.removeObserver(obs) }
 
@@ -1351,6 +1349,7 @@ extension MergedProvider: ExternalControllerBackend {
         SharedStore.writeConfig(cfg)
         lastSelections = selections
         lastRuleInputs = ""
+        lastRuleRefreshStamp = ""
         refreshRuleTable()
         let disconnect = (cfg["disconnectOnPolicyChange"] as? Bool) ?? true
         if disconnect {

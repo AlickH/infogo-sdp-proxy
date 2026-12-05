@@ -269,8 +269,6 @@ final class FakeIPPool: @unchecked Sendable {
         return (node.domain, node.realIPs, node.firstRealU32)
     }
 
-    /// 是否为假 IP 段
-    func isFake(_ ip: String) -> Bool { ip.hasPrefix(Self.networkPrefix) }
 
     // MARK: - IPv6 假 IP 池（fdfe:dcba:9876::/64，O(1) LRU）
 
@@ -405,10 +403,6 @@ final class FakeIPPool: @unchecked Sendable {
         return evictions6
     }
 
-    // MARK: - 回收
-
-    /// 保留诊断入口；实际淘汰在池满时按 LRU 即时发生，不按 TTL 误杀空闲长连接。
-    func evictExpired() {}
 
     private func snapshotEntriesLocked() -> [[String: Any]] {
         // 按链表顺序（head=最新 → tail=最旧）赋予递增顺序，确保重载后保留精确 LRU 序。
@@ -1572,35 +1566,6 @@ final class DnsProxy: @unchecked Sendable {
 
     // MARK: - DoQ（DNS over QUIC，RFC 9250）
 
-    /// DoQ 的同步等待盒：async 交换任务与同步的 `ask` 调用方之间传结果。
-    ///
-    /// `ask` 的契约是同步返回（DoT/DoH 用 semaphore 等回调），而
-    /// Network.framework 的 QUIC 只有 async 接口，两边用这个盒子对接。
-    private final class DoQWait: @unchecked Sendable {
-        private let lock = NSLock()
-        private let sem = DispatchSemaphore(value: 0)
-        private var result: Data?
-        private var finished = false
-
-        func finish(_ data: Data?) {
-            lock.lock()
-            if finished { lock.unlock(); return }
-            finished = true
-            result = data
-            lock.unlock()
-            sem.signal()
-        }
-
-        /// 等交换结果。返回 `(是否在时限内完成, 结果)`：超时和「完成但失败」
-        /// 要分开，否则日志里分不清是没等到还是服务端回了错。
-        func wait(_ seconds: TimeInterval) -> (completed: Bool, data: Data?) {
-            guard sem.wait(timeout: .now() + seconds) == .success else {
-                return (false, nil)
-            }
-            lock.lock(); defer { lock.unlock() }
-            return (true, result)
-        }
-    }
 
     /// DoQ 查询：一条 QUIC 连接、一条双向流，流里是「2 字节大端长度 + 报文」。
     ///

@@ -138,7 +138,6 @@ final class PacketDispatcher: @unchecked Sendable {
 
     /// 诊断计数，便于在 App 侧确认包确实流经了分类器
     var inboundCount: UInt64 = 0
-    let counters = DispatchQueue(label: "sdp.dispatcher.counters", attributes: .concurrent)
     /// L3 透传隧道（WireGuard / Tailscale 等）累计流量字节数。
     let l3TrafficLock = NSLock()
     var l3BytesUp: UInt64 = 0
@@ -191,9 +190,10 @@ final class PacketDispatcher: @unchecked Sendable {
         let inPinned = pinnedFlows4.contains { $0.key.dst == ipU32 && $0.value.expires > now }
         pinnedLock.unlock()
         if inPinned { return true }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
         fakeNATLock.lock()
         let inFlowNAT = fakeFlowNAT.values.contains {
-            $0.fakeIP == ipU32 && now.timeIntervalSince($0.lastSeen) < 600
+            $0.fakeIP == ipU32 && nowNs &- $0.lastSeenNs < Self.fakeFlowIdleNs
         }
         fakeNATLock.unlock()
         return inFlowNAT
@@ -333,23 +333,8 @@ final class PacketDispatcher: @unchecked Sendable {
     /// IPv6 版的 kernelSources：两个协议族的源地址互不相同。
     var kernelSources6: [String: String] = [:]
 
-    /// 记录内核为某引擎选用的源地址。
-    ///
-    /// 同一个引擎的源地址在一次会话里几乎不变（单 utun 只有一个隧道地址），
-    /// 但这个方法原先在**每个包**上都会加锁写入。先用无锁读挡掉重复写入，
-    /// 只有真的变了才去拿锁。
-    func setKernelSource(_ engine: String, _ addr: UInt32) {
-        lock.lock(); defer { lock.unlock() }
-        kernelSources[engine] = addr
-    }
-
     func kernelSource(for engine: String) -> UInt32? {
         lock.withLock { kernelSources[engine] }
-    }
-
-    func setKernelSource6(_ engine: String, _ addr: String) {
-        lock.lock(); defer { lock.unlock() }
-        kernelSources6[engine] = addr
     }
 
     func kernelSource6(for engine: String) -> String? {
@@ -768,17 +753,10 @@ final class PacketDispatcher: @unchecked Sendable {
         }
     }
 
-    /// 回收过期的假 IP 映射。由诊断定时器周期性调用——
-    /// 否则这张表只增不减，扩展长期运行会越占越多。
+    /// 回收过期的流映射与三层隧道请求记录。由诊断定时器周期性调用。
     func sweepFakeIPs() {
         sweepFakeFlows()
         tunnelRequests.sweep()
-        let before = fakeIPPool.count
-        fakeIPPool.evictExpired()
-        let after = fakeIPPool.count
-        if before != after {
-            Diag.log("dns", "假 IP 表回收 \(before - after) 条，剩 \(after)")
-        }
     }
 
     /// 上游 DNS 变更（界面可改）
@@ -1066,26 +1044,6 @@ final class PacketDispatcher: @unchecked Sendable {
         for e in list { e.stop() }
     }
 
-    /// 熔断：放弃 DNS 接管，恢复系统 DNS。
-    ///
-    /// 做法是清掉 dnsProxy 并把网络设置重新下发一次（不带 dnsSettings
-    /// 的 matchDomains=[""]）。这样系统回到用引擎自带的 DNS，
-    /// 域名规则失效但网络可用。
-    func breakDNS(reason: String) {
-        lock.lock()
-        let hadProxy = dnsProxy != nil
-        dnsProxy = nil
-        lock.unlock()
-        guard hadProxy else { return }
-
-        Diag.log("dns", "已停止 DNS 代理，正在恢复系统 DNS")
-        // 重新下发网络设置：buildSettings 会因为 dnsUpstreams 存在而
-        // 仍然接管，所以先把上游清空——它同时是「不接管」的判据。
-        lock.lock()
-        dnsUpstreams = []
-        lock.unlock()
-        onSettingsDirty?("DNS 熔断：\(reason)")
-    }
 
     /// 请求重新下发网络设置（由 MergedProvider 注入）
     var onSettingsDirty: ((String) -> Void)?
@@ -1249,17 +1207,6 @@ final class PacketDispatcher: @unchecked Sendable {
         )
     }
 
-    func protocolHint(packet: Data, dst: UInt32) -> (proto: String?, host: String?) {
-        guard let hdr = IPPrefix.parseHeader(packet) else { return (nil, nil) }
-        return protocolHint(packet: packet, header: hdr)
-    }
-
-    func pinnedKey4(_ packet: Data, dst: UInt32) -> PinnedKey4? {
-        guard let hdr = IPPrefix.parseHeader(packet),
-              let srcPort = hdr.srcPort,
-              let dstPort = hdr.dstPort else { return nil }
-        return PinnedKey4(src: hdr.src, dst: dst, srcPort: srcPort, dstPort: dstPort, proto: hdr.proto)
-    }
 
     func flowKey6(_ packet: Data) -> RuleHitStore.ConnKey? {
         guard let src = IPv6Prefix.source(of: packet),
@@ -1313,9 +1260,6 @@ final class PacketDispatcher: @unchecked Sendable {
         }
     }
 
-    func closeFlow(_ key: RuleHitStore.ConnKey) {
-        pinnedLock.lock(); pinnedFlows.removeValue(forKey: key); pinnedLock.unlock()
-    }
 
     /// 按连接记一次规则命中（复用已解析的 IPv4 首部，避免重复解析）。
     func noteRuleConnection(header: IPPrefix.HeaderInfo, dst: UInt32, rule: String) {
@@ -1337,11 +1281,6 @@ final class PacketDispatcher: @unchecked Sendable {
         }
     }
 
-    /// 按连接记一次规则命中。
-    func noteRuleConnection(packet: Data, dst: UInt32, rule: String) {
-        guard let hdr = IPPrefix.parseHeader(packet) else { return }
-        noteRuleConnection(header: hdr, dst: dst, rule: rule)
-    }
 
     /// 若这个包是发往我们 DNS 地址的查询，就地处理并返回 true。
     ///

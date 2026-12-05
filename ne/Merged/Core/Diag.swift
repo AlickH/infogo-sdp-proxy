@@ -41,10 +41,12 @@ enum Diag {
     /// 只由 `queue` 访问。
     nonisolated(unsafe) private static let formatter = ISO8601DateFormatter()
     nonisolated(unsafe) private static var buffer: [String] = []
+    nonisolated(unsafe) private static var flushLines: [String] = []
     nonisolated(unsafe) private static var flushScheduled = false
     nonisolated(unsafe) private static var wroteSinceSizeCheck = 0
     private static let levelLock = NSLock()
     nonisolated(unsafe) private static var _minLevel: Level = .verbose
+    nonisolated(unsafe) private static var osLogCache: [String: OSLog] = [:]
 
     static var currentLogLevel: Level {
         levelLock.lock(); defer { levelLock.unlock() }
@@ -106,20 +108,38 @@ enum Diag {
         levelLock.unlock()
     }
 
-    /// App Group 容器内的日志文件；容器不可用时退回统一日志。
-    static var path: String? {
+    /// App Group 容器内的日志文件（进程级缓存，避免每次落盘重复查容器目录）。
+    private static let cachedPath: String? = {
         guard let base = FileManager.default
             .containerURL(forSecurityApplicationGroupIdentifier: "KLU8GF65GP.com.alick.flame")
         else { return nil }
         return base.appendingPathComponent("sdpne.log").path
-    }
+    }()
+
+    static var path: String? { cachedPath }
 
     static func log(_ tag: String, _ message: String) {
         log(inferredLevel(tag: tag, message: message), tag, message)
     }
 
     static func log(_ level: Level, _ tag: String, _ message: String) {
-        guard level >= currentLogLevel else { return }
+        // 单次加锁同时检查级别、取缓存 OSLog 与流式订阅者。
+        levelLock.lock()
+        guard level >= _minLevel else {
+            levelLock.unlock()
+            return
+        }
+        let osLog: OSLog
+        if let cached = osLogCache[tag] {
+            osLog = cached
+        } else {
+            let created = OSLog(subsystem: "com.alick.flame.tunnel", category: tag)
+            osLogCache[tag] = created
+            osLog = created
+        }
+        let streamHandler = _streamHandler
+        levelLock.unlock()
+
         let osType: OSLogType
         switch level {
         case .error: osType = .error
@@ -127,13 +147,9 @@ enum Diag {
         default: osType = .default
         }
         // 统一日志是异步排队的，先写；它不依赖文件队列。
-        os_log("%{public}@", log: OSLog(subsystem: "com.alick.flame.tunnel", category: tag),
-               type: osType, message)
+        os_log("%{public}@", log: osLog, type: osType, message)
         // 自检探针：同步投递一份原文（生产为 nil）。
         if let sink { sink(tag, message) }
-        levelLock.lock()
-        let streamHandler = _streamHandler
-        levelLock.unlock()
         if let streamHandler { streamHandler(level, tag, message) }
 
         queue.async {
@@ -160,13 +176,13 @@ enum Diag {
     private static func flushLocked() {
         flushScheduled = false
         guard !buffer.isEmpty else { return }
-        let lines = buffer
-        buffer.removeAll(keepingCapacity: true)
+        swap(&buffer, &flushLines)
+        defer { flushLines.removeAll(keepingCapacity: true) }
 
-        guard let path else { return }
+        guard let path = cachedPath else { return }
         let fm = FileManager.default
 
-        wroteSinceSizeCheck += lines.count
+        wroteSinceSizeCheck += flushLines.count
         if wroteSinceSizeCheck >= sizeCheckInterval {
             wroteSinceSizeCheck = 0
             if let n = (try? fm.attributesOfItem(atPath: path))?[.size] as? Int,
@@ -175,8 +191,12 @@ enum Diag {
             }
         }
 
-        let data = lines.reduce(into: Data()) { $0.append(Data($1.utf8)) }
-        guard !data.isEmpty else { return }
+        var totalBytes = 0
+        for line in flushLines { totalBytes += line.utf8.count }
+        guard totalBytes > 0 else { return }
+        var data = Data()
+        data.reserveCapacity(totalBytes)
+        for line in flushLines { data.append(contentsOf: line.utf8) }
         if let h = FileHandle(forWritingAtPath: path) {
             h.seekToEndOfFile(); h.write(data); h.closeFile()
         } else {

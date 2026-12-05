@@ -53,11 +53,18 @@ extension PacketDispatcher {
             // 不存在「先投递、后登记」的可见性空窗。
             var pendingFlowOps: [FlowOp] = []
             var pendingKernelSources: [(String, UInt32)] = []
+            var lastKernelSrcEngine = ""
+            var lastKernelSrcAddr: UInt32 = 0
             var pendingKernelSources6: [(String, String)] = []
             var batchEngines: [TunnelEngine] = []
             var batchPackets: [[Data]] = []
             var batchIndex: [ObjectIdentifier: Int] = [:]
             var batchL3Up: UInt64 = 0
+            var batchNowNs: UInt64 = 0
+            @inline(__always) func currentBatchNowNs() -> UInt64 {
+                if batchNowNs == 0 { batchNowNs = DispatchTime.now().uptimeNanoseconds }
+                return batchNowNs
+            }
             func deliverTo(_ engine: TunnelEngine, _ packet: Data,
                            domain: String?, policy: String?,
                            rule: String?, realIP: String?) {
@@ -361,7 +368,7 @@ extension PacketDispatcher {
                             serverPort: dp,
                             proto: hdr.proto
                         )
-                        self.noteFakeFlow(fk, fakeIP: dst, now: batchNow)
+                        self.noteFakeFlow(fk, fakeIP: dst, nowNs: currentBatchNowNs())
                     }
                 }
 
@@ -453,7 +460,11 @@ extension PacketDispatcher {
                     let tunnelAddrV4 = engine.tunnelSourceV4
                     if tunnelAddrV4 != nil || tunnelAddrText != nil {
                         let kernelSrc = hdr.src
-                        pendingKernelSources.append((engine.name, kernelSrc))
+                        if engine.name != lastKernelSrcEngine || kernelSrc != lastKernelSrcAddr {
+                            lastKernelSrcEngine = engine.name
+                            lastKernelSrcAddr = kernelSrc
+                            pendingKernelSources.append((engine.name, kernelSrc))
+                        }
                         if let sp = hdr.srcPort, let dp = hdr.dstPort {
                             let key = FlowKey(engine: ObjectIdentifier(engine),
                                               proto: hdr.proto,
@@ -493,7 +504,7 @@ extension PacketDispatcher {
                                           localPort: sp, remoteIP: outgoingDst, remotePort: dp)
                         tunnelRequests.noteOutbound(
                             key, bytes: outgoing.count, end: hdr.isConnectionEnd,
-                            now: DispatchTime.now().uptimeNanoseconds,
+                            now: currentBatchNowNs(),
                             meta: .init(host: domain ?? IPPrefix.string(outgoingDst),
                                         port: dp,
                                         rule: matchedRuleSource,
@@ -559,8 +570,10 @@ extension PacketDispatcher {
     /// 与主锁共用会让它与路由表、引擎列表的更新互相阻塞。
     struct FlowNAT {
         let fakeIP: UInt32
-        var lastSeen: Date
+        var lastSeenNs: UInt64
     }
+
+    static let fakeFlowIdleNs: UInt64 = 600_000_000_000
 
     /// 假 IP 回程连接五元组键（零 String 分配）。
     struct FakeFlowKey: Hashable {
@@ -637,19 +650,19 @@ extension PacketDispatcher {
         )
     }
 
-    func noteFakeFlow(_ key: FakeFlowKey, fakeIP: UInt32, now: Date = Date()) {
+    func noteFakeFlow(_ key: FakeFlowKey, fakeIP: UInt32, nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         fakeNATLock.lock(); defer { fakeNATLock.unlock() }
         if fakeFlowNAT[key] == nil, fakeFlowNAT.count >= Self.fakeNATLimit { return }
-        fakeFlowNAT[key] = FlowNAT(fakeIP: fakeIP, lastSeen: now)
+        fakeFlowNAT[key] = FlowNAT(fakeIP: fakeIP, lastSeenNs: nowNs)
     }
 
-    /// 单锁回程假 IP 查询：空表立刻早退；命中时返回网络序 UInt32（零 String 分配）。
-    func lookupFakeReturnIP(_ packet: Data, src: UInt32) -> UInt32? {
+    /// 单锁回程假 IP 查询：空表立刻早退；命中时返回网络序 UInt32（零 String/Date 分配）。
+    func lookupFakeReturnIP(_ packet: Data, src: UInt32, nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> UInt32? {
         fakeNATLock.lock(); defer { fakeNATLock.unlock() }
         if fakeNAT.isEmpty && fakeFlowNAT.isEmpty { return nil }
         if !fakeFlowNAT.isEmpty, let key = fakeFlowKey(packet, outbound: true),
            var entry = fakeFlowNAT[key] {
-            entry.lastSeen = Date()
+            entry.lastSeenNs = nowNs
             fakeFlowNAT[key] = entry
             return entry.fakeIP
         }
@@ -657,12 +670,13 @@ extension PacketDispatcher {
     }
 
     /// 清理 10 分钟没有回程的 flow 映射。活跃连接每个回程包都会刷新
-    /// lastSeen，不会被误删；fakeNAT 的 realIP 表仍按原规则保留。
+    /// lastSeenNs，不会被误删；fakeNAT 的 realIP 表仍按原规则保留。
     func sweepFakeFlows() {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
         fakeNATLock.lock(); defer { fakeNATLock.unlock() }
-        let cutoff = Date().addingTimeInterval(-600)
+        guard !fakeFlowNAT.isEmpty else { return }
         let before = fakeFlowNAT.count
-        fakeFlowNAT = fakeFlowNAT.filter { $0.value.lastSeen >= cutoff }
+        fakeFlowNAT = fakeFlowNAT.filter { nowNs &- $0.value.lastSeenNs < Self.fakeFlowIdleNs }
         let removed = before - fakeFlowNAT.count
         if removed > 0 { Diag.log("fake", "flow NAT 回收 \(removed) 条，剩 \(fakeFlowNAT.count)") }
     }
@@ -678,19 +692,9 @@ extension PacketDispatcher {
                        remotePort: outbound ? dstPort : srcPort)
     }
 
-    func setFlowKernelSource(_ key: FlowKey, _ src: UInt32) {
-        flowSourceLock.lock(); defer { flowSourceLock.unlock() }
-        flowKernelSources[key] = src
-    }
-
     func flowKernelSource(_ key: FlowKey) -> UInt32? {
         flowSourceLock.lock(); defer { flowSourceLock.unlock() }
         return flowKernelSources[key]
-    }
-
-    func removeFlowKernelSource(_ key: FlowKey) {
-        flowSourceLock.lock(); defer { flowSourceLock.unlock() }
-        flowKernelSources.removeValue(forKey: key)
     }
 
     func writeToFlow(_ packet: Data) {
