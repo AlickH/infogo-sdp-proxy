@@ -16,6 +16,7 @@ final class WGPeer: @unchecked Sendable {
     private let allowEndpointRoaming: Bool
     private var _presharedKey: Data
     private var _endpoint: WGEndpoint?
+    private var configuredEndpoint: WGEndpoint?
     private var _persistentKeepalive: TimeInterval
     private var _reserved: (UInt8, UInt8, UInt8)?
     private var _hybridHandshake: Bool
@@ -67,6 +68,7 @@ final class WGPeer: @unchecked Sendable {
         self.allowEndpointRoaming = allowEndpointRoaming
         self._presharedKey = presharedKey.count == 32 ? presharedKey : WGCrypto.zeroKey
         self._endpoint = endpoint
+        self.configuredEndpoint = endpoint
         self._persistentKeepalive = max(0, persistentKeepalive)
         self._reserved = reserved
         self._hybridHandshake = hybridHandshake
@@ -75,7 +77,7 @@ final class WGPeer: @unchecked Sendable {
 
     var endpoint: WGEndpoint? {
         get { lock.lock(); defer { lock.unlock() }; return _endpoint }
-        set { lock.lock(); _endpoint = newValue; lock.unlock() }
+        set { lock.lock(); _endpoint = newValue; configuredEndpoint = newValue; lock.unlock() }
     }
 
     var presharedKey: Data {
@@ -434,6 +436,7 @@ final class WGPeer: @unchecked Sendable {
         let needsNewHandshake: Bool
         let expiredIndices: [UInt32]
         let endpoint: WGEndpoint?
+        let invalidateEndpoint: WGEndpoint?
     }
 
     func tick(now: Date = Date()) -> TimerAction {
@@ -443,12 +446,20 @@ final class WGPeer: @unchecked Sendable {
         var expired: [UInt32] = []
         var needsHandshake = false
         var keepalivePacket: Data? = nil
+        var invalidateEP: WGEndpoint? = nil
 
         // 1. 在途握手超时（5s + 0..333ms 抖动重试；累计超过上限放弃暂存队列）
         if let hs = activeHandshake {
             if now.timeIntervalSince(hs.createdAt) >= (timers.rekeyTimeout + activeHandshakeJitter) {
                 expired.append(hs.localIndex)
                 activeHandshake = nil
+                // 连续 2 次握手超时（~10s）时，若配置端点是域名（DDNS），回退到原始域名并强制刷新 DNS 缓存，
+                // 避免对端公网 IP 变动后死磕旧 IP 永远无法恢复。
+                if handshakeAttempts >= 2, let cfg = configuredEndpoint,
+                   case let .udp(host, _) = cfg, !Self.isIPLiteral(host) {
+                    _endpoint = cfg
+                    invalidateEP = cfg
+                }
                 if handshakeAttempts >= timers.maxHandshakeAttempts {
                     handshakeAttempts = 0
                     stagedPackets.removeAll()
@@ -521,7 +532,8 @@ final class WGPeer: @unchecked Sendable {
             sendKeepalive: keepalivePacket,
             needsNewHandshake: needsHandshake,
             expiredIndices: expired,
-            endpoint: _endpoint
+            endpoint: _endpoint,
+            invalidateEndpoint: invalidateEP
         )
     }
 
@@ -536,5 +548,12 @@ final class WGPeer: @unchecked Sendable {
         stagedPackets.removeAll()
         handshakeAttempts = 0
         return removed
+    }
+
+    private static func isIPLiteral(_ host: String) -> Bool {
+        var v4 = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 { return true }
+        var v6 = in6_addr()
+        return host.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1
     }
 }

@@ -42,6 +42,11 @@ protocol WGTransport: AnyObject, Sendable {
     func start(onReceive: @escaping @Sendable (Data, WGEndpoint) -> Void) throws
     func send(_ datagram: Data, to endpoint: WGEndpoint)
     func stop()
+    func invalidateResolvedEndpoint(_ endpoint: WGEndpoint)
+}
+
+extension WGTransport {
+    func invalidateResolvedEndpoint(_ endpoint: WGEndpoint) {}
 }
 
 /// 标准 WireGuard BSD UDP 传输层（支持 IPv4/IPv6 双栈、非阻塞事件驱动收发、异步域名解析与 sockaddr 缓存）。
@@ -219,6 +224,13 @@ final class WGUDPTransport: WGTransport, @unchecked Sendable {
         lock.unlock()
     }
 
+    func invalidateResolvedEndpoint(_ endpoint: WGEndpoint) {
+        lock.lock()
+        resolvedCache.removeValue(forKey: endpoint)
+        resolvingKeys.remove(endpoint)
+        lock.unlock()
+    }
+
     private func makeReadSource(fd: Int32,
                                 onReceive: @escaping @Sendable (Data, WGEndpoint) -> Void) -> DispatchSourceRead {
         let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: ioQueue)
@@ -375,7 +387,14 @@ final class WGUDPTransport: WGTransport, @unchecked Sendable {
         var chosen: UnsafeMutablePointer<addrinfo>? = nil
         var cur: UnsafeMutablePointer<addrinfo>? = first
         while let p = cur {
-            if p.pointee.ai_family == AF_INET {
+            if p.pointee.ai_family == AF_INET, let sa = p.pointee.ai_addr {
+                let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                let ip = UInt32(bigEndian: sin.sin_addr.s_addr)
+                // 跳过 Fake-IP (198.18.0.0/15)，避免系统 DNS 代理污染 WG 端点缓存
+                if (ip & 0xFFFE_0000) == 0xC612_0000 {
+                    cur = p.pointee.ai_next
+                    continue
+                }
                 chosen = p
                 break
             }

@@ -23,7 +23,11 @@ final class AppWindowVisibility {
 
     private init() {
         let nc = NotificationCenter.default
-        for name in [NSApplication.didHideNotification, NSApplication.didUnhideNotification] {
+        for name in [
+            NSApplication.didHideNotification,
+            NSApplication.didUnhideNotification,
+            NSApplication.didBecomeActiveNotification,
+        ] {
             let obs = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.recompute() }
             }
@@ -46,6 +50,9 @@ final class AppWindowVisibility {
                 NSWindow.didChangeOcclusionStateNotification,
                 NSWindow.didMiniaturizeNotification,
                 NSWindow.didDeminiaturizeNotification,
+                NSWindow.didBecomeKeyNotification,
+                NSWindow.didBecomeMainNotification,
+                NSWindow.didExposeNotification,
                 NSWindow.willCloseNotification,
             ]
             for name in names {
@@ -56,6 +63,13 @@ final class AppWindowVisibility {
             }
         }
         recompute()
+        // 首次启动时 viewDidMoveToWindow 早于 makeKeyAndOrderFront，窗口此时 isVisible 仍为 false；
+        // 下一轮主线程事件循环再复核一次，确保窗口上屏后立即恢复采样轮询。
+        if window != nil {
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.recompute() }
+            }
+        }
     }
 
     private func recompute() {
@@ -63,7 +77,8 @@ final class AppWindowVisibility {
         if NSApp.isHidden {
             next = false
         } else if let w = observedWindow {
-            next = !w.isMiniaturized && w.isVisible && w.occlusionState.contains(.visible)
+            next = !w.isMiniaturized && w.isVisible
+                && (w.occlusionState.contains(.visible) || w.isKeyWindow || w.isMainWindow)
         } else {
             next = true
         }

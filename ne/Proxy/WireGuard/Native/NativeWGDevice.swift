@@ -417,6 +417,9 @@ final class NativeWGDevice: @unchecked Sendable {
             if let ka = action.sendKeepalive, let ep = action.endpoint {
                 sendWirePacket(ka, to: ep, peer: peer)
             }
+            if let inv = action.invalidateEndpoint {
+                transport.invalidateResolvedEndpoint(inv)
+            }
             if action.needsNewHandshake {
                 initiateHandshake(for: peer)
             }
