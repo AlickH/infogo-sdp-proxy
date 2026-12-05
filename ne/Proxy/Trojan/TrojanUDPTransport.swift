@@ -105,7 +105,6 @@ final class TrojanUDPTransport: UDPFlowTransport, @unchecked Sendable {
         if isClosed { return }
         stream.receive(maximumLength: Self.readBatchSize) { [weak self] data, isDone, error in
             guard let self else { return }
-            var malformed = false
             var produced = 0
             if let data, !data.isEmpty {
                 var malformed = false

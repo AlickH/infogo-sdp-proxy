@@ -286,6 +286,7 @@ struct NetOptions: Sendable, Equatable {
     /// DirectEgress），语义自动一致。
     static let supportedTypes: Set<String> = [
         "socks5", "socks5-tls", "socks", "http", "https", "trojan",
+        "vless", "hysteria2", "hy2",
     ]
 
     /// 注册阶段的统一校验（`StreamProxyEngine.register` 与自检共用）。
@@ -519,6 +520,35 @@ func isPeerClosed(_ error: Error?) -> Bool {
     // Network.framework 有时直接把 POSIXError 传出来
     if let p = error as? POSIXError { return closed(p.code) }
     return false
+}
+
+/// 订阅/节点常见的 `client-fingerprint` 短名归一化（对齐 mihomo/Xray uTLS 常用别名）。
+enum ClientFingerprint {
+    private static let randomPool = ["chrome", "firefox-120", "safari-16"]
+
+    /// 将用户输入归一化为 `RealityTLSStream` 支持的 profile 名；不支持时返回 nil。
+    static func normalize(_ raw: String) -> String? {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !value.isEmpty else { return nil }
+        switch value {
+        case "chrome", "edge", "android", "360", "qq":
+            return "chrome"
+        case "chrome-133":
+            return "chrome-133"
+        case "firefox", "firefox-120":
+            return "firefox-120"
+        case "firefox-148":
+            return "firefox-148"
+        case "safari", "ios", "safari-16":
+            return "safari-16"
+        case "safari-26":
+            return "safari-26"
+        case "random", "randomized":
+            return randomPool.randomElement() ?? "chrome"
+        default:
+            return nil
+        }
+    }
 }
 
 enum ProxyTransport {
@@ -1333,49 +1363,108 @@ final class QUICProxyStream: ProxyStream, @unchecked Sendable {
     }
 }
 
-/// v2ray 的 QUIC 传输（`network: quic`）：一条 QUIC 连接上每次拨号开一条
-/// 双向流，流里直接是代理协议字节（没有额外的帧头）。
-///
-/// SNI 由 Network.framework 取连接 endpoint 的 host——QUIC 的 TLS 选项没有
-/// 暴露 server_name，和 TUIC 的情况相同。
+/// 将 SwiftQUICStream 适配为 ProxyStream（Trojan `network: quic` 等复用）。
+final class SwiftQUICProxyStream: ProxyStream, @unchecked Sendable {
+    private let stream: SwiftQUICStream
+    private let queue: DispatchQueue
+
+    var onFailure: ((Error) -> Void)? {
+        didSet {
+            guard onFailure != nil else { return }
+            stream.onFailure = { [weak self] error in
+                guard let self else { return }
+                self.queue.async { self.onFailure?(error) }
+            }
+        }
+    }
+
+    init(stream: SwiftQUICStream, queue: DispatchQueue) {
+        self.stream = stream
+        self.queue = queue
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        stream.send(data) { [queue] error in
+            queue.async { completion(error) }
+        }
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        stream.receive(maximumLength: maximumLength) { [queue] data, eof, error in
+            queue.async { completion(data, eof, error) }
+        }
+    }
+
+    func finishSend() { stream.finishSend() }
+    func cancel() { stream.cancel() }
+}
+
+/// v2ray/Trojan 的 QUIC 传输（`network: quic`）：基于 SwiftQUICConnection，
+/// 支持独立 SNI、证书 pinning、mTLS、ECH、NetOptions 与物理网卡绑定。
 actor QUICTransportCore {
     private let host: String
     private let port: UInt16
+    private let sni: String
     private let alpn: [String]
     private let skipVerify: Bool
-    private var connection: NetworkConnection<QUIC>?
-    private var creating: Task<NetworkConnection<QUIC>, Error>?
+    private let fingerprint: String
+    private let echConfigList: Data?
+    private let clientCertPEM: String
+    private let clientKeyPEM: String
+    private let interfaceName: String
+    private let ipVersion: String
+    private var connection: SwiftQUICConnection?
+    private var creating: Task<SwiftQUICConnection, Error>?
 
-    init(host: String, port: UInt16, alpn: [String], skipVerify: Bool) {
+    init(host: String, port: UInt16, sni: String = "", alpn: [String],
+         skipVerify: Bool, fingerprint: String = "",
+         echConfigList: Data? = nil,
+         clientCertPEM: String = "", clientKeyPEM: String = "",
+         interfaceName: String = "", ipVersion: String = "dual") {
         self.host = host
         self.port = port
+        self.sni = sni
         self.alpn = alpn
         self.skipVerify = skipVerify
+        self.fingerprint = fingerprint
+        self.echConfigList = echConfigList
+        self.clientCertPEM = clientCertPEM
+        self.clientKeyPEM = clientKeyPEM
+        self.interfaceName = interfaceName
+        self.ipVersion = ipVersion
     }
 
     func reset() {
         creating?.cancel()
         creating = nil
+        connection?.close()
         connection = nil
     }
 
-    func openStream() async throws -> QUIC.Stream<QUICStream> {
+    func openStream() async throws -> SwiftQUICStream {
         do {
             return try await openOnce()
         } catch {
-            // 连接可能已经被服务端空闲关闭：丢掉重来一次
+            connection?.close()
             connection = nil
             return try await openOnce()
         }
     }
 
-    private func openOnce() async throws -> QUIC.Stream<QUICStream> {
+    private func openOnce() async throws -> SwiftQUICStream {
         let conn = try await ensure()
-        return try await conn.openStream(directionality: .bidirectional)
+        if case .closed = conn.state { throw DialerError.transport("QUIC 连接已关闭") }
+        return conn.openStream()
     }
 
-    private func ensure() async throws -> NetworkConnection<QUIC> {
-        if let connection { return connection }
+    private func ensure() async throws -> SwiftQUICConnection {
+        if let connection {
+            switch connection.state {
+            case .connected: return connection
+            default: self.connection = nil
+            }
+        }
         if let creating { return try await creating.value }
         let task = Task { try await self.createConnection() }
         creating = task
@@ -1390,21 +1479,26 @@ actor QUICTransportCore {
         }
     }
 
-    private func createConnection() async throws -> NetworkConnection<QUIC> {
-        var options = QUIC(alpn: alpn)
-        if skipVerify {
-            options = options.tls.certificateValidator { _, _ in true }
+    private func createConnection() async throws -> SwiftQUICConnection {
+        var cfg = SwiftQUICConnection.Configuration(alpn: alpn.isEmpty ? ["h3"] : alpn)
+        cfg.serverName = sni.isEmpty ? nil : sni
+        cfg.insecure = skipVerify
+        cfg.pinnedCertificateSHA256 = fingerprint.isEmpty ? nil : fingerprint
+        cfg.echConfigList = echConfigList
+        if !clientCertPEM.isEmpty && !clientKeyPEM.isEmpty {
+            cfg.clientCertificatePEM = clientCertPEM
+            cfg.clientPrivateKeyPEM = clientKeyPEM
         }
-        guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
-            throw DialerError.badConfig("QUIC 传输端口无效")
-        }
-        let conn = NetworkConnection(to: .hostPort(host: .init(host), port: endpointPort)) {
-            options
-        }
-        try await withCheckedThrowingContinuation { continuation in
-            let box = QUICReadyBox(continuation)
-            conn.onStateUpdate { _, state in box.update(state) }
-            _ = conn.start()
+        cfg.interfaceName = interfaceName
+        cfg.ipVersion = ipVersion
+        cfg.congestionControl = .bbr
+        cfg.idleTimeout = 30
+        cfg.keepAliveInterval = 10
+        let conn = SwiftQUICConnection(host: host, port: port, configuration: cfg)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            conn.start { result in
+                continuation.resume(with: result)
+            }
         }
         return conn
     }

@@ -70,6 +70,8 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <os/lock.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -111,7 +113,49 @@ static void RTLLog(NSString *format, ...) {
     if (f) { fputs(line.UTF8String, f); fclose(f); }
 }
 
+static os_unfair_lock gPhysicalIfLock = OS_UNFAIR_LOCK_INIT;
+static uint32_t (^gPhysicalIfProvider)(void) = nil;
+
+static uint32_t RTLDefaultPhysicalIfIndex(void) {
+    uint32_t (^provider)(void) = nil;
+    os_unfair_lock_lock(&gPhysicalIfLock);
+    provider = gPhysicalIfProvider;
+    os_unfair_lock_unlock(&gPhysicalIfLock);
+    return provider ? provider() : 0;
+}
+
 namespace {
+
+bool is_public_sockaddr(const struct sockaddr *sa) {
+    if (!sa) { return false; }
+    if (sa->sa_family == AF_INET) {
+        const auto *sin = reinterpret_cast<const struct sockaddr_in *>(sa);
+        uint32_t v = ntohl(sin->sin_addr.s_addr);
+        uint32_t a = (v >> 24) & 0xFF;
+        uint32_t b = (v >> 16) & 0xFF;
+        if (a == 0 || a == 10 || a == 127) { return false; }
+        if (a == 100 && (b >= 64 && b <= 127)) { return false; }
+        if (a == 169 && b == 254) { return false; }
+        if (a == 172 && (b >= 16 && b <= 31)) { return false; }
+        if (a == 192 && b == 168) { return false; }
+        if (a >= 224) { return false; }
+        return true;
+    }
+    if (sa->sa_family == AF_INET6) {
+        const auto *sin6 = reinterpret_cast<const struct sockaddr_in6 *>(sa);
+        const uint8_t *b = sin6->sin6_addr.s6_addr;
+        bool allZero = true;
+        for (int i = 0; i < 15; ++i) {
+            if (b[i] != 0) { allZero = false; break; }
+        }
+        if (allZero && (b[15] == 0 || b[15] == 1)) { return false; }
+        if ((b[0] & 0xFE) == 0xFC) { return false; }
+        if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) { return false; }
+        if (b[0] == 0xFF) { return false; }
+        return true;
+    }
+    return false;
+}
 
 // ── 基础工具 ──────────────────────────────────────────────────────────────
 
@@ -2037,17 +2081,68 @@ void RTLSClient::start() {
         int foundFD = -1;
         int lastErrno = 0;
         if (rc == 0) {
+            uint32_t physIf = RTLDefaultPhysicalIfIndex();
             for (struct addrinfo *ai = res; ai != nullptr; ai = ai->ai_next) {
+                if (self->shuttingDown || self->failed) { break; }
                 int candidate = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
                 if (candidate < 0) {
                     lastErrno = errno;
                     continue;
                 }
-                if (connect(candidate, ai->ai_addr, ai->ai_addrlen) == 0) {
+                int flags = fcntl(candidate, F_GETFL, 0);
+                if (flags >= 0) { fcntl(candidate, F_SETFL, flags | O_NONBLOCK); }
+                if (physIf > 0 && is_public_sockaddr(ai->ai_addr)) {
+                    if (ai->ai_family == AF_INET) {
+                        setsockopt(candidate, IPPROTO_IP, IP_BOUND_IF, &physIf, sizeof(physIf));
+                    } else if (ai->ai_family == AF_INET6) {
+                        setsockopt(candidate, IPPROTO_IPV6, IPV6_BOUND_IF, &physIf, sizeof(physIf));
+                    }
+                }
+                int cr = connect(candidate, ai->ai_addr, ai->ai_addrlen);
+                if (cr == 0) {
                     foundFD = candidate;
                     break;
                 }
-                lastErrno = errno;
+                if (errno == EINPROGRESS) {
+                    constexpr int kConnectTimeoutMs = 10000;
+                    constexpr int kPollStepMs = 200;
+                    int elapsedMs = 0;
+                    bool connected = false;
+                    while (elapsedMs < kConnectTimeoutMs) {
+                        if (self->shuttingDown || self->failed) {
+                            lastErrno = ECANCELED;
+                            break;
+                        }
+                        struct pollfd pfd = {};
+                        pfd.fd = candidate;
+                        pfd.events = POLLOUT;
+                        int pr = poll(&pfd, 1, kPollStepMs);
+                        if (pr > 0) {
+                            int soErr = 0;
+                            socklen_t soLen = sizeof(soErr);
+                            if (getsockopt(candidate, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0) {
+                                connected = true;
+                            } else {
+                                lastErrno = soErr != 0 ? soErr : ECONNREFUSED;
+                            }
+                            break;
+                        } else if (pr < 0) {
+                            if (errno == EINTR) { continue; }
+                            lastErrno = errno;
+                            break;
+                        }
+                        elapsedMs += kPollStepMs;
+                    }
+                    if (connected) {
+                        foundFD = candidate;
+                        break;
+                    }
+                    if (elapsedMs >= kConnectTimeoutMs) {
+                        lastErrno = ETIMEDOUT;
+                    }
+                } else {
+                    lastErrno = errno;
+                }
                 close(candidate);
             }
             freeaddrinfo(res);
@@ -3362,6 +3457,12 @@ void RTLSClient::drainRead() {
 @end
 
 @implementation RealityTLSStream
+
++ (void)setDefaultPhysicalInterfaceProvider:(uint32_t (^ _Nullable)(void))provider {
+    os_unfair_lock_lock(&gPhysicalIfLock);
+    gPhysicalIfProvider = [provider copy];
+    os_unfair_lock_unlock(&gPhysicalIfLock);
+}
 
 - (instancetype)initWithHost:(NSString *)host
                         port:(uint16_t)port

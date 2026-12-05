@@ -215,16 +215,12 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         let raw = (config["client-fingerprint"] ?? "")
             .trimmingCharacters(in: .whitespaces)
         guard !raw.isEmpty else { return nil }
-        let value = raw.lowercased()
-        guard value == "chrome" || value == "firefox-120"
-            || value == "safari-16" || value == "chrome-133"
-            || value == "firefox-148" || value == "safari-26" else {
-            return "client-fingerprint=\(raw) 未实现（只支持 chrome / firefox-120 / safari-16 / chrome-133 / firefox-148 / safari-26）"
+        guard ClientFingerprint.normalize(raw) != nil else {
+            return "client-fingerprint=\(raw) 未实现（支持 chrome / firefox / safari / edge / ios / android / random 等）"
         }
-        // REALITY 自带 Chrome 形态的 ClientHello；firefox-120 不能叠加。
+        // REALITY 服务端只校验 X25519/ShortID，不校验浏览器指纹；兼容常见订阅中的任意指纹值。
         if reality != nil {
-            return value == "chrome" ? nil
-                : "client-fingerprint=\(value) 不能与 REALITY 叠加（REALITY 使用自己的 Chrome 形态）"
+            return nil
         }
         if ShadowTLSClientOptions.parse(
             config: config, maps: maps, server: config["server"] ?? "").options != nil {
@@ -302,7 +298,7 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         if netOptions.error != nil { return false }
         let reality = realityConfig(config: config, maps: maps)
         if netOptions.options.hasOptions {
-            if reality != nil || network == "quic" { return false }
+            if reality != nil { return false }
             if network == "grpc",
                TransportLayer.grpcPoolingEnabled(config: config, maps: maps) {
                 return false
@@ -341,8 +337,9 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             return false
         }
         if tls.needsBoringTLS {
-            // REALITY 与 quic 的 TLS 不是这条路径：都明确拒绝，不静默忽略。
-            if reality != nil || network == "quic" { return false }
+            // REALITY 的 TLS 不是这条路径；QUIC 通过 SwiftQUIC 支持 mTLS/ECH/pinning，但不支持 name-cert-verify。
+            if reality != nil { return false }
+            if network == "quic" && !tls.nameCertVerify.isEmpty { return false }
         }
         if shadowTLSError(config: config, maps: maps, reality: reality,
                           network: network, tls: tls) != nil {
@@ -363,6 +360,7 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     private let server: String
     private let port: UInt16
     private let password: String
+    private let cachedPasswordHeader: [UInt8]
     private let network: String
     private let config: [String: String]
     private let maps: [String: [String: String]]
@@ -394,7 +392,9 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         self.maps = maps
         self.server = config["server"] ?? ""
         self.port = UInt16(config["port"] ?? "") ?? 0
-        self.password = config["password"] ?? ""
+        let passwordValue = config["password"] ?? ""
+        self.password = passwordValue
+        self.cachedPasswordHeader = Array(Self.sha224Hex(passwordValue).utf8) + [0x0D, 0x0A]
         let networkValue = (config["network"] ?? "tcp").lowercased()
         self.network = networkValue
         let realityValue = Self.realityConfig(config: config, maps: maps)
@@ -424,7 +424,7 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         let rawFingerprint = (config["client-fingerprint"] ?? "")
             .trimmingCharacters(in: .whitespaces)
         self.clientFingerprint = rawFingerprint.isEmpty
-            ? nil : rawFingerprint.lowercased()
+            ? nil : (ClientFingerprint.normalize(rawFingerprint) ?? rawFingerprint.lowercased())
         let fingerprintError = Self.clientFingerprintError(
             config: config, maps: maps, reality: realityValue,
             network: networkValue, tls: tlsValue, net: netParsed.options,
@@ -442,9 +442,6 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         } else if netParsed.options.hasOptions && realityValue != nil {
             self.configError = "trojan REALITY 的底层 socket 由自写 TLS 建立，"
                 + "无法应用网络选项（interface-name/ip-version），明确拒绝"
-        } else if netParsed.options.hasOptions && networkValue == "quic" {
-            self.configError = "trojan network=quic 走 QUIC（UDP），"
-                + "无法应用 TCP 网络选项（interface-name/ip-version），明确拒绝"
         } else if netParsed.options.hasOptions && grpcPooled {
             self.configError = "trojan grpc 连接池共享底层连接，"
                 + "无法按节点应用网络选项（interface-name/ip-version），明确拒绝"
@@ -466,8 +463,10 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             self.configError = "trojan \(fingerprintError)"
         } else if let tlsError = tlsValue.configError {
             self.configError = "trojan TLS 修饰器配置无效：\(tlsError)"
-        } else if tlsValue.needsBoringTLS && (realityValue != nil || networkValue == "quic") {
-            self.configError = "trojan REALITY/quic 的 TLS 不支持 mTLS/ECH/pinning/name-cert-verify"
+        } else if tlsValue.needsBoringTLS && realityValue != nil {
+            self.configError = "trojan REALITY 的 TLS 不支持 mTLS/ECH/pinning/name-cert-verify"
+        } else if tlsValue.needsBoringTLS && networkValue == "quic" && !tlsValue.nameCertVerify.isEmpty {
+            self.configError = "trojan quic 暂不支持 name-cert-verify"
         } else {
             self.configError = nil
         }
@@ -476,9 +475,18 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
                 .split(separator: ",")
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
-            self.quicCore = QUICTransportCore(host: self.server, port: self.port,
-                                              alpn: alpn.isEmpty ? ["h3"] : alpn,
-                                              skipVerify: config.bool("skip-cert-verify"))
+            self.quicCore = QUICTransportCore(
+                host: self.server, port: self.port,
+                sni: tlsValue.serverName,
+                alpn: alpn.isEmpty ? ["h3"] : alpn,
+                skipVerify: tlsValue.skipVerify,
+                fingerprint: tlsValue.fingerprint,
+                echConfigList: tlsValue.echConfigList,
+                clientCertPEM: tlsValue.clientCertificatePEM,
+                clientKeyPEM: tlsValue.clientPrivateKeyPEM,
+                interfaceName: netParsed.options.interfaceName,
+                ipVersion: netParsed.options.ipVersion.rawValue
+            )
         } else {
             self.quicCore = nil
         }
@@ -766,9 +774,7 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     }
 
     private func passwordHeader() -> [UInt8] {
-        var header = Array(Self.sha224Hex(password).utf8)
-        header.append(contentsOf: [0x0D, 0x0A])
-        return header
+        cachedPasswordHeader
     }
 
     private func openStream(header: Data, queue: DispatchQueue,
@@ -846,9 +852,17 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             Task {
                 do {
                     let stream = try await core.openStream()
-                    try await stream.send(payload)
-                    let wrapped = QUICProxyStream(stream: stream, queue: queue)
-                    queue.async { completion(.success(wrapped)) }
+                    let wrapped = SwiftQUICProxyStream(stream: stream, queue: queue)
+                    wrapped.send(payload) { error in
+                        if let error {
+                            wrapped.cancel()
+                            queue.async {
+                                completion(.failure(DialerError.transport("trojan quic: \(error)")))
+                            }
+                        } else {
+                            queue.async { completion(.success(wrapped)) }
+                        }
+                    }
                 } catch {
                     queue.async {
                         completion(.failure(DialerError.transport("trojan quic: \(error)")))

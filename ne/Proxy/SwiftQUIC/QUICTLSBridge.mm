@@ -25,6 +25,7 @@
 #include <openssl/pool.h>
 #include <openssl/rsa.h>
 #include <openssl/rand.h>
+#include <openssl/sha.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
@@ -778,6 +779,7 @@ static const SSL_QUIC_METHOD kQUICMethods = {
     BOOL _earlyDataOffered;
     BOOL _earlyDataRejected;
     NSData *_pinnedServerPublicKey;
+    NSString *_pinnedCertificateSHA256;
     BOOL _pinVerified;
     BOOL _echRequested;
     BOOL _echRejected;
@@ -881,6 +883,7 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
               clientCertificatePEM:(NSString *)clientCertificatePEM
                   clientPrivateKeyPEM:(NSString *)clientPrivateKeyPEM
              pinnedServerPublicKey:(NSData *)pinnedServerPublicKey
+           pinnedCertificateSHA256:(NSString *)pinnedCertificateSHA256
                      echConfigList:(NSData *)echConfigList
                              error:(NSError **)error {
     self = [super init];
@@ -889,6 +892,9 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
     _verifyHost = [verifyHost copy] ?: @"";
     _insecure = insecure;
     _pinnedServerPublicKey = [pinnedServerPublicKey copy];
+    _pinnedCertificateSHA256 = pinnedCertificateSHA256.length > 0
+        ? [[pinnedCertificateSHA256 stringByReplacingOccurrencesOfString:@":" withString:@""] lowercaseString]
+        : nil;
     _echRequested = echConfigList.length > 0;
     _readSecrets = [NSMutableDictionary dictionary];
     _writeSecrets = [NSMutableDictionary dictionary];
@@ -903,7 +909,7 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
         [self failWithError:error message:@"无法限定 TLS 1.3"];
         return nil;
     }
-    if (_insecure) {
+    if (_insecure && _pinnedCertificateSHA256.length == 0) {
         SSL_CTX_set_verify(_ctx, SSL_VERIFY_NONE, NULL);
     } else {
         SSL_CTX_set_custom_verify(_ctx, SSL_VERIFY_PEER, QUICCbVerify);
@@ -1081,6 +1087,25 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
 - (enum ssl_verify_result_t)verifyPeer:(SSL *)ssl outAlert:(uint8_t *)outAlert {
     const STACK_OF(CRYPTO_BUFFER) *chain = SSL_get0_peer_certificates(ssl);
     if (chain == NULL || sk_CRYPTO_BUFFER_num(chain) == 0) {
+        return ssl_verify_invalid;
+    }
+    if (_pinnedCertificateSHA256.length == 64) {
+        for (size_t i = 0; i < sk_CRYPTO_BUFFER_num(chain); i++) {
+            const CRYPTO_BUFFER *buffer = sk_CRYPTO_BUFFER_value(chain, i);
+            uint8_t digest[SHA256_DIGEST_LENGTH];
+            SHA256(CRYPTO_BUFFER_data(buffer), CRYPTO_BUFFER_len(buffer), digest);
+            char hex[SHA256_DIGEST_LENGTH * 2 + 1];
+            static const char digits[] = "0123456789abcdef";
+            for (int j = 0; j < SHA256_DIGEST_LENGTH; j++) {
+                hex[j * 2] = digits[digest[j] >> 4];
+                hex[j * 2 + 1] = digits[digest[j] & 0x0f];
+            }
+            hex[SHA256_DIGEST_LENGTH * 2] = '\0';
+            if (strcmp(hex, _pinnedCertificateSHA256.UTF8String) == 0) {
+                return ssl_verify_ok;
+            }
+        }
+        NSLog(@"[swift-quic] 证书 SHA-256 fingerprint 不匹配");
         return ssl_verify_invalid;
     }
     NSMutableArray *certificates = [NSMutableArray array];

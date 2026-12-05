@@ -43,6 +43,10 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
     private let echConfigList: Data?
     /// mTLS 客户端证书（mihomo certificate/private-key）；空表示不做客户端认证。
     private let clientCertificate: QUICClientCertificate
+    /// 证书 SHA-256 指纹 pinning（64 位十六进制）。
+    private let fingerprint: String
+    /// 节点级网络选项（interface-name / ip-version）。
+    private let net: NetOptions
 
     private let lock = NSLock()
     private var client: (any Hysteria2ClientBackend)?
@@ -139,6 +143,23 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         if error == nil, let certError = clientCert.error {
             error = "hysteria2 \(certError)"
         }
+        var parsedFingerprint = ""
+        let rawFingerprint = Hysteria2Dialer.trimmed(config["fingerprint"])
+        if error == nil, !rawFingerprint.isEmpty {
+            let normalized = rawFingerprint.replacingOccurrences(of: ":", with: "").lowercased()
+            if normalized.count == 64 && normalized.allSatisfy({ $0.isHexDigit }) {
+                parsedFingerprint = normalized
+            } else {
+                error = "hysteria2 fingerprint 必须是 32 字节（sha256）十六进制"
+            }
+        }
+        let netParsed = NetOptions.parse(config: config)
+        if error == nil, let netError = netParsed.error {
+            error = "hysteria2 网络选项无效：\(netError)"
+        }
+        if error == nil, !Hysteria2Dialer.trimmed(config["client-fingerprint"]).isEmpty {
+            error = "hysteria2 尚未实现 client-fingerprint（不能静默忽略）"
+        }
 
         self.server = server
         self.port = port > 0 ? port : (parsedRanges.first?.lowerBound ?? 0)
@@ -155,12 +176,11 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         self.hopMinSeconds = parsedHop?.min ?? 30
         self.hopMaxSeconds = parsedHop?.max ?? 30
         self.maxDatagramSize = maxDatagramSize
-        if error == nil, let modifier = Self.unsupportedTLSModifier(config, type: "hysteria2") {
-            error = modifier
-        }
         self.realmOptions = realmOptions
         self.echConfigList = error == nil ? ech.configList : nil
         self.clientCertificate = error == nil ? clientCert : .none
+        self.fingerprint = error == nil ? parsedFingerprint : ""
+        self.net = netParsed.options
         self.configError = error
     }
 
@@ -368,7 +388,9 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
             geckoMin: geckoMin, geckoMax: geckoMax,
             portRanges: portRanges, hopMinSeconds: hopMinSeconds, hopMaxSeconds: hopMaxSeconds,
             maxDatagramSize: maxDatagramSize,
-            echConfigList: echConfigList, clientCertificate: clientCertificate)
+            echConfigList: echConfigList, clientCertificate: clientCertificate,
+            fingerprint: fingerprint,
+            interfaceName: net.interfaceName, ipVersion: net.ipVersion.rawValue)
         client = fresh
         clientEndpoint = endpoint
         return fresh
@@ -620,16 +642,11 @@ final class Hysteria2UDPTransport: UDPFlowTransport, @unchecked Sendable {
         let isClosed = closed
         lock.unlock()
         if isClosed { return DialerError.transport("hysteria2 UDP 会话已关闭") }
-        var failure: Error?
-        let semaphore = DispatchSemaphore(value: 0)
-        session.send(payload, host: host, port: port) { error in
-            failure = error
-            semaphore.signal()
+        guard payload.count <= 4096 else {
+            return DialerError.badConfig("hysteria2 UDP 载荷 \(payload.count)B 超过协议上限 4096B")
         }
-        if semaphore.wait(timeout: .now() + 5) == .timedOut {
-            return DialerError.transport("hysteria2 UDP 发送超时")
-        }
-        return failure
+        session.send(payload, host: host, port: port) { _ in }
+        return nil
     }
 
     func receive() -> (payload: Data, address: String)? {

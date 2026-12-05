@@ -41,6 +41,12 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
     private let echConfigList: Data?
     /// mTLS 客户端证书；空表示不做客户端认证。
     private let clientCertificate: QUICClientCertificate
+    /// 证书 SHA-256 指纹 pinning（64 位十六进制）。
+    private let fingerprint: String
+    /// 可选：强制绑定出口网卡名。
+    private let interfaceName: String
+    /// 可选：目标解析地址族（dual/ipv4/ipv6/ipv4-prefer/ipv6-prefer）。
+    private let ipVersion: String
 
     private let queue: DispatchQueue = {
         let queue = DispatchQueue(label: "com.alick.sdp.hysteria2.swift")
@@ -77,7 +83,8 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
          geckoMin: Int, geckoMax: Int, portRanges: [ClosedRange<UInt16>],
          hopMinSeconds: Double, hopMaxSeconds: Double,
          maxDatagramSize: Int = 1200,
-         echConfigList: Data?, clientCertificate: QUICClientCertificate) {
+         echConfigList: Data?, clientCertificate: QUICClientCertificate,
+         fingerprint: String = "", interfaceName: String = "", ipVersion: String = "dual") {
         self.server = server
         self.port = port
         self.sni = sni
@@ -95,6 +102,9 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         self.maxDatagramSize = maxDatagramSize
         self.echConfigList = echConfigList
         self.clientCertificate = clientCertificate
+        self.fingerprint = fingerprint
+        self.interfaceName = interfaceName
+        self.ipVersion = ipVersion
         // 首次建连优先从 hopRanges 随机选端口
         self.currentPort = Hysteria2Dialer.randomPort(in: portRanges) ?? port
         var id = UInt32.random(in: 1...UInt32.max)
@@ -158,6 +168,9 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         config.serverName = sni.isEmpty ? nil : sni
         config.insecure = insecure
         config.echConfigList = echConfigList
+        config.pinnedCertificateSHA256 = fingerprint.isEmpty ? nil : fingerprint
+        config.interfaceName = interfaceName
+        config.ipVersion = ipVersion
         if !clientCertificate.isEmpty {
             config.clientCertificatePEM = clientCertificate.certificatePEM
             config.clientPrivateKeyPEM = clientCertificate.privateKeyPEM
@@ -172,7 +185,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
             config.brutalTXRate = upBps * 8
             config.brutalRXRate = downBps * 8
         } else {
-            config.congestionControl = .cubic
+            config.congestionControl = .bbr
         }
         if !obfsType.isEmpty {
             // 复用 HysteriaQUICC.mm 的 HQObfsCodec（包连接层）。
@@ -342,8 +355,8 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         }
         let ccDesc: String
         if ccRxAuto || upBps == 0 {
-            connection?.switchCongestionControl(to: .cubic)
-            ccDesc = "cubic"
+            connection?.switchCongestionControl(to: .bbr)
+            ccDesc = "bbr"
         } else {
             let actualTx = serverRx > 0 ? min(upBps, serverRx) : upBps
             connection?.switchCongestionControl(to: .brutal, brutalTXBitsPerSecond: actualTx * 8)
@@ -490,7 +503,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
                 completion(DialerError.transport("QUIC DATAGRAM 未就绪"))
                 return
             }
-            let limit = min(1200, datagrams.maxDatagramSize)
+            let limit = datagrams.maxDatagramSize
             guard limit > 0 else {
                 completion(DialerError.transport("服务端未启用 QUIC DATAGRAM"))
                 return
@@ -610,7 +623,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         guard let target = Hysteria2Dialer.randomPort(in: hopRanges, excluding: currentPort),
               target != currentPort else { return }
         migrating = true
-        connection.migrateToNewPath(port: target, timeout: 5) { result in
+        connection.switchUDPPath(port: target, keepPreviousFor: 10) { result in
             self.queue.async {
                 self.migrating = false
                 switch result {

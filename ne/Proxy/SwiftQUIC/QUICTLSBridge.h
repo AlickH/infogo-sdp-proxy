@@ -174,6 +174,7 @@ typedef void (^QUICEarlyDataRejectedBlock)(void);
                    clientCertificatePEM:(nullable NSString *)clientCertificatePEM
                        clientPrivateKeyPEM:(nullable NSString *)clientPrivateKeyPEM
                       pinnedServerPublicKey:(nullable NSData *)pinnedServerPublicKey
+                    pinnedCertificateSHA256:(nullable NSString *)pinnedCertificateSHA256
                               echConfigList:(nullable NSData *)echConfigList
                                       error:(NSError **)error;
 

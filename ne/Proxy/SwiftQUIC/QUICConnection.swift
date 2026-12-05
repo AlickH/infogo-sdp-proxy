@@ -116,6 +116,10 @@ protocol QUICPacketTransform: AnyObject {
 /// SwiftQUIC 的连接。所有状态都在内部串行队列上；公开方法可从任意线程调用，
 /// 回调也在该队列上执行。
 final class SwiftQUICConnection: @unchecked Sendable {
+    /// 默认物理出口网卡提供者（由 MergedProvider 注入 `PhysicalPath.shared.interface` / `.index`）。
+    /// 对公网目标自动绑定物理网卡，避免 TUN 模式下 QUIC UDP 报文回环进 `utun`。
+    nonisolated(unsafe) static var defaultPhysicalInterface: (@Sendable () -> NWInterface?)?
+    nonisolated(unsafe) static var defaultPhysicalInterfaceIndex: (@Sendable () -> UInt32)?
     enum State {
         case idle
         case connecting
@@ -177,6 +181,12 @@ final class SwiftQUICConnection: @unchecked Sendable {
         var clientPrivateKeyPEM: String?
         /// 固定服务端 leaf 证书的 SPKI（DER）。非空时握手完成后逐字节比对。
         var pinnedServerPublicKeyDER: Data?
+        /// 固定服务端证书链任意一张证书的 DER SHA-256（64 位十六进制，mihomo `fingerprint`）。
+        var pinnedCertificateSHA256: String?
+        /// 可选：强制绑定出口网卡名（mihomo `interface-name`）。
+        var interfaceName: String = ""
+        /// 可选：目标解析地址族（dual / ipv4 / ipv6 / ipv4-prefer / ipv6-prefer）。
+        var ipVersion: String = "dual"
         /// ECH：已解码的 ECHConfigList（含 2 字节长度前缀，见 QUICEchOptions）。
         /// nil 表示不开 ECH，ClientHello 与实现 ECH 之前完全一致。
         var echConfigList: Data?
@@ -191,7 +201,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             self.alpn = alpn
         }
 
-        /// 将安全策略（insecure / 公钥 pin / ECH / mTLS 客户端证书）摘要入会话缓存键，
+        /// 将安全策略（insecure / 公钥 pin / 证书指纹 / ECH / mTLS 客户端证书）摘要入会话缓存键，
         /// 防止 insecure=true 或不同证书策略签发的 ticket 被跨策略复用。
         var sessionCachePolicyTag: String {
             var material = Data()
@@ -199,6 +209,12 @@ final class SwiftQUICConnection: @unchecked Sendable {
             if let pinned = pinnedServerPublicKeyDER, !pinned.isEmpty {
                 material.append(1)
                 material.append(pinned)
+            } else {
+                material.append(0)
+            }
+            if let fp = pinnedCertificateSHA256, !fp.isEmpty {
+                material.append(1)
+                material.append(Data(fp.lowercased().utf8))
             } else {
                 material.append(0)
             }
@@ -827,46 +843,143 @@ final class SwiftQUICConnection: @unchecked Sendable {
         start(path: path, isInitial: true)
     }
 
-    private static func openConnectedUDPSocket(host: String, port: UInt16) -> Int32 {
-        var hints = addrinfo()
-        hints.ai_family = AF_UNSPEC
-        hints.ai_socktype = SOCK_DGRAM
-        hints.ai_protocol = IPPROTO_UDP
-        var res: UnsafeMutablePointer<addrinfo>?
-        let rc = getaddrinfo(host, String(port), &hints, &res)
-        guard rc == 0, let first = res else { return -1 }
-        defer { freeaddrinfo(first) }
-        var cur: UnsafeMutablePointer<addrinfo>? = first
-        while let ai = cur {
-            let fd = socket(ai.pointee.ai_family, ai.pointee.ai_socktype, ai.pointee.ai_protocol)
-            if fd >= 0 {
-                let flags = fcntl(fd, F_GETFL, 0)
-                if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
-                var one: Int32 = 1
-                setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-                var bufSize: Int32 = 4 * 1024 * 1024
-                setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
-                setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
-                if Darwin.connect(fd, ai.pointee.ai_addr, ai.pointee.ai_addrlen) == 0 {
-                    return fd
-                }
-                Darwin.close(fd)
+    private static func isPublicSockaddr(_ addr: UnsafePointer<sockaddr>) -> Bool {
+        let family = Int32(addr.pointee.sa_family)
+        if family == AF_INET {
+            let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+            let v = UInt32(bigEndian: sin.sin_addr.s_addr)
+            let a = (v >> 24) & 0xFF
+            let b = (v >> 16) & 0xFF
+            if a == 0 || a == 10 || a == 127 { return false }
+            if a == 100 && (b >= 64 && b <= 127) { return false }
+            if a == 169 && b == 254 { return false }
+            if a == 172 && (b >= 16 && b <= 31) { return false }
+            if a == 192 && b == 168 { return false }
+            if a >= 224 { return false }
+            return true
+        }
+        if family == AF_INET6 {
+            var sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+            return withUnsafeBytes(of: &sin6.sin6_addr) { raw in
+                guard raw.count == 16 else { return false }
+                var allZero = true
+                for i in 0..<15 where raw[i] != 0 { allZero = false; break }
+                if allZero && (raw[15] == 0 || raw[15] == 1) { return false }
+                if (raw[0] & 0xFE) == 0xFC { return false }
+                if raw[0] == 0xFE && (raw[1] & 0xC0) == 0x80 { return false }
+                if raw[0] == 0xFF { return false }
+                return true
             }
-            cur = ai.pointee.ai_next
+        }
+        return false
+    }
+
+    private static func isLoopbackOrUnspecified(_ addr: UnsafePointer<sockaddr>) -> Bool {
+        let family = Int32(addr.pointee.sa_family)
+        if family == AF_INET {
+            let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+            let v = UInt32(bigEndian: sin.sin_addr.s_addr)
+            let a = (v >> 24) & 0xFF
+            return a == 127 || v == 0
+        }
+        if family == AF_INET6 {
+            var sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+            return withUnsafeBytes(of: &sin6.sin6_addr) { raw in
+                guard raw.count == 16 else { return false }
+                for i in 0..<15 where raw[i] != 0 { return false }
+                return raw[15] == 0 || raw[15] == 1
+            }
+        }
+        return false
+    }
+
+    private static func openConnectedUDPSocket(host: String, port: UInt16,
+                                               interfaceName: String = "",
+                                               ipVersion: String = "dual") -> Int32 {
+        let families: [Int32]
+        switch ipVersion.lowercased() {
+        case "ipv4": families = [AF_INET]
+        case "ipv6": families = [AF_INET6]
+        case "ipv4-prefer": families = [AF_INET, AF_INET6]
+        case "ipv6-prefer": families = [AF_INET6, AF_INET]
+        default: families = [AF_UNSPEC]
+        }
+        let explicitIfIndex: UInt32 = interfaceName.isEmpty ? 0 : if_nametoindex(interfaceName)
+        let defaultIfIndex: UInt32 = explicitIfIndex == 0 ? (defaultPhysicalInterfaceIndex?() ?? 0) : 0
+
+        for family in families {
+            var hints = addrinfo()
+            hints.ai_family = family
+            hints.ai_socktype = SOCK_DGRAM
+            hints.ai_protocol = IPPROTO_UDP
+            var res: UnsafeMutablePointer<addrinfo>?
+            let rc = getaddrinfo(host, String(port), &hints, &res)
+            guard rc == 0, let first = res else { continue }
+            defer { freeaddrinfo(first) }
+            var cur: UnsafeMutablePointer<addrinfo>? = first
+            while let ai = cur {
+                let fd = socket(ai.pointee.ai_family, ai.pointee.ai_socktype, ai.pointee.ai_protocol)
+                if fd >= 0 {
+                    let flags = fcntl(fd, F_GETFL, 0)
+                    if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+                    var one: Int32 = 1
+                    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+                    var bufSize: Int32 = 4 * 1024 * 1024
+                    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
+                    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
+                    if let addr = ai.pointee.ai_addr {
+                        var bindIdx: UInt32 = 0
+                        if explicitIfIndex > 0 && !isLoopbackOrUnspecified(addr) {
+                            bindIdx = explicitIfIndex
+                        } else if defaultIfIndex > 0 && isPublicSockaddr(addr) {
+                            bindIdx = defaultIfIndex
+                        }
+                        if bindIdx > 0 {
+                            var idx = bindIdx
+                            if ai.pointee.ai_family == AF_INET {
+                                setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
+                            } else if ai.pointee.ai_family == AF_INET6 {
+                                setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
+                            }
+                        }
+                    }
+                    if Darwin.connect(fd, ai.pointee.ai_addr, ai.pointee.ai_addrlen) == 0 {
+                        return fd
+                    }
+                    Darwin.close(fd)
+                }
+                cur = ai.pointee.ai_next
+            }
         }
         return -1
     }
 
     private func makePath(port overridePort: UInt16? = nil) -> QUICPath? {
         let targetPort = overridePort ?? port
-        // 优先使用直连 POSIX UDP socket（4MiB 收发缓冲 + DispatchSourceRead 批量排空），
+        // 优先使用直连 POSIX UDP socket（4MiB 收发缓冲 + DispatchSourceRead 批量排空 + 物理网卡绑定），
         // 省去 Network.framework Skywalk 每包 ObjC 闭包与 __channel_sync 调度开销。
-        let fd = Self.openConnectedUDPSocket(host: host, port: targetPort)
+        let fd = Self.openConnectedUDPSocket(host: host, port: targetPort,
+                                             interfaceName: configuration.interfaceName,
+                                             ipVersion: configuration.ipVersion)
         if fd >= 0 {
             return QUICPath(posixFD: fd)
         }
         let parameters = NWParameters.udp
         parameters.allowLocalEndpointReuse = true
+        if configuration.interfaceName.isEmpty,
+           let iface = Self.defaultPhysicalInterface?(),
+           IPv4Address(host) != nil {
+            var addr = in_addr()
+            if host.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 {
+                var sin = sockaddr_in()
+                sin.sin_family = sa_family_t(AF_INET)
+                sin.sin_addr = addr
+                let isPublic = withUnsafePointer(to: &sin) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Self.isPublicSockaddr($0) }
+                }
+                if isPublic { parameters.requiredInterface = iface }
+            }
+        }
         guard let endpointPort = NWEndpoint.Port(rawValue: targetPort) else {
             return nil
         }
@@ -1603,6 +1716,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             clientCertificatePEM: configuration.clientCertificatePEM,
             clientPrivateKeyPEM: configuration.clientPrivateKeyPEM,
             pinnedServerPublicKeyDER: configuration.pinnedServerPublicKeyDER,
+            pinnedCertificateSHA256: configuration.pinnedCertificateSHA256,
             echConfigList: configuration.echConfigList)
 
         do {

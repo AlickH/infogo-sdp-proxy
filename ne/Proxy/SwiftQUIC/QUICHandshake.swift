@@ -23,6 +23,8 @@ struct QUICHandshakeParameters {
     var clientPrivateKeyPEM: String?
     /// 固定服务端 leaf 证书的 SPKI（DER）。非空时握手完成后必须逐字节一致。
     var pinnedServerPublicKeyDER: Data?
+    /// 固定服务端证书链任意一张证书的 DER SHA-256（64 位十六进制）。
+    var pinnedCertificateSHA256: String? = nil
     /// ECH：已解码的 ECHConfigList（含 2 字节长度前缀）。nil 表示不开 ECH，
     /// ClientHello 与实现 ECH 之前完全一致。
     var echConfigList: Data?
@@ -220,6 +222,7 @@ final class QUICBoringSSLHandshakeProvider: QUICHandshakeProvider {
             clientCertificatePEM: parameters.clientCertificatePEM,
             clientPrivateKeyPEM: parameters.clientPrivateKeyPEM,
             pinnedServerPublicKey: parameters.pinnedServerPublicKeyDER,
+            pinnedCertificateSHA256: parameters.pinnedCertificateSHA256,
             echConfigList: parameters.echConfigList)
     }
 

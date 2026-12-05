@@ -136,6 +136,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         PhysicalPath.shared.start()
         TrafficStatsStore.shared.reset()
         ProxyTransport.defaultPhysicalInterface = { PhysicalPath.shared.interface }
+        SwiftQUICConnection.defaultPhysicalInterface = { PhysicalPath.shared.interface }
+        SwiftQUICConnection.defaultPhysicalInterfaceIndex = { PhysicalPath.shared.index }
+        RealityTLSStream.setDefaultPhysicalInterfaceProvider { PhysicalPath.shared.index }
         DnsProxy.installDoHH2Factory { host, port, iface, onClose in
             DoHHTTP2ClientSession(host: host, port: port, iface: iface, onClose: onClose)
         }

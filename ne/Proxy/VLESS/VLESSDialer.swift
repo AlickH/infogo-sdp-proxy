@@ -343,16 +343,12 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         let raw = (config["client-fingerprint"] ?? "")
             .trimmingCharacters(in: .whitespaces)
         guard !raw.isEmpty else { return nil }
-        let value = raw.lowercased()
-        guard value == "chrome" || value == "firefox-120"
-            || value == "safari-16" || value == "chrome-133"
-            || value == "firefox-148" || value == "safari-26" else {
-            return "client-fingerprint=\(raw) 未实现（只支持 chrome / firefox-120 / safari-16 / chrome-133 / firefox-148 / safari-26）"
+        guard ClientFingerprint.normalize(raw) != nil else {
+            return "client-fingerprint=\(raw) 未实现（支持 chrome / firefox / safari / edge / ios / android / random 等）"
         }
-        // REALITY 自带 Chrome 形态的 ClientHello；firefox-120 不能叠加。
+        // REALITY 服务端只校验 X25519/ShortID，不校验浏览器指纹；兼容常见订阅中的任意指纹值。
         if reality != nil {
-            return value == "chrome" ? nil
-                : "client-fingerprint=\(value) 不能与 REALITY 叠加（REALITY 使用自己的 Chrome 形态）"
+            return nil
         }
         if ShadowTLSClientOptions.parse(
             config: config, maps: maps, server: config["server"] ?? "").options != nil {
@@ -378,11 +374,6 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         if network == "xhttp" {
             return "client-fingerprint + xhttp/xmux 未实现（xhttp 的请求与池化连接"
                 + "由 HTTP/2 池建立/复用，不经过自建 TLS 引擎）"
-        }
-        let flow = (config["flow"] ?? "").lowercased()
-        if flow == "xtls-rprx-vision" || flow == "xtls-rprx-vision-udp443" {
-            return "client-fingerprint 与 flow=\(flow) 互斥（vision 的 Direct 只认"
-                + " REALITY 后面的真实 TLS 记录层）"
         }
         if grpcPooled {
             return "client-fingerprint + gRPC 连接池未实现（池的建连工厂走"
@@ -474,13 +465,10 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             if realityConfig(config: config, maps: maps) != nil { return false }
             if !config.bool("tls") { return false }
         }
+        if NetOptions.parse(config: config).error != nil { return false }
         if shadowTLSError(config: config, maps: maps) != nil { return false }
         if restlsError(config: config, maps: maps) != nil { return false }
         if jlsError(config: config, maps: maps) != nil { return false }
-        // client-fingerprint：只支持 chrome；与 REALITY（既有语义）、
-        // ShadowTLS/Restls/JLS、BoringTLS 修饰器、mKCP、xhttp/xmux、vision、
-        // gRPC 连接池互斥/拒绝（见 clientFingerprintError）。配置非法或组合
-        // 不支持都必须在注册阶段明确拒绝（不能静默退回系统 TLS）。
         if clientFingerprintError(
             config: config, maps: maps,
             reality: realityConfig(config: config, maps: maps),
@@ -525,22 +513,21 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         // vision 冲突、UDP 语义不支持时在注册阶段明确拒绝（不再回退 Go）。
         if smuxError(config: config, maps: maps) != nil { return false }
         if network == "xhttp" {
-            // 当前最小实现只做 stream-one（单请求双向 body）。Xray 默认
-            // packet-up 需要多请求/包队列，不能假装支持。
             return xhttpUnsupportedReason(config: config, maps: maps) == nil
         }
         if realityConfig(config: config, maps: maps) != nil {
-            // REALITY 的 ws / grpc / h2 / httpupgrade 与裸 tcp 都在原生范围。
             guard flow.isEmpty || vision else { return false }
-            // vision 的 Direct 只认直接接在 TLS/REALITY 后面的裸 tcp；叠了
-            // 传输层（ws/grpc/h2/httpupgrade）就没有「内层 TLS 记录」可切换，
-            // 这个组合无法实现，注册阶段就明确拒绝（connect 里同样会报错）。
             if vision, !(network.isEmpty || network == "tcp") { return false }
             return true
         }
-        // 非 REALITY：保持原来的范围（无 flow、无 reality-opts）
-        guard flow.isEmpty else { return false }
+        // 非 REALITY：支持无 flow，以及普通 TLS 1.3 + TCP 下的 xtls-rprx-vision（对齐 Xray-core 与 mihomo）。
         guard maps["reality-opts"] == nil, !config.bool("reality") else { return false }
+        if vision {
+            guard config.bool("tls"), (network.isEmpty || network == "tcp"),
+                  !tlsModifiers.needsBoringTLS else { return false }
+            return true
+        }
+        guard flow.isEmpty else { return false }
         return true
     }
 
@@ -803,11 +790,13 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     private let mkcpOptions: MKCPOptions?
     /// mKCP 参数/组合错误（connect 时明确失败）。
     private let mkcpConfigError: String?
-    /// `client-fingerprint`（只支持 "chrome"）。非 nil 时普通 TLS 链路改走
-    /// RealityTLS.mm 的通用 Chrome 指纹路径；REALITY 已自带同一形态，不重复。
+    /// `client-fingerprint`（归一化后的指纹 profile）。
     private let clientFingerprint: String?
     /// client-fingerprint 的解析/组合错误（connect 时明确失败）。
     private let clientFingerprintConfigError: String?
+    /// 节点级网络选项（interface-name / ip-version）。
+    private let net: NetOptions
+    private let netConfigError: String?
 
     private let muxPoolLock = NSLock()
     private var muxPoolStorage: VLESSMuxPool?
@@ -895,7 +884,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         let rawFingerprint = (config["client-fingerprint"] ?? "")
             .trimmingCharacters(in: .whitespaces)
         self.clientFingerprint = rawFingerprint.isEmpty
-            ? nil : rawFingerprint.lowercased()
+            ? nil : (ClientFingerprint.normalize(rawFingerprint) ?? rawFingerprint.lowercased())
         let rawNetwork = (config["network"] ?? "tcp").lowercased()
         let networkValue = rawNetwork.isEmpty ? "tcp" : rawNetwork
         self.clientFingerprintConfigError = Self.clientFingerprintError(
@@ -904,6 +893,9 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             grpcPooled: networkValue == "grpc"
                 && TransportLayer.grpcPoolingEnabled(config: config, maps: maps))
             .map { "vless \($0)" }
+        let netParsed = NetOptions.parse(config: config)
+        self.net = netParsed.options
+        self.netConfigError = netParsed.error.map { "vless 网络选项无效：\($0)" }
     }
 
     /// 会话池按需创建：只有真正要拨 mux 时才建，避免给不用 mux 的节点留线程/队列。
@@ -1028,6 +1020,10 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         }
         if let clientFingerprintConfigError {
             completion(.failure(DialerError.badConfig(clientFingerprintConfigError)))
+            return
+        }
+        if let netConfigError {
+            completion(.failure(DialerError.badConfig(netConfigError)))
             return
         }
         let allowed = ["tcp", "ws", "grpc", "h2", "httpupgrade", "xhttp",
@@ -1569,9 +1565,9 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                            completion: completion)
             return
         }
-        // client-fingerprint: chrome：普通 TLS 链路的外层改走自建 Chrome 指纹
-        // 引擎（REALITY 在更上面已经 return，用的是同一份 Chrome 形态）。
-        if clientFingerprint != nil {
+        // client-fingerprint 或普通 TLS + xtls-rprx-vision：外层走自建 TLS 1.3 引擎
+        // （支持浏览器指纹仿真与 XTLS Direct 切换）。
+        if clientFingerprint != nil || (visionEnabled && config.bool("tls")) {
             connectChromeTLS(header: Data(header), queue: queue,
                              completion: completion)
             return
@@ -1729,12 +1725,13 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         let tlsOptions = tls
         let server = self.server
         let port = self.port
+        let net = self.net
         let pool = VLESSXHTTPPool(
             settings: settings, stats: xhttpStatsBox,
             queueLabel: "vless.xhttp",
             factory: { baseQueue, done in
                 ProxyTransport.connectStream(server: server, port: port,
-                                             tls: tlsOptions, queue: baseQueue,
+                                             tls: tlsOptions, net: net, queue: baseQueue,
                                              completion: done)
             })
         xhttpPoolStorage = pool
@@ -1976,7 +1973,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                                           (Result<ProxyStream, Error>) -> Void) {
         xhttpStatsBox.connectionCreated()
         ProxyTransport.connectStream(server: server, port: port, tls: tls,
-                                     queue: queue, completion: completion)
+                                     net: net, queue: queue, completion: completion)
     }
 
     fileprivate static func xhttpSessionPath(_ base: String, session: String,
@@ -2160,7 +2157,14 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         }
         // IP 字面量保持空 SNI（由引擎按 IP SAN 校验），与普通 TLS 路径一致。
         let sni = tlsOptions.serverName
-        let stream = RealityTLSStream(host: server, port: port, sni: sni,
+        let dialHost: String
+        switch net.dialAddress(for: server) {
+        case .success(let resolved): dialHost = resolved
+        case .failure(let error):
+            completion(.failure(error))
+            return
+        }
+        let stream = RealityTLSStream(host: dialHost, port: port, sni: sni,
                                       alpn: alpnResolution.alpn,
                                       skipVerify: tlsOptions.skipVerify,
                                       profile: clientFingerprint ?? "chrome")
@@ -2185,6 +2189,29 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                         + "\(negotiated)，network \(self.network) 需要 \(required)")))
                     return
                 }
+            }
+            // 普通 TLS 1.3 + TCP + xtls-rprx-vision：与 REALITY Vision 共用同一套 Direct 切换层。
+            if self.visionEnabled && self.network == "tcp" {
+                let uuidBytes = VLESSUUID.bytes(self.uuid) ?? []
+                let stripped = VLESSStream(inner: adapter)
+                let visionLayer = RealityVision(inner: stripped, switcher: stream,
+                                                uuid: uuidBytes, queue: finish.queue)
+                stream.sendBytes(header) { sendError in
+                    if let sendError {
+                        stream.cancel()
+                        finish(.failure(sendError))
+                        return
+                    }
+                    visionLayer.sendPrelude { preludeError in
+                        if let preludeError {
+                            stream.cancel()
+                            finish(.failure(preludeError))
+                            return
+                        }
+                        finish(.success(visionLayer))
+                    }
+                }
+                return
             }
             // 外层 TLS 已由自建引擎完成；finishLegacy 的 tls 参数只被 xhttp 的
             // 池化建连使用，而 xhttp 在配置阶段已被指纹拒绝，所以传 nil。
@@ -2296,9 +2323,9 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             let base = GRPCBaseFactory(
                 key: TransportLayer.grpcBaseKey(server: server, port: port,
                                                 tls: tlsOptions),
-                open: { [server, port, tlsOptions] baseQueue, done in
+                open: { [server, port, tlsOptions, net] baseQueue, done in
                     ProxyTransport.connectStream(server: server, port: port,
-                                                 tls: tlsOptions, queue: baseQueue,
+                                                 tls: tlsOptions, net: net, queue: baseQueue,
                                                  completion: done)
                 })
             TransportLayer.openPooledGRPC(
@@ -2320,7 +2347,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             return
         }
         ProxyTransport.connectStream(server: server, port: port, tls: tlsOptions,
-                                     queue: queue) { result in
+                                     net: net, queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))

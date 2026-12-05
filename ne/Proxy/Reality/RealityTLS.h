@@ -66,6 +66,10 @@ typedef void (^RTLReadCompletion)(NSData * _Nullable data, BOOL eof,
 /// `sendData` 在握手完成前会排队（VLESS 请求头必须在握手之后发）。
 @interface RealityTLSStream : NSObject
 
+/// 注入默认物理出口网卡索引提供者（由 MergedProvider 注入 `PhysicalPath.shared.index`）。
+/// 对公网目标自动绑定 `IP_BOUND_IF` / `IPV6_BOUND_IF`，避免 TUN 模式下回环进 `utun`。
++ (void)setDefaultPhysicalInterfaceProvider:(uint32_t (^ _Nullable)(void))provider;
+
 /// publicKey：服务端 REALITY 公钥（32 字节，配置里的 base64url 解出来的）。
 /// shortId：0~8 字节（配置里的 hex）。
 /// alpn：为空时用 Chrome 的 ["h2", "http/1.1"]。
