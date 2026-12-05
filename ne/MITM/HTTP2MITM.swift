@@ -194,11 +194,11 @@ final class H2ServerConnection: @unchecked Sendable {
     private var hpackDecoder = HPACKDecoder()
 
     private static let preface = Data("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".utf8)
-    /// 单条 h2 stream 允许缓冲的请求体上限（16 MiB），防止超大上传撑爆 NE 进程内存。
-    private static let maxRequestBodyBytes = 16 * 1024 * 1024
-    /// 我们给客户端的初始窗口：够大，避免客户端上传大 body 时被我们自己的
-    /// 窗口卡住（我们收到 DATA 就立刻回 WINDOW_UPDATE，但窗口大一点更稳）。
-    private static let localInitialWindow: UInt32 = 8 * 1024 * 1024
+    /// 单条 h2 stream 接收窗口（2 MiB）：流式转发请求体并按实际消费归还 WINDOW_UPDATE，
+    /// 无请求体总大小上限，同时将单流在途缓冲封顶在 2 MiB 以保护 NE 内存。
+    private static let localInitialWindow: UInt32 = 2 * 1024 * 1024
+    /// 连接级接收窗口（4 MiB）：RFC 7540 默认 65535B，握手时主动扩容避免多流上传受阻。
+    private static let localConnectionWindow: UInt32 = 4 * 1024 * 1024
 
     init(client: HTTP1Engine.Stream, pipeline: MITMHTTPPipeline,
          defaultHost: String, defaultPort: UInt16,
@@ -216,11 +216,15 @@ final class H2ServerConnection: @unchecked Sendable {
     }
 
     func run() async -> Bool {
-        // 服务端 SETTINGS：窗口与并发流上限。
+        // 服务端 SETTINGS（单流窗口 + 并发流上限）与连接级初始 WINDOW_UPDATE。
         await write(H2Frame.settings([
             (H2SettingsID.initialWindowSize, Self.localInitialWindow),
             (H2SettingsID.maxConcurrentStreams, 64),
         ]))
+        if Self.localConnectionWindow > 65_535 {
+            await write(H2Frame.windowUpdate(streamID: 0,
+                                             increment: Self.localConnectionWindow - 65_535))
+        }
 
         var buffer = Data()
         var bufferOffset = 0
@@ -455,6 +459,13 @@ final class H2ServerConnection: @unchecked Sendable {
         }
 
         let stream = streamFor(streamID)
+        if stream.isStarted {
+            // 已启动事务后的第二组 HEADERS 是请求 trailers：暂不透传，若带 END_STREAM 则收尾请求体。
+            if endStream {
+                stream.finishRequestBody()
+            }
+            return
+        }
         stream.appendHeaders(fields)
 
         // h2 的 `Expect: 100-continue`：客户端在等 100 才发 body，必须先回（必须带 END_HEADERS）。
@@ -464,13 +475,14 @@ final class H2ServerConnection: @unchecked Sendable {
                                      payload: HPACKEncoder.encode([
                                         (":status", "100")])))
         }
-        if endStream {
-            await startTransaction(stream: stream)
-        }
+        // 收到 HEADERS 后立即流式启动事务（不再等 END_STREAM 攒满内存），
+        // 既解除请求体大小上限，也避免双向流 / gRPC 在等待 END_STREAM 时死锁。
+        startTransaction(stream: stream, endStream: endStream)
     }
 
     private func handleData(streamID: UInt32, payload: Data, endStream: Bool,
                             padded: Bool) async {
+        let flowBytes = payload.count
         var body = payload
         if padded, let padLength = body.first {
             body = body.dropFirst(1)
@@ -478,32 +490,39 @@ final class H2ServerConnection: @unchecked Sendable {
         }
         // 仅投递给已由 HEADERS 打开的流，避免对已 RST/关闭的流重建僵尸 H2ServerStream。
         guard let stream = existingStream(streamID) else {
-            if !payload.isEmpty {
-                await write(H2Frame.windowUpdate(streamID: 0,
-                                                 increment: UInt32(payload.count)))
+            if flowBytes > 0 {
+                await returnConnectionWindow(bytes: flowBytes)
             }
             return
         }
-        if !stream.appendBody(body, limit: Self.maxRequestBodyBytes) {
-            log("h2 stream \(streamID) 请求体超过 \(Self.maxRequestBodyBytes)B 上限，发送 RST_STREAM")
-            if let removed = takeStream(streamID) { removed.cancel() }
-            await write(H2Frame.rstStream(streamID: streamID, code: 0xb)) // ENHANCE_YOUR_CALM
-            if !payload.isEmpty {
-                await write(H2Frame.windowUpdate(streamID: 0,
-                                                 increment: UInt32(payload.count)))
-            }
-            return
+        // 流控窗口不再在收帧时无条件归还，而是由 H2RequestFeeder 在下游 HTTP1Engine
+        // 实际消费完该块字节后异步回调归还，形成端到端背压。
+        let accepted = stream.enqueueRequestData(Data(body), flowBytes: flowBytes,
+                                                 endStream: endStream)
+        if !accepted, flowBytes > 0 {
+            await returnConnectionWindow(bytes: flowBytes)
         }
-        // 立刻归还窗口：RFC 7540 要求按整帧 payload（含 padding）归还流量控制窗口。
-        if !payload.isEmpty {
-            await write(H2Frame.windowUpdate(streamID: streamID,
-                                             increment: UInt32(payload.count)))
-            await write(H2Frame.windowUpdate(streamID: 0,
-                                             increment: UInt32(payload.count)))
+    }
+
+    /// 消费驱动的接收窗口归还（RFC 7540：同时归还 stream 与 stream 0 连接级窗口）。
+    func returnReceiveWindow(streamID: UInt32, bytes: Int) async {
+        guard bytes > 0, !isClosed else { return }
+        let inc = UInt32(min(bytes, 0x7fff_ffff))
+        if existingStream(streamID) != nil {
+            var combined = Data(capacity: 26)
+            combined.append(H2Frame.windowUpdate(streamID: streamID, increment: inc))
+            combined.append(H2Frame.windowUpdate(streamID: 0, increment: inc))
+            await write(combined)
+        } else {
+            await write(H2Frame.windowUpdate(streamID: 0, increment: inc))
         }
-        if endStream {
-            await startTransaction(stream: stream)
-        }
+    }
+
+    /// 仅归还连接级接收窗口（用于已关闭/取消流丢弃的未消费字节，防止 stream 0 窗口泄漏）。
+    func returnConnectionWindow(bytes: Int) async {
+        guard bytes > 0, !isClosed else { return }
+        let inc = UInt32(min(bytes, 0x7fff_ffff))
+        await write(H2Frame.windowUpdate(streamID: 0, increment: inc))
     }
 
     private func existingStream(_ id: UInt32) -> H2ServerStream? {
@@ -535,17 +554,19 @@ final class H2ServerConnection: @unchecked Sendable {
         return nextSequence
     }
 
-    private func startTransaction(stream: H2ServerStream) async {
-        guard stream.markStarted() else { return }
+    private func startTransaction(stream: H2ServerStream, endStream: Bool) {
+        // 在返回读帧循环前同步建好 feeder 并注入请求头，保证同包后续 DATA 帧严格按序入队。
+        guard let clientStream = stream.startEngineClient(defaultHost: defaultHost,
+                                                          defaultPort: defaultPort,
+                                                          endStream: endStream) else {
+            return
+        }
         let sequence = nextSequenceNumber()
-        let requestBytes = stream.buildHTTP1Request(defaultHost: defaultHost,
-                                                    defaultPort: defaultPort)
         let options = pipeline.makeOptions(stream.authority ?? defaultHost,
                                           UUID(), sequence)
         // 事务完成（响应写完）后把流移除，避免长期占用。
         let decoded = stream
         Task {
-            let clientStream = stream.makeEngineClient(requestBytes: requestBytes)
             await HTTP1Engine.run(client: clientStream, options: options,
                                   upstream: pipeline.upstream)
             decoded.markFinished()
@@ -625,9 +646,11 @@ final class H2ServerStream: @unchecked Sendable {
     private weak var connection: H2ServerConnection?
     private let lock = NSLock()
     private var headers: [(String, String)] = []
-    private var body = Data()
     private var started = false
     private var finished = false
+    private var requestChunked = false
+    private var requestBodyEnded = false
+    private var requestFeeder: H2RequestFeeder?
     private(set) var authority: String?
     var sendWindow: Int
 
@@ -643,6 +666,7 @@ final class H2ServerStream: @unchecked Sendable {
 
     private static let crlf = Data([13, 10])
     private static let endOfHeaders = Data([13, 10, 13, 10])
+    private static let zeroChunk = Data("0\r\n\r\n".utf8)
 
     init(id: UInt32, connection: H2ServerConnection) {
         self.id = id
@@ -654,23 +678,16 @@ final class H2ServerStream: @unchecked Sendable {
         self.log = log
     }
 
+    var isStarted: Bool {
+        lock.withH2Lock { started }
+    }
+
     func appendHeaders(_ fields: [(String, String)]) {
         lock.lock(); defer { lock.unlock() }
         headers.append(contentsOf: fields)
         if authority == nil {
             authority = fields.first { $0.0 == ":authority" }?.1
         }
-    }
-
-    @discardableResult
-    func appendBody(_ data: Data, limit: Int) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        guard body.count + data.count <= limit else {
-            body.removeAll(keepingCapacity: false)
-            return false
-        }
-        body.append(data)
-        return true
     }
 
     func requestHasExpectContinue() -> Bool {
@@ -680,20 +697,14 @@ final class H2ServerStream: @unchecked Sendable {
         }
     }
 
-    func markStarted() -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        if started { return false }
-        started = true
-        return true
-    }
-
     func markFinished() {
-        let continuation = lock.withH2Lock { () -> CheckedContinuation<Void, Never>? in
+        let (continuation, feeder) = lock.withH2Lock { () -> (CheckedContinuation<Void, Never>?, H2RequestFeeder?) in
             finished = true
             let pending = waitingForWindow
             waitingForWindow = nil
-            return pending
+            return (pending, requestFeeder)
         }
+        feeder?.finish()
         continuation?.resume()
     }
 
@@ -701,49 +712,135 @@ final class H2ServerStream: @unchecked Sendable {
         lock.withH2Lock { finished }
     }
 
-    /// 把 h2 请求头翻译成一条 HTTP/1.1 请求（含 body）。
-    func buildHTTP1Request(defaultHost: String, defaultPort: UInt16) -> Data {
-        lock.lock(); defer { lock.unlock() }
-        let method = headers.first { $0.0 == ":method" }?.1 ?? "GET"
-        var path = headers.first { $0.0 == ":path" }?.1 ?? "/"
-        let fallbackAuthority = defaultPort == 443 ? defaultHost : "\(defaultHost):\(defaultPort)"
-        let authority = headers.first { $0.0 == ":authority" }?.1 ?? fallbackAuthority
-        if path.isEmpty { path = "/" }
+    /// 把 h2 请求头翻译成 HTTP/1.1 请求头并同步创建流式 `HTTP1Engine.Stream`。
+    ///
+    /// - `!endStream` 且未带合法 `Content-Length` 时，自动注入 `Transfer-Encoding: chunked`
+    ///   并将后续每个 `DATA` 帧流式封装为 HTTP/1.1 chunk；带合法 `Content-Length` 时原样透传。
+    func startEngineClient(defaultHost: String, defaultPort: UInt16,
+                           endStream: Bool) -> HTTP1Engine.Stream? {
+        let conn = connection
+        let streamID = id
+        let feeder: H2RequestFeeder? = lock.withH2Lock { () -> H2RequestFeeder? in
+            guard !started, !finished else { return nil }
+            started = true
+            requestBodyEnded = endStream
 
-        // 连接相关的头在 h2 → h1 时没有意义，丢掉；`expect` 我们已经在
-        // h2 层自己回过 100，不再透传给上游。
-        let drop: Set<String> = [
-            "connection", "keep-alive", "proxy-connection", "transfer-encoding",
-            "upgrade", "expect", "host", "content-length", "te",
-        ]
-        var out = "\(method) \(path) HTTP/1.1\r\nHost: \(authority)\r\n"
-        for (name, value) in headers where !name.hasPrefix(":") {
-            if drop.contains(name.lowercased()) { continue }
-            out += "\(name): \(value)\r\n"
-        }
-        if !body.isEmpty {
-            out += "Content-Length: \(body.count)\r\n"
-        }
-        out += "Connection: close\r\n\r\n"
-        var data = Data(out.utf8)
-        data.append(body)
-        return data
-    }
+            let method = headers.first { $0.0 == ":method" }?.1 ?? "GET"
+            var path = headers.first { $0.0 == ":path" }?.1 ?? "/"
+            let fallbackAuthority = defaultPort == 443 ? defaultHost : "\(defaultHost):\(defaultPort)"
+            let authority = headers.first { $0.0 == ":authority" }?.1 ?? fallbackAuthority
+            if path.isEmpty { path = "/" }
 
-    /// 造一个只读的引擎客户端流：请求字节按块吐出，响应字节交给本对象编码。
-    func makeEngineClient(requestBytes: Data) -> HTTP1Engine.Stream {
-        let feeder = H2RequestFeeder(requestBytes)
+            // 检查客户端是否提供了合法非负 Content-Length
+            var validContentLength: String? = nil
+            for (name, value) in headers where name.lowercased() == "content-length" {
+                let trimmed = value.trimmingCharacters(in: .whitespaces)
+                if let n = Int(trimmed), n >= 0 {
+                    validContentLength = "\(n)"
+                    break
+                }
+            }
+            let useChunked = !endStream && validContentLength == nil
+            requestChunked = useChunked
+
+            // 连接相关的头在 h2 → h1 时没有意义，丢掉；`expect` 我们已经在
+            // h2 层自己回过 100，不再透传给上游。
+            let drop: Set<String> = [
+                "connection", "keep-alive", "proxy-connection", "transfer-encoding",
+                "upgrade", "expect", "host", "content-length", "te",
+            ]
+            var out = "\(method) \(path) HTTP/1.1\r\nHost: \(authority)\r\n"
+            for (name, value) in headers where !name.hasPrefix(":") {
+                if drop.contains(name.lowercased()) { continue }
+                out += "\(name): \(value)\r\n"
+            }
+            if let cl = validContentLength {
+                out += "Content-Length: \(cl)\r\n"
+            } else if useChunked {
+                out += "Transfer-Encoding: chunked\r\n"
+            }
+            out += "Connection: close\r\n\r\n"
+
+            let created = H2RequestFeeder(
+                initialHead: Data(out.utf8),
+                onConsume: { [weak conn] bytes in
+                    guard let conn else { return }
+                    Task { await conn.returnReceiveWindow(streamID: streamID, bytes: bytes) }
+                },
+                onDiscard: { [weak conn] bytes in
+                    guard let conn else { return }
+                    Task { await conn.returnConnectionWindow(bytes: bytes) }
+                }
+            )
+            requestFeeder = created
+            return created
+        }
+        guard let feeder else { return nil }
         let streamRef = self
         return HTTP1Engine.Stream(
             receive: { max in await feeder.next(max: max) },
             send: { data in try await streamRef.consumeResponseBytes(data) },
             closeWrite: { await streamRef.finishResponse() },
             // Map Local / REJECT / 502 / 正常结束，引擎都会 cancel；这里先唤醒
-            // 请求 feeder（让引擎的 upload pump 退出），再补一次响应收尾。
+            // 请求 feeder（让引擎的 upload pump 退出并归还剩余连接窗口），再补一次响应收尾。
             cancel: {
                 feeder.finish()
                 Task { await streamRef.finishResponse() }
             })
+    }
+
+    /// 将下游 H2 DATA 帧流式推入请求队列。返回 false 表示流已结束，调用方需直接归还连接窗口。
+    func enqueueRequestData(_ body: Data, flowBytes: Int, endStream: Bool) -> Bool {
+        let (feeder, chunked, shouldEmitEndChunk, isActive) = lock.withH2Lock {
+            () -> (H2RequestFeeder?, Bool, Bool, Bool) in
+            guard !finished, let feeder = requestFeeder else {
+                return (nil, false, false, false)
+            }
+            let emitEnd = endStream && requestChunked && !requestBodyEnded
+            if endStream { requestBodyEnded = true }
+            return (feeder, requestChunked, emitEnd, true)
+        }
+        guard isActive, let feeder else { return false }
+
+        var wire = Data()
+        if !body.isEmpty {
+            if chunked {
+                let hex = String(body.count, radix: 16)
+                wire.reserveCapacity(hex.utf8.count + 4 + body.count + (shouldEmitEndChunk ? 5 : 0))
+                wire.append(contentsOf: hex.utf8)
+                wire.append(contentsOf: Self.crlf)
+                wire.append(body)
+                wire.append(contentsOf: Self.crlf)
+            } else {
+                wire = body
+            }
+        }
+        if shouldEmitEndChunk {
+            wire.append(Self.zeroChunk)
+        }
+
+        if wire.isEmpty {
+            // 空 DATA 帧（例如仅带 END_STREAM 或纯 padding）：直接消费归还窗口。
+            if flowBytes > 0, let conn = connection {
+                let sid = id
+                Task { await conn.returnReceiveWindow(streamID: sid, bytes: flowBytes) }
+            }
+            return true
+        }
+        return feeder.append(wire, flowBytes: flowBytes)
+    }
+
+    /// 收到带 END_STREAM 的请求 trailers 时补发 chunked 终止块。
+    func finishRequestBody() {
+        let (feeder, shouldEmitEndChunk) = lock.withH2Lock { () -> (H2RequestFeeder?, Bool) in
+            guard !finished, let feeder = requestFeeder else { return (nil, false) }
+            let emitEnd = requestChunked && !requestBodyEnded
+            requestBodyEnded = true
+            return (feeder, emitEnd)
+        }
+        if shouldEmitEndChunk {
+            _ = feeder?.append(Self.zeroChunk, flowBytes: 0)
+        }
     }
 
     func cancel() {
@@ -1019,49 +1116,164 @@ final class H2ServerStream: @unchecked Sendable {
     }
 }
 
-// MARK: - 请求字节喂给引擎
+// MARK: - 流式请求字节喂给引擎（带消费驱动 WINDOW_UPDATE 背压）
 
 final class H2RequestFeeder: @unchecked Sendable {
-    private var remaining: Data
+    private struct Chunk {
+        var data: Data
+        var offset: Int
+        var flowBytes: Int
+    }
+
+    private var queue: [Chunk] = []
+    private var headIndex = 0
     private let lock = NSLock()
     private var finished = false
-    private var waiter: CheckedContinuation<Data?, Never>?
+    private var waiter: (continuation: CheckedContinuation<Data?, Never>, max: Int)?
+    private let onConsume: @Sendable (Int) -> Void
+    private let onDiscard: @Sendable (Int) -> Void
 
-    init(_ data: Data) { remaining = data }
+    init(initialHead: Data,
+         onConsume: @escaping @Sendable (Int) -> Void,
+         onDiscard: @escaping @Sendable (Int) -> Void) {
+        self.onConsume = onConsume
+        self.onDiscard = onDiscard
+        if !initialHead.isEmpty {
+            self.queue.append(Chunk(data: initialHead, offset: 0, flowBytes: 0))
+        }
+    }
+
+    /// 追加一段已封装好的请求字节及其对应的 H2 流控窗口字节数。
+    /// 返回 false 表示 feeder 已结束（调用方应归还连接窗口）。
+    func append(_ data: Data, flowBytes: Int) -> Bool {
+        guard !data.isEmpty else { return true }
+        var resumed: (CheckedContinuation<Data?, Never>, Data)?
+        var consumedFlow = 0
+        let accepted: Bool = lock.withH2Lock {
+            guard !finished else { return false }
+            if let pending = waiter {
+                waiter = nil
+                if data.count <= pending.max {
+                    resumed = (pending.continuation, data)
+                    consumedFlow = flowBytes
+                } else {
+                    let piece = Data(data.prefix(pending.max))
+                    queue.append(Chunk(data: data, offset: pending.max, flowBytes: flowBytes))
+                    resumed = (pending.continuation, piece)
+                }
+                return true
+            }
+            queue.append(Chunk(data: data, offset: 0, flowBytes: flowBytes))
+            return true
+        }
+        if let (continuation, piece) = resumed {
+            continuation.resume(returning: piece)
+        }
+        if consumedFlow > 0 {
+            onConsume(consumedFlow)
+        }
+        return accepted
+    }
 
     /// 请求字节发完后**不能返回 nil**：HTTP/1.1 引擎把「客户端 receive 返回 nil」
     /// 理解成客户端半关闭，会给上游发 close_notify，响应就没了。h2 的
     /// END_STREAM 只表示请求完整，连接要等响应。所以这里挂起，直到 cancel。
     func next(max: Int) async -> Data? {
-        let chunk: Data? = lock.withH2Lock {
-            if !remaining.isEmpty {
-                let count = min(max, remaining.count)
-                let value = Data(remaining.prefix(count))
-                remaining = remaining.dropFirst(count)
-                return value
+        enum Step {
+            case data(Data, Int)
+            case eof
+            case wait
+        }
+        let step: Step = lock.withH2Lock {
+            if let (out, flow) = popLocked(max: max) {
+                return .data(out, flow)
             }
-            if finished { return nil }
+            return finished ? .eof : .wait
+        }
+        switch step {
+        case .data(let data, let flow):
+            if flow > 0 { onConsume(flow) }
+            return data
+        case .eof:
             return nil
+        case .wait:
+            break
         }
-        if let chunk { return chunk }
-        return await withCheckedContinuation { continuation in
-            let alreadyFinished = lock.withH2Lock { () -> Bool in
-                if finished { return true }
-                waiter = continuation
-                return false
+
+        var immediateFlow = 0
+        let result = await withCheckedContinuation { (continuation: CheckedContinuation<Data?, Never>) in
+            let immediate: Step = lock.withH2Lock {
+                if let (out, flow) = popLocked(max: max) {
+                    return .data(out, flow)
+                }
+                if finished { return .eof }
+                waiter = (continuation, max)
+                return .wait
             }
-            if alreadyFinished { continuation.resume(returning: nil) }
+            switch immediate {
+            case .data(let data, let flow):
+                immediateFlow = flow
+                continuation.resume(returning: data)
+            case .eof:
+                continuation.resume(returning: nil)
+            case .wait:
+                break
+            }
         }
+        if immediateFlow > 0 { onConsume(immediateFlow) }
+        return result
     }
 
     func finish() {
-        let continuation = lock.withH2Lock { () -> CheckedContinuation<Data?, Never>? in
+        let (continuation, discardedFlow) = lock.withH2Lock { () -> (CheckedContinuation<Data?, Never>?, Int) in
             finished = true
-            let pending = waiter
+            let pending = waiter?.continuation
             waiter = nil
-            return pending
+            var unreturned = 0
+            if headIndex < queue.count {
+                for i in headIndex..<queue.count {
+                    unreturned += queue[i].flowBytes
+                }
+            }
+            queue.removeAll(keepingCapacity: false)
+            headIndex = 0
+            return (pending, unreturned)
+        }
+        if discardedFlow > 0 {
+            onDiscard(discardedFlow)
         }
         continuation?.resume(returning: nil)
+    }
+
+    /// 持锁从队列头部取出最多 `max` 字节；当一个 Chunk 被消费完毕时一并返回其 `flowBytes`。
+    private func popLocked(max: Int) -> (Data, Int)? {
+        guard headIndex < queue.count, max > 0 else { return nil }
+        var chunk = queue[headIndex]
+        let unread = chunk.data.count - chunk.offset
+        if unread <= max {
+            let out: Data
+            if chunk.offset == 0 {
+                out = chunk.data
+            } else {
+                let start = chunk.data.startIndex + chunk.offset
+                out = Data(chunk.data[start...])
+            }
+            let flow = chunk.flowBytes
+            headIndex += 1
+            if headIndex == queue.count {
+                queue.removeAll(keepingCapacity: queue.count <= 16)
+                headIndex = 0
+            } else if headIndex >= 32 && headIndex * 2 >= queue.count {
+                queue.removeFirst(headIndex)
+                headIndex = 0
+            }
+            return (out, flow)
+        }
+        let start = chunk.data.startIndex + chunk.offset
+        let out = Data(chunk.data[start..<(start + max)])
+        chunk.offset += max
+        queue[headIndex] = chunk
+        return (out, 0)
     }
 }
 

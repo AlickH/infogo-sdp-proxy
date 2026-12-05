@@ -149,7 +149,86 @@ struct MITMQuerySectionView: View {
     }
 }
 
-/// 共享的解码正文展示组件（JSON / Form / 文本 / 图片 / Hex，保留 128K 字符截断防卡顿）。
+/// 基于 AppKit `NSTextView`（TextKit 2 视口按需排版）的高性能只读等宽文本视图。
+/// 相比 SwiftUI `Text`，可无截断展示数 MB 正文/Hex 而不阻塞主线程，并原生支持 `⌘F` 页内搜索。
+private struct MonospacedReadOnlyTextView: NSViewRepresentable {
+    let text: String
+    var fontSize: CGFloat = 10
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSTextView.scrollableTextView()
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+
+        if let tv = scroll.documentView as? NSTextView {
+            tv.isEditable = false
+            tv.isSelectable = true
+            tv.isRichText = false
+            tv.importsGraphics = false
+            tv.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+            tv.textColor = .labelColor
+            tv.drawsBackground = false
+            tv.textContainerInset = NSSize(width: 4, height: 6)
+            tv.usesFindBar = true
+            tv.isIncrementalSearchingEnabled = true
+            tv.isAutomaticQuoteSubstitutionEnabled = false
+            tv.isAutomaticDashSubstitutionEnabled = false
+            tv.isAutomaticTextReplacementEnabled = false
+            tv.isAutomaticSpellingCorrectionEnabled = false
+            tv.isAutomaticLinkDetectionEnabled = false
+            tv.isAutomaticDataDetectionEnabled = false
+            tv.isVerticallyResizable = true
+            tv.isHorizontallyResizable = false
+            tv.textContainer?.widthTracksTextView = true
+            tv.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+            tv.string = text
+            context.coordinator.lastText = text
+        }
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let tv = scroll.documentView as? NSTextView else { return }
+        if context.coordinator.lastText != text {
+            tv.string = text
+            context.coordinator.lastText = text
+            tv.scrollToBeginningOfDocument(nil)
+        }
+    }
+
+    final class Coordinator {
+        var lastText: String = ""
+    }
+
+    /// 仅扫描前若干字符估算显示高度（O(1) 复杂度，不遍历大字符串），
+    /// 短正文紧贴内容高度，长正文固定视口高度以启用 TextKit 2 按需排版。
+    static func preferredHeight(for text: String, minHeight: CGFloat = 68, maxHeight: CGFloat = 380) -> CGFloat {
+        var lines = 1
+        var inspected = 0
+        let sampleLimit = 4096
+        for byte in text.utf8 {
+            inspected += 1
+            if byte == 0x0A {
+                lines += 1
+                if lines >= 26 { return maxHeight }
+            }
+            if inspected >= sampleLimit {
+                return maxHeight
+            }
+        }
+        // 粗略计入单行较长导致的软换行
+        let wrappedEstimate = max(lines, (inspected + 79) / 80)
+        let estimated = CGFloat(wrappedEstimate) * 14.5 + 18
+        return min(maxHeight, max(minHeight, estimated))
+    }
+}
+
+/// 共享的解码正文展示组件（JSON / Form / 文本 / 图片 / Hex；使用 AppKit NSTextView 无截断展示并支持 ⌘F 搜索）。
 struct MITMDecodedBodySectionView: View {
     enum ViewMode: String, CaseIterable, Identifiable {
         case formatted = "格式化"
@@ -164,9 +243,6 @@ struct MITMDecodedBodySectionView: View {
     let onCopyBody: ((String) -> Void)?
 
     @State private var mode: ViewMode = .formatted
-
-    /// 界面单次文本预览上限，避免大响应体在 SwiftUI Text 中排版阻塞主线程。
-    static let previewCharLimit = 128 * 1024
 
     init(title: String, snapshot: DecodedHTTPBodySnapshot?, onCopyBody: ((String) -> Void)? = nil) {
         self.title = title
@@ -249,7 +325,7 @@ struct MITMDecodedBodySectionView: View {
                 .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
             case .json, .text, .form:
                 if let text = body.formattedText ?? body.rawText {
-                    clippedMonospaceText(text, totalBytes: body.decodedSize)
+                    monospaceTextBox(text)
                 } else {
                     hexView(body)
                 }
@@ -260,7 +336,7 @@ struct MITMDecodedBodySectionView: View {
             }
         case .raw:
             if let raw = body.rawText {
-                clippedMonospaceText(raw, totalBytes: body.decodedSize)
+                monospaceTextBox(raw)
             } else {
                 Text("（非 UTF-8 文本，可切换至 Hex 模式查看）")
                     .font(.system(size: 10))
@@ -298,33 +374,18 @@ struct MITMDecodedBodySectionView: View {
     }
 
     @ViewBuilder
-    private func clippedMonospaceText(_ text: String, totalBytes: Int) -> some View {
-        let isClipped = text.count > Self.previewCharLimit
-        let display = isClipped ? String(text.prefix(Self.previewCharLimit)) : text
-        VStack(alignment: .leading, spacing: 4) {
-            Text(display)
-                .font(.system(size: 10, design: .monospaced))
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(8)
-                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
-            if isClipped {
-                Text("（正文共 \(byteText(totalBytes))，界面仅预览前 128K 字符防卡顿）")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.secondary)
-            }
-        }
+    private func monospaceTextBox(_ text: String) -> some View {
+        MonospacedReadOnlyTextView(text: text)
+            .frame(maxWidth: .infinity)
+            .frame(height: MonospacedReadOnlyTextView.preferredHeight(for: text))
+            .padding(4)
+            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
     }
 
     @ViewBuilder
     private func hexView(_ body: HTTPBodyDecoder.FormattedBody) -> some View {
         let hex = body.hexPreview ?? HTTPBodyDecoder.hexDump(body.decodedData)
-        Text(hex)
-            .font(.system(size: 10, design: .monospaced))
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(8)
-            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+        monospaceTextBox(hex)
     }
 
     private func kindBadge(_ kind: HTTPBodyDecoder.ContentKind) -> some View {

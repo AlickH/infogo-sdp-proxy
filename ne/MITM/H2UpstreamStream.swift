@@ -22,6 +22,7 @@ final class H2UpstreamStream: @unchecked Sendable {
     private var parsed: HTTP1Request?
     private var opened = false
     private var endedWithHeaders = false
+    private var endStreamSent = false
     private var request: HTTP2Request?
     private var bodyMode: BodyMode = .none
     private var remainingBody = 0
@@ -74,22 +75,32 @@ final class H2UpstreamStream: @unchecked Sendable {
     // MARK: - 发送（h1 → h2）
 
     func send(_ data: Data) async throws {
-        let chunks = try prepareSend(data)
+        let (chunks, bodyComplete) = try prepareSend(data)
         for chunk in chunks { sendBody(chunk) }
+        if bodyComplete {
+            // 请求体按 Content-Length 或 chunked 0 块收齐后立即发 END_STREAM，
+            // 不必等 HTTP1Engine.closeWrite()（H2 下游需挂起等待响应）。
+            if let req = claimFinishSend() {
+                req.finishSend()
+            }
+        }
     }
 
     /// 同步关键段：锁只在同步函数里用，Swift 6 才不会报「锁不可用于 async」。
-    private func prepareSend(_ data: Data) throws -> [Data] {
+    private func prepareSend(_ data: Data) throws -> ([Data], Bool) {
         lock.lock()
         defer { lock.unlock() }
         if let error = responseError { throw error }
         if opened {
-            return try collectBody(data)
+            let chunks = try collectBody(data)
+            let complete = isBodyCompleteLocked()
+            if complete { sendFinished = true }
+            return (chunks, complete)
         }
         requestBuffer.append(data)
         switch HTTP1HeadParser.parseRequest(requestBuffer) {
         case .needMore:
-            return []
+            return ([], false)
         case .malformed(let reason):
             throw DialerError.transport("h2 上游请求头无效：\(reason)")
         case .request(let req):
@@ -97,9 +108,32 @@ final class H2UpstreamStream: @unchecked Sendable {
             let body = requestBuffer.suffix(from: requestBuffer.startIndex + req.headLength)
             try parseBodyMode(req)
             let chunks = try collectBody(Data(body))
+            let complete = isBodyCompleteLocked()
+            if complete { sendFinished = true }
             openIfNeededLocked()
-            return chunks
+            return (chunks, complete)
         }
+    }
+
+    private func isBodyCompleteLocked() -> Bool {
+        switch bodyMode {
+        case .none:
+            return false
+        case .contentLength:
+            return remainingBody == 0
+        case .chunked:
+            return chunkDecoder.done
+        }
+    }
+
+    /// 原子认领一次 finishSend 机会，确保绝不对同一条流发送重复 END_STREAM。
+    private func claimFinishSend() -> HTTP2Request? {
+        lock.lock()
+        defer { lock.unlock() }
+        sendFinished = true
+        guard !endedWithHeaders, !endStreamSent, let req = request else { return nil }
+        endStreamSent = true
+        return req
     }
 
     func closeWrite() async {
@@ -114,9 +148,11 @@ final class H2UpstreamStream: @unchecked Sendable {
             log("h2 上游 chunked 请求体不完整")
         }
         sendFinished = true
-        // HEADERS 已经带 END_STREAM 的请求不能再发 finishSend，否则会在
-        // 本地已关闭的流上再发一个 END_STREAM，服务端回 RST_STREAM(5)。
-        return endedWithHeaders ? nil : request
+        // HEADERS 已带 END_STREAM 或此前请求体收齐时已发过 END_STREAM，不能重发，
+        // 否则服务端回 RST_STREAM(5)。
+        guard !endedWithHeaders, !endStreamSent, let req = request else { return nil }
+        endStreamSent = true
+        return req
     }
 
     func cancel() {
@@ -207,6 +243,7 @@ final class H2UpstreamStream: @unchecked Sendable {
         let headers = h2Headers(req)
         let endStream = bodyMode == .none
         endedWithHeaders = endStream
+        if endStream { endStreamSent = true }
         client.openRequest(headers: headers, endStream: endStream) { [weak self] result in
             guard let self else { return }
             switch result {
@@ -217,8 +254,8 @@ final class H2UpstreamStream: @unchecked Sendable {
                 self.request = request
                 let pending = self.pendingBody
                 self.pendingBody = []
-                let finished = self.sendFinished
-                let endedWithHeaders = self.endedWithHeaders
+                let shouldFinish = self.sendFinished && !self.endedWithHeaders && !self.endStreamSent
+                if shouldFinish { self.endStreamSent = true }
                 self.lock.unlock()
                 request.install(onHeaders: { [weak self] fields in
                     self?.receiveHeaders(fields)
@@ -234,7 +271,7 @@ final class H2UpstreamStream: @unchecked Sendable {
                         if let error { self?.fail(error) }
                     }
                 }
-                if finished && !endedWithHeaders { request.finishSend() }
+                if shouldFinish { request.finishSend() }
             }
         }
     }
