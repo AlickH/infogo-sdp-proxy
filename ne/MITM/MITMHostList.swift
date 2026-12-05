@@ -75,13 +75,13 @@ struct MITMHostList {
                 // 非标准端口上如果也按 443 处理，会把一堆本不该解密的
                 // 自定义协议当成 HTTPS。
                 if port != 443 { continue }
-                if WildcardMatch.matches(entry.pattern, name, caseSensitive: false) {
+                if WildcardMatch.matches(entry.pattern, name, caseSensitive: true) {
                     return entry
                 }
                 continue
             }
             if entryPort != 0, entryPort != port { continue }
-            if WildcardMatch.matches(entry.pattern, name, caseSensitive: false) {
+            if WildcardMatch.matches(entry.pattern, name, caseSensitive: true) {
                 return entry
             }
         }
@@ -100,9 +100,38 @@ struct MITMHostList {
         body = body.trimmingCharacters(in: .whitespaces)
         guard !body.isEmpty else { return nil }
 
-        let (pattern, port) = splitPort(body)
+        guard let (rawPattern, port) = splitPortStrict(body) else { return nil }
+        let pattern = normalize(rawPattern)
         guard isValidPattern(pattern) else { return nil }
         return Entry(raw: raw, pattern: pattern, port: port, excluded: excluded)
+    }
+
+    /// 严格拆出端口（供 host list 解析用）：非法端口或畸形 IPv6 括号后缀直接返回 nil。
+    private static func splitPortStrict(_ body: String) -> (pattern: String, port: UInt16?)? {
+        if body.hasPrefix("[") {
+            guard let close = body.firstIndex(of: "]") else { return nil }
+            let host = String(body[body.index(after: body.startIndex)..<close])
+            guard !host.isEmpty else { return nil }
+            let rest = body[body.index(after: close)...]
+            if rest.isEmpty { return (host, nil) }
+            guard rest.hasPrefix(":") else { return nil }
+            let digits = rest.dropFirst()
+            guard !digits.isEmpty, digits.allSatisfy(\.isNumber),
+                  let port = UInt16(digits) else { return nil }
+            return (host, port)
+        }
+        guard let colon = body.lastIndex(of: ":") else { return (body, nil) }
+        // 含多个冒号：按裸 IPv6 字面量处理（不含端口）。
+        if body[body.startIndex..<colon].contains(":") {
+            return (body, nil)
+        }
+        let digits = body[body.index(after: colon)...]
+        guard !digits.isEmpty, digits.allSatisfy(\.isNumber),
+              let port = UInt16(digits) else {
+            // 单个冒号后不是合法 UInt16 端口（如 example.com:99999 或 example.com:abc）→ 明确判非法。
+            return nil
+        }
+        return (String(body[..<colon]), port)
     }
 
     /// 拆出端口。只有**最后一个**冒号且其后面全是数字才算端口，

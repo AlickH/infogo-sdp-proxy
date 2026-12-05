@@ -335,6 +335,8 @@ enum HTTP1Engine {
                 options.store?.finish(transactionID, response: nil,
                                       bytesUp: 0, bytesDown: 0,
                                       error: "上游连接失败：\(error)")
+                storeCapture(transactionID: transactionID, store: options.store,
+                             capture: options.capture, log: options.log)
             }
             client.cancel()
             return
@@ -364,6 +366,13 @@ enum HTTP1Engine {
                 options.log("请求体不完整，无法替换（\(rule.id)）")
                 _ = try? await client.send(Data(
                     "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                if let transactionID {
+                    options.store?.finish(transactionID, response: nil,
+                                          bytesUp: UInt64(original.count), bytesDown: 0,
+                                          error: "请求体不完整，无法替换（\(rule.id)）")
+                    storeCapture(transactionID: transactionID, store: options.store,
+                                 capture: options.capture, log: options.log)
+                }
                 server.cancel(); client.cancel()
                 return
             }
@@ -394,6 +403,13 @@ enum HTTP1Engine {
             }
         } catch {
             options.log("转发请求失败：\(error)")
+            if let transactionID {
+                options.store?.finish(transactionID, response: nil,
+                                      bytesUp: requestBytesUp, bytesDown: 0,
+                                      error: "转发请求失败：\(error)")
+                storeCapture(transactionID: transactionID, store: options.store,
+                             capture: options.capture, log: options.log)
+            }
             server.cancel(); client.cancel()
             return
         }
@@ -529,43 +545,57 @@ enum HTTP1Engine {
         async -> (head: HTTP1ResponseHead?, bytesDown: UInt64,
                   bodyPrefix: Data, bodyHandled: Bool) {
         var buffer = Data()
+        var firstByteReported = false
         // 已转发给客户端的临时响应字节（1xx），最终返回时要算进 bytesDown。
         var forwardedBytes: UInt64 = 0
         while true {
-            let chunk: Data?
-            do {
-                chunk = try await server.receive(16 * 1024)
-            } catch {
-                log("读响应头失败：\(error)")
-                return (nil, 0, Data(), false)
-            }
-            guard let chunk else {
-                // 上游没发任何响应就关了：把已有字节（通常是空）转出去即可。
-                if !buffer.isEmpty {
-                    try? await client.send(buffer)
-                    return (nil, forwardedBytes + UInt64(buffer.count), Data(), false)
+            if buffer.isEmpty {
+                let chunk: Data?
+                do {
+                    chunk = try await server.receive(16 * 1024)
+                } catch {
+                    log("读响应头失败：\(error)")
+                    return (nil, forwardedBytes, Data(), false)
                 }
-                return (nil, forwardedBytes, Data(), false)
+                guard let chunk else {
+                    return (nil, forwardedBytes, Data(), false)
+                }
+                if !firstByteReported {
+                    firstByteReported = true
+                    onFirstByte()
+                }
+                buffer.append(chunk)
             }
-            if buffer.isEmpty { onFirstByte() }
-            buffer.append(chunk)
             switch HTTP1HeadParser.parseResponseHead(buffer) {
             case .needMore:
+                let chunk: Data?
+                do {
+                    chunk = try await server.receive(16 * 1024)
+                } catch {
+                    log("读响应头失败：\(error)")
+                    return (nil, forwardedBytes, Data(), false)
+                }
+                guard let chunk else {
+                    if !buffer.isEmpty {
+                        try? await client.send(buffer)
+                        return (nil, forwardedBytes + UInt64(buffer.count), Data(), false)
+                    }
+                    return (nil, forwardedBytes, Data(), false)
+                }
+                buffer.append(chunk)
                 continue
             case .malformed(let reason):
                 log("响应头非法：\(reason)")
                 try? await client.send(buffer)
-                return (nil, UInt64(buffer.count), Data(), false)
+                return (nil, forwardedBytes + UInt64(buffer.count), Data(), false)
             case .response(let head):
-                // 1xx 是**临时响应**，不是最终响应。最典型的是 100 Continue：
-                // 客户端（curl 传大 body 时）会等它才继续发 body。必须原样转给
-                // 客户端，然后接着读下一个响应头；当成最终响应处理会让
-                // 「客户端等 100 / 引擎等 body」互相卡死，客户端最终收到空响应。
-                // 101 例外：Switching Protocols 是最终响应，之后连接变成原始字节
-                // 通道（WebSocket）；把它当临时响应继续等下一个头会直接把升级卡死。
+                // 1xx 是**临时响应**，不是最终响应（如 100 Continue / 103 Early Hints）。
+                // 必须仅切出 head.headLength 字节转发，保留同包紧跟的最终响应头继续解析。
+                // 101 例外：Switching Protocols 是最终响应（WebSocket 升级）。
                 if head.status >= 100 && head.status < 200 && head.status != 101 {
-                    let interim = buffer
-                    buffer.removeAll()
+                    let splitIdx = buffer.index(buffer.startIndex, offsetBy: head.headLength)
+                    let interim = Data(buffer[..<splitIdx])
+                    buffer = splitIdx < buffer.endIndex ? Data(buffer[splitIdx...]) : Data()
                     do {
                         try await client.send(interim)
                         forwardedBytes += UInt64(interim.count)
@@ -711,45 +741,6 @@ enum HTTP1Engine {
         return (body, true)
     }
 
-    /// 双向转发，直到两侧都结束。任一侧结束时通知另一侧半关闭，而不是
-    /// 立刻 cancel——响应可能还在路上。
-    private static func relayBoth(client: Stream, server: Stream,
-                                  onUp: @escaping @Sendable (Data) -> Void = { _ in },
-                                  onDown: @escaping @Sendable (Data) -> Void = { _ in },
-                                  log: @escaping @Sendable (String) -> Void) async -> (up: UInt64, down: UInt64) {
-        let counter = ByteCounter()
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask {
-                do {
-                    while let data = try await client.receive(64 * 1024) {
-                        try await server.send(data)
-                        counter.addUp(UInt64(data.count))
-                        onUp(data)
-                    }
-                } catch {
-                    log("客户端→上游中断：\(error)")
-                }
-                await server.closeWrite()
-            }
-            group.addTask {
-                do {
-                    while let data = try await server.receive(64 * 1024) {
-                        try await client.send(data)
-                        counter.addDown(UInt64(data.count))
-                        onDown(data)
-                    }
-                } catch {
-                    log("上游→客户端中断：\(error)")
-                }
-                await client.closeWrite()
-            }
-            // 两个方向都结束后再统一收尾
-            await group.waitForAll()
-        }
-        server.cancel()
-        client.cancel()
-        return counter.totals()
-    }
 
     // MARK: - 改写
 
@@ -1085,29 +1076,13 @@ extension HTTP1Request {
     /// **升级请求（WebSocket 等）例外**：它必须保留客户端原始的
     /// `Connection: Upgrade` + `Upgrade:` 头，否则上游不会切协议（nginx 这类
     /// 严格实现直接忽略 Upgrade）。
-    @inline(__always)
-    private static func asciiEqualsLower(_ s: String, _ lowerLiteral: String) -> Bool {
-        let a = s.utf8
-        let b = lowerLiteral.utf8
-        guard a.count == b.count else { return false }
-        var ia = a.startIndex
-        var ib = b.startIndex
-        while ia < a.endIndex {
-            let c = a[ia]
-            let lc = (c >= 65 && c <= 90) ? (c &+ 32) : c
-            if lc != b[ib] { return false }
-            ia = a.index(after: ia)
-            ib = b.index(after: ib)
-        }
-        return true
-    }
-
     func serializedWithConnectionClose() -> Data {
         var isUpgrade = false
         var estimated = method.utf8.count + target.utf8.count + version.utf8.count + 24
         for field in headers {
             estimated += field.name.utf8.count + field.value.utf8.count + 4
-            if !isUpgrade && !field.value.isEmpty && Self.asciiEqualsLower(field.name, "upgrade") {
+            if !isUpgrade && !field.value.isEmpty
+                && HTTP1HeadParser.asciiCaseInsensitiveEquals(field.name, "upgrade") {
                 isUpgrade = true
             }
         }
@@ -1120,8 +1095,8 @@ extension HTTP1Request {
         out.append(0x0D); out.append(0x0A)
         for field in headers {
             if !isUpgrade {
-                if Self.asciiEqualsLower(field.name, "connection")
-                    || Self.asciiEqualsLower(field.name, "keep-alive") {
+                if HTTP1HeadParser.asciiCaseInsensitiveEquals(field.name, "connection")
+                    || HTTP1HeadParser.asciiCaseInsensitiveEquals(field.name, "keep-alive") {
                     continue
                 }
             }

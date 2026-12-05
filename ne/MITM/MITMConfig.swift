@@ -49,8 +49,6 @@ struct MITMConfig: Equatable {
     var autoQUICBlock = true
     /// 是否跳过上游服务端证书验证（默认关闭）。
     var skipServerCertVerify = false
-    /// 抓包会话期间额外解密的 host。会话结束即失效。
-    var captureOverrideHosts: [String] = []
     /// CA 证书 PEM 文件路径（主 App 写入共享容器）。
     var caCertificatePath: String?
     /// CA 私钥 PEM 文件路径。只在 NE 内部使用，不进日志。
@@ -92,8 +90,6 @@ struct MITMConfig: Equatable {
                                                        fallback: false, issues: &issues)
         config.hostname = ConfigValue.stringList(raw, "hostname",
                                                  path: "mitm.hostname", issues: &issues)
-        config.captureOverrideHosts = ConfigValue.stringList(
-            raw, "capture-override", path: "mitm.capture-override", issues: &issues)
         config.caCertificatePath = ConfigValue.string(raw, "ca-cert-path",
                                                       path: "mitm.ca-cert-path",
                                                       issues: &issues)

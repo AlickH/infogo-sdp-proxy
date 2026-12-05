@@ -76,7 +76,29 @@ enum MITMCA {
             return false
         }
         let target = SecCertificateCopyData(certificate) as Data
-        return list.contains { SecCertificateCopyData($0) as Data == target }
+        guard let matched = list.first(where: { SecCertificateCopyData($0) as Data == target }) else {
+            return false
+        }
+        // 校验实际信任策略：用户可能在钥匙串中设为「永不信任（Deny）」，
+        // 仅出现在信任列表中不代表已被信任。
+        var trustSettings: CFArray?
+        let tsStatus = SecTrustSettingsCopyTrustSettings(matched, .user, &trustSettings)
+        guard tsStatus == errSecSuccess, let records = trustSettings as? [[String: Any]] else {
+            return false
+        }
+        // 空数组在 Apple SecTrustSettings 语义中等价于「始终信任（TrustRoot）」。
+        if records.isEmpty { return true }
+        for record in records {
+            guard let raw = record[kSecTrustSettingsResult as String] as? NSNumber else {
+                // 未显式写 result 键时默认视为 trustRoot。
+                return true
+            }
+            let result = SecTrustSettingsResult(rawValue: raw.uint32Value)
+            if result == .trustRoot || result == .trustAsRoot {
+                return true
+            }
+        }
+        return false
     }
 
     /// 证书 DER（从 PEM 解 base64）。
@@ -108,7 +130,10 @@ enum MITMCA {
 
     /// 移除用户信任。证书文件保留，方便重新安装。
     static func removeTrust() throws {
-        guard let url = certificateURL else { throw MITMCAError.notGenerated }
+        guard let url = certificateURL, FileManager.default.fileExists(atPath: url.path)
+        else {
+            throw MITMCAError.notGenerated
+        }
         try runSecurity(["remove-trusted-cert", url.path])
         guard status() != .trusted else {
             throw MITMCAError.stillTrusted
@@ -132,12 +157,13 @@ enum MITMCA {
         process.arguments = arguments
         let stderr = Pipe()
         process.standardError = stderr
-        process.standardOutput = Pipe()
+        process.standardOutput = FileHandle.nullDevice
         try process.run()
+        // 先读尽 stderr 再 waitUntilExit，避免子进程输出撑满管道缓冲导致死锁。
+        let errData = stderr.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
-            let message = String(data: stderr.fileHandleForReading.readDataToEndOfFile(),
-                                 encoding: .utf8)?
+            let message = String(data: errData, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             throw MITMCAError.commandFailed(process.terminationStatus,
                                             message.isEmpty ? "security 命令失败" : message)

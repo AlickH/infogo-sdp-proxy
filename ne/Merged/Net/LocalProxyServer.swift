@@ -432,11 +432,10 @@ final class LocalProxyServer: @unchecked Sendable {
                 if let mitm = mitmRuntimeSnapshot(),
                    mitm.shouldIntercept(host: host, port: port) {
                     try await client.send(Self.http200Established)
-                    guard let bridge = NWConnectionFD(conn) else {
+                    guard let bridge = NWConnectionFD(conn, earlyData: earlyBody) else {
                         conn.cancel(); return
                     }
                     defer { bridge.close() }
-                    if !earlyBody.isEmpty { bridge.writeFromClient(earlyBody) }
 
                     let decision = mitm.decideInterception(clientFD: bridge.fd,
                                                            host: host, port: port)

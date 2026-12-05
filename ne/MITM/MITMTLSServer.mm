@@ -18,8 +18,9 @@
 #include <ctype.h>
 #include <cerrno>
 
+#include <atomic>
 #include <chrono>
-#include <deque>
+#include <list>
 #include <memory>
 #include <vector>
 #include <mutex>
@@ -91,15 +92,25 @@ static void MITMSetRandomSerial(X509 *cert) {
     BN_free(bn);
 }
 
-/// 追加一段 DER 的 TLV（短格式长度足够：主机名 <= 255）。
+/// 追加一段 DER 的 TLV（支持短格式与 1/2/3 字节长格式，避免长域名扩展超过 255 字节时截断）。
 static void MITMPushTLV(std::vector<unsigned char> &out, unsigned char tag,
                         const std::vector<unsigned char> &body) {
     out.push_back(tag);
-    if (body.size() >= 0x80) {
+    const size_t n = body.size();
+    if (n < 0x80) {
+        out.push_back((unsigned char)n);
+    } else if (n <= 0xFF) {
         out.push_back(0x81);
-        out.push_back((unsigned char)body.size());
+        out.push_back((unsigned char)n);
+    } else if (n <= 0xFFFF) {
+        out.push_back(0x82);
+        out.push_back((unsigned char)((n >> 8) & 0xFF));
+        out.push_back((unsigned char)(n & 0xFF));
     } else {
-        out.push_back((unsigned char)body.size());
+        out.push_back(0x83);
+        out.push_back((unsigned char)((n >> 16) & 0xFF));
+        out.push_back((unsigned char)((n >> 8) & 0xFF));
+        out.push_back((unsigned char)(n & 0xFF));
     }
     out.insert(out.end(), body.begin(), body.end());
 }
@@ -156,18 +167,28 @@ static bool MITMAddRawExtension(X509 *cert, int nid,
     return ok == 1;
 }
 
-/// subjectAltName：SEQUENCE { [2] IA5String "host" }，IP 用 [7]。
+/// subjectAltName：DNS 用 [2] IA5String，IP 用 [7] 4/16 字节二进制网络序（RFC 5280 §4.2.1.6）。
 ///
 /// 没有 SAN 的证书在现代客户端上会被直接拒绝——Common Name 早就不参与
 /// 主机名校验了。
 static bool MITMAddSAN(X509 *cert, const std::string &host) {
     struct in_addr v4;
     struct in6_addr v6;
-    const bool isIP = inet_pton(AF_INET, host.c_str(), &v4) == 1
-                   || inet_pton(AF_INET6, host.c_str(), &v6) == 1;
-    std::vector<unsigned char> name(host.begin(), host.end());
+    std::vector<unsigned char> value;
+    unsigned char tag = 0x82; // dNSName [2]
+    if (inet_pton(AF_INET, host.c_str(), &v4) == 1) {
+        const auto *bytes = reinterpret_cast<const unsigned char *>(&v4);
+        value.assign(bytes, bytes + sizeof(v4));
+        tag = 0x87; // iPAddress [7] (4 bytes)
+    } else if (inet_pton(AF_INET6, host.c_str(), &v6) == 1) {
+        const auto *bytes = reinterpret_cast<const unsigned char *>(&v6);
+        value.assign(bytes, bytes + sizeof(v6));
+        tag = 0x87; // iPAddress [7] (16 bytes)
+    } else {
+        value.assign(host.begin(), host.end());
+    }
     std::vector<unsigned char> generalName;
-    MITMPushTLV(generalName, (unsigned char)(isIP ? 0x87 : 0x82), name); // [7]/[2]
+    MITMPushTLV(generalName, tag, value);
     std::vector<unsigned char> san;
     MITMPushTLV(san, 0x30, generalName);
     return MITMAddRawExtension(cert, NID_subject_alt_name, san, false);
@@ -363,7 +384,7 @@ struct MITMServer {
     SSL_CTX *ctx = nullptr;
     X509 *caCert = nullptr;
     EVP_PKEY *caKey = nullptr;
-    bool enableH2 = true;
+    std::atomic<bool> enableH2{true};
 
     /// 叶子私钥全局只有一把，证书按域名缓存。
     ///
@@ -376,10 +397,18 @@ struct MITMServer {
     /// 自定义服务器证书表（仅在初始化阶段写入，握手时只读，按注册顺序首条命中）。
     std::vector<MITMCustomCert> customCerts;
 
+    struct LeafEntry {
+        X509 *cert = nullptr;
+        std::chrono::steady_clock::time_point refreshAt;
+        std::list<std::string>::iterator orderIt;
+    };
+
     static constexpr size_t kMaxLeafCacheEntries = 2048;
+    /// 叶子有效期 30 天，缓存 28 天后自动续签，防止长期运行的隧道下发过期证书。
+    static constexpr auto kLeafCacheTTL = std::chrono::hours(24 * 28);
     std::mutex lock;
-    std::unordered_map<std::string, X509 *> leafCache;
-    std::deque<std::string> leafOrder;
+    std::unordered_map<std::string, LeafEntry> leafCache;
+    std::list<std::string> leafOrder;
 
     ~MITMServer() {
         for (auto &c : customCerts) {
@@ -388,7 +417,7 @@ struct MITMServer {
             if (c.key) { EVP_PKEY_free(c.key); }
         }
         customCerts.clear();
-        for (auto &entry : leafCache) { X509_free(entry.second); }
+        for (auto &entry : leafCache) { X509_free(entry.second.cert); }
         leafCache.clear();
         leafOrder.clear();
         if (leafKey) { EVP_PKEY_free(leafKey); }
@@ -398,37 +427,50 @@ struct MITMServer {
     }
 
     /// 取（或签发）某个域名的叶子证书，返回带 +1 引用计数的 X509*（调用方负责 X509_free）。
-    /// 缓存上限 2048 条 FIFO 淘汰，避免长期全量 MITM 内存无限增长。
+    /// 缓存上限 2048 条 LRU 淘汰并带过期续签，避免热点域名频繁重签与长连过期。
     X509 *leafRetained(const std::string &host) {
+        const auto now = std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> guard(lock);
             auto it = leafCache.find(host);
-            if (it != leafCache.end()) {
-                X509_up_ref(it->second);
-                return it->second;
+            if (it != leafCache.end() && now < it->second.refreshAt) {
+                leafOrder.splice(leafOrder.begin(), leafOrder, it->second.orderIt);
+                X509_up_ref(it->second.cert);
+                return it->second.cert;
             }
         }
         X509 *cert = nullptr;
         if (!issueLeaf(host, &cert)) { return nullptr; }
+        const auto refreshAt = std::chrono::steady_clock::now() + kLeafCacheTTL;
         std::lock_guard<std::mutex> guard(lock);
-        // 并发下可能已经有人签过同一 host；丢掉自己这份，用缓存里的。
         auto it = leafCache.find(host);
         if (it != leafCache.end()) {
-            X509_free(cert);
-            X509_up_ref(it->second);
-            return it->second;
+            if (now < it->second.refreshAt) {
+                // 并发下已有未过期缓存：复用已有项，释放本次重复签发的证书。
+                X509_free(cert);
+                leafOrder.splice(leafOrder.begin(), leafOrder, it->second.orderIt);
+                X509_up_ref(it->second.cert);
+                return it->second.cert;
+            }
+            // 替换已过期的旧缓存项。
+            X509_free(it->second.cert);
+            it->second.cert = cert;
+            it->second.refreshAt = refreshAt;
+            leafOrder.splice(leafOrder.begin(), leafOrder, it->second.orderIt);
+            X509_up_ref(cert);
+            return cert;
         }
         while (leafCache.size() >= kMaxLeafCacheEntries && !leafOrder.empty()) {
-            const std::string &oldest = leafOrder.front();
-            auto oldIt = leafCache.find(oldest);
+            const std::string &lruHost = leafOrder.back();
+            auto oldIt = leafCache.find(lruHost);
             if (oldIt != leafCache.end()) {
-                X509_free(oldIt->second);
+                X509_free(oldIt->second.cert);
                 leafCache.erase(oldIt);
             }
-            leafOrder.pop_front();
+            leafOrder.pop_back();
         }
-        leafCache.emplace(host, cert);
-        leafOrder.push_back(host);
+        leafOrder.push_front(host);
+        leafCache.emplace(host, LeafEntry{cert, refreshAt, leafOrder.begin()});
         X509_up_ref(cert);
         return cert;
     }
@@ -444,9 +486,11 @@ struct MITMServer {
             X509_gmtime_adj(X509_getm_notAfter(cert), 60LL * 60 * 24 * 30);
             X509_set_pubkey(cert, leafKey);
 
+            // RFC 5280 ub-common-name 上限 64 字节；完整主机名由 SAN 承载。
+            const std::string cn = host.size() > 64 ? host.substr(0, 64) : host;
             X509_NAME *subject = X509_get_subject_name(cert);
             if (X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
-                                           (const unsigned char *)host.c_str(),
+                                           (const unsigned char *)cn.c_str(),
                                            -1, -1, 0) != 1) { break; }
             if (X509_set_issuer_name(cert, X509_get_subject_name(caCert)) != 1) { break; }
             if (!MITMAddSAN(cert, host)) { break; }
@@ -486,7 +530,8 @@ static int MITMServerNameCallback(SSL *ssl, int *alert, void *arg) {
     }
     std::string host(name);
     for (auto &c : host) { c = (char)tolower((unsigned char)c); }
-    if (host.size() > 253) { return SSL_TLSEXT_ERR_ALERT_FATAL; }
+    if (!host.empty() && host.back() == '.') { host.pop_back(); }
+    if (host.empty() || host.size() > 253) { return SSL_TLSEXT_ERR_ALERT_FATAL; }
 
     // 优先匹配用户配置的自定义服务器证书（按配置顺序使用第一条匹配项）。
     for (const auto &custom : server->customCerts) {
@@ -524,7 +569,7 @@ static int MITMALPNCallback(SSL *ssl, const unsigned char **out,
                             void *arg) {
     (void)ssl;
     auto *server = static_cast<MITMServer *>(arg);
-    const bool allowH2 = (server == nullptr) ? true : server->enableH2;
+    const bool allowH2 = (server == nullptr) ? true : server->enableH2.load(std::memory_order_relaxed);
     // ALPN/NPN 的列表是「长度前缀」的线格式，不是裸字符串。
     static const unsigned char kSupportedH2Wire[] = {
         2, 'h', '2',
@@ -610,7 +655,7 @@ void * MITMTLSCreateServer(NSData *caCertDER, NSData *caKeyDER, NSError **error)
 
 void MITMTLSSetEnableH2(void *raw, BOOL enable) {
     if (raw == nullptr) { return; }
-    static_cast<MITMServer *>(raw)->enableH2 = (enable == YES);
+    static_cast<MITMServer *>(raw)->enableH2.store(enable == YES, std::memory_order_relaxed);
 }
 
 BOOL MITMTLSAddCustomCertificatePEM(void *raw,

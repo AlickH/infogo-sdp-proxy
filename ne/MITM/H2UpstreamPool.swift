@@ -24,6 +24,7 @@ actor H2UpstreamPool {
         var idleTask: Task<Void, Never>?
     }
 
+    private static let maxPoolEntries = 64
     private var entries: [Key: Entry] = [:]
     private var generations: [Key: Int] = [:]
     private let idleTimeout: TimeInterval
@@ -79,8 +80,18 @@ actor H2UpstreamPool {
         -> (client: HTTP2Client, discard: HTTP2Client)? {
         if var entry = entries[key] {
             entry.refs += 1
+            entry.idleTask?.cancel()
+            entry.idleTask = nil
             entries[key] = entry
             return (entry.client, client)
+        }
+        // 池满时优先淘汰一条空闲连接，防止长期持有过多上游 FD。
+        if entries.count >= Self.maxPoolEntries,
+           let idleKey = entries.first(where: { $0.value.refs == 0 })?.key,
+           let evicted = entries.removeValue(forKey: idleKey) {
+            generations.removeValue(forKey: idleKey)
+            evicted.idleTask?.cancel()
+            evicted.client.close()
         }
         entries[key] = Entry(client: client, refs: 1, idleTask: nil)
         return nil

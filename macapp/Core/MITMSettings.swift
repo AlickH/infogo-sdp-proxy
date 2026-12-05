@@ -116,8 +116,8 @@ enum MITMSettings {
     }
 
     /// 解析改写规则。返回 nil 表示没配；返回 (nil, 错误) 表示 JSON 不合法。
-    static func parseRewrites() -> (rules: [[String: Any]]?, error: String?) {
-        let text = rewriteText.trimmingCharacters(in: .whitespacesAndNewlines)
+    static func parseRewrites(raw: String? = nil) -> (rules: [[String: Any]]?, error: String?) {
+        let text = (raw ?? rewriteText).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return (nil, nil) }
         guard let data = text.data(using: .utf8) else {
             return (nil, "文本编码无效")
@@ -148,7 +148,8 @@ enum MITMSettings {
     /// 把一台主机加进解密名单并打开 MITM（请求页右键「开启 MitM」用）。
     static func addHostname(_ host: String) {
         let trimmed = host.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty, !hostnames.contains(trimmed) else {
+        let lower = trimmed.lowercased()
+        guard !trimmed.isEmpty, !hostnames.contains(where: { $0.lowercased() == lower }) else {
             if !trimmed.isEmpty { setEnabled(true) }
             return
         }
@@ -157,12 +158,15 @@ enum MITMSettings {
         text += trimmed
         save(enabled: true, hostnameText: text,
              capture: isCaptureEnabled, rewriteText: rewriteText,
-             upstreamCAPath: upstreamCAPath)
+             upstreamCAPath: upstreamCAPath,
+             scriptRequest: scriptRequestText,
+             scriptResponse: scriptResponseText)
     }
 
     static func save(enabled: Bool, hostnameText: String, capture: Bool,
                      rewriteText: String, upstreamCAPath: String,
-                     scriptRequest: String = "", scriptResponse: String = "",
+                     scriptRequest: String = MITMSettings.scriptRequestText,
+                     scriptResponse: String = MITMSettings.scriptResponseText,
                      skipServerCertVerify: Bool = MITMSettings.skipServerCertVerify,
                      h2: Bool = MITMSettings.isH2Enabled,
                      autoQUICBlock: Bool = MITMSettings.isAutoQUICBlockEnabled,

@@ -115,7 +115,7 @@ final class HeaderStore: @unchecked Sendable {
         do {
             try ensureDirectory()
             let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.outputFormatting = [.sortedKeys]
             try encoder.encode(snapshot)
                 .write(to: root.appendingPathComponent("\(key).json"), options: .atomic)
         } catch {

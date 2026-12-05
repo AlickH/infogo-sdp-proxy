@@ -17,6 +17,8 @@ import Security
 final class MITMRuntime: @unchecked Sendable {
     /// 解析后的配置。
     let mitm: MITMConfig
+    /// 预编译的解密名单缓存，避免数据面每条连接重复解析 `mitm.hostname`。
+    let hostList: MITMHostList
     let capture: CaptureConfig
     let rewrite: RewriteConfig
     /// 编译后的 HTTP 规则（UA / URL-REGEX）。
@@ -83,6 +85,7 @@ final class MITMRuntime: @unchecked Sendable {
         issues.append(contentsOf: rewriteIssues)
 
         self.mitm = mitm
+        self.hostList = mitm.hostList
         self.capture = capture
         self.rewrite = rewrite
         self.sessionsRoot = sessionsRoot
@@ -110,7 +113,7 @@ final class MITMRuntime: @unchecked Sendable {
         if mitm.enabled {
             if let certPath = mitm.caCertificatePath, let keyPath = mitm.caKeyPath {
                 server = Self.loadServer(certPath: certPath, keyPath: keyPath,
-                                         issues: &issues, log: log)
+                                         issues: &issues)
                 caPathUsed = certPath
             } else if let caDirectory {
                 let certURL = caDirectory.appendingPathComponent("ca-cert.pem")
@@ -290,8 +293,8 @@ final class MITMRuntime: @unchecked Sendable {
     /// 请求里的域名），客户端随后发的 SNI 一般与它一致。真正的 SNI 在握手时
     /// 由证书签发回调使用。
     func shouldIntercept(host: String, port: UInt16) -> Bool {
-        guard let tlsServer else { return false }
-        return mitm.shouldIntercept(host: host, port: port)
+        guard tlsServer != nil, mitm.enabled else { return false }
+        return hostList.shouldIntercept(host: host, port: port)
     }
 
     /// 接管前的最终裁决。
@@ -329,7 +332,7 @@ final class MITMRuntime: @unchecked Sendable {
             }
             // 按 SNI 再确认一次：目标域名来自 fake-IP，SNI 才是客户端真正要
             // 访问的主机。两者不一致时以 SNI 为准，避免解密不该解密的站点。
-            guard mitm.hostList.shouldIntercept(host: sni, port: port) else {
+            guard hostList.shouldIntercept(host: sni, port: port) else {
                 return .passthrough("SNI \(sni) 不在解密名单")
             }
             // 按 mitm.h2 开关决定是否接受 h2（开启时支持 h2 + http/1.1，关闭时仅支持 http/1.1）。
@@ -377,14 +380,17 @@ final class MITMRuntime: @unchecked Sendable {
                 }
             } else if count == 0 {
                 return nil       // 对端已关闭
+            } else if errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR {
+                return nil       // 连接已重置或 fd 无效，立即退出避免忙等至超时
             }
             let remaining = deadline.timeIntervalSinceNow
             if remaining <= 0 {
                 return lastResult
             }
             var descriptor = pollfd(fd: clientFD, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&descriptor, 1, Int32(remaining * 1000))
+            let ready = poll(&descriptor, 1, max(1, Int32(remaining * 1000)))
             if ready < 0, errno != EINTR { return nil }
+            if ready > 0, (descriptor.revents & Int16(POLLERR | POLLNVAL)) != 0 { return nil }
         }
     }
 
@@ -588,8 +594,7 @@ final class MITMRuntime: @unchecked Sendable {
     }
 
     private static func loadServer(certPath: String, keyPath: String,
-                                   issues: inout [ConfigIssue],
-                                   log: @Sendable (String) -> Void) -> UnsafeMutableRawPointer? {
+                                   issues: inout [ConfigIssue]) -> UnsafeMutableRawPointer? {
         let url = URL(fileURLWithPath: certPath)
         guard url.isFileURL else {
             issues.append(.error("mitm.ca-cert-path", "不是文件路径：\(certPath)"))

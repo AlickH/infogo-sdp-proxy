@@ -24,6 +24,11 @@ import Foundation
 /// 连接本来就是独立队列）。不要在一个串行队列上并发跑多条连接，否则慢
 /// 客户端会把后面的连接一起卡住。
 enum MITMInterceptor {
+    /// 共享 4 分片上游 HTTP/2 队列池，避免每次新建 H2 上游连接分配独立 DispatchQueue。
+    private static let h2UpstreamQueues: [DispatchQueue] = (0..<4).map {
+        DispatchQueue(label: "mitm.h2.upstream.\($0)", qos: .userInitiated)
+    }
+
     struct Context {
         /// 连接目标（fake-IP 反查出的域名，或 SOCKS 请求里的域名）。
         let host: String
@@ -156,8 +161,8 @@ enum MITMInterceptor {
                 return tls.asEngineStream()
             }
             // h2：同一份 TLS 字节流之上跑 HTTP2Client，再套 h1↔h2 适配。
-            // 目前一条请求一条 h2 连接；连接池是下一步。
-            let h2Queue = DispatchQueue(label: "mitm.h2.upstream")
+            let shard = abs(poolKey.hashValue) & 3
+            let h2Queue = Self.h2UpstreamQueues[shard]
             let bridge = H2ProxyStreamTLSBridge(queue: h2Queue) { done in
                 done(.success(tls))
             }
@@ -166,16 +171,19 @@ enum MITMInterceptor {
                 privateKeyDER: nil, certificateDER: nil,
                 pinnedServerKeyDER: nil, skipVerify: skipVerify,
                 bridgeFactory: { _ in bridge })
-            var startError: Error?
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                client.start { error in
-                    startError = error
-                    continuation.resume()
+            do {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    client.start { error in
+                        if let error {
+                            continuation.resume(throwing: error)
+                        } else {
+                            continuation.resume()
+                        }
+                    }
                 }
-            }
-            if let startError {
+            } catch {
                 client.close()
-                throw startError
+                throw error
             }
             client.onFailure = { _ in
                 Task { await H2UpstreamPool.shared.invalidate(client) }

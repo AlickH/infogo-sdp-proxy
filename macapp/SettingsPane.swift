@@ -317,6 +317,7 @@ struct MITMSettingsPage: View {
     @ObservedObject var nav: Navigation
 
     @State private var caStatus: MITMCA.Status = .notGenerated
+    @State private var caStatusGeneration = 0
     @State private var caBusy = false
     @State private var caError: String?
     @State private var caNotice: String?
@@ -558,8 +559,20 @@ struct MITMSettingsPage: View {
         }
     }
 
+    private func refreshCAStatusAsync() {
+        caStatusGeneration += 1
+        let gen = caStatusGeneration
+        DispatchQueue.global(qos: .userInitiated).async {
+            let latest = MITMCA.status()
+            DispatchQueue.main.async {
+                guard gen == caStatusGeneration else { return }
+                caStatus = latest
+            }
+        }
+    }
+
     private func reloadState() {
-        caStatus = MITMCA.status()
+        refreshCAStatusAsync()
         mitmEnabled = MITMSettings.isEnabled
         mitmSkipServerCertVerify = MITMSettings.skipServerCertVerify
         mitmH2 = MITMSettings.isH2Enabled
@@ -574,7 +587,7 @@ struct MITMSettingsPage: View {
     }
 
     private func applyMITMSettings() {
-        let parsed = MITMSettings.parseRewrites()
+        let parsed = MITMSettings.parseRewrites(raw: rewriteText)
         if let error = parsed.error {
             rewriteError = error
             return
@@ -590,7 +603,7 @@ struct MITMSettingsPage: View {
                           autoQUICBlock: mitmAutoQUICBlock,
                           serverCertificates: mitmServerCerts)
         MergedTunnel.shared.refreshMITMConfig()
-        caStatus = MITMCA.status()
+        refreshCAStatusAsync()
     }
 
     private func exportCRT() {
@@ -748,7 +761,7 @@ struct MITMSettingsPage: View {
         caNotice = nil
         MergedTunnel.generateMITMCA { result in
             caBusy = false
-            caStatus = MITMCA.status()
+            refreshCAStatusAsync()
             switch result {
             case .success:
                 caNotice = "已生成新的 CA 证书，请点击「安装证书」以在本机信任。"
@@ -769,10 +782,11 @@ struct MITMSettingsPage: View {
             } catch {
                 failure = error.localizedDescription
             }
+            let latest = MITMCA.status()
             DispatchQueue.main.async {
                 caError = failure
                 caBusy = false
-                caStatus = MITMCA.status()
+                caStatus = latest
             }
         }
     }
@@ -787,10 +801,11 @@ struct MITMSettingsPage: View {
             } catch {
                 failure = error.localizedDescription
             }
+            let latest = MITMCA.status()
             DispatchQueue.main.async {
                 caError = failure
                 caBusy = false
-                caStatus = MITMCA.status()
+                caStatus = latest
             }
         }
     }

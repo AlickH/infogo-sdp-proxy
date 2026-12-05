@@ -35,7 +35,7 @@ final class NWConnectionFD: @unchecked Sendable {
     /// 复用背压信号量，避免每个 64 KiB 块重新分配 DispatchSemaphore。
     private let sendSemaphore = DispatchSemaphore(value: 0)
 
-    init?(_ conn: NWConnection) {
+    init?(_ conn: NWConnection, earlyData: Data = Data()) {
         var fds: [Int32] = [-1, -1]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else {
             NSLog("MITM: socketpair 创建失败：%@", String(cString: strerror(errno)))
@@ -44,6 +44,10 @@ final class NWConnectionFD: @unchecked Sendable {
         self.fd = fds[0]
         self.peerFD = fds[1]
         self.conn = conn
+        // 必须在启动 NWConnection 读循环之前先写入 earlyData，避免并发写 peerFD 导致字节乱序。
+        if !earlyData.isEmpty {
+            writeAll(earlyData)
+        }
         startReadingConn()
         pumpQueue.async { [weak self] in self?.pumpFDToConn() }
     }
@@ -160,24 +164,38 @@ final class NWConnectionFD: @unchecked Sendable {
 ///
 /// 只服务于「裁决为透传」那条路径：接管时 fd 交给 TLS 层，不经过这里。
 final class FDByteStream: ByteStream, @unchecked Sendable {
+    /// 共享并发队列：读与写必须可并发执行，否则阻塞在 recv/poll 的读循环会彻底饿死 send 导致死锁。
+    private static let ioQueue = DispatchQueue(label: "mitm.fd.stream.shared",
+                                               qos: .userInitiated,
+                                               attributes: .concurrent)
     private let fd: Int32
-    private let queue = DispatchQueue(label: "mitm.fd.stream", qos: .userInitiated)
     private let ownsFD: Bool
+    private let lock = NSLock()
+    private var cancelled = false
 
     init(fd: Int32, ownsFD: Bool = false) {
         self.fd = fd
         self.ownsFD = ownsFD
     }
 
+    private var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancelled
+    }
+
     func send(_ data: Data) async throws {
+        guard !isCancelled else { throw DialerError.transport("fd 已取消") }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            queue.async { [fd] in
+            Self.ioQueue.async { [weak self, fd] in
+                var failed: Error?
                 data.withUnsafeBytes { raw in
-                    guard var pointer = raw.baseAddress else {
-                        continuation.resume(); return
-                    }
+                    guard var pointer = raw.baseAddress else { return }
                     var remaining = raw.count
                     while remaining > 0 {
+                        if self?.isCancelled != false {
+                            failed = DialerError.transport("fd 已取消")
+                            return
+                        }
                         let written = write(fd, pointer, remaining)
                         if written > 0 {
                             remaining -= written
@@ -188,24 +206,37 @@ final class FDByteStream: ByteStream, @unchecked Sendable {
                         if written < 0, errno == EAGAIN || errno == EWOULDBLOCK {
                             var descriptor = pollfd(fd: fd, events: Int16(POLLOUT),
                                                     revents: 0)
-                            _ = poll(&descriptor, 1, 200)
+                            let rc = poll(&descriptor, 1, 200)
+                            if rc > 0, (descriptor.revents & Int16(POLLERR | POLLNVAL)) != 0 {
+                                failed = DialerError.transport("fd 已关闭")
+                                return
+                            }
                             continue
                         }
-                        continuation.resume(throwing: DialerError.transport(
-                            "fd 写入失败：\(String(cString: strerror(errno)))"))
+                        failed = DialerError.transport(
+                            "fd 写入失败：\(String(cString: strerror(errno)))")
                         return
                     }
                 }
-                continuation.resume()
+                if let failed {
+                    continuation.resume(throwing: failed)
+                } else {
+                    continuation.resume()
+                }
             }
         }
     }
 
     func receive(max: Int = 65536) async throws -> Data? {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data?, Error>) in
-            queue.async { [fd] in
+        guard !isCancelled else { return nil }
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data?, Error>) in
+            Self.ioQueue.async { [weak self, fd] in
                 var data = Data(count: max)
                 while true {
+                    if self?.isCancelled != false {
+                        continuation.resume(returning: nil)
+                        return
+                    }
                     let count: Int = data.withUnsafeMutableBytes { raw in
                         guard let base = raw.baseAddress else { return -1 }
                         return recv(fd, base, max, 0)
@@ -222,11 +253,19 @@ final class FDByteStream: ByteStream, @unchecked Sendable {
                     if errno == EINTR { continue }
                     if errno == EAGAIN || errno == EWOULDBLOCK {
                         var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                        _ = poll(&descriptor, 1, 200)
+                        let rc = poll(&descriptor, 1, 200)
+                        if rc > 0, (descriptor.revents & Int16(POLLERR | POLLNVAL)) != 0 {
+                            continuation.resume(returning: nil)
+                            return
+                        }
                         continue
                     }
-                    continuation.resume(throwing: DialerError.transport(
-                        "fd 读取失败：\(String(cString: strerror(errno)))"))
+                    if self?.isCancelled != false {
+                        continuation.resume(returning: nil)
+                    } else {
+                        continuation.resume(throwing: DialerError.transport(
+                            "fd 读取失败：\(String(cString: strerror(errno)))"))
+                    }
                     return
                 }
             }
@@ -238,6 +277,11 @@ final class FDByteStream: ByteStream, @unchecked Sendable {
     }
 
     func cancel() {
+        lock.lock()
+        if cancelled { lock.unlock(); return }
+        cancelled = true
+        lock.unlock()
+        shutdown(fd, SHUT_RDWR)
         // relay 结束时调用：只关这一端，fd 的所有权在桥里。
         if ownsFD { Darwin.close(fd) }
     }

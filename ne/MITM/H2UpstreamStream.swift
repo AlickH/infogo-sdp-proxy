@@ -177,9 +177,15 @@ final class H2UpstreamStream: @unchecked Sendable {
     }
 
     private func h2Headers(_ req: HTTP1Request) -> [(String, String)] {
+        let h2Path: String
+        if req.target == "*" || req.target.hasPrefix("/") {
+            h2Path = req.target
+        } else {
+            h2Path = HTTP1Engine.path(of: req)
+        }
         var headers: [(String, String)] = [
             (":method", req.method),
-            (":path", req.target.hasPrefix("/") ? req.target : "/" + req.target),
+            (":path", h2Path),
             (":scheme", scheme),
             (":authority", req.value("Host")?.trimmingCharacters(in: .whitespaces)
                 .isEmpty == false ? req.value("Host")! : authority),
@@ -223,7 +229,11 @@ final class H2UpstreamStream: @unchecked Sendable {
                 }, onFinish: { [weak self] in
                     self?.receiveFinish()
                 })
-                for chunk in pending { request.sendBody(chunk) { _ in } }
+                for chunk in pending {
+                    request.sendBody(chunk) { [weak self] error in
+                        if let error { self?.fail(error) }
+                    }
+                }
                 if finished && !endedWithHeaders { request.finishSend() }
             }
         }
@@ -260,7 +270,7 @@ final class H2UpstreamStream: @unchecked Sendable {
         case .wait: break
         }
         return try await withCheckedThrowingContinuation { continuation in
-            switch enqueue(continuation) {
+            switch enqueue(continuation, max: max) {
             case .data(let data): continuation.resume(returning: data)
             case .eof: continuation.resume(returning: nil)
             case .error(let error): continuation.resume(throwing: error)
@@ -292,20 +302,22 @@ final class H2UpstreamStream: @unchecked Sendable {
     }
 
     /// 同步登记等待者；如果期间已有数据/EOF/错误，直接返回结果。
-    private func enqueue(_ continuation: CheckedContinuation<Data?, Error>) -> ReceiveStep {
+    private func enqueue(_ continuation: CheckedContinuation<Data?, Error>, max: Int) -> ReceiveStep {
         lock.lock()
         defer { lock.unlock() }
         if let error = responseError { return .error(error) }
         let unread = responseBuffer.count - responseOffset
         if unread > 0 {
-            let out: Data
-            if responseOffset == 0 {
-                out = responseBuffer
-            } else {
-                out = Data(responseBuffer[(responseBuffer.startIndex + responseOffset)...])
+            if max >= unread && responseOffset == 0 {
+                let out = responseBuffer
+                responseBuffer.removeAll(keepingCapacity: responseBuffer.count <= 64 * 1024)
+                return .data(out)
             }
-            responseBuffer.removeAll(keepingCapacity: responseBuffer.count <= 64 * 1024)
-            responseOffset = 0
+            let take = min(max, unread)
+            let start = responseBuffer.startIndex + responseOffset
+            let out = Data(responseBuffer[start..<(start + take)])
+            responseOffset += take
+            compactResponseLocked()
             return .data(out)
         }
         if responseFinished { return .eof }
@@ -370,6 +382,10 @@ final class H2UpstreamStream: @unchecked Sendable {
 
     private func receiveBody(_ data: Data) {
         lock.lock()
+        if responseFinished || bodyForbidden {
+            lock.unlock()
+            return
+        }
         var payload = data
         if let remaining = responseRemaining {
             if remaining <= 0 {
@@ -488,6 +504,7 @@ private struct ChunkedBodyDecoder {
 
     private var buffer = Data()
     private var offset = 0
+    private var readingTrailers = false
     private(set) var done = false
 
     mutating func feed(_ data: Data) -> ([Data], String?) {
@@ -503,21 +520,27 @@ private struct ChunkedBodyDecoder {
         while !done {
             let start = buffer.startIndex + offset
             let slice = buffer[start..<buffer.endIndex]
+            if readingTrailers {
+                if slice.count >= 2 && slice[slice.startIndex] == 13 && slice[slice.startIndex + 1] == 10 {
+                    offset = buffer.count
+                    done = true
+                } else if let endRange = slice.range(of: Self.crlf2) {
+                    offset = buffer.distance(from: buffer.startIndex, to: endRange.upperBound)
+                    done = true
+                }
+                break
+            }
             guard let lineEnd = slice.range(of: Self.crlf) else { break }
             let line = String(decoding: slice[..<lineEnd.lowerBound], as: UTF8.self)
             let sizePart = line.split(separator: ";").first ?? ""
-            guard let size = Int(sizePart.trimmingCharacters(in: .whitespaces), radix: 16)
+            guard let size = Int(sizePart.trimmingCharacters(in: .whitespaces), radix: 16),
+                  size >= 0
             else { return (chunks, "chunk size") }
             let afterHeader = buffer.distance(from: buffer.startIndex, to: lineEnd.upperBound)
             if size == 0 {
-                let tailSlice = buffer[(buffer.startIndex + afterHeader)..<buffer.endIndex]
-                if tailSlice.range(of: Self.crlf2) != nil || tailSlice == Self.crlf {
-                    offset = buffer.count
-                    done = true
-                } else {
-                    offset = afterHeader
-                }
-                break
+                offset = afterHeader
+                readingTrailers = true
+                continue
             }
             guard buffer.count - afterHeader >= size + 2 else { break }
             let bodyStart = buffer.startIndex + afterHeader

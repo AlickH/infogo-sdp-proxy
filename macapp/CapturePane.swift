@@ -231,6 +231,9 @@ struct CapturePane: View {
         }
     }
 
+    /// 界面单次文本预览上限，避免数 MB 响应体在 SwiftUI Text 中排版阻塞主线程（导出 HAR 仍保留完整内容）。
+    private static let bodyPreviewCharLimit = 128 * 1024
+
     @ViewBuilder
     private func bodySection(_ title: String, data: Data?,
                              text: String?, truncated: Bool) -> some View {
@@ -243,10 +246,19 @@ struct CapturePane: View {
                     }
                 }
                 if let text {
-                    Text(text)
+                    let isPreviewClipped = text.count > Self.bodyPreviewCharLimit
+                    let display = isPreviewClipped
+                        ? String(text.prefix(Self.bodyPreviewCharLimit))
+                        : text
+                    Text(display)
                         .font(.system(size: 10, design: .monospaced))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                    if isPreviewClipped {
+                        Text("（正文共 \(byteText(data.count))，界面仅预览前 128K 字符，完整内容请导出 HAR 或打开目录查看）")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary)
+                    }
                 } else {
                     Text("（二进制内容 \(byteText(data.count))，未在界面展开）")
                         .font(.system(size: 10))
@@ -281,7 +293,7 @@ struct CapturePane: View {
     /// 进入页面时问一次扩展：是否有活动会话（隧道重启/限额结束都会变）。
     private func refreshCaptureStatus() {
         MergedTunnel.captureCommand("capture-status") { text in
-            capturing = !(Self.sessionName(from: text) ?? "").isEmpty
+            capturing = !(Self.jsonString(from: text, key: "session") ?? "").isEmpty
         }
     }
 
@@ -293,7 +305,7 @@ struct CapturePane: View {
         MergedTunnel.captureCommand(start ? "capture-start" : "capture-stop") { text in
             captureBusy = false
             if start {
-                if let name = Self.sessionName(from: text), !name.isEmpty {
+                if let name = Self.jsonString(from: text, key: "session"), !name.isEmpty {
                     capturing = true
                     reloadSessions(selecting: name)
                     notice = "正在抓包：\(name)"
@@ -356,12 +368,6 @@ struct CapturePane: View {
         return obj[key] as? Int
     }
 
-    private static func sessionName(from text: String?) -> String? {
-        guard let text, let data = text.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let name = obj["session"] as? String else { return nil }
-        return name
-    }
 
     private func reloadSessions(selecting preferred: String? = nil) {
         sessionsGeneration += 1
@@ -492,8 +498,7 @@ struct CapturePane: View {
     }
 
     private func url(of record: CaptureRecord) -> String {
-        let port = (record.port == 443 || record.port == 80) ? "" : ":\(record.port)"
-        return "\(record.scheme)://\(record.host)\(port)\(record.path)"
+        record.url
     }
 
     private func statusColor(_ status: Int?) -> Color {

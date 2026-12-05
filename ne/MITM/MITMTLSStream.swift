@@ -21,9 +21,12 @@ final class MITMTLSStream: @unchecked Sendable {
     private let connection: UnsafeMutableRawPointer
     /// 强引用 MITMServer 的宿主（MITMRuntime），保证在途 TLS 连接关闭前不会调用 MITMTLSFreeServer。
     private let serverOwner: AnyObject?
+    /// 共享并发 I/O 队列：避免每条 MITM 连接新建独立 DispatchQueue。
+    private static let sharedQueue = DispatchQueue(label: "mitm.tls.stream.shared",
+                                                   qos: .userInitiated,
+                                                   attributes: .concurrent)
     private let fd: Int32
     private let lock = NSLock()
-    private let queue = DispatchQueue(label: "mitm.tls.stream", attributes: .concurrent)
     private let timeout: TimeInterval
     private let cancelled = MITMOnceFlag()
     private let closedWrite = MITMOnceFlag()
@@ -45,7 +48,7 @@ final class MITMTLSStream: @unchecked Sendable {
     func send(_ data: Data) async throws {
         guard !cancelled.fired else { throw MITMStreamError.cancelled }
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            queue.async { [weak self] in
+            Self.sharedQueue.async { [weak self] in
                 guard let self else { cont.resume(throwing: MITMStreamError.cancelled); return }
                 do {
                     try self.writeAll(data)
@@ -60,7 +63,7 @@ final class MITMTLSStream: @unchecked Sendable {
     func receive(max: Int) async throws -> Data? {
         guard !cancelled.fired else { return nil }
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in
-            queue.async { [weak self] in
+            Self.sharedQueue.async { [weak self] in
                 guard let self else { cont.resume(returning: nil); return }
                 do {
                     cont.resume(returning: try self.readOnce(max: max))

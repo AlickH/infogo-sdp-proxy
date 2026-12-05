@@ -109,9 +109,10 @@ struct RewriteConfig: Equatable {
     /// 找出「配了但永远不会生效」的规则：启用了，但 hosts 都不在 MITM 解密
     /// 名单里。没有 MITM 就拿不到明文 URL，改写无从谈起。
     func unreachable(mitm: MITMConfig) -> [RewriteRule] {
-        rules.filter { rule in
+        let hostList = mitm.hostList
+        return rules.filter { rule in
             guard rule.enabled, !rule.hosts.isEmpty else { return false }
-            return !rule.hosts.contains { mitm.hostList.shouldIntercept(host: $0, port: 443) }
+            return !rule.hosts.contains { hostList.shouldIntercept(host: $0, port: 443) }
         }
     }
 }

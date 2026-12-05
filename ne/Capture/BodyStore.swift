@@ -120,7 +120,7 @@ final class BodyStore: @unchecked Sendable {
                 try data.write(to: binURL, options: .atomic)
             }
             let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.outputFormatting = [.sortedKeys]
             try encoder.encode(stored)
                 .write(to: root.appendingPathComponent("\(stored.key).json"),
                        options: .atomic)

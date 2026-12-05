@@ -645,7 +645,7 @@ extension MergedProvider {
             dispatcher.setQUICBlockPredicate(nil)
             return
         }
-        let hosts = runtime.mitm.hostList
+        let hosts = runtime.hostList
         dispatcher.setECHStripPredicate { host in
             hosts.shouldIntercept(host: host, port: 443)
         }
