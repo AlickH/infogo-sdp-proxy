@@ -19,8 +19,22 @@ final class PolicyLatencyCache: ObservableObject {
 
     func mergeLatencies(_ incoming: [String: Int]) {
         guard !incoming.isEmpty else { return }
-        for (k, v) in incoming {
-            latencies[k] = v
+        var next = latencies
+        var changed = false
+        for (k, v) in incoming where next[k] != v {
+            next[k] = v
+            changed = true
+        }
+        if next.count > 2000 {
+            let validNames = Set(ProfileStore.shared.effective.proxies.map(\.name))
+                .union(ProfileStore.shared.effective.proxyGroups.map(\.name))
+            for k in next.keys where incoming[k] == nil && !validNames.contains(k) {
+                next.removeValue(forKey: k)
+                changed = true
+            }
+        }
+        if changed {
+            latencies = next
         }
     }
 
@@ -33,7 +47,8 @@ final class PolicyLatencyCache: ObservableObject {
         if includeSmart {
             MergedTunnel.fetchSmartStats { [weak self] stats in
                 Task { @MainActor in
-                    self?.smartStats = stats
+                    guard let self, self.smartStats != stats else { return }
+                    self.smartStats = stats
                 }
             }
         }
@@ -102,6 +117,8 @@ final class PolicyLatencyCache: ObservableObject {
 
 /// 策略组实际生效成员与叶子节点延迟解析（与 NE 的 `MergedProvider+Policy` 对齐）。
 enum PolicyGroupResolver {
+    nonisolated(unsafe) private static let sharedDefaults = UserDefaults(suiteName: "KLU8GF65GP.com.alick.flame")
+
     static func groupsDictionary(from groups: [Profile.ProxyGroup]) -> [String: Profile.ProxyGroup] {
         Dictionary(groups.map { ($0.name.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
     }
@@ -156,8 +173,7 @@ enum PolicyGroupResolver {
             return members.first
         case "persistent":
             let persistedKey = "sdp.merged.persistent." + group.name.lowercased()
-            let defaults = UserDefaults(suiteName: "KLU8GF65GP.com.alick.flame")
-            if let saved = defaults?.string(forKey: persistedKey),
+            if let saved = sharedDefaults?.string(forKey: persistedKey),
                members.contains(saved), isNotFailing(saved) {
                 return saved
             }
@@ -524,10 +540,15 @@ private struct PolicyCardCustomizePopover: View {
         appearanceStore.appearance(for: groupName) != nil
     }
 
-    private var filteredCategories: [PolicyCardSymbolCategory] {
+    @State private var filteredCategories: [PolicyCardSymbolCategory] = []
+
+    private func updateFilteredCategories() {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return symbolCatalog.categories }
-        return symbolCatalog.categories.compactMap { cat in
+        guard !q.isEmpty else {
+            filteredCategories = symbolCatalog.categories
+            return
+        }
+        filteredCategories = symbolCatalog.categories.compactMap { cat in
             let matched = cat.symbols.filter { symbol in
                 if symbol.lowercased().contains(q) { return true }
                 return symbolCatalog.searchKeywords[symbol]?.contains(where: { $0.contains(q) }) == true
@@ -664,6 +685,10 @@ private struct PolicyCardCustomizePopover: View {
         .frame(width: 332)
         .onAppear {
             symbolCatalog.loadIfNeeded()
+            updateFilteredCategories()
+        }
+        .onChange(of: searchText) { _, _ in
+            updateFilteredCategories()
         }
         .onDisappear {
             symbolCatalog.unloadIfUnused()
@@ -726,21 +751,29 @@ struct PolicyPane: View {
             out.append(GroupSection(id: "__global__", title: "全局代理", groups: [globalGroup]))
         }
         guard !groups.isEmpty else { return out }
-        let hasCategories = groups.contains { !$0.category.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        if !hasCategories {
+        var uncategorized: [Profile.ProxyGroup] = []
+        var categoryOrder: [String] = []
+        var byCategory: [String: [Profile.ProxyGroup]] = [:]
+        for g in groups {
+            let cat = g.category.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cat.isEmpty {
+                uncategorized.append(g)
+            } else {
+                if byCategory[cat] == nil { categoryOrder.append(cat) }
+                byCategory[cat, default: []].append(g)
+            }
+        }
+        if categoryOrder.isEmpty {
             out.append(GroupSection(id: "__default__", title: "代理组", groups: groups))
             return out
         }
-        let uncategorized = groups.filter { $0.category.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if !uncategorized.isEmpty {
             out.append(GroupSection(id: "__default__", title: "代理组", groups: uncategorized))
         }
-        var seen = Set<String>()
-        for g in groups {
-            let cat = g.category.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cat.isEmpty, seen.insert(cat).inserted else { continue }
-            let members = groups.filter { $0.category.trimmingCharacters(in: .whitespacesAndNewlines) == cat }
-            out.append(GroupSection(id: cat, title: cat, groups: members))
+        for cat in categoryOrder {
+            if let members = byCategory[cat] {
+                out.append(GroupSection(id: cat, title: cat, groups: members))
+            }
         }
         return out
     }
@@ -1084,31 +1117,6 @@ struct PolicyGroupSheet: View {
         return group.proxies.first ?? ""
     }
 
-    private var displayedMembers: [String] {
-        var list = group.proxies
-        if hideUnavailable {
-            list = list.filter { member in
-                if isCurrent(member) { return true }
-                if RejectPolicy.isBuiltinPolicy(member) { return true }
-                if let ms = memberLatency(member) { return ms >= 0 }
-                return false
-            }
-        }
-        if sortByLatency {
-            list.sort { a, b in
-                func rank(_ m: String) -> Int {
-                    guard let ms = memberLatency(m) else { return Int.max - 1 }
-                    return ms >= 0 ? ms : Int.max
-                }
-                let la = rank(a)
-                let lb = rank(b)
-                if la != lb { return la < lb }
-                return false
-            }
-        }
-        return list
-    }
-
     private var probeTargetPolicies: [String] {
         PolicyGroupResolver.probeTargetPolicies(for: group, groupsByKey: groupsByKey)
     }
@@ -1181,7 +1189,7 @@ struct PolicyGroupSheet: View {
         }
     }
 
-    private func isCurrent(_ member: String) -> Bool {
+    private func isCurrent(_ member: String, resolvedAutoBest: String?) -> Bool {
         // 强制选择优先于 select 的第一个成员/url-test 的自动最优；
         // 之前非 select 组只比较 autoBest，导致强制选中后勾仍停在自动节点。
         if !forced.isEmpty {
@@ -1189,12 +1197,12 @@ struct PolicyGroupSheet: View {
                 ? member.caseInsensitiveCompare(forced) == .orderedSame
                 : member == forced
         }
-        return (isSelect && member == selection) || member == autoBest
+        return (isSelect && member == selection) || member == resolvedAutoBest
     }
 
     /// 成员卡：紧凑三列自适应系统亮暗色卡片。
-    private func memberCard(_ member: String) -> some View {
-        let current = isCurrent(member)
+    private func memberCard(_ member: String, resolvedAutoBest: String?, leaf: String?, latency: Int?) -> some View {
+        let current = isCurrent(member, resolvedAutoBest: resolvedAutoBest)
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         return MetricTileCard(
             icon: memberIcon(member),
@@ -1206,7 +1214,7 @@ struct PolicyGroupSheet: View {
             topTrailing: {
                 if isProbingMember(member) {
                     ProbingDotsText(compact: true, adaptive: false)
-                } else if let ms = memberLatency(member) {
+                } else if let ms = latency {
                     ProxyMetadataTag(
                         text: ms >= 0 ? "\(ms) ms" : "超时",
                         backgroundColor: memberLatencyBadgeTint(ms),
@@ -1216,7 +1224,7 @@ struct PolicyGroupSheet: View {
                 }
             },
             bottomLeading: {
-                Text(memberSubtitle(member))
+                Text(memberSubtitle(member, leaf: leaf))
                     .font(.system(size: 9.5, weight: .medium))
                     .foregroundStyle(.white.opacity(0.80))
                     .lineLimit(1)
@@ -1326,7 +1334,7 @@ struct PolicyGroupSheet: View {
         }
     }
 
-    private func memberSubtitle(_ member: String) -> String {
+    private func memberSubtitle(_ member: String, leaf: String?) -> String {
         var parts: [String] = []
         if member.uppercased() == "DIRECT" {
             parts.append("直连")
@@ -1339,7 +1347,7 @@ struct PolicyGroupSheet: View {
             }
         } else {
             if subGroupNames.contains(member) {
-                if let leaf = memberLeaf(member) {
+                if let leaf {
                     parts.append("代理组 · \(leaf)")
                 } else {
                     parts.append("代理组")
@@ -1350,7 +1358,7 @@ struct PolicyGroupSheet: View {
                 parts.append("节点")
             }
         }
-        let statKey = memberLeaf(member) ?? member
+        let statKey = leaf ?? member
         if isSmart, let st = cache.smartStats[statKey] {
             if st.cooldownSec > 0 {
                 parts.append("冷却 \(st.cooldownSec)s")
@@ -1362,23 +1370,11 @@ struct PolicyGroupSheet: View {
         return parts.joined(separator: " · ")
     }
 
-    private func latencyTint(_ ms: Int) -> Color {
-        if ms < 100 { return GlassCardTintPalette.connectionGreen }
-        if ms < 300 { return GlassCardTintPalette.orange }
-        return GlassCardTintPalette.red
-    }
-
     /// 将内部等效延迟成本（scoreMs，越低越好）换算为直观的 0–100 评分（越高越好）。
     private func displaySmartScore(_ scoreMs: Int) -> Int {
         let clamped = max(0, scoreMs)
         let raw = 100.0 / (1.0 + Double(clamped) / 250.0)
         return min(100, max(0, Int(raw.rounded())))
-    }
-
-    private func smartScoreTint(_ score: Int) -> Color {
-        if score >= 70 { return GlassCardTintPalette.connectionGreen }
-        if score >= 45 { return GlassCardTintPalette.orange }
-        return GlassCardTintPalette.red
     }
 
     var body: some View {
@@ -1438,13 +1434,54 @@ struct PolicyGroupSheet: View {
             // ScrollView 因此拿不到内容总高度，表现就是「滚不动」。
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    let visibleMembers = displayedMembers
+                    let resolvedAutoBest = autoBest
+                    var leafMap: [String: String?] = [:]
+                    var latencyMap: [String: Int] = [:]
+                    let _ = {
+                        leafMap.reserveCapacity(group.proxies.count)
+                        latencyMap.reserveCapacity(group.proxies.count)
+                        for m in group.proxies {
+                            let leaf = memberLeaf(m)
+                            leafMap[m] = leaf
+                            if let leaf, let ms = cache.latencies[leaf] {
+                                latencyMap[m] = ms
+                            } else if let ms = cache.latencies[m] {
+                                latencyMap[m] = ms
+                            }
+                        }
+                    }()
+                    let visibleMembers: [String] = {
+                        var list = group.proxies
+                        if hideUnavailable {
+                            list = list.filter { member in
+                                if isCurrent(member, resolvedAutoBest: resolvedAutoBest) { return true }
+                                if RejectPolicy.isBuiltinPolicy(member) { return true }
+                                if let ms = latencyMap[member] { return ms >= 0 }
+                                return false
+                            }
+                        }
+                        if sortByLatency {
+                            list.sort { a, b in
+                                let msA = latencyMap[a]
+                                let msB = latencyMap[b]
+                                let rankA = msA.map { $0 >= 0 ? $0 : Int.max } ?? (Int.max - 1)
+                                let rankB = msB.map { $0 >= 0 ? $0 : Int.max } ?? (Int.max - 1)
+                                return rankA < rankB
+                            }
+                        }
+                        return list
+                    }()
                     LazyVGrid(
                         columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3),
                         spacing: 8
                     ) {
-                        ForEach(Array(visibleMembers.enumerated()), id: \.element) { _, member in
-                            memberCard(member)
+                        ForEach(visibleMembers, id: \.self) { member in
+                            memberCard(
+                                member,
+                                resolvedAutoBest: resolvedAutoBest,
+                                leaf: leafMap[member] ?? nil,
+                                latency: latencyMap[member]
+                            )
                         }
                     }
 

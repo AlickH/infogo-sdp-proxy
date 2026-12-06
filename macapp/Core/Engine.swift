@@ -9,12 +9,12 @@ import Combine
 final class Engine: ObservableObject, @unchecked Sendable {
     @Published var state = "login_required"   // login_required|scanning|checking|connected|offline
     @Published var username = ""
-    @Published var logs: [String] = []
-    @Published var resourceCount = 0
     @Published var sessionOK = false
     @Published var loginError = ""
     @Published var qrURL = ""
     @Published var qrTS: Int64 = 0
+
+    let logChanged = PassthroughSubject<Void, Never>()
 
     let cfgPath: String
     private(set) var cfg: SDPConfig
@@ -27,8 +27,9 @@ final class Engine: ObservableObject, @unchecked Sendable {
     private var scannedAt: Int64?
     private let scanLock = NSLock()
     private var sessionTimer: DispatchSourceTimer?
-    private var policyTimer: DispatchSourceTimer?
     private let logLock = NSLock()
+    private var logs: [String] = []
+    private let logIOQueue = DispatchQueue(label: "com.infogo.sdp.engine.log", qos: .utility)
 
     init(cfgPath: String = SDPConfig.defaultPath) {
         self.cfgPath = cfgPath
@@ -47,14 +48,23 @@ final class Engine: ObservableObject, @unchecked Sendable {
         store.setConfigResources(cfg.resources ?? [])
     }
 
+    func logsSnapshot() -> [String] {
+        logLock.lock(); defer { logLock.unlock() }
+        return logs
+    }
+
     func log(_ s: String) {
-        let line = "\(Self.df.string(from: Date())) \(s)"
-        logLock.lock()
-        logs.append(line)
-        if logs.count > 300 { logs.removeFirst(logs.count - 300) }
-        logLock.unlock()
-        appendToFile(line)
-        DispatchQueue.main.async { NotificationCenter.default.post(name: .engineLog, object: line) }
+        let now = Date()
+        logIOQueue.async { [weak self] in
+            guard let self else { return }
+            let line = "\(Self.df.string(from: now)) \(s)"
+            self.logLock.lock()
+            self.logs.append(line)
+            if self.logs.count > 300 { self.logs.removeFirst(self.logs.count - 300) }
+            self.logLock.unlock()
+            self.appendToFile(line)
+            self.logChanged.send(())
+        }
     }
 
     private var logPath: String {
@@ -138,7 +148,6 @@ final class Engine: ObservableObject, @unchecked Sendable {
 
     private func stopTimers() {
         sessionTimer?.cancel(); sessionTimer = nil
-        policyTimer?.cancel(); policyTimer = nil
     }
 
     // MARK: - 登录
@@ -375,7 +384,7 @@ final class Engine: ObservableObject, @unchecked Sendable {
             }
             log("[会话] 检查: \(ok ? "正常" : "失效")")
             DispatchQueue.main.async {
-                self.sessionOK = ok
+                if self.sessionOK != ok { self.sessionOK = ok }
                 if ok {
                     if self.state == "offline" || self.state == "login_required" { self.state = "connected" }
                 } else if self.state == "connected" {
@@ -433,7 +442,6 @@ final class Engine: ObservableObject, @unchecked Sendable {
             for (host, resid) in (cfg.learnedResources ?? [:]) {
                 store.addLearned(host: host, resid: resid)
             }
-            DispatchQueue.main.async { self.resourceCount = self.store.snapshot().count }
             log("[资源] 策略表 \(out.count) 条")
         } catch {
             log("[资源] 拉取失败: \(error)")
@@ -465,7 +473,8 @@ final class Engine: ObservableObject, @unchecked Sendable {
                 // 端口 1~32 在企业内网资源里几乎不会出现，这样判不会误伤
                 // 常见的 443/5432/8080。
                 if PublicDNS.isIPv4(lhs),
-                   rhs.range(of: #"^\d{1,2}$"#, options: .regularExpression) != nil,
+                   (1...2).contains(rhs.utf8.count),
+                   rhs.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }),
                    let mask = Int(rhs), mask <= 32 {
                     host = "\(lhs)/\(rhs)"
                     ports = ""
@@ -509,8 +518,4 @@ final class Engine: ObservableObject, @unchecked Sendable {
         log("[退出] 已断开连接")
     }
 
-}
-
-extension Notification.Name {
-    static let engineLog = Notification.Name("sdp.engine.log")
 }

@@ -32,6 +32,7 @@ struct CapturePane: View {
     @State private var fullTextMatches: Set<Int>? = nil
     @State private var fullTextScanning = false
     @State private var fullTextGeneration = 0
+    @State private var fullTextTask: Task<Void, Never>?
     @State private var methodFilter = "全部方法"
     @State private var statusFilter: StatusFilter = .all
     @State private var selection: Int?
@@ -55,6 +56,12 @@ struct CapturePane: View {
         let formatter = DateFormatter()
         formatter.dateFormat = "MM-dd HH:mm:ss"
         return formatter
+    }()
+
+    private static let binaryByteFormatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .binary
+        return f
     }()
 
     private var root: URL? {
@@ -90,11 +97,11 @@ struct CapturePane: View {
                 guard record.error != nil || record.status == nil else { return false }
             }
             if !q.isEmpty {
-                let metaHit = record.url.lowercased().contains(q)
-                    || record.method.lowercased().contains(q)
-                    || (record.contentType?.lowercased().contains(q) ?? false)
-                    || (record.rule?.lowercased().contains(q) ?? false)
-                    || (record.error?.lowercased().contains(q) ?? false)
+                let metaHit = record.url.range(of: q, options: .caseInsensitive) != nil
+                    || record.method.range(of: q, options: .caseInsensitive) != nil
+                    || (record.contentType?.range(of: q, options: .caseInsensitive) != nil)
+                    || (record.rule?.range(of: q, options: .caseInsensitive) != nil)
+                    || (record.error?.range(of: q, options: .caseInsensitive) != nil)
                     || (record.status.map(String.init)?.contains(q) ?? false)
                 if fullTextSearch, let matches = fullTextMatches {
                     if !metaHit && !matches.contains(record.sequence) { return false }
@@ -342,7 +349,7 @@ struct CapturePane: View {
         let record = detail.record
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: 8) {
-                Text("\(record.method) \(url(of: record))")
+                Text("\(record.method) \(record.url)")
                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
                     .textSelection(.enabled)
                 Spacer()
@@ -530,9 +537,10 @@ struct CapturePane: View {
     }
 
     private func triggerFullTextSearchIfNeeded() {
+        fullTextTask?.cancel()
         fullTextGeneration += 1
         let gen = fullTextGeneration
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard fullTextSearch, !q.isEmpty, let dir = sessionDirectory, !records.isEmpty else {
             fullTextMatches = nil
             fullTextScanning = false
@@ -540,14 +548,18 @@ struct CapturePane: View {
         }
         fullTextScanning = true
         let snapshot = records
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15) {
+        fullTextTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
             var matched = Set<Int>()
             for record in snapshot {
+                if Task.isCancelled { return }
                 let detail = CaptureReader.detail(of: record, in: dir)
                 var hit = false
                 if let headers = detail.headers {
                     for h in headers.request + headers.response {
-                        if h.name.lowercased().contains(q) || h.value.lowercased().contains(q) {
+                        if h.name.range(of: q, options: .caseInsensitive) != nil
+                            || h.value.range(of: q, options: .caseInsensitive) != nil {
                             hit = true
                             break
                         }
@@ -561,7 +573,7 @@ struct CapturePane: View {
                         maxOutputBytes: 1024 * 1024
                     )
                     if let text = String(data: dec.data, encoding: .utf8),
-                       text.lowercased().contains(q) {
+                       text.range(of: q, options: .caseInsensitive) != nil {
                         hit = true
                     }
                 }
@@ -574,13 +586,14 @@ struct CapturePane: View {
                         maxOutputBytes: 1024 * 1024
                     )
                     if let text = String(data: dec.data, encoding: .utf8),
-                       text.lowercased().contains(q) {
+                       text.range(of: q, options: .caseInsensitive) != nil {
                         hit = true
                     }
                 }
                 if hit { matched.insert(record.sequence) }
             }
-            DispatchQueue.main.async {
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
                 guard gen == fullTextGeneration else { return }
                 fullTextMatches = matched
                 fullTextScanning = false
@@ -859,10 +872,6 @@ struct CapturePane: View {
         return parts.joined(separator: " · ")
     }
 
-    private func url(of record: CaptureRecord) -> String {
-        record.url
-    }
-
     private func statusColor(_ status: Int?) -> Color {
         guard let status else { return .secondary }
         switch status {
@@ -874,6 +883,6 @@ struct CapturePane: View {
     }
 
     private func byteText(_ bytes: Int) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .binary)
+        Self.binaryByteFormatter.string(fromByteCount: Int64(bytes))
     }
 }

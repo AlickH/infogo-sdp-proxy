@@ -7,9 +7,9 @@ import AppKit
 /// 目前只有「配置列表」——多份配置档案的入口。以后有更多全局项
 /// （更新、外观等）也放这里，保持「系统设置」那种一列条目的形态。
 struct SettingsPane: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
     @ObservedObject var store = ProfileStore.shared
-    @ObservedObject var nav: Navigation
+    let nav: Navigation
     @ObservedObject private var vpn = MergedVPN.shared
     @ObservedObject private var tour = SnapshotTour.shared
     @ObservedObject private var icloudSync = ICloudProfileSync.shared
@@ -108,9 +108,14 @@ struct SettingsPane: View {
                 }
                 .buttonStyle(.plain)
                 .onAppear {
-                    caStatus = MITMCA.status()
                     mitmEnabled = MITMSettings.isEnabled
                     mitmHostCount = MITMSettings.hostnames.count
+                    DispatchQueue.global(qos: .utility).async {
+                        let status = MITMCA.status()
+                        DispatchQueue.main.async {
+                            caStatus = status
+                        }
+                    }
                 }
             } header: {
                 Text("HTTPS 解密（MITM）")

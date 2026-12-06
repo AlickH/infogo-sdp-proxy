@@ -802,7 +802,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
 
     /// 从另一进程修改后同步最新的出站模式与全局出口。
     func syncRoutingFromTunnel() {
-        MergedTunnel.shared.reloadFromDefaults()
+        MergedTunnel.shared.reloadRoutingFromDefaults()
         let mode = MergedTunnel.shared.routingMode
         let gp = MergedTunnel.shared.globalProxy
         if routingMode != mode { routingMode = mode }
@@ -835,10 +835,28 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         )
     }
 
+    private var vpnLogBytes = -1
+
     private func note(_ text: String) {
         let line = "\(Self.iso8601Now()) \(text)\n"
         let path = SharedStore.vpnLogPath
-        logQueue.async {
+        logQueue.async { [weak self] in
+            guard let self else { return }
+            let fm = FileManager.default
+            if self.vpnLogBytes < 0 {
+                self.vpnLogBytes = (try? fm.attributesOfItem(atPath: path))?[.size] as? Int ?? 0
+            }
+            let limit = 2 * 1024 * 1024
+            if self.vpnLogBytes > limit {
+                let backup = path + ".1"
+                try? fm.removeItem(atPath: backup)
+                if self.vpnLogBytes > limit * 2 {
+                    try? fm.removeItem(atPath: path)
+                } else {
+                    try? fm.moveItem(atPath: path, toPath: backup)
+                }
+                self.vpnLogBytes = 0
+            }
             let data = Data(line.utf8)
             if let h = FileHandle(forWritingAtPath: path) {
                 h.seekToEndOfFile()
@@ -847,6 +865,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             } else {
                 try? data.write(to: URL(fileURLWithPath: path))
             }
+            self.vpnLogBytes += data.count
         }
     }
 }

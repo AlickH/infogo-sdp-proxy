@@ -267,10 +267,11 @@ private struct RequestsTableContainer: View {
         }
     }
 
+    private nonisolated static let detailDecoder = JSONDecoder()
+
     private var environment: RequestActionEnvironment {
         let selection = mitmSelection
         return RequestActionEnvironment(
-            refresh: { store.refresh() },
             close: { relayID in
                 MergedTunnel.closeConnection(relayID: relayID) { _ in store.refresh() }
             },
@@ -292,7 +293,7 @@ private struct RequestsTableContainer: View {
                 MergedTunnel.fetchMITMTransactionDetail(id: txID) { data in
                     guard let data else { return }
                     Task.detached(priority: .userInitiated) {
-                        guard let detail = try? JSONDecoder().decode(MITMTransactionDetailPayload.self, from: data),
+                        guard let detail = try? Self.detailDecoder.decode(MITMTransactionDetailPayload.self, from: data),
                               let raw = detail.responseBodyData, !raw.isEmpty else { return }
                         let formatted = HTTPBodyDecoder.format(
                             raw,
@@ -314,7 +315,7 @@ private struct RequestsTableContainer: View {
                 MergedTunnel.fetchMITMTransactionDetail(id: txID) { data in
                     guard let data else { return }
                     Task.detached(priority: .userInitiated) {
-                        guard let detail = try? JSONDecoder().decode(MITMTransactionDetailPayload.self, from: data) else { return }
+                        guard let detail = try? Self.detailDecoder.decode(MITMTransactionDetailPayload.self, from: data) else { return }
                         let curl = HTTPBodyDecoder.buildCURL(
                             method: detail.method,
                             url: detail.fullURL,
@@ -334,7 +335,7 @@ private struct RequestsTableContainer: View {
                 MergedTunnel.fetchMITMTransactionDetail(id: txID) { data in
                     guard let data else { return }
                     Task.detached(priority: .userInitiated) {
-                        guard let detail = try? JSONDecoder().decode(MITMTransactionDetailPayload.self, from: data) else { return }
+                        guard let detail = try? Self.detailDecoder.decode(MITMTransactionDetailPayload.self, from: data) else { return }
                         var bodyStr: String? = nil
                         if let raw = detail.requestBodyData, !raw.isEmpty {
                             let dec = HTTPBodyDecoder.decodePayload(
@@ -474,6 +475,7 @@ private struct RequestsTableContainer: View {
                     || (row.method?.lowercased().contains(q) ?? false)
                     || (row.fullURL?.lowercased().contains(q) ?? false)
                     || (row.statusCode.map(String.init)?.contains(q) ?? false)
+                    || (row.statusCode.map { "\($0 / 100)xx" } == q)
                     || (row.isMITM && "mitm".contains(q))
                     || (row.error?.lowercased().contains(q) ?? false)
             }
@@ -808,8 +810,6 @@ private struct RequestsNativeTableView: NSViewRepresentable {
             tab.hasInitialLoad = true
             let tableView = tab.tableView
 
-            if newRows == tab.rows { return }
-
             // 行数与行序 ID 未变时仅增量刷新变化行，零整表重建。
             if newRows.count == tab.rows.count {
                 var sameOrder = true
@@ -824,8 +824,8 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                     }
                 }
                 if sameOrder {
-                    tab.rows = newRows
                     if !changed.isEmpty {
+                        tab.rows = newRows
                         let cols = IndexSet(integersIn: 0..<tableView.numberOfColumns)
                         tableView.reloadData(forRowIndexes: changed, columnIndexes: cols)
                     }
@@ -1622,6 +1622,9 @@ final class AppAttributionStore: ObservableObject {
     private var timer: Timer?
     private var observerCount = 0
     private var inFlight = false
+    private var consecutiveFailures = 0
+    private var ticksUntilRetry = 0
+    private nonisolated static let decoder = JSONDecoder()
 
     private static let endpoint = URL(string: "http://127.0.0.1:19517/mapping")!
 
@@ -1640,7 +1643,14 @@ final class AppAttributionStore: ObservableObject {
         guard timer == nil else { return }
         reload()
         let timer = Timer(timeInterval: 1, repeats: true) { _ in
-            Task { @MainActor in AppAttributionStore.shared.reload() }
+            Task { @MainActor in
+                let store = AppAttributionStore.shared
+                if store.ticksUntilRetry > 0 {
+                    store.ticksUntilRetry -= 1
+                    return
+                }
+                store.reload()
+            }
         }
         RunLoop.main.add(timer, forMode: .default)
         self.timer = timer
@@ -1658,7 +1668,7 @@ final class AppAttributionStore: ObservableObject {
         inFlight = true
         let task = session.dataTask(with: Self.endpoint) { [weak self] data, _, _ in
             let parsed: [UInt16: AppAttribution]? = data.flatMap { data in
-                guard let decoded = try? JSONDecoder().decode(Mapping.self, from: data) else { return nil }
+                guard let decoded = try? Self.decoder.decode(Mapping.self, from: data) else { return nil }
                 var next: [UInt16: AppAttribution] = [:]
                 for (key, app) in decoded.ports {
                     if let port = UInt16(key) { next[port] = app }
@@ -1669,10 +1679,18 @@ final class AppAttributionStore: ObservableObject {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.inFlight = false
-                    if let parsed, parsed != self.ports {
-                        self.ports = parsed
-                    } else if parsed == nil, !self.ports.isEmpty {
-                        self.ports = [:]
+                    if let parsed {
+                        self.consecutiveFailures = 0
+                        self.ticksUntilRetry = 0
+                        if parsed != self.ports {
+                            self.ports = parsed
+                        }
+                    } else {
+                        self.consecutiveFailures += 1
+                        self.ticksUntilRetry = self.consecutiveFailures >= 2 ? 4 : 0
+                        if !self.ports.isEmpty {
+                            self.ports = [:]
+                        }
                     }
                 }
             }
@@ -1696,7 +1714,6 @@ final class CachedFavicon: @unchecked Sendable {
     let image: NSImage
     /// nil 表示图标本身是透明背景（展示时保持透明）；非 nil 为边缘采样出的主背景色。
     let backgroundNSColor: NSColor?
-    var backgroundColor: Color? { backgroundNSColor.map(Color.init(nsColor:)) }
 
     init(image: NSImage, backgroundNSColor: NSColor?) {
         self.image = image
@@ -1725,7 +1742,17 @@ final class FaviconStore {
     /// 查明"这个域名在 443 上根本没有网页"的集合：CDN、调度、邮件这类基础
     /// 设施域名。它们没有图标是必然的，和"有网页但没做 favicon"不是一回事。
     private var infrastructureHosts: Set<String> = []
+    private static let maxSetEntries = 4096
     private static let maxEntries = 500
+    private nonisolated static let evictionLock = NSLock()
+    nonisolated(unsafe) private static var diskWritesSinceEvict = 0
+
+    private static func insertBounded(_ value: String, into set: inout Set<String>) {
+        if set.count >= maxSetEntries {
+            set.removeAll(keepingCapacity: true)
+        }
+        set.insert(value)
+    }
 
     private nonisolated let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -1771,7 +1798,7 @@ final class FaviconStore {
                         self.memoryCache.setObject(decoded, forKey: key as NSString)
                         self.updatedHost.send(key)
                     } else {
-                        self.missingOnDisk.insert(key)
+                        Self.insertBounded(key, into: &self.missingOnDisk)
                         self.request(host, urgent: urgent)
                     }
                 }
@@ -1803,7 +1830,7 @@ final class FaviconStore {
               !failed.contains(key),
               !PublicDNS.isIPv4(key),
               URL(string: "https://\(key)/") != nil else { return }
-        requested.insert(key)
+        Self.insertBounded(key, into: &requested)
         if urgent {
             urgentHosts.append(key)
         } else {
@@ -1816,7 +1843,11 @@ final class FaviconStore {
     ///
     /// 只排最近若干条：更远的行等滚到再抓，抢在前面只会挤占可见行的时间。
     func prefetch(_ hosts: [String]) {
-        for host in hosts where icon(for: host) == nil {
+        var seen = Set<String>()
+        seen.reserveCapacity(hosts.count)
+        for host in hosts {
+            let key = Self.key(host)
+            guard !key.isEmpty, seen.insert(key).inserted, icon(for: host) == nil else { continue }
             loadIfNeeded(host, urgent: false)
         }
     }
@@ -1863,18 +1894,19 @@ final class FaviconStore {
             guard let cached = await Task.detached(priority: .utility, operation: {
                 Self.decodeFavicon(from: data)
             }).value else {
-                failed.insert(host)
+                Self.insertBounded(host, into: &failed)
                 return
             }
             store(cached, data: data, for: domain)
             if domain != host { store(cached, data: data, for: host) }
         case .siteWithoutIcon:
-            failed.insert(host)
+            Self.insertBounded(host, into: &failed)
             updatedHost.send(Self.key(host))
         case .infrastructure:
-            failed.insert(host)
-            infrastructureHosts.insert(Self.key(host))
-            updatedHost.send(Self.key(host))
+            let key = Self.key(host)
+            Self.insertBounded(host, into: &failed)
+            Self.insertBounded(key, into: &infrastructureHosts)
+            updatedHost.send(key)
         }
     }
 
@@ -2013,6 +2045,13 @@ final class FaviconStore {
     }
 
     private nonisolated static func evictDiskIfNeeded(in dir: URL, maxEntries: Int) {
+        evictionLock.lock()
+        diskWritesSinceEvict += 1
+        let shouldCheck = diskWritesSinceEvict >= 25
+        if shouldCheck { diskWritesSinceEvict = 0 }
+        evictionLock.unlock()
+        guard shouldCheck else { return }
+
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path)
         else { return }
         let images = names.filter { $0.hasSuffix(".img") }
@@ -2032,24 +2071,28 @@ final class FaviconStore {
 /// 应用图标：按可执行路径取系统图标，主线程只读内存缓存，后台异步解析文件系统与系统图标。
 @MainActor
 enum AppIconCache {
-    static var icons: [String: NSImage] = [:]
+    private static let icons: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 200
+        return c
+    }()
     static let updatedPath = PassthroughSubject<String, Never>()
     private static var missingPaths: Set<String> = []
     private static var loadingPaths: Set<String> = []
 
     static func clear() {
-        icons.removeAll()
+        icons.removeAllObjects()
         missingPaths.removeAll()
         loadingPaths.removeAll()
     }
 
     /// 仅读内存缓存（O(1)，零主线程文件系统查询）。未命中时调用 `loadIfNeeded(for:)`。
     static func icon(for path: String) -> NSImage? {
-        icons[path]
+        icons.object(forKey: path as NSString)
     }
 
     static func loadIfNeeded(for path: String) {
-        guard icons[path] == nil,
+        guard icons.object(forKey: path as NSString) == nil,
               !missingPaths.contains(path),
               !loadingPaths.contains(path) else { return }
         loadingPaths.insert(path)
@@ -2068,10 +2111,10 @@ enum AppIconCache {
             await MainActor.run {
                 loadingPaths.remove(path)
                 if let resolved {
-                    if icons.count >= 200 { icons.removeAll() }
-                    icons[path] = resolved
+                    icons.setObject(resolved, forKey: path as NSString)
                     updatedPath.send(path)
                 } else {
+                    if missingPaths.count >= 1024 { missingPaths.removeAll(keepingCapacity: true) }
                     missingPaths.insert(path)
                 }
             }
@@ -2110,7 +2153,6 @@ struct RequestActionContext {
 
 /// 动作可以用到的副作用（刷新、断开、加规则、导出、重放…）。动作本身不碰 UI 和存储。
 struct RequestActionEnvironment {
-    let refresh: () -> Void
     let close: (String) -> Void
     let addRule: (_ host: String, _ exit: String) -> Void
     let enableMITM: (String) -> Void
@@ -2159,10 +2201,6 @@ enum RequestAction: CaseIterable {
         case .editAndResend: return "square.and.pencil"
         case .openInSafari: return "safari"
         }
-    }
-
-    var role: ButtonRole? {
-        self == .closeConnection ? .destructive : nil
     }
 
     func title(_ context: RequestActionContext) -> String {

@@ -139,11 +139,10 @@ private struct OverviewTopologyHoverOverlay: View {
 
     var body: some View {
         ZStack {
-            ForEach(layout.segments.reversed()) { segment in
-                segment.path
-                    .fill(Color.white.opacity(0.001))
-                    .contentShape(segment.path)
-                    .onTapGesture {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture { location in
+                    if let segment = layout.segments.reversed().first(where: { $0.path.contains(location) }) {
                         if selectedRouteID == segment.routeID {
                             selectedRouteID = nil
                             hoveredSegmentID = nil
@@ -152,8 +151,12 @@ private struct OverviewTopologyHoverOverlay: View {
                             selectedRouteID = segment.routeID
                             hoveredSegmentID = segment.id
                         }
+                    } else if selectedRouteID != nil {
+                        selectedRouteID = nil
+                        hoveredSegmentID = nil
+                        hoverPoint = nil
                     }
-            }
+                }
 
             if let selectedRouteID,
                let hoveredSegmentID,
@@ -214,7 +217,6 @@ private struct OverviewTopologyLayout {
         let labelRect: CGRect
         let labelWidth: CGFloat
         let labelAlignment: Alignment
-        let lineLimit: Int
     }
 
     struct Segment: Identifiable {
@@ -227,7 +229,6 @@ private struct OverviewTopologyLayout {
         let startColor: Color
         let endColor: Color
         let opacity: Double
-        let controlOffset: CGFloat
         let sourceNodeID: String
         let targetNodeID: String
         let sourceTitle: String
@@ -261,7 +262,6 @@ private struct OverviewTopologyLayout {
             self.startColor = startColor
             self.endColor = endColor
             self.opacity = opacity
-            self.controlOffset = controlOffset
             self.sourceNodeID = sourceNodeID
             self.targetNodeID = targetNodeID
             self.sourceTitle = sourceTitle
@@ -400,13 +400,30 @@ private struct OverviewTopologyLayout {
         ]
         Self.resolveCollisions(columns: &columns, laneGap: effectiveLaneGap, availableHeight: availableHeight)
         let edgeLayouts = Self.makeEdgeLayouts(edges: edges, exitDepths: exitDepths, scale: thicknessScale)
+        var outgoingBySource: [String: [EdgeLayout]] = [:]
+        var incomingByTarget: [String: [EdgeLayout]] = [:]
+        for el in edgeLayouts {
+            outgoingBySource[el.sourceNodeID, default: []].append(el)
+            incomingByTarget[el.targetNodeID, default: []].append(el)
+        }
+        var midYMap: [String: CGFloat] = [:]
+        midYMap.reserveCapacity(columns.reduce(0) { $0 + $1.count })
+        for col in columns {
+            for frame in col { midYMap[frame.id] = frame.midY }
+        }
         var alpha: CGFloat = 1
         for _ in 0..<32 {
             alpha *= 0.99
-            Self.relaxRightToLeft(columns: &columns, edgeLayouts: edgeLayouts, alpha: alpha)
+            Self.relaxRightToLeft(columns: &columns, outgoingBySource: outgoingBySource, midYMap: &midYMap, alpha: alpha)
             Self.resolveCollisions(columns: &columns, laneGap: effectiveLaneGap, availableHeight: availableHeight)
-            Self.relaxLeftToRight(columns: &columns, edgeLayouts: edgeLayouts, alpha: alpha)
+            for col in columns {
+                for frame in col { midYMap[frame.id] = frame.midY }
+            }
+            Self.relaxLeftToRight(columns: &columns, incomingByTarget: incomingByTarget, midYMap: &midYMap, alpha: alpha)
             Self.resolveCollisions(columns: &columns, laneGap: effectiveLaneGap, availableHeight: availableHeight)
+            for col in columns {
+                for frame in col { midYMap[frame.id] = frame.midY }
+            }
         }
         for columnIndex in columns.indices {
             Self.distributeColumnVertically(frames: &columns[columnIndex], availableHeight: availableHeight, laneGap: effectiveLaneGap)
@@ -629,41 +646,56 @@ private struct OverviewTopologyLayout {
         }
     }
 
-    private static func relaxRightToLeft(columns: inout [[NodeFrame]], edgeLayouts: [EdgeLayout], alpha: CGFloat) {
+    private static func relaxRightToLeft(
+        columns: inout [[NodeFrame]],
+        outgoingBySource: [String: [EdgeLayout]],
+        midYMap: inout [String: CGFloat],
+        alpha: CGFloat
+    ) {
         guard columns.count > 1 else { return }
         for columnIndex in stride(from: columns.count - 2, through: 0, by: -1) {
             for nodeIndex in columns[columnIndex].indices {
                 let nodeID = columns[columnIndex][nodeIndex].id
-                let outgoing = edgeLayouts.filter { $0.sourceNodeID == nodeID }
-                guard !outgoing.isEmpty else { continue }
-                let totalWeight = outgoing.reduce(0.0) { $0 + Double($1.edge.scaledValue) }
+                guard let outgoing = outgoingBySource[nodeID], !outgoing.isEmpty else { continue }
+                var totalWeight = 0.0
+                var weightedSum = 0.0
+                for edge in outgoing {
+                    let w = edge.edge.scaledValue
+                    totalWeight += w
+                    weightedSum += Double(midYMap[edge.targetNodeID] ?? 0) * w
+                }
                 guard totalWeight > 0 else { continue }
-                let targetCenter = outgoing.reduce(0.0) { $0 + Double(center(of: $1.targetNodeID, in: columns)) * $1.edge.scaledValue } / totalWeight
+                let targetCenter = weightedSum / totalWeight
                 columns[columnIndex][nodeIndex].minY += (CGFloat(targetCenter) - columns[columnIndex][nodeIndex].midY) * alpha
+                midYMap[nodeID] = columns[columnIndex][nodeIndex].midY
             }
         }
     }
 
-    private static func relaxLeftToRight(columns: inout [[NodeFrame]], edgeLayouts: [EdgeLayout], alpha: CGFloat) {
+    private static func relaxLeftToRight(
+        columns: inout [[NodeFrame]],
+        incomingByTarget: [String: [EdgeLayout]],
+        midYMap: inout [String: CGFloat],
+        alpha: CGFloat
+    ) {
         guard columns.count > 1 else { return }
         for columnIndex in 1..<columns.count {
             for nodeIndex in columns[columnIndex].indices {
                 let nodeID = columns[columnIndex][nodeIndex].id
-                let incoming = edgeLayouts.filter { $0.targetNodeID == nodeID }
-                guard !incoming.isEmpty else { continue }
-                let totalWeight = incoming.reduce(0.0) { $0 + Double($1.edge.scaledValue) }
+                guard let incoming = incomingByTarget[nodeID], !incoming.isEmpty else { continue }
+                var totalWeight = 0.0
+                var weightedSum = 0.0
+                for edge in incoming {
+                    let w = edge.edge.scaledValue
+                    totalWeight += w
+                    weightedSum += Double(midYMap[edge.sourceNodeID] ?? 0) * w
+                }
                 guard totalWeight > 0 else { continue }
-                let sourceCenter = incoming.reduce(0.0) { $0 + Double(center(of: $1.sourceNodeID, in: columns)) * $1.edge.scaledValue } / totalWeight
+                let sourceCenter = weightedSum / totalWeight
                 columns[columnIndex][nodeIndex].minY += (CGFloat(sourceCenter) - columns[columnIndex][nodeIndex].midY) * alpha
+                midYMap[nodeID] = columns[columnIndex][nodeIndex].midY
             }
         }
-    }
-
-    private static func center(of nodeID: String, in columns: [[NodeFrame]]) -> CGFloat {
-        for column in columns {
-            if let node = column.first(where: { $0.id == nodeID }) { return node.midY }
-        }
-        return 0
     }
 
     private static func resolveEdgeDepths(_ edgeLayouts: [EdgeLayout], columns: [[NodeFrame]]) -> [EdgeLayout] {
@@ -703,7 +735,6 @@ private struct OverviewTopologyLayout {
     ) -> [Node] {
         frames.map { frame in
             let labelHeight: CGFloat = 12
-            let lineLimit: Int = 1
             let labelX = x + barWidth / 2 + (externalExitLabels ? 6 : 8)
             let labelWidth: CGFloat
             if externalExitLabels {
@@ -717,7 +748,7 @@ private struct OverviewTopologyLayout {
             let labelRect = CGRect(x: labelX, y: clampedLabelY, width: labelWidth, height: labelHeight)
             let title = externalExitLabels ? frame.title : (frame.title.count > 20 ? String(frame.title.prefix(20)) + "..." : frame.title)
             return Node(id: frame.id, title: title, color: frame.color, barRect: barRect,
-                        labelRect: labelRect, labelWidth: labelWidth, labelAlignment: frame.labelAlignment, lineLimit: lineLimit)
+                        labelRect: labelRect, labelWidth: labelWidth, labelAlignment: frame.labelAlignment)
         }
     }
 }

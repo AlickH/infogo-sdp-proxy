@@ -143,6 +143,17 @@ final class MergedTunnel: @unchecked Sendable {
         loadAllFromDefaultsLocked()
     }
 
+    /// 轻量同步路由模式与全局目标（供菜单栏高频读取，避免重读全部 29 个配置键）。
+    func reloadRoutingFromDefaults() {
+        let d = UserDefaults.standard
+        let mode = RoutingMode.parse(d.string(forKey: Self.routingModeKey))
+        let target = (d.string(forKey: Self.globalProxyKey) ?? "").trimmingCharacters(in: .whitespaces)
+        lock.lock()
+        _routingMode = mode
+        _globalProxy = target
+        lock.unlock()
+    }
+
     private func loadAllFromDefaultsLocked() {
         let d = UserDefaults.standard
         _configs = (d.dictionary(forKey: Self.configsKey) as? [String: [String: Any]]) ?? [:]
@@ -416,8 +427,12 @@ final class MergedTunnel: @unchecked Sendable {
 
     func setSelection(group: String, member: String?) {
         lock.lock(); defer { lock.unlock() }
-        if let member { _selections[group] = member }
-        else { _selections.removeValue(forKey: group) }
+        if let member {
+            guard _selections[group] != member else { return }
+            _selections[group] = member
+        } else {
+            guard _selections.removeValue(forKey: group) != nil else { return }
+        }
         persistLocked()
     }
 
@@ -449,6 +464,7 @@ final class MergedTunnel: @unchecked Sendable {
 
     func setSkipProxy(_ list: [String]) {
         lock.lock(); defer { lock.unlock() }
+        guard _skipProxy != list || _userSkipProxy != list else { return }
         _skipProxy = list
         _userSkipProxy = list
         persistLocked()
@@ -457,16 +473,15 @@ final class MergedTunnel: @unchecked Sendable {
     /// 按当前激活配置应用 skip-proxy：配置有声明则覆盖，未声明则恢复用户手动配置。
     func applyProfileSkipProxy(_ list: [String]?) {
         lock.lock(); defer { lock.unlock() }
-        if let list, !list.isEmpty {
-            _skipProxy = list
-        } else {
-            _skipProxy = _userSkipProxy
-        }
+        let next = (list != nil && !list!.isEmpty) ? list! : _userSkipProxy
+        guard _skipProxy != next else { return }
+        _skipProxy = next
         persistLocked()
     }
 
     func setDirectRoutes(_ list: [String]) {
         lock.lock(); defer { lock.unlock() }
+        guard _directRoutes != list else { return }
         _directRoutes = list
         persistLocked()
     }
@@ -506,7 +521,7 @@ final class MergedTunnel: @unchecked Sendable {
     ///
     /// 不再通过 `saveToPreferences` 改 VPN 配置：那会重建会话。provider
     /// 读这份配置，在下一次 `setTunnelNetworkSettings` 里应用/撤销系统代理。
-    struct LocalProxyConfig {
+    struct LocalProxyConfig: Equatable {
         var httpPort: Int
         var socksPort: Int
         var allowLAN: Bool
@@ -522,14 +537,17 @@ final class MergedTunnel: @unchecked Sendable {
     }
 
     func setLocalProxyConfig(_ config: LocalProxyConfig) {
-        lock.lock()
+        lock.lock(); defer { lock.unlock() }
+        let current = LocalProxyConfig(httpPort: _localHTTPPort, socksPort: _localSOCKSPort,
+                                       allowLAN: _localAllowLAN,
+                                       username: _localUser, password: _localPass)
+        guard current != config else { return }
         _localHTTPPort = config.httpPort
         _localSOCKSPort = config.socksPort
         _localAllowLAN = config.allowLAN
         _localUser = config.username
         _localPass = config.password
         persistLocked()
-        lock.unlock()
     }
 
     struct SurgeRuntimeOptions: Equatable, Sendable {
@@ -592,7 +610,7 @@ final class MergedTunnel: @unchecked Sendable {
         lock.unlock()
     }
 
-    struct DNSFallbackConfig {
+    struct DNSFallbackConfig: Equatable {
         var servers: [String]
         var geoip: Bool
         var cidrs: [String]
@@ -607,13 +625,16 @@ final class MergedTunnel: @unchecked Sendable {
     }
 
     func setDNSFallback(_ config: DNSFallbackConfig) {
-        lock.lock()
+        lock.lock(); defer { lock.unlock() }
+        let current = DNSFallbackConfig(servers: _dnsFallback, geoip: _dnsFallbackGeoIP,
+                                        cidrs: _dnsFallbackCIDRs,
+                                        domains: _dnsFallbackDomains)
+        guard current != config else { return }
         _dnsFallback = config.servers
         _dnsFallbackGeoIP = config.geoip
         _dnsFallbackCIDRs = config.cidrs
         _dnsFallbackDomains = config.domains
         persistLocked()
-        lock.unlock()
     }
 
     /// 域名分流 DNS（原始文本行）。
@@ -623,12 +644,13 @@ final class MergedTunnel: @unchecked Sendable {
     }
 
     func setDNSPolicy(_ lines: [String]) {
-        lock.lock()
-        _dnsPolicy = lines
+        let normalized = lines
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
+        lock.lock(); defer { lock.unlock() }
+        guard _dnsPolicy != normalized else { return }
+        _dnsPolicy = normalized
         persistLocked()
-        lock.unlock()
     }
 
     var dnsMode: String {
@@ -649,6 +671,8 @@ final class MergedTunnel: @unchecked Sendable {
     /// 设置完整 DNS 配置。列表按是否加密分开保存。
     func setDNSConfig(mode: String, servers: [String], encrypted: [String]) {
         lock.lock(); defer { lock.unlock() }
+        guard _dnsMode != mode || _dnsServers != servers || _dnsEncrypted != encrypted ||
+              _userDNSMode != mode || _userDNSServers != servers || _userDNSEncrypted != encrypted else { return }
         _dnsMode = mode
         _dnsServers = servers
         _dnsEncrypted = encrypted
@@ -661,16 +685,89 @@ final class MergedTunnel: @unchecked Sendable {
     /// 按当前激活配置应用 DNS：配置有声明则覆盖为 custom，未声明则恢复用户手动配置。
     func applyProfileDNSConfig(servers: [String], encrypted: [String]) {
         lock.lock(); defer { lock.unlock() }
+        let nextMode: String
+        let nextServers: [String]
+        let nextEncrypted: [String]
         if !servers.isEmpty || !encrypted.isEmpty {
-            _dnsMode = "custom"
-            _dnsServers = servers
-            _dnsEncrypted = encrypted
+            nextMode = "custom"
+            nextServers = servers
+            nextEncrypted = encrypted
         } else {
-            _dnsMode = _userDNSMode
-            _dnsServers = _userDNSServers
-            _dnsEncrypted = _userDNSEncrypted
+            nextMode = _userDNSMode
+            nextServers = _userDNSServers
+            nextEncrypted = _userDNSEncrypted
         }
+        guard _dnsMode != nextMode || _dnsServers != nextServers || _dnsEncrypted != nextEncrypted else { return }
+        _dnsMode = nextMode
+        _dnsServers = nextServers
+        _dnsEncrypted = nextEncrypted
         persistLocked()
+    }
+
+    /// 批量应用从激活配置解析出的运行时设置，避免多次调用 `persistLocked()` 重复写 UserDefaults 与 ne-config.json。
+    func applyProfileSettingsBatch(
+        skipProxy: [String]?,
+        dnsServers: [String],
+        dnsEncrypted: [String],
+        directRoutes: [String],
+        localProxy: LocalProxyConfig?,
+        runtime: SurgeRuntimeOptions
+    ) {
+        lock.lock(); defer { lock.unlock() }
+        var changed = false
+
+        let nextSkip = (skipProxy != nil && !skipProxy!.isEmpty) ? skipProxy! : _userSkipProxy
+        if _skipProxy != nextSkip {
+            _skipProxy = nextSkip
+            changed = true
+        }
+
+        let nextDNSMode: String
+        let nextDNSServers: [String]
+        let nextDNSEncrypted: [String]
+        if !dnsServers.isEmpty || !dnsEncrypted.isEmpty {
+            nextDNSMode = "custom"
+            nextDNSServers = dnsServers
+            nextDNSEncrypted = dnsEncrypted
+        } else {
+            nextDNSMode = _userDNSMode
+            nextDNSServers = _userDNSServers
+            nextDNSEncrypted = _userDNSEncrypted
+        }
+        if _dnsMode != nextDNSMode || _dnsServers != nextDNSServers || _dnsEncrypted != nextDNSEncrypted {
+            _dnsMode = nextDNSMode
+            _dnsServers = nextDNSServers
+            _dnsEncrypted = nextDNSEncrypted
+            changed = true
+        }
+
+        if _directRoutes != directRoutes {
+            _directRoutes = directRoutes
+            changed = true
+        }
+
+        if let localProxy {
+            let currentLocal = LocalProxyConfig(httpPort: _localHTTPPort, socksPort: _localSOCKSPort,
+                                                allowLAN: _localAllowLAN,
+                                                username: _localUser, password: _localPass)
+            if currentLocal != localProxy {
+                _localHTTPPort = localProxy.httpPort
+                _localSOCKSPort = localProxy.socksPort
+                _localAllowLAN = localProxy.allowLAN
+                _localUser = localProxy.username
+                _localPass = localProxy.password
+                changed = true
+            }
+        }
+
+        if _surgeRuntime != runtime {
+            _surgeRuntime = runtime
+            changed = true
+        }
+
+        if changed {
+            persistLocked()
+        }
     }
 
     static func isEncryptedDNS(_ value: String) -> Bool {
@@ -695,14 +792,18 @@ final class MergedTunnel: @unchecked Sendable {
 
     func setDNSFallbackPhysical(_ enabled: Bool) {
         lock.lock(); defer { lock.unlock() }
+        guard _dnsFallbackPhysical != enabled else { return }
         _dnsFallbackPhysical = enabled
         persistLocked()
     }
 
     func setDNSTiming(deadline: Double, cooldown: Double) {
+        let nextDeadline = max(0.2, deadline)
+        let nextCooldown = max(1, cooldown)
         lock.lock(); defer { lock.unlock() }
-        _dnsDeadline = max(0.2, deadline)
-        _dnsCooldown = max(1, cooldown)
+        guard _dnsDeadline != nextDeadline || _dnsCooldown != nextCooldown else { return }
+        _dnsDeadline = nextDeadline
+        _dnsCooldown = nextCooldown
         persistLocked()
     }
 
@@ -801,15 +902,9 @@ final class MergedTunnel: @unchecked Sendable {
         } else {
             body = "probe"
         }
-        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
-            guard let mgr = managers?.first(where: {
-                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
-                    .providerBundleIdentifier == Self.extensionID
-            }), let session = mgr.connection as? NETunnelProviderSession,
-               mgr.connection.status == .connected else {
-                DispatchQueue.main.async { reply([:]) }
-                return
-            }
+        withConnectedSession(onDisconnected: {
+            DispatchQueue.main.async { reply([:]) }
+        }) { session in
             try? session.sendProviderMessage(Data(body.utf8)) { data in
                 var out: [String: Int] = [:]
                 if let data,
@@ -828,15 +923,9 @@ final class MergedTunnel: @unchecked Sendable {
     static func captureCommand(_ body: String,
                                completion: @escaping (String?) -> Void) {
         nonisolated(unsafe) let reply = completion
-        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
-            guard let mgr = managers?.first(where: {
-                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
-                    .providerBundleIdentifier == extensionID
-            }), let session = mgr.connection as? NETunnelProviderSession,
-               mgr.connection.status == .connected else {
-                DispatchQueue.main.async { reply(nil) }
-                return
-            }
+        withConnectedSession(onDisconnected: {
+            DispatchQueue.main.async { reply(nil) }
+        }) { session in
             try? session.sendProviderMessage(Data(body.utf8)) { data in
                 let text = data.flatMap { String(data: $0, encoding: .utf8) }
                 DispatchQueue.main.async { reply(text) }
@@ -976,15 +1065,9 @@ final class MergedTunnel: @unchecked Sendable {
     /// 只有流式引擎承载的连接有 relay；三层隧道的记录没有 id，界面会置灰。
     static func closeConnection(relayID: String, completion: @escaping (Bool) -> Void) {
         nonisolated(unsafe) let reply = completion
-        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
-            guard let mgr = managers?.first(where: {
-                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
-                    .providerBundleIdentifier == extensionID
-            }), let session = mgr.connection as? NETunnelProviderSession,
-               mgr.connection.status == .connected else {
-                DispatchQueue.main.async { reply(false) }
-                return
-            }
+        withConnectedSession(onDisconnected: {
+            DispatchQueue.main.async { reply(false) }
+        }) { session in
             try? session.sendProviderMessage(Data("close-connection:\(relayID)".utf8)) { data in
                 var closed = false
                 if let data,
@@ -1103,14 +1186,7 @@ final class MergedTunnel: @unchecked Sendable {
                 DispatchQueue.main.async { completion(nil) }
                 return
             }
-            do {
-                try session.sendProviderMessage(payload) { data in
-                    completion(data)
-                }
-            } catch {
-                invalidateLiveSessionCache()
-                DispatchQueue.main.async { completion(nil) }
-            }
+            sendProviderMessageWithTimeout(session, payload: payload, completion: completion)
         }
         if let cached = getCachedLiveManager(), cached.connection.status == .connected {
             send(cached)
@@ -1131,16 +1207,12 @@ final class MergedTunnel: @unchecked Sendable {
         // 回调是 @Sendable，非 Sendable 的 completion 需要显式放行
         //（回调里只解析 JSON 并切回主队列）。
         nonisolated(unsafe) let reply = completion
-        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
-            guard let mgr = managers?.first(where: {
-                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
-                    .providerBundleIdentifier == extensionID
-            }), let session = mgr.connection as? NETunnelProviderSession,
-               mgr.connection.status == .connected else {
+        withConnectedSession(onDisconnected: {
+            DispatchQueue.global(qos: .utility).async {
                 let fallback = body == "rule-hits" ? SharedStore.readRuleHits() : [:]
                 DispatchQueue.main.async { reply(fallback) }
-                return
             }
+        }) { session in
             try? session.sendProviderMessage(Data(body.utf8)) { data in
                 var out: [String: Int] = [:]
                 if let data,
@@ -1161,7 +1233,6 @@ final class MergedTunnel: @unchecked Sendable {
         let activeTCP: Int
         let activeUDP: Int
         let memoryBytes: UInt64
-        let requestCount: Int
         let activeRequestCount: Int?
     }
 
@@ -1182,52 +1253,75 @@ final class MergedTunnel: @unchecked Sendable {
         setCachedLiveManager(nil)
     }
 
-    /// 异步向 NE 拉取内存级实时指标；仅在缓存失效或隧道未连接时刷新一次 manager。
-    static func fetchLiveMetrics() async -> LiveMetrics? {
-        let manager: NETunnelProviderManager?
-        if let cached = getCachedLiveManager(), cached.connection.status == .connected {
-            manager = cached
-        } else {
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                NETunnelProviderManager.loadAllFromPreferences { managers, _ in
-                    let found = managers?.first(where: {
-                        ($0.protocolConfiguration as? NETunnelProviderProtocol)?
-                            .providerBundleIdentifier == Self.extensionID
-                    })
-                    setCachedLiveManager(found)
-                    cont.resume()
-                }
-            }
-            manager = getCachedLiveManager()
+    private static func withConnectedSession(
+        onDisconnected: @escaping @Sendable () -> Void,
+        action: @escaping @Sendable (NETunnelProviderSession) -> Void
+    ) {
+        if let cached = getCachedLiveManager(),
+           cached.connection.status == .connected,
+           let session = cached.connection as? NETunnelProviderSession {
+            action(session)
+            return
         }
+        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
+            let found = managers?.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
+                    .providerBundleIdentifier == Self.extensionID
+            })
+            setCachedLiveManager(found)
+            guard let found,
+                  found.connection.status == .connected,
+                  let session = found.connection as? NETunnelProviderSession else {
+                invalidateLiveSessionCache()
+                onDisconnected()
+                return
+            }
+            action(session)
+        }
+    }
 
-        guard let manager,
+    private static func resolveConnectedSession() async -> NETunnelProviderSession? {
+        if let cached = getCachedLiveManager(),
+           cached.connection.status == .connected,
+           let session = cached.connection as? NETunnelProviderSession {
+            return session
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            NETunnelProviderManager.loadAllFromPreferences { managers, _ in
+                let found = managers?.first(where: {
+                    ($0.protocolConfiguration as? NETunnelProviderProtocol)?
+                        .providerBundleIdentifier == Self.extensionID
+                })
+                setCachedLiveManager(found)
+                cont.resume()
+            }
+        }
+        guard let manager = getCachedLiveManager(),
               manager.connection.status == .connected,
               let session = manager.connection as? NETunnelProviderSession else {
             return nil
         }
+        return session
+    }
 
-        final class OnceResume: @unchecked Sendable {
-            private let lock = NSLock()
-            private var resumed = false
-            private let cont: CheckedContinuation<LiveMetrics?, Never>
-            init(_ cont: CheckedContinuation<LiveMetrics?, Never>) { self.cont = cont }
-            func resume(_ value: LiveMetrics?) {
-                lock.lock()
-                if resumed { lock.unlock(); return }
-                resumed = true
-                lock.unlock()
-                cont.resume(returning: value)
+    /// 异步向 NE 拉取内存级实时指标；仅在缓存失效或隧道未连接时刷新一次 manager。
+    static func fetchLiveMetrics() async -> LiveMetrics? {
+        guard let session = await resolveConnectedSession() else { return nil }
+
+        let data: Data? = await withCheckedContinuation { cont in
+            sendProviderMessageWithTimeout(session, payload: Data("live-metrics".utf8)) { data in
+                cont.resume(returning: data)
             }
         }
-
+        guard let data else {
+            invalidateLiveSessionCache()
+            return nil
+        }
         return await withCheckedContinuation { cont in
-            let gate = OnceResume(cont)
-            sendProviderMessageWithTimeout(session, payload: Data("live-metrics".utf8)) { data in
-                guard let data,
-                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            DispatchQueue.global(qos: .utility).async {
+                guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                     invalidateLiveSessionCache()
-                    gate.resume(nil)
+                    cont.resume(returning: nil)
                     return
                 }
                 let startedAtTs = (obj["startedAt"] as? NSNumber)?.doubleValue
@@ -1240,10 +1334,9 @@ final class MergedTunnel: @unchecked Sendable {
                     activeTCP: (obj["activeTcpConnections"] as? NSNumber)?.intValue ?? 0,
                     activeUDP: (obj["activeUDPFlows"] as? NSNumber)?.intValue ?? 0,
                     memoryBytes: (obj["memoryBytes"] as? NSNumber)?.uint64Value ?? 0,
-                    requestCount: (obj["requestCount"] as? NSNumber)?.intValue ?? 0,
                     activeRequestCount: (obj["activeRequestCount"] as? NSNumber)?.intValue
                 )
-                gate.resume(metrics)
+                cont.resume(returning: metrics)
             }
         }
     }
@@ -1304,7 +1397,6 @@ final class MergedTunnel: @unchecked Sendable {
         let hourly: [UInt64]
 
         var totalBytes: UInt64 { totalIn &+ totalOut }
-        var isIdle: Bool { rateIn < 1 && rateOut < 1 }
     }
 
     struct PolicyTrafficStat: Identifiable, Equatable, Sendable {
@@ -1341,118 +1433,79 @@ final class MergedTunnel: @unchecked Sendable {
 
     /// 异步向 NE 拉取「实时统计」完整快照（运行时长、网络接口、各策略总量/实时/峰值/24 小时分时柱状图）。
     static func fetchTrafficStats() async -> LiveTrafficStats? {
-        let manager: NETunnelProviderManager?
-        if let cached = getCachedLiveManager(), cached.connection.status == .connected {
-            manager = cached
-        } else {
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                NETunnelProviderManager.loadAllFromPreferences { managers, _ in
-                    let found = managers?.first(where: {
-                        ($0.protocolConfiguration as? NETunnelProviderProtocol)?
-                            .providerBundleIdentifier == Self.extensionID
-                    })
-                    setCachedLiveManager(found)
-                    cont.resume()
-                }
-            }
-            manager = getCachedLiveManager()
-        }
+        guard let session = await resolveConnectedSession() else { return nil }
 
-        guard let manager,
-              manager.connection.status == .connected,
-              let session = manager.connection as? NETunnelProviderSession else {
-            return nil
-        }
-
-        final class OnceResume: @unchecked Sendable {
-            private let lock = NSLock()
-            private var resumed = false
-            private let cont: CheckedContinuation<LiveTrafficStats?, Never>
-            init(_ cont: CheckedContinuation<LiveTrafficStats?, Never>) { self.cont = cont }
-            func resume(_ value: LiveTrafficStats?) {
-                lock.lock()
-                if resumed { lock.unlock(); return }
-                resumed = true
-                lock.unlock()
-                cont.resume(returning: value)
+        let data: Data? = await withCheckedContinuation { cont in
+            sendProviderMessageWithTimeout(session, payload: Data("traffic-stats".utf8)) { data in
+                cont.resume(returning: data)
             }
         }
+        guard let data else { return nil }
 
         return await withCheckedContinuation { cont in
-            let gate = OnceResume(cont)
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.5) {
-                invalidateLiveSessionCache()
-                gate.resume(nil)
-            }
-            do {
-                try session.sendProviderMessage(Data("traffic-stats".utf8)) { data in
-                    guard let data,
-                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                        gate.resume(nil)
-                        return
-                    }
-                    let startedAt = Date(timeIntervalSince1970: (obj["startedAt"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970)
-                    let now = Date(timeIntervalSince1970: (obj["now"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970)
-                    let currentHour = (obj["currentHour"] as? NSNumber)?.intValue ?? Calendar.current.component(.hour, from: now)
-                    let rawIfaces = obj["interfaces"] as? [[String: Any]] ?? []
-                    let interfaces: [InterfaceTrafficStat] = rawIfaces.map { item in
-                        let hourlyNums = item["hourly"] as? [NSNumber] ?? []
-                        var hourly = hourlyNums.prefix(24).map(\.uint64Value)
-                        if hourly.count < 24 {
-                            hourly.append(contentsOf: repeatElement(UInt64(0), count: 24 - hourly.count))
-                        }
-                        let rawSSID = (item["ssid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        return InterfaceTrafficStat(
-                            name: item["name"] as? String ?? "Wi-Fi / Ethernet",
-                            bsdName: item["bsdName"] as? String ?? "",
-                            kind: item["kind"] as? String ?? "other",
-                            ssid: (rawSSID?.isEmpty == false) ? rawSSID : nil,
-                            active: (item["active"] as? NSNumber)?.boolValue ?? false,
-                            totalIn: (item["totalIn"] as? NSNumber)?.uint64Value ?? 0,
-                            totalOut: (item["totalOut"] as? NSNumber)?.uint64Value ?? 0,
-                            rateIn: (item["rateIn"] as? NSNumber)?.doubleValue ?? 0,
-                            rateOut: (item["rateOut"] as? NSNumber)?.doubleValue ?? 0,
-                            peakIn: (item["peakIn"] as? NSNumber)?.doubleValue ?? 0,
-                            peakOut: (item["peakOut"] as? NSNumber)?.doubleValue ?? 0,
-                            hourly: hourly
-                        )
-                    }
-                    let rawPolicies = obj["policies"] as? [[String: Any]] ?? []
-                    let policies: [PolicyTrafficStat] = rawPolicies.map { item in
-                        let hourlyNums = item["hourly"] as? [NSNumber] ?? []
-                        var hourly = hourlyNums.prefix(24).map(\.uint64Value)
-                        if hourly.count < 24 {
-                            hourly.append(contentsOf: repeatElement(UInt64(0), count: 24 - hourly.count))
-                        }
-                        return PolicyTrafficStat(
-                            name: item["name"] as? String ?? "",
-                            totalIn: (item["totalIn"] as? NSNumber)?.uint64Value ?? 0,
-                            totalOut: (item["totalOut"] as? NSNumber)?.uint64Value ?? 0,
-                            rateIn: (item["rateIn"] as? NSNumber)?.doubleValue ?? 0,
-                            rateOut: (item["rateOut"] as? NSNumber)?.doubleValue ?? 0,
-                            peakIn: (item["peakIn"] as? NSNumber)?.doubleValue ?? 0,
-                            peakOut: (item["peakOut"] as? NSNumber)?.doubleValue ?? 0,
-                            hourly: hourly
-                        )
-                    }
-                    let stats = LiveTrafficStats(
-                        startedAt: startedAt,
-                        now: now,
-                        currentHour: currentHour,
-                        totalIn: (obj["totalIn"] as? NSNumber)?.uint64Value ?? 0,
-                        totalOut: (obj["totalOut"] as? NSNumber)?.uint64Value ?? 0,
-                        rateIn: (obj["rateIn"] as? NSNumber)?.doubleValue ?? 0,
-                        rateOut: (obj["rateOut"] as? NSNumber)?.doubleValue ?? 0,
-                        peakIn: (obj["peakIn"] as? NSNumber)?.doubleValue ?? 0,
-                        peakOut: (obj["peakOut"] as? NSNumber)?.doubleValue ?? 0,
-                        interfaces: interfaces,
-                        policies: policies
-                    )
-                    gate.resume(stats)
+            DispatchQueue.global(qos: .utility).async {
+                guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    cont.resume(returning: nil)
+                    return
                 }
-            } catch {
-                invalidateLiveSessionCache()
-                gate.resume(nil)
+                let startedAt = Date(timeIntervalSince1970: (obj["startedAt"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970)
+                let now = Date(timeIntervalSince1970: (obj["now"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970)
+                let currentHour = (obj["currentHour"] as? NSNumber)?.intValue ?? Calendar.current.component(.hour, from: now)
+                let rawIfaces = obj["interfaces"] as? [[String: Any]] ?? []
+                let interfaces: [InterfaceTrafficStat] = rawIfaces.map { item in
+                    let hourlyNums = item["hourly"] as? [NSNumber] ?? []
+                    var hourly = hourlyNums.prefix(24).map(\.uint64Value)
+                    if hourly.count < 24 {
+                        hourly.append(contentsOf: repeatElement(UInt64(0), count: 24 - hourly.count))
+                    }
+                    let rawSSID = (item["ssid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return InterfaceTrafficStat(
+                        name: item["name"] as? String ?? "Wi-Fi / Ethernet",
+                        bsdName: item["bsdName"] as? String ?? "",
+                        kind: item["kind"] as? String ?? "other",
+                        ssid: (rawSSID?.isEmpty == false) ? rawSSID : nil,
+                        active: (item["active"] as? NSNumber)?.boolValue ?? false,
+                        totalIn: (item["totalIn"] as? NSNumber)?.uint64Value ?? 0,
+                        totalOut: (item["totalOut"] as? NSNumber)?.uint64Value ?? 0,
+                        rateIn: (item["rateIn"] as? NSNumber)?.doubleValue ?? 0,
+                        rateOut: (item["rateOut"] as? NSNumber)?.doubleValue ?? 0,
+                        peakIn: (item["peakIn"] as? NSNumber)?.doubleValue ?? 0,
+                        peakOut: (item["peakOut"] as? NSNumber)?.doubleValue ?? 0,
+                        hourly: hourly
+                    )
+                }
+                let rawPolicies = obj["policies"] as? [[String: Any]] ?? []
+                let policies: [PolicyTrafficStat] = rawPolicies.map { item in
+                    let hourlyNums = item["hourly"] as? [NSNumber] ?? []
+                    var hourly = hourlyNums.prefix(24).map(\.uint64Value)
+                    if hourly.count < 24 {
+                        hourly.append(contentsOf: repeatElement(UInt64(0), count: 24 - hourly.count))
+                    }
+                    return PolicyTrafficStat(
+                        name: item["name"] as? String ?? "",
+                        totalIn: (item["totalIn"] as? NSNumber)?.uint64Value ?? 0,
+                        totalOut: (item["totalOut"] as? NSNumber)?.uint64Value ?? 0,
+                        rateIn: (item["rateIn"] as? NSNumber)?.doubleValue ?? 0,
+                        rateOut: (item["rateOut"] as? NSNumber)?.doubleValue ?? 0,
+                        peakIn: (item["peakIn"] as? NSNumber)?.doubleValue ?? 0,
+                        peakOut: (item["peakOut"] as? NSNumber)?.doubleValue ?? 0,
+                        hourly: hourly
+                    )
+                }
+                let stats = LiveTrafficStats(
+                    startedAt: startedAt,
+                    now: now,
+                    currentHour: currentHour,
+                    totalIn: (obj["totalIn"] as? NSNumber)?.uint64Value ?? 0,
+                    totalOut: (obj["totalOut"] as? NSNumber)?.uint64Value ?? 0,
+                    rateIn: (obj["rateIn"] as? NSNumber)?.doubleValue ?? 0,
+                    rateOut: (obj["rateOut"] as? NSNumber)?.doubleValue ?? 0,
+                    peakIn: (obj["peakIn"] as? NSNumber)?.doubleValue ?? 0,
+                    peakOut: (obj["peakOut"] as? NSNumber)?.doubleValue ?? 0,
+                    interfaces: interfaces,
+                    policies: policies
+                )
+                cont.resume(returning: stats)
             }
         }
     }

@@ -64,7 +64,6 @@ final class NEManager: NSObject, ObservableObject, @unchecked Sendable {
                 }
             }
             group.notify(queue: .main) {
-                if !doomed.isEmpty { VPNStateCache.configured = false }
                 MergedVPN.shared.noteExternal("已删除 \(doomed.count) 条 VPN 配置")
             }
         }

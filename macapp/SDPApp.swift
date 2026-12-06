@@ -77,15 +77,12 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     @Published var state = "login_required"
     @Published var username = ""
     @Published var sessionOK = false
-    @Published var resourceCount = 0
     @Published var resources: [ResItem] = []
     @Published var qrURL = ""
     @Published var loginError = ""
-    @Published var lastError = ""
-    @Published var neStatus = "未启用"
 
     let engine: Engine
-    let ne = NEManager()
+    lazy var ne = NEManager()
     let ts = TSManager()
 
     // VPN 状态：**单一来源**，全部读 MergedVPN.on。
@@ -97,9 +94,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     @Published var routingMode: RoutingMode = MergedVPN.shared.routingMode
     /// 全局模式指定出口（空字符串表示自动）
     @Published var globalProxy: String = MergedVPN.shared.globalProxy
-    /// 直连网段（CIDR）：命中这些网段的流量不进隧道，直接走物理网卡
-    @Published var directRoutes: [String] = MergedTunnel.shared.directRoutes
-    @Published var vpnStatus = MergedVPN.shared.statusText
     @Published var vpnConnectedDate: Date? = MergedVPN.shared.connectedDate
 
     private var cancellables = Set<AnyCancellable>()
@@ -116,22 +110,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.scheduleSync()
-            }
-            .store(in: &cancellables)
-
-        ne.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                DispatchQueue.main.async {
-                    guard let self = self else { return }
-                    if self.neStatus != self.ne.statusText {
-                        self.neStatus = self.ne.statusText
-                    }
-                    if !self.ne.lastError.isEmpty, self.lastError != self.ne.lastError {
-                        self.lastError = self.ne.lastError
-                    }
-                    self.engine.log("[NE] \(self.ne.statusText)\(self.ne.lastError.isEmpty ? "" : " err=\(self.ne.lastError)")")
-                }
             }
             .store(in: &cancellables)
 
@@ -220,8 +198,11 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         ProfileStore.shared.refreshProviders()
         // 日志页聚合 App 侧的 SDP / Tailscale 日志 + 扩展落盘日志。
         LogStore.shared.attach(engine: engine, ts: ts)
-        // 启动即载入 NE 管理器并绑定状态回调，隧道已连上时自动拉取 Tailscale IP 与节点列表。
-        ts.refresh()
+        // 仅当当前配置含 Tailscale 节点时才在启动时拉取 NE 管理器并开启状态轮询，
+        // 避免无 Tailscale 节点的用户后台每 2 秒空转 XPC/IPC。
+        if !MergedTunnel.shared.proxyNames(ofType: "tailscale").isEmpty {
+            ts.refresh()
+        }
     }
 
     private var syncScheduled = false
@@ -235,7 +216,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         }
     }
 
-    private var lastSyncedState = ""
     private var lastToken = ""
     /// 上次已下发给扩展的策略指纹。
     ///
@@ -256,8 +236,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     }
 
     func syncFromEngine() {
-        let previous = lastSyncedState
-        lastSyncedState = engine.state
         let neExpired = SharedToken.isExpired()
         let effectiveState = (neExpired && engine.state == "connected") ? "offline" : engine.state
         let effectiveSessionOK = neExpired ? false : engine.sessionOK
@@ -306,12 +284,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
                 ResItem(domain: $0.pattern, resid: $0.resid, ports: $0.ports)
             }
         }
-        if let state = SharedStore.readState(),
-           let neCount = state["resourceCount"] as? Int, neCount > 0 {
-            resourceCount = neCount
-        } else {
-            resourceCount = resources.count
-        }
     }
 
     func relogin() {
@@ -329,35 +301,11 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         }
     }
 
-    func onScanned() {
-        Task { await engine.onScanned() }
-    }
-
     /// VPN 总开关：唯一入口，值由界面直接给出（Toggle 的 set 提供新值）。
     /// 不使用「取反当前值」，避免读到陈旧状态后反向操作。
     func setVPNWanted(_ value: Bool) {
         MergedVPN.shared.setWanted(value)
         syncVPNState()
-    }
-
-    /// 从 MergedVPN 拉取最新状态。
-    /// 注意：调用时机必须晚于 @Published 的赋值，否则读到旧值。
-    /// 规则编辑器里「出站」可选的目标。
-    ///
-    /// 取节点列表而不是固定的三个功能名：多节点后同一个协议可以有多个
-    /// 实例（wg / wg-home / wg-office…），规则必须能指名到具体节点。
-    /// 规则可选的出站：配置档案里的代理名 + 两个保留名。
-    ///
-    /// 取 profile.proxies 而不是旧 nodes——后者是与配置文件并行的另一套
-    /// 定义，两边不同步时规则会引用到不存在的名字。
-    /// 规则里能引用的策略名。
-    ///
-    /// 顺序：DIRECT / REJECT → 策略组 → 代理。
-    /// **策略组必须在内**：真实配置的分流几乎都指向组（PROXY / 自动 / US），
-    /// 只列代理的话用户在规则里根本选不到组。
-    /// 用展开后的配置：订阅节点与组员在原始 profile 里是空的。
-    var outboundChoices: [String] {
-        ProfileStore.shared.effectiveProfile().outboundChoices
     }
 
     func setRoutingMode(_ mode: RoutingMode) {
@@ -407,26 +355,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         MergedVPN.shared.applyConfigLive()
     }
 
-    /// 跳过代理的地址列表（通用设置）
-    @Published var skipProxy: [String] = MergedTunnel.shared.skipProxy
-
-    func addSkipProxy(_ cidr: String) {
-        var list = MergedTunnel.shared.skipProxy
-        guard !list.contains(cidr) else { return }
-        list.append(cidr)
-        MergedTunnel.shared.setSkipProxy(list)
-        skipProxy = list
-        MergedVPN.shared.applyConfigLive()
-    }
-
-    func removeSkipProxy(_ cidr: String) {
-        var list = MergedTunnel.shared.skipProxy
-        list.removeAll { $0 == cidr }
-        MergedTunnel.shared.setSkipProxy(list)
-        skipProxy = list
-        MergedVPN.shared.applyConfigLive()
-    }
-
     /// 总开关的「按需连接」
     func setVPNonDemand(_ value: Bool) {
         MergedVPN.shared.setOnDemand(value)
@@ -437,7 +365,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         let vpn = MergedVPN.shared
         if vpnOn != vpn.on { vpnOn = vpn.on }
         if vpnOnDemand != vpn.onDemand { vpnOnDemand = vpn.onDemand }
-        if vpnStatus != vpn.statusText { vpnStatus = vpn.statusText }
         if vpnConnectedDate != vpn.connectedDate { vpnConnectedDate = vpn.connectedDate }
         if routingMode != vpn.routingMode { routingMode = vpn.routingMode }
         if globalProxy != vpn.globalProxy { globalProxy = vpn.globalProxy }

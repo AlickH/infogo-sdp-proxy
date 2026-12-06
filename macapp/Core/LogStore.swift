@@ -73,7 +73,7 @@ final class LogStore: ObservableObject, @unchecked Sendable {
         list.append("ne")
         list.append(contentsOf: exts.sorted().map { "ne:\($0)" })
         if list != sources {
-            DispatchQueue.main.async { [weak self] in self?.sources = list }
+            sources = list
         }
     }
 
@@ -81,6 +81,18 @@ final class LogStore: ObservableObject, @unchecked Sendable {
     private var reloadScheduled = false
     private weak var engineRef: Engine?
     private weak var tsRef: TSManager?
+    private let ioQueue = DispatchQueue(label: "com.infogo.sdp.logstore.io", qos: .utility)
+    private let parser = LogLineParser()
+    private var lastExtSignature: ExtFileSignature?
+    private var lastSDPCount = -1
+    private var lastTSCount = -1
+
+    private struct ExtFileSignature: Equatable {
+        let ino: UInt64
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+    }
 
     /// 日志页是否可见。不可见时完全不读文件、不解析——
     /// 原先任何来源变化（引擎每秒都在动）都会触发一次「读 3000 行 +
@@ -95,11 +107,12 @@ final class LogStore: ObservableObject, @unchecked Sendable {
     func clearMemoryCache() {
         guard !isVisible else { return }
         if !entries.isEmpty { entries.removeAll() }
-        lastCounts.removeAll()
+        ioQueue.async { [weak self] in
+            self?.lastExtSignature = nil
+            self?.lastSDPCount = -1
+            self?.lastTSCount = -1
+        }
     }
-
-    /// 上次统计到的各来源行数，用来判断是否真的需要重建
-    private var lastCounts: [String: Int] = [:]
 
     private init() {}
 
@@ -108,12 +121,14 @@ final class LogStore: ObservableObject, @unchecked Sendable {
         engineRef = engine
         tsRef = ts
         // 任一来源变化就重载；节流避免高频写日志时反复拼接
-        for obj in [engine.objectWillChange, ts.objectWillChange] {
-            obj
-                .receive(on: RunLoop.main)
-                .sink { [weak self] _ in self?.scheduleReload() }
-                .store(in: &cancellables)
-        }
+        engine.logChanged
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.scheduleReload() }
+            .store(in: &cancellables)
+        ts.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.scheduleReload() }
+            .store(in: &cancellables)
         scheduleReload()
     }
 
@@ -130,30 +145,33 @@ final class LogStore: ObservableObject, @unchecked Sendable {
     func reload() {
         guard isVisible else { return }
 
-        // 在主线程取一份内存日志快照：两个 Manager 的 logs 数组都是
-        // 主线程写的，不能拿到后台去读。
+        // 在主线程取一份内存日志快照：TSManager 的 logs 数组在主线程写，
+        // Engine 的 logsSnapshot 内部自带锁。
+        let sdpLines = engineRef?.logsSnapshot() ?? []
+        let tsLines = tsRef?.logs ?? []
         let snapshot: [(String, [String])] = [
-            ("sdp", engineRef?.logs ?? []),
-            ("ts", tsRef?.logs ?? []),
+            ("sdp", sdpLines),
+            ("ts", tsLines),
         ]
-        let counts: [String: Int] = [
-            "sdp": snapshot[0].1.count,
-            "ts": snapshot[1].1.count,
-            "ne": Self.extensionLogSize(),
-        ]
-        // 行数与文件大小都没变时不必重建：重建等于让界面全量重绘。
-        guard counts != lastCounts else { return }
-        lastCounts = counts
 
-        // 读文件 + 解析放到后台：日志文件几十 MB，同步读会在点击 tab
-        // 的那一帧里卡住主线程（实测卡 1–2 秒）。
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        // stat() 与读文件 + 解析全部放到串行后台队列。
+        ioQueue.async { [weak self] in
             guard let self else { return }
-            let parser = LogLineParser()
+            let extSig = Self.extensionLogSignature()
+            if extSig == self.lastExtSignature
+                && sdpLines.count == self.lastSDPCount
+                && tsLines.count == self.lastTSCount {
+                return
+            }
+            self.lastExtSignature = extSig
+            self.lastSDPCount = sdpLines.count
+            self.lastTSCount = tsLines.count
+
+            self.parser.resetOccurrences()
             var out: [LogEntry] = []
-            out.append(contentsOf: parser.extensionEntries(Self.readExtensionLog()))
+            out.append(contentsOf: self.parser.extensionEntries(Self.readExtensionLog()))
             for (source, lines) in snapshot {
-                out.append(contentsOf: parser.managerEntries(lines, source: source))
+                out.append(contentsOf: self.parser.managerEntries(lines, source: source))
             }
             self.publish(out)
         }
@@ -173,19 +191,22 @@ final class LogStore: ObservableObject, @unchecked Sendable {
 
     // MARK: - 扩展日志文件
 
-    /// 扩展日志文件的字节数，用于判断是否需要重读。
-    static func extensionLogSize() -> Int {
-        guard let base = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: SharedStore.groupID) else { return 0 }
+    private static func extensionLogSignature() -> ExtFileSignature? {
+        guard let base = SharedStore.directory else { return nil }
         let path = base.appendingPathComponent("sdpne.log").path
-        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
-        return (attrs?[.size] as? Int) ?? 0
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        return ExtFileSignature(
+            ino: UInt64(st.st_ino),
+            size: Int64(st.st_size),
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec
+        )
     }
 
     /// 读扩展落盘的日志尾部。整份可能有几 MB，只取末尾若干行。
     static func readExtensionLog(tailLines: Int = 200) -> [String] {
-        guard let base = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: SharedStore.groupID) else { return [] }
+        guard let base = SharedStore.directory else { return [] }
         let path = base.appendingPathComponent("sdpne.log").path
         guard let fh = FileHandle(forReadingAtPath: path) else { return [] }
         defer { try? fh.close() }
@@ -209,6 +230,10 @@ final class LogStore: ObservableObject, @unchecked Sendable {
 private final class LogLineParser {
     /// 同一条原始行可能在一秒内重复出现，后缀序号保证 id 唯一且顺序稳定。
     private var occurrences: [String: Int] = [:]
+
+    func resetOccurrences() {
+        occurrences.removeAll(keepingCapacity: true)
+    }
 
     private let calendar: Calendar = {
         var c = Calendar(identifier: .gregorian)

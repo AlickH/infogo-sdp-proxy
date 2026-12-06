@@ -127,7 +127,6 @@ targets:
       - path: "ne/Capture/HeaderStore.swift"
       - path: "macapp/SnapshotTour.swift"
       - path: "macapp/TSManager.swift"
-      - path: "macapp/Core/VPNStateCache.swift"
       - path: "macapp/Views.swift"
       - path: "macapp/YAMLEditor.swift"
       # Icon Composer 的 .icon 直接作为资源输入。

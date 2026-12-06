@@ -3,7 +3,6 @@ import SwiftUI
 // MARK: - 1. 网络活动 (Network Activity)
 
 struct OverviewNetworkActivityCard: View {
-    var onNavigate: ((MainSection) -> Void)?
     @State private var showingLiveStats = false
 
     var body: some View {
@@ -306,7 +305,7 @@ private struct RecentRequestsStatusLeaf: View {
 // MARK: - 3. 能力开关 (Capabilities)
 
 struct OverviewCapabilitiesCard: View {
-    @ObservedObject private var vpn = MergedVPN.shared
+    @State private var takeoverMode = MergedVPN.shared.takeoverMode
     @State private var mitmEnabled = MITMSettings.isEnabled
     @State private var captureEnabled = MITMSettings.isCaptureEnabled
     var onNavigate: ((MainSection) -> Void)?
@@ -358,8 +357,11 @@ struct OverviewCapabilitiesCard: View {
                     title: "系统代理",
                     systemImage: "network.badge.shield.half.filled",
                     toggle: Binding(
-                        get: { vpn.takeoverMode.appliesSystemProxy },
-                        set: { on in vpn.setTakeoverMode(on ? .proxyFirst : .full) }
+                        get: { takeoverMode.appliesSystemProxy },
+                        set: { on in
+                            takeoverMode = on ? .proxyFirst : .full
+                            MergedVPN.shared.setTakeoverMode(on ? .proxyFirst : .full)
+                        }
                     )
                 )
                 capabilityDivider
@@ -367,8 +369,11 @@ struct OverviewCapabilitiesCard: View {
                     title: "增强模式（全接管）",
                     systemImage: "globe.badge.chevron.backward",
                     toggle: Binding(
-                        get: { vpn.takeoverMode.installsDefaultRoute },
-                        set: { on in vpn.setTakeoverMode(on ? .full : .standard) }
+                        get: { takeoverMode.installsDefaultRoute },
+                        set: { on in
+                            takeoverMode = on ? .full : .standard
+                            MergedVPN.shared.setTakeoverMode(on ? .full : .standard)
+                        }
                     )
                 )
                 capabilityDivider
@@ -388,8 +393,12 @@ struct OverviewCapabilitiesCard: View {
             }
         }
         .onAppear {
+            takeoverMode = MergedVPN.shared.takeoverMode
             mitmEnabled = MITMSettings.isEnabled
             captureEnabled = MITMSettings.isCaptureEnabled
+        }
+        .onReceive(MergedVPN.shared.$takeoverMode.removeDuplicates()) { mode in
+            takeoverMode = mode
         }
     }
 
@@ -528,6 +537,7 @@ private struct LatencyCardContent: View {
         ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                    let stats = item.statistics
                     HStack(alignment: .center, spacing: 10) {
                         HStack(spacing: 6) {
                             OverviewServiceAssetIcon(assetName: item.assetName)
@@ -538,10 +548,10 @@ private struct LatencyCardContent: View {
                         }
                         .frame(width: 82, alignment: .leading)
 
-                        OverviewCardHelpers.latencyBoundText(item.statistics?.min)
+                        OverviewCardHelpers.latencyBoundText(stats?.min)
 
                         OverviewLatencyRangeBar(
-                            statistics: item.statistics,
+                            statistics: stats,
                             itemID: item.id,
                             coordinateSpaceName: "overviewLatencyCard",
                             onHoverAverage: { id, next in
@@ -558,7 +568,7 @@ private struct LatencyCardContent: View {
                         )
                         .frame(maxWidth: .infinity)
 
-                        OverviewCardHelpers.latencyBoundText(item.statistics?.max)
+                        OverviewCardHelpers.latencyBoundText(stats?.max)
                     }
                     .frame(height: 22)
                     if index < items.count - 1 {
@@ -616,7 +626,8 @@ private struct AvailabilityContent: View {
     private let probes = OverviewProbeStore.shared
 
     var body: some View {
-            if probes.selectedAvailabilityItems.isEmpty {
+            let items = probes.selectedAvailabilityItems
+            if items.isEmpty {
                 Text("未选择可用性目标")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.70))
@@ -624,7 +635,7 @@ private struct AvailabilityContent: View {
                     .padding(.vertical, 12)
             }
             VStack(spacing: 0) {
-                ForEach(Array(probes.selectedAvailabilityItems.enumerated()), id: \.element.id) { index, item in
+                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                     HStack(alignment: .center, spacing: 8) {
                         HStack(spacing: 6) {
                             OverviewServiceAssetIcon(assetName: item.assetName)
@@ -663,7 +674,7 @@ private struct AvailabilityContent: View {
                         OverviewCardHelpers.latencyBoundText(item.ms)
                     }
                     .frame(height: 22)
-                    if index < probes.selectedAvailabilityItems.count - 1 {
+                    if index < items.count - 1 {
                         Rectangle()
                             .fill(Color.white.opacity(0.18))
                             .frame(height: 0.5)
@@ -713,9 +724,17 @@ private struct ProxyTrafficCardContent: View {
     }
 
     var body: some View {
-        let totalUsed = probes.providerTraffics.reduce(Int64(0)) { $0 + $1.used }
-        let totalRemaining = probes.providerTraffics.reduce(Int64(0)) { $0 + $1.remaining }
-        let totalBytes = probes.providerTraffics.reduce(Int64(0)) { $0 + $1.total }
+        let (totalUsed, totalRemaining, totalBytes): (Int64, Int64, Int64) = {
+            var u: Int64 = 0
+            var r: Int64 = 0
+            var b: Int64 = 0
+            for p in probes.providerTraffics {
+                u += p.used
+                r += p.remaining
+                b += p.total
+            }
+            return (u, r, b)
+        }()
         let totalPercentage: Double = totalBytes > 0
             ? (Double(totalUsed) / Double(totalBytes) * 10_000).rounded() / 100
             : 0

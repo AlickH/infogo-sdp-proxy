@@ -148,9 +148,10 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     @Published var tailnet = ""
     @Published var loginURL = ""
     @Published var peers: [TSPeer] = []
-    @Published var trafficText = ""
-    /// App 不在 /Applications 时置位：系统扩展无法激活，UI 需要给出「搬到应用程序」入口
-    @Published var needsRelocation = false
+
+    private static let decoder = JSONDecoder()
+    private let logQueue = DispatchQueue(label: "com.infogo.sdp.ts.log", qos: .utility)
+    private var hasStateProfile = false
 
     private var manager: NETunnelProviderManager?
     private var observer: NSObjectProtocol?
@@ -186,12 +187,27 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     var loggedIn: Bool {
         if backendState == "Running" { return true }
         if !selfIPs.isEmpty || !tailnet.isEmpty { return true }
-        guard let dir = Self.tsnetStateDir else { return false }
-        let path = (dir as NSString).appendingPathComponent("tailscaled.state")
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return false }
-        return obj["_current-profile"] != nil
+        return hasStateProfile
+    }
+
+    private func refreshStateProfileCache() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var exists = false
+            if let dir = Self.tsnetStateDir {
+                let path = (dir as NSString).appendingPathComponent("tailscaled.state")
+                if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    exists = obj["_current-profile"] != nil
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.hasStateProfile != exists {
+                    self.objectWillChange.send()
+                    self.hasStateProfile = exists
+                }
+            }
+        }
     }
 
     /// App 与扩展共用的 tsnet 状态目录（App Group 容器下 `tsnet/`）。
@@ -212,6 +228,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     override init() {
         super.init()
         loadStore()
+        refreshStateProfileCache()
         observer = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange, object: nil, queue: .main
         ) { [weak self] note in
@@ -248,28 +265,29 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         let line = "\(Self.logTimeFormatter.string(from: Date())) \(msg)"
         logs.append(line)
         if logs.count > 300 { logs.removeFirst(logs.count - 300) }
-        if let data = (line + "\n").data(using: .utf8) {
+        logQueue.async { [weak self] in
+            guard let self, let data = (line + "\n").data(using: .utf8) else { return }
             let fm = FileManager.default
-            if logFileBytes < 0 {
-                logFileBytes = (try? fm.attributesOfItem(atPath: Self.logPath))?[.size] as? Int ?? 0
+            if self.logFileBytes < 0 {
+                self.logFileBytes = (try? fm.attributesOfItem(atPath: Self.logPath))?[.size] as? Int ?? 0
             }
             let limit = 2 * 1024 * 1024
-            if logFileBytes > limit {
+            if self.logFileBytes > limit {
                 let backup = Self.logPath + ".1"
                 try? fm.removeItem(atPath: backup)
-                if logFileBytes > limit * 2 {
+                if self.logFileBytes > limit * 2 {
                     try? fm.removeItem(atPath: Self.logPath)
                 } else {
                     try? fm.moveItem(atPath: Self.logPath, toPath: backup)
                 }
-                logFileBytes = 0
+                self.logFileBytes = 0
             }
             if let h = FileHandle(forWritingAtPath: Self.logPath) {
                 h.seekToEndOfFile(); h.write(data); h.closeFile()
             } else {
                 try? data.write(to: URL(fileURLWithPath: Self.logPath))
             }
-            logFileBytes += data.count
+            self.logFileBytes += data.count
         }
     }
 
@@ -301,80 +319,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         try? enc.encode(store).write(to: URL(fileURLWithPath: Self.configPath), options: .atomic)
     }
 
-    func select(_ id: UUID) {
-        log("选择配置: \(configs.first(where: { $0.id == id })?.displayName ?? "-")")
-        activeID = id
-        persist()
-    }
-
-    /// 按 id 删除配置。
-    /// 删掉的正是当前在用的那条时，要把它的配置从隧道里摘掉并下发，
-    /// 否则扩展还在用一份已经从界面消失的配置。
-    func remove(_ id: UUID) {
-        guard let doomed = configs.first(where: { $0.id == id }) else { return }
-        log("删除配置: \(doomed.displayName)")
-        let wasActive = (activeID == id)
-        configs.removeAll { $0.id == id }
-        // 配置即节点：删配置时把档案里对应的节点一起摘掉
-        MergedTunnel.shared.removeNodeConfig(doomed.displayName)
-        if wasActive {
-            activeID = configs.first?.id
-            persist()
-            if let c = activeConfig, c.valid {
-                configureAndStart()
-            } else {
-                MergedVPN.shared.applyConfigLive()
-                statusText = "未启用"
-                clearRuntime()
-            }
-        } else {
-            persist()
-        }
-    }
-
     // MARK: - 连接
-
-    /// 把自身拷进 /Applications 再重启——系统扩展激活的前置条件
-    func relocateToApplications() {
-        let src = Bundle.main.bundleURL.resolvingSymlinksInPath()
-        let dst = URL(fileURLWithPath: "/Applications").appendingPathComponent(src.lastPathComponent)
-        guard src.standardizedFileURL.path != dst.standardizedFileURL.path else {
-            needsRelocation = false
-            return
-        }
-        statusText = "正在安装到「应用程序」…"
-        log("拷贝 \(src.path) → \(dst.path)")
-        nonisolated(unsafe) let srcURL = src
-        nonisolated(unsafe) let dstURL = dst
-        DispatchQueue.global(qos: .userInitiated).async {
-            let ditto = Process()
-            ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-            ditto.arguments = [srcURL.path, dstURL.path]
-            var ok = false
-            do {
-                try ditto.run()
-                ditto.waitUntilExit()
-                ok = ditto.terminationStatus == 0
-            } catch {
-                ok = false
-            }
-            DispatchQueue.main.async {
-                guard ok else {
-                    self.statusText = "安装失败"
-                    self.error = "无法写入 /Applications，请手动把 SDP.app 拖进「应用程序」文件夹"
-                    return
-                }
-                self.log("已安装到 /Applications，正在重启…")
-                let open = Process()
-                open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-                open.arguments = [dstURL.path]
-                try? open.run()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                    NSApp.terminate(nil)
-                }
-            }
-        }
-    }
 
     /// 打开扩展返回的交互式登录链接（SSO）
     func openLoginPage() {
@@ -439,6 +384,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
             let state = (dir as NSString).appendingPathComponent("tailscaled.state")
             try? FileManager.default.removeItem(atPath: state)
         }
+        hasStateProfile = false
         // 先把轮询停掉再清状态。
         //
         // 不停的话，下一次 `handleRuntime` 会把扩展仍在跑的 `backendState`
@@ -706,22 +652,12 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    /// 退出登录后重新授权（换账号 / 链接过期时用）
-    func relogin() {
-        logout()
-        autoOpenLogin = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-            self?.login()
-        }
-    }
-
     private func clearRuntime() {
         backendState = ""
         selfIPs = []
         tailnet = ""
         loginURL = ""
         peers = []
-        trafficText = ""
         lastRuntimeLine = ""
     }
 
@@ -729,13 +665,22 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
 
     // 供 AppModel 在启动同步时调用：让状态文字能跟上真实连接状态
     func startPolling() {
+        guard !MergedTunnel.shared.proxyNames(ofType: "tailscale").isEmpty
+                || pendingLoginAfterConnect || autoOpenLogin else {
+            return
+        }
         if pollTimer != nil { return }
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self else { return }
-            // 隧道连/断由系统决定，只有定时重读才能跟上
-            self.refresh()
+            if MergedTunnel.shared.proxyNames(ofType: "tailscale").isEmpty
+                && !self.pendingLoginAfterConnect && !self.autoOpenLogin {
+                self.stopPolling()
+                return
+            }
             self.pollRuntime()
         }
+        timer.tolerance = 0.4
+        pollTimer = timer
         pollRuntime()
     }
 
@@ -753,37 +698,46 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
             ? MergedTunnel.broadcast("status")
             : MergedTunnel.command(tsEngineName, "status")
         try? session.sendProviderMessage(cmd) { [weak self] data in
-            DispatchQueue.main.async { self?.handleRuntime(data) }
+            guard let data else { return }
+            DispatchQueue.global(qos: .utility).async {
+                guard let st = try? Self.decoder.decode(TSRuntimeStatus.self, from: data) else { return }
+                let sortedPeers = st.peers.sorted { lhs, rhs in
+                    if lhs.online != rhs.online { return lhs.online }
+                    let a = lhs.name.isEmpty ? lhs.ip : lhs.name
+                    let b = rhs.name.isEmpty ? rhs.ip : rhs.name
+                    let order = a.localizedCaseInsensitiveCompare(b)
+                    if order != .orderedSame { return order == .orderedAscending }
+                    return lhs.ip < rhs.ip
+                }
+                var online = 0
+                var direct = 0
+                var onlineIPs: [String] = []
+                for p in st.peers {
+                    if p.online {
+                        online += 1
+                        if !p.ip.isEmpty { onlineIPs.append(p.ip) }
+                    }
+                    if p.direct { direct += 1 }
+                }
+                onlineIPs.sort()
+                DispatchQueue.main.async {
+                    self?.applyRuntime(st, sortedPeers: sortedPeers, online: online, direct: direct, onlineIPs: onlineIPs)
+                }
+            }
         }
     }
 
-    private func handleRuntime(_ data: Data?) {
-        guard let data = data,
-              let st = try? JSONDecoder().decode(TSRuntimeStatus.self, from: data) else { return }
+    private func applyRuntime(_ st: TSRuntimeStatus, sortedPeers: [TSPeer], online: Int, direct: Int, onlineIPs: [String]) {
         if backendState != st.backendState { backendState = st.backendState }
         if selfIPs != st.selfIPs { selfIPs = st.selfIPs }
         if tailnet != st.tailnet { tailnet = st.tailnet }
         if loginURL != st.authURL { loginURL = st.authURL }
-        // NE 的状态 JSON 里 peers 来自 Go map 遍历，顺序每次轮询都不同；
-        // 不排序的话列表每 2 秒重排一次。在线节点优先，其余按名字/IP。
-        let sortedPeers = st.peers.sorted { lhs, rhs in
-            if lhs.online != rhs.online { return lhs.online }
-            let a = lhs.name.isEmpty ? lhs.ip : lhs.name
-            let b = rhs.name.isEmpty ? rhs.ip : rhs.name
-            let order = a.localizedCaseInsensitiveCompare(b)
-            if order != .orderedSame { return order == .orderedAscending }
-            return lhs.ip < rhs.ip
+        if st.backendState == "Running" || !st.selfIPs.isEmpty || !st.tailnet.isEmpty {
+            hasStateProfile = true
         }
         if peers != sortedPeers { peers = sortedPeers }
 
-        let online = st.peers.filter { $0.online }.count
-        let direct = st.peers.filter { $0.direct }.count
-        let nextTraffic = "RX \(Self.bytes(st.rxBytes)) / TX \(Self.bytes(st.txBytes))"
-        if trafficText != nextTraffic { trafficText = nextTraffic }
-
         let line = "[NET] backend=\(st.backendState) ip=\(selfIP) peers=\(st.peers.count) online=\(online) direct=\(direct) tailnet=\(st.tailnet)"
-        // 在线节点的 IP 一并记下来，方便直接 ping 验证数据面是否通
-        let onlineIPs = st.peers.filter { $0.online }.map { $0.ip }.filter { !$0.isEmpty }.sorted()
         if !onlineIPs.isEmpty, onlineIPs != lastOnlinePeerIPs {
             lastOnlinePeerIPs = onlineIPs
             log("在线节点: \(onlineIPs.prefix(6).joined(separator: ", "))")
@@ -804,12 +758,6 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    private static func bytes(_ n: Int64) -> String {
-        if n < 1024 { return "\(n)B" }
-        if n < 1024 * 1024 { return String(format: "%.1fKB", Double(n) / 1024) }
-        return String(format: "%.1fMB", Double(n) / 1024 / 1024)
-    }
-
     private func scheduleRefresh() {
         if refreshScheduled { return }
         refreshScheduled = true
@@ -820,6 +768,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     func refresh() {
+        refreshStateProfileCache()
         NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, err in
             guard let self = self else { return }
             self.managerLoaded = true

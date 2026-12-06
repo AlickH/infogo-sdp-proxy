@@ -184,11 +184,21 @@ struct LogsPane: View {
 
     private var filtered: [LogEntry] {
         let q = search.trimmingCharacters(in: .whitespaces)
-        let srcs = selectedSources
+        var plainSources = Set<String>()
+        var tagPairs: [(source: String, tag: String)] = []
+        for f in selectedSources {
+            if let colon = f.firstIndex(of: ":") {
+                tagPairs.append((String(f[..<colon]), String(f[f.index(after: colon)...])))
+            } else {
+                plainSources.insert(f)
+            }
+        }
+        let hasSourceFilter = !plainSources.isEmpty || !tagPairs.isEmpty
         return store.entries.filter { e in
-            // 筛选项两种形态：`ne` 表示整个扩展日志，`ne:rule` 只含该 tag。
-            if !srcs.isEmpty && !srcs.contains(where: { matches($0, entry: e) }) {
-                return false
+            if hasSourceFilter {
+                let matched = plainSources.contains(e.source)
+                    || tagPairs.contains(where: { $0.source == e.source && $0.tag == e.tag })
+                if !matched { return false }
             }
             guard !q.isEmpty else { return true }
             return e.text.localizedCaseInsensitiveContains(q)
@@ -196,18 +206,6 @@ struct LogsPane: View {
                 || e.displaySource.localizedCaseInsensitiveContains(q)
                 || e.timeText.localizedCaseInsensitiveContains(q)
         }
-    }
-
-    /// 一个筛选项是否命中该行。
-    ///
-    /// `wg` 这类直接比 source；`ne:rule` 表示「扩展日志里 tag 为 rule 的行」。
-    private func matches(_ filter: String, entry e: LogEntry) -> Bool {
-        if let colon = filter.firstIndex(of: ":") {
-            let source = String(filter[..<colon])
-            let tag = String(filter[filter.index(after: colon)...])
-            return e.source == source && e.tag == tag
-        }
-        return e.source == filter
     }
 
     /// 引擎标签取自配置里该类型的节点名：配置里叫「WG」就显示 WG，
@@ -251,17 +249,29 @@ private enum LogColumn: String {
 struct FlowLayout: Layout {
     var spacing: CGFloat = 6
 
+    struct Cache {
+        var sizes: [CGSize] = []
+    }
+
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache()
+    }
+
+    private func ensureSizes(_ cache: inout Cache, subviews: Subviews) {
+        if cache.sizes.count == subviews.count { return }
+        cache.sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+    }
+
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews,
-                      cache: inout ()) -> CGSize {
+                      cache: inout Cache) -> CGSize {
+        ensureSizes(&cache, subviews: subviews)
         let maxWidth = proposal.width ?? .infinity
         var x: CGFloat = 0
         var y: CGFloat = 0
         var rowHeight: CGFloat = 0
         var widest: CGFloat = 0
 
-        for sub in subviews {
-            // 让子视图按自身固有宽度布局，而不是被提案宽度压缩。
-            let size = sub.sizeThatFits(.unspecified)
+        for size in cache.sizes {
             if x > 0, x + size.width > maxWidth {
                 x = 0
                 y += rowHeight + spacing
@@ -275,13 +285,13 @@ struct FlowLayout: Layout {
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize,
-                       subviews: Subviews, cache: inout ()) {
+                       subviews: Subviews, cache: inout Cache) {
+        ensureSizes(&cache, subviews: subviews)
         var x = bounds.minX
         var y = bounds.minY
         var rowHeight: CGFloat = 0
 
-        for sub in subviews {
-            let size = sub.sizeThatFits(.unspecified)
+        for (sub, size) in zip(subviews, cache.sizes) {
             if x > bounds.minX, x + size.width > bounds.maxX {
                 x = bounds.minX
                 y += rowHeight + spacing

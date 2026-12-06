@@ -29,16 +29,18 @@ struct ProxiesPane: View {
     /// 一起收起来。
     @State private var foldedSections: Set<String> = []
     @State private var sheet: Sheet?
+    @State private var providerNodeCounts: [String: Int] = [:]
 
     private let minimumCardWidth: CGFloat = 210
 
     var body: some View {
+        let allGroupNames = Set(store.effective.proxyGroups.map(\.name))
         let groupItems = proxyGroupItems
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 nodeSections
                 if !groupItems.isEmpty {
-                    providerSection(groupItems)
+                    providerSection(groupItems, allGroupNames: allGroupNames)
                 }
             }
             .padding(.vertical, 16)
@@ -67,6 +69,7 @@ struct ProxiesPane: View {
         }
         .onAppear {
             sdpNeedsRelogin = Self.computeSDPNeedsRelogin()
+            refreshProviderNodeCounts()
             if let ts {
                 tailscaleIP = Self.extractTailscaleIP(ts.selfIPs)
                 if store.mergedProxies.contains(where: {
@@ -76,6 +79,12 @@ struct ProxiesPane: View {
                     ts.refresh()
                 }
             }
+        }
+        .onChange(of: store.effective.proxies.count) { _, _ in
+            refreshProviderNodeCounts()
+        }
+        .onChange(of: store.activeID) { _, _ in
+            refreshProviderNodeCounts()
         }
         .sheet(item: $sheet) { sheet in
             switch sheet {
@@ -87,8 +96,6 @@ struct ProxiesPane: View {
                 ProxyEditSheet(type: typeOfProxy(name), existingName: name, readOnly: true)
             case .viewProvider(let name):
                 ProviderNodesSheet(name: name)
-            case .editProvider(let name):
-                ProviderEditSheet(name: name)
             case .editGroup(let name):
                 ProxyGroupEditSheet(existingName: name)
             case .policyGroup(let name):
@@ -123,16 +130,17 @@ struct ProxiesPane: View {
                     .padding(.vertical, 8)
             }
         } else {
-            ForEach(families, id: \.self) { family in
-                section(folded: isFolded("nodes-\(family.id)"),
-                        title: family.title,
-                        count: family == .other ? nil : proxies(in: family).count,
-                        key: "nodes-\(family.id)") {
+            let grouped = groupedProxiesByFamily
+            ForEach(grouped, id: \.family) { bucket in
+                section(folded: isFolded("nodes-\(bucket.family.id)"),
+                        title: bucket.family.title,
+                        count: bucket.family == .other ? nil : bucket.proxies.count,
+                        key: "nodes-\(bucket.family.id)") {
                     // 只列 **配置文件里显式写的** 节点。订阅展开的几百个节点
                     // 属于各自的订阅源，挂在「代理组」里，不该混进这里。
                     TileFlow(minimumCardWidth: minimumCardWidth,
-                             folded: isFolded("nodes-\(family.id)")) {
-                        ForEach(proxies(in: family)) { p in
+                             folded: isFolded("nodes-\(bucket.family.id)")) {
+                        ForEach(bucket.proxies) { p in
                             nodeCard(p)
                         }
                     }
@@ -141,7 +149,7 @@ struct ProxiesPane: View {
         }
     }
 
-    private func providerSection(_ items: [ProxyGroupItem]) -> some View {
+    private func providerSection(_ items: [ProxyGroupItem], allGroupNames: Set<String>) -> some View {
         section(folded: isFolded("providers"),
                 title: "代理组",
                 count: items.count,
@@ -150,9 +158,9 @@ struct ProxiesPane: View {
                 ForEach(items) { item in
                     switch item {
                     case .provider(let p, let group):
-                        providerCard(p, group: group)
+                        providerCard(p, group: group, allGroupNames: allGroupNames)
                     case .policyGroup(let group):
-                        policyGroupCard(group)
+                        policyGroupCard(group, allGroupNames: allGroupNames)
                     }
                 }
             }
@@ -181,19 +189,20 @@ struct ProxiesPane: View {
 
     /// 所有可能出现的区块 key，供快照巡览一次性全折叠。
     private var allSectionKeys: [String] {
-        families.map { "nodes-\($0.id)" } + ["nodes", "providers"]
+        groupedProxiesByFamily.map { "nodes-\($0.family.id)" } + ["nodes", "providers"]
     }
 
     // MARK: - 分档
 
-    /// 实际出现的协议档，按固定顺序排：标准 → 社区 → VPN → 其他。
-    /// 空档不显示，避免页面上挂一堆只有标题的空区块。
-    private var families: [ProxyFamily] {
-        ProxyFamily.allCases.filter { !proxies(in: $0).isEmpty }
-    }
-
-    private func proxies(in family: ProxyFamily) -> [Profile.Proxy] {
-        store.mergedProxies.filter { ProxyFamily.of($0.type) == family }
+    private var groupedProxiesByFamily: [(family: ProxyFamily, proxies: [Profile.Proxy])] {
+        var buckets: [ProxyFamily: [Profile.Proxy]] = [:]
+        for p in store.mergedProxies {
+            buckets[ProxyFamily.of(p.type), default: []].append(p)
+        }
+        return ProxyFamily.allCases.compactMap { family in
+            guard let list = buckets[family], !list.isEmpty else { return nil }
+            return (family, list)
+        }
     }
 
     // MARK: - 卡片
@@ -266,7 +275,7 @@ struct ProxiesPane: View {
         }
     }
 
-    private func providerCard(_ p: ProviderRow, group: Profile.ProxyGroup?) -> some View {
+    private func providerCard(_ p: ProviderRow, group: Profile.ProxyGroup?, allGroupNames: Set<String>) -> some View {
         let editTarget = group?.name ?? p.name
         let cardIcon = (group?.icon.isEmpty == false) ? group!.icon : "arrow.down.circle"
         return MetricTileCard(
@@ -274,7 +283,7 @@ struct ProxiesPane: View {
             gradient: MetricTileGradient.orange,
             title: p.name,
             topTrailing: {
-                MetricTileUnitText(text: proxyGroupCountLabel(group: group, fallbackNodeCount: p.count))
+                MetricTileUnitText(text: proxyGroupCountLabel(group: group, fallbackNodeCount: p.count, allGroupNames: allGroupNames))
             },
             bottomLeading: {
                 MetricTileCaptionText(text: group.map { groupTypeTitle($0.type) } ?? "外部订阅")
@@ -300,13 +309,13 @@ struct ProxiesPane: View {
         }
     }
 
-    private func policyGroupCard(_ group: Profile.ProxyGroup) -> some View {
+    private func policyGroupCard(_ group: Profile.ProxyGroup, allGroupNames: Set<String>) -> some View {
         MetricTileCard(
             icon: group.icon.isEmpty ? "arrow.down.circle" : group.icon,
             gradient: MetricTileGradient.orange,
             title: group.name,
             topTrailing: {
-                MetricTileUnitText(text: proxyGroupCountLabel(group: group, fallbackNodeCount: group.proxies.count))
+                MetricTileUnitText(text: proxyGroupCountLabel(group: group, fallbackNodeCount: group.proxies.count, allGroupNames: allGroupNames))
             },
             bottomLeading: {
                 MetricTileCaptionText(text: groupTypeTitle(group.type))
@@ -346,9 +355,8 @@ struct ProxiesPane: View {
         MergedVPN.shared.applyConfigLive()
     }
 
-    private func proxyGroupCountLabel(group: Profile.ProxyGroup?, fallbackNodeCount: Int) -> String {
+    private func proxyGroupCountLabel(group: Profile.ProxyGroup?, fallbackNodeCount: Int, allGroupNames: Set<String>) -> String {
         guard let group else { return "\(fallbackNodeCount) 个节点" }
-        let allGroupNames = Set(store.effective.proxyGroups.map(\.name))
         let groupCount = group.proxies.filter { allGroupNames.contains($0) }.count
         let nodeCount = group.proxies.count - groupCount
         if groupCount > 0 && nodeCount > 0 {
@@ -366,7 +374,6 @@ struct ProxiesPane: View {
         case reloginSDP(String)
         case viewProxy(String)
         case viewProvider(String)
-        case editProvider(String)
         case editGroup(String)
         case policyGroup(String)
         case tailnetPeers
@@ -377,7 +384,6 @@ struct ProxiesPane: View {
             case .reloginSDP(let name): return "reloginSDP:\(name)"
             case .viewProxy(let name): return "viewProxy:\(name)"
             case .viewProvider(let name): return "viewProvider:\(name)"
-            case .editProvider(let name): return "editProvider:\(name)"
             case .editGroup(let name): return "editGroup:\(name)"
             case .policyGroup(let name): return "policyGroup:\(name)"
             case .tailnetPeers: return "tailnetPeers"
@@ -456,10 +462,29 @@ struct ProxiesPane: View {
 
     private var providers: [ProviderRow] {
         store.profile.proxyProviders.sorted { $0.key < $1.key }.map { name, p in
-            let nodes = Profile.applyFilter(ProxyProviderLoader.cached(url: p.url),
-                                            filter: p.filter)
-            return ProviderRow(name: name, url: p.url, filter: p.filter,
-                               interval: p.interval, count: nodes.count)
+            ProviderRow(name: name, url: p.url, filter: p.filter,
+                        interval: p.interval, count: providerNodeCounts[name] ?? 0)
+        }
+    }
+
+    private func refreshProviderNodeCounts() {
+        let snapshot = store.profile.proxyProviders
+        guard !snapshot.isEmpty else {
+            if !providerNodeCounts.isEmpty { providerNodeCounts = [:] }
+            return
+        }
+        DispatchQueue.global(qos: .utility).async {
+            var next: [String: Int] = [:]
+            next.reserveCapacity(snapshot.count)
+            for (name, p) in snapshot {
+                let nodes = Profile.applyFilter(ProxyProviderLoader.cached(url: p.url), filter: p.filter)
+                next[name] = nodes.count
+            }
+            DispatchQueue.main.async {
+                if providerNodeCounts != next {
+                    providerNodeCounts = next
+                }
+            }
         }
     }
 
@@ -546,7 +571,6 @@ final class ProviderRefreshCoordinator: ObservableObject {
                 if result.succeeded {
                     ProfileStore.shared.rebuildEffectivePublic()
                     MergedVPN.shared.applyConfigLive()
-                    NotificationCenter.default.post(name: .providerRefreshed, object: nil)
                     if showToast {
                         ProviderRefreshToastModel.shared.show(
                             succeeded: true,
@@ -787,115 +811,6 @@ struct ProviderNodesSheet: View {
         p.append = localProxies.map(\.name).filter { appended.contains($0) }
         profile.proxyProviders[name] = p
         _ = ProfileStore.shared.replace(text: ProfileCodec.serialize(profile, matching: ProfileStore.shared.text))
-    }
-}
-
-// MARK: - 编辑订阅
-
-/// 订阅源的链接、过滤规则、更新周期。
-struct ProviderEditSheet: View {
-    var name: String? = nil
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var providerName: String
-    @State private var url: String
-    @State private var filter: String
-    @State private var intervalMinutes: Int
-    @State private var error = ""
-
-    init(name: String? = nil) {
-        self.name = name
-        if let existingName = name,
-           let p = ProfileStore.shared.profile.proxyProviders[existingName] {
-            _providerName = State(initialValue: existingName)
-            _url = State(initialValue: p.url)
-            _filter = State(initialValue: p.filter)
-            _intervalMinutes = State(initialValue: max(1, p.interval / 60))
-        } else {
-            _providerName = State(initialValue: name ?? "")
-            _url = State(initialValue: "")
-            _filter = State(initialValue: "")
-            _intervalMinutes = State(initialValue: 60)
-        }
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Form {
-                if name == nil {
-                    Section("名称") {
-                        TextField("名称", text: $providerName, prompt: Text("必填"))
-                            .font(.system(size: 12))
-                    }
-                }
-                Section {
-                    TextField("订阅链接", text: $url, prompt: Text("https://"))
-                        .font(.system(size: 11, design: .monospaced))
-                    TextField("节点过滤（正则）", text: $filter, prompt: Text("可选"))
-                        .font(.system(size: 11, design: .monospaced))
-                    HStack {
-                        Text("更新周期")
-                        Spacer()
-                        TextField("", value: $intervalMinutes, format: .number)
-                            .frame(width: 60)
-                            .multilineTextAlignment(.trailing)
-                        Text("分钟").foregroundStyle(.secondary)
-                    }
-                } footer: {
-                    Text("过滤使用正则表达式（支持 `(?!...)` 排除匹配），可用于挡掉机场订阅里的「剩余流量」等假节点。")
-                }
-                if !error.isEmpty {
-                    Section {
-                        Text(error).foregroundStyle(.red).font(.system(size: 11))
-                    }
-                }
-            }
-            .formStyle(.grouped)
-        }
-        .sheetChrome(confirmTitle: "保存", onCancel: { dismiss() }, onConfirm: { save() })
-        .frame(width: 560, height: name == nil ? 440 : 400)
-    }
-
-    private func save() {
-        let targetName = (name ?? providerName).trimmingCharacters(in: .whitespaces)
-        guard !targetName.isEmpty else {
-            error = "名称不能为空"
-            return
-        }
-        let trimmedURL = url.trimmingCharacters(in: .whitespaces)
-        guard let parsed = URL(string: trimmedURL),
-              let scheme = parsed.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = parsed.host, !host.isEmpty else {
-            error = "订阅链接必须以 http:// 或 https:// 开头"
-            return
-        }
-        guard !ProfileStore.shared.activeIsSubscription else {
-            error = "这是订阅配置，不能直接修改。"
-            return
-        }
-
-        var profile = ProfileStore.shared.profile
-        if name == nil, profile.proxyProviders[targetName] != nil {
-            error = "已存在同名代理组"
-            return
-        }
-        let existing = profile.proxyProviders[targetName]
-        let updated = Profile.ProxyProvider(
-            name: targetName,
-            url: trimmedURL,
-            filter: filter,
-            interval: max(60, intervalMinutes * 60),
-            append: existing?.append ?? []
-        )
-        profile.proxyProviders[targetName] = updated
-        if name == nil, !profile.proxyGroups.contains(where: { $0.name == targetName }) {
-            profile.proxyGroups.append(Profile.ProxyGroup(name: targetName, type: "select", use: [targetName]))
-        }
-        _ = ProfileStore.shared.replace(text: ProfileCodec.serialize(profile, matching: ProfileStore.shared.text))
-        MergedVPN.shared.applyConfigLive()
-        ProviderRefreshCoordinator.shared.refresh(targetName, force: true, showToast: true)
-        dismiss()
     }
 }
 
@@ -1264,11 +1179,12 @@ struct ProxyGroupEditSheet: View {
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 } else {
+                    let groupNames = allGroupNames
                     ForEach(members, id: \.self) { member in
                         HStack(spacing: 6) {
                             Text(member)
                                 .font(.system(size: 12))
-                            if allGroupNames.contains(member) {
+                            if groupNames.contains(member) {
                                 Text("代理组")
                                     .font(.system(size: 9, weight: .medium))
                                     .foregroundStyle(.white)
@@ -1880,8 +1796,9 @@ private struct IncludeOtherGroupsSheet: View {
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 } else {
+                    let selectedSet = Set(selected)
                     ForEach(availableGroups, id: \.self) { name in
-                        let isSelected = selected.contains(name)
+                        let isSelected = selectedSet.contains(name)
                         Button {
                             guard !readOnly else { return }
                             if isSelected {
@@ -2101,12 +2018,17 @@ private struct PolicyPriorityRuleEditorSheet: View {
     @State private var pattern = ""
     @State private var factorText = ""
     @State private var error = ""
+    @State private var preview: (matched: Set<String>, isInvalidRegex: Bool) = ([], false)
 
-    private var previewResult: (matched: Set<String>, isInvalidRegex: Bool) {
+    private func updatePreview() {
         let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return ([], false) }
+        guard !trimmed.isEmpty else {
+            preview = ([], false)
+            return
+        }
         guard let re = try? NSRegularExpression(pattern: trimmed, options: [.caseInsensitive]) else {
-            return ([], true)
+            preview = ([], true)
+            return
         }
         var set = Set<String>()
         for name in candidateNodes {
@@ -2114,11 +2036,10 @@ private struct PolicyPriorityRuleEditorSheet: View {
                 set.insert(name)
             }
         }
-        return (set, false)
+        preview = (set, false)
     }
 
     var body: some View {
-        let preview = previewResult
         Form {
             Section {
                 TextField("正则表达式", text: $pattern, prompt: Text("必填"))
@@ -2187,6 +2108,10 @@ private struct PolicyPriorityRuleEditorSheet: View {
         .onAppear {
             pattern = initialPattern
             factorText = initialFactor.isEmpty ? "0.5" : initialFactor
+            updatePreview()
+        }
+        .onChange(of: pattern) { _, _ in
+            updatePreview()
         }
     }
 

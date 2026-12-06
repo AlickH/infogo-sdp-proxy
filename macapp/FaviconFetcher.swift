@@ -51,13 +51,14 @@ enum FaviconFetcher {
     /// 命中不了才去查它所属站点（可注册主域名）的图标——那一步贵，调用方
     /// 要按主域名去重，不能每个子域名各查一遍。
     static func ownIconData(for host: String, session: URLSession) async -> Data? {
-        await largestImage(urls: standardURLs(host: host), host: nil, session: session)
+        await largestImage(urls: standardURLs(host: host), session: session)
     }
 
     /// 站点级的完整探测：首页声明的图标、主域名与 `www.` 的约定路径、
     /// 整站探测：拿到图标，或者查明它为什么没有图标。
     static func domainProbe(domain: String, session: URLSession) async -> Nature {
         let direct = standardURLs(host: domain) + standardURLs(host: "www." + domain)
+        var remainingDirect = direct.count + 1
 
         var servesWebPages = false
         return await withTaskGroup(of: Candidate.self) { group in
@@ -88,30 +89,42 @@ enum FaviconFetcher {
                     let icon = bestDirect ?? aggregatorFallback
                     return icon.map(Nature.icon) ?? (servesWebPages ? .siteWithoutIcon : .infrastructure)
                 }
-                guard let data = candidate.data, let width = pixelWidth(of: data) else {
-                    continue
-                }
                 if candidate.isDirect {
-                    if width > bestWidth {
-                        bestDirect = data
-                        bestWidth = width
-                    }
-                    if bestWidth >= 64 {
-                        group.cancelAll()
-                        return .icon(bestDirect!)
-                    }
-                } else if aggregatorFallback == nil {
-                    aggregatorFallback = data
-                    // 聚合图先到：再给直连一个很短的窗口，让站点自己的清晰
-                    // 图标有机会胜出；窗口一到就用聚合图，不陪注定超时的
-                    // 直连候选走完 4 秒。
-                    if !graceStarted {
-                        graceStarted = true
-                        group.addTask {
-                            try? await Task.sleep(for: .milliseconds(600))
-                            return Candidate(isDirect: false, data: nil, isGraceElapsed: true)
+                    remainingDirect -= 1
+                }
+                if let data = candidate.data, let width = pixelWidth(of: data) {
+                    if candidate.isDirect {
+                        if width > bestWidth {
+                            bestDirect = data
+                            bestWidth = width
+                        }
+                        if bestWidth >= 64 {
+                            group.cancelAll()
+                            return .icon(bestDirect!)
+                        }
+                    } else if aggregatorFallback == nil {
+                        aggregatorFallback = data
+                        if remainingDirect == 0 {
+                            group.cancelAll()
+                            let icon = bestDirect ?? aggregatorFallback
+                            return icon.map(Nature.icon) ?? (servesWebPages ? .siteWithoutIcon : .infrastructure)
+                        }
+                        // 聚合图先到：再给直连一个很短的窗口，让站点自己的清晰
+                        // 图标有机会胜出；窗口一到就用聚合图，不陪注定超时的
+                        // 直连候选走完 4 秒。
+                        if !graceStarted {
+                            graceStarted = true
+                            group.addTask {
+                                try? await Task.sleep(for: .milliseconds(600))
+                                return Candidate(isDirect: false, data: nil, isGraceElapsed: true)
+                            }
                         }
                     }
+                }
+                if remainingDirect == 0, aggregatorFallback != nil {
+                    group.cancelAll()
+                    let icon = bestDirect ?? aggregatorFallback
+                    return icon.map(Nature.icon) ?? (servesWebPages ? .siteWithoutIcon : .infrastructure)
                 }
             }
             if let icon = bestDirect ?? aggregatorFallback { return .icon(icon) }
@@ -120,8 +133,7 @@ enum FaviconFetcher {
     }
 
     /// 一组候选并发拉取，取像素最大的一张（≥64 像素宽即提前收手）。
-    private static func largestImage(urls: [URL], host: String?,
-                                     session: URLSession) async -> Data? {
+    private static func largestImage(urls: [URL], session: URLSession) async -> Data? {
         await withTaskGroup(of: Data?.self) { group in
             for url in urls {
                 group.addTask { await download(url, using: session) }
@@ -212,8 +224,9 @@ enum FaviconFetcher {
     ///
     /// 只做字符串扫描：这里要的是「值不值得试」，不需要完整 HTML 解析。
     private static func declaredIcons(inHTML data: Data, host: String) -> [URL] {
-        guard let html = String(data: data, encoding: .utf8)
-                ?? String(data: data, encoding: .isoLatin1) else { return [] }
+        let headSlice = data.prefix(65_536)
+        guard let html = String(data: headSlice, encoding: .utf8)
+                ?? String(data: headSlice, encoding: .isoLatin1) else { return [] }
         var urls: [URL] = []
         for tag in linkTags(in: html) {
             guard let rel = attribute("rel", in: tag)?.lowercased(), rel.contains("icon"),
@@ -275,13 +288,16 @@ enum FaviconFetcher {
         return nil
     }
 
+    private static let maxDownloadBytes = 2 * 1024 * 1024
+
     private static func download(_ url: URL?, using session: URLSession,
                                  accept: String? = nil) async -> Data? {
         guard let url else { return nil }
         var request = URLRequest(url: url)
         if let accept { request.setValue(accept, forHTTPHeaderField: "Accept") }
         guard let (data, response) = try? await session.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              data.count <= maxDownloadBytes else { return nil }
         return data
     }
 

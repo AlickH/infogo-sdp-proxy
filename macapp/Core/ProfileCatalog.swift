@@ -38,12 +38,12 @@ struct ProfileEntry: Codable, Identifiable, Equatable {
 /// 去解析「当前是哪个配置」等于把目录逻辑搬进扩展。这里在切换时把选中
 /// 的那份写过去，扩展看到的始终是同一个文件。
 enum ProfileCatalog {
-    static var dir: URL? {
+    static let dir: URL? = {
         guard let base = SharedStore.dataDirectory else { return nil }
         let d = base.appendingPathComponent("profiles", isDirectory: true)
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d
-    }
+    }()
 
     static var indexFile: URL? {
         SharedStore.fileURL("profiles.json")
@@ -98,12 +98,12 @@ enum ProfileCatalog {
     /// 扩展继续生效，比跟着配置走更符合直觉。
     ///
     /// 每个扩展一个文件：`addons/<id>.add`。启用状态记在索引里。
-    static var addonDir: URL? {
+    static let addonDir: URL? = {
         guard let base = SharedStore.dataDirectory else { return nil }
         let d = base.appendingPathComponent("addons", isDirectory: true)
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d
-    }
+    }()
 
     static func addonURL(for id: String) -> URL? {
         addonDir?.appendingPathComponent("\(id).\(addonExtension)")
@@ -125,15 +125,6 @@ enum ProfileCatalog {
     static func removeAddon(_ id: String) {
         guard let url = addonURL(for: id) else { return }
         try? FileManager.default.removeItem(at: url)
-    }
-
-    /// 把某份配置写到「当前生效」的位置，扩展据此运行
-    @discardableResult
-    static func activate(_ id: String) -> Bool {
-        guard let text = read(id), let dst = activeFile else { return false }
-        let ok = (try? text.write(to: dst, atomically: true, encoding: .utf8)) != nil
-        if ok { SharedStore.secure(dst) }
-        return ok
     }
 
     // MARK: - 目录

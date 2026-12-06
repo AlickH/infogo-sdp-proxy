@@ -128,6 +128,11 @@ struct OverviewLiveStatsSheet: View {
 
     // MARK: - 1. 顶部 4 张代理风格小卡片（2×2 网格，空心图标 + 首页同款数字/单位滚动动画）
 
+    private static let summaryColumns = [
+        GridItem(.flexible(), spacing: 12),
+        GridItem(.flexible(), spacing: 12),
+    ]
+
     private func summaryCards(_ stats: MergedTunnel.LiveTrafficStats) -> some View {
         let elapsed = max(0, stats.now.timeIntervalSince(stats.startedAt))
         let startMeta = LiveStatsFormat.startTimeParts(stats.startedAt, now: stats.now)
@@ -139,11 +144,7 @@ struct OverviewLiveStatsSheet: View {
         let downPeakFmt = OverviewFormat.splitRate(stats.peakIn)
         let upPeakFmt = OverviewFormat.splitRate(stats.peakOut)
 
-        let columns = [
-            GridItem(.flexible(), spacing: 12),
-            GridItem(.flexible(), spacing: 12),
-        ]
-        return LazyVGrid(columns: columns, spacing: 12) {
+        return LazyVGrid(columns: Self.summaryColumns, spacing: 12) {
             // 1. 运行时长
             LiveStatsSummaryTile(
                 icon: "clock",
@@ -376,8 +377,7 @@ struct OverviewLiveStatsSheet: View {
                             peakIn: iface.peakIn,
                             peakOut: iface.peakOut,
                             hourlyBytes: iface.hourly,
-                            currentHour: Calendar.current.component(.hour, from: now),
-                            barTint: Color(red: 0.16, green: 0.62, blue: 1.0)
+                            currentHour: stats?.currentHour ?? Calendar.current.component(.hour, from: now)
                         )
                     }
                 }
@@ -441,8 +441,7 @@ struct OverviewLiveStatsSheet: View {
                             peakIn: policy.peakIn,
                             peakOut: policy.peakOut,
                             hourlyBytes: policy.hourly,
-                            currentHour: Calendar.current.component(.hour, from: now),
-                            barTint: Color(red: 0.16, green: 0.62, blue: 1.0)
+                            currentHour: stats?.currentHour ?? Calendar.current.component(.hour, from: now)
                         )
                     }
                 }
@@ -518,7 +517,6 @@ private struct LiveStatsActivityCard: View {
     let peakOut: Double
     let hourlyBytes: [UInt64]
     let currentHour: Int
-    let barTint: Color
 
     private static let uploadTint = Color(red: 0.44, green: 0.84, blue: 1.0)
     private static let downloadTint = Color(red: 1.0, green: 0.80, blue: 0.32)

@@ -323,11 +323,12 @@ private struct OverviewLatencySampleBars: View {
     private let barSpacing: CGFloat = 4
 
     var body: some View {
+        let maxValue = max(values.lazy.filter { $0 > 0 }.max() ?? 1, 1)
         HStack(alignment: .bottom, spacing: barSpacing) {
             ForEach(0..<rounds, id: \.self) { index in
                 GeometryReader { proxy in
                     let value = value(at: index)
-                    let height = barHeight(value, available: proxy.size.height)
+                    let height = barHeight(value, maxValue: maxValue, available: proxy.size.height)
                     RoundedRectangle(cornerRadius: 2, style: .continuous)
                         .fill(barColor(value))
                         .frame(height: height)
@@ -350,9 +351,8 @@ private struct OverviewLatencySampleBars: View {
         index < values.count ? values[index] : nil
     }
 
-    private func barHeight(_ value: Int?, available: CGFloat) -> CGFloat {
+    private func barHeight(_ value: Int?, maxValue: Int, available: CGFloat) -> CGFloat {
         guard let value else { return 6 }
-        let maxValue = max(values.filter { $0 > 0 }.max() ?? 1, 1)
         guard value > 0 else { return available }
         return max(6, CGFloat(value) / CGFloat(maxValue) * available)
     }

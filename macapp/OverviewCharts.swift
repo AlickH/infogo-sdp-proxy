@@ -10,7 +10,6 @@ enum OverviewSparklineScaleStyle {
 
 struct OverviewSparklineChart: View, Equatable {
     let primarySamples: [Double]
-    var secondarySamples: [Double] = []
     let primaryTint: Color
     var pulseTint: Color? = nil
     var gridColor: Color = Color.white.opacity(0.16)
@@ -22,11 +21,7 @@ struct OverviewSparklineChart: View, Equatable {
     var isPaused: Bool = false
 
     private var computedMaxVal: Double {
-        max(
-            minimumScale,
-            primarySamples.max() ?? 0,
-            secondarySamples.max() ?? 0
-        )
+        max(minimumScale, primarySamples.max() ?? 0)
     }
 
     var body: some View {
@@ -91,14 +86,28 @@ private struct OverviewSparklineRepresentable: NSViewRepresentable {
 }
 
 private final class OverviewSparklineNSView: NSView {
+    private static let gridLabelFont = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .medium)
+    private static let easeOutTiming = CAMediaTimingFunction(name: .easeOut)
+    private static let linearTiming = CAMediaTimingFunction(name: .linear)
+    private static let easeInOutTiming = CAMediaTimingFunction(name: .easeInEaseOut)
+
     var sparklineColor: NSColor = .white {
-        didSet { updateColors() }
+        didSet {
+            guard sparklineColor != oldValue else { return }
+            updateColors()
+        }
     }
     var pulseColor: NSColor = .white {
-        didSet { updateColors() }
+        didSet {
+            guard pulseColor != oldValue else { return }
+            updateColors()
+        }
     }
     var gridStrokeColor: NSColor = NSColor.white.withAlphaComponent(0.16) {
-        didSet { updateGridColors() }
+        didSet {
+            guard gridStrokeColor != oldValue else { return }
+            updateGridColors()
+        }
     }
     var scaleStyle: OverviewSparklineScaleStyle = .byteRate
     var maxScale: Double = 1
@@ -601,7 +610,7 @@ private final class OverviewSparklineNSView: NSView {
             let label = gridLabelLayers[key] ?? CATextLayer()
             label.contentsScale = backingScale
             label.string = formatTick(value)
-            label.font = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .medium)
+            label.font = Self.gridLabelFont
             label.fontSize = 8.5
             label.foregroundColor = labelColor
             label.alignmentMode = .left
@@ -633,7 +642,7 @@ private final class OverviewSparklineNSView: NSView {
         anim.fromValue = from
         anim.toValue = to
         anim.duration = duration
-        anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        anim.timingFunction = Self.easeInOutTiming
         layer.add(anim, forKey: "pathMove")
     }
 
@@ -642,14 +651,14 @@ private final class OverviewSparklineNSView: NSView {
         boundsAnim.fromValue = CGRect(origin: .zero, size: from.size)
         boundsAnim.toValue = CGRect(origin: .zero, size: to.size)
         boundsAnim.duration = duration
-        boundsAnim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        boundsAnim.timingFunction = Self.easeInOutTiming
         layer.add(boundsAnim, forKey: "boundsMove")
 
         let posAnim = CABasicAnimation(keyPath: "position")
         posAnim.fromValue = CGPoint(x: from.midX, y: from.midY)
         posAnim.toValue = CGPoint(x: to.midX, y: to.midY)
         posAnim.duration = duration
-        posAnim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        posAnim.timingFunction = Self.easeInOutTiming
         layer.add(posAnim, forKey: "positionMove")
     }
 
@@ -750,15 +759,21 @@ private final class OverviewSparklineNSView: NSView {
         height: CGFloat,
         scale: Double
     ) -> [CGPoint] {
-        let points = data.enumerated().map { idx, v in
-            CGPoint(x: CGFloat(idx) * stepX, y: calculateY(value: v, height: height, scale: scale))
-        }
+        var points: [CGPoint] = []
         if drawShift > 0 {
+            points.reserveCapacity(data.count + 2)
             let bufferValue = leftBufferValue ?? data.first ?? 0
             let bufferValue2 = leftBufferValue2 ?? bufferValue
-            let bufferPoint2 = CGPoint(x: -stepX, y: calculateY(value: bufferValue2, height: height, scale: scale))
-            let bufferPoint = CGPoint(x: 0, y: calculateY(value: bufferValue, height: height, scale: scale))
-            return [bufferPoint2, bufferPoint] + points.map { CGPoint(x: $0.x + drawShift, y: $0.y) }
+            points.append(CGPoint(x: -stepX, y: calculateY(value: bufferValue2, height: height, scale: scale)))
+            points.append(CGPoint(x: 0, y: calculateY(value: bufferValue, height: height, scale: scale)))
+            for (idx, v) in data.enumerated() {
+                points.append(CGPoint(x: CGFloat(idx) * stepX + drawShift, y: calculateY(value: v, height: height, scale: scale)))
+            }
+        } else {
+            points.reserveCapacity(data.count)
+            for (idx, v) in data.enumerated() {
+                points.append(CGPoint(x: CGFloat(idx) * stepX, y: calculateY(value: v, height: height, scale: scale)))
+            }
         }
         return points
     }
@@ -781,17 +796,6 @@ private final class OverviewSparklineNSView: NSView {
         fillPath.addLine(to: CGPoint(x: first.x, y: height))
         fillPath.closeSubpath()
         return (linePath, fillPath)
-    }
-
-    private func makePaths(
-        data: [Double],
-        stepX: CGFloat,
-        drawShift: CGFloat,
-        height: CGFloat,
-        scale: Double
-    ) -> (line: CGPath, fill: CGPath) {
-        let curvePoints = makeCurvePoints(data: data, stepX: stepX, drawShift: drawShift, height: height, scale: scale)
-        return makePaths(curvePoints: curvePoints, height: height)
     }
 
     private func curveControlPoints(for points: [CGPoint], at index: Int) -> (c1: CGPoint, c2: CGPoint) {
@@ -908,6 +912,7 @@ private struct OverviewTrafficDumbbellRepresentable: NSViewRepresentable {
 /// Core Animation 胶囊流量图：用 30 组复用 CALayer + CASpringAnimation 在渲染服务侧执行弹簧动画，
 /// 完整保留弹性起伏效果，同时彻底消除 90 个 SwiftUI 动画视图与 `.drawingGroup()` 离屏光栅化开销。
 private final class OverviewTrafficDumbbellNSView: NSView {
+    private static let easeInOutTiming = CAMediaTimingFunction(name: .easeInEaseOut)
     var uploadNSColor: NSColor = .white { didSet { cachedPalette = nil } }
     var downloadNSColor: NSColor = NSColor(red: 1.0, green: 0.88, blue: 0.45, alpha: 1.0) { didSet { cachedPalette = nil } }
     var minimumScale: Double = 1024
@@ -1089,11 +1094,12 @@ private final class OverviewTrafficDumbbellNSView: NSView {
         let stepX = slotCount > 1 ? (usableW - dotSize) / CGFloat(slotCount - 1) : 0
         let activeCount = isActive ? min(samples.count, slotCount) : 0
 
-        let scaleMax = max(
-            minimumScale,
-            samples.map(\.upRate).max() ?? 0,
-            samples.map(\.downRate).max() ?? 0
-        ) * 1.15
+        var maxRate: Double = 0
+        for s in samples {
+            if s.upRate > maxRate { maxRate = s.upRate }
+            if s.downRate > maxRate { maxRate = s.downRate }
+        }
+        let scaleMax = max(minimumScale, maxRate) * 1.15
 
         let pal = palette()
         let clearCG = pal.clearCG
@@ -1170,7 +1176,7 @@ private final class OverviewTrafficDumbbellNSView: NSView {
                     fade.fromValue = prevTopOpacity
                     fade.toValue = topOpacity
                     fade.duration = 0.25
-                    fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    fade.timingFunction = Self.easeInOutTiming
                     slot.topDot.add(fade, forKey: "fadeOpacity")
                 }
                 let prevBotOpacity = slot.bottomDot.presentation()?.opacity ?? slot.bottomDot.opacity
@@ -1179,7 +1185,7 @@ private final class OverviewTrafficDumbbellNSView: NSView {
                     fade.fromValue = prevBotOpacity
                     fade.toValue = bottomOpacity
                     fade.duration = 0.25
-                    fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    fade.timingFunction = Self.easeInOutTiming
                     slot.bottomDot.add(fade, forKey: "fadeOpacity")
                 }
             } else {

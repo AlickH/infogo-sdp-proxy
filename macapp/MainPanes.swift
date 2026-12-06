@@ -40,7 +40,7 @@ struct OverviewPane: View {
     private func cardView(for id: OverviewCardID) -> some View {
         switch id {
         case .networkActivity:
-            OverviewNetworkActivityCard(onNavigate: onNavigate)
+            OverviewNetworkActivityCard()
         case .recentRequests:
             OverviewRecentRequestsCard(onNavigate: onNavigate)
         case .capabilities:

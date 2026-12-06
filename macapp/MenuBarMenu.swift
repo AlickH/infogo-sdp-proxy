@@ -46,7 +46,6 @@ enum MenuBarProcessLauncher {
     }
 
     static func acquireLock() -> Int32? { acquireFileLock(at: lockURL) }
-    static func isRunning() -> Bool { isFileLocked(at: lockURL) }
 
     static func acquireUILock() -> Int32? { acquireFileLock(at: uiLockURL) }
     static func isUIRunning() -> Bool { isFileLocked(at: uiLockURL) }
@@ -193,8 +192,11 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
         close(lockFD)
     }
 
+    private var lastIconConnected: Bool?
+
     private func updateIcon(connected: Bool) {
-        guard let button = statusItem?.button else { return }
+        guard lastIconConnected != connected, let button = statusItem?.button else { return }
+        lastIconConnected = connected
         let symbol = connected ? "flame.fill" : "flame"
         let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "Flame")
         img?.isTemplate = true
@@ -339,19 +341,46 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
         }
     }
 
-    /// 仅在用户处于全局模式并点击菜单栏时按需解析一次配置，用完即释放，不常驻内存。
+    private struct ProfileFileSig: Equatable {
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+    }
+    private static var cachedProfileSig: ProfileFileSig?
+    private static var cachedGlobalProxyInfo: (choices: [String], defaultTarget: String?) = ([], nil)
+
+    /// 仅在用户处于全局模式并点击菜单栏时按需解析一次配置；文件未变化时复用缓存。
     private static func loadGlobalProxyInfo() -> (choices: [String], defaultTarget: String?) {
-        guard let url = SharedStore.dataDirectory?.appendingPathComponent("profile.yaml"),
-              let text = try? String(contentsOf: url, encoding: .utf8) else {
+        guard let url = SharedStore.dataDirectory?.appendingPathComponent("profile.yaml") else {
             return ([], nil)
         }
-        let raw = ProfileCodec.parse(text)
-        let effective = raw.expanded { _, providerURL in ProxyProviderLoader.cached(url: providerURL) }
-        var seen = Set<String>()
-        var out: [String] = []
-        for name in effective.proxyGroups.map(\.name) + effective.proxies.map(\.name) {
-            if seen.insert(name).inserted { out.append(name) }
+        var st = stat()
+        if stat(url.path, &st) == 0 {
+            let sig = ProfileFileSig(
+                size: Int64(st.st_size),
+                mtimeSec: st.st_mtimespec.tv_sec,
+                mtimeNsec: st.st_mtimespec.tv_nsec
+            )
+            if sig == cachedProfileSig {
+                return cachedGlobalProxyInfo
+            }
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+                return ([], nil)
+            }
+            let raw = ProfileCodec.parse(text)
+            let effective = raw.expanded { _, providerURL in ProxyProviderLoader.cached(url: providerURL) }
+            var seen = Set<String>()
+            var out: [String] = []
+            for name in effective.proxyGroups.map(\.name) + effective.proxies.map(\.name) {
+                if seen.insert(name).inserted { out.append(name) }
+            }
+            let result = (out, effective.defaultGlobalProxyTarget)
+            cachedProfileSig = sig
+            cachedGlobalProxyInfo = result
+            return result
         }
-        return (out, effective.defaultGlobalProxyTarget)
+        cachedProfileSig = nil
+        cachedGlobalProxyInfo = ([], nil)
+        return ([], nil)
     }
 }

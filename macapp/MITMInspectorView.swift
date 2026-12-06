@@ -243,6 +243,14 @@ struct MITMDecodedBodySectionView: View {
     let onCopyBody: ((String) -> Void)?
 
     @State private var mode: ViewMode = .formatted
+    @State private var cachedImage: (data: Data, image: NSImage?)?
+    @State private var cachedHex: (data: Data, text: String)?
+
+    private static let binaryByteFormatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .binary
+        return f
+    }()
 
     init(title: String, snapshot: DecodedHTTPBodySnapshot?, onCopyBody: ((String) -> Void)? = nil) {
         self.title = title
@@ -296,6 +304,26 @@ struct MITMDecodedBodySectionView: View {
 
                 contentView(body)
             }
+            .onAppear {
+                refreshCachesIfNeeded(for: body)
+            }
+            .onChange(of: body.decodedData) { _, _ in
+                refreshCachesIfNeeded(for: body)
+            }
+            .onChange(of: mode) { _, _ in
+                refreshCachesIfNeeded(for: body)
+            }
+        }
+    }
+
+    private func refreshCachesIfNeeded(_: Int = 0, for body: HTTPBodyDecoder.FormattedBody) {
+        if case .image = body.kind, cachedImage?.data != body.decodedData {
+            cachedImage = (body.decodedData, NSImage(data: body.decodedData))
+        }
+        let needsHex = mode == .hex || body.kind == .binary
+            || (mode == .formatted && (body.formattedText ?? body.rawText) == nil)
+        if needsHex, body.hexPreview == nil, cachedHex?.data != body.decodedData {
+            cachedHex = (body.decodedData, HTTPBodyDecoder.hexDump(body.decodedData))
         }
     }
 
@@ -352,7 +380,8 @@ struct MITMDecodedBodySectionView: View {
 
     @ViewBuilder
     private func imagePreview(data: Data, format: String) -> some View {
-        if let nsImage = NSImage(data: data) {
+        let decoded = cachedImage?.data == data ? cachedImage?.image : NSImage(data: data)
+        if let nsImage = decoded {
             VStack(alignment: .leading, spacing: 6) {
                 Image(nsImage: nsImage)
                     .resizable()
@@ -384,7 +413,9 @@ struct MITMDecodedBodySectionView: View {
 
     @ViewBuilder
     private func hexView(_ body: HTTPBodyDecoder.FormattedBody) -> some View {
-        let hex = body.hexPreview ?? HTTPBodyDecoder.hexDump(body.decodedData)
+        let hex = body.hexPreview
+            ?? (cachedHex?.data == body.decodedData ? cachedHex?.text : nil)
+            ?? HTTPBodyDecoder.hexDump(body.decodedData)
         monospaceTextBox(hex)
     }
 
@@ -426,12 +457,15 @@ struct MITMDecodedBodySectionView: View {
         switch mode {
         case .formatted: return body.formattedText ?? body.rawText ?? body.hexPreview
         case .raw: return body.rawText ?? body.hexPreview
-        case .hex: return body.hexPreview ?? HTTPBodyDecoder.hexDump(body.decodedData)
+        case .hex:
+            return body.hexPreview
+                ?? (cachedHex?.data == body.decodedData ? cachedHex?.text : nil)
+                ?? HTTPBodyDecoder.hexDump(body.decodedData)
         }
     }
 
     private func byteText(_ bytes: Int) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .binary)
+        Self.binaryByteFormatter.string(fromByteCount: Int64(bytes))
     }
 }
 
@@ -441,6 +475,8 @@ struct MITMTransactionInspectorView: View {
     let fallbackSummary: String
     let onClose: () -> Void
     let onCopyText: (String) -> Void
+
+    private nonisolated static let jsonDecoder = JSONDecoder()
 
     @State private var loading = true
     @State private var loadError: String?
@@ -682,7 +718,7 @@ struct MITMTransactionInspectorView: View {
                 return
             }
             Task.detached(priority: .userInitiated) {
-                guard let decoded = try? JSONDecoder().decode(MITMTransactionDetailPayload.self, from: data) else {
+                guard let decoded = try? Self.jsonDecoder.decode(MITMTransactionDetailPayload.self, from: data) else {
                     await MainActor.run {
                         guard gen == generation else { return }
                         loading = false

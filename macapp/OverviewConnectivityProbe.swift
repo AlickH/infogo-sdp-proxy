@@ -489,8 +489,23 @@ private extension String {
         return suffixRange.map { String(self[startRange.upperBound..<$0.lowerBound]) }
     }
 
+    nonisolated(unsafe) private static let regexCache: NSCache<NSString, NSRegularExpression> = {
+        let c = NSCache<NSString, NSRegularExpression>()
+        c.countLimit = 32
+        return c
+    }()
+
     func matches(for pattern: String) -> [NSTextCheckingResult] {
-        guard let expression = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let key = pattern as NSString
+        let expression: NSRegularExpression
+        if let cached = Self.regexCache.object(forKey: key) {
+            expression = cached
+        } else if let compiled = try? NSRegularExpression(pattern: pattern) {
+            Self.regexCache.setObject(compiled, forKey: key)
+            expression = compiled
+        } else {
+            return []
+        }
         let range = NSRange(startIndex..<endIndex, in: self)
         return expression.matches(in: self, range: range)
     }

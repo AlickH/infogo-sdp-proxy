@@ -14,7 +14,7 @@ extension Notification.Name {
 ///
 /// 页面按分组分块展示，卡片尺寸与代理页一致（同一套 `TileFlow`）。
 struct AddonsPane: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
     @ObservedObject var store = ProfileStore.shared
 
     @State private var editing: String?
@@ -22,6 +22,8 @@ struct AddonsPane: View {
     @State private var renaming: String?
     @State private var renameText = ""
     @State private var deleting: ProfileCatalog.AddonEntry?
+    @State private var summaryCache: [String: (updatedAt: Date, summary: String)] = [:]
+    @State private var summaryVersion: UInt64 = 0
 
     /// 与代理页取同一个宽度：两页的卡片大小要能对齐。
     private let minimumCardWidth: CGFloat = 210
@@ -103,6 +105,12 @@ struct AddonsPane: View {
         } message: { addon in
             Text("「\(addon.name)」的文件会被删除，无法撤销。")
         }
+        .onAppear {
+            refreshSummaries()
+        }
+        .onChange(of: store.addons) { _, _ in
+            refreshSummaries()
+        }
     }
 
     // MARK: - 分组
@@ -130,7 +138,7 @@ struct AddonsPane: View {
     // MARK: - 卡片
 
     private func card(_ addon: ProfileCatalog.AddonEntry) -> some View {
-        let summary = Self.summarize(store.addonText(addon.id))
+        let summary = summaryCache[addon.id]?.summary ?? ""
         return MetricTileCard(
             icon: "puzzlepiece.extension",
             gradient: addon.enabled ? MetricTileGradient.teal : MetricTileGradient.orange,
@@ -221,6 +229,30 @@ struct AddonsPane: View {
         return parts.isEmpty ? "空扩展" : parts.joined(separator: " · ")
     }
 
+    private func refreshSummaries() {
+        let addons = store.addons
+        let stale = addons.filter { entry in
+            summaryCache[entry.id]?.updatedAt != entry.updatedAt
+        }
+        guard !stale.isEmpty else { return }
+        summaryVersion &+= 1
+        let version = summaryVersion
+        DispatchQueue.global(qos: .utility).async {
+            var updates: [(String, Date, String)] = []
+            updates.reserveCapacity(stale.count)
+            for entry in stale {
+                let text = ProfileCatalog.readAddon(entry.id) ?? ""
+                updates.append((entry.id, entry.updatedAt, Self.summarize(text)))
+            }
+            DispatchQueue.main.async {
+                guard summaryVersion == version else { return }
+                for (id, updatedAt, summary) in updates {
+                    summaryCache[id] = (updatedAt, summary)
+                }
+            }
+        }
+    }
+
     private struct NameBox: Identifiable {
         let name: String
         var id: String { name }
@@ -242,6 +274,8 @@ struct AddonCreateSheet: View {
     @State private var text = ""
     @State private var customGroup = ""
     @State private var problems: [String] = []
+    @State private var isSurgeFormat = true
+    @State private var validateTask: Task<Void, Never>?
 
     @ObservedObject private var store = ProfileStore.shared
 
@@ -281,7 +315,7 @@ struct AddonCreateSheet: View {
                 HStack(spacing: 5) {
                     Image(systemName: "doc.text")
                         .font(.system(size: 10))
-                    Text("内容（\(ProfileCodec.detectFormat(text) == .surge ? "自有样式" : "将被转换")）")
+                    Text("内容（\(isSurgeFormat ? "自有样式" : "将被转换")）")
                         .font(.system(size: 11, weight: .semibold))
                     Spacer()
                 }
@@ -289,7 +323,17 @@ struct AddonCreateSheet: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 YAMLEditor(text: $text, isEditable: true, topInset: 0)
-                    .onChange(of: text) { _, _ in problems = store.validate(text) }
+                    .onChange(of: text) { _, newText in
+                        validateTask?.cancel()
+                        validateTask = Task {
+                            try? await Task.sleep(for: .milliseconds(250))
+                            guard !Task.isCancelled else { return }
+                            let nextProblems = store.validate(newText)
+                            let nextSurge = ProfileCodec.detectFormat(newText) == .surge
+                            problems = nextProblems
+                            isSurgeFormat = nextSurge
+                        }
+                    }
             }
         }
         .sheetChrome(confirmTitle: "创建",
@@ -300,6 +344,10 @@ struct AddonCreateSheet: View {
         .frame(width: 720, height: 620)
         .onAppear {
             text = ProfileCodec.serialize(Profile(), format: .surge)
+            isSurgeFormat = true
+        }
+        .onDisappear {
+            validateTask?.cancel()
         }
     }
 }
@@ -309,7 +357,7 @@ struct AddonCreateSheet: View {
 /// 扩展的编辑器。与主配置共用同一个 `YAMLEditor`，只换数据源。
 struct AddonEditorPage: View {
     let addonID: String
-    @ObservedObject var model: AppModel
+    let model: AppModel
     @ObservedObject var store = ProfileStore.shared
     @Environment(\.dismiss) private var dismiss
 
@@ -317,6 +365,7 @@ struct AddonEditorPage: View {
     @State private var savedText = ""
     @State private var problems: [String] = []
     @State private var confirmingDiscard = false
+    @State private var validateTask: Task<Void, Never>?
 
     private var hasUnsavedChanges: Bool { text != savedText }
 
@@ -335,7 +384,14 @@ struct AddonEditorPage: View {
                 Divider()
             }
             YAMLEditor(text: $text, isEditable: true, topInset: 44)
-                .onChange(of: text) { _, _ in problems = store.validate(text) }
+                .onChange(of: text) { _, newText in
+                    validateTask?.cancel()
+                    validateTask = Task {
+                        try? await Task.sleep(for: .milliseconds(250))
+                        guard !Task.isCancelled else { return }
+                        problems = store.validate(newText)
+                    }
+                }
                 .ignoresSafeArea(edges: .top)
         }
         .navigationTitle(addonName + (hasUnsavedChanges ? " •" : ""))
@@ -370,6 +426,9 @@ struct AddonEditorPage: View {
             text = store.addonText(addonID)
             savedText = text
             problems = store.validate(text)
+        }
+        .onDisappear {
+            validateTask?.cancel()
         }
         .confirmationDialog("有未保存的改动", isPresented: $confirmingDiscard) {
             Button("保存并返回") {

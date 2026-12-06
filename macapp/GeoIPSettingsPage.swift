@@ -7,15 +7,14 @@ import SwiftUI
 /// 我们支持三种来源（自定义 / MaxMind 官方 / 内置兜底），不写清会让人
 /// 分不清 GEOIP 规则到底用的是哪份数据。
 struct GeoIPSettingsPage: View {
-    @ObservedObject var nav: Navigation
+    let nav: Navigation
 
     @State private var updating = false
     @State private var errorText: String?
     @State private var customURL = GeoIPSource.customURL
     @State private var autoUpdate = GeoIPSource.autoUpdate
-    @State private var lastUpdated = GeoIPUpdater.lastUpdateText()
-    /// 自定义 URL 编辑框的草稿：失焦/回车才保存，避免每敲一个字符就写盘。
-    @State private var editingURL = false
+    @State private var lastUpdated = "读取中…"
+    @State private var hasCountryDB = true
 
     var body: some View {
         Form {
@@ -50,11 +49,6 @@ struct GeoIPSettingsPage: View {
             Section {
                 TextField("https://geoip.example.com", text: $customURL)
                     .onSubmit { saveCustomURL() }
-                    .onChange(of: editingURL) { _, editing in
-                        // 离开输入框时保存；编辑中不写盘。
-                        if !editing { saveCustomURL() }
-                    }
-                    .onTapGesture { editingURL = true }
                 if !customURL.isEmpty {
                     Button("清除（改用 MaxMind 官方）") {
                         customURL = ""
@@ -92,19 +86,29 @@ struct GeoIPSettingsPage: View {
         .formStyle(.grouped)
         // 每次进入页面重新读一次：自动更新可能在后台改过文件。
         .onAppear { refreshState() }
+        .onReceive(NotificationCenter.default.publisher(for: .geoIPUpdated)) { _ in
+            refreshState()
+        }
     }
 
     // MARK: - 状态
 
     /// 状态颜色：有数据是次要色，缺失或损坏用红色。
     private var statusColor: Color {
-        GeoIPUpdater.countryPathExists() ? .secondary : .red
+        hasCountryDB ? .secondary : .red
     }
 
     private func refreshState() {
         customURL = GeoIPSource.customURL
         autoUpdate = GeoIPSource.autoUpdate
-        lastUpdated = GeoIPUpdater.lastUpdateText()
+        DispatchQueue.global(qos: .utility).async {
+            let updated = GeoIPUpdater.lastUpdateText()
+            let exists = GeoIPUpdater.countryPathExists()
+            DispatchQueue.main.async {
+                lastUpdated = updated
+                hasCountryDB = exists
+            }
+        }
     }
 
     private func saveCustomURL() {

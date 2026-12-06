@@ -33,7 +33,6 @@ final class OverviewTrafficStore {
     var ratioUpPermille: Int = 500
     var memoryValue: String = "0.00"
     var memoryUnit: String = "B"
-    var memorySummaryText: String = "0.00 B"
 
     @ObservationIgnored private var lastTotalUp: UInt64 = 0
     @ObservationIgnored private var lastTotalDown: UInt64 = 0
@@ -90,7 +89,6 @@ final class OverviewTrafficStore {
         if downRateUnit != "B/s" { downRateUnit = "B/s" }
         if memoryValue != "0.00" { memoryValue = "0.00" }
         if memoryUnit != "B" { memoryUnit = "B" }
-        if memorySummaryText != "0.00 B" { memorySummaryText = "0.00 B" }
         lastTotalUp = 0
         lastTotalDown = 0
         lastActiveTCP = 0
@@ -177,20 +175,21 @@ final class OverviewTrafficStore {
         activeRequestCount: Int?,
         timestamp: Double
     ) {
+        if up != lastTotalUp || down != lastTotalDown {
+            let upTot = OverviewFormat.splitBytes(up)
+            if totalUpValue != upTot.value { totalUpValue = upTot.value }
+            if totalUpUnit != upTot.unit { totalUpUnit = upTot.unit }
+            let dnTot = OverviewFormat.splitBytes(down)
+            if totalDownValue != dnTot.value { totalDownValue = dnTot.value }
+            if totalDownUnit != dnTot.unit { totalDownUnit = dnTot.unit }
+            let sumBytes = Double(up) + Double(down)
+            let nextPermille = sumBytes > 0 ? Int((Double(up) / sumBytes * 1000.0).rounded()) : 500
+            if ratioUpPermille != nextPermille { ratioUpPermille = nextPermille }
+        }
         lastTotalUp = up
         lastTotalDown = down
         lastActiveTCP = tcp
         lastActiveUDP = udp
-        lastMemoryBytes = mem
-        let upTot = OverviewFormat.splitBytes(up)
-        if totalUpValue != upTot.value { totalUpValue = upTot.value }
-        if totalUpUnit != upTot.unit { totalUpUnit = upTot.unit }
-        let dnTot = OverviewFormat.splitBytes(down)
-        if totalDownValue != dnTot.value { totalDownValue = dnTot.value }
-        if totalDownUnit != dnTot.unit { totalDownUnit = dnTot.unit }
-        let sumBytes = Double(up) + Double(down)
-        let nextPermille = sumBytes > 0 ? Int((Double(up) / sumBytes * 1000.0).rounded()) : 500
-        if ratioUpPermille != nextPermille { ratioUpPermille = nextPermille }
         // 统一「最近请求」卡片折线图与下方连接/活跃数的统计口径：优先使用 RequestsStore 实时活跃请求数。
         let requests = RequestsStore.shared
         let unifiedActive: Int
@@ -201,11 +200,12 @@ final class OverviewTrafficStore {
         } else {
             unifiedActive = tcp + udp
         }
-        let memFmt = OverviewFormat.splitBytes(mem)
-        if memoryValue != memFmt.value { memoryValue = memFmt.value }
-        if memoryUnit != memFmt.unit { memoryUnit = memFmt.unit }
-        let memText = "\(memFmt.value) \(memFmt.unit)"
-        if memorySummaryText != memText { memorySummaryText = memText }
+        if mem != lastMemoryBytes {
+            lastMemoryBytes = mem
+            let memFmt = OverviewFormat.splitBytes(mem)
+            if memoryValue != memFmt.value { memoryValue = memFmt.value }
+            if memoryUnit != memFmt.unit { memoryUnit = memFmt.unit }
+        }
 
         let now = Date()
         if let prevUp = lastUpBytes, let prevDown = lastDownBytes, let prevAt = lastSampleAt {
@@ -282,7 +282,6 @@ final class OverviewProbeStore {
     struct LatencyItem: Identifiable {
         let id: String
         let name: String
-        let shortCode: String
         let assetName: String
         let url: String
         var samples: [Int] = []
@@ -290,9 +289,18 @@ final class OverviewProbeStore {
         var testing = false
 
         var statistics: OverviewLatencyStatistics? {
-            let valid = samples.filter { $0 > 0 }
-            guard let minV = valid.min(), let maxV = valid.max() else { return nil }
-            let avgV = Int((Double(valid.reduce(0, +)) / Double(valid.count)).rounded())
+            var minV = Int.max
+            var maxV = Int.min
+            var sum = 0
+            var count = 0
+            for v in samples where v > 0 {
+                if v < minV { minV = v }
+                if v > maxV { maxV = v }
+                sum += v
+                count += 1
+            }
+            guard count > 0 else { return nil }
+            let avgV = Int((Double(sum) / Double(count)).rounded())
             return OverviewLatencyStatistics(min: minV, avg: avgV, max: maxV)
         }
     }
@@ -327,31 +335,30 @@ final class OverviewProbeStore {
         let remaining: Int64
         let total: Int64
         let percentage: Double
-        let expire: TimeInterval?
     }
 
     var providerTraffics: [ProviderTrafficSummary] = []
     var refreshingProviders = false
     var latencyItems: [LatencyItem] = [
-        .init(id: "baidu", name: "Baidu", shortCode: "du", assetName: "Baidu",
+        .init(id: "baidu", name: "Baidu", assetName: "Baidu",
               url: "https://apps.bdimg.com/favicon.ico"),
-        .init(id: "cloudflare", name: "Cloudflare", shortCode: "CF", assetName: "Cloudflare",
+        .init(id: "cloudflare", name: "Cloudflare", assetName: "Cloudflare",
               url: "https://www.cloudflare.com/favicon.ico"),
-        .init(id: "apple", name: "Apple", shortCode: "AP", assetName: "Apple",
+        .init(id: "apple", name: "Apple", assetName: "Apple",
               url: "http://captive.apple.com"),
-        .init(id: "github", name: "GitHub", shortCode: "GH", assetName: "GitHub",
+        .init(id: "github", name: "GitHub", assetName: "GitHub",
               url: "https://github.githubassets.com/favicon.ico"),
-        .init(id: "youtube", name: "YouTube", shortCode: "YT", assetName: "YouTube",
+        .init(id: "youtube", name: "YouTube", assetName: "YouTube",
               url: "https://yt3.ggpht.com/favicon.ico"),
-        .init(id: "bytedance", name: "ByteDance", shortCode: "BD", assetName: "ByteDance",
+        .init(id: "bytedance", name: "ByteDance", assetName: "ByteDance",
               url: "https://lf3-zlink-tos.ugurl.cn/obj/zebra-public/resource_lmmizj_1632398893.png"),
-        .init(id: "bilibili", name: "Bilibili", shortCode: "BL", assetName: "Bilibili",
+        .init(id: "bilibili", name: "Bilibili", assetName: "Bilibili",
               url: "https://i0.hdslb.com/bfs/face/member/noface.jpg@24w_24h_1c"),
-        .init(id: "wechat", name: "WeChat", shortCode: "WC", assetName: "WeChat",
+        .init(id: "wechat", name: "WeChat", assetName: "WeChat",
               url: "https://res.wx.qq.com/a/wx_fed/assets/res/NTI4MWU5.ico"),
-        .init(id: "taobao", name: "Taobao", shortCode: "TB", assetName: "Taobao",
+        .init(id: "taobao", name: "Taobao", assetName: "Taobao",
               url: "https://img.alicdn.com/imgextra/i2/O1CN01qnQCrN1VkzAWiU4Hs_!!6000000002692-2-tps-33-33.png"),
-        .init(id: "jsdelivr", name: "jsDelivr", shortCode: "JD", assetName: "jsDelivr",
+        .init(id: "jsdelivr", name: "jsDelivr", assetName: "jsDelivr",
               url: "https://cdn.jsdelivr.net/npm/latency-test@1.0.0/generate_200"),
     ]
     var availabilityItems: [AvailabilityItem] = [
@@ -407,10 +414,8 @@ final class OverviewProbeStore {
 
     @ObservationIgnored private var isProbingLatency = false
     @ObservationIgnored private var isProbingAvailability = false
-    @ObservationIgnored private var hasProbedAvailability = false
     @ObservationIgnored private var isProbingDomesticNetwork = false
     @ObservationIgnored private var isProbingGlobalNetwork = false
-    @ObservationIgnored private var globalCountryCode: String?
 
     private init() {
         let d = UserDefaults.standard
@@ -645,7 +650,6 @@ final class OverviewProbeStore {
         availabilityGeneration &+= 1
         let gen = availabilityGeneration
         isProbingAvailability = true
-        hasProbedAvailability = true
         let snapshot = availabilityItems
         for idx in availabilityItems.indices {
             availabilityItems[idx].testing = true
@@ -747,7 +751,6 @@ final class OverviewProbeStore {
                     self.networkInfos[1].ip = gloRes.ip
                     self.networkInfos[1].location = gloRes.location
                     self.networkInfos[1].failed = false
-                    self.globalCountryCode = gloRes.countryCode
                 } else {
                     self.networkInfos[1].failed = true
                 }
@@ -772,9 +775,12 @@ final class OverviewProbeStore {
         request.setValue("zh-CN,zh-Hans;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
     }
 
-    private static func extractFirstMatch(pattern: String, in text: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+    private static let ip138IPRegex = try! NSRegularExpression(pattern: "您的IP地址是[：:]\\s*\\[?\\s*([0-9a-fA-F:.]+)")
+    private static let ip138LocRegex = try! NSRegularExpression(pattern: "来自[：:]\\s*([^<\\n\\r]+)")
+    private static let ipCNTicketRegex = try! NSRegularExpression(pattern: "var\\s+_ticket\\s*=\\s*\"([^\"]+)\"")
+
+    private static func extractFirstMatch(_ regex: NSRegularExpression, in text: String) -> String {
+        guard let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               match.numberOfRanges > 1,
               let range = Range(match.range(at: 1), in: text) else {
             return ""
@@ -783,8 +789,7 @@ final class OverviewProbeStore {
     }
 
     private static func cleanedLocation(_ raw: String) -> String {
-        raw.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     private static func fetchDomesticIP(source: DomesticIPSource) async -> (ip: String, location: String)? {
@@ -814,8 +819,8 @@ final class OverviewProbeStore {
             guard let (data, resp) = try? await session.data(for: req),
                   let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
             let html = String(decoding: data, as: UTF8.self)
-            let ip = extractFirstMatch(pattern: "您的IP地址是[：:]\\s*\\[?\\s*([0-9a-fA-F:.]+)", in: html)
-            let loc = cleanedLocation(extractFirstMatch(pattern: "来自[：:]\\s*([^<\\n\\r]+)", in: html))
+            let ip = extractFirstMatch(Self.ip138IPRegex, in: html)
+            let loc = cleanedLocation(extractFirstMatch(Self.ip138LocRegex, in: html))
             guard !ip.isEmpty else { return nil }
             return (ip, loc.isEmpty ? "国内" : loc)
         case .ipCN:
@@ -825,7 +830,7 @@ final class OverviewProbeStore {
             guard let (pageData, pageResp) = try? await session.data(for: pageReq),
                   let pageHTTP = pageResp as? HTTPURLResponse, (200..<300).contains(pageHTTP.statusCode) else { return nil }
             let html = String(decoding: pageData, as: UTF8.self)
-            let ticket = extractFirstMatch(pattern: "var\\s+_ticket\\s*=\\s*\"([^\"]+)\"", in: html)
+            let ticket = extractFirstMatch(Self.ipCNTicketRegex, in: html)
             guard !ticket.isEmpty,
                   let jsonURL = URL(string: "https://my.ip.cn/json/?ticket=\(ticket)") else { return nil }
             var jsonReq = URLRequest(url: jsonURL, timeoutInterval: 6)
@@ -936,7 +941,7 @@ final class OverviewProbeStore {
     }
 
     func loadCachedProviderTraffics(sources: [(name: String, url: String)]) {
-        providerTraffics = sources.compactMap { src in
+        let next: [ProviderTrafficSummary] = sources.compactMap { src in
             guard let info = ProxyProviderLoader.cachedUserinfo(url: src.url), info.total > 0 else {
                 return nil
             }
@@ -947,9 +952,11 @@ final class OverviewProbeStore {
                 used: info.used,
                 remaining: info.remaining,
                 total: info.total,
-                percentage: info.percentage,
-                expire: info.expire
+                percentage: info.percentage
             )
+        }
+        if providerTraffics != next {
+            providerTraffics = next
         }
     }
 
@@ -983,12 +990,11 @@ final class OverviewProbeStore {
                         used: info.used,
                         remaining: info.remaining,
                         total: info.total,
-                        percentage: info.percentage,
-                        expire: info.expire
+                        percentage: info.percentage
                     ))
                 }
             }
-            if !next.isEmpty || self.providerTraffics.isEmpty {
+            if (!next.isEmpty || self.providerTraffics.isEmpty) && self.providerTraffics != next {
                 self.providerTraffics = next
             }
             self.refreshingProviders = false

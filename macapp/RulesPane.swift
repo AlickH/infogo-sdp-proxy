@@ -26,6 +26,9 @@ struct RulesPane: View {
     /// 订阅配置里的规则：刷新会被整份覆盖，只能查看不能改。
     @State private var viewing: String?
     @State private var ruleSelection = Set<RuleRow.ID>()
+    @State private var cachedRows: [RuleRow] = []
+    @State private var cachedDisplayedRows: [RuleRow] = []
+    @State private var rowsVersion: UInt64 = 0
     /// 列的显示与顺序，持久化到 UserDefaults（关窗重开与重启均保留）。
     private static let ruleColumnsKey = "sdp.rules.columnCustomization"
     @State private var ruleColumns = TableCustomizationStorage.load(
@@ -95,7 +98,13 @@ struct RulesPane: View {
                     prompt: Text("搜索规则 / 类型 / 策略"))
         // 计数存在 NE 里，页面上要能看到它在涨：进页面拉一次，之后每 3 秒
         // 刷新一次。刷新只写 RuleHitCounter，不重建本视图。
-        .onAppear { RuleHitCounter.shared.start() }
+        .onAppear {
+            RuleHitCounter.shared.start()
+            rebuildRows()
+        }
+        .onChange(of: store.mergedRules) { _, _ in rebuildRows() }
+        .onChange(of: store.activeID) { _, _ in rebuildRows() }
+        .onChange(of: search) { _, _ in updateDisplayedRows() }
         .onDisappear {
             RuleHitCounter.shared.stop()
             search = ""
@@ -206,7 +215,7 @@ struct RulesPane: View {
 
     @ViewBuilder
     private var rulesTable: some View {
-        let rows = filteredRules
+        let rows = cachedDisplayedRows
         if rows.isEmpty {
             emptyState(title: search.isEmpty ? "暂无规则" : "没有匹配的规则",
                        detail: search.isEmpty ? "所有引擎路由都走默认出口"
@@ -311,13 +320,7 @@ struct RulesPane: View {
             .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
-    private var allRuleRows: [RuleRow] {
-        rules.enumerated().map { index, line in
-            makeRuleRow(index: index, line: line, isLocal: isEditableRule(line))
-        }
-    }
-
-    private func makeRuleRow(index: Int, line: String, isLocal: Bool) -> RuleRow {
+    private func makeRuleRow(index: Int, line: String, isLocal: Bool, setCount: Int? = nil) -> RuleRow {
         let isEnabled = !ProfileRule.isDisabledLine(line)
         let activeLine = ProfileRule.activeRuleLine(line)
         let parsed = ProfileRule.parse(activeLine)
@@ -332,21 +335,80 @@ struct RulesPane: View {
             isEnabled: isEnabled,
             isLocal: isLocal,
             isMatch: parsed?.kind == .match,
-            setCount: parsed.flatMap { providerCount(for: $0) }
+            setCount: setCount
         )
     }
 
     private func ruleRow(at index: Int) -> RuleRow? {
+        if cachedRows.indices.contains(index) { return cachedRows[index] }
         guard rules.indices.contains(index) else { return nil }
         return makeRuleRow(index: index, line: rules[index],
                            isLocal: isEditableRule(rules[index]))
     }
 
-    private var filteredRules: [RuleRow] {
-        let rows = allRuleRows
+    private func rebuildRows() {
+        let currentRules = store.mergedRules
+        let isSub = store.activeIsSubscription
+        let addonRules = store.addonRules
+        let ruleProviders = store.profile.ruleProviders
+
+        var built: [RuleRow] = []
+        built.reserveCapacity(currentRules.count)
+        var setQueries: [(index: Int, source: String, behavior: String)] = []
+
+        for (index, line) in currentRules.enumerated() {
+            let isLocal = !isSub && !addonRules.contains(line)
+            let row = makeRuleRow(index: index, line: line, isLocal: isLocal)
+            built.append(row)
+            let activeLine = row.activeLine
+            if let parsed = ProfileRule.parse(activeLine),
+               parsed.kind == .ruleSet || parsed.kind == .domainSet {
+                if let p = ruleProviders[parsed.value] {
+                    setQueries.append((index, p.url, p.behavior))
+                } else {
+                    let behavior = (parsed.kind == .domainSet) ? "domain" : "classical"
+                    setQueries.append((index, parsed.value, behavior))
+                }
+            }
+        }
+        cachedRows = built
+        updateDisplayedRows()
+
+        guard !setQueries.isEmpty else { return }
+        rowsVersion &+= 1
+        let version = rowsVersion
+        DispatchQueue.global(qos: .utility).async {
+            var counts: [(Int, Int)] = []
+            counts.reserveCapacity(setQueries.count)
+            for q in setQueries {
+                let c = RuleSetLoader.cached(source: q.source, behavior: q.behavior).count
+                counts.append((q.index, c))
+            }
+            DispatchQueue.main.async {
+                guard rowsVersion == version else { return }
+                var changed = false
+                for (idx, c) in counts where cachedRows.indices.contains(idx) && cachedRows[idx].setCount != c {
+                    let old = cachedRows[idx]
+                    cachedRows[idx] = RuleRow(
+                        id: old.id, line: old.line, activeLine: old.activeLine,
+                        value: old.value, type: old.type, policy: old.policy,
+                        category: old.category, isEnabled: old.isEnabled,
+                        isLocal: old.isLocal, isMatch: old.isMatch, setCount: c
+                    )
+                    changed = true
+                }
+                if changed { updateDisplayedRows() }
+            }
+        }
+    }
+
+    private func updateDisplayedRows() {
         let q = search.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return rows }
-        return rows.filter { row in
+        guard !q.isEmpty else {
+            cachedDisplayedRows = cachedRows
+            return
+        }
+        cachedDisplayedRows = cachedRows.filter { row in
             row.value.lowercased().contains(q)
                 || row.line.lowercased().contains(q)
                 || row.type.lowercased().contains(q)
@@ -371,17 +433,6 @@ struct RulesPane: View {
             }
         }
         return parsed.value
-    }
-
-    /// RULE-SET / DOMAIN-SET 引用的规则集：取缓存里实际展开出的条数，能立刻看出
-    /// 这个集合是不是空的（下载失败时是 0）。同时支持 rule-providers 名称与内联 URL / LAN。
-    private func providerCount(for parsed: ProfileRule) -> Int? {
-        guard parsed.kind == .ruleSet || parsed.kind == .domainSet else { return nil }
-        if let p = store.profile.ruleProviders[parsed.value] {
-            return RuleSetLoader.cached(source: p.url, behavior: p.behavior).count
-        }
-        let behavior = (parsed.kind == .domainSet) ? "domain" : "classical"
-        return RuleSetLoader.cached(source: parsed.value, behavior: behavior).count
     }
 
     // MARK: - 规则行操作
@@ -639,7 +690,7 @@ final class RuleHitCounter: ObservableObject {
             if !counts.isEmpty || !self.loaded {
                 self.counts = counts
             }
-            self.loaded = true
+            if !self.loaded { self.loaded = true }
         }
     }
 

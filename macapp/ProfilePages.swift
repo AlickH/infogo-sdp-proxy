@@ -75,11 +75,11 @@ final class Navigation: ObservableObject {
 // MARK: - 配置列表
 
 struct ProfileListView: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
     @ObservedObject var store = ProfileStore.shared
     /// 显式传入：`navigationDestination` 里拿不到外层挂的
     /// EnvironmentObject（实测会崩在 `EnvironmentObject.error()`）
-    @ObservedObject var nav: Navigation
+    let nav: Navigation
     @ObservedObject private var icloudSync = ICloudProfileSync.shared
 
     @State private var renaming: String?
@@ -455,14 +455,16 @@ struct ImportPreviewSheet: View {
 
 struct ProfileEditorPage: View {
     let entryID: String
-    @ObservedObject var model: AppModel
+    let model: AppModel
     /// 显式传入：返回要拦下来做「有未保存改动」确认，`navigationDestination`
     /// 里拿不到外层挂的 EnvironmentObject。
-    @ObservedObject var nav: Navigation
+    let nav: Navigation
     @ObservedObject var store = ProfileStore.shared
 
     @State private var text = ""
     @State private var problems: [String] = []
+    @State private var isSurgeFormat = true
+    @State private var validateTask: Task<Void, Never>?
     @State private var fetching = false
     /// 打开（或上次保存）时的文本，用来判断是否有未保存改动。
     @State private var savedText = ""
@@ -497,7 +499,15 @@ struct ProfileEditorPage: View {
                 Divider()
             }
             YAMLEditor(text: $text, isEditable: editable, topInset: 44)
-                .onChange(of: text) { _, _ in problems = store.validate(text) }
+                .onChange(of: text) { _, newText in
+                    validateTask?.cancel()
+                    validateTask = Task {
+                        try? await Task.sleep(for: .milliseconds(250))
+                        guard !Task.isCancelled else { return }
+                        problems = store.validate(newText)
+                        isSurgeFormat = ProfileCodec.detectFormat(newText) == .surge
+                    }
+                }
                 // 铺到标题栏下面：滚动时内容从系统标题栏底下滑过，
                 // 由窗口标题栏的材质去模糊，这才是系统效果
                 .ignoresSafeArea(edges: .top)
@@ -518,12 +528,13 @@ struct ProfileEditorPage: View {
                 }
                 .help("返回")
             }
-            if editable, ProfileCodec.detectFormat(text) != .surge {
+            if editable, !isSurgeFormat {
                 ToolbarItem(placement: .primaryAction) {
                     Button("转为 Surge 格式") {
                         let parsed = ProfileCodec.parse(text)
                         text = ProfileCodec.serialize(parsed, format: .surge)
                         problems = store.validate(text)
+                        isSurgeFormat = true
                     }
                     .help("转换格式后再点保存才会生效")
                 }
@@ -572,6 +583,10 @@ struct ProfileEditorPage: View {
             text = store.exportText(entryID) ?? ""
             savedText = text
             problems = store.validate(text)
+            isSurgeFormat = ProfileCodec.detectFormat(text) == .surge
+        }
+        .onDisappear {
+            validateTask?.cancel()
         }
         // 订阅在后台拉完会改写档案内容，打开着的编辑器要跟着换，
         // 否则看到的是创建时那份空模板。
@@ -580,6 +595,7 @@ struct ProfileEditorPage: View {
             text = store.exportText(entryID) ?? text
             savedText = text
             problems = store.validate(text)
+            isSurgeFormat = ProfileCodec.detectFormat(text) == .surge
         }
         // 有未保存改动时离开要确认：改动只在文本框里，退出即丢。
         .confirmationDialog("有未保存的改动", isPresented: $confirmingDiscard) {
@@ -615,12 +631,14 @@ struct ProfileEditorPage: View {
 /// 概览页卡片菜单唤起的配置内容编辑/查看弹窗。
 struct ProfileEditorSheet: View {
     let entryID: String
-    @ObservedObject var model: AppModel
+    let model: AppModel
     @ObservedObject var store = ProfileStore.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var text = ""
     @State private var problems: [String] = []
+    @State private var isSurgeFormat = true
+    @State private var validateTask: Task<Void, Never>?
     @State private var fetching = false
     @State private var savedText = ""
     @State private var confirmingDiscard = false
@@ -673,7 +691,15 @@ struct ProfileEditorSheet: View {
             }
 
             YAMLEditor(text: $text, isEditable: editable, topInset: 0)
-                .onChange(of: text) { _, _ in problems = store.validate(text) }
+                .onChange(of: text) { _, newText in
+                    validateTask?.cancel()
+                    validateTask = Task {
+                        try? await Task.sleep(for: .milliseconds(250))
+                        guard !Task.isCancelled else { return }
+                        problems = store.validate(newText)
+                        isSurgeFormat = ProfileCodec.detectFormat(newText) == .surge
+                    }
+                }
 
             Divider()
 
@@ -685,11 +711,12 @@ struct ProfileEditorSheet: View {
 
                 Spacer()
 
-                if editable, ProfileCodec.detectFormat(text) != .surge {
+                if editable, !isSurgeFormat {
                     Button("转为 Surge 格式") {
                         let parsed = ProfileCodec.parse(text)
                         text = ProfileCodec.serialize(parsed, format: .surge)
                         problems = store.validate(text)
+                        isSurgeFormat = true
                     }
                 }
 
@@ -721,12 +748,17 @@ struct ProfileEditorSheet: View {
             text = store.exportText(entryID) ?? ""
             savedText = text
             problems = store.validate(text)
+            isSurgeFormat = ProfileCodec.detectFormat(text) == .surge
+        }
+        .onDisappear {
+            validateTask?.cancel()
         }
         .onReceive(NotificationCenter.default.publisher(for: .profileContentChanged)) { note in
             guard let id = note.userInfo?["id"] as? String, id == entryID else { return }
             text = store.exportText(entryID) ?? text
             savedText = text
             problems = store.validate(text)
+            isSurgeFormat = ProfileCodec.detectFormat(text) == .surge
         }
         .confirmationDialog("有未保存的改动", isPresented: $confirmingDiscard) {
             Button("保存并关闭") {

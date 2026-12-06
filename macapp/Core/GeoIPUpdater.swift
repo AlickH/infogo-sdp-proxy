@@ -51,12 +51,12 @@ enum GeoIPUpdater {
     }
 
     /// 数据库存放目录（App Group 容器，NE 可读）。
-    static var directory: URL? {
+    static let directory: URL? = {
         guard let base = SharedStore.dataDirectory else { return nil }
         let dir = base.appendingPathComponent("geoip", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
-    }
+    }()
 
     static func countryPath() -> String? {
         directory?.appendingPathComponent("GeoLite2-Country.mmdb").path
@@ -232,7 +232,8 @@ enum GeoIPUpdater {
     private static func containsMMDBMarker(_ data: Data) -> Bool {
         let marker = Data([0xAB, 0xCD, 0xEF, 0x4D, 0x61, 0x78, 0x4D,
                            0x69, 0x6E, 0x64, 0x2E, 0x63, 0x6F, 0x6D])
-        return data.range(of: marker, options: .backwards) != nil
+        let start = max(0, data.count - 131_072)
+        return data.range(of: marker, options: .backwards, in: start..<data.count) != nil
     }
 
     // MARK: - gzip
@@ -252,7 +253,11 @@ enum GeoIPUpdater {
             let n = buf.withUnsafeMutableBytes { gzread(fp, $0.baseAddress, UInt32($0.count)) }
             if n < 0, gzerror(fp, nil) != nil { throw UpdateError.gunzipFailed }
             if n == 0 { break }
-            out.append(contentsOf: buf[0..<Int(n)])
+            buf.withUnsafeBytes { ptr in
+                if let base = ptr.bindMemory(to: UInt8.self).baseAddress {
+                    out.append(base, count: Int(n))
+                }
+            }
         }
         guard !out.isEmpty else { throw UpdateError.gunzipFailed }
         return out
@@ -265,30 +270,35 @@ enum GeoIPUpdater {
     /// tar 结构：每个条目一个 512 字节头（名字在 0..<100、大小在 124..<136
     /// 的八进制串），数据紧随其后并按 512 对齐。
     private static func extractMMDB(fromTar tar: Data) throws -> Data {
-        let bytes = [UInt8](tar)
-        var off = 0
-        while off + 512 <= bytes.count {
-            // 连续两个全零块表示结束
-            if bytes[off] == 0 { break }
-            let name = String(decoding: bytes[off..<off + 100], as: UTF8.self)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "\0"))
-            let sizeField = String(decoding: bytes[off + 124..<off + 136], as: UTF8.self)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "\0 "))
-            let size = Int(sizeField, radix: 8) ?? 0
-            let dataStart = off + 512
-            guard dataStart + size <= bytes.count else { throw UpdateError.tarInvalid }
-            if name.hasSuffix(".mmdb") {
-                return Data(bytes[dataStart..<dataStart + size])
+        let mmdbRange: Range<Int>? = try tar.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else {
+                throw UpdateError.mmdbMissing("tar")
             }
-            // 数据块按 512 对齐
-            off = dataStart + ((size + 511) / 512) * 512
+            let count = rawBuf.count
+            var off = 0
+            while off + 512 <= count {
+                // 连续两个全零块表示结束
+                if base[off] == 0 { break }
+                let name = String(decoding: UnsafeBufferPointer(start: base + off, count: 100), as: UTF8.self)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\0"))
+                let sizeField = String(decoding: UnsafeBufferPointer(start: base + off + 124, count: 12), as: UTF8.self)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\0 "))
+                let size = Int(sizeField, radix: 8) ?? 0
+                let dataStart = off + 512
+                guard dataStart + size <= count else { throw UpdateError.tarInvalid }
+                if name.hasSuffix(".mmdb") {
+                    return dataStart..<(dataStart + size)
+                }
+                // 数据块按 512 对齐
+                off = dataStart + ((size + 511) / 512) * 512
+            }
+            return nil
+        }
+        if let mmdbRange {
+            return tar.subdata(in: mmdbRange)
         }
         throw UpdateError.mmdbMissing("tar")
     }
-}
-
-private extension UInt64 {
-    var nonZero: UInt64? { self == 0 ? nil : self }
 }
 
 /// GeoIP 数据库来源与更新策略。

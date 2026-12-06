@@ -205,6 +205,40 @@ enum ICloudProfileSyncEngine {
         return saveIndex(index, in: documentsURL)
     }
 
+    @discardableResult
+    static func writeProfiles(_ items: [(entry: ProfileEntry, text: String)],
+                              in documentsURL: URL) -> Bool {
+        guard !items.isEmpty else { return true }
+        do {
+            try ensureDocumentsDirectory(documentsURL)
+        } catch {
+            return false
+        }
+        var index = loadIndex(in: documentsURL)
+        var anyWritten = false
+        for (entry, text) in items {
+            let oldFileName = index.records[entry.id]?.fileName
+            let newFileName = preferredFileName(for: entry, content: text, existingIndex: index)
+            let targetURL = documentsURL.appendingPathComponent(newFileName)
+            guard coordinatedWrite(Data(text.utf8), to: targetURL, modificationDate: entry.updatedAt) else {
+                continue
+            }
+            if let old = oldFileName, old != newFileName {
+                coordinatedDelete(at: documentsURL.appendingPathComponent(old))
+            }
+            index.records[entry.id] = SyncRecord(
+                id: entry.id,
+                name: entry.name,
+                fileName: newFileName,
+                mode: entry.mode,
+                url: entry.url,
+                updatedAt: entry.updatedAt
+            )
+            anyWritten = true
+        }
+        return anyWritten ? saveIndex(index, in: documentsURL) : true
+    }
+
     static func deleteProfile(id: String, name: String, in documentsURL: URL) {
         var index = loadIndex(in: documentsURL)
         if let rec = index.records.removeValue(forKey: id) {
@@ -332,26 +366,39 @@ enum ICloudProfileSyncEngine {
         let localByID = Dictionary(uniqueKeysWithValues: localEntries.map { ($0.id, $0) })
 
         var toPull: [RemoteProfile] = []
+        var pulledIDs = Set<String>()
         var toPush: [(entry: ProfileEntry, text: String)] = []
+        var localTextByID: [String: String] = [:]
 
         // 1. 检查云端条目：本地没有 → 拉取；云端更新且内容不同 → 拉取
         for remote in remotes {
             guard let local = localByID[remote.id] else {
                 toPull.append(remote)
+                pulledIDs.insert(remote.id)
                 continue
             }
-            let localText = readLocal(local.id) ?? ""
+            let localText = localTextByID[local.id] ?? {
+                let t = readLocal(local.id) ?? ""
+                localTextByID[local.id] = t
+                return t
+            }()
             if localText == remote.content && local.name == remote.name {
                 continue
             }
             if remote.updatedAt.timeIntervalSince(local.updatedAt) > 1.0 {
                 toPull.append(remote)
+                pulledIDs.insert(remote.id)
             }
         }
 
         // 2. 检查本地条目：云端没有 → 推送；本地更新且内容不同 → 推送
         for local in localEntries {
-            guard let localText = readLocal(local.id), !localText.isEmpty else { continue }
+            let localText = localTextByID[local.id] ?? {
+                let t = readLocal(local.id) ?? ""
+                localTextByID[local.id] = t
+                return t
+            }()
+            guard !localText.isEmpty else { continue }
             guard let remote = remoteByID[local.id] else {
                 toPush.append((local, localText))
                 continue
@@ -360,7 +407,7 @@ enum ICloudProfileSyncEngine {
                 continue
             }
             if local.updatedAt.timeIntervalSince(remote.updatedAt) >= -1.0
-                && !toPull.contains(where: { $0.id == local.id }) {
+                && !pulledIDs.contains(local.id) {
                 toPush.append((local, localText))
             }
         }
@@ -386,6 +433,12 @@ final class ICloudProfileSync: ObservableObject, @unchecked Sendable {
         case idle(count: Int, lastSync: Date?)
         case error(String)
 
+        private static let summaryTimeFormatter: DateFormatter = {
+            let f = DateFormatter()
+            f.dateFormat = "HH:mm:ss"
+            return f
+        }()
+
         var summary: String {
             switch self {
             case .disabled:
@@ -396,9 +449,7 @@ final class ICloudProfileSync: ObservableObject, @unchecked Sendable {
                 return "正在同步…"
             case .idle(let count, let date):
                 if let date {
-                    let f = DateFormatter()
-                    f.dateFormat = "HH:mm:ss"
-                    return "已同步 \(count) 份 · \(f.string(from: date))"
+                    return "已同步 \(count) 份 · \(Self.summaryTimeFormatter.string(from: date))"
                 }
                 return "已开启 · \(count) 份"
             case .error(let msg):
@@ -561,13 +612,9 @@ final class ICloudProfileSync: ObservableObject, @unchecked Sendable {
                 documentsURL: documentsURL
             )
 
-            // 1. 先推送本地较新或新增的档案到 iCloud
-            for item in plan.toPush {
-                _ = ICloudProfileSyncEngine.writeProfile(
-                    entry: item.entry,
-                    text: item.text,
-                    in: documentsURL
-                )
+            // 1. 先推送本地较新或新增的档案到 iCloud（批量写索引）
+            if !plan.toPush.isEmpty {
+                _ = ICloudProfileSyncEngine.writeProfiles(plan.toPush, in: documentsURL)
             }
 
             // 2. 再把云端较新或新增的档案合入本地 ProfileStore

@@ -172,22 +172,6 @@ extension View {
             .padding(.vertical, verticalPadding)
             .background(tint, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
-
-
-    /// 卡片：直接对内容本身调用 `.glassEffect()`。
-    ///
-    /// 关键在**把玻璃加在内容视图上**，而不是先放一个 `Color.clear` 再给
-    /// 它加玻璃当背景。后者玻璃只覆盖那个空视图、不带内容的尺寸与内边距，
-    /// 材质的光学层（折射、边缘高光、阴影）拿不到正确的形状与位置，出来
-    /// 就是一片平的泛白。
-    ///
-    /// 描边、高光、阴影都交给材质，这里不再自绘：
-    /// - 不画 strokeBorder：玻璃自带边缘高光与描边
-    /// - 不画 shadow：WWDC25 说明材质的层会自行改变色调与阴影，且
-    ///   `Glass` 没有阴影参数，说明阴影是内部渲染的
-    func glassSurfaceCard(cornerRadius: CGFloat = AppCornerRadius.card) -> some View {
-        self.glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
-    }
 }
 
 // MARK: - 指标卡（代理 / 策略页）
@@ -512,6 +496,19 @@ private struct TileGridLayout: Layout {
     var basisWidth: CGFloat = 0
     var spacing: CGFloat = 12
 
+    struct Cache {
+        var width: CGFloat = -1
+        var count: Int = -1
+        var cardWidth: CGFloat = 0
+        var columns: Int = 1
+        var rowHeights: [CGFloat] = []
+        var totalHeight: CGFloat = 0
+    }
+
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache()
+    }
+
     /// 一行放几列只由宽度决定，不按卡片数量收敛：一个区块只有一张卡时，
     /// 它应该和其它区块的卡一样宽，而不是拉满整行。
     private func fittingColumns(_ width: CGFloat) -> Int {
@@ -521,93 +518,82 @@ private struct TileGridLayout: Layout {
 
     /// 卡片宽度取「展开态每列多宽」，折叠时也照用：卡片只是不再换行，
     /// 尺寸不变，横向滚过去看到的是同一张卡。
-    private func cardWidth(_ width: CGFloat) -> CGFloat {
+    private func cardWidth(_ width: CGFloat, columns: Int) -> CGFloat {
         guard width > 0 else { return minimumCardWidth }
-        let columns = fittingColumns(width)
         return (width - CGFloat(columns - 1) * spacing) / CGFloat(columns)
     }
 
-    private func rows(width: CGFloat, count: Int) -> [[Int]] {
-        if singleRow { return count > 0 ? [Array(0..<count)] : [] }
-        let columns = fittingColumns(width)
-        return stride(from: 0, to: count, by: columns).map {
-            Array($0..<min($0 + columns, count))
+    private func updateCache(_ cache: inout Cache, width: CGFloat, subviews: Subviews) {
+        let count = subviews.count
+        if cache.width == width && cache.count == count && cache.rowHeights.count > 0 {
+            return
         }
+        let columns = singleRow ? max(1, count) : fittingColumns(width)
+        let cWidth = singleRow ? cardWidth(width, columns: fittingColumns(width)) : cardWidth(width, columns: columns)
+        var heights: [CGFloat] = []
+        var total: CGFloat = 0
+        var start = 0
+        var rowIdx = 0
+        let prop = ProposedViewSize(width: cWidth, height: nil)
+        while start < count {
+            let end = min(start + columns, count)
+            var maxH: CGFloat = 0
+            for idx in start..<end {
+                let h = subviews[idx].sizeThatFits(prop).height
+                if h > maxH { maxH = h }
+            }
+            heights.append(maxH)
+            total += maxH + (rowIdx == 0 ? 0 : spacing)
+            start = end
+            rowIdx += 1
+        }
+        cache.width = width
+        cache.count = count
+        cache.columns = columns
+        cache.cardWidth = cWidth
+        cache.rowHeights = heights
+        cache.totalHeight = total
     }
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
         guard !subviews.isEmpty else { return .zero }
         let width = singleRow ? basisWidth : (proposal.width ?? 0)
-        let cardWidth = cardWidth(width)
-        var total: CGFloat = 0
-        for (i, row) in rows(width: width, count: subviews.count).enumerated() {
-            let height = row
-                .map { subviews[$0].sizeThatFits(ProposedViewSize(width: cardWidth, height: nil)).height }
-                .max() ?? 0
-            total += height + (i == 0 ? 0 : spacing)
-        }
+        updateCache(&cache, width: width, subviews: subviews)
         let rowWidth = singleRow
-            ? CGFloat(subviews.count) * cardWidth + CGFloat(subviews.count - 1) * spacing
+            ? CGFloat(subviews.count) * cache.cardWidth + CGFloat(subviews.count - 1) * spacing
             : width
-        return CGSize(width: rowWidth, height: total)
+        return CGSize(width: rowWidth, height: cache.totalHeight)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize,
-                       subviews: Subviews, cache: inout ()) {
+                       subviews: Subviews, cache: inout Cache) {
         guard !subviews.isEmpty else { return }
         let width = singleRow ? max(basisWidth, bounds.width) : bounds.width
-        let cardWidth = cardWidth(width)
+        updateCache(&cache, width: width, subviews: subviews)
+        let cWidth = cache.cardWidth
+        let columns = cache.columns
         var y = bounds.minY
-        for row in rows(width: width, count: subviews.count) {
-            // 同一行按最高的一张卡统一定高：标题折行的那张不会把旁边的
-            // 拉成两种高度，卡片底部那行也就对齐了。
-            let rowHeight = row
-                .map { subviews[$0].sizeThatFits(ProposedViewSize(width: cardWidth, height: nil)).height }
-                .max() ?? 0
-            for (i, index) in row.enumerated() {
+        var start = 0
+        var rowIdx = 0
+        while start < subviews.count {
+            let end = min(start + columns, subviews.count)
+            let rowHeight = rowIdx < cache.rowHeights.count ? cache.rowHeights[rowIdx] : 0
+            let prop = ProposedViewSize(width: cWidth, height: rowHeight)
+            for (i, index) in (start..<end).enumerated() {
                 subviews[index].place(
-                    at: CGPoint(x: bounds.minX + CGFloat(i) * (cardWidth + spacing), y: y),
+                    at: CGPoint(x: bounds.minX + CGFloat(i) * (cWidth + spacing), y: y),
                     anchor: .topLeading,
-                    proposal: ProposedViewSize(width: cardWidth, height: rowHeight)
+                    proposal: prop
                 )
             }
             y += rowHeight + spacing
+            start = end
+            rowIdx += 1
         }
     }
 }
 
 // MARK: - 卡片零件
-
-/// 卡片内部分隔线：上暗下亮两条 hairline，做出刻线感。
-struct OverviewCardSeparator: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.displayScale) private var displayScale
-
-    var body: some View {
-        GeometryReader { proxy in
-            ZStack(alignment: .top) {
-                Color.black.opacity(colorScheme == .dark ? 0.34 : 0.18)
-                    .frame(height: hairline)
-
-                Color.white.opacity(0.30)
-                    .frame(height: hairline)
-                    .offset(y: hairline)
-            }
-            .offset(y: pixelAlignedOffset(for: proxy))
-        }
-        .frame(maxWidth: .infinity, minHeight: hairline * 2, maxHeight: hairline * 2)
-        .allowsHitTesting(false)
-    }
-
-    private var hairline: CGFloat {
-        1 / displayScale
-    }
-
-    private func pixelAlignedOffset(for proxy: GeometryProxy) -> CGFloat {
-        let y = proxy.frame(in: .global).minY
-        return (y * displayScale).rounded() / displayScale - y
-    }
-}
 
 /// 元数据小标签：实心底色 + 白字。
 struct ProxyMetadataTag: View {
@@ -633,38 +619,6 @@ struct ProxyMetadataTag: View {
             horizontalPadding: 6,
             verticalPadding: 2
         )
-    }
-}
-
-/// 自适应卡片网格。列数按可用宽度算，间距 16，页面内边距由调用方给。
-struct ProxyCardGrid<Content: View>: View {
-    let availableWidth: CGFloat
-    let minimumCardWidth: CGFloat
-    let itemCount: Int
-    let contentHorizontalPadding: CGFloat
-    @ViewBuilder let content: () -> Content
-
-    private let spacing: CGFloat = 16
-
-    private var columnCount: Int {
-        guard availableWidth > 0, itemCount > 0 else {
-            return 1
-        }
-
-        let fittingColumnCount = Int((availableWidth + spacing) / (minimumCardWidth + spacing))
-        return max(1, min(itemCount, fittingColumnCount))
-    }
-
-    private var columns: [GridItem] {
-        Array(repeating: GridItem(.flexible(), spacing: spacing, alignment: .top), count: columnCount)
-    }
-
-    var body: some View {
-        LazyVGrid(columns: columns, spacing: spacing) {
-            content()
-        }
-        .padding(.vertical, 16)
-        .padding(.horizontal, contentHorizontalPadding)
     }
 }
 
@@ -1205,12 +1159,15 @@ struct GlyphixNumericLabelRepresentable: NSViewRepresentable {
 }
 
 enum OverviewFormat {
+    private static let byteUnits = ["B", "K", "M", "G", "T", "P"]
+    private static let rateUnits = ["B/s", "K/s", "M/s", "G/s", "T/s", "P/s"]
+
     static func splitBytes(_ bytes: UInt64) -> (value: String, unit: String) {
-        fixedByteText(Double(bytes), units: ["B", "K", "M", "G", "T", "P"])
+        fixedByteText(Double(bytes), units: byteUnits)
     }
 
     static func splitRate(_ bytesPerSec: Double) -> (value: String, unit: String) {
-        fixedByteText(max(0, bytesPerSec), units: ["B/s", "K/s", "M/s", "G/s", "T/s", "P/s"])
+        fixedByteText(max(0, bytesPerSec), units: rateUnits)
     }
 
     private static func fixedByteText(_ rawValue: Double, units: [String]) -> (value: String, unit: String) {
@@ -1233,9 +1190,12 @@ enum OverviewFormat {
             return ("0.00", units[0])
         }
 
-        let formatted = rounded.fractionDigits == 0
-            ? "\(String(format: "%.0f", rounded.amount))."
-            : String(format: "%.\(rounded.fractionDigits)f", rounded.amount)
+        let formatted: String
+        switch rounded.fractionDigits {
+        case 0: formatted = "\(String(format: "%.0f", rounded.amount))."
+        case 1: formatted = String(format: "%.1f", rounded.amount)
+        default: formatted = String(format: "%.2f", rounded.amount)
+        }
         return (formatted, units[unitIndex])
     }
 
@@ -1292,8 +1252,8 @@ struct OverviewPercentageUsageGrid: View, @MainActor Equatable {
     let rows: Int
     var fillsPartialCellsSolid: Bool = false
     @State private var displayedPercentages: [Double] = []
-    private let columns = 20
-    private let spacing: CGFloat = 4
+    private static let columns = 20
+    private static let spacing: CGFloat = 4
 
     static func == (lhs: OverviewPercentageUsageGrid, rhs: OverviewPercentageUsageGrid) -> Bool {
         lhs.segments == rhs.segments
@@ -1332,8 +1292,8 @@ struct OverviewPercentageUsageGrid: View, @MainActor Equatable {
     }
 
     var body: some View {
-        LazyVGrid(columns: gridColumns, spacing: spacing) {
-            ForEach(0..<(columns * rows), id: \.self) { index in
+        LazyVGrid(columns: Self.gridColumns, spacing: Self.spacing) {
+            ForEach(0..<(Self.columns * rows), id: \.self) { index in
                 usageCell(at: index)
             }
         }
@@ -1350,9 +1310,10 @@ struct OverviewPercentageUsageGrid: View, @MainActor Equatable {
         .animation(.smooth(duration: 0.5), value: displayedPercentages)
     }
 
-    private var gridColumns: [GridItem] {
-        Array(repeating: GridItem(.flexible(minimum: 0), spacing: spacing), count: columns)
-    }
+    private static let gridColumns: [GridItem] = Array(
+        repeating: GridItem(.flexible(minimum: 0), spacing: spacing),
+        count: columns
+    )
 
     private func usageCell(at index: Int) -> some View {
         let shape = RoundedRectangle(cornerRadius: 3, style: .continuous)

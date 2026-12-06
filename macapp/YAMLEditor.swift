@@ -21,7 +21,6 @@ struct YAMLEditor: NSViewRepresentable {
 
         tv.isEditable = isEditable
         tv.textContainerInset = NSSize(width: 4, height: 8 + topInset)
-        tv.textContainerInset = NSSize(width: 4, height: 8 + topInset)
         tv.isRichText = false
         tv.allowsUndo = true
         tv.font = Self.font
@@ -68,15 +67,16 @@ struct YAMLEditor: NSViewRepresentable {
             tv.string = text
             tv.setSelectedRange(NSRange(location: min(sel.location, text.utf16.count), length: 0))
             context.coordinator.highlight(tv)
+            (scroll.verticalRulerView as? LineNumberRuler)?.needsDisplay = true
         }
-        (scroll.verticalRulerView as? LineNumberRuler)?.needsDisplay = true
     }
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
         NotificationCenter.default.removeObserver(coordinator)
     }
 
-    static let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+    nonisolated(unsafe) static let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+    nonisolated(unsafe) static let semiboldFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
 
     // MARK: - 高亮
 
@@ -90,7 +90,18 @@ struct YAMLEditor: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard let tv = notification.object as? NSTextView else { return }
             parent.text = tv.string
-            highlight(tv)
+            let sel = tv.selectedRange()
+            let ns = tv.string as NSString
+            if ns.length > 0 && sel.location <= ns.length {
+                let lineRange = ns.lineRange(for: NSRange(location: sel.location, length: sel.length))
+                if lineRange.length < 4096 {
+                    highlight(tv, range: lineRange)
+                } else {
+                    highlight(tv)
+                }
+            } else {
+                highlight(tv)
+            }
             (scrollView?.verticalRulerView as? LineNumberRuler)?.needsDisplay = true
         }
 
@@ -104,20 +115,23 @@ struct YAMLEditor: NSViewRepresentable {
         /// 换行符，会一口气跨过好几行，把值也染成键色。改成按行拆分，
         /// 每行只认「缩进 + 可选的 `- ` + 键 + 值」这一种结构，键和值
         /// 分别上色，值再按类型细分。
-        func highlight(_ tv: NSTextView) {
+        func highlight(_ tv: NSTextView, range targetRange: NSRange? = nil) {
             let ns = tv.string as NSString
-            let full = NSRange(location: 0, length: ns.length)
-            let storage = tv.textStorage!
+            let full = targetRange ?? NSRange(location: 0, length: ns.length)
+            guard full.length > 0, full.location + full.length <= ns.length,
+                  let storage = tv.textStorage else { return }
 
             storage.beginEditing()
             storage.setAttributes([.font: YAMLEditor.font, .foregroundColor: NSColor.labelColor],
                                   range: full)
 
-            var index = 0
-            while index < ns.length {
+            var index = full.location
+            let end = NSMaxRange(full)
+            while index < end {
                 let lineRange = ns.lineRange(for: NSRange(location: index, length: 0))
                 colorize(line: ns.substring(with: lineRange), at: lineRange.location,
                          storage: storage, ns: ns)
+                if lineRange.length == 0 { break }
                 index = lineRange.location + lineRange.length
             }
 
@@ -162,7 +176,7 @@ struct YAMLEditor: NSViewRepresentable {
                 let range = NSRange(location: base + cursor, length: nsLine.length - cursor)
                 if range.location + range.length <= ns.length {
                     storage.addAttribute(.foregroundColor, value: NSColor.systemPurple, range: range)
-                    storage.addAttribute(.font, value: NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold), range: range)
+                    storage.addAttribute(.font, value: YAMLEditor.semiboldFont, range: range)
                 }
                 return
             }
@@ -234,8 +248,7 @@ struct YAMLEditor: NSViewRepresentable {
                 color = .systemGreen                      // 字符串
             } else if ["true", "false", "yes", "no", "null", "~"].contains(lower) {
                 color = .systemPurple                     // 布尔 / 空值
-            } else if !value.isEmpty,
-                      value.range(of: #"^-?\d+(\.\d+)?$"#, options: .regularExpression) != nil {
+            } else if !value.isEmpty, Self.isNumericScalar(value) {
                 color = .systemOrange                     // 数字
             } else if value.hasPrefix("{") || value.hasPrefix("[") {
                 color = .systemTeal                       // 流式集合
@@ -248,6 +261,31 @@ struct YAMLEditor: NSViewRepresentable {
                 paint(NSRange(location: commentStart, length: nsLine.length - commentStart),
                       .secondaryLabelColor)
             }
+        }
+
+        private static func isNumericScalar(_ value: String) -> Bool {
+            let bytes = Array(value.utf8)
+            guard !bytes.isEmpty else { return false }
+            var idx = 0
+            if bytes[0] == 0x2D { // '-'
+                idx = 1
+                guard idx < bytes.count else { return false }
+            }
+            var hasDigitBeforeDot = false
+            var seenDot = false
+            var hasDigitAfterDot = false
+            while idx < bytes.count {
+                let b = bytes[idx]
+                if b >= 0x30 && b <= 0x39 {
+                    if seenDot { hasDigitAfterDot = true } else { hasDigitBeforeDot = true }
+                } else if b == 0x2E && !seenDot && hasDigitBeforeDot {
+                    seenDot = true
+                } else {
+                    return false
+                }
+                idx += 1
+            }
+            return seenDot ? hasDigitAfterDot : hasDigitBeforeDot
         }
 
     }
@@ -292,9 +330,15 @@ final class LineNumberRuler: NSRulerView {
         NSGraphicsContext.restoreGraphicsState()
     }
 
+    private static let lineNumberAttrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular),
+        .foregroundColor: NSColor.secondaryLabelColor,
+    ]
+
     override func drawHashMarksAndLabels(in rect: NSRect) {
         guard let tv = textView,
-              let layout = tv.layoutManager else { return }
+              let layout = tv.layoutManager,
+              let container = tv.textContainer else { return }
 
         NSColor.controlBackgroundColor.setFill()
         bounds.fill()
@@ -303,15 +347,28 @@ final class LineNumberRuler: NSRulerView {
         NSRect(x: bounds.maxX - 1, y: bounds.minY, width: 1, height: bounds.height).fill()
 
         let text = tv.string as NSString
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular),
-            .foregroundColor: NSColor.secondaryLabelColor,
-        ]
+        let visibleRect = tv.visibleRect
+        let visibleGlyphRange = layout.glyphRange(forBoundingRect: visibleRect, in: container)
+        let visibleCharRange = layout.characterRange(forGlyphRange: visibleGlyphRange, actualGlyphRange: nil)
 
         var line = 1
-        var location = 0
+        let startLocation = visibleCharRange.location
+        if startLocation > 0 {
+            var searchIdx = 0
+            while searchIdx < startLocation {
+                let nl = text.range(of: "\n", options: [], range: NSRange(location: searchIdx, length: startLocation - searchIdx))
+                if nl.location == NSNotFound { break }
+                line += 1
+                searchIdx = nl.location + 1
+            }
+        }
 
-        while location <= text.length {
+        let endLocation = min(text.length, NSMaxRange(visibleCharRange))
+        var location = startLocation > 0
+            ? text.lineRange(for: NSRange(location: startLocation, length: 0)).location
+            : 0
+
+        while location <= endLocation && location <= text.length {
             let lineRange = text.lineRange(for: NSRange(location: location, length: 0))
             let glyphRange = layout.glyphRange(forCharacterRange: lineRange,
                                                actualCharacterRange: nil)
@@ -325,12 +382,12 @@ final class LineNumberRuler: NSRulerView {
             let inText = NSPoint(x: 0, y: fragment.minY + tv.textContainerOrigin.y)
             let y = tv.convert(inText, to: self).y
 
-            if y >= 0 && y <= bounds.height - 10 {
+            if y >= -fragment.height && y <= bounds.height - 10 {
                 let s = "\(line)" as NSString
-                let size = s.size(withAttributes: attrs)
+                let size = s.size(withAttributes: Self.lineNumberAttrs)
                 s.draw(at: NSPoint(x: ruleThickness - size.width - 8,
                                    y: y + (fragment.height - size.height) / 2),
-                       withAttributes: attrs)
+                       withAttributes: Self.lineNumberAttrs)
             }
 
             if lineRange.length == 0 { break }

@@ -128,6 +128,9 @@ private struct OverviewConnectionProfileMenuLeaf: View {
     var onEditProfile: () -> Void
 
     var body: some View {
+        let choices = model.globalProxyChoices
+        let defaultTarget = model.defaultGlobalProxyTarget
+        let binding = globalProxyBinding(choices: choices)
         Menu {
             ForEach(profileStore.entries) { entry in
                 Button {
@@ -150,19 +153,19 @@ private struct OverviewConnectionProfileMenuLeaf: View {
                 .labelStyle(.titleAndIcon)
             }
 
-            if model.routingMode == .global && !model.globalProxyChoices.isEmpty {
+            if model.routingMode == .global && !choices.isEmpty {
                 Divider()
                 Menu {
-                    Picker("全局出口", selection: globalProxyBinding) {
-                        Text("自动（\(model.defaultGlobalProxyTarget ?? "无")）")
+                    Picker("全局出口", selection: binding) {
+                        Text("自动（\(defaultTarget ?? "无")）")
                             .tag("")
-                        ForEach(model.globalProxyChoices, id: \.self) { name in
+                        ForEach(choices, id: \.self) { name in
                             Text(name).tag(name)
                         }
                     }
                     .pickerStyle(.inline)
                 } label: {
-                    Label("全局出口：\(currentGlobalProxyLabel)", systemImage: "point.3.connected.trianglepath.dotted")
+                    Label("全局出口：\(currentGlobalProxyLabel(current: binding.wrappedValue, defaultTarget: defaultTarget))", systemImage: "point.3.connected.trianglepath.dotted")
                         .labelStyle(.titleAndIcon)
                 }
                 .labelStyle(.titleAndIcon)
@@ -203,17 +206,15 @@ private struct OverviewConnectionProfileMenuLeaf: View {
         profileStore.entries.first { $0.id == profileStore.activeID }?.name ?? "默认配置"
     }
 
-    private var currentGlobalProxyLabel: String {
-        let current = globalProxyBinding.wrappedValue
+    private func currentGlobalProxyLabel(current: String, defaultTarget: String?) -> String {
         if current.isEmpty {
-            return "自动（\(model.defaultGlobalProxyTarget ?? "无")）"
+            return "自动（\(defaultTarget ?? "无")）"
         }
         return current
     }
 
-    private var globalProxyBinding: Binding<String> {
-        let choices = model.globalProxyChoices
-        return Binding(
+    private func globalProxyBinding(choices: [String]) -> Binding<String> {
+        Binding(
             get: {
                 let current = model.globalProxy
                 if current.isEmpty { return "" }

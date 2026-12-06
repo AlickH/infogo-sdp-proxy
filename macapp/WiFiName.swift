@@ -51,7 +51,8 @@ final class WiFiName: NSObject, CLLocationManagerDelegate, CWEventDelegate {
 
     /// 重新读取授权状态与 SSID（窗口出现、切换接口、授权变化后调用）。
     func refresh(forceReport: Bool = false) {
-        status = manager.authorizationStatus
+        let nextStatus = manager.authorizationStatus
+        if status != nextStatus { status = nextStatus }
         read(forceReport: forceReport)
     }
 
@@ -63,13 +64,18 @@ final class WiFiName: NSObject, CLLocationManagerDelegate, CWEventDelegate {
 
     private func read(forceReport: Bool = false) {
         guard manager.authorizationStatus == .authorized else {
-            ssid = nil
+            if ssid != nil { ssid = nil }
             MergedTunnel.reportWiFiSSID(nil, force: forceReport)
             return
         }
-        let next = CWWiFiClient.shared().interface()?.ssid()
-        ssid = next
-        MergedTunnel.reportWiFiSSID(next, force: forceReport)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let next = CWWiFiClient.shared().interface()?.ssid()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.ssid != next { self.ssid = next }
+                MergedTunnel.reportWiFiSSID(next, force: forceReport)
+            }
+        }
     }
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {

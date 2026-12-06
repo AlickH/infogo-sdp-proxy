@@ -50,11 +50,6 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
 
     // MARK: - 路径
 
-    /// 扩展读的那份（App Group 容器内）
-    static var containerPath: String {
-        SharedStore.fileURL("profile.yaml")?.path ?? ""
-    }
-
     /// 用户可直接打开的那份。
     ///
     /// **与容器内的是同一个文件**（App Group 容器路径本身就可以在
@@ -81,18 +76,14 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         if let s = ProfileCatalog.read(idx.activeID) {
             apply(raw: s)
             maybeAutoRefreshSubscription()
-            logLoadDiagnostics()
             return
         }
         // 当前 id 没有内容文件（比如刚建的订阅配置）：照常读生效文件
         // 兜底，最后统一触发一次订阅拉取。
 
-        // 优先读用户可见位置（用户可能手工编辑过），没有再读容器内
+        // 优先读用户可见位置（用户可能手工编辑过）
         var raw: String?
         if let url = Self.userVisibleURL, let s = try? String(contentsOf: url, encoding: .utf8) {
-            raw = s
-        } else if !Self.containerPath.isEmpty,
-                  let s = try? String(contentsOfFile: Self.containerPath, encoding: .utf8) {
             raw = s
         }
 
@@ -113,8 +104,6 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         // 订阅配置按更新周期自动拉取。放在这里而不是某个分支里：
         // 内容文件可能还不存在（刚建的订阅），走哪条路径都要触发。
         maybeAutoRefreshSubscription()
-
-        logLoadDiagnostics()
     }
 
     /// 合并后的档案：profile.yaml 的代理字段 + 运行时配置里实际生效的值。
@@ -134,17 +123,6 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 供页面在订阅更新后主动重算
     func rebuildEffectivePublic() { rebuildEffective() }
 
-    /// 诊断：把解析结果写进容器日志，方便确认 load 到底跑没跑
-    private func logLoadDiagnostics() {
-        guard let url = SharedStore.fileURL("profile-debug.log") else { return }
-        let msg = "load: proxies=\(profile.proxies.count) rules=\(profile.rules.count)\n"
-        if let h = try? FileHandle(forWritingTo: url) {
-            h.seekToEndOfFile(); h.write(Data(msg.utf8)); try? h.close()
-        } else {
-            try? msg.write(to: url, atomically: true, encoding: .utf8)
-        }
-    }
-
     /// 用一段 YAML 更新内存状态（不改磁盘目录）
     ///
     /// - Parameter mergeSecrets: 传入的是扩展读的 **profile.yaml**（已脱敏）
@@ -154,19 +132,6 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     private func apply(raw: String, mergeSecrets: Bool = false) {
         text = raw
         var parsedProfile = ProfileCodec.parse(raw)
-        // 「哪些节点来自订阅」只对订阅档案有意义。
-        //
-        // 之前不看档案模式：只要没有历史记录，就把文件里的**全部**节点当成
-        // 订阅节点，于是导入的本地配置里每条都标着「订阅」。
-        // 本地档案里的节点就是用户自己写的，一个都不算订阅。
-        if entries.first(where: { $0.id == activeID })?.mode == .subscription {
-            let recorded = subscribedNamesByProfile[activeID] ?? []
-            subscribedProxyNames = recorded.isEmpty
-                ? Set(parsedProfile.proxies.map(\.name))
-                : Set(recorded)
-        } else {
-            subscribedProxyNames = []
-        }
         if mergeSecrets {
             parsedProfile = parsedProfile.mergingSecrets(ProfileSecrets.load())
             // 编辑器展示完整内容，否则用户保存一次就把补回来的敏感字段写丢。
@@ -184,16 +149,11 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 避免上一个配置的覆盖项残留到下一个配置。
     private func syncSurgeSettingsIfPresent(_ parsed: Profile) {
         let g = parsed.general
-        MergedTunnel.shared.applyProfileSkipProxy(
-            g.hasGeneralSection && !g.skipProxy.isEmpty ? g.skipProxy : nil)
-        MergedTunnel.shared.applyProfileDNSConfig(
-            servers: g.hasGeneralSection ? g.dnsServers : [],
-            encrypted: g.hasGeneralSection ? g.encryptedDNSServers : [])
         let validRoutes = g.hasGeneralSection
             ? g.tunExcludedRoutes.filter(Profile.GeneralSettings.isValidIPv4CIDR)
             : []
-        MergedTunnel.shared.setDirectRoutes(validRoutes)
 
+        var localOverride: MergedTunnel.LocalProxyConfig?
         if g.hasGeneralSection {
             if g.httpListen != nil || g.socks5Listen != nil || g.allowWiFiAccess != nil {
                 let prev = MergedTunnel.shared.localProxyConfig
@@ -235,7 +195,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
                 } else {
                     local.allowLAN = desiredAllowLAN
                 }
-                MergedTunnel.shared.setLocalProxyConfig(local)
+                localOverride = local
             }
             if let geoURL = g.geoipMaxmindURL?.trimmingCharacters(in: .whitespaces),
                Profile.GeneralSettings.isValidHTTPURL(geoURL),
@@ -243,10 +203,6 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
                 GeoIPSource.customURL = geoURL
                 MergedTunnel.shared.syncGeoIPSettings()
             }
-        }
-        DispatchQueue.main.async {
-            AppModel.shared?.directRoutes = MergedTunnel.shared.directRoutes
-            AppModel.shared?.skipProxy = MergedTunnel.shared.skipProxy
         }
         let runtime = MergedTunnel.SurgeRuntimeOptions(
             proxyTestURL: g.proxyTestURL ?? "",
@@ -260,7 +216,14 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             logLevel: g.logLevel ?? "",
             hosts: parsed.hosts.map { ["host": $0.host, "value": $0.value] }
         )
-        MergedTunnel.shared.setSurgeRuntimeOptions(runtime)
+        MergedTunnel.shared.applyProfileSettingsBatch(
+            skipProxy: g.hasGeneralSection && !g.skipProxy.isEmpty ? g.skipProxy : nil,
+            dnsServers: g.hasGeneralSection ? g.dnsServers : [],
+            dnsEncrypted: g.hasGeneralSection ? g.encryptedDNSServers : [],
+            directRoutes: validRoutes,
+            localProxy: localOverride,
+            runtime: runtime
+        )
         let hasMITM = parsed.mitm.hasMITMSection
         let hasRewrites = !parsed.urlRewrites.isEmpty
         if hasMITM || hasRewrites {
@@ -364,47 +327,8 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             NSLog("[provider] %@", "已刷新 \(refreshedSets) 个规则集")
             DispatchQueue.main.async {
                 self.rebuildEffective()
-                NotificationCenter.default.post(name: .providerRefreshed, object: nil)
             }
         }
-    }
-
-    func mergedProfile() -> Profile {
-        var result = profile
-        guard let cfg = SharedStore.readConfig() else { return result }
-
-        for i in result.proxies.indices {
-            let p = result.proxies[i]
-            // 与扩展同样的查找顺序：代理名 → 内部 kind 名
-            let kind = ["wireguard": "wg", "tailscale": "ts", "sdp": "sdp"][p.type.lowercased()]
-                ?? p.type.lowercased()
-            var merged = p.fields
-            for key in [p.name, kind] {
-                guard let runtime = cfg[key] as? [String: Any] else { continue }
-                for (k, v) in runtime { merged[k] = Self.describe(v) }
-                break
-            }
-            result.proxies[i].fields = merged
-        }
-        return result
-    }
-
-    /// 把运行时配置里的值转成配置文件里的写法。
-    /// 数组用逗号连接（`allowedIPs: a, b`），其余照原样。
-    private static func describe(_ v: Any) -> String {
-        if let arr = v as? [String] { return arr.joined(separator: ",") }
-        if let n = v as? Int { return String(n) }
-        if let b = v as? Bool { return b ? "true" : "false" }
-        if let s = v as? String { return s }
-        return ""
-    }
-
-    /// 从磁盘重新读（丢弃内存中的值）
-    func reload() {
-        lock.lock()
-        loaded = false
-        lock.unlock()
-        load()
     }
 
     /// 用一段新的配置文本（Surge `.conf` 或 YAML）替换当前档案。
@@ -500,26 +424,14 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         // 新配置会先被看到、敏感值还是旧的。
         guard secrets.save() else { return }
         let merged = ProfileYAML.serialize(clean)
-        try? merged.write(to: url, atomically: true, encoding: .utf8)
+        let data = Data(merged.utf8)
+        if let existing = try? Data(contentsOf: url), existing == data {
+            return
+        }
+        try? data.write(to: url, options: .atomic)
         SharedStore.secure(url)
     }
 
-    /// 最近一次订阅拉取返回的节点名。
-    ///
-    /// 订阅档案里判断「这个节点来自远端」要以它为准：文件里的历史节点可能
-    /// 是用户以前手加的，不能只看「文件里有没有」。
-    private(set) var subscribedProxyNames: Set<String> = []
-    /// 每个档案最近一次「订阅链接返回的节点名」。这是唯一可信的来源：
-    /// 文件里可能有历史遗留的本地节点，不能拿来判断。
-    private static let subscribedNamesKey = "profile.subscribedNames"
-    private var subscribedNamesByProfile: [String: [String]] {
-        get { UserDefaults.standard.dictionary(forKey: Self.subscribedNamesKey) as? [String: [String]] ?? [:] }
-        set { UserDefaults.standard.set(newValue, forKey: Self.subscribedNamesKey) }
-    }
-
-    /// 合并后的节点列表（订阅原文 + 本地节点），只存在内存里。
-    /// profile 永远是订阅原文，绝不能被本地节点污染——否则下次载入时
-    /// 本地节点会被当成订阅内容，来源判断全错。
     private(set) var mergedProxies: [Profile.Proxy] = []
 
     /// 合并后的节点表：就是主配置里的节点。
@@ -884,6 +796,8 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         lock.lock()
         let deleted = entries.first { $0.id == id }
         entries.removeAll { $0.id == id }
+        fetchedRawByProfile.removeValue(forKey: id)
+        subscriptionMarkerCache.removeValue(forKey: id)
         ProfileCatalog.remove(id)
         var recreated: ProfileEntry?
         if entries.isEmpty {
@@ -1041,7 +955,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             // 不允许手改」的唯一标记。机场返回的原文里通常没有这一行（各家
             // 写法不一），所以由我们补；已有则按远端声明为准。
             let managedText = Self.managedSubscriptionText(
-                raw: raw, url: e.url,
+                parsed: parsed, url: e.url,
                 interval: parsed.managed?.interval ?? Self.defaultSubscriptionInterval,
                 strict: parsed.managed?.strict ?? false)
 
@@ -1054,10 +968,8 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     self.lock.lock()
-                    var names = self.subscribedNamesByProfile
-                    names[id] = parsed.proxies.map(\.name)
-                    self.subscribedNamesByProfile = names
                     self.fetchedRawByProfile[id] = raw
+                    self.subscriptionMarkerCache.removeValue(forKey: id)
                     self.touchEntry(id)
                     let syncedEntry = self.entries.first { $0.id == id }
                     if id == self.activeID {
@@ -1075,9 +987,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
                     // 引擎）就会一直显示创建时的空模板。
                     NotificationCenter.default.post(name: .profileContentChanged,
                                                     object: nil,
-                                                    userInfo: ["id": id,
-                                                               // 机场返回的原文，供「转换对比」预览用
-                                                               "raw": raw])
+                                                    userInfo: ["id": id])
                     completion?(true)
                 }
             }
@@ -1137,18 +1047,13 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 条目的订阅地址与默认周期补一行。
     private static let defaultSubscriptionInterval = 86400
 
-    private static func managedSubscriptionText(raw: String,
+    private static func managedSubscriptionText(parsed: Profile,
                                                 url: String,
                                                 interval: Int,
                                                 strict: Bool) -> String {
-        var managed = Profile.ManagedConfig(url: url, interval: interval, strict: strict)
-        if let declared = ProfileCodec.parse(raw).managed {
-            // 远端显式声明了地址就尊重它：有些机场会用带 token 的专属地址。
-            managed = declared
-        }
-        var parsed = ProfileCodec.parse(raw)
-        parsed.managed = managed
-        return ProfileCodec.serialize(parsed, format: .surge)
+        var copy = parsed
+        copy.managed = parsed.managed ?? Profile.ManagedConfig(url: url, interval: interval, strict: strict)
+        return ProfileCodec.serialize(copy, format: .surge)
     }
 
     /// 文本是否带订阅标记（本项目 `#!SUBSCRIBED-CONFIG`，或 Surge 的旧写法）。
@@ -1156,14 +1061,32 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         text.hasPrefix("#!SUBSCRIBED-CONFIG") || text.hasPrefix("#!MANAGED-CONFIG")
     }
 
+    private var subscriptionMarkerCache: [String: (updatedAt: Date, hasMarker: Bool)] = [:]
+
     /// 能否在文本编辑器里改这份档案。
     ///
     /// 两条都满足才行：本地档案（mode == .text），且文本里没有
     /// `#!SUBSCRIBED-CONFIG`——订阅配置改了下次拉取就覆盖，等于白改。
     func canEditAsText(_ entry: ProfileEntry) -> Bool {
         guard entry.editableAsText else { return false }
-        let body = entry.id == activeID ? text : (ProfileCatalog.read(entry.id) ?? "")
-        return !Self.hasSubscriptionMarker(body)
+        if entry.id == activeID {
+            return !Self.hasSubscriptionMarker(text)
+        }
+        if let cached = subscriptionMarkerCache[entry.id], cached.updatedAt == entry.updatedAt {
+            return !cached.hasMarker
+        }
+        let hasMarker: Bool
+        if let url = ProfileCatalog.fileURL(for: entry.id),
+           let fh = try? FileHandle(forReadingFrom: url) {
+            let prefixData = (try? fh.read(upToCount: 32)) ?? Data()
+            try? fh.close()
+            let prefix = String(decoding: prefixData, as: UTF8.self)
+            hasMarker = Self.hasSubscriptionMarker(prefix)
+        } else {
+            hasMarker = false
+        }
+        subscriptionMarkerCache[entry.id] = (entry.updatedAt, hasMarker)
+        return !hasMarker
     }
 
     /// 导出：写到临时目录，交给调用方弹保存面板
@@ -1196,8 +1119,6 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
 }
 
 extension Notification.Name {
-    /// 订阅源刷新完成
-    static let providerRefreshed = Notification.Name("sdp.provider.refreshed")
     /// 某份档案的内容被后台改写（订阅拉取），`userInfo["id"]` 是档案 id
     static let profileContentChanged = Notification.Name("sdp.profile.contentChanged")
 }

@@ -164,11 +164,9 @@ enum MITMSettings {
         var text = hostnameText
         if !text.isEmpty, !text.hasSuffix("\n") { text += "\n" }
         text += trimmed
-        save(enabled: true, hostnameText: text,
-             capture: isCaptureEnabled, rewriteText: rewriteText,
-             upstreamCAPath: upstreamCAPath,
-             scriptRequest: scriptRequestText,
-             scriptResponse: scriptResponseText)
+        let defaults = UserDefaults.standard
+        defaults.set(true, forKey: Key.enabled)
+        defaults.set(text, forKey: Key.hostnames)
     }
 
     static func save(enabled: Bool, hostnameText: String, capture: Bool,
@@ -192,7 +190,9 @@ enum MITMSettings {
         defaults.set(h2, forKey: Key.h2)
         defaults.set(autoQUICBlock, forKey: Key.autoQUICBlock)
         defaults.set(maskSensitiveHeaders, forKey: Key.maskSensitiveHeaders)
-        if let data = try? JSONEncoder().encode(serverCertificates) {
+        if serverCertificates.isEmpty {
+            defaults.removeObject(forKey: Key.serverCerts)
+        } else if let data = try? JSONEncoder().encode(serverCertificates) {
             defaults.set(data, forKey: Key.serverCerts)
         }
     }

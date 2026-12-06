@@ -108,17 +108,21 @@ struct QRWebView: NSViewRepresentable {
                 || s.contains("access/1.0/linux/json")
         }
 
+        private static let logQueue = DispatchQueue(label: "com.infogo.sdp.qr.log", qos: .utility)
+
         /// 把每一次导航都记下来。原本靠日志才能知道扫码后到底跳到哪个地址——
         /// 拦截条件写错（路径/编码形态不符）时，JSON 就会直接显示在框里。
         private func logNav(_ tag: String, _ url: URL?) {
             let line = "[QR] \(tag) \(url?.absoluteString ?? "nil")\n"
-            guard let base = FileManager.default.containerURL(
-                forSecurityApplicationGroupIdentifier: SharedStore.groupID) else { return }
-            let path = base.appendingPathComponent("data/qr-nav.log").path
-            if let h = FileHandle(forWritingAtPath: path) {
-                h.seekToEndOfFile(); h.write(Data(line.utf8)); h.closeFile()
-            } else {
-                try? Data(line.utf8).write(to: URL(fileURLWithPath: path))
+            Self.logQueue.async {
+                guard let url = SharedStore.dataDirectory?.appendingPathComponent("qr-nav.log") else { return }
+                let path = url.path
+                let data = Data(line.utf8)
+                if let h = FileHandle(forWritingAtPath: path) {
+                    h.seekToEndOfFile(); h.write(data); h.closeFile()
+                } else {
+                    try? data.write(to: url)
+                }
             }
         }
 

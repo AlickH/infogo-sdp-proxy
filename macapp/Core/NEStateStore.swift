@@ -16,7 +16,6 @@ final class NEStateStore: ObservableObject {
     static let shared = NEStateStore()
 
     @Published private(set) var state: [String: Any] = [:]
-    @Published private(set) var revision: UInt64 = 0
 
     private var observerCount = 0
     private let watcher: Watcher
@@ -29,7 +28,6 @@ final class NEStateStore: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.state = stateCopy
-                self.revision &+= 1
             }
         }
     }
@@ -58,8 +56,16 @@ final class NEStateStore: ObservableObject {
         private var dirSource: DispatchSourceFileSystemObject?
         private var fallbackTimer: DispatchSourceTimer?
         private var debounceWork: DispatchWorkItem?
-        private var lastFileSig = ""
+        private var lastFileSig: FileSignature?
         var onSnapshot: (([String: Any]) -> Void)?
+
+        private struct FileSignature: Equatable {
+            let exists: Bool
+            let ino: UInt64
+            let size: Int64
+            let mtimeSec: Int
+            let mtimeNsec: Int
+        }
 
         func start() {
             let dirURL = SharedStore.dataDirectory
@@ -130,10 +136,18 @@ final class NEStateStore: ObservableObject {
             onSnapshot?(parsed)
         }
 
-        private static func fileSignature(path: String) -> String {
+        private static func fileSignature(path: String) -> FileSignature {
             var st = stat()
-            guard stat(path, &st) == 0 else { return "missing" }
-            return "\(st.st_ino):\(st.st_size):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
+            guard stat(path, &st) == 0 else {
+                return FileSignature(exists: false, ino: 0, size: 0, mtimeSec: 0, mtimeNsec: 0)
+            }
+            return FileSignature(
+                exists: true,
+                ino: UInt64(st.st_ino),
+                size: Int64(st.st_size),
+                mtimeSec: st.st_mtimespec.tv_sec,
+                mtimeNsec: st.st_mtimespec.tv_nsec
+            )
         }
     }
 }
@@ -194,7 +208,9 @@ final class PolicySwitchNotifier: NSObject, ObservableObject, UNUserNotification
             let status = settings.authorizationStatus
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.authorizationStatus = status
+                if self.authorizationStatus != status {
+                    self.authorizationStatus = status
+                }
                 if requestIfNeeded && status == .notDetermined {
                     self.requestAuthorization()
                 }
@@ -212,9 +228,17 @@ final class PolicySwitchNotifier: NSObject, ObservableObject, UNUserNotification
 
     func handleIncomingEvents() {
         guard isEnabled, SharedStore.policySwitchNotificationsEnabled else { return }
-        let events = SharedStore.readPolicySwitchEvents()
-        guard !events.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let events = SharedStore.readPolicySwitchEvents()
+            guard !events.isEmpty else { return }
+            Task { @MainActor [weak self] in
+                self?.deliverIncomingEvents(events)
+            }
+        }
+    }
 
+    private func deliverIncomingEvents(_ events: [PolicySwitchEvent]) {
+        guard isEnabled else { return }
         let groups = ProfileStore.shared.profile.proxyGroups
         for event in events {
             guard event.timestamp >= startedAt - 2 else { continue }

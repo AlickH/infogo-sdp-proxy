@@ -90,11 +90,7 @@ struct MainWindowView: View {
     /// 换页时的淡入（NavigationStack 在 macOS 上默认没有过渡动画）。
     @State private var pageFade: Double = 1
     @State private var showWiFiLocationPrompt = false
-    @ObservedObject private var tour = SnapshotTour.shared
-    /// 规则页的编辑面板状态提升到窗口层：工具栏按钮要能打开它
-    /// 配置面板（代理详情 + 规则）
-    /// 通用设置面板（跳过代理列表）
-    @State private var showGeneralSettings = false
+    private let tour = SnapshotTour.shared
     @State private var showOverviewCardLayoutPopover = false
     /// 日志页的搜索词。提到窗口层是因为 .searchable 挂在标题栏上，
     /// 由系统渲染搜索框，页面本身不再自己画。
@@ -152,22 +148,9 @@ struct MainWindowView: View {
                             if !open { logSearch = "" }
                         }
                         .onDisappear { logSearch = ""; logSearchOpen = false }
-                } else if selection == .proxies || selection == .rules || selection == .general
-                            || selection == .policy || selection == .settings
-                            || selection == .addons
-                            || selection == .requests || selection == .diagnostics {
-                    // 这几页自己管滚动（Form / List / Table）：套在外层
-                    // ScrollView 里会没有固有高度，内容区整个空白；再加
-                    // 24/16 的 padding 也会和它们自带的内边距叠加，各页
-                    // 边距不一致。
-                    detail
                 } else {
-                    ScrollView {
-                        detail
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 24)
-                            .padding(.vertical, 16)
-                    }
+                    // 其余页自己管滚动（Form / List / Table）：不套外层 ScrollView。
+                    detail
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -211,9 +194,6 @@ struct MainWindowView: View {
             }
             .sheet(isPresented: $showNewProvider) {
                 ProxyGroupEditSheet(existingName: nil)
-            }
-            .sheet(isPresented: $showGeneralSettings) {
-                GeneralSettingsSheet(model: model)
             }
             // 调试快照：由 SnapshotTour 驱动页面切换与 sheet 开合
             .onReceive(tour.$section) { target in
@@ -273,6 +253,13 @@ struct MainWindowView: View {
                 OverviewProbeStore.shared.cancelVPNConnectRefresh()
             }
         }
+    }
+
+    private static let proxyEntriesByFamily: [(family: ProxyFamily, entries: [NativeProxyTypes.Entry])] = ProxyFamily.allCases.compactMap { family in
+        let entries = NativeProxyTypes.all
+            .filter { $0.type != "sdp" && ProxyFamily.of($0.type) == family }
+            .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        return entries.isEmpty ? nil : (family, entries)
     }
 
     private struct ProxyTypeBox: Identifiable {
@@ -363,18 +350,13 @@ struct MainWindowView: View {
                 // 订阅档案不能从界面加节点（下次拉取就覆盖），置灰并说明去路。
                 Menu {
                     Menu {
-                        ForEach(ProxyFamily.allCases) { family in
-                            let entries = NativeProxyTypes.all
-                                .filter { $0.type != "sdp" && ProxyFamily.of($0.type) == family }
-                                .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-                            if !entries.isEmpty {
-                                Section(family.title) {
-                                    ForEach(entries, id: \.type) { e in
-                                        Button(e.title) {
-                                            // 菜单还在关闭动画里时立刻弹 sheet 会被吞掉，
-                                            // 放到下一个 runloop 再设
-                                            DispatchQueue.main.async { newProxyType = e.type }
-                                        }
+                        ForEach(Self.proxyEntriesByFamily, id: \.family) { group in
+                            Section(group.family.title) {
+                                ForEach(group.entries, id: \.type) { e in
+                                    Button(e.title) {
+                                        // 菜单还在关闭动画里时立刻弹 sheet 会被吞掉，
+                                        // 放到下一个 runloop 再设
+                                        DispatchQueue.main.async { newProxyType = e.type }
                                     }
                                 }
                             }
@@ -435,22 +417,16 @@ struct MainWindowView: View {
     @ViewBuilder
     private var detail: some View {
         switch selection {
-        case .overview:
-            OverviewPane(
-                model: model,
-                onNavigate: { selection = $0 },
-                onOpenRoute: { nav.push($0) }
-            )
         case .rules: RulesPane()
         case .general: GeneralPane(nav: nav)
-        // 日志页由外层单独渲染（不套 ScrollView），这里不会被走到
-        case .logs: EmptyView()
         case .requests: RequestsPane()
         case .diagnostics: DiagnosticsPane()
         case .policy: PolicyPane(model: model)
         case .proxies: ProxiesPane()
         case .addons: AddonsPane(model: model)
         case .settings: SettingsPane(model: model, nav: nav)
+        // 概览与日志由外层单独渲染，这里不会被走到
+        case .overview, .logs: EmptyView()
         }
     }
 }
