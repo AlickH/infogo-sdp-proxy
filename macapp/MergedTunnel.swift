@@ -1178,6 +1178,34 @@ final class MergedTunnel: @unchecked Sendable {
         }
     }
 
+    /// 按需拉取单条连接的事件时间线（Connection / DNS / Rule / Proxy / TLS / Socket / Finish）。
+    static func fetchRequestEvents(id: String,
+                                   completion: @escaping @Sendable (Data?) -> Void) {
+        let payload = Data("request-events:\(id)".utf8)
+        let send: (NETunnelProviderManager?) -> Void = { mgr in
+            guard let mgr,
+                  let session = mgr.connection as? NETunnelProviderSession,
+                  mgr.connection.status == .connected else {
+                invalidateLiveSessionCache()
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            sendProviderMessageWithTimeout(session, payload: payload, completion: completion)
+        }
+        if let cached = getCachedLiveManager(), cached.connection.status == .connected {
+            send(cached)
+            return
+        }
+        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
+            let found = managers?.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
+                    .providerBundleIdentifier == extensionID
+            })
+            setCachedLiveManager(found)
+            send(found)
+        }
+    }
+
     /// 按需拉取单条实时 MITM 事务详情（脱敏头 + 前 128 KiB body 预览）。
     static func fetchMITMTransactionDetail(id: String,
                                            completion: @escaping @Sendable (Data?) -> Void) {

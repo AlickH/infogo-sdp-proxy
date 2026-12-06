@@ -410,13 +410,29 @@ extension StreamProxyEngine {
             let reqLocalAddr = h?.source ?? Self.localAddressText(client)
             let reqCountry = Self.countryText(for: directHost)
             let reqGroup = RuleEngine.groupName(fromRule: h?.rule)
+            var directInitialEvents: [(String, String)] = [
+                ("Connection", "Handled by VIF" + (reqLocalAddr.map { " · \($0)" } ?? "")),
+            ]
+            if let domain = h?.domain, let real = h?.realIP {
+                let isFake = host.hasPrefix(FakeIPPool.networkPrefix) || FakeIPPool.isFakeIPv6String(host)
+                directInitialEvents.append((
+                    "DNS",
+                    isFake ? "Fake-IP \(host) mapped \(domain) → \(real)" : "DNS resolved \(domain) → \(real)"
+                ))
+            }
+            if let rule = h?.rule, !rule.isEmpty {
+                directInitialEvents.append(("Rule", "Rule matched: \(rule)"))
+            }
+            directInitialEvents.append(("Rule", "Policy selected: \(Self.directDisplayName)"))
+            directInitialEvents.append(("Socket", "Connecting with address: \(directHost):\(port)"))
             let reqID = RequestLog.shared.begin(
                 host: target, port: port, rule: h?.rule,
                 group: reqGroup,
                 policy: Self.directDisplayName, kind: "direct", proto: "TCP",
                 localAddress: reqLocalAddr,
                 remoteAddress: directHost,
-                country: reqCountry)
+                country: reqCountry,
+                initialEvents: directInitialEvents)
             let maskSensitive = mitmRuntime?.capture.headerPolicy.maskSensitive ?? true
             // MITM 判定阶段可能已经回过 SOCKS 成功；闭包里只能捕获 let。
             let alreadySent = socksSuccessSent
@@ -426,6 +442,8 @@ extension StreamProxyEngine {
                 switch result {
                 case .success(let stream):
                     LatencyStore.shared.recordSuccess(h?.policy ?? "")
+                    let directConnectMs = max(0, Int(Date().timeIntervalSince(requestStart) * 1000))
+                    RequestLog.shared.markConnected(reqID, milliseconds: directConnectMs)
                     if !alreadySent {
                         _ = send(relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
                     }
@@ -454,9 +472,22 @@ extension StreamProxyEngine {
                                                           method: method, url: url,
                                                           status: status, contentType: ct)
                         })
+                    relay.onFirstByte = {
+                        let ms = max(1, Int(Date().timeIntervalSince(requestStart) * 1000))
+                        RequestLog.shared.markFirstByte(reqID, milliseconds: ms)
+                    }
                     relay.onFirstPayload = { data in
-                        RequestLog.shared.setProtocol(
-                            reqID, ProtocolSniffer.sniff(payload: data, isTCP: true, port: port))
+                        let proto = ProtocolSniffer.sniff(payload: data, isTCP: true, port: port)
+                        RequestLog.shared.setProtocol(reqID, proto)
+                        if proto == "HTTPS" {
+                            let sni = ProtocolSniffer.sniffHost(payload: data, isTCP: true)
+                            RequestLog.shared.appendEvent(
+                                reqID, category: "TLS",
+                                message: sni.map { "TLS Client Hello SNI: \($0)" } ?? "TLS Client Hello detected"
+                            )
+                        } else if proto == "HTTP", let hHost = ProtocolSniffer.sniffHost(payload: data, isTCP: true) {
+                            RequestLog.shared.appendEvent(reqID, category: "HTTP", message: "HTTP Host: \(hHost)")
+                        }
                     }
                     relay.onClientPayload = { [weak relay] data in
                         if !httpTap.feedClient(data) {
@@ -551,15 +582,38 @@ extension StreamProxyEngine {
             let proxyCountry = Self.countryText(for: proxyRemoteAddr)
             let proxyRule = h?.rule
             let proxyMaskSensitive = mitmRuntime?.capture.headerPolicy.maskSensitive ?? true
+            let proxyGroup = RuleEngine.groupName(fromRule: proxyRule)
+            var proxyInitialEvents: [(String, String)] = [
+                ("Connection", "Handled by VIF" + (proxyLocalAddr.map { " · \($0)" } ?? "")),
+            ]
+            if !initialBytes.isEmpty, dialHost != target {
+                proxyInitialEvents.append(("TLS", "Sniffed SNI / Host: \(dialHost)"))
+            }
+            if let proxyRule, !proxyRule.isEmpty {
+                proxyInitialEvents.append(("Rule", "Rule matched: \(proxyRule)"))
+            }
+            if let proxyGroup, let p = h?.policy, proxyGroup != p {
+                proxyInitialEvents.append(("Rule", "Policy group: \(proxyGroup) → \(p)"))
+            } else if let p = h?.policy, !p.isEmpty {
+                proxyInitialEvents.append(("Rule", "Policy selected: \(p)"))
+            }
+            if let domain = h?.domain, let real = h?.realIP {
+                let isFake = host.hasPrefix(FakeIPPool.networkPrefix) || FakeIPPool.isFakeIPv6String(host)
+                proxyInitialEvents.append((
+                    "DNS",
+                    isFake ? "Fake-IP \(host) mapped \(domain) → \(real)" : "DNS mapping: \(domain) → \(real)"
+                ))
+            }
             let reqID = RequestLog.shared.begin(
                 host: target, port: port,
                 rule: proxyRule,
-                group: RuleEngine.groupName(fromRule: proxyRule),
+                group: proxyGroup,
                 policy: h?.policy,
                 kind: "stream", proto: "TCP",
                 localAddress: proxyLocalAddr,
                 remoteAddress: proxyRemoteAddr,
-                country: proxyCountry)
+                country: proxyCountry,
+                initialEvents: proxyInitialEvents)
 
             let initialPolicy = h?.policy ?? ""
             let groupName = RuleEngine.groupName(fromRule: h?.rule)
@@ -653,6 +707,12 @@ extension StreamProxyEngine {
                         return true
                     }()
                     guard shouldStart else { return }
+                    RequestLog.shared.appendEvent(
+                        reqID, category: "Proxy",
+                        message: isPrimary
+                            ? "Connecting via「\(policyName)」→ \(dialHost):\(port)"
+                            : "Failover dialing「\(policyName)」→ \(dialHost):\(port)"
+                    )
 
                     // 慢握手并发竞速备份（Surge 风格）：仅对主尝试启用，按节点历史均值 × 1.8 + 0.15s 动态计算阈值（0.35s...3.0s，无历史默认 1.5s）。
                     if isPrimary, canFailover, let groupName, let failover {
@@ -683,6 +743,10 @@ extension StreamProxyEngine {
                                 return true
                             }()
                             guard reserved else { return }
+                            RequestLog.shared.appendEvent(
+                                self.reqID, category: "Proxy",
+                                message: "Slow handshake (>\(String(format: "%.1f", slowThresholdSec))s), racing「\(policyName)」→「\(nextPolicy)」"
+                            )
                             Diag.log("proxy", "\(self.engineName) smart 慢握手切换（>\(String(format: "%.1f", slowThresholdSec))s）\(self.target):\(self.port) \(policyName) → \(nextPolicy)")
                             self.launch(policyName: nextPolicy, dialer: nextDialer, isPrimary: false)
                         }
@@ -751,6 +815,10 @@ extension StreamProxyEngine {
                             relay.noDataTimeoutSeconds = 8.0
                             relay.onNoDataTimeout = {
                                 noDataFlag.markFired()
+                                RequestLog.shared.appendEvent(
+                                    reqID, category: "Error",
+                                    message: "No response data within 8s timeout [\(policyName)]"
+                                )
                                 Diag.log("proxy", "\(engineName) TCP 建连后 8s 无回包，记录失败样本 \(target):\(port) [\(policyName)]")
                                 LatencyStore.shared.recordFailure(policyName, host: target, asn: targetASN)
                             }
@@ -773,8 +841,17 @@ extension StreamProxyEngine {
                                                                   status: status, contentType: ct)
                                 })
                             relay.onFirstPayload = { data in
-                                RequestLog.shared.setProtocol(
-                                    reqID, ProtocolSniffer.sniff(payload: data, isTCP: true, port: port))
+                                let proto = ProtocolSniffer.sniff(payload: data, isTCP: true, port: port)
+                                RequestLog.shared.setProtocol(reqID, proto)
+                                if proto == "HTTPS" {
+                                    let sni = ProtocolSniffer.sniffHost(payload: data, isTCP: true)
+                                    RequestLog.shared.appendEvent(
+                                        reqID, category: "TLS",
+                                        message: sni.map { "TLS Client Hello SNI: \($0)" } ?? "TLS Client Hello detected"
+                                    )
+                                } else if proto == "HTTP", let hHost = ProtocolSniffer.sniffHost(payload: data, isTCP: true) {
+                                    RequestLog.shared.appendEvent(reqID, category: "HTTP", message: "HTTP Host: \(hHost)")
+                                }
                             }
                             relay.onClientPayload = { [weak relay] data in
                                 if !httpTap.feedClient(data) {
@@ -834,6 +911,10 @@ extension StreamProxyEngine {
                                    let nextPolicy = failover(groupName, self.domainHint ?? self.target,
                                                              self.realIPU32, excluding),
                                    let nextDialer = DialerRegistry.shared.dialer(for: nextPolicy) {
+                                    RequestLog.shared.appendEvent(
+                                        self.reqID, category: "Proxy",
+                                        message: "「\(policyName)」failed (\(e.localizedDescription)), switching to「\(nextPolicy)」"
+                                    )
                                     Diag.log("proxy", "\(self.engineName) smart 透明故障转移 \(self.target):\(self.port) \(policyName) → \(nextPolicy)（\(e.localizedDescription)）")
                                     self.launch(policyName: nextPolicy, dialer: nextDialer, isPrimary: false)
                                     return

@@ -408,10 +408,16 @@ final class LocalProxyServer: @unchecked Sendable {
                     if !earlyBody.isEmpty {
                         try await upstream.send(earlyBody)
                     }
+                    let localInitialEvents: [(String, String)] = [
+                        ("Connection", "Handled by Local HTTP Proxy (:\(inbound.httpPort))"),
+                        ("Rule", meta.group.map { "Policy: \($0) → \(meta.policy)" } ?? "Policy: \(meta.policy)"),
+                        ("Proxy", meta.isProxy ? "Connected via「\(meta.policy)」→ \(req.host):\(req.port)" : "Direct connected to \(req.host):\(req.port)"),
+                    ]
                     let reqID = RequestLog.shared.begin(
                         host: req.host, port: req.port, rule: nil,
                         group: meta.group, policy: meta.policy,
-                        kind: meta.isProxy ? "stream" : "direct", proto: "HTTP")
+                        kind: meta.isProxy ? "stream" : "direct", proto: "HTTP",
+                        initialEvents: localInitialEvents)
                     let maskSensitive = mitmRuntimeSnapshot()?.capture.headerPolicy.maskSensitive ?? true
                     let httpTap = PlainHTTPPreviewTap(
                         store: TransactionStore.shared,

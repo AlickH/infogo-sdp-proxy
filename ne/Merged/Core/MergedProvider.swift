@@ -696,6 +696,17 @@ final class MergedProvider: NEPacketTunnelProvider {
                     }
                     return
                 }
+                if text.hasPrefix("request-events:") {
+                    let rawID = String(text.dropFirst("request-events:".count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let uuid = UUID(uuidString: rawID),
+                       let events = RequestLog.shared.eventsSnapshot(id: uuid) {
+                        completionHandler?(Self.jsonReply(events))
+                    } else {
+                        completionHandler?(Self.jsonReply([]))
+                    }
+                    return
+                }
                 if text.hasPrefix("mitm-export-p12:") {
                     let password = String(text.dropFirst("mitm-export-p12:".count))
                     let result: Result<Data, Error>

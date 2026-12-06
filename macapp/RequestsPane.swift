@@ -43,13 +43,13 @@ struct RequestsPane: View {
     @State private var selection = RequestsSelectionModel()
 
     var body: some View {
-        HSplitView {
+        VSplitView {
             RequestsTableContainer(
                 scopeModel: scopeModel,
                 selection: selection,
                 search: search
             )
-            .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, minHeight: 160, maxHeight: .infinity)
 
             RequestsInspectorLeaf(selection: selection)
         }
@@ -103,7 +103,7 @@ private struct RequestsInspectorLeaf: View {
                         }
                     }
                 )
-                .frame(minWidth: 360, idealWidth: 440, maxHeight: .infinity)
+                .frame(maxWidth: .infinity, minHeight: 210, idealHeight: 280, maxHeight: .infinity)
             }
         }
         .sheet(item: $selection.composerDraft) { draft in
@@ -113,7 +113,7 @@ private struct RequestsInspectorLeaf: View {
 }
 
 private struct RequestsScopeSegmentedControl: NSViewRepresentable {
-    let model: RequestsScopeModel
+    @ObservedObject var model: RequestsScopeModel
 
     func makeCoordinator() -> Coordinator {
         Coordinator(model: model)
@@ -136,6 +136,10 @@ private struct RequestsScopeSegmentedControl: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSSegmentedControl, context: Context) {
         context.coordinator.model = model
+        let idx = RequestsScope.allCases.firstIndex(of: model.scope) ?? 0
+        if nsView.selectedSegment != idx {
+            nsView.selectedSegment = idx
+        }
     }
 
     @MainActor
@@ -399,20 +403,39 @@ private struct RequestsTableContainer: View {
 
     private var statusBar: some View {
         let c = buckets.counts
-        return HStack(spacing: 12) {
-            countText("活跃", c.active, .accentColor)
-            countText("完成", c.completed, .green)
-            countText("拦截", c.blocked, .orange)
-            countText("失败", c.failed, .red)
+        return HStack(spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    countText("活跃", c.active, .accentColor)
+                    countText("完成", c.completed, .green)
+                    countText("拦截", c.blocked, .orange)
+                    countText("失败", c.failed, .red)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+
+                HStack(spacing: 8) {
+                    compactCountText("活跃", c.active, .accentColor)
+                    compactCountText("完成", c.completed, .green)
+                    compactCountText("拦截", c.blocked, .orange)
+                    compactCountText("失败", c.failed, .red)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
             Divider().frame(height: 10)
             Button {
-                onlyInspectableHTTP.toggle()
+                let next = !onlyInspectableHTTP
+                onlyInspectableHTTP = next
+                if next && scope != .all && !buckets.rows(for: scope).contains(where: \.hasHTTPDetail) && c.inspectable > 0 {
+                    scopeModel.scope = .all
+                }
             } label: {
                 HStack(spacing: 4) {
                     Circle().fill(onlyInspectableHTTP ? Color.white : Color.purple).frame(width: 5, height: 5)
-                    Text("HTTP/MITM")
+                    Text("HTTP / MITM")
                     Text("\(c.inspectable)")
                 }
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2)
                 .background(
@@ -423,8 +446,10 @@ private struct RequestsTableContainer: View {
             }
             .buttonStyle(.plain)
             .help("仅显示可查看请求/响应内容的 HTTP / MITM 条目")
-            Spacer(minLength: 8)
-            Text("共 \(c.all) 条")
+            Spacer(minLength: 6)
+            Text((onlyInspectableHTTP || !search.isEmpty) ? "显示 \(buckets.rows(for: scope).count) / 共 \(c.all) 条" : "共 \(c.all) 条")
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(.secondary)
         }
         .font(.system(size: 10.5, weight: .medium))
@@ -445,18 +470,48 @@ private struct RequestsTableContainer: View {
         }
     }
 
+    private func compactCountText(_ label: String, _ value: Int, _ tint: Color) -> some View {
+        HStack(spacing: 3) {
+            Circle().fill(tint).frame(width: 5, height: 5)
+            Text("\(value)").foregroundStyle(.primary)
+        }
+        .help("\(label) \(value)")
+    }
+
     private var emptyState: some View {
         VStack(spacing: 8) {
             Spacer()
             Image(systemName: "list.bullet.rectangle")
                 .font(.system(size: 28))
                 .foregroundStyle(.tertiary)
-            Text(search.isEmpty ? emptyTitle : "没有匹配的请求")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            Text(onlyInspectableHTTP ? "开启 MITM 或发起 HTTP 请求后，可解析的明文事务将显示在此" : "连接建立时由扩展记录，随隧道运行累计")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
+            if onlyInspectableHTTP && scope != .all && !buckets.all.isEmpty {
+                Text("当前「\(scope.rawValue)」中没有 HTTP / MITM 请求")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Text("其他状态中共找到 \(buckets.all.count) 条可解析的 HTTP / MITM 请求")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                HStack(spacing: 8) {
+                    Button("查看全部 (\(buckets.all.count))") {
+                        scopeModel.scope = .all
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    Button("关闭筛选") {
+                        onlyInspectableHTTP = false
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(.top, 4)
+            } else {
+                Text(search.isEmpty ? (onlyInspectableHTTP ? "暂无 HTTP / MITM 请求" : emptyTitle) : "没有匹配的请求")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Text(onlyInspectableHTTP ? "开启 MITM 或发起 HTTP 请求后，可解析的明文事务将显示在此" : "连接建立时由扩展记录，随隧道运行累计")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

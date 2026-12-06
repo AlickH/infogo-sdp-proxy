@@ -522,6 +522,8 @@ struct MITMTransactionInspectorView: View {
     @State private var generation = 0
     @State private var composerDraft: ReplayRequestDraft?
     @State private var actionNotice: String?
+    @State private var events: [RequestTimelineEvent] = []
+    @State private var eventsGeneration = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -852,11 +854,35 @@ struct MITMTransactionInspectorView: View {
 
 /// 统一请求详情抽屉（对标 Surge / Proxyman：所有选中行均可查看链路、时序与连接信息；
 /// 若为 MITM HTTPS 或明文 HTTP，则进一步按需展示请求/响应头、解码正文与重放）。
+/// 单条连接的生命周期事件（由 NE `request-events:<uuid>` 按需返回）。
+struct RequestTimelineEvent: Decodable, Equatable, Sendable {
+    let offsetMs: Int
+    let category: String
+    let message: String
+}
+
+/// 统一请求 / 连接详情检查器（适用于任意选中的连接或 HTTP / MITM 请求）。
 struct RequestDetailInspectorView: View {
-    private enum InspectorTab: String, CaseIterable, Identifiable {
-        case overview = "概览"
-        case request = "请求"
-        case response = "响应"
+    private enum InspectorViewMode: String, CaseIterable, Identifiable {
+        case http = "请求 / 响应"
+        case overview = "事件概览"
+
+        var id: String { rawValue }
+    }
+
+    private enum ReqSubTab: String, CaseIterable, Identifiable {
+        case header = "Header"
+        case query = "Query"
+        case body = "Body"
+        case raw = "Raw"
+
+        var id: String { rawValue }
+    }
+
+    private enum RespSubTab: String, CaseIterable, Identifiable {
+        case header = "Header"
+        case body = "Body"
+        case raw = "Raw"
 
         var id: String { rawValue }
     }
@@ -875,7 +901,9 @@ struct RequestDetailInspectorView: View {
         return f
     }()
 
-    @State private var selectedTab: InspectorTab = .overview
+    @State private var viewMode: InspectorViewMode = .overview
+    @State private var reqSubTab: ReqSubTab = .header
+    @State private var respSubTab: RespSubTab = .body
     @State private var loading = false
     @State private var loadError: String?
     @State private var detail: MITMTransactionDetailPayload?
@@ -886,10 +914,8 @@ struct RequestDetailInspectorView: View {
     @State private var generation = 0
     @State private var composerDraft: ReplayRequestDraft?
     @State private var actionNotice: String?
-
-    private var availableTabs: [InspectorTab] {
-        row.hasHTTPDetail ? InspectorTab.allCases : [.overview]
-    }
+    @State private var events: [RequestTimelineEvent] = []
+    @State private var eventsGeneration = 0
 
     private var copyAddressText: String {
         row.fullURL ?? row.url?.absoluteString ?? "\(row.host):\(row.port)"
@@ -903,50 +929,51 @@ struct RequestDetailInspectorView: View {
         VStack(spacing: 0) {
             topActionBar
             Divider()
-            if availableTabs.count > 1 {
-                HStack {
-                    Picker("", selection: $selectedTab) {
-                        ForEach(availableTabs) { tab in
-                            Text(tab.rawValue).tag(tab)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(width: 210)
-                    Spacer()
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(.quaternary.opacity(0.08))
-                Divider()
-            }
-
-            switch selectedTab {
-            case .overview:
-                overviewContent
-            case .request:
-                httpTabContent(isRequest: true)
-            case .response:
-                httpTabContent(isRequest: false)
+            if row.hasHTTPDetail && viewMode == .http {
+                httpSplitContent
+            } else {
+                overviewSplitContent
             }
         }
+        .clipped()
         .onAppear {
+            viewMode = row.hasHTTPDetail ? .http : .overview
             syncHTTPDetailIfNeeded(force: false)
+            loadEventsIfNeeded()
         }
         .onChange(of: row.id) { _, _ in
             actionNotice = nil
-            if !row.hasHTTPDetail {
-                selectedTab = .overview
+            events = []
+            viewMode = row.hasHTTPDetail ? .http : .overview
+            syncHTTPDetailIfNeeded(force: false)
+            loadEventsIfNeeded()
+        }
+        .onChange(of: row.httpTransactionID) { _, newTxID in
+            if newTxID != nil {
+                viewMode = .http
             }
             syncHTTPDetailIfNeeded(force: false)
-        }
-        .onChange(of: row.httpTransactionID) { _, _ in
-            syncHTTPDetailIfNeeded(force: false)
+            loadEventsIfNeeded()
         }
         .onChange(of: row.hasPreview) { _, hasPreview in
             if hasPreview && detail == nil && !loading {
                 syncHTTPDetailIfNeeded(force: true)
             }
+        }
+        .onChange(of: row.ended) { _, _ in
+            loadEventsIfNeeded()
+        }
+        .onChange(of: row.connectMs) { _, _ in
+            loadEventsIfNeeded()
+        }
+        .onChange(of: row.firstByteMs) { _, _ in
+            loadEventsIfNeeded()
+        }
+        .onChange(of: row.protoText) { _, _ in
+            loadEventsIfNeeded()
+        }
+        .onChange(of: row.statusCode) { _, _ in
+            loadEventsIfNeeded()
         }
         .sheet(item: $composerDraft) { draft in
             RequestComposerSheet(draft: draft)
@@ -956,141 +983,9 @@ struct RequestDetailInspectorView: View {
     // MARK: - 顶部操作栏
 
     private var topActionBar: some View {
-        HStack(spacing: 6) {
-            Text(row.hasHTTPDetail ? "请求详情" : "连接详情")
-                .font(.system(size: 11.5, weight: .semibold))
-            if let actionNotice {
-                Text(actionNotice)
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            Spacer()
-            if !row.host.isEmpty {
-                Button(row.hasHTTPDetail ? "复制 URL" : "复制地址") {
-                    onCopyText(detail?.fullURL ?? copyAddressText)
-                    actionNotice = row.hasHTTPDetail ? "已复制 URL" : "已复制地址"
-                }
-                .buttonStyle(.borderless)
-                .font(.system(size: 10))
-            }
-            if let detail {
-                Button("复制 cURL") {
-                    let reqMethod = detail.method
-                    let reqURL = detail.fullURL
-                    let reqHeaders = (detail.requestHeaders ?? []).map { ($0.name, $0.value) }
-                    let reqBody = detail.requestBodyData
-                    let reqTE = detail.requestChunked == true ? "chunked" : nil
-                    let reqCE = detail.requestContentEncoding
-                    if reqBody == nil {
-                        let curl = HTTPBodyDecoder.buildCURL(
-                            method: reqMethod, url: reqURL, headers: reqHeaders,
-                            body: nil, transferEncoding: reqTE, contentEncoding: reqCE
-                        )
-                        onCopyText(curl)
-                        actionNotice = "已复制 cURL"
-                    } else {
-                        Task.detached(priority: .userInitiated) {
-                            let curl = HTTPBodyDecoder.buildCURL(
-                                method: reqMethod, url: reqURL, headers: reqHeaders,
-                                body: reqBody, transferEncoding: reqTE, contentEncoding: reqCE
-                            )
-                            await MainActor.run {
-                                onCopyText(curl)
-                                actionNotice = "已复制 cURL"
-                            }
-                        }
-                    }
-                }
-                .buttonStyle(.borderless)
-                .font(.system(size: 10))
-
-                if let respText = responseBody?.formatted.formattedText ?? responseBody?.formatted.rawText {
-                    Button("复制响应") {
-                        onCopyText(respText)
-                        actionNotice = "已复制响应正文"
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 10))
-                }
-
-                Button("重放") {
-                    composerDraft = makeReplayDraft(detail, autoSend: true)
-                }
-                .buttonStyle(.borderless)
-                .font(.system(size: 10))
-
-                Button("编辑重发") {
-                    composerDraft = makeReplayDraft(detail, autoSend: false)
-                }
-                .buttonStyle(.borderless)
-                .font(.system(size: 10))
-            } else if row.state == .active, let relayID = row.relayID {
-                Button("打断") {
-                    onCloseConnection(relayID)
-                    actionNotice = "已发送断开指令"
-                }
-                .buttonStyle(.borderless)
-                .font(.system(size: 10))
-                .foregroundStyle(.red)
-            }
-
-            if isUnencryptedOrEncryptedHTTPS, !row.host.isEmpty, !Self.isIPLiteral(row.host) {
-                Button("开启 MITM") {
-                    onEnableMITM(row.host)
-                    actionNotice = "已加入解密名单"
-                }
-                .buttonStyle(.borderless)
-                .font(.system(size: 10))
-                .foregroundStyle(.purple)
-            }
-
-            if row.hasHTTPDetail {
-                Button {
-                    syncHTTPDetailIfNeeded(force: true)
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11))
-                }
-                .buttonStyle(.borderless)
-                .help("重新拉取 HTTP 详情")
-            }
-
-            Button {
-                onClose()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11))
-            }
-            .buttonStyle(.borderless)
-            .help("关闭详情面板")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.quaternary.opacity(0.2))
-    }
-
-    // MARK: - 概览 Tab
-
-    private var overviewContent: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                summarySection
-                routingChainSection
-                timingWaterfallSection
-                connectionMetadataSection
-                if !row.hasHTTPDetail {
-                    guidanceSection
-                }
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private var summarySection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
+        let displayURL = detail?.fullURL ?? row.fullURL ?? "\(row.host):\(row.port)"
+        return HStack(spacing: 8) {
+            HStack(spacing: 5) {
                 if let method = row.method {
                     badgePill(method, color: .accentColor)
                 } else {
@@ -1098,8 +993,11 @@ struct RequestDetailInspectorView: View {
                 }
                 if let status = row.statusCode {
                     Text("\(status)")
-                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .foregroundStyle(statusColor(status))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(statusColor(status).opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
                 } else {
                     badgePill(stateTitle(row.state), color: stateColor(row.state))
                 }
@@ -1108,98 +1006,368 @@ struct RequestDetailInspectorView: View {
                 } else if row.hasHTTPDetail {
                     badgePill("HTTP", color: .blue)
                 }
-                if let streamID = row.streamID {
-                    Text("H2 #\(streamID)")
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                }
+                Text(displayURL)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .help(displayURL)
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+            if let actionNotice {
+                Text(actionNotice)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
-            Text(detail?.fullURL ?? row.fullURL ?? "\(row.host):\(row.port)")
-                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                .textSelection(.enabled)
-                .lineLimit(4)
-
-            if let err = row.error, !err.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 10))
-                    Text(err)
-                        .font(.system(size: 10.5))
-                        .textSelection(.enabled)
+            if row.hasHTTPDetail {
+                Picker("", selection: $viewMode) {
+                    ForEach(InspectorViewMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
                 }
-                .foregroundStyle(.red)
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 158)
+                .fixedSize()
+            }
+
+            if !row.host.isEmpty {
+                Button(row.hasHTTPDetail ? "复制 URL" : "复制地址") {
+                    onCopyText(detail?.fullURL ?? copyAddressText)
+                    actionNotice = row.hasHTTPDetail ? "已复制 URL" : "已复制地址"
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 10))
+                .fixedSize()
+            }
+
+            if row.hasHTTPDetail {
+                Button {
+                    syncHTTPDetailIfNeeded(force: true)
+                    loadEventsIfNeeded()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.borderless)
+                .fixedSize()
+                .help("重新拉取 HTTP 详情")
+            }
+
+            Menu {
+                if !row.host.isEmpty {
+                    Button(row.hasHTTPDetail ? "复制 URL" : "复制地址") {
+                        onCopyText(detail?.fullURL ?? copyAddressText)
+                        actionNotice = row.hasHTTPDetail ? "已复制 URL" : "已复制地址"
+                    }
+                }
+                if let detail {
+                    Button("复制 cURL") {
+                        copyCURL(from: detail)
+                    }
+                    if let respText = responseBody?.formatted.formattedText ?? responseBody?.formatted.rawText {
+                        Button("复制响应正文") {
+                            onCopyText(respText)
+                            actionNotice = "已复制响应正文"
+                        }
+                    }
+                    Divider()
+                    Button("重放请求") {
+                        composerDraft = makeReplayDraft(detail, autoSend: true)
+                    }
+                    Button("编辑重发") {
+                        composerDraft = makeReplayDraft(detail, autoSend: false)
+                    }
+                }
+                if row.state == .active, let relayID = row.relayID {
+                    Divider()
+                    Button("打断连接", role: .destructive) {
+                        onCloseConnection(relayID)
+                        actionNotice = "已发送断开指令"
+                    }
+                }
+                if isUnencryptedOrEncryptedHTTPS, !row.host.isEmpty, !Self.isIPLiteral(row.host) {
+                    Divider()
+                    Button("对 \(row.host) 开启 MITM") {
+                        onEnableMITM(row.host)
+                        actionNotice = "已加入解密名单"
+                    }
+                }
+                if !row.host.isEmpty {
+                    Button("增加代理规则") {
+                        onAddRule(row.host, row.exit)
+                        actionNotice = "已添加规则"
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.system(size: 12))
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("更多操作")
+
+            Button {
+                onClose()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11))
+            }
+            .buttonStyle(.borderless)
+            .fixedSize()
+            .help("关闭详情面板")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.quaternary.opacity(0.2))
+    }
+
+    private func copyCURL(from detail: MITMTransactionDetailPayload) {
+        let reqMethod = detail.method
+        let reqURL = detail.fullURL
+        let reqHeaders = (detail.requestHeaders ?? []).map { ($0.name, $0.value) }
+        let reqBody = detail.requestBodyData
+        let reqTE = detail.requestChunked == true ? "chunked" : nil
+        let reqCE = detail.requestContentEncoding
+        if reqBody == nil {
+            let curl = HTTPBodyDecoder.buildCURL(
+                method: reqMethod, url: reqURL, headers: reqHeaders,
+                body: nil, transferEncoding: reqTE, contentEncoding: reqCE
+            )
+            onCopyText(curl)
+            actionNotice = "已复制 cURL"
+        } else {
+            Task.detached(priority: .userInitiated) {
+                let curl = HTTPBodyDecoder.buildCURL(
+                    method: reqMethod, url: reqURL, headers: reqHeaders,
+                    body: reqBody, transferEncoding: reqTE, contentEncoding: reqCE
+                )
+                await MainActor.run {
+                    onCopyText(curl)
+                    actionNotice = "已复制 cURL"
+                }
             }
         }
     }
 
-    private var routingChainSection: some View {
-        let sourceLabel: String = {
+    // MARK: - 概览双栏（左：事件链路 / 右：时序与连接元信息）
+
+    private var overviewSplitContent: some View {
+        HSplitView {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let err = row.error, !err.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 10))
+                            Text(err)
+                                .font(.system(size: 10.5))
+                                .textSelection(.enabled)
+                        }
+                        .foregroundStyle(.red)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    eventTimelineSection
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(minWidth: 240, maxWidth: .infinity, maxHeight: .infinity)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    timingWaterfallSection
+                    connectionMetadataSection
+                    if !row.hasHTTPDetail {
+                        guidanceSection
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(minWidth: 240, maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var eventTimelineSection: some View {
+        let items = displayedEvents
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("事件链路")
+                    .font(.system(size: 11, weight: .semibold))
+                Spacer()
+                Text(Self.timeFormatter.string(from: Date(timeIntervalSince1970: row.startedAt)))
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            VStack(spacing: 0) {
+                ForEach(Array(items.enumerated()), id: \.offset) { idx, ev in
+                    eventTimelineRow(
+                        ev,
+                        isFirst: idx == 0,
+                        isLast: idx == items.count - 1
+                    )
+                    if idx < items.count - 1 {
+                        Divider()
+                            .padding(.leading, 34)
+                            .opacity(0.45)
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+            )
+        }
+    }
+
+    private func eventTimelineRow(_ ev: RequestTimelineEvent, isFirst: Bool, isLast: Bool) -> some View {
+        let tint = eventCategoryColor(ev.category)
+        return HStack(alignment: .top, spacing: 10) {
+            ZStack {
+                VStack(spacing: 0) {
+                    Rectangle()
+                        .fill(isFirst ? Color.clear : Color.primary.opacity(0.15))
+                        .frame(width: 1.5, height: 10)
+                    Spacer(minLength: 0)
+                    Rectangle()
+                        .fill(isLast ? Color.clear : Color.primary.opacity(0.15))
+                        .frame(width: 1.5)
+                }
+                VStack {
+                    Circle()
+                        .fill(tint)
+                        .frame(width: 7, height: 7)
+                        .padding(.top, 7)
+                    Spacer(minLength: 0)
+                }
+            }
+            .frame(width: 12)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(ev.category)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(tint)
+                    Spacer(minLength: 6)
+                    Text(formatOffsetMs(ev.offsetMs))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                Text(ev.message)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            .padding(.vertical, 7)
+        }
+    }
+
+    private var displayedEvents: [RequestTimelineEvent] {
+        if !events.isEmpty {
+            return events
+        }
+        var out: [RequestTimelineEvent] = []
+        let sourceDesc: String = {
+            var parts = ["Handled by VIF"]
             if let port = row.localPort,
                let app = AppAttributionStore.shared.ports[port],
                let name = app.name, !name.isEmpty,
                name != "FlameNE", name != "Flame", name != "FlameHelper" {
-                return name
+                parts.append(name)
             }
-            return row.localAddress ?? "本机"
+            if let local = row.localAddress { parts.append(local) }
+            return parts.joined(separator: " · ")
         }()
-        let remoteTarget: String = {
-            var parts: [String] = []
-            if let flag = row.flagText, !flag.isEmpty { parts.append(flag) }
-            if !row.remoteText.isEmpty {
-                parts.append(row.remoteText)
-            } else {
-                parts.append("\(row.host):\(row.port)")
-            }
-            if row.countryText != "—" {
-                parts.append("(\(row.countryText))")
-            }
-            return parts.joined(separator: " ")
-        }()
+        out.append(RequestTimelineEvent(offsetMs: 0, category: "Connection", message: sourceDesc))
+        if row.isMITM {
+            out.append(RequestTimelineEvent(offsetMs: 0, category: "TLS", message: "MITM TLS intercepted (\(row.host):\(row.port))"))
+        } else if row.protoText.uppercased().contains("HTTPS") {
+            out.append(RequestTimelineEvent(offsetMs: 0, category: "TLS", message: "TLS Client Hello SNI: \(row.host)"))
+        }
+        if let rule = row.rule, !rule.isEmpty {
+            out.append(RequestTimelineEvent(offsetMs: 0, category: "Rule", message: "Rule matched: \(rule)"))
+        }
+        if !row.policyText.isEmpty && row.policyText != "—" {
+            out.append(RequestTimelineEvent(offsetMs: 0, category: "Rule", message: "Policy selected: \(row.policyText)"))
+        }
+        if let proxyMs = row.proxyMs {
+            out.append(RequestTimelineEvent(offsetMs: proxyMs, category: "Proxy", message: "Proxy handshake completed (\(proxyMs) ms)"))
+        }
+        let targetAddr = row.remoteText.isEmpty ? "\(row.host):\(row.port)" : row.remoteText
+        if let connectMs = row.connectMs {
+            out.append(RequestTimelineEvent(offsetMs: connectMs, category: "Socket", message: "Connected to \(targetAddr) (\(connectMs) ms)"))
+        } else {
+            out.append(RequestTimelineEvent(offsetMs: 0, category: "Socket", message: "Connecting with address: \(targetAddr)"))
+        }
+        if let firstByteMs = row.firstByteMs {
+            out.append(RequestTimelineEvent(offsetMs: firstByteMs, category: "Socket", message: "First response byte received (\(firstByteMs) ms)"))
+        }
+        if let method = row.method, let fullURL = row.fullURL {
+            out.append(RequestTimelineEvent(offsetMs: row.firstByteMs ?? row.connectMs ?? 0, category: "HTTP", message: "\(method) \(fullURL)"))
+        }
+        if let status = row.statusCode {
+            let ct = row.contentType.map { " (\($0))" } ?? ""
+            out.append(RequestTimelineEvent(offsetMs: row.firstByteMs ?? 0, category: "HTTP", message: "HTTP \(status)\(ct)"))
+        }
+        let endMs = max(0, Int((row.duration * 1000).rounded()))
+        if let err = row.error, !err.isEmpty {
+            out.append(RequestTimelineEvent(offsetMs: endMs, category: "Error", message: "Connection failed: \(err)"))
+        } else if row.ended {
+            out.append(RequestTimelineEvent(offsetMs: endMs, category: "Finish", message: "Connection completed (↑ \(row.bytesOutText) · ↓ \(row.bytesInText))"))
+        }
+        return out
+    }
 
-        return VStack(alignment: .leading, spacing: 6) {
-            Text("路由与响应链路")
-                .font(.system(size: 11, weight: .semibold))
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    chainNode(title: "来源", value: sourceLabel, tint: .blue)
-                    chainArrow
-                    chainNode(title: "协议", value: row.protoText, tint: .purple)
-                    chainArrow
-                    chainNode(title: "规则", value: row.rule ?? "默认路由", tint: .orange)
-                    chainArrow
-                    chainNode(title: "策略 / 出口", value: row.policyText, tint: .green)
-                    chainArrow
-                    chainNode(title: "目标对端", value: remoteTarget, tint: .secondary)
+    private func eventCategoryColor(_ category: String) -> Color {
+        switch category {
+        case "Connection": return .red
+        case "TLS": return .teal
+        case "Rule": return .pink
+        case "DNS": return .indigo
+        case "Proxy", "Socket": return .cyan
+        case "HTTP", "MITM": return .purple
+        case "Finish": return .green
+        case "Error": return .orange
+        default: return .secondary
+        }
+    }
+
+    private func formatOffsetMs(_ ms: Int) -> String {
+        if ms < 1000 { return "+\(max(0, ms)) ms" }
+        let s = Double(ms) / 1000.0
+        if s < 60 { return String(format: "+%.2f s", s) }
+        return String(format: "+%.1f s", s)
+    }
+
+    private func loadEventsIfNeeded() {
+        guard !row.isMITM else { return }
+        eventsGeneration &+= 1
+        let gen = eventsGeneration
+        let targetID = row.id
+        MergedTunnel.fetchRequestEvents(id: targetID) { data in
+            guard let data, !data.isEmpty else { return }
+            Task.detached(priority: .utility) {
+                let decoded = (try? Self.jsonDecoder.decode([RequestTimelineEvent].self, from: data)) ?? []
+                await MainActor.run {
+                    guard gen == eventsGeneration, row.id == targetID, !decoded.isEmpty else { return }
+                    if decoded != events {
+                        events = decoded
+                    }
                 }
-                .padding(8)
             }
-            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
         }
-    }
-
-    private var chainArrow: some View {
-        Image(systemName: "arrow.right")
-            .font(.system(size: 9, weight: .semibold))
-            .foregroundStyle(.tertiary)
-    }
-
-    private func chainNode(title: String, value: String, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.system(size: 8.5, weight: .medium))
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundStyle(tint == .secondary ? .primary : tint)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 6))
     }
 
     private var timingWaterfallSection: some View {
@@ -1304,25 +1472,16 @@ struct RequestDetailInspectorView: View {
                 .font(.system(size: 11, weight: .semibold))
             Text(isUnencryptedOrEncryptedHTTPS
                  ? "该连接经过 TLS 加密透传，因此无法解析请求头与响应正文。如需抓包查看明文内容，请将目标域名加入 MITM 解密名单。"
-                 : "当前连接为传输层（\(row.protoText)）或非 HTTP 协议，已完整展示路由链路、握手耗时与双向流量统计。")
+                 : "当前连接为传输层（\(row.protoText)）或非 HTTP 协议，已完整展示事件链路、握手耗时与双向流量统计。")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
-            HStack(spacing: 8) {
-                if isUnencryptedOrEncryptedHTTPS, !row.host.isEmpty, !Self.isIPLiteral(row.host) {
-                    Button("对 \(row.host) 开启 MITM") {
-                        onEnableMITM(row.host)
-                        actionNotice = "已开启 MITM"
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                .fixedSize(horizontal: false, vertical: true)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    guidanceButtons
                 }
-                if !row.host.isEmpty {
-                    Button("增加代理规则") {
-                        onAddRule(row.host, row.exit)
-                        actionNotice = "已添加规则"
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                VStack(alignment: .leading, spacing: 6) {
+                    guidanceButtons
                 }
             }
         }
@@ -1331,10 +1490,30 @@ struct RequestDetailInspectorView: View {
         .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
     }
 
-    // MARK: - 请求 / 响应 Tab
+    @ViewBuilder
+    private var guidanceButtons: some View {
+        if isUnencryptedOrEncryptedHTTPS, !row.host.isEmpty, !Self.isIPLiteral(row.host) {
+            Button("对 \(row.host) 开启 MITM") {
+                onEnableMITM(row.host)
+                actionNotice = "已开启 MITM"
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        if !row.host.isEmpty {
+            Button("增加代理规则") {
+                onAddRule(row.host, row.exit)
+                actionNotice = "已添加规则"
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+    }
+
+    // MARK: - Proxyman 风格 Request | Response 双栏
 
     @ViewBuilder
-    private func httpTabContent(isRequest: Bool) -> some View {
+    private var httpSplitContent: some View {
         if loading && detail == nil {
             VStack(spacing: 8) {
                 ProgressView().controlSize(.small)
@@ -1344,50 +1523,11 @@ struct RequestDetailInspectorView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let detail {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if isRequest {
-                        MITMQuerySectionView(items: queryItems)
-                        MITMHeadersSectionView(
-                            title: "请求头",
-                            fields: detail.requestHeaders ?? [],
-                            redactedNames: Set(detail.redactedNames ?? [])
-                        )
-                        MITMDecodedBodySectionView(
-                            title: "请求正文",
-                            snapshot: requestBody,
-                            onCopyBody: onCopyText
-                        )
-                        if (detail.requestHeaders ?? []).isEmpty && requestBody == nil {
-                            Text("该请求没有携带头部或正文预览")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                        }
-                    } else {
-                        MITMHeadersSectionView(
-                            title: "响应头",
-                            fields: detail.responseHeaders ?? [],
-                            redactedNames: Set(detail.redactedNames ?? [])
-                        )
-                        MITMDecodedBodySectionView(
-                            title: "响应正文",
-                            snapshot: responseBody,
-                            onCopyBody: onCopyText
-                        )
-                        if (detail.responseHeaders ?? []).isEmpty && responseBody == nil {
-                            Text(row.ended ? "该响应没有正文或暂无响应头预览" : "正在等待服务端响应…")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    if detail.hasPreview == false {
-                        Text("该事务的内存预览已被淘汰（超出最近 200 条或 8 MiB 预算）")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            HSplitView {
+                requestSplitPane(detail)
+                    .frame(minWidth: 240, maxWidth: .infinity, maxHeight: .infinity)
+                responseSplitPane(detail)
+                    .frame(minWidth: 240, maxWidth: .infinity, maxHeight: .infinity)
             }
         } else {
             VStack(spacing: 8) {
@@ -1402,6 +1542,186 @@ struct RequestDetailInspectorView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(20)
+        }
+    }
+
+    private func requestSplitPane(_ detail: MITMTransactionDetailPayload) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text("Request")
+                    .font(.system(size: 11, weight: .semibold))
+                ForEach(ReqSubTab.allCases) { tab in
+                    let label = (tab == .query && !queryItems.isEmpty) ? "Query (\(queryItems.count))" : tab.rawValue
+                    subTabButton(label, isActive: reqSubTab == tab) {
+                        reqSubTab = tab
+                    }
+                }
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.quaternary.opacity(0.12))
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    switch reqSubTab {
+                    case .header:
+                        MITMHeadersSectionView(
+                            title: "请求头",
+                            fields: detail.requestHeaders ?? [],
+                            redactedNames: Set(detail.redactedNames ?? [])
+                        )
+                    case .query:
+                        if queryItems.isEmpty {
+                            Text("该请求没有 URL Query 参数")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            MITMQuerySectionView(items: queryItems)
+                        }
+                    case .body:
+                        if let requestBody {
+                            MITMDecodedBodySectionView(
+                                title: "请求正文",
+                                snapshot: requestBody,
+                                onCopyBody: onCopyText
+                            )
+                        } else {
+                            Text("该请求没有携带正文预览")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    case .raw:
+                        rawTextView(rawRequestText(detail))
+                    }
+                    if detail.hasPreview == false {
+                        Text("该事务的内存预览已被淘汰（超出最近 200 条或 8 MiB 预算）")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func responseSplitPane(_ detail: MITMTransactionDetailPayload) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text("Response")
+                    .font(.system(size: 11, weight: .semibold))
+                ForEach(RespSubTab.allCases) { tab in
+                    subTabButton(tab.rawValue, isActive: respSubTab == tab) {
+                        respSubTab = tab
+                    }
+                }
+                Spacer(minLength: 4)
+                if let badge = responseFormatLabel {
+                    Text(badge)
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.quaternary.opacity(0.12))
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    switch respSubTab {
+                    case .header:
+                        MITMHeadersSectionView(
+                            title: "响应头",
+                            fields: detail.responseHeaders ?? [],
+                            redactedNames: Set(detail.redactedNames ?? [])
+                        )
+                    case .body:
+                        if let responseBody {
+                            MITMDecodedBodySectionView(
+                                title: "响应正文",
+                                snapshot: responseBody,
+                                onCopyBody: onCopyText
+                            )
+                        } else {
+                            Text(row.ended ? "该响应没有正文或暂无响应正文预览" : "正在等待服务端响应…")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    case .raw:
+                        rawTextView(rawResponseText(detail))
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func subTabButton(_ title: String, isActive: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 10.5, weight: isActive ? .semibold : .regular))
+                .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(
+                    isActive ? Color.accentColor.opacity(0.14) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 4)
+                )
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+    }
+
+    private func rawTextView(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10.5, design: .monospaced))
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
+            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func rawRequestText(_ d: MITMTransactionDetailPayload) -> String {
+        var lines = ["\(d.method) \(d.path) HTTP/1.1"]
+        for h in d.requestHeaders ?? [] {
+            lines.append("\(h.name): \(h.value)")
+        }
+        if let bodyText = requestBody?.formatted.formattedText ?? requestBody?.formatted.rawText, !bodyText.isEmpty {
+            lines.append("")
+            lines.append(bodyText)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func rawResponseText(_ d: MITMTransactionDetailPayload) -> String {
+        let code = d.status.map(String.init) ?? "-"
+        var lines = ["HTTP/1.1 \(code)"]
+        for h in d.responseHeaders ?? [] {
+            lines.append("\(h.name): \(h.value)")
+        }
+        if let bodyText = responseBody?.formatted.formattedText ?? responseBody?.formatted.rawText, !bodyText.isEmpty {
+            lines.append("")
+            lines.append(bodyText)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private var responseFormatLabel: String? {
+        guard let kind = responseBody?.formatted.kind else { return nil }
+        switch kind {
+        case .json: return "JSON"
+        case .form: return "Form"
+        case .text: return "Text"
+        case .image: return "Image"
+        case .binary: return "Hex"
+        default: return nil
         }
     }
 

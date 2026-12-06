@@ -25,6 +25,12 @@ final class RequestLog: @unchecked Sendable {
     /// 允许的范围。下限保证列表还有排查价值，上限挡住离谱输入。
     static let limitRange = 50...5000
 
+    struct Event: Sendable {
+        let offsetMs: Int
+        let category: String
+        let message: String
+    }
+
     struct Entry {
         /// 稳定身份。流量更新要靠它定位，不能从数组下标推断（数组会因
         /// 容量淘汰而整体前移）。
@@ -69,6 +75,8 @@ final class RequestLog: @unchecked Sendable {
         var httpURL: String? = nil
         var httpStatus: Int? = nil
         var httpContentType: String? = nil
+        /// 连接生命周期事件时间线（按相对耗时递增，供详情页按需拉取）。
+        var events: [Event] = []
     }
 
     private let lock = NSLock()
@@ -95,9 +103,10 @@ final class RequestLog: @unchecked Sendable {
                group: String?, policy: String?, kind: String,
                proto: String? = nil,
                localAddress: String? = nil, remoteAddress: String? = nil,
-               country: String? = nil) -> UUID {
+               country: String? = nil,
+               initialEvents: [(String, String)] = []) -> UUID {
         let id = UUID()
-        let entry = Entry(id: id, host: host, port: port,
+        var entry = Entry(id: id, host: host, port: port,
                           localAddress: localAddress,
                           remoteAddress: remoteAddress, country: country,
                           rule: rule, group: group,
@@ -105,6 +114,23 @@ final class RequestLog: @unchecked Sendable {
                           startedAt: Date(),
                           connectMs: nil, firstByteMs: nil, proxyMs: nil,
                           bytes: (0, 0), endedAt: nil, error: nil)
+        if !initialEvents.isEmpty {
+            entry.events = initialEvents.prefix(24).map { Event(offsetMs: 0, category: $0.0, message: $0.1) }
+        } else {
+            var seeded: [Event] = []
+            let connMsg = kind == "tunnel"
+                ? "Handled by L3 Tunnel" + (localAddress.map { " · \($0)" } ?? "")
+                : "Handled by VIF" + (localAddress.map { " · \($0)" } ?? "")
+            seeded.append(Event(offsetMs: 0, category: "Connection", message: connMsg))
+            if let rule, !rule.isEmpty {
+                seeded.append(Event(offsetMs: 0, category: "Rule", message: "Rule matched: \(rule)"))
+            } else if let policy, !policy.isEmpty {
+                seeded.append(Event(offsetMs: 0, category: "Rule", message: "Policy selected: \(policy)"))
+            }
+            let targetAddr = remoteAddress ?? host
+            seeded.append(Event(offsetMs: 0, category: "Socket", message: "Connecting with address: \(targetAddr):\(port)"))
+            entry.events = seeded
+        }
         lock.lock(); defer { lock.unlock() }
         insertLocked(entry)
         if let localAddress, let port = Self.port(of: localAddress) {
@@ -161,13 +187,22 @@ final class RequestLog: @unchecked Sendable {
             rejectDedupe = rejectDedupe.filter { now.timeIntervalSince($0.value) < 2 }
         }
         rejectDedupe[key] = now
+        var seeded: [Event] = [
+            Event(offsetMs: 0, category: "Connection", message: "Handled by VIF" + (localAddress.map { " · \($0)" } ?? "")),
+        ]
+        if let rule, !rule.isEmpty {
+            seeded.append(Event(offsetMs: 0, category: "Rule", message: "Rule matched: \(rule) → \(policy)"))
+        } else {
+            seeded.append(Event(offsetMs: 0, category: "Rule", message: "Policy selected: \(policy)"))
+        }
+        seeded.append(Event(offsetMs: 0, category: "Finish", message: kind == "block" ? "Blocked (\(policy))" : "Rejected (\(policy))"))
         insertLocked(Entry(id: UUID(), host: host, port: port,
                            localAddress: localAddress,
                            remoteAddress: remoteAddress, country: country,
                            rule: rule, group: group,
                            policy: policy, kind: kind, proto: proto, relayID: nil,
                            startedAt: now, connectMs: nil, firstByteMs: nil, proxyMs: nil,
-                           bytes: (0, 0), endedAt: now, error: nil))
+                           bytes: (0, 0), endedAt: now, error: nil, events: seeded))
     }
 
     /// 刷新进行中连接的流量。
@@ -191,11 +226,31 @@ final class RequestLog: @unchecked Sendable {
         }
     }
 
+    /// 追加一条连接事件（限制单条最多 24 条，去重连续重复项）。
+    func appendEvent(_ id: UUID, category: String, message: String, offsetMs: Int? = nil) {
+        lock.lock(); defer { lock.unlock() }
+        guard let i = indexByID[id] else { return }
+        appendEventLocked(i, category: category, message: message, offsetMs: offsetMs)
+    }
+
+    private func appendEventLocked(_ i: Int, category: String, message: String, offsetMs: Int? = nil) {
+        guard let entry = ring[i], entry.events.count < 24 else { return }
+        if let last = entry.events.last, last.category == category, last.message == message {
+            return
+        }
+        let ms = offsetMs ?? max(0, Int(Date().timeIntervalSince(entry.startedAt) * 1000))
+        ring[i]?.events.append(Event(offsetMs: ms, category: category, message: message))
+    }
+
     /// 代理/直连拨号完成。
     func markConnected(_ id: UUID, milliseconds: Int) {
         lock.lock(); defer { lock.unlock() }
-        guard let i = indexByID[id] else { return }
+        guard let i = indexByID[id], let entry = ring[i] else { return }
         ring[i]?.connectMs = milliseconds
+        let targetAddr = entry.remoteAddress ?? entry.host
+        appendEventLocked(i, category: "Socket",
+                          message: "Connected to \(targetAddr):\(entry.port) (\(milliseconds) ms)",
+                          offsetMs: milliseconds)
     }
 
     /// 代理连接 + 协议头发送完成。
@@ -203,6 +258,9 @@ final class RequestLog: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard let i = indexByID[id] else { return }
         ring[i]?.proxyMs = milliseconds
+        appendEventLocked(i, category: "Proxy",
+                          message: "Proxy handshake completed (\(milliseconds) ms)",
+                          offsetMs: milliseconds)
     }
 
     /// 首字节到达。
@@ -210,6 +268,9 @@ final class RequestLog: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard let i = indexByID[id] else { return }
         ring[i]?.firstByteMs = milliseconds
+        appendEventLocked(i, category: "Socket",
+                          message: "First response byte received (\(milliseconds) ms)",
+                          offsetMs: milliseconds)
     }
 
     /// 首包特征出现后升级协议名（TCP → HTTPS / HTTP，UDP → QUIC / STUN / DNS）。
@@ -231,7 +292,9 @@ final class RequestLog: @unchecked Sendable {
     func setHTTPInfo(_ id: UUID, transactionID: String, method: String, url: String,
                      status: Int? = nil, contentType: String? = nil) {
         lock.lock(); defer { lock.unlock() }
-        guard let i = indexByID[id] else { return }
+        guard let i = indexByID[id], let entry = ring[i] else { return }
+        let isFirstHTTP = (entry.httpTransactionID == nil)
+        let prevStatus = entry.httpStatus
         ring[i]?.httpTransactionID = transactionID
         ring[i]?.httpMethod = method
         ring[i]?.httpURL = url
@@ -239,6 +302,13 @@ final class RequestLog: @unchecked Sendable {
         if let contentType { ring[i]?.httpContentType = contentType }
         if ring[i]?.proto == nil || ring[i]?.proto == "TCP" {
             ring[i]?.proto = "HTTP"
+        }
+        if isFirstHTTP {
+            appendEventLocked(i, category: "HTTP", message: "\(method) \(url)")
+        }
+        if let status, prevStatus != status {
+            let ct = contentType.map { " (\($0))" } ?? ""
+            appendEventLocked(i, category: "HTTP", message: "HTTP \(status)\(ct)")
         }
     }
 
@@ -254,6 +324,12 @@ final class RequestLog: @unchecked Sendable {
             ring[i]?.bytes = (bytesIn, bytesOut)
             ring[i]?.endedAt = Date()
             ring[i]?.error = error
+            if let error, !error.isEmpty {
+                appendEventLocked(i, category: "Error", message: "Connection failed: \(error)")
+            } else {
+                appendEventLocked(i, category: "Finish",
+                                  message: "Connection completed (↑ \(Self.formatBytes(bytesOut)) · ↓ \(Self.formatBytes(bytesIn)))")
+            }
             delta = (dIn > 0 || dOut > 0) ? (Self.statsPolicyName(for: entry), dIn, dOut) : nil
         } else {
             delta = nil
@@ -261,6 +337,24 @@ final class RequestLog: @unchecked Sendable {
         lock.unlock()
         if let delta {
             TrafficStatsStore.shared.recordPolicyDelta(policy: delta.policy, deltaIn: delta.dIn, deltaOut: delta.dOut)
+        }
+    }
+
+    private static func formatBytes(_ n: UInt64) -> String {
+        if n < 1024 { return "\(n) B" }
+        let kb = Double(n) / 1024.0
+        if kb < 1024 { return String(format: "%.1f KB", kb) }
+        let mb = kb / 1024.0
+        if mb < 1024 { return String(format: "%.1f MB", mb) }
+        return String(format: "%.2f GB", mb / 1024.0)
+    }
+
+    /// 按需读取单条连接的详细事件时间线（不放进 1Hz liveSnapshot，避免轮询膨胀）。
+    func eventsSnapshot(id: UUID) -> [[String: Any]]? {
+        lock.lock(); defer { lock.unlock() }
+        guard let i = indexByID[id], let entry = ring[i] else { return nil }
+        return entry.events.map { ev in
+            ["offsetMs": ev.offsetMs, "category": ev.category, "message": ev.message]
         }
     }
 
