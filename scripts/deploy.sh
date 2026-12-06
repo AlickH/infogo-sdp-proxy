@@ -48,39 +48,29 @@ rm -rf "$DST"
 cp -R "$SRC" "$DST"
 xattr -cr "$DST"
 
-# 默认在存在 Developer ID profile 时自动切换 Developer ID 签名并公证（传 NOTARIZE=0 可跳过），
-# 依然保留 App Extension + Sandbox 形态，让 spctl -a /Applications/Flame.app 返回 accepted，
-# 从根因杜绝每次冷启动触发 CoreServicesUIAgent LSFORBN 重注册并由 pkd 强杀正在运行的 FlameNE。
-if [ -z "${NOTARIZE:-}" ]; then
-    if [ -f "build/profiles/app-devid.provisionprofile" ] && [ -f "build/profiles/ne-devid.provisionprofile" ]; then
-        NOTARIZE=1
-    else
-        NOTARIZE=0
-    fi
-fi
-if [ "$NOTARIZE" = "1" ]; then
-    export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
-    DEVID="${DEVID_IDENTITY:-Developer ID Application: Ning Huang (KLU8GF65GP)}"
-    echo "==> 切换 Developer ID 签名并公证（NOTARIZE=1，传 NOTARIZE=0 可跳过）"
-    cp build/profiles/ne-devid.provisionprofile "$DST/Contents/PlugIns/FlameNE.appex/Contents/embedded.provisionprofile"
-    cp build/profiles/app-devid.provisionprofile "$DST/Contents/embedded.provisionprofile"
-    for fw in "$DST/Contents/Frameworks/"*.framework "$DST/Contents/Frameworks/"*.dylib; do
-        [ -e "$fw" ] || continue
-        codesign --force --options runtime --timestamp --sign "$DEVID" "$fw"
-    done
-    codesign --force --options runtime --timestamp --entitlements ne/FlameNE.entitlements --sign "$DEVID" "$DST/Contents/PlugIns/FlameNE.appex"
-    codesign --force --options runtime --timestamp --entitlements macapp/SDP.entitlements --sign "$DEVID" "$DST"
-    APP="$DST" ZIP="/tmp/Flame-notarize.zip" ./scripts/notarize.sh
-    rm -f /tmp/Flame-notarize.zip
-fi
-
 echo "==> 清理重复 Flame.app 副本（保留 DerivedData 编译缓存）"
 rm -rf "$SRC" dist/Flame.app build/remediation-vm-e2e/Products/Flame.app \
     "$HOME"/Library/Developer/Xcode/DerivedData/SDP-*/Build/Products/*/Flame.app 2>/dev/null || true
 find build -maxdepth 5 -name "Flame.app" -type d -exec rm -rf {} + 2>/dev/null || true
 
 LSREG=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
-echo "==> 刷新 LaunchServices 注册（仅针对 ${DST}，避免全库洗白触发下次冷启重注册）"
+
+# 逐个注销「除 $DST 之外」所有同 bundle ID 的注册记录，不论路径是否还
+# 存在。每轮构建都会往 LS 里留一条 build/DerivedData*/.../Flame.app 书签，
+# 这些副本 CDHash 各不相同；UI 一启动，lsd 在多个副本间重新比对，
+# neagent 就判定插件注册失效并 SIGKILL 正在运行的 FlameNE。
+# 只做 `-f $DST` 而不 `-u` 历史副本，失效书签会一直累积——实测攒到 204 条。
+echo "==> 注销非 ${DST} 的 Flame 注册记录"
+# 只匹配 .app 本体结尾的路径：内嵌的 FlameNE.appex 是 App 的一部分，
+# 单独 -u 它会让 pluginkit 丢掉插件注册，NE 反而起不来。
+$LSREG -dump 2>/dev/null \
+    | sed -n 's/^ *path: *\(.*\) (0x[0-9a-f]*)$/\1/p' \
+    | grep -E 'Flame\.app$' \
+    | grep -vxF "$DST" \
+    | sort -u \
+    | while IFS= read -r stale; do
+        $LSREG -u "$stale" 2>/dev/null || true
+    done
 $LSREG -f "$DST" 2>/dev/null || true
 
 echo "==> 以「总开关=开」启动（App 的 reload() 会重新保存配置并置 isEnabled=true）"

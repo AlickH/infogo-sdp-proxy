@@ -75,6 +75,7 @@ enum MenuBarProcessLauncher {
 /// 关闭主窗口后主 UI 进程直接退出 100% 释放内存，只留本进程常驻菜单栏。
 @MainActor
 enum MenuBarAgentApp {
+    static let quitUINotification = "com.alick.flame.quitUI"
     private static var strongDelegate: MenuBarAgentDelegate?
 
     static func run() {
@@ -249,11 +250,20 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
     }
 
     private func terminateSiblingUIProcesses() {
+        // App Sandbox 下跨进程调用 NSRunningApplication.terminate() 会被拦截，
+        // 通过 App Group 同组可用的 Darwin 通知让主界面进程自行 NSApp.terminate(nil)。
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            CFNotificationName(MenuBarAgentApp.quitUINotification as CFString),
+            nil,
+            nil,
+            true
+        )
         let myPID = ProcessInfo.processInfo.processIdentifier
         guard let bid = Bundle.main.bundleIdentifier else { return }
         for app in NSRunningApplication.runningApplications(withBundleIdentifier: bid)
         where app.processIdentifier != myPID {
-            app.terminate()
+            _ = app.terminate()
         }
     }
 
@@ -267,7 +277,9 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
 
     @objc private func quitKeepVPN() {
         terminateSiblingUIProcesses()
-        NSApp.terminate(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            NSApp.terminate(nil)
+        }
     }
 
     /// 仅在用户处于全局模式并点击菜单栏时按需解析一次配置，用完即释放，不常驻内存。

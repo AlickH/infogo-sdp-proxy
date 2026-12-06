@@ -535,6 +535,19 @@ final class SDPAppDelegate: NSObject, NSApplicationDelegate {
     /// 方便脚本化安装/排障（等价于在 Tailscale 节点编辑页点一次「登录」）。
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        // 监听菜单栏常驻进程发出的退出指令（穿透 App Sandbox，保证点菜单栏退出时主界面同步退出）。
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque(),
+            { _, _, _, _, _ in
+                DispatchQueue.main.async {
+                    NSApp.terminate(nil)
+                }
+            },
+            MenuBarAgentApp.quitUINotification as CFString,
+            nil,
+            .deliverImmediately
+        )
         let args = CommandLine.arguments
         // 确保纯 AppKit 菜单栏常驻进程已启动（关窗后主 UI 进程退出，菜单栏继续低内存常驻）。
         if !args.contains("--no-menubar") {
