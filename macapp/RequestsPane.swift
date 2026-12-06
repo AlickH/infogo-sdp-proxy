@@ -120,6 +120,7 @@ private struct RequestsInspectorLeaf: View {
     @ObservedObject var selection: RequestsSelectionModel
     @State private var inspectorHeight: CGFloat = 260
     @State private var dragStartHeight: CGFloat? = nil
+    @State private var isHoveringDivider = false
 
     var body: some View {
         Group {
@@ -132,9 +133,17 @@ private struct RequestsInspectorLeaf: View {
                     .frame(maxWidth: .infinity)
                     .contentShape(Rectangle())
                     .onHover { inside in
-                        if inside {
+                        if inside && !isHoveringDivider {
+                            isHoveringDivider = true
                             NSCursor.resizeUpDown.push()
-                        } else {
+                        } else if !inside && isHoveringDivider {
+                            isHoveringDivider = false
+                            NSCursor.pop()
+                        }
+                    }
+                    .onDisappear {
+                        if isHoveringDivider {
+                            isHoveringDivider = false
                             NSCursor.pop()
                         }
                     }
@@ -195,29 +204,23 @@ private struct RequestsStatusBarLeaf: View {
         let c = statusModel.counts
         let onlyHTTP = filterModel.onlyInspectableHTTP
         HStack(spacing: 10) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
-                    countText("活跃", c.active, .accentColor)
-                    countText("完成", c.completed, .green)
-                    countText("拦截", c.blocked, .orange)
-                    countText("失败", c.failed, .red)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-
-                HStack(spacing: 8) {
-                    compactCountText("活跃", c.active, .accentColor)
-                    compactCountText("完成", c.completed, .green)
-                    compactCountText("拦截", c.blocked, .orange)
-                    compactCountText("失败", c.failed, .red)
-                }
-                .fixedSize(horizontal: true, vertical: false)
+            HStack(spacing: 10) {
+                countText("活跃", c.active, .accentColor)
+                countText("完成", c.completed, .green)
+                countText("拦截", c.blocked, .orange)
+                countText("失败", c.failed, .red)
             }
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             Divider().frame(height: 10)
             Button {
                 let next = !onlyHTTP
                 filterModel.onlyInspectableHTTP = next
                 if next && scopeModel.scope != .all && !statusModel.hasInspectableInCurrentScope && c.inspectable > 0 {
-                    scopeModel.scope = .all
+                    DispatchQueue.main.async { [weak scopeModel] in
+                        guard let scopeModel, scopeModel.scope != .all else { return }
+                        scopeModel.scope = .all
+                    }
                 }
             } label: {
                 HStack(spacing: 4) {
@@ -260,18 +263,10 @@ private struct RequestsStatusBarLeaf: View {
             Text("\(value)").foregroundStyle(.primary)
         }
     }
-
-    private func compactCountText(_ label: String, _ value: Int, _ tint: Color) -> some View {
-        HStack(spacing: 3) {
-            Circle().fill(tint).frame(width: 5, height: 5)
-            Text("\(value)").foregroundStyle(.primary)
-        }
-        .help("\(label) \(value)")
-    }
 }
 
 private struct RequestsScopeSegmentedControl: NSViewRepresentable {
-    @ObservedObject var model: RequestsScopeModel
+    let model: RequestsScopeModel
 
     func makeCoordinator() -> Coordinator {
         Coordinator(model: model)
@@ -289,23 +284,39 @@ private struct RequestsScopeSegmentedControl: NSViewRepresentable {
         control.selectedSegment = RequestsScope.allCases.firstIndex(of: model.scope) ?? 0
         control.setContentHuggingPriority(.required, for: .horizontal)
         control.setContentCompressionResistancePriority(.required, for: .horizontal)
+        context.coordinator.bind(control: control, model: model)
         return control
     }
 
     func updateNSView(_ nsView: NSSegmentedControl, context: Context) {
-        context.coordinator.model = model
-        let idx = RequestsScope.allCases.firstIndex(of: model.scope) ?? 0
-        if nsView.selectedSegment != idx {
-            nsView.selectedSegment = idx
-        }
+        context.coordinator.bind(control: nsView, model: model)
     }
 
     @MainActor
     final class Coordinator: NSObject {
         var model: RequestsScopeModel
+        private weak var control: NSSegmentedControl?
+        private var cancellable: AnyCancellable?
 
         init(model: RequestsScopeModel) {
             self.model = model
+        }
+
+        func bind(control: NSSegmentedControl, model: RequestsScopeModel) {
+            let modelChanged = (self.model !== model)
+            let controlChanged = (self.control !== control)
+            self.control = control
+            guard modelChanged || controlChanged || cancellable == nil else { return }
+            self.model = model
+            cancellable = model.$scope
+                .receive(on: DispatchQueue.main)
+                .sink { [weak control] scope in
+                    guard let control else { return }
+                    let idx = RequestsScope.allCases.firstIndex(of: scope) ?? 0
+                    if control.selectedSegment != idx {
+                        control.selectedSegment = idx
+                    }
+                }
         }
 
         @objc func changed(_ sender: NSSegmentedControl) {
@@ -870,6 +881,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
         private var latestBuckets: RequestsScopeBuckets = .empty
         private var currentScope: RequestsScope = .active
         private var suppressSortCallback = false
+        private var suppressSelectionCallback = false
         private var cancellables = Set<AnyCancellable>()
         private var pendingMenuRow: RequestRow?
         private var deferredRefreshTask: Task<Void, Never>?
@@ -1005,6 +1017,8 @@ private struct RequestsNativeTableView: NSViewRepresentable {
             let selectedIDs = Set(tableView.selectedRowIndexes.compactMap { idx in
                 idx < tab.rows.count ? tab.rows[idx].id : nil
             })
+            suppressSelectionCallback = true
+            defer { suppressSelectionCallback = false }
             tab.rows = newRows
             tableView.reloadData()
 
@@ -1146,15 +1160,15 @@ private struct RequestsNativeTableView: NSViewRepresentable {
         // MARK: NSTableViewDelegate
 
         func tableViewSelectionDidChange(_ notification: Notification) {
-            guard let tv = notification.object as? NSTableView,
+            guard !suppressSelectionCallback,
+                  let tv = notification.object as? NSTableView,
                   let s = tableToScope[ObjectIdentifier(tv)],
                   s == currentScope,
                   let tab = tabs[s] else { return }
             let idx = tv.selectedRow
-            if idx >= 0 && idx < tab.rows.count {
-                onSelectRow(tab.rows[idx])
-            } else {
-                onSelectRow(nil)
+            let nextRow: RequestRow? = (idx >= 0 && idx < tab.rows.count) ? tab.rows[idx] : nil
+            DispatchQueue.main.async { [weak self] in
+                self?.onSelectRow(nextRow)
             }
         }
 

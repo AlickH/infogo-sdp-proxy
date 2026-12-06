@@ -522,6 +522,7 @@ struct MITMTransactionInspectorView: View {
     @State private var generation = 0
     @State private var composerDraft: ReplayRequestDraft?
     @State private var actionNotice: String?
+    @State private var noticeTask: Task<Void, Never>?
     @State private var events: [RequestTimelineEvent] = []
     @State private var eventsGeneration = 0
 
@@ -868,6 +869,7 @@ private struct InspectorTwoColumnSplit<Left: View, Right: View>: View {
 
     @State private var splitRatio: CGFloat = 0.5
     @State private var dragStartRatio: CGFloat? = nil
+    @State private var isHoveringDivider = false
 
     var body: some View {
         GeometryReader { geo in
@@ -888,9 +890,17 @@ private struct InspectorTwoColumnSplit<Left: View, Right: View>: View {
                 .frame(width: dividerWidth, height: geo.size.height)
                 .contentShape(Rectangle())
                 .onHover { inside in
-                    if inside {
+                    if inside && !isHoveringDivider {
+                        isHoveringDivider = true
                         NSCursor.resizeLeftRight.push()
-                    } else {
+                    } else if !inside && isHoveringDivider {
+                        isHoveringDivider = false
+                        NSCursor.pop()
+                    }
+                }
+                .onDisappear {
+                    if isHoveringDivider {
+                        isHoveringDivider = false
                         NSCursor.pop()
                     }
                 }
@@ -972,6 +982,7 @@ struct RequestDetailInspectorView: View {
     @State private var generation = 0
     @State private var composerDraft: ReplayRequestDraft?
     @State private var actionNotice: String?
+    @State private var noticeTask: Task<Void, Never>?
     @State private var events: [RequestTimelineEvent] = []
     @State private var eventsGeneration = 0
 
@@ -1063,6 +1074,9 @@ struct RequestDetailInspectorView: View {
                     badgePill("MITM", color: .purple)
                 } else if row.hasHTTPDetail {
                     badgePill("HTTP", color: .blue)
+                } else if isUnencryptedOrEncryptedHTTPS {
+                    badgePill("未解密", color: .orange)
+                        .help("TLS 加密透传，无法解析明文内容；可在右上角菜单中对该域名开启 MITM")
                 }
                 Text(displayURL)
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
@@ -1094,16 +1108,6 @@ struct RequestDetailInspectorView: View {
                 .fixedSize()
             }
 
-            if !row.host.isEmpty {
-                Button(row.hasHTTPDetail ? "复制 URL" : "复制地址") {
-                    onCopyText(detail?.fullURL ?? copyAddressText)
-                    actionNotice = row.hasHTTPDetail ? "已复制 URL" : "已复制地址"
-                }
-                .buttonStyle(.borderless)
-                .font(.system(size: 10))
-                .fixedSize()
-            }
-
             if row.hasHTTPDetail {
                 Button {
                     syncHTTPDetailIfNeeded(force: true)
@@ -1121,7 +1125,7 @@ struct RequestDetailInspectorView: View {
                 if !row.host.isEmpty {
                     Button(row.hasHTTPDetail ? "复制 URL" : "复制地址") {
                         onCopyText(detail?.fullURL ?? copyAddressText)
-                        actionNotice = row.hasHTTPDetail ? "已复制 URL" : "已复制地址"
+                        showNotice(row.hasHTTPDetail ? "已复制 URL" : "已复制地址")
                     }
                 }
                 if let detail {
@@ -1131,7 +1135,7 @@ struct RequestDetailInspectorView: View {
                     if let respText = responseBody?.formatted.formattedText ?? responseBody?.formatted.rawText {
                         Button("复制响应正文") {
                             onCopyText(respText)
-                            actionNotice = "已复制响应正文"
+                            showNotice("已复制响应正文")
                         }
                     }
                     Divider()
@@ -1146,20 +1150,20 @@ struct RequestDetailInspectorView: View {
                     Divider()
                     Button("打断连接", role: .destructive) {
                         onCloseConnection(relayID)
-                        actionNotice = "已发送断开指令"
+                        showNotice("已发送断开指令")
                     }
                 }
                 if isUnencryptedOrEncryptedHTTPS, !row.host.isEmpty, !Self.isIPLiteral(row.host) {
                     Divider()
                     Button("对 \(row.host) 开启 MITM") {
                         onEnableMITM(row.host)
-                        actionNotice = "已加入解密名单"
+                        showNotice("已加入解密名单")
                     }
                 }
                 if !row.host.isEmpty {
                     Button("增加代理规则") {
                         onAddRule(row.host, row.exit)
-                        actionNotice = "已添加规则"
+                        showNotice("已添加规则")
                     }
                 }
             } label: {
@@ -1198,7 +1202,7 @@ struct RequestDetailInspectorView: View {
                 body: nil, transferEncoding: reqTE, contentEncoding: reqCE
             )
             onCopyText(curl)
-            actionNotice = "已复制 cURL"
+            showNotice("已复制 cURL")
         } else {
             Task.detached(priority: .userInitiated) {
                 let curl = HTTPBodyDecoder.buildCURL(
@@ -1207,18 +1211,29 @@ struct RequestDetailInspectorView: View {
                 )
                 await MainActor.run {
                     onCopyText(curl)
-                    actionNotice = "已复制 cURL"
+                    showNotice("已复制 cURL")
                 }
             }
         }
     }
 
-    // MARK: - 概览双栏（左：事件链路 / 右：时序与连接元信息）
+    private func showNotice(_ text: String) {
+        noticeTask?.cancel()
+        actionNotice = text
+        noticeTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            actionNotice = nil
+        }
+    }
+
+    // MARK: - 概览双栏（左：事件链路 / 右：时序与连接元信息，系统列表 + 吸顶标题）
 
     private var overviewSplitContent: some View {
-        InspectorTwoColumnSplit {
+        let startTimeText = Self.timeFormatter.string(from: Date(timeIntervalSince1970: row.startedAt))
+        return InspectorTwoColumnSplit {
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
                     if let err = row.error, !err.isEmpty {
                         HStack(spacing: 6) {
                             Image(systemName: "exclamationmark.triangle.fill")
@@ -1228,62 +1243,79 @@ struct RequestDetailInspectorView: View {
                                 .textSelection(.enabled)
                         }
                         .foregroundStyle(.red)
-                        .padding(8)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                        .background(Color.red.opacity(0.08))
                     }
-                    eventTimelineSection
+                    Section {
+                        eventTimelineRows
+                    } header: {
+                        stickySectionHeader("事件链路", trailing: startTimeText)
+                    }
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
         } right: {
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    timingWaterfallSection
-                    connectionMetadataSection
-                    if !row.hasHTTPDetail {
-                        guidanceSection
+                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                    Section {
+                        timingWaterfallRows
+                    } header: {
+                        stickySectionHeader("请求时序", trailing: "开始于 \(startTimeText)")
+                    }
+
+                    Section {
+                        connectionMetadataRows
+                    } header: {
+                        stickySectionHeader("连接与流量信息")
                     }
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
 
-    private var eventTimelineSection: some View {
-        let items = displayedEvents
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("事件链路")
-                    .font(.system(size: 11, weight: .semibold))
-                Spacer()
-                Text(Self.timeFormatter.string(from: Date(timeIntervalSince1970: row.startedAt)))
+    private func stickySectionHeader(_ title: String, trailing: String? = nil) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.primary)
+            Spacer(minLength: 6)
+            if let trailing {
+                Text(trailing)
                     .font(.system(size: 9.5, design: .monospaced))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
-            VStack(spacing: 0) {
-                ForEach(Array(items.enumerated()), id: \.offset) { idx, ev in
-                    eventTimelineRow(
-                        ev,
-                        isFirst: idx == 0,
-                        isLast: idx == items.count - 1
-                    )
-                    if idx < items.count - 1 {
-                        Divider()
-                            .padding(.leading, 34)
-                            .opacity(0.45)
-                    }
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.bar)
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
+        }
+    }
+
+    @ViewBuilder
+    private var eventTimelineRows: some View {
+        let items = displayedEvents
+        ForEach(Array(items.enumerated()), id: \.offset) { idx, ev in
+            eventTimelineRow(
+                ev,
+                isFirst: idx == 0,
+                isLast: idx == items.count - 1
             )
+            .padding(.horizontal, 12)
+            .background(idx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.02))
+            if idx < items.count - 1 {
+                Divider()
+                    .padding(.leading, 34)
+                    .opacity(0.45)
+            }
         }
     }
 
@@ -1426,7 +1458,8 @@ struct RequestDetailInspectorView: View {
         }
     }
 
-    private var timingWaterfallSection: some View {
+    @ViewBuilder
+    private var timingWaterfallRows: some View {
         let totalMs = max(1, Int((row.duration * 1000).rounded()))
         let stages: [(label: String, ms: Int, color: Color)] = [
             row.proxyMs.map { ("代理握手", max(0, $0), .purple) },
@@ -1435,56 +1468,67 @@ struct RequestDetailInspectorView: View {
             row.ended ? ("总耗时", Int((row.duration * 1000).rounded()), .green) : nil,
         ].compactMap { $0 }
 
-        return VStack(alignment: .leading, spacing: 6) {
+        if stages.isEmpty {
             HStack {
-                Text("请求时序")
-                    .font(.system(size: 11, weight: .semibold))
-                Spacer()
-                Text("开始于 \(Self.timeFormatter.string(from: Date(timeIntervalSince1970: row.startedAt)))")
-                    .font(.system(size: 9.5, design: .monospaced))
+                Text("持续时间")
+                    .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
+                Spacer()
+                Text(row.durationText)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
-            VStack(alignment: .leading, spacing: 6) {
-                if stages.isEmpty {
-                    HStack {
-                        Text("持续时间")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text(row.durationText)
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    }
-                } else {
-                    ForEach(Array(stages.enumerated()), id: \.offset) { _, stage in
-                        HStack(spacing: 8) {
-                            Text(stage.label)
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 72, alignment: .leading)
-                            GeometryReader { geo in
-                                let ratio = min(1.0, max(0.04, Double(stage.ms) / Double(max(totalMs, stage.ms))))
-                                ZStack(alignment: .leading) {
-                                    RoundedRectangle(cornerRadius: 3)
-                                        .fill(Color.primary.opacity(0.06))
-                                    RoundedRectangle(cornerRadius: 3)
-                                        .fill(stage.color.opacity(0.75))
-                                        .frame(width: max(4, geo.size.width * ratio))
-                                }
-                            }
-                            .frame(height: 7)
-                            Text("\(stage.ms) ms")
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                .frame(width: 58, alignment: .trailing)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+        } else {
+            ForEach(Array(stages.enumerated()), id: \.offset) { idx, stage in
+                HStack(spacing: 8) {
+                    Text(stage.label)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 72, alignment: .leading)
+                    GeometryReader { geo in
+                        let ratio = min(1.0, max(0.04, Double(stage.ms) / Double(max(totalMs, stage.ms))))
+                        ZStack(alignment: .leading) {
+                            RoundedRectangle(cornerRadius: 3)
+                                .fill(Color.primary.opacity(0.06))
+                            RoundedRectangle(cornerRadius: 3)
+                                .fill(stage.color.opacity(0.75))
+                                .frame(width: max(4, geo.size.width * ratio))
                         }
                     }
+                    .frame(height: 7)
+                    Text(formatDurationMs(stage.ms))
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(idx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.02))
+                if idx < stages.count - 1 {
+                    Divider()
+                        .padding(.leading, 12)
+                        .opacity(0.45)
                 }
             }
-            .padding(8)
-            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
         }
     }
 
-    private var connectionMetadataSection: some View {
+    private func formatDurationMs(_ ms: Int) -> String {
+        if ms < 1000 { return "\(ms) ms" }
+        let sec = Double(ms) / 1000.0
+        if sec < 60 { return String(format: "%.2f s", sec) }
+        let mins = ms / 60_000
+        let remSec = Double(ms % 60_000) / 1000.0
+        return String(format: "%dm %.1fs", mins, remSec)
+    }
+
+    @ViewBuilder
+    private var connectionMetadataRows: some View {
         let items: [(String, String)] = [
             ("状态", stateTitle(row.state)),
             ("协议", row.protoText),
@@ -1500,69 +1544,26 @@ struct RequestDetailInspectorView: View {
             !row.notes.isEmpty ? ("处理备注", row.notes.joined(separator: " · ")) : nil,
         ].compactMap { $0 }
 
-        return VStack(alignment: .leading, spacing: 6) {
-            Text("连接与流量信息")
-                .font(.system(size: 11, weight: .semibold))
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(Array(items.enumerated()), id: \.offset) { _, pair in
-                    HStack(alignment: .top, spacing: 8) {
-                        Text(pair.0)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 82, alignment: .leading)
-                        Text(pair.1)
-                            .font(.system(size: 10, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
+        ForEach(Array(items.enumerated()), id: \.offset) { idx, pair in
+            HStack(alignment: .top, spacing: 8) {
+                Text(pair.0)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 82, alignment: .leading)
+                Text(pair.1)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(8)
-            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
-        }
-    }
-
-    private var guidanceSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(isUnencryptedOrEncryptedHTTPS ? "HTTPS 正文未解密" : "传输层连接说明")
-                .font(.system(size: 11, weight: .semibold))
-            Text(isUnencryptedOrEncryptedHTTPS
-                 ? "该连接经过 TLS 加密透传，因此无法解析请求头与响应正文。如需抓包查看明文内容，请将目标域名加入 MITM 解密名单。"
-                 : "当前连接为传输层（\(row.protoText)）或非 HTTP 协议，已完整展示事件链路、握手耗时与双向流量统计。")
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    guidanceButtons
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    guidanceButtons
-                }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(idx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.02))
+            if idx < items.count - 1 {
+                Divider()
+                    .padding(.leading, 12)
+                    .opacity(0.45)
             }
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
-    }
-
-    @ViewBuilder
-    private var guidanceButtons: some View {
-        if isUnencryptedOrEncryptedHTTPS, !row.host.isEmpty, !Self.isIPLiteral(row.host) {
-            Button("对 \(row.host) 开启 MITM") {
-                onEnableMITM(row.host)
-                actionNotice = "已开启 MITM"
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-        }
-        if !row.host.isEmpty {
-            Button("增加代理规则") {
-                onAddRule(row.host, row.exit)
-                actionNotice = "已添加规则"
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
         }
     }
 
