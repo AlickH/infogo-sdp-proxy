@@ -529,11 +529,21 @@ extension PacketDispatcher {
                 self.lock.unlock()
             }
             if !pendingFlowOps.isEmpty {
+                let nowNs = currentBatchNowNs()
                 flowSourceLock.lock()
                 for op in pendingFlowOps {
                     switch op {
-                    case .set(let key, let src): flowKernelSources[key] = src
+                    case .set(let key, let src): flowKernelSources[key] = (src, nowNs)
                     case .remove(let key): flowKernelSources.removeValue(forKey: key)
+                    }
+                }
+                if flowKernelSources.count > Self.flowKernelSourceLimit {
+                    flowKernelSources = flowKernelSources.filter { nowNs &- $0.value.lastSeenNs < Self.fakeFlowIdleNs }
+                    if flowKernelSources.count > Self.flowKernelSourceLimit {
+                        let keep = flowKernelSources
+                            .sorted { $0.value.lastSeenNs > $1.value.lastSeenNs }
+                            .prefix(Self.flowKernelSourceLimit / 2)
+                        flowKernelSources = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
                     }
                 }
                 flowSourceLock.unlock()
@@ -610,6 +620,7 @@ extension PacketDispatcher {
     /// 表容量上限。CDN 一个域名常返回十几个真实 IP，几百个域名就能
     /// 顶到几千条；不设上限会一直增长到进程结束。
     static let fakeNATLimit = 8192
+    static let flowKernelSourceLimit = 8192
 
     func noteFakeNAT(realIPs: [String], fakeIP: UInt32) -> Bool {
         guard !realIPs.isEmpty else { return true }
@@ -673,12 +684,19 @@ extension PacketDispatcher {
     /// lastSeenNs，不会被误删；fakeNAT 的 realIP 表仍按原规则保留。
     func sweepFakeFlows() {
         let nowNs = DispatchTime.now().uptimeNanoseconds
-        fakeNATLock.lock(); defer { fakeNATLock.unlock() }
-        guard !fakeFlowNAT.isEmpty else { return }
-        let before = fakeFlowNAT.count
-        fakeFlowNAT = fakeFlowNAT.filter { nowNs &- $0.value.lastSeenNs < Self.fakeFlowIdleNs }
-        let removed = before - fakeFlowNAT.count
-        if removed > 0 { Diag.log("fake", "flow NAT 回收 \(removed) 条，剩 \(fakeFlowNAT.count)") }
+        fakeNATLock.lock()
+        if !fakeFlowNAT.isEmpty {
+            let before = fakeFlowNAT.count
+            fakeFlowNAT = fakeFlowNAT.filter { nowNs &- $0.value.lastSeenNs < Self.fakeFlowIdleNs }
+            let removed = before - fakeFlowNAT.count
+            if removed > 0 { Diag.log("fake", "flow NAT 回收 \(removed) 条，剩 \(fakeFlowNAT.count)") }
+        }
+        fakeNATLock.unlock()
+        flowSourceLock.lock()
+        if !flowKernelSources.isEmpty {
+            flowKernelSources = flowKernelSources.filter { nowNs &- $0.value.lastSeenNs < Self.fakeFlowIdleNs }
+        }
+        flowSourceLock.unlock()
     }
 
     func flowKey(packet: Data, engineID: ObjectIdentifier,
@@ -693,8 +711,11 @@ extension PacketDispatcher {
     }
 
     func flowKernelSource(_ key: FlowKey) -> UInt32? {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
         flowSourceLock.lock(); defer { flowSourceLock.unlock() }
-        return flowKernelSources[key]
+        guard let entry = flowKernelSources[key] else { return nil }
+        flowKernelSources[key] = (entry.src, nowNs)
+        return entry.src
     }
 
     func writeToFlow(_ packet: Data) {

@@ -236,6 +236,10 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
             ports: ports, hopSeconds: hopSeconds,
             fingerprint: fingerprint,
             interfaceName: net.interfaceName, ipVersion: net.ipVersion.rawValue)
+        fresh.onInvalidated = { [weak self, weak fresh] in
+            guard let self, let fresh else { return }
+            self.discard(fresh)
+        }
         client = fresh
         return fresh
     }

@@ -458,6 +458,10 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         if keepAliveMillis > 0 {
             fresh.setKeepAliveInterval(keepAliveMillis)
         }
+        fresh.onInvalidated = { [weak self, weak fresh] in
+            guard let self, let fresh else { return }
+            self.discard(fresh)
+        }
         connection = fresh
         return fresh
     }

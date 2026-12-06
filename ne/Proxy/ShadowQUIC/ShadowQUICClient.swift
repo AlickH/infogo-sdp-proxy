@@ -28,6 +28,8 @@ final class ShadowQUICConnection: @unchecked Sendable {
     }
     private var pending: [PendingOpen] = []
     private var peerStreamHandler: ((SwiftQUICStream) -> Void)?
+    /// 连接失败/空闲关闭时通知上层拨号器及时释放引用。
+    var onInvalidated: (@Sendable () -> Void)?
     /// 已有可用于 0-RTT 的缓存会话：握手完成前也立即开流，数据走 early data。
     private let earlyDataEligible: Bool
     private let upBps: UInt64
@@ -499,10 +501,13 @@ final class ShadowQUICConnection: @unchecked Sendable {
         if failure == nil { failure = error }
         let requests = pending
         pending.removeAll()
+        let invalidated = onInvalidated
+        onInvalidated = nil
         lock.unlock()
         settleHandshake()
         failDatagramRoutes(error)
         for request in requests { request.completion(nil, error) }
+        invalidated?()
     }
 
     private func markClosed() {
@@ -510,10 +515,13 @@ final class ShadowQUICConnection: @unchecked Sendable {
         closed = true
         let requests = pending
         pending.removeAll()
+        let invalidated = onInvalidated
+        onInvalidated = nil
         lock.unlock()
         let error = failure ?? DialerError.transport("shadowquic 连接已关闭")
         settleHandshake()
         failDatagramRoutes(error)
         for request in requests { request.completion(nil, error) }
+        invalidated?()
     }
 }

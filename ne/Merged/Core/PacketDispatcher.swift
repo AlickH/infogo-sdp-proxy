@@ -164,7 +164,7 @@ final class PacketDispatcher: @unchecked Sendable {
     var fakeNAT: [UInt32: UInt32] = [:]
     var fakeFlowNAT: [FakeFlowKey: FlowNAT] = [:]
     let fakeNATLock = NSLock()
-    var flowKernelSources: [FlowKey: UInt32] = [:]
+    var flowKernelSources: [FlowKey: (src: UInt32, lastSeenNs: UInt64)] = [:]
     let flowSourceLock = NSLock()
     var warnedFakeNATFull = false
     var warnedMissingFinal = false

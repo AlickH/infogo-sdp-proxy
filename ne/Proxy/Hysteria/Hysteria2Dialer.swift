@@ -391,6 +391,10 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
             echConfigList: echConfigList, clientCertificate: clientCertificate,
             fingerprint: fingerprint,
             interfaceName: net.interfaceName, ipVersion: net.ipVersion.rawValue)
+        fresh.onInvalidated = { [weak self, weak fresh] in
+            guard let self, let fresh else { return }
+            self.discard(fresh)
+        }
         client = fresh
         clientEndpoint = endpoint
         return fresh

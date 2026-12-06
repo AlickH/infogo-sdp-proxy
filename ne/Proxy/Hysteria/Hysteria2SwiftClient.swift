@@ -71,6 +71,8 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
     private var currentPort: UInt16
     private var migrating = false
     private var hopTimer: DispatchSourceTimer?
+    /// 连接失败/空闲关闭时通知上层拨号器及时释放引用。
+    var onInvalidated: (@Sendable () -> Void)?
 
     private var pendingStreams: [(host: String, port: UInt16,
                                   completion: (any Hysteria2StreamHandle?, Error?) -> Void)] = []
@@ -217,7 +219,8 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
                 }
             }
         }
-        connection.start { result in
+        connection.start { [weak self] result in
+            guard let self else { return }
             switch result {
             case .success:
                 if self.echConfigList != nil {
@@ -434,8 +437,16 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         for completion in udpRequests { completion(nil, error) }
         for session in sessions.values { session.closeFromClient() }
         sessions.removeAll()
-        connection?.close()
+        let conn = connection
+        connection = nil
+        datagrams = nil
+        controlStream = nil
+        authStream = nil
+        let invalidated = onInvalidated
+        onInvalidated = nil
+        conn?.close()
         Hysteria2SwiftLog.log("失败 \(error)")
+        invalidated?()
     }
 
     private func shutdown() {
@@ -456,15 +467,21 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         let udpRequests = pendingUDP
         pendingUDP.removeAll()
         for completion in udpRequests { completion(nil, error) }
-        connection?.close()
+        let conn = connection
         connection = nil
+        datagrams = nil
+        controlStream = nil
+        authStream = nil
+        onInvalidated = nil
+        conn?.close()
     }
 
     // MARK: - UDP DATAGRAM
 
     private func startDatagramLoop() {
         guard let datagrams else { return }
-        datagrams.receive { data, error in
+        datagrams.receive { [weak self] data, error in
+            guard let self else { return }
             self.queue.async {
                 if let error {
                     Hysteria2SwiftLog.log("DATAGRAM 接收结束 \(error)")
