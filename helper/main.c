@@ -4,6 +4,7 @@
 //  - 沙箱进程读不到别的进程（proc_pidinfo 返回 EPERM），必须由沙箱外 root 扫描；
 //  - 非沙箱进程写 App Group 容器会被容器保护拒绝，因此通过 127.0.0.1 只读 HTTP 暴露。
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
@@ -283,6 +284,37 @@ static int parse_netstat_line(const char *line, int *out_port, int *out_pid,
     return 1;
 }
 
+static pid_t resolve_responsible_app_pid(pid_t pid, const char *exe) {
+    if (pid <= 1 || !exe || exe[0] == '\0') return pid;
+    if (strstr(exe, ".app/") != NULL) return pid;
+    if (strstr(exe, ".xpc/") == NULL
+        && strstr(exe, "/System/Library/Frameworks/") == NULL
+        && strstr(exe, "/System/Library/PrivateFrameworks/") == NULL) {
+        return pid;
+    }
+
+    typedef pid_t (*resp_fn_t)(pid_t);
+    static resp_fn_t fn = NULL;
+    static int looked_up = 0;
+    if (!looked_up) {
+        looked_up = 1;
+        fn = (resp_fn_t)dlsym(RTLD_DEFAULT, "responsibility_get_pid_responsible_for_pid");
+    }
+    if (!fn) return pid;
+
+    pid_t rpid = fn(pid);
+    if (rpid <= 1 || rpid == pid) return pid;
+
+    char rpath[PROC_PIDPATHINFO_MAXSIZE];
+    rpath[0] = '\0';
+    proc_pidpath(rpid, rpath, sizeof(rpath));
+    if (rpath[0] == '\0' || strstr(rpath, ".app/") == NULL) return pid;
+    const char *slash = strrchr(rpath, '/');
+    const char *rname = slash ? slash + 1 : rpath;
+    if (is_relay_name(rname)) return pid;
+    return rpid;
+}
+
 static void scan_netstat_proto(const char *cmd, time_t now) {
     pid_t self_pid = getpid();
     FILE *fp = popen(cmd, "r");
@@ -298,6 +330,13 @@ static void scan_netstat_proto(const char *cmd, time_t now) {
         char exe[PROC_PIDPATHINFO_MAXSIZE];
         exe[0] = '\0';
         proc_pidpath(pid, exe, sizeof(exe));
+
+        pid_t eff_pid = resolve_responsible_app_pid((pid_t)pid, exe);
+        if (eff_pid != (pid_t)pid) {
+            exe[0] = '\0';
+            proc_pidpath(eff_pid, exe, sizeof(exe));
+            pid = (int)eff_pid;
+        }
 
         char resolved_name[256];
         resolved_name[0] = '\0';
@@ -359,10 +398,15 @@ static void scan_port(int port, time_t now) {
             char exe[PROC_PIDPATHINFO_MAXSIZE];
             exe[0] = '\0';
             proc_pidpath(pid, exe, sizeof(exe));
+            pid_t eff_pid = resolve_responsible_app_pid(pid, exe);
+            if (eff_pid != pid) {
+                exe[0] = '\0';
+                proc_pidpath(eff_pid, exe, sizeof(exe));
+            }
             const char *slash = strrchr(exe, '/');
             const char *name = slash ? slash + 1 : exe;
             if (!is_relay_name(name) && (name[0] != '\0' || exe[0] != '\0')) {
-                upsert(lport, pid, name, exe, now);
+                upsert(lport, (int)eff_pid, name, exe, now);
             }
             free(fds);
             free(pids);
