@@ -26,11 +26,40 @@ private final class RequestsScopeModel: ObservableObject {
     @Published var scope: RequestsScope = .active
 }
 
-/// 选中请求的轻量状态模型：仅由右侧详情叶视图观察，与高频表格刷新完全隔离。
+/// 选中请求的轻量状态模型：仅由底部详情叶视图观察，与高频表格刷新完全隔离。
 @MainActor
 private final class RequestsSelectionModel: ObservableObject {
     @Published var selectedRow: RequestRow? = nil
     @Published var composerDraft: ReplayRequestDraft? = nil
+}
+
+/// 底部「HTTP / MITM」过滤状态模型，由表格容器与底部状态栏共享。
+@MainActor
+private final class RequestsFilterModel: ObservableObject {
+    @Published var onlyInspectableHTTP = false
+}
+
+/// 底部状态栏统计模型：由表格容器在重算分桶时更新，仅在计数变化时触发状态栏重绘。
+@MainActor
+private final class RequestsStatusBarModel: ObservableObject {
+    @Published var counts: RequestsScopeCounts = .empty
+    @Published var visibleCount: Int = 0
+    @Published var hasInspectableInCurrentScope: Bool = false
+    @Published var isSearchActive: Bool = false
+
+    func update(
+        counts: RequestsScopeCounts,
+        visibleCount: Int,
+        hasInspectableInCurrentScope: Bool,
+        isSearchActive: Bool
+    ) {
+        if self.counts != counts { self.counts = counts }
+        if self.visibleCount != visibleCount { self.visibleCount = visibleCount }
+        if self.hasInspectableInCurrentScope != hasInspectableInCurrentScope {
+            self.hasInspectableInCurrentScope = hasInspectableInCurrentScope
+        }
+        if self.isSearchActive != isSearchActive { self.isSearchActive = isSearchActive }
+    }
 }
 
 /// 请求页外壳：不观察 RequestsScopeModel / RequestsStore / AppAttributionStore / RequestsSelectionModel，
@@ -41,18 +70,29 @@ struct RequestsPane: View {
     @State private var searchOpen = false
     @State private var scopeModel = RequestsScopeModel()
     @State private var selection = RequestsSelectionModel()
+    @State private var filterModel = RequestsFilterModel()
+    @State private var statusModel = RequestsStatusBarModel()
 
     var body: some View {
-        VSplitView {
+        VStack(spacing: 0) {
             RequestsTableContainer(
                 scopeModel: scopeModel,
                 selection: selection,
+                filterModel: filterModel,
+                statusModel: statusModel,
                 search: search
             )
-            .frame(maxWidth: .infinity, minHeight: 160, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             RequestsInspectorLeaf(selection: selection)
+
+            RequestsStatusBarLeaf(
+                statusModel: statusModel,
+                scopeModel: scopeModel,
+                filterModel: filterModel
+            )
         }
+        .clipped()
         .navigationTitle("最近请求")
         .searchable(text: $search,
                     isPresented: $searchOpen,
@@ -75,40 +115,158 @@ struct RequestsPane: View {
     }
 }
 
-/// 叶视图隔离的请求详情侧栏与重放弹窗：不订阅 RequestsStore，避免每秒请求轮询触发详情区重绘。
+/// 叶视图隔离的请求详情底栏与重放弹窗：不订阅 RequestsStore，避免每秒请求轮询触发详情区重绘。
 private struct RequestsInspectorLeaf: View {
     @ObservedObject var selection: RequestsSelectionModel
+    @State private var inspectorHeight: CGFloat = 260
+    @State private var dragStartHeight: CGFloat? = nil
 
     var body: some View {
         Group {
             if let row = selection.selectedRow {
-                RequestDetailInspectorView(
-                    row: row,
-                    onClose: { selection.selectedRow = nil },
-                    onCopyText: { text in
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(text, forType: .string)
-                    },
-                    onAddRule: { host, exit in
-                        RequestsTableContainer.addRule(host: host, exit: exit)
-                    },
-                    onEnableMITM: { host in
-                        MITMSettings.addHostname(host)
-                        MergedTunnel.shared.syncSharedConfig()
-                        MergedVPN.shared.applyConfigLive()
-                    },
-                    onCloseConnection: { relayID in
-                        MergedTunnel.closeConnection(relayID: relayID) { _ in
-                            RequestsStore.shared.refresh()
+                VStack(spacing: 0) {
+                    ZStack {
+                        Divider()
+                    }
+                    .frame(height: 6)
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                    .onHover { inside in
+                        if inside {
+                            NSCursor.resizeUpDown.push()
+                        } else {
+                            NSCursor.pop()
                         }
                     }
-                )
-                .frame(maxWidth: .infinity, minHeight: 210, idealHeight: 280, maxHeight: .infinity)
+                    .gesture(
+                        DragGesture(coordinateSpace: .global)
+                            .onChanged { value in
+                                if dragStartHeight == nil {
+                                    dragStartHeight = inspectorHeight
+                                }
+                                let base = dragStartHeight ?? inspectorHeight
+                                inspectorHeight = min(480, max(160, base - value.translation.height))
+                            }
+                            .onEnded { _ in
+                                dragStartHeight = nil
+                            }
+                    )
+
+                    RequestDetailInspectorView(
+                        row: row,
+                        onClose: { selection.selectedRow = nil },
+                        onCopyText: { text in
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(text, forType: .string)
+                        },
+                        onAddRule: { host, exit in
+                            RequestsTableContainer.addRule(host: host, exit: exit)
+                        },
+                        onEnableMITM: { host in
+                            MITMSettings.addHostname(host)
+                            MergedTunnel.shared.syncSharedConfig()
+                            MergedVPN.shared.applyConfigLive()
+                        },
+                        onCloseConnection: { relayID in
+                            MergedTunnel.closeConnection(relayID: relayID) { _ in
+                                RequestsStore.shared.refresh()
+                            }
+                        }
+                    )
+                    .frame(maxWidth: .infinity)
+                    .frame(height: inspectorHeight)
+                    .clipped()
+                }
             }
         }
         .sheet(item: $selection.composerDraft) { draft in
             RequestComposerSheet(draft: draft)
         }
+    }
+}
+
+/// 始终固定在窗口最底部的状态与筛选栏（位于详情底栏下方）。
+private struct RequestsStatusBarLeaf: View {
+    @ObservedObject var statusModel: RequestsStatusBarModel
+    @ObservedObject var scopeModel: RequestsScopeModel
+    @ObservedObject var filterModel: RequestsFilterModel
+
+    var body: some View {
+        let c = statusModel.counts
+        let onlyHTTP = filterModel.onlyInspectableHTTP
+        HStack(spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    countText("活跃", c.active, .accentColor)
+                    countText("完成", c.completed, .green)
+                    countText("拦截", c.blocked, .orange)
+                    countText("失败", c.failed, .red)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+
+                HStack(spacing: 8) {
+                    compactCountText("活跃", c.active, .accentColor)
+                    compactCountText("完成", c.completed, .green)
+                    compactCountText("拦截", c.blocked, .orange)
+                    compactCountText("失败", c.failed, .red)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            Divider().frame(height: 10)
+            Button {
+                let next = !onlyHTTP
+                filterModel.onlyInspectableHTTP = next
+                if next && scopeModel.scope != .all && !statusModel.hasInspectableInCurrentScope && c.inspectable > 0 {
+                    scopeModel.scope = .all
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Circle().fill(onlyHTTP ? Color.white : Color.purple).frame(width: 5, height: 5)
+                    Text("HTTP / MITM")
+                    Text("\(c.inspectable)")
+                }
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(
+                    onlyHTTP ? Color.accentColor : Color.purple.opacity(0.12),
+                    in: Capsule()
+                )
+                .foregroundStyle(onlyHTTP ? Color.white : Color.primary)
+            }
+            .buttonStyle(.plain)
+            .help("仅显示可查看请求/响应内容的 HTTP / MITM 条目")
+            Spacer(minLength: 6)
+            Text((onlyHTTP || statusModel.isSearchActive) ? "显示 \(statusModel.visibleCount) / 共 \(c.all) 条" : "共 \(c.all) 条")
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(.secondary)
+        }
+        .font(.system(size: 10.5, weight: .medium))
+        .monospacedDigit()
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(.quaternary.opacity(0.25))
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
+        }
+    }
+
+    private func countText(_ label: String, _ value: Int, _ tint: Color) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(tint).frame(width: 5, height: 5)
+            Text(label).foregroundStyle(.secondary)
+            Text("\(value)").foregroundStyle(.primary)
+        }
+    }
+
+    private func compactCountText(_ label: String, _ value: Int, _ tint: Color) -> some View {
+        HStack(spacing: 3) {
+            Circle().fill(tint).frame(width: 5, height: 5)
+            Text("\(value)").foregroundStyle(.primary)
+        }
+        .help("\(label) \(value)")
     }
 }
 
@@ -201,44 +359,40 @@ private struct RequestsScopeBuckets {
 private struct RequestsTableContainer: View {
     @ObservedObject var scopeModel: RequestsScopeModel
     let selection: RequestsSelectionModel
+    @ObservedObject var filterModel: RequestsFilterModel
+    let statusModel: RequestsStatusBarModel
     let search: String
 
     @ObservedObject private var store = RequestsStore.shared
     @State private var buckets = RequestsScopeBuckets.empty
-    @State private var onlyInspectableHTTP = false
     @State private var loadTask: Task<Void, Never>?
     @State private var prefetchTask: Task<Void, Never>?
     @State private var sortOrder: [KeyPathComparator<RequestRow>] = RequestSortStorage.load()
 
     private var scope: RequestsScope { scopeModel.scope }
+    private var onlyInspectableHTTP: Bool { filterModel.onlyInspectableHTTP }
 
     var body: some View {
         let currentScope = scope
         let rows = buckets.rows(for: currentScope)
-        VStack(spacing: 0) {
-            // 预建 5 张原生 NSTableView（与活动监视器一致）：切 Tab 仅切显隐（< 0.1ms），零 reloadData 与 AutoLayout 开销。
-            RequestsNativeTableView(
-                buckets: buckets,
-                scope: currentScope,
-                sortOrder: sortOrder,
-                onSortChange: { nextOrder in
-                    sortOrder = nextOrder
-                    RequestSortStorage.save(nextOrder)
-                    rebuildBuckets()
-                },
-                onSelectRow: { row in
-                    selection.selectedRow = row
-                },
-                actionEnvironment: environment
-            )
-            .overlay {
-                if rows.isEmpty {
-                    emptyState
-                        .allowsHitTesting(false)
-                }
+        RequestsNativeTableView(
+            buckets: buckets,
+            scope: currentScope,
+            sortOrder: sortOrder,
+            onSortChange: { nextOrder in
+                sortOrder = nextOrder
+                RequestSortStorage.save(nextOrder)
+                rebuildBuckets()
+            },
+            onSelectRow: { row in
+                selection.selectedRow = row
+            },
+            actionEnvironment: environment
+        )
+        .overlay {
+            if rows.isEmpty {
+                emptyState
             }
-
-            statusBar
         }
         .onAppear {
             rebuildBuckets()
@@ -266,11 +420,12 @@ private struct RequestsTableContainer: View {
         .onChange(of: search) { _, _ in
             rebuildBuckets()
         }
-        .onChange(of: onlyInspectableHTTP) { _, _ in
+        .onChange(of: filterModel.onlyInspectableHTTP) { _, _ in
             rebuildBuckets()
         }
         // 切 Tab 后延后 250ms 再触发后台预取，避免在 200ms 液态玻璃滑动动画期间密集回主线程刷新图标。
         .onChange(of: scopeModel.scope) { _, newScope in
+            syncStatusModel()
             prefetchTask?.cancel()
             prefetchTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(250))
@@ -401,83 +556,6 @@ private struct RequestsTableContainer: View {
         MergedVPN.shared.applyConfigLive()
     }
 
-    private var statusBar: some View {
-        let c = buckets.counts
-        return HStack(spacing: 10) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
-                    countText("活跃", c.active, .accentColor)
-                    countText("完成", c.completed, .green)
-                    countText("拦截", c.blocked, .orange)
-                    countText("失败", c.failed, .red)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-
-                HStack(spacing: 8) {
-                    compactCountText("活跃", c.active, .accentColor)
-                    compactCountText("完成", c.completed, .green)
-                    compactCountText("拦截", c.blocked, .orange)
-                    compactCountText("失败", c.failed, .red)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-            }
-            Divider().frame(height: 10)
-            Button {
-                let next = !onlyInspectableHTTP
-                onlyInspectableHTTP = next
-                if next && scope != .all && !buckets.rows(for: scope).contains(where: \.hasHTTPDetail) && c.inspectable > 0 {
-                    scopeModel.scope = .all
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Circle().fill(onlyInspectableHTTP ? Color.white : Color.purple).frame(width: 5, height: 5)
-                    Text("HTTP / MITM")
-                    Text("\(c.inspectable)")
-                }
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(
-                    onlyInspectableHTTP ? Color.accentColor : Color.purple.opacity(0.12),
-                    in: Capsule()
-                )
-                .foregroundStyle(onlyInspectableHTTP ? Color.white : Color.primary)
-            }
-            .buttonStyle(.plain)
-            .help("仅显示可查看请求/响应内容的 HTTP / MITM 条目")
-            Spacer(minLength: 6)
-            Text((onlyInspectableHTTP || !search.isEmpty) ? "显示 \(buckets.rows(for: scope).count) / 共 \(c.all) 条" : "共 \(c.all) 条")
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .foregroundStyle(.secondary)
-        }
-        .font(.system(size: 10.5, weight: .medium))
-        .monospacedDigit()
-        .padding(.horizontal, 12)
-        .padding(.vertical, 5)
-        .background(.quaternary.opacity(0.25))
-        .overlay(alignment: .top) {
-            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
-        }
-    }
-
-    private func countText(_ label: String, _ value: Int, _ tint: Color) -> some View {
-        HStack(spacing: 4) {
-            Circle().fill(tint).frame(width: 5, height: 5)
-            Text(label).foregroundStyle(.secondary)
-            Text("\(value)").foregroundStyle(.primary)
-        }
-    }
-
-    private func compactCountText(_ label: String, _ value: Int, _ tint: Color) -> some View {
-        HStack(spacing: 3) {
-            Circle().fill(tint).frame(width: 5, height: 5)
-            Text("\(value)").foregroundStyle(.primary)
-        }
-        .help("\(label) \(value)")
-    }
-
     private var emptyState: some View {
         VStack(spacing: 8) {
             Spacer()
@@ -498,7 +576,7 @@ private struct RequestsTableContainer: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     Button("关闭筛选") {
-                        onlyInspectableHTTP = false
+                        filterModel.onlyInspectableHTTP = false
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -585,11 +663,23 @@ private struct RequestsTableContainer: View {
             all: sortedAll,
             counts: counts
         )
+        syncStatusModel()
         if let current = selection.selectedRow,
            let refreshed = source.first(where: { $0.id == current.id }),
            refreshed != current {
             selection.selectedRow = refreshed
         }
+    }
+
+    private func syncStatusModel() {
+        let currentRows = buckets.rows(for: scope)
+        let hasInspectable = currentRows.contains(where: \.hasHTTPDetail)
+        statusModel.update(
+            counts: buckets.counts,
+            visibleCount: currentRows.count,
+            hasInspectableInCurrentScope: hasInspectable,
+            isSearchActive: !search.trimmingCharacters(in: .whitespaces).isEmpty
+        )
     }
 
     /// 手写强类型比较闭包替代动态 KeyPathComparator，大幅降低每秒全量排序开销。

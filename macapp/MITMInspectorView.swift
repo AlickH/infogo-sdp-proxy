@@ -861,6 +861,64 @@ struct RequestTimelineEvent: Decodable, Equatable, Sendable {
     let message: String
 }
 
+/// 显式宽度双栏分割视图（替代嵌套 NSSplitView / HSplitView，避免 macOS 26 侧边栏安全区溢出）。
+private struct InspectorTwoColumnSplit<Left: View, Right: View>: View {
+    @ViewBuilder let left: () -> Left
+    @ViewBuilder let right: () -> Right
+
+    @State private var splitRatio: CGFloat = 0.5
+    @State private var dragStartRatio: CGFloat? = nil
+
+    var body: some View {
+        GeometryReader { geo in
+            let dividerWidth: CGFloat = 5
+            let available = max(120, geo.size.width - dividerWidth)
+            let minPane = min(180, available * 0.35)
+            let leftWidth = min(max(minPane, available * splitRatio), max(minPane, available - minPane))
+            let rightWidth = max(0, available - leftWidth)
+
+            HStack(spacing: 0) {
+                left()
+                    .frame(width: leftWidth, height: geo.size.height, alignment: .topLeading)
+                    .clipped()
+
+                ZStack {
+                    Divider()
+                }
+                .frame(width: dividerWidth, height: geo.size.height)
+                .contentShape(Rectangle())
+                .onHover { inside in
+                    if inside {
+                        NSCursor.resizeLeftRight.push()
+                    } else {
+                        NSCursor.pop()
+                    }
+                }
+                .gesture(
+                    DragGesture(coordinateSpace: .global)
+                        .onChanged { value in
+                            if dragStartRatio == nil {
+                                dragStartRatio = splitRatio
+                            }
+                            let base = dragStartRatio ?? splitRatio
+                            let deltaRatio = value.translation.width / max(1, available)
+                            splitRatio = min(0.8, max(0.2, base + deltaRatio))
+                        }
+                        .onEnded { _ in
+                            dragStartRatio = nil
+                        }
+                )
+
+                right()
+                    .frame(width: rightWidth, height: geo.size.height, alignment: .topLeading)
+                    .clipped()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+    }
+}
+
 /// 统一请求 / 连接详情检查器（适用于任意选中的连接或 HTTP / MITM 请求）。
 struct RequestDetailInspectorView: View {
     private enum InspectorViewMode: String, CaseIterable, Identifiable {
@@ -1158,7 +1216,7 @@ struct RequestDetailInspectorView: View {
     // MARK: - 概览双栏（左：事件链路 / 右：时序与连接元信息）
 
     private var overviewSplitContent: some View {
-        HSplitView {
+        InspectorTwoColumnSplit {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if let err = row.error, !err.isEmpty {
@@ -1179,8 +1237,7 @@ struct RequestDetailInspectorView: View {
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(minWidth: 240, maxWidth: .infinity, maxHeight: .infinity)
-
+        } right: {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     timingWaterfallSection
@@ -1192,7 +1249,6 @@ struct RequestDetailInspectorView: View {
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(minWidth: 240, maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -1523,11 +1579,10 @@ struct RequestDetailInspectorView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let detail {
-            HSplitView {
+            InspectorTwoColumnSplit {
                 requestSplitPane(detail)
-                    .frame(minWidth: 240, maxWidth: .infinity, maxHeight: .infinity)
+            } right: {
                 responseSplitPane(detail)
-                    .frame(minWidth: 240, maxWidth: .infinity, maxHeight: .infinity)
             }
         } else {
             VStack(spacing: 8) {
