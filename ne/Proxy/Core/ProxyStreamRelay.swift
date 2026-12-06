@@ -43,6 +43,9 @@ final class ProxyStreamRelay: @unchecked Sendable {
     private var onFirstByte: (@Sendable () -> Void)?
     private var onNoDataTimeout: (@Sendable () -> Void)?
     private var onZeroReplyClose: (@Sendable () -> Void)?
+    private var onClientPayload: (@Sendable (Data) -> Void)?
+    private var onServerPayload: (@Sendable (Data) -> Void)?
+    private var onFinish: (@Sendable (_ down: UInt64, _ up: UInt64) -> Void)?
     private var firstUpSeen = false
     private var firstDownSeen = false
     private var noDataTimer: DispatchWorkItem?
@@ -157,6 +160,9 @@ final class ProxyStreamRelay: @unchecked Sendable {
          onFirstByte: (@Sendable () -> Void)? = nil,
          onNoDataTimeout: (@Sendable () -> Void)? = nil,
          onZeroReplyClose: (@Sendable () -> Void)? = nil,
+         onClientPayload: (@Sendable (Data) -> Void)? = nil,
+         onServerPayload: (@Sendable (Data) -> Void)? = nil,
+         onFinish: (@Sendable (_ down: UInt64, _ up: UInt64) -> Void)? = nil,
          queue: DispatchQueue = DispatchQueue(label: "com.alick.flame.stream.relay",
                                               qos: .userInitiated)) {
         self.a = a
@@ -170,6 +176,9 @@ final class ProxyStreamRelay: @unchecked Sendable {
         self.onFirstByte = onFirstByte
         self.onNoDataTimeout = onNoDataTimeout
         self.onZeroReplyClose = onZeroReplyClose
+        self.onClientPayload = onClientPayload
+        self.onServerPayload = onServerPayload
+        self.onFinish = onFinish
         self.queue = queue
     }
 
@@ -179,13 +188,19 @@ final class ProxyStreamRelay: @unchecked Sendable {
                     noDataTimeoutSeconds: TimeInterval = 0,
                     onFirstByte: (@Sendable () -> Void)? = nil,
                     onNoDataTimeout: (@Sendable () -> Void)? = nil,
-                    onZeroReplyClose: (@Sendable () -> Void)? = nil) async {
+                    onZeroReplyClose: (@Sendable () -> Void)? = nil,
+                    onClientPayload: (@Sendable (Data) -> Void)? = nil,
+                    onServerPayload: (@Sendable (Data) -> Void)? = nil,
+                    onFinish: (@Sendable (_ down: UInt64, _ up: UInt64) -> Void)? = nil) async {
         let relay = ProxyStreamRelay(
             a, b, isProxy: isProxy, groupName: groupName, policyName: policyName,
             noDataTimeoutSeconds: noDataTimeoutSeconds,
             onFirstByte: onFirstByte,
             onNoDataTimeout: onNoDataTimeout,
-            onZeroReplyClose: onZeroReplyClose)
+            onZeroReplyClose: onZeroReplyClose,
+            onClientPayload: onClientPayload,
+            onServerPayload: onServerPayload,
+            onFinish: onFinish)
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             let once = OnceFlag()
             relay.start {
@@ -263,12 +278,14 @@ final class ProxyStreamRelay: @unchecked Sendable {
                     relay.activityLock.unlock()
                     if dir === relay.ab {
                         relay.bytesUp &+= UInt64(data.count)
+                        relay.onClientPayload?(data)
                         if !relay.firstUpSeen {
                             relay.firstUpSeen = true
                             relay.armNoDataTimerIfNeeded()
                         }
                     } else {
                         relay.bytesDown &+= UInt64(data.count)
+                        relay.onServerPayload?(data)
                         if !relay.firstDownSeen {
                             relay.firstDownSeen = true
                             relay.cancelNoDataTimer()
@@ -328,6 +345,11 @@ final class ProxyStreamRelay: @unchecked Sendable {
             onFirstByte = nil
             onNoDataTimeout = nil
             onZeroReplyClose = nil
+            onClientPayload = nil
+            onServerPayload = nil
+            let finishCB = onFinish
+            onFinish = nil
+            finishCB?(bytesDown, bytesUp)
             Self.activeLock.lock()
             Self.completedBytesUp &+= bytesUp
             Self.completedBytesDown &+= bytesDown
@@ -425,6 +447,11 @@ final class ProxyStreamRelay: @unchecked Sendable {
         onFirstByte = nil
         onNoDataTimeout = nil
         onZeroReplyClose = nil
+        onClientPayload = nil
+        onServerPayload = nil
+        let finishCB = onFinish
+        onFinish = nil
+        finishCB?(bytesDown, bytesUp)
         Self.activeLock.lock()
         Self.completedBytesUp &+= bytesUp
         Self.completedBytesDown &+= bytesDown

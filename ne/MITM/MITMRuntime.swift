@@ -400,6 +400,12 @@ final class MITMRuntime: @unchecked Sendable {
     func intercept(clientFD: Int32,
                    host: String,
                    port: UInt16,
+                   localAddress: String? = nil,
+                   remoteAddress: String? = nil,
+                   country: String? = nil,
+                   connectionRule: String? = nil,
+                   connectionGroup: String? = nil,
+                   connectionPolicy: String? = nil,
                    dialUpstream: @escaping @Sendable (String, UInt16,
                                                        String?) async throws -> ProxyStream) async -> Bool {
         guard let tlsServer else { return false }
@@ -423,6 +429,12 @@ final class MITMRuntime: @unchecked Sendable {
             dialUpstream: dialUpstream,
             skipUpstreamVerify: skipUpstreamVerify,
             enableH2: mitm.h2,
+            localAddress: localAddress,
+            remoteAddress: remoteAddress,
+            country: country,
+            connectionRule: connectionRule,
+            connectionGroup: connectionGroup,
+            connectionPolicy: connectionPolicy,
             log: { [log] message in log(message) })
         return await MITMInterceptor.run(clientFD: clientFD, context: context)
     }

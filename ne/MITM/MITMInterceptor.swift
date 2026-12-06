@@ -63,6 +63,13 @@ enum MITMInterceptor {
         let skipUpstreamVerify: Bool
         /// 是否允许使用 HTTP/2 进行 MITM（默认 true；关闭时强制 HTTP/1.1）。
         var enableH2: Bool = true
+        /// 连接级来源/远端/归属地/默认策略元数据。
+        var localAddress: String? = nil
+        var remoteAddress: String? = nil
+        var country: String? = nil
+        var connectionRule: String? = nil
+        var connectionGroup: String? = nil
+        var connectionPolicy: String? = nil
         let log: @Sendable (String) -> Void
     }
 
@@ -208,6 +215,12 @@ enum MITMInterceptor {
                     defaultPort: port,
                     connectionID: connectionID,
                     sequence: sequence,
+                    localAddress: context.localAddress,
+                    remoteAddress: context.remoteAddress,
+                    country: context.country,
+                    connectionRule: context.connectionRule,
+                    connectionGroup: context.connectionGroup,
+                    connectionPolicy: context.connectionPolicy,
                     store: context.store,
                     bodyStore: context.bodyStore,
                     headerStore: context.headerStore,

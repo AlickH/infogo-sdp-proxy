@@ -349,13 +349,23 @@ extension StreamProxyEngine {
                 }
                 closeClientInDefer = false
                 handedOff = true
+                let mitmLocal = h?.source ?? Self.localAddressText(client)
+                let mitmRemote = h?.realIP
+                let mitmCountry = h?.realIP.flatMap { Self.countryText(for: $0) }
+                let mitmRule = h?.rule
+                let mitmGroup = RuleEngine.groupName(fromRule: h?.rule)
+                let mitmPolicy = h?.policy
                 Task { [mitmHost] in
                     defer {
                         close(client)
                         releaseSlot()
                     }
-                    let ok = await mitm.intercept(clientFD: client, host: mitmHost,
-                                                  port: port, dialUpstream: dial)
+                    let ok = await mitm.intercept(
+                        clientFD: client, host: mitmHost, port: port,
+                        localAddress: mitmLocal, remoteAddress: mitmRemote,
+                        country: mitmCountry, connectionRule: mitmRule,
+                        connectionGroup: mitmGroup, connectionPolicy: mitmPolicy,
+                        dialUpstream: dial)
                     if !ok {
                         Diag.log("mitm", "\(engineName) 接管失败 \(mitmHost):\(port)")
                     }
@@ -397,13 +407,17 @@ extension StreamProxyEngine {
             let log: @Sendable (String) -> Void = { m in
                 Diag.log("direct", "\(engineName) \(m)")
             }
+            let reqLocalAddr = h?.source ?? Self.localAddressText(client)
+            let reqCountry = Self.countryText(for: directHost)
+            let reqGroup = RuleEngine.groupName(fromRule: h?.rule)
             let reqID = RequestLog.shared.begin(
                 host: target, port: port, rule: h?.rule,
-                group: RuleEngine.groupName(fromRule: h?.rule),
+                group: reqGroup,
                 policy: Self.directDisplayName, kind: "direct", proto: "TCP",
-                localAddress: h?.source ?? Self.localAddressText(client),
+                localAddress: reqLocalAddr,
                 remoteAddress: directHost,
-                country: Self.countryText(for: directHost))
+                country: reqCountry)
+            let maskSensitive = mitmRuntime?.capture.headerPolicy.maskSensitive ?? true
             // MITM 判定阶段可能已经回过 SOCKS 成功；闭包里只能捕获 let。
             let alreadySent = socksSuccessSent
             handedOff = true
@@ -423,11 +437,40 @@ extension StreamProxyEngine {
                     // finish，等于每条连接刚建立就算「已完成」、流量永远 0，
                     // 界面上看不出连接是否真在传数据。
                     RequestLog.shared.setRelayID(reqID, relay.id.uuidString)
+                    let httpTap = PlainHTTPPreviewTap(
+                        store: TransactionStore.shared,
+                        connectionID: relay.id,
+                        host: target,
+                        port: port,
+                        rule: h?.rule,
+                        group: reqGroup,
+                        policy: Self.directDisplayName,
+                        localAddress: reqLocalAddr,
+                        remoteAddress: directHost,
+                        country: reqCountry,
+                        headerPolicy: HeaderPolicy(enabled: true, maskSensitive: maskSensitive),
+                        onHTTPInfo: { txID, method, url, status, ct in
+                            RequestLog.shared.setHTTPInfo(reqID, transactionID: txID,
+                                                          method: method, url: url,
+                                                          status: status, contentType: ct)
+                        })
                     relay.onFirstPayload = { data in
                         RequestLog.shared.setProtocol(
                             reqID, ProtocolSniffer.sniff(payload: data, isTCP: true, port: port))
                     }
+                    relay.onClientPayload = { [weak relay] data in
+                        if !httpTap.feedClient(data) {
+                            relay?.onClientPayload = nil
+                            if httpTap.isAborted { relay?.onServerPayload = nil }
+                        }
+                    }
+                    relay.onServerPayload = { [weak relay] data in
+                        if !httpTap.feedServer(data) {
+                            relay?.onServerPayload = nil
+                        }
+                    }
                     relay.onFinish = { down, up in
+                        httpTap.finish(bytesUp: up, bytesDown: down, error: nil)
                         RequestLog.shared.finish(reqID, bytesIn: down,
                                                  bytesOut: up, error: nil)
                         releaseSlot()
@@ -503,15 +546,20 @@ extension StreamProxyEngine {
             // 请求记录：在这里落一条，把「目标 / 命中规则 / 最终节点」一次写全。
             // 与日志分开维护——日志是给人读的排查材料，这里是结构化数据，
             // 界面可以直接按字段展示，不需要再解析文本。
+            let proxyLocalAddr = h?.source ?? Self.localAddressText(client)
+            let proxyRemoteAddr = h?.realIP ?? dialHost
+            let proxyCountry = Self.countryText(for: proxyRemoteAddr)
+            let proxyRule = h?.rule
+            let proxyMaskSensitive = mitmRuntime?.capture.headerPolicy.maskSensitive ?? true
             let reqID = RequestLog.shared.begin(
                 host: target, port: port,
-                rule: h?.rule,
-                group: RuleEngine.groupName(fromRule: h?.rule),
+                rule: proxyRule,
+                group: RuleEngine.groupName(fromRule: proxyRule),
                 policy: h?.policy,
                 kind: "stream", proto: "TCP",
-                localAddress: h?.source ?? Self.localAddressText(client),
-                remoteAddress: h?.realIP ?? dialHost,
-                country: Self.countryText(for: h?.realIP ?? dialHost))
+                localAddress: proxyLocalAddr,
+                remoteAddress: proxyRemoteAddr,
+                country: proxyCountry)
 
             let initialPolicy = h?.policy ?? ""
             let groupName = RuleEngine.groupName(fromRule: h?.rule)
@@ -546,6 +594,11 @@ extension StreamProxyEngine {
                 let alreadyReplied: Bool
                 let initialBytes: Data
                 let engineName: String
+                let ruleSource: String?
+                let localAddress: String?
+                let remoteAddress: String?
+                let country: String?
+                let maskSensitive: Bool
                 let failover: (@Sendable (String, String?, UInt32?, Set<String>) -> String?)?
                 let releaseSlot: @Sendable () -> Void
 
@@ -554,6 +607,8 @@ extension StreamProxyEngine {
                      domainHint: String?, realIPU32: UInt32?, targetASN: UInt64?,
                      groupName: String?, canFailover: Bool, alreadyReplied: Bool,
                      initialBytes: Data, engineName: String,
+                     ruleSource: String?, localAddress: String?,
+                     remoteAddress: String?, country: String?, maskSensitive: Bool,
                      failover: (@Sendable (String, String?, UInt32?, Set<String>) -> String?)?,
                      releaseSlot: @escaping @Sendable () -> Void) {
                     self.reqID = reqID
@@ -571,6 +626,11 @@ extension StreamProxyEngine {
                     self.alreadyReplied = alreadyReplied
                     self.initialBytes = initialBytes
                     self.engineName = engineName
+                    self.ruleSource = ruleSource
+                    self.localAddress = localAddress
+                    self.remoteAddress = remoteAddress
+                    self.country = country
+                    self.maskSensitive = maskSensitive
                     self.failover = failover
                     self.releaseSlot = releaseSlot
                 }
@@ -695,15 +755,44 @@ extension StreamProxyEngine {
                                 LatencyStore.shared.recordFailure(policyName, host: target, asn: targetASN)
                             }
                             RequestLog.shared.setRelayID(reqID, relay.id.uuidString)
+                            let httpTap = PlainHTTPPreviewTap(
+                                store: TransactionStore.shared,
+                                connectionID: relay.id,
+                                host: target,
+                                port: port,
+                                rule: self.ruleSource,
+                                group: self.groupName,
+                                policy: policyName,
+                                localAddress: self.localAddress,
+                                remoteAddress: self.remoteAddress,
+                                country: self.country,
+                                headerPolicy: HeaderPolicy(enabled: true, maskSensitive: self.maskSensitive),
+                                onHTTPInfo: { txID, method, url, status, ct in
+                                    RequestLog.shared.setHTTPInfo(reqID, transactionID: txID,
+                                                                  method: method, url: url,
+                                                                  status: status, contentType: ct)
+                                })
                             relay.onFirstPayload = { data in
                                 RequestLog.shared.setProtocol(
                                     reqID, ProtocolSniffer.sniff(payload: data, isTCP: true, port: port))
+                            }
+                            relay.onClientPayload = { [weak relay] data in
+                                if !httpTap.feedClient(data) {
+                                    relay?.onClientPayload = nil
+                                    if httpTap.isAborted { relay?.onServerPayload = nil }
+                                }
+                            }
+                            relay.onServerPayload = { [weak relay] data in
+                                if !httpTap.feedServer(data) {
+                                    relay?.onServerPayload = nil
+                                }
                             }
                             relay.onFinish = { down, up in
                                 if up > 0 && down == 0 && !noDataFlag.hasFired {
                                     Diag.log("proxy", "\(engineName) TCP 发出数据后 0 回包断连，记录失败样本 \(target):\(port) [\(policyName)]")
                                     LatencyStore.shared.recordFailure(policyName, host: target, asn: targetASN)
                                 }
+                                httpTap.finish(bytesUp: up, bytesDown: down, error: nil)
                                 RequestLog.shared.finish(reqID, bytesIn: down,
                                                          bytesOut: up, error: nil)
                                 LatencyStore.shared.recordTransfer(
@@ -719,6 +808,7 @@ extension StreamProxyEngine {
                             NativeRelay.retain(relay)
                             relay.start()
                             if !self.initialBytes.isEmpty {
+                                _ = httpTap.feedClient(self.initialBytes)
                                 stream.send(self.initialBytes) { _ in }
                                 relay.noteInitialPayloadSent()
                             }
@@ -788,7 +878,11 @@ extension StreamProxyEngine {
                 domainHint: h?.domain, realIPU32: realIPU32, targetASN: targetASN,
                 groupName: groupName, canFailover: canFailover,
                 alreadyReplied: alreadyReplied, initialBytes: initialBytes,
-                engineName: engineName, failover: failoverFn,
+                engineName: engineName,
+                ruleSource: proxyRule, localAddress: proxyLocalAddr,
+                remoteAddress: proxyRemoteAddr, country: proxyCountry,
+                maskSensitive: proxyMaskSensitive,
+                failover: failoverFn,
                 releaseSlot: releaseSlot)
             coordinator.launch(policyName: initialPolicy, dialer: native, isPrimary: true)
             return

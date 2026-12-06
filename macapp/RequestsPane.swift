@@ -16,7 +16,6 @@ import Combine
 private enum RequestsScope: String, CaseIterable {
     case active = "活跃"
     case completed = "完成"
-    case mitm = "MITM"
     case blocked = "拦截"
     case failed = "失败"
     case all = "全部"
@@ -27,33 +26,32 @@ private final class RequestsScopeModel: ObservableObject {
     @Published var scope: RequestsScope = .active
 }
 
-/// 选中 MITM 事务的轻量状态模型：仅由右侧详情叶视图观察，与高频表格刷新完全隔离。
+/// 选中请求的轻量状态模型：仅由右侧详情叶视图观察，与高频表格刷新完全隔离。
 @MainActor
-private final class RequestsMITMSelectionModel: ObservableObject {
-    @Published var selectedTransactionID: String? = nil
-    @Published var fallbackSummary: String = ""
+private final class RequestsSelectionModel: ObservableObject {
+    @Published var selectedRow: RequestRow? = nil
     @Published var composerDraft: ReplayRequestDraft? = nil
 }
 
-/// 请求页外壳：不观察 RequestsScopeModel / RequestsStore / AppAttributionStore / MITMSelectionModel，
+/// 请求页外壳：不观察 RequestsScopeModel / RequestsStore / AppAttributionStore / RequestsSelectionModel，
 /// 切 Tab 与每秒数据刷新均不会触发 .toolbar / .searchable / .navigationTitle 重估，
 /// 彻底避免 SwiftUI 干扰 macOS 26 工具栏 NSSegmentedControl 的液态玻璃滑动动画。
 struct RequestsPane: View {
     @State private var search = ""
     @State private var searchOpen = false
     @State private var scopeModel = RequestsScopeModel()
-    @State private var mitmSelection = RequestsMITMSelectionModel()
+    @State private var selection = RequestsSelectionModel()
 
     var body: some View {
         HSplitView {
             RequestsTableContainer(
                 scopeModel: scopeModel,
-                mitmSelection: mitmSelection,
+                selection: selection,
                 search: search
             )
             .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
 
-            RequestsMITMInspectorLeaf(selection: mitmSelection)
+            RequestsInspectorLeaf(selection: selection)
         }
         .navigationTitle("最近请求")
         .searchable(text: $search,
@@ -71,26 +69,38 @@ struct RequestsPane: View {
         .onDisappear {
             search = ""
             searchOpen = false
-            mitmSelection.selectedTransactionID = nil
-            mitmSelection.composerDraft = nil
+            selection.selectedRow = nil
+            selection.composerDraft = nil
         }
     }
 }
 
-/// 叶视图隔离的 MITM 详情侧栏与重放弹窗：不订阅 RequestsStore，避免每秒请求轮询触发详情区重绘。
-private struct RequestsMITMInspectorLeaf: View {
-    @ObservedObject var selection: RequestsMITMSelectionModel
+/// 叶视图隔离的请求详情侧栏与重放弹窗：不订阅 RequestsStore，避免每秒请求轮询触发详情区重绘。
+private struct RequestsInspectorLeaf: View {
+    @ObservedObject var selection: RequestsSelectionModel
 
     var body: some View {
         Group {
-            if let txID = selection.selectedTransactionID {
-                MITMTransactionInspectorView(
-                    transactionID: txID,
-                    fallbackSummary: selection.fallbackSummary,
-                    onClose: { selection.selectedTransactionID = nil },
+            if let row = selection.selectedRow {
+                RequestDetailInspectorView(
+                    row: row,
+                    onClose: { selection.selectedRow = nil },
                     onCopyText: { text in
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(text, forType: .string)
+                    },
+                    onAddRule: { host, exit in
+                        RequestsTableContainer.addRule(host: host, exit: exit)
+                    },
+                    onEnableMITM: { host in
+                        MITMSettings.addHostname(host)
+                        MergedTunnel.shared.syncSharedConfig()
+                        MergedVPN.shared.applyConfigLive()
+                    },
+                    onCloseConnection: { relayID in
+                        MergedTunnel.closeConnection(relayID: relayID) { _ in
+                            RequestsStore.shared.refresh()
+                        }
                     }
                 )
                 .frame(minWidth: 360, idealWidth: 440, maxHeight: .infinity)
@@ -153,33 +163,30 @@ private struct RequestsScopeSegmentedControl: NSViewRepresentable {
 private struct RequestsScopeCounts: Equatable {
     let active: Int
     let completed: Int
-    let mitm: Int
+    let inspectable: Int
     let blocked: Int
     let failed: Int
-    let connections: Int
     let all: Int
 
-    static let empty = RequestsScopeCounts(active: 0, completed: 0, mitm: 0, blocked: 0, failed: 0, connections: 0, all: 0)
+    static let empty = RequestsScopeCounts(active: 0, completed: 0, inspectable: 0, blocked: 0, failed: 0, all: 0)
 }
 
 private struct RequestsScopeBuckets {
     let active: [RequestRow]
     let completed: [RequestRow]
-    let mitm: [RequestRow]
     let blocked: [RequestRow]
     let failed: [RequestRow]
     let all: [RequestRow]
     let counts: RequestsScopeCounts
 
     static let empty = RequestsScopeBuckets(
-        active: [], completed: [], mitm: [], blocked: [], failed: [], all: [], counts: .empty
+        active: [], completed: [], blocked: [], failed: [], all: [], counts: .empty
     )
 
     func rows(for scope: RequestsScope) -> [RequestRow] {
         switch scope {
         case .active: return active
         case .completed: return completed
-        case .mitm: return mitm
         case .blocked: return blocked
         case .failed: return failed
         case .all: return all
@@ -189,11 +196,12 @@ private struct RequestsScopeBuckets {
 
 private struct RequestsTableContainer: View {
     @ObservedObject var scopeModel: RequestsScopeModel
-    let mitmSelection: RequestsMITMSelectionModel
+    let selection: RequestsSelectionModel
     let search: String
 
     @ObservedObject private var store = RequestsStore.shared
     @State private var buckets = RequestsScopeBuckets.empty
+    @State private var onlyInspectableHTTP = false
     @State private var loadTask: Task<Void, Never>?
     @State private var prefetchTask: Task<Void, Never>?
     @State private var sortOrder: [KeyPathComparator<RequestRow>] = RequestSortStorage.load()
@@ -204,7 +212,7 @@ private struct RequestsTableContainer: View {
         let currentScope = scope
         let rows = buckets.rows(for: currentScope)
         VStack(spacing: 0) {
-            // 预建 6 张原生 NSTableView（与活动监视器一致）：切 Tab 仅切显隐（< 0.1ms），零 reloadData 与 AutoLayout 开销。
+            // 预建 5 张原生 NSTableView（与活动监视器一致）：切 Tab 仅切显隐（< 0.1ms），零 reloadData 与 AutoLayout 开销。
             RequestsNativeTableView(
                 buckets: buckets,
                 scope: currentScope,
@@ -214,13 +222,8 @@ private struct RequestsTableContainer: View {
                     RequestSortStorage.save(nextOrder)
                     rebuildBuckets()
                 },
-                onSelectMITM: { row in
-                    if let row, let txID = row.mitmTransactionID {
-                        mitmSelection.selectedTransactionID = txID
-                        mitmSelection.fallbackSummary = row.target
-                    } else {
-                        mitmSelection.selectedTransactionID = nil
-                    }
+                onSelectRow: { row in
+                    selection.selectedRow = row
                 },
                 actionEnvironment: environment
             )
@@ -259,6 +262,9 @@ private struct RequestsTableContainer: View {
         .onChange(of: search) { _, _ in
             rebuildBuckets()
         }
+        .onChange(of: onlyInspectableHTTP) { _, _ in
+            rebuildBuckets()
+        }
         // 切 Tab 后延后 250ms 再触发后台预取，避免在 200ms 液态玻璃滑动动画期间密集回主线程刷新图标。
         .onChange(of: scopeModel.scope) { _, newScope in
             prefetchTask?.cancel()
@@ -273,7 +279,7 @@ private struct RequestsTableContainer: View {
     private nonisolated static let detailDecoder = JSONDecoder()
 
     private var environment: RequestActionEnvironment {
-        let selection = mitmSelection
+        let selectionModel = selection
         return RequestActionEnvironment(
             close: { relayID in
                 MergedTunnel.closeConnection(relayID: relayID) { _ in store.refresh() }
@@ -284,6 +290,7 @@ private struct RequestsTableContainer: View {
             enableMITM: { host in
                 MITMSettings.addHostname(host)
                 MergedTunnel.shared.syncSharedConfig()
+                MergedVPN.shared.applyConfigLive()
             },
             copyText: { text in
                 NSPasteboard.general.clearContents()
@@ -369,7 +376,7 @@ private struct RequestsTableContainer: View {
                             autoSend: autoSend
                         )
                         await MainActor.run {
-                            selection.composerDraft = draft
+                            selectionModel.composerDraft = draft
                         }
                     }
                 }
@@ -377,7 +384,7 @@ private struct RequestsTableContainer: View {
         )
     }
 
-    private static func addRule(host: String, exit: String) {
+    static func addRule(host: String, exit: String) {
         let policy = exit.isEmpty ? "DIRECT" : exit
         let line = PublicDNS.isIPv4(host)
             ? "IP-CIDR,\(host)/32,\(policy)"
@@ -398,9 +405,26 @@ private struct RequestsTableContainer: View {
             countText("拦截", c.blocked, .orange)
             countText("失败", c.failed, .red)
             Divider().frame(height: 10)
-            countText("MITM", c.mitm, .purple)
+            Button {
+                onlyInspectableHTTP.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Circle().fill(onlyInspectableHTTP ? Color.white : Color.purple).frame(width: 5, height: 5)
+                    Text("HTTP/MITM")
+                    Text("\(c.inspectable)")
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(
+                    onlyInspectableHTTP ? Color.accentColor : Color.purple.opacity(0.12),
+                    in: Capsule()
+                )
+                .foregroundStyle(onlyInspectableHTTP ? Color.white : Color.primary)
+            }
+            .buttonStyle(.plain)
+            .help("仅显示可查看请求/响应内容的 HTTP / MITM 条目")
             Spacer(minLength: 8)
-            Text("连接 \(c.connections) · MITM \(c.mitm)")
+            Text("共 \(c.all) 条")
                 .foregroundStyle(.secondary)
         }
         .font(.system(size: 10.5, weight: .medium))
@@ -430,7 +454,7 @@ private struct RequestsTableContainer: View {
             Text(search.isEmpty ? emptyTitle : "没有匹配的请求")
                 .font(.callout)
                 .foregroundStyle(.secondary)
-            Text(scope == .mitm ? "开启 MITM 并访问命中解密名单的站点后，实时 HTTP 事务将显示在此" : "连接建立时由扩展记录，随隧道运行累计")
+            Text(onlyInspectableHTTP ? "开启 MITM 或发起 HTTP 请求后，可解析的明文事务将显示在此" : "连接建立时由扩展记录，随隧道运行累计")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
             Spacer()
@@ -442,7 +466,6 @@ private struct RequestsTableContainer: View {
         switch scope {
         case .active: return "当前没有活跃的连接"
         case .completed: return "暂无完成的连接"
-        case .mitm: return "暂无实时 MITM 请求"
         case .blocked: return "没有被拦截的连接"
         case .failed: return "没有失败的连接"
         case .all: return "暂无请求"
@@ -450,10 +473,13 @@ private struct RequestsTableContainer: View {
     }
 
     private func rebuildBuckets() {
+        let source = store.rows + store.mitmRows
         var activeCount = 0
+        var inspectableCount = 0
         var blockedCount = 0
         var failedCount = 0
-        for row in store.rows {
+        for row in source {
+            if row.hasHTTPDetail { inspectableCount += 1 }
             switch row.state {
             case .active: activeCount += 1
             case .rejected, .blocked: blockedCount += 1
@@ -461,40 +487,33 @@ private struct RequestsTableContainer: View {
             case .completed: break
             }
         }
-        let connCount = store.rows.count
-        let mitmCount = store.mitmRows.count
-        let source = store.rows + store.mitmRows
+        let totalCount = source.count
         let counts = RequestsScopeCounts(
             active: activeCount,
-            completed: max(0, connCount - activeCount - blockedCount - failedCount),
-            mitm: mitmCount,
+            completed: max(0, totalCount - activeCount - blockedCount - failedCount),
+            inspectable: inspectableCount,
             blocked: blockedCount,
             failed: failedCount,
-            connections: connCount,
-            all: source.count
+            all: totalCount
         )
 
         let q = search.trimmingCharacters(in: .whitespaces).lowercased()
-        let matched: [RequestRow]
-        if q.isEmpty {
-            matched = source
-        } else {
-            matched = source.filter { $0.searchBlob.contains(q) }
+        let matched = source.filter { row in
+            if onlyInspectableHTTP && !row.hasHTTPDetail { return false }
+            if !q.isEmpty && !row.searchBlob.contains(q) { return false }
+            return true
         }
 
         let sortedAll = Self.sortRows(matched, by: sortOrder)
         var activeRows: [RequestRow] = []
         var completedRows: [RequestRow] = []
-        var mitmRows: [RequestRow] = []
         var blockedRows: [RequestRow] = []
         var failedRows: [RequestRow] = []
         activeRows.reserveCapacity(activeCount)
-        completedRows.reserveCapacity(max(0, connCount - activeCount - blockedCount - failedCount))
-        mitmRows.reserveCapacity(mitmCount)
+        completedRows.reserveCapacity(max(0, totalCount - activeCount - blockedCount - failedCount))
         blockedRows.reserveCapacity(blockedCount)
         failedRows.reserveCapacity(failedCount)
         for row in sortedAll {
-            if row.isMITM { mitmRows.append(row) }
             switch row.state {
             case .active: activeRows.append(row)
             case .completed: completedRows.append(row)
@@ -506,12 +525,16 @@ private struct RequestsTableContainer: View {
         buckets = RequestsScopeBuckets(
             active: activeRows,
             completed: completedRows,
-            mitm: mitmRows,
             blocked: blockedRows,
             failed: failedRows,
             all: sortedAll,
             counts: counts
         )
+        if let current = selection.selectedRow,
+           let refreshed = source.first(where: { $0.id == current.id }),
+           refreshed != current {
+            selection.selectedRow = refreshed
+        }
     }
 
     /// 手写强类型比较闭包替代动态 KeyPathComparator，大幅降低每秒全量排序开销。
@@ -556,11 +579,11 @@ private struct RequestsNativeTableView: NSViewRepresentable {
     let scope: RequestsScope
     let sortOrder: [KeyPathComparator<RequestRow>]
     let onSortChange: ([KeyPathComparator<RequestRow>]) -> Void
-    let onSelectMITM: (RequestRow?) -> Void
+    let onSelectRow: (RequestRow?) -> Void
     let actionEnvironment: RequestActionEnvironment
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onSortChange: onSortChange, onSelectMITM: onSelectMITM, actionEnvironment: actionEnvironment)
+        Coordinator(onSortChange: onSortChange, onSelectRow: onSelectRow, actionEnvironment: actionEnvironment)
     }
 
     func makeNSView(context: Context) -> NSView {
@@ -641,7 +664,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {
         let coordinator = context.coordinator
         coordinator.onSortChange = onSortChange
-        coordinator.onSelectMITM = onSelectMITM
+        coordinator.onSelectRow = onSelectRow
         coordinator.actionEnvironment = actionEnvironment
         coordinator.apply(buckets: buckets, scope: scope)
     }
@@ -696,7 +719,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
         var tableToScope: [ObjectIdentifier: RequestsScope] = [:]
 
         var onSortChange: ([KeyPathComparator<RequestRow>]) -> Void
-        var onSelectMITM: (RequestRow?) -> Void
+        var onSelectRow: (RequestRow?) -> Void
         var actionEnvironment: RequestActionEnvironment
 
         private var latestBuckets: RequestsScopeBuckets = .empty
@@ -710,11 +733,11 @@ private struct RequestsNativeTableView: NSViewRepresentable {
 
         init(
             onSortChange: @escaping ([KeyPathComparator<RequestRow>]) -> Void,
-            onSelectMITM: @escaping (RequestRow?) -> Void,
+            onSelectRow: @escaping (RequestRow?) -> Void,
             actionEnvironment: RequestActionEnvironment
         ) {
             self.onSortChange = onSortChange
-            self.onSelectMITM = onSelectMITM
+            self.onSelectRow = onSelectRow
             self.actionEnvironment = actionEnvironment
         }
 
@@ -984,10 +1007,9 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                   let tab = tabs[s] else { return }
             let idx = tv.selectedRow
             if idx >= 0 && idx < tab.rows.count {
-                let row = tab.rows[idx]
-                onSelectMITM(row.isMITM ? row : nil)
+                onSelectRow(tab.rows[idx])
             } else {
-                onSelectMITM(nil)
+                onSelectRow(nil)
             }
         }
 
@@ -1001,7 +1023,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                 let id = NSUserInterfaceItemIdentifier("cell.target")
                 let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? RequestTargetCellView)
                     ?? RequestTargetCellView(identifier: id)
-                cell.configure(host: item.host, target: item.target, isMITM: item.isMITM)
+                cell.configure(host: item.host, target: item.target, isMITM: item.isMITM, hasHTTPDetail: item.hasHTTPDetail)
                 return cell
 
             case "app":
@@ -1147,7 +1169,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                     relayID: row.relayID,
                     state: row.state,
                     method: row.method,
-                    mitmTransactionID: row.mitmTransactionID
+                    mitmTransactionID: row.httpTransactionID
                 )
                 let actions = RequestAction.allCases.filter { $0.isAvailable(ctx) }
                 for (idx, action) in actions.enumerated() {
@@ -1189,7 +1211,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                 relayID: row.relayID,
                 state: row.state,
                 method: row.method,
-                mitmTransactionID: row.mitmTransactionID
+                mitmTransactionID: row.httpTransactionID
             )
             action.perform(ctx, actionEnvironment)
         }
@@ -1224,22 +1246,20 @@ private final class RequestTextCellView: NSTableCellView {
 
 private final class RequestTargetCellView: NSTableCellView {
     private let badge = FaviconBadgeNSView()
-    private let mitmTag = NSTextField(labelWithString: "MITM")
+    private let protoTag = NSTextField(labelWithString: "")
     private let label = NSTextField(labelWithString: "")
     private var currentHost: String = ""
-    private var isMITM = false
+    private var tagMode: Int = 0 // 0=none, 1=MITM, 2=HTTP
 
     init(identifier: NSUserInterfaceItemIdentifier) {
         super.init(frame: .zero)
         self.identifier = identifier
 
-        mitmTag.font = NSFont.monospacedSystemFont(ofSize: 9, weight: .semibold)
-        mitmTag.alignment = .center
-        mitmTag.textColor = .systemPurple
-        mitmTag.wantsLayer = true
-        mitmTag.layer?.backgroundColor = NSColor.systemPurple.withAlphaComponent(0.14).cgColor
-        mitmTag.layer?.cornerRadius = 4
-        mitmTag.isHidden = true
+        protoTag.font = NSFont.monospacedSystemFont(ofSize: 9, weight: .semibold)
+        protoTag.alignment = .center
+        protoTag.wantsLayer = true
+        protoTag.layer?.cornerRadius = 4
+        protoTag.isHidden = true
 
         label.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
         label.lineBreakMode = .byTruncatingMiddle
@@ -1247,7 +1267,7 @@ private final class RequestTargetCellView: NSTableCellView {
         label.textColor = .labelColor
 
         addSubview(badge)
-        addSubview(mitmTag)
+        addSubview(protoTag)
         addSubview(label)
     }
 
@@ -1259,23 +1279,36 @@ private final class RequestTargetCellView: NSTableCellView {
         badge.frame = NSRect(x: 2, y: badgeY, width: 20, height: 20)
         let labelH: CGFloat = 16
         let labelY = floor((bounds.height - labelH) / 2)
-        if isMITM {
+        if tagMode != 0 {
             let tagW: CGFloat = 34
             let tagH: CGFloat = 14
-            mitmTag.frame = NSRect(x: 28, y: floor((bounds.height - tagH) / 2), width: tagW, height: tagH)
+            protoTag.frame = NSRect(x: 28, y: floor((bounds.height - tagH) / 2), width: tagW, height: tagH)
             label.frame = NSRect(x: 66, y: labelY, width: max(0, bounds.width - 68), height: labelH)
         } else {
-            mitmTag.frame = .zero
+            protoTag.frame = .zero
             label.frame = NSRect(x: 28, y: labelY, width: max(0, bounds.width - 30), height: labelH)
         }
     }
 
     @MainActor
-    func configure(host: String, target: String, isMITM: Bool = false) {
+    func configure(host: String, target: String, isMITM: Bool = false, hasHTTPDetail: Bool = false) {
         currentHost = host
-        if self.isMITM != isMITM {
-            self.isMITM = isMITM
-            mitmTag.isHidden = !isMITM
+        let nextMode = isMITM ? 1 : (hasHTTPDetail ? 2 : 0)
+        if self.tagMode != nextMode {
+            self.tagMode = nextMode
+            if nextMode == 1 {
+                protoTag.stringValue = "MITM"
+                protoTag.textColor = .systemPurple
+                protoTag.layer?.backgroundColor = NSColor.systemPurple.withAlphaComponent(0.14).cgColor
+                protoTag.isHidden = false
+            } else if nextMode == 2 {
+                protoTag.stringValue = "HTTP"
+                protoTag.textColor = .systemBlue
+                protoTag.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.14).cgColor
+                protoTag.isHidden = false
+            } else {
+                protoTag.isHidden = true
+            }
             needsLayout = true
         }
         label.stringValue = target
@@ -2294,6 +2327,14 @@ private struct RawRequestRecord: Decodable, Sendable {
     let error: String?
     let localAddress: String?
     let rule: String?
+    let connectMs: Int?
+    let proxyMs: Int?
+    let firstByteMs: Int?
+    let httpTransactionID: String?
+    let httpMethod: String?
+    let httpURL: String?
+    let httpStatus: Int?
+    let httpContentType: String?
 }
 
 private struct RawMITMTransactionRecord: Decodable, Sendable {
@@ -2307,12 +2348,19 @@ private struct RawMITMTransactionRecord: Decodable, Sendable {
     let startedAt: Double?
     let endedAt: Double?
     let durationMs: Int?
+    let ttfbMs: Int?
     let bytesUp: UInt64?
     let bytesDown: UInt64?
     let status: Int?
     let contentType: String?
     let rule: String?
+    let group: String?
     let policy: String?
+    let localAddress: String?
+    let remoteAddress: String?
+    let country: String?
+    let notes: [String]?
+    let streamID: Int?
     let error: String?
     let hasPreview: Bool?
 
@@ -2496,7 +2544,9 @@ final class RequestsStore: ObservableObject {
                 if raw.endedAt != nil,
                    let cached = existingEnded[rowID],
                    cached.bytesIn == (raw.bytesIn ?? 0),
-                   cached.bytesOut == (raw.bytesOut ?? 0) {
+                   cached.bytesOut == (raw.bytesOut ?? 0),
+                   cached.httpTransactionID == raw.httpTransactionID,
+                   cached.statusCode == raw.httpStatus {
                     row = cached
                 } else {
                     row = RequestRow(raw, now: now)
@@ -2689,16 +2739,28 @@ struct RequestRow: Identifiable, Equatable, Sendable {
     let exit: String
     /// 是否为实时 MITM HTTP 事务行。
     let isMITM: Bool
-    /// MITM 事务 UUID（用于按需拉取详情）。
+    /// MITM 事务 UUID（用于按需拉取详情；明文 HTTP 也复用 `httpTransactionID`）。
     let mitmTransactionID: String?
+    /// 任意可解析 HTTP 事务 UUID（MITM HTTPS 或明文 HTTP）。
+    let httpTransactionID: String?
+    var hasHTTPDetail: Bool { httpTransactionID != nil }
     /// HTTP 方法（GET / POST …）。
     let method: String?
     /// HTTP 响应状态码。
     let statusCode: Int?
-    /// 完整 URL（仅 MITM 事务行非空）。
+    /// 完整 URL（仅 HTTP/MITM 事务行非空）。
     let fullURL: String?
+    /// 响应 Content-Type（若有）。
+    let contentType: String?
     /// NE 内存预览是否仍可用。
     let hasPreview: Bool
+    /// 时序分段（毫秒）。
+    let proxyMs: Int?
+    let connectMs: Int?
+    let firstByteMs: Int?
+    /// HTTP 事务备注（如规则改写/截断原因）与 H2 stream ID。
+    let notes: [String]
+    let streamID: Int?
     /// 预计算小写检索文本，避免每次刷新在主线程重复分配大量临时字符串。
     let searchBlob: String
 
@@ -2721,7 +2783,11 @@ struct RequestRow: Identifiable, Equatable, Sendable {
         self.host = host
         self.port = UInt16(clamping: port)
         self.relayID = r.relayID.flatMap { $0.isEmpty ? nil : $0 }
-        self.target = host
+        if let m = r.httpMethod, let u = r.httpURL {
+            self.target = "\(m) \(u)"
+        } else {
+            self.target = host
+        }
         self.remoteText = r.remoteAddress ?? ""
         let normalizedCountry = (r.country?.isEmpty == false) ? r.country!.uppercased() : nil
         self.countryCode = normalizedCountry
@@ -2778,12 +2844,20 @@ struct RequestRow: Identifiable, Equatable, Sendable {
         self.exit = (policy?.isEmpty == false ? policy! : kind)
         self.isMITM = false
         self.mitmTransactionID = nil
-        self.method = nil
-        self.statusCode = nil
-        self.fullURL = nil
-        self.hasPreview = false
+        self.httpTransactionID = r.httpTransactionID
+        self.method = r.httpMethod
+        self.statusCode = r.httpStatus
+        self.fullURL = r.httpURL
+        self.contentType = r.httpContentType
+        self.hasPreview = (r.httpTransactionID != nil)
+        self.proxyMs = r.proxyMs
+        self.connectMs = r.connectMs
+        self.firstByteMs = r.firstByteMs
+        self.notes = []
+        self.streamID = nil
+        let statusStr = r.httpStatus.map { "\($0) \($0 / 100)xx" } ?? ""
         self.searchBlob = [
-            host,
+            self.target,
             "\(port)",
             self.countryText,
             normalizedCountry ?? "",
@@ -2791,6 +2865,8 @@ struct RequestRow: Identifiable, Equatable, Sendable {
             self.policyText,
             self.protoText,
             self.kindLabel,
+            statusStr,
+            r.httpContentType ?? "",
             errorText ?? "",
         ].joined(separator: "\n").lowercased()
     }
@@ -2815,11 +2891,18 @@ struct RequestRow: Identifiable, Equatable, Sendable {
         self.port = UInt16(clamping: r.port)
         self.relayID = nil
         self.target = "\(r.method) \(urlStr)"
-        self.remoteText = r.contentType ?? ""
-        self.countryCode = nil
-        self.countryText = "—"
-        self.flagText = nil
-        self.policyText = (r.policy?.isEmpty == false) ? r.policy! : "MITM"
+        self.remoteText = r.remoteAddress ?? r.contentType ?? ""
+        let normalizedCountry = (r.country?.isEmpty == false) ? r.country!.uppercased() : nil
+        self.countryCode = normalizedCountry
+        if let code = normalizedCountry {
+            let display = Self.countryDisplay(for: code)
+            self.countryText = display.name
+            self.flagText = display.flag
+        } else {
+            self.countryText = "—"
+            self.flagText = nil
+        }
+        self.policyText = Self.policyText(policy: r.policy, group: r.group, kind: "stream")
         self.kindLabel = "MITM"
         self.protoText = "\(r.scheme.uppercased()) · MITM"
         let averageIn: Double = rawDuration > 0.2 ? Double(bytesIn) / rawDuration : 0
@@ -2848,26 +2931,36 @@ struct RequestRow: Identifiable, Equatable, Sendable {
         self.ended = ended
         self.startedAt = started
         self.error = r.error
-        self.localAddress = nil
-        self.localPort = nil
+        self.localAddress = r.localAddress
+        self.localPort = Self.port(from: r.localAddress)
         self.rule = (r.rule?.isEmpty ?? true) ? nil : r.rule
-        self.group = nil
+        self.group = r.group
         self.exit = (r.policy?.isEmpty == false) ? r.policy! : "MITM"
         self.isMITM = true
         self.mitmTransactionID = r.id
+        self.httpTransactionID = r.id
         self.method = r.method
         self.statusCode = r.status
         self.fullURL = urlStr
+        self.contentType = r.contentType
         self.hasPreview = r.hasPreview ?? false
+        self.proxyMs = nil
+        self.connectMs = nil
+        self.firstByteMs = r.ttfbMs
+        self.notes = r.notes ?? []
+        self.streamID = r.streamID
         let statusStr = r.status.map { "\($0) \($0 / 100)xx" } ?? ""
         self.searchBlob = [
             "\(r.method) \(urlStr)",
             "\(r.port)",
+            self.countryText,
+            normalizedCountry ?? "",
             self.remoteText,
             self.policyText,
             self.protoText,
             self.kindLabel,
             statusStr,
+            r.contentType ?? "",
             r.error ?? "",
         ].joined(separator: "\n").lowercased()
     }

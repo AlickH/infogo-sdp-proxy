@@ -62,6 +62,9 @@ final class NativeRelay: @unchecked Sendable {
     /// 第一个上行字节到达时回调一次，用于识别连接协议（协议特征只在首包）。
     var onFirstPayload: ((Data) -> Void)?
     private var firstPayloadSeen = false
+    /// 可选被动载荷旁路（用于明文 HTTP 预览抓取；返回/完成后由调用方置 nil 做到零开销）。
+    var onClientPayload: ((Data) -> Void)?
+    var onServerPayload: ((Data) -> Void)?
 
     /// 第一个下行字节到达时回调一次，用于记录首字节耗时。
     var onFirstByte: (() -> Void)?
@@ -234,8 +237,15 @@ final class NativeRelay: @unchecked Sendable {
                         let payload = readBuf.withUnsafeBytes { raw in
                             Data(bytes: raw.baseAddress!, count: n)
                         }
+                        onClientPayload?(payload)
                         sendPayloadToConn(payload)
                     } else {
+                        if let tap = onClientPayload {
+                            let copy = readBuf.withUnsafeBytes { raw in
+                                Data(bytes: raw.baseAddress!, count: n)
+                            }
+                            tap(copy)
+                        }
                         if toConnAvailable == 0 {
                             toConn = Data()
                             toConnOffset = 0
@@ -370,6 +380,7 @@ final class NativeRelay: @unchecked Sendable {
                         self.cancelNoDataTimer()
                         self.onFirstByte?()
                     }
+                    self.onServerPayload?(data)
                     self.reportTraffic()
                     if self.toFDAvailable == 0 {
                         // 直通快路径：无积压时直接 write(fd)，只有未写完的尾部才落入 toFD，省掉 95%+ 的下行拷贝。
@@ -660,6 +671,8 @@ final class NativeRelay: @unchecked Sendable {
         cancelNoDataTimer()
         cancelHalfCloseTimer()
         onFirstPayload = nil
+        onClientPayload = nil
+        onServerPayload = nil
         onFirstByte = nil
         onNoDataTimeout = nil
         onTraffic = nil

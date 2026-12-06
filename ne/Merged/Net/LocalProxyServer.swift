@@ -408,11 +408,38 @@ final class LocalProxyServer: @unchecked Sendable {
                     if !earlyBody.isEmpty {
                         try await upstream.send(earlyBody)
                     }
+                    let reqID = RequestLog.shared.begin(
+                        host: req.host, port: req.port, rule: nil,
+                        group: meta.group, policy: meta.policy,
+                        kind: meta.isProxy ? "stream" : "direct", proto: "HTTP")
+                    let maskSensitive = mitmRuntimeSnapshot()?.capture.headerPolicy.maskSensitive ?? true
+                    let httpTap = PlainHTTPPreviewTap(
+                        store: TransactionStore.shared,
+                        connectionID: reqID,
+                        host: req.host,
+                        port: req.port,
+                        rule: nil,
+                        group: meta.group,
+                        policy: meta.policy,
+                        headerPolicy: HeaderPolicy(enabled: true, maskSensitive: maskSensitive),
+                        onHTTPInfo: { txID, httpMethod, url, status, ct in
+                            RequestLog.shared.setHTTPInfo(reqID, transactionID: txID,
+                                                          method: httpMethod, url: url,
+                                                          status: status, contentType: ct)
+                        })
+                    _ = httpTap.feedClient(Data(head.utf8))
+                    if !earlyBody.isEmpty { _ = httpTap.feedClient(earlyBody) }
                     Diag.log("proxy", "[HTTP] \(method) \(req.authority)\(req.path) UA=\(ua ?? "-")")
                     await relayStreams(client, upstream,
                                        isProxy: meta.isProxy,
                                        groupName: meta.group,
-                                       policyName: meta.policy)
+                                       policyName: meta.policy,
+                                       onClientPayload: { data in _ = httpTap.feedClient(data) },
+                                       onServerPayload: { data in _ = httpTap.feedServer(data) },
+                                       onFinish: { down, up in
+                                           httpTap.finish(bytesUp: up, bytesDown: down, error: nil)
+                                           RequestLog.shared.finish(reqID, bytesIn: down, bytesOut: up, error: nil)
+                                       })
                     return
                 }
 
@@ -532,7 +559,10 @@ enum LocalProxyError: Error, Equatable {
 /// 握手完成后的统一数据面转发：优先解包成原生 `ProxyStream` 走回调驱动的
 /// `ProxyStreamRelay`（零每块 Task/Continuation 分配），其他流类型回退到 `relay`。
 func relayStreams(_ client: ByteStream, _ upstream: ByteStream,
-                  isProxy: Bool = false, groupName: String? = nil, policyName: String? = nil) async {
+                  isProxy: Bool = false, groupName: String? = nil, policyName: String? = nil,
+                  onClientPayload: (@Sendable (Data) -> Void)? = nil,
+                  onServerPayload: (@Sendable (Data) -> Void)? = nil,
+                  onFinish: (@Sendable (_ down: UInt64, _ up: UInt64) -> Void)? = nil) async {
     func unwrap(_ s: ByteStream) -> ProxyStream? {
         if let bridge = s as? ProxyStreamBridge { return bridge.rawStream }
         if let sock = s as? SocketStream { return NWConnectionStream(sock.conn) }
@@ -570,9 +600,13 @@ func relayStreams(_ client: ByteStream, _ upstream: ByteStream,
             noDataTimeoutSeconds: noDataTimeout,
             onFirstByte: onFirstByte,
             onNoDataTimeout: onNoDataTimeout,
-            onZeroReplyClose: onZeroReplyClose)
+            onZeroReplyClose: onZeroReplyClose,
+            onClientPayload: onClientPayload,
+            onServerPayload: onServerPayload,
+            onFinish: onFinish)
     } else {
         await relay(client, upstream)
+        onFinish?(0, 0)
     }
 }
 

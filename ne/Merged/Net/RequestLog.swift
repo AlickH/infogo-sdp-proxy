@@ -63,6 +63,12 @@ final class RequestLog: @unchecked Sendable {
         /// nil 表示仍在进行
         var endedAt: Date?
         var error: String?
+        /// 明文 HTTP 识别后的事务预览引用与摘要（非 HTTP 连接为 nil）。
+        var httpTransactionID: String? = nil
+        var httpMethod: String? = nil
+        var httpURL: String? = nil
+        var httpStatus: Int? = nil
+        var httpContentType: String? = nil
     }
 
     private let lock = NSLock()
@@ -219,6 +225,21 @@ final class RequestLog: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard let i = indexByID[id] else { return }
         ring[i]?.proto = proto
+    }
+
+    /// 补充明文 HTTP 事务摘要与预览引用（供 UI 统一展示详情与请求/响应内容）。
+    func setHTTPInfo(_ id: UUID, transactionID: String, method: String, url: String,
+                     status: Int? = nil, contentType: String? = nil) {
+        lock.lock(); defer { lock.unlock() }
+        guard let i = indexByID[id] else { return }
+        ring[i]?.httpTransactionID = transactionID
+        ring[i]?.httpMethod = method
+        ring[i]?.httpURL = url
+        if let status { ring[i]?.httpStatus = status }
+        if let contentType { ring[i]?.httpContentType = contentType }
+        if ring[i]?.proto == nil || ring[i]?.proto == "TCP" {
+            ring[i]?.proto = "HTTP"
+        }
     }
 
     /// 更新流量与结束状态。
@@ -388,6 +409,11 @@ final class RequestLog: @unchecked Sendable {
         if let v = e.firstByteMs { d["firstByteMs"] = v }
         if let v = e.proxyMs { d["proxyMs"] = v }
         if let error = e.error { d["error"] = error }
+        if let v = e.httpTransactionID { d["httpTransactionID"] = v }
+        if let v = e.httpMethod { d["httpMethod"] = v }
+        if let v = e.httpURL { d["httpURL"] = v }
+        if let v = e.httpStatus { d["httpStatus"] = v }
+        if let v = e.httpContentType { d["httpContentType"] = v }
         return d
     }
 

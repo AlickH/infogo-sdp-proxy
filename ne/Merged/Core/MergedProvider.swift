@@ -688,7 +688,8 @@ final class MergedProvider: NEPacketTunnelProvider {
                     let rawID = String(text.dropFirst("mitm-transaction-detail:".count))
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     if let uuid = UUID(uuidString: rawID),
-                       let detail = mitmRuntime?.transactions.detailSnapshot(uuid) {
+                       let detail = mitmRuntime?.transactions.detailSnapshot(uuid)
+                        ?? TransactionStore.shared.detailSnapshot(uuid) {
                         completionHandler?(Self.jsonReply(detail))
                     } else {
                         completionHandler?(Self.jsonReply(["error": "not_found"]))

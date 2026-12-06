@@ -376,5 +376,69 @@ extension MITMSelfTest {
                 check("HARExport(details:) JSON 解析", false)
             }
         }
+
+        // 10. PlainHTTPPreviewTap：明文 HTTP 抓取 + TLS 快速拒绝 + Content-Length keep-alive 边界
+        final class TapBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var txID: String?
+            var method: String?
+            var url: String?
+            var status: Int?
+            func update(txID: String, method: String, url: String, status: Int?) {
+                lock.lock()
+                self.txID = txID
+                self.method = method
+                self.url = url
+                if let status { self.status = status }
+                lock.unlock()
+            }
+        }
+        let tapStore = TransactionStore(capacity: 10, previewMaxEntries: 10, previewSingleBodyLimit: 1024, previewMaxTotalBytes: 65536)
+        let tlsTap = PlainHTTPPreviewTap(store: tapStore, host: "tls.test", port: 443) { _, _, _, _, _ in }
+        let tlsKeep = tlsTap.feedClient(Data([0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00]))
+        check("PlainHTTPPreviewTap 快速拒绝 TLS ClientHello", !tlsKeep && tlsTap.isAborted && tapStore.totalCount == 0)
+
+        let box = TapBox()
+        let httpTap = PlainHTTPPreviewTap(
+            store: tapStore,
+            host: "plain.test",
+            port: 80,
+            rule: "DOMAIN,plain.test,DIRECT",
+            group: "Auto",
+            policy: "DIRECT",
+            localAddress: "127.0.0.1:50000",
+            remoteAddress: "1.2.3.4",
+            country: "US",
+            headerPolicy: HeaderPolicy(enabled: true, maskSensitive: true),
+            onHTTPInfo: { txID, method, url, status, _ in
+                box.update(txID: txID, method: method, url: url, status: status)
+            }
+        )
+        let reqWire = Data("POST /api/login HTTP/1.1\r\nHost: plain.test\r\nAuthorization: Bearer topsecret\r\nContent-Type: application/json\r\nContent-Length: 9\r\n\r\n{\"a\":123}GET /second HTTP/1.1\r\nHost: plain.test\r\n\r\n".utf8)
+        let keepClient = httpTap.feedClient(reqWire)
+        check("PlainHTTPPreviewTap 按 Content-Length 截断 keep-alive 第二请求", !keepClient)
+        if let gzBody = HTTPBodyDecoder.compressGzip(Data("{\"ok\":true}".utf8)) {
+            var respWire = Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: \(gzBody.count)\r\n\r\n".utf8)
+            respWire.append(gzBody)
+            _ = httpTap.feedServer(respWire)
+            httpTap.finish(bytesUp: 100, bytesDown: UInt64(respWire.count))
+            check("PlainHTTPPreviewTap 回调提取 method/url/status",
+                  box.method == "POST" && box.url == "http://plain.test/api/login" && box.status == 200)
+            if let txStr = box.txID, let uuid = UUID(uuidString: txStr),
+               let detail = tapStore.detailSnapshot(uuid) {
+                let reqH = detail["requestHeaders"] as? [[String: String]] ?? []
+                let auth = reqH.first { $0["name"] == "Authorization" }?["value"]
+                let reqB = (detail["requestBodyBase64"] as? String).flatMap { Data(base64Encoded: $0) }
+                let respB = (detail["responseBodyBase64"] as? String).flatMap { Data(base64Encoded: $0) }
+                check("PlainHTTPPreviewTap 写入脱敏头、精确请求体与响应体",
+                      auth == "***"
+                        && reqB == Data("{\"a\":123}".utf8)
+                        && respB == gzBody
+                        && (detail["remoteAddress"] as? String) == "1.2.3.4"
+                        && (detail["country"] as? String) == "US")
+            } else {
+                check("PlainHTTPPreviewTap detailSnapshot 可读取", false)
+            }
+        }
     }
 }

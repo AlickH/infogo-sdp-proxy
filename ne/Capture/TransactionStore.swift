@@ -518,7 +518,11 @@ final class TransactionStore: @unchecked Sendable {
         if let duration = transaction.durationMs { dict["durationMs"] = duration }
         if let ttfb = transaction.ttfbMs { dict["ttfbMs"] = ttfb }
         if let rule = transaction.rule { dict["rule"] = rule }
+        if let group = transaction.group { dict["group"] = group }
         if let policy = transaction.policy { dict["policy"] = policy }
+        if let localAddress = transaction.localAddress { dict["localAddress"] = localAddress }
+        if let remoteAddress = transaction.remoteAddress { dict["remoteAddress"] = remoteAddress }
+        if let country = transaction.country { dict["country"] = country }
         if let error = transaction.error { dict["error"] = error }
         if let response = transaction.response {
             dict["status"] = response.status
@@ -528,5 +532,365 @@ final class TransactionStore: @unchecked Sendable {
         }
         if !transaction.notes.isEmpty { dict["notes"] = transaction.notes }
         return dict
+    }
+}
+
+/// 明文 HTTP/1.x 连接的零侵入被动旁路解析器：
+/// 对 L4 直连/代理连接的首个 HTTP/1.x 请求与响应头 + 前 128 KiB 正文做轻量预览抓取，
+/// 写入 `TransactionStore`，遇到 TLS (`0x16 0x03`) 或非 HTTP 字节流在 O(1) 内快速退出。
+final class PlainHTTPPreviewTap: @unchecked Sendable {
+    typealias HTTPInfoCallback = @Sendable (
+        _ txID: String,
+        _ method: String,
+        _ url: String,
+        _ status: Int?,
+        _ contentType: String?
+    ) -> Void
+
+    private let store: TransactionStore
+    private let connectionID: UUID
+    private let defaultHost: String
+    private let defaultPort: UInt16
+    private let rule: String?
+    private let group: String?
+    private let policy: String?
+    private let localAddress: String?
+    private let remoteAddress: String?
+    private let country: String?
+    private let headerPolicy: HeaderPolicy
+    private let onHTTPInfo: HTTPInfoCallback
+
+    private let lock = NSLock()
+    private var aborted = false
+    private var reqDone = false
+    private var respDone = false
+
+    private var reqHeadBuf = Data()
+    private var reqHead: HTTP1Request?
+    private var reqBodyBuf = Data()
+    private var reqBodySeen = 0
+    private var reqBodyLimit: Int?
+
+    private var respHeadBuf = Data()
+    private var respHead: HTTP1ResponseHead?
+    private var respBodyBuf = Data()
+    private var respBodySeen = 0
+    private var respBodyLimit: Int?
+
+    private var transactionID: UUID?
+
+    private static let bodyPreviewCap = TransactionStore.defaultPreviewSingleBodyLimit
+
+    init(
+        store: TransactionStore = .shared,
+        connectionID: UUID = UUID(),
+        host: String,
+        port: UInt16,
+        rule: String? = nil,
+        group: String? = nil,
+        policy: String? = nil,
+        localAddress: String? = nil,
+        remoteAddress: String? = nil,
+        country: String? = nil,
+        headerPolicy: HeaderPolicy = HeaderPolicy(enabled: true, maskSensitive: true),
+        onHTTPInfo: @escaping HTTPInfoCallback
+    ) {
+        self.store = store
+        self.connectionID = connectionID
+        self.defaultHost = host
+        self.defaultPort = port
+        self.rule = rule
+        self.group = group
+        self.policy = policy
+        self.localAddress = localAddress
+        self.remoteAddress = remoteAddress
+        self.country = country
+        self.headerPolicy = headerPolicy
+        self.onHTTPInfo = onHTTPInfo
+    }
+
+    var isAborted: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return aborted
+    }
+
+    /// 喂入客户端→服务端载荷。返回 false 表示无需继续投递客户端数据。
+    @discardableResult
+    func feedClient(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return true }
+        var callbackInfo: (String, String, String)?
+        var shouldContinue = true
+
+        lock.lock()
+        if aborted || reqDone {
+            shouldContinue = false
+            lock.unlock()
+            return shouldContinue
+        }
+
+        if reqHead == nil {
+            if reqHeadBuf.isEmpty {
+                // 快速剔除 TLS ClientHello (0x16 0x03) 或明显二进制首包
+                let first = data[data.startIndex]
+                if first == 0x16 || first < 0x41 || first > 0x5A {
+                    aborted = true
+                    lock.unlock()
+                    return false
+                }
+            }
+            reqHeadBuf.append(data)
+            switch HTTP1HeadParser.parseRequest(reqHeadBuf) {
+            case .needMore:
+                lock.unlock()
+                return true
+            case .malformed:
+                aborted = true
+                reqHeadBuf.removeAll(keepingCapacity: false)
+                lock.unlock()
+                return false
+            case .request(let head):
+                reqHead = head
+                let declared = head.value("Content-Length").flatMap(Int.init)
+                if let declared, declared >= 0 {
+                    reqBodyLimit = declared
+                }
+                let trailing: Data = reqHeadBuf.count > head.headLength
+                    ? Data(reqHeadBuf[reqHeadBuf.index(reqHeadBuf.startIndex, offsetBy: head.headLength)...])
+                    : Data()
+                reqHeadBuf.removeAll(keepingCapacity: false)
+
+                let reqHost = head.host ?? defaultHost
+                let reqPort: UInt16 = {
+                    if let raw = head.value("Host") {
+                        let parts = raw.split(separator: ":", maxSplits: 1)
+                        if parts.count == 2, let p = UInt16(parts[1]) { return p }
+                    }
+                    return defaultPort
+                }()
+                let reqPath: String = {
+                    if let r = head.target.range(of: "://") {
+                        let rest = head.target[r.upperBound...]
+                        if let slash = rest.firstIndex(of: "/") { return String(rest[slash...]) }
+                        return "/"
+                    }
+                    return head.target
+                }()
+                let snapshot = HTTPTransaction.Request(
+                    method: head.method,
+                    scheme: "http",
+                    host: reqHost,
+                    port: reqPort,
+                    path: reqPath,
+                    userAgent: head.userAgent,
+                    declaredBodyLength: declared
+                )
+                let txID = store.begin(connectionID: connectionID, sequence: 0, request: snapshot)
+                transactionID = txID
+                let connRule = rule
+                let connGroup = group
+                let connPolicy = policy
+                let connLocal = localAddress
+                let connRemote = remoteAddress
+                let connCountry = country
+                store.update(txID) {
+                    $0.rule = connRule
+                    $0.group = connGroup
+                    $0.policy = connPolicy
+                    $0.localAddress = connLocal
+                    $0.remoteAddress = connRemote
+                    $0.country = connCountry
+                }
+                if !trailing.isEmpty {
+                    appendRequestBodyLocked(trailing)
+                } else if declared == 0 {
+                    reqDone = true
+                }
+                let reqHeaders = head.headers.map { (name: $0.name, value: $0.value) }
+                store.storePreview(
+                    txID,
+                    requestHeaders: reqHeaders,
+                    responseHeaders: [],
+                    requestBody: reqBodySeen > 0 ? reqBodyBuf : nil,
+                    requestBodyOriginalSize: reqBodySeen,
+                    requestContentType: head.value("Content-Type"),
+                    requestContentEncoding: head.value("Content-Encoding"),
+                    requestChunked: head.value("Transfer-Encoding")?.lowercased().contains("chunked") == true,
+                    headerPolicy: headerPolicy
+                )
+                callbackInfo = (txID.uuidString, head.method, snapshot.url)
+                shouldContinue = !reqDone
+            }
+        } else {
+            appendRequestBodyLocked(data)
+            if reqDone, let txID = transactionID, let head = reqHead {
+                storePreviewLocked(txID: txID, reqHead: head)
+            }
+            shouldContinue = !reqDone
+        }
+        lock.unlock()
+
+        if let (txStr, method, url) = callbackInfo {
+            onHTTPInfo(txStr, method, url, nil, nil)
+        }
+        return shouldContinue
+    }
+
+    /// 喂入服务端→客户端载荷。返回 false 表示无需继续投递服务端数据。
+    @discardableResult
+    func feedServer(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return true }
+        var callbackInfo: (String, String, String, Int, String?)?
+        var markFirstByteID: UUID?
+        var shouldContinue = true
+
+        lock.lock()
+        if aborted || respDone {
+            lock.unlock()
+            return false
+        }
+
+        if respHead == nil {
+            respHeadBuf.append(data)
+            parsingLoop: while true {
+                switch HTTP1HeadParser.parseResponseHead(respHeadBuf) {
+                case .needMore:
+                    lock.unlock()
+                    return true
+                case .malformed:
+                    respDone = true
+                    respHeadBuf.removeAll(keepingCapacity: false)
+                    lock.unlock()
+                    return false
+                case .response(let head):
+                    if head.status >= 100 && head.status < 200 && head.status != 101 {
+                        let split = respHeadBuf.index(respHeadBuf.startIndex, offsetBy: head.headLength)
+                        respHeadBuf = split < respHeadBuf.endIndex ? Data(respHeadBuf[split...]) : Data()
+                        continue parsingLoop
+                    }
+                    respHead = head
+                    if let len = head.declaredLength, len >= 0 {
+                        respBodyLimit = len
+                    }
+                    let trailing: Data = respHeadBuf.count > head.headLength
+                        ? Data(respHeadBuf[respHeadBuf.index(respHeadBuf.startIndex, offsetBy: head.headLength)...])
+                        : Data()
+                    respHeadBuf.removeAll(keepingCapacity: false)
+
+                    if let txID = transactionID {
+                        markFirstByteID = txID
+                    }
+                    if head.status == 101 || head.declaredLength == 0 {
+                        respDone = true
+                    } else if !trailing.isEmpty {
+                        appendResponseBodyLocked(trailing)
+                    }
+                    if let txID = transactionID, let reqHead {
+                        storePreviewLocked(txID: txID, reqHead: reqHead)
+                        let url = reqHead.fullURL(scheme: "http") ?? "http://\(defaultHost)"
+                        callbackInfo = (txID.uuidString, reqHead.method, url, head.status, head.contentType)
+                    }
+                    shouldContinue = !respDone
+                    break parsingLoop
+                }
+            }
+        } else {
+            appendResponseBodyLocked(data)
+            if respDone, let txID = transactionID, let reqHead {
+                storePreviewLocked(txID: txID, reqHead: reqHead)
+            }
+            shouldContinue = !respDone
+        }
+        lock.unlock()
+
+        if let txID = markFirstByteID {
+            store.markFirstByte(txID)
+        }
+        if let (txStr, method, url, status, ct) = callbackInfo {
+            onHTTPInfo(txStr, method, url, status, ct)
+        }
+        return shouldContinue
+    }
+
+    func finish(bytesUp: UInt64, bytesDown: UInt64, error: String? = nil) {
+        lock.lock()
+        guard !aborted, let txID = transactionID, let reqHead else {
+            lock.unlock()
+            return
+        }
+        storePreviewLocked(txID: txID, reqHead: reqHead)
+        let responseSnap = respHead.map {
+            HTTPTransaction.Response(
+                status: $0.status,
+                contentType: $0.contentType,
+                declaredLength: $0.declaredLength,
+                isChunked: $0.isChunked
+            )
+        }
+        lock.unlock()
+
+        store.finish(txID, response: responseSnap, bytesUp: bytesUp, bytesDown: bytesDown, error: error)
+    }
+
+    private func appendRequestBodyLocked(_ data: Data) {
+        var slice = data
+        if let limit = reqBodyLimit {
+            let remaining = max(0, limit - reqBodySeen)
+            if slice.count > remaining {
+                slice = Data(slice.prefix(remaining))
+            }
+            if reqBodySeen + slice.count >= limit {
+                reqDone = true
+            }
+        }
+        reqBodySeen += slice.count
+        let room = Self.bodyPreviewCap - reqBodyBuf.count
+        if room > 0 && !slice.isEmpty {
+            reqBodyBuf.append(slice.prefix(room))
+        }
+        if reqBodyBuf.count >= Self.bodyPreviewCap {
+            reqDone = true
+        }
+    }
+
+    private func appendResponseBodyLocked(_ data: Data) {
+        var slice = data
+        if let limit = respBodyLimit {
+            let remaining = max(0, limit - respBodySeen)
+            if slice.count > remaining {
+                slice = Data(slice.prefix(remaining))
+            }
+            if respBodySeen + slice.count >= limit {
+                respDone = true
+            }
+        }
+        respBodySeen += slice.count
+        let room = Self.bodyPreviewCap - respBodyBuf.count
+        if room > 0 && !slice.isEmpty {
+            respBodyBuf.append(slice.prefix(room))
+        }
+        if respBodyBuf.count >= Self.bodyPreviewCap {
+            respDone = true
+        }
+    }
+
+    private func storePreviewLocked(txID: UUID, reqHead: HTTP1Request) {
+        let reqHeaders = reqHead.headers.map { (name: $0.name, value: $0.value) }
+        let respHeaders = (respHead?.headers ?? []).map { (name: $0.name, value: $0.value) }
+        store.storePreview(
+            txID,
+            requestHeaders: reqHeaders,
+            responseHeaders: respHeaders,
+            requestBody: reqBodySeen > 0 ? reqBodyBuf : nil,
+            requestBodyOriginalSize: reqBodySeen,
+            requestContentType: reqHead.value("Content-Type"),
+            requestContentEncoding: reqHead.value("Content-Encoding"),
+            requestChunked: reqHead.value("Transfer-Encoding")?.lowercased().contains("chunked") == true,
+            responseBody: respBodySeen > 0 ? respBodyBuf : nil,
+            responseBodyOriginalSize: respBodySeen,
+            responseContentType: respHead?.contentType,
+            responseContentEncoding: respHead?.value("Content-Encoding"),
+            responseChunked: respHead?.isChunked ?? false,
+            headerPolicy: headerPolicy
+        )
     }
 }

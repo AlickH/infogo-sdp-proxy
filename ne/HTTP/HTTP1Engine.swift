@@ -54,6 +54,13 @@ enum HTTP1Engine {
         var sequence: Int = 0
         /// HTTP/2 下游 stream ID（HTTP/1.1 为 nil）。
         var streamID: UInt32? = nil
+        /// 连接级来源/远端/归属地/默认策略元数据（用于详情页展示完整响应链路）。
+        var localAddress: String? = nil
+        var remoteAddress: String? = nil
+        var country: String? = nil
+        var connectionRule: String? = nil
+        var connectionGroup: String? = nil
+        var connectionPolicy: String? = nil
         /// 最近事务存储；nil 表示不记录（自检里可以只验证转发）。
         var store: TransactionStore?
         /// body 抓取；nil 表示不抓 body。开启后引擎会在内存里缓冲到单条
@@ -135,6 +142,25 @@ enum HTTP1Engine {
                                                  streamID: options.streamID,
                                                  sequence: options.sequence,
                                                  request: requestSnapshot)
+        if let transactionID {
+            let connLocal = options.localAddress
+            let connRemote = options.remoteAddress
+            let connCountry = options.country
+            let connRule = options.connectionRule
+            let connGroup = options.connectionGroup
+            let connPolicy = options.connectionPolicy
+            if connLocal != nil || connRemote != nil || connCountry != nil
+                || connRule != nil || connGroup != nil || connPolicy != nil {
+                options.store?.update(transactionID) {
+                    $0.localAddress = connLocal
+                    $0.remoteAddress = connRemote
+                    $0.country = connCountry
+                    if $0.rule == nil { $0.rule = connRule }
+                    if $0.group == nil { $0.group = connGroup }
+                    if $0.policy == nil { $0.policy = connPolicy }
+                }
+            }
+        }
         // 即使未开启磁盘落盘，也保留前 128 KiB body 预览给内存 TransactionStore。
         let previewBodyLimit: Int?
         if let bodyStore = options.bodyStore {

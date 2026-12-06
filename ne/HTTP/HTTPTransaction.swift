@@ -62,10 +62,18 @@ struct HTTPTransaction {
     var firstByteAt: Date?
     var endedAt: Date?
 
-    /// 命中的 HTTP 规则原文。连接级规则在连接记录里，不重复记。
+    /// 命中的 HTTP 规则原文（或连接级规则兜底）。
     var rule: String?
+    /// 规则指向的策略组名（若由连接级策略组解析）。
+    var group: String? = nil
     /// 规则解析后的策略名（DIRECT / REJECT / 代理名）。
     var policy: String?
+    /// 来源本地地址（用于进程/应用归属匹配与链路展示）。
+    var localAddress: String? = nil
+    /// 远端真实 IP（供详情页展示响应链路）。
+    var remoteAddress: String? = nil
+    /// 远端 IP 国家/地区代码（GeoIP）。
+    var country: String? = nil
 
     /// 处理过程中产生的备注：改写命中、body 超限、跳过原因等。
     /// UI 要能回答「为什么这条请求没有 body」，靠的就是这些。
