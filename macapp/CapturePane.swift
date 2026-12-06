@@ -30,6 +30,7 @@ struct CapturePane: View {
     @State private var searchText = ""
     @State private var fullTextSearch = false
     @State private var fullTextMatches: Set<Int>? = nil
+    @State private var fullTextIndex: [Int: String] = [:]
     @State private var fullTextScanning = false
     @State private var fullTextGeneration = 0
     @State private var fullTextTask: Task<Void, Never>?
@@ -138,6 +139,10 @@ struct CapturePane: View {
             refreshCaptureStatus()
             refreshPcapStatus()
         }
+        .onDisappear {
+            fullTextTask?.cancel()
+            fullTextTask = nil
+        }
         .sheet(item: $composerDraft) { draft in
             RequestComposerSheet(draft: draft)
         }
@@ -161,6 +166,7 @@ struct CapturePane: View {
             .frame(maxWidth: 300)
             .onChange(of: sessionName) { _, _ in
                 fullTextMatches = nil
+                fullTextIndex.removeAll()
                 loadRecords()
             }
 
@@ -362,23 +368,11 @@ struct CapturePane: View {
                         .font(.system(size: 10))
                 }
                 Button("重放") {
-                    composerDraft = ReplayRequestDraft(
-                        method: record.method,
-                        url: record.url,
-                        headers: detail.headers?.request ?? [],
-                        body: decodedRequestBody?.formatted.rawText,
-                        autoSend: true
-                    )
+                    composerDraft = makeReplayDraft(detail, autoSend: true)
                 }
                 .font(.system(size: 10))
                 Button("编辑重发") {
-                    composerDraft = ReplayRequestDraft(
-                        method: record.method,
-                        url: record.url,
-                        headers: detail.headers?.request ?? [],
-                        body: decodedRequestBody?.formatted.rawText,
-                        autoSend: false
-                    )
+                    composerDraft = makeReplayDraft(detail, autoSend: false)
                 }
                 .font(.system(size: 10))
             }
@@ -434,16 +428,29 @@ struct CapturePane: View {
 
     private func copyAsCURL(detail: CaptureDetail) {
         let req = detail.record
-        let curl = HTTPBodyDecoder.buildCURL(
-            method: req.method,
-            url: req.url,
-            headers: (detail.headers?.request ?? []).map { ($0.name, $0.value) },
-            body: detail.requestBody,
-            transferEncoding: detail.headers?.requestValue("Transfer-Encoding"),
-            contentEncoding: req.requestBody?.contentEncoding ?? detail.headers?.requestValue("Content-Encoding")
-        )
-        copyText(curl)
-        notice = "已复制 cURL"
+        let reqHeaders = (detail.headers?.request ?? []).map { ($0.name, $0.value) }
+        let reqBody = detail.requestBody
+        let reqTE = detail.headers?.requestValue("Transfer-Encoding")
+        let reqCE = req.requestBody?.contentEncoding ?? detail.headers?.requestValue("Content-Encoding")
+        if reqBody == nil {
+            let curl = HTTPBodyDecoder.buildCURL(
+                method: req.method, url: req.url, headers: reqHeaders,
+                body: nil, transferEncoding: reqTE, contentEncoding: reqCE
+            )
+            copyText(curl)
+            notice = "已复制 cURL"
+        } else {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let curl = HTTPBodyDecoder.buildCURL(
+                    method: req.method, url: req.url, headers: reqHeaders,
+                    body: reqBody, transferEncoding: reqTE, contentEncoding: reqCE
+                )
+                DispatchQueue.main.async {
+                    copyText(curl)
+                    notice = "已复制 cURL"
+                }
+            }
+        }
     }
 
     private func copyAsCURL(for record: CaptureRecord) {
@@ -480,7 +487,11 @@ struct CapturePane: View {
                 contentEncoding: record.responseBody?.contentEncoding ?? loaded.headers?.responseValue("Content-Encoding"),
                 isChunkedHint: record.chunked == true
             )
-            let text = formatted.formattedText ?? formatted.rawText ?? formatted.hexPreview ?? ""
+            if case .image = formatted.kind {
+                DispatchQueue.main.async { notice = "图片正文无法以文本复制" }
+                return
+            }
+            let text = formatted.formattedText ?? formatted.rawText ?? ""
             DispatchQueue.main.async {
                 if !text.isEmpty {
                     copyText(text)
@@ -497,19 +508,30 @@ struct CapturePane: View {
         DispatchQueue.global(qos: .userInitiated).async {
             let loaded = CaptureReader.detail(of: record, in: dir)
             var bodyStr: String? = nil
+            var rawBinary: Data? = nil
             if let raw = loaded.requestBody, !raw.isEmpty {
                 let dec = HTTPBodyDecoder.decodePayload(
                     raw,
                     transferEncoding: loaded.headers?.requestValue("Transfer-Encoding"),
                     contentEncoding: record.requestBody?.contentEncoding ?? loaded.headers?.requestValue("Content-Encoding")
                 )
-                bodyStr = String(data: dec.data, encoding: .utf8)
+                if let utf8 = String(data: dec.data, encoding: .utf8) {
+                    bodyStr = utf8
+                } else {
+                    rawBinary = dec.data
+                }
             }
+            let headers = loaded.headers?.request ?? []
+            let hasRedacted = !(loaded.headers?.redactedNames ?? []).isEmpty
+                || headers.contains { $0.value == "***" }
             let draft = ReplayRequestDraft(
                 method: record.method,
                 url: record.url,
-                headers: loaded.headers?.request ?? [],
+                headers: headers,
                 body: bodyStr,
+                rawBinaryBody: rawBinary,
+                hasRedactedHeaders: hasRedacted,
+                isBodyTruncated: record.requestBody?.truncated ?? false,
                 autoSend: autoSend
             )
             DispatchQueue.main.async {
@@ -521,16 +543,27 @@ struct CapturePane: View {
     private func deleteCurrentSession() {
         guard let dir = sessionDirectory, !isSelectedSessionActive else { return }
         let removedName = sessionName
-        DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                try FileManager.default.removeItem(at: dir)
-                DispatchQueue.main.async {
-                    notice = "已删除会话：\(removedName)"
-                    reloadSessions()
+        MergedTunnel.captureCommand("capture-status") { text in
+            let liveActive = Self.jsonString(from: text, key: "session") ?? ""
+            if !liveActive.isEmpty {
+                activeSessionName = liveActive
+                capturing = true
+                if liveActive == removedName {
+                    notice = "该会话正在抓包中，请先停止抓包"
+                    return
                 }
-            } catch {
-                DispatchQueue.main.async {
-                    notice = "删除失败：\(error.localizedDescription)"
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try FileManager.default.removeItem(at: dir)
+                    DispatchQueue.main.async {
+                        notice = "已删除会话：\(removedName)"
+                        reloadSessions()
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        notice = "删除失败：\(error.localizedDescription)"
+                    }
                 }
             }
         }
@@ -547,37 +580,54 @@ struct CapturePane: View {
             return
         }
         fullTextScanning = true
-        let snapshot = records
+        let methodSnapshot = methodFilter
+        let statusSnapshot = statusFilter
+        let snapshot = records.filter { record in
+            if methodSnapshot != "全部方法", record.method.uppercased() != methodSnapshot {
+                return false
+            }
+            switch statusSnapshot {
+            case .all: return true
+            case .s2xx: return record.status.map { (200..<300).contains($0) } ?? false
+            case .s3xx: return record.status.map { (300..<400).contains($0) } ?? false
+            case .s4xx: return record.status.map { (400..<500).contains($0) } ?? false
+            case .s5xx: return record.status.map { (500..<600).contains($0) } ?? false
+            case .error: return record.error != nil || record.status == nil
+            }
+        }
+        let existingIndex = fullTextIndex
         fullTextTask = Task.detached(priority: .utility) {
             try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled else { return }
             var matched = Set<Int>()
+            var newIndexEntries: [Int: String] = [:]
             for record in snapshot {
                 if Task.isCancelled { return }
+                if let cachedText = existingIndex[record.sequence] {
+                    if cachedText.range(of: q, options: .caseInsensitive) != nil {
+                        matched.insert(record.sequence)
+                    }
+                    continue
+                }
                 let detail = CaptureReader.detail(of: record, in: dir)
-                var hit = false
+                var parts: [String] = []
                 if let headers = detail.headers {
                     for h in headers.request + headers.response {
-                        if h.name.range(of: q, options: .caseInsensitive) != nil
-                            || h.value.range(of: q, options: .caseInsensitive) != nil {
-                            hit = true
-                            break
-                        }
+                        parts.append("\(h.name): \(h.value)")
                     }
                 }
-                if !hit, let reqBody = detail.requestBody, !reqBody.isEmpty {
+                if record.requestBody?.isText != false, let reqBody = detail.requestBody, !reqBody.isEmpty {
                     let dec = HTTPBodyDecoder.decodePayload(
                         reqBody,
                         transferEncoding: detail.headers?.requestValue("Transfer-Encoding"),
                         contentEncoding: record.requestBody?.contentEncoding ?? detail.headers?.requestValue("Content-Encoding"),
                         maxOutputBytes: 1024 * 1024
                     )
-                    if let text = String(data: dec.data, encoding: .utf8),
-                       text.range(of: q, options: .caseInsensitive) != nil {
-                        hit = true
+                    if let text = String(data: dec.data, encoding: .utf8) {
+                        parts.append(text)
                     }
                 }
-                if !hit, let respBody = detail.responseBody, !respBody.isEmpty {
+                if record.responseBody?.isText != false, let respBody = detail.responseBody, !respBody.isEmpty {
                     let dec = HTTPBodyDecoder.decodePayload(
                         respBody,
                         transferEncoding: detail.headers?.responseValue("Transfer-Encoding"),
@@ -585,16 +635,22 @@ struct CapturePane: View {
                         isChunkedHint: record.chunked == true,
                         maxOutputBytes: 1024 * 1024
                     )
-                    if let text = String(data: dec.data, encoding: .utf8),
-                       text.range(of: q, options: .caseInsensitive) != nil {
-                        hit = true
+                    if let text = String(data: dec.data, encoding: .utf8) {
+                        parts.append(text)
                     }
                 }
-                if hit { matched.insert(record.sequence) }
+                let combined = parts.joined(separator: "\n")
+                newIndexEntries[record.sequence] = combined
+                if combined.range(of: q, options: .caseInsensitive) != nil {
+                    matched.insert(record.sequence)
+                }
             }
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard gen == fullTextGeneration else { return }
+                if !newIndexEntries.isEmpty {
+                    fullTextIndex.merge(newIndexEntries) { _, new in new }
+                }
                 fullTextMatches = matched
                 fullTextScanning = false
             }
@@ -783,12 +839,17 @@ struct CapturePane: View {
                     transferEncoding: reqTE,
                     contentEncoding: reqCE
                 )
+                let img: NSImage? = {
+                    if case .image = formatted.kind { return NSImage(data: formatted.decodedData) }
+                    return nil
+                }()
                 return DecodedHTTPBodySnapshot(
                     formatted: formatted,
                     originalSize: record.requestBody?.originalSize ?? raw.count,
                     truncated: record.requestBody?.truncated ?? false,
                     contentType: reqCT,
-                    contentEncoding: reqCE
+                    contentEncoding: reqCE,
+                    previewImage: img
                 )
             }
 
@@ -804,12 +865,17 @@ struct CapturePane: View {
                     contentEncoding: respCE,
                     isChunkedHint: record.chunked == true
                 )
+                let img: NSImage? = {
+                    if case .image = formatted.kind { return NSImage(data: formatted.decodedData) }
+                    return nil
+                }()
                 return DecodedHTTPBodySnapshot(
                     formatted: formatted,
                     originalSize: record.responseBody?.originalSize ?? raw.count,
                     truncated: record.responseBody?.truncated ?? false,
                     contentType: respCT,
-                    contentEncoding: respCE
+                    contentEncoding: respCE,
+                    previewImage: img
                 )
             }
 
@@ -859,6 +925,23 @@ struct CapturePane: View {
     }
 
     // MARK: - 格式化
+
+    private func makeReplayDraft(_ d: CaptureDetail, autoSend: Bool) -> ReplayRequestDraft {
+        let headers = d.headers?.request ?? []
+        let hasRedacted = !(d.headers?.redactedNames ?? []).isEmpty || headers.contains { $0.value == "***" }
+        let rawText = decodedRequestBody?.formatted.rawText
+        let rawBin: Data? = (rawText == nil) ? decodedRequestBody?.formatted.decodedData : nil
+        return ReplayRequestDraft(
+            method: d.record.method,
+            url: d.record.url,
+            headers: headers,
+            body: rawText,
+            rawBinaryBody: rawBin,
+            hasRedactedHeaders: hasRedacted,
+            isBodyTruncated: d.record.requestBody?.truncated ?? false,
+            autoSend: autoSend
+        )
+    }
 
     private func label(for session: CaptureSessionSummary) -> String {
         let time = Self.sessionTimeFormatter.string(from: session.startedAt)

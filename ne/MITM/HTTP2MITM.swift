@@ -184,12 +184,15 @@ final class H2ServerConnection: @unchecked Sendable {
     private let log: @Sendable (String) -> Void
 
     private let stateLock = NSLock()
+    private let connectionID = UUID()
     private var streams: [UInt32: H2ServerStream] = [:]
     private var nextSequence = 0
     private var lastStreamID: UInt32 = 0
     private var connectionSendWindow = 65_535
     private var peerInitialWindow = 65_535
     private var peerMaxFrameSize = 16_384
+    private var windowEpoch: UInt64 = 0
+    private var windowWaiters: [UInt32: CheckedContinuation<Void, Never>] = [:]
     private var closed = false
     private var hpackDecoder = HPACKDecoder()
 
@@ -233,12 +236,16 @@ final class H2ServerConnection: @unchecked Sendable {
         var pendingHeaderStream: UInt32 = 0
         var pendingHeaderEndStream = false
         defer {
-            let active = stateLock.withH2Lock { () -> [UInt32: H2ServerStream] in
+            let (active, waiters) = stateLock.withH2Lock { () -> ([UInt32: H2ServerStream], [CheckedContinuation<Void, Never>]) in
                 closed = true
+                windowEpoch &+= 1
                 let snapshot = streams
                 streams.removeAll()
-                return snapshot
+                let pending = Array(windowWaiters.values)
+                windowWaiters.removeAll()
+                return (snapshot, pending)
             }
+            for continuation in waiters { continuation.resume() }
             for stream in active.values { stream.cancel() }
             let writer = frameWriter
             Task { await writer.close() }
@@ -387,6 +394,8 @@ final class H2ServerConnection: @unchecked Sendable {
 
     private func applyPeerSettings(_ payload: Data) {
         var offset = payload.startIndex
+        var waitersToWake: [CheckedContinuation<Void, Never>] = []
+        stateLock.lock()
         while offset + 6 <= payload.endIndex {
             let identifier = (UInt16(payload[offset]) << 8) | UInt16(payload[offset + 1])
             let value = (UInt32(payload[offset + 2]) << 24)
@@ -398,29 +407,40 @@ final class H2ServerConnection: @unchecked Sendable {
             case H2SettingsID.initialWindowSize:
                 let delta = Int(value) - Int(peerInitialWindow)
                 peerInitialWindow = Int(value)
-                stateLock.lock()
                 for stream in streams.values {
                     stream.sendWindow += delta
                 }
-                stateLock.unlock()
+                if delta > 0 {
+                    windowEpoch &+= 1
+                    waitersToWake.append(contentsOf: windowWaiters.values)
+                    windowWaiters.removeAll(keepingCapacity: true)
+                }
             case H2SettingsID.maxFrameSize:
                 peerMaxFrameSize = Int(max(16_384, min(value, 16_777_215)))
             default:
                 break
             }
         }
+        stateLock.unlock()
+        for continuation in waitersToWake { continuation.resume() }
     }
 
     private func handleWindowUpdate(streamID: UInt32, increment: UInt32) {
+        var waitersToWake: [CheckedContinuation<Void, Never>] = []
         stateLock.lock()
+        windowEpoch &+= 1
         if streamID == 0 {
             connectionSendWindow += Int(increment)
+            waitersToWake.append(contentsOf: windowWaiters.values)
+            windowWaiters.removeAll(keepingCapacity: true)
         } else if let stream = streams[streamID] {
             stream.sendWindow += Int(increment)
+            if let waiter = windowWaiters.removeValue(forKey: streamID) {
+                waitersToWake.append(waiter)
+            }
         }
-        let all = Array(streams.values)
         stateLock.unlock()
-        for stream in all { stream.flush() }
+        for continuation in waitersToWake { continuation.resume() }
     }
 
     // MARK: - 请求
@@ -562,8 +582,9 @@ final class H2ServerConnection: @unchecked Sendable {
             return
         }
         let sequence = nextSequenceNumber()
-        let options = pipeline.makeOptions(stream.authority ?? defaultHost,
-                                          UUID(), sequence)
+        var options = pipeline.makeOptions(stream.authority ?? defaultHost,
+                                           connectionID, sequence)
+        options.streamID = stream.id
         // 事务完成（含 502 / 403 / Map Local 仅调用 cancel 的错误路径）后先确保
         // finishResponse 发完 END_STREAM，再标记 finished 并移除流，避免客户端干等超时。
         let decoded = stream
@@ -610,18 +631,43 @@ final class H2ServerConnection: @unchecked Sendable {
         await write(combined)
     }
 
-    func reserveSendCapacity(stream: H2ServerStream, desired: Int) -> Int {
+    func reserveSendCapacity(stream: H2ServerStream, desired: Int) -> (allowed: Int, epoch: UInt64) {
         stateLock.lock(); defer { stateLock.unlock() }
-        guard !closed else { return -1 }
+        guard !closed else { return (-1, windowEpoch) }
         let allowed = min(desired, stream.sendWindow, connectionSendWindow,
                           peerMaxFrameSize)
         guard allowed > 0 else {
             log("h2 流控阻塞 stream=\(stream.id) want=\(desired) streamWin=\(stream.sendWindow) connWin=\(connectionSendWindow)")
-            return 0
+            return (0, windowEpoch)
         }
         stream.sendWindow -= allowed
         connectionSendWindow -= allowed
-        return allowed
+        return (allowed, windowEpoch)
+    }
+
+    func waitForWindow(stream: H2ServerStream, since epoch: UInt64) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let resumeNow = stateLock.withH2Lock { () -> Bool in
+                if closed || stream.isFinished || windowEpoch != epoch
+                    || (stream.sendWindow > 0 && connectionSendWindow > 0) {
+                    return true
+                }
+                if let old = windowWaiters.removeValue(forKey: stream.id) {
+                    old.resume()
+                }
+                windowWaiters[stream.id] = continuation
+                return false
+            }
+            if resumeNow { continuation.resume() }
+        }
+    }
+
+    func wakeWindowWaiter(streamID: UInt32) {
+        let waiter = stateLock.withH2Lock { () -> CheckedContinuation<Void, Never>? in
+            windowEpoch &+= 1
+            return windowWaiters.removeValue(forKey: streamID)
+        }
+        waiter?.resume()
     }
 
     func sendData(streamID: UInt32, payload: Data, endStream: Bool) async {
@@ -652,6 +698,8 @@ final class H2ServerStream: @unchecked Sendable {
     private var finished = false
     private var requestChunked = false
     private var requestBodyEnded = false
+    private var declaredRequestLength: Int?
+    private var receivedRequestBytes = 0
     private var requestFeeder: H2RequestFeeder?
     private(set) var authority: String?
     var sendWindow: Int
@@ -664,7 +712,6 @@ final class H2ServerStream: @unchecked Sendable {
     private var responseChunked = false
     private var chunkState = 0        // 0=size 1=data 2=crlf 3=trailers
     private var chunkRemaining = 0
-    private var waitingForWindow: CheckedContinuation<Void, Never>?
 
     private static let crlf = Data([13, 10])
     private static let endOfHeaders = Data([13, 10, 13, 10])
@@ -700,18 +747,31 @@ final class H2ServerStream: @unchecked Sendable {
     }
 
     func markFinished() {
-        let (continuation, feeder) = lock.withH2Lock { () -> (CheckedContinuation<Void, Never>?, H2RequestFeeder?) in
+        let feeder = lock.withH2Lock { () -> H2RequestFeeder? in
             finished = true
-            let pending = waitingForWindow
-            waitingForWindow = nil
-            return (pending, requestFeeder)
+            return requestFeeder
         }
         feeder?.finish()
-        continuation?.resume()
+        connection?.wakeWindowWaiter(streamID: id)
     }
 
-    private var isFinished: Bool {
+    var isFinished: Bool {
         lock.withH2Lock { finished }
+    }
+
+    private static func isSafeHeaderText(_ text: String) -> Bool {
+        for b in text.utf8 {
+            if b == 0x0D || b == 0x0A || b == 0x00 { return false }
+        }
+        return true
+    }
+
+    private static func isSafePath(_ path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+        for b in path.utf8 {
+            if b == 0x0D || b == 0x0A || b == 0x00 || b == 0x20 { return false }
+        }
+        return true
     }
 
     /// 把 h2 请求头翻译成 HTTP/1.1 请求头并同步创建流式 `HTTP1Engine.Stream`。
@@ -732,18 +792,27 @@ final class H2ServerStream: @unchecked Sendable {
             let fallbackAuthority = defaultPort == 443 ? defaultHost : "\(defaultHost):\(defaultPort)"
             let authority = headers.first { $0.0 == ":authority" }?.1 ?? fallbackAuthority
             if path.isEmpty { path = "/" }
+            guard HTTP1HeadParser.isToken(method),
+                  Self.isSafePath(path),
+                  Self.isSafeHeaderText(authority) else {
+                return nil
+            }
 
             // 检查客户端是否提供了合法非负 Content-Length
             var validContentLength: String? = nil
+            var parsedContentLength: Int? = nil
             for (name, value) in headers where name.lowercased() == "content-length" {
                 let trimmed = value.trimmingCharacters(in: .whitespaces)
                 if let n = Int(trimmed), n >= 0 {
                     validContentLength = "\(n)"
+                    parsedContentLength = n
                     break
                 }
             }
             let useChunked = !endStream && validContentLength == nil
             requestChunked = useChunked
+            declaredRequestLength = parsedContentLength
+            receivedRequestBytes = 0
 
             // 连接相关的头在 h2 → h1 时没有意义，丢掉；`expect` 我们已经在
             // h2 层自己回过 100，不再透传给上游。
@@ -754,6 +823,7 @@ final class H2ServerStream: @unchecked Sendable {
             var out = "\(method) \(path) HTTP/1.1\r\nHost: \(authority)\r\n"
             for (name, value) in headers where !name.hasPrefix(":") {
                 if drop.contains(name.lowercased()) { continue }
+                guard HTTP1HeadParser.isToken(name), Self.isSafeHeaderText(value) else { continue }
                 out += "\(name): \(value)\r\n"
             }
             if let cl = validContentLength {
@@ -777,7 +847,12 @@ final class H2ServerStream: @unchecked Sendable {
             requestFeeder = created
             return created
         }
-        guard let feeder else { return nil }
+        guard let feeder else {
+            if let conn {
+                Task { await conn.streamFailed(streamID: streamID) }
+            }
+            return nil
+        }
         let streamRef = self
         return HTTP1Engine.Stream(
             receive: { max in await feeder.next(max: max) },
@@ -793,14 +868,16 @@ final class H2ServerStream: @unchecked Sendable {
 
     /// 将下游 H2 DATA 帧流式推入请求队列。返回 false 表示流已结束，调用方需直接归还连接窗口。
     func enqueueRequestData(_ body: Data, flowBytes: Int, endStream: Bool) -> Bool {
-        let (feeder, chunked, shouldEmitEndChunk, isActive) = lock.withH2Lock {
-            () -> (H2RequestFeeder?, Bool, Bool, Bool) in
+        let (feeder, chunked, shouldEmitEndChunk, isShortEnd, isActive) = lock.withH2Lock {
+            () -> (H2RequestFeeder?, Bool, Bool, Bool, Bool) in
             guard !finished, let feeder = requestFeeder else {
-                return (nil, false, false, false)
+                return (nil, false, false, false, false)
             }
+            receivedRequestBytes += body.count
             let emitEnd = endStream && requestChunked && !requestBodyEnded
+            let shortEnd = endStream && !requestChunked && (declaredRequestLength.map { receivedRequestBytes < $0 } ?? false)
             if endStream { requestBodyEnded = true }
-            return (feeder, requestChunked, emitEnd, true)
+            return (feeder, requestChunked, emitEnd, shortEnd, true)
         }
         guard isActive, let feeder else { return false }
 
@@ -827,21 +904,27 @@ final class H2ServerStream: @unchecked Sendable {
                 let sid = id
                 Task { await conn.returnReceiveWindow(streamID: sid, bytes: flowBytes) }
             }
+            if isShortEnd { feeder.finish() }
             return true
         }
-        return feeder.append(wire, flowBytes: flowBytes)
+        let accepted = feeder.append(wire, flowBytes: flowBytes)
+        if isShortEnd { feeder.finish() }
+        return accepted
     }
 
-    /// 收到带 END_STREAM 的请求 trailers 时补发 chunked 终止块。
+    /// 收到带 END_STREAM 的请求 trailers 时补发 chunked 终止块或结束短包。
     func finishRequestBody() {
-        let (feeder, shouldEmitEndChunk) = lock.withH2Lock { () -> (H2RequestFeeder?, Bool) in
-            guard !finished, let feeder = requestFeeder else { return (nil, false) }
+        let (feeder, shouldEmitEndChunk, isShortEnd) = lock.withH2Lock { () -> (H2RequestFeeder?, Bool, Bool) in
+            guard !finished, let feeder = requestFeeder else { return (nil, false, false) }
             let emitEnd = requestChunked && !requestBodyEnded
+            let shortEnd = !requestChunked && (declaredRequestLength.map { receivedRequestBytes < $0 } ?? false)
             requestBodyEnded = true
-            return (feeder, emitEnd)
+            return (feeder, emitEnd, shortEnd)
         }
         if shouldEmitEndChunk {
             _ = feeder?.append(Self.zeroChunk, flowBytes: 0)
+        } else if isShortEnd {
+            feeder?.finish()
         }
     }
 
@@ -939,6 +1022,7 @@ final class H2ServerStream: @unchecked Sendable {
                 for field in head.headers {
                     let name = field.name.lowercased()
                     if name == "connection" || name == "keep-alive"
+                        || name == "proxy-connection"
                         || name == "transfer-encoding" || name == "upgrade" {
                         continue
                     }
@@ -965,9 +1049,11 @@ final class H2ServerStream: @unchecked Sendable {
                         .firstRange(of: Self.crlf) else { break loop }
                 let line = String(decoding: responseBuffer[curStart..<range.lowerBound],
                                   as: UTF8.self)
-                let sizeText = line.split(separator: ";").first.map(String.init) ?? line
-                guard let size = Int(sizeText.trimmingCharacters(in: .whitespaces),
-                                     radix: 16) else {
+                let sizeText = (line.split(separator: ";").first.map(String.init) ?? line)
+                    .trimmingCharacters(in: .whitespaces)
+                let isPureHex = !sizeText.isEmpty && sizeText.count <= 15
+                    && sizeText.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) || ($0 >= 0x41 && $0 <= 0x46) }
+                guard isPureHex, let size = Int(sizeText, radix: 16), size >= 0 else {
                     chunkState = 3
                     compactResponseLocked()
                     return (out, true)
@@ -1077,11 +1163,11 @@ final class H2ServerStream: @unchecked Sendable {
         var remaining = chunk
         while !remaining.isEmpty {
             if isFinished || connection.isClosed { return false }
-            let allowed = connection.reserveSendCapacity(stream: self,
-                                                         desired: remaining.count)
+            let (allowed, epoch) = connection.reserveSendCapacity(stream: self,
+                                                                 desired: remaining.count)
             if allowed < 0 { return false }
             if allowed == 0 {
-                await waitForWindow()
+                await connection.waitForWindow(stream: self, since: epoch)
                 if isFinished || connection.isClosed { return false }
                 continue
             }
@@ -1095,26 +1181,6 @@ final class H2ServerStream: @unchecked Sendable {
             await connection.sendData(streamID: id, payload: Data(), endStream: true)
         }
         return true
-    }
-
-    private func waitForWindow() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let resumed = lock.withH2Lock { () -> Bool in
-                if finished { return true }
-                waitingForWindow = continuation
-                return false
-            }
-            if resumed { continuation.resume() }
-        }
-    }
-
-    func flush() {
-        let continuation = lock.withH2Lock { () -> CheckedContinuation<Void, Never>? in
-            let pending = waitingForWindow
-            waitingForWindow = nil
-            return pending
-        }
-        continuation?.resume()
     }
 }
 

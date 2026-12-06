@@ -202,5 +202,179 @@ extension MITMSelfTest {
                   rewritten?.body == Data("{\"ok\":1}".utf8)
                     && rewritten?.headers.first(where: { $0.name.lowercased() == "content-length" })?.value == "8")
         }
+
+        // 4. 严格 dechunk & ChunkedStreamParser（负数、符号、未终止空行、trailer）
+        let negChunk = HTTPBodyDecoder.dechunk(Data("-1\r\nabc\r\n0\r\n\r\n".utf8))
+        check("dechunk 拒绝负数 chunk 长度", !negChunk.validPrefix && !negChunk.complete)
+        let plusChunk = HTTPBodyDecoder.dechunk(Data("+5\r\nHello\r\n0\r\n\r\n".utf8))
+        check("dechunk 拒绝 + 前缀", !plusChunk.validPrefix && !plusChunk.complete)
+        let noEndBlank = HTTPBodyDecoder.dechunk(Data("5\r\nHello\r\n0\r\n".utf8))
+        check("dechunk 缺少 0\\r\\n 后尾空行不算 complete", noEndBlank.validPrefix && !noEndBlank.complete)
+        let incompleteTrailer = HTTPBodyDecoder.dechunk(Data("5\r\nHello\r\n0\r\nX-T: 1\r\n".utf8))
+        check("dechunk 缺少 trailer 终结空行不算 complete", incompleteTrailer.validPrefix && !incompleteTrailer.complete)
+        let fullTrailer = HTTPBodyDecoder.dechunk(Data("5\r\nHello\r\n0\r\nX-T: 1\r\n\r\n".utf8))
+        check("dechunk 完整 trailer 标记 complete", fullTrailer.validPrefix && fullTrailer.complete
+                && String(data: fullTrailer.data, encoding: .utf8) == "Hello")
+
+        var incParser = HTTPBodyDecoder.ChunkedStreamParser()
+        let wireBytes = Data("5;ext=1\r\nHello\r\n6\r\n World\r\n0\r\nX-End: 1\r\n\r\n".utf8)
+        var lastStatus: HTTPBodyDecoder.ChunkedStreamParser.Status = .needMore
+        for idx in wireBytes.indices {
+            lastStatus = incParser.feed(Data([wireBytes[idx]]))
+        }
+        check("ChunkedStreamParser 逐字节增量解析完成", lastStatus == .complete)
+        var negParser = HTTPBodyDecoder.ChunkedStreamParser()
+        check("ChunkedStreamParser 拒绝负数长度", negParser.feed(Data("-2\r\n".utf8)) == .malformed)
+
+        // 5. 截断 gzip（预览尽力还原 vs 严格改写拒绝）与多 member gzip
+        var bigBytes = [UInt8](repeating: 0, count: 8192)
+        for i in 0..<8192 {
+            let v = (i &* 37 + (i >> 3) &* 19 + (i &* i) % 97) % 26
+            bigBytes[i] = UInt8(65 + v)
+        }
+        let bigText = Data(bigBytes)
+        if let gzBig = HTTPBodyDecoder.compressGzip(bigText) {
+            let truncatedGZ = gzBig.prefix(max(32, gzBig.count / 2))
+            let previewDec = HTTPBodyDecoder.decodePayload(truncatedGZ, contentEncoding: "gzip", strictDecompression: false)
+            check("截断 gzip 预览模式标记 decompressionIncomplete 并尽量还原前缀",
+                  previewDec.decompressionIncomplete && !previewDec.decompressionFailed && !previewDec.data.isEmpty,
+                  "gz=\(gzBig.count) trunc=\(truncatedGZ.count) inc=\(previewDec.decompressionIncomplete) fail=\(previewDec.decompressionFailed) out=\(previewDec.data.count)")
+            let strictDec = HTTPBodyDecoder.decodePayload(truncatedGZ, contentEncoding: "gzip", strictDecompression: true)
+            check("截断 gzip 严格模式标记 decompressionFailed", strictDec.decompressionFailed)
+        }
+        if let gz1 = HTTPBodyDecoder.compressGzip(Data("Part1-".utf8)),
+           let gz2 = HTTPBodyDecoder.compressGzip(Data("Part2".utf8)) {
+            let multiGZ = gz1 + gz2
+            let decMulti = HTTPBodyDecoder.decodePayload(multiGZ, contentEncoding: "gzip")
+            check("多 member 串联 gzip 解压完整",
+                  !decMulti.decompressionFailed && String(data: decMulti.data, encoding: .utf8) == "Part1-Part2")
+        }
+
+        // 6. SVG 不当作位图，而是按文本格式化
+        let svgData = Data("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".utf8)
+        let svgFmt = HTTPBodyDecoder.format(svgData, contentType: "image/svg+xml")
+        check("SVG 识别为文本而非位图", svgFmt.kind == .text && svgFmt.formattedText?.contains("<svg") == true)
+
+        // 7. cURL 生成细节：HEAD -I、[] 加 -g、gzip 剥离 Content-Encoding、二进制用 base64 -d 管道
+        let headCURL = HTTPBodyDecoder.buildCURL(method: "HEAD", url: "https://example.com/a[1]", headers: [])
+        check("HEAD 请求生成 -I 且 [] URL 自动带 -g",
+              headCURL.contains("-I") && headCURL.contains("-g") && !headCURL.contains("-X 'HEAD'"),
+              headCURL)
+        if let gzReq = HTTPBodyDecoder.compressGzip(Data("{\"q\":1}".utf8)) {
+            let gzCURL = HTTPBodyDecoder.buildCURL(
+                method: "POST",
+                url: "https://example.com/p",
+                headers: [("Content-Type", "application/json"), ("Content-Encoding", "gzip")],
+                body: gzReq,
+                contentEncoding: "gzip"
+            )
+            check("解压后的 cURL 自动剥离失效 Content-Encoding",
+                  !gzCURL.contains("Content-Encoding:") && gzCURL.contains("--data-raw '{\"q\":1}'"),
+                  gzCURL)
+        }
+        let binCURL = HTTPBodyDecoder.buildCURL(
+            method: "POST",
+            url: "https://example.com/bin",
+            headers: [],
+            body: Data([0x00, 0xFF, 0x01, 0x02])
+        )
+        check("二进制 cURL 使用 POSIX base64 -d 管道",
+              binCURL.contains("base64 -d | curl") && binCURL.contains("--data-binary @-") && !binCURL.contains("base64:"),
+              binCURL)
+
+        // 8. TransactionStore revision / snapshotJSONData / maskSensitive:false / 单条超预算降级
+        let revStore = TransactionStore(capacity: 10, previewMaxEntries: 10, previewSingleBodyLimit: 64, previewMaxTotalBytes: 128)
+        let conn = UUID()
+        let req = HTTPTransaction.Request(method: "GET", scheme: "https", host: "rev.test", port: 443, path: "/", userAgent: nil, declaredBodyLength: nil)
+        let tid = revStore.begin(connectionID: conn, sequence: 0, request: req)
+        revStore.storePreview(
+            tid,
+            requestHeaders: [("Authorization", "secret-token"), ("X-Keep", "yes")],
+            responseHeaders: [],
+            headerPolicy: HeaderPolicy(enabled: true, maskSensitive: false)
+        )
+        let detailUnmasked = revStore.detailSnapshot(tid)
+        let authVal = (detailUnmasked?["requestHeaders"] as? [[String: String]])?.first { $0["name"] == "Authorization" }?["value"]
+        check("maskSensitive=false 时保留明文敏感头", authVal == "secret-token")
+        let snap1 = revStore.snapshotJSONData(limit: 50, sinceRevision: nil)
+        let env1 = try? JSONSerialization.jsonObject(with: snap1) as? [String: Any]
+        let rev1 = env1?["revision"] as? UInt64
+        check("snapshotJSONData 返回带 revision 的 items",
+              rev1 != nil && (env1?["items"] as? [[String: Any]])?.count == 1)
+        if let rev1 {
+            let snap2 = revStore.snapshotJSONData(limit: 50, sinceRevision: rev1)
+            let env2 = try? JSONSerialization.jsonObject(with: snap2) as? [String: Any]
+            check("snapshotJSONData(sinceRevision:) 未变更时返回 unchanged: true",
+                  env2?["unchanged"] as? Bool == true)
+        }
+        let tid2 = revStore.begin(connectionID: conn, sequence: 1, request: req)
+        revStore.storePreview(
+            tid2,
+            requestHeaders: [("Host", "big.test")],
+            responseHeaders: [],
+            responseBody: Data(repeating: 0x41, count: 64),
+            responseBodyOriginalSize: 64
+        )
+        let hugeHead = String(repeating: "h", count: 200)
+        let tid3 = revStore.begin(connectionID: conn, sequence: 2, request: req)
+        revStore.storePreview(
+            tid3,
+            requestHeaders: [("X-Huge", hugeHead)],
+            responseHeaders: [],
+            responseBody: Data(repeating: 0x42, count: 64),
+            responseBodyOriginalSize: 64
+        )
+        check("单条预览超总预算时降级且不撑破预算",
+              revStore.previewMemoryBytes <= 128 && revStore.preview(tid2) != nil)
+
+        // 9. CaptureReader.CapturedEndReason & HARExport.export(details:)
+        check("CaptureReader 正确映射真实 endReason",
+              CaptureReader.CapturedEndReason.decode("request-count-limit") == "达到条数上限"
+                && CaptureReader.CapturedEndReason.decode("size-limit") == "达到体积上限"
+                && CaptureReader.CapturedEndReason.decode("time-limit") == "达到时长上限"
+                && CaptureReader.CapturedEndReason.decode("error") == "写入出错")
+
+        if let respGZ = HTTPBodyDecoder.compressGzip(Data("{\"har\":true}".utf8)) {
+            let rec = CaptureRecord(
+                sequence: 1, method: "POST", scheme: "https", host: "har.test", port: 8443, path: "/v1",
+                startedAt: Date(), bytesUp: 10, bytesDown: 20, userAgent: nil, status: 200,
+                contentType: "application/json", contentLength: respGZ.count, chunked: false,
+                durationMs: 12, ttfbMs: 5, rule: nil, policy: nil, error: nil, notes: nil,
+                headersKey: nil,
+                headers: .init(requestCount: 1, responseCount: 1, redactedNames: ["authorization"]),
+                requestBody: .init(key: "r", size: 7, originalSize: 7, truncated: false, isText: true,
+                                   contentType: "application/x-www-form-urlencoded", contentEncoding: nil),
+                responseBody: .init(key: "s", size: respGZ.count, originalSize: respGZ.count, truncated: false, isText: false,
+                                    contentType: "application/json", contentEncoding: "gzip")
+            )
+            let capDetail = CaptureDetail(
+                record: rec,
+                headers: StoredHeaders(
+                    request: [HeaderField(name: "Authorization", value: "***")],
+                    response: [HeaderField(name: "Content-Type", value: "application/json")],
+                    redactedNames: ["authorization"]
+                ),
+                requestBody: Data("a=1&b=2".utf8),
+                responseBody: respGZ
+            )
+            let harData = HARExport.export(details: [capDetail])
+            if let harObj = try? JSONSerialization.jsonObject(with: harData) as? [String: Any],
+               let logObj = harObj["log"] as? [String: Any],
+               let entries = logObj["entries"] as? [[String: Any]],
+               let first = entries.first,
+               let reqObj = first["request"] as? [String: Any],
+               let postData = reqObj["postData"] as? [String: Any],
+               let respObj = first["response"] as? [String: Any],
+               let contentObj = respObj["content"] as? [String: Any] {
+                check("HARExport(details:) 保留非默认端口与请求 postData.mimeType",
+                      (reqObj["url"] as? String) == "https://har.test:8443/v1"
+                        && (postData["mimeType"] as? String) == "application/x-www-form-urlencoded")
+                check("HARExport(details:) 自动解压响应正文并输出 _redactedHeaders",
+                      (contentObj["text"] as? String) == "{\"har\":true}"
+                        && (first["_redactedHeaders"] as? [String]) == ["authorization"])
+            } else {
+                check("HARExport(details:) JSON 解析", false)
+            }
+        }
     }
 }

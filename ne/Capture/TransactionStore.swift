@@ -58,7 +58,14 @@ final class TransactionStore: @unchecked Sendable {
     /// 轻量预览缓存（受条数与总字节预算保护，FIFO 淘汰）。
     private var previews: [UUID: PreviewEntry] = [:]
     private var previewOrder: [UUID] = []
+    private var previewOrderHead = 0
     private var previewTotalBytes = 0
+
+    /// 每次写入/更新自增版本号，供 `snapshotJSONData` 缓存与 App 侧增量跳过。
+    private var revision: UInt64 = 0
+    private var cachedSnapshotRev: UInt64 = 0
+    private var cachedSnapshotLimit = 0
+    private var cachedSnapshotData: Data?
 
     init(capacity: Int = TransactionStore.defaultCapacity,
          previewMaxEntries: Int = TransactionStore.defaultPreviewMaxEntries,
@@ -101,6 +108,7 @@ final class TransactionStore: @unchecked Sendable {
         }
         ring[slot] = transaction
         index[transaction.id] = slot
+        revision &+= 1
         return transaction.id
     }
 
@@ -111,6 +119,7 @@ final class TransactionStore: @unchecked Sendable {
         guard let slot = index[id], var transaction = ring[slot] else { return }
         body(&transaction)
         ring[slot] = transaction
+        revision &+= 1
     }
 
     /// 标记响应到达（首字节时刻）。
@@ -197,7 +206,7 @@ final class TransactionStore: @unchecked Sendable {
             + sanitizedResp.reduce(0) { $0 + $1.name.utf8.count + $1.value.utf8.count + 4 }
         let estimated = headerBytes + (reqBodySlice?.count ?? 0) + (respBodySlice?.count ?? 0)
 
-        let entry = PreviewEntry(
+        var entry = PreviewEntry(
             requestHeaders: sanitizedReq,
             responseHeaders: sanitizedResp,
             redactedNames: Array(redactedSet).sorted(),
@@ -221,29 +230,65 @@ final class TransactionStore: @unchecked Sendable {
         if previews[id] != nil {
             removePreviewLocked(id)
         }
-        // 单条本身就超过总预算时，清掉旧缓存后仅保留头（不撑破预算）
+        // 单条本身就超过总预算时，降级为仅保留头（若连头都超预算则放弃缓存，避免清空旧缓存）。
+        if entry.estimatedBytes > previewMaxTotalBytes {
+            let headerOnlyBytes = max(1, headerBytes)
+            if headerOnlyBytes > previewMaxTotalBytes {
+                return
+            }
+            entry = PreviewEntry(
+                requestHeaders: sanitizedReq,
+                responseHeaders: sanitizedResp,
+                redactedNames: entry.redactedNames,
+                requestBody: nil,
+                requestBodyOriginalSize: reqOrig,
+                requestBodyTruncated: reqOrig > 0,
+                requestContentType: requestContentType,
+                requestContentEncoding: requestContentEncoding,
+                requestChunked: requestChunked,
+                responseBody: nil,
+                responseBodyOriginalSize: respOrig,
+                responseBodyTruncated: respOrig > 0,
+                responseContentType: responseContentType,
+                responseContentEncoding: responseContentEncoding,
+                responseChunked: responseChunked,
+                estimatedBytes: headerOnlyBytes
+            )
+        }
         previews[id] = entry
         previewOrder.append(id)
         previewTotalBytes += entry.estimatedBytes
         evictPreviewsIfNeededLocked()
+        revision &+= 1
     }
 
     private func evictPreviewsIfNeededLocked() {
-        while previewOrder.count > previewMaxEntries || previewTotalBytes > previewMaxTotalBytes {
-            guard !previewOrder.isEmpty else { break }
-            // 若只剩 1 条且单条超过总预算，也允许弹出以严格守住预算上限
-            let oldest = previewOrder.removeFirst()
+        while (previewOrder.count - previewOrderHead) > previewMaxEntries || previewTotalBytes > previewMaxTotalBytes {
+            guard previewOrderHead < previewOrder.count else { break }
+            let oldest = previewOrder[previewOrderHead]
+            previewOrderHead += 1
             if let removed = previews.removeValue(forKey: oldest) {
                 previewTotalBytes = max(0, previewTotalBytes - removed.estimatedBytes)
             }
         }
+        compactPreviewOrderIfNeededLocked()
     }
 
     private func removePreviewLocked(_ id: UUID) {
         guard let removed = previews.removeValue(forKey: id) else { return }
         previewTotalBytes = max(0, previewTotalBytes - removed.estimatedBytes)
-        if let pos = previewOrder.firstIndex(of: id) {
+        if let pos = previewOrder[previewOrderHead...].firstIndex(of: id) {
             previewOrder.remove(at: pos)
+        }
+    }
+
+    private func compactPreviewOrderIfNeededLocked() {
+        if previewOrderHead >= previewOrder.count {
+            previewOrder.removeAll(keepingCapacity: true)
+            previewOrderHead = 0
+        } else if previewOrderHead >= 64 && previewOrderHead * 2 >= previewOrder.count {
+            previewOrder.removeFirst(previewOrderHead)
+            previewOrderHead = 0
         }
     }
 
@@ -256,17 +301,15 @@ final class TransactionStore: @unchecked Sendable {
         var out: [HeaderField] = []
         out.reserveCapacity(fields.count)
         for field in fields {
-            total += field.name.utf8.count + field.value.utf8.count + 4
+            let lower = field.name.lowercased()
+            let shouldMask = policy.maskSensitive && policy.sensitiveNames.contains(lower)
+            let storedValue = shouldMask ? "***" : field.value
+            total += field.name.utf8.count + storedValue.utf8.count + 4
             if total > policy.maxBytes { break }
-            if policy.maskSensitive {
-                let lower = field.name.lowercased()
-                if policy.sensitiveNames.contains(lower) {
-                    out.append(HeaderField(name: field.name, value: "***"))
-                    redacted.insert(lower)
-                    continue
-                }
+            if shouldMask {
+                redacted.insert(lower)
             }
-            out.append(HeaderField(name: field.name, value: field.value))
+            out.append(HeaderField(name: field.name, value: storedValue))
         }
         return out
     }
@@ -335,9 +378,13 @@ final class TransactionStore: @unchecked Sendable {
         index.removeAll(keepingCapacity: true)
         previews.removeAll(keepingCapacity: true)
         previewOrder.removeAll(keepingCapacity: true)
+        previewOrderHead = 0
         previewTotalBytes = 0
         head = 0
         count = 0
+        revision &+= 1
+        cachedSnapshotRev = 0
+        cachedSnapshotData = nil
     }
 
     /// 按时间顺序只取最近 `limit` 条事务，避免 UI 快照拷贝整张 1000 条环形表。
@@ -369,6 +416,46 @@ final class TransactionStore: @unchecked Sendable {
             dict["hasPreview"] = hasPreview
             return dict
         }
+    }
+
+    /// 返回带版本号的实时事务快照 JSON（支持 `sinceRevision` 零拷贝跳过未变更响应，并按 revision 缓存序列化字节）。
+    func snapshotJSONData(limit: Int = 200, sinceRevision: UInt64? = nil) -> Data {
+        let takeLimit = max(1, limit)
+        lock.lock()
+        let rev = revision
+        if let sinceRevision, sinceRevision == rev {
+            lock.unlock()
+            return Data("{\"unchanged\":true,\"revision\":\(rev)}".utf8)
+        }
+        if cachedSnapshotRev == rev && cachedSnapshotLimit == takeLimit, let cached = cachedSnapshotData {
+            lock.unlock()
+            return cached
+        }
+        let take = min(count, takeLimit)
+        let startOffset = count - take
+        var items: [[String: Any]] = []
+        items.reserveCapacity(take)
+        for i in startOffset..<count {
+            if let transaction = ring[(head + i) % capacity] {
+                var dict = Self.baseDict(for: transaction)
+                dict["hasPreview"] = (previews[transaction.id] != nil)
+                items.append(dict)
+            }
+        }
+        lock.unlock()
+
+        let envelope: [String: Any] = ["revision": rev, "items": items]
+        let data = (try? JSONSerialization.data(withJSONObject: envelope))
+            ?? Data("{\"revision\":\(rev),\"items\":[]}".utf8)
+
+        lock.lock()
+        if revision == rev {
+            cachedSnapshotRev = rev
+            cachedSnapshotLimit = takeLimit
+            cachedSnapshotData = data
+        }
+        lock.unlock()
+        return data
     }
 
     /// 按需返回单条事务的完整详情（含脱敏请求/响应头与 base64 预览正文）。

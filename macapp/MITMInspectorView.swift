@@ -61,11 +61,22 @@ struct MITMTransactionDetailPayload: Decodable, Sendable {
 
 /// 后台解码后的单条事务展示快照（RequestsPane 与 CapturePane 共用）。
 struct DecodedHTTPBodySnapshot: Equatable, Sendable {
+    let id = UUID()
     let formatted: HTTPBodyDecoder.FormattedBody
     let originalSize: Int
     let truncated: Bool
     let contentType: String?
     let contentEncoding: String?
+    var previewImage: NSImage? = nil
+
+    static func == (lhs: DecodedHTTPBodySnapshot, rhs: DecodedHTTPBodySnapshot) -> Bool {
+        lhs.id == rhs.id
+            && lhs.formatted == rhs.formatted
+            && lhs.originalSize == rhs.originalSize
+            && lhs.truncated == rhs.truncated
+            && lhs.contentType == rhs.contentType
+            && lhs.contentEncoding == rhs.contentEncoding
+    }
 }
 
 /// 共享的头部列表展示组件。
@@ -243,8 +254,9 @@ struct MITMDecodedBodySectionView: View {
     let onCopyBody: ((String) -> Void)?
 
     @State private var mode: ViewMode = .formatted
-    @State private var cachedImage: (data: Data, image: NSImage?)?
-    @State private var cachedHex: (data: Data, text: String)?
+    @State private var cachedHex: (id: UUID, text: String)?
+    @State private var hexTask: Task<Void, Never>?
+    @State private var asyncImage: (id: UUID, image: NSImage?)?
 
     private static let binaryByteFormatter: ByteCountFormatter = {
         let f = ByteCountFormatter()
@@ -279,7 +291,7 @@ struct MITMDecodedBodySectionView: View {
                         .font(.system(size: 9, design: .monospaced))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    if let textToCopy = copyableText(body), let onCopyBody {
+                    if let textToCopy = copyableText(body, snapshotID: snapshot.id), let onCopyBody {
                         Button("复制正文") {
                             onCopyBody(textToCopy)
                         }
@@ -302,38 +314,58 @@ struct MITMDecodedBodySectionView: View {
                         .foregroundStyle(.orange)
                 }
 
-                contentView(body)
+                contentView(body, snapshot: snapshot)
             }
             .onAppear {
-                refreshCachesIfNeeded(for: body)
+                prepareAsyncAssetsIfNeeded(for: snapshot)
             }
-            .onChange(of: body.decodedData) { _, _ in
-                refreshCachesIfNeeded(for: body)
+            .onChange(of: snapshot.id) { _, _ in
+                prepareAsyncAssetsIfNeeded(for: snapshot)
             }
             .onChange(of: mode) { _, _ in
-                refreshCachesIfNeeded(for: body)
+                prepareAsyncAssetsIfNeeded(for: snapshot)
+            }
+            .onDisappear {
+                hexTask?.cancel()
+                hexTask = nil
             }
         }
     }
 
-    private func refreshCachesIfNeeded(_: Int = 0, for body: HTTPBodyDecoder.FormattedBody) {
-        if case .image = body.kind, cachedImage?.data != body.decodedData {
-            cachedImage = (body.decodedData, NSImage(data: body.decodedData))
+    private func prepareAsyncAssetsIfNeeded(for snapshot: DecodedHTTPBodySnapshot) {
+        let body = snapshot.formatted
+        let snapID = snapshot.id
+        if case .image = body.kind, snapshot.previewImage == nil, asyncImage?.id != snapID {
+            let data = body.decodedData
+            Task.detached(priority: .userInitiated) {
+                let img = NSImage(data: data)
+                await MainActor.run {
+                    asyncImage = (snapID, img)
+                }
+            }
         }
         let needsHex = mode == .hex || body.kind == .binary
             || (mode == .formatted && (body.formattedText ?? body.rawText) == nil)
-        if needsHex, body.hexPreview == nil, cachedHex?.data != body.decodedData {
-            cachedHex = (body.decodedData, HTTPBodyDecoder.hexDump(body.decodedData))
+        if needsHex, body.hexPreview == nil, cachedHex?.id != snapID {
+            hexTask?.cancel()
+            let data = body.decodedData
+            hexTask = Task.detached(priority: .userInitiated) {
+                let text = HTTPBodyDecoder.hexDump(data)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    cachedHex = (snapID, text)
+                }
+            }
         }
     }
 
     @ViewBuilder
-    private func contentView(_ body: HTTPBodyDecoder.FormattedBody) -> some View {
+    private func contentView(_ body: HTTPBodyDecoder.FormattedBody, snapshot: DecodedHTTPBodySnapshot) -> some View {
         switch mode {
         case .formatted:
             switch body.kind {
             case .image(let format):
-                imagePreview(data: body.decodedData, format: format)
+                imagePreview(data: body.decodedData, format: format, snapshot: snapshot)
             case .form where !body.formItems.isEmpty:
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(body.formItems) { item in
@@ -355,10 +387,10 @@ struct MITMDecodedBodySectionView: View {
                 if let text = body.formattedText ?? body.rawText {
                     monospaceTextBox(text)
                 } else {
-                    hexView(body)
+                    hexView(body, snapshotID: snapshot.id)
                 }
             case .binary:
-                hexView(body)
+                hexView(body, snapshotID: snapshot.id)
             case .empty:
                 EmptyView()
             }
@@ -374,13 +406,14 @@ struct MITMDecodedBodySectionView: View {
                     .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
             }
         case .hex:
-            hexView(body)
+            hexView(body, snapshotID: snapshot.id)
         }
     }
 
     @ViewBuilder
-    private func imagePreview(data: Data, format: String) -> some View {
-        let decoded = cachedImage?.data == data ? cachedImage?.image : NSImage(data: data)
+    private func imagePreview(data: Data, format: String, snapshot: DecodedHTTPBodySnapshot) -> some View {
+        let decoded = snapshot.previewImage
+            ?? (asyncImage?.id == snapshot.id ? asyncImage?.image : nil)
         if let nsImage = decoded {
             VStack(alignment: .leading, spacing: 6) {
                 Image(nsImage: nsImage)
@@ -395,10 +428,12 @@ struct MITMDecodedBodySectionView: View {
             }
             .padding(8)
             .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
-        } else {
+        } else if asyncImage?.id == snapshot.id {
             Text("（\(format) 图片解码失败，共 \(byteText(data.count))）")
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
+        } else {
+            ProgressView().controlSize(.small).padding(8)
         }
     }
 
@@ -412,11 +447,12 @@ struct MITMDecodedBodySectionView: View {
     }
 
     @ViewBuilder
-    private func hexView(_ body: HTTPBodyDecoder.FormattedBody) -> some View {
-        let hex = body.hexPreview
-            ?? (cachedHex?.data == body.decodedData ? cachedHex?.text : nil)
-            ?? HTTPBodyDecoder.hexDump(body.decodedData)
-        monospaceTextBox(hex)
+    private func hexView(_ body: HTTPBodyDecoder.FormattedBody, snapshotID: UUID) -> some View {
+        if let hex = body.hexPreview ?? (cachedHex?.id == snapshotID ? cachedHex?.text : nil) {
+            monospaceTextBox(hex)
+        } else {
+            ProgressView().controlSize(.small).padding(8)
+        }
     }
 
     private func kindBadge(_ kind: HTTPBodyDecoder.ContentKind) -> some View {
@@ -453,14 +489,13 @@ struct MITMDecodedBodySectionView: View {
         return decoded
     }
 
-    private func copyableText(_ body: HTTPBodyDecoder.FormattedBody) -> String? {
+    private func copyableText(_ body: HTTPBodyDecoder.FormattedBody, snapshotID: UUID) -> String? {
         switch mode {
         case .formatted: return body.formattedText ?? body.rawText ?? body.hexPreview
         case .raw: return body.rawText ?? body.hexPreview
         case .hex:
             return body.hexPreview
-                ?? (cachedHex?.data == body.decodedData ? cachedHex?.text : nil)
-                ?? HTTPBodyDecoder.hexDump(body.decodedData)
+                ?? (cachedHex?.id == snapshotID ? cachedHex?.text : nil)
         }
     }
 
@@ -508,16 +543,31 @@ struct MITMTransactionInspectorView: View {
                     .font(.system(size: 10))
 
                     Button("复制 cURL") {
-                        let curl = HTTPBodyDecoder.buildCURL(
-                            method: detail.method,
-                            url: detail.fullURL,
-                            headers: (detail.requestHeaders ?? []).map { ($0.name, $0.value) },
-                            body: detail.requestBodyData,
-                            transferEncoding: detail.requestChunked == true ? "chunked" : nil,
-                            contentEncoding: detail.requestContentEncoding
-                        )
-                        onCopyText(curl)
-                        actionNotice = "已复制 cURL"
+                        let reqMethod = detail.method
+                        let reqURL = detail.fullURL
+                        let reqHeaders = (detail.requestHeaders ?? []).map { ($0.name, $0.value) }
+                        let reqBody = detail.requestBodyData
+                        let reqTE = detail.requestChunked == true ? "chunked" : nil
+                        let reqCE = detail.requestContentEncoding
+                        if reqBody == nil {
+                            let curl = HTTPBodyDecoder.buildCURL(
+                                method: reqMethod, url: reqURL, headers: reqHeaders,
+                                body: nil, transferEncoding: reqTE, contentEncoding: reqCE
+                            )
+                            onCopyText(curl)
+                            actionNotice = "已复制 cURL"
+                        } else {
+                            Task.detached(priority: .userInitiated) {
+                                let curl = HTTPBodyDecoder.buildCURL(
+                                    method: reqMethod, url: reqURL, headers: reqHeaders,
+                                    body: reqBody, transferEncoding: reqTE, contentEncoding: reqCE
+                                )
+                                await MainActor.run {
+                                    onCopyText(curl)
+                                    actionNotice = "已复制 cURL"
+                                }
+                            }
+                        }
                     }
                     .buttonStyle(.borderless)
                     .font(.system(size: 10))
@@ -532,25 +582,13 @@ struct MITMTransactionInspectorView: View {
                     }
 
                     Button("重放") {
-                        composerDraft = ReplayRequestDraft(
-                            method: detail.method,
-                            url: detail.fullURL,
-                            headers: detail.requestHeaders ?? [],
-                            body: requestBody?.formatted.rawText,
-                            autoSend: true
-                        )
+                        composerDraft = makeReplayDraft(detail, autoSend: true)
                     }
                     .buttonStyle(.borderless)
                     .font(.system(size: 10))
 
                     Button("编辑重发") {
-                        composerDraft = ReplayRequestDraft(
-                            method: detail.method,
-                            url: detail.fullURL,
-                            headers: detail.requestHeaders ?? [],
-                            body: requestBody?.formatted.rawText,
-                            autoSend: false
-                        )
+                        composerDraft = makeReplayDraft(detail, autoSend: false)
                     }
                     .buttonStyle(.borderless)
                     .font(.system(size: 10))
@@ -638,6 +676,10 @@ struct MITMTransactionInspectorView: View {
         .onAppear { loadDetail() }
         .onChange(of: transactionID) { _, _ in
             actionNotice = nil
+            detail = nil
+            queryItems = []
+            requestBody = nil
+            responseBody = nil
             loadDetail()
         }
         .sheet(item: $composerDraft) { draft in
@@ -735,12 +777,17 @@ struct MITMTransactionInspectorView: View {
                         contentEncoding: decoded.requestContentEncoding,
                         isChunkedHint: decoded.requestChunked == true
                     )
+                    let img: NSImage? = {
+                        if case .image = formatted.kind { return NSImage(data: formatted.decodedData) }
+                        return nil
+                    }()
                     return DecodedHTTPBodySnapshot(
                         formatted: formatted,
                         originalSize: decoded.requestBodyOriginalSize ?? raw.count,
                         truncated: decoded.requestBodyTruncated ?? false,
                         contentType: decoded.requestContentType,
-                        contentEncoding: decoded.requestContentEncoding
+                        contentEncoding: decoded.requestContentEncoding,
+                        previewImage: img
                     )
                 }
                 let respSnap: DecodedHTTPBodySnapshot? = decoded.responseBodyData.map { raw in
@@ -751,12 +798,17 @@ struct MITMTransactionInspectorView: View {
                         contentEncoding: decoded.responseContentEncoding,
                         isChunkedHint: decoded.responseChunked == true
                     )
+                    let img: NSImage? = {
+                        if case .image = formatted.kind { return NSImage(data: formatted.decodedData) }
+                        return nil
+                    }()
                     return DecodedHTTPBodySnapshot(
                         formatted: formatted,
                         originalSize: decoded.responseBodyOriginalSize ?? raw.count,
                         truncated: decoded.responseBodyTruncated ?? false,
                         contentType: decoded.responseContentType ?? decoded.contentType,
-                        contentEncoding: decoded.responseContentEncoding
+                        contentEncoding: decoded.responseContentEncoding,
+                        previewImage: img
                     )
                 }
                 await MainActor.run {
@@ -769,6 +821,23 @@ struct MITMTransactionInspectorView: View {
                 }
             }
         }
+    }
+
+    private func makeReplayDraft(_ d: MITMTransactionDetailPayload, autoSend: Bool) -> ReplayRequestDraft {
+        let headers = d.requestHeaders ?? []
+        let hasRedacted = !(d.redactedNames ?? []).isEmpty || headers.contains { $0.value == "***" }
+        let rawText = requestBody?.formatted.rawText
+        let rawBin: Data? = (rawText == nil) ? requestBody?.formatted.decodedData : nil
+        return ReplayRequestDraft(
+            method: d.method,
+            url: d.fullURL,
+            headers: headers,
+            body: rawText,
+            rawBinaryBody: rawBin,
+            hasRedactedHeaders: hasRedacted,
+            isBodyTruncated: d.requestBodyTruncated ?? false,
+            autoSend: autoSend
+        )
     }
 
     private func statusColor(_ status: Int) -> Color {

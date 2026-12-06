@@ -421,6 +421,7 @@ final class H2UpstreamStream: @unchecked Sendable {
     private static let crlfBytes: [UInt8] = [0x0D, 0x0A]
 
     private func receiveBody(_ data: Data) {
+        guard !data.isEmpty else { return }
         lock.lock()
         if responseFinished || bodyForbidden {
             lock.unlock()

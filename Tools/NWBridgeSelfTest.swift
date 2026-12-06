@@ -77,10 +77,38 @@ struct NWBridgeSelfTest {
             try? await fdStream.send(Data("DF".utf8))
             sendSemaphore.signal()
         }
-        sendSemaphore.wait()
+        check("FDByteStream 发送未超时", sendSemaphore.wait(timeout: .now() + 5) == .success)
         let echoed = try? awaitReceive(fdStream)
         check("FDByteStream 收发", echoed == Data("DF".utf8),
               "\(String(describing: echoed))")
+
+        print("== FDByteStream 多轮收发与 EOF ==")
+        let fdStream2 = FDByteStream(fd: bridge.fd)
+        let multiSem = DispatchSemaphore(value: 0)
+        let multiBox = MITMBox2<Bool>()
+        Task.detached {
+            do {
+                try await fdStream2.send(Data("MULTI-1".utf8))
+                let got = try await fdStream2.receive(max: 4096)
+                multiBox.value = (got == Data("MULTI-1".utf8))
+            } catch {
+                multiBox.value = false
+            }
+            multiSem.signal()
+        }
+        let multiOK = multiSem.wait(timeout: .now() + 5) == .success
+        check("FDByteStream 多轮收发保序", multiOK && multiBox.value == true)
+
+        bridge.close()
+        let eofSem = DispatchSemaphore(value: 0)
+        let eofBox = MITMBox2<Bool>()
+        Task.detached {
+            let afterClose = try? await fdStream2.receive(max: 4096)
+            eofBox.value = (afterClose == nil || afterClose?.isEmpty == true)
+            eofSem.signal()
+        }
+        let eofOK = eofSem.wait(timeout: .now() + 5) == .success
+        check("FDByteStream 关闭后 receive 安全返回 EOF", eofOK && eofBox.value == true)
 
         print("")
         print(failed == 0 ? "全部通过（\(passed)）" : "失败 \(failed) / 通过 \(passed)")
@@ -100,7 +128,7 @@ struct NWBridgeSelfTest {
             box.value = try? await stream.receive(max: 4096)
             semaphore.signal()
         }
-        semaphore.wait()
+        _ = semaphore.wait(timeout: .now() + 5)
         return box.value ?? nil
     }
 
@@ -162,6 +190,7 @@ struct NWBridgeSelfTest {
 
 final class EchoServer: @unchecked Sendable {
     private let listener: NWListener
+    private let lock = NSLock()
     private var connections: [NWConnection] = []
     private(set) var port: UInt16 = 0
 
@@ -181,7 +210,9 @@ final class EchoServer: @unchecked Sendable {
         }
         listener.newConnectionHandler = { [weak self] connection in
             guard let self else { connection.cancel(); return }
+            self.lock.lock()
             self.connections.append(connection)
+            self.lock.unlock()
             connection.start(queue: .global())
             self.echo(connection)
         }
@@ -209,7 +240,11 @@ final class EchoServer: @unchecked Sendable {
     }
 
     func stop() {
-        for connection in connections { connection.cancel() }
+        lock.lock()
+        let snapshot = connections
+        connections.removeAll()
+        lock.unlock()
+        for connection in snapshot { connection.cancel() }
         listener.cancel()
     }
 }

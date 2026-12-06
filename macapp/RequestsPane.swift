@@ -156,9 +156,10 @@ private struct RequestsScopeCounts: Equatable {
     let mitm: Int
     let blocked: Int
     let failed: Int
+    let connections: Int
     let all: Int
 
-    static let empty = RequestsScopeCounts(active: 0, completed: 0, mitm: 0, blocked: 0, failed: 0, all: 0)
+    static let empty = RequestsScopeCounts(active: 0, completed: 0, mitm: 0, blocked: 0, failed: 0, connections: 0, all: 0)
 }
 
 private struct RequestsScopeBuckets {
@@ -238,6 +239,7 @@ private struct RequestsTableContainer: View {
                 try? await Task.sleep(for: .milliseconds(180))
                 guard !Task.isCancelled else { return }
                 store.addObserver()
+                store.addMITMObserver()
                 AppAttributionStore.shared.addObserver()
             }
         }
@@ -246,6 +248,7 @@ private struct RequestsTableContainer: View {
             loadTask = nil
             prefetchTask?.cancel()
             prefetchTask = nil
+            store.removeMITMObserver()
             store.removeObserver()
             AppAttributionStore.shared.removeObserver()
         }
@@ -302,7 +305,8 @@ private struct RequestsTableContainer: View {
                             contentEncoding: detail.responseContentEncoding,
                             isChunkedHint: detail.responseChunked == true
                         )
-                        guard let text = formatted.formattedText ?? formatted.rawText ?? formatted.hexPreview,
+                        if case .image = formatted.kind { return }
+                        guard let text = formatted.formattedText ?? formatted.rawText,
                               !text.isEmpty else { return }
                         await MainActor.run {
                             NSPasteboard.general.clearContents()
@@ -337,6 +341,7 @@ private struct RequestsTableContainer: View {
                     Task.detached(priority: .userInitiated) {
                         guard let detail = try? Self.detailDecoder.decode(MITMTransactionDetailPayload.self, from: data) else { return }
                         var bodyStr: String? = nil
+                        var rawBinary: Data? = nil
                         if let raw = detail.requestBodyData, !raw.isEmpty {
                             let dec = HTTPBodyDecoder.decodePayload(
                                 raw,
@@ -344,13 +349,23 @@ private struct RequestsTableContainer: View {
                                 contentEncoding: detail.requestContentEncoding,
                                 isChunkedHint: detail.requestChunked == true
                             )
-                            bodyStr = String(data: dec.data, encoding: .utf8)
+                            if let utf8 = String(data: dec.data, encoding: .utf8) {
+                                bodyStr = utf8
+                            } else {
+                                rawBinary = dec.data
+                            }
                         }
+                        let headers = detail.requestHeaders ?? []
+                        let hasRedacted = !(detail.redactedNames ?? []).isEmpty
+                            || headers.contains { $0.value == "***" }
                         let draft = ReplayRequestDraft(
                             method: detail.method,
                             url: detail.fullURL,
-                            headers: detail.requestHeaders ?? [],
+                            headers: headers,
                             body: bodyStr,
+                            rawBinaryBody: rawBinary,
+                            hasRedactedHeaders: hasRedacted,
+                            isBodyTruncated: detail.requestBodyTruncated ?? false,
                             autoSend: autoSend
                         )
                         await MainActor.run {
@@ -380,11 +395,12 @@ private struct RequestsTableContainer: View {
         return HStack(spacing: 12) {
             countText("活跃", c.active, .accentColor)
             countText("完成", c.completed, .green)
-            countText("MITM", c.mitm, .purple)
             countText("拦截", c.blocked, .orange)
             countText("失败", c.failed, .red)
+            Divider().frame(height: 10)
+            countText("MITM", c.mitm, .purple)
             Spacer(minLength: 8)
-            Text("共 \(c.all) 条")
+            Text("连接 \(c.connections) · MITM \(c.mitm)")
                 .foregroundStyle(.secondary)
         }
         .font(.system(size: 10.5, weight: .medium))
@@ -434,13 +450,10 @@ private struct RequestsTableContainer: View {
     }
 
     private func rebuildBuckets() {
-        let source = store.rows + store.mitmRows
         var activeCount = 0
-        var mitmCount = 0
         var blockedCount = 0
         var failedCount = 0
-        for row in source {
-            if row.isMITM { mitmCount += 1 }
+        for row in store.rows {
             switch row.state {
             case .active: activeCount += 1
             case .rejected, .blocked: blockedCount += 1
@@ -448,14 +461,17 @@ private struct RequestsTableContainer: View {
             case .completed: break
             }
         }
-        let totalCount = source.count
+        let connCount = store.rows.count
+        let mitmCount = store.mitmRows.count
+        let source = store.rows + store.mitmRows
         let counts = RequestsScopeCounts(
             active: activeCount,
-            completed: totalCount - activeCount - blockedCount - failedCount,
+            completed: max(0, connCount - activeCount - blockedCount - failedCount),
             mitm: mitmCount,
             blocked: blockedCount,
             failed: failedCount,
-            all: totalCount
+            connections: connCount,
+            all: source.count
         )
 
         let q = search.trimmingCharacters(in: .whitespaces).lowercased()
@@ -463,22 +479,7 @@ private struct RequestsTableContainer: View {
         if q.isEmpty {
             matched = source
         } else {
-            matched = source.filter { row in
-                row.target.lowercased().contains(q)
-                    || "\(row.port)".contains(q)
-                    || row.countryText.lowercased().contains(q)
-                    || (row.countryCode?.lowercased().contains(q) ?? false)
-                    || row.remoteText.lowercased().contains(q)
-                    || row.policyText.lowercased().contains(q)
-                    || row.protoText.lowercased().contains(q)
-                    || row.kindLabel.lowercased().contains(q)
-                    || (row.method?.lowercased().contains(q) ?? false)
-                    || (row.fullURL?.lowercased().contains(q) ?? false)
-                    || (row.statusCode.map(String.init)?.contains(q) ?? false)
-                    || (row.statusCode.map { "\($0 / 100)xx" } == q)
-                    || (row.isMITM && "mitm".contains(q))
-                    || (row.error?.lowercased().contains(q) ?? false)
-            }
+            matched = source.filter { $0.searchBlob.contains(q) }
         }
 
         let sortedAll = Self.sortRows(matched, by: sortOrder)
@@ -488,7 +489,7 @@ private struct RequestsTableContainer: View {
         var blockedRows: [RequestRow] = []
         var failedRows: [RequestRow] = []
         activeRows.reserveCapacity(activeCount)
-        completedRows.reserveCapacity(max(0, totalCount - activeCount - blockedCount - failedCount))
+        completedRows.reserveCapacity(max(0, connCount - activeCount - blockedCount - failedCount))
         mitmRows.reserveCapacity(mitmCount)
         blockedRows.reserveCapacity(blockedCount)
         failedRows.reserveCapacity(failedCount)
@@ -1141,6 +1142,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                     host: row.host,
                     port: row.port,
                     url: row.url,
+                    fullURL: row.fullURL,
                     exit: row.exit,
                     relayID: row.relayID,
                     state: row.state,
@@ -1182,6 +1184,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                 host: row.host,
                 port: row.port,
                 url: row.url,
+                fullURL: row.fullURL,
                 exit: row.exit,
                 relayID: row.relayID,
                 state: row.state,
@@ -2137,6 +2140,7 @@ struct RequestActionContext {
     let host: String
     let port: UInt16
     let url: URL?
+    let fullURL: String?
     let exit: String
     let relayID: String?
     let state: RequestRow.State
@@ -2145,9 +2149,9 @@ struct RequestActionContext {
     /// 实时 MITM 事务 UUID；普通连接为 nil。
     let mitmTransactionID: String?
 
-    /// 可复制的地址：网页端口给 URL，其它端口给 host:port。
+    /// 可复制的地址：MITM 优先给完整 URL，其次 URL，其它端口给 host:port。
     var copyText: String {
-        url?.absoluteString ?? "\(host):\(port)"
+        fullURL ?? url?.absoluteString ?? "\(host):\(port)"
     }
 }
 
@@ -2320,6 +2324,12 @@ private struct RawMITMTransactionRecord: Decodable, Sendable {
     }
 }
 
+private struct RawMITMTransactionsEnvelope: Decodable, Sendable {
+    let revision: UInt64
+    let unchanged: Bool?
+    let items: [RawMITMTransactionRecord]?
+}
+
 /// 请求记录是运行时数据——进程重启即消失，不该写进 `state.json` 当持久化
 /// 状态。这里直接走 `sendProviderMessage`，顺带拿到 NE 现算的瞬时上下行
 /// 速率；引用计数 + 窗口可见性联动保证没人看页面或窗口不可见时零轮询。
@@ -2343,10 +2353,14 @@ final class RequestsStore: ObservableObject {
     @Published private(set) var revision: UInt64 = 0
 
     private var observerCount = 0
+    private var mitmObserverCount = 0
     private var timer: Timer?
     private var inFlight = false
     private var lastTopologyFingerprint: UInt64 = 0
     private var endedRowCache: [String: RequestRow] = [:]
+    private var lastMITMRevision: UInt64? = nil
+    private var endedMITMRowCache: [String: RequestRow] = [:]
+    private nonisolated static let jsonDecoder = JSONDecoder()
 
     private init() {}
 
@@ -2367,11 +2381,28 @@ final class RequestsStore: ObservableObject {
         }
     }
 
+    func addMITMObserver() {
+        mitmObserverCount += 1
+        if mitmObserverCount == 1 {
+            lastMITMRevision = nil
+            refresh()
+        }
+    }
+
+    func removeMITMObserver() {
+        mitmObserverCount = max(0, mitmObserverCount - 1)
+        if mitmObserverCount == 0 {
+            lastMITMRevision = nil
+        }
+    }
+
     func clearMemoryCache() {
         guard observerCount == 0 else { return }
         if !rows.isEmpty { rows.removeAll() }
         if !mitmRows.isEmpty { mitmRows.removeAll() }
         endedRowCache.removeAll()
+        endedMITMRowCache.removeAll()
+        lastMITMRevision = nil
         activeCount = 0
         if statusCounts != RequestStatusCounts() { statusCounts = RequestStatusCounts() }
         lastTopologyFingerprint = 0
@@ -2382,6 +2413,15 @@ final class RequestsStore: ObservableObject {
         guard !inFlight else { return }
         inFlight = true
         let existingEnded = endedRowCache
+        let existingEndedMITM = endedMITMRowCache
+        let shouldFetchMITM = (mitmObserverCount > 0) && MITMSettings.isEnabled
+        let sinceMITMRev = shouldFetchMITM ? lastMITMRevision : nil
+        if !MITMSettings.isEnabled && !mitmRows.isEmpty {
+            mitmRows.removeAll()
+            endedMITMRowCache.removeAll()
+            lastMITMRevision = nil
+            revision &+= 1
+        }
         let box = RefreshDataBox()
         let group = DispatchGroup()
 
@@ -2391,10 +2431,12 @@ final class RequestsStore: ObservableObject {
             group.leave()
         }
 
-        group.enter()
-        MergedTunnel.fetchMITMTransactionsData { data in
-            box.setMITM(data)
-            group.leave()
+        if shouldFetchMITM {
+            group.enter()
+            MergedTunnel.fetchMITMTransactionsData(sinceRevision: sinceMITMRev) { data in
+                box.setMITM(data)
+                group.leave()
+            }
         }
 
         group.notify(queue: .main) { [weak self] in
@@ -2407,7 +2449,8 @@ final class RequestsStore: ObservableObject {
                 let parsed = Self.decodeRefreshPayload(
                     reqData: reqData,
                     mitmData: mitmData,
-                    existingEnded: existingEnded
+                    existingEnded: existingEnded,
+                    existingEndedMITM: existingEndedMITM
                 )
                 await MainActor.run { [weak self] in
                     self?.applyRefreshPayload(parsed)
@@ -2423,12 +2466,15 @@ final class RequestsStore: ObservableObject {
         let counts: RequestStatusCounts
         let topoFP: UInt64
         let nextMITM: [RequestRow]?
+        let nextMITMRevision: UInt64?
+        let nextEndedMITMCache: [String: RequestRow]?
     }
 
     private nonisolated static func decodeRefreshPayload(
         reqData: Data?,
         mitmData: Data?,
-        existingEnded: [String: RequestRow]
+        existingEnded: [String: RequestRow],
+        existingEndedMITM: [String: RequestRow]
     ) -> DecodedRefreshPayload {
         let now = Date().timeIntervalSince1970
         var next: [RequestRow] = []
@@ -2438,7 +2484,7 @@ final class RequestsStore: ObservableObject {
         var reqDecodedOK = false
 
         if let reqData,
-           let decoded = try? JSONDecoder().decode([RawRequestRecord].self, from: reqData) {
+           let decoded = try? Self.jsonDecoder.decode([RawRequestRecord].self, from: reqData) {
             reqDecodedOK = true
             next.reserveCapacity(decoded.count)
             nextEndedCache.reserveCapacity(min(decoded.count, 512))
@@ -2474,9 +2520,40 @@ final class RequestsStore: ObservableObject {
         let topoFP = UInt64(bitPattern: Int64(topoHasher.finalize()))
 
         var nextMITM: [RequestRow]? = nil
-        if let mitmData,
-           let decodedMITM = try? JSONDecoder().decode([RawMITMTransactionRecord].self, from: mitmData) {
-            nextMITM = decodedMITM.map { RequestRow(mitm: $0, now: now) }
+        var nextMITMRevision: UInt64? = nil
+        var nextEndedMITMCache: [String: RequestRow]? = nil
+        if let mitmData {
+            if let env = try? Self.jsonDecoder.decode(RawMITMTransactionsEnvelope.self, from: mitmData) {
+                nextMITMRevision = env.revision
+                if env.unchanged != true, let items = env.items {
+                    var mitmList: [RequestRow] = []
+                    var mitmEnded: [String: RequestRow] = [:]
+                    mitmList.reserveCapacity(items.count)
+                    mitmEnded.reserveCapacity(min(items.count, 256))
+                    for raw in items {
+                        let key = "mitm|\(raw.id)"
+                        let row: RequestRow
+                        if raw.endedAt != nil,
+                           let cached = existingEndedMITM[key],
+                           cached.hasPreview == (raw.hasPreview ?? false),
+                           cached.bytesIn == (raw.bytesDown ?? 0),
+                           cached.bytesOut == (raw.bytesUp ?? 0),
+                           cached.statusCode == raw.status {
+                            row = cached
+                        } else {
+                            row = RequestRow(mitm: raw, now: now)
+                        }
+                        mitmList.append(row)
+                        if row.ended {
+                            mitmEnded[row.id] = row
+                        }
+                    }
+                    nextMITM = mitmList
+                    nextEndedMITMCache = mitmEnded
+                }
+            } else if let legacy = try? Self.jsonDecoder.decode([RawMITMTransactionRecord].self, from: mitmData) {
+                nextMITM = legacy.map { RequestRow(mitm: $0, now: now) }
+            }
         }
         return DecodedRefreshPayload(
             reqDecodedOK: reqDecodedOK,
@@ -2484,7 +2561,9 @@ final class RequestsStore: ObservableObject {
             nextEndedCache: nextEndedCache,
             counts: counts,
             topoFP: topoFP,
-            nextMITM: nextMITM
+            nextMITM: nextMITM,
+            nextMITMRevision: nextMITMRevision,
+            nextEndedMITMCache: nextEndedMITMCache
         )
     }
 
@@ -2508,6 +2587,12 @@ final class RequestsStore: ObservableObject {
                 self.lastTopologyFingerprint = parsed.topoFP
                 self.topologyRevision &+= 1
             }
+        }
+        if let rev = parsed.nextMITMRevision {
+            self.lastMITMRevision = rev
+        }
+        if let endedMITM = parsed.nextEndedMITMCache {
+            self.endedMITMRowCache = endedMITM
         }
         if let nextMITM = parsed.nextMITM, nextMITM != self.mitmRows {
             self.mitmRows = nextMITM
@@ -2614,6 +2699,8 @@ struct RequestRow: Identifiable, Equatable, Sendable {
     let fullURL: String?
     /// NE 内存预览是否仍可用。
     let hasPreview: Bool
+    /// 预计算小写检索文本，避免每次刷新在主线程重复分配大量临时字符串。
+    let searchBlob: String
 
     fileprivate init(_ r: RawRequestRecord, now: Double) {
         let host = r.host
@@ -2695,6 +2782,17 @@ struct RequestRow: Identifiable, Equatable, Sendable {
         self.statusCode = nil
         self.fullURL = nil
         self.hasPreview = false
+        self.searchBlob = [
+            host,
+            "\(port)",
+            self.countryText,
+            normalizedCountry ?? "",
+            self.remoteText,
+            self.policyText,
+            self.protoText,
+            self.kindLabel,
+            errorText ?? "",
+        ].joined(separator: "\n").lowercased()
     }
 
     fileprivate init(mitm r: RawMITMTransactionRecord, now: Double) {
@@ -2761,6 +2859,17 @@ struct RequestRow: Identifiable, Equatable, Sendable {
         self.statusCode = r.status
         self.fullURL = urlStr
         self.hasPreview = r.hasPreview ?? false
+        let statusStr = r.status.map { "\($0) \($0 / 100)xx" } ?? ""
+        self.searchBlob = [
+            "\(r.method) \(urlStr)",
+            "\(r.port)",
+            self.remoteText,
+            self.policyText,
+            self.protoText,
+            self.kindLabel,
+            statusStr,
+            r.error ?? "",
+        ].joined(separator: "\n").lowercased()
     }
 
     /// 连接对应的 URL：MITM 事务直接返回完整 URL；普通连接按 80/443 拼装。

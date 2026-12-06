@@ -34,6 +34,7 @@ enum HTTPBodyDecoder {
         let chunkedComplete: Bool
         let appliedEncodings: [String]
         let decompressionFailed: Bool
+        let decompressionIncomplete: Bool
         let sizeLimitExceeded: Bool
         let note: String?
     }
@@ -67,7 +68,8 @@ enum HTTPBodyDecoder {
         transferEncoding: String? = nil,
         contentEncoding: String? = nil,
         isChunkedHint: Bool = false,
-        maxOutputBytes: Int = defaultMaxDecompressedBytes
+        maxOutputBytes: Int = defaultMaxDecompressedBytes,
+        strictDecompression: Bool = false
     ) -> DecodedPayload {
         guard !raw.isEmpty else {
             return DecodedPayload(
@@ -76,6 +78,7 @@ enum HTTPBodyDecoder {
                 chunkedComplete: true,
                 appliedEncodings: [],
                 decompressionFailed: false,
+                decompressionIncomplete: false,
                 sizeLimitExceeded: false,
                 note: nil
             )
@@ -102,6 +105,7 @@ enum HTTPBodyDecoder {
         let encodings = parseEncodings(contentEncoding)
         var applied: [String] = []
         var decompressionFailed = false
+        var decompressionIncomplete = false
         var sizeLimitExceeded = false
 
         // HTTP Content-Encoding 按编码顺序声明，解码必须逆序执行。
@@ -111,6 +115,16 @@ enum HTTPBodyDecoder {
             case .success(let out):
                 working = out
                 applied.append(enc)
+            case .partial(let out, let reason):
+                if strictDecompression {
+                    decompressionFailed = true
+                    notes.append("\(enc) 解压失败（\(reason)）")
+                } else {
+                    working = out
+                    applied.append(enc)
+                    decompressionIncomplete = true
+                    notes.append("\(enc) 流不完整（\(reason)），已尽力还原前 \(out.count) 字节")
+                }
             case .limitExceeded(let partial):
                 working = partial
                 applied.append(enc)
@@ -120,7 +134,7 @@ enum HTTPBodyDecoder {
                 decompressionFailed = true
                 notes.append("\(enc) 解压失败（\(reason)），保留原始字节")
             }
-            if decompressionFailed || sizeLimitExceeded { break }
+            if decompressionFailed || decompressionIncomplete || sizeLimitExceeded { break }
         }
 
         return DecodedPayload(
@@ -129,6 +143,7 @@ enum HTTPBodyDecoder {
             chunkedComplete: chunkedComplete,
             appliedEncodings: applied,
             decompressionFailed: decompressionFailed,
+            decompressionIncomplete: decompressionIncomplete,
             sizeLimitExceeded: sizeLimitExceeded,
             note: notes.isEmpty ? nil : notes.joined(separator: "；")
         )
@@ -293,83 +308,69 @@ enum HTTPBodyDecoder {
         let complete: Bool
     }
 
-    /// 解析 HTTP/1.1 chunked 编码。
+    /// 解析 HTTP/1.1 chunked 编码（零拷贝缓冲扫描）。
     /// 支持 chunk-ext（`;...`）、大小写 hex 长度，以及不完整/截断数据的尽力还原。
+    /// 严格拒绝负数/符号前缀和溢出；终止块仅在看到完整空行 `\r\n` 时才标记 `complete = true`。
     static func dechunk(_ input: Data) -> DechunkResult {
         var out = Data()
         var validPrefix = false
-        let bytes = [UInt8](input)
-        let n = bytes.count
-        var pos = 0
 
-        while pos < n {
-            // 找行尾 \r\n
-            guard let crlf = findCRLF(in: bytes, from: pos) else {
-                break
-            }
-            let lineBytes = bytes[pos..<crlf]
-            guard let line = String(bytes: lineBytes, encoding: .ascii) else {
-                return DechunkResult(data: input, validPrefix: false, complete: false)
-            }
-            let sizeToken: String
-            if let semi = line.firstIndex(of: ";") {
-                sizeToken = String(line[..<semi]).trimmingCharacters(in: .whitespaces)
-            } else {
-                sizeToken = line.trimmingCharacters(in: .whitespaces)
-            }
-            guard !sizeToken.isEmpty, let chunkSize = Int(sizeToken, radix: 16), chunkSize >= 0 else {
-                return DechunkResult(data: validPrefix ? out : input,
-                                     validPrefix: validPrefix,
-                                     complete: false)
-            }
-            validPrefix = true
-            pos = crlf + 2
+        let complete: Bool = input.withUnsafeBytes { rawBuf -> Bool in
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            let n = bytes.count
+            var pos = 0
 
-            if chunkSize == 0 {
-                // 跳过可选 trailer headers 直到空行 \r\n
+            while pos < n {
+                guard let crlf = findCRLF(in: bytes, from: pos) else {
+                    break
+                }
+                guard let chunkSize = parseStrictHexSize(bytes: bytes, from: pos, to: crlf) else {
+                    return false
+                }
+                validPrefix = true
+                pos = crlf + 2
+
+                if chunkSize == 0 {
+                    // 仅在看到终结空行 `\r\n`（无 trailer）或 trailer 后的 `\r\n\r\n` 时才算完整。
+                    while pos < n {
+                        guard let nextCRLF = findCRLF(in: bytes, from: pos) else {
+                            return false
+                        }
+                        if nextCRLF == pos {
+                            return true
+                        }
+                        pos = nextCRLF + 2
+                    }
+                    return false
+                }
+
+                let available = n - pos
+                if available < chunkSize {
+                    if available > 0, let base = bytes.baseAddress {
+                        out.append(base.advanced(by: pos), count: available)
+                    }
+                    return false
+                }
+                if chunkSize > 0, let base = bytes.baseAddress {
+                    out.append(base.advanced(by: pos), count: chunkSize)
+                }
+                pos += chunkSize
+
                 if pos + 1 < n, bytes[pos] == 0x0D, bytes[pos + 1] == 0x0A {
-                    return DechunkResult(data: out, validPrefix: true, complete: true)
+                    pos += 2
+                } else {
+                    return false
                 }
-                while pos < n {
-                    guard let nextCRLF = findCRLF(in: bytes, from: pos) else {
-                        return DechunkResult(data: out, validPrefix: true, complete: true)
-                    }
-                    if nextCRLF == pos {
-                        return DechunkResult(data: out, validPrefix: true, complete: true)
-                    }
-                    pos = nextCRLF + 2
-                }
-                return DechunkResult(data: out, validPrefix: true, complete: true)
             }
-
-            let available = n - pos
-            if available < chunkSize {
-                // 被截断：保留当前已收到的前缀
-                if available > 0 {
-                    out.append(contentsOf: bytes[pos..<n])
-                }
-                return DechunkResult(data: out, validPrefix: true, complete: false)
-            }
-            out.append(contentsOf: bytes[pos..<(pos + chunkSize)])
-            pos += chunkSize
-
-            // 块后的 \r\n
-            if pos + 1 < n, bytes[pos] == 0x0D, bytes[pos + 1] == 0x0A {
-                pos += 2
-            } else if pos < n {
-                // 缺少规范 \r\n，视为截断
-                return DechunkResult(data: out, validPrefix: true, complete: false)
-            } else {
-                return DechunkResult(data: out, validPrefix: true, complete: false)
-            }
+            return false
         }
 
         return DechunkResult(data: validPrefix ? out : input,
                              validPrefix: validPrefix,
-                             complete: false)
+                             complete: complete)
     }
 
-    private static func findCRLF(in bytes: [UInt8], from start: Int) -> Int? {
+    private static func findCRLF(in bytes: UnsafeBufferPointer<UInt8>, from start: Int) -> Int? {
         guard start + 1 < bytes.count else { return nil }
         var i = start
         let limit = bytes.count - 1
@@ -380,10 +381,143 @@ enum HTTPBodyDecoder {
         return nil
     }
 
+    /// 严格解析 chunk size（仅允许 ASCII 十六进制数字与可选 `;ext`；拒绝 `+`/`-` 与溢出）。
+    private static func parseStrictHexSize(bytes: UnsafeBufferPointer<UInt8>, from start: Int, to end: Int) -> Int? {
+        var limit = start
+        while limit < end && bytes[limit] != 0x3B /* ';' */ {
+            limit += 1
+        }
+        var s = start
+        var e = limit
+        while s < e && (bytes[s] == 0x20 || bytes[s] == 0x09) { s += 1 }
+        while e > s && (bytes[e - 1] == 0x20 || bytes[e - 1] == 0x09) { e -= 1 }
+        guard s < e, (e - s) <= 15 else { return nil }
+
+        var value = 0
+        for i in s..<e {
+            let b = bytes[i]
+            let digit: Int
+            if b >= 0x30 && b <= 0x39 {
+                digit = Int(b - 0x30)
+            } else if b >= 0x61 && b <= 0x66 {
+                digit = Int(b - 0x61 + 10)
+            } else if b >= 0x41 && b <= 0x46 {
+                digit = Int(b - 0x41 + 10)
+            } else {
+                return nil
+            }
+            let (shifted, ov1) = value.multipliedReportingOverflow(by: 16)
+            if ov1 { return nil }
+            let (next, ov2) = shifted.addingReportingOverflow(digit)
+            if ov2 { return nil }
+            value = next
+        }
+        return value
+    }
+
+    /// 增量式 HTTP/1.1 chunked 流状态机（O(N) 线性时间，避免每分片从头扫描的 O(N^2) 开销）。
+    struct ChunkedStreamParser: Sendable {
+        enum Status: Equatable, Sendable {
+            case needMore
+            case complete
+            case malformed
+        }
+
+        private enum State: Sendable {
+            case sizeLine
+            case chunkData(remaining: Int)
+            case chunkCRLF
+            case trailers
+            case complete
+            case malformed
+        }
+
+        private var buffer = Data()
+        private var offset = 0
+        private var state: State = .sizeLine
+
+        mutating func feed(_ chunk: Data) -> Status {
+            if case .complete = state { return .complete }
+            if case .malformed = state { return .malformed }
+            if !chunk.isEmpty {
+                if offset == buffer.count {
+                    buffer = chunk
+                    offset = 0
+                } else {
+                    buffer.append(chunk)
+                }
+            }
+
+            let status: Status = buffer.withUnsafeBytes { rawBuf -> Status in
+                let bytes = rawBuf.bindMemory(to: UInt8.self)
+                let n = bytes.count
+                while true {
+                    switch state {
+                    case .sizeLine:
+                        guard let crlf = HTTPBodyDecoder.findCRLF(in: bytes, from: offset) else {
+                            return .needMore
+                        }
+                        guard let size = HTTPBodyDecoder.parseStrictHexSize(bytes: bytes, from: offset, to: crlf) else {
+                            state = .malformed
+                            return .malformed
+                        }
+                        offset = crlf + 2
+                        if size == 0 {
+                            state = .trailers
+                        } else {
+                            state = .chunkData(remaining: size)
+                        }
+                    case .chunkData(let remaining):
+                        let available = n - offset
+                        if available < remaining {
+                            state = .chunkData(remaining: remaining - available)
+                            offset = n
+                            return .needMore
+                        }
+                        offset += remaining
+                        state = .chunkCRLF
+                    case .chunkCRLF:
+                        guard n - offset >= 2 else { return .needMore }
+                        guard bytes[offset] == 0x0D && bytes[offset + 1] == 0x0A else {
+                            state = .malformed
+                            return .malformed
+                        }
+                        offset += 2
+                        state = .sizeLine
+                    case .trailers:
+                        guard let crlf = HTTPBodyDecoder.findCRLF(in: bytes, from: offset) else {
+                            return .needMore
+                        }
+                        if crlf == offset {
+                            offset += 2
+                            state = .complete
+                            return .complete
+                        }
+                        offset = crlf + 2
+                    case .complete:
+                        return .complete
+                    case .malformed:
+                        return .malformed
+                    }
+                }
+            }
+
+            if offset == buffer.count {
+                buffer.removeAll(keepingCapacity: buffer.count <= 64 * 1024)
+                offset = 0
+            } else if offset >= 64 * 1024 && offset * 2 >= buffer.count {
+                buffer = Data(buffer[(buffer.startIndex + offset)...])
+                offset = 0
+            }
+            return status
+        }
+    }
+
     // MARK: - Content-Encoding 解压（gzip / deflate / br）
 
     enum DecompressOutcome: Equatable, Sendable {
         case success(Data)
+        case partial(Data, String)
         case limitExceeded(Data)
         case failed(String)
     }
@@ -408,16 +542,21 @@ enum HTTPBodyDecoder {
         case "deflate":
             // HTTP deflate 可能是 zlib 封装（RFC 1950）或 raw deflate（RFC 1951）。
             if input.count >= 2, isZlibHeader(input) {
-                let rawPayload = input.dropFirst(2)
-                let res = streamDecompress(Data(rawPayload), algorithm: COMPRESSION_ZLIB, maxOutputBytes: maxOutputBytes)
-                if case .failed = res {
-                    return streamDecompress(input, algorithm: COMPRESSION_ZLIB, maxOutputBytes: maxOutputBytes)
+                let zlibRes = streamDecompressDetailed(input, startOffset: 2, algorithm: COMPRESSION_ZLIB, maxOutputBytes: maxOutputBytes).outcome
+                switch zlibRes {
+                case .success, .limitExceeded:
+                    return zlibRes
+                case .partial, .failed:
+                    let rawRes = streamDecompressDetailed(input, startOffset: 0, algorithm: COMPRESSION_ZLIB, maxOutputBytes: maxOutputBytes).outcome
+                    if case .success = rawRes { return rawRes }
+                    if case .limitExceeded = rawRes { return rawRes }
+                    if case .partial = zlibRes { return zlibRes }
+                    return rawRes
                 }
-                return res
             }
-            return streamDecompress(input, algorithm: COMPRESSION_ZLIB, maxOutputBytes: maxOutputBytes)
+            return streamDecompressDetailed(input, startOffset: 0, algorithm: COMPRESSION_ZLIB, maxOutputBytes: maxOutputBytes).outcome
         case "br":
-            return streamDecompress(input, algorithm: COMPRESSION_BROTLI, maxOutputBytes: maxOutputBytes)
+            return streamDecompressDetailed(input, startOffset: 0, algorithm: COMPRESSION_BROTLI, maxOutputBytes: maxOutputBytes).outcome
         case "identity", "":
             return .success(input)
         default:
@@ -425,39 +564,119 @@ enum HTTPBodyDecoder {
         }
     }
 
-    /// 剥离 RFC 1952 gzip 头并使用 raw deflate (`COMPRESSION_ZLIB`) 解压。
+    /// 剥离 RFC 1952 gzip 头并使用 raw deflate (`COMPRESSION_ZLIB`) 解压，支持多 member 串联与截断预览。
     private static func decompressGzip(_ input: Data, maxOutputBytes: Int) -> DecompressOutcome {
-        let bytes = [UInt8](input)
-        guard bytes.count >= 18, bytes[0] == 0x1F, bytes[1] == 0x8B, bytes[2] == 0x08 else {
-            return .failed("非法 gzip 魔数")
+        let totalCount = input.count
+        var combined = Data()
+        var pos = 0
+        var remainingBudget = max(1, maxOutputBytes)
+
+        while pos < totalCount {
+            enum HeaderCheck {
+                case valid(payloadOffset: Int)
+                case invalid(String)
+            }
+            let check: HeaderCheck = input.withUnsafeBytes { rawBuf -> HeaderCheck in
+                let bytes = rawBuf.bindMemory(to: UInt8.self)
+                guard pos + 10 <= bytes.count,
+                      bytes[pos] == 0x1F, bytes[pos + 1] == 0x8B, bytes[pos + 2] == 0x08 else {
+                    return .invalid("非法 gzip 魔数")
+                }
+                let flg = bytes[pos + 3]
+                var offset = pos + 10
+                // FEXTRA
+                if (flg & 0x04) != 0 {
+                    guard offset + 2 <= bytes.count else { return .invalid("gzip FEXTRA 截断") }
+                    let xlen = Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8)
+                    offset += 2 + xlen
+                }
+                // FNAME
+                if (flg & 0x08) != 0 {
+                    while offset < bytes.count && bytes[offset] != 0 { offset += 1 }
+                    offset += 1
+                }
+                // FCOMMENT
+                if (flg & 0x10) != 0 {
+                    while offset < bytes.count && bytes[offset] != 0 { offset += 1 }
+                    offset += 1
+                }
+                // FHCRC
+                if (flg & 0x02) != 0 {
+                    offset += 2
+                }
+                guard offset <= bytes.count else { return .invalid("gzip 头部截断") }
+                return .valid(payloadOffset: offset)
+            }
+
+            switch check {
+            case .invalid(let reason):
+                return combined.isEmpty ? .failed(reason) : .partial(combined, reason)
+            case .valid(let payloadOffset):
+                let (outcome, consumed) = streamDecompressDetailed(
+                    input,
+                    startOffset: payloadOffset,
+                    algorithm: COMPRESSION_ZLIB,
+                    maxOutputBytes: remainingBudget
+                )
+                switch outcome {
+                case .success(let out):
+                    combined.append(out)
+                    remainingBudget -= out.count
+                    // Apple Compression 会消费整个输入切片导致 src_size=0；
+                    // 通过精确匹配 [CRC32(4B) + ISIZE(4B) + 0x1F 0x8B 0x08] 定位下一 member。
+                    if let nextMember = findNextGzipMember(in: input, afterHeaderOffset: payloadOffset, decodedMember: out) {
+                        if remainingBudget <= 0 {
+                            return .limitExceeded(combined)
+                        }
+                        pos = nextMember
+                        continue
+                    }
+                    return .success(combined)
+                case .partial(let out, let reason):
+                    combined.append(out)
+                    return combined.isEmpty ? .failed(reason) : .partial(combined, reason)
+                case .limitExceeded(let out):
+                    combined.append(out)
+                    return .limitExceeded(combined)
+                case .failed(let reason):
+                    return combined.isEmpty ? .failed(reason) : .partial(combined, reason)
+                }
+            }
         }
-        let flg = bytes[3]
-        var offset = 10
-        // FEXTRA
-        if (flg & 0x04) != 0 {
-            guard offset + 2 <= bytes.count else { return .failed("gzip FEXTRA 截断") }
-            let xlen = Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8)
-            offset += 2 + xlen
+        return .success(combined)
+    }
+
+    private static func findNextGzipMember(
+        in input: Data,
+        afterHeaderOffset payloadOffset: Int,
+        decodedMember: Data
+    ) -> Int? {
+        let minNext = payloadOffset + 8
+        let total = input.count
+        guard minNext + 10 <= total else { return nil }
+        let expectedCRC = crc32(decodedMember)
+        let expectedSize = UInt32(truncatingIfNeeded: decodedMember.count)
+        return input.withUnsafeBytes { rawBuf -> Int? in
+            let b = rawBuf.bindMemory(to: UInt8.self)
+            var candidate = minNext
+            while candidate + 10 <= total {
+                if b[candidate] == 0x1F && b[candidate + 1] == 0x8B && b[candidate + 2] == 0x08 {
+                    let crc = UInt32(b[candidate - 8])
+                        | (UInt32(b[candidate - 7]) << 8)
+                        | (UInt32(b[candidate - 6]) << 16)
+                        | (UInt32(b[candidate - 5]) << 24)
+                    let size = UInt32(b[candidate - 4])
+                        | (UInt32(b[candidate - 3]) << 8)
+                        | (UInt32(b[candidate - 2]) << 16)
+                        | (UInt32(b[candidate - 1]) << 24)
+                    if crc == expectedCRC && size == expectedSize {
+                        return candidate
+                    }
+                }
+                candidate += 1
+            }
+            return nil
         }
-        // FNAME
-        if (flg & 0x08) != 0 {
-            while offset < bytes.count && bytes[offset] != 0 { offset += 1 }
-            offset += 1
-        }
-        // FCOMMENT
-        if (flg & 0x10) != 0 {
-            while offset < bytes.count && bytes[offset] != 0 { offset += 1 }
-            offset += 1
-        }
-        // FHCRC
-        if (flg & 0x02) != 0 {
-            offset += 2
-        }
-        guard offset < bytes.count else { return .failed("gzip 头部截断") }
-        // 尾部 8 字节为 CRC32 + ISIZE；若输入被截断（< offset + 8）仍尽量喂给 raw deflate
-        let end = bytes.count >= offset + 8 ? bytes.count - 8 : bytes.count
-        let deflatePayload = Data(bytes[offset..<end])
-        return streamDecompress(deflatePayload, algorithm: COMPRESSION_ZLIB, maxOutputBytes: maxOutputBytes)
     }
 
     private static func isZlibHeader(_ data: Data) -> Bool {
@@ -469,13 +688,15 @@ enum HTTPBodyDecoder {
         return (check % 31) == 0
     }
 
-    /// 使用 Apple `Compression` 流式解压，严格执行 `maxOutputBytes` 膨胀保护。
-    private static func streamDecompress(
+    /// 使用 Apple `Compression` 流式解压（零拷贝切片偏移），严格执行 `maxOutputBytes` 膨胀保护。
+    private static func streamDecompressDetailed(
         _ input: Data,
+        startOffset: Int = 0,
         algorithm: compression_algorithm,
         maxOutputBytes: Int
-    ) -> DecompressOutcome {
-        guard !input.isEmpty else { return .success(Data()) }
+    ) -> (outcome: DecompressOutcome, consumedBytes: Int) {
+        let total = input.count - startOffset
+        guard total > 0 else { return (.success(Data()), 0) }
         let limit = max(1, maxOutputBytes)
 
         var stream = compression_stream(
@@ -490,7 +711,7 @@ enum HTTPBodyDecoder {
 
         let initStatus = compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, algorithm)
         guard initStatus != COMPRESSION_STATUS_ERROR else {
-            return .failed("初始化解码器失败")
+            return (.failed("初始化解码器失败"), 0)
         }
         defer { compression_stream_destroy(&stream) }
 
@@ -499,14 +720,14 @@ enum HTTPBodyDecoder {
         defer { dstBuffer.deallocate() }
 
         var output = Data()
-        output.reserveCapacity(min(input.count * 3, limit))
+        output.reserveCapacity(min(total * 3, limit))
 
-        return input.withUnsafeBytes { rawBuf -> DecompressOutcome in
+        return input.withUnsafeBytes { rawBuf -> (DecompressOutcome, Int) in
             guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else {
-                return .success(Data())
+                return (.success(Data()), 0)
             }
-            stream.src_ptr = base
-            stream.src_size = rawBuf.count
+            stream.src_ptr = base.advanced(by: startOffset)
+            stream.src_size = total
 
             while true {
                 stream.dst_ptr = dstBuffer
@@ -514,6 +735,7 @@ enum HTTPBodyDecoder {
                 let flags = Int32(COMPRESSION_STREAM_FINALIZE.rawValue)
                 let status = compression_stream_process(&stream, flags)
                 let produced = chunkSize - stream.dst_size
+                let consumed = total - stream.src_size
 
                 if produced > 0 {
                     if output.count + produced > limit {
@@ -521,21 +743,27 @@ enum HTTPBodyDecoder {
                         if remaining > 0 {
                             output.append(dstBuffer, count: remaining)
                         }
-                        return .limitExceeded(output)
+                        return (.limitExceeded(output), consumed)
                     }
                     output.append(dstBuffer, count: produced)
                 }
 
                 switch status {
                 case COMPRESSION_STATUS_END:
-                    return .success(output)
+                    return (.success(output), consumed)
                 case COMPRESSION_STATUS_OK:
                     if produced == 0 && stream.src_size == 0 {
-                        return output.isEmpty ? .failed("压缩流提前结束") : .success(output)
+                        let outcome: DecompressOutcome = output.isEmpty
+                            ? .failed("压缩流提前结束")
+                            : .partial(output, "压缩流提前结束")
+                        return (outcome, consumed)
                     }
                     continue
                 default:
-                    return output.isEmpty ? .failed("压缩流损坏") : .success(output)
+                    let outcome: DecompressOutcome = output.isEmpty
+                        ? .failed("压缩流损坏")
+                        : .partial(output, "压缩流损坏")
+                    return (outcome, consumed)
                 }
             }
         }
@@ -684,11 +912,16 @@ enum HTTPBodyDecoder {
         return String(data: pretty, encoding: .utf8)
     }
 
-    /// 识别常见图片格式（MIME 或魔数）。
+    /// 识别常见图片格式（MIME 或魔数；SVG 交由 UTF-8 文本路径展示）。
     static func detectImageFormat(data: Data, mime: String? = nil) -> String? {
-        if let mime, mime.hasPrefix("image/") {
-            let sub = String(mime.dropFirst("image/".count))
-            if !sub.isEmpty { return sub.uppercased() }
+        if let mime {
+            if mime == "image/svg+xml" || mime.contains("svg") {
+                return nil
+            }
+            if mime.hasPrefix("image/") {
+                let sub = String(mime.dropFirst("image/".count))
+                if !sub.isEmpty { return sub.uppercased() }
+            }
         }
         let bytes = [UInt8](data.prefix(12))
         if bytes.count >= 8,
@@ -812,14 +1045,32 @@ enum HTTPBodyDecoder {
         transferEncoding: String? = nil,
         contentEncoding: String? = nil
     ) -> String {
-        let skipHeaders: Set<String> = [
+        var skipHeaders: Set<String> = [
             "host", "content-length", "transfer-encoding", "connection",
             "keep-alive", "proxy-connection", "upgrade", "te",
         ]
-        var parts: [String] = ["curl"]
         let upperMethod = method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        let hasBody = (body?.isEmpty == false)
-        if !upperMethod.isEmpty && (upperMethod != "GET" || hasBody) {
+        let hasRawBody = (body?.isEmpty == false)
+
+        var decodedBody: Data? = nil
+        var isBinaryBody = false
+        if let rawBody = body, !rawBody.isEmpty {
+            let decoded = decodePayload(rawBody, transferEncoding: transferEncoding, contentEncoding: contentEncoding)
+            let finalBody = decoded.decompressionFailed ? rawBody : decoded.data
+            if !decoded.decompressionFailed && !decoded.appliedEncodings.isEmpty {
+                skipHeaders.insert("content-encoding")
+            }
+            decodedBody = finalBody
+            isBinaryBody = (String(data: finalBody, encoding: .utf8) == nil) || looksBinary(finalBody)
+        }
+
+        var parts: [String] = ["curl"]
+        if url.contains("[") || url.contains("]") || url.contains("{") || url.contains("}") {
+            parts.append("-g")
+        }
+        if upperMethod == "HEAD" && !hasRawBody {
+            parts.append("-I")
+        } else if !upperMethod.isEmpty && (upperMethod != "GET" || hasRawBody) {
             parts.append("-X \(posixShellQuote(upperMethod))")
         }
         parts.append(posixShellQuote(url))
@@ -838,15 +1089,14 @@ enum HTTPBodyDecoder {
             parts.append("--compressed")
         }
 
-        if let rawBody = body, !rawBody.isEmpty {
-            let decoded = decodePayload(rawBody, transferEncoding: transferEncoding, contentEncoding: contentEncoding)
-            let finalBody = decoded.decompressionFailed ? rawBody : decoded.data
-            if let text = String(data: finalBody, encoding: .utf8), !looksBinary(finalBody) {
+        if let finalBody = decodedBody {
+            if !isBinaryBody, let text = String(data: finalBody, encoding: .utf8) {
                 parts.append("--data-raw \(posixShellQuote(text))")
             } else {
-                // 二进制正文以 hex/base64 提示避免破坏终端
                 let b64 = finalBody.base64EncodedString()
-                parts.append("--data-binary \(posixShellQuote("base64:\(b64)"))")
+                parts.append("--data-binary @-")
+                let cmd = parts.joined(separator: " \\\n  ")
+                return "printf '%s' \(posixShellQuote(b64)) | base64 -d | \(cmd)"
             }
         }
         return parts.joined(separator: " \\\n  ")
@@ -881,13 +1131,17 @@ enum HTTPBodyDecoder {
             rawBody,
             transferEncoding: te,
             contentEncoding: ce,
-            maxOutputBytes: maxBytes
+            maxOutputBytes: maxBytes,
+            strictDecompression: true
         )
-        guard !decoded.decompressionFailed, !decoded.sizeLimitExceeded else { return nil }
+        guard !decoded.decompressionFailed, !decoded.decompressionIncomplete, !decoded.sizeLimitExceeded else { return nil }
         if decoded.wasChunked && !decoded.chunkedComplete { return nil }
         guard let replaced = transform(decoded.data) else { return nil }
 
-        let dropNames: Set<String> = ["content-length", "transfer-encoding", "content-encoding", "expect"]
+        let dropNames: Set<String> = [
+            "content-length", "transfer-encoding", "content-encoding", "expect",
+            "etag", "content-md5", "accept-ranges",
+        ]
         var newHeaders = headers.filter { !dropNames.contains($0.name.lowercased()) }
         newHeaders.append((name: "Content-Length", value: "\(replaced.count)"))
         return BodyRewriteResult(

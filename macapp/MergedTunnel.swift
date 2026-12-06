@@ -316,15 +316,14 @@ final class MergedTunnel: @unchecked Sendable {
             out["rewrite"] = []
         }
         let maskHeaders = MITMSettings.maskSensitiveHeaders
-        out["capture"] = MITMSettings.isCaptureEnabled
-            ? ["enabled": true,
-               "limits": ["seconds": 900, "requests": 500, "bytes": 100 * 1024 * 1024],
-               "bodies": ["enabled": true, "single-body": 4 * 1024 * 1024,
-                          "session-total": 50 * 1024 * 1024],
-               "headers": ["enabled": true, "mask-sensitive": maskHeaders],
-               "retention-days": 7]
-            : ["enabled": false,
-               "headers": ["enabled": false, "mask-sensitive": maskHeaders]]
+        out["capture"] = [
+            "enabled": MITMSettings.isCaptureEnabled,
+            "limits": ["seconds": 900, "requests": 500, "bytes": 100 * 1024 * 1024],
+            "bodies": ["enabled": true, "single-body": 4 * 1024 * 1024,
+                       "session-total": 50 * 1024 * 1024],
+            "headers": ["enabled": true, "mask-sensitive": maskHeaders],
+            "retention-days": 7,
+        ]
         return out
     }
 
@@ -1148,8 +1147,13 @@ final class MergedTunnel: @unchecked Sendable {
         }
     }
 
-    /// 查询 NE 内存里的实时 MITM 事务列表（最近 200 条）。
-    static func fetchMITMTransactionsData(completion: @escaping @Sendable (Data?) -> Void) {
+    /// 查询 NE 内存里的实时 MITM 事务列表（最近 200 条，支持 sinceRevision 增量跳过）。
+    static func fetchMITMTransactionsData(
+        sinceRevision: UInt64? = nil,
+        completion: @escaping @Sendable (Data?) -> Void
+    ) {
+        let msg = sinceRevision.map { "mitm-transactions:\($0)" } ?? "mitm-transactions:"
+        let payload = Data(msg.utf8)
         let send: (NETunnelProviderManager?) -> Void = { mgr in
             guard let mgr,
                   let session = mgr.connection as? NETunnelProviderSession,
@@ -1158,7 +1162,7 @@ final class MergedTunnel: @unchecked Sendable {
                 DispatchQueue.main.async { completion(nil) }
                 return
             }
-            sendProviderMessageWithTimeout(session, payload: Data("mitm-transactions".utf8), completion: completion)
+            sendProviderMessageWithTimeout(session, payload: payload, completion: completion)
         }
         if let cached = getCachedLiveManager(), cached.connection.status == .connected {
             send(cached)

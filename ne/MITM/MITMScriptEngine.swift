@@ -25,13 +25,14 @@ final class MITMScriptEngine: @unchecked Sendable {
         var body: String? = nil
     }
 
-    private let queue = DispatchQueue(label: "com.alick.sdp.mitm.script")
+    private let requestQueue = DispatchQueue(label: "com.alick.sdp.mitm.script.req")
+    private let responseQueue = DispatchQueue(label: "com.alick.sdp.mitm.script.resp")
     private var requestRuntime: OpaquePointer?
     private var responseRuntime: OpaquePointer?
-    private let log: (String) -> Void
+    private let log: @Sendable (String) -> Void
 
     init(requestSource: String, responseSource: String,
-         log: @escaping (String) -> Void) {
+         log: @escaping @Sendable (String) -> Void) {
         self.log = log
         if !requestSource.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             requestRuntime = Self.makeRuntime(requestSource, name: "请求", log: log)
@@ -78,82 +79,110 @@ final class MITMScriptEngine: @unchecked Sendable {
 
     func processRequest(_ context: Request) -> Request? {
         guard let runtime = requestRuntime else { return nil }
-        var result: Request?
-        queue.sync {
-            var payload: [String: Any] = [
-                "url": context.url,
-                "method": context.method,
-                "headers": context.headers,
-            ]
-            if let body = context.body {
-                payload["body"] = body
-            }
-            guard let obj = Self.call(runtime, "processRequest",
-                                      object: payload, log: log) else { return }
-            guard let url = obj["url"] as? String,
-                  let method = obj["method"] as? String,
-                  let headers = obj["headers"] as? [String: Any] else {
-                log("MITM 脚本 processRequest 返回的对象字段不完整，忽略")
-                return
-            }
-            var normalized: [String: String] = [:]
-            for (key, value) in headers {
-                guard let text = value as? String else {
-                    log("MITM 脚本 header「\(key)」不是字符串，忽略该脚本结果")
-                    return
-                }
-                normalized[key] = text
-            }
-            var outBody: String? = nil
-            if let returnedBody = obj["body"] as? String {
-                if returnedBody.utf8.count <= Self.maxBodyBytes {
-                    outBody = returnedBody
-                } else {
-                    log("MITM 脚本 processRequest 返回的 body 超过 512 KiB，忽略正文改动")
-                }
-            }
-            result = Request(url: url, method: method, headers: normalized, body: outBody)
+        return requestQueue.sync {
+            Self.runRequestSync(runtime: runtime, context: context, log: log)
         }
-        return result
+    }
+
+    func processRequestAsync(_ context: Request) async -> Request? {
+        guard let runtime = requestRuntime else { return nil }
+        let logger = log
+        return await withCheckedContinuation { continuation in
+            requestQueue.async {
+                let res = Self.runRequestSync(runtime: runtime, context: context, log: logger)
+                continuation.resume(returning: res)
+            }
+        }
     }
 
     func processResponse(_ context: Response) -> Response? {
         guard let runtime = responseRuntime else { return nil }
-        var result: Response?
-        queue.sync {
-            var payload: [String: Any] = [
-                "status": context.status,
-                "headers": context.headers,
-            ]
-            if let body = context.body {
-                payload["body"] = body
-            }
-            guard let obj = Self.call(runtime, "processResponse",
-                                      object: payload, log: log) else { return }
-            guard let status = obj["status"] as? Int,
-                  let headers = obj["headers"] as? [String: Any] else {
-                log("MITM 脚本 processResponse 返回的对象字段不完整，忽略")
-                return
-            }
-            var normalized: [String: String] = [:]
-            for (key, value) in headers {
-                guard let text = value as? String else {
-                    log("MITM 脚本响应头「\(key)」不是字符串，忽略该脚本结果")
-                    return
-                }
-                normalized[key] = text
-            }
-            var outBody: String? = nil
-            if let returnedBody = obj["body"] as? String {
-                if returnedBody.utf8.count <= Self.maxBodyBytes {
-                    outBody = returnedBody
-                } else {
-                    log("MITM 脚本 processResponse 返回的 body 超过 512 KiB，忽略正文改动")
-                }
-            }
-            result = Response(status: status, headers: normalized, body: outBody)
+        return responseQueue.sync {
+            Self.runResponseSync(runtime: runtime, context: context, log: log)
         }
-        return result
+    }
+
+    func processResponseAsync(_ context: Response) async -> Response? {
+        guard let runtime = responseRuntime else { return nil }
+        let logger = log
+        return await withCheckedContinuation { continuation in
+            responseQueue.async {
+                let res = Self.runResponseSync(runtime: runtime, context: context, log: logger)
+                continuation.resume(returning: res)
+            }
+        }
+    }
+
+    private static func runRequestSync(runtime: OpaquePointer, context: Request,
+                                       log: (String) -> Void) -> Request? {
+        var payload: [String: Any] = [
+            "url": context.url,
+            "method": context.method,
+            "headers": context.headers,
+        ]
+        if let body = context.body {
+            payload["body"] = body
+        }
+        guard let obj = Self.call(runtime, "processRequest",
+                                  object: payload, log: log) else { return nil }
+        guard let url = obj["url"] as? String,
+              let method = obj["method"] as? String,
+              let headers = obj["headers"] as? [String: Any] else {
+            log("MITM 脚本 processRequest 返回的对象字段不完整，忽略")
+            return nil
+        }
+        var normalized: [String: String] = [:]
+        for (key, value) in headers {
+            guard let text = value as? String else {
+                log("MITM 脚本 header「\(key)」不是字符串，忽略该脚本结果")
+                return nil
+            }
+            normalized[key] = text
+        }
+        var outBody: String? = nil
+        if let returnedBody = obj["body"] as? String {
+            if returnedBody.utf8.count <= Self.maxBodyBytes {
+                outBody = returnedBody
+            } else {
+                log("MITM 脚本 processRequest 返回的 body 超过 512 KiB，忽略正文改动")
+            }
+        }
+        return Request(url: url, method: method, headers: normalized, body: outBody)
+    }
+
+    private static func runResponseSync(runtime: OpaquePointer, context: Response,
+                                        log: (String) -> Void) -> Response? {
+        var payload: [String: Any] = [
+            "status": context.status,
+            "headers": context.headers,
+        ]
+        if let body = context.body {
+            payload["body"] = body
+        }
+        guard let obj = Self.call(runtime, "processResponse",
+                                  object: payload, log: log) else { return nil }
+        guard let status = obj["status"] as? Int,
+              let headers = obj["headers"] as? [String: Any] else {
+            log("MITM 脚本 processResponse 返回的对象字段不完整，忽略")
+            return nil
+        }
+        var normalized: [String: String] = [:]
+        for (key, value) in headers {
+            guard let text = value as? String else {
+                log("MITM 脚本响应头「\(key)」不是字符串，忽略该脚本结果")
+                return nil
+            }
+            normalized[key] = text
+        }
+        var outBody: String? = nil
+        if let returnedBody = obj["body"] as? String {
+            if returnedBody.utf8.count <= Self.maxBodyBytes {
+                outBody = returnedBody
+            } else {
+                log("MITM 脚本 processResponse 返回的 body 超过 512 KiB，忽略正文改动")
+            }
+        }
+        return Response(status: status, headers: normalized, body: outBody)
     }
 
     private static func makeRuntime(_ source: String, name: String,

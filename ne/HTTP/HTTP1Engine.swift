@@ -52,6 +52,8 @@ enum HTTP1Engine {
         var connectionID: UUID
         /// 同一连接内的事务序号。HTTP/1.1 恒为 0；HTTP/2 每个 stream 递增。
         var sequence: Int = 0
+        /// HTTP/2 下游 stream ID（HTTP/1.1 为 nil）。
+        var streamID: UInt32? = nil
         /// 最近事务存储；nil 表示不记录（自检里可以只验证转发）。
         var store: TransactionStore?
         /// body 抓取；nil 表示不抓 body。开启后引擎会在内存里缓冲到单条
@@ -130,6 +132,7 @@ enum HTTP1Engine {
             userAgent: head.userAgent,
             declaredBodyLength: head.value("Content-Length").flatMap(Int.init))
         let transactionID = options.store?.begin(connectionID: options.connectionID,
+                                                 streamID: options.streamID,
                                                  sequence: options.sequence,
                                                  request: requestSnapshot)
         // 即使未开启磁盘落盘，也保留前 128 KiB body 预览给内存 TransactionStore。
@@ -311,7 +314,7 @@ enum HTTP1Engine {
                     storeHeaders(transactionID: transactionID, store: options.store,
                                  headerStore: options.headerStore,
                                  request: reqHeaders,
-                                 response: [])
+                                 response: respHeaders)
                     options.store?.storePreview(
                         transactionID,
                         requestHeaders: reqHeaders,
@@ -326,7 +329,7 @@ enum HTTP1Engine {
                         response: .init(status: local.status,
                                         contentType: local.contentType,
                                         declaredLength: body.count, isChunked: false),
-                        bytesUp: UInt64(headData.count),
+                        bytesUp: UInt64(requestHead.headLength),
                         bytesDown: UInt64(headData.count + body.count))
                     storeCapture(transactionID: transactionID, store: options.store,
                                  capture: options.capture, log: options.log)
@@ -350,31 +353,47 @@ enum HTTP1Engine {
             let reqCE = requestHead.value("Content-Encoding")
             let isReqChunked = reqTE?.lowercased().contains("chunked") == true
             let declaredLen = requestHead.value("Content-Length").flatMap(Int.init)
-            let canBufferBody = isReqChunked || (declaredLen != nil && declaredLen! >= 0 && declaredLen! <= Self.bodyRewriteLimit)
+            let isScriptableReqCT = Self.isScriptableBodyContentType(requestHead.value("Content-Type"))
+            let hasExplicitReqCE = !(reqCE ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let scriptReqLimit = hasExplicitReqCE ? Self.bodyRewriteLimit : MITMScriptEngine.maxBodyBytes
+            let shouldBufferReqBody: Bool = {
+                if requestBodyRule != nil {
+                    return isReqChunked || (declaredLen != nil && declaredLen! >= 0 && declaredLen! <= Self.bodyRewriteLimit)
+                }
+                guard hasReqScript, isScriptableReqCT else { return false }
+                return isReqChunked || (declaredLen != nil && declaredLen! >= 0 && declaredLen! <= scriptReqLimit)
+            }()
 
             var decodedReqBody: Data? = nil
             var bufferedWireBody: Data? = nil
             var bodyModified = false
             var expectAnswered = false
 
-            if canBufferBody && (isReqChunked || (declaredLen ?? 0) > 0) {
+            if shouldBufferReqBody && (isReqChunked || (declaredLen ?? 0) > 0) {
                 if (requestHead.value("Expect") ?? "").lowercased().contains("100-continue") {
                     try? await client.send(Self.http100Continue)
                     expectAnswered = true
                 }
                 if isReqChunked {
+                    let readLimit = requestBodyRule != nil ? Self.bodyRewriteLimit : scriptReqLimit
                     let (wire, complete, exceeded) = await readChunked(
-                        client, prefix: earlyBody, limit: Self.bodyRewriteLimit,
+                        client, prefix: earlyBody, limit: readLimit,
                         label: "请求体", log: options.log)
                     if complete && !exceeded {
                         bufferedWireBody = wire
-                        let decoded = HTTPBodyDecoder.decodePayload(
-                            wire, transferEncoding: reqTE, contentEncoding: reqCE,
-                            isChunkedHint: true, maxOutputBytes: Self.bodyRewriteLimit)
-                        if !decoded.decompressionFailed && !decoded.sizeLimitExceeded && decoded.chunkedComplete {
-                            decodedReqBody = decoded.data
+                        if requestBodyRule != nil && !hasReqScript {
+                            decodedReqBody = Data()
                         } else {
-                            options.log("请求体解码跳过（chunked/压缩失败或超 4MiB）：\(decoded.note ?? "")")
+                            let decoded = HTTPBodyDecoder.decodePayload(
+                                wire, transferEncoding: reqTE, contentEncoding: reqCE,
+                                isChunkedHint: true, maxOutputBytes: Self.bodyRewriteLimit,
+                                strictDecompression: true)
+                            if !decoded.decompressionFailed && !decoded.decompressionIncomplete
+                                && !decoded.sizeLimitExceeded && decoded.chunkedComplete {
+                                decodedReqBody = decoded.data
+                            } else {
+                                options.log("请求体解码跳过（chunked/压缩失败或超 4MiB）：\(decoded.note ?? "")")
+                            }
                         }
                     } else {
                         earlyBody = wire
@@ -386,13 +405,19 @@ enum HTTP1Engine {
                         log: options.log)
                     if complete {
                         bufferedWireBody = wire
-                        let decoded = HTTPBodyDecoder.decodePayload(
-                            wire, transferEncoding: reqTE, contentEncoding: reqCE,
-                            maxOutputBytes: Self.bodyRewriteLimit)
-                        if !decoded.decompressionFailed && !decoded.sizeLimitExceeded {
-                            decodedReqBody = decoded.data
+                        if requestBodyRule != nil && !hasReqScript {
+                            decodedReqBody = Data()
                         } else {
-                            options.log("请求体解压跳过：\(decoded.note ?? "")")
+                            let decoded = HTTPBodyDecoder.decodePayload(
+                                wire, transferEncoding: reqTE, contentEncoding: reqCE,
+                                maxOutputBytes: Self.bodyRewriteLimit,
+                                strictDecompression: true)
+                            if !decoded.decompressionFailed && !decoded.decompressionIncomplete
+                                && !decoded.sizeLimitExceeded {
+                                decodedReqBody = decoded.data
+                            } else {
+                                options.log("请求体解压跳过：\(decoded.note ?? "")")
+                            }
                         }
                     } else if requestBodyRule != nil {
                         options.log("请求体不完整，无法替换（\(requestBodyRule!.id)）")
@@ -412,7 +437,7 @@ enum HTTP1Engine {
                         if expectAnswered { requestHead = requestHead.removingHeader("Expect") }
                     }
                 }
-            } else if canBufferBody, declaredLen == 0 {
+            } else if shouldBufferReqBody, declaredLen == 0 {
                 decodedReqBody = Data()
                 bufferedWireBody = Data()
             }
@@ -435,13 +460,18 @@ enum HTTP1Engine {
                 let inputBodyText: String? = decodedReqBody.flatMap {
                     MITMScriptEngine.scriptableTextBody(from: $0, contentType: requestHead.value("Content-Type"))
                 }
-                if let updated = script.processRequest(.init(
+                if let updated = await script.processRequestAsync(.init(
                     url: currentURL, method: requestHead.method, headers: headers, body: inputBodyText)) {
-                    if let parsed = ParsedURL(updated.url) {
+                    let mergedHeaders = Self.sanitizeScriptHeaders(
+                        original: requestHead.headers, sent: headers, returned: updated.headers)
+                    let safeMethod = HTTP1HeadParser.isToken(updated.method) ? updated.method : requestHead.method
+                    if let parsed = ParsedURL(updated.url),
+                       Self.isSafeHeaderValue(parsed.pathAndQuery),
+                       Self.isSafeHeaderValue(parsed.authority) {
                         var newHead = HTTP1Request(
-                            method: updated.method, target: parsed.pathAndQuery,
+                            method: safeMethod, target: parsed.pathAndQuery,
                             version: requestHead.version,
-                            headers: updated.headers.map { HTTP1Field(name: $0.key, value: $0.value) },
+                            headers: mergedHeaders,
                             headLength: requestHead.headLength)
                         if newHead.value("Host") == nil {
                             newHead = newHead.settingHeader("Host", parsed.authority)
@@ -449,9 +479,14 @@ enum HTTP1Engine {
                         requestHead = newHead
                         dialHost = parsed.host
                         dialPort = parsed.port
-                        options.log("MITM 脚本改写请求：\(updated.method) \(updated.url)")
+                        options.log("MITM 脚本改写请求：\(safeMethod) \(updated.url)")
                     } else {
-                        options.log("MITM 脚本返回的 URL 非法，忽略 URL 改动：\(updated.url)")
+                        requestHead = HTTP1Request(
+                            method: safeMethod, target: requestHead.target,
+                            version: requestHead.version,
+                            headers: mergedHeaders,
+                            headLength: requestHead.headLength)
+                        options.log("MITM 脚本返回的 URL 非法，仅应用安全头改动：\(updated.url)")
                     }
                     if let newBodyText = updated.body, newBodyText != inputBodyText {
                         decodedReqBody = Data(newBodyText.utf8)
@@ -581,7 +616,10 @@ enum HTTP1Engine {
         if responseHead == nil {
             options.log("上游没有响应（连接被关闭或 TLS 未完成）")
         }
-        if let responseBodyBuffer, !responseBodyPrefix.isEmpty {
+        if responseHead?.status == 101 {
+            requestBodyBuffer?.stop()
+            responseBodyBuffer?.stop()
+        } else if let responseBodyBuffer, !responseBodyPrefix.isEmpty {
             responseBodyBuffer.append(responseBodyPrefix)
         }
 
@@ -589,12 +627,15 @@ enum HTTP1Engine {
         // 响应体被替换时头+body 已经全部发出（`bodyHandled`），不能再读上游；
         // 否则会把替换后的 body 后面再拼一段原始流。
         let downloadCounter = ByteCounter()
+        let isWebSocketUpgrade = (responseHead?.status == 101)
         if !bodyHandled {
             do {
                 while let data = try await server.receive(64 * 1024) {
                     try await client.send(data)
                     downloadCounter.addDown(UInt64(data.count))
-                    responseBodyBuffer?.append(data)
+                    if !isWebSocketUpgrade {
+                        responseBodyBuffer?.append(data)
+                    }
                 }
             } catch {
                 options.log("上游→客户端中断：\(error)")
@@ -617,14 +658,10 @@ enum HTTP1Engine {
                                          declaredLength: $0.declaredLength,
                                          isChunked: $0.isChunked)
             }
-            // 已经先转发出去的请求头/提前到的 body、响应头/同包的 body 也算
-            // 事务字节；只统计 relay 阶段会把「一个包就传完的响应」记成 0。
-            options.store?.finish(transactionID, response: snapshot,
-                                  bytesUp: requestBytesUp + earlyBodyBytes + bytesUp,
-                                  bytesDown: headBytesDown + bytesDown)
             let reqHeaders = requestHead.headers.map { (name: $0.name, value: $0.value) }
             let respHeaders = (responseHead?.headers ?? []).map { (name: $0.name, value: $0.value) }
             let reqChunked = requestHead.value("Transfer-Encoding")?.lowercased().contains("chunked") == true
+            // 先写入内存预览再 finish，避免已完成的事务短暂出现 hasPreview == false 竞态。
             options.store?.storePreview(
                 transactionID,
                 requestHeaders: reqHeaders,
@@ -641,6 +678,11 @@ enum HTTP1Engine {
                 responseChunked: responseHead?.isChunked ?? false,
                 headerPolicy: options.previewHeaderPolicy
             )
+            // 已经先转发出去的请求头/提前到的 body、响应头/同包的 body 也算
+            // 事务字节；只统计 relay 阶段会把「一个包就传完的响应」记成 0。
+            options.store?.finish(transactionID, response: snapshot,
+                                  bytesUp: requestBytesUp + earlyBodyBytes + bytesUp,
+                                  bytesDown: headBytesDown + bytesDown)
             storeHeaders(transactionID: transactionID,
                          store: options.store,
                          headerStore: options.headerStore,
@@ -760,28 +802,34 @@ enum HTTP1Engine {
                 }
                 let hasRespScript = script?.hasResponseScript == true
                 let hasRespBodyRule = (bodyRewrite?.enabled == true)
-                let hasResponseBodySlot = !isHeadRequest && head.status != 204 && head.status != 304
+                let origIsChunked = head.isChunked
+                let origDeclaredLen = head.declaredLength
+                let origTE = head.value("Transfer-Encoding")
+                let origCE = head.value("Content-Encoding")
+                let hasExplicitRespCE = !(origCE ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let isScriptableRespCT = Self.isScriptableBodyContentType(head.contentType)
+                let scriptRespLimit = hasExplicitRespCE ? Self.bodyRewriteLimit : MITMScriptEngine.maxBodyBytes
+                let hasResponseBodySlot = !isHeadRequest && head.status != 204 && head.status != 304 && head.status != 101
                 let canBufferResponse: Bool = {
-                    guard hasResponseBodySlot && (hasRespBodyRule || hasRespScript) else { return false }
-                    if finalHead.isChunked { return true }
-                    if let declared = finalHead.declaredLength, declared >= 0, declared <= Self.bodyRewriteLimit {
-                        return true
+                    guard hasResponseBodySlot else { return false }
+                    if hasRespBodyRule {
+                        return origIsChunked || (origDeclaredLen != nil && origDeclaredLen! >= 0 && origDeclaredLen! <= Self.bodyRewriteLimit)
                     }
-                    return false
+                    guard hasRespScript, isScriptableRespCT else { return false }
+                    return origIsChunked || (origDeclaredLen != nil && origDeclaredLen! >= 0 && origDeclaredLen! <= scriptRespLimit)
                 }()
 
                 if canBufferResponse {
-                    let respTE = finalHead.value("Transfer-Encoding")
-                    let respCE = finalHead.value("Content-Encoding")
                     let wireBody: Data
                     let complete: Bool
                     let exceeded: Bool
-                    if finalHead.isChunked {
+                    if origIsChunked {
+                        let readLimit = hasRespBodyRule ? Self.bodyRewriteLimit : scriptRespLimit
                         (wireBody, complete, exceeded) = await readChunked(
-                            server, prefix: bodyPrefix, limit: Self.bodyRewriteLimit,
+                            server, prefix: bodyPrefix, limit: readLimit,
                             label: "响应体", log: log)
                     } else {
-                        let declared = finalHead.declaredLength ?? 0
+                        let declared = origDeclaredLen ?? 0
                         let (readData, ok) = await readExactly(
                             server, count: declared, prefix: bodyPrefix,
                             label: "响应体", log: log)
@@ -791,20 +839,32 @@ enum HTTP1Engine {
                     }
 
                     if complete && !exceeded {
-                        let decoded = HTTPBodyDecoder.decodePayload(
-                            wireBody, transferEncoding: respTE, contentEncoding: respCE,
-                            isChunkedHint: finalHead.isChunked, maxOutputBytes: Self.bodyRewriteLimit)
-                        var workingBody = decoded.data
+                        var workingBody = Data()
                         var bodyModified = false
-                        let decodeOK = !decoded.decompressionFailed && !decoded.sizeLimitExceeded
-                            && (!decoded.wasChunked || decoded.chunkedComplete)
-
-                        if decodeOK, let rule = bodyRewrite, rule.enabled,
+                        var decodeOK = false
+                        if hasRespBodyRule && !hasRespScript,
+                           let rule = bodyRewrite, rule.enabled,
                            let payload = loadLocalPayload(rule.replace, log: log) {
-                            let oldCount = workingBody.count
                             workingBody = payload.body
                             bodyModified = true
-                            log("响应体已替换（\(rule.id)）：\(oldCount)B → \(payload.body.count)B")
+                            log("响应体已替换（\(rule.id)）：wire=\(wireBody.count)B → \(payload.body.count)B")
+                        } else {
+                            let decoded = HTTPBodyDecoder.decodePayload(
+                                wireBody, transferEncoding: origTE, contentEncoding: origCE,
+                                isChunkedHint: origIsChunked, maxOutputBytes: Self.bodyRewriteLimit,
+                                strictDecompression: true)
+                            workingBody = decoded.data
+                            decodeOK = !decoded.decompressionFailed && !decoded.decompressionIncomplete
+                                && !decoded.sizeLimitExceeded
+                                && (!decoded.wasChunked || decoded.chunkedComplete)
+
+                            if decodeOK, let rule = bodyRewrite, rule.enabled,
+                               let payload = loadLocalPayload(rule.replace, log: log) {
+                                let oldCount = workingBody.count
+                                workingBody = payload.body
+                                bodyModified = true
+                                log("响应体已替换（\(rule.id)）：\(oldCount)B → \(payload.body.count)B")
+                            }
                         }
 
                         if let script, script.hasResponseScript {
@@ -813,11 +873,13 @@ enum HTTP1Engine {
                             let inputBodyText: String? = decodeOK
                                 ? MITMScriptEngine.scriptableTextBody(from: workingBody, contentType: finalHead.contentType)
                                 : nil
-                            if let updated = script.processResponse(.init(
+                            if let updated = await script.processResponseAsync(.init(
                                 status: finalHead.status, headers: headers, body: inputBodyText)) {
+                                let merged = Self.sanitizeScriptHeaders(
+                                    original: finalHead.headers, sent: headers, returned: updated.headers)
                                 finalHead = HTTP1ResponseHead(
                                     status: updated.status, version: finalHead.version,
-                                    headers: updated.headers.map { HTTP1Field(name: $0.key, value: $0.value) },
+                                    headers: merged,
                                     headLength: finalHead.headLength)
                                 rewritten = true
                                 log("MITM 脚本改写响应：status=\(updated.status)")
@@ -834,6 +896,9 @@ enum HTTP1Engine {
                                 .settingHeader("Content-Length", "\(workingBody.count)")
                                 .removingHeader("Transfer-Encoding")
                                 .removingHeader("Content-Encoding")
+                                .removingHeader("ETag")
+                                .removingHeader("Content-MD5")
+                                .removingHeader("Accept-Ranges")
                             let headData = newHead.serialized()
                             do {
                                 try await client.send(headData)
@@ -860,15 +925,17 @@ enum HTTP1Engine {
                             return (finalHead, 0, Data(), true)
                         }
                     } else {
-                        // 超出 4 MiB 上限或流提前结束：脚本仅作用于响应头，剩余字节继续流式透传。
+                        // 超出上限或流提前结束：脚本仅作用于响应头，剩余字节继续流式透传。
                         if let script, script.hasResponseScript {
                             var headers: [String: String] = [:]
                             for field in finalHead.headers { headers[field.name] = field.value }
-                            if let updated = script.processResponse(.init(
+                            if let updated = await script.processResponseAsync(.init(
                                 status: finalHead.status, headers: headers)) {
+                                let merged = Self.sanitizeScriptHeaders(
+                                    original: finalHead.headers, sent: headers, returned: updated.headers)
                                 finalHead = HTTP1ResponseHead(
                                     status: updated.status, version: finalHead.version,
-                                    headers: updated.headers.map { HTTP1Field(name: $0.key, value: $0.value) },
+                                    headers: merged,
                                     headLength: finalHead.headLength)
                                 rewritten = true
                                 log("MITM 脚本改写响应（正文超限仅改头）：status=\(updated.status)")
@@ -891,13 +958,13 @@ enum HTTP1Engine {
                 if let script, script.hasResponseScript {
                     var headers: [String: String] = [:]
                     for field in finalHead.headers { headers[field.name] = field.value }
-                    if let updated = script.processResponse(.init(
+                    if let updated = await script.processResponseAsync(.init(
                         status: finalHead.status, headers: headers)) {
+                        let merged = Self.sanitizeScriptHeaders(
+                            original: finalHead.headers, sent: headers, returned: updated.headers)
                         finalHead = HTTP1ResponseHead(
                             status: updated.status, version: finalHead.version,
-                            headers: updated.headers.map {
-                                HTTP1Field(name: $0.key, value: $0.value)
-                            },
+                            headers: merged,
                             headLength: finalHead.headLength)
                         rewritten = true
                         log("MITM 脚本改写响应：status=\(updated.status)")
@@ -956,17 +1023,22 @@ enum HTTP1Engine {
         return (body, true)
     }
 
-    /// 读取完整 HTTP/1.1 chunked 编码正文（至终止块 `0\r\n...\r\n`），带 `limit` 字节上限保护。
+    /// 增量式读取完整 HTTP/1.1 chunked 编码正文（至终止块 `0\r\n...\r\n`），O(N) 线性时间，带 `limit` 字节上限保护。
     private static func readChunked(_ stream: Stream, prefix: Data, limit: Int,
                                     label: String,
                                     log: @escaping @Sendable (String) -> Void)
         async -> (wire: Data, complete: Bool, exceeded: Bool) {
         var wire = prefix
+        var parser = HTTPBodyDecoder.ChunkedStreamParser()
+        switch parser.feed(prefix) {
+        case .complete:
+            return (wire, true, false)
+        case .malformed:
+            return (wire, false, false)
+        case .needMore:
+            break
+        }
         while true {
-            let check = HTTPBodyDecoder.dechunk(wire)
-            if check.validPrefix && check.complete {
-                return (wire, true, false)
-            }
             if wire.count >= limit {
                 return (wire, false, true)
             }
@@ -976,11 +1048,72 @@ enum HTTP1Engine {
                 }
                 if chunk.isEmpty { continue }
                 wire.append(chunk)
+                switch parser.feed(chunk) {
+                case .complete:
+                    return (wire, true, false)
+                case .malformed:
+                    return (wire, false, false)
+                case .needMore:
+                    continue
+                }
             } catch {
                 log("读 chunked \(label)失败：\(error)")
                 return (wire, false, false)
             }
         }
+    }
+
+    private static func isSafeHeaderValue(_ value: String) -> Bool {
+        for b in value.utf8 {
+            if b == 0x0D || b == 0x0A || b == 0x00 { return false }
+        }
+        return true
+    }
+
+    private static func isScriptableBodyContentType(_ contentType: String?) -> Bool {
+        guard let mime = HTTPBodyDecoder.primaryMIME(from: contentType) else { return true }
+        if mime == "text/event-stream" || mime == "multipart/x-mixed-replace" { return false }
+        if mime.hasPrefix("text/") { return true }
+        let tokens = ["json", "xml", "javascript", "ecmascript", "x-www-form-urlencoded", "graphql", "yaml", "csv"]
+        return tokens.contains { mime.contains($0) }
+    }
+
+    /// 合并 QuickJS 返回的头字典，保留未改动的多值头（如多条 Set-Cookie）并拦截 CRLF 注入。
+    private static func sanitizeScriptHeaders(
+        original: [HTTP1Field],
+        sent: [String: String],
+        returned: [String: String]
+    ) -> [HTTP1Field] {
+        var sentLower: [String: String] = [:]
+        sentLower.reserveCapacity(sent.count)
+        for (k, v) in sent { sentLower[k.lowercased()] = v }
+
+        var retLower: [String: (name: String, value: String)] = [:]
+        retLower.reserveCapacity(returned.count)
+        for (k, v) in returned {
+            guard HTTP1HeadParser.isToken(k), isSafeHeaderValue(v) else { continue }
+            retLower[k.lowercased()] = (k, v)
+        }
+
+        var out: [HTTP1Field] = []
+        out.reserveCapacity(max(original.count, retLower.count))
+        var handledKeys = Set<String>()
+
+        for field in original {
+            let lower = field.name.lowercased()
+            guard let ret = retLower[lower] else { continue }
+            if let sentVal = sentLower[lower], ret.value == sentVal {
+                out.append(field)
+                handledKeys.insert(lower)
+            } else if !handledKeys.contains(lower) {
+                out.append(HTTP1Field(name: ret.name, value: ret.value))
+                handledKeys.insert(lower)
+            }
+        }
+        for (lower, pair) in retLower where !handledKeys.contains(lower) {
+            out.append(HTTP1Field(name: pair.name, value: pair.value))
+        }
+        return out
     }
 
 
@@ -1182,13 +1315,21 @@ enum HTTP1Engine {
         private let lock = NSLock()
         private var buffer = Data()
         private var seen = 0
+        private var stopped = false
 
         init(limit: Int) {
             self.limit = max(1, limit)
         }
 
+        func stop() {
+            lock.lock()
+            stopped = true
+            lock.unlock()
+        }
+
         func append(_ data: Data) {
             lock.lock(); defer { lock.unlock() }
+            guard !stopped else { return }
             // 记录真实字节数（限额判断用），但只保留前 limit 字节。
             seen += data.count
             let room = limit - buffer.count

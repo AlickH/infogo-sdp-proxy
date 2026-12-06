@@ -39,8 +39,14 @@ final class MergedProvider: NEPacketTunnelProvider {
     var lastConfigStamp: Date?
     /// 各引擎自述状态
     var engineStatus: [String: [String: Any]] = [:]
-    /// MITM 运行时。统一创建一次、注入给共享流式引擎，供 state.json 报告状态。
-    var mitmRuntime: MITMRuntime?
+    /// MITM 运行时。统一创建一次、注入给共享流式引擎，供 state.json 报告状态（NSLock 保护跨线程读写）。
+    private let mitmLock = NSLock()
+    private var _mitmRuntime: MITMRuntime?
+    var mitmRuntime: MITMRuntime? {
+        get { mitmLock.lock(); defer { mitmLock.unlock() }; return _mitmRuntime }
+        set { mitmLock.lock(); _mitmRuntime = newValue; mitmLock.unlock() }
+    }
+    var lastMITMConfigFingerprint: String = ""
     /// pcap 录制：数据面每包调用，启停走 App 消息。独立于 HTTP 抓包会话。
     let pcapSink = PcapSink()
     /// 上一次成功应用的网络设置指纹，用于跳过无意义的全量重建
@@ -332,6 +338,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 .appendingPathComponent("mitm", isDirectory: true),
             log: { message in Diag.log("mitm", message) })
         mitmRuntime = runtime
+        lastMITMConfigFingerprint = Self.mitmConfigFingerprint(cfg: cfg, ruleLines: ruleLines)
         streamEngine?.setMITMRuntime(runtime)
         Self.installECHStrip(runtime: runtime, dispatcher: d)
         LocalProxyServer.shared.setMITMRuntime(runtime)
@@ -653,6 +660,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                             caDirectory: caDir,
                             log: { message in Diag.log("mitm", message) })
                         mitmRuntime = newRuntime
+                        lastMITMConfigFingerprint = Self.mitmConfigFingerprint(cfg: cfg, ruleLines: ruleLines)
                         streamEngine?.setMITMRuntime(newRuntime)
                         Self.installECHStrip(runtime: newRuntime, dispatcher: d)
                         LocalProxyServer.shared.setMITMRuntime(newRuntime)
@@ -667,6 +675,15 @@ final class MergedProvider: NEPacketTunnelProvider {
                 }
                 return
             default:
+                if text.hasPrefix("mitm-transactions:") {
+                    let rawRev = String(text.dropFirst("mitm-transactions:".count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let since = rawRev.isEmpty ? nil : UInt64(rawRev)
+                    let data = mitmRuntime?.transactions.snapshotJSONData(limit: 200, sinceRevision: since)
+                        ?? Data("{\"revision\":0,\"items\":[]}".utf8)
+                    completionHandler?(data)
+                    return
+                }
                 if text.hasPrefix("mitm-transaction-detail:") || text.hasPrefix("mitm-transaction-detail ") {
                     let rawID = String(text.dropFirst("mitm-transaction-detail:".count))
                         .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -963,20 +980,24 @@ final class MergedProvider: NEPacketTunnelProvider {
         let newSkipProxy = (cfg["skipProxy"] as? [String]) ?? []
         let newDirectRoutes = (cfg["directRoutes"] as? [String]) ?? []
         let newRuleLines = Self.ruleLines(profile: profile, cfg: cfg)
-        // 热更新重建 MITM 运行时：配置/CA 可能都变了。旧运行时的 TLS 服务端
-        // 由 ARC 释放（MITMRuntime.deinit 负责 free），已建立的 MITM 连接不受影响。
-        let newRuntime = MITMRuntime(
-            cfg: cfg,
-            ruleLines: newRuleLines,
-            sessionsRoot: SharedStore.dataDirectory?
-                .appendingPathComponent("mitm-capture", isDirectory: true),
-            caDirectory: SharedStore.dataDirectory?
-                .appendingPathComponent("mitm", isDirectory: true),
-            log: { message in Diag.log("mitm", message) })
-        mitmRuntime = newRuntime
-        stream?.setMITMRuntime(newRuntime)
-        Self.installECHStrip(runtime: newRuntime, dispatcher: d)
-        LocalProxyServer.shared.setMITMRuntime(newRuntime)
+        let newMITMFP = Self.mitmConfigFingerprint(cfg: cfg, ruleLines: newRuleLines)
+        if newMITMFP != lastMITMConfigFingerprint || mitmRuntime == nil {
+            // 仅在 MITM/抓包/改写配置或 HTTP 规则实际变化时才重建 MITMRuntime，
+            // 避免切节点/切模式/改 DNS 时清空 200 条实时事务缓存或强杀进行中的磁盘抓包。
+            let newRuntime = MITMRuntime(
+                cfg: cfg,
+                ruleLines: newRuleLines,
+                sessionsRoot: SharedStore.dataDirectory?
+                    .appendingPathComponent("mitm-capture", isDirectory: true),
+                caDirectory: SharedStore.dataDirectory?
+                    .appendingPathComponent("mitm", isDirectory: true),
+                log: { message in Diag.log("mitm", message) })
+            mitmRuntime = newRuntime
+            lastMITMConfigFingerprint = newMITMFP
+            stream?.setMITMRuntime(newRuntime)
+            Self.installECHStrip(runtime: newRuntime, dispatcher: d)
+            LocalProxyServer.shared.setMITMRuntime(newRuntime)
+        }
         let localProxy = LocalProxySettings.parse(cfg["localProxy"] as? [String: Any])
         for issue in localProxy.issues { Diag.log("proxy", issue) }
         LocalProxyServer.shared.setLocalProxySettings(localProxy.settings)
@@ -1418,6 +1439,23 @@ extension MergedProvider: ExternalControllerBackend {
             ])
         }
         return out
+    }
+
+    static func mitmConfigFingerprint(cfg: [String: Any], ruleLines: [String]) -> String {
+        let httpRules = ruleLines.filter { line in
+            let upper = line.trimmingCharacters(in: .whitespaces).uppercased()
+            return upper.hasPrefix("USER-AGENT,") || upper.hasPrefix("URL-REGEX,")
+        }
+        let payload: [String: Any] = [
+            "mitm": cfg["mitm"] ?? [:],
+            "capture": cfg["capture"] ?? [:],
+            "rewrite": cfg["rewrite"] ?? [],
+            "httpRules": httpRules,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
+            return UUID().uuidString
+        }
+        return String(decoding: data, as: UTF8.self)
     }
 
     func getConnections() -> [String: Any] {

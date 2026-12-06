@@ -89,6 +89,28 @@ struct MITMTLSSelfTest {
         check("客户端不发数据时握手超时而不是挂住",
               handshakeTimesOut(server: server, queue: queue))
 
+        print("== H2 开关与 PKCS#12 导出 ==")
+        MITMTLSSetEnableH2(server, false)
+        check("MITMTLSSetEnableH2(false) 后不再协商 h2（h2+http/1.1 回落到 http/1.1）",
+              serveOne(server: server, port: &port, queue: queue,
+                       expectedSNI: "noh2.example.com", trustPath: trustPath,
+                       alpn: "h2,http/1.1", expectedALPN: "http/1.1"))
+        check("MITMTLSSetEnableH2(false) 后仅 h2 的客户端握手失败",
+              serveOne(server: server, port: &port, queue: queue,
+                       expectedSNI: "h2reject.example.com", trustPath: trustPath,
+                       alpn: "h2", expectHandshakeFailure: true))
+        MITMTLSSetEnableH2(server, true)
+
+        let base64Key = caKey.base64EncodedString(options: [.lineLength64Characters, .endLineWithLineFeed])
+        let caKeyPEM = Data("-----BEGIN EC PRIVATE KEY-----\n\(base64Key)\n-----END EC PRIVATE KEY-----\n".utf8)
+        var p12Err: NSError?
+        let p12 = MITMTLSExportPKCS12(caPEM, caKeyPEM, "testpass", "Flame Test CA", &p12Err)
+        check("MITMTLSExportPKCS12 导出非空 .p12", (p12?.count ?? 0) > 100, p12Err?.localizedDescription ?? "")
+
+        var customErr: NSError?
+        let customAdded = MITMTLSAddCustomCertificatePEM(server, "custom.example.com", caPEM, caKeyPEM, &customErr)
+        check("MITMTLSAddCustomCertificatePEM 注册成功", customAdded, customErr?.localizedDescription ?? "")
+
         MITMTLSFreeServer(server)
 
         print("")

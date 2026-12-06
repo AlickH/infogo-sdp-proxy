@@ -59,9 +59,7 @@ enum HARExport {
 
     private static func entry(_ detail: CaptureDetail) -> [String: Any] {
         let record = detail.record
-        let url = "\(record.scheme)://\(record.host)"
-            + (record.port == 443 || record.port == 80 ? "" : ":\(record.port)")
-            + record.path
+        let url = record.url
         var request: [String: Any] = [
             "method": record.method,
             "url": url,
@@ -74,19 +72,37 @@ enum HARExport {
             "headersSize": -1,
             "bodySize": record.requestBody?.size ?? 0,
         ]
-        if let body = detail.requestBodyText {
-            request["postData"] = ["mimeType": record.contentType ?? "application/octet-stream",
-                                   "text": body]
+        if let rawReq = detail.requestBody, !rawReq.isEmpty {
+            let decReq = HTTPBodyDecoder.decodePayload(
+                rawReq,
+                transferEncoding: detail.headers?.requestValue("Transfer-Encoding"),
+                contentEncoding: record.requestBody?.contentEncoding ?? detail.headers?.requestValue("Content-Encoding")
+            )
+            let reqMime = record.requestBody?.contentType
+                ?? detail.headers?.requestValue("Content-Type")
+                ?? "application/octet-stream"
+            if let text = String(data: decReq.data, encoding: .utf8) {
+                request["postData"] = ["mimeType": reqMime, "text": text]
+            }
         }
         var content: [String: Any] = [
             "size": record.responseBody?.size ?? 0,
             "mimeType": record.contentType ?? "",
         ]
-        if let text = detail.responseBodyText {
-            content["text"] = text
-        } else if let data = detail.responseBody, !data.isEmpty {
-            content["text"] = data.base64EncodedString()
-            content["encoding"] = "base64"
+        if let rawResp = detail.responseBody, !rawResp.isEmpty {
+            let decResp = HTTPBodyDecoder.decodePayload(
+                rawResp,
+                transferEncoding: detail.headers?.responseValue("Transfer-Encoding"),
+                contentEncoding: record.responseBody?.contentEncoding ?? detail.headers?.responseValue("Content-Encoding"),
+                isChunkedHint: record.chunked == true
+            )
+            content["size"] = decResp.data.count
+            if let text = String(data: decResp.data, encoding: .utf8) {
+                content["text"] = text
+            } else {
+                content["text"] = decResp.data.base64EncodedString()
+                content["encoding"] = "base64"
+            }
         }
         let response: [String: Any] = [
             "status": record.status ?? 0,
@@ -117,6 +133,9 @@ enum HARExport {
         ]
         if let rule = record.rule { entry["_rule"] = rule }
         if let error = record.error { entry["_error"] = error }
+        if let redacted = detail.headers?.redactedNames, !redacted.isEmpty {
+            entry["_redactedHeaders"] = redacted
+        }
         return entry
     }
 

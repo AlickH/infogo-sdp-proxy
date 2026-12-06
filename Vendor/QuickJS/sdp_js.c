@@ -110,8 +110,16 @@ char *SDPJSCallJSON(SDPJS *js, const char *function, const char *json,
         JS_FreeValue(js->ctx, text);
         return NULL;
     }
+#define SDP_JS_MAX_OUTPUT_BYTES (2 * 1024 * 1024)
+
     size_t len = 0;
     const char *cstr = JS_ToCStringLen(js->ctx, &len, text);
+    if (cstr && len > SDP_JS_MAX_OUTPUT_BYTES) {
+        JS_FreeCString(js->ctx, cstr);
+        JS_FreeValue(js->ctx, text);
+        sdp_set_error(error, "脚本返回值超过大小上限");
+        return NULL;
+    }
     char *out = cstr ? strdup(cstr) : NULL;
     if (cstr) { JS_FreeCString(js->ctx, cstr); }
     JS_FreeValue(js->ctx, text);

@@ -140,9 +140,10 @@ enum CaptureReader {
             guard let raw else { return nil }
             switch raw {
             case "stopped": return "手动结束"
-            case "limit-requests": return "达到条数上限"
-            case "limit-bytes": return "达到体积上限"
-            case "limit-seconds": return "达到时长上限"
+            case "request-count-limit", "limit-requests": return "达到条数上限"
+            case "size-limit", "limit-bytes": return "达到体积上限"
+            case "time-limit", "limit-seconds": return "达到时长上限"
+            case "error": return "写入出错"
             case "crashed": return "进程退出"
             default: return raw
             }
