@@ -873,7 +873,7 @@ private struct InspectorTwoColumnSplit<Left: View, Right: View>: View {
 
     var body: some View {
         GeometryReader { geo in
-            let dividerWidth: CGFloat = 5
+            let dividerWidth: CGFloat = 9
             let available = max(120, geo.size.width - dividerWidth)
             let minPane = min(180, available * 0.35)
             let leftWidth = min(max(minPane, available * splitRatio), max(minPane, available - minPane))
@@ -885,7 +885,12 @@ private struct InspectorTwoColumnSplit<Left: View, Right: View>: View {
                     .clipped()
 
                 ZStack {
-                    Divider()
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.08))
+                        .frame(width: 0.5)
+                    Capsule()
+                        .fill(Color.primary.opacity((isHoveringDivider || dragStartRatio != nil) ? 0.55 : 0.30))
+                        .frame(width: 3.5, height: 32)
                 }
                 .frame(width: dividerWidth, height: geo.size.height)
                 .contentShape(Rectangle())
@@ -1249,29 +1254,56 @@ struct RequestDetailInspectorView: View {
                         .background(Color.red.opacity(0.08))
                     }
                     Section {
-                        eventTimelineRows
+                        groupedCard {
+                            eventTimelineRows
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
                     } header: {
                         stickySectionHeader("事件链路", trailing: startTimeText)
                     }
                 }
             }
+            .scrollIndicators(.hidden)
         } right: {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
                     Section {
-                        timingWaterfallRows
+                        groupedCard {
+                            timingWaterfallRows
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
                     } header: {
                         stickySectionHeader("请求时序", trailing: "开始于 \(startTimeText)")
                     }
 
                     Section {
-                        connectionMetadataRows
+                        groupedCard {
+                            connectionMetadataRows
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
                     } header: {
                         stickySectionHeader("连接与流量信息")
                     }
                 }
             }
+            .scrollIndicators(.hidden)
         }
+    }
+
+    private func groupedCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.5)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     private func stickySectionHeader(_ title: String, trailing: String? = nil) -> some View {
@@ -1483,21 +1515,19 @@ struct RequestDetailInspectorView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
         } else {
-            ForEach(Array(stages.enumerated()), id: \.offset) { idx, stage in
+            ForEach(stages, id: \.label) { stage in
+                let ratio = min(1.0, max(0.04, Double(stage.ms) / Double(max(totalMs, stage.ms))))
                 HStack(spacing: 8) {
                     Text(stage.label)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .frame(width: 72, alignment: .leading)
-                    GeometryReader { geo in
-                        let ratio = min(1.0, max(0.04, Double(stage.ms) / Double(max(totalMs, stage.ms))))
-                        ZStack(alignment: .leading) {
-                            RoundedRectangle(cornerRadius: 3)
-                                .fill(Color.primary.opacity(0.06))
-                            RoundedRectangle(cornerRadius: 3)
-                                .fill(stage.color.opacity(0.75))
-                                .frame(width: max(4, geo.size.width * ratio))
-                        }
+                    Canvas { ctx, size in
+                        let track = Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 3)
+                        ctx.fill(track, with: .color(Color.primary.opacity(0.07)))
+                        let barW = max(4, size.width * ratio)
+                        let fill = Path(roundedRect: CGRect(x: 0, y: 0, width: barW, height: size.height), cornerRadius: 3)
+                        ctx.fill(fill, with: .color(stage.color.opacity(0.78)))
                     }
                     .frame(height: 7)
                     Text(formatDurationMs(stage.ms))
@@ -1508,8 +1538,7 @@ struct RequestDetailInspectorView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
-                .background(idx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.02))
-                if idx < stages.count - 1 {
+                if stage.label != stages.last?.label {
                     Divider()
                         .padding(.leading, 12)
                         .opacity(0.45)
@@ -1544,7 +1573,7 @@ struct RequestDetailInspectorView: View {
             !row.notes.isEmpty ? ("处理备注", row.notes.joined(separator: " · ")) : nil,
         ].compactMap { $0 }
 
-        ForEach(Array(items.enumerated()), id: \.offset) { idx, pair in
+        ForEach(items, id: \.0) { pair in
             HStack(alignment: .top, spacing: 8) {
                 Text(pair.0)
                     .font(.system(size: 10.5))
@@ -1558,8 +1587,7 @@ struct RequestDetailInspectorView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(idx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.02))
-            if idx < items.count - 1 {
+            if pair.0 != items.last?.0 {
                 Divider()
                     .padding(.leading, 12)
                     .opacity(0.45)
@@ -1660,6 +1688,7 @@ struct RequestDetailInspectorView: View {
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .scrollIndicators(.hidden)
         }
     }
 
@@ -1716,6 +1745,7 @@ struct RequestDetailInspectorView: View {
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .scrollIndicators(.hidden)
         }
     }
 
