@@ -73,3 +73,30 @@ NOTARIZE=0 ./scripts/sign-app-lite.sh
 
 NE 内的 hev + 分类器 + 系统扩展上下文无法在这台开发机上自动化（不能起 SDP 隧道），
 所以第 3 节必须在真机上走一遍。
+
+## 5. LaunchServices 299 秒重注册窗口与部署期点图标杀 NE 根因
+
+### 现象
+使用 `scripts/deploy.sh` 或 `scripts/deploy-ui.sh` 重新部署到 `/Applications/Flame.app` 后，通过 Finder / Dock / Spotlight 点击 App 图标打开主窗口时，正在运行的 `FlameNE` 会被 `pkd` 强杀并触发隧道闪断重连（`NEVPNStatus=5 → 2`）；而从菜单栏点「打开主窗口…」或部署超过 5 分钟并完成一次重注册后则不再复现。
+
+### 根因（`LaunchServices.framework` `_LSBundleNeedsRegistration`）
+1. macOS `LaunchServices` 为防止刚拷贝进 `/Applications` 的 App 尚未写完就被提前注册，在 `_LSBundleNeedsRegistration` 中存在 299 秒（`0x12b`）防未写完重注册判定：
+   ```c
+   if (regTime >= modTime && (regTime - modTime) <= 299 && (flags & 0x2)) {
+       // 输出: [needs-reg] bundle 0x... reg time ..., mod time ...
+       return true; // 强制 lsd 重新注册
+   }
+   ```
+2. 通过 Finder / Dock / Spotlight 点击图标会带 `flags & 0x2` 经由 `CoreServicesUIAgent` 触发上述检查（与是否 `Apple Development` 签名或公证无关；公证版与刚更新的第三方 App 均会命中）。
+3. 常规部署顺序先 `cp -R`（`modTime ≈ T`）紧接着 `lsregister -f`（`regTime ≈ T + 2s`），导致库中记录的 `regTime - modTime <= 299s`。此后 5 分钟内每次点图标都会再次重注册并刷新 `regTime`；`lsd` 发出 `pluginsunregistered` → `pkd` 触发 `-[PKDatabase pluginsDidUninstall:]` → `launchd` 在派发 `reopen` 事件给常驻进程之前就直接杀掉正在运行的 `FlameNE`（`.appex`）。
+4. 即使超过 5 分钟，只要库中上次保存的 `regTime - modTime` 仍 `<= 299s`，下一次点图标仍会最后触发一次重注册并杀一次 NE，直到把 `regTime` 推到 `modTime + 300s` 之后才会停止。
+
+### 解决方案
+在 `scripts/deploy.sh` 与 `scripts/deploy-ui.sh` 执行 `lsregister` **之前**，将 `/Applications/Flame.app` 及内嵌 `FlameNE.appex` 的文件系统 `mtime` 回拨 6 分钟（修改时间戳不破坏 `codesign` 签名），使注册完成后 `regTime - modTime ≈ 360s > 299s`：
+
+```bash
+touch -A -000600 "$DST"
+[ -d "$DST/Contents/PlugIns/FlameNE.appex" ] && touch -A -000600 "$DST/Contents/PlugIns/FlameNE.appex"
+```
+
+此外，菜单栏主进程不得使用 `posix_spawn` 拉起自身二进制（沙箱内 `posix_spawn` 会产生 `anon<Flame>` 进程并触发 `lsd`/`pkd` 重载杀 NE），应由菜单栏主进程持 `menubar.lock` 常驻，并通过 `NSWorkspace.openApplication(createsNewApplicationInstance: true)` + 一次性 `open-ui.flag` + `ui.lock` 拉起 SwiftUI 主窗口子进程。
