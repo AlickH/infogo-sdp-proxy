@@ -161,6 +161,10 @@ bool is_public_sockaddr(const struct sockaddr *sa) {
 
 using Bytes = std::vector<uint8_t>;
 
+static inline void shrink_bytes(Bytes &b) {
+    Bytes().swap(b);
+}
+
 void put8(Bytes &b, uint8_t v) { b.push_back(v); }
 void put16(Bytes &b, uint16_t v) {
     b.push_back(uint8_t(v >> 8));
@@ -1871,6 +1875,7 @@ public:
     NSUInteger pendingReadMax = 0;
     bool rxEOF = false;
     bool pendingFinishSend = false;
+    bool closeNotifySent = false;
     bool writeShutDown = false;
     void (^failureHandler)(NSError *) = nil;
 
@@ -2432,6 +2437,17 @@ void RTLSClient::teardown() {
         close(fd);
         fd = -1;
     }
+    shrink_bytes(txRaw);
+    txRawOff = 0;
+    shrink_bytes(rxRaw);
+    rxRawOff = 0;
+    shrink_bytes(rxPlain);
+    rxPlainOff = 0;
+    shrink_bytes(shadowSocketRaw);
+    shadowSocketRawOff = 0;
+    shrink_bytes(plainHandshakeReceived);
+    shrink_bytes(hsBuffer);
+    shrink_bytes(transcript);
 }
 
 void RTLSClient::onTimer() {
@@ -2450,7 +2466,10 @@ void RTLSClient::onReadable() {
         ssize_t n = recv(fd, buf, sizeof(buf), 0);
         if (n > 0) {
             if (plainMode && !ready) {
-                plainHandshakeReceived.insert(plainHandshakeReceived.end(), buf, buf + n);
+                if (!jlsMode && !chromeProfile && !firefoxProfile && !safariProfile
+                    && !chrome133Profile && !firefox148Profile && !safari26Profile && !restlsMode) {
+                    plainHandshakeReceived.insert(plainHandshakeReceived.end(), buf, buf + n);
+                }
                 // v3 的服务端握手记录被 XOR+HMAC 包过一层，要先解包再交给
                 // TLS 状态机；v1/v2 服务端原样转发真实站点的 TLS 记录，直接进
                 // rxRaw。用 plainPassword 是否为空区分（v1/v2 没有 session_id
@@ -3236,6 +3255,23 @@ void RTLSClient::onFinished(const Bytes &body, const Bytes &raw) {
         dispatch_source_cancel(timer);
         timer = nullptr;
     }
+    // 握手结束后释放握手期临时缓冲与密钥材料（plainHandshakeReceived 留给 ShadowTLS 读取）。
+    shrink_bytes(hello);
+    shrink_bytes(helloRandom);
+    shrink_bytes(clientPrivateKey);
+    shrink_bytes(authKey);
+    shrink_bytes(transcript);
+    shrink_bytes(hsBuffer);
+    shrink_bytes(handshakeSecret);
+    shrink_bytes(clientFinishedKey);
+    shrink_bytes(serverFinishedKey);
+    shrink_bytes(serverEd25519);
+    shrink_bytes(shadowHMACInput);
+    hybrid_keypair_free(hybridKeyPair);
+    if (plainLeaf) {
+        X509_free(plainLeaf);
+        plainLeaf = nullptr;
+    }
     RTLLog(@"handshake complete");
 
     // ws / grpc 要在这里先确认协商出的 ALPN，再开始自己的握手
@@ -3367,6 +3403,15 @@ void RTLSClient::flush() {
 void RTLSClient::maybeFinishSend() {
     if (!pendingFinishSend || writeShutDown || failed || shuttingDown || fd < 0) { return; }
     if (phase != Phase::Ready || !pendingPayloads.empty() || txRawOff < txRaw.size()) { return; }
+    if (!rawWrite && !closeNotifySent && clientApp.valid) {
+        closeNotifySent = true;
+        const uint8_t alert[2] = {1, 0};  // warning, close_notify
+        sendEncryptedRecord(0x15, clientApp, alert, sizeof(alert));
+        if (!failed) {
+            flush();
+        }
+        return;
+    }
     writeShutDown = true;
     shutdown(fd, SHUT_WR);
 }
@@ -3374,6 +3419,7 @@ void RTLSClient::maybeFinishSend() {
 void RTLSClient::compactBuffers() {
     if (txRawOff == txRaw.size()) {
         txRaw.clear();
+        if (txRaw.capacity() > (64u << 10)) { shrink_bytes(txRaw); }
         txRawOff = 0;
         if (sends.empty()) {
             txWritten = 0;
@@ -3382,6 +3428,7 @@ void RTLSClient::compactBuffers() {
     }
     if (rxRawOff == rxRaw.size()) {
         rxRaw.clear();
+        if (rxRaw.capacity() > (64u << 10)) { shrink_bytes(rxRaw); }
         rxRawOff = 0;
     } else if (rxRawOff > (256u << 10)) {
         rxRaw.erase(rxRaw.begin(), rxRaw.begin() + rxRawOff);
@@ -3389,6 +3436,7 @@ void RTLSClient::compactBuffers() {
     }
     if (rxPlainOff == rxPlain.size()) {
         rxPlain.clear();
+        if (rxPlain.capacity() > (64u << 10)) { shrink_bytes(rxPlain); }
         rxPlainOff = 0;
     } else if (rxPlainOff > (256u << 10)) {
         rxPlain.erase(rxPlain.begin(), rxPlain.begin() + rxPlainOff);

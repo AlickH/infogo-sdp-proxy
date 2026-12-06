@@ -618,17 +618,19 @@ final class UDPFlow: @unchecked Sendable {
         let timerToCancel = firstReplyTimer
         firstReplyTimer = nil
         let finishCb = onFinish
+        let closeCb = onClose
         let finalIn = bytesIn
         let finalOut = bytesOut
         onTraffic = nil
         onFinish = nil
         onFirstReply = nil
         onFirstReplyTimeout = nil
+        onClose = nil
         lock.unlock()
         timerToCancel?.cancel()
         transport.close()
         finishCb?(finalIn, finalOut, error)
-        onClose?()
+        closeCb?()
     }
 }
 

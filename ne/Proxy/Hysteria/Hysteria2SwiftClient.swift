@@ -182,6 +182,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         config.maxDatagramSize = maxDatagramSize
         config.idleTimeout = 30
         config.keepAliveInterval = 10
+        config.keepAliveMaxIdle = 60
         if upBps > 0 {
             config.congestionControl = .brutal
             config.brutalTXRate = upBps * 8

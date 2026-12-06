@@ -47,6 +47,9 @@ final class ProxyStreamRelay: @unchecked Sendable {
     private var firstDownSeen = false
     private var noDataTimer: DispatchWorkItem?
     private var noDataTimeoutFired = false
+    static let defaultHalfCloseIdleTimeout: TimeInterval = 10.0
+    var halfCloseIdleTimeout: TimeInterval = ProxyStreamRelay.defaultHalfCloseIdleTimeout
+    private var halfCloseTimer: DispatchWorkItem?
     private(set) var bytesUp: UInt64 = 0
     private(set) var bytesDown: UInt64 = 0
 
@@ -279,6 +282,9 @@ final class ProxyStreamRelay: @unchecked Sendable {
                 if isDone {
                     dir.eof = true
                     relay.maybeFinishDirection(dir)
+                    if !relay.closed && relay.ab.eof != relay.ba.eof {
+                        relay.armHalfCloseTimerIfNeeded()
+                    }
                 } else if dir.inFlight >= Self.maxInFlight {
                     dir.receivePaused = true
                 } else {
@@ -316,6 +322,8 @@ final class ProxyStreamRelay: @unchecked Sendable {
         if ab.sendFinished && ba.sendFinished {
             // 两端均已收到 EOF 且在途数据全部送出：立刻结束 await，给最后一个 FIN 50ms 排空窗口再 cancel。
             closed = true
+            cancelNoDataTimer()
+            cancelHalfCloseTimer()
             fireZeroReplyCloseIfNeeded()
             onFirstByte = nil
             onNoDataTimeout = nil
@@ -365,6 +373,42 @@ final class ProxyStreamRelay: @unchecked Sendable {
         noDataTimer = nil
     }
 
+    private var idleSeconds: TimeInterval {
+        let now = DispatchTime.now().uptimeNanoseconds
+        activityLock.lock()
+        let elapsed = now >= lastActivityNs ? (now - lastActivityNs) : 0
+        activityLock.unlock()
+        return Double(elapsed) / 1_000_000_000.0
+    }
+
+    private func armHalfCloseTimerIfNeeded() {
+        guard !closed,
+              ab.eof != ba.eof,
+              halfCloseIdleTimeout > 0,
+              halfCloseTimer == nil else { return }
+        scheduleHalfCloseCheck(delay: halfCloseIdleTimeout)
+    }
+
+    private func scheduleHalfCloseCheck(delay: TimeInterval) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.closed, self.ab.eof != self.ba.eof else { return }
+            self.halfCloseTimer = nil
+            let idle = self.idleSeconds
+            if idle >= self.halfCloseIdleTimeout {
+                self.close()
+            } else {
+                self.scheduleHalfCloseCheck(delay: max(0.2, self.halfCloseIdleTimeout - idle))
+            }
+        }
+        halfCloseTimer = work
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func cancelHalfCloseTimer() {
+        halfCloseTimer?.cancel()
+        halfCloseTimer = nil
+    }
+
     private func fireZeroReplyCloseIfNeeded() {
         guard bytesUp > 0, bytesDown == 0, !noDataTimeoutFired else { return }
         let cb = onZeroReplyClose
@@ -376,6 +420,7 @@ final class ProxyStreamRelay: @unchecked Sendable {
         guard !closed else { return }
         closed = true
         cancelNoDataTimer()
+        cancelHalfCloseTimer()
         fireZeroReplyCloseIfNeeded()
         onFirstByte = nil
         onNoDataTimeout = nil

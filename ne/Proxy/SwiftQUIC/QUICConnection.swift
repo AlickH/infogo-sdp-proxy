@@ -169,6 +169,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
         var keyUpdateInterval: Double = 0
         /// 空闲多少秒后发一个 QUIC PING 保持 NAT 映射；0 表示关闭。
         var keepAliveInterval: Double = 0
+        /// 无业务流/数据报活动超过该时长（秒）后停止发送 keep-alive PING，让 idleTimeout 自然回收连接；0 表示持续保活。
+        var keepAliveMaxIdle: Double = 0
         /// UDP 包连接层编解码（Hysteria2 obfs）。nil 表示直接收发 QUIC 包。
         var packetTransform: QUICPacketTransform?
         /// 客户端证书链（leaf 在前，DER）。空表示不做客户端认证。
@@ -400,6 +402,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private var keepAliveInterval: Double = 0
     /// 最近一次发出 ack-eliciting 包的时间；keep-alive 用它判断空闲。
     private var lastAckElicitingSentAt = 0.0
+    /// 最近一次业务活动（建流/收发流数据/收发 DATAGRAM）时间；用于 keepAliveMaxIdle 判定。
+    private var lastBusinessActivityAt = 0.0
     private var timer: DispatchSourceTimer?
     private var scheduledTimerDeadline: Double = .infinity
     private let queueKey = DispatchSpecificKey<UInt8>()
@@ -534,6 +538,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             // 完成之后才到，调用方可能刚好在这个窗口里开流。
             stream.failure = self.closeFailure
             self.streams[id] = stream
+            self.noteBusinessActivity()
             self.qlog?.event("transport:stream_created", ["stream_id": id])
             return SwiftQUICStream(connection: self, state: stream)
         }
@@ -2538,6 +2543,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 stream.acked.insert(offset..<(offset + UInt64(length)))
                 trimAckedStreamData(stream)
                 if fin { stream.finAcked = true }
+                pruneStreamIfFinished(stream)
             case .datagram:
                 break  // DATAGRAM 不可靠，不记录/重传
             case .ping, .control, .reliableControl:
@@ -2776,6 +2782,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         stats.cipherSuite = tls.cipherID
         syncCongestionStats()
         connectedOnce = true
+        noteBusinessActivity()
         stats.handshakeDuration = SwiftQUICConnection.now() - startTime
         state = .connected
         discardInitialKeys = true
@@ -2907,6 +2914,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             stream.receiveBuffer.finish(offset: end)
         }
         if let base, count > 0 {
+            noteBusinessActivity()
             stream.receiveBuffer.insertRaw(offset: offset, base: base, count: count)
         }
         if deferDeliver {
@@ -3064,6 +3072,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             stream.pendingReceive = nil
             pending.completion(nil, true, nil)
             if stream.peerInitiated { recyclePeerStream(stream) }
+            pruneStreamIfFinished(stream)
         }
     }
 
@@ -3092,6 +3101,11 @@ final class SwiftQUICConnection: @unchecked Sendable {
         guard drop <= stream.sendData.count - stream.sendDataStart else { return }
         stream.sendDataStart += drop
         stream.sendBaseOffset = contiguous
+        if stream.sendDataStart == stream.sendData.count {
+            stream.sendData.removeAll(keepingCapacity: stream.sendData.capacity < 64 * 1024)
+            stream.sendDataStart = 0
+            return
+        }
         // 已确认前缀只推进游标，不立刻搬运。`removeFirst` 每次 ACK 都要把
         // 整个未确认缓冲向前搬一遍（8 MiB 流上≈每包搬数 MB），实测占
         // 处理 ACK 的绝大部分 CPU。攒到 64 KB 且超过剩余缓冲一半时再一次性
@@ -3100,6 +3114,34 @@ final class SwiftQUICConnection: @unchecked Sendable {
               stream.sendDataStart * 2 >= stream.sendData.count else { return }
         stream.sendData.removeFirst(stream.sendDataStart)
         stream.sendDataStart = 0
+    }
+
+    private func pruneStreamIfFinished(_ stream: QUICStreamState) {
+        let sendDone = !stream.canSend || stream.cancelled
+            || (stream.finAcked && stream.sendDataStart == stream.sendData.count && !stream.hasRetransmit)
+        let recvDone = !stream.canReceive || stream.cancelled
+            || (stream.receiveBuffer.isFinished && stream.receiveBuffer.isEmpty)
+        guard sendDone && recvDone else { return }
+        stream.sendData.removeAll(keepingCapacity: false)
+        stream.sendDataStart = 0
+        stream.onFailure = nil
+        if stream.peerInitiated {
+            closedStreamIDs.insert(stream.id..<(stream.id + 1))
+        }
+        streams.removeValue(forKey: stream.id)
+    }
+
+    private func noteBusinessActivity() {
+        lastBusinessActivityAt = SwiftQUICConnection.now()
+    }
+
+    private func shouldSendKeepAlive(now: Double) -> Bool {
+        guard connectedOnce, keepAliveInterval > 0 else { return false }
+        if configuration.keepAliveMaxIdle > 0,
+           now - lastBusinessActivityAt >= configuration.keepAliveMaxIdle {
+            return false
+        }
+        return true
     }
 
     private func peerMaxStreamDataForLocalStream(unidirectional: Bool) -> UInt64 {
@@ -3122,6 +3164,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             completion(QUICError.closed("流已关闭写侧"))
             return
         }
+        if !data.isEmpty { noteBusinessActivity() }
         stream.sendData.append(contentsOf: data)
         completion(nil)
         sendPending()
@@ -3148,6 +3191,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
         if stream.receiveBuffer.isFinished {
             completion(nil, true, nil)
+            pruneStreamIfFinished(stream)
             return
         }
         stream.pendingReceive = QUICStreamState.PendingReceive(
@@ -3186,9 +3230,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         if stream.peerInitiated {
             closedStreamIDs.insert(stream.id..<(stream.id + 1))
         }
-        if !stream.hasRetransmit && (!stream.canSend || stream.finSent) {
-            streams.removeValue(forKey: stream.id)
-        }
+        streams.removeValue(forKey: stream.id)
         sendPending()
     }
 
@@ -3222,6 +3264,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             completion(QUICError.connection("DATAGRAM 发送队列已满"))
             return
         }
+        noteBusinessActivity()
         pendingDatagrams.append(data)
         completion(nil)
         sendPending()
@@ -3331,6 +3374,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
     }
 
     private func deliverDatagramPayload(_ payload: Data) {
+        if !payload.isEmpty { noteBusinessActivity() }
         stats.datagramsReceived += 1
         qlog?.event("transport:datagram_received", ["size": payload.count])
         for state in datagramStates where !state.closed {
@@ -4084,7 +4128,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             deadline = min(deadline,
                            lastKeyUpdateTime + configuration.keyUpdateInterval)
         }
-        if connectedOnce, keepAliveInterval > 0 {
+        if shouldSendKeepAlive(now: now) {
             deadline = min(deadline,
                            lastAckElicitingSentAt + keepAliveInterval)
         }
@@ -4179,7 +4223,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
            now - lastKeyUpdateTime >= configuration.keyUpdateInterval {
             performKeyUpdate()
         }
-        if connectedOnce, keepAliveInterval > 0,
+        if shouldSendKeepAlive(now: now),
            now - lastAckElicitingSentAt >= keepAliveInterval {
             pendingControlFrames.append(.ping)
             qlog?.event("connectivity:keep_alive", [:])

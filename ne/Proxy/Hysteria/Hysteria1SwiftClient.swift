@@ -160,6 +160,7 @@ final class Hysteria1SwiftClient: @unchecked Sendable {
         config.maxDatagramSize = 1400
         config.idleTimeout = 30
         config.keepAliveInterval = 10
+        config.keepAliveMaxIdle = 60
         // v1 的速率协商：客户端把 up/down 写进 clientHello，服务端在
         // serverHello 里回它接受的上限。Brutal 的发送速率在连接建立前
         // 就要确定，这里先按本端 up 配，服务端若压得更低会在日志里体现。

@@ -225,12 +225,13 @@ extension StreamProxyEngine {
             transport.close()
             return
         }
-        created.onClose = { [weak self] in
-            self?.udpLock.lock()
-            if self?.udpFlows[key] === created {
-                self?.udpFlows.removeValue(forKey: key)
+        created.onClose = { [weak self, weak created] in
+            guard let self else { return }
+            self.udpLock.lock()
+            if let created, self.udpFlows[key] === created {
+                self.udpFlows.removeValue(forKey: key)
             }
-            self?.udpLock.unlock()
+            self.udpLock.unlock()
         }
         udpFlows[key] = created
         udpLock.unlock()

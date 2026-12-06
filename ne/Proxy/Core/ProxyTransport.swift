@@ -1605,6 +1605,7 @@ actor QUICTransportCore {
         cfg.initialMaxStreamData = 16 * 1024 * 1024
         cfg.idleTimeout = 30
         cfg.keepAliveInterval = 10
+        cfg.keepAliveMaxIdle = 60
         let conn = SwiftQUICConnection(host: host, port: port, configuration: cfg)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             conn.start { result in

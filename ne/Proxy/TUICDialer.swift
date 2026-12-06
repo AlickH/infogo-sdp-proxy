@@ -404,6 +404,17 @@ actor TUICSwiftCore: TUICCoreHandle {
     private var udpFlows: [UInt16: TUICUDPFlow] = [:]
     private var defrag = TUICDefragTable()
     private var nextAssoc: UInt16 = 1
+    private var lastBusinessActivityAt = Date().timeIntervalSinceReferenceDate
+    private static let heartbeatMaxIdle: TimeInterval = 60
+
+    private func noteBusinessActivity() {
+        lastBusinessActivityAt = Date().timeIntervalSinceReferenceDate
+    }
+
+    private func shouldSendHeartbeat() -> Bool {
+        if !udpFlows.isEmpty { return true }
+        return Date().timeIntervalSinceReferenceDate - lastBusinessActivityAt < Self.heartbeatMaxIdle
+    }
 
     init(host: String, port: UInt16, sniHost: String, sni: String, uuid: Data, password: String,
          alpn: [String], skipVerify: Bool, echConfigList: Data?,
@@ -456,6 +467,7 @@ actor TUICSwiftCore: TUICCoreHandle {
 
     private func openTCPOnce(address: Data,
                              queue: DispatchQueue) async throws -> ProxyStream {
+        noteBusinessActivity()
         let conn = try await ensure()
         let stream = conn.openStream()
         let wrapped = TUICProxyStream(stream: stream, queue: queue)
@@ -473,6 +485,7 @@ actor TUICSwiftCore: TUICCoreHandle {
     // MARK: - UDP（Packet over QUIC datagram）
 
     func openUDPFlow() async throws -> TUICUDPFlow {
+        noteBusinessActivity()
         _ = try await ensure()
         var assoc = nextAssoc
         while udpFlows[assoc] != nil {
@@ -488,6 +501,7 @@ actor TUICSwiftCore: TUICCoreHandle {
 
     func sendUDP(_ payload: Data, host: String, port: UInt16,
                  assocID: UInt16) async throws {
+        noteBusinessActivity()
         guard let address = TUICAddress.encode(host: host, port: port) else {
             throw DialerError.badConfig("tuic UDP 目标地址无效")
         }
@@ -688,6 +702,7 @@ actor TUICSwiftCore: TUICCoreHandle {
             config.initialCongestionWindow = cwndPackets * config.maxDatagramSize
         }
         config.keepAliveInterval = heartbeatInterval
+        config.keepAliveMaxIdle = Self.heartbeatMaxIdle
         config.sessionCache = QUICSessionCache.shared
         config.enableEarlyData = reduceRTT
         if let qlog = ProcessInfo.processInfo.environment["SDP_SWIFT_QUIC_QLOG"],
@@ -778,16 +793,18 @@ actor TUICSwiftCore: TUICCoreHandle {
             }
         }
         heartbeat?.cancel()
+        noteBusinessActivity()
         if limit > 0 {
             let intervalNs = UInt64(heartbeatInterval * 1_000_000_000)
-            heartbeat = Task {
+            heartbeat = Task { [weak self] in
                 while !Task.isCancelled {
                     do {
                         try await Task.sleep(nanoseconds: intervalNs)
                     } catch {
                         return
                     }
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, let self else { return }
+                    guard await self.shouldSendHeartbeat() else { continue }
                     await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                         datagrams.send(Data([0x05, 0x04])) { _ in continuation.resume() }
                     }
@@ -871,6 +888,17 @@ actor TUICNetworkCore: TUICCoreHandle {
     private var udpFlows: [UInt16: TUICUDPFlow] = [:]
     private var defrag = TUICDefragTable()
     private var nextAssoc: UInt16 = 1
+    private var lastBusinessActivityAt = Date().timeIntervalSinceReferenceDate
+    private static let heartbeatMaxIdle: TimeInterval = 60
+
+    private func noteBusinessActivity() {
+        lastBusinessActivityAt = Date().timeIntervalSinceReferenceDate
+    }
+
+    private func shouldSendHeartbeat() -> Bool {
+        if !udpFlows.isEmpty { return true }
+        return Date().timeIntervalSinceReferenceDate - lastBusinessActivityAt < Self.heartbeatMaxIdle
+    }
 
     init(host: String, port: UInt16, uuid: Data, password: String,
          alpn: [String], skipVerify: Bool,
@@ -896,6 +924,7 @@ actor TUICNetworkCore: TUICCoreHandle {
 
     private func openTCPOnce(address: Data,
                              queue: DispatchQueue) async throws -> ProxyStream {
+        noteBusinessActivity()
         let conn = try await ensure()
         let stream = try await conn.openStream(directionality: .bidirectional)
         var header = Data([0x05, 0x01])
@@ -905,6 +934,7 @@ actor TUICNetworkCore: TUICCoreHandle {
     }
 
     func openUDPFlow() async throws -> TUICUDPFlow {
+        noteBusinessActivity()
         _ = try await ensure()
         var assoc = nextAssoc
         while udpFlows[assoc] != nil {
@@ -920,6 +950,7 @@ actor TUICNetworkCore: TUICCoreHandle {
 
     func sendUDP(_ payload: Data, host: String, port: UInt16,
                  assocID: UInt16) async throws {
+        noteBusinessActivity()
         guard let datagrams else {
             throw DialerError.transport("tuic datagram 未就绪")
         }
@@ -1086,15 +1117,17 @@ actor TUICNetworkCore: TUICCoreHandle {
             }
         }
         heartbeat?.cancel()
+        noteBusinessActivity()
         let intervalNs = UInt64(heartbeatInterval * 1_000_000_000)
-        heartbeat = Task {
+        heartbeat = Task { [weak self] in
             while !Task.isCancelled {
                 do {
                     try await Task.sleep(nanoseconds: intervalNs)
                 } catch {
                     return
                 }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, let self else { return }
+                guard await self.shouldSendHeartbeat() else { continue }
                 do {
                     try await datagrams.send(Data([0x05, 0x04]))
                 } catch {

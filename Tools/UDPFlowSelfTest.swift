@@ -263,6 +263,32 @@ struct UDPFlowSelfTest {
         check("回包5(未知域名)分配假IP 198.18.9.9:7777", snap.contains { $0.source == [198, 18, 9, 9] && $0.sourcePort == 7777 && $0.payload == Data("r5".utf8) })
         eiFlow.close()
 
+        // 验证即使 onClose 强捕获了 UDPFlow，close() 后 UDPFlow 与 transport 仍能正常释放
+        weak var weakFlow: UDPFlow?
+        weak var weakTransport: PushEITransport?
+        var onCloseCalled = false
+        do {
+            let t = PushEITransport()
+            weakTransport = t
+            let f = UDPFlow(
+                key: "leak-check|10.0.0.3:40000", transport: t,
+                targetHost: "1.1.1.1", targetPort: 53,
+                targetIP: [1, 1, 1, 1], clientIP: [10, 0, 0, 3], clientPort: 40000,
+                outbound: { _ in }
+            )!
+            weakFlow = f
+            f.onClose = {
+                if f.key == "leak-check|10.0.0.3:40000" {
+                    onCloseCalled = true
+                }
+            }
+            f.start()
+            f.close()
+        }
+        Thread.sleep(forTimeInterval: 0.05)
+        check("UDPFlow close() 触发 onClose 且无引用环泄漏",
+              onCloseCalled && weakFlow == nil && weakTransport == nil)
+
         print("通过 \(passed) 项，失败 \(failed) 项")
         exit(failed == 0 ? 0 : 1)
     }

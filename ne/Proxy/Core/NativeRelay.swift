@@ -73,6 +73,10 @@ final class NativeRelay: @unchecked Sendable {
     private var noDataTimer: DispatchWorkItem?
     private var noDataTimeoutFired = false
 
+    static let defaultHalfCloseIdleTimeout: TimeInterval = 10.0
+    var halfCloseIdleTimeout: TimeInterval = NativeRelay.defaultHalfCloseIdleTimeout
+    private var halfCloseTimer: DispatchWorkItem?
+
     /// 连接结束（无论正常关闭还是失败）时回调一次。
     /// 调用方据此把「进行中」改成「已结束」并补上流量。
     var onFinish: ((_ down: UInt64, _ up: UInt64) -> Void)?
@@ -178,6 +182,34 @@ final class NativeRelay: @unchecked Sendable {
         noDataTimer = nil
     }
 
+    private func armHalfCloseTimerIfNeeded() {
+        guard !closed,
+              fdEOF != connEOF,
+              halfCloseIdleTimeout > 0,
+              halfCloseTimer == nil else { return }
+        scheduleHalfCloseCheck(delay: halfCloseIdleTimeout)
+    }
+
+    private func scheduleHalfCloseCheck(delay: TimeInterval) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.closed, self.fdEOF != self.connEOF else { return }
+            self.halfCloseTimer = nil
+            let idle = self.idleSeconds
+            if idle >= self.halfCloseIdleTimeout {
+                self.close()
+            } else {
+                self.scheduleHalfCloseCheck(delay: max(0.2, self.halfCloseIdleTimeout - idle))
+            }
+        }
+        halfCloseTimer = work
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func cancelHalfCloseTimer() {
+        halfCloseTimer?.cancel()
+        halfCloseTimer = nil
+    }
+
     // MARK: - fd → conn
 
     private func pumpFDToConn() {
@@ -214,6 +246,7 @@ final class NativeRelay: @unchecked Sendable {
                 } else if n == 0 {
                     fdEOF = true
                     cancelReadSource()
+                    armHalfCloseTimerIfNeeded()
                     break
                 } else if errno == EAGAIN || errno == EWOULDBLOCK {
                     break
@@ -362,7 +395,10 @@ final class NativeRelay: @unchecked Sendable {
                         self.toFD.append(data)
                     }
                 }
-                if isDone { self.connEOF = true }
+                if isDone {
+                    self.connEOF = true
+                    self.armHalfCloseTimerIfNeeded()
+                }
                 if self.toFDAvailable > 0 { self.pumpConnToFD() }
                 if self.connEOF {
                     // 上游不再发了：积压写完再对 fd 关写侧，让 hev 收到 EOF。
@@ -622,6 +658,17 @@ final class NativeRelay: @unchecked Sendable {
         guard !closed else { return }
         closed = true
         cancelNoDataTimer()
+        cancelHalfCloseTimer()
+        onFirstPayload = nil
+        onFirstByte = nil
+        onNoDataTimeout = nil
+        onTraffic = nil
+        stream.onFailure = nil
+        toConn = Data()
+        toConnOffset = 0
+        toFD = Data()
+        toFDOffset = 0
+        readBuf.removeAll(keepingCapacity: false)
         let down = bytesDown, up = bytesUp
         Self.activeLock.lock()
         Self.completedBytesUp &+= up
