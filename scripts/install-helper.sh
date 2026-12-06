@@ -1,23 +1,26 @@
 #!/bin/bash
-# 安装/卸载 FlameHelper（沙箱外辅助进程）。
+# 安装/卸载 FlameHelper（root LaunchDaemon，沙箱外辅助进程）。
 #
-# 沙箱 App 不能自己注册非沙箱 LaunchAgent（smd 会拒绝），所以这一步必须
-# 由用户显式执行：把 App 包内的 helper 拷到用户目录，装一个 LaunchAgent。
+# 以 root 权限运行才能通过 libproc 读取全机用户与系统守护进程的端口归属。
 #
-#   ./scripts/install-helper.sh            # 安装并启动
-#   ./scripts/install-helper.sh uninstall  # 停止并删除
+#   sudo ./scripts/install-helper.sh            # 安装并启动
+#   sudo ./scripts/install-helper.sh uninstall  # 停止并删除
 set -euo pipefail
+
+[[ $EUID -eq 0 ]] || {
+    echo "请使用 sudo 运行：sudo $0 ${1:-}" >&2
+    exit 1
+}
 
 LABEL="com.alick.flame.helper"
 APP="${FLAME_APP:-/Applications/Flame.app}"
 SRC="$APP/Contents/Library/Helpers/FlameHelper"
-DEST_DIR="$HOME/Library/Application Support/Flame"
+DEST_DIR="/Library/Application Support/Flame"
 DEST="$DEST_DIR/FlameHelper"
-PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-UID_DOMAIN="gui/$(id -u)"
+PLIST="/Library/LaunchDaemons/$LABEL.plist"
 
 if [[ "${1:-install}" == "uninstall" ]]; then
-    launchctl bootout "$UID_DOMAIN/$LABEL" 2>/dev/null || true
+    launchctl bootout "system/$LABEL" 2>/dev/null || true
     rm -f "$PLIST" "$DEST"
     echo "已卸载 $LABEL"
     exit 0
@@ -25,9 +28,8 @@ fi
 
 [[ -x "$SRC" ]] || { echo "找不到 $SRC，请先安装 Flame.app" >&2; exit 1; }
 
-mkdir -p "$DEST_DIR" "$HOME/Library/LaunchAgents"
-cp "$SRC" "$DEST"
-chmod +x "$DEST"
+mkdir -p "$DEST_DIR" /Library/LaunchDaemons
+install -o root -g wheel -m 755 "$SRC" "$DEST"
 
 cat > "$PLIST" <<PLISTEOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -39,10 +41,14 @@ cat > "$PLIST" <<PLISTEOF
 	<key>RunAtLoad</key><true/>
 	<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 	<key>ProcessType</key><string>Background</string>
+	<key>LowPriorityIO</key><true/>
 </dict>
 </plist>
 PLISTEOF
+chown root:wheel "$PLIST"
+chmod 644 "$PLIST"
 
-launchctl bootout "$UID_DOMAIN/$LABEL" 2>/dev/null || true
-launchctl bootstrap "$UID_DOMAIN" "$PLIST"
-echo "已安装 $LABEL → $DEST"
+launchctl bootout "system/$LABEL" 2>/dev/null || true
+launchctl bootstrap system "$PLIST"
+echo "已安装并启动 root LaunchDaemon: $LABEL → $DEST"
+echo "验证：curl -s http://127.0.0.1:19517/mapping | head -c 200"

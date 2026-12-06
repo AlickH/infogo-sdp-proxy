@@ -43,10 +43,24 @@ int main(void) {
         upsert(port, pid, name, path, ts);
     }
 
+    // 2. JSON escaping with quotes, backslashes, newlines, tabs, control chars
+    upsert(20001, 9001, "app\"with\\quote\n\t\x01", "/Applications/My \"App\"\\bin/test\nexe", now);
+
     size_t len = build_json(json, 4 * 1024 * 1024, now);
     json[len] = '\0';
     printf("JSON_OK:%s\n", json);
-    printf("EXPECTED_LIVE:%d\n", expected_live);
+    printf("EXPECTED_LIVE:%d\n", expected_live + 1);
+
+    // 3. Eviction property test when exceeding MAX_ENTRIES (8192)
+    for (int i = 0; i < MAX_ENTRIES + 200; i++) {
+        int port = 21000 + i;
+        time_t ts = (i % 10 == 0) ? (now - HISTORY_SECONDS - 50) : (now - 10 + (i % 5));
+        upsert(port, 1000 + (i % 100), "evict_proc", "/usr/bin/evict_proc", ts);
+    }
+    size_t len2 = build_json(json, 4 * 1024 * 1024, now);
+    json[len2] = '\0';
+    printf("ENTRY_COUNT:%d\n", entry_count);
+    printf("JSON_EVICT_OK:%s\n", json);
     free(json);
     return 0;
 }
@@ -68,6 +82,13 @@ int main(void) {
         assert len(payload["ports"]) == expected_live, (
             f"expected {expected_live} live ports, got {len(payload['ports'])}"
         )
+        escaped = payload["ports"]["20001"]
+        assert escaped["name"] == "app\"with\\quote\n\t\x01"
+        assert escaped["path"] == "/Applications/My \"App\"\\bin/test\nexe"
+        entry_count_val = int(lines[2].split(":")[1])
+        assert entry_count_val == 8192, f"expected 8192 bounded entries, got {entry_count_val}"
+        evict_payload = json.loads(lines[3][len("JSON_EVICT_OK:") :])
+        assert str(21000 + 8192 + 199) in evict_payload["ports"], "newest port must survive eviction"
     print("  [PASS] helper_c_upsert_and_900s_expiry_json_valid (120 trials) [4ba58da,cf0f5ab,e079da9]")
 
 
