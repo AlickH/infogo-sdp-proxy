@@ -1552,44 +1552,49 @@ private final class FaviconBadgeNSView: NSView {
 }
 
 private final class RequestAppCellView: NSTableCellView {
-    private let iconView = NSImageView()
-    private let label = NSTextField(labelWithString: "")
+    private enum BadgeKind { case daemon, cli, fallback }
 
-    private static let dashedAppSymbol: NSImage? = {
-        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
-        return NSImage(systemSymbolName: "app.dashed", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
-    }()
+    private let iconView = NSImageView()
+    private let badgeView = NSView()
+    private let badgeSymbolView = NSImageView()
+    private let label = NSTextField(labelWithString: "")
+    private var currentBadgeKind: BadgeKind?
 
     private static let daemonSymbol: NSImage? = {
-        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
-        return NSImage(systemSymbolName: "gearshape.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        let cfg = NSImage.SymbolConfiguration(pointSize: 7.5, weight: .semibold)
+        return NSImage(systemSymbolName: "cube.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
     }()
 
     private static let cliSymbol: NSImage? = {
-        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
-        return NSImage(systemSymbolName: "terminal.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        let cfg = NSImage.SymbolConfiguration(pointSize: 7.5, weight: .bold)
+        return NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
     }()
 
-    private static func defaultSymbol(forPath path: String, name: String) -> NSImage? {
+    private static let fallbackSymbol: NSImage? = {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 7.0, weight: .medium)
+        return NSImage(systemSymbolName: "square.grid.2x2.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+    }()
+
+    private static func badgeKind(forPath path: String, name: String) -> BadgeKind {
         if path.hasPrefix("/usr/libexec/")
             || path.hasPrefix("/usr/sbin/")
             || path.hasPrefix("/sbin/")
             || path.hasPrefix("/System/Library/")
             || path.hasPrefix("/Library/Apple/") {
-            return daemonSymbol ?? dashedAppSymbol
+            return .daemon
         }
         if path.hasPrefix("/usr/bin/")
             || path.hasPrefix("/bin/")
             || path.hasPrefix("/opt/homebrew/")
             || path.hasPrefix("/usr/local/")
             || path.hasPrefix("/Users/") {
-            return cliSymbol ?? dashedAppSymbol
+            return .cli
         }
         let lower = name.lowercased()
         if lower.hasSuffix("d") && !lower.contains(" ") {
-            return daemonSymbol ?? dashedAppSymbol
+            return .daemon
         }
-        return dashedAppSymbol
+        return .fallback
     }
 
     private static func isRelayProcess(_ app: AppAttribution) -> Bool {
@@ -1604,11 +1609,20 @@ private final class RequestAppCellView: NSTableCellView {
         self.identifier = identifier
 
         iconView.imageScaling = .scaleProportionallyUpOrDown
+        badgeView.wantsLayer = true
+        badgeView.layer?.cornerRadius = 2.8
+        badgeView.layer?.cornerCurve = .continuous
+        badgeView.layer?.masksToBounds = true
+
+        badgeSymbolView.imageScaling = .scaleNone
+        badgeView.addSubview(badgeSymbolView)
+
         label.font = NSFont.systemFont(ofSize: 11)
         label.lineBreakMode = .byTruncatingTail
         label.maximumNumberOfLines = 1
 
         addSubview(iconView)
+        addSubview(badgeView)
         addSubview(label)
     }
 
@@ -1618,9 +1632,61 @@ private final class RequestAppCellView: NSTableCellView {
         super.layout()
         let iconY = floor((bounds.height - 14) / 2)
         iconView.frame = NSRect(x: 2, y: iconY, width: 14, height: 14)
+        let badgeY = floor((bounds.height - 12) / 2)
+        badgeView.frame = NSRect(x: 3, y: badgeY, width: 12, height: 12)
+        badgeSymbolView.frame = badgeView.bounds
         let labelH: CGFloat = 15
         let labelY = floor((bounds.height - labelH) / 2)
         label.frame = NSRect(x: 22, y: labelY, width: max(0, bounds.width - 24), height: labelH)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyBadgeAppearance()
+    }
+
+    private func applyBadgeAppearance() {
+        guard let kind = currentBadgeKind else { return }
+        let name = effectiveAppearance.name
+        let isDark = (name == .darkAqua || name == .vibrantDark || name == .accessibilityHighContrastDarkAqua || name == .accessibilityHighContrastVibrantDark)
+        switch kind {
+        case .daemon:
+            badgeView.layer?.backgroundColor = (isDark
+                ? NSColor(red: 0.24, green: 0.27, blue: 0.33, alpha: 1.0)
+                : NSColor(red: 0.48, green: 0.52, blue: 0.60, alpha: 1.0)).cgColor
+            badgeView.layer?.borderColor = NSColor.white.withAlphaComponent(isDark ? 0.16 : 0.22).cgColor
+            badgeView.layer?.borderWidth = 0.5
+            badgeSymbolView.contentTintColor = NSColor.white.withAlphaComponent(isDark ? 0.88 : 0.96)
+        case .cli:
+            badgeView.layer?.backgroundColor = (isDark
+                ? NSColor(white: 0.16, alpha: 1.0)
+                : NSColor(white: 0.22, alpha: 1.0)).cgColor
+            badgeView.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+            badgeView.layer?.borderWidth = 0.5
+            badgeSymbolView.contentTintColor = NSColor.white.withAlphaComponent(0.90)
+        case .fallback:
+            badgeView.layer?.backgroundColor = (isDark
+                ? NSColor(white: 0.22, alpha: 1.0)
+                : NSColor(white: 0.78, alpha: 1.0)).cgColor
+            badgeView.layer?.borderColor = NSColor.white.withAlphaComponent(isDark ? 0.14 : 0.24).cgColor
+            badgeView.layer?.borderWidth = 0.5
+            badgeSymbolView.contentTintColor = isDark
+                ? NSColor.white.withAlphaComponent(0.68)
+                : NSColor.white.withAlphaComponent(0.95)
+        }
+    }
+
+    private func showBadge(_ kind: BadgeKind) {
+        currentBadgeKind = kind
+        iconView.image = nil
+        iconView.isHidden = true
+        badgeView.isHidden = false
+        switch kind {
+        case .daemon: badgeSymbolView.image = Self.daemonSymbol ?? Self.fallbackSymbol
+        case .cli: badgeSymbolView.image = Self.cliSymbol ?? Self.fallbackSymbol
+        case .fallback: badgeSymbolView.image = Self.fallbackSymbol
+        }
+        applyBadgeAppearance()
     }
 
     @MainActor
@@ -1629,30 +1695,31 @@ private final class RequestAppCellView: NSTableCellView {
            let app = AppAttributionStore.shared.ports[port],
            !Self.isRelayProcess(app),
            !app.displayName.isEmpty {
-            iconView.isHidden = false
             if let path = app.path, !path.isEmpty {
                 if path.contains(".app/") {
                     if let icon = AppIconCache.icon(for: path) {
+                        currentBadgeKind = nil
+                        badgeView.isHidden = true
+                        iconView.isHidden = false
                         iconView.image = icon
                         iconView.contentTintColor = nil
                     } else {
-                        iconView.image = Self.dashedAppSymbol
-                        iconView.contentTintColor = .tertiaryLabelColor
+                        showBadge(.fallback)
                         AppIconCache.loadIfNeeded(for: path)
                     }
                 } else {
-                    iconView.image = Self.defaultSymbol(forPath: path, name: app.displayName)
-                    iconView.contentTintColor = .secondaryLabelColor
+                    showBadge(Self.badgeKind(forPath: path, name: app.displayName))
                 }
             } else {
-                iconView.image = Self.defaultSymbol(forPath: "", name: app.displayName)
-                iconView.contentTintColor = .secondaryLabelColor
+                showBadge(Self.badgeKind(forPath: "", name: app.displayName))
             }
             label.stringValue = app.displayName
             label.textColor = .labelColor
         } else {
+            currentBadgeKind = nil
             iconView.image = nil
             iconView.isHidden = true
+            badgeView.isHidden = true
             label.stringValue = "—"
             label.textColor = .tertiaryLabelColor
         }
