@@ -4,13 +4,29 @@ import FlameShared
 
 final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     private let attribution = ProcessAttributionService()
+    private let gateway = GatewayController()
+    private let lanDNS = LANDnsForwarder()
+    private let watchdog = GatewayWatchdog()
     private var httpServer: LocalHTTPServer?
     private var xpcServer: XPCServer?
     private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
 
     func start() {
         signal(SIGPIPE, SIG_IGN)
         attribution.start()
+
+        gateway.onNetworkChanged = { [weak self] activeNet in
+            guard let self else { return }
+            self.syncDNSWithGateway(activeNet: activeNet)
+        }
+
+        watchdog.onStateChanged = { [weak self] wdState in
+            guard let self else { return }
+            let upstreams = GatewayController.readPhysicalUpstreamDNS()
+            self.lanDNS.setDegraded(wdState.shouldDegrade, directUpstreams: upstreams)
+        }
+        watchdog.start()
 
         let http = LocalHTTPServer(handlers: .init(
             mappingJSON: { [weak self] in
@@ -38,24 +54,44 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     }
 
     func shutdown() {
+        // 严格按顺序清理：停 DHCP → 停 :53 DNS → 清空 pf Anchor + 释放 pfctl token → 恢复 sysctl 原始值
+        watchdog.stop()
+        lanDNS.stop()
+        _ = gateway.stop()
         xpcServer?.stop()
         httpServer?.stop()
         attribution.stop()
+    }
+
+    private func syncDNSWithGateway(activeNet: GatewayController.ActiveNetwork?) {
+        let cfg = gateway.currentConfig()
+        guard let activeNet, cfg.enabled, cfg.dnsEnabled else {
+            lanDNS.stop()
+            return
+        }
+        let wd = watchdog.currentState()
+        let upstreams = GatewayController.readPhysicalUpstreamDNS()
+        _ = lanDNS.start(bindIP: activeNet.lanIP, directUpstreams: upstreams, degraded: wd.shouldDegrade)
     }
 
     private func buildStatusJSON() -> Data {
         let payload = HelperStatusPayload(
             version: 2,
             pid: getpid(),
-            features: ["attribution"],
-            gatewayRunning: false,
+            features: ["attribution", "gateway"],
+            gatewayRunning: gateway.isGatewayActive,
             dhcpRunning: false
         )
         return (try? encoder.encode(payload)) ?? Data("{}".utf8)
     }
 
     private func buildGatewayStatusJSON() -> Data {
-        let payload = GatewayStatusPayload()
+        let wd = watchdog.currentState()
+        let payload = gateway.statusPayload(
+            dnsActive: lanDNS.isRunning,
+            neHealthy: wd.neHealthy,
+            degradedToDirect: lanDNS.isDegraded
+        )
         return (try? encoder.encode(payload)) ?? Data("{}".utf8)
     }
 
@@ -64,18 +100,28 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
         return (try? encoder.encode(payload)) ?? Data("{}".utf8)
     }
 
-    // MARK: - HelperControlHandler (Phase 0 skeleton)
+    // MARK: - HelperControlHandler
 
     func applyGatewayConfig(_ configData: Data) -> (Bool, String?) {
-        (false, "网关模块尚未启用")
+        guard let cfg = try? decoder.decode(GatewayConfigPayload.self, from: configData) else {
+            return (false, "网关配置格式无效")
+        }
+        let (ok, err) = gateway.applyConfig(cfg)
+        if ok {
+            syncDNSWithGateway(activeNet: gateway.currentActiveNetwork())
+        } else {
+            lanDNS.stop()
+        }
+        return (ok, err)
     }
 
     func stopGateway() -> (Bool, String?) {
-        (true, nil)
+        lanDNS.stop()
+        return gateway.stop()
     }
 
     func applyDHCPConfig(_ configData: Data) -> (Bool, String?) {
-        (false, "DHCP 模块尚未启用")
+        (false, "DHCP 模块将在 Phase 2 启用")
     }
 
     func stopDHCP() -> (Bool, String?) {
@@ -83,7 +129,7 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     }
 
     func setDevicePolicy(mac: String, allowed: Bool, staticIP: String?) -> (Bool, String?) {
-        (false, "DHCP 模块尚未启用")
+        (false, "DHCP 模块将在 Phase 2 启用")
     }
 }
 

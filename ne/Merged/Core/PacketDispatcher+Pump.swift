@@ -489,6 +489,14 @@ extension PacketDispatcher {
                             } else {
                                 pendingFlowOps.append(.set(key, kernelSrc))
                             }
+                        } else if hdr.proto == 1,
+                                  let icmpKey = SourceRewriter.MultiSourceNATTable.extractFlowKey(from: outgoing, outbound: true) {
+                            let key = FlowKey(engine: ObjectIdentifier(engine),
+                                              proto: 1,
+                                              localPort: icmpKey.localPort,
+                                              remoteIP: outgoingDst,
+                                              remotePort: 0)
+                            pendingFlowOps.append(.set(key, kernelSrc))
                         }
                         let rewritten: Data?
                         if let v4 = tunnelAddrV4 {
@@ -714,13 +722,21 @@ extension PacketDispatcher {
 
     func flowKey(packet: Data, engineID: ObjectIdentifier,
                          outbound: Bool) -> FlowKey? {
-        guard let hdr = IPPrefix.parseHeader(packet),
-              let srcPort = hdr.srcPort,
-              let dstPort = hdr.dstPort else { return nil }
-        return FlowKey(engine: engineID, proto: hdr.proto,
-                       localPort: outbound ? srcPort : dstPort,
-                       remoteIP: outbound ? hdr.dst : hdr.src,
-                       remotePort: outbound ? dstPort : srcPort)
+        guard let hdr = IPPrefix.parseHeader(packet) else { return nil }
+        if let srcPort = hdr.srcPort, let dstPort = hdr.dstPort {
+            return FlowKey(engine: engineID, proto: hdr.proto,
+                           localPort: outbound ? srcPort : dstPort,
+                           remoteIP: outbound ? hdr.dst : hdr.src,
+                           remotePort: outbound ? dstPort : srcPort)
+        }
+        if hdr.proto == 1,
+           let icmpKey = SourceRewriter.MultiSourceNATTable.extractFlowKey(from: packet, outbound: outbound) {
+            return FlowKey(engine: engineID, proto: 1,
+                           localPort: icmpKey.localPort,
+                           remoteIP: icmpKey.remoteIP,
+                           remotePort: 0)
+        }
+        return nil
     }
 
     func flowKernelSource(_ key: FlowKey) -> UInt32? {

@@ -1,0 +1,370 @@
+import Foundation
+import Combine
+import FlameShared
+
+/// 探测外挂 `FlameHelper` 能力与状态的单一数据源，并通过 Mach XPC 下发写操作。
+///
+/// 按需显隐原则：仅当 `FlameHelper` 正在运行且 `/status` 的 `features` 包含 `"gateway"` 时，
+/// `supportsGateway` 为 true，主窗口侧边栏才显示「网关」入口；未安装或停止时完全无感隐藏。
+@MainActor
+final class HelperGatewayStore: ObservableObject {
+    static let shared = HelperGatewayStore()
+
+    @Published private(set) var isHelperRunning = false
+    @Published private(set) var helperVersion = 0
+    @Published private(set) var features: Set<String> = []
+    @Published private(set) var gatewayRunning = false
+    @Published private(set) var dhcpRunning = false
+
+    @Published private(set) var gatewayStatus = GatewayStatusPayload()
+    @Published private(set) var dhcpLeases = DHCPLeasesPayload()
+    @Published var lastActionError: String?
+    @Published var isApplying = false
+
+    var supportsGateway: Bool {
+        isHelperRunning && features.contains("gateway")
+    }
+
+    var supportsDHCP: Bool {
+        isHelperRunning && features.contains("dhcp")
+    }
+
+    /// 局域网源 IP → DHCP 租约/设备信息映射（供请求页设备关联查询，O(1) 查找）。
+    @Published private(set) var deviceByIP: [String: DHCPLeaseInfo] = [:]
+
+    private var statusTimer: Timer?
+    private var detailObserverCount = 0
+    private var statusObserverCount = 0
+    private var statusInFlight = false
+    private var detailInFlight = false
+
+    private let statusURL = URL(string: "http://\(FlameHelperConstants.httpHost):\(FlameHelperConstants.httpPort)/status")!
+    private let gatewayStatusURL = URL(string: "http://\(FlameHelperConstants.httpHost):\(FlameHelperConstants.httpPort)/gateway/status")!
+    private let dhcpLeasesURL = URL(string: "http://\(FlameHelperConstants.httpHost):\(FlameHelperConstants.httpPort)/dhcp/leases")!
+
+    private let session: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 1.5
+        cfg.timeoutIntervalForResource = 2.5
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        return URLSession(configuration: cfg)
+    }()
+
+    private nonisolated static let decoder = JSONDecoder()
+    private nonisolated static let encoder = JSONEncoder()
+
+    private init() {}
+
+    func startCapabilityMonitoring() {
+        statusObserverCount += 1
+        guard statusTimer == nil else { return }
+        pollStatus()
+        let t = Timer(timeInterval: 3.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.pollStatus()
+            }
+        }
+        t.tolerance = 0.4
+        RunLoop.main.add(t, forMode: .default)
+        statusTimer = t
+    }
+
+    func stopCapabilityMonitoring() {
+        statusObserverCount = max(0, statusObserverCount - 1)
+        guard statusObserverCount == 0 && detailObserverCount == 0 else { return }
+        statusTimer?.invalidate()
+        statusTimer = nil
+    }
+
+    func addDetailObserver() {
+        detailObserverCount += 1
+        pollStatus()
+        pollDetails()
+    }
+
+    func removeDetailObserver() {
+        detailObserverCount = max(0, detailObserverCount - 1)
+    }
+
+    func refreshAll() {
+        pollStatus()
+        pollDetails()
+    }
+
+    func pollStatus() {
+        guard !statusInFlight else { return }
+        statusInFlight = true
+        session.dataTask(with: statusURL) { [weak self] data, resp, _ in
+            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
+            let decoded = ok ? data.flatMap { try? Self.decoder.decode(HelperStatusPayload.self, from: $0) } : nil
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.statusInFlight = false
+                    if let decoded {
+                        self.isHelperRunning = true
+                        self.helperVersion = decoded.version
+                        let nextFeatures = Set(decoded.features)
+                        if self.features != nextFeatures { self.features = nextFeatures }
+                        if self.gatewayRunning != decoded.gatewayRunning { self.gatewayRunning = decoded.gatewayRunning }
+                        if self.dhcpRunning != decoded.dhcpRunning { self.dhcpRunning = decoded.dhcpRunning }
+                        if self.detailObserverCount > 0 || decoded.dhcpRunning || decoded.gatewayRunning {
+                            self.pollDetails()
+                        }
+                    } else {
+                        if self.isHelperRunning { self.isHelperRunning = false }
+                        if !self.features.isEmpty { self.features = [] }
+                        if self.gatewayRunning { self.gatewayRunning = false }
+                        if self.dhcpRunning { self.dhcpRunning = false }
+                        if !self.deviceByIP.isEmpty { self.deviceByIP = [:] }
+                    }
+                }
+            }
+        }.resume()
+    }
+
+    func pollDetails() {
+        guard !detailInFlight, supportsGateway else { return }
+        detailInFlight = true
+        let fetchDHCP = supportsDHCP
+        let group = DispatchGroup()
+        let box = DetailBox()
+
+        group.enter()
+        session.dataTask(with: gatewayStatusURL) { data, resp, _ in
+            if (resp as? HTTPURLResponse)?.statusCode == 200,
+               let data,
+               let gw = try? Self.decoder.decode(GatewayStatusPayload.self, from: data) {
+                box.setGateway(gw)
+            }
+            group.leave()
+        }.resume()
+
+        if fetchDHCP {
+            group.enter()
+            session.dataTask(with: dhcpLeasesURL) { data, resp, _ in
+                if (resp as? HTTPURLResponse)?.statusCode == 200,
+                   let data,
+                   let leases = try? Self.decoder.decode(DHCPLeasesPayload.self, from: data) {
+                    box.setDHCP(leases)
+                }
+                group.leave()
+            }.resume()
+        }
+
+        group.notify(queue: .main) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.detailInFlight = false
+                let (gw, dhcp) = box.snapshot()
+                if let gw, gw != self.gatewayStatus {
+                    self.gatewayStatus = gw
+                }
+                if let dhcp {
+                    if dhcp != self.dhcpLeases {
+                        self.dhcpLeases = dhcp
+                    }
+                    var map: [String: DHCPLeaseInfo] = [:]
+                    for dev in dhcp.discoveredDevices where !dev.ip.isEmpty {
+                        map[dev.ip] = dev
+                    }
+                    for lease in dhcp.leases where !lease.ip.isEmpty {
+                        map[lease.ip] = lease
+                    }
+                    if map != self.deviceByIP {
+                        self.deviceByIP = map
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Mach XPC 写控制面
+
+    private nonisolated func makeXPCConnection() -> NSXPCConnection {
+        let conn = NSXPCConnection(machServiceName: FlameHelperConstants.machServiceName, options: .privileged)
+        conn.remoteObjectInterface = NSXPCInterface(with: FlameHelperXPCProtocol.self)
+        conn.resume()
+        return conn
+    }
+
+    func applyGatewayConfig(_ config: GatewayConfigPayload) {
+        guard !isApplying else { return }
+        guard let data = try? Self.encoder.encode(config) else { return }
+        isApplying = true
+        lastActionError = nil
+
+        let conn = makeXPCConnection()
+        let proxy = conn.remoteObjectProxyWithErrorHandler { [weak self] error in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    conn.invalidate()
+                    self?.isApplying = false
+                    self?.lastActionError = "XPC 连接失败：\(error.localizedDescription)"
+                }
+            }
+        } as? FlameHelperXPCProtocol
+
+        guard let proxy else {
+            conn.invalidate()
+            isApplying = false
+            lastActionError = "无法创建 Helper XPC 代理"
+            return
+        }
+
+        proxy.applyGatewayConfig(data) { [weak self] ok, err in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    conn.invalidate()
+                    self?.isApplying = false
+                    self?.lastActionError = ok ? nil : (err ?? "网关配置应用失败")
+                    self?.refreshAll()
+                }
+            }
+        }
+    }
+
+    func stopGateway() {
+        guard !isApplying else { return }
+        isApplying = true
+        lastActionError = nil
+
+        let conn = makeXPCConnection()
+        let proxy = conn.remoteObjectProxyWithErrorHandler { [weak self] error in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    conn.invalidate()
+                    self?.isApplying = false
+                    self?.lastActionError = "XPC 连接失败：\(error.localizedDescription)"
+                }
+            }
+        } as? FlameHelperXPCProtocol
+
+        guard let proxy else {
+            conn.invalidate()
+            isApplying = false
+            return
+        }
+
+        proxy.stopGateway { [weak self] ok, err in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    conn.invalidate()
+                    self?.isApplying = false
+                    self?.lastActionError = ok ? nil : (err ?? "停止网关失败")
+                    self?.refreshAll()
+                }
+            }
+        }
+    }
+
+    func applyDHCPConfig(_ config: DHCPConfigPayload) {
+        guard !isApplying else { return }
+        guard let data = try? Self.encoder.encode(config) else { return }
+        isApplying = true
+        lastActionError = nil
+
+        let conn = makeXPCConnection()
+        let proxy = conn.remoteObjectProxyWithErrorHandler { [weak self] error in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    conn.invalidate()
+                    self?.isApplying = false
+                    self?.lastActionError = "XPC 连接失败：\(error.localizedDescription)"
+                }
+            }
+        } as? FlameHelperXPCProtocol
+
+        guard let proxy else {
+            conn.invalidate()
+            isApplying = false
+            return
+        }
+
+        proxy.applyDHCPConfig(data) { [weak self] ok, err in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    conn.invalidate()
+                    self?.isApplying = false
+                    self?.lastActionError = ok ? nil : (err ?? "DHCP 配置应用失败")
+                    self?.refreshAll()
+                }
+            }
+        }
+    }
+
+    func stopDHCP() {
+        guard !isApplying else { return }
+        isApplying = true
+        lastActionError = nil
+
+        let conn = makeXPCConnection()
+        let proxy = conn.remoteObjectProxyWithErrorHandler { [weak self] error in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    conn.invalidate()
+                    self?.isApplying = false
+                    self?.lastActionError = "XPC 连接失败：\(error.localizedDescription)"
+                }
+            }
+        } as? FlameHelperXPCProtocol
+
+        guard let proxy else {
+            conn.invalidate()
+            isApplying = false
+            return
+        }
+
+        proxy.stopDHCP { [weak self] ok, err in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    conn.invalidate()
+                    self?.isApplying = false
+                    self?.lastActionError = ok ? nil : (err ?? "停止 DHCP 失败")
+                    self?.refreshAll()
+                }
+            }
+        }
+    }
+
+    func setDevicePolicy(mac: String, allowed: Bool, staticIP: String?) {
+        let conn = makeXPCConnection()
+        let proxy = conn.remoteObjectProxyWithErrorHandler { [weak self] error in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    conn.invalidate()
+                    self?.lastActionError = "更新设备策略失败：\(error.localizedDescription)"
+                }
+            }
+        } as? FlameHelperXPCProtocol
+
+        guard let proxy else {
+            conn.invalidate()
+            return
+        }
+
+        proxy.setDevicePolicy(mac: mac, allowed: allowed, staticIP: staticIP) { [weak self] ok, err in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    conn.invalidate()
+                    if !ok {
+                        self?.lastActionError = err ?? "更新设备策略失败"
+                    }
+                    self?.pollDetails()
+                }
+            }
+        }
+    }
+
+    private final class DetailBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var gw: GatewayStatusPayload?
+        private var dhcp: DHCPLeasesPayload?
+        func setGateway(_ v: GatewayStatusPayload) { lock.lock(); gw = v; lock.unlock() }
+        func setDHCP(_ v: DHCPLeasesPayload) { lock.lock(); dhcp = v; lock.unlock() }
+        func snapshot() -> (GatewayStatusPayload?, DHCPLeasesPayload?) {
+            lock.lock(); defer { lock.unlock() }
+            return (gw, dhcp)
+        }
+    }
+}

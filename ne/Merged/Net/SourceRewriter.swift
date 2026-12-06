@@ -409,4 +409,118 @@ enum SourceRewriter {
             }
         }
     }
+
+    /// L3 隧道（WireGuard / MASQUE CONNECT-IP）多源 IP 回程 NAT 表。
+    ///
+    /// - 本机隧道源 IP（如 `198.19.0.1`）走零分配快路径，不写入多源表；
+    /// - 局域网旁路由设备（如 `192.168.1.50`）在源地址改写为 WG 协议地址前登记
+    ///   `(proto, remoteIP, localPort, remotePort) → originalSrcIP`（ICMP Echo 使用 Echo ID 作为端口），
+    ///   回程查表精确还原为对应局域网设备 IP 后写回 utun。
+    final class MultiSourceNATTable: @unchecked Sendable {
+        struct FlowKey: Hashable {
+            let proto: UInt8
+            let remoteIP: UInt32
+            let localPort: UInt16
+            let remotePort: UInt16
+        }
+
+        private let lock = NSLock()
+        private var table: [FlowKey: (srcIP: UInt32, lastSeenNs: UInt64)] = [:]
+        let localTunnelIP: UInt32
+        let limit: Int
+        let idleTimeoutNs: UInt64
+
+        init(localTunnelIP: UInt32 = SourceRewriter.parseAddress("198.19.0.1") ?? 0,
+             limit: Int = 8192,
+             idleTimeoutNs: UInt64 = 600_000_000_000) {
+            self.localTunnelIP = localTunnelIP
+            self.limit = limit
+            self.idleTimeoutNs = idleTimeoutNs
+        }
+
+        var count: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return table.count
+        }
+
+        /// 从裸 IPv4 包提取 (proto, remoteIP, localPort, remotePort)。
+        /// 支持 TCP(6)、UDP(17) 与 ICMP(1, Echo Request/Reply Identifier)。
+        static func extractFlowKey(from packet: Data, outbound: Bool) -> FlowKey? {
+            packet.withUnsafeBytes { raw in
+                guard raw.count >= 20 else { return nil }
+                guard (raw[0] >> 4) == 4 else { return nil }
+                let ihl = Int(raw[0] & 0x0F) * 4
+                guard ihl >= 20, raw.count >= ihl else { return nil }
+                let proto = raw[9]
+                let src = raw.loadUnaligned(fromByteOffset: 12, as: UInt32.self)
+                let dst = raw.loadUnaligned(fromByteOffset: 16, as: UInt32.self)
+                let remoteIP = outbound ? dst : src
+
+                if proto == 6 || proto == 17 {
+                    guard raw.count >= ihl + 4 else { return nil }
+                    let sp = (UInt16(raw[ihl]) << 8) | UInt16(raw[ihl + 1])
+                    let dp = (UInt16(raw[ihl + 2]) << 8) | UInt16(raw[ihl + 3])
+                    return FlowKey(
+                        proto: proto,
+                        remoteIP: remoteIP,
+                        localPort: outbound ? sp : dp,
+                        remotePort: outbound ? dp : sp
+                    )
+                } else if proto == 1 {
+                    // ICMP Echo Request (8) / Echo Reply (0): Identifier at ihl+4..ihl+5
+                    guard raw.count >= ihl + 8 else { return nil }
+                    let icmpType = raw[ihl]
+                    guard icmpType == 8 || icmpType == 0 else { return nil }
+                    let echoID = (UInt16(raw[ihl + 4]) << 8) | UInt16(raw[ihl + 5])
+                    return FlowKey(proto: 1, remoteIP: remoteIP, localPort: echoID, remotePort: 0)
+                }
+                return nil
+            }
+        }
+
+        /// 出向登记：若源 IP 等于本机隧道 IP，返回 false（走零分配快路径）；否则写入多源表并返回 true。
+        @discardableResult
+        func recordOutbound(_ packet: Data, nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Bool {
+            guard packet.count >= 20 else { return false }
+            let srcIP = packet.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 12, as: UInt32.self) }
+            if srcIP == localTunnelIP {
+                return false
+            }
+            guard let key = Self.extractFlowKey(from: packet, outbound: true) else {
+                return false
+            }
+            lock.lock()
+            table[key] = (srcIP, nowNs)
+            if table.count > limit {
+                table = table.filter { nowNs &- $0.value.lastSeenNs < idleTimeoutNs }
+                if table.count > limit {
+                    let keep = table.sorted { $0.value.lastSeenNs > $1.value.lastSeenNs }.prefix(limit / 2)
+                    table = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+                }
+            }
+            lock.unlock()
+            return true
+        }
+
+        /// 回程查询：命中多源表返回对应局域网设备原 IP，否则回退 `localTunnelIP`。
+        func resolveReturnDestination(for packet: Data, nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> UInt32 {
+            guard let key = Self.extractFlowKey(from: packet, outbound: false) else {
+                return localTunnelIP
+            }
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = table[key] else {
+                return localTunnelIP
+            }
+            table[key] = (entry.srcIP, nowNs)
+            return entry.srcIP
+        }
+
+        func sweep(nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+            lock.lock()
+            table = table.filter { nowNs &- $0.value.lastSeenNs < idleTimeoutNs }
+            lock.unlock()
+        }
+    }
 }

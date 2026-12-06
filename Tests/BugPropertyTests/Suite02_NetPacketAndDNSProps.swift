@@ -300,6 +300,71 @@ struct Suite02Main {
             }
         }
 
+        // 6. SourceRewriter.MultiSourceNATTable: multi-source LAN IP & ICMP Echo ID return NAT + local fast-path
+        runner.property(
+            "source_rewriter_multi_source_lan_nat_table",
+            commits: ["phase1-gateway-mvp"]
+        ) { rng, trials in
+            let localTunnelStr = "198.19.0.1"
+            let localTunnelU32 = SourceRewriter.parseAddress(localTunnelStr)!
+            let wgAddrStr = "10.0.0.3"
+            let nat = SourceRewriter.MultiSourceNATTable(localTunnelIP: localTunnelU32, limit: 1024)
+
+            for _ in 0..<trials {
+                let remoteO = Gen.ipv4Octets(&rng, avoidReserved: true)
+                let sp = Gen.port(&rng)
+                let dp = Gen.port(&rng)
+
+                // Local tunnel IP takes fast-path (not inserted into multi-source table)
+                let localPkt = Gen.ipv4TCPPacket(
+                    src: (198, 19, 0, 1), dst: remoteO,
+                    srcPort: sp, dstPort: dp, seq: 1, ack: 0, flags: 0x02, payload: []
+                )
+                try propAssert(!nat.recordOutbound(localPkt), "local tunnel IP uses fast-path")
+
+                // LAN device IP (192.168.1.x) gets recorded and restored on return
+                let lanHost = UInt8(Gen.int(&rng, in: 20...250))
+                let lanO: (UInt8, UInt8, UInt8, UInt8) = (192, 168, 1, lanHost)
+                let lanU32 = SourceRewriter.parseAddress("192.168.1.\(lanHost)")!
+                let lanPkt = Gen.ipv4TCPPacket(
+                    src: lanO, dst: remoteO,
+                    srcPort: sp, dstPort: dp, seq: 42, ack: 0, flags: 0x02, payload: []
+                )
+                try propAssert(nat.recordOutbound(lanPkt), "LAN device IP recorded in multi-source table")
+                guard SourceRewriter.rewrite(lanPkt, source: wgAddrStr) != nil else {
+                    throw PropFailure("failed to rewrite LAN src to WG addr")
+                }
+                // Simulate WG return packet (remote -> 10.0.0.3, swapped ports)
+                let returnPkt = Gen.ipv4TCPPacket(
+                    src: remoteO, dst: (10, 0, 0, 3),
+                    srcPort: dp, dstPort: sp, seq: 100, ack: 43, flags: 0x12, payload: []
+                )
+                let resolvedDst = nat.resolveReturnDestination(for: returnPkt)
+                try propAssertEqual(resolvedDst, lanU32, "return dst restored to LAN device IP")
+                guard let restored = SourceRewriter.rewrite(returnPkt, destinationAddress: resolvedDst) else {
+                    throw PropFailure("failed to rewrite return dst to LAN IP")
+                }
+                let restoredBytes = Array(restored)
+                try propAssertEqual(Gen.internetChecksum(restoredBytes, offset: 0, length: 20), 0, "restored IP csum")
+                try propAssertEqual(Gen.ipv4TransportChecksum(restoredBytes, ihl: 20, totalLen: restoredBytes.count, proto: 6), 0, "restored TCP csum")
+
+                // ICMP Echo Request (type 8) / Reply (type 0) multi-source NAT
+                let echoID = Gen.uint16(&rng)
+                var icmpReq = [UInt8](repeating: 0, count: 28)
+                icmpReq[0] = 0x45; icmpReq[2] = 0; icmpReq[3] = 28; icmpReq[8] = 64; icmpReq[9] = 1
+                icmpReq[12] = lanO.0; icmpReq[13] = lanO.1; icmpReq[14] = lanO.2; icmpReq[15] = lanO.3
+                icmpReq[16] = remoteO.0; icmpReq[17] = remoteO.1; icmpReq[18] = remoteO.2; icmpReq[19] = remoteO.3
+                icmpReq[20] = 8; icmpReq[24] = UInt8(echoID >> 8); icmpReq[25] = UInt8(echoID & 0xFF)
+                try propAssert(nat.recordOutbound(Data(icmpReq)), "ICMP Echo request recorded")
+
+                var icmpRep = icmpReq
+                icmpRep[12] = remoteO.0; icmpRep[13] = remoteO.1; icmpRep[14] = remoteO.2; icmpRep[15] = remoteO.3
+                icmpRep[16] = 10; icmpRep[17] = 0; icmpRep[18] = 0; icmpRep[19] = 3
+                icmpRep[20] = 0
+                try propAssertEqual(nat.resolveReturnDestination(for: Data(icmpRep)), lanU32, "ICMP Echo reply restored to LAN IP")
+            }
+        }
+
         exit(runner.run())
     }
 }

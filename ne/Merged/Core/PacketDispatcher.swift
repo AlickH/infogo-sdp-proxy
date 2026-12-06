@@ -539,18 +539,15 @@ final class PacketDispatcher: @unchecked Sendable {
             let claimedTunnelCIDRs = Set(list.filter { !$0.terminatesFlows }.flatMap(\.routes) + ruleTunnelCIDRs)
             let declared = list.flatMap(\.excludeRoutes)
             var merged = declared + lock.withLock { extraExcludes }
+            // 始终保留当前物理局域网网段在 excludedRoutes 中：
+            // 既保障本机局域网直连，也避免旁路由网关模式下写回 utun 的回程包（dst = 局域网设备 IP）被再次吸回 utun 形成环路。
+            if let lan = PhysicalPath.localSubnet(), !merged.contains(lan) {
+                merged.append(lan)
+            }
             if takeover.installsDefaultRoute {
                 // 全接管下如果漏掉任何一个必须直连的目标，NE 自己的出站
-                // 会被自己的 utun 吸回去 → 整机断网。这里补上局域网与组播。
-                // 局域网取**本机实际所在网段**，不能笼统排除私有段：
-                // SDP 企业内网就在 10.240/12、172.30/16 里。
-                var extra = Self.fullTakeoverExcludes
-                if let lan = PhysicalPath.localSubnet() {
-                    extra.append(lan)
-                } else {
-                    Diag.log("merged", "全接管：取不到本机局域网网段，局域网访问可能异常")
-                }
-                for cidr in extra where !merged.contains(cidr) {
+                // 会被自己的 utun 吸回去 → 整机断网。这里补上链路本地与组播。
+                for cidr in Self.fullTakeoverExcludes where !merged.contains(cidr) {
                     merged.append(cidr)
                 }
             }

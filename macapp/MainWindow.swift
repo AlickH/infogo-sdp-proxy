@@ -9,6 +9,7 @@ enum MainSection: String, CaseIterable, Identifiable {
     case general
     case policy
     case requests
+    case gateway
     case diagnostics
     case logs
     case proxies
@@ -25,6 +26,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .general: return "通用"
         case .policy: return "策略"
         case .requests: return "请求"
+        case .gateway: return "网关"
         case .diagnostics: return "诊断"
         case .logs: return "日志"
         case .proxies: return "代理"
@@ -40,6 +42,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .general: return "switch.2"
         case .policy: return "point.3.connected.trianglepath.dotted"
         case .requests: return "arrow.up.arrow.down.circle"
+        case .gateway: return "network"
         case .diagnostics: return "waveform.path.ecg"
         case .logs: return "text.alignleft"
         case .proxies: return "target"
@@ -59,20 +62,20 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .rules: return (0.375, 0.74, 0.78)
         case .general: return (0.580, 0.55, 0.90)
         case .requests: return (0.553, 0.78, 0.90)
+        case .gateway: return (0.485, 0.78, 0.84)
         case .diagnostics: return (0.009, 0.81, 1.00)
         case .logs: return (0.669, 0.60, 0.84)
         case .settings: return (0.667, 0.03, 0.58)
         }
     }
 
-    /// 顶层入口（按显示顺序）
-    ///
-    /// 「代理」只有一个入口。之前是 SDP / WireGuard / Tailscale 三条硬编码
-    /// 的固定项，与配置文件里的实际代理无关——订阅配置加载后侧边栏仍显示
-    /// 这三个，而它们在该配置里根本不存在。
-    static let topLevel: [MainSection] = [
-        .overview, .proxies, .policy, .rules, .general, .addons, .requests, .diagnostics, .logs, .settings,
-    ]
+    /// 顶层入口（按显示顺序）。`gateway` 仅在探测到外挂 FlameHelper 支持网关能力时按需插入。
+    static func visibleTopLevel(showGateway: Bool) -> [MainSection] {
+        if showGateway {
+            return [.overview, .proxies, .policy, .rules, .general, .addons, .requests, .gateway, .diagnostics, .logs, .settings]
+        }
+        return [.overview, .proxies, .policy, .rules, .general, .addons, .requests, .diagnostics, .logs, .settings]
+    }
 }
 
 /// 主窗口：左侧导航 + 右侧内容（Surge 那种形态）。
@@ -101,19 +104,8 @@ struct MainWindowView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(selection: $selection) {
-                ForEach(MainSection.topLevel) { section in
-                    HStack(spacing: 7) {
-                        IconTile(symbol: section.symbol,
-                                 swatch: section.swatch,
-                                 isSelected: selection == section)
-                        Text(section.title)
-                    }
-                    .tag(section)
-                }
-            }
-            .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 196, ideal: 210, max: 240)
+            SidebarSectionsList(selection: $selection)
+                .navigationSplitViewColumnWidth(min: 196, ideal: 210, max: 240)
         } detail: {
             NavigationStack(path: $nav.path) {
             // 内容区直接挂载在 NavigationStack 根视图上，不再包一层未使用的
@@ -217,6 +209,7 @@ struct MainWindowView: View {
             NEStateStore.shared.addObserver()
             OverviewTrafficStore.shared.startObserving(vpnOn: model.vpnOn)
             WiFiName.shared.startMonitoring()
+            HelperGatewayStore.shared.startCapabilityMonitoring()
             if WiFiName.shared.shouldAutoPrompt {
                 showWiFiLocationPrompt = true
             }
@@ -235,6 +228,7 @@ struct MainWindowView: View {
         .onDisappear {
             OverviewTrafficStore.shared.stopObserving()
             NEStateStore.shared.removeObserver()
+            HelperGatewayStore.shared.stopCapabilityMonitoring()
         }
         .onReceive(model.$vpnOn.removeDuplicates()) { on in
             OverviewTrafficStore.shared.updateVPNState(on)
@@ -409,6 +403,17 @@ struct MainWindowView: View {
                 .transaction { $0.animation = nil }
             }
 
+        case .gateway:
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    HelperGatewayStore.shared.refreshAll()
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }
+                .help("刷新网关与设备状态")
+                .transaction { $0.animation = nil }
+            }
+
         case .settings, .diagnostics, .general:
             ToolbarItem(placement: .primaryAction) { EmptyView() }
         }
@@ -420,6 +425,7 @@ struct MainWindowView: View {
         case .rules: RulesPane()
         case .general: GeneralPane(nav: nav)
         case .requests: RequestsPane()
+        case .gateway: GatewayPane()
         case .diagnostics: DiagnosticsPane()
         case .policy: PolicyPane(model: model)
         case .proxies: ProxiesPane()
@@ -427,6 +433,32 @@ struct MainWindowView: View {
         case .settings: SettingsPane(model: model, nav: nav)
         // 概览与日志由外层单独渲染，这里不会被走到
         case .overview, .logs: EmptyView()
+        }
+    }
+}
+
+/// 叶视图隔离的侧边栏：仅在 HelperGatewayStore.supportsGateway 变动时更新入口显隐，避免触发主窗口整体重估。
+private struct SidebarSectionsList: View {
+    @Binding var selection: MainSection
+    @ObservedObject private var helper = HelperGatewayStore.shared
+
+    var body: some View {
+        List(selection: $selection) {
+            ForEach(MainSection.visibleTopLevel(showGateway: helper.supportsGateway)) { section in
+                HStack(spacing: 7) {
+                    IconTile(symbol: section.symbol,
+                             swatch: section.swatch,
+                             isSelected: selection == section)
+                    Text(section.title)
+                }
+                .tag(section)
+            }
+        }
+        .listStyle(.sidebar)
+        .onChange(of: helper.supportsGateway) { _, available in
+            if !available && selection == .gateway {
+                selection = .overview
+            }
         }
     }
 }

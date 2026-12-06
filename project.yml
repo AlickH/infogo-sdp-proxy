@@ -76,6 +76,8 @@ targets:
       - path: "macapp/GeoIPSettingsPage.swift"
       - path: "macapp/FaviconFetcher.swift"
       - path: "macapp/RequestsPane.swift"
+      - path: "macapp/HelperGatewayStore.swift"
+      - path: "macapp/GatewayPane.swift"
       - path: "macapp/CardKit.swift"
       - path: "macapp/OverviewCharts.swift"
       - path: "macapp/OverviewTopologyChart.swift"
@@ -217,6 +219,7 @@ targets:
           - "-framework Security"
           - "-framework SystemConfiguration"
           - "-framework Network"
+          - "-framework IOKit"
     dependencies:
       - package: FlameShared
 

@@ -157,6 +157,61 @@ struct Suite07Main {
             }
         }
 
+        // 5. GatewayRuleBuilder: interface name validation, subnet mask/CIDR, PF anchor rule generation
+        runner.property(
+            "gateway_pf_rule_builder_and_interface_validation",
+            commits: ["phase1-gateway-mvp"]
+        ) { rng, trials in
+            let validIfaces = ["en0", "en1", "en5", "en12"]
+            let invalidIfaces = [
+                "", "lo0", "utun0", "utun4", "awdl0", "llw0", "anpi0", "ap1", "bridge0",
+                "gif0", "stf0", "en0; rm -rf /", "en0\npass in all", "en 0", "EN0", "0en",
+                "aaaaaaaaaaaaaaaaaaaa0"
+            ]
+            for bad in invalidIfaces {
+                try propAssert(!GatewayRuleBuilder.isValidPhysicalInterfaceName(bad), "reject invalid iface \(bad)")
+                let net = GatewayRuleBuilder.parseIPv4("192.168.1.0")!
+                try propAssert(
+                    GatewayRuleBuilder.generatePFAnchorRules(interfaceName: bad, subnetNetwork: net, prefixLength: 24) == nil,
+                    "reject PF rules for invalid iface \(bad)"
+                )
+            }
+
+            // Invalid prefix lengths & non-contiguous masks
+            for badMask in ["0.0.0.0", "255.0.255.0", "192.168.1.1", "255.255.254.1"] {
+                let m = GatewayRuleBuilder.parseIPv4(badMask)!
+                try propAssert(GatewayRuleBuilder.subnetMaskToPrefixLength(m) == nil, "reject non-contiguous mask \(badMask)")
+            }
+
+            for _ in 0..<trials {
+                let iface = Gen.pick(&rng, from: validIfaces)
+                let prefix = Gen.int(&rng, in: 8...30)
+                let hostMask: UInt32 = UInt32.max << (32 - prefix)
+                let maskAddr = in_addr(s_addr: hostMask.bigEndian)
+                try propAssertEqual(GatewayRuleBuilder.subnetMaskToPrefixLength(maskAddr), prefix, "prefix length round-trip")
+
+                let o = Gen.ipv4Octets(&rng, avoidReserved: true)
+                let ipStr = "\(o.0).\(o.1).\(o.2).\(o.3)"
+                let maskStr = GatewayRuleBuilder.formatIPv4(maskAddr)
+                guard let netInfo = GatewayRuleBuilder.networkCIDR(ip: ipStr, mask: maskStr) else {
+                    throw PropFailure("networkCIDR failed for \(ipStr)/\(maskStr)")
+                }
+                try propAssertEqual(netInfo.prefixLength, prefix, "cidr prefix")
+
+                guard let rules = GatewayRuleBuilder.generatePFAnchorRules(
+                    interfaceName: iface,
+                    subnetNetwork: netInfo.network,
+                    prefixLength: netInfo.prefixLength
+                ) else {
+                    throw PropFailure("generatePFAnchorRules returned nil")
+                }
+                try propAssert(rules.contains("nat on \(iface) inet from \(netInfo.cidr) to ! 198.18.0.0/16 -> (\(iface))"), "PF nat rule")
+                try propAssert(rules.contains("pass in quick on \(iface) inet from \(netInfo.cidr) to any keep state"), "PF pass in")
+                try propAssert(rules.contains("pass out quick on \(iface) inet from \(netInfo.cidr) to any keep state"), "PF pass out")
+                try propAssert(!rules.contains(";"), "no shell metacharacters in PF rules")
+            }
+        }
+
         exit(runner.run())
     }
 }

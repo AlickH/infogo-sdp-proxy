@@ -119,8 +119,9 @@ xcrun swiftc -O -suppress-warnings -parse-as-library -swift-version 6 \
   Tests/BugPropertyTests/Suite07_HelperGatewayDHCPProps.swift \
   helper/daemon/ProcessAttribution.swift \
   helper/daemon/LocalHTTPServer.swift \
+  helper/daemon/GatewayController.swift \
   "$BUILD/FlameShared.o" \
-  -framework Foundation \
+  -framework Foundation -framework SystemConfiguration \
   -o "$BUILD/suite07"
 "$BUILD/suite07"
 
