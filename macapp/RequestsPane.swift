@@ -858,7 +858,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
             .init(id: "app", title: "应用程序", minWidth: 90, idealWidth: 120, sortKey: nil),
             .init(id: RequestsColumn.remote.rawValue, title: "对端", minWidth: 100, idealWidth: 150, sortKey: "remote"),
             .init(id: RequestsColumn.country.rawValue, title: "国家/地区", minWidth: 84, idealWidth: 112, sortKey: "country"),
-            .init(id: RequestsColumn.proto.rawValue, title: "协议", minWidth: 48, idealWidth: 64, sortKey: "proto"),
+            .init(id: RequestsColumn.proto.rawValue, title: "协议", minWidth: 64, idealWidth: 96, sortKey: "proto"),
             .init(id: RequestsColumn.policy.rawValue, title: "策略", minWidth: 80, idealWidth: 140, sortKey: "policy"),
             .init(id: RequestsColumn.downloadRate.rawValue, title: "下载速率", minWidth: 62, idealWidth: 84, sortKey: "downloadRate"),
             .init(id: RequestsColumn.uploadRate.rawValue, title: "上传速率", minWidth: 62, idealWidth: 84, sortKey: "uploadRate"),
@@ -1182,7 +1182,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                 let id = NSUserInterfaceItemIdentifier("cell.target")
                 let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? RequestTargetCellView)
                     ?? RequestTargetCellView(identifier: id)
-                cell.configure(host: item.host, target: item.target, isMITM: item.isMITM, hasHTTPDetail: item.hasHTTPDetail)
+                cell.configure(host: item.host, target: item.target)
                 return cell
 
             case "app":
@@ -1214,7 +1214,13 @@ private struct RequestsNativeTableView: NSViewRepresentable {
             case RequestsColumn.proto.rawValue:
                 let cell = textCell(tableView, id: "cell.monoLeft", font: Self.mono11, alignment: .left, lineBreak: .byTruncatingTail)
                 cell.label.stringValue = item.protoText
-                cell.label.textColor = .labelColor
+                if item.isMITM {
+                    cell.label.textColor = .systemPurple
+                } else if item.hasHTTPDetail {
+                    cell.label.textColor = .systemBlue
+                } else {
+                    cell.label.textColor = .labelColor
+                }
                 return cell
 
             case RequestsColumn.country.rawValue:
@@ -1405,20 +1411,12 @@ private final class RequestTextCellView: NSTableCellView {
 
 private final class RequestTargetCellView: NSTableCellView {
     private let badge = FaviconBadgeNSView()
-    private let protoTag = NSTextField(labelWithString: "")
     private let label = NSTextField(labelWithString: "")
     private var currentHost: String = ""
-    private var tagMode: Int = 0 // 0=none, 1=MITM, 2=HTTP
 
     init(identifier: NSUserInterfaceItemIdentifier) {
         super.init(frame: .zero)
         self.identifier = identifier
-
-        protoTag.font = NSFont.monospacedSystemFont(ofSize: 9, weight: .semibold)
-        protoTag.alignment = .center
-        protoTag.wantsLayer = true
-        protoTag.layer?.cornerRadius = 4
-        protoTag.isHidden = true
 
         label.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
         label.lineBreakMode = .byTruncatingMiddle
@@ -1426,7 +1424,6 @@ private final class RequestTargetCellView: NSTableCellView {
         label.textColor = .labelColor
 
         addSubview(badge)
-        addSubview(protoTag)
         addSubview(label)
     }
 
@@ -1438,38 +1435,12 @@ private final class RequestTargetCellView: NSTableCellView {
         badge.frame = NSRect(x: 2, y: badgeY, width: 20, height: 20)
         let labelH: CGFloat = 16
         let labelY = floor((bounds.height - labelH) / 2)
-        if tagMode != 0 {
-            let tagW: CGFloat = 34
-            let tagH: CGFloat = 14
-            protoTag.frame = NSRect(x: 28, y: floor((bounds.height - tagH) / 2), width: tagW, height: tagH)
-            label.frame = NSRect(x: 66, y: labelY, width: max(0, bounds.width - 68), height: labelH)
-        } else {
-            protoTag.frame = .zero
-            label.frame = NSRect(x: 28, y: labelY, width: max(0, bounds.width - 30), height: labelH)
-        }
+        label.frame = NSRect(x: 28, y: labelY, width: max(0, bounds.width - 30), height: labelH)
     }
 
     @MainActor
-    func configure(host: String, target: String, isMITM: Bool = false, hasHTTPDetail: Bool = false) {
+    func configure(host: String, target: String) {
         currentHost = host
-        let nextMode = isMITM ? 1 : (hasHTTPDetail ? 2 : 0)
-        if self.tagMode != nextMode {
-            self.tagMode = nextMode
-            if nextMode == 1 {
-                protoTag.stringValue = "MITM"
-                protoTag.textColor = .systemPurple
-                protoTag.layer?.backgroundColor = NSColor.systemPurple.withAlphaComponent(0.14).cgColor
-                protoTag.isHidden = false
-            } else if nextMode == 2 {
-                protoTag.stringValue = "HTTP"
-                protoTag.textColor = .systemBlue
-                protoTag.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.14).cgColor
-                protoTag.isHidden = false
-            } else {
-                protoTag.isHidden = true
-            }
-            needsLayout = true
-        }
         label.stringValue = target
         updateIcon(host: host)
     }
@@ -2468,6 +2439,7 @@ struct RequestStatusCounts: Equatable, Sendable {
 }
 
 private struct RawRequestRecord: Decodable, Sendable {
+    let id: String?
     let host: String
     let port: Int?
     let startedAt: Double?
@@ -2844,6 +2816,8 @@ final class RequestsStore: ObservableObject {
 /// 转换，也没法按列排序。先解析成值类型，表格才能按列比较、按 id 复用行。
 struct RequestRow: Identifiable, Equatable, Sendable {
     let id: String
+    /// NE RequestLog 条目的 UUID（用于按需拉取 `request-events:<uuid>`）。
+    let requestUUID: String?
     /// 原始主机名（不含端口），右键菜单按它加规则/开 MitM/复制 URL
     let host: String
     let port: UInt16
@@ -2939,14 +2913,11 @@ struct RequestRow: Identifiable, Equatable, Sendable {
         let group = r.group
 
         self.id = "\(started)|\(host)|\(port)"
+        self.requestUUID = r.id
         self.host = host
         self.port = UInt16(clamping: port)
         self.relayID = r.relayID.flatMap { $0.isEmpty ? nil : $0 }
-        if let m = r.httpMethod, let u = r.httpURL {
-            self.target = "\(m) \(u)"
-        } else {
-            self.target = host
-        }
+        self.target = r.httpURL ?? host
         self.remoteText = r.remoteAddress ?? ""
         let normalizedCountry = (r.country?.isEmpty == false) ? r.country!.uppercased() : nil
         self.countryCode = normalizedCountry
@@ -2961,7 +2932,11 @@ struct RequestRow: Identifiable, Equatable, Sendable {
         self.policyText = Self.policyText(policy: policy, group: group, kind: kind)
         self.kindLabel = Self.kindLabel(kind)
         let proto = r.proto ?? ""
-        self.protoText = proto.isEmpty ? "—" : proto
+        if let m = r.httpMethod, !m.isEmpty {
+            self.protoText = "HTTP · \(m)"
+        } else {
+            self.protoText = proto.isEmpty ? "—" : proto
+        }
         // 进行中的连接用 NE 现算的瞬时速率；已结束的连接没有"当前速度"，
         // 显示「累计字节 / 存续时间」的平均值更有意义。
         let averageIn: Double = rawDuration > 0.2 ? Double(bytesIn) / rawDuration : 0
@@ -3016,7 +2991,7 @@ struct RequestRow: Identifiable, Equatable, Sendable {
         self.streamID = nil
         let statusStr = r.httpStatus.map { "\($0) \($0 / 100)xx" } ?? ""
         self.searchBlob = [
-            self.target,
+            "\(r.httpMethod ?? "") \(self.target)",
             "\(port)",
             self.countryText,
             normalizedCountry ?? "",
@@ -3046,10 +3021,11 @@ struct RequestRow: Identifiable, Equatable, Sendable {
         let urlStr = r.fullURL
 
         self.id = "mitm|\(r.id)"
+        self.requestUUID = nil
         self.host = r.host
         self.port = UInt16(clamping: r.port)
         self.relayID = nil
-        self.target = "\(r.method) \(urlStr)"
+        self.target = urlStr
         self.remoteText = r.remoteAddress ?? r.contentType ?? ""
         let normalizedCountry = (r.country?.isEmpty == false) ? r.country!.uppercased() : nil
         self.countryCode = normalizedCountry
@@ -3063,7 +3039,7 @@ struct RequestRow: Identifiable, Equatable, Sendable {
         }
         self.policyText = Self.policyText(policy: r.policy, group: r.group, kind: "stream")
         self.kindLabel = "MITM"
-        self.protoText = "\(r.scheme.uppercased()) · MITM"
+        self.protoText = "MITM · \(r.method)"
         let averageIn: Double = rawDuration > 0.2 ? Double(bytesIn) / rawDuration : 0
         let averageOut: Double = rawDuration > 0.2 ? Double(bytesOut) / rawDuration : 0
         self.downloadRate = averageIn

@@ -1440,16 +1440,16 @@ struct RequestDetailInspectorView: View {
     }
 
     private func loadEventsIfNeeded() {
-        guard !row.isMITM else { return }
+        guard !row.isMITM, let reqUUID = row.requestUUID, !reqUUID.isEmpty else { return }
         eventsGeneration &+= 1
         let gen = eventsGeneration
-        let targetID = row.id
-        MergedTunnel.fetchRequestEvents(id: targetID) { data in
+        let targetRowID = row.id
+        MergedTunnel.fetchRequestEvents(id: reqUUID) { data in
             guard let data, !data.isEmpty else { return }
             Task.detached(priority: .utility) {
                 let decoded = (try? Self.jsonDecoder.decode([RequestTimelineEvent].self, from: data)) ?? []
                 await MainActor.run {
-                    guard gen == eventsGeneration, row.id == targetID, !decoded.isEmpty else { return }
+                    guard gen == eventsGeneration, row.id == targetRowID, !decoded.isEmpty else { return }
                     if decoded != events {
                         events = decoded
                     }
