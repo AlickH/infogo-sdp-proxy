@@ -105,6 +105,7 @@ final class HelperServiceManager: ObservableObject {
         let qPlist = shellQuote(plistPath)
         let qLabel = shellQuote("system/\(label)")
 
+        let machServiceName = "KLU8GF65GP.com.alick.flame.helper"
         let plistContent = """
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -112,6 +113,10 @@ final class HelperServiceManager: ObservableObject {
 <dict>
 \t<key>Label</key><string>\(label)</string>
 \t<key>ProgramArguments</key><array><string>\(destBinary)</string></array>
+\t<key>MachServices</key>
+\t<dict>
+\t\t<key>\(machServiceName)</key><true/>
+\t</dict>
 \t<key>RunAtLoad</key><true/>
 \t<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 \t<key>ProcessType</key><string>Background</string>

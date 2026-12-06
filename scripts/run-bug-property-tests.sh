@@ -111,6 +111,19 @@ xcrun swiftc -O -suppress-warnings -parse-as-library -swift-version 5 \
   -o "$BUILD/suite06"
 "$BUILD/suite06"
 
+echo "==> Compiling & running Suite07 (Helper Swift, Gateway & DHCP)"
+xcrun swiftc -O -suppress-warnings -parse-as-library -swift-version 6 \
+  -D HELPER_ATTRIBUTION_STANDALONE_TEST \
+  -I "$BUILD" \
+  Tests/BugPropertyTests/PropertyEngine.swift \
+  Tests/BugPropertyTests/Suite07_HelperGatewayDHCPProps.swift \
+  helper/daemon/ProcessAttribution.swift \
+  helper/daemon/LocalHTTPServer.swift \
+  "$BUILD/FlameShared.o" \
+  -framework Foundation \
+  -o "$BUILD/suite07"
+"$BUILD/suite07"
+
 echo "==> Running Go tsbridge property tests (-race)"
 ( cd tsbridge && go test -race -v -run 'TestProp|TestWitness' ./... )
 

@@ -199,17 +199,26 @@ targets:
       - package: FlameShared
 
   # ---------------------------------------------------------------------------
-  # FlameHelper: 沙箱外的辅助进程，写「端口 → App」映射
+  # FlameHelper: 沙箱外的辅助进程（进程归属 + 局域网网关 + BPF DHCP + XPC）
   # ---------------------------------------------------------------------------
   FlameHelper:
     type: tool
     platform: macOS
     sources:
-      - path: "helper/main.c"
+      - path: "helper/daemon"
+      - path: "helper/shim"
     settings:
       base:
         PRODUCT_NAME: FlameHelper
         ENABLE_HARDENED_RUNTIME: "YES"
+        SWIFT_OBJC_BRIDGING_HEADER: helper/shim/HelperShims.h
+        OTHER_LDFLAGS:
+          - "-framework Foundation"
+          - "-framework Security"
+          - "-framework SystemConfiguration"
+          - "-framework Network"
+    dependencies:
+      - package: FlameShared
 
   # ---------------------------------------------------------------------------
   # FlameHelperApp: 可选独立外挂 App，双击即可弹窗提权安装/卸载 root LaunchDaemon
