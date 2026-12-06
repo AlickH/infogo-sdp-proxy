@@ -28,42 +28,60 @@ fi
 
 [ -d "$SRC" ] || { echo "构建产物不存在: $SRC" >&2; exit 1; }
 
-echo "==> 停掉正在运行的 Flame"
+echo "==> 停掉正在运行的 Flame（主界面与菜单栏常驻进程）"
 pkill -f "$DST/Contents/MacOS/Flame" 2>/dev/null || true
+pkill -f "FlameNU --menubar" 2>/dev/null || true
 sleep 1
 
-# 关键：注销其它位置的同 bundle ID 副本。
-#
-# 实测根因：LaunchServices 里同时存在多份 com.alick.sdp-proxy
-# （/Applications + build/DerivedData/... + dist/...），UI 每次启动时
-# pkd 会比对这些副本的版本，发现不一致就执行
-#   remove all extension instances: caller = pkd, extension = com.alick.sdp-proxy.tunnel
-# 把正在跑的 NE 扩展 SIGTERM 掉。表现就是「UI 一启动，VPN 断一下重连」。
 # LaunchServices / PlugInKit 一致性。
 #
 # 实测根因（日志证据）：
-#   pkd: could not resolve URL while initializing a bundle record!
-#   pkd: LaunchServices observer: Uninstalled plugins
-#        → remove all extension instances: extension = com.alick.sdp-proxy.tunnel
-#        → Terminated: 15
-# 即：LS 里存在**失效的 bundle 书签**时，pkd 每次 UI 启动都收到「插件已卸载」，
-# 于是杀掉正在运行的 NE 扩展，表现为「UI 一开 VPN 就断一下重连」。
-# 单独用 `-u` 注销记录只会留下更脏的书签，必须整库重建才干净。
-LSREG=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
-echo "==> 重建 LaunchServices 数据库（清除失效书签）"
-$LSREG -r -domain local -domain system -domain user 2>/dev/null || true
-killall -9 pkd 2>/dev/null || true
-sleep 1
-
+#   neagent: Failed to create LSPlugInKitProxy object (after sorting) for <private>
+#   nesessionmanager: Found 0 registrations for com.alick.flame.tunnel
+# 即：LS 里存在失效书签或 build/ 下残留同 bundle ID 的 Flame.app 副本时，
+# UI 每次启动都会触发 lsd 重新注册并让 neagent/nesessionmanager 判定插件注册失效，
+# 直接 SIGKILL 正在跑的 FlameNE（表现为「UI 一开 VPN 就断一下重连」）。
+# 正确顺序：先装到 /Applications、删掉 build/ 下的重复 Flame.app 产物，再整库
+# `lsregister -kill -r` 重建并只注册 /Applications/Flame.app（不要再用 `-u` 留脏书签）。
 echo "==> 安装到 $DST"
 rm -rf "$DST"
 cp -R "$SRC" "$DST"
 xattr -cr "$DST"
+
+# 默认在存在 Developer ID profile 时自动切换 Developer ID 签名并公证（传 NOTARIZE=0 可跳过），
+# 依然保留 App Extension + Sandbox 形态，让 spctl -a /Applications/Flame.app 返回 accepted，
+# 从根因杜绝每次冷启动触发 CoreServicesUIAgent LSFORBN 重注册并由 pkd 强杀正在运行的 FlameNE。
+if [ -z "${NOTARIZE:-}" ]; then
+    if [ -f "build/profiles/app-devid.provisionprofile" ] && [ -f "build/profiles/ne-devid.provisionprofile" ]; then
+        NOTARIZE=1
+    else
+        NOTARIZE=0
+    fi
+fi
+if [ "$NOTARIZE" = "1" ]; then
+    export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+    DEVID="${DEVID_IDENTITY:-Developer ID Application: Ning Huang (KLU8GF65GP)}"
+    echo "==> 切换 Developer ID 签名并公证（NOTARIZE=1，传 NOTARIZE=0 可跳过）"
+    cp build/profiles/ne-devid.provisionprofile "$DST/Contents/PlugIns/FlameNE.appex/Contents/embedded.provisionprofile"
+    cp build/profiles/app-devid.provisionprofile "$DST/Contents/embedded.provisionprofile"
+    for fw in "$DST/Contents/Frameworks/"*.framework "$DST/Contents/Frameworks/"*.dylib; do
+        [ -e "$fw" ] || continue
+        codesign --force --options runtime --timestamp --sign "$DEVID" "$fw"
+    done
+    codesign --force --options runtime --timestamp --entitlements ne/FlameNE.entitlements --sign "$DEVID" "$DST/Contents/PlugIns/FlameNE.appex"
+    codesign --force --options runtime --timestamp --entitlements macapp/SDP.entitlements --sign "$DEVID" "$DST"
+    APP="$DST" ZIP="/tmp/Flame-notarize.zip" ./scripts/notarize.sh
+    rm -f /tmp/Flame-notarize.zip
+fi
+
+echo "==> 清理重复 Flame.app 副本（保留 DerivedData 编译缓存）"
+rm -rf "$SRC" dist/Flame.app build/remediation-vm-e2e/Products/Flame.app \
+    "$HOME"/Library/Developer/Xcode/DerivedData/SDP-*/Build/Products/*/Flame.app 2>/dev/null || true
+find build -maxdepth 5 -name "Flame.app" -type d -exec rm -rf {} + 2>/dev/null || true
+
+LSREG=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
+echo "==> 刷新 LaunchServices 注册（仅针对 ${DST}，避免全库洗白触发下次冷启重注册）"
 $LSREG -f "$DST" 2>/dev/null || true
-# Xcode 每构建一次就会把 build 产物注册进 LaunchServices；同一 bundle ID 的
-# 多份副本会让 pkd 在 UI 启动时判定「插件被卸载」并杀掉正在跑的 NE 扩展。
-# 装好后注销构建产物那份，只保留 /Applications 的记录。
-$LSREG -u "$SRC" 2>/dev/null || true
 
 echo "==> 以「总开关=开」启动（App 的 reload() 会重新保存配置并置 isEnabled=true）"
 defaults write com.alick.flame "sdp.merged.vpnWanted" -bool true 2>/dev/null || true

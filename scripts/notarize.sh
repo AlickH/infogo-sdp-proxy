@@ -12,6 +12,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 APP="${APP:-dist/Flame.app}"
 ZIP="${ZIP:-${APP%.app}.zip}"
 
@@ -21,8 +22,8 @@ asc auth status >/dev/null 2>&1 || { echo "asc 未认证，请先 asc auth login
 [ -d "$APP" ] || { echo "产物不存在: ${APP}（先跑 scripts/build-xcode.sh）" >&2; exit 1; }
 # 两种载体都接受：旧的系统扩展（Contents/Library/SystemExtensions/*.systemextension）
 # 或新的 app extension（Contents/PlugIns/*.appex）。两者缺一则说明构建形态不对。
-has_sysext=$(find "$APP/Contents/Library/SystemExtensions" -name "*.systemextension" 2>/dev/null | head -1)
-has_appex=$(find "$APP/Contents/PlugIns" -name "*.appex" 2>/dev/null | head -1)
+has_sysext=$(find "$APP/Contents/Library/SystemExtensions" -name "*.systemextension" 2>/dev/null | head -1 || true)
+has_appex=$(find "$APP/Contents/PlugIns" -name "*.appex" 2>/dev/null | head -1 || true)
 if [ -z "$has_sysext" ] && [ -z "$has_appex" ]; then
   echo "既无系统扩展也无 app extension：构建形态不对" >&2
   exit 1

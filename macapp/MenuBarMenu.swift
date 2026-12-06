@@ -206,13 +206,13 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
 
         menu.addItem(.separator())
 
-        let quitDisconnect = NSMenuItem(title: "退出并断开 VPN", action: #selector(quitAndDisconnect), keyEquivalent: "")
-        quitDisconnect.target = self
-        menu.addItem(quitDisconnect)
-
-        let quitKeep = NSMenuItem(title: "退出界面（VPN 保持运行）", action: #selector(quitKeepVPN), keyEquivalent: "q")
+        let quitKeep = NSMenuItem(title: "退出并保持 VPN 连接", action: #selector(quitKeepVPN), keyEquivalent: "q")
         quitKeep.target = self
         menu.addItem(quitKeep)
+
+        let quitDisconnect = NSMenuItem(title: "退出并断开 VPN 连接", action: #selector(quitAndDisconnect), keyEquivalent: "")
+        quitDisconnect.target = self
+        menu.addItem(quitDisconnect)
     }
 
     // MARK: - Actions
