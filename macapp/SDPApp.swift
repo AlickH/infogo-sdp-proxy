@@ -9,10 +9,27 @@ import Combine
 @main
 enum FlameEntryPoint {
     static func main() {
-        if CommandLine.arguments.contains("--menubar") {
-            MenuBarAgentApp.run()
-        } else {
+        let args = CommandLine.arguments
+        let isExplicitUIChild = args.contains("--ui")
+            || args.contains("--no-menubar")
+            || args.contains("--vpn-remove")
+            || args.contains("--vpn-on")
+            || args.contains("--merged-setup")
+            || args.contains("--ts-activate")
+            || args.contains("--ts-login")
+        if isExplicitUIChild {
             SDPApp.main()
+            return
+        }
+        if let lockFD = MenuBarProcessLauncher.acquireLock() {
+            MenuBarAgentApp.run(lockFD: lockFD, openUIOnLaunch: !args.contains("--menubar"))
+        } else if MenuBarProcessLauncher.consumeOpenUIFlag() {
+            // 由菜单栏主进程通过 NSWorkspace.openApplication 拉起的主窗口子进程
+            SDPApp.main()
+        } else {
+            // 菜单栏常驻进程已在运行：直接发 Darwin 通知唤醒/打开主窗口后退出，绝不重复开窗。
+            MenuBarAgentApp.postNotification(MenuBarAgentApp.openUINotification)
+            exit(0)
         }
     }
 }
@@ -523,17 +540,29 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 // MARK: - 应用退出清理
 
 final class SDPAppDelegate: NSObject, NSApplicationDelegate {
+    private var uiLockFD: Int32?
+
     @MainActor
     static func showInDock() {
         if NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
         }
         NSApp.activate(ignoringOtherApps: true)
+        for win in NSApp.windows {
+            win.makeKeyAndOrderFront(nil)
+        }
     }
 
     /// 支持 `--ts-login` 启动参数：启动后直接走一遍「一键登录 Tailscale」，
     /// 方便脚本化安装/排障（等价于在 Tailscale 节点编辑页点一次「登录」）。
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let fd = MenuBarProcessLauncher.acquireUILock() {
+            uiLockFD = fd
+        } else {
+            MenuBarAgentApp.postNotification(MenuBarAgentApp.activateUINotification)
+            NSApp.terminate(nil)
+            return
+        }
         NSApp.setActivationPolicy(.regular)
         // 监听菜单栏常驻进程发出的退出指令（穿透 App Sandbox，保证点菜单栏退出时主界面同步退出）。
         CFNotificationCenterAddObserver(
@@ -548,11 +577,20 @@ final class SDPAppDelegate: NSObject, NSApplicationDelegate {
             nil,
             .deliverImmediately
         )
+        // 监听菜单栏常驻进程发出的置前指令（点击 App 图标或「打开主窗口」且主窗口已存在时）。
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque(),
+            { _, _, _, _, _ in
+                Task { @MainActor in
+                    SDPAppDelegate.showInDock()
+                }
+            },
+            MenuBarAgentApp.activateUINotification as CFString,
+            nil,
+            .deliverImmediately
+        )
         let args = CommandLine.arguments
-        // 确保纯 AppKit 菜单栏常驻进程已启动（关窗后主 UI 进程退出，菜单栏继续低内存常驻）。
-        if !args.contains("--no-menubar") {
-            MenuBarProcessLauncher.ensureRunning()
-        }
         // 脚本化测试：等价于在面板里把 VPN 总开关打开（首次会创建配置）。
         if args.contains("--vpn-remove") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
@@ -580,6 +618,14 @@ final class SDPAppDelegate: NSObject, NSApplicationDelegate {
         guard args.contains("--ts-login") else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
             AppModel.shared?.loginTS()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let fd = uiLockFD {
+            flock(fd, LOCK_UN)
+            close(fd)
+            uiLockFD = nil
         }
     }
 

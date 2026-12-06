@@ -4,14 +4,22 @@ import Combine
 import Foundation
 import Darwin
 
-/// 菜单栏常驻进程协调器：通过 App Group 内的文件锁保证全机最多只有一个 `--menubar` 进程。
+/// 菜单栏常驻进程与主窗口子进程协调器：
+/// - 主进程（由 LaunchServices / Dock / Finder 启动）持有 `menubar.lock`，常驻菜单栏；
+/// - SwiftUI 主窗口子进程（由主进程 `posix_spawn` 传 `--ui` 拉起）持有 `ui.lock`，关窗即退出释放内存。
+/// 这样 LaunchServices 始终认为 `com.alick.flame` 处于运行态：关掉主窗口后再点 App 图标，
+/// 系统直接向常驻主进程派发 `applicationShouldHandleReopen`，不触发 `CoreServicesUIAgent` 冷启杀 NE。
 enum MenuBarProcessLauncher {
     private static var lockURL: URL? {
         SharedStore.dataDirectory?.appendingPathComponent("menubar.lock")
     }
 
-    static func acquireLock() -> Int32? {
-        guard let path = lockURL?.path else { return nil }
+    private static var uiLockURL: URL? {
+        SharedStore.dataDirectory?.appendingPathComponent("ui.lock")
+    }
+
+    private static func acquireFileLock(at url: URL?) -> Int32? {
+        guard let path = url?.path else { return nil }
         let fd = open(path, O_CREAT | O_RDWR, 0o600)
         guard fd >= 0 else { return nil }
         if flock(fd, LOCK_EX | LOCK_NB) == 0 {
@@ -21,8 +29,8 @@ enum MenuBarProcessLauncher {
         return nil
     }
 
-    static func isRunning() -> Bool {
-        guard let path = lockURL?.path else { return false }
+    private static func isFileLocked(at url: URL?) -> Bool {
+        guard let path = url?.path else { return false }
         let fd = open(path, O_CREAT | O_RDWR, 0o600)
         guard fd >= 0 else { return false }
         let locked = (flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK)
@@ -33,73 +41,106 @@ enum MenuBarProcessLauncher {
         return locked
     }
 
-    /// 用 posix_spawn 拉起自身并显式传 `--menubar`。
-    ///
-    /// 不能用 `NSWorkspace.openApplication`：App 已运行时它会丢掉
-    /// `configuration.arguments`，子进程收不到 `--menubar` 就按普通启动进
-    /// SwiftUI 主窗口，而它启动时又调一次 ensureRunning，会无限开窗。
-    @MainActor
-    static func ensureRunning() {
-        guard !isRunning(), let executable = Bundle.main.executableURL else { return }
+    private static var openUIFlagURL: URL? {
+        SharedStore.dataDirectory?.appendingPathComponent("open-ui.flag")
+    }
 
-        var argv: [UnsafeMutablePointer<CChar>?] = [
-            strdup("FlameNU"),
-            strdup("--menubar"),
-            nil,
-        ]
-        var envp: [UnsafeMutablePointer<CChar>?] = ProcessInfo.processInfo.environment
-            .map { strdup("\($0.key)=\($0.value)") }
-        envp.append(nil)
-        defer {
-            for arg in argv where arg != nil { free(arg) }
-            for item in envp where item != nil { free(item) }
+    static func acquireLock() -> Int32? { acquireFileLock(at: lockURL) }
+    static func isRunning() -> Bool { isFileLocked(at: lockURL) }
+
+    static func acquireUILock() -> Int32? { acquireFileLock(at: uiLockURL) }
+    static func isUIRunning() -> Bool { isFileLocked(at: uiLockURL) }
+
+    /// 一次性消费 `open-ui.flag`（10 秒内有效），用于在不依赖 `NSWorkspace` 传参的前提下，
+    /// 让新拉起的第二个实例明确进入 SwiftUI 主窗口，且绝不可能递归开窗。
+    static func consumeOpenUIFlag() -> Bool {
+        guard let url = openUIFlagURL,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let mtime = attrs[.modificationDate] as? Date else {
+            return false
         }
+        try? FileManager.default.removeItem(at: url)
+        return Date().timeIntervalSince(mtime) < 10.0
+    }
 
-        var actions: posix_spawn_file_actions_t?
-        posix_spawn_file_actions_init(&actions)
-        defer { posix_spawn_file_actions_destroy(&actions) }
-        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)
-        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
+    @MainActor
+    private static var uiLaunchInFlight = false
 
-        var pid: pid_t = 0
-        let status = posix_spawn(&pid, executable.path, &actions, nil, &argv, &envp)
-        if status != 0 {
-            NSLog("[Flame] 菜单栏进程启动失败: errno \(status)")
+    /// 用 `NSWorkspace.openApplication` + `createsNewApplicationInstance = true` 拉起主窗口子进程。
+    ///
+    /// 绝不使用 `posix_spawn`：实测在沙箱 App 内对自身二进制 `posix_spawn` 会导致
+    /// RunningBoard 建出 `anon<Flame>` 进程并在 4-5 秒后触发 `lsd`/`pkd` 强杀 `FlameNE`；
+    /// 而 `NSWorkspace.openApplication` 经由 `03:34:28` 实测零断流。
+    /// 配合一次性 `open-ui.flag` + `ui.lock`，即使沙箱剥离 arguments 也能 100% 稳定进 UI 且不循环。
+    @MainActor
+    static func spawnUIProcess() {
+        guard !uiLaunchInFlight, !isUIRunning() else { return }
+        uiLaunchInFlight = true
+        if let url = openUIFlagURL {
+            try? Data("1".utf8).write(to: url, options: .atomic)
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        config.activates = true
+        config.arguments = ["--ui"]
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { _, error in
+            let errText = error?.localizedDescription
+            Task { @MainActor in
+                uiLaunchInFlight = false
+                if let errText {
+                    NSLog("[Flame] 主窗口进程启动失败: \(errText)")
+                }
+            }
         }
     }
 }
 
-/// 纯 AppKit 菜单栏常驻进程（`Flame --menubar`）。
+/// 纯 AppKit 菜单栏常驻主进程（由 LaunchServices 直接启动并跟踪）。
 ///
 /// 不触碰 SwiftUI、Metal、Swift Charts、WebKit 或 Liquid Glass，
-/// 关闭主窗口后主 UI 进程直接退出 100% 释放内存，只留本进程常驻菜单栏。
+/// 关闭主窗口后 `--ui` 子进程直接退出 100% 释放内存，本进程继续常驻菜单栏并承接 App 图标重开事件。
 @MainActor
 enum MenuBarAgentApp {
     static let quitUINotification = "com.alick.flame.quitUI"
+    static let openUINotification = "com.alick.flame.openUI"
+    static let activateUINotification = "com.alick.flame.activateUI"
     private static var strongDelegate: MenuBarAgentDelegate?
 
-    static func run() {
-        guard let lockFD = MenuBarProcessLauncher.acquireLock() else {
-            exit(0)
-        }
+    static func run(lockFD: Int32, openUIOnLaunch: Bool) {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        let delegate = MenuBarAgentDelegate(lockFD: lockFD)
+        let delegate = MenuBarAgentDelegate(lockFD: lockFD, openUIOnLaunch: openUIOnLaunch)
         strongDelegate = delegate
         app.delegate = delegate
         app.run()
+    }
+
+    static func handleOpenUINotification() {
+        strongDelegate?.openMainWindow()
+    }
+
+    static func postNotification(_ name: String) {
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            CFNotificationName(name as CFString),
+            nil,
+            nil,
+            true
+        )
     }
 }
 
 @MainActor
 private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let lockFD: Int32
+    private let openUIOnLaunch: Bool
     private var statusItem: NSStatusItem?
     private let menu = NSMenu()
     private var cancellables = Set<AnyCancellable>()
 
-    init(lockFD: Int32) {
+    init(lockFD: Int32, openUIOnLaunch: Bool) {
         self.lockFD = lockFD
+        self.openUIOnLaunch = openUIOnLaunch
         super.init()
     }
 
@@ -117,8 +158,25 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
             }
             .store(in: &cancellables)
 
-        MergedVPN.shared.restore(allowAutoStart: false)
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque(),
+            { _, _, _, _, _ in
+                Task { @MainActor in
+                    MenuBarAgentApp.handleOpenUINotification()
+                }
+            },
+            MenuBarAgentApp.openUINotification as CFString,
+            nil,
+            .deliverImmediately
+        )
+
+        MergedVPN.shared.restore(allowAutoStart: openUIOnLaunch)
         PolicySwitchNotifier.shared.start()
+
+        if openUIOnLaunch {
+            openMainWindow()
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -233,20 +291,19 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
         MergedVPN.shared.setGlobalProxy(target)
     }
 
-    @objc private func openMainWindow() {
-        let myPID = ProcessInfo.processInfo.processIdentifier
-        if let bid = Bundle.main.bundleIdentifier {
-            let siblings = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
-            if let uiApp = siblings.first(where: { $0.processIdentifier != myPID && $0.activationPolicy == .regular }) {
-                uiApp.activate(options: [.activateAllWindows])
-                return
+    @objc func openMainWindow() {
+        if MenuBarProcessLauncher.isUIRunning() {
+            MenuBarAgentApp.postNotification(MenuBarAgentApp.activateUINotification)
+            let myPID = ProcessInfo.processInfo.processIdentifier
+            if let bid = Bundle.main.bundleIdentifier {
+                let siblings = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+                if let uiApp = siblings.first(where: { $0.processIdentifier != myPID && $0.activationPolicy == .regular }) {
+                    uiApp.activate(options: [.activateAllWindows])
+                }
             }
+            return
         }
-        let config = NSWorkspace.OpenConfiguration()
-        config.createsNewApplicationInstance = true
-        config.activates = true
-        config.arguments = ["--ui"]
-        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { _, _ in }
+        MenuBarProcessLauncher.spawnUIProcess()
     }
 
     private func terminateSiblingUIProcesses() {

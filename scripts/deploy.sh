@@ -31,6 +31,8 @@ fi
 echo "==> 停掉正在运行的 Flame（主界面与菜单栏常驻进程）"
 pkill -f "$DST/Contents/MacOS/Flame" 2>/dev/null || true
 pkill -f "FlameNU --menubar" 2>/dev/null || true
+pkill -f "FlameUI --ui" 2>/dev/null || true
+pkill -f -- "--menubar" 2>/dev/null || true
 sleep 1
 
 # LaunchServices / PlugInKit 一致性（沿用 3c35abd 验证通过的重建流程）：
