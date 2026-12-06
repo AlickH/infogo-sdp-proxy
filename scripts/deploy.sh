@@ -48,30 +48,65 @@ rm -rf "$DST"
 cp -R "$SRC" "$DST"
 xattr -cr "$DST"
 
-echo "==> 清理重复 Flame.app 副本（保留 DerivedData 编译缓存）"
-rm -rf "$SRC" dist/Flame.app build/remediation-vm-e2e/Products/Flame.app \
-    "$HOME"/Library/Developer/Xcode/DerivedData/SDP-*/Build/Products/*/Flame.app 2>/dev/null || true
-find build -maxdepth 5 -name "Flame.app" -type d -exec rm -rf {} + 2>/dev/null || true
-
 LSREG=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
+DST_APPEX="$DST/Contents/PlugIns/FlameNE.appex"
 
-# 逐个注销「除 $DST 之外」所有同 bundle ID 的注册记录，不论路径是否还
-# 存在。每轮构建都会往 LS 里留一条 build/DerivedData*/.../Flame.app 书签，
-# 这些副本 CDHash 各不相同；UI 一启动，lsd 在多个副本间重新比对，
-# neagent 就判定插件注册失效并 SIGKILL 正在运行的 FlameNE。
-# 只做 `-f $DST` 而不 `-u` 历史副本，失效书签会一直累积——实测攒到 204 条。
-echo "==> 注销非 ${DST} 的 Flame 注册记录"
-# 只匹配 .app 本体结尾的路径：内嵌的 FlameNE.appex 是 App 的一部分，
-# 单独 -u 它会让 pluginkit 丢掉插件注册，NE 反而起不来。
+# 关键顺序：必须先在磁盘文件删除之前注销 LS 与 PlugInKit 注册，再删副本。
+# 之前先 rm -rf 再 lsregister -u，且漏掉了 build/ 下独立的 FlameNE.appex，
+# 导致 LS / pkd 里残留多个同 bundle ID 的 .appex 副本，主界面冷启动时触发重注册杀 NE。
+echo "==> 注销并清理非 ${DST} 的 Flame.app / FlameNE.appex 副本"
+for extra in \
+    "$SRC" \
+    dist/Flame.app \
+    build/remediation-vm-e2e/Products/Flame.app \
+    "$HOME"/Library/Developer/Xcode/DerivedData/SDP-*/Build/Products/*/Flame.app \
+    "$HOME"/Library/Developer/Xcode/DerivedData/SDP-*/Build/Products/*/FlameNE.appex; do
+    [ -e "$extra" ] || continue
+    [ "$extra" = "$DST" ] && continue
+    [ "$extra" = "$DST_APPEX" ] && continue
+    if [[ "$extra" == *.appex ]]; then
+        pluginkit -r "$extra" 2>/dev/null || true
+    elif [ -d "$extra/Contents/PlugIns/FlameNE.appex" ]; then
+        pluginkit -r "$extra/Contents/PlugIns/FlameNE.appex" 2>/dev/null || true
+    fi
+    $LSREG -u "$extra" 2>/dev/null || true
+    rm -rf "$extra" 2>/dev/null || true
+done
+
+while IFS= read -r extra; do
+    [ -n "$extra" ] || continue
+    if [[ "$extra" == *.appex ]]; then
+        pluginkit -r "$extra" 2>/dev/null || true
+    elif [ -d "$extra/Contents/PlugIns/FlameNE.appex" ]; then
+        pluginkit -r "$extra/Contents/PlugIns/FlameNE.appex" 2>/dev/null || true
+    fi
+    $LSREG -u "$extra" 2>/dev/null || true
+    rm -rf "$extra" 2>/dev/null || true
+done < <(find build -maxdepth 6 \( -name "Flame.app" -o -name "FlameNE.appex" \) -type d 2>/dev/null || true)
+
+# 清理 LS 数据库里残留的历史非 $DST 路径（含 .app 与 .appex）
 $LSREG -dump 2>/dev/null \
     | sed -n 's/^ *path: *\(.*\) (0x[0-9a-f]*)$/\1/p' \
-    | grep -E 'Flame\.app$' \
+    | grep -E '(Flame\.app|FlameNE\.appex)$' \
     | grep -vxF "$DST" \
+    | grep -vxF "$DST_APPEX" \
     | sort -u \
     | while IFS= read -r stale; do
+        [[ "$stale" == *.appex ]] && pluginkit -r "$stale" 2>/dev/null || true
         $LSREG -u "$stale" 2>/dev/null || true
     done
-$LSREG -f "$DST" 2>/dev/null || true
+
+# 与 xcodebuild 的 builtin-lsregisterurl 保持同一参数（-f -R -trusted），
+# 并显式把唯一的 FlameNE.appex 注册进 PlugInKit。
+$LSREG -f -R -trusted "$DST" 2>/dev/null || true
+pluginkit -a "$DST_APPEX" 2>/dev/null || true
+
+echo "==> 校验 LS 与 PlugInKit 唯一注册"
+pluginkit -m -v -i com.alick.flame.tunnel 2>/dev/null || true
+$LSREG -dump 2>/dev/null \
+    | sed -n 's/^ *path: *\(.*\) (0x[0-9a-f]*)$/\1/p' \
+    | grep -E '(Flame\.app|FlameNE\.appex)$' \
+    | sort -u || true
 
 echo "==> 以「总开关=开」启动（App 的 reload() 会重新保存配置并置 isEnabled=true）"
 defaults write com.alick.flame "sdp.merged.vpnWanted" -bool true 2>/dev/null || true
