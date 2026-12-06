@@ -13,8 +13,13 @@ set -euo pipefail
 }
 
 LABEL="com.alick.flame.helper"
+HELPER_APP="${FLAME_HELPER_APP:-/Applications/FlameHelper.app}"
 APP="${FLAME_APP:-/Applications/Flame.app}"
-SRC="$APP/Contents/Library/Helpers/FlameHelper"
+if [[ -x "$HELPER_APP/Contents/Resources/FlameHelper" ]]; then
+    SRC="$HELPER_APP/Contents/Resources/FlameHelper"
+else
+    SRC="$APP/Contents/Library/Helpers/FlameHelper"
+fi
 DEST_DIR="/Library/Application Support/Flame"
 DEST="$DEST_DIR/FlameHelper"
 PLIST="/Library/LaunchDaemons/$LABEL.plist"

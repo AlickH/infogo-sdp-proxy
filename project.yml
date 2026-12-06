@@ -212,6 +212,47 @@ targets:
         ENABLE_HARDENED_RUNTIME: "YES"
 
   # ---------------------------------------------------------------------------
+  # FlameHelperApp: 可选独立外挂 App，双击即可弹窗提权安装/卸载 root LaunchDaemon
+  # ---------------------------------------------------------------------------
+  FlameHelperApp:
+    type: application
+    platform: macOS
+    sources:
+      - path: "helper/app/FlameHelperApp.swift"
+      - path: "assets/AppIcon.icon"
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.alick.flame.helper.app
+        PRODUCT_NAME: FlameHelper
+        EXECUTABLE_NAME: FlameHelperApp
+        PRODUCT_MODULE_NAME: FlameHelperApp
+        INFOPLIST_FILE: helper/app/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_ENTITLEMENTS: helper/app/FlameHelperApp.entitlements
+        PROVISIONING_PROFILE_SPECIFIER: ""
+        ENABLE_HARDENED_RUNTIME: "YES"
+    postBuildScripts:
+      - name: "Embed FlameHelper Daemon"
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          RES="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+          mkdir -p "$RES"
+          cp "$BUILT_PRODUCTS_DIR/FlameHelper" "$RES/FlameHelper"
+          chmod +x "$RES/FlameHelper"
+          codesign --force --timestamp=none --options runtime \
+            --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
+            --entitlements "$SRCROOT/helper/FlameHelper.entitlements" \
+            "$RES/FlameHelper"
+          codesign --force --timestamp=none --options runtime \
+            --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
+            --entitlements "$SRCROOT/helper/app/FlameHelperApp.entitlements" \
+            "$TARGET_BUILD_DIR/$WRAPPER_NAME"
+    dependencies:
+      - target: FlameHelper
+
+  # ---------------------------------------------------------------------------
   # FlameNE: 透明代理 NetworkExtension app extension（基于 hev 静态库）
   # ---------------------------------------------------------------------------
   FlameNE:
