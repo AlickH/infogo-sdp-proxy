@@ -179,9 +179,7 @@ static size_t build_json(char *out, size_t cap, time_t now) {
 static int is_relay_name(const char *name) {
     if (!name || !name[0]) return 0;
     return strcmp(name, "FlameNE") == 0
-        || strcmp(name, "Flame") == 0
-        || strcmp(name, "FlameHelper") == 0
-        || strcmp(name, "FlameHelperApp") == 0;
+        || strcmp(name, "FlameHelper") == 0;
 }
 
 static int is_space_char(char c) {
@@ -453,6 +451,7 @@ int main(void) {
 
     time_t last_scan = time(NULL);
     struct timeval last_push_scan = { 0, 0 };
+    int pending_rescan = 0;
     scan(last_scan);
 
     for (;;) {
@@ -461,10 +460,17 @@ int main(void) {
         FD_SET(listen_fd, &set);
         if (push_fd >= 0) FD_SET(push_fd, &set);
         int maxfd = listen_fd > push_fd ? listen_fd : push_fd;
-        struct timeval tv = { .tv_sec = SCAN_INTERVAL_SEC, .tv_usec = 0 };
+        struct timeval tv = pending_rescan
+            ? (struct timeval){ .tv_sec = 0, .tv_usec = 30000 }
+            : (struct timeval){ .tv_sec = SCAN_INTERVAL_SEC, .tv_usec = 0 };
         int ready = select(maxfd + 1, &set, NULL, NULL, &tv);
 
         time_t now = time(NULL);
+        struct timeval tv_now;
+        gettimeofday(&tv_now, NULL);
+        long elapsed_ms = (tv_now.tv_sec - last_push_scan.tv_sec) * 1000L
+                        + (tv_now.tv_usec - last_push_scan.tv_usec) / 1000L;
+
         if (ready > 0 && push_fd >= 0 && FD_ISSET(push_fd, &set)) {
             char buf[64];
             ssize_t r = recv(push_fd, buf, sizeof(buf) - 1, 0);
@@ -475,14 +481,14 @@ int main(void) {
                     ensure_index();
                     int slot = port_index[port];
                     if (slot < 0 || now - entries[slot].last_seen > 2) {
-                        struct timeval tv_now;
-                        gettimeofday(&tv_now, NULL);
-                        long elapsed_ms = (tv_now.tv_sec - last_push_scan.tv_sec) * 1000L
-                                        + (tv_now.tv_usec - last_push_scan.tv_usec) / 1000L;
-                        if (elapsed_ms >= 50) {
+                        if (elapsed_ms >= 15) {
                             last_push_scan = tv_now;
-                            scan(now);
                             last_scan = now;
+                            pending_rescan = 0;
+                            scan(now);
+                            elapsed_ms = 0;
+                        } else {
+                            pending_rescan = 1;
                         }
                         if (port_index[port] < 0) {
                             scan_port(port, now);
@@ -499,8 +505,10 @@ int main(void) {
                 close(fd);
             }
         }
-        if (now - last_scan >= SCAN_INTERVAL_SEC) {
+        if ((pending_rescan && elapsed_ms >= 15) || (now - last_scan >= SCAN_INTERVAL_SEC)) {
+            last_push_scan = tv_now;
             last_scan = now;
+            pending_rescan = 0;
             scan(now);
         }
     }

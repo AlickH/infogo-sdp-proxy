@@ -1563,8 +1563,8 @@ private final class RequestAppCellView: NSTableCellView {
     private static func isRelayProcess(_ app: AppAttribution) -> Bool {
         let name = app.name ?? ""
         let path = app.path ?? ""
-        return name == "FlameNE" || name == "Flame" || name == "FlameHelper" || name == "FlameHelperApp"
-            || path.contains("Flame.app/Contents") || path.contains("FlameHelper.app/")
+        return name == "FlameNE" || name == "FlameHelper"
+            || path.contains("FlameNE.appex")
     }
 
     init(identifier: NSUserInterfaceItemIdentifier) {

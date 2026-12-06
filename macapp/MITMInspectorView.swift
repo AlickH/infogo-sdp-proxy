@@ -1408,8 +1408,7 @@ struct RequestDetailInspectorView: View {
             if let port = row.localPort,
                let app = AppAttributionStore.shared.ports[port],
                !app.displayName.isEmpty,
-               app.displayName != "FlameNE", app.displayName != "Flame",
-               app.displayName != "FlameHelper", app.displayName != "FlameHelperApp" {
+               app.displayName != "FlameNE", app.displayName != "FlameHelper" {
                 parts.append(app.displayName)
             }
             if let local = row.localAddress { parts.append(local) }
