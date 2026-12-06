@@ -11,6 +11,7 @@
 #include <limits.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,8 +19,11 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+extern char **environ;
 
 #define MAX_ENTRIES 8192
 #define HISTORY_SECONDS 900
@@ -315,10 +319,39 @@ static pid_t resolve_responsible_app_pid(pid_t pid, const char *exe) {
     return rpid;
 }
 
-static void scan_netstat_proto(const char *cmd, time_t now) {
+static void scan_netstat_proto(const char *proto, time_t now) {
     pid_t self_pid = getpid();
-    FILE *fp = popen(cmd, "r");
-    if (!fp) return;
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return;
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+    posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+
+    char *const argv[] = {
+        "/usr/sbin/netstat",
+        "-anv",
+        "-p",
+        (char *)proto,
+        NULL
+    };
+    pid_t child = -1;
+    int rc = posix_spawn(&child, "/usr/sbin/netstat", &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(pipefd[1]);
+    if (rc != 0 || child <= 0) {
+        close(pipefd[0]);
+        return;
+    }
+
+    FILE *fp = fdopen(pipefd[0], "r");
+    if (!fp) {
+        close(pipefd[0]);
+        waitpid(child, NULL, 0);
+        return;
+    }
     char line[1024];
     while (fgets(line, sizeof(line), fp)) {
         int port = 0;
@@ -353,68 +386,14 @@ static void scan_netstat_proto(const char *cmd, time_t now) {
         if (resolved_name[0] == '\0' && exe[0] == '\0') continue;
         upsert(port, pid, resolved_name, exe, now);
     }
-    pclose(fp);
+    fclose(fp);
+    waitpid(child, NULL, 0);
 }
 
 static void scan(time_t now) {
-    // 优先走 netstat -anv（约 4ms 覆盖全部 Skywalk + BSD TCP/UDP 连接）。
-    scan_netstat_proto("/usr/sbin/netstat -anv -p tcp", now);
-    scan_netstat_proto("/usr/sbin/netstat -anv -p udp", now);
-}
-
-/// 只查一个端口。NE 在连接刚建立时推送端口，此时客户端的 socket 一定还在，
-/// 直接定位到进程，避免轮询扫描错过短连接。
-static void scan_port(int port, time_t now) {
-    pid_t self_pid = getpid();
-    int size = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
-    if (size <= 0) return;
-    pid_t *pids = malloc((size_t)size);
-    if (!pids) return;
-    int n = proc_listpids(PROC_ALL_PIDS, 0, pids, size);
-    int count = n / (int)sizeof(pid_t);
-
-    for (int i = 0; i < count; i++) {
-        pid_t pid = pids[i];
-        if (pid <= 0 || pid == self_pid) continue;
-        int fdsize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
-        if (fdsize <= 0) continue;
-        struct proc_fdinfo *fds = malloc((size_t)fdsize);
-        if (!fds) continue;
-        int got = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, fdsize);
-        if (got <= 0) { free(fds); continue; }
-        int nfds = got / (int)sizeof(struct proc_fdinfo);
-
-        for (int j = 0; j < nfds; j++) {
-            if (fds[j].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
-            struct socket_fdinfo sfi;
-            if (proc_pidfdinfo(pid, fds[j].proc_fd, PROC_PIDFDSOCKETINFO, &sfi, sizeof(sfi)) <= 0) continue;
-            int lport = 0;
-            if (sfi.psi.soi_kind == SOCKINFO_TCP) {
-                lport = ntohs(sfi.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport);
-            } else if (sfi.psi.soi_kind == SOCKINFO_IN) {
-                lport = ntohs(sfi.psi.soi_proto.pri_in.insi_lport);
-            }
-            if (lport != port) continue;
-            char exe[PROC_PIDPATHINFO_MAXSIZE];
-            exe[0] = '\0';
-            proc_pidpath(pid, exe, sizeof(exe));
-            pid_t eff_pid = resolve_responsible_app_pid(pid, exe);
-            if (eff_pid != pid) {
-                exe[0] = '\0';
-                proc_pidpath(eff_pid, exe, sizeof(exe));
-            }
-            const char *slash = strrchr(exe, '/');
-            const char *name = slash ? slash + 1 : exe;
-            if (!is_relay_name(name) && (name[0] != '\0' || exe[0] != '\0')) {
-                upsert(lport, (int)eff_pid, name, exe, now);
-            }
-            free(fds);
-            free(pids);
-            return;
-        }
-        free(fds);
-    }
-    free(pids);
+    // 直接 posix_spawn netstat -anv（约 4ms 覆盖全部 Skywalk + BSD TCP/UDP 连接，省去 /bin/sh 开销）。
+    scan_netstat_proto("tcp", now);
+    scan_netstat_proto("udp", now);
 }
 
 static void write_all(int fd, const char *buf, size_t len) {
@@ -487,6 +466,9 @@ int main(void) {
             fprintf(stderr, "FlameHelper: udp bind %d failed errno=%d\n", PUSH_PORT, errno);
             close(push_fd);
             push_fd = -1;
+        } else {
+            int pflags = fcntl(push_fd, F_GETFL, 0);
+            if (pflags >= 0) fcntl(push_fd, F_SETFL, pflags | O_NONBLOCK);
         }
     }
 
@@ -505,7 +487,7 @@ int main(void) {
         if (push_fd >= 0) FD_SET(push_fd, &set);
         int maxfd = listen_fd > push_fd ? listen_fd : push_fd;
         struct timeval tv = pending_rescan
-            ? (struct timeval){ .tv_sec = 0, .tv_usec = 30000 }
+            ? (struct timeval){ .tv_sec = 0, .tv_usec = 10000 }
             : (struct timeval){ .tv_sec = SCAN_INTERVAL_SEC, .tv_usec = 0 };
         int ready = select(maxfd + 1, &set, NULL, NULL, &tv);
 
@@ -516,28 +498,30 @@ int main(void) {
                         + (tv_now.tv_usec - last_push_scan.tv_usec) / 1000L;
 
         if (ready > 0 && push_fd >= 0 && FD_ISSET(push_fd, &set)) {
-            char buf[64];
-            ssize_t r = recv(push_fd, buf, sizeof(buf) - 1, 0);
-            if (r > 0) {
+            int need_scan = 0;
+            ensure_index();
+            for (int k = 0; k < 256; k++) {
+                char buf[64];
+                ssize_t r = recv(push_fd, buf, sizeof(buf) - 1, 0);
+                if (r <= 0) break;
                 buf[r] = '\0';
                 int port = atoi(buf);
                 if (port > 0 && port < 65536) {
-                    ensure_index();
                     int slot = port_index[port];
                     if (slot < 0 || now - entries[slot].last_seen > 2) {
-                        if (elapsed_ms >= 15) {
-                            last_push_scan = tv_now;
-                            last_scan = now;
-                            pending_rescan = 0;
-                            scan(now);
-                            elapsed_ms = 0;
-                        } else {
-                            pending_rescan = 1;
-                        }
-                        if (port_index[port] < 0) {
-                            scan_port(port, now);
-                        }
+                        need_scan = 1;
                     }
+                }
+            }
+            if (need_scan) {
+                if (elapsed_ms >= 5) {
+                    last_push_scan = tv_now;
+                    last_scan = now;
+                    pending_rescan = 0;
+                    scan(now);
+                    elapsed_ms = 0;
+                } else {
+                    pending_rescan = 1;
                 }
             }
         }
@@ -549,7 +533,7 @@ int main(void) {
                 close(fd);
             }
         }
-        if ((pending_rescan && elapsed_ms >= 15) || (now - last_scan >= SCAN_INTERVAL_SEC)) {
+        if ((pending_rescan && elapsed_ms >= 5) || (now - last_scan >= SCAN_INTERVAL_SEC)) {
             last_push_scan = tv_now;
             last_scan = now;
             pending_rescan = 0;

@@ -1453,7 +1453,10 @@ extension StreamProxyEngine {
             let reqID = RequestLog.shared.begin(
                 host: target, port: dstPort, rule: h?.rule,
                 group: RuleEngine.groupName(fromRule: h?.rule),
-                policy: Self.directDisplayName, kind: "direct")
+                policy: Self.directDisplayName, kind: "direct",
+                localAddress: "\(srcIP):\(srcPort)",
+                remoteAddress: directHost,
+                country: Self.countryText(for: directHost))
             DirectEgress.dial(host: directHost, port: dstPort, queue: connQueue, net: directNetOptions) { result in
                 switch result {
                 case .success(let upstream):

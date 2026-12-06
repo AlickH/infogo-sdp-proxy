@@ -117,6 +117,7 @@ extension StreamProxyEngine {
         let localAddress = firstUDP.isIPv6
             ? "[\(firstUDP.sourceString)]:\(firstUDP.sourcePort)"
             : "\(firstUDP.sourceString):\(firstUDP.sourcePort)"
+        RequestLog.pushSourcePort(firstUDP.sourcePort)
         let remoteAddress = realIP ?? destination
         let sniffedProto = ProtocolSniffer.sniff(
             payload: firstUDP.payload,
@@ -148,6 +149,7 @@ extension StreamProxyEngine {
             RequestLog.shared.noteBlocked(
                 host: displayHost, port: firstUDP.destinationPort,
                 policy: "QUIC-BLOCK", proto: "QUIC", rule: rule,
+                localAddress: localAddress,
                 remoteAddress: remoteAddress,
                 country: Self.countryText(for: remoteAddress)
             )

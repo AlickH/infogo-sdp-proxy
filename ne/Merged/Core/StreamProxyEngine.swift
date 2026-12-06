@@ -625,7 +625,7 @@ final class StreamProxyEngine: TunnelEngine {
             port = p
             if let src = IPv6Prefix.source(of: packet), packet.count >= 44 {
                 srcHost = IPv6Prefix.string(src)
-                srcPort = (UInt16(packet[40]) << 8) | UInt16(packet[41])
+                srcPort = (UInt16(packet[packet.startIndex + 40]) << 8) | UInt16(packet[packet.startIndex + 41])
             }
         } else {
             guard let dst = IPPrefix.destination(of: packet),
@@ -637,6 +637,9 @@ final class StreamProxyEngine: TunnelEngine {
                 srcHost = IPPrefix.string(src)
                 srcPort = sp
             }
+        }
+        if let srcPort, srcPort > 0 {
+            RequestLog.pushSourcePort(srcPort)
         }
         let source = srcHost.flatMap { host in srcPort.map { "\(host):\($0)" } }
         noteHint(host: host, port: port, domain: domain, policy: policy,

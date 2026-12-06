@@ -376,6 +376,10 @@ final class LocalProxyServer: @unchecked Sendable {
                 let method = String(parts[0])
                 let target = String(parts[1])
                 let inbound = settingsSnapshot()
+                let clientLocalAddr: String? = {
+                    if case .hostPort(let h, let p) = conn.endpoint { return "\(h):\(p.rawValue)" }
+                    return nil
+                }()
 
                 if !authorizedHTTP(lines) {
                     try? await client.send(Self.proxyAuthRequired)
@@ -396,7 +400,8 @@ final class LocalProxyServer: @unchecked Sendable {
                     let meta = try await openUpstreamWithMeta(host: req.host, port: req.port,
                                                               userAgent: ua,
                                                               inType: "HTTP",
-                                                              inPort: inbound.httpPort)
+                                                              inPort: inbound.httpPort,
+                                                              localAddress: clientLocalAddr)
                     let upstream = meta.stream
                     let head = Self.rewriteHTTPHead(lines: lines, path: req.path,
                                                     authority: req.authority)
@@ -417,6 +422,7 @@ final class LocalProxyServer: @unchecked Sendable {
                         host: req.host, port: req.port, rule: nil,
                         group: meta.group, policy: meta.policy,
                         kind: meta.isProxy ? "stream" : "direct", proto: "HTTP",
+                        localAddress: clientLocalAddr,
                         initialEvents: localInitialEvents)
                     let maskSensitive = mitmRuntimeSnapshot()?.capture.headerPolicy.maskSensitive ?? true
                     let httpTap = PlainHTTPPreviewTap(

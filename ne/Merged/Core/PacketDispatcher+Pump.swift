@@ -154,10 +154,16 @@ extension PacketDispatcher {
                         if let reply = RejectResponder.response(for: packet) {
                             self.writeToFlow(reply)
                         }
+                        let localAddr6: String? = {
+                            guard let src = IPv6Prefix.source(of: packet), packet.count >= 44 else { return nil }
+                            let sp = (UInt16(packet[packet.startIndex + 40]) << 8) | UInt16(packet[packet.startIndex + 41])
+                            return sp > 0 ? "\(IPv6Prefix.string(src)):\(sp)" : nil
+                        }()
                         Diag.log("quic", "阻断 MITM 命中域 QUICv6 \(host6):\(dp6)")
                         RequestLog.shared.noteBlocked(
                             host: host6, port: dp6,
                             policy: "QUIC-BLOCK", proto: "QUIC",
+                            localAddress: localAddr6,
                             remoteAddress: IPv6Prefix.string(dst6),
                             country: TunnelRequestLog.countryCode(for: realIP6String))
                         continue
@@ -180,6 +186,11 @@ extension PacketDispatcher {
                            let reply = RejectResponder.response(for: packet) {
                             self.writeToFlow(reply)
                         }
+                        let localAddr6: String? = {
+                            guard let src = IPv6Prefix.source(of: packet), packet.count >= 44 else { return nil }
+                            let sp = (UInt16(packet[packet.startIndex + 40]) << 8) | UInt16(packet[packet.startIndex + 41])
+                            return sp > 0 ? "\(IPv6Prefix.string(src)):\(sp)" : nil
+                        }()
                         RequestLog.shared.noteRejected(
                             host: host6,
                             port: IPv6Prefix.destinationPort(of: packet) ?? 0,
@@ -187,6 +198,7 @@ extension PacketDispatcher {
                             group: RuleEngine.groupName(fromRule: matchedRuleSource6),
                             policy: effectivePolicy.rawValue,
                             proto: IPv6Prefix.ipProtocol(of: packet) == 17 ? "UDP" : "TCP",
+                            localAddress: localAddr6,
                             remoteAddress: IPv6Prefix.string(dst6),
                             country: TunnelRequestLog.countryCode(for: realIP6String))
                     case .direct:
@@ -392,6 +404,7 @@ extension PacketDispatcher {
                     Diag.log("quic", "阻断 MITM 命中域 QUIC \(host):\(dp)")
                     RequestLog.shared.noteBlocked(
                         host: host, port: dp, policy: "QUIC-BLOCK", proto: "QUIC",
+                        localAddress: hdr.srcPort.map { "\(IPPrefix.string(hdr.src)):\($0)" },
                         remoteAddress: IPPrefix.string(dst),
                         country: TunnelRequestLog.countryCode(for: realIPString))
                     continue

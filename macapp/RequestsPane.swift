@@ -1560,6 +1560,38 @@ private final class RequestAppCellView: NSTableCellView {
         return NSImage(systemSymbolName: "app.dashed", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
     }()
 
+    private static let daemonSymbol: NSImage? = {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
+        return NSImage(systemSymbolName: "gearshape.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+    }()
+
+    private static let cliSymbol: NSImage? = {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
+        return NSImage(systemSymbolName: "terminal.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+    }()
+
+    private static func defaultSymbol(forPath path: String, name: String) -> NSImage? {
+        if path.hasPrefix("/usr/libexec/")
+            || path.hasPrefix("/usr/sbin/")
+            || path.hasPrefix("/sbin/")
+            || path.hasPrefix("/System/Library/")
+            || path.hasPrefix("/Library/Apple/") {
+            return daemonSymbol ?? dashedAppSymbol
+        }
+        if path.hasPrefix("/usr/bin/")
+            || path.hasPrefix("/bin/")
+            || path.hasPrefix("/opt/homebrew/")
+            || path.hasPrefix("/usr/local/")
+            || path.hasPrefix("/Users/") {
+            return cliSymbol ?? dashedAppSymbol
+        }
+        let lower = name.lowercased()
+        if lower.hasSuffix("d") && !lower.contains(" ") {
+            return daemonSymbol ?? dashedAppSymbol
+        }
+        return dashedAppSymbol
+    }
+
     private static func isRelayProcess(_ app: AppAttribution) -> Bool {
         let name = app.name ?? ""
         let path = app.path ?? ""
@@ -1599,17 +1631,22 @@ private final class RequestAppCellView: NSTableCellView {
            !app.displayName.isEmpty {
             iconView.isHidden = false
             if let path = app.path, !path.isEmpty {
-                if let icon = AppIconCache.icon(for: path) {
-                    iconView.image = icon
-                    iconView.contentTintColor = nil
+                if path.contains(".app/") {
+                    if let icon = AppIconCache.icon(for: path) {
+                        iconView.image = icon
+                        iconView.contentTintColor = nil
+                    } else {
+                        iconView.image = Self.dashedAppSymbol
+                        iconView.contentTintColor = .tertiaryLabelColor
+                        AppIconCache.loadIfNeeded(for: path)
+                    }
                 } else {
-                    iconView.image = Self.dashedAppSymbol
-                    iconView.contentTintColor = .tertiaryLabelColor
-                    AppIconCache.loadIfNeeded(for: path)
+                    iconView.image = Self.defaultSymbol(forPath: path, name: app.displayName)
+                    iconView.contentTintColor = .secondaryLabelColor
                 }
             } else {
-                iconView.image = Self.dashedAppSymbol
-                iconView.contentTintColor = .tertiaryLabelColor
+                iconView.image = Self.defaultSymbol(forPath: "", name: app.displayName)
+                iconView.contentTintColor = .secondaryLabelColor
             }
             label.stringValue = app.displayName
             label.textColor = .labelColor
@@ -1829,6 +1866,8 @@ final class AppAttributionStore: ObservableObject {
     }()
 
     var isAvailable: Bool { !ports.isEmpty }
+    var hasObservers: Bool { observerCount > 0 }
+    var shouldPollInSync: Bool { observerCount > 0 && ticksUntilRetry == 0 }
 
     func addObserver() {
         observerCount += 1
@@ -1839,6 +1878,9 @@ final class AppAttributionStore: ObservableObject {
                 let store = AppAttributionStore.shared
                 if store.ticksUntilRetry > 0 {
                     store.ticksUntilRetry -= 1
+                    return
+                }
+                if RequestsStore.shared.hasObservers && !store.ports.isEmpty {
                     return
                 }
                 store.reload()
@@ -1855,8 +1897,11 @@ final class AppAttributionStore: ObservableObject {
         timer = nil
     }
 
-    func reload() {
-        guard !inFlight else { return }
+    func reload(completion: (@Sendable () -> Void)? = nil) {
+        guard !inFlight else {
+            completion?()
+            return
+        }
         inFlight = true
         let task = session.dataTask(with: Self.endpoint) { [weak self] data, _, _ in
             let parsed: [UInt16: AppAttribution]? = data.flatMap { data in
@@ -1869,6 +1914,7 @@ final class AppAttributionStore: ObservableObject {
             }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
+                    defer { completion?() }
                     guard let self else { return }
                     self.inFlight = false
                     if let parsed {
@@ -2290,15 +2336,10 @@ enum AppIconCache {
         loadingPaths.insert(path)
         Task.detached(priority: .userInitiated) {
             let resolved: NSImage? = {
-                let target: String
-                if let bundle = Self.bundlePath(forExecutable: path) {
-                    target = bundle
-                } else if FileManager.default.fileExists(atPath: path) {
-                    target = path
-                } else {
+                guard let bundle = Self.bundlePath(forExecutable: path) else {
                     return nil
                 }
-                return NSWorkspace.shared.icon(forFile: target)
+                return NSWorkspace.shared.icon(forFile: bundle)
             }()
             await MainActor.run {
                 loadingPaths.remove(path)
@@ -2634,6 +2675,13 @@ final class RequestsStore: ObservableObject {
         MergedTunnel.fetchRequestsData { data in
             box.setRequests(data)
             group.leave()
+        }
+
+        if AppAttributionStore.shared.shouldPollInSync {
+            group.enter()
+            AppAttributionStore.shared.reload {
+                group.leave()
+            }
         }
 
         if shouldFetchMITM {

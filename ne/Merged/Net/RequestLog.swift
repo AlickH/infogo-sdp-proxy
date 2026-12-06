@@ -164,10 +164,11 @@ final class RequestLog: @unchecked Sendable {
     /// 被主动阻断的连接（如 QUIC 阻断）。Surge 的会话列表里同样有这类条目。
     func noteBlocked(host: String, port: UInt16, policy: String,
                      proto: String? = nil, rule: String? = nil,
+                     localAddress: String? = nil,
                      remoteAddress: String? = nil, country: String? = nil) {
         noteTerminal(host: host, port: port, rule: rule, group: nil,
                      policy: policy, kind: "block", proto: proto,
-                     localAddress: nil, remoteAddress: remoteAddress, country: country)
+                     localAddress: localAddress, remoteAddress: remoteAddress, country: country)
     }
 
     /// 拒绝 / 阻断这类"没有连接就结束"的记录。
@@ -203,6 +204,9 @@ final class RequestLog: @unchecked Sendable {
                            policy: policy, kind: kind, proto: proto, relayID: nil,
                            startedAt: now, connectMs: nil, firstByteMs: nil, proxyMs: nil,
                            bytes: (0, 0), endedAt: now, error: nil, events: seeded))
+        if let localAddress, let port = Self.port(of: localAddress), port > 0 {
+            Self.pushPortToHelper(port)
+        }
     }
 
     /// 刷新进行中连接的流量。
@@ -403,6 +407,11 @@ final class RequestLog: @unchecked Sendable {
     /// 轮询扫描会漏掉短连接，建立时推送是唯一可靠的时机。
     private static let pushLock = NSLock()
     nonisolated(unsafe) private static var pushFD: Int32 = -1
+
+    static func pushSourcePort(_ port: UInt16) {
+        guard port > 0 else { return }
+        pushPortToHelper(port)
+    }
 
     private static func pushPortToHelper(_ port: UInt16) {
         pushLock.lock(); defer { pushLock.unlock() }

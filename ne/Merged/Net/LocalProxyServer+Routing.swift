@@ -389,7 +389,8 @@ extension LocalProxyServer {
     func openUpstreamWithMeta(host: String, port: UInt16,
                               userAgent: String? = nil,
                               inType: String? = nil,
-                              inPort: UInt16? = nil) async throws -> (stream: ByteStream, isProxy: Bool, group: String?, policy: String?) {
+                              inPort: UInt16? = nil,
+                              localAddress: String? = nil) async throws -> (stream: ByteStream, isProxy: Bool, group: String?, policy: String?) {
         do {
             switch try await plan(host: host, port: port, userAgent: userAgent,
                                   inType: inType, inPort: inPort) {
@@ -406,7 +407,9 @@ extension LocalProxyServer {
             // 系统代理这条路上的拒绝同样要能在「最近请求」里看到。
             RequestLog.shared.noteRejected(host: host, port: port, rule: nil,
                                            policy: effective.rawValue,
-                                           proto: "TCP", remoteAddress: nil)
+                                           proto: "TCP",
+                                           localAddress: localAddress,
+                                           remoteAddress: nil)
             throw LocalProxyError.rejected(effective)
         }
     }
