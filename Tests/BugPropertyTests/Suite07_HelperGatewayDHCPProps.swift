@@ -212,6 +212,196 @@ struct Suite07Main {
             }
         }
 
+        // 6. RawFrameCodec: Ethernet/IPv4/UDP checksum & round-trip + ARP frame codec (200 trials)
+        runner.property(
+            "bpf_raw_frame_codec_checksum_and_arp_round_trip",
+            commits: ["phase2-bpf-dhcp"]
+        ) { rng, trials in
+            for _ in 0..<max(trials, 200) {
+                let srcMAC = (0..<6).map { _ in UInt8(Gen.uint16(&rng) & 0xFF) }
+                let dstMAC = (0..<6).map { _ in UInt8(Gen.uint16(&rng) & 0xFF) }
+                let srcO = Gen.ipv4Octets(&rng, avoidReserved: true)
+                let dstO = Gen.ipv4Octets(&rng, avoidReserved: true)
+                let srcIP = GatewayRuleBuilder.parseIPv4("\(srcO.0).\(srcO.1).\(srcO.2).\(srcO.3)")!.s_addr
+                let dstIP = GatewayRuleBuilder.parseIPv4("\(dstO.0).\(dstO.1).\(dstO.2).\(dstO.3)")!.s_addr
+                let sp = Gen.port(&rng)
+                let dp = Gen.port(&rng)
+                let payload = Gen.arbitraryData(&rng, lenRange: 0...320)
+
+                guard let frame = RawFrameCodec.buildEthernetIPv4UDPFrame(
+                    srcMAC: srcMAC, dstMAC: dstMAC,
+                    srcIP: srcIP, dstIP: dstIP,
+                    srcPort: sp, dstPort: dp, payload: payload
+                ) else {
+                    throw PropFailure("buildEthernetIPv4UDPFrame returned nil")
+                }
+                let bytes = Array(frame)
+                try propAssertEqual(RawFrameCodec.internetChecksum(bytes, offset: 14, length: 20), 0, "IPv4 header checksum == 0")
+
+                guard let parsed = RawFrameCodec.parseEthernetIPv4UDPFrame(frame) else {
+                    throw PropFailure("parseEthernetIPv4UDPFrame returned nil")
+                }
+                try propAssertEqual(parsed.srcMAC, srcMAC, "srcMAC round-trip")
+                try propAssertEqual(parsed.dstMAC, dstMAC, "dstMAC round-trip")
+                try propAssertEqual(parsed.srcIP, srcIP, "srcIP round-trip")
+                try propAssertEqual(parsed.dstIP, dstIP, "dstIP round-trip")
+                try propAssertEqual(parsed.srcPort, sp, "srcPort round-trip")
+                try propAssertEqual(parsed.dstPort, dp, "dstPort round-trip")
+                try propAssertEqual(parsed.payload, payload, "UDP payload round-trip")
+
+                let macStr = RawFrameCodec.formatMAC(srcMAC)
+                try propAssertEqual(RawFrameCodec.parseMAC(macStr), srcMAC, "MAC format/parse round-trip")
+
+                // ARP request frame sanity
+                guard let arp = RawFrameCodec.buildARPRequestFrame(senderMAC: srcMAC, senderIP: srcIP, targetIP: dstIP) else {
+                    throw PropFailure("buildARPRequestFrame returned nil")
+                }
+                try propAssertEqual(arp.count, 42, "ARP request frame length == 42")
+                try propAssert(!RawFrameCodec.isARPReply(arp, forIP: dstIP), "ARP request is not reply")
+            }
+        }
+
+        // 7. DHCPMessage encode/decode round-trip & malformed fuzz safety (200 trials)
+        runner.property(
+            "dhcp_message_codec_round_trip_and_fuzz_safety",
+            commits: ["phase2-bpf-dhcp"]
+        ) { rng, trials in
+            let types: [DHCPMessageType] = [.discover, .offer, .request, .decline, .ack, .nak, .release, .inform]
+            for _ in 0..<max(trials, 200) {
+                let mac = (0..<6).map { _ in UInt8(Gen.uint16(&rng) & 0xFF) }
+                let mt = Gen.pick(&rng, from: types)
+                let srvIP = GatewayRuleBuilder.parseIPv4("192.168.1.10")!.s_addr
+                let mask = GatewayRuleBuilder.parseIPv4("255.255.255.0")!.s_addr
+                let yiIP = GatewayRuleBuilder.parseIPv4("192.168.1.\(Gen.int(&rng, in: 50...200))")!.s_addr
+                let xid = Gen.uint32(&rng)
+                let lease = UInt32(Gen.int(&rng, in: 900...1800))
+
+                let msg = DHCPMessage(
+                    op: (mt == .offer || mt == .ack || mt == .nak) ? 2 : 1,
+                    xid: xid,
+                    flags: Gen.bool(&rng) ? 0x8000 : 0,
+                    ciaddr: 0,
+                    yiaddr: yiIP,
+                    siaddr: srvIP,
+                    chaddr: mac,
+                    messageType: mt,
+                    subnetMask: mask,
+                    router: srvIP,
+                    dnsServers: [srvIP],
+                    hostname: "iPhone-\(xid % 1000)",
+                    requestedIP: yiIP,
+                    leaseTime: lease,
+                    serverIdentifier: srvIP,
+                    renewalT1: lease / 2,
+                    rebindingT2: (lease * 7) / 8
+                )
+                let wire = msg.encode()
+                try propAssert(wire.count >= 300, "RFC 2131 minimum 300 bytes")
+                guard let decoded = DHCPMessage.decode(wire) else {
+                    throw PropFailure("DHCPMessage.decode returned nil for valid encoded packet")
+                }
+                try propAssertEqual(decoded.op, msg.op, "op")
+                try propAssertEqual(decoded.xid, msg.xid, "xid")
+                try propAssertEqual(decoded.flags, msg.flags, "flags")
+                try propAssertEqual(decoded.yiaddr, msg.yiaddr, "yiaddr")
+                try propAssertEqual(decoded.chaddr, msg.chaddr, "chaddr")
+                try propAssertEqual(decoded.messageType, msg.messageType, "messageType")
+                try propAssertEqual(decoded.subnetMask, msg.subnetMask, "subnetMask")
+                try propAssertEqual(decoded.router, msg.router, "router")
+                try propAssertEqual(decoded.dnsServers, msg.dnsServers, "dnsServers")
+                try propAssertEqual(decoded.hostname, msg.hostname, "hostname")
+                try propAssertEqual(decoded.requestedIP, msg.requestedIP, "requestedIP")
+                try propAssertEqual(decoded.leaseTime, msg.leaseTime, "leaseTime")
+                try propAssertEqual(decoded.serverIdentifier, msg.serverIdentifier, "serverIdentifier")
+                try propAssertEqual(decoded.renewalT1, msg.renewalT1, "T1")
+                try propAssertEqual(decoded.rebindingT2, msg.rebindingT2, "T2")
+
+                // Fuzz arbitrary / truncated bytes never crash
+                let fuzz = Gen.arbitraryData(&rng, lenRange: 0...320)
+                _ = DHCPMessage.decode(fuzz)
+            }
+        }
+
+        // 8. DHCPLeaseEngine: RFC 2131 4-way handshake, whitelist/blacklist/global, DECLINE/RELEASE/INFORM, watchdog pause (200 trials)
+        runner.property(
+            "dhcp_state_machine_modes_conflict_and_watchdog_pause",
+            commits: ["phase2-bpf-dhcp"]
+        ) { rng, trials in
+            let srvIP = GatewayRuleBuilder.parseIPv4("192.168.1.10")!.s_addr
+            let mask = GatewayRuleBuilder.parseIPv4("255.255.255.0")!.s_addr
+            let poolStart = UInt32(bigEndian: GatewayRuleBuilder.parseIPv4("192.168.1.50")!.s_addr)
+            let poolEnd = UInt32(bigEndian: GatewayRuleBuilder.parseIPv4("192.168.1.200")!.s_addr)
+
+            for i in 0..<max(trials, 200) {
+                let now = 1_700_000_000.0 + Double(i)
+                let settings = DHCPServerSettings(
+                    mode: .whitelist,
+                    serverIP: srvIP,
+                    subnetMask: mask,
+                    routerIP: srvIP,
+                    dnsIP: srvIP,
+                    poolStartHost: poolStart,
+                    poolEndHost: poolEnd,
+                    leaseSeconds: 1800
+                )
+                let engine = DHCPLeaseEngine(settings: settings)
+                let mac: [UInt8] = [0x02, 0xAA, 0xBB, UInt8((i >> 8) & 0xFF), UInt8(i & 0xFF), 0x01]
+                let macStr = RawFrameCodec.formatMAC(mac)
+                let xid = Gen.uint32(&rng)
+
+                // 1. Whitelist mode: unauthorized MAC is silently ignored, but recorded in discoveredDevices
+                let disc = DHCPMessage(op: 1, xid: xid, flags: 0x8000, chaddr: mac, messageType: .discover, hostname: "iPhone-Test")
+                try propAssert(engine.handleMessage(disc, now: now) == nil, "unauthorized MAC ignored in whitelist mode")
+                let snap1 = engine.snapshotLeases(now: now)
+                try propAssert(snap1.discovered.contains(where: { $0.mac == macStr && $0.hostname == "iPhone-Test" }), "discovered device recorded")
+
+                // 2. Authorize MAC → DISCOVER yields OFFER, REQUEST yields ACK with Router=DNS=serverIP & 1800s lease
+                try propAssert(engine.setDevicePolicy(mac: macStr, allowed: true, staticIP: nil, now: now), "authorize MAC")
+                guard let offerAct = engine.handleMessage(disc, now: now),
+                      offerAct.reply.messageType == .offer else {
+                    throw PropFailure("expected DHCPOFFER for authorized MAC")
+                }
+                let offeredIP = offerAct.reply.yiaddr
+                try propAssert(offeredIP != srvIP, "offered IP must not collide with server IP")
+                try propAssertEqual(offerAct.reply.router, srvIP, "Router option == Mac LAN IP")
+                try propAssertEqual(offerAct.reply.dnsServers, [srvIP], "DNS option == Mac LAN IP")
+                try propAssertEqual(offerAct.reply.leaseTime, 1800, "lease time == 1800s")
+
+                let req = DHCPMessage(
+                    op: 1, xid: xid, flags: 0x8000, chaddr: mac,
+                    messageType: .request, requestedIP: offeredIP, serverIdentifier: srvIP
+                )
+                guard let ackAct = engine.handleMessage(req, now: now),
+                      ackAct.reply.messageType == .ack else {
+                    throw PropFailure("expected DHCPACK for valid REQUEST")
+                }
+                try propAssertEqual(ackAct.reply.yiaddr, offeredIP, "ACK yiaddr matches OFFER")
+
+                // 3. Out-of-subnet REQUEST yields DHCPNAK
+                let badIP = GatewayRuleBuilder.parseIPv4("10.99.99.99")!.s_addr
+                let badReq = DHCPMessage(op: 1, xid: xid &+ 1, chaddr: mac, messageType: .request, requestedIP: badIP, serverIdentifier: srvIP)
+                guard let nakAct = engine.handleMessage(badReq, now: now),
+                      nakAct.reply.messageType == .nak else {
+                    throw PropFailure("expected DHCPNAK for out-of-subnet REQUEST")
+                }
+
+                // 4. Watchdog pause suppresses OFFER/ACK
+                engine.setPaused(true)
+                try propAssert(engine.handleMessage(disc, now: now) == nil, "paused engine suppresses DISCOVER")
+                try propAssert(engine.handleMessage(req, now: now) == nil, "paused engine suppresses REQUEST")
+                engine.setPaused(false)
+
+                // 5. DECLINE marks IP conflicted; next DISCOVER allocates a different IP
+                let decline = DHCPMessage(op: 1, xid: xid &+ 2, chaddr: mac, messageType: .decline, requestedIP: offeredIP)
+                try propAssert(engine.handleMessage(decline, now: now) == nil, "DECLINE produces no reply")
+                guard let offer2 = engine.handleMessage(disc, now: now + 1),
+                      offer2.reply.messageType == .offer else {
+                    throw PropFailure("expected new OFFER after DECLINE")
+                }
+                try propAssert(offer2.reply.yiaddr != offeredIP, "declined IP skipped on next allocation")
+            }
+        }
+
         exit(runner.run())
     }
 }

@@ -1,0 +1,1069 @@
+import Foundation
+import Darwin
+import FlameShared
+
+// MARK: - RFC 2131 DHCP 报文编解码（纯 Swift 边界安全，零 C 指针解析）
+
+public enum DHCPMessageType: UInt8, Equatable, Sendable {
+    case discover = 1
+    case offer = 2
+    case request = 3
+    case decline = 4
+    case ack = 5
+    case nak = 6
+    case release = 7
+    case inform = 8
+}
+
+public struct DHCPMessage: Equatable, Sendable {
+    public static let magicCookie: [UInt8] = [0x63, 0x82, 0x53, 0x63]
+
+    public var op: UInt8 // 1 = BOOTREQUEST, 2 = BOOTREPLY
+    public var htype: UInt8
+    public var hlen: UInt8
+    public var hops: UInt8
+    public var xid: UInt32
+    public var secs: UInt16
+    public var flags: UInt16
+    public var ciaddr: UInt32 // network byte order
+    public var yiaddr: UInt32 // network byte order
+    public var siaddr: UInt32 // network byte order
+    public var giaddr: UInt32 // network byte order
+    public var chaddr: [UInt8] // 6 bytes MAC
+
+    // Parsed / encoded options
+    public var messageType: DHCPMessageType?
+    public var subnetMask: UInt32?
+    public var router: UInt32?
+    public var dnsServers: [UInt32]
+    public var hostname: String?
+    public var requestedIP: UInt32?
+    public var leaseTime: UInt32?
+    public var serverIdentifier: UInt32?
+    public var renewalT1: UInt32?
+    public var rebindingT2: UInt32?
+
+    public init(
+        op: UInt8 = 1,
+        htype: UInt8 = 1,
+        hlen: UInt8 = 6,
+        hops: UInt8 = 0,
+        xid: UInt32,
+        secs: UInt16 = 0,
+        flags: UInt16 = 0,
+        ciaddr: UInt32 = 0,
+        yiaddr: UInt32 = 0,
+        siaddr: UInt32 = 0,
+        giaddr: UInt32 = 0,
+        chaddr: [UInt8],
+        messageType: DHCPMessageType? = nil,
+        subnetMask: UInt32? = nil,
+        router: UInt32? = nil,
+        dnsServers: [UInt32] = [],
+        hostname: String? = nil,
+        requestedIP: UInt32? = nil,
+        leaseTime: UInt32? = nil,
+        serverIdentifier: UInt32? = nil,
+        renewalT1: UInt32? = nil,
+        rebindingT2: UInt32? = nil
+    ) {
+        self.op = op
+        self.htype = htype
+        self.hlen = hlen
+        self.hops = hops
+        self.xid = xid
+        self.secs = secs
+        self.flags = flags
+        self.ciaddr = ciaddr
+        self.yiaddr = yiaddr
+        self.siaddr = siaddr
+        self.giaddr = giaddr
+        self.chaddr = Array(chaddr.prefix(6))
+        self.messageType = messageType
+        self.subnetMask = subnetMask
+        self.router = router
+        self.dnsServers = dnsServers
+        self.hostname = hostname
+        self.requestedIP = requestedIP
+        self.leaseTime = leaseTime
+        self.serverIdentifier = serverIdentifier
+        self.renewalT1 = renewalT1
+        self.rebindingT2 = rebindingT2
+    }
+
+    public var isBroadcastFlagSet: Bool {
+        (flags & 0x8000) != 0
+    }
+
+    public static func decode(_ data: Data) -> DHCPMessage? {
+        guard data.count >= 240 else { return nil }
+        let b = Array(data)
+        guard b[236] == magicCookie[0],
+              b[237] == magicCookie[1],
+              b[238] == magicCookie[2],
+              b[239] == magicCookie[3] else {
+            return nil
+        }
+
+        let op = b[0]
+        let htype = b[1]
+        let hlen = b[2]
+        guard htype == 1, hlen == 6 else { return nil }
+        let hops = b[3]
+        let xid = readBE32(b, 4)
+        let secs = readBE16(b, 8)
+        let flags = readBE16(b, 10)
+        let ciaddr = readBE32(b, 12).bigEndian
+        let yiaddr = readBE32(b, 16).bigEndian
+        let siaddr = readBE32(b, 20).bigEndian
+        let giaddr = readBE32(b, 24).bigEndian
+        let chaddr = Array(b[28..<34])
+
+        var msg = DHCPMessage(
+            op: op, htype: htype, hlen: hlen, hops: hops,
+            xid: xid, secs: secs, flags: flags,
+            ciaddr: ciaddr, yiaddr: yiaddr, siaddr: siaddr, giaddr: giaddr,
+            chaddr: chaddr
+        )
+
+        var idx = 240
+        while idx < b.count {
+            let code = b[idx]
+            idx += 1
+            if code == 0 { continue } // Pad
+            if code == 255 { break }  // End
+            guard idx < b.count else { break }
+            let len = Int(b[idx])
+            idx += 1
+            guard idx + len <= b.count else { break }
+            let val = b[idx..<(idx + len)]
+            idx += len
+
+            switch code {
+            case 1 where len == 4:
+                msg.subnetMask = readBE32(Array(val), 0).bigEndian
+            case 3 where len >= 4:
+                msg.router = readBE32(Array(val), 0).bigEndian
+            case 6 where len >= 4 && len % 4 == 0:
+                let arr = Array(val)
+                var servers: [UInt32] = []
+                for off in stride(from: 0, to: arr.count, by: 4) {
+                    servers.append(readBE32(arr, off).bigEndian)
+                }
+                msg.dnsServers = servers
+            case 12 where len > 0:
+                let raw = String(decoding: val, as: UTF8.self)
+                let cleaned = raw.trimmingCharacters(in: .controlCharacters.union(.whitespacesAndNewlines))
+                if !cleaned.isEmpty { msg.hostname = String(cleaned.prefix(64)) }
+            case 50 where len == 4:
+                msg.requestedIP = readBE32(Array(val), 0).bigEndian
+            case 51 where len == 4:
+                msg.leaseTime = readBE32(Array(val), 0)
+            case 53 where len == 1:
+                msg.messageType = DHCPMessageType(rawValue: val[val.startIndex])
+            case 54 where len == 4:
+                msg.serverIdentifier = readBE32(Array(val), 0).bigEndian
+            case 58 where len == 4:
+                msg.renewalT1 = readBE32(Array(val), 0)
+            case 59 where len == 4:
+                msg.rebindingT2 = readBE32(Array(val), 0)
+            default:
+                break
+            }
+        }
+        return msg
+    }
+
+    public func encode() -> Data {
+        var b = [UInt8](repeating: 0, count: 240)
+        b[0] = op
+        b[1] = htype
+        b[2] = hlen
+        b[3] = hops
+        writeBE32(&b, 4, xid)
+        writeBE16(&b, 8, secs)
+        writeBE16(&b, 10, flags)
+        writeBE32(&b, 12, UInt32(bigEndian: ciaddr))
+        writeBE32(&b, 16, UInt32(bigEndian: yiaddr))
+        writeBE32(&b, 20, UInt32(bigEndian: siaddr))
+        writeBE32(&b, 24, UInt32(bigEndian: giaddr))
+        for i in 0..<min(6, chaddr.count) {
+            b[28 + i] = chaddr[i]
+        }
+        b[236] = Self.magicCookie[0]
+        b[237] = Self.magicCookie[1]
+        b[238] = Self.magicCookie[2]
+        b[239] = Self.magicCookie[3]
+
+        if let mt = messageType {
+            b.append(contentsOf: [53, 1, mt.rawValue])
+        }
+        if let sid = serverIdentifier {
+            appendIPOption(&b, code: 54, ip: sid)
+        }
+        if let lt = leaseTime {
+            appendU32Option(&b, code: 51, value: lt)
+        }
+        if let t1 = renewalT1 {
+            appendU32Option(&b, code: 58, value: t1)
+        }
+        if let t2 = rebindingT2 {
+            appendU32Option(&b, code: 59, value: t2)
+        }
+        if let mask = subnetMask {
+            appendIPOption(&b, code: 1, ip: mask)
+        }
+        if let rtr = router {
+            appendIPOption(&b, code: 3, ip: rtr)
+        }
+        if !dnsServers.isEmpty {
+            let count = min(dnsServers.count, 4)
+            b.append(6)
+            b.append(UInt8(count * 4))
+            for i in 0..<count {
+                let h = UInt32(bigEndian: dnsServers[i])
+                b.append(UInt8((h >> 24) & 0xFF))
+                b.append(UInt8((h >> 16) & 0xFF))
+                b.append(UInt8((h >> 8) & 0xFF))
+                b.append(UInt8(h & 0xFF))
+            }
+        }
+        if let reqIP = requestedIP {
+            appendIPOption(&b, code: 50, ip: reqIP)
+        }
+        if let hn = hostname, !hn.isEmpty {
+            let utf8 = Array(hn.utf8.prefix(64))
+            b.append(12)
+            b.append(UInt8(utf8.count))
+            b.append(contentsOf: utf8)
+        }
+        b.append(255) // End option
+        // RFC 2131 / BOOTP minimum packet size padding (300 bytes)
+        if b.count < 300 {
+            b.append(contentsOf: repeatElement(UInt8(0), count: 300 - b.count))
+        }
+        return Data(b)
+    }
+
+    public static func buildProbeDiscover(xid: UInt32, clientMAC: [UInt8]) -> Data {
+        let msg = DHCPMessage(
+            op: 1,
+            xid: xid,
+            flags: 0x8000,
+            chaddr: clientMAC,
+            messageType: .discover
+        )
+        return msg.encode()
+    }
+
+    private static func readBE16(_ b: [UInt8], _ off: Int) -> UInt16 {
+        (UInt16(b[off]) << 8) | UInt16(b[off + 1])
+    }
+
+    private static func readBE32(_ b: [UInt8], _ off: Int) -> UInt32 {
+        (UInt32(b[off]) << 24)
+            | (UInt32(b[off + 1]) << 16)
+            | (UInt32(b[off + 2]) << 8)
+            | UInt32(b[off + 3])
+    }
+
+    private func writeBE16(_ b: inout [UInt8], _ off: Int, _ val: UInt16) {
+        b[off] = UInt8((val >> 8) & 0xFF)
+        b[off + 1] = UInt8(val & 0xFF)
+    }
+
+    private func writeBE32(_ b: inout [UInt8], _ off: Int, _ val: UInt32) {
+        b[off] = UInt8((val >> 24) & 0xFF)
+        b[off + 1] = UInt8((val >> 16) & 0xFF)
+        b[off + 2] = UInt8((val >> 8) & 0xFF)
+        b[off + 3] = UInt8(val & 0xFF)
+    }
+
+    private func appendU32Option(_ b: inout [UInt8], code: UInt8, value: UInt32) {
+        b.append(code)
+        b.append(4)
+        b.append(UInt8((value >> 24) & 0xFF))
+        b.append(UInt8((value >> 16) & 0xFF))
+        b.append(UInt8((value >> 8) & 0xFF))
+        b.append(UInt8(value & 0xFF))
+    }
+
+    private func appendIPOption(_ b: inout [UInt8], code: UInt8, ip: UInt32) {
+        appendU32Option(&b, code: code, value: UInt32(bigEndian: ip))
+    }
+}
+
+// MARK: - RFC 2131 状态机与租约引擎（纯 Swift，无系统 I/O，可直接属性测试）
+
+public struct DHCPServerSettings: Equatable, Sendable {
+    public var mode: DHCPMode
+    public var serverIP: UInt32 // network byte order
+    public var subnetMask: UInt32 // network byte order
+    public var routerIP: UInt32 // network byte order
+    public var dnsIP: UInt32 // network byte order
+    public var poolStartHost: UInt32 // host byte order
+    public var poolEndHost: UInt32 // host byte order
+    public var leaseSeconds: UInt32
+
+    public init(
+        mode: DHCPMode,
+        serverIP: UInt32,
+        subnetMask: UInt32,
+        routerIP: UInt32,
+        dnsIP: UInt32,
+        poolStartHost: UInt32,
+        poolEndHost: UInt32,
+        leaseSeconds: UInt32
+    ) {
+        self.mode = mode
+        self.serverIP = serverIP
+        self.subnetMask = subnetMask
+        self.routerIP = routerIP
+        self.dnsIP = dnsIP
+        self.poolStartHost = min(poolStartHost, poolEndHost)
+        self.poolEndHost = max(poolStartHost, poolEndHost)
+        self.leaseSeconds = max(300, min(86400, leaseSeconds))
+    }
+}
+
+public struct PersistedDHCPState: Codable, Equatable, Sendable {
+    public struct DeviceRecord: Codable, Equatable, Sendable {
+        public var mac: String
+        public var ip: String
+        public var hostname: String
+        public var expiresAt: Double
+        public var staticIP: String?
+        public var allowed: Bool
+        public var lastSeen: Double
+    }
+
+    public var devices: [String: DeviceRecord]
+    public init(devices: [String: DeviceRecord] = [:]) {
+        self.devices = devices
+    }
+}
+
+public final class DHCPLeaseEngine: @unchecked Sendable {
+    public struct ReplyAction: Equatable, Sendable {
+        public let reply: DHCPMessage
+        public let broadcast: Bool
+    }
+
+    private let lock = NSLock()
+    private var settings: DHCPServerSettings
+    private var devices: [String: PersistedDHCPState.DeviceRecord] = [:]
+    private var pendingOffers: [String: (ipHost: UInt32, expiresAt: Double)] = [:]
+    private var conflictedIPs: [UInt32: Double] = [:] // hostIP -> ignoreUntil
+    private var paused: Bool = false
+
+    public var arpConflictChecker: ((UInt32) -> Bool)?
+
+    public init(settings: DHCPServerSettings, initialState: PersistedDHCPState = PersistedDHCPState()) {
+        self.settings = settings
+        self.devices = initialState.devices
+    }
+
+    public func updateSettings(_ newSettings: DHCPServerSettings) {
+        lock.lock()
+        settings = newSettings
+        lock.unlock()
+    }
+
+    public func setPaused(_ value: Bool) {
+        lock.lock()
+        paused = value
+        lock.unlock()
+    }
+
+    public func isPaused() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return paused
+    }
+
+    public func setDevicePolicy(mac: String, allowed: Bool, staticIP: String?, now: Double) -> Bool {
+        let normMAC = mac.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard RawFrameCodec.parseMAC(normMAC) != nil else { return false }
+        var validatedStatic: String? = nil
+        if let staticIP, !staticIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = staticIP.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard GatewayRuleBuilder.parseIPv4(trimmed) != nil else { return false }
+            validatedStatic = trimmed
+        }
+
+        lock.lock()
+        var rec = devices[normMAC] ?? PersistedDHCPState.DeviceRecord(
+            mac: normMAC,
+            ip: validatedStatic ?? "",
+            hostname: "",
+            expiresAt: 0,
+            staticIP: validatedStatic,
+            allowed: allowed,
+            lastSeen: now
+        )
+        rec.allowed = allowed
+        rec.staticIP = validatedStatic
+        if let validatedStatic {
+            rec.ip = validatedStatic
+        }
+        devices[normMAC] = rec
+        lock.unlock()
+        return true
+    }
+
+    public func exportPersistedState() -> PersistedDHCPState {
+        lock.lock()
+        defer { lock.unlock() }
+        return PersistedDHCPState(devices: devices)
+    }
+
+    public func snapshotLeases(now: Double) -> (leases: [DHCPLeaseInfo], discovered: [DHCPLeaseInfo]) {
+        lock.lock()
+        let copy = devices
+        let mode = settings.mode
+        lock.unlock()
+
+        var leases: [DHCPLeaseInfo] = []
+        var discovered: [DHCPLeaseInfo] = []
+        for rec in copy.values {
+            let hasActiveLease = !rec.ip.isEmpty && (rec.expiresAt > now || rec.staticIP != nil)
+            let isOnline = (now - rec.lastSeen) < 3600 || rec.expiresAt > now
+            let info = DHCPLeaseInfo(
+                mac: rec.mac,
+                ip: rec.ip,
+                hostname: rec.hostname,
+                expiresAt: rec.expiresAt,
+                staticBound: rec.staticIP != nil,
+                staticIP: rec.staticIP,
+                allowed: mode == .whitelist ? rec.allowed : (mode == .blacklist ? rec.allowed : true),
+                lastSeen: rec.lastSeen,
+                online: isOnline
+            )
+            if hasActiveLease {
+                leases.append(info)
+            } else {
+                discovered.append(info)
+            }
+        }
+        leases.sort { $0.ip < $1.ip }
+        discovered.sort { $0.lastSeen > $1.lastSeen }
+        return (leases, discovered)
+    }
+
+    public func handleMessage(_ msg: DHCPMessage, now: Double) -> ReplyAction? {
+        guard msg.op == 1, msg.chaddr.count == 6, let type = msg.messageType else {
+            return nil
+        }
+        let mac = RawFrameCodec.formatMAC(msg.chaddr)
+
+        lock.lock()
+        // 记录所有在局域网观察到的设备（包括白名单模式未勾选的设备，便于 UI 展示并一键勾选）
+        var rec = devices[mac] ?? PersistedDHCPState.DeviceRecord(
+            mac: mac,
+            ip: "",
+            hostname: msg.hostname ?? "",
+            expiresAt: 0,
+            staticIP: nil,
+            allowed: settings.mode != .whitelist,
+            lastSeen: now
+        )
+        rec.lastSeen = now
+        if let hn = msg.hostname, !hn.isEmpty {
+            rec.hostname = hn
+        }
+        devices[mac] = rec
+
+        let isAllowed: Bool
+        switch settings.mode {
+        case .whitelist:
+            isAllowed = rec.allowed
+        case .blacklist:
+            isAllowed = rec.allowed
+        case .global:
+            isAllowed = true
+        }
+        let isPausedNow = paused
+        let curSettings = settings
+        lock.unlock()
+
+        // 未授权设备：静默忽略，让主路由 DHCP 继续服务它们
+        guard isAllowed else { return nil }
+
+        switch type {
+        case .discover:
+            guard !isPausedNow else { return nil }
+            guard let offerIPHost = allocateIP(forMAC: mac, requestedNetIP: msg.requestedIP, settings: curSettings, now: now) else {
+                return nil
+            }
+            lock.lock()
+            pendingOffers[mac] = (offerIPHost, now + 60)
+            lock.unlock()
+            let reply = makeReply(for: msg, type: .offer, yiaddrHost: offerIPHost, settings: curSettings)
+            return ReplyAction(reply: reply, broadcast: msg.isBroadcastFlagSet || msg.ciaddr == 0)
+
+        case .request:
+            guard !isPausedNow else { return nil }
+            if let sid = msg.serverIdentifier, sid != curSettings.serverIP {
+                // 客户端选择了局域网内其他 DHCP 服务器
+                lock.lock()
+                pendingOffers.removeValue(forKey: mac)
+                lock.unlock()
+                return nil
+            }
+            let targetNetIP = msg.requestedIP ?? (msg.ciaddr != 0 ? msg.ciaddr : nil)
+            let chosenHost: UInt32?
+            if let targetNetIP {
+                let targetHost = UInt32(bigEndian: targetNetIP)
+                if canAssignIP(targetHost, toMAC: mac, settings: curSettings, now: now) {
+                    chosenHost = targetHost
+                } else {
+                    // 客户端请求的 IP 不在本子网或已被其他 MAC 占用 → 回 DHCPNAK
+                    let nak = DHCPMessage(
+                        op: 2,
+                        xid: msg.xid,
+                        flags: msg.flags,
+                        giaddr: msg.giaddr,
+                        chaddr: msg.chaddr,
+                        messageType: .nak,
+                        serverIdentifier: curSettings.serverIP
+                    )
+                    return ReplyAction(reply: nak, broadcast: true)
+                }
+            } else {
+                chosenHost = allocateIP(forMAC: mac, requestedNetIP: nil, settings: curSettings, now: now)
+            }
+
+            guard let ipHost = chosenHost else { return nil }
+            let ipStr = GatewayRuleBuilder.formatIPv4(in_addr(s_addr: ipHost.bigEndian))
+            lock.lock()
+            pendingOffers.removeValue(forKey: mac)
+            if var existing = devices[mac] {
+                existing.ip = ipStr
+                existing.expiresAt = now + Double(curSettings.leaseSeconds)
+                existing.lastSeen = now
+                devices[mac] = existing
+            }
+            lock.unlock()
+
+            let reply = makeReply(for: msg, type: .ack, yiaddrHost: ipHost, settings: curSettings)
+            return ReplyAction(reply: reply, broadcast: msg.isBroadcastFlagSet || msg.ciaddr == 0)
+
+        case .release:
+            lock.lock()
+            pendingOffers.removeValue(forKey: mac)
+            if var existing = devices[mac] {
+                existing.expiresAt = 0
+                devices[mac] = existing
+            }
+            lock.unlock()
+            return nil
+
+        case .decline:
+            if let reqIP = msg.requestedIP {
+                let hostIP = UInt32(bigEndian: reqIP)
+                lock.lock()
+                conflictedIPs[hostIP] = now + 600 // 冲突地址冷却 10 分钟
+                pendingOffers.removeValue(forKey: mac)
+                if var existing = devices[mac],
+                   existing.ip == GatewayRuleBuilder.formatIPv4(in_addr(s_addr: reqIP)) {
+                    existing.ip = ""
+                    existing.expiresAt = 0
+                    devices[mac] = existing
+                }
+                lock.unlock()
+            }
+            return nil
+
+        case .inform:
+            guard !isPausedNow else { return nil }
+            let reply = DHCPMessage(
+                op: 2,
+                xid: msg.xid,
+                flags: msg.flags,
+                ciaddr: msg.ciaddr,
+                yiaddr: 0,
+                siaddr: curSettings.serverIP,
+                giaddr: msg.giaddr,
+                chaddr: msg.chaddr,
+                messageType: .ack,
+                subnetMask: curSettings.subnetMask,
+                router: curSettings.routerIP,
+                dnsServers: [curSettings.dnsIP],
+                serverIdentifier: curSettings.serverIP
+            )
+            return ReplyAction(reply: reply, broadcast: msg.isBroadcastFlagSet || msg.ciaddr == 0)
+
+        default:
+            return nil
+        }
+    }
+
+    private func makeReply(
+        for req: DHCPMessage,
+        type: DHCPMessageType,
+        yiaddrHost: UInt32,
+        settings: DHCPServerSettings
+    ) -> DHCPMessage {
+        let lease = settings.leaseSeconds
+        return DHCPMessage(
+            op: 2,
+            xid: req.xid,
+            flags: req.flags,
+            ciaddr: 0,
+            yiaddr: yiaddrHost.bigEndian,
+            siaddr: settings.serverIP,
+            giaddr: req.giaddr,
+            chaddr: req.chaddr,
+            messageType: type,
+            subnetMask: settings.subnetMask,
+            router: settings.routerIP,
+            dnsServers: [settings.dnsIP],
+            leaseTime: lease,
+            serverIdentifier: settings.serverIP,
+            renewalT1: lease / 2,
+            rebindingT2: (lease * 7) / 8
+        )
+    }
+
+    private func isReservedOrConflictedLocked(_ hostIP: UInt32, settings: DHCPServerSettings, now: Double) -> Bool {
+        let serverHost = UInt32(bigEndian: settings.serverIP)
+        let routerHost = UInt32(bigEndian: settings.routerIP)
+        if hostIP == serverHost || hostIP == routerHost { return true }
+        let maskHost = UInt32(bigEndian: settings.subnetMask)
+        let netHost = serverHost & maskHost
+        let bcastHost = netHost | ~maskHost
+        if hostIP == netHost || hostIP == bcastHost { return true }
+        if let until = conflictedIPs[hostIP], until > now { return true }
+        return false
+    }
+
+    private func isIPInUseByOtherLocked(_ hostIP: UInt32, mac: String, now: Double) -> Bool {
+        let ipStr = GatewayRuleBuilder.formatIPv4(in_addr(s_addr: hostIP.bigEndian))
+        for (otherMAC, rec) in devices where otherMAC != mac {
+            if rec.staticIP == ipStr { return true }
+            if rec.ip == ipStr && rec.expiresAt > now { return true }
+        }
+        for (otherMAC, pending) in pendingOffers where otherMAC != mac {
+            if pending.ipHost == hostIP && pending.expiresAt > now { return true }
+        }
+        return false
+    }
+
+    private func canAssignIP(_ hostIP: UInt32, toMAC mac: String, settings: DHCPServerSettings, now: Double) -> Bool {
+        let maskHost = UInt32(bigEndian: settings.subnetMask)
+        let serverNet = UInt32(bigEndian: settings.serverIP) & maskHost
+        guard (hostIP & maskHost) == serverNet else { return false }
+
+        lock.lock()
+        defer { lock.unlock() }
+        if isReservedOrConflictedLocked(hostIP, settings: settings, now: now) { return false }
+        if isIPInUseByOtherLocked(hostIP, mac: mac, now: now) { return false }
+
+        // 若该 MAC 已有静态绑定，必须使用静态绑定地址
+        if let staticStr = devices[mac]?.staticIP,
+           let staticAddr = GatewayRuleBuilder.parseIPv4(staticStr) {
+            return UInt32(bigEndian: staticAddr.s_addr) == hostIP
+        }
+        return hostIP >= settings.poolStartHost && hostIP <= settings.poolEndHost
+    }
+
+    private func allocateIP(
+        forMAC mac: String,
+        requestedNetIP: UInt32?,
+        settings: DHCPServerSettings,
+        now: Double
+    ) -> UInt32? {
+        lock.lock()
+        // 1. 静态 IP 绑定优先
+        if let staticStr = devices[mac]?.staticIP,
+           let staticAddr = GatewayRuleBuilder.parseIPv4(staticStr) {
+            let h = UInt32(bigEndian: staticAddr.s_addr)
+            if !isReservedOrConflictedLocked(h, settings: settings, now: now) {
+                lock.unlock()
+                return h
+            }
+        }
+        // 2. 已有同网段租约或挂起 offer 优先复用
+        if let existingStr = devices[mac]?.ip,
+           let existingAddr = GatewayRuleBuilder.parseIPv4(existingStr) {
+            let h = UInt32(bigEndian: existingAddr.s_addr)
+            if h >= settings.poolStartHost && h <= settings.poolEndHost &&
+                !isReservedOrConflictedLocked(h, settings: settings, now: now) &&
+                !isIPInUseByOtherLocked(h, mac: mac, now: now) {
+                lock.unlock()
+                return h
+            }
+        }
+        if let pending = pendingOffers[mac], pending.expiresAt > now,
+           !isReservedOrConflictedLocked(pending.ipHost, settings: settings, now: now) {
+            lock.unlock()
+            return pending.ipHost
+        }
+        // 3. 客户端请求的 IP 若在池内且空闲
+        if let reqNet = requestedNetIP {
+            let h = UInt32(bigEndian: reqNet)
+            if h >= settings.poolStartHost && h <= settings.poolEndHost &&
+                !isReservedOrConflictedLocked(h, settings: settings, now: now) &&
+                !isIPInUseByOtherLocked(h, mac: mac, now: now) {
+                lock.unlock()
+                if checkARPConflict(hostIP: h, now: now) {
+                    // ARP 探测发现被占，继续顺延扫描地址池
+                } else {
+                    return h
+                }
+                lock.lock()
+            }
+        }
+
+        // 4. 顺序扫描地址池，跳过冲突与已用地址
+        var candidates: [UInt32] = []
+        var cur = settings.poolStartHost
+        while cur <= settings.poolEndHost {
+            if !isReservedOrConflictedLocked(cur, settings: settings, now: now) &&
+                !isIPInUseByOtherLocked(cur, mac: mac, now: now) {
+                candidates.append(cur)
+                if candidates.count >= 16 { break }
+            }
+            if cur == UInt32.max { break }
+            cur += 1
+        }
+        lock.unlock()
+
+        for candidate in candidates {
+            if !checkARPConflict(hostIP: candidate, now: now) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private func checkARPConflict(hostIP: UInt32, now: Double) -> Bool {
+        guard let checker = arpConflictChecker else { return false }
+        if checker(hostIP.bigEndian) {
+            lock.lock()
+            conflictedIPs[hostIP] = now + 600
+            lock.unlock()
+            return true
+        }
+        return false
+    }
+}
+
+#if !HELPER_ATTRIBUTION_STANDALONE_TEST
+/// 运行时 BPF DHCP 服务器：管理 `/dev/bpf*` 收发、冲突探测与 `/Library/Application Support/Flame/dhcp-leases.json` 持久化。
+final class DHCPServer: @unchecked Sendable {
+    static let leasesFilePath = "/Library/Application Support/Flame/dhcp-leases.json"
+
+    private let lock = NSLock()
+    private let bpf = BPFDevice()
+    private let persistQueue = DispatchQueue(label: "com.alick.flame.helper.dhcp.persist", qos: .utility)
+
+    private var config = DHCPConfigPayload(enabled: false)
+    private var isRunning = false
+    private var activeInterface = ""
+    private var serverMAC: [UInt8] = []
+    private var serverIPNet: UInt32 = 0
+    private var engine: DHCPLeaseEngine?
+    private var conflictDetected = false
+    private var conflictServerIP: String?
+    private var lastError: String?
+    private var pausedForWatchdog = false
+
+    private let encoder: JSONEncoder = {
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return e
+    }()
+    private let decoder = JSONDecoder()
+
+    var running: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isRunning
+    }
+
+    func setPaused(_ paused: Bool) {
+        lock.lock()
+        pausedForWatchdog = paused
+        let eng = engine
+        lock.unlock()
+        eng?.setPaused(paused)
+    }
+
+    func applyConfig(
+        _ newConfig: DHCPConfigPayload,
+        gatewayNet: GatewayController.ActiveNetwork?
+    ) -> (Bool, String?) {
+        lock.lock()
+        config = newConfig
+        lock.unlock()
+
+        if !newConfig.enabled {
+            stop()
+            return (true, nil)
+        }
+        return startOrRefresh(config: newConfig, gatewayNet: gatewayNet)
+    }
+
+    func refreshForNetworkChange(gatewayNet: GatewayController.ActiveNetwork?) {
+        lock.lock()
+        let active = isRunning
+        let cfg = config
+        lock.unlock()
+        guard active, cfg.enabled else { return }
+        _ = startOrRefresh(config: cfg, gatewayNet: gatewayNet)
+    }
+
+    func stop() {
+        bpf.close()
+        lock.lock()
+        isRunning = false
+        conflictDetected = false
+        conflictServerIP = nil
+        lastError = nil
+        config.enabled = false
+        lock.unlock()
+        saveLeasesAsync()
+    }
+
+    func setDevicePolicy(mac: String, allowed: Bool, staticIP: String?) -> (Bool, String?) {
+        let now = Date().timeIntervalSince1970
+        lock.lock()
+        let eng = engine
+        lock.unlock()
+
+        if let eng {
+            guard eng.setDevicePolicy(mac: mac, allowed: allowed, staticIP: staticIP, now: now) else {
+                return (false, "MAC 地址或静态 IP 格式无效")
+            }
+            saveLeasesAsync()
+            return (true, nil)
+        }
+
+        // DHCP 未运行时也允许预先持久化设备白名单/静态 IP
+        var state = Self.loadPersistedState()
+        let normMAC = mac.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard RawFrameCodec.parseMAC(normMAC) != nil else { return (false, "MAC 格式无效") }
+        var rec = state.devices[normMAC] ?? PersistedDHCPState.DeviceRecord(
+            mac: normMAC, ip: staticIP ?? "", hostname: "", expiresAt: 0,
+            staticIP: staticIP, allowed: allowed, lastSeen: now
+        )
+        rec.allowed = allowed
+        rec.staticIP = staticIP
+        state.devices[normMAC] = rec
+        Self.writePersistedState(state)
+        return (true, nil)
+    }
+
+    func leasesPayload() -> DHCPLeasesPayload {
+        let now = Date().timeIntervalSince1970
+        lock.lock()
+        let run = isRunning
+        let cfg = config
+        let iface = activeInterface.isEmpty ? cfg.interfaceName : activeInterface
+        let conflict = conflictDetected
+        let conflictIP = conflictServerIP
+        let err = lastError
+        let eng = engine
+        lock.unlock()
+
+        let (leases, discovered) = eng?.snapshotLeases(now: now) ?? ([], [])
+        return DHCPLeasesPayload(
+            running: run,
+            mode: cfg.mode,
+            interfaceName: iface,
+            poolStart: cfg.poolStart,
+            poolEnd: cfg.poolEnd,
+            leaseSeconds: cfg.leaseSeconds,
+            conflictDetected: conflict,
+            conflictServerIP: conflictIP,
+            leases: leases,
+            discoveredDevices: discovered,
+            lastError: err
+        )
+    }
+
+    private func startOrRefresh(
+        config cfg: DHCPConfigPayload,
+        gatewayNet: GatewayController.ActiveNetwork?
+    ) -> (Bool, String?) {
+        let interfaces = GatewayController.listPhysicalInterfaces()
+        let targetName = !cfg.interfaceName.isEmpty
+            ? cfg.interfaceName
+            : (gatewayNet?.interfaceName ?? interfaces.first(where: \.isPrimary)?.name ?? "")
+
+        guard GatewayRuleBuilder.isValidPhysicalInterfaceName(targetName),
+              flame_if_is_physical_eligible(targetName),
+              let iface = interfaces.first(where: { $0.name == targetName }) else {
+            let msg = "DHCP 找不到可用的物理网卡 \(targetName)"
+            setError(msg)
+            return (false, msg)
+        }
+        guard let macBytes = RawFrameCodec.parseMAC(iface.macAddress),
+              let serverAddr = GatewayRuleBuilder.parseIPv4(iface.ipAddress),
+              let maskAddr = GatewayRuleBuilder.parseIPv4(iface.subnetMask) else {
+            let msg = "无法获取网卡 \(iface.name) 的 MAC/IP/掩码"
+            setError(msg)
+            return (false, msg)
+        }
+
+        let serverHost = UInt32(bigEndian: serverAddr.s_addr)
+        let maskHost = UInt32(bigEndian: maskAddr.s_addr)
+        let netHost = serverHost & maskHost
+        let bcastHost = netHost | ~maskHost
+
+        // 默认地址池：避开 .1~.19 与本机 IP，取网段内 .50~.200
+        let defaultStart = min(bcastHost - 2, netHost + 50)
+        let defaultEnd = min(bcastHost - 2, netHost + 200)
+        let poolStartHost = GatewayRuleBuilder.parseIPv4(cfg.poolStart).map { UInt32(bigEndian: $0.s_addr) } ?? defaultStart
+        let poolEndHost = GatewayRuleBuilder.parseIPv4(cfg.poolEnd).map { UInt32(bigEndian: $0.s_addr) } ?? defaultEnd
+
+        guard (poolStartHost & maskHost) == netHost,
+              (poolEndHost & maskHost) == netHost,
+              poolStartHost <= poolEndHost else {
+            let msg = "DHCP 地址池 \(cfg.poolStart)–\(cfg.poolEnd) 不在当前网段 \(iface.subnetCIDR) 内"
+            setError(msg)
+            return (false, msg)
+        }
+
+        let routerNet = cfg.routerIP.flatMap { GatewayRuleBuilder.parseIPv4($0)?.s_addr } ?? serverAddr.s_addr
+        let dnsNet = cfg.dnsIP.flatMap { GatewayRuleBuilder.parseIPv4($0)?.s_addr } ?? serverAddr.s_addr
+        let leaseSecs = max(900, min(1800, cfg.leaseSeconds == 0 ? 1800 : cfg.leaseSeconds))
+
+        let settings = DHCPServerSettings(
+            mode: cfg.mode,
+            serverIP: serverAddr.s_addr,
+            subnetMask: maskAddr.s_addr,
+            routerIP: routerNet,
+            dnsIP: dnsNet,
+            poolStartHost: poolStartHost,
+            poolEndHost: poolEndHost,
+            leaseSeconds: leaseSecs
+        )
+
+        // 启动前主动探测局域网是否已存在其他 DHCP 服务器（全局模式向 UI 告警）
+        let detectedOther = BPFDevice.probeExistingDHCPServer(interfaceName: iface.name, srcMAC: macBytes, timeoutMs: 500)
+
+        let persisted = engine?.exportPersistedState() ?? Self.loadPersistedState()
+        let leaseEngine = DHCPLeaseEngine(settings: settings, initialState: persisted)
+        leaseEngine.setPaused(pausedForWatchdog)
+        let ifaceNameCopy = iface.name
+        let macCopy = macBytes
+        let serverIPCopy = serverAddr.s_addr
+        leaseEngine.arpConflictChecker = { targetNetIP in
+            BPFDevice.arpProbe(
+                interfaceName: ifaceNameCopy,
+                senderMAC: macCopy,
+                senderIP: serverIPCopy,
+                targetIP: targetNetIP,
+                timeoutMs: 120
+            )
+        }
+
+        let opened = bpf.open(interfaceName: iface.name) { [weak self] rawFrame in
+            self?.handleInboundFrame(rawFrame)
+        }
+        guard opened else {
+            let msg = "打开 /dev/bpf* 绑定网卡 \(iface.name) 失败"
+            setError(msg)
+            return (false, msg)
+        }
+
+        let effectiveStartStr = GatewayRuleBuilder.formatIPv4(in_addr(s_addr: poolStartHost.bigEndian))
+        let effectiveEndStr = GatewayRuleBuilder.formatIPv4(in_addr(s_addr: poolEndHost.bigEndian))
+
+        lock.lock()
+        self.engine = leaseEngine
+        self.isRunning = true
+        self.activeInterface = iface.name
+        self.serverMAC = macBytes
+        self.serverIPNet = serverAddr.s_addr
+        self.conflictDetected = (detectedOther != nil)
+        self.conflictServerIP = detectedOther
+        self.lastError = nil
+        self.config.interfaceName = iface.name
+        self.config.poolStart = effectiveStartStr
+        self.config.poolEnd = effectiveEndStr
+        self.config.leaseSeconds = leaseSecs
+        lock.unlock()
+
+        saveLeasesAsync()
+        return (true, nil)
+    }
+
+    private func handleInboundFrame(_ frame: Data) {
+        guard let udp = RawFrameCodec.parseEthernetIPv4UDPFrame(frame),
+              udp.dstPort == 67,
+              let msg = DHCPMessage.decode(udp.payload) else {
+            return
+        }
+
+        lock.lock()
+        let eng = engine
+        let sMAC = serverMAC
+        let sIP = serverIPNet
+        lock.unlock()
+        guard let eng, sMAC.count == 6 else { return }
+
+        let now = Date().timeIntervalSince1970
+        let action = eng.handleMessage(msg, now: now)
+        saveLeasesAsync()
+
+        guard let action else { return }
+        let payload = action.reply.encode()
+        let dstMAC = action.broadcast ? RawFrameCodec.broadcastMAC : action.reply.chaddr
+        let dstIP: UInt32 = action.broadcast
+            ? 0xFFFF_FFFF
+            : (action.reply.yiaddr != 0 ? action.reply.yiaddr : (msg.ciaddr != 0 ? msg.ciaddr : 0xFFFF_FFFF))
+
+        if let outFrame = RawFrameCodec.buildEthernetIPv4UDPFrame(
+            srcMAC: sMAC,
+            dstMAC: dstMAC,
+            srcIP: sIP,
+            dstIP: dstIP,
+            srcPort: 67,
+            dstPort: 68,
+            payload: payload
+        ) {
+            bpf.sendFrame(outFrame)
+        }
+    }
+
+    private func setError(_ msg: String) {
+        lock.lock()
+        lastError = msg
+        lock.unlock()
+    }
+
+    private func saveLeasesAsync() {
+        lock.lock()
+        let state = engine?.exportPersistedState()
+        lock.unlock()
+        guard let state else { return }
+        persistQueue.async {
+            Self.writePersistedState(state)
+        }
+    }
+
+    private static func loadPersistedState() -> PersistedDHCPState {
+        let url = URL(fileURLWithPath: leasesFilePath)
+        guard let data = try? Data(contentsOf: url),
+              let state = try? JSONDecoder().decode(PersistedDHCPState.self, from: data) else {
+            return PersistedDHCPState()
+        }
+        return state
+    }
+
+    private static func writePersistedState(_ state: PersistedDHCPState) {
+        let url = URL(fileURLWithPath: leasesFilePath)
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? enc.encode(state) {
+            try? data.write(to: url, options: .atomic)
+            chmod(leasesFilePath, 0o644)
+        }
+    }
+}
+#endif

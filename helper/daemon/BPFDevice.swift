@@ -1,0 +1,440 @@
+import Foundation
+import Darwin
+
+/// 原始以太网 / IPv4 / UDP / ARP 帧编解码与校验和工具（纯函数，无 root 依赖）。
+public enum RawFrameCodec {
+    public static let broadcastMAC: [UInt8] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+
+    public struct ParsedUDPFrame: Equatable, Sendable {
+        public let srcMAC: [UInt8]
+        public let dstMAC: [UInt8]
+        public let srcIP: UInt32 // network byte order
+        public let dstIP: UInt32 // network byte order
+        public let srcPort: UInt16
+        public let dstPort: UInt16
+        public let payload: Data
+    }
+
+    public static func parseMAC(_ text: String) -> [UInt8]? {
+        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
+        guard parts.count == 6 else { return nil }
+        var out: [UInt8] = []
+        out.reserveCapacity(6)
+        for p in parts {
+            guard p.count == 2, let byte = UInt8(p, radix: 16) else { return nil }
+            out.append(byte)
+        }
+        return out
+    }
+
+    public static func formatMAC(_ bytes: [UInt8]) -> String {
+        guard bytes.count >= 6 else { return "" }
+        return String(
+            format: "%02x:%02x:%02x:%02x:%02x:%02x",
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
+        )
+    }
+
+    public static func internetChecksum(_ data: [UInt8], offset: Int, length: Int) -> UInt16 {
+        var sum: UInt32 = 0
+        var i = offset
+        let end = min(data.count, offset + length)
+        while i + 1 < end {
+            sum &+= (UInt32(data[i]) << 8) | UInt32(data[i + 1])
+            i += 2
+        }
+        if i < end {
+            sum &+= UInt32(data[i]) << 8
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) &+ (sum >> 16)
+        }
+        return UInt16(~sum & 0xFFFF)
+    }
+
+    public static func udpChecksum(srcIP: UInt32, dstIP: UInt32, udpSegment: [UInt8]) -> UInt16 {
+        let srcH = UInt32(bigEndian: srcIP)
+        let dstH = UInt32(bigEndian: dstIP)
+        var sum: UInt32 = 0
+        sum &+= (srcH >> 16) & 0xFFFF
+        sum &+= srcH & 0xFFFF
+        sum &+= (dstH >> 16) & 0xFFFF
+        sum &+= dstH & 0xFFFF
+        sum &+= 17 // UDP
+        sum &+= UInt32(udpSegment.count)
+
+        var i = 0
+        while i + 1 < udpSegment.count {
+            sum &+= (UInt32(udpSegment[i]) << 8) | UInt32(udpSegment[i + 1])
+            i += 2
+        }
+        if i < udpSegment.count {
+            sum &+= UInt32(udpSegment[i]) << 8
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) &+ (sum >> 16)
+        }
+        let result = UInt16(~sum & 0xFFFF)
+        return result == 0 ? 0xFFFF : result
+    }
+
+    public static func buildEthernetIPv4UDPFrame(
+        srcMAC: [UInt8],
+        dstMAC: [UInt8],
+        srcIP: UInt32,
+        dstIP: UInt32,
+        srcPort: UInt16,
+        dstPort: UInt16,
+        payload: Data
+    ) -> Data? {
+        guard srcMAC.count == 6, dstMAC.count == 6 else { return nil }
+        let udpLen = 8 + payload.count
+        let ipLen = 20 + udpLen
+        guard ipLen <= 65535 else { return nil }
+
+        var frame = [UInt8](repeating: 0, count: 14 + ipLen)
+        // Ethernet header (14B)
+        for i in 0..<6 {
+            frame[i] = dstMAC[i]
+            frame[6 + i] = srcMAC[i]
+        }
+        frame[12] = 0x08
+        frame[13] = 0x00
+
+        // IPv4 header (20B)
+        let ipOff = 14
+        frame[ipOff + 0] = 0x45
+        frame[ipOff + 1] = 0x10 // IPTOS_LOWDELAY
+        frame[ipOff + 2] = UInt8((ipLen >> 8) & 0xFF)
+        frame[ipOff + 3] = UInt8(ipLen & 0xFF)
+        frame[ipOff + 4] = 0x00
+        frame[ipOff + 5] = 0x00
+        frame[ipOff + 6] = 0x00
+        frame[ipOff + 7] = 0x00
+        frame[ipOff + 8] = 64
+        frame[ipOff + 9] = 17 // UDP
+        let srcH = UInt32(bigEndian: srcIP)
+        let dstH = UInt32(bigEndian: dstIP)
+        frame[ipOff + 12] = UInt8((srcH >> 24) & 0xFF)
+        frame[ipOff + 13] = UInt8((srcH >> 16) & 0xFF)
+        frame[ipOff + 14] = UInt8((srcH >> 8) & 0xFF)
+        frame[ipOff + 15] = UInt8(srcH & 0xFF)
+        frame[ipOff + 16] = UInt8((dstH >> 24) & 0xFF)
+        frame[ipOff + 17] = UInt8((dstH >> 16) & 0xFF)
+        frame[ipOff + 18] = UInt8((dstH >> 8) & 0xFF)
+        frame[ipOff + 19] = UInt8(dstH & 0xFF)
+        let ipCsum = internetChecksum(frame, offset: ipOff, length: 20)
+        frame[ipOff + 10] = UInt8((ipCsum >> 8) & 0xFF)
+        frame[ipOff + 11] = UInt8(ipCsum & 0xFF)
+
+        // UDP header (8B) + payload
+        var udp = [UInt8](repeating: 0, count: udpLen)
+        udp[0] = UInt8((srcPort >> 8) & 0xFF)
+        udp[1] = UInt8(srcPort & 0xFF)
+        udp[2] = UInt8((dstPort >> 8) & 0xFF)
+        udp[3] = UInt8(dstPort & 0xFF)
+        udp[4] = UInt8((udpLen >> 8) & 0xFF)
+        udp[5] = UInt8(udpLen & 0xFF)
+        if !payload.isEmpty {
+            payload.copyBytes(to: &udp[8], count: payload.count)
+        }
+        let uCsum = udpChecksum(srcIP: srcIP, dstIP: dstIP, udpSegment: udp)
+        udp[6] = UInt8((uCsum >> 8) & 0xFF)
+        udp[7] = UInt8(uCsum & 0xFF)
+
+        for i in 0..<udpLen {
+            frame[ipOff + 20 + i] = udp[i]
+        }
+        return Data(frame)
+    }
+
+    public static func parseEthernetIPv4UDPFrame(_ frame: Data) -> ParsedUDPFrame? {
+        guard frame.count >= 14 + 20 + 8 else { return nil }
+        let b = Array(frame)
+        guard b[12] == 0x08 && b[13] == 0x00 else { return nil } // IPv4
+
+        let ipOff = 14
+        guard (b[ipOff] >> 4) == 4 else { return nil }
+        let ihl = Int(b[ipOff] & 0x0F) * 4
+        guard ihl >= 20, ipOff + ihl + 8 <= b.count else { return nil }
+        guard b[ipOff + 9] == 17 else { return nil } // UDP
+
+        let ipTotalLen = (Int(b[ipOff + 2]) << 8) | Int(b[ipOff + 3])
+        guard ipTotalLen >= ihl + 8, ipOff + ipTotalLen <= b.count else { return nil }
+
+        let udpOff = ipOff + ihl
+        let srcPort = (UInt16(b[udpOff]) << 8) | UInt16(b[udpOff + 1])
+        let dstPort = (UInt16(b[udpOff + 2]) << 8) | UInt16(b[udpOff + 3])
+        let udpLen = (Int(b[udpOff + 4]) << 8) | Int(b[udpOff + 5])
+        guard udpLen >= 8, udpOff + udpLen <= b.count else { return nil }
+
+        let srcH = (UInt32(b[ipOff + 12]) << 24)
+            | (UInt32(b[ipOff + 13]) << 16)
+            | (UInt32(b[ipOff + 14]) << 8)
+            | UInt32(b[ipOff + 15])
+        let dstH = (UInt32(b[ipOff + 16]) << 24)
+            | (UInt32(b[ipOff + 17]) << 16)
+            | (UInt32(b[ipOff + 18]) << 8)
+            | UInt32(b[ipOff + 19])
+
+        let payload = Data(b[(udpOff + 8)..<(udpOff + udpLen)])
+        return ParsedUDPFrame(
+            srcMAC: Array(b[6..<12]),
+            dstMAC: Array(b[0..<6]),
+            srcIP: srcH.bigEndian,
+            dstIP: dstH.bigEndian,
+            srcPort: srcPort,
+            dstPort: dstPort,
+            payload: payload
+        )
+    }
+
+    public static func buildARPRequestFrame(senderMAC: [UInt8], senderIP: UInt32, targetIP: UInt32) -> Data? {
+        guard senderMAC.count == 6 else { return nil }
+        var frame = [UInt8](repeating: 0, count: 42)
+        // Ethernet header
+        for i in 0..<6 {
+            frame[i] = 0xFF
+            frame[6 + i] = senderMAC[i]
+        }
+        frame[12] = 0x08
+        frame[13] = 0x06 // ARP
+
+        // ARP payload (28B)
+        frame[14] = 0x00; frame[15] = 0x01 // HTYPE = Ethernet
+        frame[16] = 0x08; frame[17] = 0x00 // PTYPE = IPv4
+        frame[18] = 6 // HLEN
+        frame[19] = 4 // PLEN
+        frame[20] = 0x00; frame[21] = 0x01 // OPER = Request
+
+        for i in 0..<6 { frame[22 + i] = senderMAC[i] }
+        let sH = UInt32(bigEndian: senderIP)
+        frame[28] = UInt8((sH >> 24) & 0xFF)
+        frame[29] = UInt8((sH >> 16) & 0xFF)
+        frame[30] = UInt8((sH >> 8) & 0xFF)
+        frame[31] = UInt8(sH & 0xFF)
+        // Target MAC = 00:00:00:00:00:00
+        let tH = UInt32(bigEndian: targetIP)
+        frame[38] = UInt8((tH >> 24) & 0xFF)
+        frame[39] = UInt8((tH >> 16) & 0xFF)
+        frame[40] = UInt8((tH >> 8) & 0xFF)
+        frame[41] = UInt8(tH & 0xFF)
+        return Data(frame)
+    }
+
+    public static func isARPReply(_ frame: Data, forIP targetIP: UInt32) -> Bool {
+        guard frame.count >= 42 else { return false }
+        let b = Array(frame)
+        guard b[12] == 0x08 && b[13] == 0x06 else { return false }
+        guard b[20] == 0x00 && b[21] == 0x02 else { return false } // ARP Reply
+        let senderH = (UInt32(b[28]) << 24)
+            | (UInt32(b[29]) << 16)
+            | (UInt32(b[30]) << 8)
+            | UInt32(b[31])
+        return senderH.bigEndian == targetIP
+    }
+}
+
+#if !HELPER_ATTRIBUTION_STANDALONE_TEST
+/// macOS `/dev/bpf*` 设备封装：绑定指定物理网卡，安装内核级 `BIOCSETF` 过滤器（仅放行 UDP dst 67）。
+final class BPFDevice: @unchecked Sendable {
+    private let lock = NSLock()
+    private let readQueue = DispatchQueue(label: "com.alick.flame.helper.bpf", qos: .userInitiated)
+    private var fd: Int32 = -1
+    private var bufLen: Int = 32768
+    private var readSource: DispatchSourceRead?
+    private var onFrame: (@Sendable (Data) -> Void)?
+
+    func open(interfaceName: String, onFrame: @escaping @Sendable (Data) -> Void) -> Bool {
+        close()
+        var actualLen: UInt32 = 0
+        let newFD = flame_bpf_open_and_configure(interfaceName, &actualLen)
+        guard newFD >= 0, actualLen > 0 else { return false }
+
+        let src = DispatchSource.makeReadSource(fileDescriptor: newFD, queue: readQueue)
+        src.setEventHandler { [weak self] in
+            self?.handleReadable()
+        }
+
+        lock.lock()
+        self.fd = newFD
+        self.bufLen = Int(actualLen)
+        self.onFrame = onFrame
+        self.readSource = src
+        lock.unlock()
+
+        src.resume()
+        return true
+    }
+
+    func close() {
+        readQueue.sync {
+            lock.lock()
+            let src = readSource
+            let oldFD = fd
+            readSource = nil
+            fd = -1
+            onFrame = nil
+            lock.unlock()
+
+            src?.cancel()
+            if oldFD >= 0 {
+                Darwin.close(oldFD)
+            }
+        }
+    }
+
+    @discardableResult
+    func sendFrame(_ frame: Data) -> Bool {
+        lock.lock()
+        let curFD = fd
+        lock.unlock()
+        guard curFD >= 0 else { return false }
+        return frame.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            let w = Darwin.write(curFD, base, raw.count)
+            return w == raw.count
+        }
+    }
+
+    private func handleReadable() {
+        lock.lock()
+        let curFD = fd
+        let blen = bufLen
+        let callback = onFrame
+        lock.unlock()
+        guard curFD >= 0, let callback else { return }
+
+        var buf = [UInt8](repeating: 0, count: blen)
+        let n = Darwin.read(curFD, &buf, blen)
+        guard n > 0 else { return }
+
+        Self.extractFrames(from: buf, count: n, handler: callback)
+    }
+
+    static func extractFrames(from buf: [UInt8], count: Int, handler: (Data) -> Void) {
+        let hdrMinSize = MemoryLayout<bpf_hdr>.size
+        var offset = 0
+        while offset + hdrMinSize <= count {
+            let hdr: bpf_hdr = buf.withUnsafeBytes { raw in
+                raw.loadUnaligned(fromByteOffset: offset, as: bpf_hdr.self)
+            }
+            let hdrLen = Int(hdr.bh_hdrlen)
+            let capLen = Int(hdr.bh_caplen)
+            guard hdrLen >= hdrMinSize, capLen > 0, offset + hdrLen + capLen <= count else {
+                break
+            }
+            let frameStart = offset + hdrLen
+            let frameEnd = frameStart + capLen
+            handler(Data(buf[frameStart..<frameEnd]))
+            let step = Int(flame_bpf_hdr_align(size_t(hdrLen + capLen)))
+            guard step > 0 else { break }
+            offset += step
+        }
+    }
+
+    /// 分配前 ARP 冲突探测：向局域网广播 ARP Request，若在 `timeoutMs` 内收到 ARP Reply 说明 IP 已被占用。
+    static func arpProbe(
+        interfaceName: String,
+        senderMAC: [UInt8],
+        senderIP: UInt32,
+        targetIP: UInt32,
+        timeoutMs: Int = 150
+    ) -> Bool {
+        var actualLen: UInt32 = 0
+        let fd = flame_bpf_open_and_configure_arp(interfaceName, &actualLen)
+        guard fd >= 0, actualLen > 0 else { return false }
+        defer { Darwin.close(fd) }
+
+        guard let req = RawFrameCodec.buildARPRequestFrame(
+            senderMAC: senderMAC,
+            senderIP: senderIP,
+            targetIP: targetIP
+        ) else { return false }
+
+        req.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                _ = Darwin.write(fd, base, raw.count)
+            }
+        }
+
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutMs) * 1_000_000
+        var buf = [UInt8](repeating: 0, count: Int(actualLen))
+        var occupied = false
+
+        while DispatchTime.now().uptimeNanoseconds < deadline && !occupied {
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let remMs = Int32(max(1, Int((deadline - DispatchTime.now().uptimeNanoseconds) / 1_000_000)))
+            let pr = poll(&pfd, 1, min(remMs, 50))
+            if pr > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
+                let n = Darwin.read(fd, &buf, buf.count)
+                if n > 0 {
+                    extractFrames(from: buf, count: n) { frame in
+                        if RawFrameCodec.isARPReply(frame, forIP: targetIP) {
+                            occupied = true
+                        }
+                    }
+                }
+            }
+        }
+        return occupied
+    }
+
+    /// 启动前探测局域网是否已有其他 DHCP 服务器（广播一次探测性 DHCPDISCOVER，监听 UDP dst 68 回复）。
+    static func probeExistingDHCPServer(
+        interfaceName: String,
+        srcMAC: [UInt8],
+        timeoutMs: Int = 600
+    ) -> String? {
+        var actualLen: UInt32 = 0
+        let fd = flame_bpf_open_and_configure_dhcp_probe(interfaceName, &actualLen)
+        guard fd >= 0, actualLen > 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        let xid = UInt32.random(in: 1...UInt32.max)
+        let discover = DHCPMessage.buildProbeDiscover(xid: xid, clientMAC: srcMAC)
+        guard let frame = RawFrameCodec.buildEthernetIPv4UDPFrame(
+            srcMAC: srcMAC,
+            dstMAC: RawFrameCodec.broadcastMAC,
+            srcIP: 0,
+            dstIP: 0xFFFF_FFFF,
+            srcPort: 68,
+            dstPort: 67,
+            payload: discover
+        ) else { return nil }
+
+        frame.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                _ = Darwin.write(fd, base, raw.count)
+            }
+        }
+
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutMs) * 1_000_000
+        var buf = [UInt8](repeating: 0, count: Int(actualLen))
+        var detectedServer: String?
+
+        while DispatchTime.now().uptimeNanoseconds < deadline && detectedServer == nil {
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let remMs = Int32(max(1, Int((deadline - DispatchTime.now().uptimeNanoseconds) / 1_000_000)))
+            let pr = poll(&pfd, 1, min(remMs, 80))
+            if pr > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
+                let n = Darwin.read(fd, &buf, buf.count)
+                if n > 0 {
+                    extractFrames(from: buf, count: n) { rawFrame in
+                        guard let udp = RawFrameCodec.parseEthernetIPv4UDPFrame(rawFrame),
+                              let msg = DHCPMessage.decode(udp.payload),
+                              msg.xid == xid,
+                              msg.messageType == .offer else { return }
+                        if let sid = msg.serverIdentifier {
+                            detectedServer = GatewayRuleBuilder.formatIPv4(in_addr(s_addr: sid))
+                        } else if udp.srcIP != 0 {
+                            detectedServer = GatewayRuleBuilder.formatIPv4(in_addr(s_addr: udp.srcIP))
+                        }
+                    }
+                }
+            }
+        }
+        return detectedServer
+    }
+}
+#endif

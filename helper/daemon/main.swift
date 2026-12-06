@@ -6,6 +6,7 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     private let attribution = ProcessAttributionService()
     private let gateway = GatewayController()
     private let lanDNS = LANDnsForwarder()
+    private let dhcp = DHCPServer()
     private let watchdog = GatewayWatchdog()
     private var httpServer: LocalHTTPServer?
     private var xpcServer: XPCServer?
@@ -19,12 +20,14 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
         gateway.onNetworkChanged = { [weak self] activeNet in
             guard let self else { return }
             self.syncDNSWithGateway(activeNet: activeNet)
+            self.dhcp.refreshForNetworkChange(gatewayNet: activeNet)
         }
 
         watchdog.onStateChanged = { [weak self] wdState in
             guard let self else { return }
             let upstreams = GatewayController.readPhysicalUpstreamDNS()
             self.lanDNS.setDegraded(wdState.shouldDegrade, directUpstreams: upstreams)
+            self.dhcp.setPaused(wdState.shouldDegrade)
         }
         watchdog.start()
 
@@ -56,6 +59,7 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     func shutdown() {
         // 严格按顺序清理：停 DHCP → 停 :53 DNS → 清空 pf Anchor + 释放 pfctl token → 恢复 sysctl 原始值
         watchdog.stop()
+        dhcp.stop()
         lanDNS.stop()
         _ = gateway.stop()
         xpcServer?.stop()
@@ -78,9 +82,9 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
         let payload = HelperStatusPayload(
             version: 2,
             pid: getpid(),
-            features: ["attribution", "gateway"],
+            features: ["attribution", "gateway", "dhcp"],
             gatewayRunning: gateway.isGatewayActive,
-            dhcpRunning: false
+            dhcpRunning: dhcp.running
         )
         return (try? encoder.encode(payload)) ?? Data("{}".utf8)
     }
@@ -96,7 +100,7 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     }
 
     private func buildDHCPLeasesJSON() -> Data {
-        let payload = DHCPLeasesPayload()
+        let payload = dhcp.leasesPayload()
         return (try? encoder.encode(payload)) ?? Data("{}".utf8)
     }
 
@@ -116,20 +120,25 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     }
 
     func stopGateway() -> (Bool, String?) {
+        dhcp.stop()
         lanDNS.stop()
         return gateway.stop()
     }
 
     func applyDHCPConfig(_ configData: Data) -> (Bool, String?) {
-        (false, "DHCP 模块将在 Phase 2 启用")
+        guard let cfg = try? decoder.decode(DHCPConfigPayload.self, from: configData) else {
+            return (false, "DHCP 配置格式无效")
+        }
+        return dhcp.applyConfig(cfg, gatewayNet: gateway.currentActiveNetwork())
     }
 
     func stopDHCP() -> (Bool, String?) {
-        (true, nil)
+        dhcp.stop()
+        return (true, nil)
     }
 
     func setDevicePolicy(mac: String, allowed: Bool, staticIP: String?) -> (Bool, String?) {
-        (false, "DHCP 模块将在 Phase 2 启用")
+        dhcp.setDevicePolicy(mac: mac, allowed: allowed, staticIP: staticIP)
     }
 }
 
