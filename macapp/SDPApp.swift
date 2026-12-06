@@ -564,6 +564,9 @@ final class SDPAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         NSApp.setActivationPolicy(.regular)
+        // 启动完成即激活应用，避免主窗口先以非激活态绘制一帧、再在 onAppear 切回激活态
+        // 触发 Liquid Glass 工具栏按钮图标的二次过渡动画。
+        NSApp.activate(ignoringOtherApps: true)
         // 监听菜单栏常驻进程发出的退出指令（穿透 App Sandbox，保证点菜单栏退出时主界面同步退出）。
         CFNotificationCenterAddObserver(
             CFNotificationCenterGetDarwinNotifyCenter(),

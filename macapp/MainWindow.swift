@@ -120,62 +120,61 @@ struct MainWindowView: View {
             .navigationSplitViewColumnWidth(min: 196, ideal: 210, max: 240)
         } detail: {
             NavigationStack(path: $nav.path) {
-            // 所有页面都放进同一个 ScrollView：滚动时标题栏才会呈现
-            // 系统的透明/毛玻璃效果。概览页用 GeometryReader 撑到可视高度，
-            // 好让开关居中、卡片贴底。
-            // 概览页需要撑满可视高度（开关居中、卡片贴底），其余页面自然高度。
-            // 外层 GeometryReader 拿到的就是内容区真实可视尺寸，比估算屏幕高度可靠。
-            GeometryReader { outer in
-                Group {
-                    if selection == .overview {
-                        OverviewPane(
-                            model: model,
-                            onNavigate: { selection = $0 },
-                            onOpenRoute: { nav.push($0) }
+            // 内容区直接挂载在 NavigationStack 根视图上，不再包一层未使用的
+            // GeometryReader：避免窗口首次打开时等 GeometryReader 两阶段布局
+            // 完成后才把 .toolbar 同步进 NSToolbar，导致按钮内图标晚半拍单独动画。
+            Group {
+                if selection == .overview {
+                    OverviewPane(
+                        model: model,
+                        onNavigate: { selection = $0 },
+                        onOpenRoute: { nav.push($0) }
+                    )
+                } else if selection == .logs {
+                    // 日志页自己管滚动：套在外层 ScrollView 里的话，
+                    // 日志框会跟着页面一起滚，筛选栏也会被推走。
+                    //
+                    // searchable 只挂在日志页上：挂在根视图会让所有页面
+                    // 的标题栏都出现搜索框（日志搜索对其它页没有意义）。
+                    LogsPane(search: $logSearch)
+                        // 系统搜索组件（macOS 14+）：isPresented 控制
+                        // 展开/收起——未展开时工具栏只显示搜索图标，
+                        // 点击图标后系统自己接管展开与聚焦。
+                        .searchable(
+                            text: $logSearch,
+                            isPresented: $logSearchOpen,
+                            placement: .toolbar,
+                            prompt: "搜索日志"
                         )
-                    } else if selection == .logs {
-                        // 日志页自己管滚动：套在外层 ScrollView 里的话，
-                        // 日志框会跟着页面一起滚，筛选栏也会被推走。
-                        //
-                        // searchable 只挂在日志页上：挂在根视图会让所有页面
-                        // 的标题栏都出现搜索框（日志搜索对其它页没有意义）。
-                        LogsPane(search: $logSearch)
-                            // 系统搜索组件（macOS 14+）：isPresented 控制
-                            // 展开/收起——未展开时工具栏只显示搜索图标，
-                            // 点击图标后系统自己接管展开与聚焦。
-                            .searchable(
-                                text: $logSearch,
-                                isPresented: $logSearchOpen,
-                                placement: .toolbar,
-                                prompt: "搜索日志"
-                            )
-                            // 收起搜索或离开日志页时清空关键字：
-                            // 否则框虽然收起了，过滤还在悄悄生效。
-                            .onChange(of: logSearchOpen) { _, open in
-                                if !open { logSearch = "" }
-                            }
-                            .onDisappear { logSearch = ""; logSearchOpen = false }
-                    } else if selection == .proxies || selection == .rules || selection == .general
-                                || selection == .policy || selection == .settings
-                                || selection == .addons
-                                || selection == .requests || selection == .diagnostics {
-                        // 这几页自己管滚动（Form / List / Table）：套在外层
-                        // ScrollView 里会没有固有高度，内容区整个空白；再加
-                        // 24/16 的 padding 也会和它们自带的内边距叠加，各页
-                        // 边距不一致。
-                        detail
-                    } else {
-                        ScrollView {
-                            detail
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 24)
-                                .padding(.vertical, 16)
+                        // 收起搜索或离开日志页时清空关键字：
+                        // 否则框虽然收起了，过滤还在悄悄生效。
+                        .onChange(of: logSearchOpen) { _, open in
+                            if !open { logSearch = "" }
                         }
+                        .onDisappear { logSearch = ""; logSearchOpen = false }
+                } else if selection == .proxies || selection == .rules || selection == .general
+                            || selection == .policy || selection == .settings
+                            || selection == .addons
+                            || selection == .requests || selection == .diagnostics {
+                    // 这几页自己管滚动（Form / List / Table）：套在外层
+                    // ScrollView 里会没有固有高度，内容区整个空白；再加
+                    // 24/16 的 padding 也会和它们自带的内边距叠加，各页
+                    // 边距不一致。
+                    detail
+                } else {
+                    ScrollView {
+                        detail
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 24)
+                            .padding(.vertical, 16)
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            // NavigationStack 在 macOS 上换页是瞬切，没有过渡；这里给内容一次
+            // 很短的淡入，进出二级页面时有「换页」的感知，不改变布局。
+            // 挂在 .toolbar 之前，避免内容透明度事务波及工具栏项。
+            .opacity(pageFade)
             // 标题栏只显示主标题（当前页名），按钮由系统工具栏承载
             .navigationTitle(selection.title)
             .navigationDestination(for: ProfileRoute.self) { route in
@@ -198,9 +197,6 @@ struct MainWindowView: View {
             }
             .toolbarTitleDisplayMode(.inlineLarge)
             .toolbar { toolbarContent }
-            // NavigationStack 在 macOS 上换页是瞬切，没有过渡；这里给内容一次
-            // 很短的淡入，进出二级页面时有「换页」的感知，不改变布局。
-            .opacity(pageFade)
             .onChange(of: nav.path) {
                 pageFade = 0.55
                 withAnimation(.easeOut(duration: 0.22)) { pageFade = 1 }
@@ -297,6 +293,7 @@ struct MainWindowView: View {
                     Label("卡片", systemImage: "slider.horizontal.3")
                 }
                 .help("自定义概览卡片")
+                .transaction { $0.animation = nil }
                 .popover(isPresented: $showOverviewCardLayoutPopover, arrowEdge: .bottom) {
                     OverviewCardLayoutPopover()
                 }
@@ -312,6 +309,7 @@ struct MainWindowView: View {
                     Label("添加规则", systemImage: "plus")
                 }
                 .help("添加分流规则")
+                .transaction { $0.animation = nil }
             }
             // 「更多」：不常用但作用于整页的操作收在这里，避免标题栏堆图标。
             ToolbarItem(placement: .primaryAction) {
@@ -329,6 +327,7 @@ struct MainWindowView: View {
                     Label("更多", systemImage: "ellipsis")
                 }
                 .menuIndicator(.hidden)
+                .transaction { $0.animation = nil }
             }
 
         case .requests:
@@ -343,11 +342,13 @@ struct MainWindowView: View {
                     Label("刷新", systemImage: "arrow.clockwise")
                 }
                 .help("重新读取日志")
+                .transaction { $0.animation = nil }
             }
 
         case .policy:
             ToolbarItem(placement: .primaryAction) {
                 PolicyProbeToolbarButton()
+                    .transaction { $0.animation = nil }
             }
 
         case .proxies:
@@ -398,6 +399,7 @@ struct MainWindowView: View {
                 .help(ProfileStore.shared.activeIsSubscription
                       ? "订阅配置不能直接添加节点，请到「扩展」页添加"
                       : "添加代理或代理组")
+                .transaction { $0.animation = nil }
             }
 
             ToolbarItem(placement: .primaryAction) {
@@ -407,6 +409,7 @@ struct MainWindowView: View {
                     Label("代理选项", systemImage: "ellipsis.circle")
                 }
                 .help("UDP 回退行为与 QUIC 屏蔽模式")
+                .transaction { $0.animation = nil }
                 .popover(isPresented: $showProxyOptionsPopover, arrowEdge: .bottom) {
                     ProxyOptionsPopover()
                 }
@@ -421,6 +424,7 @@ struct MainWindowView: View {
                     Label("新建扩展", systemImage: "plus")
                 }
                 .help("新建一个扩展")
+                .transaction { $0.animation = nil }
             }
 
         case .settings, .diagnostics, .general:
