@@ -873,7 +873,7 @@ private struct InspectorTwoColumnSplit<Left: View, Right: View>: View {
 
     var body: some View {
         GeometryReader { geo in
-            let dividerWidth: CGFloat = 9
+            let dividerWidth: CGFloat = 10
             let available = max(120, geo.size.width - dividerWidth)
             let minPane = min(180, available * 0.35)
             let leftWidth = min(max(minPane, available * splitRatio), max(minPane, available - minPane))
@@ -885,14 +885,18 @@ private struct InspectorTwoColumnSplit<Left: View, Right: View>: View {
                     .clipped()
 
                 ZStack {
-                    Rectangle()
-                        .fill(Color.primary.opacity(0.08))
-                        .frame(width: 0.5)
                     Capsule()
                         .fill(Color.primary.opacity((isHoveringDivider || dragStartRatio != nil) ? 0.55 : 0.30))
                         .frame(width: 3.5, height: 32)
                 }
                 .frame(width: dividerWidth, height: geo.size.height)
+                .background(.bar)
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(Color.primary.opacity(0.08)).frame(width: 0.5)
+                }
+                .overlay(alignment: .trailing) {
+                    Rectangle().fill(Color.primary.opacity(0.08)).frame(width: 0.5)
+                }
                 .contentShape(Rectangle())
                 .onHover { inside in
                     if inside && !isHoveringDivider {

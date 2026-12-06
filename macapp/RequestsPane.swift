@@ -127,15 +127,19 @@ private struct RequestsInspectorLeaf: View {
             if let row = selection.selectedRow {
                 VStack(spacing: 0) {
                     ZStack {
-                        Rectangle()
-                            .fill(Color.primary.opacity(0.08))
-                            .frame(height: 0.5)
                         Capsule()
                             .fill(Color.primary.opacity((isHoveringDivider || dragStartHeight != nil) ? 0.55 : 0.30))
                             .frame(width: 32, height: 3.5)
                     }
-                    .frame(height: 9)
+                    .frame(height: 10)
                     .frame(maxWidth: .infinity)
+                    .background(.quaternary.opacity(0.2))
+                    .overlay(alignment: .top) {
+                        Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
+                    }
+                    .overlay(alignment: .bottom) {
+                        Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
+                    }
                     .contentShape(Rectangle())
                     .onHover { inside in
                         if inside && !isHoveringDivider {
