@@ -61,6 +61,38 @@ int main(void) {
     json[len2] = '\0';
     printf("ENTRY_COUNT:%d\n", entry_count);
     printf("JSON_EVICT_OK:%s\n", json);
+
+    // 4. netstat -anv parser tests (Skywalk IPv4, spaces in name, WebKit, IPv6, empty name)
+    int p1 = 0, pid1 = 0; char n1[256] = {0};
+    int ok1 = parse_netstat_line(
+        "tcp4       0      0  10.0.0.3.63165         198.18.3.133.443       ESTABLISHED        12400         3022  262144  131440      WeatherMenu:1142   00000 00000000 0000000000000000 00000000 00000000      0      0 000000\n",
+        &p1, &pid1, n1, sizeof(n1));
+    printf("NETSTAT1:%d:%d:%d:%s\n", ok1, p1, pid1, n1);
+
+    int p2 = 0, pid2 = 0; char n2[256] = {0};
+    int ok2 = parse_netstat_line(
+        "tcp4       0      0  10.0.0.3.63467         198.18.3.34.443        TIME_WAIT          11770         2033  262144  131440 DeepSeek Harness:87357  02131 00000108 0000000003748264 00000081 04000900      0      0 000000\n",
+        &p2, &pid2, n2, sizeof(n2));
+    printf("NETSTAT2:%d:%d:%d:%s\n", ok2, p2, pid2, n2);
+
+    int p3 = 0, pid3 = 0; char n3[256] = {0};
+    int ok3 = parse_netstat_line(
+        "udp4       0      0  10.0.0.3.51468         198.18.13.52.123                              0           48  786896    9216           Safari:56179  00002 00000000 000000000338a2a4 00000000 04202900      2      0 000002\n",
+        &p3, &pid3, n3, sizeof(n3));
+    printf("NETSTAT3:%d:%d:%d:%s\n", ok3, p3, pid3, n3);
+
+    int p4 = 0, pid4 = 0; char n4[256] = {0};
+    int ok4 = parse_netstat_line(
+        "tcp6       0      0  fe80::10d9:8040:.65532 fe80::10a6:3573:.58905 ESTABLISHED      2235606      1049098  131072  131072         rapportd:664    00102 00000004 000000000366b73c 20080083 01000800      3      0 000004\n",
+        &p4, &pid4, n4, sizeof(n4));
+    printf("NETSTAT4:%d:%d:%d:%s\n", ok4, p4, pid4, n4);
+
+    int p5 = 0, pid5 = 0; char n5[256] = {0};
+    int ok5 = parse_netstat_line(
+        "tcp6       0      0  ::1.18080              *.*                    LISTEN                 0            0  131072  131072                 :34340  00100 00000006 00000000036b5340 00000000 00000800      1      0 000000\n",
+        &p5, &pid5, n5, sizeof(n5));
+    printf("NETSTAT5:%d:%d:%d:%s\n", ok5, p5, pid5, n5);
+
     free(json);
     return 0;
 }
@@ -89,6 +121,11 @@ int main(void) {
         assert entry_count_val == 8192, f"expected 8192 bounded entries, got {entry_count_val}"
         evict_payload = json.loads(lines[3][len("JSON_EVICT_OK:") :])
         assert str(21000 + 8192 + 199) in evict_payload["ports"], "newest port must survive eviction"
+        assert lines[4] == "NETSTAT1:1:63165:1142:WeatherMenu", lines[4]
+        assert lines[5] == "NETSTAT2:1:63467:87357:DeepSeek Harness", lines[5]
+        assert lines[6] == "NETSTAT3:1:51468:56179:Safari", lines[6]
+        assert lines[7] == "NETSTAT4:1:65532:664:rapportd", lines[7]
+        assert lines[8] == "NETSTAT5:1:18080:34340:", lines[8]
     print("  [PASS] helper_c_upsert_and_900s_expiry_json_valid (120 trials) [4ba58da,cf0f5ab,e079da9]")
 
 

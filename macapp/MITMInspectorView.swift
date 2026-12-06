@@ -1407,9 +1407,10 @@ struct RequestDetailInspectorView: View {
             var parts = ["Handled by VIF"]
             if let port = row.localPort,
                let app = AppAttributionStore.shared.ports[port],
-               let name = app.name, !name.isEmpty,
-               name != "FlameNE", name != "Flame", name != "FlameHelper" {
-                parts.append(name)
+               !app.displayName.isEmpty,
+               app.displayName != "FlameNE", app.displayName != "Flame",
+               app.displayName != "FlameHelper", app.displayName != "FlameHelperApp" {
+                parts.append(app.displayName)
             }
             if let local = row.localAddress { parts.append(local) }
             return parts.joined(separator: " · ")

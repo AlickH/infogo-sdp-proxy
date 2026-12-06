@@ -176,54 +176,153 @@ static size_t build_json(char *out, size_t cap, time_t now) {
     return used;
 }
 
-static void scan(time_t now) {
-    pid_t self_pid = getpid();
-    int size = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
-    if (size <= 0) return;
-    pid_t *pids = malloc((size_t)size);
-    if (!pids) return;
-    int n = proc_listpids(PROC_ALL_PIDS, 0, pids, size);
-    int count = n / (int)sizeof(pid_t);
+static int is_relay_name(const char *name) {
+    if (!name || !name[0]) return 0;
+    return strcmp(name, "FlameNE") == 0
+        || strcmp(name, "Flame") == 0
+        || strcmp(name, "FlameHelper") == 0
+        || strcmp(name, "FlameHelperApp") == 0;
+}
 
-    for (int i = 0; i < count; i++) {
-        pid_t pid = pids[i];
-        if (pid <= 0 || pid == self_pid) continue;
-        int fdsize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
-        if (fdsize <= 0) continue;
-        struct proc_fdinfo *fds = malloc((size_t)fdsize);
-        if (!fds) continue;
-        int got = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, fdsize);
-        if (got <= 0) { free(fds); continue; }
-        int nfds = got / (int)sizeof(struct proc_fdinfo);
+static int is_space_char(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
 
-        int resolved_path = 0;
-        char exe[PROC_PIDPATHINFO_MAXSIZE];
-        const char *name = "";
+/// 解析 `netstat -anv -p tcp|udp` 单行，同时覆盖 Skywalk 与 BSD socket。
+static int parse_netstat_line(const char *line, int *out_port, int *out_pid,
+                              char *out_name, size_t out_name_cap) {
+    if (!line || !out_port || !out_pid || !out_name || out_name_cap == 0) return 0;
+    const char *p = line;
+    while (*p && is_space_char(*p)) p++;
 
-        for (int j = 0; j < nfds; j++) {
-            if (fds[j].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
-            struct socket_fdinfo sfi;
-            if (proc_pidfdinfo(pid, fds[j].proc_fd, PROC_PIDFDSOCKETINFO, &sfi, sizeof(sfi)) <= 0) continue;
-            int lport = 0;
-            if (sfi.psi.soi_kind == SOCKINFO_TCP) {
-                lport = ntohs(sfi.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport);
-            } else if (sfi.psi.soi_kind == SOCKINFO_IN) {
-                // UDP：QUIC 等流量走这里，不记录会漏掉一整类请求。
-                lport = ntohs(sfi.psi.soi_proto.pri_in.insi_lport);
-            }
-            if (lport == 0) continue;
-            if (!resolved_path) {
-                exe[0] = '\0';
-                proc_pidpath(pid, exe, sizeof(exe));
-                const char *slash = strrchr(exe, '/');
-                name = slash ? slash + 1 : exe;
-                resolved_path = 1;
-            }
-            upsert(lport, pid, name, exe, now);
-        }
-        free(fds);
+    int is_tcp = 0;
+    if (strncmp(p, "tcp4", 4) == 0 || strncmp(p, "tcp6", 4) == 0) {
+        is_tcp = 1;
+    } else if (strncmp(p, "udp4", 4) == 0 || strncmp(p, "udp6", 4) == 0) {
+        is_tcp = 0;
+    } else {
+        return 0;
     }
-    free(pids);
+
+    // 跳过第 0..2 列（Proto / Recv-Q / Send-Q），第 3 列是 Local Address。
+    const char *local_start = NULL;
+    const char *local_end = NULL;
+    int col_idx = 0;
+    int target_after_shiwat = is_tcp ? 10 : 9;
+    const char *shiwat_end = NULL;
+
+    while (*p) {
+        while (*p && is_space_char(*p)) p++;
+        if (!*p) break;
+        const char *tok_start = p;
+        while (*p && !is_space_char(*p)) p++;
+        const char *tok_end = p;
+        if (col_idx == 3) {
+            local_start = tok_start;
+            local_end = tok_end;
+        }
+        col_idx++;
+        if (col_idx == target_after_shiwat) {
+            shiwat_end = tok_end;
+            break;
+        }
+    }
+    if (!local_start || !shiwat_end) return 0;
+
+    // Local Address 形如 `10.0.0.3.63165` 或 `fe80::1.65532`，末段 '.' 后即端口。
+    const char *last_dot = NULL;
+    for (const char *q = local_end; q > local_start; q--) {
+        if (*(q - 1) == '.') {
+            last_dot = q - 1;
+            break;
+        }
+    }
+    if (!last_dot || last_dot + 1 >= local_end) return 0;
+    if (*(last_dot + 1) == '*') return 0;
+    int port = 0;
+    for (const char *q = last_dot + 1; q < local_end; q++) {
+        if (*q < '0' || *q > '9') return 0;
+        port = port * 10 + (*q - '0');
+        if (port >= 65536) return 0;
+    }
+    if (port <= 0) return 0;
+
+    // 从行尾跳过 8 个固定统计列，定位 `<process_name>:<pid>` 结尾。
+    const char *end = line + strlen(line);
+    while (end > shiwat_end && is_space_char(*(end - 1))) end--;
+    for (int i = 0; i < 8; i++) {
+        while (end > shiwat_end && !is_space_char(*(end - 1))) end--;
+        while (end > shiwat_end && is_space_char(*(end - 1))) end--;
+    }
+    if (end <= shiwat_end) return 0;
+
+    const char *colon = NULL;
+    for (const char *q = end; q > shiwat_end; q--) {
+        if (*(q - 1) == ':') {
+            colon = q - 1;
+            break;
+        }
+        if (is_space_char(*(q - 1))) return 0;
+    }
+    if (!colon || colon + 1 >= end) return 0;
+
+    int pid = 0;
+    for (const char *q = colon + 1; q < end; q++) {
+        if (*q < '0' || *q > '9') return 0;
+        pid = pid * 10 + (*q - '0');
+    }
+    if (pid <= 0) return 0;
+
+    const char *name_start = shiwat_end;
+    while (name_start < colon && is_space_char(*name_start)) name_start++;
+    size_t nlen = (size_t)(colon - name_start);
+    if (nlen >= out_name_cap) nlen = out_name_cap - 1;
+    if (nlen > 0) memcpy(out_name, name_start, nlen);
+    out_name[nlen] = '\0';
+
+    *out_port = port;
+    *out_pid = pid;
+    return 1;
+}
+
+static void scan_netstat_proto(const char *cmd, time_t now) {
+    pid_t self_pid = getpid();
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return;
+    char line[1024];
+    while (fgets(line, sizeof(line), fp)) {
+        int port = 0;
+        int pid = 0;
+        char netstat_name[256];
+        if (!parse_netstat_line(line, &port, &pid, netstat_name, sizeof(netstat_name))) continue;
+        if (pid <= 0 || pid == self_pid || is_relay_name(netstat_name)) continue;
+
+        char exe[PROC_PIDPATHINFO_MAXSIZE];
+        exe[0] = '\0';
+        proc_pidpath(pid, exe, sizeof(exe));
+
+        char resolved_name[256];
+        resolved_name[0] = '\0';
+        if (exe[0] != '\0') {
+            const char *slash = strrchr(exe, '/');
+            snprintf(resolved_name, sizeof(resolved_name), "%s", slash ? slash + 1 : exe);
+        } else if (netstat_name[0] != '\0') {
+            snprintf(resolved_name, sizeof(resolved_name), "%s", netstat_name);
+        } else {
+            proc_name(pid, resolved_name, sizeof(resolved_name));
+        }
+
+        if (is_relay_name(resolved_name)) continue;
+        if (resolved_name[0] == '\0' && exe[0] == '\0') continue;
+        upsert(port, pid, resolved_name, exe, now);
+    }
+    pclose(fp);
+}
+
+static void scan(time_t now) {
+    // 优先走 netstat -anv（约 4ms 覆盖全部 Skywalk + BSD TCP/UDP 连接）。
+    scan_netstat_proto("/usr/sbin/netstat -anv -p tcp", now);
+    scan_netstat_proto("/usr/sbin/netstat -anv -p udp", now);
 }
 
 /// 只查一个端口。NE 在连接刚建立时推送端口，此时客户端的 socket 一定还在，
@@ -264,7 +363,9 @@ static void scan_port(int port, time_t now) {
             proc_pidpath(pid, exe, sizeof(exe));
             const char *slash = strrchr(exe, '/');
             const char *name = slash ? slash + 1 : exe;
-            upsert(lport, pid, name, exe, now);
+            if (!is_relay_name(name) && (name[0] != '\0' || exe[0] != '\0')) {
+                upsert(lport, pid, name, exe, now);
+            }
             free(fds);
             free(pids);
             return;
@@ -351,6 +452,7 @@ int main(void) {
     if (!json) return 1;
 
     time_t last_scan = time(NULL);
+    struct timeval last_push_scan = { 0, 0 };
     scan(last_scan);
 
     for (;;) {
@@ -370,7 +472,22 @@ int main(void) {
                 buf[r] = '\0';
                 int port = atoi(buf);
                 if (port > 0 && port < 65536) {
-                    scan_port(port, now);
+                    ensure_index();
+                    int slot = port_index[port];
+                    if (slot < 0 || now - entries[slot].last_seen > 2) {
+                        struct timeval tv_now;
+                        gettimeofday(&tv_now, NULL);
+                        long elapsed_ms = (tv_now.tv_sec - last_push_scan.tv_sec) * 1000L
+                                        + (tv_now.tv_usec - last_push_scan.tv_usec) / 1000L;
+                        if (elapsed_ms >= 50) {
+                            last_push_scan = tv_now;
+                            scan(now);
+                            last_scan = now;
+                        }
+                        if (port_index[port] < 0) {
+                            scan_port(port, now);
+                        }
+                    }
                 }
             }
         }

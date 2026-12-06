@@ -1563,8 +1563,8 @@ private final class RequestAppCellView: NSTableCellView {
     private static func isRelayProcess(_ app: AppAttribution) -> Bool {
         let name = app.name ?? ""
         let path = app.path ?? ""
-        return name == "FlameNE" || name == "Flame" || name == "FlameHelper"
-            || path.contains("Flame.app/Contents")
+        return name == "FlameNE" || name == "Flame" || name == "FlameHelper" || name == "FlameHelperApp"
+            || path.contains("Flame.app/Contents") || path.contains("FlameHelper.app/")
     }
 
     init(identifier: NSUserInterfaceItemIdentifier) {
@@ -1595,9 +1595,10 @@ private final class RequestAppCellView: NSTableCellView {
     func configure(localPort: UInt16?) {
         if let port = localPort,
            let app = AppAttributionStore.shared.ports[port],
-           !Self.isRelayProcess(app) {
+           !Self.isRelayProcess(app),
+           !app.displayName.isEmpty {
             iconView.isHidden = false
-            if let path = app.path {
+            if let path = app.path, !path.isEmpty {
                 if let icon = AppIconCache.icon(for: path) {
                     iconView.image = icon
                     iconView.contentTintColor = nil
@@ -1610,7 +1611,7 @@ private final class RequestAppCellView: NSTableCellView {
                 iconView.image = Self.dashedAppSymbol
                 iconView.contentTintColor = .tertiaryLabelColor
             }
-            label.stringValue = app.name ?? app.bundleID ?? "未知应用"
+            label.stringValue = app.displayName
             label.textColor = .labelColor
         } else {
             iconView.image = nil
@@ -1781,6 +1782,22 @@ struct AppAttribution: Decodable, Equatable {
     let bundleID: String?
     let name: String?
     let path: String?
+
+    /// 优先解析最外层 `.app` 名称，让 Electron/子进程（如 `language_server`、`Antigravity Helper`）显示为宿主 App 名。
+    var displayName: String {
+        if let path, !path.isEmpty, let range = path.range(of: ".app/") {
+            let prefix = String(path[..<range.lowerBound])
+            if !prefix.contains(".framework/") {
+                let bundleName = URL(fileURLWithPath: prefix).lastPathComponent
+                if !bundleName.isEmpty { return bundleName }
+            }
+        }
+        let rawName = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if rawName.hasPrefix("com.apple.WebKit") { return "WebKit" }
+        if !rawName.isEmpty { return rawName }
+        let bid = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return bid
+    }
 }
 
 /// Helper 暴露的「本地端口 → App」映射。

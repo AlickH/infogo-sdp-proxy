@@ -1,5 +1,7 @@
 import SwiftUI
 import AppKit
+import Security
+import Darwin
 
 @main
 struct FlameHelperApp: App {
@@ -182,48 +184,169 @@ final class HelperServiceManager: ObservableObject {
         prompt: String,
         completion: @escaping @MainActor (ElevatedResult) -> Void
     ) {
-        let escapedScript = appleScriptStringEscape(script)
-        let escapedPrompt = appleScriptStringEscape(prompt)
-        let appleScript = "do shell script \"\(escapedScript)\" with administrator privileges with prompt \"\(escapedPrompt)\""
-
+        let iconPath = Self.prepareAuthorizationIconPath()
         Task.detached(priority: .userInitiated) {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            proc.arguments = ["-e", appleScript]
-            let errPipe = Pipe()
-            proc.standardError = errPipe
-            proc.standardOutput = Pipe()
+            let outcome = Self.executeWithSecurityAuthorization(
+                script: script,
+                prompt: prompt,
+                iconPath: iconPath
+            )
+            await MainActor.run { completion(outcome) }
+        }
+    }
 
-            do {
-                try proc.run()
-                proc.waitUntilExit()
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                let errText = String(data: errData, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let outcome: ElevatedResult
-                if proc.terminationStatus == 0 {
-                    outcome = .success
-                } else if errText.contains("-128") || errText.localizedCaseInsensitiveContains("User canceled") {
-                    outcome = .canceled
-                } else {
-                    outcome = .failure(errText.isEmpty ? "授权执行失败（退出码 \(proc.terminationStatus)）" : errText)
+    private static func prepareAuthorizationIconPath() -> String? {
+        guard let icon = NSApp.applicationIconImage else { return nil }
+        let targetSize = NSSize(width: 64, height: 64)
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 64,
+            pixelsHigh: 64,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        icon.draw(in: NSRect(origin: .zero, size: targetSize), from: .zero, operation: .copy, fraction: 1.0)
+        NSGraphicsContext.restoreGraphicsState()
+        guard let png = rep.representation(using: .png, properties: [:]) else { return nil }
+        let path = "/tmp/com.alick.flame.helper.icon.png"
+        try? png.write(to: URL(fileURLWithPath: path), options: .atomic)
+        chmod(path, 0o644)
+        return path
+    }
+
+    private nonisolated static func executeWithSecurityAuthorization(
+        script: String,
+        prompt: String,
+        iconPath: String?
+    ) -> ElevatedResult {
+        typealias AuthExecFn = @convention(c) (
+            AuthorizationRef,
+            UnsafePointer<CChar>,
+            AuthorizationFlags,
+            UnsafePointer<UnsafeMutablePointer<CChar>?>,
+            UnsafeMutablePointer<UnsafeMutablePointer<FILE>?>?
+        ) -> OSStatus
+
+        guard let secHandle = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY),
+              let sym = dlsym(secHandle, "AuthorizationExecuteWithPrivileges") else {
+            return .failure("无法加载系统授权执行接口")
+        }
+        let execPrivileged = unsafeBitCast(sym, to: AuthExecFn.self)
+
+        var authRef: AuthorizationRef?
+        let createStatus = AuthorizationCreate(nil, nil, [], &authRef)
+        guard createStatus == errAuthorizationSuccess, let authRef else {
+            return .failure("创建授权上下文失败（\(createStatus)）")
+        }
+        defer { AuthorizationFree(authRef, []) }
+
+        let copyStatus: OSStatus = kAuthorizationRightExecute.withCString { rightNamePtr in
+            prompt.withCString { promptPtr in
+                let iconCString = iconPath.flatMap { strdup($0) }
+                defer { if let iconCString { free(iconCString) } }
+
+                var rightItem = AuthorizationItem(
+                    name: rightNamePtr,
+                    valueLength: 0,
+                    value: nil,
+                    flags: 0
+                )
+                return withUnsafeMutablePointer(to: &rightItem) { rightPtr in
+                    var rights = AuthorizationRights(count: 1, items: rightPtr)
+                    var envItems: [AuthorizationItem] = []
+
+                    let promptDup = strdup(promptPtr)
+                    defer { if let promptDup { free(promptDup) } }
+                    if let promptDup {
+                        envItems.append(
+                            AuthorizationItem(
+                                name: kAuthorizationEnvironmentPrompt,
+                                valueLength: strlen(promptDup),
+                                value: promptDup,
+                                flags: 0
+                            )
+                        )
+                    }
+                    if let iconCString {
+                        envItems.append(
+                            AuthorizationItem(
+                                name: kAuthorizationEnvironmentIcon,
+                                valueLength: strlen(iconCString),
+                                value: iconCString,
+                                flags: 0
+                            )
+                        )
+                    }
+
+                    return envItems.withUnsafeMutableBufferPointer { envBuf in
+                        var env = AuthorizationEnvironment(
+                            count: UInt32(envBuf.count),
+                            items: envBuf.baseAddress
+                        )
+                        let flags: AuthorizationFlags = [.interactionAllowed, .extendRights, .preAuthorize]
+                        return AuthorizationCopyRights(authRef, &rights, &env, flags, nil)
+                    }
                 }
-                await MainActor.run { completion(outcome) }
-            } catch {
-                let msg = error.localizedDescription
-                await MainActor.run { completion(.failure(msg)) }
             }
         }
+
+        if copyStatus == errAuthorizationCanceled {
+            return .canceled
+        }
+        guard copyStatus == errAuthorizationSuccess else {
+            return .failure("管理员授权失败（错误码 \(copyStatus)）")
+        }
+
+        let arg0 = strdup("-c")
+        let arg1 = strdup(script)
+        defer {
+            if let arg0 { free(arg0) }
+            if let arg1 { free(arg1) }
+        }
+        var args: [UnsafeMutablePointer<CChar>?] = [arg0, arg1, nil]
+        var pipeFile: UnsafeMutablePointer<FILE>?
+
+        let execStatus: OSStatus = "/bin/sh".withCString { shellPtr in
+            args.withUnsafeMutableBufferPointer { argsBuf in
+                execPrivileged(authRef, shellPtr, [], argsBuf.baseAddress!, &pipeFile)
+            }
+        }
+
+        var output = ""
+        if let pipeFile {
+            var buf = [CChar](repeating: 0, count: 4096)
+            while fgets(&buf, Int32(buf.count), pipeFile) != nil {
+                output += String(cString: buf)
+            }
+            fclose(pipeFile)
+        }
+        var childStatus: Int32 = 0
+        _ = wait(&childStatus)
+
+        if execStatus == errAuthorizationCanceled {
+            return .canceled
+        }
+        guard execStatus == errAuthorizationSuccess else {
+            return .failure("提权执行失败（错误码 \(execStatus)）")
+        }
+        let exitedNormally = (childStatus & 0x7f) == 0
+        let exitCode = (childStatus >> 8) & 0xff
+        if !exitedNormally || exitCode != 0 {
+            let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .failure(trimmed.isEmpty ? "安装命令返回错误（退出码 \(exitCode)）" : trimmed)
+        }
+        return .success
     }
 
     private func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
-    }
-
-    private func appleScriptStringEscape(_ value: String) -> String {
-        value
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
     }
 }
 
