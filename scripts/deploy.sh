@@ -43,6 +43,11 @@ echo "==> 安装到 $DST"
 rm -rf "$DST"
 cp -R "$SRC" "$DST"
 xattr -cr "$DST"
+# LaunchServices `_LSBundleNeedsRegistration` 在 regTime - modTime <= 299s 且带
+# flags & 0x2（Finder/Dock/Spotlight 点击图标）时会强制重注册，导致 pkd 强杀 FlameNE。
+# 在注册前将 bundle mtime 回拨 6 分钟（不破坏 codesign 签名），使 regTime - modTime > 299s。
+touch -A -000600 "$DST"
+[ -d "$DST/Contents/PlugIns/FlameNE.appex" ] && touch -A -000600 "$DST/Contents/PlugIns/FlameNE.appex"
 
 echo "==> 清理非 ${DST} 的 Flame.app / FlameNE.appex 副本"
 rm -rf "$SRC" dist/Flame.app build/remediation-vm-e2e/Products/Flame.app \

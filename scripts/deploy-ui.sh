@@ -29,6 +29,9 @@ sleep 1
 rm -rf "$DST"
 cp -R "$SRC" "$DST"
 xattr -cr "$DST"
+# 避开 LaunchServices `_LSBundleNeedsRegistration` 的 regTime - modTime <= 299s 强制重注册窗口
+touch -A -000600 "$DST"
+[ -d "$DST/Contents/PlugIns/FlameNE.appex" ] && touch -A -000600 "$DST/Contents/PlugIns/FlameNE.appex"
 $LSREG -f "$DST" 2>/dev/null || true
 
 # 总开关置 false：App 启动后不会自己拉起隧道
