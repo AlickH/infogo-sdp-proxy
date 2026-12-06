@@ -53,6 +53,17 @@ struct GatewayPane: View {
         }
         .formStyle(.grouped)
         .navigationTitle("网关")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    store.refreshAll()
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }
+                .help("刷新网关与设备状态")
+                .transaction { $0.animation = nil }
+            }
+        }
         .onAppear {
             store.addDetailObserver()
             syncInitialFields()

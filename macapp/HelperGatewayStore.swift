@@ -356,6 +356,46 @@ final class HelperGatewayStore: ObservableObject {
         }
     }
 
+    /// 判断源 IP 是否为非本机的局域网旁路由设备，并返回展示名与设备图标符号。
+    /// 优先匹配 DHCP 租约/已发现设备的主机名；若为手动配置旁路由设备（未走 DHCP），
+    /// 在网关启用且源 IP 属于当前物理局域网网段且不等于本机 LAN IP 时，回退显示设备 IP。
+    func resolveLANDevice(forIP ip: String?) -> (displayName: String, symbol: String, ip: String)? {
+        guard let raw = ip?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              !raw.hasPrefix("127."),
+              !raw.hasPrefix("198.18."),
+              !raw.hasPrefix("198.19."),
+              raw != gatewayStatus.lanIP else {
+            return nil
+        }
+        if let dev = deviceByIP[raw] {
+            let name = dev.hostname.isEmpty ? raw : dev.hostname
+            return (name, GatewayPane.deviceSymbol(for: dev.hostname), raw)
+        }
+        guard gatewayStatus.gatewayActive,
+              !gatewayStatus.lanIP.isEmpty,
+              !gatewayStatus.subnetMask.isEmpty,
+              Self.isSameIPv4Subnet(raw, gatewayStatus.lanIP, mask: gatewayStatus.subnetMask) else {
+            return nil
+        }
+        return (raw, "desktopcomputer", raw)
+    }
+
+    private static func isSameIPv4Subnet(_ ipA: String, _ ipB: String, mask: String) -> Bool {
+        func parse(_ s: String) -> UInt32? {
+            let parts = s.split(separator: ".")
+            guard parts.count == 4 else { return nil }
+            var v: UInt32 = 0
+            for p in parts {
+                guard let b = UInt32(p), b <= 255 else { return nil }
+                v = (v << 8) | b
+            }
+            return v
+        }
+        guard let a = parse(ipA), let b = parse(ipB), let m = parse(mask) else { return false }
+        return (a & m) == (b & m)
+    }
+
     private final class DetailBox: @unchecked Sendable {
         private let lock = NSLock()
         private var gw: GatewayStatusPayload?

@@ -69,6 +69,9 @@ enum MainSection: String, CaseIterable, Identifiable {
         }
     }
 
+    /// 默认顶层入口（兼容 SnapshotTour 等调用方）。
+    static let topLevel: [MainSection] = visibleTopLevel(showGateway: false)
+
     /// 顶层入口（按显示顺序）。`gateway` 仅在探测到外挂 FlameHelper 支持网关能力时按需插入。
     static func visibleTopLevel(showGateway: Bool) -> [MainSection] {
         if showGateway {
@@ -403,18 +406,7 @@ struct MainWindowView: View {
                 .transaction { $0.animation = nil }
             }
 
-        case .gateway:
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    HelperGatewayStore.shared.refreshAll()
-                } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
-                }
-                .help("刷新网关与设备状态")
-                .transaction { $0.animation = nil }
-            }
-
-        case .settings, .diagnostics, .general:
+        case .settings, .diagnostics, .general, .gateway:
             ToolbarItem(placement: .primaryAction) { EmptyView() }
         }
     }

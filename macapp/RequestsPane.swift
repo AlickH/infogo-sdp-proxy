@@ -466,6 +466,9 @@ private struct RequestsTableContainer: View {
             addRule: { host, exit in
                 Self.addRule(host: host, exit: exit)
             },
+            addSrcIPRule: { ip, exit in
+                Self.addSrcIPRule(ip: ip, exit: exit)
+            },
             enableMITM: { host in
                 MITMSettings.addHostname(host)
                 MergedTunnel.shared.syncSharedConfig()
@@ -568,6 +571,18 @@ private struct RequestsTableContainer: View {
         let line = PublicDNS.isIPv4(host)
             ? "IP-CIDR,\(host)/32,\(policy)"
             : "DOMAIN-SUFFIX,\(host),\(policy)"
+        let profile = ProfileStore.shared
+        var rules = profile.profile.rules
+        guard !rules.contains(line) else { return }
+        rules.insert(line, at: 0)
+        profile.setRules(rules)
+        MergedVPN.shared.applyConfigLive()
+    }
+
+    static func addSrcIPRule(ip: String, exit: String) {
+        guard PublicDNS.isIPv4(ip) else { return }
+        let policy = exit.isEmpty ? "DIRECT" : exit
+        let line = "SRC-IP,\(ip)/32,\(policy)"
         let profile = ProfileStore.shared
         var rules = profile.profile.rules
         guard !rules.contains(line) else { return }
@@ -928,7 +943,17 @@ private struct RequestsNativeTableView: NSViewRepresentable {
             AppAttributionStore.shared.$ports
                 .sink { [weak self] ports in
                     guard let self else { return }
-                    self.applyAppColumnVisibility(available: !ports.isEmpty)
+                    let available = !ports.isEmpty || HelperGatewayStore.shared.gatewayRunning
+                    self.applyAppColumnVisibility(available: available)
+                    self.refreshVisibleAppCells()
+                }
+                .store(in: &cancellables)
+
+            HelperGatewayStore.shared.$deviceByIP
+                .sink { [weak self] _ in
+                    guard let self else { return }
+                    let available = AppAttributionStore.shared.isAvailable || HelperGatewayStore.shared.gatewayRunning
+                    self.applyAppColumnVisibility(available: available)
                     self.refreshVisibleAppCells()
                 }
                 .store(in: &cancellables)
@@ -1120,7 +1145,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
             for rowIdx in visible.location..<(visible.location + visible.length) {
                 guard rowIdx < tab.rows.count else { continue }
                 if let cell = tableView.view(atColumn: colIdx, row: rowIdx, makeIfNecessary: false) as? RequestAppCellView {
-                    cell.configure(localPort: tab.rows[rowIdx].localPort)
+                    cell.configure(localPort: tab.rows[rowIdx].localPort, localIP: tab.rows[rowIdx].localIP)
                 }
             }
         }
@@ -1198,7 +1223,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                 let id = NSUserInterfaceItemIdentifier("cell.app")
                 let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? RequestAppCellView)
                     ?? RequestAppCellView(identifier: id)
-                cell.configure(localPort: item.localPort)
+                cell.configure(localPort: item.localPort, localIP: item.localIP)
                 return cell
 
             case RequestsColumn.state.rawValue:
@@ -1334,6 +1359,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                 }
                 let row = activeTab.rows[rowIdx]
                 pendingMenuRow = row
+                let lanDev = HelperGatewayStore.shared.resolveLANDevice(forIP: row.localIP)
                 let ctx = RequestActionContext(
                     host: row.host,
                     port: row.port,
@@ -1343,7 +1369,9 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                     relayID: row.relayID,
                     state: row.state,
                     method: row.method,
-                    mitmTransactionID: row.httpTransactionID
+                    mitmTransactionID: row.httpTransactionID,
+                    lanDeviceIP: lanDev?.ip,
+                    lanDeviceName: lanDev?.displayName
                 )
                 let actions = RequestAction.allCases.filter { $0.isAvailable(ctx) }
                 for (idx, action) in actions.enumerated() {
@@ -1376,6 +1404,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
         @objc private func performRowAction(_ sender: NSMenuItem) {
             guard let action = sender.representedObject as? RequestAction,
                   let row = pendingMenuRow else { return }
+            let lanDev = HelperGatewayStore.shared.resolveLANDevice(forIP: row.localIP)
             let ctx = RequestActionContext(
                 host: row.host,
                 port: row.port,
@@ -1385,7 +1414,9 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                 relayID: row.relayID,
                 state: row.state,
                 method: row.method,
-                mitmTransactionID: row.httpTransactionID
+                mitmTransactionID: row.httpTransactionID,
+                lanDeviceIP: lanDev?.ip,
+                lanDeviceName: lanDev?.displayName
             )
             action.perform(ctx, actionEnvironment)
         }
@@ -1552,7 +1583,7 @@ private final class FaviconBadgeNSView: NSView {
 }
 
 private final class RequestAppCellView: NSTableCellView {
-    private enum BadgeKind { case daemon, cli, fallback }
+    private enum BadgeKind { case daemon, cli, fallback, lanDevice(String) }
 
     private let iconView = NSImageView()
     private let badgeView = NSView()
@@ -1673,6 +1704,13 @@ private final class RequestAppCellView: NSTableCellView {
             badgeSymbolView.contentTintColor = isDark
                 ? NSColor.white.withAlphaComponent(0.68)
                 : NSColor.white.withAlphaComponent(0.95)
+        case .lanDevice:
+            badgeView.layer?.backgroundColor = (isDark
+                ? NSColor(hue: 0.50, saturation: 0.70, brightness: 0.52, alpha: 1.0)
+                : NSColor(hue: 0.50, saturation: 0.72, brightness: 0.74, alpha: 1.0)).cgColor
+            badgeView.layer?.borderColor = NSColor.white.withAlphaComponent(isDark ? 0.18 : 0.25).cgColor
+            badgeView.layer?.borderWidth = 0.5
+            badgeSymbolView.contentTintColor = NSColor.white.withAlphaComponent(0.95)
         }
     }
 
@@ -1685,12 +1723,23 @@ private final class RequestAppCellView: NSTableCellView {
         case .daemon: badgeSymbolView.image = Self.daemonSymbol ?? Self.fallbackSymbol
         case .cli: badgeSymbolView.image = Self.cliSymbol ?? Self.fallbackSymbol
         case .fallback: badgeSymbolView.image = Self.fallbackSymbol
+        case .lanDevice(let symbolName):
+            let cfg = NSImage.SymbolConfiguration(pointSize: 7.5, weight: .semibold)
+            badgeSymbolView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+                .withSymbolConfiguration(cfg) ?? Self.fallbackSymbol
         }
         applyBadgeAppearance()
     }
 
     @MainActor
-    func configure(localPort: UInt16?) {
+    func configure(localPort: UInt16?, localIP: String? = nil) {
+        // 非本机局域网源 IP：优先映射为 DHCP 设备名与对应设备图标
+        if let lanDevice = HelperGatewayStore.shared.resolveLANDevice(forIP: localIP) {
+            showBadge(.lanDevice(lanDevice.symbol))
+            label.stringValue = lanDevice.displayName
+            label.textColor = .labelColor
+            return
+        }
         if let port = localPort,
            let app = AppAttributionStore.shared.ports[port],
            !Self.isRelayProcess(app),
@@ -2445,6 +2494,9 @@ struct RequestActionContext {
     let method: String?
     /// 实时 MITM 事务 UUID；普通连接为 nil。
     let mitmTransactionID: String?
+    /// 非本机局域网设备源 IP（用于创建 SRC-IP 策略规则）。
+    let lanDeviceIP: String?
+    let lanDeviceName: String?
 
     /// 可复制的地址：MITM 优先给完整 URL，其次 URL，其它端口给 host:port。
     var copyText: String {
@@ -2456,6 +2508,7 @@ struct RequestActionContext {
 struct RequestActionEnvironment {
     let close: (String) -> Void
     let addRule: (_ host: String, _ exit: String) -> Void
+    let addSrcIPRule: (_ ip: String, _ exit: String) -> Void
     let enableMITM: (String) -> Void
     let copyText: (String) -> Void
     let openInSafari: (URL) -> Void
@@ -2471,6 +2524,7 @@ struct RequestActionEnvironment {
 enum RequestAction: CaseIterable {
     case closeConnection
     case addRule
+    case addDeviceSrcIPRule
     case enableMITM
     case copyURL
     case copyResponseBody
@@ -2484,7 +2538,7 @@ enum RequestAction: CaseIterable {
     var group: Group {
         switch self {
         case .closeConnection: return .connection
-        case .addRule, .enableMITM: return .rule
+        case .addRule, .addDeviceSrcIPRule, .enableMITM: return .rule
         case .copyURL, .copyResponseBody, .copyAsCURL, .openInSafari: return .web
         case .replayNow, .editAndResend: return .replay
         }
@@ -2494,6 +2548,7 @@ enum RequestAction: CaseIterable {
         switch self {
         case .closeConnection: return "nosign"
         case .addRule: return "plus.square"
+        case .addDeviceSrcIPRule: return "network.badge.shield.half.filled"
         case .enableMITM: return "lock.open"
         case .copyURL: return "doc.on.doc"
         case .copyResponseBody: return "doc.plaintext"
@@ -2508,6 +2563,9 @@ enum RequestAction: CaseIterable {
         switch self {
         case .closeConnection: return "打断连接"
         case .addRule: return "增加代理规则"
+        case .addDeviceSrcIPRule:
+            let label = context.lanDeviceName ?? context.lanDeviceIP ?? ""
+            return "为设备创建 SRC-IP 规则（\(label)）"
         case .enableMITM: return "开启 MitM：\(context.host)"
         case .copyURL: return "复制 URL"
         case .copyResponseBody: return "复制响应正文"
@@ -2525,6 +2583,8 @@ enum RequestAction: CaseIterable {
             return context.state == .active && context.relayID != nil
         case .addRule:
             return !context.host.isEmpty
+        case .addDeviceSrcIPRule:
+            return context.lanDeviceIP != nil
         case .enableMITM:
             return !context.host.isEmpty && !PublicDNS.isIPv4(context.host)
         case .copyURL:
@@ -2542,6 +2602,8 @@ enum RequestAction: CaseIterable {
             if let relayID = context.relayID { env.close(relayID) }
         case .addRule:
             env.addRule(context.host, context.exit)
+        case .addDeviceSrcIPRule:
+            if let ip = context.lanDeviceIP { env.addSrcIPRule(ip, context.exit) }
         case .enableMITM:
             env.enableMITM(context.host)
         case .copyURL:
@@ -3258,6 +3320,18 @@ struct RequestRow: Identifiable, Equatable, Sendable {
     static func port(from address: String?) -> UInt16? {
         guard let address, let colon = address.lastIndex(of: ":") else { return nil }
         return UInt16(address[address.index(after: colon)...])
+    }
+
+    /// 从 `localAddress` 提取源 IP（如 `192.168.1.50:54321` → `192.168.1.50`）。
+    var localIP: String? {
+        guard let address = localAddress, !address.isEmpty else { return nil }
+        if address.hasPrefix("["), let closeBracket = address.firstIndex(of: "]") {
+            return String(address[address.index(after: address.startIndex)..<closeBracket])
+        }
+        if let colon = address.lastIndex(of: ":") {
+            return String(address[..<colon])
+        }
+        return address
     }
 
     /// 国家名固定用中文。界面文案本身全是中文，跟随系统语言会出现中英混排
