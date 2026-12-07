@@ -170,7 +170,7 @@ final class LocalProxyServer: @unchecked Sendable {
     let lanClientsLock = NSLock()
     var lanClients: [String: LANClientRecord] = [:]
     static let maxLANClients = 64
-    static let lanClientOnlineWindow: TimeInterval = 120
+    static let lanClientOnlineWindow: TimeInterval = 30
 
     /// 注入当前生效的规则与 UA 规则。隧道重建时重新注入。
     /// MITM 运行时（与 TUN 入口共用同一个实例，见 MergedProvider）。
@@ -475,8 +475,14 @@ final class LocalProxyServer: @unchecked Sendable {
                                        isProxy: meta.isProxy,
                                        groupName: meta.group,
                                        policyName: meta.policy,
-                                       onClientPayload: { data in _ = httpTap.feedClient(data) },
-                                       onServerPayload: { data in _ = httpTap.feedServer(data) },
+                                       onClientPayload: { [weak self] data in
+                                           if let ip = lanClientIP { self?.touchLANClientActivity(ip: ip) }
+                                           _ = httpTap.feedClient(data)
+                                       },
+                                       onServerPayload: { [weak self] data in
+                                           if let ip = lanClientIP { self?.touchLANClientActivity(ip: ip) }
+                                           _ = httpTap.feedServer(data)
+                                       },
                                        onFinish: { [weak self] down, up in
                                            if let ip = lanClientIP {
                                                self?.recordLANClientTraffic(ip: ip, bytesIn: down, bytesOut: up)
@@ -601,10 +607,13 @@ final class LocalProxyServer: @unchecked Sendable {
                     country: remoteInfo.country,
                     initialEvents: connectEvents)
                 backfillRemoteInfoIfNeeded(reqID: reqID, host: host, needsResolve: remoteInfo.needsResolve)
+                let touchActivity = makeLANActivityToucher(ip: lanClientIP)
                 await relayStreams(client, upstream,
                                    isProxy: meta.isProxy,
                                    groupName: meta.group,
                                    policyName: meta.policy,
+                                   onClientPayload: touchActivity,
+                                   onServerPayload: touchActivity,
                                    onFinish: { [weak self] down, up in
                                        if let ip = lanClientIP {
                                            self?.recordLANClientTraffic(ip: ip, bytesIn: down, bytesOut: up)
@@ -704,10 +713,26 @@ final class LocalProxyServer: @unchecked Sendable {
     }
 
     func recordLANClientDisconnect(ip: String) {
-        let now = Date().timeIntervalSince1970
         lanClientsLock.lock()
         if var rec = lanClients[ip] {
             rec.activeConnections = max(0, rec.activeConnections - 1)
+            lanClients[ip] = rec
+        }
+        lanClientsLock.unlock()
+    }
+
+    func makeLANActivityToucher(ip: String?) -> (@Sendable (Data) -> Void)? {
+        guard let ip else { return nil }
+        return { [weak self] _ in
+            self?.touchLANClientActivity(ip: ip)
+        }
+    }
+
+    /// 长连接持续传输数据时刷新活跃时间（按 1 秒节流，避免高频写锁竞争）。
+    func touchLANClientActivity(ip: String) {
+        let now = Date().timeIntervalSince1970
+        lanClientsLock.lock()
+        if var rec = lanClients[ip], (now - rec.lastSeen) >= 1.0 {
             rec.lastSeen = now
             lanClients[ip] = rec
         }
@@ -716,12 +741,10 @@ final class LocalProxyServer: @unchecked Sendable {
 
     func recordLANClientTraffic(ip: String, bytesIn: UInt64, bytesOut: UInt64) {
         guard bytesIn > 0 || bytesOut > 0 else { return }
-        let now = Date().timeIntervalSince1970
         lanClientsLock.lock()
         if var rec = lanClients[ip] {
             rec.bytesIn &+= bytesIn
             rec.bytesOut &+= bytesOut
-            rec.lastSeen = now
             lanClients[ip] = rec
         }
         lanClientsLock.unlock()
@@ -752,13 +775,13 @@ final class LocalProxyServer: @unchecked Sendable {
         let records = Array(lanClients.values)
         lanClientsLock.unlock()
         let sorted = records.sorted { lhs, rhs in
-            let lOnline = lhs.activeConnections > 0 || (now - lhs.lastSeen) < Self.lanClientOnlineWindow
-            let rOnline = rhs.activeConnections > 0 || (now - rhs.lastSeen) < Self.lanClientOnlineWindow
+            let lOnline = (now - lhs.lastSeen) < Self.lanClientOnlineWindow
+            let rOnline = (now - rhs.lastSeen) < Self.lanClientOnlineWindow
             if lOnline != rOnline { return lOnline }
             return lhs.ip.localizedStandardCompare(rhs.ip) == .orderedAscending
         }
         return sorted.map { rec in
-            let online = rec.activeConnections > 0 || (now - rec.lastSeen) < Self.lanClientOnlineWindow
+            let online = (now - rec.lastSeen) < Self.lanClientOnlineWindow
             var dict: [String: Any] = [
                 "ip": rec.ip,
                 "firstSeen": rec.firstSeen,
@@ -780,8 +803,14 @@ final class LocalProxyServer: @unchecked Sendable {
         let now = Date().timeIntervalSince1970
         lanClientsLock.lock()
         lanClients = lanClients.filter { _, rec in
-            rec.activeConnections > 0 || (now - rec.lastSeen) < Self.lanClientOnlineWindow
+            (now - rec.lastSeen) < Self.lanClientOnlineWindow
         }
+        lanClientsLock.unlock()
+    }
+
+    func removeLANClient(ip: String) {
+        lanClientsLock.lock()
+        lanClients.removeValue(forKey: ip)
         lanClientsLock.unlock()
     }
 

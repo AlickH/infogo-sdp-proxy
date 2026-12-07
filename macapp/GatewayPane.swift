@@ -815,9 +815,15 @@ struct GatewayPane: View {
             Button("复制 IP 地址") {
                 copyToPasteboard(client.ip)
             }
+            Divider()
+            Button("移除记录", role: .destructive) {
+                Task {
+                    await MergedTunnel.removeLANProxyClient(ip: client.ip)
+                    await refreshLANProxyClients()
+                }
+            }
             if !client.online {
-                Divider()
-                Button("清除离线设备记录") {
+                Button("清除全部离线记录") {
                     Task {
                         await MergedTunnel.clearOfflineLANProxyClients()
                         await refreshLANProxyClients()
@@ -2245,33 +2251,122 @@ private struct DeviceIconPickerPopover: View {
         iconStore.icon(forKey: deviceKey) != nil
     }
 
-    private static let featuredDeviceSymbols: [String] = [
-        "iphone", "ipad", "laptopcomputer", "desktopcomputer",
-        "macmini", "macstudio", "macpro.gen3", "display",
-        "appletv", "tv", "homepodmini", "homepod",
-        "applewatch", "airpodspro", "headphones", "gamecontroller",
-        "wifi.router", "printer", "externaldrive.connected.to.line.below", "server.rack",
-        "video", "camera", "lightbulb", "house",
+    private static let deviceCategories: [(id: String, title: String, symbols: [String], keywords: [String])] = [
+        (
+            "__dev_computers__",
+            "电脑与主机",
+            [
+                "pc", "desktopcomputer", "laptopcomputer", "macbook", "macbook.gen1", "macbook.gen2",
+                "macmini", "macmini.fill", "macstudio", "macpro.gen1", "macpro.gen2", "macpro.gen3",
+                "macpro.gen3.server", "xserve", "display", "display.2",
+            ],
+            ["pc", "windows", "linux", "mac", "电脑", "主机", "台式机", "笔记本", "显示器", "工作站"]
+        ),
+        (
+            "__dev_mobile__",
+            "手机与平板",
+            [
+                "iphone", "iphone.gen1", "iphone.gen2", "iphone.gen3",
+                "ipad", "ipad.gen1", "ipad.gen2", "ipad.landscape",
+                "ipad.and.iphone", "ipod", "smartphone", "flipphone",
+            ],
+            ["iphone", "ipad", "android", "phone", "tablet", "手机", "平板", "移动设备"]
+        ),
+        (
+            "__dev_wearables_audio__",
+            "穿戴与影音",
+            [
+                "applewatch", "applewatch.watchface", "visionpro",
+                "airpods", "airpodspro", "airpodsmax", "beats.headphones", "headphones", "earbuds",
+                "homepod", "homepodmini", "homepod.2", "hifispeaker", "hifispeaker.2",
+                "appletv", "appletvremote.gen4", "tv", "tv.inset.filled", "4k.tv",
+            ],
+            ["watch", "tv", "audio", "speaker", "headphone", "airpods", "homepod", "vision", "手表", "耳机", "音箱", "电视", "盒子", "投影"]
+        ),
+        (
+            "__dev_gaming_peripherals__",
+            "游戏与外设",
+            [
+                "gamecontroller", "gamecontroller.fill", "playstation.logo", "xbox.logo", "arcade.stick.console",
+                "keyboard", "computermouse", "magicmouse", "trackpad",
+                "printer", "scanner", "faxmachine", "applepencil",
+            ],
+            ["game", "ps", "ps5", "xbox", "switch", "console", "printer", "游戏", "手柄", "主机", "键盘", "鼠标", "打印机", "扫描仪"]
+        ),
+        (
+            "__dev_network_storage__",
+            "网络与存储",
+            [
+                "wifi.router", "wifi.router.fill", "airport.extreme", "airport.extreme.tower", "airport.express",
+                "server.rack", "externaldrive", "externaldrive.connected.to.line.below", "internaldrive", "opticaldisc",
+                "cpu", "memorychip", "network", "antenna.radiowaves.left.and.right",
+            ],
+            ["router", "nas", "server", "storage", "disk", "wifi", "路由", "服务器", "存储", "硬盘", "群晖", "网卡", "芯片"]
+        ),
+        (
+            "__dev_smarthome__",
+            "相机与智能家居",
+            [
+                "camera", "web.camera", "video", "video.doorbell",
+                "lightbulb", "lamp.desk", "air.conditioner.horizontal", "fan",
+                "washer", "refrigerator", "microwave", "lock",
+                "house", "car", "scooter", "bicycle",
+            ],
+            ["camera", "iot", "smart", "home", "car", "相机", "摄像头", "监控", "门铃", "智能家居", "灯", "空调", "家电", "汽车"]
+        ),
     ]
+
+    /// 过滤出当前 macOS 系统实际存在的 SF Symbol，避免出现空白占位格。
+    private static let availableDeviceCategories: [(category: PolicyCardSymbolCategory, keywords: [String])] = {
+        deviceCategories.compactMap { entry in
+            let valid = entry.symbols.filter { NSImage(systemSymbolName: $0, accessibilityDescription: nil) != nil }
+            guard !valid.isEmpty else { return nil }
+            return (PolicyCardSymbolCategory(id: entry.id, title: entry.title, symbols: valid), entry.keywords)
+        }
+    }()
 
     private func updateFilteredCategories() {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if q.isEmpty {
-            var list: [PolicyCardSymbolCategory] = [
-                PolicyCardSymbolCategory(id: "__featured_devices__", title: "常用设备", symbols: Self.featuredDeviceSymbols)
-            ]
+            var list = Self.availableDeviceCategories.map(\.category)
             list.append(contentsOf: symbolCatalog.categories)
             filteredCategories = list
             return
         }
-        filteredCategories = symbolCatalog.categories.compactMap { cat in
-            let matched = cat.symbols.filter { symbol in
-                if symbol.lowercased().contains(q) { return true }
-                return symbolCatalog.searchKeywords[symbol]?.contains(where: { $0.contains(q) }) == true
+        var seen = Set<String>()
+        var results: [PolicyCardSymbolCategory] = []
+        for item in Self.availableDeviceCategories {
+            let categoryMatches = item.category.title.lowercased().contains(q)
+                || item.keywords.contains(where: { $0.contains(q) })
+            let matched = item.category.symbols.filter { symbol in
+                if categoryMatches || symbol.lowercased().contains(q) {
+                    return seen.insert(symbol).inserted
+                }
+                if symbolCatalog.searchKeywords[symbol]?.contains(where: { $0.contains(q) }) == true {
+                    return seen.insert(symbol).inserted
+                }
+                return false
             }
-            guard !matched.isEmpty else { return nil }
-            return PolicyCardSymbolCategory(id: cat.id, title: cat.title, symbols: matched)
+            if !matched.isEmpty {
+                results.append(PolicyCardSymbolCategory(id: item.category.id, title: item.category.title, symbols: matched))
+            }
         }
+        for cat in symbolCatalog.categories {
+            let matched = cat.symbols.filter { symbol in
+                guard !seen.contains(symbol) else { return false }
+                if symbol.lowercased().contains(q) {
+                    return seen.insert(symbol).inserted
+                }
+                if symbolCatalog.searchKeywords[symbol]?.contains(where: { $0.contains(q) }) == true {
+                    return seen.insert(symbol).inserted
+                }
+                return false
+            }
+            if !matched.isEmpty {
+                results.append(PolicyCardSymbolCategory(id: cat.id, title: cat.title, symbols: matched))
+            }
+        }
+        filteredCategories = results
     }
 
     var body: some View {

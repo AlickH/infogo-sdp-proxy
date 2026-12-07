@@ -1620,6 +1620,16 @@ final class MergedTunnel: @unchecked Sendable {
         }
     }
 
+    /// 移除 NE 内存中指定 IP 的局域网代理设备记录。
+    static func removeLANProxyClient(ip: String) async {
+        guard let session = await resolveConnectedSession() else { return }
+        _ = await withCheckedContinuation { (cont: CheckedContinuation<Data?, Never>) in
+            sendProviderMessageWithTimeout(session, payload: Data("lan-proxy-client-remove:\(ip)".utf8)) { data in
+                cont.resume(returning: data)
+            }
+        }
+    }
+
     /// 不带引擎名的命令：扩展会广播给所有引擎，取第一个非空回复。
     /// 用于「节点名由用户随便改」的场景（例如 Tailscale 节点叫「测试TS」），
     /// 避免命令前缀写死导致消息被静默丢弃。

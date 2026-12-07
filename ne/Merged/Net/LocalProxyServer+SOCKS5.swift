@@ -175,10 +175,13 @@ extension LocalProxyServer {
                     country: remoteInfo.country,
                     initialEvents: socksEvents)
                 backfillRemoteInfoIfNeeded(reqID: reqID, host: host, needsResolve: remoteInfo.needsResolve)
+                let touchActivity = makeLANActivityToucher(ip: lanClientIP)
                 await relayStreams(client, upstream,
                                    isProxy: meta.isProxy,
                                    groupName: meta.group,
                                    policyName: meta.policy,
+                                   onClientPayload: touchActivity,
+                                   onServerPayload: touchActivity,
                                    onFinish: { [weak self] down, up in
                                        if let ip = lanClientIP {
                                            self?.recordLANClientTraffic(ip: ip, bytesIn: down, bytesOut: up)

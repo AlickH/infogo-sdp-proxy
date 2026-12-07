@@ -619,6 +619,14 @@ final class MergedProvider: NEPacketTunnelProvider {
                 LocalProxyServer.shared.clearOfflineLANClients()
                 completionHandler?(Self.jsonReply(["ok": true]))
                 return
+            case let cmd where cmd.hasPrefix("lan-proxy-client-remove:"):
+                let ip = String(cmd.dropFirst("lan-proxy-client-remove:".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !ip.isEmpty {
+                    LocalProxyServer.shared.removeLANClient(ip: ip)
+                }
+                completionHandler?(Self.jsonReply(["ok": true]))
+                return
             case "requests":
                 // 实时请求列表（含瞬时速率）：只在内存里，不落到 state.json。
                 completionHandler?(Self.jsonReply(RequestLog.shared.liveSnapshot()))
