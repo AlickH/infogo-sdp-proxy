@@ -6,7 +6,8 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     private let attribution = ProcessAttributionService()
     private let gateway = GatewayController()
     private let lanDNS = LANDnsForwarder()
-    private let dhcp = DHCPServer()
+    private let discovery = LANDeviceDiscoveryService()
+    private lazy var dhcp = DHCPServer(discovery: discovery)
     private let watchdog = GatewayWatchdog()
     private var httpServer: LocalHTTPServer?
     private var xpcServer: XPCServer?
@@ -14,6 +15,7 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     func start() {
         signal(SIGPIPE, SIG_IGN)
         attribution.start()
+        discovery.start()
 
         gateway.onNetworkChanged = { [weak self] activeNet in
             guard let self else { return }
@@ -63,6 +65,7 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
         dhcp.stop(syncPersist: true)
         lanDNS.stop()
         _ = gateway.stop()
+        discovery.stop()
         attribution.stop()
     }
 

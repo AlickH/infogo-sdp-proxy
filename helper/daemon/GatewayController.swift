@@ -665,6 +665,41 @@ final class GatewayController: @unchecked Sendable {
         return filtered
     }
 
+    static func readPhysicalRouterIP(forInterface targetIface: String? = nil) -> String? {
+        guard let store = SCDynamicStoreCreate(nil, "com.alick.flame.helper.routerquery" as CFString, nil, nil) else {
+            return nil
+        }
+        let wantedIface: String? = {
+            if let targetIface, !targetIface.isEmpty,
+               GatewayRuleBuilder.isValidPhysicalInterfaceName(targetIface) {
+                return targetIface
+            }
+            return primaryPhysicalInterfaceName()
+        }()
+        let utunIPs = activeUtunIPv4Addresses()
+        guard let keys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/.*/IPv4" as CFString) as? [String] else {
+            return nil
+        }
+        for key in keys {
+            guard let ipDict = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any],
+                  let ifName = ipDict["InterfaceName"] as? String,
+                  GatewayRuleBuilder.isValidPhysicalInterfaceName(ifName),
+                  flame_if_is_physical_eligible(ifName) else {
+                continue
+            }
+            if let wantedIface, ifName != wantedIface { continue }
+            if let router = ipDict["Router"] as? String,
+               GatewayRuleBuilder.parseIPv4(router) != nil,
+               !router.hasPrefix("198.18."),
+               !router.hasPrefix("198.19."),
+               !router.hasPrefix("127."),
+               !utunIPs.contains(router) {
+                return router
+            }
+        }
+        return nil
+    }
+
     static func listPhysicalInterfaces() -> [GatewayInterfaceInfo] {
         let primaryName = primaryPhysicalInterfaceName()
         var displayNames: [String: String] = [:]

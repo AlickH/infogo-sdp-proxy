@@ -189,6 +189,11 @@ public struct DHCPLeaseInfo: Codable, Equatable, Sendable, Identifiable {
     public let allowed: Bool
     public let lastSeen: Double
     public let online: Bool
+    public let model: String?
+    public let vendor: String?
+    public let osHint: String?
+    public let isPrivateMAC: Bool?
+    public let isRouter: Bool?
 
     public init(
         mac: String,
@@ -199,7 +204,12 @@ public struct DHCPLeaseInfo: Codable, Equatable, Sendable, Identifiable {
         staticIP: String? = nil,
         allowed: Bool,
         lastSeen: Double,
-        online: Bool
+        online: Bool,
+        model: String? = nil,
+        vendor: String? = nil,
+        osHint: String? = nil,
+        isPrivateMAC: Bool? = nil,
+        isRouter: Bool? = nil
     ) {
         self.mac = mac
         self.ip = ip
@@ -210,6 +220,11 @@ public struct DHCPLeaseInfo: Codable, Equatable, Sendable, Identifiable {
         self.allowed = allowed
         self.lastSeen = lastSeen
         self.online = online
+        self.model = model
+        self.vendor = vendor
+        self.osHint = osHint
+        self.isPrivateMAC = isPrivateMAC
+        self.isRouter = isRouter
     }
 }
 

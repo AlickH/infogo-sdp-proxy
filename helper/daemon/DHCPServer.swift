@@ -42,6 +42,8 @@ public struct DHCPMessage: Equatable, Sendable {
     public var serverIdentifier: UInt32?
     public var renewalT1: UInt32?
     public var rebindingT2: UInt32?
+    public var paramRequestList: [UInt8]
+    public var vendorClassID: String?
 
     public init(
         op: UInt8 = 1,
@@ -65,7 +67,9 @@ public struct DHCPMessage: Equatable, Sendable {
         leaseTime: UInt32? = nil,
         serverIdentifier: UInt32? = nil,
         renewalT1: UInt32? = nil,
-        rebindingT2: UInt32? = nil
+        rebindingT2: UInt32? = nil,
+        paramRequestList: [UInt8] = [],
+        vendorClassID: String? = nil
     ) {
         self.op = op
         self.htype = htype
@@ -89,6 +93,8 @@ public struct DHCPMessage: Equatable, Sendable {
         self.serverIdentifier = serverIdentifier
         self.renewalT1 = renewalT1
         self.rebindingT2 = rebindingT2
+        self.paramRequestList = paramRequestList
+        self.vendorClassID = vendorClassID
     }
 
     public var isBroadcastFlagSet: Bool {
@@ -163,10 +169,16 @@ public struct DHCPMessage: Equatable, Sendable {
                 msg.messageType = DHCPMessageType(rawValue: val[val.startIndex])
             case 54 where len == 4:
                 msg.serverIdentifier = readBE32(Array(val), 0).bigEndian
+            case 55 where len > 0:
+                msg.paramRequestList = Array(val)
             case 58 where len == 4:
                 msg.renewalT1 = readBE32(Array(val), 0)
             case 59 where len == 4:
                 msg.rebindingT2 = readBE32(Array(val), 0)
+            case 60 where len > 0:
+                let raw = String(decoding: val, as: UTF8.self)
+                let cleaned = raw.trimmingCharacters(in: .controlCharacters.union(.whitespacesAndNewlines))
+                if !cleaned.isEmpty { msg.vendorClassID = String(cleaned.prefix(64)) }
             default:
                 break
             }
@@ -234,6 +246,18 @@ public struct DHCPMessage: Equatable, Sendable {
         if let hn = hostname, !hn.isEmpty {
             let utf8 = Array(hn.utf8.prefix(64))
             b.append(12)
+            b.append(UInt8(utf8.count))
+            b.append(contentsOf: utf8)
+        }
+        if !paramRequestList.isEmpty {
+            let prl = Array(paramRequestList.prefix(64))
+            b.append(55)
+            b.append(UInt8(prl.count))
+            b.append(contentsOf: prl)
+        }
+        if let vc = vendorClassID, !vc.isEmpty {
+            let utf8 = Array(vc.utf8.prefix(64))
+            b.append(60)
             b.append(UInt8(utf8.count))
             b.append(contentsOf: utf8)
         }
@@ -337,6 +361,8 @@ public struct PersistedDHCPState: Codable, Equatable, Sendable {
         public var whitelisted: Bool?
         public var blacklisted: Bool?
         public var lastSeen: Double
+        public var model: String?
+        public var osHint: String?
 
         public init(
             mac: String,
@@ -347,7 +373,9 @@ public struct PersistedDHCPState: Codable, Equatable, Sendable {
             allowed: Bool,
             whitelisted: Bool? = nil,
             blacklisted: Bool? = nil,
-            lastSeen: Double
+            lastSeen: Double,
+            model: String? = nil,
+            osHint: String? = nil
         ) {
             self.mac = mac
             self.ip = ip
@@ -358,6 +386,8 @@ public struct PersistedDHCPState: Codable, Equatable, Sendable {
             self.whitelisted = whitelisted
             self.blacklisted = blacklisted
             self.lastSeen = lastSeen
+            self.model = model
+            self.osHint = osHint
         }
 
         public func isAllowed(for mode: DHCPMode) -> Bool {
@@ -479,7 +509,11 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
                 staticIP: rec.staticIP,
                 allowed: rec.isAllowed(for: mode),
                 lastSeen: rec.lastSeen,
-                online: isOnline
+                online: isOnline,
+                model: rec.model,
+                vendor: DeviceFingerprinter.vendorForMAC(rec.mac),
+                osHint: rec.osHint,
+                isPrivateMAC: DeviceFingerprinter.isPrivateMAC(rec.mac)
             )
             if hasActiveLease {
                 leases.append(info)
@@ -508,6 +542,10 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
             return (nil, false)
         }
         let mac = RawFrameCodec.formatMAC(msg.chaddr)
+        let inferredOS = DeviceFingerprinter.osHintFromDHCP(
+            vendorClass: msg.vendorClassID,
+            paramRequestList: msg.paramRequestList
+        )
 
         lock.lock()
         var dirty = false
@@ -521,6 +559,10 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
             }
             if let hn = msg.hostname, !hn.isEmpty, hn != rec.hostname {
                 rec.hostname = hn
+                dirty = true
+            }
+            if let inferredOS, rec.osHint != inferredOS {
+                rec.osHint = inferredOS
                 dirty = true
             }
             devices[mac] = rec
@@ -546,7 +588,8 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
                 allowed: mode != .whitelist,
                 whitelisted: false,
                 blacklisted: false,
-                lastSeen: now
+                lastSeen: now,
+                osHint: inferredOS
             )
             devices[mac] = rec
             dirty = true
@@ -861,7 +904,12 @@ final class DHCPServer: @unchecked Sendable {
 
     private let lock = NSLock()
     private let bpf = BPFDevice()
+    private let discovery: LANDeviceDiscoveryService?
     private let controlQueue = DispatchQueue(label: "com.alick.flame.helper.dhcp.control", qos: .userInitiated)
+
+    init(discovery: LANDeviceDiscoveryService? = nil) {
+        self.discovery = discovery
+    }
     private let frameQueue = DispatchQueue(label: "com.alick.flame.helper.dhcp.frame", qos: .userInitiated)
     private let persistQueue = DispatchQueue(label: "com.alick.flame.helper.dhcp.persist", qos: .utility)
     private var persistTimer: DispatchSourceTimer?
@@ -1036,6 +1084,7 @@ final class DHCPServer: @unchecked Sendable {
         }
 
         // 合并当前物理网卡 ARP 邻居表中的局域网活跃设备（白名单模式下默认未勾选，便于用户直接勾选授权）
+        let routerIP = GatewayController.readPhysicalRouterIP(forInterface: iface.isEmpty ? nil : iface)
         if !iface.isEmpty, GatewayRuleBuilder.isValidPhysicalInterfaceName(iface) {
             let knownMACs = Set((leases + discovered).map { $0.mac.lowercased() })
             let ifaceInfo = GatewayController.listPhysicalInterfaces().first(where: { $0.name == iface })
@@ -1060,10 +1109,44 @@ final class DHCPServer: @unchecked Sendable {
                     staticIP: nil,
                     allowed: cfg.mode != .whitelist,
                     lastSeen: now,
-                    online: true
+                    online: true,
+                    vendor: DeviceFingerprinter.vendorForMAC(neighbor.mac),
+                    isPrivateMAC: DeviceFingerprinter.isPrivateMAC(neighbor.mac)
                 ))
             }
         }
+
+        func enrich(_ item: DHCPLeaseInfo) -> DHCPLeaseInfo {
+            let mdns = item.ip.isEmpty ? nil : discovery?.lookup(ip: item.ip)
+            let resolvedHostname = item.hostname.isEmpty ? (mdns?.name ?? "") : item.hostname
+            if resolvedHostname.isEmpty && !item.ip.isEmpty {
+                discovery?.probeNetBIOSIfNeeded(ip: item.ip)
+            }
+            let resolvedModel = item.model ?? mdns?.model
+            let resolvedOS = item.osHint ?? mdns?.osHint
+            let resolvedVendor = item.vendor ?? DeviceFingerprinter.vendorForMAC(item.mac)
+            let priv = item.isPrivateMAC ?? DeviceFingerprinter.isPrivateMAC(item.mac)
+            let routerFlag = (routerIP != nil && item.ip == routerIP)
+            return DHCPLeaseInfo(
+                mac: item.mac,
+                ip: item.ip,
+                hostname: resolvedHostname,
+                expiresAt: item.expiresAt,
+                staticBound: item.staticBound,
+                staticIP: item.staticIP,
+                allowed: item.allowed,
+                lastSeen: item.lastSeen,
+                online: item.online,
+                model: resolvedModel,
+                vendor: resolvedVendor,
+                osHint: resolvedOS,
+                isPrivateMAC: priv,
+                isRouter: routerFlag
+            )
+        }
+
+        leases = leases.map(enrich)
+        discovered = discovered.map(enrich)
 
         return DHCPLeasesPayload(
             running: run,

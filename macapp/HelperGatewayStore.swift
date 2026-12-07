@@ -31,6 +31,9 @@ final class HelperGatewayStore: ObservableObject {
 
     /// 局域网源 IP → DHCP 租约/设备信息映射（供请求页设备关联查询，O(1) 查找）。
     @Published private(set) var deviceByIP: [String: DHCPLeaseInfo] = [:]
+    @Published private(set) var deviceAliases: [String: String] = (
+        UserDefaults.standard.dictionary(forKey: "flame.lan.deviceAliases") as? [String: String]
+    ) ?? [:]
 
     private var statusTimer: Timer?
     private var detailObserverCount = 0
@@ -375,8 +378,50 @@ final class HelperGatewayStore: ObservableObject {
         }
     }
 
+    func setDeviceAlias(mac: String, alias: String) {
+        let key = mac.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            deviceAliases.removeValue(forKey: key)
+        } else {
+            deviceAliases[key] = trimmed
+        }
+        UserDefaults.standard.set(deviceAliases, forKey: "flame.lan.deviceAliases")
+        let snapshot = deviceByIP
+        deviceByIP = snapshot
+    }
+
+    func displayName(for dev: DHCPLeaseInfo) -> String {
+        if let custom = deviceAliases[dev.mac.lowercased()], !custom.isEmpty {
+            return custom
+        }
+        if !dev.hostname.isEmpty {
+            return dev.hostname
+        }
+        if dev.isRouter == true {
+            if let vendor = dev.vendor, !vendor.isEmpty {
+                return "\(vendor) 路由器"
+            }
+            return "主路由器"
+        }
+        if let model = dev.model, !model.isEmpty {
+            return model
+        }
+        if let vendor = dev.vendor, !vendor.isEmpty {
+            return "\(vendor) 设备"
+        }
+        if let os = dev.osHint, !os.isEmpty {
+            return "\(os) 设备"
+        }
+        if dev.isPrivateMAC == true {
+            return "隐私地址设备"
+        }
+        return "未命名设备"
+    }
+
     /// 判断源 IP 是否为非本机的局域网旁路由设备，并返回展示名与设备图标符号。
-    /// 优先匹配 DHCP 租约/已发现设备的主机名；若为手动配置旁路由设备（未走 DHCP），
+    /// 优先匹配 DHCP 租约/已发现设备的主机名（或自定义备注/型号/厂商）；若为手动配置旁路由设备（未走 DHCP），
     /// 在网关启用且源 IP 属于当前物理局域网网段且不等于本机 LAN IP 时，回退显示设备 IP。
     func resolveLANDevice(forIP ip: String?) -> (displayName: String, symbol: String, ip: String)? {
         guard isHelperRunning,
@@ -389,8 +434,9 @@ final class HelperGatewayStore: ObservableObject {
             return nil
         }
         if let dev = deviceByIP[raw] {
-            let name = dev.hostname.isEmpty ? raw : dev.hostname
-            return (name, GatewayPane.deviceSymbol(for: dev.hostname), raw)
+            let name = displayName(for: dev)
+            let resolvedName = (name == "未命名设备" || name == "隐私地址设备") ? raw : name
+            return (resolvedName, GatewayPane.deviceSymbol(for: dev), raw)
         }
         guard gatewayRunning,
               gatewayStatus.gatewayActive,

@@ -120,6 +120,7 @@ xcrun swiftc -O -suppress-warnings -parse-as-library -swift-version 6 \
   helper/daemon/ProcessAttribution.swift \
   helper/daemon/LocalHTTPServer.swift \
   helper/daemon/GatewayController.swift \
+  helper/daemon/DeviceDiscovery.swift \
   helper/daemon/BPFDevice.swift \
   helper/daemon/DHCPServer.swift \
   "$BUILD/FlameShared.o" \

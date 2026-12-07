@@ -14,6 +14,8 @@ struct GatewayPane: View {
     @State private var poolEnd: String = ""
     @State private var leaseMinutes: Double = 30
     @State private var staticIPDrafts: [String: String] = [:]
+    @State private var renamingDevice: DHCPLeaseInfo?
+    @State private var aliasDraft: String = ""
 
     private var status: GatewayStatusPayload { store.gatewayStatus }
     private var dhcp: DHCPLeasesPayload { store.dhcpLeases }
@@ -36,6 +38,10 @@ struct GatewayPane: View {
         }
         return merged.sorted {
             if $0.allowed != $1.allowed { return $0.allowed }
+            if ($0.isRouter == true) != ($1.isRouter == true) { return $0.isRouter == true }
+            let lhsNamed = !$0.hostname.isEmpty || !($0.model?.isEmpty ?? true) || !($0.vendor?.isEmpty ?? true)
+            let rhsNamed = !$1.hostname.isEmpty || !($1.model?.isEmpty ?? true) || !($1.vendor?.isEmpty ?? true)
+            if lhsNamed != rhsNamed { return lhsNamed }
             if $0.online != $1.online { return $0.online }
             return $0.lastSeen > $1.lastSeen
         }
@@ -53,6 +59,23 @@ struct GatewayPane: View {
         }
         .formStyle(.grouped)
         .navigationTitle("网关")
+        .alert("备注设备名称", isPresented: Binding(
+            get: { renamingDevice != nil },
+            set: { if !$0 { renamingDevice = nil } }
+        )) {
+            TextField("输入设备名称（留空恢复自动识别）", text: $aliasDraft)
+            Button("取消", role: .cancel) { renamingDevice = nil }
+            Button("保存") {
+                if let dev = renamingDevice {
+                    store.setDeviceAlias(mac: dev.mac, alias: aliasDraft)
+                }
+                renamingDevice = nil
+            }
+        } message: {
+            if let dev = renamingDevice {
+                Text("\(dev.ip.isEmpty ? "未分配 IP" : dev.ip) · \(dev.mac)")
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -355,24 +378,34 @@ struct GatewayPane: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(allDevices) { dev in
+                    let title = store.displayName(for: dev)
                     HStack(spacing: 10) {
-                        Image(systemName: Self.deviceSymbol(for: dev.hostname))
+                        Image(systemName: Self.deviceSymbol(for: dev))
                             .foregroundStyle(dev.online ? Color.accentColor : Color.secondary)
                             .frame(width: 18)
 
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
-                                Text(dev.hostname.isEmpty ? "未命名设备" : dev.hostname)
+                                Text(title)
                                     .font(.callout.weight(.medium))
                                 if dev.online {
                                     Circle().fill(Color.green).frame(width: 6, height: 6)
                                 }
+                                if dev.isRouter == true {
+                                    deviceTag("主路由器", tint: .blue)
+                                }
+                                if let model = dev.model, !model.isEmpty, model != title {
+                                    deviceTag(model, tint: .purple)
+                                }
+                                if let vendor = dev.vendor, !vendor.isEmpty, !title.contains(vendor) {
+                                    deviceTag(vendor, tint: .secondary)
+                                } else if let os = dev.osHint, !os.isEmpty, !title.contains(os) {
+                                    deviceTag(os, tint: .secondary)
+                                } else if dev.isPrivateMAC == true && dev.hostname.isEmpty && (dev.model?.isEmpty ?? true) {
+                                    deviceTag("隐私 MAC", tint: .orange)
+                                }
                                 if dev.staticBound {
-                                    Text("静态")
-                                        .font(.caption2)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                    deviceTag("静态", tint: .accentColor)
                                 }
                             }
                             Text("\(dev.ip.isEmpty ? "未分配 IP" : dev.ip) · \(dev.mac)")
@@ -381,6 +414,17 @@ struct GatewayPane: View {
                         }
 
                         Spacer()
+
+                        Button {
+                            aliasDraft = store.deviceAliases[dev.mac.lowercased()] ?? ""
+                            renamingDevice = dev
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .help("备注设备名称")
 
                         Toggle("", isOn: Binding(
                             get: { dev.allowed },
@@ -401,6 +445,46 @@ struct GatewayPane: View {
         } header: {
             Text("局域网设备（\(allDevices.count)）")
         }
+    }
+
+    @ViewBuilder
+    private func deviceTag(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.caption2)
+            .foregroundStyle(tint)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(tint.opacity(0.14), in: Capsule())
+    }
+
+    static func deviceSymbol(for dev: DHCPLeaseInfo) -> String {
+        if dev.isRouter == true { return "wifi.router" }
+        let combined = [dev.model, dev.hostname, dev.osHint, dev.vendor]
+            .compactMap { $0 }
+            .joined(separator: " ")
+            .lowercased()
+        if combined.contains("iphone") { return "iphone" }
+        if combined.contains("ipad") { return "ipad" }
+        if combined.contains("macbook") || combined.contains("mbp") { return "laptopcomputer" }
+        if combined.contains("mac") || combined.contains("imac") { return "desktopcomputer" }
+        if combined.contains("apple tv") || combined.contains("appletv") || combined.contains("tv") || combined.contains("cast") {
+            return "appletv"
+        }
+        if combined.contains("homepod") { return "homepod" }
+        if combined.contains("watch") { return "applewatch" }
+        if combined.contains("printer") { return "printer" }
+        if combined.contains("synology") || combined.contains("qnap") || combined.contains("nas") {
+            return "externaldrive.connected.to.line.below"
+        }
+        if combined.contains("android") || combined.contains("pixel") || combined.contains("小米") ||
+            combined.contains("华为") || combined.contains("oppo") || combined.contains("oneplus") ||
+            combined.contains("vivo") || combined.contains("三星") || combined.contains("xiaomi") ||
+            combined.contains("huawei") {
+            return "smartphone"
+        }
+        if combined.contains("apple") { return "iphone" }
+        if dev.isPrivateMAC == true { return "iphone.gen3" }
+        return "desktopcomputer"
     }
 
     static func deviceSymbol(for hostname: String) -> String {

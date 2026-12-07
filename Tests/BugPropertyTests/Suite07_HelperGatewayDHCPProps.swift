@@ -452,6 +452,74 @@ struct Suite07Main {
             }
         }
 
+        // 9. DeviceFingerprinter (OUI, private MAC, DHCP Option 55/60, Apple model) & NetBIOSCodec (200 trials)
+        runner.property(
+            "lan_device_fingerprinter_oui_dhcp_prl_and_netbios_codec",
+            commits: ["device-discovery-enrichment"]
+        ) { rng, trials in
+            // Private MAC detection
+            try propAssert(DeviceFingerprinter.isPrivateMAC("8e:50:1f:43:f2:bc"), "8e:... is private MAC")
+            try propAssert(DeviceFingerprinter.isPrivateMAC("7a:66:49:4d:b0:0b"), "7a:... is private MAC")
+            try propAssert(!DeviceFingerprinter.isPrivateMAC("f8:38:8d:37:f4:2e"), "f8:... is hardware MAC")
+            try propAssert(!DeviceFingerprinter.isPrivateMAC("a0:36:bc:66:fe:67"), "a0:... is hardware MAC")
+            try propAssert(DeviceFingerprinter.vendorForMAC("8e:50:1f:43:f2:bc") == nil, "private MAC must not map to OUI vendor")
+            try propAssertEqual(DeviceFingerprinter.vendorForMAC("a0:36:bc:66:fe:67"), "华硕", "OUI lookup for ASUSTek")
+            try propAssertEqual(DeviceFingerprinter.vendorForMAC("10:90:fa:38:d9:83"), "Apple", "OUI lookup for Apple")
+
+            // Apple model prettifier
+            try propAssertEqual(DeviceFingerprinter.friendlyAppleModel("MacBookPro18,1"), "MacBook Pro", "MacBook Pro model")
+            try propAssertEqual(DeviceFingerprinter.friendlyAppleModel("iPhone16,2"), "iPhone", "iPhone model")
+            try propAssertEqual(DeviceFingerprinter.friendlyAppleModel("AudioAccessory5,1"), "HomePod", "HomePod model")
+
+            // DHCP Option 55/60 OS fingerprinting + codec round-trip
+            let applePRL: [UInt8] = [1, 121, 3, 6, 15, 114, 119, 252]
+            try propAssertEqual(DeviceFingerprinter.osHintFromDHCP(vendorClass: nil, paramRequestList: applePRL), "Apple", "Apple PRL")
+            let winPRL: [UInt8] = [1, 3, 6, 15, 44, 46, 47, 249]
+            try propAssertEqual(DeviceFingerprinter.osHintFromDHCP(vendorClass: "MSFT 5.0", paramRequestList: winPRL), "Windows", "Windows PRL")
+            let androidPRL: [UInt8] = [1, 3, 6, 15, 26, 28, 51, 58, 59]
+            try propAssertEqual(DeviceFingerprinter.osHintFromDHCP(vendorClass: "android-dhcp-14", paramRequestList: androidPRL), "Android", "Android PRL")
+
+            for i in 0..<max(trials, 200) {
+                let tid = Gen.uint16(&rng)
+                let query = NetBIOSCodec.buildNameStatusQuery(transactionID: tid)
+                try propAssertEqual(query.count, 50, "NetBIOS NBSTAT query length == 50")
+
+                // Build valid NetBIOS NBSTAT response with 1 unique workstation name
+                let wsName = "WORKSTATION-\(i % 100)"
+                let paddedName = wsName.padding(toLength: 15, withPad: " ", startingAt: 0)
+                var resp: [UInt8] = [
+                    UInt8((tid >> 8) & 0xFF), UInt8(tid & 0xFF),
+                    0x84, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+                    0x00, // empty compressed name terminator
+                    0x00, 0x21, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 19, // RDLENGTH
+                    1 // NUM_NAMES = 1
+                ]
+                resp.append(contentsOf: paddedName.utf8.prefix(15))
+                resp.append(0x00) // workstation suffix
+                resp.append(contentsOf: [0x04, 0x00]) // unique (group bit = 0)
+                try propAssertEqual(NetBIOSCodec.parseNameStatusResponse(Data(resp), expectedTransactionID: tid), wsName, "NetBIOS parse round-trip")
+                try propAssert(NetBIOSCodec.parseNameStatusResponse(Data(resp), expectedTransactionID: tid &+ 1) == nil, "reject mismatched NetBIOS tid")
+
+                // Fuzz truncated NetBIOS packets
+                let fuzz = Gen.arbitraryData(&rng, lenRange: 0...80)
+                _ = NetBIOSCodec.parseNameStatusResponse(fuzz, expectedTransactionID: tid)
+
+                // DHCP Option 55/60 encode/decode round-trip
+                let mac: [UInt8] = [0x02, 0x11, 0x22, 0x33, UInt8(i & 0xFF), 0x44]
+                let msg = DHCPMessage(
+                    op: 1, xid: Gen.uint32(&rng), chaddr: mac,
+                    messageType: .discover, hostname: "TestHost",
+                    paramRequestList: applePRL, vendorClassID: "android-dhcp-14"
+                )
+                guard let decoded = DHCPMessage.decode(msg.encode()) else {
+                    throw PropFailure("failed to decode DHCP message with Option 55/60")
+                }
+                try propAssertEqual(decoded.paramRequestList, applePRL, "Option 55 round-trip")
+                try propAssertEqual(decoded.vendorClassID, "android-dhcp-14", "Option 60 round-trip")
+            }
+        }
+
         exit(runner.run())
     }
 }
