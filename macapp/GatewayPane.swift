@@ -387,12 +387,22 @@ struct GatewayPane: View {
         }
     }
 
+    private static let onlineDeviceIndigoGradient = LinearGradient(
+        colors: [
+            Color(red: 0.34, green: 0.43, blue: 0.82),
+            Color(red: 0.22, green: 0.29, blue: 0.68),
+        ],
+        startPoint: .top,
+        endPoint: .bottom
+    )
+
     private func deviceCard(_ dev: DHCPLeaseInfo) -> some View {
         let title = store.displayName(for: dev)
         let secondaryTag = deviceSecondaryTag(dev, title: title)
         let gradient: LinearGradient = {
-            if dev.allowed { return MetricTileGradient.green }
-            if dev.isRouter == true { return MetricTileGradient.teal }
+            if dev.allowed { return MetricTileGradient.teal }
+            if dev.isRouter == true { return MetricTileGradient.orange }
+            if dev.online { return Self.onlineDeviceIndigoGradient }
             return MetricTileGradient.slate
         }()
 
