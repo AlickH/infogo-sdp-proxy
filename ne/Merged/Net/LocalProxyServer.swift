@@ -154,6 +154,24 @@ final class LocalProxyServer: @unchecked Sendable {
     /// 缓存 Basic 认证期望值，避免每个 HTTP 请求重复做 Base64 编码。
     var cachedBasicAuth: String?
 
+    /// 通过局域网代理（HTTP/SOCKS5）接入的非回环客户端记录。
+    struct LANClientRecord {
+        let ip: String
+        let firstSeen: TimeInterval
+        var lastSeen: TimeInterval
+        var activeConnections: Int
+        var totalConnections: Int
+        var bytesIn: UInt64
+        var bytesOut: UInt64
+        var protocols: Set<String>
+        var deviceHint: String?
+        var lastUserAgent: String?
+    }
+    let lanClientsLock = NSLock()
+    var lanClients: [String: LANClientRecord] = [:]
+    static let maxLANClients = 64
+    static let lanClientOnlineWindow: TimeInterval = 120
+
     /// 注入当前生效的规则与 UA 规则。隧道重建时重新注入。
     /// MITM 运行时（与 TUN 入口共用同一个实例，见 MergedProvider）。
     var mitmRuntime: MITMRuntime?
@@ -337,9 +355,17 @@ final class LocalProxyServer: @unchecked Sendable {
             return
         }
 
+        let lanClientIP = Self.externalClientIP(from: conn.currentPath?.remoteEndpoint ?? conn.endpoint)
+        if let ip = lanClientIP {
+            recordLANClientConnect(ip: ip, proto: "HTTP")
+        }
+
         Task {
             defer {
                 connQueue.sync { activeConnections -= 1 }
+                if let ip = lanClientIP {
+                    recordLANClientDisconnect(ip: ip)
+                }
             }
             let client = SocketStream(conn: conn)
             let timeout = DispatchWorkItem { conn.cancel() }
@@ -395,6 +421,9 @@ final class LocalProxyServer: @unchecked Sendable {
                         conn.cancel(); return
                     }
                     let ua = Self.userAgent(from: lines)
+                    if let ip = lanClientIP, let ua {
+                        recordLANClientUserAgent(ip: ip, ua: ua)
+                    }
                     let meta = try await openUpstreamWithMeta(host: req.host, port: req.port,
                                                               userAgent: ua,
                                                               inType: "HTTP",
@@ -446,7 +475,10 @@ final class LocalProxyServer: @unchecked Sendable {
                                        policyName: meta.policy,
                                        onClientPayload: { data in _ = httpTap.feedClient(data) },
                                        onServerPayload: { data in _ = httpTap.feedServer(data) },
-                                       onFinish: { down, up in
+                                       onFinish: { [weak self] down, up in
+                                           if let ip = lanClientIP {
+                                               self?.recordLANClientTraffic(ip: ip, bytesIn: down, bytesOut: up)
+                                           }
                                            httpTap.finish(bytesUp: up, bytesDown: down, error: nil)
                                            RequestLog.shared.finish(reqID, bytesIn: down, bytesOut: up, error: nil)
                                        })
@@ -460,6 +492,9 @@ final class LocalProxyServer: @unchecked Sendable {
                 let host = authority.host
                 let port = authority.port
                 let ua = Self.userAgent(from: lines)
+                if let ip = lanClientIP, let ua {
+                    recordLANClientUserAgent(ip: ip, ua: ua)
+                }
 
                 // MITM：系统代理入口与 TUN 共用同一份 host list。
                 //
@@ -534,7 +569,12 @@ final class LocalProxyServer: @unchecked Sendable {
                 await relayStreams(client, upstream,
                                    isProxy: meta.isProxy,
                                    groupName: meta.group,
-                                   policyName: meta.policy)
+                                   policyName: meta.policy,
+                                   onFinish: { [weak self] down, up in
+                                       if let ip = lanClientIP {
+                                           self?.recordLANClientTraffic(ip: ip, bytesIn: down, bytesOut: up)
+                                       }
+                                   })
             } catch {
                 if case LocalProxyError.rejected(let rejectPolicy) = error {
                     Diag.log("proxy", "[\(methodLabel)] 被规则拒绝（\(rejectPolicy.rawValue)）")
@@ -557,6 +597,165 @@ final class LocalProxyServer: @unchecked Sendable {
                 conn.cancel()
             }
         }
+    }
+
+    // MARK: - 局域网代理共享客户端追踪
+
+    /// 从 NWEndpoint 提取非回环客户端 IP；回环或无法解析时返回 nil。
+    static func externalClientIP(from endpoint: NWEndpoint?) -> String? {
+        guard case let .hostPort(host, _)? = endpoint else { return nil }
+        var text = "\(host)"
+        if let pct = text.firstIndex(of: "%") {
+            text = String(text[..<pct])
+        }
+        if text.lowercased().hasPrefix("::ffff:") {
+            text = String(text.dropFirst(7))
+        }
+        guard !text.isEmpty else { return nil }
+        if text == "127.0.0.1" || text == "::1" || text == "localhost" || text.hasPrefix("127.") {
+            return nil
+        }
+        return text
+    }
+
+    func recordLANClientConnect(ip: String, proto: String) {
+        let now = Date().timeIntervalSince1970
+        lanClientsLock.lock()
+        if var rec = lanClients[ip] {
+            rec.lastSeen = now
+            rec.activeConnections += 1
+            rec.totalConnections += 1
+            rec.protocols.insert(proto)
+            lanClients[ip] = rec
+        } else {
+            if lanClients.count >= Self.maxLANClients,
+               let victim = lanClients.values
+                .filter({ $0.activeConnections == 0 })
+                .min(by: { $0.lastSeen < $1.lastSeen }) {
+                lanClients.removeValue(forKey: victim.ip)
+            }
+            lanClients[ip] = LANClientRecord(
+                ip: ip,
+                firstSeen: now,
+                lastSeen: now,
+                activeConnections: 1,
+                totalConnections: 1,
+                bytesIn: 0,
+                bytesOut: 0,
+                protocols: [proto],
+                deviceHint: nil,
+                lastUserAgent: nil
+            )
+        }
+        lanClientsLock.unlock()
+    }
+
+    func recordLANClientDisconnect(ip: String) {
+        let now = Date().timeIntervalSince1970
+        lanClientsLock.lock()
+        if var rec = lanClients[ip] {
+            rec.activeConnections = max(0, rec.activeConnections - 1)
+            rec.lastSeen = now
+            lanClients[ip] = rec
+        }
+        lanClientsLock.unlock()
+    }
+
+    func recordLANClientTraffic(ip: String, bytesIn: UInt64, bytesOut: UInt64) {
+        guard bytesIn > 0 || bytesOut > 0 else { return }
+        let now = Date().timeIntervalSince1970
+        lanClientsLock.lock()
+        if var rec = lanClients[ip] {
+            rec.bytesIn &+= bytesIn
+            rec.bytesOut &+= bytesOut
+            rec.lastSeen = now
+            lanClients[ip] = rec
+        }
+        lanClientsLock.unlock()
+    }
+
+    func recordLANClientUserAgent(ip: String, ua: String) {
+        let trimmed = ua.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let hint = Self.inferDeviceHint(from: trimmed)
+        lanClientsLock.lock()
+        if var rec = lanClients[ip] {
+            if rec.lastUserAgent == nil || hint != nil {
+                rec.lastUserAgent = String(trimmed.prefix(180))
+            }
+            if let hint {
+                if rec.deviceHint == nil || Self.deviceHintPriority(hint) > Self.deviceHintPriority(rec.deviceHint!) {
+                    rec.deviceHint = hint
+                }
+            }
+            lanClients[ip] = rec
+        }
+        lanClientsLock.unlock()
+    }
+
+    func snapshotLANClients() -> [[String: Any]] {
+        let now = Date().timeIntervalSince1970
+        lanClientsLock.lock()
+        let records = Array(lanClients.values)
+        lanClientsLock.unlock()
+        let sorted = records.sorted { lhs, rhs in
+            let lOnline = lhs.activeConnections > 0 || (now - lhs.lastSeen) < Self.lanClientOnlineWindow
+            let rOnline = rhs.activeConnections > 0 || (now - rhs.lastSeen) < Self.lanClientOnlineWindow
+            if lOnline != rOnline { return lOnline }
+            if lhs.lastSeen != rhs.lastSeen { return lhs.lastSeen > rhs.lastSeen }
+            return lhs.ip < rhs.ip
+        }
+        return sorted.map { rec in
+            let online = rec.activeConnections > 0 || (now - rec.lastSeen) < Self.lanClientOnlineWindow
+            var dict: [String: Any] = [
+                "ip": rec.ip,
+                "firstSeen": rec.firstSeen,
+                "lastSeen": rec.lastSeen,
+                "activeConnections": rec.activeConnections,
+                "totalConnections": rec.totalConnections,
+                "bytesIn": rec.bytesIn,
+                "bytesOut": rec.bytesOut,
+                "protocols": rec.protocols.sorted(),
+                "online": online,
+            ]
+            if let hint = rec.deviceHint { dict["deviceHint"] = hint }
+            if let ua = rec.lastUserAgent { dict["lastUserAgent"] = ua }
+            return dict
+        }
+    }
+
+    func clearOfflineLANClients() {
+        let now = Date().timeIntervalSince1970
+        lanClientsLock.lock()
+        lanClients = lanClients.filter { _, rec in
+            rec.activeConnections > 0 || (now - rec.lastSeen) < Self.lanClientOnlineWindow
+        }
+        lanClientsLock.unlock()
+    }
+
+    private static func deviceHintPriority(_ hint: String) -> Int {
+        switch hint {
+        case "iPhone", "iPad", "Apple TV", "Apple Watch", "Mac", "HarmonyOS": return 3
+        case "Android", "Windows", "Linux", "Nintendo Switch", "PlayStation": return 2
+        default: return 1
+        }
+    }
+
+    private static func inferDeviceHint(from ua: String) -> String? {
+        let lower = ua.lowercased()
+        if lower.contains("iphone") { return "iPhone" }
+        if lower.contains("ipad") { return "iPad" }
+        if lower.contains("appletv") || lower.contains("apple tv") { return "Apple TV" }
+        if lower.contains("watchos") || lower.contains("watch,") { return "Apple Watch" }
+        if lower.contains("harmonyos") || lower.contains("openharmony") { return "HarmonyOS" }
+        if lower.contains("android") { return "Android" }
+        if lower.contains("macintosh") || lower.contains("mac os x") || lower.contains("macos") { return "Mac" }
+        if lower.contains("windows nt") || lower.contains("win64") || lower.contains("win32") { return "Windows" }
+        if lower.contains("nintendo switch") { return "Nintendo Switch" }
+        if lower.contains("playstation") { return "PlayStation" }
+        if lower.contains("linux") || lower.contains("ubuntu") || lower.contains("x11;") { return "Linux" }
+        if lower.contains("darwin/") || lower.contains("cfnetwork/") { return "Apple 设备" }
+        return nil
     }
 
 }

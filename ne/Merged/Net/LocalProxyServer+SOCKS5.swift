@@ -52,8 +52,18 @@ extension LocalProxyServer {
         }
         guard allowed else { conn.cancel(); return }
 
+        let lanClientIP = Self.externalClientIP(from: conn.currentPath?.remoteEndpoint ?? conn.endpoint)
+        if let ip = lanClientIP {
+            recordLANClientConnect(ip: ip, proto: "SOCKS5")
+        }
+
         Task {
-            defer { connQueue.sync { activeConnections -= 1 } }
+            defer {
+                connQueue.sync { activeConnections -= 1 }
+                if let ip = lanClientIP {
+                    recordLANClientDisconnect(ip: ip)
+                }
+            }
             let client = SocketStream(conn: conn)
             let timeout = DispatchWorkItem { conn.cancel() }
             DispatchQueue.global().asyncAfter(deadline: .now() + Self.headerTimeout,
@@ -148,7 +158,12 @@ extension LocalProxyServer {
                 await relayStreams(client, upstream,
                                    isProxy: meta.isProxy,
                                    groupName: meta.group,
-                                   policyName: meta.policy)
+                                   policyName: meta.policy,
+                                   onFinish: { [weak self] down, up in
+                                       if let ip = lanClientIP {
+                                           self?.recordLANClientTraffic(ip: ip, bytesIn: down, bytesOut: up)
+                                       }
+                                   })
             } catch {
                 if case LocalProxyError.rejected(let rejectPolicy) = error {
                     Diag.log("proxy", "[SOCKS5] 拒绝（\(rejectPolicy.rawValue)）")

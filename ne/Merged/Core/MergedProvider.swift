@@ -612,6 +612,13 @@ final class MergedProvider: NEPacketTunnelProvider {
             case "traffic-stats":
                 completionHandler?(Self.jsonReply(TrafficStatsStore.shared.snapshot()))
                 return
+            case "lan-proxy-clients":
+                completionHandler?(Self.jsonReply(LocalProxyServer.shared.snapshotLANClients()))
+                return
+            case "lan-proxy-clients-clear":
+                LocalProxyServer.shared.clearOfflineLANClients()
+                completionHandler?(Self.jsonReply(["ok": true]))
+                return
             case "requests":
                 // 实时请求列表（含瞬时速率）：只在内存里，不落到 state.json。
                 completionHandler?(Self.jsonReply(RequestLog.shared.liveSnapshot()))
