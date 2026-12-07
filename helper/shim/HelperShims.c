@@ -1,5 +1,6 @@
 #include "HelperShims.h"
 
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -17,11 +18,10 @@ pid_t flame_responsible_pid(pid_t pid) {
     if (pid <= 1) return pid;
     typedef pid_t (*resp_fn_t)(pid_t);
     static resp_fn_t fn = NULL;
-    static int looked_up = 0;
-    if (!looked_up) {
-        looked_up = 1;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
         fn = (resp_fn_t)dlsym(RTLD_DEFAULT, "responsibility_get_pid_responsible_for_pid");
-    }
+    });
     if (!fn) return pid;
     pid_t rpid = fn(pid);
     return (rpid > 1) ? rpid : pid;
@@ -96,12 +96,11 @@ bool flame_if_is_physical_eligible(const char *ifname) {
 
 static int open_bpf_fd(void) {
     char dev[32];
-    for (int i = 0; i < 64; i++) {
+    for (int i = 0; i < 128; i++) {
         snprintf(dev, sizeof(dev), "/dev/bpf%d", i);
-        int fd = open(dev, O_RDWR);
+        int fd = open(dev, O_RDWR | O_CLOEXEC);
         if (fd >= 0) return fd;
         if (errno != EBUSY) {
-            // Try next anyway in case of sparse devices
             continue;
         }
     }
@@ -157,8 +156,8 @@ static int install_udp_dst_port_filter(int fd, uint16_t dst_port) {
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 17, 0, 6),
         // [4] Load IP flags+frag offset (offset 14 + 6 = 20, half-word)
         BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 20),
-        // [5] If fragment offset bits (0x1FFF) != 0, jump to reject [10]
-        BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x1FFF, 4, 0),
+        // [5] If MF (0x2000) or fragment offset (0x1FFF) != 0, jump to reject [10]
+        BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x3FFF, 4, 0),
         // [6] Load IP header length into X: 4 * (P[14] & 0x0F)
         BPF_STMT(BPF_LDX | BPF_B | BPF_MSH, 14),
         // [7] Load UDP dst port: offset 14 + X + 2 = 16 + X

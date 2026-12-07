@@ -126,12 +126,13 @@ final class HelperServiceManager: ObservableObject {
 """
         let qPlistContent = shellQuote(plistContent)
         let script = [
+            "launchctl bootout \(qLabel) 2>/dev/null || true",
+            "i=0; while pgrep -x FlameHelper >/dev/null 2>&1 && [ $i -lt 30 ]; do sleep 0.1; i=$((i+1)); done",
             "mkdir -p \(qDestDir) /Library/LaunchDaemons",
             "install -o root -g wheel -m 755 \(qSrc) \(qDest)",
             "printf '%s\\n' \(qPlistContent) > \(qPlist)",
             "chown root:wheel \(qPlist)",
             "chmod 644 \(qPlist)",
-            "launchctl bootout \(qLabel) 2>/dev/null || true",
             "launchctl bootstrap system \(qPlist)",
         ].joined(separator: " && ")
 

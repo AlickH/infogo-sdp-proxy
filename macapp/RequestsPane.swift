@@ -582,7 +582,7 @@ private struct RequestsTableContainer: View {
     static func addSrcIPRule(ip: String, exit: String) {
         guard PublicDNS.isIPv4(ip) else { return }
         let policy = exit.isEmpty ? "DIRECT" : exit
-        let line = "SRC-IP,\(ip)/32,\(policy)"
+        let line = "SRC-IP-CIDR,\(ip)/32,\(policy)"
         let profile = ProfileStore.shared
         var rules = profile.profile.rules
         guard !rules.contains(line) else { return }
@@ -955,6 +955,23 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                     let available = AppAttributionStore.shared.isAvailable || HelperGatewayStore.shared.gatewayRunning
                     self.applyAppColumnVisibility(available: available)
                     self.refreshVisibleAppCells()
+                }
+                .store(in: &cancellables)
+
+            HelperGatewayStore.shared.$gatewayRunning
+                .removeDuplicates()
+                .sink { [weak self] gwRunning in
+                    guard let self else { return }
+                    let available = AppAttributionStore.shared.isAvailable || gwRunning
+                    self.applyAppColumnVisibility(available: available)
+                    self.refreshVisibleAppCells()
+                }
+                .store(in: &cancellables)
+
+            HelperGatewayStore.shared.$gatewayStatus
+                .removeDuplicates()
+                .sink { [weak self] _ in
+                    self?.refreshVisibleAppCells()
                 }
                 .store(in: &cancellables)
         }
@@ -1733,13 +1750,7 @@ private final class RequestAppCellView: NSTableCellView {
 
     @MainActor
     func configure(localPort: UInt16?, localIP: String? = nil) {
-        // 非本机局域网源 IP：优先映射为 DHCP 设备名与对应设备图标
-        if let lanDevice = HelperGatewayStore.shared.resolveLANDevice(forIP: localIP) {
-            showBadge(.lanDevice(lanDevice.symbol))
-            label.stringValue = lanDevice.displayName
-            label.textColor = .labelColor
-            return
-        }
+        // 优先匹配本机进程归属（避免本机隧道 IP 如 10.0.0.3 在 10.0.0.0/24 局域网下误判为旁路由设备）
         if let port = localPort,
            let app = AppAttributionStore.shared.ports[port],
            !Self.isRelayProcess(app),
@@ -1764,14 +1775,21 @@ private final class RequestAppCellView: NSTableCellView {
             }
             label.stringValue = app.displayName
             label.textColor = .labelColor
-        } else {
-            currentBadgeKind = nil
-            iconView.image = nil
-            iconView.isHidden = true
-            badgeView.isHidden = true
-            label.stringValue = "—"
-            label.textColor = .tertiaryLabelColor
+            return
         }
+        // 非本机局域网源 IP：映射为 DHCP 设备名与对应设备图标
+        if let lanDevice = HelperGatewayStore.shared.resolveLANDevice(forIP: localIP) {
+            showBadge(.lanDevice(lanDevice.symbol))
+            label.stringValue = lanDevice.displayName
+            label.textColor = .labelColor
+            return
+        }
+        currentBadgeKind = nil
+        iconView.image = nil
+        iconView.isHidden = true
+        badgeView.isHidden = true
+        label.stringValue = "—"
+        label.textColor = .tertiaryLabelColor
     }
 }
 

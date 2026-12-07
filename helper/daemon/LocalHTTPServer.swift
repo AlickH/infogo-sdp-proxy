@@ -100,6 +100,9 @@ final class LocalHTTPServer: @unchecked Sendable {
         src.setEventHandler { [weak self] in
             self?.acceptLoop()
         }
+        src.setCancelHandler {
+            Darwin.close(fd)
+        }
         src.resume()
         acceptSource = src
         return true
@@ -107,12 +110,10 @@ final class LocalHTTPServer: @unchecked Sendable {
 
     func stop() {
         acceptQueue.sync {
-            acceptSource?.cancel()
+            let src = acceptSource
             acceptSource = nil
-            if listenFD >= 0 {
-                close(listenFD)
-                listenFD = -1
-            }
+            listenFD = -1
+            src?.cancel()
         }
     }
 

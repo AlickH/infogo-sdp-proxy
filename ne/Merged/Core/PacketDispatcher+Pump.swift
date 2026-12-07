@@ -484,11 +484,8 @@ extension PacketDispatcher {
                                               localPort: sp,
                                               remoteIP: outgoingDst,
                                               remotePort: dp)
-                            if hdr.isConnectionEnd {
-                                pendingFlowOps.append(.remove(key))
-                            } else {
-                                pendingFlowOps.append(.set(key, kernelSrc))
-                            }
+                            // 即使遇到 FIN 也不立即删除映射，避免远端回程尾包 / FIN-ACK 错路由到全局最后活跃源 IP；由 TTL/容量淘汰清理。
+                            pendingFlowOps.append(.set(key, kernelSrc))
                         } else if hdr.proto == 1,
                                   let icmpKey = SourceRewriter.MultiSourceNATTable.extractFlowKey(from: outgoing, outbound: true) {
                             let key = FlowKey(engine: ObjectIdentifier(engine),

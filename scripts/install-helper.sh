@@ -33,6 +33,13 @@ fi
 
 [[ -x "$SRC" ]] || { echo "找不到 $SRC，请先安装 Flame.app" >&2; exit 1; }
 
+launchctl bootout "system/$LABEL" 2>/dev/null || true
+i=0
+while pgrep -x FlameHelper >/dev/null 2>&1 && [[ $i -lt 30 ]]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+
 mkdir -p "$DEST_DIR" /Library/LaunchDaemons
 install -o root -g wheel -m 755 "$SRC" "$DEST"
 
@@ -43,6 +50,10 @@ cat > "$PLIST" <<PLISTEOF
 <dict>
 	<key>Label</key><string>$LABEL</string>
 	<key>ProgramArguments</key><array><string>$DEST</string></array>
+	<key>MachServices</key>
+	<dict>
+		<key>KLU8GF65GP.com.alick.flame.helper</key><true/>
+	</dict>
 	<key>RunAtLoad</key><true/>
 	<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 	<key>ProcessType</key><string>Background</string>
@@ -53,7 +64,6 @@ PLISTEOF
 chown root:wheel "$PLIST"
 chmod 644 "$PLIST"
 
-launchctl bootout "system/$LABEL" 2>/dev/null || true
 launchctl bootstrap system "$PLIST"
 echo "已安装并启动 root LaunchDaemon: $LABEL → $DEST"
 echo "验证：curl -s http://127.0.0.1:19517/mapping | head -c 200"

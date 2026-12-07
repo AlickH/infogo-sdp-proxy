@@ -98,7 +98,7 @@ public enum GatewayRuleBuilder {
 
         return """
 # Managed by FlameHelper anchor \(FlameHelperConstants.pfAnchorName)
-nat on \(interfaceName) inet from \(cidr) to ! 198.18.0.0/16 -> (\(interfaceName))
+nat on \(interfaceName) inet from \(cidr) to ! { 198.18.0.0/16, \(cidr) } -> (\(interfaceName))
 pass in quick on \(interfaceName) inet from \(cidr) to any keep state
 pass out quick on \(interfaceName) inet from \(cidr) to any keep state
 """
@@ -171,22 +171,23 @@ final class GatewayController: @unchecked Sendable {
 
     func statusPayload(dnsActive: Bool, neHealthy: Bool, degradedToDirect: Bool) -> GatewayStatusPayload {
         let interfaces = Self.listPhysicalInterfaces()
-        let upstreams = Self.readPhysicalUpstreamDNS()
         lock.lock()
         let active = isActive
         let net = activeNetwork
         let err = lastError
         lock.unlock()
+        let upstreams = Self.readPhysicalUpstreamDNS(forInterface: net?.interfaceName ?? config.interfaceName)
 
-        let effective = net ?? interfaces.first(where: \.isPrimary).map {
-            ActiveNetwork(
-                interfaceName: $0.name,
-                lanIP: $0.ipAddress,
-                subnetMask: $0.subnetMask,
-                subnetCIDR: $0.subnetCIDR,
-                networkAddr: GatewayRuleBuilder.parseIPv4($0.ipAddress) ?? in_addr(),
-                prefixLength: 24,
-                macAddress: $0.macAddress
+        let effective: ActiveNetwork? = net ?? interfaces.first(where: \.isPrimary).map { primary in
+            let cidrInfo = GatewayRuleBuilder.networkCIDR(ip: primary.ipAddress, mask: primary.subnetMask)
+            return ActiveNetwork(
+                interfaceName: primary.name,
+                lanIP: primary.ipAddress,
+                subnetMask: primary.subnetMask,
+                subnetCIDR: primary.subnetCIDR,
+                networkAddr: cidrInfo?.network ?? GatewayRuleBuilder.parseIPv4(primary.ipAddress) ?? in_addr(),
+                prefixLength: cidrInfo?.prefixLength ?? 24,
+                macAddress: primary.macAddress
             )
         }
 
@@ -284,6 +285,7 @@ final class GatewayController: @unchecked Sendable {
 
         // 1. 快照并设置 sysctl（forwarding=1, redirect=0 防 ICMP Redirect 踢回主路由）
         lock.lock()
+        let wasActiveBefore = isActive
         let needSnapshot = (savedForwarding == nil && savedRedirect == nil)
         lock.unlock()
 
@@ -309,6 +311,7 @@ final class GatewayController: @unchecked Sendable {
         let fwdRC = flame_sysctl_set_int("net.inet.ip.forwarding", 1)
         let redirRC = flame_sysctl_set_int("net.inet.ip.redirect", 0)
         if fwdRC != 0 || redirRC != 0 {
+            if !wasActiveBefore { rollbackPartialStart() }
             let msg = "设置内核转发参数失败 (forwarding=\(fwdRC), redirect=\(redirRC))"
             setError(msg)
             return (false, msg)
@@ -320,6 +323,7 @@ final class GatewayController: @unchecked Sendable {
         lock.unlock()
         if !hasToken {
             guard let token = enablePFWithToken() else {
+                if !wasActiveBefore { rollbackPartialStart() }
                 let msg = "启用 pfctl -E 失败"
                 setError(msg)
                 return (false, msg)
@@ -330,6 +334,7 @@ final class GatewayController: @unchecked Sendable {
         }
 
         if !loadPFAnchor(rulesText: rulesText) {
+            if !wasActiveBefore { rollbackPartialStart() }
             let msg = "加载 pf Anchor \(FlameHelperConstants.pfAnchorName) 失败"
             setError(msg)
             return (false, msg)
@@ -356,6 +361,28 @@ final class GatewayController: @unchecked Sendable {
             onNetworkChanged?(nextNet)
         }
         return (true, nil)
+    }
+
+    private func rollbackPartialStart() {
+        lock.lock()
+        let token = pfEnableToken
+        let origFwd = savedForwarding
+        let origRedir = savedRedirect
+        pfEnableToken = nil
+        savedForwarding = nil
+        savedRedirect = nil
+        lock.unlock()
+
+        flushPFAnchor()
+        if let token {
+            releasePFToken(token)
+        }
+        if let origFwd {
+            _ = flame_sysctl_set_int("net.inet.ip.forwarding", origFwd)
+        }
+        if let origRedir {
+            _ = flame_sysctl_set_int("net.inet.ip.redirect", origRedir)
+        }
     }
 
     private func setError(_ msg: String) {
@@ -405,11 +432,15 @@ final class GatewayController: @unchecked Sendable {
         var outPipe: [Int32] = [-1, -1]
         if stdinData != nil {
             guard pipe(&inPipe) == 0 else { return (-1, "") }
+            _ = fcntl(inPipe[0], F_SETFD, FD_CLOEXEC)
+            _ = fcntl(inPipe[1], F_SETFD, FD_CLOEXEC)
         }
         guard pipe(&outPipe) == 0 else {
             if inPipe[0] >= 0 { close(inPipe[0]); close(inPipe[1]) }
             return (-1, "")
         }
+        _ = fcntl(outPipe[0], F_SETFD, FD_CLOEXEC)
+        _ = fcntl(outPipe[1], F_SETFD, FD_CLOEXEC)
 
         var actions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&actions)
@@ -459,13 +490,17 @@ final class GatewayController: @unchecked Sendable {
         var buf = [UInt8](repeating: 0, count: 4096)
         while true {
             let n = read(outPipe[0], &buf, buf.count)
-            if n <= 0 { break }
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
             outputData.append(contentsOf: buf[0..<n])
         }
         close(outPipe[0])
 
         var status: Int32 = 0
-        waitpid(child, &status, 0)
+        while waitpid(child, &status, 0) < 0 && errno == EINTR {}
         let exitCode: Int32 = ((status & 0x7f) == 0) ? ((status >> 8) & 0xff) : -1
         return (exitCode, String(decoding: outputData, as: UTF8.self))
     }
@@ -512,39 +547,107 @@ final class GatewayController: @unchecked Sendable {
     }
 
     static func primaryPhysicalInterfaceName() -> String? {
-        guard let store = SCDynamicStoreCreate(nil, "com.alick.flame.helper.query" as CFString, nil, nil),
-              let dict = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? [String: Any],
-              let primary = dict["PrimaryInterface"] as? String else {
+        guard let store = SCDynamicStoreCreate(nil, "com.alick.flame.helper.query" as CFString, nil, nil) else {
             return nil
         }
-        return primary
+        if let dict = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? [String: Any],
+           let primary = dict["PrimaryInterface"] as? String,
+           GatewayRuleBuilder.isValidPhysicalInterfaceName(primary),
+           flame_if_is_physical_eligible(primary) {
+            return primary
+        }
+        // VPN（utun*）接管默认路由时，Global/IPv4 PrimaryInterface 会指向 utun；
+        // 此时按系统服务顺序查找第一个在线的物理网卡。
+        if let setup = SCDynamicStoreCopyValue(store, "Setup:/Network/Global/IPv4" as CFString) as? [String: Any],
+           let order = setup["ServiceOrder"] as? [String] {
+            for sid in order {
+                if let ipDict = SCDynamicStoreCopyValue(store, "State:/Network/Service/\(sid)/IPv4" as CFString) as? [String: Any],
+                   let ifName = ipDict["InterfaceName"] as? String,
+                   GatewayRuleBuilder.isValidPhysicalInterfaceName(ifName),
+                   flame_if_is_physical_eligible(ifName) {
+                    return ifName
+                }
+            }
+        }
+        if let keys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/.*/IPv4" as CFString) as? [String] {
+            for key in keys {
+                if let ipDict = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any],
+                   let ifName = ipDict["InterfaceName"] as? String,
+                   GatewayRuleBuilder.isValidPhysicalInterfaceName(ifName),
+                   flame_if_is_physical_eligible(ifName) {
+                    return ifName
+                }
+            }
+        }
+        return nil
     }
 
-    static func readPhysicalUpstreamDNS() -> [String] {
+    private static func activeUtunIPv4Addresses() -> Set<String> {
+        var result = Set<String>()
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0, let first = ifap else { return result }
+        defer { freeifaddrs(first) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            let name = String(cString: cur.pointee.ifa_name)
+            if name.hasPrefix("utun"),
+               let addr = cur.pointee.ifa_addr,
+               Int32(addr.pointee.sa_family) == AF_INET {
+                let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                let ip = GatewayRuleBuilder.formatIPv4(sin.sin_addr)
+                if !ip.isEmpty { result.insert(ip) }
+            }
+            ptr = cur.pointee.ifa_next
+        }
+        return result
+    }
+
+    static func readPhysicalUpstreamDNS(forInterface targetIface: String? = nil) -> [String] {
         guard let store = SCDynamicStoreCreate(nil, "com.alick.flame.helper.dnsquery" as CFString, nil, nil) else {
             return ["223.5.5.5", "8.8.8.8"]
         }
+        let wantedIface: String? = {
+            if let targetIface, !targetIface.isEmpty,
+               GatewayRuleBuilder.isValidPhysicalInterfaceName(targetIface) {
+                return targetIface
+            }
+            return primaryPhysicalInterfaceName()
+        }()
+
+        let utunIPs = activeUtunIPv4Addresses()
         var candidates: [String] = []
 
-        if let globalIPv4 = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? [String: Any],
-           let serviceID = globalIPv4["PrimaryService"] as? String {
-            let serviceKey = "State:/Network/Service/\(serviceID)/DNS" as CFString
-            if let dnsDict = SCDynamicStoreCopyValue(store, serviceKey) as? [String: Any],
-               let servers = dnsDict["ServerAddresses"] as? [String] {
-                candidates.append(contentsOf: servers)
-            }
-            // Fallback to router IP of primary service if DNS is hijacked
-            let ipKey = "State:/Network/Service/\(serviceID)/IPv4" as CFString
-            if let ipDict = SCDynamicStoreCopyValue(store, ipKey) as? [String: Any],
-               let router = ipDict["Router"] as? String {
-                candidates.append(router)
+        if let keys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/.*/IPv4" as CFString) as? [String] {
+            for key in keys {
+                guard let ipDict = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any],
+                      let ifName = ipDict["InterfaceName"] as? String,
+                      GatewayRuleBuilder.isValidPhysicalInterfaceName(ifName),
+                      flame_if_is_physical_eligible(ifName) else {
+                    continue
+                }
+                if let wantedIface, ifName != wantedIface { continue }
+
+                // key 形如 State:/Network/Service/<sid>/IPv4
+                let comps = key.split(separator: "/")
+                guard comps.count >= 5 else { continue }
+                let sid = String(comps[3])
+                let dnsKey = "State:/Network/Service/\(sid)/DNS" as CFString
+                if let dnsDict = SCDynamicStoreCopyValue(store, dnsKey) as? [String: Any],
+                   let servers = dnsDict["ServerAddresses"] as? [String] {
+                    candidates.append(contentsOf: servers)
+                }
+                if let router = ipDict["Router"] as? String {
+                    candidates.append(router)
+                }
             }
         }
 
         var filtered: [String] = []
         for ip in candidates {
             guard GatewayRuleBuilder.parseIPv4(ip) != nil else { continue }
-            if ip.hasPrefix("198.18.") || ip.hasPrefix("127.") { continue }
+            if ip.hasPrefix("198.18.") || ip.hasPrefix("198.19.") || ip.hasPrefix("127.") || utunIPs.contains(ip) {
+                continue
+            }
             if !filtered.contains(ip) { filtered.append(ip) }
         }
         if filtered.isEmpty {

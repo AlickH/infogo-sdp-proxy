@@ -94,6 +94,9 @@ final class HelperGatewayStore: ObservableObject {
 
     func removeDetailObserver() {
         detailObserverCount = max(0, detailObserverCount - 1)
+        guard statusObserverCount == 0 && detailObserverCount == 0 else { return }
+        statusTimer?.invalidate()
+        statusTimer = nil
     }
 
     func refreshAll() {
@@ -129,6 +132,8 @@ final class HelperGatewayStore: ObservableObject {
                             if !self.features.isEmpty { self.features = [] }
                             if self.gatewayRunning { self.gatewayRunning = false }
                             if self.dhcpRunning { self.dhcpRunning = false }
+                            if self.gatewayStatus != GatewayStatusPayload() { self.gatewayStatus = GatewayStatusPayload() }
+                            if self.dhcpLeases != DHCPLeasesPayload() { self.dhcpLeases = DHCPLeasesPayload() }
                             if !self.deviceByIP.isEmpty { self.deviceByIP = [:] }
                         }
                     }
@@ -374,7 +379,8 @@ final class HelperGatewayStore: ObservableObject {
     /// 优先匹配 DHCP 租约/已发现设备的主机名；若为手动配置旁路由设备（未走 DHCP），
     /// 在网关启用且源 IP 属于当前物理局域网网段且不等于本机 LAN IP 时，回退显示设备 IP。
     func resolveLANDevice(forIP ip: String?) -> (displayName: String, symbol: String, ip: String)? {
-        guard let raw = ip?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard isHelperRunning,
+              let raw = ip?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,
               !raw.hasPrefix("127."),
               !raw.hasPrefix("198.18."),
@@ -386,7 +392,8 @@ final class HelperGatewayStore: ObservableObject {
             let name = dev.hostname.isEmpty ? raw : dev.hostname
             return (name, GatewayPane.deviceSymbol(for: dev.hostname), raw)
         }
-        guard gatewayStatus.gatewayActive,
+        guard gatewayRunning,
+              gatewayStatus.gatewayActive,
               !gatewayStatus.lanIP.isEmpty,
               !gatewayStatus.subnetMask.isEmpty,
               Self.isSameIPv4Subnet(raw, gatewayStatus.lanIP, mask: gatewayStatus.subnetMask) else {

@@ -6,7 +6,7 @@ public enum FlameHelperConstants {
     public static let httpHost = "127.0.0.1"
     public static let httpPort: UInt16 = 19517
     public static let pushPort: UInt16 = 19518
-    public static let pfAnchorName = "com.alick.flame.gateway"
+    public static let pfAnchorName = "com.apple/com.alick.flame.gateway"
     public static let teamID = "KLU8GF65GP"
     public static let allowedBundleIDs: Set<String> = [
         "com.alick.flame",

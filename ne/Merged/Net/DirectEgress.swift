@@ -166,6 +166,49 @@ final class PhysicalPath: @unchecked Sendable {
         }
         return nil
     }
+
+    /// 返回所有活跃物理网卡的 IPv4 局域网网段 CIDR（包含主网卡与次级网卡），用于旁路由回程防环路。
+    static func allLocalSubnets() -> [String] {
+        let ignoredPrefixes = ["lo", "utun", "awdl", "llw", "anpi", "ap", "gif", "stf", "iptap", "pktap", "feth", "vmenet", "bridge"]
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
+        defer { freeifaddrs(ifaddr) }
+        var seen = Set<String>()
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            let ifa = cur.pointee
+            let name = String(cString: ifa.ifa_name)
+            let flags = Int32(ifa.ifa_flags)
+            let isPhysical = !ignoredPrefixes.contains(where: { name.hasPrefix($0) })
+                && (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING)
+                && (flags & (IFF_LOOPBACK | IFF_POINTOPOINT)) == 0
+            if isPhysical,
+               let sa = ifa.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET),
+               let mask = ifa.ifa_netmask {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                let hostLen = socklen_t(sa.pointee.sa_len)
+                if getnameinfo(sa, hostLen, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: host)
+                    if !ip.hasPrefix("169.254."),
+                       let addrNetOrder = IPPrefix.parseIP(ip) {
+                        let maskHost = UInt32(bigEndian: mask.withMemoryRebound(
+                            to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr })
+                        if maskHost != 0 {
+                            let base = UInt32(bigEndian: addrNetOrder) & maskHost
+                            let bits = maskHost.nonzeroBitCount
+                            let octets = [
+                                (base >> 24) & 255, (base >> 16) & 255,
+                                (base >> 8) & 255, base & 255,
+                            ].map(String.init).joined(separator: ".")
+                            seen.insert("\(octets)/\(bits)")
+                        }
+                    }
+                }
+            }
+            ptr = ifa.ifa_next
+        }
+        return seen.sorted()
+    }
 }
 
 /// DIRECT 出站的真正实现：在用户态终结连接，再用绑定物理网卡的 POSIX socket 拨号。

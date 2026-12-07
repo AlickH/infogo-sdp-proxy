@@ -394,7 +394,10 @@ final class PacketDispatcher: @unchecked Sendable {
         parts.append("a:" + list.flatMap(\.addresses).sorted().joined(separator: ","))
         parts.append("r:" + list.flatMap(\.routes).sorted().joined(separator: ","))
         parts.append("rr:" + ruleTunnelCIDRs.sorted().joined(separator: ","))
-        let merged = list.flatMap(\.excludeRoutes) + lock.withLock { extraExcludes }
+        var merged = list.flatMap(\.excludeRoutes) + lock.withLock { extraExcludes }
+        for lan in PhysicalPath.allLocalSubnets() where !merged.contains(lan) {
+            merged.append(lan)
+        }
         parts.append("x:" + merged.sorted().joined(separator: ","))
         parts.append("d:" + list.flatMap(\.dnsServers).joined(separator: ","))
         parts.append("m:" + list.map(\.dnsMatchDomain).filter { !$0.isEmpty }.joined(separator: ","))
@@ -539,9 +542,9 @@ final class PacketDispatcher: @unchecked Sendable {
             let claimedTunnelCIDRs = Set(list.filter { !$0.terminatesFlows }.flatMap(\.routes) + ruleTunnelCIDRs)
             let declared = list.flatMap(\.excludeRoutes)
             var merged = declared + lock.withLock { extraExcludes }
-            // 始终保留当前物理局域网网段在 excludedRoutes 中：
+            // 始终保留当前活跃物理局域网网段（含主网卡与次级网卡）在 excludedRoutes 中：
             // 既保障本机局域网直连，也避免旁路由网关模式下写回 utun 的回程包（dst = 局域网设备 IP）被再次吸回 utun 形成环路。
-            if let lan = PhysicalPath.localSubnet(), !merged.contains(lan) {
+            for lan in PhysicalPath.allLocalSubnets() where !merged.contains(lan) {
                 merged.append(lan)
             }
             if takeover.installsDefaultRoute {

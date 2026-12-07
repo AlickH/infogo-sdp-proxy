@@ -69,10 +69,11 @@ final class LANDnsForwarder: @unchecked Sendable {
             fputs("FlameHelper: LANDnsForwarder UDP bind \(bindIP):53 failed errno=\(errno)\n", stderr)
             return false
         }
-        let tfd = makeBoundSocket(type: SOCK_STREAM, addr: addr) ?? -1
+        var tfd = makeBoundSocket(type: SOCK_STREAM, addr: addr) ?? -1
         if tfd >= 0 {
             if listen(tfd, 32) < 0 {
                 close(tfd)
+                tfd = -1
             }
         }
 
@@ -80,12 +81,19 @@ final class LANDnsForwarder: @unchecked Sendable {
         uSrc.setEventHandler { [weak self] in
             self?.handleUDPReadable()
         }
+        uSrc.setCancelHandler {
+            Darwin.close(ufd)
+        }
 
         var tSrc: DispatchSourceRead?
         if tfd >= 0 {
-            let src = DispatchSource.makeReadSource(fileDescriptor: tfd, queue: listenQueue)
+            let boundTFD = tfd
+            let src = DispatchSource.makeReadSource(fileDescriptor: boundTFD, queue: listenQueue)
             src.setEventHandler { [weak self] in
                 self?.handleTCPAcceptable()
+            }
+            src.setCancelHandler {
+                Darwin.close(boundTFD)
             }
             tSrc = src
         }
@@ -108,8 +116,6 @@ final class LANDnsForwarder: @unchecked Sendable {
             lock.lock()
             let uSrc = udpSource
             let tSrc = tcpSource
-            let ufd = udpFD
-            let tfd = tcpFD
             udpSource = nil
             tcpSource = nil
             udpFD = -1
@@ -119,8 +125,6 @@ final class LANDnsForwarder: @unchecked Sendable {
 
             uSrc?.cancel()
             tSrc?.cancel()
-            if ufd >= 0 { close(ufd) }
-            if tfd >= 0 { close(tfd) }
         }
     }
 
@@ -210,6 +214,10 @@ final class LANDnsForwarder: @unchecked Sendable {
         while true {
             let clientFD = accept(fd, nil, nil)
             if clientFD < 0 { break }
+            let cflags = fcntl(clientFD, F_GETFL, 0)
+            if cflags >= 0 && (cflags & O_NONBLOCK) != 0 {
+                _ = fcntl(clientFD, F_SETFL, cflags & ~O_NONBLOCK)
+            }
             let upstreams = currentUpstreamList()
             workerQueue.async {
                 Self.handleTCPClient(fd: clientFD, upstreams: upstreams)
@@ -231,7 +239,9 @@ final class LANDnsForwarder: @unchecked Sendable {
         var queryBuf = [UInt8](repeating: 0, count: msgLen)
         guard readExact(fd: fd, buf: &queryBuf, count: msgLen) else { return }
 
-        guard let resp = forwardUDP(query: Data(queryBuf), upstreams: upstreams), resp.count <= 65535 else {
+        let queryData = Data(queryBuf)
+        let resp = forwardTCPOrUDP(query: queryData, upstreams: upstreams)
+        guard let resp, resp.count <= 65535 else {
             return
         }
         var out = Data(capacity: 2 + resp.count)
@@ -243,7 +253,11 @@ final class LANDnsForwarder: @unchecked Sendable {
             var sent = 0
             while sent < raw.count {
                 let w = write(fd, base.advanced(by: sent), raw.count - sent)
-                if w <= 0 { break }
+                if w < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if w == 0 { break }
                 sent += w
             }
         }
@@ -255,10 +269,78 @@ final class LANDnsForwarder: @unchecked Sendable {
             let r = buf.withUnsafeMutableBytes { raw in
                 read(fd, raw.baseAddress!.advanced(by: offset), count - offset)
             }
-            if r <= 0 { return false }
+            if r < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if r == 0 { return false }
             offset += r
         }
         return true
+    }
+
+    private static func forwardTCPOrUDP(query: Data, upstreams: [String]) -> Data? {
+        for upstream in upstreams {
+            if upstream != neDNSIP, let tcpResp = forwardTCP(query: query, upstream: upstream) {
+                return tcpResp
+            }
+            if let udpResp = forwardUDP(query: query, upstreams: [upstream]) {
+                return udpResp
+            }
+        }
+        return nil
+    }
+
+    private static func forwardTCP(query: Data, upstream: String) -> Data? {
+        guard let addr = GatewayRuleBuilder.parseIPv4(upstream) else { return nil }
+        let sock = socket(AF_INET, SOCK_STREAM, 0)
+        guard sock >= 0 else { return nil }
+        defer { close(sock) }
+
+        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var sin = sockaddr_in()
+        sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        sin.sin_family = sa_family_t(AF_INET)
+        sin.sin_port = dnsPort.bigEndian
+        sin.sin_addr = addr
+
+        let connRC = withUnsafePointer(to: &sin) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                connect(sock, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connRC == 0 else { return nil }
+
+        var framed = Data(capacity: 2 + query.count)
+        framed.append(UInt8((query.count >> 8) & 0xFF))
+        framed.append(UInt8(query.count & 0xFF))
+        framed.append(query)
+        let writeOK = framed.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var sent = 0
+            while sent < raw.count {
+                let w = write(sock, base.advanced(by: sent), raw.count - sent)
+                if w < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if w == 0 { return false }
+                sent += w
+            }
+            return true
+        }
+        guard writeOK else { return nil }
+
+        var respLenBuf = [UInt8](repeating: 0, count: 2)
+        guard readExact(fd: sock, buf: &respLenBuf, count: 2) else { return nil }
+        let respLen = Int(respLenBuf[0]) << 8 | Int(respLenBuf[1])
+        guard respLen >= 12 && respLen <= 65535 else { return nil }
+        var respBuf = [UInt8](repeating: 0, count: respLen)
+        guard readExact(fd: sock, buf: &respBuf, count: respLen) else { return nil }
+        return Data(respBuf)
     }
 
     private static func forwardUDP(query: Data, upstreams: [String]) -> Data? {

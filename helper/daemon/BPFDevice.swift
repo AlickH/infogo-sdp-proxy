@@ -161,12 +161,15 @@ public enum RawFrameCodec {
 
         let ipTotalLen = (Int(b[ipOff + 2]) << 8) | Int(b[ipOff + 3])
         guard ipTotalLen >= ihl + 8, ipOff + ipTotalLen <= b.count else { return nil }
+        // 拒绝分片 IPv4 包（MF 或 frag_offset != 0）
+        let fragFlags = (UInt16(b[ipOff + 6]) << 8) | UInt16(b[ipOff + 7])
+        guard (fragFlags & 0x3FFF) == 0 else { return nil }
 
         let udpOff = ipOff + ihl
         let srcPort = (UInt16(b[udpOff]) << 8) | UInt16(b[udpOff + 1])
         let dstPort = (UInt16(b[udpOff + 2]) << 8) | UInt16(b[udpOff + 3])
         let udpLen = (Int(b[udpOff + 4]) << 8) | Int(b[udpOff + 5])
-        guard udpLen >= 8, udpOff + udpLen <= b.count else { return nil }
+        guard udpLen >= 8, udpOff + udpLen <= ipOff + ipTotalLen else { return nil }
 
         let srcH = (UInt32(b[ipOff + 12]) << 24)
             | (UInt32(b[ipOff + 13]) << 16)
@@ -246,41 +249,51 @@ final class BPFDevice: @unchecked Sendable {
     private var onFrame: (@Sendable (Data) -> Void)?
 
     func open(interfaceName: String, onFrame: @escaping @Sendable (Data) -> Void) -> Bool {
-        close()
-        var actualLen: UInt32 = 0
-        let newFD = flame_bpf_open_and_configure(interfaceName, &actualLen)
-        guard newFD >= 0, actualLen > 0 else { return false }
+        readQueue.sync {
+            closeLocked()
+            var actualLen: UInt32 = 0
+            let newFD = flame_bpf_open_and_configure(interfaceName, &actualLen)
+            guard newFD >= 0, actualLen > 0 else { return false }
 
-        let src = DispatchSource.makeReadSource(fileDescriptor: newFD, queue: readQueue)
-        src.setEventHandler { [weak self] in
-            self?.handleReadable()
+            let src = DispatchSource.makeReadSource(fileDescriptor: newFD, queue: readQueue)
+            src.setEventHandler { [weak self] in
+                self?.handleReadable()
+            }
+            src.setCancelHandler {
+                Darwin.close(newFD)
+            }
+
+            lock.lock()
+            self.fd = newFD
+            self.bufLen = Int(actualLen)
+            self.onFrame = onFrame
+            self.readSource = src
+            lock.unlock()
+
+            src.resume()
+            return true
         }
-
-        lock.lock()
-        self.fd = newFD
-        self.bufLen = Int(actualLen)
-        self.onFrame = onFrame
-        self.readSource = src
-        lock.unlock()
-
-        src.resume()
-        return true
     }
 
     func close() {
         readQueue.sync {
-            lock.lock()
-            let src = readSource
-            let oldFD = fd
-            readSource = nil
-            fd = -1
-            onFrame = nil
-            lock.unlock()
+            closeLocked()
+        }
+    }
 
-            src?.cancel()
-            if oldFD >= 0 {
-                Darwin.close(oldFD)
-            }
+    private func closeLocked() {
+        lock.lock()
+        let src = readSource
+        let oldFD = fd
+        readSource = nil
+        fd = -1
+        onFrame = nil
+        lock.unlock()
+
+        if let src {
+            src.cancel()
+        } else if oldFD >= 0 {
+            Darwin.close(oldFD)
         }
     }
 
@@ -292,8 +305,11 @@ final class BPFDevice: @unchecked Sendable {
         guard curFD >= 0 else { return false }
         return frame.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return false }
-            let w = Darwin.write(curFD, base, raw.count)
-            return w == raw.count
+            while true {
+                let w = Darwin.write(curFD, base, raw.count)
+                if w < 0 && errno == EINTR { continue }
+                return w == raw.count
+            }
         }
     }
 
@@ -306,10 +322,16 @@ final class BPFDevice: @unchecked Sendable {
         guard curFD >= 0, let callback else { return }
 
         var buf = [UInt8](repeating: 0, count: blen)
-        let n = Darwin.read(curFD, &buf, blen)
-        guard n > 0 else { return }
-
-        Self.extractFrames(from: buf, count: n, handler: callback)
+        while true {
+            let n = Darwin.read(curFD, &buf, blen)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+            if n == 0 { return }
+            Self.extractFrames(from: buf, count: n, handler: callback)
+            return
+        }
     }
 
     static func extractFrames(from buf: [UInt8], count: Int, handler: (Data) -> Void) {
@@ -362,20 +384,33 @@ final class BPFDevice: @unchecked Sendable {
             targetIP: targetIP
         ) else { return false }
 
-        req.withUnsafeBytes { raw in
-            if let base = raw.baseAddress {
-                _ = Darwin.write(fd, base, raw.count)
+        let wroteOK: Bool = req.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            while true {
+                let w = Darwin.write(fd, base, raw.count)
+                if w < 0 && errno == EINTR { continue }
+                return w == raw.count
             }
         }
+        guard wroteOK else { return false }
 
         let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutMs) * 1_000_000
         var buf = [UInt8](repeating: 0, count: Int(actualLen))
         var occupied = false
 
-        while DispatchTime.now().uptimeNanoseconds < deadline && !occupied {
+        while !occupied {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            guard nowNs < deadline else { break }
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let remMs = Int32(max(1, Int((deadline - DispatchTime.now().uptimeNanoseconds) / 1_000_000)))
+            let remMs = Int32(max(1, Int((deadline - nowNs) / 1_000_000)))
             let pr = poll(&pfd, 1, min(remMs, 50))
+            if pr < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                break
+            }
             if pr > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
                 let n = Darwin.read(fd, &buf, buf.count)
                 if n > 0 {
@@ -413,20 +448,33 @@ final class BPFDevice: @unchecked Sendable {
             payload: discover
         ) else { return nil }
 
-        frame.withUnsafeBytes { raw in
-            if let base = raw.baseAddress {
-                _ = Darwin.write(fd, base, raw.count)
+        let wroteOK: Bool = frame.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            while true {
+                let w = Darwin.write(fd, base, raw.count)
+                if w < 0 && errno == EINTR { continue }
+                return w == raw.count
             }
         }
+        guard wroteOK else { return nil }
 
         let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutMs) * 1_000_000
         var buf = [UInt8](repeating: 0, count: Int(actualLen))
         var detectedServer: String?
 
-        while DispatchTime.now().uptimeNanoseconds < deadline && detectedServer == nil {
+        while detectedServer == nil {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            guard nowNs < deadline else { break }
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let remMs = Int32(max(1, Int((deadline - DispatchTime.now().uptimeNanoseconds) / 1_000_000)))
+            let remMs = Int32(max(1, Int((deadline - nowNs) / 1_000_000)))
             let pr = poll(&pfd, 1, min(remMs, 80))
+            if pr < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                break
+            }
             if pr > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
                 let n = Darwin.read(fd, &buf, buf.count)
                 if n > 0 {

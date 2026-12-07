@@ -77,14 +77,27 @@ struct GatewayPane: View {
             }
             prefillDefaultPoolIfNeeded()
         }
+        .onChange(of: status.dnsActive) { _, newActive in
+            if status.gatewayActive {
+                dnsEnabled = newActive
+            }
+        }
         .onChange(of: dhcp.running) { _, _ in
             syncDHCPFieldsFromServer()
         }
     }
 
     private func syncInitialFields() {
-        if selectedInterface.isEmpty && !status.interfaceName.isEmpty {
-            selectedInterface = status.interfaceName
+        if selectedInterface.isEmpty {
+            if !status.interfaceName.isEmpty {
+                selectedInterface = status.interfaceName
+            } else if let first = status.availableInterfaces.first(where: \.isPrimary)?.name
+                        ?? status.availableInterfaces.first?.name {
+                selectedInterface = first
+            }
+        }
+        if status.gatewayActive {
+            dnsEnabled = status.dnsActive
         }
         syncDHCPFieldsFromServer()
         prefillDefaultPoolIfNeeded()
@@ -138,25 +151,33 @@ struct GatewayPane: View {
             .disabled(store.isApplying)
 
             if !status.availableInterfaces.isEmpty {
-                Picker("物理网卡", selection: $selectedInterface) {
+                Picker("物理网卡", selection: Binding(
+                    get: { effectiveInterfaceName },
+                    set: { newIface in
+                        guard newIface != selectedInterface else { return }
+                        selectedInterface = newIface
+                        guard status.gatewayActive, !newIface.isEmpty else { return }
+                        let cfg = GatewayConfigPayload(
+                            enabled: true,
+                            interfaceName: newIface,
+                            dnsEnabled: dnsEnabled
+                        )
+                        store.applyGatewayConfig(cfg)
+                    }
+                )) {
                     ForEach(status.availableInterfaces) { iface in
                         Text(iface.isPrimary ? "\(iface.displayName) · 推荐" : iface.displayName)
                             .tag(iface.name)
                     }
                 }
-                .onChange(of: selectedInterface) { _, newIface in
-                    guard status.gatewayActive, !newIface.isEmpty else { return }
-                    let cfg = GatewayConfigPayload(
-                        enabled: true,
-                        interfaceName: newIface,
-                        dnsEnabled: dnsEnabled
-                    )
-                    store.applyGatewayConfig(cfg)
-                }
+                .disabled(store.isApplying)
             }
 
-            Toggle("局域网 DNS 代理（:53）", isOn: $dnsEnabled)
-                .onChange(of: dnsEnabled) { _, newVal in
+            Toggle("局域网 DNS 代理（:53）", isOn: Binding(
+                get: { dnsEnabled },
+                set: { newVal in
+                    guard newVal != dnsEnabled else { return }
+                    dnsEnabled = newVal
                     guard status.gatewayActive else { return }
                     let cfg = GatewayConfigPayload(
                         enabled: true,
@@ -165,6 +186,8 @@ struct GatewayPane: View {
                     )
                     store.applyGatewayConfig(cfg)
                 }
+            ))
+            .disabled(store.isApplying)
 
             LabeledContent("本机局域网 IP") {
                 Text(status.lanIP.isEmpty ? "—" : status.lanIP)

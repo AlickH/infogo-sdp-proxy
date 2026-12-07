@@ -362,6 +362,20 @@ struct Suite02Main {
                 icmpRep[16] = 10; icmpRep[17] = 0; icmpRep[18] = 0; icmpRep[19] = 3
                 icmpRep[20] = 0
                 try propAssertEqual(nat.resolveReturnDestination(for: Data(icmpRep)), lanU32, "ICMP Echo reply restored to LAN IP")
+
+                // Local Mac connection reusing same 5-tuple must clear stale LAN entry
+                let localReusePkt = Gen.ipv4TCPPacket(
+                    src: (198, 19, 0, 1), dst: remoteO,
+                    srcPort: sp, dstPort: dp, seq: 1, ack: 0, flags: 0x02, payload: []
+                )
+                try propAssert(!nat.recordOutbound(localReusePkt), "local tunnel IP returns false")
+                try propAssertEqual(nat.resolveReturnDestination(for: returnPkt), localTunnelU32, "stale LAN entry cleared on local port reuse")
+
+                // Non-first IPv4 fragment must not extract bogus ports
+                var nonFirstFrag = Array(lanPkt)
+                nonFirstFrag[6] = 0x00
+                nonFirstFrag[7] = 0x08 // fragOffset = 8
+                try propAssert(SourceRewriter.MultiSourceNATTable.extractFlowKey(from: Data(nonFirstFrag), outbound: true) == nil, "reject non-first IPv4 fragment")
             }
         }
 

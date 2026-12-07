@@ -37,9 +37,11 @@ final class GatewayWatchdog: @unchecked Sendable {
     }
 
     func stop() {
-        timer?.cancel()
-        timer = nil
-        unregisterPowerNotifications()
+        queue.sync {
+            timer?.cancel()
+            timer = nil
+            unregisterPowerNotifications()
+        }
     }
 
     func currentState() -> State {

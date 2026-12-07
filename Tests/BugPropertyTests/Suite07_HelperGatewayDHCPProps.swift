@@ -205,7 +205,8 @@ struct Suite07Main {
                 ) else {
                     throw PropFailure("generatePFAnchorRules returned nil")
                 }
-                try propAssert(rules.contains("nat on \(iface) inet from \(netInfo.cidr) to ! 198.18.0.0/16 -> (\(iface))"), "PF nat rule")
+                try propAssert(rules.contains("nat on \(iface) inet from \(netInfo.cidr) to ! { 198.18.0.0/16, \(netInfo.cidr) } -> (\(iface))"), "PF nat rule")
+                try propAssert(FlameHelperConstants.pfAnchorName == "com.apple/com.alick.flame.gateway", "PF anchor nested under com.apple/*")
                 try propAssert(rules.contains("pass in quick on \(iface) inet from \(netInfo.cidr) to any keep state"), "PF pass in")
                 try propAssert(rules.contains("pass out quick on \(iface) inet from \(netInfo.cidr) to any keep state"), "PF pass out")
                 try propAssert(!rules.contains(";"), "no shell metacharacters in PF rules")
@@ -258,6 +259,11 @@ struct Suite07Main {
                 }
                 try propAssertEqual(arp.count, 42, "ARP request frame length == 42")
                 try propAssert(!RawFrameCodec.isARPReply(arp, forIP: dstIP), "ARP request is not reply")
+
+                // IPv4 fragment rejection in RawFrameCodec
+                var fragBytes = bytes
+                fragBytes[20] = 0x20 // MF=1
+                try propAssert(RawFrameCodec.parseEthernetIPv4UDPFrame(Data(fragBytes)) == nil, "reject fragmented IPv4 UDP frame")
             }
         }
 
@@ -391,14 +397,37 @@ struct Suite07Main {
                 try propAssert(engine.handleMessage(req, now: now) == nil, "paused engine suppresses REQUEST")
                 engine.setPaused(false)
 
-                // 5. DECLINE marks IP conflicted; next DISCOVER allocates a different IP
-                let decline = DHCPMessage(op: 1, xid: xid &+ 2, chaddr: mac, messageType: .decline, requestedIP: offeredIP)
+                // 5. Foreign-server or unowned DECLINE must NOT poison pool
+                let otherSID = GatewayRuleBuilder.parseIPv4("192.168.1.1")!.s_addr
+                let foreignDecline = DHCPMessage(op: 1, xid: xid &+ 2, chaddr: mac, messageType: .decline, requestedIP: offeredIP, serverIdentifier: otherSID)
+                try propAssert(engine.handleMessage(foreignDecline, now: now) == nil, "foreign DECLINE ignored")
+
+                // 6. Valid DECLINE marks owned IP conflicted; next DISCOVER allocates a different IP
+                let decline = DHCPMessage(op: 1, xid: xid &+ 3, chaddr: mac, messageType: .decline, requestedIP: offeredIP, serverIdentifier: srvIP)
                 try propAssert(engine.handleMessage(decline, now: now) == nil, "DECLINE produces no reply")
                 guard let offer2 = engine.handleMessage(disc, now: now + 1),
                       offer2.reply.messageType == .offer else {
                     throw PropFailure("expected new OFFER after DECLINE")
                 }
                 try propAssert(offer2.reply.yiaddr != offeredIP, "declined IP skipped on next allocation")
+
+                // 7. Renewal REQUEST echoes ciaddr in DHCPACK, and mode switch preserves unconfigured devices
+                let renewReq = DHCPMessage(op: 1, xid: xid &+ 4, ciaddr: offer2.reply.yiaddr, chaddr: mac, messageType: .request, serverIdentifier: srvIP)
+                guard let renewAck = engine.handleMessage(renewReq, now: now + 2),
+                      renewAck.reply.messageType == .ack else {
+                    throw PropFailure("expected DHCPACK on renewal")
+                }
+                try propAssertEqual(renewAck.reply.ciaddr, offer2.reply.yiaddr, "renewal ACK echoes ciaddr")
+
+                var blSettings = settings
+                blSettings.mode = .blacklist
+                engine.updateSettings(blSettings)
+                let newMAC: [UInt8] = [0x02, 0xCC, 0xDD, UInt8((i >> 8) & 0xFF), UInt8(i & 0xFF), 0x09]
+                let newDisc = DHCPMessage(op: 1, xid: xid &+ 5, flags: 0x8000, chaddr: newMAC, messageType: .discover)
+                let unknownWaitEngine = DHCPLeaseEngine(settings: settings)
+                _ = unknownWaitEngine.handleMessage(newDisc, now: now) // discovered in whitelist (unapproved)
+                unknownWaitEngine.updateSettings(blSettings)
+                try propAssert(unknownWaitEngine.handleMessage(newDisc, now: now + 1) != nil, "switching whitelist -> blacklist must not auto-blacklist previously unapproved devices")
             }
         }
 

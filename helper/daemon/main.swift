@@ -10,8 +10,6 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     private let watchdog = GatewayWatchdog()
     private var httpServer: LocalHTTPServer?
     private var xpcServer: XPCServer?
-    private let encoder = JSONEncoder()
-    private let decoder = JSONDecoder()
 
     func start() {
         signal(SIGPIPE, SIG_IGN)
@@ -25,7 +23,8 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
 
         watchdog.onStateChanged = { [weak self] wdState in
             guard let self else { return }
-            let upstreams = GatewayController.readPhysicalUpstreamDNS()
+            let iface = self.gateway.currentActiveNetwork()?.interfaceName
+            let upstreams = GatewayController.readPhysicalUpstreamDNS(forInterface: iface)
             self.lanDNS.setDegraded(wdState.shouldDegrade, directUpstreams: upstreams)
             self.dhcp.setPaused(wdState.shouldDegrade)
         }
@@ -57,13 +56,13 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     }
 
     func shutdown() {
-        // 严格按顺序清理：停 DHCP → 停 :53 DNS → 清空 pf Anchor + 释放 pfctl token → 恢复 sysctl 原始值
-        watchdog.stop()
-        dhcp.stop()
-        lanDNS.stop()
-        _ = gateway.stop()
+        // 严格按顺序清理：先停入口（XPC/HTTP）→ 停看门狗 → 同步落盘并停 DHCP → 停 :53 DNS → 清空 pf Anchor + 释放 pfctl token → 恢复 sysctl 原始值 → 停归属扫描
         xpcServer?.stop()
         httpServer?.stop()
+        watchdog.stop()
+        dhcp.stop(syncPersist: true)
+        lanDNS.stop()
+        _ = gateway.stop()
         attribution.stop()
     }
 
@@ -74,7 +73,7 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
             return
         }
         let wd = watchdog.currentState()
-        let upstreams = GatewayController.readPhysicalUpstreamDNS()
+        let upstreams = GatewayController.readPhysicalUpstreamDNS(forInterface: activeNet.interfaceName)
         _ = lanDNS.start(bindIP: activeNet.lanIP, directUpstreams: upstreams, degraded: wd.shouldDegrade)
     }
 
@@ -86,7 +85,7 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
             gatewayRunning: gateway.isGatewayActive,
             dhcpRunning: dhcp.running
         )
-        return (try? encoder.encode(payload)) ?? Data("{}".utf8)
+        return (try? JSONEncoder().encode(payload)) ?? Data("{}".utf8)
     }
 
     private func buildGatewayStatusJSON() -> Data {
@@ -96,19 +95,22 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
             neHealthy: wd.neHealthy,
             degradedToDirect: lanDNS.isDegraded
         )
-        return (try? encoder.encode(payload)) ?? Data("{}".utf8)
+        return (try? JSONEncoder().encode(payload)) ?? Data("{}".utf8)
     }
 
     private func buildDHCPLeasesJSON() -> Data {
         let payload = dhcp.leasesPayload()
-        return (try? encoder.encode(payload)) ?? Data("{}".utf8)
+        return (try? JSONEncoder().encode(payload)) ?? Data("{}".utf8)
     }
 
     // MARK: - HelperControlHandler
 
     func applyGatewayConfig(_ configData: Data) -> (Bool, String?) {
-        guard let cfg = try? decoder.decode(GatewayConfigPayload.self, from: configData) else {
+        guard let cfg = try? JSONDecoder().decode(GatewayConfigPayload.self, from: configData) else {
             return (false, "网关配置格式无效")
+        }
+        if !cfg.enabled {
+            return stopGateway()
         }
         let (ok, err) = gateway.applyConfig(cfg)
         if ok {
@@ -120,20 +122,20 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     }
 
     func stopGateway() -> (Bool, String?) {
-        dhcp.stop()
+        dhcp.stop(syncPersist: true)
         lanDNS.stop()
         return gateway.stop()
     }
 
     func applyDHCPConfig(_ configData: Data) -> (Bool, String?) {
-        guard let cfg = try? decoder.decode(DHCPConfigPayload.self, from: configData) else {
+        guard let cfg = try? JSONDecoder().decode(DHCPConfigPayload.self, from: configData) else {
             return (false, "DHCP 配置格式无效")
         }
         return dhcp.applyConfig(cfg, gatewayNet: gateway.currentActiveNetwork())
     }
 
     func stopDHCP() -> (Bool, String?) {
-        dhcp.stop()
+        dhcp.stop(syncPersist: true)
         return (true, nil)
     }
 

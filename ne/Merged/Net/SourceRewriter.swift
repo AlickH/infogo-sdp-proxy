@@ -452,6 +452,9 @@ enum SourceRewriter {
                 guard (raw[0] >> 4) == 4 else { return nil }
                 let ihl = Int(raw[0] & 0x0F) * 4
                 guard ihl >= 20, raw.count >= ihl else { return nil }
+                // 非首片分片不含传输层头，必须拒绝提取端口/ICMP ID
+                let fragOffset = (UInt16(raw[6] & 0x1F) << 8) | UInt16(raw[7])
+                guard fragOffset == 0 else { return nil }
                 let proto = raw[9]
                 let src = raw.loadUnaligned(fromByteOffset: 12, as: UInt32.self)
                 let dst = raw.loadUnaligned(fromByteOffset: 16, as: UInt32.self)
@@ -484,10 +487,15 @@ enum SourceRewriter {
         func recordOutbound(_ packet: Data, nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Bool {
             guard packet.count >= 20 else { return false }
             let srcIP = packet.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 12, as: UInt32.self) }
-            if srcIP == localTunnelIP {
+            guard let key = Self.extractFlowKey(from: packet, outbound: true) else {
                 return false
             }
-            guard let key = Self.extractFlowKey(from: packet, outbound: true) else {
+            if srcIP == localTunnelIP {
+                lock.lock()
+                if !table.isEmpty {
+                    table.removeValue(forKey: key)
+                }
+                lock.unlock()
                 return false
             }
             lock.lock()

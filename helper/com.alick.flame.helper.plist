@@ -6,6 +6,11 @@
 	<string>com.alick.flame.helper</string>
 	<key>BundleProgram</key>
 	<string>Contents/Library/Helpers/FlameHelper</string>
+	<key>MachServices</key>
+	<dict>
+		<key>KLU8GF65GP.com.alick.flame.helper</key>
+		<true/>
+	</dict>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>

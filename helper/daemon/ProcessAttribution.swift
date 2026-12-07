@@ -232,10 +232,12 @@ public enum NetstatParser {
         guard colon >= 0, colon + 1 < end else { return nil }
 
         var pid = 0
+        let maxPID = Int(pid_t.max)
         for idx in (colon + 1)..<end {
             let c = bytes[idx]
             guard c >= 0x30 && c <= 0x39 else { return nil }
             pid = pid * 10 + Int(c - 0x30)
+            if pid > maxPID { return nil }
         }
         guard pid > 0 else { return nil }
 
@@ -282,12 +284,10 @@ final class ProcessAttributionService: @unchecked Sendable {
             scanTimer = nil
             rescanTimer?.cancel()
             rescanTimer = nil
-            pushSource?.cancel()
+            let src = pushSource
             pushSource = nil
-            if pushFD >= 0 {
-                close(pushFD)
-                pushFD = -1
-            }
+            pushFD = -1
+            src?.cancel()
         }
     }
 
@@ -336,6 +336,9 @@ final class ProcessAttributionService: @unchecked Sendable {
         let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         src.setEventHandler { [weak self] in
             self?.drainPushDatagrams()
+        }
+        src.setCancelHandler {
+            Darwin.close(fd)
         }
         src.resume()
         pushSource = src
@@ -428,6 +431,8 @@ final class ProcessAttributionService: @unchecked Sendable {
         let selfPID = getpid()
         var pipefd: [Int32] = [0, 0]
         guard pipe(&pipefd) == 0 else { return }
+        _ = fcntl(pipefd[0], F_SETFD, FD_CLOEXEC)
+        _ = fcntl(pipefd[1], F_SETFD, FD_CLOEXEC)
 
         var actions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&actions)
@@ -452,7 +457,7 @@ final class ProcessAttributionService: @unchecked Sendable {
 
         guard let fp = fdopen(pipefd[0], "r") else {
             close(pipefd[0])
-            waitpid(child, nil, 0)
+            while waitpid(child, nil, 0) < 0 && errno == EINTR {}
             return
         }
         var lineBuf = [CChar](repeating: 0, count: 1024)
@@ -485,7 +490,7 @@ final class ProcessAttributionService: @unchecked Sendable {
             table.upsert(port: parsed.port, pid: Int(pid), name: resolvedName, path: exe, now: now)
         }
         fclose(fp)
-        waitpid(child, nil, 0)
+        while waitpid(child, nil, 0) < 0 && errno == EINTR {}
     }
 }
 #endif

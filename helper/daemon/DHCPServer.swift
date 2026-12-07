@@ -334,7 +334,42 @@ public struct PersistedDHCPState: Codable, Equatable, Sendable {
         public var expiresAt: Double
         public var staticIP: String?
         public var allowed: Bool
+        public var whitelisted: Bool?
+        public var blacklisted: Bool?
         public var lastSeen: Double
+
+        public init(
+            mac: String,
+            ip: String,
+            hostname: String,
+            expiresAt: Double,
+            staticIP: String?,
+            allowed: Bool,
+            whitelisted: Bool? = nil,
+            blacklisted: Bool? = nil,
+            lastSeen: Double
+        ) {
+            self.mac = mac
+            self.ip = ip
+            self.hostname = hostname
+            self.expiresAt = expiresAt
+            self.staticIP = staticIP
+            self.allowed = allowed
+            self.whitelisted = whitelisted
+            self.blacklisted = blacklisted
+            self.lastSeen = lastSeen
+        }
+
+        public func isAllowed(for mode: DHCPMode) -> Bool {
+            switch mode {
+            case .whitelist:
+                return whitelisted ?? allowed
+            case .blacklist:
+                return !(blacklisted ?? !allowed)
+            case .global:
+                return true
+            }
+        }
     }
 
     public var devices: [String: DeviceRecord]
@@ -344,6 +379,8 @@ public struct PersistedDHCPState: Codable, Equatable, Sendable {
 }
 
 public final class DHCPLeaseEngine: @unchecked Sendable {
+    public static let maxTrackedDevices = 512
+
     public struct ReplyAction: Equatable, Sendable {
         public let reply: DHCPMessage
         public let broadcast: Bool
@@ -383,7 +420,8 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
 
     public func setDevicePolicy(mac: String, allowed: Bool, staticIP: String?, now: Double) -> Bool {
         let normMAC = mac.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard RawFrameCodec.parseMAC(normMAC) != nil else { return false }
+        guard let macBytes = RawFrameCodec.parseMAC(normMAC),
+              Self.isValidClientMAC(macBytes) else { return false }
         var validatedStatic: String? = nil
         if let staticIP, !staticIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let trimmed = staticIP.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -399,9 +437,13 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
             expiresAt: 0,
             staticIP: validatedStatic,
             allowed: allowed,
+            whitelisted: allowed,
+            blacklisted: !allowed,
             lastSeen: now
         )
         rec.allowed = allowed
+        rec.whitelisted = allowed
+        rec.blacklisted = !allowed
         rec.staticIP = validatedStatic
         if let validatedStatic {
             rec.ip = validatedStatic
@@ -435,7 +477,7 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
                 expiresAt: rec.expiresAt,
                 staticBound: rec.staticIP != nil,
                 staticIP: rec.staticIP,
-                allowed: mode == .whitelist ? rec.allowed : (mode == .blacklist ? rec.allowed : true),
+                allowed: rec.isAllowed(for: mode),
                 lastSeen: rec.lastSeen,
                 online: isOnline
             )
@@ -450,65 +492,94 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
         return (leases, discovered)
     }
 
+    public static func isValidClientMAC(_ chaddr: [UInt8]) -> Bool {
+        guard chaddr.count == 6 else { return false }
+        if (chaddr[0] & 0x01) != 0 { return false } // multicast / broadcast
+        if chaddr.allSatisfy({ $0 == 0 }) { return false } // all-zero
+        return true
+    }
+
     public func handleMessage(_ msg: DHCPMessage, now: Double) -> ReplyAction? {
-        guard msg.op == 1, msg.chaddr.count == 6, let type = msg.messageType else {
-            return nil
+        handleMessageWithDirtyFlag(msg, now: now).action
+    }
+
+    public func handleMessageWithDirtyFlag(_ msg: DHCPMessage, now: Double) -> (action: ReplyAction?, stateChanged: Bool) {
+        guard msg.op == 1, Self.isValidClientMAC(msg.chaddr), let type = msg.messageType else {
+            return (nil, false)
         }
         let mac = RawFrameCodec.formatMAC(msg.chaddr)
 
         lock.lock()
-        // 记录所有在局域网观察到的设备（包括白名单模式未勾选的设备，便于 UI 展示并一键勾选）
-        var rec = devices[mac] ?? PersistedDHCPState.DeviceRecord(
-            mac: mac,
-            ip: "",
-            hostname: msg.hostname ?? "",
-            expiresAt: 0,
-            staticIP: nil,
-            allowed: settings.mode != .whitelist,
-            lastSeen: now
-        )
-        rec.lastSeen = now
-        if let hn = msg.hostname, !hn.isEmpty {
-            rec.hostname = hn
+        var dirty = false
+        let mode = settings.mode
+        var rec: PersistedDHCPState.DeviceRecord
+        if let existing = devices[mac] {
+            rec = existing
+            if abs(now - rec.lastSeen) >= 30 {
+                rec.lastSeen = now
+                dirty = true
+            }
+            if let hn = msg.hostname, !hn.isEmpty, hn != rec.hostname {
+                rec.hostname = hn
+                dirty = true
+            }
+            devices[mac] = rec
+        } else {
+            if devices.count >= Self.maxTrackedDevices {
+                // 优先淘汰最久未见且无租约/静态绑定/显式策略的设备，防随机 MAC 洪水打爆内存
+                let evictCandidate = devices
+                    .filter { $0.value.expiresAt <= now && $0.value.staticIP == nil && $0.value.whitelisted == nil && $0.value.blacklisted == nil }
+                    .min(by: { $0.value.lastSeen < $1.value.lastSeen })?.key
+                if let evictKey = evictCandidate {
+                    devices.removeValue(forKey: evictKey)
+                } else {
+                    lock.unlock()
+                    return (nil, false)
+                }
+            }
+            rec = PersistedDHCPState.DeviceRecord(
+                mac: mac,
+                ip: "",
+                hostname: msg.hostname ?? "",
+                expiresAt: 0,
+                staticIP: nil,
+                allowed: mode != .whitelist,
+                whitelisted: false,
+                blacklisted: false,
+                lastSeen: now
+            )
+            devices[mac] = rec
+            dirty = true
         }
-        devices[mac] = rec
 
-        let isAllowed: Bool
-        switch settings.mode {
-        case .whitelist:
-            isAllowed = rec.allowed
-        case .blacklist:
-            isAllowed = rec.allowed
-        case .global:
-            isAllowed = true
-        }
+        let isAllowed = rec.isAllowed(for: mode)
         let isPausedNow = paused
         let curSettings = settings
         lock.unlock()
 
         // 未授权设备：静默忽略，让主路由 DHCP 继续服务它们
-        guard isAllowed else { return nil }
+        guard isAllowed else { return (nil, dirty) }
 
         switch type {
         case .discover:
-            guard !isPausedNow else { return nil }
+            guard !isPausedNow else { return (nil, dirty) }
             guard let offerIPHost = allocateIP(forMAC: mac, requestedNetIP: msg.requestedIP, settings: curSettings, now: now) else {
-                return nil
+                return (nil, dirty)
             }
             lock.lock()
             pendingOffers[mac] = (offerIPHost, now + 60)
             lock.unlock()
             let reply = makeReply(for: msg, type: .offer, yiaddrHost: offerIPHost, settings: curSettings)
-            return ReplyAction(reply: reply, broadcast: msg.isBroadcastFlagSet || msg.ciaddr == 0)
+            return (ReplyAction(reply: reply, broadcast: msg.isBroadcastFlagSet || msg.ciaddr == 0), dirty)
 
         case .request:
-            guard !isPausedNow else { return nil }
+            guard !isPausedNow else { return (nil, dirty) }
             if let sid = msg.serverIdentifier, sid != curSettings.serverIP {
                 // 客户端选择了局域网内其他 DHCP 服务器
                 lock.lock()
                 pendingOffers.removeValue(forKey: mac)
                 lock.unlock()
-                return nil
+                return (nil, dirty)
             }
             let targetNetIP = msg.requestedIP ?? (msg.ciaddr != 0 ? msg.ciaddr : nil)
             let chosenHost: UInt32?
@@ -517,7 +588,18 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
                 if canAssignIP(targetHost, toMAC: mac, settings: curSettings, now: now) {
                     chosenHost = targetHost
                 } else {
-                    // 客户端请求的 IP 不在本子网或已被其他 MAC 占用 → 回 DHCPNAK
+                    // Coexistence safety (RFC 2131 §4.3.2): if Server ID is absent and client is renewing/rebinding an IP outside our pool (e.g. from main router) with no Flame lease, stay silent.
+                    if msg.serverIdentifier == nil {
+                        let maskHost = UInt32(bigEndian: curSettings.subnetMask)
+                        let serverNet = UInt32(bigEndian: curSettings.serverIP) & maskHost
+                        let inOurPool = (targetHost >= curSettings.poolStartHost && targetHost <= curSettings.poolEndHost)
+                        lock.lock()
+                        let hasFlameRecord = (devices[mac]?.staticIP != nil) || (!(devices[mac]?.ip.isEmpty ?? true) && (devices[mac]?.expiresAt ?? 0) > now)
+                        lock.unlock()
+                        if (targetHost & maskHost) == serverNet && !inOurPool && !hasFlameRecord {
+                            return (nil, dirty)
+                        }
+                    }
                     let nak = DHCPMessage(
                         op: 2,
                         xid: msg.xid,
@@ -527,13 +609,13 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
                         messageType: .nak,
                         serverIdentifier: curSettings.serverIP
                     )
-                    return ReplyAction(reply: nak, broadcast: true)
+                    return (ReplyAction(reply: nak, broadcast: true), dirty)
                 }
             } else {
                 chosenHost = allocateIP(forMAC: mac, requestedNetIP: nil, settings: curSettings, now: now)
             }
 
-            guard let ipHost = chosenHost else { return nil }
+            guard let ipHost = chosenHost else { return (nil, dirty) }
             let ipStr = GatewayRuleBuilder.formatIPv4(in_addr(s_addr: ipHost.bigEndian))
             lock.lock()
             pendingOffers.removeValue(forKey: mac)
@@ -542,40 +624,56 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
                 existing.expiresAt = now + Double(curSettings.leaseSeconds)
                 existing.lastSeen = now
                 devices[mac] = existing
+                dirty = true
             }
             lock.unlock()
 
             let reply = makeReply(for: msg, type: .ack, yiaddrHost: ipHost, settings: curSettings)
-            return ReplyAction(reply: reply, broadcast: msg.isBroadcastFlagSet || msg.ciaddr == 0)
+            return (ReplyAction(reply: reply, broadcast: msg.isBroadcastFlagSet || msg.ciaddr == 0), dirty)
 
         case .release:
+            if let sid = msg.serverIdentifier, sid != curSettings.serverIP {
+                return (nil, dirty)
+            }
             lock.lock()
             pendingOffers.removeValue(forKey: mac)
             if var existing = devices[mac] {
-                existing.expiresAt = 0
-                devices[mac] = existing
-            }
-            lock.unlock()
-            return nil
-
-        case .decline:
-            if let reqIP = msg.requestedIP {
-                let hostIP = UInt32(bigEndian: reqIP)
-                lock.lock()
-                conflictedIPs[hostIP] = now + 600 // 冲突地址冷却 10 分钟
-                pendingOffers.removeValue(forKey: mac)
-                if var existing = devices[mac],
-                   existing.ip == GatewayRuleBuilder.formatIPv4(in_addr(s_addr: reqIP)) {
-                    existing.ip = ""
+                let ciaddrStr = msg.ciaddr != 0 ? GatewayRuleBuilder.formatIPv4(in_addr(s_addr: msg.ciaddr)) : nil
+                if ciaddrStr == nil || existing.ip == ciaddrStr {
                     existing.expiresAt = 0
                     devices[mac] = existing
+                    dirty = true
+                }
+            }
+            lock.unlock()
+            return (nil, dirty)
+
+        case .decline:
+            if let sid = msg.serverIdentifier, sid != curSettings.serverIP {
+                return (nil, dirty)
+            }
+            if let reqIP = msg.requestedIP {
+                let hostIP = UInt32(bigEndian: reqIP)
+                let reqIPStr = GatewayRuleBuilder.formatIPv4(in_addr(s_addr: reqIP))
+                lock.lock()
+                let ownedOffer = pendingOffers[mac]?.ipHost == hostIP && (pendingOffers[mac]?.expiresAt ?? 0) > now
+                let ownedLease = devices[mac]?.ip == reqIPStr && (devices[mac]?.expiresAt ?? 0) > now
+                if ownedOffer || ownedLease {
+                    conflictedIPs[hostIP] = now + 600 // 冲突地址冷却 10 分钟
+                    pendingOffers.removeValue(forKey: mac)
+                    if var existing = devices[mac], existing.ip == reqIPStr {
+                        existing.ip = ""
+                        existing.expiresAt = 0
+                        devices[mac] = existing
+                    }
+                    dirty = true
                 }
                 lock.unlock()
             }
-            return nil
+            return (nil, dirty)
 
         case .inform:
-            guard !isPausedNow else { return nil }
+            guard !isPausedNow else { return (nil, dirty) }
             let reply = DHCPMessage(
                 op: 2,
                 xid: msg.xid,
@@ -591,10 +689,10 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
                 dnsServers: [curSettings.dnsIP],
                 serverIdentifier: curSettings.serverIP
             )
-            return ReplyAction(reply: reply, broadcast: msg.isBroadcastFlagSet || msg.ciaddr == 0)
+            return (ReplyAction(reply: reply, broadcast: msg.isBroadcastFlagSet || msg.ciaddr == 0), dirty)
 
         default:
-            return nil
+            return (nil, dirty)
         }
     }
 
@@ -609,7 +707,7 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
             op: 2,
             xid: req.xid,
             flags: req.flags,
-            ciaddr: 0,
+            ciaddr: type == .ack ? req.ciaddr : 0,
             yiaddr: yiaddrHost.bigEndian,
             siaddr: settings.serverIP,
             giaddr: req.giaddr,
@@ -674,11 +772,16 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
         now: Double
     ) -> UInt32? {
         lock.lock()
-        // 1. 静态 IP 绑定优先
+        let maskHost = UInt32(bigEndian: settings.subnetMask)
+        let serverNet = UInt32(bigEndian: settings.serverIP) & maskHost
+
+        // 1. 静态 IP 绑定优先（必须属于当前子网、非保留/冲突且未被其他 MAC 占用）
         if let staticStr = devices[mac]?.staticIP,
            let staticAddr = GatewayRuleBuilder.parseIPv4(staticStr) {
             let h = UInt32(bigEndian: staticAddr.s_addr)
-            if !isReservedOrConflictedLocked(h, settings: settings, now: now) {
+            if (h & maskHost) == serverNet,
+               !isReservedOrConflictedLocked(h, settings: settings, now: now),
+               !isIPInUseByOtherLocked(h, mac: mac, now: now) {
                 lock.unlock()
                 return h
             }
@@ -695,7 +798,9 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
             }
         }
         if let pending = pendingOffers[mac], pending.expiresAt > now,
-           !isReservedOrConflictedLocked(pending.ipHost, settings: settings, now: now) {
+           pending.ipHost >= settings.poolStartHost && pending.ipHost <= settings.poolEndHost,
+           !isReservedOrConflictedLocked(pending.ipHost, settings: settings, now: now),
+           !isIPInUseByOtherLocked(pending.ipHost, mac: mac, now: now) {
             lock.unlock()
             return pending.ipHost
         }
@@ -722,7 +827,7 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
             if !isReservedOrConflictedLocked(cur, settings: settings, now: now) &&
                 !isIPInUseByOtherLocked(cur, mac: mac, now: now) {
                 candidates.append(cur)
-                if candidates.count >= 16 { break }
+                if candidates.count >= 64 { break }
             }
             if cur == UInt32.max { break }
             cur += 1
@@ -756,7 +861,10 @@ final class DHCPServer: @unchecked Sendable {
 
     private let lock = NSLock()
     private let bpf = BPFDevice()
+    private let controlQueue = DispatchQueue(label: "com.alick.flame.helper.dhcp.control", qos: .userInitiated)
+    private let frameQueue = DispatchQueue(label: "com.alick.flame.helper.dhcp.frame", qos: .userInitiated)
     private let persistQueue = DispatchQueue(label: "com.alick.flame.helper.dhcp.persist", qos: .utility)
+    private var persistTimer: DispatchSourceTimer?
 
     private var config = DHCPConfigPayload(enabled: false)
     private var isRunning = false
@@ -768,13 +876,6 @@ final class DHCPServer: @unchecked Sendable {
     private var conflictServerIP: String?
     private var lastError: String?
     private var pausedForWatchdog = false
-
-    private let encoder: JSONEncoder = {
-        let e = JSONEncoder()
-        e.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return e
-    }()
-    private let decoder = JSONDecoder()
 
     var running: Bool {
         lock.lock()
@@ -794,27 +895,34 @@ final class DHCPServer: @unchecked Sendable {
         _ newConfig: DHCPConfigPayload,
         gatewayNet: GatewayController.ActiveNetwork?
     ) -> (Bool, String?) {
-        lock.lock()
-        config = newConfig
-        lock.unlock()
-
-        if !newConfig.enabled {
-            stop()
-            return (true, nil)
+        controlQueue.sync {
+            if !newConfig.enabled {
+                stopLocked(syncPersist: true)
+                return (true, nil)
+            }
+            return startOrRefreshLocked(config: newConfig, gatewayNet: gatewayNet)
         }
-        return startOrRefresh(config: newConfig, gatewayNet: gatewayNet)
     }
 
     func refreshForNetworkChange(gatewayNet: GatewayController.ActiveNetwork?) {
-        lock.lock()
-        let active = isRunning
-        let cfg = config
-        lock.unlock()
-        guard active, cfg.enabled else { return }
-        _ = startOrRefresh(config: cfg, gatewayNet: gatewayNet)
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let active = self.isRunning
+            let cfg = self.config
+            self.lock.unlock()
+            guard active, cfg.enabled else { return }
+            _ = self.startOrRefreshLocked(config: cfg, gatewayNet: gatewayNet)
+        }
     }
 
-    func stop() {
+    func stop(syncPersist: Bool = false) {
+        controlQueue.sync {
+            stopLocked(syncPersist: syncPersist)
+        }
+    }
+
+    private func stopLocked(syncPersist: Bool) {
         bpf.close()
         lock.lock()
         isRunning = false
@@ -822,36 +930,73 @@ final class DHCPServer: @unchecked Sendable {
         conflictServerIP = nil
         lastError = nil
         config.enabled = false
+        let state = engine?.exportPersistedState()
         lock.unlock()
-        saveLeasesAsync()
+
+        persistQueue.sync {
+            persistTimer?.cancel()
+            persistTimer = nil
+            if syncPersist, let state {
+                Self.writePersistedState(state)
+            }
+        }
+        if !syncPersist {
+            scheduleSaveLeases()
+        }
     }
 
     func setDevicePolicy(mac: String, allowed: Bool, staticIP: String?) -> (Bool, String?) {
         let now = Date().timeIntervalSince1970
+        let normMAC = mac.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let macBytes = RawFrameCodec.parseMAC(normMAC),
+              DHCPLeaseEngine.isValidClientMAC(macBytes) else {
+            return (false, "MAC 地址格式无效")
+        }
+        var validatedStatic: String? = nil
+        if let staticIP, !staticIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = staticIP.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard GatewayRuleBuilder.parseIPv4(trimmed) != nil else {
+                return (false, "静态 IP 格式无效")
+            }
+            validatedStatic = trimmed
+        }
+
         lock.lock()
         let eng = engine
         lock.unlock()
 
         if let eng {
-            guard eng.setDevicePolicy(mac: mac, allowed: allowed, staticIP: staticIP, now: now) else {
+            guard eng.setDevicePolicy(mac: normMAC, allowed: allowed, staticIP: validatedStatic, now: now) else {
                 return (false, "MAC 地址或静态 IP 格式无效")
             }
-            saveLeasesAsync()
+            scheduleSaveLeases()
             return (true, nil)
         }
 
-        // DHCP 未运行时也允许预先持久化设备白名单/静态 IP
-        var state = Self.loadPersistedState()
-        let normMAC = mac.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard RawFrameCodec.parseMAC(normMAC) != nil else { return (false, "MAC 格式无效") }
-        var rec = state.devices[normMAC] ?? PersistedDHCPState.DeviceRecord(
-            mac: normMAC, ip: staticIP ?? "", hostname: "", expiresAt: 0,
-            staticIP: staticIP, allowed: allowed, lastSeen: now
-        )
-        rec.allowed = allowed
-        rec.staticIP = staticIP
-        state.devices[normMAC] = rec
-        Self.writePersistedState(state)
+        // DHCP 未运行时也允许预先持久化设备白名单/静态 IP（串行化到 persistQueue，避免竞态）
+        persistQueue.sync {
+            var state = Self.loadPersistedState()
+            var rec = state.devices[normMAC] ?? PersistedDHCPState.DeviceRecord(
+                mac: normMAC,
+                ip: validatedStatic ?? "",
+                hostname: "",
+                expiresAt: 0,
+                staticIP: validatedStatic,
+                allowed: allowed,
+                whitelisted: allowed,
+                blacklisted: !allowed,
+                lastSeen: now
+            )
+            rec.allowed = allowed
+            rec.whitelisted = allowed
+            rec.blacklisted = !allowed
+            rec.staticIP = validatedStatic
+            if let validatedStatic {
+                rec.ip = validatedStatic
+            }
+            state.devices[normMAC] = rec
+            Self.writePersistedState(state)
+        }
         return (true, nil)
     }
 
@@ -868,18 +1013,40 @@ final class DHCPServer: @unchecked Sendable {
         let sIPNet = serverIPNet
         lock.unlock()
 
-        var (leases, discovered) = eng?.snapshotLeases(now: now) ?? ([], [])
+        var leases: [DHCPLeaseInfo]
+        var discovered: [DHCPLeaseInfo]
+        if let eng {
+            (leases, discovered) = eng.snapshotLeases(now: now)
+        } else {
+            let persisted = persistQueue.sync { Self.loadPersistedState() }
+            let dummyEngine = DHCPLeaseEngine(
+                settings: DHCPServerSettings(
+                    mode: cfg.mode,
+                    serverIP: sIPNet,
+                    subnetMask: 0,
+                    routerIP: 0,
+                    dnsIP: 0,
+                    poolStartHost: 0,
+                    poolEndHost: 0,
+                    leaseSeconds: 1800
+                ),
+                initialState: persisted
+            )
+            (leases, discovered) = dummyEngine.snapshotLeases(now: now)
+        }
 
         // 合并当前物理网卡 ARP 邻居表中的局域网活跃设备（白名单模式下默认未勾选，便于用户直接勾选授权）
         if !iface.isEmpty, GatewayRuleBuilder.isValidPhysicalInterfaceName(iface) {
             let knownMACs = Set((leases + discovered).map { $0.mac.lowercased() })
-            let selfIPStr = sIPNet != 0 ? GatewayRuleBuilder.formatIPv4(in_addr(s_addr: sIPNet)) : ""
-            let subnetMask = GatewayController.listPhysicalInterfaces()
-                .first(where: { $0.name == iface })
-                .flatMap { GatewayRuleBuilder.parseIPv4($0.subnetMask)?.s_addr } ?? 0
+            let ifaceInfo = GatewayController.listPhysicalInterfaces().first(where: { $0.name == iface })
+            let effectiveServerIPNet = sIPNet != 0 ? sIPNet : (ifaceInfo.flatMap { GatewayRuleBuilder.parseIPv4($0.ipAddress)?.s_addr } ?? 0)
+            let selfIPStr = effectiveServerIPNet != 0
+                ? GatewayRuleBuilder.formatIPv4(in_addr(s_addr: effectiveServerIPNet))
+                : (ifaceInfo?.ipAddress ?? "")
+            let subnetMask = ifaceInfo.flatMap { GatewayRuleBuilder.parseIPv4($0.subnetMask)?.s_addr } ?? 0
             let arpNeighbors = Self.readARPNeighbors(
                 interfaceName: iface,
-                serverIPNet: sIPNet,
+                serverIPNet: effectiveServerIPNet,
                 subnetMaskNet: subnetMask,
                 excludeIP: selfIPStr
             )
@@ -921,6 +1088,8 @@ final class DHCPServer: @unchecked Sendable {
     ) -> [(ip: String, mac: String)] {
         var pipefd: [Int32] = [0, 0]
         guard pipe(&pipefd) == 0 else { return [] }
+        _ = fcntl(pipefd[0], F_SETFD, FD_CLOEXEC)
+        _ = fcntl(pipefd[1], F_SETFD, FD_CLOEXEC)
 
         var actions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&actions)
@@ -947,11 +1116,15 @@ final class DHCPServer: @unchecked Sendable {
         var buf = [UInt8](repeating: 0, count: 4096)
         while true {
             let n = read(pipefd[0], &buf, buf.count)
-            if n <= 0 { break }
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
             outData.append(contentsOf: buf[0..<n])
         }
         close(pipefd[0])
-        waitpid(child, nil, 0)
+        while waitpid(child, nil, 0) < 0 && errno == EINTR {}
 
         let text = String(decoding: outData, as: UTF8.self)
         var results: [(ip: String, mac: String)] = []
@@ -975,6 +1148,7 @@ final class DHCPServer: @unchecked Sendable {
                   let ipAddr = GatewayRuleBuilder.parseIPv4(ipStr) else { continue }
 
             let ipHost = UInt32(bigEndian: ipAddr.s_addr)
+            if (ipHost & 0xF000_0000) == 0xE000_0000 { continue } // 过滤全部 224.0.0.0/4 组播地址
             if serverNetHost != 0 && maskHost != 0 {
                 let bcastHost = serverNetHost | ~maskHost
                 if (ipHost & maskHost) != serverNetHost || ipHost == serverNetHost || ipHost == bcastHost {
@@ -988,14 +1162,15 @@ final class DHCPServer: @unchecked Sendable {
             let parts = rawMAC.split(separator: ":")
             guard parts.count == 6 else { continue }
             var padded: [String] = []
+            var rawBytes: [UInt8] = []
             var valid = true
             for p in parts {
                 guard let byte = UInt8(p, radix: 16) else { valid = false; break }
+                rawBytes.append(byte)
                 padded.append(String(format: "%02x", byte))
             }
-            guard valid else { continue }
+            guard valid, DHCPLeaseEngine.isValidClientMAC(rawBytes) else { continue }
             let normMAC = padded.joined(separator: ":")
-            if normMAC == "ff:ff:ff:ff:ff:ff" || normMAC == "00:00:00:00:00:00" { continue }
             if seenMAC.insert(normMAC).inserted {
                 results.append((ip: ipStr, mac: normMAC))
             }
@@ -1003,7 +1178,7 @@ final class DHCPServer: @unchecked Sendable {
         return results
     }
 
-    private func startOrRefresh(
+    private func startOrRefreshLocked(
         config cfg: DHCPConfigPayload,
         gatewayNet: GatewayController.ActiveNetwork?
     ) -> (Bool, String?) {
@@ -1032,9 +1207,10 @@ final class DHCPServer: @unchecked Sendable {
         let netHost = serverHost & maskHost
         let bcastHost = netHost | ~maskHost
 
-        // 默认地址池：避开 .1~.19 与本机 IP，取网段内 .50~.200
-        let defaultStart = min(bcastHost - 2, netHost + 50)
-        let defaultEnd = min(bcastHost - 2, netHost + 200)
+        // 默认地址池：适配小网段（例如 /26../30），避开网络/网关/广播地址
+        let usableCount = bcastHost > netHost + 2 ? (bcastHost - netHost - 2) : 0
+        let defaultStart = usableCount > 60 ? min(bcastHost - 2, netHost &+ 50) : min(bcastHost - 1, netHost &+ 2)
+        let defaultEnd = usableCount > 60 ? min(bcastHost - 2, netHost &+ 200) : (bcastHost > 1 ? bcastHost - 1 : netHost)
         let poolStartHost = GatewayRuleBuilder.parseIPv4(cfg.poolStart).map { UInt32(bigEndian: $0.s_addr) } ?? defaultStart
         let poolEndHost = GatewayRuleBuilder.parseIPv4(cfg.poolEnd).map { UInt32(bigEndian: $0.s_addr) } ?? defaultEnd
 
@@ -1064,9 +1240,14 @@ final class DHCPServer: @unchecked Sendable {
         // 启动前主动探测局域网是否已存在其他 DHCP 服务器（全局模式向 UI 告警）
         let detectedOther = BPFDevice.probeExistingDHCPServer(interfaceName: iface.name, srcMAC: macBytes, timeoutMs: 500)
 
-        let persisted = engine?.exportPersistedState() ?? Self.loadPersistedState()
+        lock.lock()
+        let prevEngine = engine
+        let pausedNow = pausedForWatchdog
+        lock.unlock()
+
+        let persisted = prevEngine?.exportPersistedState() ?? persistQueue.sync { Self.loadPersistedState() }
         let leaseEngine = DHCPLeaseEngine(settings: settings, initialState: persisted)
-        leaseEngine.setPaused(pausedForWatchdog)
+        leaseEngine.setPaused(pausedNow)
         let ifaceNameCopy = iface.name
         let macCopy = macBytes
         let serverIPCopy = serverAddr.s_addr
@@ -1081,12 +1262,17 @@ final class DHCPServer: @unchecked Sendable {
         }
 
         let opened = bpf.open(interfaceName: iface.name) { [weak self] rawFrame in
-            self?.handleInboundFrame(rawFrame)
+            guard let self else { return }
+            self.frameQueue.async {
+                self.handleInboundFrame(rawFrame)
+            }
         }
         guard opened else {
-            let msg = "打开 /dev/bpf* 绑定网卡 \(iface.name) 失败"
-            setError(msg)
-            return (false, msg)
+            lock.lock()
+            self.isRunning = false
+            self.lastError = "打开 /dev/bpf* 绑定网卡 \(iface.name) 失败"
+            lock.unlock()
+            return (false, "打开 /dev/bpf* 绑定网卡 \(iface.name) 失败")
         }
 
         let effectiveStartStr = GatewayRuleBuilder.formatIPv4(in_addr(s_addr: poolStartHost.bigEndian))
@@ -1101,13 +1287,15 @@ final class DHCPServer: @unchecked Sendable {
         self.conflictDetected = (detectedOther != nil)
         self.conflictServerIP = detectedOther
         self.lastError = nil
-        self.config.interfaceName = iface.name
-        self.config.poolStart = effectiveStartStr
-        self.config.poolEnd = effectiveEndStr
-        self.config.leaseSeconds = leaseSecs
+        var committedConfig = cfg
+        committedConfig.interfaceName = iface.name
+        committedConfig.poolStart = effectiveStartStr
+        committedConfig.poolEnd = effectiveEndStr
+        committedConfig.leaseSeconds = leaseSecs
+        self.config = committedConfig
         lock.unlock()
 
-        saveLeasesAsync()
+        scheduleSaveLeases()
         return (true, nil)
     }
 
@@ -1126,8 +1314,10 @@ final class DHCPServer: @unchecked Sendable {
         guard let eng, sMAC.count == 6 else { return }
 
         let now = Date().timeIntervalSince1970
-        let action = eng.handleMessage(msg, now: now)
-        saveLeasesAsync()
+        let (action, dirty) = eng.handleMessageWithDirtyFlag(msg, now: now)
+        if dirty {
+            scheduleSaveLeases()
+        }
 
         guard let action else { return }
         let payload = action.reply.encode()
@@ -1155,13 +1345,24 @@ final class DHCPServer: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func saveLeasesAsync() {
-        lock.lock()
-        let state = engine?.exportPersistedState()
-        lock.unlock()
-        guard let state else { return }
-        persistQueue.async {
-            Self.writePersistedState(state)
+    private func scheduleSaveLeases() {
+        persistQueue.async { [weak self] in
+            guard let self, self.persistTimer == nil else { return }
+            let timer = DispatchSource.makeTimerSource(queue: self.persistQueue)
+            timer.schedule(deadline: .now() + .seconds(2))
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.persistTimer?.cancel()
+                self.persistTimer = nil
+                self.lock.lock()
+                let state = self.engine?.exportPersistedState()
+                self.lock.unlock()
+                if let state {
+                    Self.writePersistedState(state)
+                }
+            }
+            timer.resume()
+            self.persistTimer = timer
         }
     }
 
@@ -1177,12 +1378,16 @@ final class DHCPServer: @unchecked Sendable {
     private static func writePersistedState(_ state: PersistedDHCPState) {
         let url = URL(fileURLWithPath: leasesFilePath)
         let dir = url.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o755]
+        )
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? enc.encode(state) {
             try? data.write(to: url, options: .atomic)
-            chmod(leasesFilePath, 0o644)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: leasesFilePath)
         }
     }
 }
