@@ -1732,6 +1732,20 @@ struct GatewayPane: View {
                         detail: "接管局域网内所有设备（无视单台设备开关），开启前请先关闭主路由器的 DHCP 服务。"
                     )
                 }
+                Section("配置指南与局限性") {
+                    modeGuideRow(
+                        title: "推荐方案：关闭主路由 DHCP（常驻 Mac）",
+                        detail: "在主路由器管理页关闭「DHCP 服务器」（保留 Wi-Fi 与拨号上网），Flame 使用排除名单或全局接管，设备连上 Wi-Fi 即自动生效。注意：Mac 休眠或关机时新接入设备将无法获取 IP。"
+                    )
+                    modeGuideRow(
+                        title: "双 DHCP 共存：错开地址池（保留主路由 DHCP）",
+                        detail: "使用白名单模式，并将主路由 DHCP 地址池与 Flame 错开（例如主路由 .2–.199，Flame .201–.250）。加入白名单的设备需在 Wi-Fi 设置中点「续租租约」或重连一次以获取新网关。"
+                    )
+                    modeGuideRow(
+                        title: "有主路由 DHCP 时的局限性",
+                        detail: "受 RFC 2131 协议限制，主路由开启 DHCP 时仍可能抢先响应设备的广播续租/重连（INIT-REBOOT），把网关和 DNS 改回主路由；且服务器无法主动推送改配。若无法修改主路由设置，建议关闭 DHCP，仅开「局域网网关」并在目标设备手动填写本机 IP 作为路由器与 DNS（或使用局域网代理）。"
+                    )
+                }
             }
             .formStyle(.grouped)
 
@@ -1762,7 +1776,7 @@ struct GatewayPane: View {
             }
             .padding(14)
         }
-        .frame(width: 500, height: 520)
+        .frame(width: 520, height: 580)
     }
 
     private func modeGuideRow(title: String, detail: String) -> some View {
