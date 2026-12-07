@@ -21,6 +21,8 @@ struct GatewayPane: View {
     @State private var activeSheet: ActiveSheet?
     @State private var renamingDevice: DHCPLeaseInfo?
     @State private var aliasDraft: String = ""
+    @State private var lastAlertKey: String = ""
+    @ObservedObject private var toastModel = GatewayToastModel.shared
 
     private let minimumCardWidth: CGFloat = 210
 
@@ -80,19 +82,29 @@ struct GatewayPane: View {
         allDevices.filter { !$0.allowed && !$0.online }
     }
 
+    private var unmanagedDevices: [DHCPLeaseInfo] {
+        onlineDevices + offlineDevices
+    }
+
+    private var currentAlert: (key: String, icon: String, tint: Color, message: String)? {
+        if let err = [store.lastActionError, status.lastError, dhcp.lastError]
+            .compactMap({ $0?.trimmingCharacters(in: .whitespacesAndNewlines) })
+            .first(where: { !$0.isEmpty }) {
+            return ("err:\(err)", "exclamationmark.triangle.fill", .red, err)
+        }
+        if dhcp.conflictDetected {
+            let msg = "检测到局域网内已有其他 DHCP 服务器（\(dhcp.conflictServerIP ?? "未知")）。白名单模式下可与之共存；若使用全局接管模式，请先关闭主路由器的 DHCP 服务。"
+            return ("conflict:\(dhcp.conflictServerIP ?? "")", "exclamationmark.triangle.fill", .orange, msg)
+        }
+        return nil
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                alertsBanner
                 servicesSection
                 if store.supportsDHCP {
-                    if !managedDevices.isEmpty {
-                        devicesSection(
-                            title: "已接管设备",
-                            key: "managed",
-                            devices: managedDevices
-                        )
-                    }
+                    managedDevicesSection
                     if !onlineDevices.isEmpty || allDevices.isEmpty {
                         devicesSection(
                             title: "在线设备",
@@ -115,6 +127,9 @@ struct GatewayPane: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollClipDisabled()
+        .overlay(alignment: .top) {
+            GatewayToastOverlay(model: toastModel)
+        }
         .navigationTitle("网关")
         .alert("备注设备名称", isPresented: Binding(
             get: { renamingDevice != nil },
@@ -168,9 +183,14 @@ struct GatewayPane: View {
         .onAppear {
             store.addDetailObserver()
             syncInitialFields()
+            presentAlertToastIfNeeded()
         }
         .onDisappear {
             store.removeDetailObserver()
+            toastModel.cancel()
+        }
+        .onChange(of: currentAlert?.key ?? "") { _, _ in
+            presentAlertToastIfNeeded()
         }
         .onChange(of: status.interfaceName) { _, newName in
             if selectedInterface.isEmpty && !newName.isEmpty {
@@ -188,48 +208,16 @@ struct GatewayPane: View {
         }
     }
 
-    // MARK: - 顶部告警条
+    // MARK: - 顶部告警悬浮提示
 
-    @ViewBuilder
-    private var alertsBanner: some View {
-        let errorText = [store.lastActionError, status.lastError, dhcp.lastError]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty }
-        let conflictText: String? = dhcp.conflictDetected
-            ? "检测到局域网内已有其他 DHCP 服务器（\(dhcp.conflictServerIP ?? "未知")）。白名单模式下可与之共存；若使用全局接管模式，请先关闭主路由器的 DHCP 服务。"
-            : nil
-
-        if errorText != nil || conflictText != nil {
-            VStack(alignment: .leading, spacing: 8) {
-                if let errorText {
-                    bannerRow(icon: "exclamationmark.triangle.fill", text: errorText, tint: .red)
-                }
-                if let conflictText {
-                    bannerRow(icon: "exclamationmark.triangle.fill", text: conflictText, tint: .orange)
-                }
-            }
+    private func presentAlertToastIfNeeded() {
+        guard let alert = currentAlert else {
+            lastAlertKey = ""
+            return
         }
-    }
-
-    private func bannerRow(icon: String, text: String, tint: Color) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: icon)
-                .font(.caption)
-                .foregroundStyle(tint)
-                .padding(.top, 1)
-            Text(text)
-                .font(.caption)
-                .foregroundStyle(tint)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: AppCornerRadius.card, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: AppCornerRadius.card, style: .continuous)
-                .strokeBorder(tint.opacity(0.22), lineWidth: 0.5)
-        )
+        guard alert.key != lastAlertKey else { return }
+        lastAlertKey = alert.key
+        toastModel.show(icon: alert.icon, tint: alert.tint, message: alert.message, duration: 5.0)
     }
 
     // MARK: - 第一区：网关与服务卡片
@@ -363,7 +351,75 @@ struct GatewayPane: View {
         }
     }
 
-    // MARK: - 第二 / 三区：局域网设备卡片
+    // MARK: - 第二 / 三 / 四区：接管设备与局域网设备卡片
+
+    private var managedDevicesSection: some View {
+        let folded = isFolded("managed")
+        return VStack(alignment: .leading, spacing: 12) {
+            TileSectionHeader(title: "接管设备", count: managedDevices.count) {
+                HStack(spacing: 4) {
+                    if !unmanagedDevices.isEmpty {
+                        Menu {
+                            ForEach(unmanagedDevices) { dev in
+                                let name = store.displayName(for: dev)
+                                let detail = dev.ip.isEmpty ? dev.mac : dev.ip
+                                Button {
+                                    store.setDevicePolicy(
+                                        mac: dev.mac,
+                                        allowed: true,
+                                        staticIP: dev.staticIP
+                                    )
+                                    toastModel.show(
+                                        icon: "checkmark.circle.fill",
+                                        tint: .green,
+                                        message: "已将「\(name)」添加到接管设备",
+                                        duration: 3.0
+                                    )
+                                } label: {
+                                    Text("\(name) (\(detail))")
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .help("从局域网设备添加到接管设备")
+                    }
+
+                    if !managedDevices.isEmpty {
+                        TileFoldButton(folded: folded) {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                if folded {
+                                    foldedSections.remove("managed")
+                                } else {
+                                    foldedSections.insert("managed")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if managedDevices.isEmpty {
+                Text("暂未添加接管设备。可点击右上角「+」或下方设备卡片上的「+」按钮添加。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+            } else {
+                TileFlow(minimumCardWidth: minimumCardWidth, folded: folded) {
+                    ForEach(managedDevices) { dev in
+                        deviceCard(dev)
+                    }
+                }
+            }
+        }
+    }
 
     private func devicesSection(
         title: String,
@@ -438,8 +494,50 @@ struct GatewayPane: View {
                 MetricTileCaptionText(text: dev.ip.isEmpty ? dev.mac : dev.ip)
             },
             bottomTrailing: {
-                if dev.allowed, let secondaryTag {
-                    TileCaptionTag(text: secondaryTag)
+                if !dev.allowed {
+                    Button {
+                        store.setDevicePolicy(
+                            mac: dev.mac,
+                            allowed: true,
+                            staticIP: dev.staticIP
+                        )
+                        toastModel.show(
+                            icon: "checkmark.circle.fill",
+                            tint: .green,
+                            message: "已将「\(title)」添加到接管设备",
+                            duration: 3.0
+                        )
+                    } label: {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("添加到接管设备")
+                } else if dhcp.mode != .global {
+                    Button {
+                        store.setDevicePolicy(
+                            mac: dev.mac,
+                            allowed: false,
+                            staticIP: dev.staticIP
+                        )
+                        toastModel.show(
+                            icon: "minus.circle.fill",
+                            tint: .secondary,
+                            message: "已将「\(title)」移出接管设备",
+                            duration: 3.0
+                        )
+                    } label: {
+                        Image(systemName: "minus.circle.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("移出接管设备")
                 } else {
                     TileDisclosureArrow()
                 }
@@ -450,7 +548,7 @@ struct GatewayPane: View {
             activeSheet = .deviceDetail(dev.mac)
         }
         .contextMenu {
-            Button(dev.allowed ? "取消接管" : "启用接管") {
+            Button(dev.allowed ? "移出接管设备" : "添加到接管设备") {
                 store.setDevicePolicy(
                     mac: dev.mac,
                     allowed: !dev.allowed,
@@ -704,7 +802,22 @@ struct GatewayPane: View {
                 } header: {
                     Text("DHCP 服务器")
                 } footer: {
-                    Text("支持 5–1440 分钟租约（默认 30 分钟；建议 15–30 分钟，Mac 离线时可更快回退主路由）。白名单模式下仅向已授权设备分配 IP、网关和 DNS。")
+                    Text("支持 5–1440 分钟租约（默认 30 分钟；建议 15–30 分钟，Mac 离线时可更快回退主路由）。")
+                }
+
+                Section("接管模式说明") {
+                    modeGuideRow(
+                        title: "白名单模式（推荐）",
+                        detail: "默认不接管新设备，仅接管手动添加到「接管设备」的设备，可与主路由 DHCP 安全共存。"
+                    )
+                    modeGuideRow(
+                        title: "排除名单模式",
+                        detail: "默认接管除已排除外的全部设备；若主路由未关闭 DHCP，可能与主路由抢答。"
+                    )
+                    modeGuideRow(
+                        title: "全局接管模式",
+                        detail: "接管局域网内所有设备（无视单台设备开关），开启前请先关闭主路由器的 DHCP 服务。"
+                    )
                 }
             }
             .formStyle(.grouped)
@@ -736,7 +849,19 @@ struct GatewayPane: View {
             }
             .padding(14)
         }
-        .frame(width: 480, height: 420)
+        .frame(width: 500, height: 520)
+    }
+
+    private func modeGuideRow(title: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.callout.weight(.medium))
+            Text(detail)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 2)
     }
 
     private var gatewayStatusBadge: some View {
@@ -875,6 +1000,70 @@ struct GatewayPane: View {
             return "smartphone"
         }
         return "desktopcomputer"
+    }
+}
+
+// MARK: - 液态玻璃悬浮提示
+
+@MainActor
+private final class GatewayToastModel: ObservableObject {
+    static let shared = GatewayToastModel()
+
+    struct Toast: Equatable {
+        let id = UUID()
+        let icon: String
+        let tint: Color
+        let message: String
+    }
+
+    @Published var toast: Toast?
+    private var dismissWork: DispatchWorkItem?
+
+    func show(icon: String, tint: Color, message: String, duration: TimeInterval = 5.0) {
+        dismissWork?.cancel()
+        let next = Toast(icon: icon, tint: tint, message: message)
+        toast = next
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.toast?.id == next.id else { return }
+            self.toast = nil
+        }
+        dismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
+    func cancel() {
+        dismissWork?.cancel()
+        dismissWork = nil
+    }
+}
+
+private struct GatewayToastOverlay: View {
+    @ObservedObject var model: GatewayToastModel
+
+    var body: some View {
+        Group {
+            if let toast = model.toast {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: toast.icon)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(toast.tint)
+                    Text(toast.message)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+                .padding(.top, 10)
+                .padding(.horizontal, 20)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(duration: 0.32, bounce: 0.15), value: model.toast)
+        .allowsHitTesting(false)
     }
 }
 
