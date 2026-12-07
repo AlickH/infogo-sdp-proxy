@@ -192,9 +192,11 @@ private final class RequestsStatusBarModel: ObservableObject {
     }
 }
 
-/// 工具栏右上角筛选菜单叶视图：独立订阅 RequestsFilterModel，不干扰 NSSegmentedControl 动画。
+/// 工具栏右上角筛选菜单叶视图：保留 SwiftUI 工具栏按钮原生外观，弹出原生 `NSMenu`
+/// 以获得左侧预留对勾列（`NSMenuItem.state`）与设备/应用 SF Symbol 图标对齐展示。
 private struct RequestsFilterToolbarLeaf: View {
     @ObservedObject var filterModel: RequestsFilterModel
+    @StateObject private var presenter = RequestsFilterMenuPresenter()
 
     private var helpText: String {
         var parts: [String] = []
@@ -208,58 +210,8 @@ private struct RequestsFilterToolbarLeaf: View {
     }
 
     var body: some View {
-        Menu {
-            if filterModel.hasActiveSourceFilter {
-                Button {
-                    filterModel.clearSourceFilters()
-                } label: {
-                    Label("清除筛选", systemImage: "xmark.circle")
-                }
-                Divider()
-            }
-
-            Section("设备来源") {
-                Button {
-                    filterModel.selectedDeviceID = nil
-                } label: {
-                    Text(filterModel.selectedDeviceID == nil ? "✓ 全部设备" : "全部设备")
-                }
-                ForEach(filterModel.availableDevices) { dev in
-                    let isSelected = (filterModel.selectedDeviceID == dev.id)
-                    let title = (!dev.isLocal && dev.name != dev.id) ? "\(dev.name) (\(dev.id))" : dev.name
-                    Button {
-                        filterModel.selectedDeviceID = isSelected ? nil : dev.id
-                    } label: {
-                        Label {
-                            Text(isSelected ? "✓ \(title)" : title)
-                        } icon: {
-                            Image(systemName: dev.symbol)
-                        }
-                    }
-                }
-            }
-
-            if filterModel.helperAvailable {
-                Section("应用来源") {
-                    Button {
-                        filterModel.selectedAppName = nil
-                    } label: {
-                        Text(filterModel.selectedAppName == nil ? "✓ 全部应用" : "全部应用")
-                    }
-                    if filterModel.availableApps.isEmpty {
-                        Text("暂无可识别应用")
-                    } else {
-                        ForEach(filterModel.availableApps, id: \.self) { appName in
-                            let isSelected = (filterModel.selectedAppName == appName)
-                            Button {
-                                filterModel.selectedAppName = isSelected ? nil : appName
-                            } label: {
-                                Text(isSelected ? "✓ \(appName)" : appName)
-                            }
-                        }
-                    }
-                }
-            }
+        Button {
+            presenter.present(filterModel: filterModel)
         } label: {
             Label(
                 "筛选",
@@ -269,9 +221,129 @@ private struct RequestsFilterToolbarLeaf: View {
             )
             .foregroundStyle(filterModel.hasActiveSourceFilter ? Color.accentColor : Color.primary)
         }
-        .menuIndicator(.hidden)
+        .background(RequestsFilterMenuAnchor(presenter: presenter))
         .help(helpText)
         .transaction { $0.animation = nil }
+    }
+}
+
+private struct RequestsFilterMenuAnchor: NSViewRepresentable {
+    let presenter: RequestsFilterMenuPresenter
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        presenter.anchorView = view
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        presenter.anchorView = nsView
+    }
+}
+
+@MainActor
+private final class RequestsFilterMenuPresenter: NSObject, ObservableObject {
+    weak var anchorView: NSView?
+    private weak var activeFilterModel: RequestsFilterModel?
+
+    private static let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+
+    private static func menuSymbol(_ name: String) -> NSImage? {
+        let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+            ?? NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: nil)
+        let configured = img?.withSymbolConfiguration(symbolConfig)
+        configured?.isTemplate = true
+        return configured
+    }
+
+    func present(filterModel: RequestsFilterModel) {
+        guard let anchor = anchorView else { return }
+        activeFilterModel = filterModel
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.showsStateColumn = true
+
+        if filterModel.hasActiveSourceFilter {
+            let clearItem = NSMenuItem(title: "清除筛选", action: #selector(clearAll), keyEquivalent: "")
+            clearItem.target = self
+            clearItem.image = Self.menuSymbol("xmark.circle")
+            menu.addItem(clearItem)
+            menu.addItem(.separator())
+        }
+
+        menu.addItem(NSMenuItem.sectionHeader(title: "设备来源"))
+
+        let allDevItem = NSMenuItem(title: "全部设备", action: #selector(selectDevice(_:)), keyEquivalent: "")
+        allDevItem.target = self
+        allDevItem.representedObject = nil
+        allDevItem.state = filterModel.selectedDeviceID == nil ? .on : .off
+        allDevItem.image = Self.menuSymbol("rectangle.grid.2x2")
+        menu.addItem(allDevItem)
+
+        for dev in filterModel.availableDevices {
+            let title = (!dev.isLocal && dev.name != dev.id) ? "\(dev.name) (\(dev.id))" : dev.name
+            let item = NSMenuItem(title: title, action: #selector(selectDevice(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = dev.id
+            item.state = (filterModel.selectedDeviceID == dev.id) ? .on : .off
+            item.image = Self.menuSymbol(dev.symbol)
+            menu.addItem(item)
+        }
+
+        if filterModel.helperAvailable {
+            menu.addItem(.separator())
+            menu.addItem(NSMenuItem.sectionHeader(title: "应用来源"))
+
+            let allAppItem = NSMenuItem(title: "全部应用", action: #selector(selectApp(_:)), keyEquivalent: "")
+            allAppItem.target = self
+            allAppItem.representedObject = nil
+            allAppItem.state = filterModel.selectedAppName == nil ? .on : .off
+            allAppItem.image = Self.menuSymbol("square.grid.2x2")
+            menu.addItem(allAppItem)
+
+            if filterModel.availableApps.isEmpty {
+                let emptyItem = NSMenuItem(title: "暂无可识别应用", action: nil, keyEquivalent: "")
+                emptyItem.isEnabled = false
+                menu.addItem(emptyItem)
+            } else {
+                for appName in filterModel.availableApps {
+                    let item = NSMenuItem(title: appName, action: #selector(selectApp(_:)), keyEquivalent: "")
+                    item.target = self
+                    item.representedObject = appName
+                    item.state = (filterModel.selectedAppName == appName) ? .on : .off
+                    item.image = Self.menuSymbol("app")
+                    menu.addItem(item)
+                }
+            }
+        }
+
+        let origin = NSPoint(x: 0, y: anchor.bounds.height + 6)
+        menu.popUp(positioning: nil, at: origin, in: anchor)
+    }
+
+    @objc private func clearAll() {
+        activeFilterModel?.clearSourceFilters()
+    }
+
+    @objc private func selectDevice(_ sender: NSMenuItem) {
+        guard let filterModel = activeFilterModel else { return }
+        let targetID = sender.representedObject as? String
+        if let targetID {
+            filterModel.selectedDeviceID = (filterModel.selectedDeviceID == targetID) ? nil : targetID
+        } else {
+            filterModel.selectedDeviceID = nil
+        }
+    }
+
+    @objc private func selectApp(_ sender: NSMenuItem) {
+        guard let filterModel = activeFilterModel else { return }
+        let targetApp = sender.representedObject as? String
+        if let targetApp {
+            filterModel.selectedAppName = (filterModel.selectedAppName == targetApp) ? nil : targetApp
+        } else {
+            filterModel.selectedAppName = nil
+        }
     }
 }
 
