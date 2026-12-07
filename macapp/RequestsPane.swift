@@ -2131,11 +2131,14 @@ private final class FaviconBadgeNSView: NSView {
         if let entry {
             if let bg = entry.backgroundNSColor {
                 layer?.backgroundColor = bg.cgColor
-                layer?.borderColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.14 : 0.10).cgColor
+                layer?.borderColor = (isDark ? NSColor.white : NSColor.black)
+                    .withAlphaComponent(isDark ? 0.14 : 0.10).cgColor
                 layer?.borderWidth = 0.5
             } else {
                 layer?.backgroundColor = nil
-                layer?.borderWidth = 0
+                layer?.borderColor = (isDark ? NSColor.white : NSColor.black)
+                    .withAlphaComponent(isDark ? 0.18 : 0.12).cgColor
+                layer?.borderWidth = 0.5
             }
         } else {
             let bgColor: NSColor
