@@ -1429,7 +1429,7 @@ final class DHCPServer: @unchecked Sendable {
 
         let routerNet = cfg.routerIP.flatMap { GatewayRuleBuilder.parseIPv4($0)?.s_addr } ?? serverAddr.s_addr
         let dnsNet = cfg.dnsIP.flatMap { GatewayRuleBuilder.parseIPv4($0)?.s_addr } ?? serverAddr.s_addr
-        let leaseSecs = max(900, min(1800, cfg.leaseSeconds == 0 ? 1800 : cfg.leaseSeconds))
+        let leaseSecs = max(300, min(86400, cfg.leaseSeconds == 0 ? 1800 : cfg.leaseSeconds))
 
         let settings = DHCPServerSettings(
             mode: cfg.mode,

@@ -14,7 +14,7 @@ struct GatewayPane: View {
     @State private var dhcpMode: DHCPMode = .whitelist
     @State private var poolStart: String = ""
     @State private var poolEnd: String = ""
-    @State private var leaseMinutes: Double = 30
+    @State private var leaseMinutesText: String = "30"
 
     // 页面折叠与弹窗态
     @State private var foldedSections: Set<String> = []
@@ -267,7 +267,8 @@ struct GatewayPane: View {
                 get: { status.gatewayActive },
                 set: { toggleGateway($0) }
             ),
-            toggleDisabled: store.isApplying
+            toggleDisabled: store.isApplying,
+            toggleTint: Color(red: 0.04, green: 0.52, blue: 1.0)
         )
         .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
         .onTapGesture {
@@ -332,7 +333,8 @@ struct GatewayPane: View {
                     }
                 }
             ),
-            toggleDisabled: store.isApplying || (!dhcp.running && !status.gatewayActive)
+            toggleDisabled: store.isApplying || (!dhcp.running && !status.gatewayActive),
+            toggleTint: Color(red: 0.19, green: 0.82, blue: 0.35)
         )
         .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
         .onTapGesture {
@@ -651,33 +653,22 @@ struct GatewayPane: View {
                         }
                     }
 
-                    HStack {
-                        TextField("起始 IP", text: $poolStart)
-                            .font(.system(.body, design: .monospaced))
-                        Text("至").foregroundStyle(.secondary)
-                        TextField("结束 IP", text: $poolEnd)
-                            .font(.system(.body, design: .monospaced))
-                    }
+                    TextField("起始 IP", text: $poolStart, prompt: Text("如 192.168.77.50"))
+                        .font(.system(.body, design: .monospaced))
 
-                    HStack {
-                        Text("租约时长")
-                        Slider(value: $leaseMinutes, in: 15...30, step: 5)
-                        Text("\(Int(leaseMinutes)) 分钟")
-                            .font(.system(.callout, design: .monospaced))
+                    TextField("结束 IP", text: $poolEnd, prompt: Text("如 192.168.77.200"))
+                        .font(.system(.body, design: .monospaced))
+
+                    HStack(spacing: 8) {
+                        TextField("租约时长", text: $leaseMinutesText, prompt: Text("5–1440"))
+                            .font(.system(.body, design: .monospaced))
+                        Text("分钟")
                             .foregroundStyle(.secondary)
-                            .frame(width: 60, alignment: .trailing)
-                    }
-
-                    if dhcp.running {
-                        HStack {
-                            Spacer()
-                            Button("应用 DHCP 配置") {
-                                applyCurrentDHCPConfig(enabled: true)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(store.isApplying)
-                        }
+                        Stepper("", value: Binding(
+                            get: { parsedLeaseMinutes },
+                            set: { leaseMinutesText = "\($0)" }
+                        ), in: 5...1440, step: 5)
+                        .labelsHidden()
                     }
 
                     if dhcp.conflictDetected {
@@ -699,7 +690,7 @@ struct GatewayPane: View {
                 } header: {
                     Text("DHCP 服务器")
                 } footer: {
-                    Text("默认采用白名单模式与短租约（15–30 分钟）：仅向已勾选授权的设备分配 IP、网关和 DNS，其余设备仍由主路由器正常服务。")
+                    Text("支持 5–1440 分钟租约（默认 30 分钟；建议 15–30 分钟，Mac 离线时可更快回退主路由）。白名单模式下仅向已授权设备分配 IP、网关和 DNS。")
                 }
             }
             .formStyle(.grouped)
@@ -708,11 +699,26 @@ struct GatewayPane: View {
 
             HStack {
                 Spacer()
-                Button("完成") {
-                    activeSheet = nil
+                if dhcp.running {
+                    Button("关闭") {
+                        activeSheet = nil
+                    }
+                    .keyboardShortcut(.cancelAction)
+
+                    Button("应用配置") {
+                        applyCurrentDHCPConfig(enabled: true)
+                        activeSheet = nil
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(store.isApplying)
+                } else {
+                    Button("完成") {
+                        activeSheet = nil
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
                 }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
             }
             .padding(14)
         }
@@ -812,13 +818,18 @@ struct GatewayPane: View {
         prefillDefaultPoolIfNeeded()
     }
 
+    private var parsedLeaseMinutes: Int {
+        let raw = Int(leaseMinutesText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 30
+        return max(5, min(1440, raw))
+    }
+
     private func syncDHCPFieldsFromServer() {
         if dhcp.running {
             dhcpMode = dhcp.mode
             if !dhcp.poolStart.isEmpty { poolStart = dhcp.poolStart }
             if !dhcp.poolEnd.isEmpty { poolEnd = dhcp.poolEnd }
-            if dhcp.leaseSeconds >= 900 {
-                leaseMinutes = min(30, max(15, Double(dhcp.leaseSeconds) / 60.0))
+            if dhcp.leaseSeconds >= 300 {
+                leaseMinutesText = "\(max(5, min(1440, Int(dhcp.leaseSeconds / 60))))"
             }
         }
     }
@@ -854,7 +865,7 @@ struct GatewayPane: View {
             mode: dhcpMode,
             poolStart: poolStart.trimmingCharacters(in: .whitespacesAndNewlines),
             poolEnd: poolEnd.trimmingCharacters(in: .whitespacesAndNewlines),
-            leaseSeconds: UInt32(Int(leaseMinutes) * 60)
+            leaseSeconds: UInt32(parsedLeaseMinutes * 60)
         )
         store.applyDHCPConfig(cfg)
     }
@@ -920,6 +931,7 @@ private struct GatewayServiceTileCard: View {
     let subtitle: String
     @Binding var isOn: Bool
     let toggleDisabled: Bool
+    let toggleTint: Color
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -940,7 +952,7 @@ private struct GatewayServiceTileCard: View {
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
-                    .tint(Color.white.opacity(0.40))
+                    .tint(toggleTint)
                     .disabled(toggleDisabled)
                     .opacity(toggleDisabled ? 0.45 : 1.0)
             }
