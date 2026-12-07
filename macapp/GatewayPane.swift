@@ -27,14 +27,12 @@ struct GatewayPane: View {
     private enum ActiveSheet: Identifiable {
         case gatewaySettings
         case dhcpSettings
-        case manualGuide
         case deviceDetail(String) // mac
 
         var id: String {
             switch self {
             case .gatewaySettings: return "gatewaySettings"
             case .dhcpSettings: return "dhcpSettings"
-            case .manualGuide: return "manualGuide"
             case .deviceDetail(let mac): return "device:\(mac)"
             }
         }
@@ -128,8 +126,6 @@ struct GatewayPane: View {
                 gatewaySettingsSheet
             case .dhcpSettings:
                 dhcpSettingsSheet
-            case .manualGuide:
-                manualGuideSheet
             case .deviceDetail(let mac):
                 GatewayDeviceDetailSheet(
                     mac: mac,
@@ -233,7 +229,6 @@ struct GatewayPane: View {
                 if store.supportsDHCP {
                     dhcpCard
                 }
-                manualGuideCard
             }
         }
     }
@@ -351,38 +346,6 @@ struct GatewayPane: View {
             .disabled(store.isApplying || (!dhcp.running && !status.gatewayActive))
             Button("DHCP 设置…") {
                 activeSheet = .dhcpSettings
-            }
-        }
-    }
-
-    private var manualGuideCard: some View {
-        MetricTileCard(
-            icon: "slider.horizontal.3",
-            gradient: MetricTileGradient.teal,
-            title: status.lanIP.isEmpty ? "手动配置" : status.lanIP,
-            topTrailing: {
-                MetricTileUnitText(text: "手动指引")
-            },
-            bottomLeading: {
-                MetricTileCaptionText(text: "网关与 DNS 填本机 IP")
-            },
-            bottomTrailing: {
-                TileDisclosureArrow()
-            }
-        )
-        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
-        .onTapGesture {
-            activeSheet = .manualGuide
-        }
-        .contextMenu {
-            Button("查看手动配置与 IPv6 提示…") {
-                activeSheet = .manualGuide
-            }
-            if !status.lanIP.isEmpty {
-                Divider()
-                Button("复制本机 IP") {
-                    copyToPasteboard(status.lanIP)
-                }
             }
         }
     }
@@ -548,7 +511,7 @@ struct GatewayPane: View {
                         .disabled(store.isApplying)
                     }
 
-                    Toggle("局域网 DNS 代理（:53）", isOn: Binding(
+                    Toggle(isOn: Binding(
                         get: { dnsEnabled },
                         set: { newVal in
                             guard newVal != dnsEnabled else { return }
@@ -561,29 +524,25 @@ struct GatewayPane: View {
                             )
                             store.applyGatewayConfig(cfg)
                         }
-                    ))
-                    .disabled(store.isApplying)
-
-                    LabeledContent("本机局域网 IP") {
-                        Text(status.lanIP.isEmpty ? "—" : status.lanIP)
-                            .font(.system(.body, design: .monospaced))
-                            .textSelection(.enabled)
+                    )) {
+                        HStack(spacing: 8) {
+                            Text("局域网 DNS 代理")
+                            if status.dnsActive && status.degradedToDirect {
+                                Text("已降级直连")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(.orange)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.14), in: Capsule())
+                            }
+                        }
                     }
+                    .disabled(store.isApplying)
 
                     LabeledContent("局域网网段") {
                         Text(status.subnetCIDR.isEmpty ? "—" : status.subnetCIDR)
                             .font(.system(.body, design: .monospaced))
                             .textSelection(.enabled)
-                    }
-
-                    LabeledContent("DNS 转发状态") {
-                        if !status.dnsActive {
-                            Text("未运行").foregroundStyle(.secondary)
-                        } else if status.degradedToDirect {
-                            Text("已降级直连上游（防断网保护）").foregroundStyle(.orange)
-                        } else {
-                            Text("正常经 FlameNE 代理（198.18.0.2:53）").foregroundStyle(.green)
-                        }
                     }
 
                     if let err = store.lastActionError ?? status.lastError, !err.isEmpty {
@@ -599,7 +558,32 @@ struct GatewayPane: View {
                 } header: {
                     Text("局域网网关")
                 } footer: {
-                    Text("开启后，FlameHelper 将启用内核三层转发、关闭 ICMP 重定向并挂载独立 pf 规则，在 FlameNE 断开或 Mac 休眠时自动降级直连，避免局域网设备断网。")
+                    Text("开启后，同局域网设备可将网关设为本机以共享代理；Flame 断开或 Mac 休眠时自动降级直连，避免断网。")
+                }
+
+                let ipText = status.lanIP.isEmpty ? "<本机局域网 IP>" : status.lanIP
+                Section {
+                    Text("未开启 DHCP 时，也可在 iPhone / iPad / 电视的 Wi-Fi 设置中将 IPv4 改为手动并填写：")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    LabeledContent("路由器 / 网关") {
+                        Text(ipText)
+                            .font(.system(.callout, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                    LabeledContent("DNS 服务器") {
+                        Text(ipText)
+                            .font(.system(.callout, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                    LabeledContent("子网掩码") {
+                        Text(status.subnetMask.isEmpty ? "255.255.255.0" : status.subnetMask)
+                            .font(.system(.callout, design: .monospaced))
+                    }
+                } header: {
+                    Text("其他设备手动配置指引")
+                } footer: {
+                    Text("提示：若主路由器开启了 IPv6，设备可能优先走 IPv6 绕过 IPv4 旁路由；如需全部流量经 Flame 代理，建议在主路由器关闭局域网 IPv6。")
                 }
             }
             .formStyle(.grouped)
@@ -607,6 +591,11 @@ struct GatewayPane: View {
             Divider()
 
             HStack {
+                if !status.lanIP.isEmpty {
+                    Button("复制本机 IP") {
+                        copyToPasteboard(status.lanIP)
+                    }
+                }
                 Spacer()
                 Button("完成") {
                     activeSheet = nil
@@ -616,7 +605,7 @@ struct GatewayPane: View {
             }
             .padding(14)
         }
-        .frame(width: 480, height: 420)
+        .frame(width: 480, height: 490)
     }
 
     private var dhcpSettingsSheet: some View {
@@ -723,63 +712,6 @@ struct GatewayPane: View {
             .padding(14)
         }
         .frame(width: 480, height: 420)
-    }
-
-    private var manualGuideSheet: some View {
-        let ipText = status.lanIP.isEmpty ? "<本机局域网 IP>" : status.lanIP
-        return VStack(spacing: 0) {
-            Form {
-                Section("其他设备手动配置指引") {
-                    Text("未开启 DHCP 时，也可在 iPhone / iPad / 电视的 Wi-Fi 设置中将 IPv4 改为手动并填写：")
-                        .font(.callout)
-                    LabeledContent("路由器 / 网关") {
-                        Text(ipText)
-                            .font(.system(.callout, design: .monospaced))
-                            .textSelection(.enabled)
-                    }
-                    LabeledContent("DNS 服务器") {
-                        Text(ipText)
-                            .font(.system(.callout, design: .monospaced))
-                            .textSelection(.enabled)
-                    }
-                    LabeledContent("子网掩码") {
-                        Text(status.subnetMask.isEmpty ? "255.255.255.0" : status.subnetMask)
-                            .font(.system(.callout, design: .monospaced))
-                    }
-                }
-
-                Section {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "info.circle.fill")
-                            .foregroundStyle(.orange)
-                            .padding(.top, 1)
-                        Text("局域网 IPv6 逃逸提示：若主路由器同时下发了 IPv6（SLAAC / DHCPv6），iPhone 等设备可能优先走 IPv6 直连外网从而绕过 IPv4 旁路由。如需 100% 流量经 Flame 代理，建议在主路由器中关闭局域网 IPv6。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-            .formStyle(.grouped)
-
-            Divider()
-
-            HStack {
-                if !status.lanIP.isEmpty {
-                    Button("复制本机 IP") {
-                        copyToPasteboard(status.lanIP)
-                    }
-                }
-                Spacer()
-                Button("完成") {
-                    activeSheet = nil
-                }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-            }
-            .padding(14)
-        }
-        .frame(width: 460, height: 340)
     }
 
     private var gatewayStatusBadge: some View {
