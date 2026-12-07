@@ -1187,3 +1187,543 @@ struct OverviewRouteFlowsCard: View {
         }
     }
 }
+
+// MARK: - 9. 局域网代理 (LAN Proxy)
+
+struct OverviewLANProxyCard: View {
+    var onNavigate: ((MainSection) -> Void)?
+    @State private var allowLAN = MergedTunnel.shared.localProxyConfig.allowLAN
+
+    var body: some View {
+        OverviewGlassCard(
+            title: "局域网代理",
+            systemImage: "antenna.radiowaves.left.and.right",
+            gradient: allowLAN ? .teal : .slate
+        ) {
+            OverviewGlassCapsuleButton(title: "网关") {
+                onNavigate?(.gateway)
+            }
+        } content: {
+            OverviewLANProxyContent(allowLAN: $allowLAN)
+        }
+    }
+}
+
+private struct OverviewLANProxyContent: View {
+    @Binding var allowLAN: Bool
+    @State private var clients: [MergedTunnel.LANProxyClient] = []
+    @State private var lanIP: String = GatewayPane.detectAllLANIPv4s().first?.ip ?? ""
+    @ObservedObject private var lanDiscovery = LANProxyDeviceDiscovery.shared
+
+    private var proxyCfg: MergedTunnel.LocalProxyConfig {
+        MergedTunnel.shared.localProxyConfig
+    }
+
+    private var readOnly: Bool {
+        ProfileStore.shared.activeIsSubscription
+    }
+
+    var body: some View {
+        let sorted = clients.sorted { lhs, rhs in
+            if lhs.online != rhs.online { return lhs.online }
+            return lhs.totalBytes > rhs.totalBytes
+        }
+        let onlineCount = sorted.filter(\.online).count
+        let displayed = Array(sorted.prefix(5))
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(allowLAN ? (lanIP.isEmpty ? "已开启" : lanIP) : "已停用")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.white)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .textSelection(.enabled)
+                    Text(allowLAN
+                         ? "HTTP :\(proxyCfg.httpPort) · SOCKS5 :\(proxyCfg.socksPort)"
+                         : "开启后允许同局域网设备通过代理接入")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.78))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(
+                    get: { allowLAN },
+                    set: { toggleLANProxy($0) }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(readOnly)
+            }
+
+            Rectangle()
+                .fill(Color.white.opacity(0.18))
+                .frame(height: 0.5)
+
+            HStack(spacing: 6) {
+                Text("代理设备")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.84))
+                Spacer()
+                Text(onlineCount > 0 ? "\(onlineCount) 在线 / \(sorted.count)" : "\(sorted.count) 台")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.86))
+                    .monospacedDigit()
+            }
+
+            if displayed.isEmpty {
+                Text(allowLAN ? "暂未检测到通过局域网代理连接的设备" : "局域网代理未启用")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.70))
+                    .padding(.vertical, 4)
+            } else {
+                VStack(spacing: 7) {
+                    ForEach(displayed) { client in
+                        let resolved = GatewayPane.resolveExternalDeviceDisplay(forIP: client.ip)
+                        let bytesFmt = OverviewFormat.splitBytes(client.totalBytes)
+                        OverviewGatewayDeviceRow(
+                            symbol: resolved.symbol,
+                            name: resolved.name,
+                            subtitle: resolved.name == client.ip ? (client.protocols.first ?? "HTTP") : client.ip,
+                            online: client.online,
+                            statusText: client.online
+                                ? (client.activeConnections > 0 ? "在线 · \(client.activeConnections)" : "在线")
+                                : "离线",
+                            trailingMetric: client.totalBytes > 0 ? "\(bytesFmt.value)\(bytesFmt.unit)" : nil
+                        )
+                    }
+                    if sorted.count > displayed.count {
+                        Text("还有 \(sorted.count - displayed.count) 台设备，点击右上角查看全部")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.68))
+                    }
+                }
+            }
+        }
+        .onAppear {
+            allowLAN = MergedTunnel.shared.localProxyConfig.allowLAN
+            lanIP = GatewayPane.detectAllLANIPv4s().first?.ip ?? ""
+            if allowLAN || !clients.isEmpty {
+                lanDiscovery.start()
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                if !OverviewScrollCoordinator.shared.isScrolling {
+                    let currentAllow = MergedTunnel.shared.localProxyConfig.allowLAN
+                    if allowLAN != currentAllow { allowLAN = currentAllow }
+                    let latestIP = GatewayPane.detectAllLANIPv4s().first?.ip ?? ""
+                    if lanIP != latestIP { lanIP = latestIP }
+                    if currentAllow || !clients.isEmpty {
+                        let latest = await MergedTunnel.fetchLANProxyClients()
+                        if latest != clients { clients = latest }
+                        for c in latest where c.online {
+                            lanDiscovery.probeIfNeeded(ip: c.ip)
+                        }
+                    }
+                }
+                try? await Task.sleep(for: .seconds(4))
+            }
+        }
+    }
+
+    private func toggleLANProxy(_ wantOn: Bool) {
+        guard !readOnly else { return }
+        allowLAN = wantOn
+        var cfg = MergedTunnel.shared.localProxyConfig
+        cfg.allowLAN = wantOn
+        MergedTunnel.shared.setLocalProxyConfig(cfg)
+        let host = wantOn ? "0.0.0.0" : "127.0.0.1"
+        var profile = ProfileStore.shared.profile
+        profile.general.httpListen = "\(host):\(cfg.httpPort)"
+        profile.general.socks5Listen = "\(host):\(cfg.socksPort)"
+        profile.general.allowWiFiAccess = wantOn
+        _ = ProfileStore.shared.replace(text: ProfileCodec.serialize(profile, matching: ProfileStore.shared.text))
+        MergedVPN.shared.applyConfigLive()
+    }
+}
+
+// MARK: - 10. 局域网网关 (LAN Gateway，仅在 Helper 可用时显示)
+
+struct OverviewLANGatewayCard: View {
+    var onNavigate: ((MainSection) -> Void)?
+    @ObservedObject private var store = HelperGatewayStore.shared
+
+    private var gradient: OverviewCardGradient {
+        let st = store.gatewayStatus
+        if !st.gatewayActive { return .slate }
+        if st.degradedToDirect || !st.neHealthy { return .orange }
+        return .green
+    }
+
+    var body: some View {
+        OverviewGlassCard(
+            title: "局域网网关",
+            systemImage: "network",
+            gradient: gradient
+        ) {
+            OverviewGlassCapsuleButton(title: "网关") {
+                onNavigate?(.gateway)
+            }
+        } content: {
+            OverviewLANGatewayContent()
+        }
+    }
+}
+
+private struct OverviewLANGatewayContent: View {
+    @ObservedObject private var store = HelperGatewayStore.shared
+    @ObservedObject private var lanDiscovery = LANProxyDeviceDiscovery.shared
+    @State private var clients: [MergedTunnel.LANGatewayClient] = []
+
+    private var status: GatewayStatusPayload { store.gatewayStatus }
+
+    private var statusSubtitle: String {
+        guard status.gatewayActive else { return "开启后可作为局域网旁路由接管流量" }
+        if status.degradedToDirect { return "已降级直连 · 防断网保护" }
+        if !status.neHealthy { return "等待 VPN 连接" }
+        let dnsText = status.dnsActive ? "DNS 代理已开启" : "仅转发"
+        if !status.subnetCIDR.isEmpty {
+            return "\(dnsText) · \(status.subnetCIDR)"
+        }
+        return dnsText
+    }
+
+    var body: some View {
+        let sorted = clients.sorted { lhs, rhs in
+            if lhs.online != rhs.online { return lhs.online }
+            return lhs.totalBytes > rhs.totalBytes
+        }
+        let onlineCount = sorted.filter(\.online).count
+        let displayed = Array(sorted.prefix(5))
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(status.gatewayActive ? (status.lanIP.isEmpty ? "正常代理" : status.lanIP) : "已停用")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.white)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .textSelection(.enabled)
+                    Text(statusSubtitle)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.78))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(
+                    get: { status.gatewayActive },
+                    set: { wantOn in
+                        if wantOn {
+                            let iface = !status.interfaceName.isEmpty
+                                ? status.interfaceName
+                                : (status.availableInterfaces.first(where: \.isPrimary)?.name ?? "")
+                            store.applyGatewayConfig(GatewayConfigPayload(
+                                enabled: true,
+                                interfaceName: iface,
+                                dnsEnabled: true
+                            ))
+                        } else {
+                            store.stopGateway()
+                        }
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(store.isApplying)
+            }
+
+            Rectangle()
+                .fill(Color.white.opacity(0.18))
+                .frame(height: 0.5)
+
+            HStack(spacing: 6) {
+                Text("网关接管设备")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.84))
+                Spacer()
+                Text(onlineCount > 0 ? "\(onlineCount) 在线 / \(sorted.count)" : "\(sorted.count) 台")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.86))
+                    .monospacedDigit()
+            }
+
+            if displayed.isEmpty {
+                Text(status.gatewayActive ? "暂未检测到通过网关接入的设备" : "局域网网关未启用")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.70))
+                    .padding(.vertical, 4)
+            } else {
+                VStack(spacing: 7) {
+                    ForEach(displayed) { client in
+                        let resolved = GatewayPane.resolveExternalDeviceDisplay(forIP: client.ip)
+                        let bytesFmt = OverviewFormat.splitBytes(client.totalBytes)
+                        OverviewGatewayDeviceRow(
+                            symbol: resolved.symbol,
+                            name: resolved.name,
+                            subtitle: resolved.name == client.ip ? (client.protocols.first ?? "网关") : client.ip,
+                            online: client.online,
+                            statusText: client.online
+                                ? (client.activeConnections > 0 ? "在线 · \(client.activeConnections)" : "在线")
+                                : "离线",
+                            trailingMetric: client.totalBytes > 0 ? "\(bytesFmt.value)\(bytesFmt.unit)" : nil
+                        )
+                    }
+                    if sorted.count > displayed.count {
+                        Text("还有 \(sorted.count - displayed.count) 台设备，点击右上角查看全部")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.68))
+                    }
+                }
+            }
+        }
+        .onAppear {
+            store.addDetailObserver()
+            if status.gatewayActive || !clients.isEmpty {
+                lanDiscovery.start()
+            }
+        }
+        .onDisappear {
+            store.removeDetailObserver()
+        }
+        .task {
+            while !Task.isCancelled {
+                if !OverviewScrollCoordinator.shared.isScrolling {
+                    if status.gatewayActive || !clients.isEmpty {
+                        let latest = await MergedTunnel.fetchLANGatewayClients()
+                        if latest != clients { clients = latest }
+                        for c in latest where c.online {
+                            lanDiscovery.probeIfNeeded(ip: c.ip)
+                        }
+                    }
+                }
+                try? await Task.sleep(for: .seconds(4))
+            }
+        }
+    }
+}
+
+// MARK: - 11. DHCP 服务 (DHCP Server，仅在 Helper 可用时显示)
+
+struct OverviewDHCPCard: View {
+    var onNavigate: ((MainSection) -> Void)?
+    @ObservedObject private var store = HelperGatewayStore.shared
+
+    private var gradient: OverviewCardGradient {
+        let dhcp = store.dhcpLeases
+        if !dhcp.running { return .slate }
+        if dhcp.conflictDetected && dhcp.mode == .global { return .orange }
+        return .blue
+    }
+
+    var body: some View {
+        OverviewGlassCard(
+            title: "DHCP 服务",
+            systemImage: "wifi.router",
+            gradient: gradient
+        ) {
+            OverviewGlassCapsuleButton(title: "网关") {
+                onNavigate?(.gateway)
+            }
+        } content: {
+            OverviewDHCPContent()
+        }
+    }
+}
+
+private struct OverviewDHCPContent: View {
+    @ObservedObject private var store = HelperGatewayStore.shared
+
+    private var status: GatewayStatusPayload { store.gatewayStatus }
+    private var dhcp: DHCPLeasesPayload { store.dhcpLeases }
+
+    private var modeTitle: String {
+        guard dhcp.running else { return "已停用" }
+        switch dhcp.mode {
+        case .whitelist: return "白名单接管"
+        case .blacklist: return "排除名单"
+        case .global: return "全局接管"
+        }
+    }
+
+    private var poolSubtitle: String {
+        guard dhcp.running else {
+            return status.gatewayActive ? "开启后自动下发旁路由网关与 DNS" : "需先启用局域网网关"
+        }
+        let endTail = dhcp.poolEnd.split(separator: ".").last.map(String.init) ?? dhcp.poolEnd
+        let mins = Int(max(1, dhcp.leaseSeconds / 60))
+        if !dhcp.poolStart.isEmpty && !endTail.isEmpty {
+            return "\(dhcp.poolStart)–\(endTail) · \(mins) 分钟"
+        }
+        return "租约 \(mins) 分钟"
+    }
+
+    private var managedDevices: [DHCPLeaseInfo] {
+        var seen = Set<String>()
+        var merged: [DHCPLeaseInfo] = []
+        for item in dhcp.leases + dhcp.discoveredDevices where item.allowed {
+            if seen.insert(item.mac).inserted {
+                merged.append(item)
+            }
+        }
+        return merged.sorted {
+            if $0.online != $1.online { return $0.online }
+            if $0.ip != $1.ip { return $0.ip < $1.ip }
+            return $0.mac < $1.mac
+        }
+    }
+
+    var body: some View {
+        let managed = managedDevices
+        let onlineCount = managed.filter(\.online).count
+        let displayed = Array(managed.prefix(5))
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(modeTitle)
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(poolSubtitle)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.78))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(
+                    get: { dhcp.running },
+                    set: { wantOn in
+                        if wantOn {
+                            let iface = !status.interfaceName.isEmpty
+                                ? status.interfaceName
+                                : (status.availableInterfaces.first(where: \.isPrimary)?.name ?? "")
+                            store.applyDHCPConfig(DHCPConfigPayload(
+                                enabled: true,
+                                interfaceName: iface,
+                                mode: dhcp.mode,
+                                poolStart: dhcp.poolStart,
+                                poolEnd: dhcp.poolEnd,
+                                leaseSeconds: dhcp.leaseSeconds == 0 ? 1800 : dhcp.leaseSeconds,
+                                minLeaseSeconds: dhcp.minLeaseSeconds,
+                                maxLeaseSeconds: dhcp.maxLeaseSeconds,
+                                oneLeasePerClient: dhcp.oneLeasePerClient,
+                                pingCheck: dhcp.pingCheck
+                            ))
+                        } else {
+                            store.stopDHCP()
+                        }
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(store.isApplying || (!dhcp.running && !status.gatewayActive))
+            }
+
+            Rectangle()
+                .fill(Color.white.opacity(0.18))
+                .frame(height: 0.5)
+
+            HStack(spacing: 6) {
+                Text("DHCP 接管设备")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.84))
+                Spacer()
+                Text(onlineCount > 0 ? "\(onlineCount) 在线 / \(managed.count)" : "\(managed.count) 台")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.86))
+                    .monospacedDigit()
+            }
+
+            if displayed.isEmpty {
+                Text(dhcp.running ? "暂未添加 DHCP 接管设备" : "DHCP 服务未启用")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.70))
+                    .padding(.vertical, 4)
+            } else {
+                VStack(spacing: 7) {
+                    ForEach(displayed) { dev in
+                        let name = store.displayName(for: dev)
+                        OverviewGatewayDeviceRow(
+                            symbol: GatewayPane.deviceSymbol(for: dev),
+                            name: name,
+                            subtitle: dev.ip.isEmpty ? dev.mac : dev.ip,
+                            online: dev.online,
+                            statusText: dev.online ? (dev.staticBound ? "在线 · 静态" : "在线") : "离线",
+                            trailingMetric: nil
+                        )
+                    }
+                    if managed.count > displayed.count {
+                        Text("还有 \(managed.count - displayed.count) 台设备，点击右上角查看全部")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.68))
+                    }
+                }
+            }
+        }
+        .onAppear {
+            store.addDetailObserver()
+        }
+        .onDisappear {
+            store.removeDetailObserver()
+        }
+    }
+}
+
+private struct OverviewGatewayDeviceRow: View {
+    let symbol: String
+    let name: String
+    let subtitle: String
+    let online: Bool
+    let statusText: String
+    let trailingMetric: String?
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 18, height: 18)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(name)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text(subtitle)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.74))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let trailingMetric {
+                Text(trailingMetric)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.84))
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(online ? Color(red: 0.36, green: 0.96, blue: 0.54) : Color.white.opacity(0.50))
+                    .frame(width: 5.5, height: 5.5)
+                Text(statusText)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.white.opacity(0.18), in: Capsule())
+        }
+    }
+}

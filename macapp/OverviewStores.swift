@@ -1007,6 +1007,9 @@ enum OverviewCardID: String, CaseIterable, Identifiable, Codable, Sendable {
     case networkActivity
     case recentRequests
     case capabilities
+    case lanProxy
+    case lanGateway
+    case dhcpServer
     case latency
     case availability
     case proxyTraffic
@@ -1020,6 +1023,9 @@ enum OverviewCardID: String, CaseIterable, Identifiable, Codable, Sendable {
         case .networkActivity: return "网络活动"
         case .recentRequests: return "最近请求"
         case .capabilities: return "能力开关"
+        case .lanProxy: return "局域网代理"
+        case .lanGateway: return "局域网网关"
+        case .dhcpServer: return "DHCP 服务"
         case .latency: return "延迟"
         case .availability: return "可用性"
         case .proxyTraffic: return "代理流量"
@@ -1033,6 +1039,9 @@ enum OverviewCardID: String, CaseIterable, Identifiable, Codable, Sendable {
         case .networkActivity: return "waveform.path.ecg"
         case .recentRequests: return "list.bullet.rectangle"
         case .capabilities: return "switch.2"
+        case .lanProxy: return "antenna.radiowaves.left.and.right"
+        case .lanGateway: return "network"
+        case .dhcpServer: return "wifi.router"
         case .latency: return "speedometer"
         case .availability: return "checkmark.seal"
         case .proxyTraffic: return "paperplane"
@@ -1084,6 +1093,18 @@ final class OverviewCardLayoutStore {
         save()
     }
 
+    func reorder(movingIDs: [OverviewCardID], before targetID: OverviewCardID?) {
+        let moving = items.filter { movingIDs.contains($0.id) }
+        guard !moving.isEmpty else { return }
+        items.removeAll { movingIDs.contains($0.id) }
+        if let targetID, let targetIdx = items.firstIndex(where: { $0.id == targetID }) {
+            items.insert(contentsOf: moving, at: targetIdx)
+        } else {
+            items.append(contentsOf: moving)
+        }
+        save()
+    }
+
     func reset() {
         items = OverviewCardID.allCases.map { CardItem(id: $0, isVisible: true) }
         save()
@@ -1098,8 +1119,20 @@ final class OverviewCardLayoutStore {
 
 struct OverviewCardLayoutPopover: View {
     private let store = OverviewCardLayoutStore.shared
+    @ObservedObject private var helperStore = HelperGatewayStore.shared
+
+    private var availableItems: [OverviewCardLayoutStore.CardItem] {
+        store.items.filter { item in
+            switch item.id {
+            case .lanGateway: return helperStore.supportsGateway
+            case .dhcpServer: return helperStore.supportsDHCP
+            default: return true
+            }
+        }
+    }
 
     var body: some View {
+        let displayed = availableItems
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("概览卡片")
@@ -1120,7 +1153,7 @@ struct OverviewCardLayoutPopover: View {
                 .padding(.horizontal, 12)
 
             List {
-                ForEach(store.items) { item in
+                ForEach(displayed) { item in
                     HStack(spacing: 8) {
                         Image(systemName: "line.3.horizontal")
                             .font(.system(size: 11, weight: .medium))
@@ -1148,12 +1181,14 @@ struct OverviewCardLayoutPopover: View {
                     .listRowBackground(Color.clear)
                 }
                 .onMove { source, destination in
-                    store.move(fromOffsets: source, toOffset: destination)
+                    let movingIDs = source.map { displayed[$0].id }
+                    let targetID = destination < displayed.count ? displayed[destination].id : nil
+                    store.reorder(movingIDs: movingIDs, before: targetID)
                 }
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
-            .frame(height: CGFloat(store.items.count) * 34 + 8)
+            .frame(height: min(380, CGFloat(displayed.count) * 34 + 8))
             .background(
                 Color.primary.opacity(0.045),
                 in: RoundedRectangle(cornerRadius: 10, style: .continuous)

@@ -7,9 +7,17 @@ struct OverviewPane: View {
     var onNavigate: ((MainSection) -> Void)? = nil
     var onOpenRoute: ((ProfileRoute) -> Void)? = nil
     private let cardLayout = OverviewCardLayoutStore.shared
+    @State private var hasGatewayHelper = HelperGatewayStore.shared.supportsGateway
+    @State private var hasDHCPHelper = HelperGatewayStore.shared.supportsDHCP
 
     var body: some View {
-        let visible = cardLayout.visibleCards
+        let visible = cardLayout.visibleCards.filter { id in
+            switch id {
+            case .lanGateway: return hasGatewayHelper
+            case .dhcpServer: return hasDHCPHelper
+            default: return true
+            }
+        }
         GeometryReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -30,10 +38,24 @@ struct OverviewPane: View {
         .onAppear {
             let sources = OverviewSubscriptionHelper.sources(from: ProfileStore.shared)
             OverviewProbeStore.shared.refreshInitialIfNeeded(subscriptionSources: sources)
+            syncHelperAvailability()
         }
         .onDisappear {
             OverviewScrollCoordinator.shared.isScrolling = false
         }
+        .onReceive(HelperGatewayStore.shared.$isHelperRunning.removeDuplicates()) { _ in
+            syncHelperAvailability()
+        }
+        .onReceive(HelperGatewayStore.shared.$features.removeDuplicates()) { _ in
+            syncHelperAvailability()
+        }
+    }
+
+    private func syncHelperAvailability() {
+        let gw = HelperGatewayStore.shared.supportsGateway
+        let dhcp = HelperGatewayStore.shared.supportsDHCP
+        if hasGatewayHelper != gw { hasGatewayHelper = gw }
+        if hasDHCPHelper != dhcp { hasDHCPHelper = dhcp }
     }
 
     @ViewBuilder
@@ -45,6 +67,12 @@ struct OverviewPane: View {
             OverviewRecentRequestsCard(onNavigate: onNavigate)
         case .capabilities:
             OverviewCapabilitiesCard(onNavigate: onNavigate, onOpenRoute: onOpenRoute)
+        case .lanProxy:
+            OverviewLANProxyCard(onNavigate: onNavigate)
+        case .lanGateway:
+            OverviewLANGatewayCard(onNavigate: onNavigate)
+        case .dhcpServer:
+            OverviewDHCPCard(onNavigate: onNavigate)
         case .latency:
             OverviewLatencyCard()
         case .availability:
