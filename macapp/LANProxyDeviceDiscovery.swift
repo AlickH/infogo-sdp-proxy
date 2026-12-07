@@ -339,10 +339,30 @@ final class LANProxyDeviceDiscovery: ObservableObject {
             lock.unlock()
         }
 
+        private static func nameRichness(_ name: String) -> Int {
+            var score = 0
+            if name.contains(".") || name.contains(" ") || name.contains("'") || name.contains("’") {
+                score += 2
+            }
+            if name.unicodeScalars.contains(where: { !$0.isASCII }) {
+                score += 2
+            }
+            return score
+        }
+
         private func record(ip: String, name: String?, model: String?, osHint: String?) {
             lock.lock()
             var info = byIP[ip] ?? Info(name: nil, model: nil, osHint: nil)
-            if let name, !name.isEmpty { info.name = name }
+            if let name, !name.isEmpty {
+                if let existing = info.name, !existing.isEmpty {
+                    // 保留带点/空格/中文的 Bonjour 原始显示名（如 A.Phone），不被简化的 .local 主机名（APhone）覆盖
+                    if Self.nameRichness(name) >= Self.nameRichness(existing) {
+                        info.name = name
+                    }
+                } else {
+                    info.name = name
+                }
+            }
             if let model, !model.isEmpty {
                 let isGeneric = (model == "iPhone / iPad")
                 let existingIsSpecific = (info.model != nil && !info.model!.isEmpty && info.model != "iPhone / iPad")
@@ -571,8 +591,8 @@ final class LANProxyDeviceDiscovery: ObservableObject {
         private static func modelHintFromHostname(_ hostname: String) -> String? {
             let lower = hostname.lowercased()
             guard !lower.isEmpty else { return nil }
-            if lower.contains("ipad") { return "iPad" }
-            if lower.contains("iphone") { return "iPhone" }
+            if lower.contains("ipad") || lower.hasSuffix(".pad") || lower == "apad" { return "iPad" }
+            if lower.contains("iphone") || lower.hasSuffix(".phone") || lower == "aphone" { return "iPhone" }
             if lower.contains("macbook pro") || lower.contains("macbookpro") { return "MacBook Pro" }
             if lower.contains("macbook air") || lower.contains("macbookair") { return "MacBook Air" }
             if lower.contains("macbook") { return "MacBook" }

@@ -9,6 +9,7 @@ import FlameShared
 struct GatewayPane: View {
     @ObservedObject private var store = HelperGatewayStore.shared
     @ObservedObject private var lanDiscovery = LANProxyDeviceDiscovery.shared
+    @ObservedObject private var deviceIconStore = GatewayDeviceIconStore.shared
     @State private var selectedInterface: String = ""
     @State private var dnsEnabled: Bool = true
 
@@ -21,6 +22,7 @@ struct GatewayPane: View {
     // 页面折叠与弹窗态
     @State private var foldedSections: Set<String> = []
     @State private var activeSheet: ActiveSheet?
+    @State private var customizingIconKey: String?
     @State private var lanProxyRefreshTick: Int = 0
     @State private var lanProxyClients: [MergedTunnel.LANProxyClient] = []
     @State private var lanProxyAliases: [String: String] = Self.loadLANProxyAliases()
@@ -656,44 +658,31 @@ struct GatewayPane: View {
         if let custom = lanProxyAliases[client.ip]?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
             return custom
         }
-        let uaHint = client.deviceHint?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let specificUAHint = (uaHint != nil && !uaHint!.isEmpty && !Self.isGenericDeviceLabel(uaHint!)) ? uaHint : nil
         if let dev = allDevices.first(where: { $0.ip == client.ip }) {
             let helperName = store.displayName(for: dev)
             if !helperName.isEmpty && helperName != client.ip {
-                if Self.isGenericDeviceLabel(helperName), let specificUAHint {
-                    return specificUAHint
-                }
                 return helperName
             }
         }
         if let discovered = lanDiscovery.infoByIP[client.ip] {
             if let name = discovered.name, !name.isEmpty { return name }
-            if let model = discovered.model, !model.isEmpty {
-                if Self.isGenericDeviceLabel(model), let specificUAHint {
-                    return specificUAHint
-                }
-                return model
-            }
-        }
-        if let uaHint, !uaHint.isEmpty {
-            return uaHint
+            if let model = discovered.model, !model.isEmpty { return model }
         }
         return client.ip
     }
 
-    private func lanProxyClientSymbol(_ client: MergedTunnel.LANProxyClient) -> String {
+    private func lanProxyClientDefaultSymbol(_ client: MergedTunnel.LANProxyClient) -> String {
         if let dev = allDevices.first(where: { $0.ip == client.ip }) {
             return Self.deviceSymbol(for: dev)
         }
         let discovered = lanDiscovery.infoByIP[client.ip]
         let specificModel = discovered?.model.flatMap { Self.isGenericDeviceLabel($0) ? nil : $0 }
-        let combined = [lanProxyAliases[client.ip], discovered?.name, specificModel, discovered?.osHint, client.deviceHint, client.lastUserAgent]
+        let combined = [lanProxyAliases[client.ip], discovered?.name, specificModel, discovered?.osHint]
             .compactMap { $0 }
             .joined(separator: " ")
             .lowercased()
-        if combined.contains("ipad") { return "ipad" }
-        if combined.contains("iphone") || combined.contains("aphone") || combined.contains("ios") || combined.contains("android") || combined.contains("harmony") { return "iphone" }
+        if combined.contains("ipad") || combined.contains(".pad") || combined.contains("apad") { return "ipad" }
+        if combined.contains("iphone") || combined.contains(".phone") || combined.contains("aphone") || combined.contains("ios") || combined.contains("android") || combined.contains("harmony") { return "iphone" }
         if combined.contains("homepod") { return "homepodmini" }
         if combined.contains("apple tv") || combined.contains("appletv") || combined.contains("cast") { return "appletv" }
         if combined.contains("watch") { return "applewatch" }
@@ -705,12 +694,26 @@ struct GatewayPane: View {
         return "desktopcomputer"
     }
 
+    private func lanProxyClientSymbol(_ client: MergedTunnel.LANProxyClient) -> String {
+        let key = GatewayDeviceIconStore.ipKey(client.ip)
+        if let custom = deviceIconStore.icon(forKey: key), !custom.isEmpty {
+            return custom
+        }
+        if let dev = allDevices.first(where: { $0.ip == client.ip }),
+           let macCustom = deviceIconStore.icon(forKey: GatewayDeviceIconStore.macKey(dev.mac)), !macCustom.isEmpty {
+            return macCustom
+        }
+        return lanProxyClientDefaultSymbol(client)
+    }
+
     private func lanProxyClientCard(_ client: MergedTunnel.LANProxyClient) -> some View {
         let title = lanProxyClientDisplayName(client)
         let protoText = client.protocols.isEmpty ? "HTTP" : client.protocols.joined(separator: " · ")
         let bottomLeft = (title == client.ip) ? protoText : client.ip
         let trafficText: String? = client.totalBytes > 0 ? Self.formatCompactBytes(client.totalBytes) : nil
         let gradient: LinearGradient = client.online ? MetricTileGradient.teal : MetricTileGradient.slate
+        let iconKey = GatewayDeviceIconStore.ipKey(client.ip)
+        let defaultSym = lanProxyClientDefaultSymbol(client)
 
         return MetricTileCard(
             icon: lanProxyClientSymbol(client),
@@ -754,6 +757,9 @@ struct GatewayPane: View {
                 aliasDraft = lanProxyAliases[client.ip] ?? ""
                 renamingLANProxyClient = client
             }
+            Button("自定义图标…") {
+                customizingIconKey = iconKey
+            }
             Divider()
             Button("复制 IP 地址") {
                 copyToPasteboard(client.ip)
@@ -767,6 +773,15 @@ struct GatewayPane: View {
                     }
                 }
             }
+        }
+        .popover(
+            isPresented: Binding(
+                get: { customizingIconKey == iconKey },
+                set: { if !$0 && customizingIconKey == iconKey { customizingIconKey = nil } }
+            ),
+            arrowEdge: .trailing
+        ) {
+            DeviceIconPickerPopover(deviceKey: iconKey, defaultIcon: defaultSym)
         }
     }
 
@@ -931,8 +946,14 @@ struct GatewayPane: View {
             return MetricTileGradient.slate
         }()
 
+        let iconKey = GatewayDeviceIconStore.macKey(dev.mac)
+        let defaultSym = Self.deviceSymbol(for: dev)
+        let activeIcon = deviceIconStore.icon(forKey: iconKey)
+            ?? (!dev.ip.isEmpty ? deviceIconStore.icon(forKey: GatewayDeviceIconStore.ipKey(dev.ip)) : nil)
+            ?? defaultSym
+
         return MetricTileCard(
-            icon: Self.deviceSymbol(for: dev),
+            icon: activeIcon,
             gradient: gradient,
             title: title,
             titleLineLimit: 1,
@@ -1028,6 +1049,9 @@ struct GatewayPane: View {
                 aliasDraft = store.deviceAliases[dev.mac.lowercased()] ?? ""
                 renamingDevice = dev
             }
+            Button("自定义图标…") {
+                customizingIconKey = iconKey
+            }
             Divider()
             if !dev.ip.isEmpty {
                 Button("复制 IP 地址") {
@@ -1037,6 +1061,15 @@ struct GatewayPane: View {
             Button("复制 MAC 地址") {
                 copyToPasteboard(dev.mac)
             }
+        }
+        .popover(
+            isPresented: Binding(
+                get: { customizingIconKey == iconKey },
+                set: { if !$0 && customizingIconKey == iconKey { customizingIconKey = nil } }
+            ),
+            arrowEdge: .trailing
+        ) {
+            DeviceIconPickerPopover(deviceKey: iconKey, defaultIcon: defaultSym)
         }
     }
 
@@ -1606,8 +1639,10 @@ private struct GatewayDeviceDetailSheet: View {
     @ObservedObject var store: HelperGatewayStore
     let onClose: () -> Void
 
+    @ObservedObject private var deviceIconStore = GatewayDeviceIconStore.shared
     @State private var aliasDraft: String = ""
     @State private var staticIPDraft: String = ""
+    @State private var showIconPicker: Bool = false
 
     private var device: DHCPLeaseInfo? {
         let target = mac.lowercased()
@@ -1618,13 +1653,23 @@ private struct GatewayDeviceDetailSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             if let dev = device {
+                let iconKey = GatewayDeviceIconStore.macKey(dev.mac)
+                let defaultSym = GatewayPane.deviceSymbol(for: dev)
+                let activeIcon = deviceIconStore.icon(forKey: iconKey) ?? defaultSym
                 Form {
                     Section {
                         HStack(spacing: 12) {
-                            Image(systemName: GatewayPane.deviceSymbol(for: dev))
-                                .font(.system(size: 24, weight: .semibold))
-                                .foregroundStyle(dev.allowed ? Color.green : Color.accentColor)
-                                .frame(width: 34, height: 34)
+                            Button {
+                                showIconPicker = true
+                            } label: {
+                                Image(systemName: activeIcon)
+                                    .font(.system(size: 24, weight: .semibold))
+                                    .foregroundStyle(dev.allowed ? Color.green : Color.accentColor)
+                                    .frame(width: 34, height: 34)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("点击自定义设备图标")
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(store.displayName(for: dev))
                                     .font(.headline)
@@ -1675,6 +1720,21 @@ private struct GatewayDeviceDetailSheet: View {
                     }
 
                     Section("自定义设置") {
+                        LabeledContent("设备图标") {
+                            HStack(spacing: 8) {
+                                Image(systemName: activeIcon)
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 22, height: 22)
+                                Button("选择图标…") {
+                                    showIconPicker = true
+                                }
+                                .popover(isPresented: $showIconPicker, arrowEdge: .trailing) {
+                                    DeviceIconPickerPopover(deviceKey: iconKey, defaultIcon: defaultSym)
+                                }
+                            }
+                        }
+
                         HStack {
                             TextField("备注名称", text: $aliasDraft, prompt: Text("留空恢复自动识别"))
                             Button("保存") {
@@ -1890,7 +1950,9 @@ private struct GatewayLANProxyClientDetailSheet: View {
     let onSaveAlias: (String) -> Void
     let onClose: () -> Void
 
+    @ObservedObject private var deviceIconStore = GatewayDeviceIconStore.shared
     @State private var aliasDraft: String = ""
+    @State private var showIconPicker: Bool = false
 
     private var client: MergedTunnel.LANProxyClient? {
         clients.first { $0.ip == ip }
@@ -1905,13 +1967,25 @@ private struct GatewayLANProxyClientDetailSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             if let client {
+                let iconKey = GatewayDeviceIconStore.ipKey(ip)
+                let defaultSym = defaultSymbolName(for: client)
+                let activeIcon = deviceIconStore.icon(forKey: iconKey)
+                    ?? helperDevice.flatMap { deviceIconStore.icon(forKey: GatewayDeviceIconStore.macKey($0.mac)) }
+                    ?? defaultSym
                 Form {
                     Section {
                         HStack(spacing: 12) {
-                            Image(systemName: symbolName(for: client))
-                                .font(.system(size: 24, weight: .semibold))
-                                .foregroundStyle(client.online ? Color.teal : Color.secondary)
-                                .frame(width: 34, height: 34)
+                            Button {
+                                showIconPicker = true
+                            } label: {
+                                Image(systemName: activeIcon)
+                                    .font(.system(size: 24, weight: .semibold))
+                                    .foregroundStyle(client.online ? Color.teal : Color.secondary)
+                                    .frame(width: 34, height: 34)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("点击自定义设备图标")
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(displayTitle(for: client))
                                     .font(.headline)
@@ -1937,11 +2011,11 @@ private struct GatewayLANProxyClientDetailSheet: View {
                             LabeledContent("设备名 / 主机名", value: host)
                         }
 
-                        if let model = resolvedModel(for: client), !model.isEmpty {
+                        if let model = resolvedModel, !model.isEmpty {
                             LabeledContent("设备型号", value: model)
                         }
 
-                        if let os = resolvedOS(for: client), !os.isEmpty {
+                        if let os = resolvedOS, !os.isEmpty {
                             LabeledContent("系统", value: os)
                         }
                     }
@@ -1965,6 +2039,21 @@ private struct GatewayLANProxyClientDetailSheet: View {
                     }
 
                     Section("自定义设置") {
+                        LabeledContent("设备图标") {
+                            HStack(spacing: 8) {
+                                Image(systemName: activeIcon)
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 22, height: 22)
+                                Button("选择图标…") {
+                                    showIconPicker = true
+                                }
+                                .popover(isPresented: $showIconPicker, arrowEdge: .trailing) {
+                                    DeviceIconPickerPopover(deviceKey: iconKey, defaultIcon: defaultSym)
+                                }
+                            }
+                        }
+
                         HStack {
                             TextField("备注名称", text: $aliasDraft, prompt: Text("留空恢复自动识别"))
                             Button("保存") {
@@ -1997,7 +2086,7 @@ private struct GatewayLANProxyClientDetailSheet: View {
             }
             .padding(14)
         }
-        .frame(width: 440, height: 480)
+        .frame(width: 440, height: 500)
     }
 
     private var resolvedHostname: String? {
@@ -2006,22 +2095,13 @@ private struct GatewayLANProxyClientDetailSheet: View {
         return nil
     }
 
-    private func resolvedModel(for client: MergedTunnel.LANProxyClient) -> String? {
-        let uaHint = client.deviceHint?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let specificUAHint = (uaHint != nil && !uaHint!.isEmpty && !GatewayPane.isGenericDeviceLabel(uaHint!)) ? uaHint : nil
-        if let dev = helperDevice, let m = dev.model, !m.isEmpty {
-            if GatewayPane.isGenericDeviceLabel(m), let specificUAHint { return specificUAHint }
-            return m
-        }
-        if let m = discoveredInfo?.model, !m.isEmpty {
-            if GatewayPane.isGenericDeviceLabel(m), let specificUAHint { return specificUAHint }
-            return m
-        }
-        if let uaHint, !uaHint.isEmpty { return uaHint }
+    private var resolvedModel: String? {
+        if let dev = helperDevice, let m = dev.model, !m.isEmpty { return m }
+        if let m = discoveredInfo?.model, !m.isEmpty { return m }
         return nil
     }
 
-    private func resolvedOS(for client: MergedTunnel.LANProxyClient) -> String? {
+    private var resolvedOS: String? {
         if let dev = helperDevice, let os = dev.osHint, !os.isEmpty { return os }
         if let os = discoveredInfo?.osHint, !os.isEmpty { return os }
         return nil
@@ -2030,32 +2110,24 @@ private struct GatewayLANProxyClientDetailSheet: View {
     private func displayTitle(for client: MergedTunnel.LANProxyClient) -> String {
         let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return trimmed }
-        let uaHint = client.deviceHint?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let specificUAHint = (uaHint != nil && !uaHint!.isEmpty && !GatewayPane.isGenericDeviceLabel(uaHint!)) ? uaHint : nil
         if let dev = helperDevice {
             let helperName = helperStore.displayName(for: dev)
-            if !helperName.isEmpty && helperName != client.ip {
-                if GatewayPane.isGenericDeviceLabel(helperName), let specificUAHint { return specificUAHint }
-                return helperName
-            }
+            if !helperName.isEmpty && helperName != client.ip { return helperName }
         }
         if let name = discoveredInfo?.name, !name.isEmpty { return name }
-        if let model = discoveredInfo?.model, !model.isEmpty {
-            if GatewayPane.isGenericDeviceLabel(model), let specificUAHint { return specificUAHint }
-            return model
-        }
-        return client.deviceHint ?? client.ip
+        if let model = discoveredInfo?.model, !model.isEmpty { return model }
+        return client.ip
     }
 
-    private func symbolName(for client: MergedTunnel.LANProxyClient) -> String {
+    private func defaultSymbolName(for client: MergedTunnel.LANProxyClient) -> String {
         if let dev = helperDevice { return GatewayPane.deviceSymbol(for: dev) }
         let specificModel = discoveredInfo?.model.flatMap { GatewayPane.isGenericDeviceLabel($0) ? nil : $0 }
-        let combined = [alias, discoveredInfo?.name, specificModel, discoveredInfo?.osHint, client.deviceHint, client.lastUserAgent]
+        let combined = [alias, discoveredInfo?.name, specificModel, discoveredInfo?.osHint]
             .compactMap { $0 }
             .joined(separator: " ")
             .lowercased()
-        if combined.contains("ipad") { return "ipad" }
-        if combined.contains("iphone") || combined.contains("aphone") || combined.contains("ios") || combined.contains("android") || combined.contains("harmony") { return "iphone" }
+        if combined.contains("ipad") || combined.contains(".pad") || combined.contains("apad") { return "ipad" }
+        if combined.contains("iphone") || combined.contains(".phone") || combined.contains("aphone") || combined.contains("ios") || combined.contains("android") || combined.contains("harmony") { return "iphone" }
         if combined.contains("homepod") { return "homepodmini" }
         if combined.contains("apple tv") || combined.contains("appletv") || combined.contains("cast") { return "appletv" }
         if combined.contains("watch") { return "applewatch" }
@@ -2064,5 +2136,188 @@ private struct GatewayLANProxyClientDetailSheet: View {
         if combined.contains("mac") || combined.contains("imac") { return "desktopcomputer" }
         if combined.contains("playstation") || combined.contains("nintendo") { return "gamecontroller" }
         return "desktopcomputer"
+    }
+}
+
+// MARK: - 设备自定义 SF Symbol 图标存储与选择器
+
+@MainActor
+final class GatewayDeviceIconStore: ObservableObject {
+    static let shared = GatewayDeviceIconStore()
+    private static let storageKey = "flame.gateway.deviceIcons"
+
+    @Published private(set) var icons: [String: String] = [:]
+
+    private init() {
+        icons = (UserDefaults.standard.dictionary(forKey: Self.storageKey) as? [String: String]) ?? [:]
+    }
+
+    static func ipKey(_ ip: String) -> String { "ip:\(ip)" }
+    static func macKey(_ mac: String) -> String { "mac:\(mac.lowercased())" }
+
+    func icon(forKey key: String) -> String? {
+        icons[key]
+    }
+
+    func setIcon(_ symbol: String?, forKey key: String) {
+        var next = icons
+        if let symbol, !symbol.isEmpty {
+            next[key] = symbol
+        } else {
+            next.removeValue(forKey: key)
+        }
+        icons = next
+        UserDefaults.standard.set(next, forKey: Self.storageKey)
+    }
+}
+
+private struct DeviceIconPickerPopover: View {
+    let deviceKey: String
+    let defaultIcon: String
+
+    @ObservedObject private var iconStore = GatewayDeviceIconStore.shared
+    @ObservedObject private var symbolCatalog = SFSymbolCatalog.shared
+    @State private var searchText = ""
+    @State private var filteredCategories: [PolicyCardSymbolCategory] = []
+
+    private var activeIcon: String {
+        iconStore.icon(forKey: deviceKey) ?? defaultIcon
+    }
+
+    private var isCustomized: Bool {
+        iconStore.icon(forKey: deviceKey) != nil
+    }
+
+    private static let featuredDeviceSymbols: [String] = [
+        "iphone", "ipad", "laptopcomputer", "desktopcomputer",
+        "macmini", "macstudio", "macpro.gen3", "display",
+        "appletv", "tv", "homepodmini", "homepod",
+        "applewatch", "airpodspro", "headphones", "gamecontroller",
+        "wifi.router", "printer", "externaldrive.connected.to.line.below", "server.rack",
+        "video", "camera", "lightbulb", "house",
+    ]
+
+    private func updateFilteredCategories() {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty {
+            var list: [PolicyCardSymbolCategory] = [
+                PolicyCardSymbolCategory(id: "__featured_devices__", title: "常用设备", symbols: Self.featuredDeviceSymbols)
+            ]
+            list.append(contentsOf: symbolCatalog.categories)
+            filteredCategories = list
+            return
+        }
+        filteredCategories = symbolCatalog.categories.compactMap { cat in
+            let matched = cat.symbols.filter { symbol in
+                if symbol.lowercased().contains(q) { return true }
+                return symbolCatalog.searchKeywords[symbol]?.contains(where: { $0.contains(q) }) == true
+            }
+            guard !matched.isEmpty else { return nil }
+            return PolicyCardSymbolCategory(id: cat.id, title: cat.title, symbols: matched)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                TextField("搜索 SF Symbol", text: $searchText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                if isCustomized {
+                    Button("恢复默认") {
+                        iconStore.setIcon(nil, forKey: deviceKey)
+                    }
+                    .font(.system(size: 11))
+                    .buttonStyle(.link)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background {
+                Capsule()
+                    .fill(Color(nsColor: .textBackgroundColor))
+            }
+            .overlay {
+                Capsule()
+                    .strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1.5)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if filteredCategories.isEmpty {
+                        Text("没有匹配的图标")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 24)
+                    } else {
+                        ForEach(filteredCategories) { cat in
+                            Text(cat.title)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 5)
+                                .background(Color.primary.opacity(0.04))
+
+                            LazyVGrid(
+                                columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 8),
+                                spacing: 6
+                            ) {
+                                ForEach(cat.symbols, id: \.self) { symbol in
+                                    let selected = activeIcon == symbol
+                                    Button {
+                                        iconStore.setIcon(symbol, forKey: deviceKey)
+                                    } label: {
+                                        Image(systemName: symbol)
+                                            .font(.system(size: 16))
+                                            .foregroundStyle(selected ? Color.accentColor : Color.primary.opacity(0.78))
+                                            .frame(width: 32, height: 32)
+                                            .background {
+                                                if selected {
+                                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                        .fill(Color.accentColor.opacity(0.16))
+                                                }
+                                            }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                        }
+                    }
+                }
+            }
+            .frame(height: 280)
+        }
+        .frame(width: 332)
+        .onAppear {
+            symbolCatalog.loadIfNeeded()
+            updateFilteredCategories()
+        }
+        .onChange(of: searchText) { _, _ in
+            updateFilteredCategories()
+        }
+        .onDisappear {
+            symbolCatalog.unloadIfUnused()
+        }
     }
 }
