@@ -787,7 +787,13 @@ struct GatewayPane: View {
 
     @MainActor
     private func refreshLANProxyClients() async {
-        let latest = await MergedTunnel.fetchLANProxyClients()
+        let latest = await MergedTunnel.fetchLANProxyClients().sorted { lhs, rhs in
+            if lhs.online != rhs.online { return lhs.online }
+            let lhsIP = Self.ipv4SortKey(lhs.ip)
+            let rhsIP = Self.ipv4SortKey(rhs.ip)
+            if lhsIP != rhsIP { return lhsIP < rhsIP }
+            return lhs.ip < rhs.ip
+        }
         if latest != lanProxyClients {
             lanProxyClients = latest
         }

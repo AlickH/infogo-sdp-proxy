@@ -702,8 +702,7 @@ final class LocalProxyServer: @unchecked Sendable {
             let lOnline = lhs.activeConnections > 0 || (now - lhs.lastSeen) < Self.lanClientOnlineWindow
             let rOnline = rhs.activeConnections > 0 || (now - rhs.lastSeen) < Self.lanClientOnlineWindow
             if lOnline != rOnline { return lOnline }
-            if lhs.lastSeen != rhs.lastSeen { return lhs.lastSeen > rhs.lastSeen }
-            return lhs.ip < rhs.ip
+            return lhs.ip.localizedStandardCompare(rhs.ip) == .orderedAscending
         }
         return sorted.map { rec in
             let online = rec.activeConnections > 0 || (now - rec.lastSeen) < Self.lanClientOnlineWindow
