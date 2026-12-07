@@ -69,15 +69,11 @@ enum MainSection: String, CaseIterable, Identifiable {
         }
     }
 
-    /// 默认顶层入口（兼容 SnapshotTour 等调用方）。
-    static let topLevel: [MainSection] = visibleTopLevel(showGateway: false)
+    /// 默认顶层入口（按显示顺序）。`gateway` 常驻显示：未连接 Helper 时展示纯沙盒局域网代理与服务状态，连接后自动点亮透明旁路由与 DHCP。
+    static let topLevel: [MainSection] = [.overview, .proxies, .policy, .rules, .general, .addons, .requests, .gateway, .diagnostics, .logs, .settings]
 
-    /// 顶层入口（按显示顺序）。`gateway` 仅在探测到外挂 FlameHelper 支持网关能力时按需插入。
     static func visibleTopLevel(showGateway: Bool) -> [MainSection] {
-        if showGateway {
-            return [.overview, .proxies, .policy, .rules, .general, .addons, .requests, .gateway, .diagnostics, .logs, .settings]
-        }
-        return [.overview, .proxies, .policy, .rules, .general, .addons, .requests, .diagnostics, .logs, .settings]
+        topLevel
     }
 }
 
@@ -429,14 +425,13 @@ struct MainWindowView: View {
     }
 }
 
-/// 叶视图隔离的侧边栏：仅在 HelperGatewayStore.supportsGateway 变动时更新入口显隐，避免触发主窗口整体重估。
+/// 叶视图隔离的侧边栏：避免侧边栏列表观察无关状态导致主窗口整体重估。
 private struct SidebarSectionsList: View {
     @Binding var selection: MainSection
-    @ObservedObject private var helper = HelperGatewayStore.shared
 
     var body: some View {
         List(selection: $selection) {
-            ForEach(MainSection.visibleTopLevel(showGateway: helper.supportsGateway)) { section in
+            ForEach(MainSection.topLevel) { section in
                 HStack(spacing: 7) {
                     IconTile(symbol: section.symbol,
                              swatch: section.swatch,
@@ -447,11 +442,6 @@ private struct SidebarSectionsList: View {
             }
         }
         .listStyle(.sidebar)
-        .onChange(of: helper.supportsGateway) { _, available in
-            if !available && selection == .gateway {
-                selection = .overview
-            }
-        }
     }
 }
 

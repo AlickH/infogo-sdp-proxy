@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Darwin
 import FlameShared
 
 /// 局域网网关（旁路由）与 DHCP 设置页。
@@ -19,6 +20,7 @@ struct GatewayPane: View {
     // 页面折叠与弹窗态
     @State private var foldedSections: Set<String> = []
     @State private var activeSheet: ActiveSheet?
+    @State private var lanProxyRefreshTick: Int = 0
     @State private var renamingDevice: DHCPLeaseInfo?
     @State private var aliasDraft: String = ""
     @State private var lastAlertKey: String = ""
@@ -29,6 +31,7 @@ struct GatewayPane: View {
     private enum ActiveSheet: Identifiable {
         case gatewaySettings
         case dhcpSettings
+        case lanProxySettings
         case helperService
         case deviceDetail(String) // mac
 
@@ -36,6 +39,7 @@ struct GatewayPane: View {
             switch self {
             case .gatewaySettings: return "gatewaySettings"
             case .dhcpSettings: return "dhcpSettings"
+            case .lanProxySettings: return "lanProxySettings"
             case .helperService: return "helperService"
             case .deviceDetail(let mac): return "device:\(mac)"
             }
@@ -110,18 +114,22 @@ struct GatewayPane: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                if store.helperNeedsUpdate {
-                    helperUpdateBanner
-                }
-                servicesSection
-                if store.supportsDHCP {
-                    managedDevicesSection
-                    devicesSection(
-                        title: "局域网设备",
-                        key: "lan",
-                        devices: lanDevices,
-                        showEmptyHint: lanDevices.isEmpty
-                    )
+                if store.supportsGateway {
+                    if store.helperNeedsUpdate {
+                        helperUpdateBanner
+                    }
+                    servicesSection
+                    if store.supportsDHCP {
+                        managedDevicesSection
+                        devicesSection(
+                            title: "局域网设备",
+                            key: "lan",
+                            devices: lanDevices,
+                            showEmptyHint: lanDevices.isEmpty
+                        )
+                    }
+                } else {
+                    standaloneGatewaySection
                 }
             }
             .padding(.vertical, 16)
@@ -156,6 +164,11 @@ struct GatewayPane: View {
                 gatewaySettingsSheet
             case .dhcpSettings:
                 dhcpSettingsSheet
+            case .lanProxySettings:
+                GatewayLANProxySettingsSheet(
+                    onSaved: { lanProxyRefreshTick &+= 1 },
+                    onClose: { activeSheet = nil }
+                )
             case .helperService:
                 HelperServiceSheet(onClose: { activeSheet = nil })
             case .deviceDetail(let mac):
@@ -234,6 +247,125 @@ struct GatewayPane: View {
         guard alert.key != lastAlertKey else { return }
         lastAlertKey = alert.key
         toastModel.show(icon: alert.icon, tint: alert.tint, message: alert.message, duration: 5.0)
+    }
+
+    // MARK: - 未连接本地后台服务时的纯沙盒视图
+
+    private var standaloneGatewaySection: some View {
+        let _ = lanProxyRefreshTick
+        let proxyCfg = MergedTunnel.shared.localProxyConfig
+        let localIP = Self.detectPrimaryLANIPv4()
+        let displayHost = localIP.isEmpty ? "本机局域网 IP" : localIP
+
+        return VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 12) {
+                TileSectionHeader(title: "局域网代理共享", count: nil) {}
+                TileFlow(minimumCardWidth: minimumCardWidth, folded: false) {
+                    MetricTileCard(
+                        icon: "network",
+                        gradient: proxyCfg.allowLAN ? MetricTileGradient.green : MetricTileGradient.slate,
+                        title: proxyCfg.allowLAN ? displayHost : "未开启共享",
+                        titleLineLimit: 1,
+                        topTrailing: {
+                            TileCaptionTag(text: proxyCfg.allowLAN ? "已开启" : "仅本机")
+                        },
+                        bottomLeading: {
+                            MetricTileCaptionText(
+                                text: proxyCfg.allowLAN
+                                    ? "HTTP :\(proxyCfg.httpPort) · SOCKS5 :\(proxyCfg.socksPort)"
+                                    : "点击配置 HTTP / SOCKS5 代理共享"
+                            )
+                        },
+                        bottomTrailing: {
+                            TileDisclosureArrow()
+                        }
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
+                    .onTapGesture {
+                        activeSheet = .lanProxySettings
+                    }
+                    .contextMenu {
+                        Button("局域网代理设置…") {
+                            activeSheet = .lanProxySettings
+                        }
+                        if !localIP.isEmpty {
+                            Divider()
+                            Button("复制本机局域网 IP") {
+                                copyToPasteboard(localIP)
+                                toastModel.show(
+                                    icon: "checkmark.circle.fill",
+                                    tint: .green,
+                                    message: "已复制局域网 IP：\(localIP)",
+                                    duration: 2.5
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                TileSectionHeader(title: "透明旁路由与 DHCP", count: nil) {}
+                HStack(alignment: .center, spacing: 14) {
+                    Image(systemName: "bolt.shield")
+                        .font(.system(size: 24, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, height: 34)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("未检测到本地后台服务")
+                            .font(.subheadline.weight(.semibold))
+                        Text("透明旁路由、DHCP 自动接管与局域网设备扫描依赖可选的本地后台服务；未启用时不影响核心代理与局域网 HTTP/SOCKS5 代理共享。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 10)
+
+                    Button("查看服务") {
+                        activeSheet = .helperService
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    Color.primary.opacity(0.04),
+                    in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 0.8)
+                }
+            }
+        }
+    }
+
+    private static func detectPrimaryLANIPv4() -> String {
+        var addrs: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addrs) == 0, let first = addrs else { return "" }
+        defer { freeifaddrs(addrs) }
+        var fallback = ""
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            defer { ptr = cur.pointee.ifa_next }
+            guard let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let flags = Int32(cur.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+            let name = String(cString: cur.pointee.ifa_name)
+            guard name.hasPrefix("en") else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                let ip = String(cString: host)
+                if !ip.hasPrefix("169.254.") {
+                    if name == "en0" { return ip }
+                    if fallback.isEmpty { fallback = ip }
+                }
+            }
+        }
+        return fallback
     }
 
     // MARK: - 增强助手更新提示
@@ -1319,5 +1451,134 @@ private struct GatewayDeviceDetailSheet: View {
             .padding(14)
         }
         .frame(width: 440, height: 420)
+    }
+}
+
+// MARK: - 局域网代理共享设置 Sheet（纯沙盒可用）
+
+private struct GatewayLANProxySettingsSheet: View {
+    let onSaved: () -> Void
+    let onClose: () -> Void
+
+    @ObservedObject private var profileStore = ProfileStore.shared
+    @State private var allowLAN = MergedTunnel.shared.localProxyConfig.allowLAN
+    @State private var httpPortText = String(MergedTunnel.shared.localProxyConfig.httpPort)
+    @State private var socksPortText = String(MergedTunnel.shared.localProxyConfig.socksPort)
+    @State private var username = MergedTunnel.shared.localProxyConfig.username
+    @State private var password = MergedTunnel.shared.localProxyConfig.password
+    @State private var error: String? = nil
+
+    private var readOnly: Bool { profileStore.activeIsSubscription }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Form {
+                Section {
+                    Toggle("允许局域网设备连接", isOn: $allowLAN)
+                        .disabled(readOnly)
+
+                    LabeledContent("HTTP 代理端口") {
+                        TextField("11096", text: $httpPortText)
+                            .frame(width: 90)
+                            .multilineTextAlignment(.trailing)
+                            .font(.system(.body, design: .monospaced))
+                            .disabled(readOnly)
+                    }
+
+                    LabeledContent("SOCKS5 代理端口") {
+                        TextField("11095", text: $socksPortText)
+                            .frame(width: 90)
+                            .multilineTextAlignment(.trailing)
+                            .font(.system(.body, design: .monospaced))
+                            .disabled(readOnly)
+                    }
+
+                    if allowLAN {
+                        LabeledContent("用户名") {
+                            TextField("user", text: $username)
+                                .frame(width: 170)
+                                .disabled(readOnly)
+                        }
+                        LabeledContent("密码") {
+                            TextField("password", text: $password)
+                                .frame(width: 170)
+                                .disabled(readOnly)
+                        }
+                    }
+
+                    if readOnly {
+                        Text("当前为订阅配置（只读），如需修改请切换到本地配置。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let error, !error.isEmpty {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                } header: {
+                    Text("局域网代理共享")
+                } footer: {
+                    Text("无需本地后台服务，纯沙盒即可运行。开启后需设置用户名与密码，其他设备在 Wi-Fi 代理里填入本机局域网 IP 和端口即可共享 Flame 代理。")
+                }
+            }
+            .formStyle(.grouped)
+
+            Divider()
+
+            HStack {
+                Spacer()
+                Button("取消", action: onClose)
+                    .keyboardShortcut(.cancelAction)
+                Button("保存并应用") {
+                    apply()
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+                .disabled(readOnly)
+            }
+            .padding(14)
+        }
+        .frame(width: 440, height: 370)
+    }
+
+    private func apply() {
+        guard let httpPort = Int(httpPortText.trimmingCharacters(in: .whitespaces)),
+              (1024...65535).contains(httpPort),
+              let socksPort = Int(socksPortText.trimmingCharacters(in: .whitespaces)),
+              (1024...65535).contains(socksPort) else {
+            error = "端口必须是 1024–65535 之间的整数"
+            return
+        }
+        guard httpPort != socksPort else {
+            error = "HTTP 与 SOCKS5 端口不能相同"
+            return
+        }
+        let trimmedUser = username.trimmingCharacters(in: .whitespaces)
+        if allowLAN && trimmedUser.isEmpty {
+            error = "允许局域网连接时必须设置用户名与密码"
+            return
+        }
+        error = nil
+        MergedTunnel.shared.setLocalProxyConfig(.init(
+            httpPort: httpPort,
+            socksPort: socksPort,
+            allowLAN: allowLAN,
+            username: trimmedUser,
+            password: password
+        ))
+        let host = allowLAN ? "0.0.0.0" : "127.0.0.1"
+        if !profileStore.activeIsSubscription {
+            var profile = profileStore.profile
+            profile.general.httpListen = "\(host):\(httpPort)"
+            profile.general.socks5Listen = "\(host):\(socksPort)"
+            profile.general.allowWiFiAccess = allowLAN
+            profile.general.localProxyUser = trimmedUser
+            profile.general.localProxyPassword = password
+            _ = profileStore.replace(text: ProfileCodec.serialize(profile, matching: profileStore.text))
+        }
+        MergedVPN.shared.applyConfigLive()
+        onSaved()
+        onClose()
     }
 }
