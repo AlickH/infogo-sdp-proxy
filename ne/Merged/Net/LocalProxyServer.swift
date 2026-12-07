@@ -70,10 +70,6 @@ struct LocalProxySettings: Equatable, Sendable {
         settings.username = (raw["username"] as? String ?? "")
             .trimmingCharacters(in: .whitespaces)
         settings.password = raw["password"] as? String ?? ""
-        if settings.allowLAN && settings.username.isEmpty {
-            issues.append("允许局域网连接必须设置用户名/密码；已退回仅回环")
-            settings.allowLAN = false
-        }
         return (settings, issues)
     }
 }

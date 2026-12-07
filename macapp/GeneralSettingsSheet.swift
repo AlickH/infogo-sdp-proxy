@@ -854,7 +854,7 @@ private struct GeneralListenDetailPage: View {
             } header: {
                 Text(isHTTP ? "HTTP 代理监听（http-listen）" : "SOCKS5 代理监听（socks5-listen）")
             } footer: {
-                Text("系统代理指向本机 HTTP 端口。允许局域网连接时必须设置用户名/密码，否则会退回仅回环监听。")
+                Text("系统代理指向本机 HTTP 端口。允许局域网连接时用户名与密码为可选项，留空则免认证连接。")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             }
@@ -892,11 +892,6 @@ private struct GeneralListenDetailPage: View {
             return
         }
         let trimmedUser = user.trimmingCharacters(in: .whitespaces)
-        if allowLAN && trimmedUser.isEmpty {
-            error = "允许局域网连接时必须设置用户名/密码"
-            savedTip = false
-            return
-        }
         error = ""
         MergedTunnel.shared.setLocalProxyConfig(.init(
             httpPort: httpPort,

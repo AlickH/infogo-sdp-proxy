@@ -189,12 +189,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
                 } else {
                     desiredAllowLAN = prev.allowLAN
                 }
-                if desiredAllowLAN && local.username.trimmingCharacters(in: .whitespaces).isEmpty {
-                    NSLog("[profile] %@", "Surge 配置开启了局域网代理监听，但本机未配置用户名/密码；保持仅回环监听")
-                    local.allowLAN = false
-                } else {
-                    local.allowLAN = desiredAllowLAN
-                }
+                local.allowLAN = desiredAllowLAN
                 localOverride = local
             }
             if let geoURL = g.geoipMaxmindURL?.trimmingCharacters(in: .whitespaces),

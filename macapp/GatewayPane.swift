@@ -114,22 +114,18 @@ struct GatewayPane: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                if store.supportsGateway {
-                    if store.helperNeedsUpdate {
-                        helperUpdateBanner
-                    }
-                    servicesSection
-                    if store.supportsDHCP {
-                        managedDevicesSection
-                        devicesSection(
-                            title: "局域网设备",
-                            key: "lan",
-                            devices: lanDevices,
-                            showEmptyHint: lanDevices.isEmpty
-                        )
-                    }
-                } else {
-                    standaloneGatewaySection
+                if store.helperNeedsUpdate {
+                    helperUpdateBanner
+                }
+                servicesSection
+                if store.supportsDHCP {
+                    managedDevicesSection
+                    devicesSection(
+                        title: "局域网设备",
+                        key: "lan",
+                        devices: lanDevices,
+                        showEmptyHint: lanDevices.isEmpty
+                    )
                 }
             }
             .padding(.vertical, 16)
@@ -166,6 +162,7 @@ struct GatewayPane: View {
                 dhcpSettingsSheet
             case .lanProxySettings:
                 GatewayLANProxySettingsSheet(
+                    lanIP: Self.detectPrimaryLANIPv4(),
                     onSaved: { lanProxyRefreshTick &+= 1 },
                     onClose: { activeSheet = nil }
                 )
@@ -249,95 +246,51 @@ struct GatewayPane: View {
         toastModel.show(icon: alert.icon, tint: alert.tint, message: alert.message, duration: 5.0)
     }
 
-    // MARK: - 未连接本地后台服务时的纯沙盒视图
+    // MARK: - 局域网代理共享卡片（纯沙盒可用）
 
-    private var standaloneGatewaySection: some View {
+    private var lanProxyCard: some View {
         let _ = lanProxyRefreshTick
         let proxyCfg = MergedTunnel.shared.localProxyConfig
         let localIP = Self.detectPrimaryLANIPv4()
         let displayHost = localIP.isEmpty ? "本机局域网 IP" : localIP
 
-        return VStack(alignment: .leading, spacing: 20) {
-            VStack(alignment: .leading, spacing: 12) {
-                TileSectionHeader(title: "局域网代理共享", count: nil) {}
-                TileFlow(minimumCardWidth: minimumCardWidth, folded: false) {
-                    MetricTileCard(
-                        icon: "network",
-                        gradient: proxyCfg.allowLAN ? MetricTileGradient.green : MetricTileGradient.slate,
-                        title: proxyCfg.allowLAN ? displayHost : "未开启共享",
-                        titleLineLimit: 1,
-                        topTrailing: {
-                            TileCaptionTag(text: proxyCfg.allowLAN ? "已开启" : "仅本机")
-                        },
-                        bottomLeading: {
-                            MetricTileCaptionText(
-                                text: proxyCfg.allowLAN
-                                    ? "HTTP :\(proxyCfg.httpPort) · SOCKS5 :\(proxyCfg.socksPort)"
-                                    : "点击配置 HTTP / SOCKS5 代理共享"
-                            )
-                        },
-                        bottomTrailing: {
-                            TileDisclosureArrow()
-                        }
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
-                    .onTapGesture {
-                        activeSheet = .lanProxySettings
-                    }
-                    .contextMenu {
-                        Button("局域网代理设置…") {
-                            activeSheet = .lanProxySettings
-                        }
-                        if !localIP.isEmpty {
-                            Divider()
-                            Button("复制本机局域网 IP") {
-                                copyToPasteboard(localIP)
-                                toastModel.show(
-                                    icon: "checkmark.circle.fill",
-                                    tint: .green,
-                                    message: "已复制局域网 IP：\(localIP)",
-                                    duration: 2.5
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 12) {
-                TileSectionHeader(title: "透明旁路由与 DHCP", count: nil) {}
-                HStack(alignment: .center, spacing: 14) {
-                    Image(systemName: "bolt.shield")
-                        .font(.system(size: 24, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 34, height: 34)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("未检测到本地后台服务")
-                            .font(.subheadline.weight(.semibold))
-                        Text("透明旁路由、DHCP 自动接管与局域网设备扫描依赖可选的本地后台服务；未启用时不影响核心代理与局域网 HTTP/SOCKS5 代理共享。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    Spacer(minLength: 10)
-
-                    Button("查看服务") {
-                        activeSheet = .helperService
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    Color.primary.opacity(0.04),
-                    in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+        return MetricTileCard(
+            icon: "antenna.radiowaves.left.and.right",
+            gradient: proxyCfg.allowLAN ? MetricTileGradient.teal : MetricTileGradient.slate,
+            title: proxyCfg.allowLAN ? displayHost : "未开启共享",
+            titleLineLimit: 1,
+            topTrailing: {
+                TileCaptionTag(text: proxyCfg.allowLAN ? "局域网代理" : "仅本机")
+            },
+            bottomLeading: {
+                MetricTileCaptionText(
+                    text: proxyCfg.allowLAN
+                        ? "HTTP :\(proxyCfg.httpPort) · SOCKS5 :\(proxyCfg.socksPort)"
+                        : "点击配置 HTTP / SOCKS5 代理共享"
                 )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .stroke(Color.primary.opacity(0.08), lineWidth: 0.8)
+            },
+            bottomTrailing: {
+                TileDisclosureArrow()
+            }
+        )
+        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
+        .onTapGesture {
+            activeSheet = .lanProxySettings
+        }
+        .contextMenu {
+            Button("局域网代理设置…") {
+                activeSheet = .lanProxySettings
+            }
+            if !localIP.isEmpty {
+                Divider()
+                Button("复制本机局域网 IP") {
+                    copyToPasteboard(localIP)
+                    toastModel.show(
+                        icon: "checkmark.circle.fill",
+                        tint: .green,
+                        message: "已复制局域网 IP：\(localIP)",
+                        duration: 2.5
+                    )
                 }
             }
         }
@@ -413,24 +366,29 @@ struct GatewayPane: View {
         VStack(alignment: .leading, spacing: 12) {
             TileSectionHeader(title: "网关与服务", count: nil) {}
             TileFlow(minimumCardWidth: minimumCardWidth, folded: false) {
+                lanProxyCard
                 gatewayCard
-                if store.supportsDHCP {
-                    dhcpCard
-                }
+                dhcpCard
             }
         }
     }
 
     private var gatewayCard: some View {
+        let hasHelper = store.supportsGateway
         let gradient: LinearGradient = {
+            guard hasHelper else { return MetricTileGradient.slate }
             if !status.gatewayActive { return MetricTileGradient.slate }
             if status.degradedToDirect || !status.neHealthy { return MetricTileGradient.orange }
             return MetricTileGradient.green
         }()
-        let title = status.gatewayActive
-            ? (status.lanIP.isEmpty ? "正常代理" : status.lanIP)
-            : "已停用"
+        let title: String = {
+            guard hasHelper else { return "未启用" }
+            return status.gatewayActive
+                ? (status.lanIP.isEmpty ? "正常代理" : status.lanIP)
+                : "已停用"
+        }()
         let subtitle: String = {
+            guard hasHelper else { return "需要本地后台服务" }
             if status.gatewayActive {
                 if status.degradedToDirect { return "已降级直连 · 防断网保护" }
                 if !status.neHealthy { return "等待 VPN 连接" }
@@ -447,35 +405,46 @@ struct GatewayPane: View {
             title: title,
             subtitle: subtitle,
             isOn: Binding(
-                get: { status.gatewayActive },
-                set: { toggleGateway($0) }
+                get: { hasHelper && status.gatewayActive },
+                set: { wantOn in
+                    guard hasHelper else { return }
+                    toggleGateway(wantOn)
+                }
             ),
-            toggleDisabled: store.isApplying,
+            toggleDisabled: !hasHelper || store.isApplying,
             toggleTint: Color(red: 0.04, green: 0.52, blue: 1.0)
         )
         .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
         .onTapGesture {
-            activeSheet = .gatewaySettings
+            activeSheet = hasHelper ? .gatewaySettings : .helperService
         }
         .contextMenu {
-            Button(status.gatewayActive ? "停用局域网网关" : "启用局域网网关") {
-                toggleGateway(!status.gatewayActive)
-            }
-            .disabled(store.isApplying)
-            Button("网关设置…") {
-                activeSheet = .gatewaySettings
-            }
-            if !status.lanIP.isEmpty {
-                Divider()
-                Button("复制局域网 IP") {
-                    copyToPasteboard(status.lanIP)
+            if hasHelper {
+                Button(status.gatewayActive ? "停用局域网网关" : "启用局域网网关") {
+                    toggleGateway(!status.gatewayActive)
+                }
+                .disabled(store.isApplying)
+                Button("网关设置…") {
+                    activeSheet = .gatewaySettings
+                }
+                if !status.lanIP.isEmpty {
+                    Divider()
+                    Button("复制局域网 IP") {
+                        copyToPasteboard(status.lanIP)
+                    }
+                }
+            } else {
+                Button("查看本地后台服务…") {
+                    activeSheet = .helperService
                 }
             }
         }
     }
 
     private var dhcpCard: some View {
+        let hasHelper = store.supportsDHCP
         let gradient: LinearGradient = {
+            guard hasHelper else { return MetricTileGradient.slate }
             if !dhcp.running { return MetricTileGradient.slate }
             if dhcp.conflictDetected && dhcp.mode == .global { return MetricTileGradient.orange }
             return MetricTileGradient.blue
@@ -487,8 +456,12 @@ struct GatewayPane: View {
             case .global: return "全局接管"
             }
         }()
-        let title = dhcp.running ? modeShortTitle : "已停用"
+        let title: String = {
+            guard hasHelper else { return "未启用" }
+            return dhcp.running ? modeShortTitle : "已停用"
+        }()
         let subtitle: String = {
+            guard hasHelper else { return "需要本地后台服务" }
             if dhcp.running {
                 let endTail = dhcp.poolEnd.split(separator: ".").last.map(String.init) ?? dhcp.poolEnd
                 let mins = Int(max(1, dhcp.leaseSeconds / 60))
@@ -507,8 +480,9 @@ struct GatewayPane: View {
             title: title,
             subtitle: subtitle,
             isOn: Binding(
-                get: { dhcp.running },
+                get: { hasHelper && dhcp.running },
                 set: { wantOn in
+                    guard hasHelper else { return }
                     if wantOn {
                         applyCurrentDHCPConfig(enabled: true)
                     } else {
@@ -516,24 +490,30 @@ struct GatewayPane: View {
                     }
                 }
             ),
-            toggleDisabled: store.isApplying || (!dhcp.running && !status.gatewayActive),
+            toggleDisabled: !hasHelper || store.isApplying || (!dhcp.running && !status.gatewayActive),
             toggleTint: Color(red: 0.19, green: 0.82, blue: 0.35)
         )
         .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
         .onTapGesture {
-            activeSheet = .dhcpSettings
+            activeSheet = hasHelper ? .dhcpSettings : .helperService
         }
         .contextMenu {
-            Button(dhcp.running ? "停用 DHCP" : "启用 DHCP") {
-                if dhcp.running {
-                    store.stopDHCP()
-                } else {
-                    applyCurrentDHCPConfig(enabled: true)
+            if hasHelper {
+                Button(dhcp.running ? "停用 DHCP" : "启用 DHCP") {
+                    if dhcp.running {
+                        store.stopDHCP()
+                    } else {
+                        applyCurrentDHCPConfig(enabled: true)
+                    }
                 }
-            }
-            .disabled(store.isApplying || (!dhcp.running && !status.gatewayActive))
-            Button("DHCP 设置…") {
-                activeSheet = .dhcpSettings
+                .disabled(store.isApplying || (!dhcp.running && !status.gatewayActive))
+                Button("DHCP 设置…") {
+                    activeSheet = .dhcpSettings
+                }
+            } else {
+                Button("查看本地后台服务…") {
+                    activeSheet = .helperService
+                }
             }
         }
     }
@@ -1457,6 +1437,7 @@ private struct GatewayDeviceDetailSheet: View {
 // MARK: - 局域网代理共享设置 Sheet（纯沙盒可用）
 
 private struct GatewayLANProxySettingsSheet: View {
+    let lanIP: String
     let onSaved: () -> Void
     let onClose: () -> Void
 
@@ -1467,6 +1448,7 @@ private struct GatewayLANProxySettingsSheet: View {
     @State private var username = MergedTunnel.shared.localProxyConfig.username
     @State private var password = MergedTunnel.shared.localProxyConfig.password
     @State private var error: String? = nil
+    @State private var copiedIP = false
 
     private var readOnly: Bool { profileStore.activeIsSubscription }
 
@@ -1477,33 +1459,27 @@ private struct GatewayLANProxySettingsSheet: View {
                     Toggle("允许局域网设备连接", isOn: $allowLAN)
                         .disabled(readOnly)
 
-                    LabeledContent("HTTP 代理端口") {
-                        TextField("11096", text: $httpPortText)
-                            .frame(width: 90)
-                            .multilineTextAlignment(.trailing)
+                    LabeledContent("本机局域网 IP") {
+                        Text(lanIP.isEmpty ? "未获取到" : lanIP)
                             .font(.system(.body, design: .monospaced))
-                            .disabled(readOnly)
+                            .foregroundStyle(lanIP.isEmpty ? .secondary : .primary)
+                            .textSelection(.enabled)
                     }
 
-                    LabeledContent("SOCKS5 代理端口") {
-                        TextField("11095", text: $socksPortText)
-                            .frame(width: 90)
-                            .multilineTextAlignment(.trailing)
-                            .font(.system(.body, design: .monospaced))
-                            .disabled(readOnly)
-                    }
+                    TextField("HTTP 代理端口", text: $httpPortText, prompt: Text("如 6152"))
+                        .font(.system(.body, design: .monospaced))
+                        .disabled(readOnly)
+
+                    TextField("SOCKS5 代理端口", text: $socksPortText, prompt: Text("如 6153"))
+                        .font(.system(.body, design: .monospaced))
+                        .disabled(readOnly)
 
                     if allowLAN {
-                        LabeledContent("用户名") {
-                            TextField("user", text: $username)
-                                .frame(width: 170)
-                                .disabled(readOnly)
-                        }
-                        LabeledContent("密码") {
-                            TextField("password", text: $password)
-                                .frame(width: 170)
-                                .disabled(readOnly)
-                        }
+                        TextField("用户名", text: $username, prompt: Text("可选"))
+                            .disabled(readOnly)
+
+                        SecureField("密码", text: $password, prompt: Text("可选"))
+                            .disabled(readOnly)
                     }
 
                     if readOnly {
@@ -1519,7 +1495,7 @@ private struct GatewayLANProxySettingsSheet: View {
                 } header: {
                     Text("局域网代理共享")
                 } footer: {
-                    Text("无需本地后台服务，纯沙盒即可运行。开启后需设置用户名与密码，其他设备在 Wi-Fi 代理里填入本机局域网 IP 和端口即可共享 Flame 代理。")
+                    Text("其他设备在 Wi-Fi 代理中填入本机局域网 IP 和端口即可共享代理；用户名与密码可留空。")
                 }
             }
             .formStyle(.grouped)
@@ -1527,6 +1503,14 @@ private struct GatewayLANProxySettingsSheet: View {
             Divider()
 
             HStack {
+                if !lanIP.isEmpty {
+                    Button(copiedIP ? "已复制 IP" : "复制本机 IP") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(lanIP, forType: .string)
+                        copiedIP = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { copiedIP = false }
+                    }
+                }
                 Spacer()
                 Button("取消", action: onClose)
                     .keyboardShortcut(.cancelAction)
@@ -1539,7 +1523,7 @@ private struct GatewayLANProxySettingsSheet: View {
             }
             .padding(14)
         }
-        .frame(width: 440, height: 370)
+        .frame(width: 440, height: 390)
     }
 
     private func apply() {
@@ -1555,10 +1539,6 @@ private struct GatewayLANProxySettingsSheet: View {
             return
         }
         let trimmedUser = username.trimmingCharacters(in: .whitespaces)
-        if allowLAN && trimmedUser.isEmpty {
-            error = "允许局域网连接时必须设置用户名与密码"
-            return
-        }
         error = nil
         MergedTunnel.shared.setLocalProxyConfig(.init(
             httpPort: httpPort,
