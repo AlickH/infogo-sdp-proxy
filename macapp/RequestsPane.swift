@@ -248,36 +248,45 @@ private final class RequestsFilterMenuPresenter: NSObject, ObservableObject {
 
     private static let symbolConfig = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .regular)
 
-    /// 生成固定宽度的模板图标，确保窄图标（iPhone）与宽图标（Mac/PC）后的文字严格左对齐。
-    private static func fixedWidthMenuIcon(_ symbolName: String) -> NSImage? {
+    /// 生成固定宽度且适配当前明暗外观（`NSColor.labelColor`）的图标：
+    /// `NSTextAttachment` 不会像 `NSMenuItem.image` 那样自动反色模板图，必须按当前外观显式着色。
+    private static func fixedWidthMenuIcon(_ symbolName: String, appearance: NSAppearance) -> NSImage? {
         guard let raw = (NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
             ?? NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: nil))?
             .withSymbolConfiguration(symbolConfig) else { return nil }
         let canvasSize = NSSize(width: 18, height: 14)
-        let img = NSImage(size: canvasSize, flipped: false) { rect in
+        let img = NSImage(size: canvasSize)
+        img.lockFocus()
+        appearance.performAsCurrentDrawingAppearance {
             let s = raw.size
-            let scale = min(rect.width / max(s.width, 1), rect.height / max(s.height, 1), 1.0)
+            let scale = min(canvasSize.width / max(s.width, 1), canvasSize.height / max(s.height, 1), 1.0)
             let drawW = s.width * scale
             let drawH = s.height * scale
             let drawRect = NSRect(
-                x: (rect.width - drawW) / 2,
-                y: (rect.height - drawH) / 2,
+                x: (canvasSize.width - drawW) / 2,
+                y: (canvasSize.height - drawH) / 2,
                 width: drawW,
                 height: drawH
             )
             raw.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
-            return true
+            NSColor.labelColor.setFill()
+            NSRect(origin: .zero, size: canvasSize).fill(using: .sourceAtop)
         }
-        img.isTemplate = true
+        img.unlockFocus()
+        img.isTemplate = false
         return img
     }
 
     /// 用 `NSTextAttachment` 将图标嵌入 `attributedTitle`，避免 macOS 26 `NSMenu`
     /// 在启用左侧对勾列（`showsStateColumn`）时隐藏 `NSMenuItem.image`。
-    private static func attributedMenuTitle(_ title: String, symbol: String) -> NSAttributedString {
+    private static func attributedMenuTitle(
+        _ title: String,
+        symbol: String,
+        appearance: NSAppearance
+    ) -> NSAttributedString {
         let font = NSFont.menuFont(ofSize: 0)
         let result = NSMutableAttributedString()
-        if let icon = fixedWidthMenuIcon(symbol) {
+        if let icon = fixedWidthMenuIcon(symbol, appearance: appearance) {
             let attachment = NSTextAttachment()
             attachment.image = icon
             let yOffset = round((font.capHeight - icon.size.height) / 2.0)
@@ -292,6 +301,7 @@ private final class RequestsFilterMenuPresenter: NSObject, ObservableObject {
     private func makeMenuItem(
         title: String,
         symbol: String,
+        appearance: NSAppearance,
         action: Selector,
         representedObject: Any? = nil,
         selected: Bool = false
@@ -300,13 +310,14 @@ private final class RequestsFilterMenuPresenter: NSObject, ObservableObject {
         item.target = self
         item.representedObject = representedObject
         item.state = selected ? .on : .off
-        item.attributedTitle = Self.attributedMenuTitle(title, symbol: symbol)
+        item.attributedTitle = Self.attributedMenuTitle(title, symbol: symbol, appearance: appearance)
         return item
     }
 
     func present(filterModel: RequestsFilterModel) {
         guard let anchor = anchorView else { return }
         activeFilterModel = filterModel
+        let appearance = anchor.effectiveAppearance
 
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -316,6 +327,7 @@ private final class RequestsFilterMenuPresenter: NSObject, ObservableObject {
             menu.addItem(makeMenuItem(
                 title: "清除筛选",
                 symbol: "xmark.circle",
+                appearance: appearance,
                 action: #selector(clearAll)
             ))
             menu.addItem(.separator())
@@ -325,6 +337,7 @@ private final class RequestsFilterMenuPresenter: NSObject, ObservableObject {
         menu.addItem(makeMenuItem(
             title: "全部设备",
             symbol: "rectangle.grid.2x2",
+            appearance: appearance,
             action: #selector(selectDevice(_:)),
             representedObject: nil,
             selected: filterModel.selectedDeviceID == nil
@@ -335,6 +348,7 @@ private final class RequestsFilterMenuPresenter: NSObject, ObservableObject {
             menu.addItem(makeMenuItem(
                 title: title,
                 symbol: dev.symbol,
+                appearance: appearance,
                 action: #selector(selectDevice(_:)),
                 representedObject: dev.id,
                 selected: filterModel.selectedDeviceID == dev.id
@@ -347,6 +361,7 @@ private final class RequestsFilterMenuPresenter: NSObject, ObservableObject {
             menu.addItem(makeMenuItem(
                 title: "全部应用",
                 symbol: "square.grid.2x2",
+                appearance: appearance,
                 action: #selector(selectApp(_:)),
                 representedObject: nil,
                 selected: filterModel.selectedAppName == nil
@@ -361,6 +376,7 @@ private final class RequestsFilterMenuPresenter: NSObject, ObservableObject {
                     menu.addItem(makeMenuItem(
                         title: appName,
                         symbol: "app",
+                        appearance: appearance,
                         action: #selector(selectApp(_:)),
                         representedObject: appName,
                         selected: filterModel.selectedAppName == appName
