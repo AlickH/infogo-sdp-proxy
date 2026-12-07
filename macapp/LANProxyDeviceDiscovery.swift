@@ -343,7 +343,13 @@ final class LANProxyDeviceDiscovery: ObservableObject {
             lock.lock()
             var info = byIP[ip] ?? Info(name: nil, model: nil, osHint: nil)
             if let name, !name.isEmpty { info.name = name }
-            if let model, !model.isEmpty { info.model = model }
+            if let model, !model.isEmpty {
+                let isGeneric = (model == "iPhone / iPad")
+                let existingIsSpecific = (info.model != nil && !info.model!.isEmpty && info.model != "iPhone / iPad")
+                if !isGeneric || !existingIsSpecific {
+                    info.model = model
+                }
+            }
             if let osHint, !osHint.isEmpty {
                 if info.osHint == nil || osHint == "iOS" {
                     info.osHint = osHint

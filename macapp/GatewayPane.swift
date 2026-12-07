@@ -648,22 +648,36 @@ struct GatewayPane: View {
         }
     }
 
+    fileprivate static func isGenericDeviceLabel(_ label: String) -> Bool {
+        label == "iPhone / iPad" || label == "Apple 设备"
+    }
+
     private func lanProxyClientDisplayName(_ client: MergedTunnel.LANProxyClient) -> String {
         if let custom = lanProxyAliases[client.ip]?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
             return custom
         }
+        let uaHint = client.deviceHint?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let specificUAHint = (uaHint != nil && !uaHint!.isEmpty && !Self.isGenericDeviceLabel(uaHint!)) ? uaHint : nil
         if let dev = allDevices.first(where: { $0.ip == client.ip }) {
             let helperName = store.displayName(for: dev)
             if !helperName.isEmpty && helperName != client.ip {
+                if Self.isGenericDeviceLabel(helperName), let specificUAHint {
+                    return specificUAHint
+                }
                 return helperName
             }
         }
         if let discovered = lanDiscovery.infoByIP[client.ip] {
             if let name = discovered.name, !name.isEmpty { return name }
-            if let model = discovered.model, !model.isEmpty { return model }
+            if let model = discovered.model, !model.isEmpty {
+                if Self.isGenericDeviceLabel(model), let specificUAHint {
+                    return specificUAHint
+                }
+                return model
+            }
         }
-        if let hint = client.deviceHint, !hint.isEmpty {
-            return hint
+        if let uaHint, !uaHint.isEmpty {
+            return uaHint
         }
         return client.ip
     }
@@ -1991,9 +2005,17 @@ private struct GatewayLANProxyClientDetailSheet: View {
     }
 
     private func resolvedModel(for client: MergedTunnel.LANProxyClient) -> String? {
-        if let dev = helperDevice, let m = dev.model, !m.isEmpty { return m }
-        if let m = discoveredInfo?.model, !m.isEmpty { return m }
-        if let hint = client.deviceHint, !hint.isEmpty { return hint }
+        let uaHint = client.deviceHint?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let specificUAHint = (uaHint != nil && !uaHint!.isEmpty && !GatewayPane.isGenericDeviceLabel(uaHint!)) ? uaHint : nil
+        if let dev = helperDevice, let m = dev.model, !m.isEmpty {
+            if GatewayPane.isGenericDeviceLabel(m), let specificUAHint { return specificUAHint }
+            return m
+        }
+        if let m = discoveredInfo?.model, !m.isEmpty {
+            if GatewayPane.isGenericDeviceLabel(m), let specificUAHint { return specificUAHint }
+            return m
+        }
+        if let uaHint, !uaHint.isEmpty { return uaHint }
         return nil
     }
 
@@ -2006,12 +2028,20 @@ private struct GatewayLANProxyClientDetailSheet: View {
     private func displayTitle(for client: MergedTunnel.LANProxyClient) -> String {
         let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return trimmed }
+        let uaHint = client.deviceHint?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let specificUAHint = (uaHint != nil && !uaHint!.isEmpty && !GatewayPane.isGenericDeviceLabel(uaHint!)) ? uaHint : nil
         if let dev = helperDevice {
             let helperName = helperStore.displayName(for: dev)
-            if !helperName.isEmpty && helperName != client.ip { return helperName }
+            if !helperName.isEmpty && helperName != client.ip {
+                if GatewayPane.isGenericDeviceLabel(helperName), let specificUAHint { return specificUAHint }
+                return helperName
+            }
         }
         if let name = discoveredInfo?.name, !name.isEmpty { return name }
-        if let model = discoveredInfo?.model, !model.isEmpty { return model }
+        if let model = discoveredInfo?.model, !model.isEmpty {
+            if GatewayPane.isGenericDeviceLabel(model), let specificUAHint { return specificUAHint }
+            return model
+        }
         return client.deviceHint ?? client.ip
     }
 
