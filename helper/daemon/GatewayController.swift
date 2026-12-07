@@ -98,7 +98,9 @@ public enum GatewayRuleBuilder {
 
         return """
 # Managed by FlameHelper anchor \(FlameHelperConstants.pfAnchorName)
-nat on \(interfaceName) inet from \(cidr) to ! { 198.18.0.0/16, \(cidr) } -> (\(interfaceName))
+no nat on \(interfaceName) inet from \(cidr) to 198.18.0.0/16
+no nat on \(interfaceName) inet from \(cidr) to \(cidr)
+nat on \(interfaceName) inet from \(cidr) to any -> (\(interfaceName))
 pass in quick on \(interfaceName) inet from \(cidr) to any keep state
 pass out quick on \(interfaceName) inet from \(cidr) to any keep state
 """
@@ -333,9 +335,9 @@ final class GatewayController: @unchecked Sendable {
             lock.unlock()
         }
 
-        if !loadPFAnchor(rulesText: rulesText) {
+        if let loadErr = loadPFAnchor(rulesText: rulesText) {
             if !wasActiveBefore { rollbackPartialStart() }
-            let msg = "加载 pf Anchor \(FlameHelperConstants.pfAnchorName) 失败"
+            let msg = "加载 pf Anchor \(FlameHelperConstants.pfAnchorName) 失败: \(loadErr)"
             setError(msg)
             return (false, msg)
         }
@@ -410,13 +412,20 @@ final class GatewayController: @unchecked Sendable {
         _ = Self.runCommand("/sbin/pfctl", args: ["-X", token], stdinData: nil)
     }
 
-    private func loadPFAnchor(rulesText: String) -> Bool {
-        let (exitCode, _) = Self.runCommand(
+    private func loadPFAnchor(rulesText: String) -> String? {
+        let (exitCode, output) = Self.runCommand(
             "/sbin/pfctl",
             args: ["-a", FlameHelperConstants.pfAnchorName, "-f", "-"],
             stdinData: Data((rulesText + "\n").utf8)
         )
-        return exitCode == 0
+        if exitCode == 0 { return nil }
+        let trimmed = output
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("pfctl: Use of -f") && !$0.hasPrefix("present in") && !$0.hasPrefix("See /etc/pf.conf") }
+            .joined(separator: "; ")
+        fputs("FlameHelper: pfctl load anchor failed (rc=\(exitCode)): \(trimmed)\n", stderr)
+        return trimmed.isEmpty ? "exit \(exitCode)" : trimmed
     }
 
     private func flushPFAnchor() {

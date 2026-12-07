@@ -205,11 +205,32 @@ struct Suite07Main {
                 ) else {
                     throw PropFailure("generatePFAnchorRules returned nil")
                 }
-                try propAssert(rules.contains("nat on \(iface) inet from \(netInfo.cidr) to ! { 198.18.0.0/16, \(netInfo.cidr) } -> (\(iface))"), "PF nat rule")
+                try propAssert(rules.contains("no nat on \(iface) inet from \(netInfo.cidr) to 198.18.0.0/16"), "PF no nat fake-ip rule")
+                try propAssert(rules.contains("no nat on \(iface) inet from \(netInfo.cidr) to \(netInfo.cidr)"), "PF no nat lan rule")
+                try propAssert(rules.contains("nat on \(iface) inet from \(netInfo.cidr) to any -> (\(iface))"), "PF nat rule")
                 try propAssert(FlameHelperConstants.pfAnchorName == "com.apple/com.alick.flame.gateway", "PF anchor nested under com.apple/*")
                 try propAssert(rules.contains("pass in quick on \(iface) inet from \(netInfo.cidr) to any keep state"), "PF pass in")
                 try propAssert(rules.contains("pass out quick on \(iface) inet from \(netInfo.cidr) to any keep state"), "PF pass out")
                 try propAssert(!rules.contains(";"), "no shell metacharacters in PF rules")
+            }
+
+            // Dry-run generated rules against macOS /sbin/pfctl -n to catch syntax errors
+            if FileManager.default.isExecutableFile(atPath: "/sbin/pfctl"),
+               let sampleNet = GatewayRuleBuilder.parseIPv4("192.168.77.0"),
+               let sampleRules = GatewayRuleBuilder.generatePFAnchorRules(interfaceName: "en0", subnetNetwork: sampleNet, prefixLength: 24) {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/sbin/pfctl")
+                proc.arguments = ["-n", "-a", FlameHelperConstants.pfAnchorName, "-f", "-"]
+                let inPipe = Pipe()
+                let errPipe = Pipe()
+                proc.standardInput = inPipe
+                proc.standardError = errPipe
+                proc.standardOutput = Pipe()
+                try proc.run()
+                inPipe.fileHandleForWriting.write(Data((sampleRules + "\n").utf8))
+                try? inPipe.fileHandleForWriting.close()
+                proc.waitUntilExit()
+                try propAssertEqual(proc.terminationStatus, 0, "pfctl -n syntax check must succeed")
             }
         }
 
