@@ -1678,10 +1678,10 @@ struct GatewayPane: View {
                         }
                     }
 
-                    TextField("起始 IP", text: $poolStart, prompt: Text("如 192.168.77.50"))
+                    TextField("起始 IP", text: $poolStart, prompt: Text("如 192.168.77.201"))
                         .font(.system(.body, design: .monospaced))
 
-                    TextField("结束 IP", text: $poolEnd, prompt: Text("如 192.168.77.200"))
+                    TextField("结束 IP", text: $poolEnd, prompt: Text("如 192.168.77.250"))
                         .font(.system(.body, design: .monospaced))
 
                     HStack(spacing: 8) {
@@ -1835,8 +1835,8 @@ struct GatewayPane: View {
         let parts = ip.split(separator: ".")
         guard parts.count == 4 else { return }
         let prefix = "\(parts[0]).\(parts[1]).\(parts[2])"
-        if poolStart.isEmpty { poolStart = "\(prefix).50" }
-        if poolEnd.isEmpty { poolEnd = "\(prefix).200" }
+        if poolStart.isEmpty { poolStart = "\(prefix).201" }
+        if poolEnd.isEmpty { poolEnd = "\(prefix).250" }
     }
 
     private func toggleGateway(_ wantOn: Bool) {

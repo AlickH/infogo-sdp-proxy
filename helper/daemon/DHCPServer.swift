@@ -939,7 +939,7 @@ final class DHCPServer: @unchecked Sendable {
     init(discovery: LANDeviceDiscoveryService? = nil) {
         self.discovery = discovery
     }
-    private let frameQueue = DispatchQueue(label: "com.alick.flame.helper.dhcp.frame", qos: .userInitiated)
+    private let logQueue = DispatchQueue(label: "com.alick.flame.helper.dhcp.log", qos: .utility)
     private let persistQueue = DispatchQueue(label: "com.alick.flame.helper.dhcp.persist", qos: .utility)
     private let scanQueue = DispatchQueue(label: "com.alick.flame.helper.dhcp.scan", qos: .utility)
     private var persistTimer: DispatchSourceTimer?
@@ -1424,10 +1424,21 @@ final class DHCPServer: @unchecked Sendable {
         let netHost = serverHost & maskHost
         let bcastHost = netHost | ~maskHost
 
-        // 默认地址池：适配小网段（例如 /26../30），避开网络/网关/广播地址
+        // 默认地址池：/24 及以上网段优先落在高位段（.201–.250），尽量错开常见主路由默认池（.2–.200 / .100–.199）；
+        // 小网段（如 /26../30）则自适应避开网络/网关/广播地址。
         let usableCount = bcastHost > netHost + 2 ? (bcastHost - netHost - 2) : 0
-        let defaultStart = usableCount > 60 ? min(bcastHost - 2, netHost &+ 50) : min(bcastHost - 1, netHost &+ 2)
-        let defaultEnd = usableCount > 60 ? min(bcastHost - 2, netHost &+ 200) : (bcastHost > 1 ? bcastHost - 1 : netHost)
+        let defaultStart: UInt32
+        let defaultEnd: UInt32
+        if usableCount >= 220 {
+            defaultStart = min(bcastHost - 2, netHost &+ 201)
+            defaultEnd = min(bcastHost - 1, netHost &+ 250)
+        } else if usableCount > 60 {
+            defaultStart = min(bcastHost - 2, netHost &+ (usableCount - 48))
+            defaultEnd = bcastHost - 1
+        } else {
+            defaultStart = min(bcastHost - 1, netHost &+ 2)
+            defaultEnd = bcastHost > 1 ? bcastHost - 1 : netHost
+        }
         let poolStartHost = GatewayRuleBuilder.parseIPv4(cfg.poolStart).map { UInt32(bigEndian: $0.s_addr) } ?? defaultStart
         let poolEndHost = GatewayRuleBuilder.parseIPv4(cfg.poolEnd).map { UInt32(bigEndian: $0.s_addr) } ?? defaultEnd
 
@@ -1484,11 +1495,9 @@ final class DHCPServer: @unchecked Sendable {
             return hit
         }
 
+        // 直接在 BPF 专属串行 readQueue 回调中即时响应，消除额外队列切换延迟
         let opened = bpf.open(interfaceName: iface.name) { [weak self] rawFrame in
-            guard let self else { return }
-            self.frameQueue.async {
-                self.handleInboundFrame(rawFrame)
-            }
+            self?.handleInboundFrame(rawFrame)
         }
         guard opened else {
             lock.lock()
@@ -1523,9 +1532,10 @@ final class DHCPServer: @unchecked Sendable {
     }
 
     private static let helperLogPath = "/tmp/flame-helper.log"
+    nonisolated(unsafe) private static let logDateFormatter = ISO8601DateFormatter()
 
-    private static func appendLog(_ line: String) {
-        let ts = ISO8601DateFormatter().string(from: Date())
+    private static func appendLogLocked(_ line: String) {
+        let ts = logDateFormatter.string(from: Date())
         let full = "\(ts) [dhcp] \(line)\n"
         guard let data = full.data(using: .utf8) else { return }
         if let attrs = try? FileManager.default.attributesOfItem(atPath: helperLogPath),
@@ -1558,39 +1568,47 @@ final class DHCPServer: @unchecked Sendable {
         guard let eng, sMAC.count == 6 else { return }
 
         let now = Date().timeIntervalSince1970
-        let macStr = RawFrameCodec.formatMAC(msg.chaddr)
-        let reqIPStr = msg.requestedIP.map { GatewayRuleBuilder.formatIPv4(in_addr(s_addr: $0)) } ?? "-"
-        let ciStr = msg.ciaddr != 0 ? GatewayRuleBuilder.formatIPv4(in_addr(s_addr: msg.ciaddr)) : "-"
-        let sidStr = msg.serverIdentifier.map { GatewayRuleBuilder.formatIPv4(in_addr(s_addr: $0)) } ?? "-"
-
         let (action, dirty) = eng.handleMessageWithDirtyFlag(msg, now: now)
+
+        // 热路径优先：先立刻通过 BPF 发出 OFFER / ACK / NAK，再异步写日志与持久化租约，
+        // 避免同步磁盘 I/O 拖慢数毫秒导致双 DHCP 共存时抢输主路由。
+        if let action {
+            let payload = action.reply.encode()
+            let dstMAC = action.broadcast ? RawFrameCodec.broadcastMAC : action.reply.chaddr
+            let dstIP: UInt32 = action.broadcast
+                ? 0xFFFF_FFFF
+                : (action.reply.yiaddr != 0 ? action.reply.yiaddr : (msg.ciaddr != 0 ? msg.ciaddr : 0xFFFF_FFFF))
+
+            if let outFrame = RawFrameCodec.buildEthernetIPv4UDPFrame(
+                srcMAC: sMAC,
+                dstMAC: dstMAC,
+                srcIP: sIP,
+                dstIP: dstIP,
+                srcPort: 67,
+                dstPort: 68,
+                payload: payload
+            ) {
+                bpf.sendFrame(outFrame)
+            }
+        }
+
         if dirty {
             scheduleSaveLeases()
         }
 
-        guard let action else {
-            Self.appendLog("RX \(msg.messageType.map { String(describing: $0) } ?? "?") mac=\(macStr) host=\(msg.hostname ?? "-") ci=\(ciStr) req=\(reqIPStr) sid=\(sidStr) -> ignored")
-            return
-        }
-        let yiStr = action.reply.yiaddr != 0 ? GatewayRuleBuilder.formatIPv4(in_addr(s_addr: action.reply.yiaddr)) : "-"
-        Self.appendLog("RX \(msg.messageType.map { String(describing: $0) } ?? "?") mac=\(macStr) host=\(msg.hostname ?? "-") ci=\(ciStr) req=\(reqIPStr) sid=\(sidStr) -> TX \(action.reply.messageType.map { String(describing: $0) } ?? "?") yi=\(yiStr) bcast=\(action.broadcast)")
-
-        let payload = action.reply.encode()
-        let dstMAC = action.broadcast ? RawFrameCodec.broadcastMAC : action.reply.chaddr
-        let dstIP: UInt32 = action.broadcast
-            ? 0xFFFF_FFFF
-            : (action.reply.yiaddr != 0 ? action.reply.yiaddr : (msg.ciaddr != 0 ? msg.ciaddr : 0xFFFF_FFFF))
-
-        if let outFrame = RawFrameCodec.buildEthernetIPv4UDPFrame(
-            srcMAC: sMAC,
-            dstMAC: dstMAC,
-            srcIP: sIP,
-            dstIP: dstIP,
-            srcPort: 67,
-            dstPort: 68,
-            payload: payload
-        ) {
-            bpf.sendFrame(outFrame)
+        logQueue.async {
+            let macStr = RawFrameCodec.formatMAC(msg.chaddr)
+            let reqIPStr = msg.requestedIP.map { GatewayRuleBuilder.formatIPv4(in_addr(s_addr: $0)) } ?? "-"
+            let ciStr = msg.ciaddr != 0 ? GatewayRuleBuilder.formatIPv4(in_addr(s_addr: msg.ciaddr)) : "-"
+            let sidStr = msg.serverIdentifier.map { GatewayRuleBuilder.formatIPv4(in_addr(s_addr: $0)) } ?? "-"
+            let rxType = msg.messageType.map { String(describing: $0) } ?? "?"
+            if let action {
+                let yiStr = action.reply.yiaddr != 0 ? GatewayRuleBuilder.formatIPv4(in_addr(s_addr: action.reply.yiaddr)) : "-"
+                let txType = action.reply.messageType.map { String(describing: $0) } ?? "?"
+                Self.appendLogLocked("RX \(rxType) mac=\(macStr) host=\(msg.hostname ?? "-") ci=\(ciStr) req=\(reqIPStr) sid=\(sidStr) -> TX \(txType) yi=\(yiStr) bcast=\(action.broadcast)")
+            } else {
+                Self.appendLogLocked("RX \(rxType) mac=\(macStr) host=\(msg.hostname ?? "-") ci=\(ciStr) req=\(reqIPStr) sid=\(sidStr) -> ignored")
+            }
         }
     }
 
