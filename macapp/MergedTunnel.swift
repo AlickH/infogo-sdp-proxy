@@ -65,10 +65,11 @@ final class MergedTunnel: @unchecked Sendable {
     private static let dnsFallbackGeoIPKey = "sdp.merged.dnsFallback.geoip"
     private static let dnsFallbackCIDRsKey = "sdp.merged.dnsFallback.cidrs"
     private static let dnsFallbackDomainsKey = "sdp.merged.dnsFallback.domains"
-    /// 本地代理：端口、LAN、认证。
+    /// 本地代理：端口、LAN、认证、外部流量 MITM。
     private static let localHTTPPortKey = "sdp.merged.localProxy.httpPort"
     private static let localSOCKSPortKey = "sdp.merged.localProxy.socksPort"
     private static let localAllowLANKey = "sdp.merged.localProxy.allowLAN"
+    private static let localMITMExternalKey = "sdp.merged.localProxy.mitmExternal"
     private static let localUserKey = "sdp.merged.localProxy.username"
     private static let localPassKey = "sdp.merged.localProxy.password"
     private static let surgeRuntimeKey = "sdp.merged.surgeRuntime"
@@ -100,6 +101,7 @@ final class MergedTunnel: @unchecked Sendable {
     private var _localHTTPPort: Int
     private var _localSOCKSPort: Int
     private var _localAllowLAN: Bool
+    private var _localMITMExternal: Bool
     private var _localUser: String
     private var _localPass: String
     private var _surgeRuntime: SurgeRuntimeOptions
@@ -131,6 +133,7 @@ final class MergedTunnel: @unchecked Sendable {
         _localHTTPPort = 11096
         _localSOCKSPort = 11095
         _localAllowLAN = false
+        _localMITMExternal = false
         _localUser = ""
         _localPass = ""
         _surgeRuntime = SurgeRuntimeOptions()
@@ -190,6 +193,7 @@ final class MergedTunnel: @unchecked Sendable {
         _localHTTPPort = d.object(forKey: Self.localHTTPPortKey) as? Int ?? 11096
         _localSOCKSPort = d.object(forKey: Self.localSOCKSPortKey) as? Int ?? 11095
         _localAllowLAN = d.bool(forKey: Self.localAllowLANKey)
+        _localMITMExternal = d.bool(forKey: Self.localMITMExternalKey)
         _localUser = d.string(forKey: Self.localUserKey) ?? ""
         _localPass = d.string(forKey: Self.localPassKey) ?? ""
         _surgeRuntime = SurgeRuntimeOptions.fromDictionary(d.dictionary(forKey: Self.surgeRuntimeKey))
@@ -223,6 +227,7 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_localHTTPPort, forKey: Self.localHTTPPortKey)
         d.set(_localSOCKSPort, forKey: Self.localSOCKSPortKey)
         d.set(_localAllowLAN, forKey: Self.localAllowLANKey)
+        d.set(_localMITMExternal, forKey: Self.localMITMExternalKey)
         d.set(_localUser, forKey: Self.localUserKey)
         d.set(_localPass, forKey: Self.localPassKey)
         d.set(_surgeRuntime.toDictionary(), forKey: Self.surgeRuntimeKey)
@@ -274,6 +279,7 @@ final class MergedTunnel: @unchecked Sendable {
             "httpPort": _localHTTPPort,
             "socksPort": _localSOCKSPort,
             "allowLAN": _localAllowLAN,
+            "mitmExternal": _localMITMExternal,
             "username": _localUser,
             "password": _localPass,
         ]
@@ -524,6 +530,7 @@ final class MergedTunnel: @unchecked Sendable {
         var httpPort: Int
         var socksPort: Int
         var allowLAN: Bool
+        var mitmExternal: Bool = false
         var username: String
         var password: String
     }
@@ -532,6 +539,7 @@ final class MergedTunnel: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return LocalProxyConfig(httpPort: _localHTTPPort, socksPort: _localSOCKSPort,
                                 allowLAN: _localAllowLAN,
+                                mitmExternal: _localMITMExternal,
                                 username: _localUser, password: _localPass)
     }
 
@@ -539,11 +547,13 @@ final class MergedTunnel: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         let current = LocalProxyConfig(httpPort: _localHTTPPort, socksPort: _localSOCKSPort,
                                        allowLAN: _localAllowLAN,
+                                       mitmExternal: _localMITMExternal,
                                        username: _localUser, password: _localPass)
         guard current != config else { return }
         _localHTTPPort = config.httpPort
         _localSOCKSPort = config.socksPort
         _localAllowLAN = config.allowLAN
+        _localMITMExternal = config.mitmExternal
         _localUser = config.username
         _localPass = config.password
         persistLocked()
@@ -748,11 +758,13 @@ final class MergedTunnel: @unchecked Sendable {
         if let localProxy {
             let currentLocal = LocalProxyConfig(httpPort: _localHTTPPort, socksPort: _localSOCKSPort,
                                                 allowLAN: _localAllowLAN,
+                                                mitmExternal: _localMITMExternal,
                                                 username: _localUser, password: _localPass)
             if currentLocal != localProxy {
                 _localHTTPPort = localProxy.httpPort
                 _localSOCKSPort = localProxy.socksPort
                 _localAllowLAN = localProxy.allowLAN
+                _localMITMExternal = localProxy.mitmExternal
                 _localUser = localProxy.username
                 _localPass = localProxy.password
                 changed = true

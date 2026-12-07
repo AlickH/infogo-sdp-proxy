@@ -294,9 +294,30 @@ extension StreamProxyEngine {
         // 判定用**域名**：fake-IP 连接里 SOCKS 目标是 198.18.x.x，域名只在
         // hint 里（DNS 反查）。用 host 直接判会永远不命中解密名单。
         let mitmHost = h?.domain ?? host
+        let isExternalLANSource: Bool = {
+            guard let src = h?.source, !src.isEmpty else { return false }
+            let srcIP: String
+            if src.hasPrefix("["), let end = src.firstIndex(of: "]") {
+                srcIP = String(src[src.index(after: src.startIndex)..<end])
+            } else if let colon = src.lastIndex(of: ":") {
+                srcIP = String(src[..<colon])
+            } else {
+                srcIP = src
+            }
+            if srcIP.isEmpty || srcIP == "127.0.0.1" || srcIP == "::1"
+                || srcIP.hasPrefix("10.0.0.")
+                || srcIP.hasPrefix("198.18.")
+                || srcIP.hasPrefix("198.19.")
+                || srcIP.hasPrefix("fc00:")
+                || srcIP.hasPrefix("fd") {
+                return false
+            }
+            return true
+        }()
+        let allowMITMForSource = !isExternalLANSource || LocalProxyServer.shared.currentSettings.mitmExternal
         /// MITM 分支是否已经回过 SOCKS 成功。回过了，透传路径不能再回一次。
         var socksSuccessSent = false
-        if let mitm = mitmRuntime, mitm.shouldIntercept(host: mitmHost, port: port) {
+        if allowMITMForSource, let mitm = mitmRuntime, mitm.shouldIntercept(host: mitmHost, port: port) {
             // MITM 路径（decideInterception / intercept）期望阻塞 socket
             let flags = fcntl(client, F_GETFL, 0)
             if flags >= 0 { _ = fcntl(client, F_SETFL, flags & ~O_NONBLOCK) }

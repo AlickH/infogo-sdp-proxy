@@ -162,7 +162,7 @@ struct GatewayPane: View {
                 dhcpSettingsSheet
             case .lanProxySettings:
                 GatewayLANProxySettingsSheet(
-                    lanIP: Self.detectPrimaryLANIPv4(),
+                    lanAddresses: Self.detectAllLANIPv4s(),
                     onSaved: { lanProxyRefreshTick &+= 1 },
                     onClose: { activeSheet = nil }
                 )
@@ -251,44 +251,48 @@ struct GatewayPane: View {
     private var lanProxyCard: some View {
         let _ = lanProxyRefreshTick
         let proxyCfg = MergedTunnel.shared.localProxyConfig
-        let localIP = Self.detectPrimaryLANIPv4()
-        let displayHost = localIP.isEmpty ? "本机局域网 IP" : localIP
+        let allAddrs = Self.detectAllLANIPv4s()
+        let primaryIP = allAddrs.first?.ip ?? ""
+        let displayHost = primaryIP.isEmpty ? "已开启" : primaryIP
+        let readOnly = ProfileStore.shared.activeIsSubscription
 
-        return MetricTileCard(
+        return GatewayServiceTileCard(
             icon: "antenna.radiowaves.left.and.right",
+            headerTitle: "局域网代理",
             gradient: proxyCfg.allowLAN ? MetricTileGradient.teal : MetricTileGradient.slate,
-            title: proxyCfg.allowLAN ? displayHost : "未开启共享",
-            titleLineLimit: 1,
-            topTrailing: {
-                TileCaptionTag(text: proxyCfg.allowLAN ? "局域网代理" : "仅本机")
-            },
-            bottomLeading: {
-                MetricTileCaptionText(
-                    text: proxyCfg.allowLAN
-                        ? "HTTP :\(proxyCfg.httpPort) · SOCKS5 :\(proxyCfg.socksPort)"
-                        : "点击配置 HTTP / SOCKS5 代理共享"
-                )
-            },
-            bottomTrailing: {
-                TileDisclosureArrow()
-            }
+            title: proxyCfg.allowLAN ? displayHost : "已停用",
+            subtitle: proxyCfg.allowLAN
+                ? "HTTP :\(proxyCfg.httpPort) · SOCKS5 :\(proxyCfg.socksPort)"
+                : "点击配置 HTTP / SOCKS5 代理共享",
+            isOn: Binding(
+                get: { proxyCfg.allowLAN },
+                set: { wantOn in
+                    toggleLANProxy(wantOn)
+                }
+            ),
+            toggleDisabled: readOnly,
+            toggleTint: Color(red: 0.04, green: 0.52, blue: 1.0)
         )
         .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
         .onTapGesture {
             activeSheet = .lanProxySettings
         }
         .contextMenu {
+            Button(proxyCfg.allowLAN ? "停用局域网代理" : "启用局域网代理") {
+                toggleLANProxy(!proxyCfg.allowLAN)
+            }
+            .disabled(readOnly)
             Button("局域网代理设置…") {
                 activeSheet = .lanProxySettings
             }
-            if !localIP.isEmpty {
+            if !primaryIP.isEmpty {
                 Divider()
                 Button("复制本机局域网 IP") {
-                    copyToPasteboard(localIP)
+                    copyToPasteboard(primaryIP)
                     toastModel.show(
                         icon: "checkmark.circle.fill",
                         tint: .green,
-                        message: "已复制局域网 IP：\(localIP)",
+                        message: "已复制局域网 IP：\(primaryIP)",
                         duration: 2.5
                     )
                 }
@@ -296,11 +300,27 @@ struct GatewayPane: View {
         }
     }
 
-    private static func detectPrimaryLANIPv4() -> String {
+    private func toggleLANProxy(_ wantOn: Bool) {
+        guard !ProfileStore.shared.activeIsSubscription else { return }
+        var cfg = MergedTunnel.shared.localProxyConfig
+        cfg.allowLAN = wantOn
+        MergedTunnel.shared.setLocalProxyConfig(cfg)
+        let host = wantOn ? "0.0.0.0" : "127.0.0.1"
+        var profile = ProfileStore.shared.profile
+        profile.general.httpListen = "\(host):\(cfg.httpPort)"
+        profile.general.socks5Listen = "\(host):\(cfg.socksPort)"
+        profile.general.allowWiFiAccess = wantOn
+        _ = ProfileStore.shared.replace(text: ProfileCodec.serialize(profile, matching: ProfileStore.shared.text))
+        MergedVPN.shared.applyConfigLive()
+        lanProxyRefreshTick &+= 1
+    }
+
+    fileprivate static func detectAllLANIPv4s() -> [(interface: String, ip: String)] {
         var addrs: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&addrs) == 0, let first = addrs else { return "" }
+        guard getifaddrs(&addrs) == 0, let first = addrs else { return [] }
         defer { freeifaddrs(addrs) }
-        var fallback = ""
+        var results: [(interface: String, ip: String)] = []
+        var seenIPs = Set<String>()
         var ptr: UnsafeMutablePointer<ifaddrs>? = first
         while let cur = ptr {
             defer { ptr = cur.pointee.ifa_next }
@@ -312,13 +332,16 @@ struct GatewayPane: View {
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
                 let ip = String(cString: host)
-                if !ip.hasPrefix("169.254.") {
-                    if name == "en0" { return ip }
-                    if fallback.isEmpty { fallback = ip }
+                if !ip.hasPrefix("169.254."), seenIPs.insert(ip).inserted {
+                    results.append((name, ip))
                 }
             }
         }
-        return fallback
+        return results.sorted { lhs, rhs in
+            if lhs.interface == "en0" { return true }
+            if rhs.interface == "en0" { return false }
+            return lhs.interface < rhs.interface
+        }
     }
 
     // MARK: - 增强助手更新提示
@@ -1437,18 +1460,19 @@ private struct GatewayDeviceDetailSheet: View {
 // MARK: - 局域网代理共享设置 Sheet（纯沙盒可用）
 
 private struct GatewayLANProxySettingsSheet: View {
-    let lanIP: String
+    let lanAddresses: [(interface: String, ip: String)]
     let onSaved: () -> Void
     let onClose: () -> Void
 
     @ObservedObject private var profileStore = ProfileStore.shared
     @State private var allowLAN = MergedTunnel.shared.localProxyConfig.allowLAN
+    @State private var mitmExternal = MergedTunnel.shared.localProxyConfig.mitmExternal
     @State private var httpPortText = String(MergedTunnel.shared.localProxyConfig.httpPort)
     @State private var socksPortText = String(MergedTunnel.shared.localProxyConfig.socksPort)
     @State private var username = MergedTunnel.shared.localProxyConfig.username
     @State private var password = MergedTunnel.shared.localProxyConfig.password
     @State private var error: String? = nil
-    @State private var copiedIP = false
+    @State private var copiedIP: String? = nil
 
     private var readOnly: Bool { profileStore.activeIsSubscription }
 
@@ -1459,11 +1483,35 @@ private struct GatewayLANProxySettingsSheet: View {
                     Toggle("允许局域网设备连接", isOn: $allowLAN)
                         .disabled(readOnly)
 
-                    LabeledContent("本机局域网 IP") {
-                        Text(lanIP.isEmpty ? "未获取到" : lanIP)
-                            .font(.system(.body, design: .monospaced))
-                            .foregroundStyle(lanIP.isEmpty ? .secondary : .primary)
-                            .textSelection(.enabled)
+                    if lanAddresses.isEmpty {
+                        LabeledContent("本机局域网 IP") {
+                            Text("未获取到")
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        ForEach(lanAddresses, id: \.ip) { item in
+                            LabeledContent(lanAddresses.count == 1 ? "本机局域网 IP" : "局域网 IP (\(item.interface))") {
+                                HStack(spacing: 6) {
+                                    Text(item.ip)
+                                        .font(.system(.body, design: .monospaced))
+                                        .textSelection(.enabled)
+                                    Button {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(item.ip, forType: .string)
+                                        copiedIP = item.ip
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                                            if copiedIP == item.ip { copiedIP = nil }
+                                        }
+                                    } label: {
+                                        Image(systemName: copiedIP == item.ip ? "checkmark" : "doc.on.doc")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(copiedIP == item.ip ? Color.green : Color.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("复制 \(item.ip)")
+                                }
+                            }
+                        }
                     }
 
                     TextField("HTTP 代理端口", text: $httpPortText, prompt: Text("如 6152"))
@@ -1493,9 +1541,18 @@ private struct GatewayLANProxySettingsSheet: View {
                             .foregroundStyle(.red)
                     }
                 } header: {
-                    Text("局域网代理共享")
+                    Text("局域网代理")
                 } footer: {
                     Text("其他设备在 Wi-Fi 代理中填入本机局域网 IP 和端口即可共享代理；用户名与密码可留空。")
+                }
+
+                Section {
+                    Toggle("MITM 外部流量", isOn: $mitmExternal)
+                        .disabled(readOnly)
+                } header: {
+                    Text("MITM 选项")
+                } footer: {
+                    Text("开启后，对其他设备发来的匹配请求进行 HTTPS 解密。对应设备须安装并信任 Flame 的 MITM 根证书。")
                 }
             }
             .formStyle(.grouped)
@@ -1503,14 +1560,6 @@ private struct GatewayLANProxySettingsSheet: View {
             Divider()
 
             HStack {
-                if !lanIP.isEmpty {
-                    Button(copiedIP ? "已复制 IP" : "复制本机 IP") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(lanIP, forType: .string)
-                        copiedIP = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { copiedIP = false }
-                    }
-                }
                 Spacer()
                 Button("取消", action: onClose)
                     .keyboardShortcut(.cancelAction)
@@ -1523,7 +1572,7 @@ private struct GatewayLANProxySettingsSheet: View {
             }
             .padding(14)
         }
-        .frame(width: 440, height: 390)
+        .frame(width: 450, height: 470)
     }
 
     private func apply() {
@@ -1544,6 +1593,7 @@ private struct GatewayLANProxySettingsSheet: View {
             httpPort: httpPort,
             socksPort: socksPort,
             allowLAN: allowLAN,
+            mitmExternal: mitmExternal,
             username: trimmedUser,
             password: password
         ))

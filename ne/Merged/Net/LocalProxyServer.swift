@@ -37,6 +37,7 @@ struct LocalProxySettings: Equatable, Sendable {
     var httpPort: UInt16 = 11096
     var socksPort: UInt16 = 11095
     var allowLAN = false
+    var mitmExternal = false
     var username = ""
     var password = ""
 
@@ -67,6 +68,7 @@ struct LocalProxySettings: Equatable, Sendable {
             settings.socksPort = settings.httpPort == 11095 ? 11096 : 11095
         }
         if let value = raw["allowLAN"] as? Bool { settings.allowLAN = value }
+        if let value = raw["mitmExternal"] as? Bool { settings.mitmExternal = value }
         settings.username = (raw["username"] as? String ?? "")
             .trimmingCharacters(in: .whitespaces)
         settings.password = raw["password"] as? String ?? ""
@@ -464,7 +466,10 @@ final class LocalProxyServer: @unchecked Sendable {
                 // 必须在回 200 之后才能拿到 ClientHello（客户端看到 200 才开始
                 // 握手），所以这里先回 200，再用 socketpair 把 NWConnection
                 // 桥到 fd 上做裁决；判为透传时 fd 上字节一个不少，继续走普通隧道。
-                if let mitm = mitmRuntimeSnapshot(),
+                let isLoopbackClient = Self.isLoopback(conn.currentPath?.remoteEndpoint ?? conn.endpoint)
+                let allowMITMForClient = isLoopbackClient || inbound.mitmExternal
+                if allowMITMForClient,
+                   let mitm = mitmRuntimeSnapshot(),
                    mitm.shouldIntercept(host: host, port: port) {
                     try await client.send(Self.http200Established)
                     guard let bridge = NWConnectionFD(conn, earlyData: earlyBody) else {
