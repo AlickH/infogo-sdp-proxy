@@ -72,8 +72,12 @@ struct GatewayPane: View {
         allDevices.filter(\.allowed)
     }
 
-    private var otherDevices: [DHCPLeaseInfo] {
-        allDevices.filter { !$0.allowed }
+    private var onlineDevices: [DHCPLeaseInfo] {
+        allDevices.filter { !$0.allowed && $0.online }
+    }
+
+    private var offlineDevices: [DHCPLeaseInfo] {
+        allDevices.filter { !$0.allowed && !$0.online }
     }
 
     var body: some View {
@@ -89,12 +93,21 @@ struct GatewayPane: View {
                             devices: managedDevices
                         )
                     }
-                    devicesSection(
-                        title: managedDevices.isEmpty ? "局域网设备" : "其他局域网设备",
-                        key: "discovered",
-                        devices: otherDevices,
-                        showEmptyHint: allDevices.isEmpty
-                    )
+                    if !onlineDevices.isEmpty || allDevices.isEmpty {
+                        devicesSection(
+                            title: "在线设备",
+                            key: "online",
+                            devices: onlineDevices,
+                            showEmptyHint: allDevices.isEmpty
+                        )
+                    }
+                    if !offlineDevices.isEmpty {
+                        devicesSection(
+                            title: "离线设备",
+                            key: "offline",
+                            devices: offlineDevices
+                        )
+                    }
                 }
             }
             .padding(.vertical, 16)
@@ -400,7 +413,9 @@ struct GatewayPane: View {
         let title = store.displayName(for: dev)
         let secondaryTag = deviceSecondaryTag(dev, title: title)
         let gradient: LinearGradient = {
-            if dev.allowed { return MetricTileGradient.teal }
+            if dev.allowed {
+                return dev.online ? MetricTileGradient.teal : MetricTileGradient.slate
+            }
             if dev.isRouter == true { return MetricTileGradient.orange }
             if dev.online { return Self.onlineDeviceIndigoGradient }
             return MetricTileGradient.slate
@@ -412,7 +427,7 @@ struct GatewayPane: View {
             title: title,
             topTrailing: {
                 if dev.allowed {
-                    TileCaptionTag(text: dev.staticBound ? "静态接管" : "已接管")
+                    TileCaptionTag(text: dev.online ? (dev.staticBound ? "静态接管" : "已接管") : "已接管 · 离线")
                 } else if dev.isRouter == true {
                     TileCaptionTag(text: "主路由器")
                 } else if let secondaryTag {
