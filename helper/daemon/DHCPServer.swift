@@ -327,6 +327,10 @@ public struct DHCPServerSettings: Equatable, Sendable {
     public var poolStartHost: UInt32 // host byte order
     public var poolEndHost: UInt32 // host byte order
     public var leaseSeconds: UInt32
+    public var minLeaseSeconds: UInt32
+    public var maxLeaseSeconds: UInt32
+    public var oneLeasePerClient: Bool
+    public var pingCheck: Bool
 
     public init(
         mode: DHCPMode,
@@ -336,7 +340,11 @@ public struct DHCPServerSettings: Equatable, Sendable {
         dnsIP: UInt32,
         poolStartHost: UInt32,
         poolEndHost: UInt32,
-        leaseSeconds: UInt32
+        leaseSeconds: UInt32,
+        minLeaseSeconds: UInt32 = 300,
+        maxLeaseSeconds: UInt32 = 86400,
+        oneLeasePerClient: Bool = true,
+        pingCheck: Bool = true
     ) {
         self.mode = mode
         self.serverIP = serverIP
@@ -345,7 +353,13 @@ public struct DHCPServerSettings: Equatable, Sendable {
         self.dnsIP = dnsIP
         self.poolStartHost = min(poolStartHost, poolEndHost)
         self.poolEndHost = max(poolStartHost, poolEndHost)
-        self.leaseSeconds = max(300, min(86400, leaseSeconds))
+        let clampedMin = max(60, min(86400, minLeaseSeconds))
+        let clampedMax = max(clampedMin, min(604800, maxLeaseSeconds))
+        self.minLeaseSeconds = clampedMin
+        self.maxLeaseSeconds = clampedMax
+        self.leaseSeconds = max(clampedMin, min(clampedMax, leaseSeconds))
+        self.oneLeasePerClient = oneLeasePerClient
+        self.pingCheck = pingCheck
     }
 }
 
@@ -688,12 +702,13 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
             }
 
             guard let ipHost = chosenHost else { return (nil, dirty) }
+            let grantedLease = Self.effectiveLeaseSeconds(for: msg, settings: curSettings)
             let ipStr = GatewayRuleBuilder.formatIPv4(in_addr(s_addr: ipHost.bigEndian))
             lock.lock()
             pendingOffers.removeValue(forKey: mac)
             if var existing = devices[mac] {
                 existing.ip = ipStr
-                existing.expiresAt = now + Double(curSettings.leaseSeconds)
+                existing.expiresAt = now + Double(grantedLease)
                 existing.lastSeen = now
                 devices[mac] = existing
                 dirty = true
@@ -768,13 +783,20 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
         }
     }
 
+    private static func effectiveLeaseSeconds(for req: DHCPMessage, settings: DHCPServerSettings) -> UInt32 {
+        if let requested = req.leaseTime, requested > 0 {
+            return max(settings.minLeaseSeconds, min(settings.maxLeaseSeconds, requested))
+        }
+        return settings.leaseSeconds
+    }
+
     private func makeReply(
         for req: DHCPMessage,
         type: DHCPMessageType,
         yiaddrHost: UInt32,
         settings: DHCPServerSettings
     ) -> DHCPMessage {
-        let lease = settings.leaseSeconds
+        let lease = Self.effectiveLeaseSeconds(for: req, settings: settings)
         return DHCPMessage(
             op: 2,
             xid: req.xid,
@@ -858,23 +880,25 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
                 return h
             }
         }
-        // 2. 已有同网段租约或挂起 offer 优先复用
-        if let existingStr = devices[mac]?.ip,
-           let existingAddr = GatewayRuleBuilder.parseIPv4(existingStr) {
-            let h = UInt32(bigEndian: existingAddr.s_addr)
-            if h >= settings.poolStartHost && h <= settings.poolEndHost &&
-                !isReservedOrConflictedLocked(h, settings: settings, now: now) &&
-                !isIPInUseByOtherLocked(h, mac: mac, now: now) {
-                lock.unlock()
-                return h
+        // 2. one-lease-per-client 开启时，优先复用该客户端已有同网段租约或挂起 offer，确保单客户端仅保留一条租约
+        if settings.oneLeasePerClient {
+            if let existingStr = devices[mac]?.ip,
+               let existingAddr = GatewayRuleBuilder.parseIPv4(existingStr) {
+                let h = UInt32(bigEndian: existingAddr.s_addr)
+                if h >= settings.poolStartHost && h <= settings.poolEndHost &&
+                    !isReservedOrConflictedLocked(h, settings: settings, now: now) &&
+                    !isIPInUseByOtherLocked(h, mac: mac, now: now) {
+                    lock.unlock()
+                    return h
+                }
             }
-        }
-        if let pending = pendingOffers[mac], pending.expiresAt > now,
-           pending.ipHost >= settings.poolStartHost && pending.ipHost <= settings.poolEndHost,
-           !isReservedOrConflictedLocked(pending.ipHost, settings: settings, now: now),
-           !isIPInUseByOtherLocked(pending.ipHost, mac: mac, now: now) {
-            lock.unlock()
-            return pending.ipHost
+            if let pending = pendingOffers[mac], pending.expiresAt > now,
+               pending.ipHost >= settings.poolStartHost && pending.ipHost <= settings.poolEndHost,
+               !isReservedOrConflictedLocked(pending.ipHost, settings: settings, now: now),
+               !isIPInUseByOtherLocked(pending.ipHost, mac: mac, now: now) {
+                lock.unlock()
+                return pending.ipHost
+            }
         }
         // 3. 客户端请求的 IP 若在池内且空闲
         if let reqNet = requestedNetIP {
@@ -883,12 +907,24 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
                 !isReservedOrConflictedLocked(h, settings: settings, now: now) &&
                 !isIPInUseByOtherLocked(h, mac: mac, now: now) {
                 lock.unlock()
-                if checkARPConflict(hostIP: h, now: now) {
-                    // ARP 探测发现被占，继续顺延扫描地址池
+                if settings.pingCheck && checkARPConflict(hostIP: h, now: now) {
+                    // ARP 冲突检测发现被占，继续顺延扫描地址池
                 } else {
                     return h
                 }
                 lock.lock()
+            }
+        }
+        // one-lease-per-client 关闭且无有效请求 IP 时，再回退复用已有租约
+        if !settings.oneLeasePerClient,
+           let existingStr = devices[mac]?.ip,
+           let existingAddr = GatewayRuleBuilder.parseIPv4(existingStr) {
+            let h = UInt32(bigEndian: existingAddr.s_addr)
+            if h >= settings.poolStartHost && h <= settings.poolEndHost &&
+                !isReservedOrConflictedLocked(h, settings: settings, now: now) &&
+                !isIPInUseByOtherLocked(h, mac: mac, now: now) {
+                lock.unlock()
+                return h
             }
         }
 
@@ -907,7 +943,7 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
         lock.unlock()
 
         for candidate in candidates {
-            if !checkARPConflict(hostIP: candidate, now: now) {
+            if !settings.pingCheck || !checkARPConflict(hostIP: candidate, now: now) {
                 return candidate
             }
         }
@@ -1289,6 +1325,10 @@ final class DHCPServer: @unchecked Sendable {
             poolStart: cfg.poolStart,
             poolEnd: cfg.poolEnd,
             leaseSeconds: cfg.leaseSeconds,
+            minLeaseSeconds: cfg.minLeaseSeconds,
+            maxLeaseSeconds: cfg.maxLeaseSeconds,
+            oneLeasePerClient: cfg.oneLeasePerClient,
+            pingCheck: cfg.pingCheck,
             conflictDetected: conflict,
             conflictServerIP: conflictIP,
             leases: leases,
@@ -1452,7 +1492,11 @@ final class DHCPServer: @unchecked Sendable {
 
         let routerNet = cfg.routerIP.flatMap { GatewayRuleBuilder.parseIPv4($0)?.s_addr } ?? serverAddr.s_addr
         let dnsNet = cfg.dnsIP.flatMap { GatewayRuleBuilder.parseIPv4($0)?.s_addr } ?? serverAddr.s_addr
-        let leaseSecs = max(300, min(86400, cfg.leaseSeconds == 0 ? 1800 : cfg.leaseSeconds))
+        let minLeaseSecs = max(60, min(86400, cfg.minLeaseSeconds ?? 300))
+        let maxLeaseSecs = max(minLeaseSecs, min(604800, cfg.maxLeaseSeconds ?? 86400))
+        let leaseSecs = max(minLeaseSecs, min(maxLeaseSecs, cfg.leaseSeconds == 0 ? 1800 : cfg.leaseSeconds))
+        let oneLease = cfg.oneLeasePerClient ?? true
+        let pingChk = cfg.pingCheck ?? true
 
         let settings = DHCPServerSettings(
             mode: cfg.mode,
@@ -1462,7 +1506,11 @@ final class DHCPServer: @unchecked Sendable {
             dnsIP: dnsNet,
             poolStartHost: poolStartHost,
             poolEndHost: poolEndHost,
-            leaseSeconds: leaseSecs
+            leaseSeconds: leaseSecs,
+            minLeaseSeconds: minLeaseSecs,
+            maxLeaseSeconds: maxLeaseSecs,
+            oneLeasePerClient: oneLease,
+            pingCheck: pingChk
         )
 
         // 启动前主动探测局域网是否已存在其他 DHCP 服务器（全局模式向 UI 告警）
@@ -1524,6 +1572,10 @@ final class DHCPServer: @unchecked Sendable {
         committedConfig.poolStart = effectiveStartStr
         committedConfig.poolEnd = effectiveEndStr
         committedConfig.leaseSeconds = leaseSecs
+        committedConfig.minLeaseSeconds = minLeaseSecs
+        committedConfig.maxLeaseSeconds = maxLeaseSecs
+        committedConfig.oneLeasePerClient = oneLease
+        committedConfig.pingCheck = pingChk
         self.config = committedConfig
         lock.unlock()
 

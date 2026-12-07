@@ -18,6 +18,11 @@ struct GatewayPane: View {
     @State private var poolStart: String = ""
     @State private var poolEnd: String = ""
     @State private var leaseMinutesText: String = "30"
+    @State private var minLeaseMinutesText: String = "5"
+    @State private var maxLeaseMinutesText: String = "1440"
+    @State private var oneLeasePerClient: Bool = true
+    @State private var pingCheck: Bool = true
+    @State private var showDHCPGuidePopover: Bool = false
 
     // 页面折叠与弹窗态
     @State private var foldedSections: Set<String> = []
@@ -1646,6 +1651,29 @@ struct GatewayPane: View {
 
     private var dhcpSettingsSheet: some View {
         VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("DHCP 设置")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    showDHCPGuidePopover.toggle()
+                } label: {
+                    Image(systemName: "exclamationmark.circle")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("配置方法与注意事项")
+                .popover(isPresented: $showDHCPGuidePopover, arrowEdge: .bottom) {
+                    dhcpGuidePopoverContent
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
+
+            Divider()
+
             Form {
                 Section {
                     Toggle(isOn: Binding(
@@ -1685,14 +1713,14 @@ struct GatewayPane: View {
                         .font(.system(.body, design: .monospaced))
 
                     HStack(spacing: 8) {
-                        TextField("租约时长", text: $leaseMinutesText, prompt: Text("5–1440"))
+                        TextField("默认租约时长", text: $leaseMinutesText, prompt: Text("默认 30"))
                             .font(.system(.body, design: .monospaced))
                         Text("分钟")
                             .foregroundStyle(.secondary)
                         Stepper("", value: Binding(
                             get: { parsedLeaseMinutes },
                             set: { leaseMinutesText = "\($0)" }
-                        ), in: 5...1440, step: 5)
+                        ), in: parsedMinLeaseMinutes...parsedMaxLeaseMinutes, step: 5)
                         .labelsHidden()
                     }
 
@@ -1715,7 +1743,40 @@ struct GatewayPane: View {
                 } header: {
                     Text("DHCP 服务器")
                 } footer: {
-                    Text("支持 5–1440 分钟租约（默认 30 分钟；建议 15–30 分钟，Mac 离线时可更快回退主路由）。")
+                    Text("已分配静态 IP 的设备会自动从动态池排除；建议双 DHCP 场景设 15–30 分钟，单 DHCP 常驻可设 720 分钟（12 小时）。")
+                }
+
+                Section {
+                    HStack(spacing: 8) {
+                        TextField("最短租约时长", text: $minLeaseMinutesText, prompt: Text("默认 5"))
+                            .font(.system(.body, design: .monospaced))
+                        Text("分钟")
+                            .foregroundStyle(.secondary)
+                        Stepper("", value: Binding(
+                            get: { parsedMinLeaseMinutes },
+                            set: { minLeaseMinutesText = "\($0)" }
+                        ), in: 1...1440, step: 5)
+                        .labelsHidden()
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField("最长租约时长", text: $maxLeaseMinutesText, prompt: Text("默认 1440"))
+                            .font(.system(.body, design: .monospaced))
+                        Text("分钟")
+                            .foregroundStyle(.secondary)
+                        Stepper("", value: Binding(
+                            get: { parsedMaxLeaseMinutes },
+                            set: { maxLeaseMinutesText = "\($0)" }
+                        ), in: parsedMinLeaseMinutes...10080, step: 60)
+                        .labelsHidden()
+                    }
+
+                    Toggle("单客户端仅保留一条租约", isOn: $oneLeasePerClient)
+                    Toggle("分配前检测 IP 冲突", isOn: $pingCheck)
+                } header: {
+                    Text("高级租约与冲突检测")
+                } footer: {
+                    Text("客户端主动请求租期（Option 51）时，会自动钳位在最短与最长租约之间；冲突检测采用零延迟 ARP 邻居表比对，不阻塞抢答。")
                 }
 
                 Section("接管模式说明") {
@@ -1730,20 +1791,6 @@ struct GatewayPane: View {
                     modeGuideRow(
                         title: "全局接管模式",
                         detail: "接管局域网内所有设备（无视单台设备开关），开启前请先关闭主路由器的 DHCP 服务。"
-                    )
-                }
-                Section("配置指南与局限性") {
-                    modeGuideRow(
-                        title: "推荐方案：关闭主路由 DHCP（常驻 Mac）",
-                        detail: "在主路由器管理页关闭「DHCP 服务器」（保留 Wi-Fi 与拨号上网），Flame 使用排除名单或全局接管，设备连上 Wi-Fi 即自动生效。注意：Mac 休眠或关机时新接入设备将无法获取 IP。"
-                    )
-                    modeGuideRow(
-                        title: "双 DHCP 共存：错开地址池（保留主路由 DHCP）",
-                        detail: "使用白名单模式，并将主路由 DHCP 地址池与 Flame 错开（例如主路由 .2–.199，Flame .201–.250）。加入白名单的设备需在 Wi-Fi 设置中点「续租租约」或重连一次以获取新网关。"
-                    )
-                    modeGuideRow(
-                        title: "有主路由 DHCP 时的局限性",
-                        detail: "受 RFC 2131 协议限制，主路由开启 DHCP 时仍可能抢先响应设备的广播续租/重连（INIT-REBOOT），把网关和 DNS 改回主路由；且服务器无法主动推送改配。若无法修改主路由设置，建议关闭 DHCP，仅开「局域网网关」并在目标设备手动填写本机 IP 作为路由器与 DNS（或使用局域网代理）。"
                     )
                 }
             }
@@ -1776,7 +1823,73 @@ struct GatewayPane: View {
             }
             .padding(14)
         }
-        .frame(width: 520, height: 580)
+        .frame(width: 520, height: 600)
+    }
+
+    private var dhcpGuidePopoverContent: some View {
+        let lanIP = status.lanIP.isEmpty ? "192.168.1.2" : status.lanIP
+        let samplePrefix: String = {
+            let parts = lanIP.split(separator: ".")
+            return parts.count == 4 ? "\(parts[0]).\(parts[1]).\(parts[2])" : "192.168.1"
+        }()
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("1. 前置准备")
+                        .font(.subheadline.weight(.semibold))
+                    guideBullet(title: "有线连接", body: "建议 Mac 通过网线连接主路由 LAN 口，避免 Wi-Fi 波动影响网关稳定性。")
+                    guideBullet(title: "静态 IP", body: "给 Mac 配置同网段静态 IP（例如主路由 \(samplePrefix).1，Mac 设为 \(lanIP)），避免地址变动。")
+                    guideBullet(title: "关闭主路由 DHCP（推荐）", body: "登录主路由后台关闭 LAN 口 DHCP 服务（保留 Wi-Fi 与上网功能），防止同一网段出现多个 DHCP 服务器冲突。")
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("2. 开启 Flame DHCP 与网关模式")
+                        .font(.subheadline.weight(.semibold))
+                    guideStep(1, "先在「局域网网关」中开启旁路由网关与局域网 DNS 代理，选择 Mac 对应的物理网卡。")
+                    guideStep(2, "打开「DHCP 设置」，启用 DHCP 服务器并填写动态 IP 地址池范围（例如 \(samplePrefix).201 到 \(samplePrefix).250）；已分配的静态 IP 会自动排除。")
+                    guideStep(3, "按需选择接管模式：单 DHCP 环境可选「排除名单 / 全局接管」；保留主路由 DHCP 时选「白名单模式」，并在设备列表中添加需要接管的设备。")
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("3. 常见注意事项与局限性")
+                        .font(.subheadline.weight(.semibold))
+                    guideBullet(title: "主路由未关 DHCP 的局限", body: "受 RFC 2131 协议限制，双 DHCP 共存时主路由仍可能抢先响应设备的广播续租/重连（INIT-REBOOT），把网关和 DNS 改回主路由；且服务器无法主动推送改配。若无法修改主路由，建议把主路由池与 Flame 错开，或干脆关闭 DHCP，仅用网关模式在目标设备手动填一次路由器/DNS（\(lanIP)）。")
+                    guideBullet(title: "IPv6 旁路", body: "若主路由开启了 IPv6，手机/电脑可能优先走 IPv6 绕过 IPv4 旁路由；如需全部流量经 Flame 代理，建议在主路由关闭局域网 IPv6。")
+                    guideBullet(title: "DNS 指向", body: "被接管设备通常无需手动改 DNS；Flame 网关会自动把局域网 \(lanIP):53 转发至内置 Fake-IP DNS（198.18.0.2）。")
+                    guideBullet(title: "退出 / 休眠影响", body: "Mac 休眠、关机或退出 Flame 后，若关闭了主路由 DHCP，新接入设备将无法获取 IP；已接管设备在 Flame 断开时会由看门狗自动降级直连防断网。")
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(width: 440, height: 460)
+    }
+
+    private func guideBullet(title: String, body: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Text("•")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.secondary)
+            (Text(title + "：").font(.caption.weight(.semibold)) + Text(body).font(.caption).foregroundStyle(.secondary))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func guideStep(_ index: Int, _ body: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Text("\(index).")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 14, alignment: .trailing)
+            Text(body)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private func modeGuideRow(title: String, detail: String) -> some View {
@@ -1827,9 +1940,19 @@ struct GatewayPane: View {
         prefillDefaultPoolIfNeeded()
     }
 
+    private var parsedMinLeaseMinutes: Int {
+        let raw = Int(minLeaseMinutesText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 5
+        return max(1, min(1440, raw))
+    }
+
+    private var parsedMaxLeaseMinutes: Int {
+        let raw = Int(maxLeaseMinutesText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1440
+        return max(parsedMinLeaseMinutes, min(10080, raw))
+    }
+
     private var parsedLeaseMinutes: Int {
         let raw = Int(leaseMinutesText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 30
-        return max(5, min(1440, raw))
+        return max(parsedMinLeaseMinutes, min(parsedMaxLeaseMinutes, raw))
     }
 
     private func syncDHCPFieldsFromServer() {
@@ -1837,8 +1960,20 @@ struct GatewayPane: View {
             dhcpMode = dhcp.mode
             if !dhcp.poolStart.isEmpty { poolStart = dhcp.poolStart }
             if !dhcp.poolEnd.isEmpty { poolEnd = dhcp.poolEnd }
-            if dhcp.leaseSeconds >= 300 {
-                leaseMinutesText = "\(max(5, min(1440, Int(dhcp.leaseSeconds / 60))))"
+            if let minSecs = dhcp.minLeaseSeconds, minSecs >= 60 {
+                minLeaseMinutesText = "\(max(1, min(1440, Int(minSecs / 60))))"
+            }
+            if let maxSecs = dhcp.maxLeaseSeconds, maxSecs >= 60 {
+                maxLeaseMinutesText = "\(max(1, min(10080, Int(maxSecs / 60))))"
+            }
+            if dhcp.leaseSeconds >= 60 {
+                leaseMinutesText = "\(max(1, min(10080, Int(dhcp.leaseSeconds / 60))))"
+            }
+            if let oneLease = dhcp.oneLeasePerClient {
+                oneLeasePerClient = oneLease
+            }
+            if let pingChk = dhcp.pingCheck {
+                pingCheck = pingChk
             }
         }
     }
@@ -1868,13 +2003,20 @@ struct GatewayPane: View {
 
     private func applyCurrentDHCPConfig(enabled: Bool) {
         prefillDefaultPoolIfNeeded()
+        let minMins = parsedMinLeaseMinutes
+        let maxMins = max(minMins, parsedMaxLeaseMinutes)
+        let defMins = max(minMins, min(maxMins, parsedLeaseMinutes))
         let cfg = DHCPConfigPayload(
             enabled: enabled,
             interfaceName: effectiveInterfaceName,
             mode: dhcpMode,
             poolStart: poolStart.trimmingCharacters(in: .whitespacesAndNewlines),
             poolEnd: poolEnd.trimmingCharacters(in: .whitespacesAndNewlines),
-            leaseSeconds: UInt32(parsedLeaseMinutes * 60)
+            leaseSeconds: UInt32(defMins * 60),
+            minLeaseSeconds: UInt32(minMins * 60),
+            maxLeaseSeconds: UInt32(maxMins * 60),
+            oneLeasePerClient: oneLeasePerClient,
+            pingCheck: pingCheck
         )
         store.applyDHCPConfig(cfg)
     }

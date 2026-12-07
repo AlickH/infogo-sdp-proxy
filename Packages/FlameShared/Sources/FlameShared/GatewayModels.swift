@@ -8,7 +8,7 @@ public enum FlameHelperConstants {
     public static let pushPort: UInt16 = 19518
     public static let pfAnchorName = "com.apple/com.alick.flame.gateway"
     /// 每次更新 FlameHelper 守护进程行为或规则时递增，用于主 App 与增强助手检测后台进程是否待更新。
-    public static let helperBuildVersion = 8
+    public static let helperBuildVersion = 9
     public static let teamID = "KLU8GF65GP"
     public static let allowedBundleIDs: Set<String> = [
         "com.alick.flame",
@@ -164,6 +164,10 @@ public struct DHCPConfigPayload: Codable, Equatable, Sendable {
     public var poolStart: String
     public var poolEnd: String
     public var leaseSeconds: UInt32
+    public var minLeaseSeconds: UInt32?
+    public var maxLeaseSeconds: UInt32?
+    public var oneLeasePerClient: Bool?
+    public var pingCheck: Bool?
     public var routerIP: String?
     public var dnsIP: String?
 
@@ -174,6 +178,10 @@ public struct DHCPConfigPayload: Codable, Equatable, Sendable {
         poolStart: String = "",
         poolEnd: String = "",
         leaseSeconds: UInt32 = 1800,
+        minLeaseSeconds: UInt32? = nil,
+        maxLeaseSeconds: UInt32? = nil,
+        oneLeasePerClient: Bool? = nil,
+        pingCheck: Bool? = nil,
         routerIP: String? = nil,
         dnsIP: String? = nil
     ) {
@@ -183,6 +191,10 @@ public struct DHCPConfigPayload: Codable, Equatable, Sendable {
         self.poolStart = poolStart
         self.poolEnd = poolEnd
         self.leaseSeconds = leaseSeconds
+        self.minLeaseSeconds = minLeaseSeconds
+        self.maxLeaseSeconds = maxLeaseSeconds
+        self.oneLeasePerClient = oneLeasePerClient
+        self.pingCheck = pingCheck
         self.routerIP = routerIP
         self.dnsIP = dnsIP
     }
@@ -245,6 +257,10 @@ public struct DHCPLeasesPayload: Codable, Equatable, Sendable {
     public let poolStart: String
     public let poolEnd: String
     public let leaseSeconds: UInt32
+    public let minLeaseSeconds: UInt32?
+    public let maxLeaseSeconds: UInt32?
+    public let oneLeasePerClient: Bool?
+    public let pingCheck: Bool?
     public let conflictDetected: Bool
     public let conflictServerIP: String?
     public let leases: [DHCPLeaseInfo]
@@ -258,6 +274,10 @@ public struct DHCPLeasesPayload: Codable, Equatable, Sendable {
         poolStart: String = "",
         poolEnd: String = "",
         leaseSeconds: UInt32 = 1800,
+        minLeaseSeconds: UInt32? = nil,
+        maxLeaseSeconds: UInt32? = nil,
+        oneLeasePerClient: Bool? = nil,
+        pingCheck: Bool? = nil,
         conflictDetected: Bool = false,
         conflictServerIP: String? = nil,
         leases: [DHCPLeaseInfo] = [],
@@ -270,6 +290,10 @@ public struct DHCPLeasesPayload: Codable, Equatable, Sendable {
         self.poolStart = poolStart
         self.poolEnd = poolEnd
         self.leaseSeconds = leaseSeconds
+        self.minLeaseSeconds = minLeaseSeconds
+        self.maxLeaseSeconds = maxLeaseSeconds
+        self.oneLeasePerClient = oneLeasePerClient
+        self.pingCheck = pingCheck
         self.conflictDetected = conflictDetected
         self.conflictServerIP = conflictServerIP
         self.leases = leases
