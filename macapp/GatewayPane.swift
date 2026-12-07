@@ -687,12 +687,13 @@ struct GatewayPane: View {
             return Self.deviceSymbol(for: dev)
         }
         let discovered = lanDiscovery.infoByIP[client.ip]
-        let combined = [lanProxyAliases[client.ip], discovered?.name, discovered?.model, discovered?.osHint, client.deviceHint, client.lastUserAgent]
+        let specificModel = discovered?.model.flatMap { Self.isGenericDeviceLabel($0) ? nil : $0 }
+        let combined = [lanProxyAliases[client.ip], discovered?.name, specificModel, discovered?.osHint, client.deviceHint, client.lastUserAgent]
             .compactMap { $0 }
             .joined(separator: " ")
             .lowercased()
         if combined.contains("ipad") { return "ipad" }
-        if combined.contains("iphone") || combined.contains("ios") || combined.contains("android") || combined.contains("harmony") { return "iphone" }
+        if combined.contains("iphone") || combined.contains("aphone") || combined.contains("ios") || combined.contains("android") || combined.contains("harmony") { return "iphone" }
         if combined.contains("homepod") { return "homepodmini" }
         if combined.contains("apple tv") || combined.contains("appletv") || combined.contains("cast") { return "appletv" }
         if combined.contains("watch") { return "applewatch" }
@@ -1426,7 +1427,8 @@ struct GatewayPane: View {
 
     static func deviceSymbol(for dev: DHCPLeaseInfo) -> String {
         if dev.isRouter == true { return "wifi.router" }
-        let combined = [dev.model, dev.hostname, dev.osHint, dev.vendor]
+        let specificModel = dev.model.flatMap { isGenericDeviceLabel($0) ? nil : $0 }
+        let combined = [specificModel, dev.hostname, dev.osHint, dev.vendor]
             .compactMap { $0 }
             .joined(separator: " ")
             .lowercased()
@@ -2047,12 +2049,13 @@ private struct GatewayLANProxyClientDetailSheet: View {
 
     private func symbolName(for client: MergedTunnel.LANProxyClient) -> String {
         if let dev = helperDevice { return GatewayPane.deviceSymbol(for: dev) }
-        let combined = [alias, discoveredInfo?.name, discoveredInfo?.model, discoveredInfo?.osHint, client.deviceHint, client.lastUserAgent]
+        let specificModel = discoveredInfo?.model.flatMap { GatewayPane.isGenericDeviceLabel($0) ? nil : $0 }
+        let combined = [alias, discoveredInfo?.name, specificModel, discoveredInfo?.osHint, client.deviceHint, client.lastUserAgent]
             .compactMap { $0 }
             .joined(separator: " ")
             .lowercased()
         if combined.contains("ipad") { return "ipad" }
-        if combined.contains("iphone") || combined.contains("ios") || combined.contains("android") || combined.contains("harmony") { return "iphone" }
+        if combined.contains("iphone") || combined.contains("aphone") || combined.contains("ios") || combined.contains("android") || combined.contains("harmony") { return "iphone" }
         if combined.contains("homepod") { return "homepodmini" }
         if combined.contains("apple tv") || combined.contains("appletv") || combined.contains("cast") { return "appletv" }
         if combined.contains("watch") { return "applewatch" }
