@@ -246,14 +246,62 @@ private final class RequestsFilterMenuPresenter: NSObject, ObservableObject {
     weak var anchorView: NSView?
     private weak var activeFilterModel: RequestsFilterModel?
 
-    private static let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+    private static let symbolConfig = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .regular)
 
-    private static func menuSymbol(_ name: String) -> NSImage? {
-        let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)
-            ?? NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: nil)
-        let configured = img?.withSymbolConfiguration(symbolConfig)
-        configured?.isTemplate = true
-        return configured
+    /// 生成固定宽度的模板图标，确保窄图标（iPhone）与宽图标（Mac/PC）后的文字严格左对齐。
+    private static func fixedWidthMenuIcon(_ symbolName: String) -> NSImage? {
+        guard let raw = (NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
+            ?? NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: nil))?
+            .withSymbolConfiguration(symbolConfig) else { return nil }
+        let canvasSize = NSSize(width: 18, height: 14)
+        let img = NSImage(size: canvasSize, flipped: false) { rect in
+            let s = raw.size
+            let scale = min(rect.width / max(s.width, 1), rect.height / max(s.height, 1), 1.0)
+            let drawW = s.width * scale
+            let drawH = s.height * scale
+            let drawRect = NSRect(
+                x: (rect.width - drawW) / 2,
+                y: (rect.height - drawH) / 2,
+                width: drawW,
+                height: drawH
+            )
+            raw.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+            return true
+        }
+        img.isTemplate = true
+        return img
+    }
+
+    /// 用 `NSTextAttachment` 将图标嵌入 `attributedTitle`，避免 macOS 26 `NSMenu`
+    /// 在启用左侧对勾列（`showsStateColumn`）时隐藏 `NSMenuItem.image`。
+    private static func attributedMenuTitle(_ title: String, symbol: String) -> NSAttributedString {
+        let font = NSFont.menuFont(ofSize: 0)
+        let result = NSMutableAttributedString()
+        if let icon = fixedWidthMenuIcon(symbol) {
+            let attachment = NSTextAttachment()
+            attachment.image = icon
+            let yOffset = round((font.capHeight - icon.size.height) / 2.0)
+            attachment.bounds = NSRect(x: 0, y: yOffset, width: icon.size.width, height: icon.size.height)
+            result.append(NSAttributedString(attachment: attachment))
+            result.append(NSAttributedString(string: "  ", attributes: [.font: font]))
+        }
+        result.append(NSAttributedString(string: title, attributes: [.font: font]))
+        return result
+    }
+
+    private func makeMenuItem(
+        title: String,
+        symbol: String,
+        action: Selector,
+        representedObject: Any? = nil,
+        selected: Bool = false
+    ) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        item.representedObject = representedObject
+        item.state = selected ? .on : .off
+        item.attributedTitle = Self.attributedMenuTitle(title, symbol: symbol)
+        return item
     }
 
     func present(filterModel: RequestsFilterModel) {
@@ -265,42 +313,44 @@ private final class RequestsFilterMenuPresenter: NSObject, ObservableObject {
         menu.showsStateColumn = true
 
         if filterModel.hasActiveSourceFilter {
-            let clearItem = NSMenuItem(title: "清除筛选", action: #selector(clearAll), keyEquivalent: "")
-            clearItem.target = self
-            clearItem.image = Self.menuSymbol("xmark.circle")
-            menu.addItem(clearItem)
+            menu.addItem(makeMenuItem(
+                title: "清除筛选",
+                symbol: "xmark.circle",
+                action: #selector(clearAll)
+            ))
             menu.addItem(.separator())
         }
 
         menu.addItem(NSMenuItem.sectionHeader(title: "设备来源"))
-
-        let allDevItem = NSMenuItem(title: "全部设备", action: #selector(selectDevice(_:)), keyEquivalent: "")
-        allDevItem.target = self
-        allDevItem.representedObject = nil
-        allDevItem.state = filterModel.selectedDeviceID == nil ? .on : .off
-        allDevItem.image = Self.menuSymbol("rectangle.grid.2x2")
-        menu.addItem(allDevItem)
+        menu.addItem(makeMenuItem(
+            title: "全部设备",
+            symbol: "rectangle.grid.2x2",
+            action: #selector(selectDevice(_:)),
+            representedObject: nil,
+            selected: filterModel.selectedDeviceID == nil
+        ))
 
         for dev in filterModel.availableDevices {
             let title = (!dev.isLocal && dev.name != dev.id) ? "\(dev.name) (\(dev.id))" : dev.name
-            let item = NSMenuItem(title: title, action: #selector(selectDevice(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = dev.id
-            item.state = (filterModel.selectedDeviceID == dev.id) ? .on : .off
-            item.image = Self.menuSymbol(dev.symbol)
-            menu.addItem(item)
+            menu.addItem(makeMenuItem(
+                title: title,
+                symbol: dev.symbol,
+                action: #selector(selectDevice(_:)),
+                representedObject: dev.id,
+                selected: filterModel.selectedDeviceID == dev.id
+            ))
         }
 
         if filterModel.helperAvailable {
             menu.addItem(.separator())
             menu.addItem(NSMenuItem.sectionHeader(title: "应用来源"))
-
-            let allAppItem = NSMenuItem(title: "全部应用", action: #selector(selectApp(_:)), keyEquivalent: "")
-            allAppItem.target = self
-            allAppItem.representedObject = nil
-            allAppItem.state = filterModel.selectedAppName == nil ? .on : .off
-            allAppItem.image = Self.menuSymbol("square.grid.2x2")
-            menu.addItem(allAppItem)
+            menu.addItem(makeMenuItem(
+                title: "全部应用",
+                symbol: "square.grid.2x2",
+                action: #selector(selectApp(_:)),
+                representedObject: nil,
+                selected: filterModel.selectedAppName == nil
+            ))
 
             if filterModel.availableApps.isEmpty {
                 let emptyItem = NSMenuItem(title: "暂无可识别应用", action: nil, keyEquivalent: "")
@@ -308,12 +358,13 @@ private final class RequestsFilterMenuPresenter: NSObject, ObservableObject {
                 menu.addItem(emptyItem)
             } else {
                 for appName in filterModel.availableApps {
-                    let item = NSMenuItem(title: appName, action: #selector(selectApp(_:)), keyEquivalent: "")
-                    item.target = self
-                    item.representedObject = appName
-                    item.state = (filterModel.selectedAppName == appName) ? .on : .off
-                    item.image = Self.menuSymbol("app")
-                    menu.addItem(item)
+                    menu.addItem(makeMenuItem(
+                        title: appName,
+                        symbol: "app",
+                        action: #selector(selectApp(_:)),
+                        representedObject: appName,
+                        selected: filterModel.selectedAppName == appName
+                    ))
                 }
             }
         }
