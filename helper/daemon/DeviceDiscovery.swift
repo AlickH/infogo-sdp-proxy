@@ -749,6 +749,15 @@ final class LANDeviceDiscoveryService: NSObject, NetServiceBrowserDelegate, NetS
         return score
     }
 
+    static func normalizedHostKey(_ name: String) -> String {
+        var s = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasSuffix(".") { s.removeLast() }
+        if s.lowercased().hasSuffix(".local") { s = String(s.dropLast(6)) }
+        if s.lowercased().hasSuffix(".lan") { s = String(s.dropLast(4)) }
+        let scalars = s.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
+        return String(String.UnicodeScalarView(scalars))
+    }
+
     private func record(ip: String?, mac: String?, name: String?, model: String?, osHint: String?) {
         let now = Date().timeIntervalSince1970
         lock.lock()
@@ -756,7 +765,8 @@ final class LANDeviceDiscoveryService: NSObject, NetServiceBrowserDelegate, NetS
             var existing = byIP[ip] ?? DiscoveredInfo(name: nil, model: nil, osHint: nil, updatedAt: now)
             if let name, !name.isEmpty {
                 if let cur = existing.name, !cur.isEmpty {
-                    if Self.nameRichness(name) >= Self.nameRichness(cur) {
+                    let sameLogicalName = Self.normalizedHostKey(name) == Self.normalizedHostKey(cur)
+                    if !sameLogicalName || Self.nameRichness(name) >= Self.nameRichness(cur) {
                         existing.name = name
                     }
                 } else {
@@ -787,7 +797,8 @@ final class LANDeviceDiscoveryService: NSObject, NetServiceBrowserDelegate, NetS
             var existing = byMAC[norm] ?? DiscoveredInfo(name: nil, model: nil, osHint: nil, updatedAt: now)
             if let name, !name.isEmpty {
                 if let cur = existing.name, !cur.isEmpty {
-                    if Self.nameRichness(name) >= Self.nameRichness(cur) {
+                    let sameLogicalName = Self.normalizedHostKey(name) == Self.normalizedHostKey(cur)
+                    if !sameLogicalName || Self.nameRichness(name) >= Self.nameRichness(cur) {
                         existing.name = name
                     }
                 } else {

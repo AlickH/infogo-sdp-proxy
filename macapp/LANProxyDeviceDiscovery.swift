@@ -52,6 +52,13 @@ final class LANProxyDeviceDiscovery: ObservableObject {
         engine.probeIfNeeded(ip: ip, force: force)
     }
 
+    /// 轻量反向 DNS 名称刷新（供 3 秒轮询调用）：
+    /// 仅走系统 `getnameinfo`（命中 `mDNSResponder` 缓存耗时 <1ms），不触发 NetBIOS/TCP 62078 主动探测；
+    /// 内置同 IP 防重入与反查失败 60 秒退避，避免不支持反查的设备反复超时。
+    func refreshReverseDNS(ip: String) {
+        engine.refreshReverseDNS(ip: ip)
+    }
+
     nonisolated static func nameRichness(_ name: String) -> Int {
         var score = 0
         if name.contains(".") || name.contains(" ") || name.contains("'") || name.contains("’") {
@@ -103,6 +110,8 @@ final class LANProxyDeviceDiscovery: ObservableObject {
         private var byIP: [String: Info] = [:]
         private var byHostKey: [String: Info] = [:]
         private var lastProbe: [String: Double] = [:]
+        private var inFlightRDNS: Set<String> = []
+        private var rdnsFailBackoffUntil: [String: Double] = [:]
         private var browsers: [NetServiceBrowser] = []
         private var activeServices: [NetService] = []
         private var browserThread: Thread?
@@ -154,6 +163,7 @@ final class LANProxyDeviceDiscovery: ObservableObject {
         func rescan() {
             lock.lock()
             lastProbe.removeAll()
+            rdnsFailBackoffUntil.removeAll()
             let rl = browserRunLoop
             lock.unlock()
 
@@ -236,6 +246,48 @@ final class LANProxyDeviceDiscovery: ObservableObject {
                     if !alreadyHasModel && Self.probeTCPPort(ip: ip, port: 62078, timeoutMs: 200) {
                         self.record(ip: ip, name: nil, model: "iPhone / iPad", osHint: "iOS")
                     }
+                }
+            }
+        }
+
+        func refreshReverseDNS(ip: String) {
+            guard Self.parseIPv4(ip) != nil else { return }
+            let now = Date().timeIntervalSince1970
+            lock.lock()
+            if inFlightRDNS.contains(ip) {
+                lock.unlock()
+                return
+            }
+            if let until = rdnsFailBackoffUntil[ip], now < until {
+                lock.unlock()
+                return
+            }
+            inFlightRDNS.insert(ip)
+            lock.unlock()
+
+            probeQueue.async { [weak self] in
+                guard let self else { return }
+                let rdns = Self.querySystemReverseDNS(ip: ip)
+                let finishedAt = Date().timeIntervalSince1970
+                self.lock.lock()
+                self.inFlightRDNS.remove(ip)
+                if let rdns, !rdns.isEmpty {
+                    self.rdnsFailBackoffUntil.removeValue(forKey: ip)
+                } else {
+                    self.rdnsFailBackoffUntil[ip] = finishedAt + 60
+                    if self.rdnsFailBackoffUntil.count > 128 {
+                        self.rdnsFailBackoffUntil = self.rdnsFailBackoffUntil.filter { finishedAt < $0.value }
+                    }
+                }
+                self.lock.unlock()
+
+                if let rdns, !rdns.isEmpty {
+                    self.record(
+                        ip: ip,
+                        name: rdns,
+                        model: Self.modelHintFromHostname(rdns),
+                        osHint: Self.osHintFromHostname(rdns)
+                    )
                 }
             }
         }
@@ -473,8 +525,9 @@ final class LANProxyDeviceDiscovery: ObservableObject {
             var info = byIP[ip] ?? Info(name: nil, model: nil, osHint: nil)
             if let effectiveName, !effectiveName.isEmpty {
                 if let existing = info.name, !existing.isEmpty {
-                    // 保留带点/空格/中文的 Bonjour 原始显示名（如 A.Phone），不被简化的 .local 主机名（APhone）覆盖
-                    if LANProxyDeviceDiscovery.nameRichness(effectiveName) >= LANProxyDeviceDiscovery.nameRichness(existing) {
+                    // 仅当去标点后为同一名称（如 A.Pad 与 APad）时阻止降级覆盖；设备真正改名后直接更新
+                    let sameLogicalName = LANProxyDeviceDiscovery.normalizedHostKey(effectiveName) == LANProxyDeviceDiscovery.normalizedHostKey(existing)
+                    if !sameLogicalName || LANProxyDeviceDiscovery.nameRichness(effectiveName) >= LANProxyDeviceDiscovery.nameRichness(existing) {
                         info.name = effectiveName
                     }
                 } else {

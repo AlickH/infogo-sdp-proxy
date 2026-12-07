@@ -677,10 +677,11 @@ struct GatewayPane: View {
         let helperIsGeneric = helperName == "未命名设备" || helperName == "隐私地址设备"
         if let dName, !dName.isEmpty {
             if let helperName, !helperIsGeneric {
-                if LANProxyDeviceDiscovery.nameRichness(dName) > LANProxyDeviceDiscovery.nameRichness(helperName) {
-                    return dName
+                let sameLogicalName = LANProxyDeviceDiscovery.normalizedHostKey(dName) == LANProxyDeviceDiscovery.normalizedHostKey(helperName)
+                if sameLogicalName {
+                    return LANProxyDeviceDiscovery.nameRichness(dName) >= LANProxyDeviceDiscovery.nameRichness(helperName) ? dName : helperName
                 }
-                return helperName
+                return dName
             }
             return dName
         }
@@ -885,6 +886,9 @@ struct GatewayPane: View {
         }
         for client in latest {
             lanDiscovery.probeIfNeeded(ip: client.ip)
+            if client.online {
+                lanDiscovery.refreshReverseDNS(ip: client.ip)
+            }
         }
     }
 
