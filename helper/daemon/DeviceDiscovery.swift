@@ -738,13 +738,38 @@ final class LANDeviceDiscoveryService: NSObject, NetServiceBrowserDelegate, NetS
         lock.unlock()
     }
 
+    static func nameRichness(_ name: String) -> Int {
+        var score = 0
+        if name.contains(".") || name.contains(" ") || name.contains("'") || name.contains("’") {
+            score += 2
+        }
+        if name.unicodeScalars.contains(where: { !$0.isASCII }) {
+            score += 2
+        }
+        return score
+    }
+
     private func record(ip: String?, mac: String?, name: String?, model: String?, osHint: String?) {
         let now = Date().timeIntervalSince1970
         lock.lock()
         if let ip, !ip.isEmpty {
             var existing = byIP[ip] ?? DiscoveredInfo(name: nil, model: nil, osHint: nil, updatedAt: now)
-            if let name, !name.isEmpty { existing.name = name }
-            if let model, !model.isEmpty { existing.model = model }
+            if let name, !name.isEmpty {
+                if let cur = existing.name, !cur.isEmpty {
+                    if Self.nameRichness(name) >= Self.nameRichness(cur) {
+                        existing.name = name
+                    }
+                } else {
+                    existing.name = name
+                }
+            }
+            if let model, !model.isEmpty {
+                let isGeneric = (model == "iPhone / iPad")
+                let existingIsSpecific = (existing.model != nil && !existing.model!.isEmpty && existing.model != "iPhone / iPad")
+                if !isGeneric || !existingIsSpecific {
+                    existing.model = model
+                }
+            }
             if let osHint, !osHint.isEmpty {
                 if existing.osHint == nil || osHint == "iOS" {
                     existing.osHint = osHint
@@ -760,8 +785,22 @@ final class LANDeviceDiscoveryService: NSObject, NetServiceBrowserDelegate, NetS
         if let mac, !mac.isEmpty {
             let norm = mac.lowercased()
             var existing = byMAC[norm] ?? DiscoveredInfo(name: nil, model: nil, osHint: nil, updatedAt: now)
-            if let name, !name.isEmpty { existing.name = name }
-            if let model, !model.isEmpty { existing.model = model }
+            if let name, !name.isEmpty {
+                if let cur = existing.name, !cur.isEmpty {
+                    if Self.nameRichness(name) >= Self.nameRichness(cur) {
+                        existing.name = name
+                    }
+                } else {
+                    existing.name = name
+                }
+            }
+            if let model, !model.isEmpty {
+                let isGeneric = (model == "iPhone / iPad")
+                let existingIsSpecific = (existing.model != nil && !existing.model!.isEmpty && existing.model != "iPhone / iPad")
+                if !isGeneric || !existingIsSpecific {
+                    existing.model = model
+                }
+            }
             if let osHint, !osHint.isEmpty {
                 if existing.osHint == nil || osHint == "iOS" {
                     existing.osHint = osHint

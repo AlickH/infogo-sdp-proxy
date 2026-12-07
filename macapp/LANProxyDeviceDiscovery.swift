@@ -52,18 +52,41 @@ final class LANProxyDeviceDiscovery: ObservableObject {
         engine.probeIfNeeded(ip: ip, force: force)
     }
 
+    nonisolated static func nameRichness(_ name: String) -> Int {
+        var score = 0
+        if name.contains(".") || name.contains(" ") || name.contains("'") || name.contains("’") {
+            score += 2
+        }
+        if name.unicodeScalars.contains(where: { !$0.isASCII }) {
+            score += 2
+        }
+        return score
+    }
+
+    /// 将设备显示名或 `.local` 主机名归一化为字母数字小写键（如 `A.Phone` 与 `APhone.local.` 均归一为 `aphone`），
+    /// 用于将仅携带 IPv6 地址的 Bonjour 服务显示名关联到对应 IPv4 设备。
+    nonisolated static func normalizedHostKey(_ name: String) -> String {
+        var s = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasSuffix(".") { s.removeLast() }
+        if s.lowercased().hasSuffix(".local") { s = String(s.dropLast(6)) }
+        if s.lowercased().hasSuffix(".lan") { s = String(s.dropLast(4)) }
+        let scalars = s.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
+        return String(String.UnicodeScalarView(scalars))
+    }
+
     // MARK: - 后台发现引擎
 
     private final class Engine: NSObject, NetServiceBrowserDelegate, NetServiceDelegate, @unchecked Sendable {
         var onUpdate: (@Sendable (String, Info) -> Void)?
 
         private static let serviceTypes = [
-            "_apple-mobdev2._tcp.",
-            "_raop._tcp.",
-            "_rdlink._tcp.",
             "_companion-link._tcp.",
             "_airplay._tcp.",
+            "_raop._tcp.",
+            "_rdlink._tcp.",
+            "_remotepairing._tcp.",
             "_device-info._tcp.",
+            "_apple-mobdev2._tcp.",
             "_smb._tcp.",
             "_googlecast._tcp.",
             "_hap._tcp.",
@@ -78,6 +101,7 @@ final class LANProxyDeviceDiscovery: ObservableObject {
         )
 
         private var byIP: [String: Info] = [:]
+        private var byHostKey: [String: Info] = [:]
         private var lastProbe: [String: Double] = [:]
         private var browsers: [NetServiceBrowser] = []
         private var activeServices: [NetService] = []
@@ -261,12 +285,6 @@ final class LANProxyDeviceDiscovery: ObservableObject {
         // MARK: - NetServiceDelegate
 
         func netServiceDidResolveAddress(_ sender: NetService) {
-            let ips = Self.extractIPv4Addresses(from: sender)
-            guard !ips.isEmpty else {
-                cleanupService(sender)
-                return
-            }
-
             let txt = sender.txtRecordData().map { NetService.dictionary(fromTXTRecord: $0) } ?? [:]
             func txtString(_ keys: [String]) -> String? {
                 for key in keys {
@@ -309,7 +327,7 @@ final class LANProxyDeviceDiscovery: ObservableObject {
                 if friendlyModel == nil { friendlyModel = "iPhone / iPad" }
             } else if svcType.contains("_companion-link") || svcType.contains("_airplay") ||
                         svcType.contains("_device-info") || svcType.contains("_raop") ||
-                        svcType.contains("_rdlink") {
+                        svcType.contains("_rdlink") || svcType.contains("_remotepairing") {
                 osHint = "Apple"
             } else if svcType.contains("_googlecast") {
                 osHint = "Cast"
@@ -317,15 +335,44 @@ final class LANProxyDeviceDiscovery: ObservableObject {
                 osHint = "Printer"
             }
 
-            for ip in ips {
-                record(
-                    ip: ip,
-                    name: rawName.isEmpty ? nil : rawName,
-                    model: friendlyModel,
-                    osHint: osHint
-                )
+            let finalName = rawName.isEmpty ? nil : rawName
+            let hostName = sender.hostName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            var hostKeys = Set<String>()
+            if let hostName, !hostName.isEmpty {
+                let k = LANProxyDeviceDiscovery.normalizedHostKey(hostName)
+                if !k.isEmpty { hostKeys.insert(k) }
             }
-            cleanupService(sender)
+            if let finalName {
+                let k = LANProxyDeviceDiscovery.normalizedHostKey(finalName)
+                if !k.isEmpty { hostKeys.insert(k) }
+            }
+            if !hostKeys.isEmpty {
+                recordHostAliases(keys: hostKeys, name: finalName, model: friendlyModel, osHint: osHint)
+            }
+
+            let ips = Self.extractIPv4Addresses(from: sender)
+            if !ips.isEmpty {
+                for ip in ips {
+                    record(ip: ip, name: finalName, model: friendlyModel, osHint: osHint)
+                }
+                cleanupService(sender)
+                return
+            }
+
+            // 首轮回调可能仅带 IPv6 (fe80::) 地址：不要立即 stop()，保留等待后续 IPv4 回调，
+            // 同时异步对 hostName 做 IPv4 正向解析以补齐映射。
+            if let hostName, !hostName.isEmpty {
+                let capturedName = finalName
+                let capturedModel = friendlyModel
+                let capturedOS = osHint
+                probeQueue.async { [weak self] in
+                    guard let self else { return }
+                    let resolvedIPs = Self.resolveIPv4Addresses(forHost: hostName)
+                    for ip in resolvedIPs {
+                        self.record(ip: ip, name: capturedName, model: capturedModel, osHint: capturedOS)
+                    }
+                }
+            }
         }
 
         func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
@@ -339,40 +386,111 @@ final class LANProxyDeviceDiscovery: ObservableObject {
             lock.unlock()
         }
 
-        private static func nameRichness(_ name: String) -> Int {
-            var score = 0
-            if name.contains(".") || name.contains(" ") || name.contains("'") || name.contains("’") {
-                score += 2
+        private func recordHostAliases(keys: Set<String>, name: String?, model: String?, osHint: String?) {
+            var upgraded: [(String, Info)] = []
+            lock.lock()
+            for key in keys {
+                var cached = byHostKey[key] ?? Info(name: nil, model: nil, osHint: nil)
+                if let name, !name.isEmpty {
+                    if let existing = cached.name, !existing.isEmpty {
+                        if LANProxyDeviceDiscovery.nameRichness(name) >= LANProxyDeviceDiscovery.nameRichness(existing) {
+                            cached.name = name
+                        }
+                    } else {
+                        cached.name = name
+                    }
+                }
+                if let model, !model.isEmpty {
+                    let isGeneric = (model == "iPhone / iPad")
+                    let existingIsSpecific = (cached.model != nil && !cached.model!.isEmpty && cached.model != "iPhone / iPad")
+                    if !isGeneric || !existingIsSpecific {
+                        cached.model = model
+                    }
+                }
+                if let osHint, !osHint.isEmpty {
+                    if cached.osHint == nil || osHint == "iOS" {
+                        cached.osHint = osHint
+                    }
+                }
+                byHostKey[key] = cached
             }
-            if name.unicodeScalars.contains(where: { !$0.isASCII }) {
-                score += 2
+            if byHostKey.count > 256 {
+                byHostKey.removeValue(forKey: byHostKey.keys.first!)
             }
-            return score
+            // 若已有 IP 记录仅解析到简化的 .local 主机名（如 APhone），立即用同键的 Bonjour 富显示名（如 A.Phone）升级
+            for (ip, existing) in byIP {
+                guard let existingName = existing.name, !existingName.isEmpty else { continue }
+                let k = LANProxyDeviceDiscovery.normalizedHostKey(existingName)
+                guard keys.contains(k), let richer = byHostKey[k] else { continue }
+                var next = existing
+                if let rName = richer.name, !rName.isEmpty,
+                   LANProxyDeviceDiscovery.nameRichness(rName) > LANProxyDeviceDiscovery.nameRichness(existingName) {
+                    next.name = rName
+                }
+                if let rModel = richer.model, !rModel.isEmpty {
+                    let isGeneric = (rModel == "iPhone / iPad")
+                    let existingIsSpecific = (next.model != nil && !next.model!.isEmpty && next.model != "iPhone / iPad")
+                    if !isGeneric || !existingIsSpecific {
+                        next.model = rModel
+                    }
+                }
+                if let rOS = richer.osHint, !rOS.isEmpty, next.osHint == nil || rOS == "iOS" {
+                    next.osHint = rOS
+                }
+                if next != existing {
+                    byIP[ip] = next
+                    upgraded.append((ip, next))
+                }
+            }
+            let callback = onUpdate
+            lock.unlock()
+            for (ip, info) in upgraded {
+                callback?(ip, info)
+            }
         }
 
         private func record(ip: String, name: String?, model: String?, osHint: String?) {
             lock.lock()
+            var effectiveName = name
+            var effectiveModel = model
+            var effectiveOS = osHint
+            if let n = effectiveName, !n.isEmpty {
+                let key = LANProxyDeviceDiscovery.normalizedHostKey(n)
+                if !key.isEmpty, let cached = byHostKey[key] {
+                    if let cName = cached.name, !cName.isEmpty,
+                       LANProxyDeviceDiscovery.nameRichness(cName) > LANProxyDeviceDiscovery.nameRichness(n) {
+                        effectiveName = cName
+                    }
+                    if (effectiveModel?.isEmpty ?? true) || effectiveModel == "iPhone / iPad",
+                       let cModel = cached.model, !cModel.isEmpty {
+                        effectiveModel = cModel
+                    }
+                    if effectiveOS == nil || cached.osHint == "iOS", let cOS = cached.osHint {
+                        effectiveOS = cOS
+                    }
+                }
+            }
             var info = byIP[ip] ?? Info(name: nil, model: nil, osHint: nil)
-            if let name, !name.isEmpty {
+            if let effectiveName, !effectiveName.isEmpty {
                 if let existing = info.name, !existing.isEmpty {
                     // 保留带点/空格/中文的 Bonjour 原始显示名（如 A.Phone），不被简化的 .local 主机名（APhone）覆盖
-                    if Self.nameRichness(name) >= Self.nameRichness(existing) {
-                        info.name = name
+                    if LANProxyDeviceDiscovery.nameRichness(effectiveName) >= LANProxyDeviceDiscovery.nameRichness(existing) {
+                        info.name = effectiveName
                     }
                 } else {
-                    info.name = name
+                    info.name = effectiveName
                 }
             }
-            if let model, !model.isEmpty {
-                let isGeneric = (model == "iPhone / iPad")
+            if let effectiveModel, !effectiveModel.isEmpty {
+                let isGeneric = (effectiveModel == "iPhone / iPad")
                 let existingIsSpecific = (info.model != nil && !info.model!.isEmpty && info.model != "iPhone / iPad")
                 if !isGeneric || !existingIsSpecific {
-                    info.model = model
+                    info.model = effectiveModel
                 }
             }
-            if let osHint, !osHint.isEmpty {
-                if info.osHint == nil || osHint == "iOS" {
-                    info.osHint = osHint
+            if let effectiveOS, !effectiveOS.isEmpty {
+                if info.osHint == nil || effectiveOS == "iOS" {
+                    info.osHint = effectiveOS
                 }
             }
             let changed = byIP[ip] != info
@@ -385,6 +503,30 @@ final class LANProxyDeviceDiscovery: ObservableObject {
             if changed {
                 callback?(ip, info)
             }
+        }
+
+        private static func resolveIPv4Addresses(forHost host: String) -> [String] {
+            var hints = addrinfo()
+            hints.ai_family = AF_INET
+            hints.ai_socktype = SOCK_STREAM
+            var res: UnsafeMutablePointer<addrinfo>? = nil
+            let rc = host.withCString { getaddrinfo($0, nil, &hints, &res) }
+            guard rc == 0, let first = res else { return [] }
+            defer { freeaddrinfo(first) }
+            var out: [String] = []
+            var cur: UnsafeMutablePointer<addrinfo>? = first
+            while let ptr = cur {
+                defer { cur = ptr.pointee.ai_next }
+                guard ptr.pointee.ai_family == AF_INET, let sa = ptr.pointee.ai_addr else { continue }
+                var sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                guard inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
+                let str = String(cString: buf)
+                if !str.isEmpty, !str.hasPrefix("127."), !str.hasPrefix("169.254."), !out.contains(str) {
+                    out.append(str)
+                }
+            }
+            return out
         }
 
         // MARK: - 网络与解码工具

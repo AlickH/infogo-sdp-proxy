@@ -654,6 +654,41 @@ struct GatewayPane: View {
         label == "iPhone / iPad" || label == "Apple 设备"
     }
 
+    /// 在手动备注、Helper 设备名与主进程 Bonjour 发现名之间择优：
+    /// 手动备注始终优先；自动识别名中保留带点/空格/中文的 Bonjour 富显示名（如 `A.Phone` 优于 `.local` 简化名 `APhone`）。
+    @MainActor
+    static func preferAutoDeviceName(
+        helperDev: DHCPLeaseInfo?,
+        helperStore: HelperGatewayStore,
+        discovered: LANProxyDeviceDiscovery.Info?,
+        fallbackIP: String
+    ) -> String {
+        if let helperDev,
+           let macAlias = helperStore.deviceAliases[helperDev.mac.lowercased()]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !macAlias.isEmpty {
+            return macAlias
+        }
+        let dName = discovered?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let helperName: String? = helperDev.flatMap { dev in
+            let name = helperStore.displayName(for: dev).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, name != fallbackIP else { return nil }
+            return name
+        }
+        let helperIsGeneric = helperName == "未命名设备" || helperName == "隐私地址设备"
+        if let dName, !dName.isEmpty {
+            if let helperName, !helperIsGeneric {
+                if LANProxyDeviceDiscovery.nameRichness(dName) > LANProxyDeviceDiscovery.nameRichness(helperName) {
+                    return dName
+                }
+                return helperName
+            }
+            return dName
+        }
+        if let helperName { return helperName }
+        if let dModel = discovered?.model, !dModel.isEmpty { return dModel }
+        return fallbackIP
+    }
+
     /// 统一解析外部局域网设备（含局域网代理与旁路由/DHCP）的展示名称与 SF Symbol 图标（供请求页复用）。
     @MainActor
     static func resolveExternalDeviceDisplay(forIP ip: String) -> (name: String, symbol: String) {
@@ -664,13 +699,12 @@ struct GatewayPane: View {
 
         let name: String = {
             if let customAlias, !customAlias.isEmpty { return customAlias }
-            if let helperDev {
-                let helperName = HelperGatewayStore.shared.displayName(for: helperDev)
-                if !helperName.isEmpty && helperName != ip { return helperName }
-            }
-            if let dName = discovered?.name, !dName.isEmpty { return dName }
-            if let dModel = discovered?.model, !dModel.isEmpty { return dModel }
-            return ip
+            return preferAutoDeviceName(
+                helperDev: helperDev,
+                helperStore: HelperGatewayStore.shared,
+                discovered: discovered,
+                fallbackIP: ip
+            )
         }()
 
         let symbol: String = {
@@ -709,17 +743,12 @@ struct GatewayPane: View {
         if let custom = lanProxyAliases[client.ip]?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
             return custom
         }
-        if let dev = allDevices.first(where: { $0.ip == client.ip }) {
-            let helperName = store.displayName(for: dev)
-            if !helperName.isEmpty && helperName != client.ip {
-                return helperName
-            }
-        }
-        if let discovered = lanDiscovery.infoByIP[client.ip] {
-            if let name = discovered.name, !name.isEmpty { return name }
-            if let model = discovered.model, !model.isEmpty { return model }
-        }
-        return client.ip
+        return Self.preferAutoDeviceName(
+            helperDev: allDevices.first(where: { $0.ip == client.ip }),
+            helperStore: store,
+            discovered: lanDiscovery.infoByIP[client.ip],
+            fallbackIP: client.ip
+        )
     }
 
     private func lanProxyClientDefaultSymbol(_ client: MergedTunnel.LANProxyClient) -> String {
@@ -998,7 +1027,12 @@ struct GatewayPane: View {
     )
 
     private func deviceCard(_ dev: DHCPLeaseInfo) -> some View {
-        let title = store.displayName(for: dev)
+        let title = Self.preferAutoDeviceName(
+            helperDev: dev,
+            helperStore: store,
+            discovered: dev.ip.isEmpty ? nil : lanDiscovery.infoByIP[dev.ip],
+            fallbackIP: dev.ip.isEmpty ? dev.mac : dev.ip
+        )
         let secondaryTag = deviceSecondaryTag(dev, title: title)
         let gradient: LinearGradient = {
             if dev.allowed {
@@ -2153,8 +2187,15 @@ private struct GatewayLANProxyClientDetailSheet: View {
     }
 
     private var resolvedHostname: String? {
-        if let dev = helperDevice, !dev.hostname.isEmpty { return dev.hostname }
-        if let name = discoveredInfo?.name, !name.isEmpty { return name }
+        let hName = helperDevice?.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dName = discoveredInfo?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let dName, !dName.isEmpty {
+            if let hName, !hName.isEmpty {
+                return LANProxyDeviceDiscovery.nameRichness(dName) > LANProxyDeviceDiscovery.nameRichness(hName) ? dName : hName
+            }
+            return dName
+        }
+        if let hName, !hName.isEmpty { return hName }
         return nil
     }
 
@@ -2173,13 +2214,12 @@ private struct GatewayLANProxyClientDetailSheet: View {
     private func displayTitle(for client: MergedTunnel.LANProxyClient) -> String {
         let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return trimmed }
-        if let dev = helperDevice {
-            let helperName = helperStore.displayName(for: dev)
-            if !helperName.isEmpty && helperName != client.ip { return helperName }
-        }
-        if let name = discoveredInfo?.name, !name.isEmpty { return name }
-        if let model = discoveredInfo?.model, !model.isEmpty { return model }
-        return client.ip
+        return GatewayPane.preferAutoDeviceName(
+            helperDev: helperDevice,
+            helperStore: helperStore,
+            discovered: discoveredInfo,
+            fallbackIP: client.ip
+        )
     }
 
     private func defaultSymbolName(for client: MergedTunnel.LANProxyClient) -> String {

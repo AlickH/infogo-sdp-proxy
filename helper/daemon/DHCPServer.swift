@@ -1222,7 +1222,14 @@ final class DHCPServer: @unchecked Sendable {
 
             let cleanItemHost = item.hostname.contains("\u{FFFD}") ? "" : item.hostname
             let cleanMDNSHost = (mdns?.name?.contains("\u{FFFD}") == false) ? mdns?.name : nil
-            let resolvedHostname = cleanItemHost.isEmpty ? (cleanMDNSHost ?? "") : cleanItemHost
+            let resolvedHostname: String = {
+                if let m = cleanMDNSHost, !m.isEmpty {
+                    if cleanItemHost.isEmpty || LANDeviceDiscoveryService.nameRichness(m) > LANDeviceDiscoveryService.nameRichness(cleanItemHost) {
+                        return m
+                    }
+                }
+                return cleanItemHost
+            }()
 
             var resolvedModel = item.model ?? mdns?.model
             if (resolvedModel?.isEmpty ?? true), !resolvedHostname.isEmpty {
