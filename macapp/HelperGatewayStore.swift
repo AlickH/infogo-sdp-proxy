@@ -37,6 +37,9 @@ final class HelperGatewayStore: ObservableObject {
     private var statusObserverCount = 0
     private var statusInFlight = false
     private var detailInFlight = false
+    /// 连续失败防抖：至少连续 3 次探测失败（约 9 秒）才隐藏网关入口，避免单次瞬断或 keep-alive 复用竞态导致侧边栏闪烁。
+    private var consecutiveStatusFailures = 0
+    private static let failureThreshold = 3
 
     private let statusURL = URL(string: "http://\(FlameHelperConstants.httpHost):\(FlameHelperConstants.httpPort)/status")!
     private let gatewayStatusURL = URL(string: "http://\(FlameHelperConstants.httpHost):\(FlameHelperConstants.httpPort)/gateway/status")!
@@ -44,11 +47,18 @@ final class HelperGatewayStore: ObservableObject {
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 1.5
-        cfg.timeoutIntervalForResource = 2.5
+        cfg.timeoutIntervalForRequest = 3.0
+        cfg.timeoutIntervalForResource = 4.0
         cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        cfg.httpMaximumConnectionsPerHost = 4
         return URLSession(configuration: cfg)
     }()
+
+    private func makeLocalRequest(_ url: URL) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.setValue("close", forHTTPHeaderField: "Connection")
+        return req
+    }
 
     private nonisolated static let decoder = JSONDecoder()
     private nonisolated static let encoder = JSONEncoder()
@@ -94,7 +104,7 @@ final class HelperGatewayStore: ObservableObject {
     func pollStatus() {
         guard !statusInFlight else { return }
         statusInFlight = true
-        session.dataTask(with: statusURL) { [weak self] data, resp, _ in
+        session.dataTask(with: makeLocalRequest(statusURL)) { [weak self] data, resp, _ in
             let ok = (resp as? HTTPURLResponse)?.statusCode == 200
             let decoded = ok ? data.flatMap { try? Self.decoder.decode(HelperStatusPayload.self, from: $0) } : nil
             DispatchQueue.main.async {
@@ -102,8 +112,9 @@ final class HelperGatewayStore: ObservableObject {
                     guard let self else { return }
                     self.statusInFlight = false
                     if let decoded {
-                        self.isHelperRunning = true
-                        self.helperVersion = decoded.version
+                        self.consecutiveStatusFailures = 0
+                        if !self.isHelperRunning { self.isHelperRunning = true }
+                        if self.helperVersion != decoded.version { self.helperVersion = decoded.version }
                         let nextFeatures = Set(decoded.features)
                         if self.features != nextFeatures { self.features = nextFeatures }
                         if self.gatewayRunning != decoded.gatewayRunning { self.gatewayRunning = decoded.gatewayRunning }
@@ -112,11 +123,14 @@ final class HelperGatewayStore: ObservableObject {
                             self.pollDetails()
                         }
                     } else {
-                        if self.isHelperRunning { self.isHelperRunning = false }
-                        if !self.features.isEmpty { self.features = [] }
-                        if self.gatewayRunning { self.gatewayRunning = false }
-                        if self.dhcpRunning { self.dhcpRunning = false }
-                        if !self.deviceByIP.isEmpty { self.deviceByIP = [:] }
+                        self.consecutiveStatusFailures += 1
+                        if self.consecutiveStatusFailures >= Self.failureThreshold {
+                            if self.isHelperRunning { self.isHelperRunning = false }
+                            if !self.features.isEmpty { self.features = [] }
+                            if self.gatewayRunning { self.gatewayRunning = false }
+                            if self.dhcpRunning { self.dhcpRunning = false }
+                            if !self.deviceByIP.isEmpty { self.deviceByIP = [:] }
+                        }
                     }
                 }
             }
@@ -131,7 +145,7 @@ final class HelperGatewayStore: ObservableObject {
         let box = DetailBox()
 
         group.enter()
-        session.dataTask(with: gatewayStatusURL) { data, resp, _ in
+        session.dataTask(with: makeLocalRequest(gatewayStatusURL)) { data, resp, _ in
             if (resp as? HTTPURLResponse)?.statusCode == 200,
                let data,
                let gw = try? Self.decoder.decode(GatewayStatusPayload.self, from: data) {
@@ -142,7 +156,7 @@ final class HelperGatewayStore: ObservableObject {
 
         if fetchDHCP {
             group.enter()
-            session.dataTask(with: dhcpLeasesURL) { data, resp, _ in
+            session.dataTask(with: makeLocalRequest(dhcpLeasesURL)) { data, resp, _ in
                 if (resp as? HTTPURLResponse)?.statusCode == 200,
                    let data,
                    let leases = try? Self.decoder.decode(DHCPLeasesPayload.self, from: data) {

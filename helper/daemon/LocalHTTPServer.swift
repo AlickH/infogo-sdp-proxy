@@ -122,6 +122,12 @@ final class LocalHTTPServer: @unchecked Sendable {
             if clientFD < 0 {
                 break
             }
+            // macOS/BSD 上 accept() 返回的 clientFD 会继承 listenFD 的 O_NONBLOCK；
+            // 必须清除 O_NONBLOCK，否则 SO_RCVTIMEO 失效且 read() 在对端刚建连尚未写完请求头时立刻返回 EAGAIN 导致空回复断连。
+            let cflags = fcntl(clientFD, F_GETFL, 0)
+            if cflags >= 0 && (cflags & O_NONBLOCK) != 0 {
+                _ = fcntl(clientFD, F_SETFL, cflags & ~O_NONBLOCK)
+            }
             let handlers = self.handlers
             workerQueue.async {
                 Self.handleClient(fd: clientFD, handlers: handlers)
@@ -131,13 +137,26 @@ final class LocalHTTPServer: @unchecked Sendable {
 
     private static func handleClient(fd: Int32, handlers: Handlers) {
         defer { close(fd) }
-        var rtv = timeval(tv_sec: 1, tv_usec: 0)
+        var rtv = timeval(tv_sec: 2, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, socklen_t(MemoryLayout<timeval>.size))
+        var stv = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, socklen_t(MemoryLayout<timeval>.size))
 
-        var buf = [UInt8](repeating: 0, count: 4096)
-        let r = read(fd, &buf, buf.count - 1)
-        guard r > 0 else { return }
-        let reqText = String(decoding: buf[0..<r], as: UTF8.self)
+        var requestBytes: [UInt8] = []
+        requestBytes.reserveCapacity(1024)
+        var buf = [UInt8](repeating: 0, count: 2048)
+        while requestBytes.count < 8192 {
+            let r = read(fd, &buf, buf.count)
+            if r < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if r == 0 { break }
+            requestBytes.append(contentsOf: buf[0..<r])
+            if containsHeaderTerminator(requestBytes) { break }
+        }
+        guard !requestBytes.isEmpty else { return }
+        let reqText = String(decoding: requestBytes, as: UTF8.self)
 
         switch LocalHTTPValidator.validate(rawRequest: reqText) {
         case .badRequest:
@@ -162,6 +181,17 @@ final class LocalHTTPServer: @unchecked Sendable {
         }
     }
 
+    private static func containsHeaderTerminator(_ bytes: [UInt8]) -> Bool {
+        let count = bytes.count
+        guard count >= 4 else { return false }
+        for i in 0...(count - 4) {
+            if bytes[i] == 0x0D && bytes[i + 1] == 0x0A && bytes[i + 2] == 0x0D && bytes[i + 3] == 0x0A {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func writeResponse(fd: Int32, status: String, body: Data) {
         let header = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         writeAll(fd: fd, data: Data(header.utf8))
@@ -176,7 +206,11 @@ final class LocalHTTPServer: @unchecked Sendable {
             var sent = 0
             while sent < raw.count {
                 let w = write(fd, base.advanced(by: sent), raw.count - sent)
-                if w <= 0 { break }
+                if w < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if w == 0 { break }
                 sent += w
             }
         }
