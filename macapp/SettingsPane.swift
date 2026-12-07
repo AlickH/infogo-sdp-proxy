@@ -14,12 +14,14 @@ struct SettingsPane: View {
     @ObservedObject private var tour = SnapshotTour.shared
     @ObservedObject private var icloudSync = ICloudProfileSync.shared
     @ObservedObject private var policyNotifier = PolicySwitchNotifier.shared
+    @ObservedObject private var helperStore = HelperGatewayStore.shared
     /// 供 MITM 入口行展示摘要（返回设置页时刷新）。
     @State private var caStatus: MITMCA.Status = .notGenerated
     @State private var mitmEnabled = MITMSettings.isEnabled
     @State private var mitmHostCount = MITMSettings.hostnames.count
     /// 最近请求保留条数：存在 UserDefaults，写进共享配置后由 NE 热应用。
     @State private var requestLimit = RequestsLimit.value
+    @State private var showHelperServiceSheet = false
 
     var body: some View {
         Form {
@@ -290,8 +292,43 @@ struct SettingsPane: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
+            Section {
+                Button {
+                    showHelperServiceSheet = true
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: helperStore.helperNeedsUpdate ? "exclamationmark.shield.fill" : "bolt.shield")
+                            .frame(width: 20)
+                            .foregroundStyle(helperStore.helperNeedsUpdate ? Color.orange : (helperStore.isHelperRunning ? Color.green : Color.secondary))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("本地后台服务")
+                                .font(.system(size: 12))
+                            Text(helperServiceSummary)
+                                .font(.system(size: 10))
+                                .foregroundStyle(helperStore.helperNeedsUpdate ? Color.orange : Color.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } header: {
+                Text("增强服务")
+            } footer: {
+                Text("可选的本地守护进程，用于支持请求来源应用识别、局域网透明旁路由与 DHCP 接管。未安装时不影响核心代理功能。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .formStyle(.grouped)
+        .sheet(isPresented: $showHelperServiceSheet) {
+            HelperServiceSheet(onClose: { showHelperServiceSheet = false })
+        }
         .onChange(of: requestLimit) { _, value in
             RequestsLimit.value = value
             // 写进共享配置；NE 在下一轮配置检查里热应用，不用重连。
@@ -309,6 +346,16 @@ struct SettingsPane: View {
             parts.append("\(mitmHostCount) 条规则")
         }
         return parts.joined(separator: " · ")
+    }
+
+    private var helperServiceSummary: String {
+        if helperStore.helperNeedsUpdate {
+            return "需更新（当前 v\(helperStore.helperVersion)）"
+        }
+        if helperStore.isHelperRunning {
+            return "运行中（v\(helperStore.helperVersion)）"
+        }
+        return "未检测到本地服务"
     }
 
     private var activeName: String {

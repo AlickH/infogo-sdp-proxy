@@ -194,6 +194,36 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
         return (true, nil)
     }
 
+    func restartDaemon() -> (Bool, String?) {
+        // 先返回 XPC 应答，再异步有序清理并以非零退出码退出（EX_TEMPFAIL = 75），
+        // 配合 plist 中 KeepAlive.SuccessfulExit = false，launchd 会立刻拉起新进程。
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            self?.shutdown()
+            exit(75)
+        }
+        return (true, nil)
+    }
+
+    func uninstallDaemon() -> (Bool, String?) {
+        // 先返回 XPC 应答，再清理网络规则、删除 LaunchDaemon plist 与二进制，并调用 launchctl bootout 自卸载。
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            self?.shutdown()
+            let fm = FileManager.default
+            let plistPath = "/Library/LaunchDaemons/\(FlameHelperConstants.launchDaemonLabel).plist"
+            let binPath = "/Library/Application Support/Flame/FlameHelper"
+            try? fm.removeItem(atPath: plistPath)
+            try? fm.removeItem(atPath: binPath)
+            try? fm.removeItem(atPath: Self.runtimeConfigPath)
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            proc.arguments = ["bootout", "system/\(FlameHelperConstants.launchDaemonLabel)"]
+            try? proc.run()
+            exit(0)
+        }
+        return (true, nil)
+    }
+
     func applyGatewayConfig(_ configData: Data) -> (Bool, String?) {
         guard let cfg = try? JSONDecoder().decode(GatewayConfigPayload.self, from: configData) else {
             return (false, "网关配置格式无效")

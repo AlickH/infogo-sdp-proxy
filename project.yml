@@ -77,6 +77,7 @@ targets:
       - path: "macapp/FaviconFetcher.swift"
       - path: "macapp/RequestsPane.swift"
       - path: "macapp/HelperGatewayStore.swift"
+      - path: "macapp/HelperServiceSheet.swift"
       - path: "macapp/GatewayPane.swift"
       - path: "macapp/CardKit.swift"
       - path: "macapp/OverviewCharts.swift"

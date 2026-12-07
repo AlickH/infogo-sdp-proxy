@@ -13,6 +13,7 @@ final class HelperGatewayStore: ObservableObject {
 
     @Published private(set) var isHelperRunning = false
     @Published private(set) var helperVersion = 0
+    @Published private(set) var helperPID: Int32 = 0
     @Published private(set) var features: Set<String> = []
     @Published private(set) var gatewayRunning = false
     @Published private(set) var dhcpRunning = false
@@ -31,18 +32,9 @@ final class HelperGatewayStore: ObservableObject {
         isHelperRunning && features.contains("dhcp")
     }
 
-    /// 后台运行的 FlameHelper 版本低于主 App 期望版本时为 true，用于提示用户打开增强助手点击「更新」。
+    /// 后台运行的 FlameHelper 版本低于主 App 期望版本时为 true，用于提示用户更新本地后台服务。
     var helperNeedsUpdate: Bool {
         isHelperRunning && helperVersion < FlameHelperConstants.helperBuildVersion
-    }
-
-    func openHelperApp() {
-        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.alick.flame.helper.app") {
-            NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
-            return
-        }
-        let fallback = URL(fileURLWithPath: "/Applications/FlameHelper.app")
-        NSWorkspace.shared.openApplication(at: fallback, configuration: NSWorkspace.OpenConfiguration())
     }
 
     /// 局域网源 IP → DHCP 租约/设备信息映射（供请求页设备关联查询，O(1) 查找）。
@@ -159,6 +151,7 @@ final class HelperGatewayStore: ObservableObject {
                         self.consecutiveStatusFailures = 0
                         if !self.isHelperRunning { self.isHelperRunning = true }
                         if self.helperVersion != decoded.version { self.helperVersion = decoded.version }
+                        if self.helperPID != decoded.pid { self.helperPID = decoded.pid }
                         let nextFeatures = Set(decoded.features)
                         if self.features != nextFeatures { self.features = nextFeatures }
                         if self.gatewayRunning != decoded.gatewayRunning { self.gatewayRunning = decoded.gatewayRunning }
@@ -170,6 +163,7 @@ final class HelperGatewayStore: ObservableObject {
                         self.consecutiveStatusFailures += 1
                         if self.consecutiveStatusFailures >= Self.failureThreshold {
                             if self.isHelperRunning { self.isHelperRunning = false }
+                            if self.helperPID != 0 { self.helperPID = 0 }
                             if !self.features.isEmpty { self.features = [] }
                             if self.gatewayRunning { self.gatewayRunning = false }
                             if self.dhcpRunning { self.dhcpRunning = false }
@@ -244,6 +238,8 @@ final class HelperGatewayStore: ObservableObject {
     private enum XPCAction: Sendable {
         case wakeUp
         case shutdownDaemon
+        case restartDaemon
+        case uninstallDaemon
         case applyGateway(Data)
         case stopGateway
         case applyDHCP(Data)
@@ -306,6 +302,10 @@ final class HelperGatewayStore: ObservableObject {
             proxy.wakeUp { ok, err in finish(.success((ok, err))) }
         case .shutdownDaemon:
             proxy.shutdownDaemon { ok, err in finish(.success((ok, err))) }
+        case .restartDaemon:
+            proxy.restartDaemon { ok, err in finish(.success((ok, err))) }
+        case .uninstallDaemon:
+            proxy.uninstallDaemon { ok, err in finish(.success((ok, err))) }
         case .applyGateway(let data):
             proxy.applyGatewayConfig(data) { ok, err in finish(.success((ok, err))) }
         case .stopGateway:
@@ -324,13 +324,16 @@ final class HelperGatewayStore: ObservableObject {
     }
 
     /// 通过 Mach XPC 按需拉起已安装的 FlameHelper 守护进程；未安装时静默忽略。
-    func wakeHelperIfInstalled() {
+    func wakeHelperIfInstalled(completion: (@MainActor (Bool) -> Void)? = nil) {
         Self.performXPC(.wakeUp) { [weak self] result in
             guard let self else { return }
             if case .success(let (ok, _)) = result, ok {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                     self?.pollStatus()
                 }
+                completion?(true)
+            } else {
+                completion?(false)
             }
         }
     }
@@ -339,6 +342,51 @@ final class HelperGatewayStore: ObservableObject {
     func shutdownHelper(completion: (@MainActor () -> Void)? = nil) {
         Self.performXPC(.shutdownDaemon) { _ in
             completion?()
+        }
+    }
+
+    /// 通过 Mach XPC 重启后台服务（无需再次输入管理员密码）。
+    func restartHelper(completion: @escaping @MainActor (Result<Void, Error>) -> Void) {
+        Self.performXPC(.restartDaemon) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let (ok, err)):
+                if ok {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+                        self?.refreshAll()
+                    }
+                    completion(.success(()))
+                } else {
+                    completion(.failure(NSError(domain: "FlameHelper", code: 1, userInfo: [NSLocalizedDescriptionKey: err ?? "重启后台服务失败"])))
+                }
+            case .failure(let error):
+                completion(.failure(error))
+            }
+        }
+    }
+
+    /// 通过 Mach XPC 停止并自卸载后台服务（清理规则、移除 LaunchDaemon 与二进制）。
+    func uninstallHelper(completion: @escaping @MainActor (Result<Void, Error>) -> Void) {
+        Self.performXPC(.uninstallDaemon) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let (ok, err)):
+                if ok {
+                    self.isHelperRunning = false
+                    self.helperPID = 0
+                    self.features = []
+                    self.gatewayRunning = false
+                    self.dhcpRunning = false
+                    self.gatewayStatus = GatewayStatusPayload()
+                    self.dhcpLeases = DHCPLeasesPayload()
+                    self.deviceByIP = [:]
+                    completion(.success(()))
+                } else {
+                    completion(.failure(NSError(domain: "FlameHelper", code: 2, userInfo: [NSLocalizedDescriptionKey: err ?? "卸载后台服务失败"])))
+                }
+            case .failure(let error):
+                completion(.failure(error))
+            }
         }
     }
 

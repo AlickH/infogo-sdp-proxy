@@ -29,12 +29,14 @@ struct GatewayPane: View {
     private enum ActiveSheet: Identifiable {
         case gatewaySettings
         case dhcpSettings
+        case helperService
         case deviceDetail(String) // mac
 
         var id: String {
             switch self {
             case .gatewaySettings: return "gatewaySettings"
             case .dhcpSettings: return "dhcpSettings"
+            case .helperService: return "helperService"
             case .deviceDetail(let mac): return "device:\(mac)"
             }
         }
@@ -154,6 +156,8 @@ struct GatewayPane: View {
                 gatewaySettingsSheet
             case .dhcpSettings:
                 dhcpSettingsSheet
+            case .helperService:
+                HelperServiceSheet(onClose: { activeSheet = nil })
             case .deviceDetail(let mac):
                 GatewayDeviceDetailSheet(
                     mac: mac,
@@ -163,6 +167,18 @@ struct GatewayPane: View {
             }
         }
         .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    activeSheet = .helperService
+                } label: {
+                    Label(
+                        "后台服务",
+                        systemImage: store.helperNeedsUpdate ? "exclamationmark.shield.fill" : "bolt.shield"
+                    )
+                }
+                .help(store.helperNeedsUpdate ? "本地后台服务需要更新" : "查看与管理本地后台服务")
+                .transaction { $0.animation = nil }
+            }
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     store.rescanAll()
@@ -229,9 +245,9 @@ struct GatewayPane: View {
                 .foregroundStyle(.orange)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Flame 增强助手需要更新")
+                Text("本地后台服务需要更新")
                     .font(.subheadline.weight(.semibold))
-                Text("后台服务版本落后，请打开增强助手并点击「更新」以应用最新修复并重启生效。")
+                Text("当前后台服务版本（v\(store.helperVersion)）落后于主程序期望版本（v\(FlameHelperConstants.helperBuildVersion)），请运行新版安装包覆盖更新。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -239,8 +255,8 @@ struct GatewayPane: View {
 
             Spacer(minLength: 8)
 
-            Button("打开增强助手") {
-                store.openHelperApp()
+            Button("查看服务") {
+                activeSheet = .helperService
             }
             .buttonStyle(.borderedProminent)
             .tint(.orange)
