@@ -6,9 +6,9 @@ import Darwin
 @main
 struct FlameHelperApp: App {
     var body: some Scene {
-        Window("Flame Helper", id: "main") {
+        Window("Flame 增强助手", id: "main") {
             HelperMainView()
-                .frame(width: 460)
+                .frame(width: 440)
         }
         .windowResizability(.contentSize)
     }
@@ -29,11 +29,8 @@ final class HelperServiceManager: ObservableObject {
 
     @Published private(set) var isInstalled = false
     @Published private(set) var isRunning = false
-    @Published private(set) var daemonVersion = 0
-    @Published private(set) var portCount = 0
     @Published private(set) var appCount = 0
     @Published private(set) var gatewayRunning = false
-    @Published private(set) var gatewayInterface = ""
     @Published private(set) var lanIP = ""
     @Published private(set) var dnsActive = false
     @Published private(set) var degradedToDirect = false
@@ -61,13 +58,11 @@ final class HelperServiceManager: ObservableObject {
     }
 
     private struct StatusResponse: Decodable {
-        let version: Int?
         let gatewayRunning: Bool?
         let dhcpRunning: Bool?
     }
 
     private struct GatewayResponse: Decodable {
-        let interfaceName: String?
         let lanIP: String?
         let gatewayActive: Bool?
         let dnsActive: Bool?
@@ -84,11 +79,8 @@ final class HelperServiceManager: ObservableObject {
     private final class RefreshBox: @unchecked Sendable {
         private let lock = NSLock()
         var ok = false
-        var version = 0
-        var ports = 0
         var apps = 0
         var gwRunning = false
-        var gwIface = ""
         var lanIP = ""
         var dnsActive = false
         var degraded = false
@@ -127,22 +119,22 @@ final class HelperServiceManager: ObservableObject {
 
     func refresh() {
         let fm = FileManager.default
-        isInstalled = fm.fileExists(atPath: plistPath) && fm.fileExists(atPath: destBinary)
+        let installed = fm.fileExists(atPath: plistPath) && fm.fileExists(atPath: destBinary)
+        if isInstalled != installed {
+            isInstalled = installed
+        }
         let box = RefreshBox()
         let group = DispatchGroup()
 
         group.enter()
         session.dataTask(with: makeCloseRequest(mappingURL)) { data, resp, _ in
             let ok = (resp as? HTTPURLResponse)?.statusCode == 200
-            var ports = 0
             var apps = 0
             if ok, let data, let decoded = try? JSONDecoder().decode(MappingResponse.self, from: data) {
-                ports = decoded.ports.count
                 apps = Set(decoded.ports.values.map(\.name).filter { !$0.isEmpty }).count
             }
             box.update {
                 if ok { $0.ok = true }
-                $0.ports = ports
                 $0.apps = apps
             }
             group.leave()
@@ -155,7 +147,6 @@ final class HelperServiceManager: ObservableObject {
                let decoded = try? JSONDecoder().decode(StatusResponse.self, from: data) {
                 box.update {
                     $0.ok = true
-                    $0.version = decoded.version ?? 0
                     $0.gwRunning = decoded.gatewayRunning ?? false
                     $0.dhcpRunning = decoded.dhcpRunning ?? false
                 }
@@ -170,7 +161,6 @@ final class HelperServiceManager: ObservableObject {
                let decoded = try? JSONDecoder().decode(GatewayResponse.self, from: data) {
                 box.update {
                     $0.gwRunning = decoded.gatewayActive ?? $0.gwRunning
-                    $0.gwIface = decoded.interfaceName ?? ""
                     $0.lanIP = decoded.lanIP ?? ""
                     $0.dnsActive = decoded.dnsActive ?? false
                     $0.degraded = decoded.degradedToDirect ?? false
@@ -198,18 +188,15 @@ final class HelperServiceManager: ObservableObject {
 
         group.notify(queue: .main) { [weak self] in
             guard let self else { return }
-            self.isRunning = box.ok
-            self.daemonVersion = box.version
-            self.portCount = box.ports
-            self.appCount = box.apps
-            self.gatewayRunning = box.gwRunning
-            self.gatewayInterface = box.gwIface
-            self.lanIP = box.lanIP
-            self.dnsActive = box.dnsActive
-            self.degradedToDirect = box.degraded
-            self.dhcpRunning = box.dhcpRunning
-            self.leaseCount = box.leaseCount
-            self.deviceCount = box.deviceCount
+            if self.isRunning != box.ok { self.isRunning = box.ok }
+            if self.appCount != box.apps { self.appCount = box.apps }
+            if self.gatewayRunning != box.gwRunning { self.gatewayRunning = box.gwRunning }
+            if self.lanIP != box.lanIP { self.lanIP = box.lanIP }
+            if self.dnsActive != box.dnsActive { self.dnsActive = box.dnsActive }
+            if self.degradedToDirect != box.degraded { self.degradedToDirect = box.degraded }
+            if self.dhcpRunning != box.dhcpRunning { self.dhcpRunning = box.dhcpRunning }
+            if self.leaseCount != box.leaseCount { self.leaseCount = box.leaseCount }
+            if self.deviceCount != box.deviceCount { self.deviceCount = box.deviceCount }
         }
     }
 
@@ -267,7 +254,7 @@ final class HelperServiceManager: ObservableObject {
             self.busy = false
             switch result {
             case .success:
-                self.notice = "已安装并启动，Flame 将自动启用「应用程序」归属与「网关」功能"
+                self.notice = "已安装并启动，Flame 已解锁全部扩展功能"
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                     self.refresh()
                 }
@@ -482,219 +469,480 @@ final class HelperServiceManager: ObservableObject {
     }
 }
 
+// MARK: - 首页风格卡片组件（与 Flame 首页保持一致）
+
+private enum HelperCardStyle {
+    static let cornerRadius: CGFloat = 24
+    static let headerLeadingPadding: CGFloat = 14
+    static let headerTrailingPadding: CGFloat = 14
+    static let headerTopPadding: CGFloat = 14
+    static let headerBottomPadding: CGFloat = 10
+    static let headerMinHeight: CGFloat = 28
+    static let headerContentSpacing: CGFloat = 12
+    static let contentHorizontalPadding: CGFloat = 14
+    static let contentBottomPadding: CGFloat = 14
+}
+
+private struct HelperCardGradient: Equatable {
+    let top: Color
+    let bottom: Color
+
+    var linearGradient: LinearGradient {
+        LinearGradient(colors: [top, bottom], startPoint: .top, endPoint: .bottom)
+    }
+
+    static let blue = HelperCardGradient(
+        top: Color(red: 0.16, green: 0.63, blue: 1.00),
+        bottom: Color(red: 0.04, green: 0.45, blue: 0.96)
+    )
+    static let green = HelperCardGradient(
+        top: Color(red: 0.22, green: 0.80, blue: 0.43),
+        bottom: Color(red: 0.13, green: 0.66, blue: 0.33)
+    )
+    static let teal = HelperCardGradient(
+        top: Color(red: 0.08, green: 0.78, blue: 0.72),
+        bottom: Color(red: 0.02, green: 0.60, blue: 0.58)
+    )
+    static let orange = HelperCardGradient(
+        top: Color(red: 1.00, green: 0.62, blue: 0.16),
+        bottom: Color(red: 0.94, green: 0.44, blue: 0.08)
+    )
+    static let slate = HelperCardGradient(
+        top: Color(red: 0.31, green: 0.37, blue: 0.48),
+        bottom: Color(red: 0.20, green: 0.25, blue: 0.35)
+    )
+}
+
+private struct HelperHeaderIconBadge: View {
+    let systemImage: String
+
+    var body: some View {
+        Circle()
+            .fill(Color.white.opacity(0.22))
+            .frame(width: 28, height: 28)
+            .overlay {
+                Image(systemName: systemImage)
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+    }
+}
+
+private struct HelperStatusChip: View {
+    let title: String
+    var dotColor: Color? = nil
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if let dotColor {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6, height: 6)
+            }
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .foregroundStyle(.white)
+        .padding(.horizontal, 9)
+        .frame(height: 24)
+        .background(Color.white.opacity(0.22), in: Capsule())
+        .overlay {
+            Capsule()
+                .stroke(Color.white.opacity(0.28), lineWidth: 0.8)
+        }
+    }
+}
+
+private struct HelperGlassCard<Accessory: View, Content: View>: View {
+    let title: String
+    let systemImage: String
+    let gradient: HelperCardGradient
+    @ViewBuilder let accessory: () -> Accessory
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 8) {
+                HelperHeaderIconBadge(systemImage: systemImage)
+                Text(title)
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                accessory()
+                    .layoutPriority(1)
+            }
+            .frame(maxWidth: .infinity, minHeight: HelperCardStyle.headerMinHeight, alignment: .leading)
+            .padding(.leading, HelperCardStyle.headerLeadingPadding)
+            .padding(.trailing, HelperCardStyle.headerTrailingPadding)
+            .padding(.top, HelperCardStyle.headerTopPadding)
+            .padding(.bottom, HelperCardStyle.headerBottomPadding)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.20))
+                .frame(height: 0.5)
+
+            content()
+                .padding(.top, HelperCardStyle.headerContentSpacing)
+                .padding(.horizontal, HelperCardStyle.contentHorizontalPadding)
+                .padding(.bottom, HelperCardStyle.contentBottomPadding)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .foregroundStyle(.white)
+        .environment(\.colorScheme, .dark)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .clipShape(RoundedRectangle(cornerRadius: HelperCardStyle.cornerRadius, style: .continuous))
+        .background {
+            let shape = RoundedRectangle(cornerRadius: HelperCardStyle.cornerRadius, style: .continuous)
+            shape
+                .fill(gradient.linearGradient.opacity(0.76))
+                .glassEffect(.clear, in: shape)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+private extension HelperGlassCard where Accessory == EmptyView {
+    init(
+        title: String,
+        systemImage: String,
+        gradient: HelperCardGradient,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.init(
+            title: title,
+            systemImage: systemImage,
+            gradient: gradient,
+            accessory: { EmptyView() },
+            content: content
+        )
+    }
+}
+
+// MARK: - 主界面
+
 private struct HelperMainView: View {
     @ObservedObject private var mgr = HelperServiceManager.shared
 
+    private static let heroGradient = LinearGradient(
+        colors: [
+            Color(red: 0.11, green: 0.13, blue: 0.17).opacity(0.90),
+            Color(red: 0.02, green: 0.02, blue: 0.03).opacity(0.95),
+        ],
+        startPoint: .top,
+        endPoint: .bottom
+    )
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            header
-            capabilitiesCard
-            statusCard
-            if let err = mgr.errorMessage {
-                banner(err, isError: true)
-            } else if let notice = mgr.notice {
-                banner(notice, isError: false)
+        VStack(spacing: 12) {
+            heroCard
+
+            HStack(alignment: .top, spacing: 12) {
+                appRecognitionCard
+                lanDevicesCard
             }
-            footerBar
+            .fixedSize(horizontal: false, vertical: true)
+
+            gatewayCard
         }
-        .padding(18)
+        .padding(16)
         .onAppear { mgr.startMonitoring() }
         .onDisappear { mgr.stopMonitoring() }
     }
 
-    private var header: some View {
-        HStack(spacing: 12) {
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable()
-                .frame(width: 44, height: 44)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Text("Flame 增强助手")
-                        .font(.system(size: 14, weight: .semibold))
-                    statusPill
+    private var heroCard: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable()
+                    .frame(width: 28, height: 28)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                Text("Flame 增强助手")
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                heroStatusChip
+
+                Button {
+                    mgr.refresh()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 24, height: 24)
+                        .background(Color.white.opacity(0.22), in: Circle())
+                        .overlay {
+                            Circle()
+                                .stroke(Color.white.opacity(0.28), lineWidth: 0.8)
+                        }
                 }
-                Text("独立外挂组件 · 为沙箱版 Flame 提供进程归属、局域网网关与 DHCP 服务")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                .buttonStyle(.plain)
+                .disabled(mgr.busy)
+                .help("刷新状态")
             }
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity, minHeight: HelperCardStyle.headerMinHeight, alignment: .leading)
+            .padding(.leading, HelperCardStyle.headerLeadingPadding)
+            .padding(.trailing, HelperCardStyle.headerTrailingPadding)
+            .padding(.top, HelperCardStyle.headerTopPadding)
+            .padding(.bottom, HelperCardStyle.headerBottomPadding)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.20))
+                .frame(height: 0.5)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(heroSummary)
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.84))
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let err = mgr.errorMessage {
+                    feedbackPill(err, isError: true)
+                } else if let notice = mgr.notice {
+                    feedbackPill(notice, isError: false)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, HelperCardStyle.contentHorizontalPadding)
+            .padding(.vertical, 12)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.20))
+                .frame(height: 0.5)
+
+            HStack(alignment: .center, spacing: 8) {
+                if mgr.isInstalled {
+                    Button {
+                        mgr.uninstall()
+                    } label: {
+                        Text("卸载服务")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color(red: 1.0, green: 0.64, blue: 0.64))
+                            .padding(.horizontal, 12)
+                            .frame(height: 28)
+                            .background(Color.white.opacity(0.14), in: Capsule())
+                            .overlay {
+                                Capsule()
+                                    .stroke(Color.white.opacity(0.22), lineWidth: 0.8)
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(mgr.busy)
+                } else {
+                    Text("安装时需要管理员授权")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.60))
+                }
+
+                Spacer(minLength: 8)
+
+                Button {
+                    mgr.install()
+                } label: {
+                    HStack(spacing: 6) {
+                        if mgr.busy {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.black)
+                        }
+                        Text(mgr.busy ? "处理中" : (mgr.isInstalled ? "更新并重启" : "安装并启用"))
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(Color.black.opacity(0.88))
+                    .padding(.horizontal, 14)
+                    .frame(height: 28)
+                    .background(Color.white, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(mgr.busy)
+            }
+            .padding(.horizontal, HelperCardStyle.contentHorizontalPadding)
+            .padding(.top, 10)
+            .padding(.bottom, 12)
+        }
+        .foregroundStyle(.white)
+        .environment(\.colorScheme, .dark)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .clipShape(RoundedRectangle(cornerRadius: HelperCardStyle.cornerRadius, style: .continuous))
+        .background {
+            let shape = RoundedRectangle(cornerRadius: HelperCardStyle.cornerRadius, style: .continuous)
+            shape
+                .fill(Self.heroGradient)
+                .glassEffect(.clear, in: shape)
+                .allowsHitTesting(false)
         }
     }
 
-    private var statusPill: some View {
-        let (title, color): (String, Color) = {
+    private var heroStatusChip: some View {
+        let (title, dotColor): (String, Color) = {
             if mgr.isRunning { return ("运行中", .green) }
             if mgr.isInstalled { return ("未运行", .orange) }
-            return ("未安装", .secondary)
+            return ("未安装", Color.white.opacity(0.55))
         }()
-        return HStack(spacing: 4) {
-            Circle().fill(color).frame(width: 6, height: 6)
-            Text(title)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(color == .secondary ? .secondary : color)
-        }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 2)
-        .background(color.opacity(0.14), in: Capsule())
+        return HelperStatusChip(title: title, dotColor: dotColor)
     }
 
-    private var capabilitiesCard: some View {
-        VStack(spacing: 0) {
-            capabilityRow(
-                icon: "app.badge.checkmark",
-                title: "全机进程归属",
-                detail: mgr.isRunning
-                    ? "\(mgr.portCount) 个活跃端口 · \(mgr.appCount) 个应用"
-                    : "启用后在 Flame 请求页自动显示来源应用",
-                active: mgr.isRunning
-            )
-            Divider().padding(.leading, 36).opacity(0.45)
-            capabilityRow(
-                icon: "network",
-                title: "局域网网关（旁路由）",
-                detail: {
-                    if !mgr.isRunning {
-                        return "支持三层透明转发、pf NAT 与防断网降级"
-                    }
-                    if mgr.gatewayRunning {
-                        let ifaceText = mgr.gatewayInterface.isEmpty ? "" : " (\(mgr.gatewayInterface))"
-                        let dnsText = mgr.dnsActive
-                            ? (mgr.degradedToDirect ? " · DNS 已降级直连" : " · DNS :53")
-                            : ""
-                        return "\(mgr.lanIP)\(ifaceText)\(dnsText)"
-                    }
-                    return "待机 · 在 Flame 侧边栏「网关」页管理"
-                }(),
-                active: mgr.gatewayRunning
-            )
-            Divider().padding(.leading, 36).opacity(0.45)
-            capabilityRow(
-                icon: "wifi.router",
-                title: "DHCP 与设备发现",
-                detail: {
-                    if !mgr.isRunning {
-                        return "支持白名单接管、Bonjour/OUI 型号识别"
-                    }
-                    if mgr.dhcpRunning {
-                        return "\(mgr.leaseCount) 个租约 · 已发现 \(mgr.deviceCount) 台设备"
-                    }
-                    if mgr.deviceCount > 0 {
-                        return "待机 · 已发现 \(mgr.deviceCount) 台局域网设备"
-                    }
-                    return "待机 · 支持白名单接管与多源型号识别"
-                }(),
-                active: mgr.dhcpRunning
-            )
+    private var heroSummary: String {
+        if mgr.isRunning {
+            return "服务运行正常，Flame 已解锁全部扩展功能"
         }
-        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.5)
-        )
+        if mgr.isInstalled {
+            return "服务已安装但未启动，点击下方按钮即可重新启用"
+        }
+        return "启用后可解锁应用识别、局域网网关与设备接管"
     }
 
-    private func capabilityRow(icon: String, title: String, detail: String, active: Bool) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: icon)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(active ? Color.accentColor : Color.secondary)
-                .frame(width: 18)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 11.5, weight: .medium))
-                Text(detail)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            Spacer(minLength: 4)
-            if active {
-                Text("运行中")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.green)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.green.opacity(0.14), in: Capsule())
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-    }
-
-    private var statusCard: some View {
-        VStack(spacing: 0) {
-            infoRow("服务标识", "\(mgr.label) (root LaunchDaemon)")
-            Divider().padding(.leading, 12).opacity(0.45)
-            infoRow("通信接口", "HTTP 127.0.0.1:19517 · Mach XPC")
-        }
-        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.5)
-        )
-    }
-
-    private func infoRow(_ title: String, _ value: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Text(title)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .frame(width: 64, alignment: .leading)
-            Text(value)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-    }
-
-    private func banner(_ text: String, isError: Bool) -> some View {
+    private func feedbackPill(_ text: String, isError: Bool) -> some View {
         HStack(spacing: 6) {
             Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                .font(.system(size: 11))
+                .font(.caption)
             Text(text)
-                .font(.system(size: 11))
+                .font(.caption)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .foregroundStyle(isError ? .red : .green)
-        .padding(8)
+        .foregroundStyle(.white)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background((isError ? Color.red : Color.green).opacity(0.09), in: RoundedRectangle(cornerRadius: 6))
+        .background(
+            (isError ? Color.red : Color.green).opacity(0.24),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
     }
 
-    private var footerBar: some View {
-        HStack(spacing: 8) {
-            Button {
-                mgr.refresh()
-            } label: {
-                Image(systemName: "arrow.clockwise")
+    private var appRecognitionCard: some View {
+        HelperGlassCard(
+            title: "应用识别",
+            systemImage: "app.badge.checkmark",
+            gradient: mgr.isRunning ? .blue : .slate
+        ) {
+            VStack(alignment: .leading, spacing: 6) {
+                if mgr.isRunning {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text("\(mgr.appCount)")
+                            .font(.system(size: 26, weight: .bold))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                        Text("个应用")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.84))
+                    }
+                    Text("在请求页展示来源应用")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.78))
+                } else {
+                    Text("未启用")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Text("启用后自动识别请求来源")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.78))
+                }
             }
-            .disabled(mgr.busy)
-            .help("刷新状态")
+            .frame(maxHeight: .infinity, alignment: .topLeading)
+        }
+    }
 
-            Spacer()
+    private var lanDevicesCard: some View {
+        let isActive = mgr.isRunning && (mgr.dhcpRunning || mgr.deviceCount > 0)
+        return HelperGlassCard(
+            title: "局域网设备",
+            systemImage: "wifi.router",
+            gradient: isActive ? .teal : .slate
+        ) {
+            VStack(alignment: .leading, spacing: 6) {
+                if mgr.isRunning {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text("\(mgr.deviceCount)")
+                            .font(.system(size: 26, weight: .bold))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                        Text("台设备")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.84))
+                    }
+                    Text(mgr.dhcpRunning ? "已开启接管 · \(mgr.leaseCount) 台在线" : "自动发现局域网设备")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.78))
+                } else {
+                    Text("未启用")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Text("自动发现与按设备接管")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.78))
+                }
+            }
+            .frame(maxHeight: .infinity, alignment: .topLeading)
+        }
+    }
 
-            if mgr.isInstalled {
-                Button("卸载服务", role: .destructive) {
-                    mgr.uninstall()
-                }
-                .disabled(mgr.busy)
+    private var gatewayCard: some View {
+        let gradient: HelperCardGradient = {
+            if mgr.isRunning && mgr.gatewayRunning {
+                return mgr.degradedToDirect ? .orange : .green
+            }
+            return .slate
+        }()
+        let chipTitle: String = {
+            if !mgr.isRunning { return "未启用" }
+            if mgr.gatewayRunning { return mgr.degradedToDirect ? "已降级" : "运行中" }
+            return "待机"
+        }()
 
-                Button("更新并重启") {
-                    mgr.install()
+        return HelperGlassCard(
+            title: "局域网网关",
+            systemImage: "network",
+            gradient: gradient
+        ) {
+            HelperStatusChip(title: chipTitle)
+        } content: {
+            VStack(alignment: .leading, spacing: 6) {
+                if mgr.isRunning && mgr.gatewayRunning {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(mgr.lanIP.isEmpty ? "已开启" : mgr.lanIP)
+                            .font(.title2.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+
+                        Spacer(minLength: 8)
+
+                        if mgr.dnsActive && !mgr.degradedToDirect {
+                            Text("DNS 代理已开启")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.white.opacity(0.22), in: Capsule())
+                        }
+                    }
+
+                    Text(mgr.degradedToDirect
+                         ? "已自动降级为直连，避免局域网断网"
+                         : "同局域网设备可将网关设为该地址以共享代理")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.80))
+                } else if mgr.isRunning {
+                    Text("待机中")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Text("在 Flame 侧边栏「网关」页一键开启")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.78))
+                } else {
+                    Text("未启用")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Text("让同局域网的其他设备共享 Flame 代理")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.78))
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(mgr.busy)
-            } else {
-                Button("安装并启用") {
-                    mgr.install()
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(mgr.busy)
             }
         }
     }
