@@ -865,9 +865,39 @@ final class DHCPServer: @unchecked Sendable {
         let conflictIP = conflictServerIP
         let err = lastError
         let eng = engine
+        let sIPNet = serverIPNet
         lock.unlock()
 
-        let (leases, discovered) = eng?.snapshotLeases(now: now) ?? ([], [])
+        var (leases, discovered) = eng?.snapshotLeases(now: now) ?? ([], [])
+
+        // 合并当前物理网卡 ARP 邻居表中的局域网活跃设备（白名单模式下默认未勾选，便于用户直接勾选授权）
+        if !iface.isEmpty, GatewayRuleBuilder.isValidPhysicalInterfaceName(iface) {
+            let knownMACs = Set((leases + discovered).map { $0.mac.lowercased() })
+            let selfIPStr = sIPNet != 0 ? GatewayRuleBuilder.formatIPv4(in_addr(s_addr: sIPNet)) : ""
+            let subnetMask = GatewayController.listPhysicalInterfaces()
+                .first(where: { $0.name == iface })
+                .flatMap { GatewayRuleBuilder.parseIPv4($0.subnetMask)?.s_addr } ?? 0
+            let arpNeighbors = Self.readARPNeighbors(
+                interfaceName: iface,
+                serverIPNet: sIPNet,
+                subnetMaskNet: subnetMask,
+                excludeIP: selfIPStr
+            )
+            for neighbor in arpNeighbors where !knownMACs.contains(neighbor.mac) {
+                discovered.append(DHCPLeaseInfo(
+                    mac: neighbor.mac,
+                    ip: neighbor.ip,
+                    hostname: "",
+                    expiresAt: 0,
+                    staticBound: false,
+                    staticIP: nil,
+                    allowed: cfg.mode != .whitelist,
+                    lastSeen: now,
+                    online: true
+                ))
+            }
+        }
+
         return DHCPLeasesPayload(
             running: run,
             mode: cfg.mode,
@@ -881,6 +911,96 @@ final class DHCPServer: @unchecked Sendable {
             discoveredDevices: discovered,
             lastError: err
         )
+    }
+
+    private static func readARPNeighbors(
+        interfaceName: String,
+        serverIPNet: UInt32,
+        subnetMaskNet: UInt32,
+        excludeIP: String
+    ) -> [(ip: String, mac: String)] {
+        var pipefd: [Int32] = [0, 0]
+        guard pipe(&pipefd) == 0 else { return [] }
+
+        var actions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&actions)
+        posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO)
+        posix_spawn_file_actions_addclose(&actions, pipefd[0])
+        posix_spawn_file_actions_addclose(&actions, pipefd[1])
+
+        let cArgs = ["/usr/sbin/arp", "-an", "-i", interfaceName].map { strdup($0) }
+        var argv: [UnsafeMutablePointer<CChar>?] = cArgs + [nil]
+        defer {
+            posix_spawn_file_actions_destroy(&actions)
+            for ptr in cArgs { free(ptr) }
+        }
+
+        var child: pid_t = -1
+        let rc = posix_spawn(&child, "/usr/sbin/arp", &actions, nil, &argv, environ)
+        close(pipefd[1])
+        guard rc == 0, child > 0 else {
+            close(pipefd[0])
+            return []
+        }
+
+        var outData = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = read(pipefd[0], &buf, buf.count)
+            if n <= 0 { break }
+            outData.append(contentsOf: buf[0..<n])
+        }
+        close(pipefd[0])
+        waitpid(child, nil, 0)
+
+        let text = String(decoding: outData, as: UTF8.self)
+        var results: [(ip: String, mac: String)] = []
+        var seenMAC = Set<String>()
+        let serverNetHost = (serverIPNet != 0 && subnetMaskNet != 0)
+            ? (UInt32(bigEndian: serverIPNet) & UInt32(bigEndian: subnetMaskNet))
+            : 0
+        let maskHost = UInt32(bigEndian: subnetMaskNet)
+
+        for line in text.components(separatedBy: .newlines) {
+            // 格式：? (192.168.77.5) at 7a:66:49:4d:b0:b on en0 ifscope [ethernet]
+            guard let lparen = line.firstIndex(of: "("),
+                  let rparen = line.firstIndex(of: ")"),
+                  lparen < rparen,
+                  let atRange = line.range(of: " at ") else { continue }
+            let ipStr = String(line[line.index(after: lparen)..<rparen])
+            guard ipStr != excludeIP,
+                  !ipStr.hasPrefix("169.254."),
+                  !ipStr.hasPrefix("224."),
+                  !ipStr.hasPrefix("255."),
+                  let ipAddr = GatewayRuleBuilder.parseIPv4(ipStr) else { continue }
+
+            let ipHost = UInt32(bigEndian: ipAddr.s_addr)
+            if serverNetHost != 0 && maskHost != 0 {
+                let bcastHost = serverNetHost | ~maskHost
+                if (ipHost & maskHost) != serverNetHost || ipHost == serverNetHost || ipHost == bcastHost {
+                    continue
+                }
+            }
+
+            let afterAt = line[atRange.upperBound...]
+            guard let rawMAC = afterAt.split(separator: " ").first.map(String.init),
+                  rawMAC != "(incomplete)" else { continue }
+            let parts = rawMAC.split(separator: ":")
+            guard parts.count == 6 else { continue }
+            var padded: [String] = []
+            var valid = true
+            for p in parts {
+                guard let byte = UInt8(p, radix: 16) else { valid = false; break }
+                padded.append(String(format: "%02x", byte))
+            }
+            guard valid else { continue }
+            let normMAC = padded.joined(separator: ":")
+            if normMAC == "ff:ff:ff:ff:ff:ff" || normMAC == "00:00:00:00:00:00" { continue }
+            if seenMAC.insert(normMAC).inserted {
+                results.append((ip: ipStr, mac: normMAC))
+            }
+        }
+        return results
     }
 
     private func startOrRefresh(

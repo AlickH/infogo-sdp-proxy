@@ -313,15 +313,25 @@ final class BPFDevice: @unchecked Sendable {
     }
 
     static func extractFrames(from buf: [UInt8], count: Int, handler: (Data) -> Void) {
-        let hdrMinSize = MemoryLayout<bpf_hdr>.size
+        // macOS 上 struct bpf_hdr 字段总长 18 字节（timeval32 8B + caplen 4B + datalen 4B + hdrlen 2B），
+        // 但 Swift MemoryLayout<bpf_hdr>.size 会按 4 字节对齐补齐到 20；内核实际写入的 bh_hdrlen 为 18！
+        // 若用 MemoryLayout<bpf_hdr>.size (20) 做下界检查，18 >= 20 恒为 false，会丢弃全部 BPF 报文。
+        let bpfHdrPackedSize = 18
         var offset = 0
-        while offset + hdrMinSize <= count {
-            let hdr: bpf_hdr = buf.withUnsafeBytes { raw in
-                raw.loadUnaligned(fromByteOffset: offset, as: bpf_hdr.self)
+        while offset + bpfHdrPackedSize <= count {
+            let capLen: Int
+            let hdrLen: Int
+            if offset + MemoryLayout<bpf_hdr>.size <= count {
+                let hdr: bpf_hdr = buf.withUnsafeBytes { raw in
+                    raw.loadUnaligned(fromByteOffset: offset, as: bpf_hdr.self)
+                }
+                capLen = Int(hdr.bh_caplen)
+                hdrLen = Int(hdr.bh_hdrlen)
+            } else {
+                capLen = buf.withUnsafeBytes { Int($0.loadUnaligned(fromByteOffset: offset + 8, as: UInt32.self)) }
+                hdrLen = buf.withUnsafeBytes { Int($0.loadUnaligned(fromByteOffset: offset + 16, as: UInt16.self)) }
             }
-            let hdrLen = Int(hdr.bh_hdrlen)
-            let capLen = Int(hdr.bh_caplen)
-            guard hdrLen >= hdrMinSize, capLen > 0, offset + hdrLen + capLen <= count else {
+            guard hdrLen >= bpfHdrPackedSize, capLen > 0, offset + hdrLen + capLen <= count else {
                 break
             }
             let frameStart = offset + hdrLen
