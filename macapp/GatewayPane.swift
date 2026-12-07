@@ -109,7 +109,7 @@ struct GatewayPane: View {
             get: { renamingDevice != nil },
             set: { if !$0 { renamingDevice = nil } }
         )) {
-            TextField("输入设备名称（留空恢复自动识别）", text: $aliasDraft)
+            TextField("设备名称", text: $aliasDraft, prompt: Text("留空恢复自动识别"))
             Button("取消", role: .cancel) { renamingDevice = nil }
             Button("保存") {
                 if let dev = renamingDevice {
@@ -984,14 +984,14 @@ private struct GatewayDeviceDetailSheet: View {
 
                     Section("自定义设置") {
                         HStack {
-                            TextField("备注名称（留空恢复自动识别）", text: $aliasDraft)
+                            TextField("备注名称", text: $aliasDraft, prompt: Text("留空恢复自动识别"))
                             Button("保存") {
                                 store.setDeviceAlias(mac: dev.mac, alias: aliasDraft)
                             }
                         }
 
                         HStack {
-                            TextField("静态 IP（可选，如 192.168.77.88）", text: $staticIPDraft)
+                            TextField("静态 IP", text: $staticIPDraft, prompt: Text("可选，如 192.168.77.88"))
                                 .font(.system(.body, design: .monospaced))
                             Button("应用") {
                                 let trimmed = staticIPDraft.trimmingCharacters(in: .whitespacesAndNewlines)
