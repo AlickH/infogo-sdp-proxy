@@ -451,7 +451,8 @@ final class LocalProxyServer: @unchecked Sendable {
                         localAddress: clientLocalAddr,
                         remoteAddress: remoteInfo.remote,
                         country: remoteInfo.country,
-                        initialEvents: localInitialEvents)
+                        initialEvents: localInitialEvents,
+                        isLocalProxy: true)
                     backfillRemoteInfoIfNeeded(reqID: reqID, host: req.host, needsResolve: remoteInfo.needsResolve)
                     let maskSensitive = mitmRuntimeSnapshot()?.capture.headerPolicy.maskSensitive ?? true
                     let httpTap = PlainHTTPPreviewTap(
@@ -538,7 +539,8 @@ final class LocalProxyServer: @unchecked Sendable {
                                 proto: port == 443 ? "HTTPS" : "HTTP",
                                 localAddress: clientLocalAddr,
                                 remoteAddress: remoteInfo.remote,
-                                country: remoteInfo.country)
+                                country: remoteInfo.country,
+                                isLocalProxy: true)
                             backfillRemoteInfoIfNeeded(reqID: reqID, host: host, needsResolve: remoteInfo.needsResolve)
                             await relay(FDByteStream(fd: bridge.fd), meta.stream)
                             RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0, error: nil)
@@ -605,7 +607,8 @@ final class LocalProxyServer: @unchecked Sendable {
                     localAddress: clientLocalAddr,
                     remoteAddress: remoteInfo.remote,
                     country: remoteInfo.country,
-                    initialEvents: connectEvents)
+                    initialEvents: connectEvents,
+                    isLocalProxy: true)
                 backfillRemoteInfoIfNeeded(reqID: reqID, host: host, needsResolve: remoteInfo.needsResolve)
                 let touchActivity = makeLANActivityToucher(ip: lanClientIP)
                 await relayStreams(client, upstream,

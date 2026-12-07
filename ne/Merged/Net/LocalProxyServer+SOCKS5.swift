@@ -173,7 +173,8 @@ extension LocalProxyServer {
                     localAddress: clientLocalAddr,
                     remoteAddress: remoteInfo.remote,
                     country: remoteInfo.country,
-                    initialEvents: socksEvents)
+                    initialEvents: socksEvents,
+                    isLocalProxy: true)
                 backfillRemoteInfoIfNeeded(reqID: reqID, host: host, needsResolve: remoteInfo.needsResolve)
                 let touchActivity = makeLANActivityToucher(ip: lanClientIP)
                 await relayStreams(client, upstream,

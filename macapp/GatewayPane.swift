@@ -25,9 +25,11 @@ struct GatewayPane: View {
     @State private var customizingIconKey: String?
     @State private var lanProxyRefreshTick: Int = 0
     @State private var lanProxyClients: [MergedTunnel.LANProxyClient] = []
+    @State private var lanGatewayClients: [MergedTunnel.LANGatewayClient] = []
     @State private var lanProxyAliases: [String: String] = Self.loadLANProxyAliases()
     @State private var renamingDevice: DHCPLeaseInfo?
     @State private var renamingLANProxyClient: MergedTunnel.LANProxyClient?
+    @State private var renamingLANGatewayClient: MergedTunnel.LANGatewayClient?
     @State private var aliasDraft: String = ""
     @State private var lastAlertKey: String = ""
     @ObservedObject private var toastModel = GatewayToastModel.shared
@@ -42,6 +44,7 @@ struct GatewayPane: View {
         case helperService
         case deviceDetail(String) // mac
         case lanProxyClientDetail(String) // ip
+        case lanGatewayClientDetail(String) // ip
 
         var id: String {
             switch self {
@@ -51,6 +54,7 @@ struct GatewayPane: View {
             case .helperService: return "helperService"
             case .deviceDetail(let mac): return "device:\(mac)"
             case .lanProxyClientDetail(let ip): return "lanProxyClient:\(ip)"
+            case .lanGatewayClientDetail(let ip): return "lanGatewayClient:\(ip)"
             }
         }
     }
@@ -130,6 +134,9 @@ struct GatewayPane: View {
                 if MergedTunnel.shared.localProxyConfig.allowLAN || !lanProxyClients.isEmpty {
                     lanProxyDevicesSection
                 }
+                if status.gatewayActive || !lanGatewayClients.isEmpty {
+                    lanGatewayDevicesSection
+                }
                 if store.supportsDHCP {
                     managedDevicesSection
                     devicesSection(
@@ -150,11 +157,12 @@ struct GatewayPane: View {
         }
         .navigationTitle("网关")
         .alert("备注设备名称", isPresented: Binding(
-            get: { renamingDevice != nil || renamingLANProxyClient != nil },
+            get: { renamingDevice != nil || renamingLANProxyClient != nil || renamingLANGatewayClient != nil },
             set: {
                 if !$0 {
                     renamingDevice = nil
                     renamingLANProxyClient = nil
+                    renamingLANGatewayClient = nil
                 }
             }
         )) {
@@ -162,21 +170,27 @@ struct GatewayPane: View {
             Button("取消", role: .cancel) {
                 renamingDevice = nil
                 renamingLANProxyClient = nil
+                renamingLANGatewayClient = nil
             }
             Button("保存") {
                 if let dev = renamingDevice {
                     store.setDeviceAlias(mac: dev.mac, alias: aliasDraft)
                 } else if let client = renamingLANProxyClient {
                     setLANProxyAlias(ip: client.ip, alias: aliasDraft)
+                } else if let gwClient = renamingLANGatewayClient {
+                    setLANProxyAlias(ip: gwClient.ip, alias: aliasDraft)
                 }
                 renamingDevice = nil
                 renamingLANProxyClient = nil
+                renamingLANGatewayClient = nil
             }
         } message: {
             if let dev = renamingDevice {
                 Text("\(dev.ip.isEmpty ? "未分配 IP" : dev.ip) · \(dev.mac)")
             } else if let client = renamingLANProxyClient {
                 Text(client.ip)
+            } else if let gwClient = renamingLANGatewayClient {
+                Text(gwClient.ip)
             }
         }
         .sheet(item: $activeSheet) { sheet in
@@ -215,6 +229,19 @@ struct GatewayPane: View {
                     },
                     onClose: { activeSheet = nil }
                 )
+            case .lanGatewayClientDetail(let ip):
+                GatewayLANGatewayClientDetailSheet(
+                    ip: ip,
+                    clients: lanGatewayClients,
+                    alias: lanProxyAliases[ip] ?? "",
+                    discoveredInfo: lanDiscovery.infoByIP[ip],
+                    helperDevice: allDevices.first(where: { $0.ip == ip }),
+                    helperStore: store,
+                    onSaveAlias: { newAlias in
+                        setLANProxyAlias(ip: ip, alias: newAlias)
+                    },
+                    onClose: { activeSheet = nil }
+                )
             }
         }
         .toolbar {
@@ -233,8 +260,12 @@ struct GatewayPane: View {
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     store.rescanAll()
-                    lanDiscovery.rescan(ips: lanProxyClients.map(\.ip))
-                    Task { await refreshLANProxyClients() }
+                    let allKnownIPs = Array(Set(lanProxyClients.map(\.ip) + lanGatewayClients.map(\.ip)))
+                    lanDiscovery.rescan(ips: allKnownIPs)
+                    Task {
+                        await refreshLANProxyClients()
+                        await refreshLANGatewayClients()
+                    }
                 } label: {
                     if store.isRescanning {
                         ProgressView()
@@ -251,7 +282,7 @@ struct GatewayPane: View {
         }
         .onAppear {
             store.addDetailObserver()
-            if MergedTunnel.shared.localProxyConfig.allowLAN || !lanProxyClients.isEmpty {
+            if MergedTunnel.shared.localProxyConfig.allowLAN || !lanProxyClients.isEmpty || status.gatewayActive || !lanGatewayClients.isEmpty {
                 lanDiscovery.start()
             }
             syncInitialFields()
@@ -259,9 +290,16 @@ struct GatewayPane: View {
         }
         .task {
             while !Task.isCancelled {
-                if MergedTunnel.shared.localProxyConfig.allowLAN || !lanProxyClients.isEmpty {
+                let needProxyPoll = MergedTunnel.shared.localProxyConfig.allowLAN || !lanProxyClients.isEmpty
+                let needGatewayPoll = status.gatewayActive || !lanGatewayClients.isEmpty
+                if needProxyPoll || needGatewayPoll {
                     lanDiscovery.start()
+                }
+                if needProxyPoll {
                     await refreshLANProxyClients()
+                }
+                if needGatewayPoll {
+                    await refreshLANGatewayClients()
                 }
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
@@ -883,6 +921,211 @@ struct GatewayPane: View {
         }
         if latest != lanProxyClients {
             lanProxyClients = latest
+        }
+        for client in latest {
+            lanDiscovery.probeIfNeeded(ip: client.ip)
+            if client.online {
+                lanDiscovery.refreshReverseDNS(ip: client.ip)
+            }
+        }
+    }
+
+    // MARK: - 局域网网关设备分组
+
+    private var lanGatewayDevicesSection: some View {
+        let folded = isFolded("lanGatewayDevices")
+        let hasOffline = lanGatewayClients.contains { !$0.online }
+        return VStack(alignment: .leading, spacing: 12) {
+            TileSectionHeader(title: "局域网网关设备", count: lanGatewayClients.count) {
+                HStack(spacing: 4) {
+                    if hasOffline {
+                        Button {
+                            Task {
+                                await MergedTunnel.clearOfflineLANGatewayClients()
+                                await refreshLANGatewayClients()
+                            }
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("清除离线设备记录")
+                    }
+                    if !lanGatewayClients.isEmpty {
+                        TileFoldButton(folded: folded) {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                if folded {
+                                    foldedSections.remove("lanGatewayDevices")
+                                } else {
+                                    foldedSections.insert("lanGatewayDevices")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if lanGatewayClients.isEmpty {
+                Text("暂未检测到通过局域网网关连接的设备。其他设备将网关设为本机 IP 并发起流量后将自动显示。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+            } else {
+                TileFlow(minimumCardWidth: minimumCardWidth, folded: folded) {
+                    ForEach(lanGatewayClients) { client in
+                        lanGatewayClientCard(client)
+                    }
+                }
+            }
+        }
+    }
+
+    private func lanGatewayClientDisplayName(_ client: MergedTunnel.LANGatewayClient) -> String {
+        if let custom = lanProxyAliases[client.ip]?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return custom
+        }
+        return Self.preferAutoDeviceName(
+            helperDev: allDevices.first(where: { $0.ip == client.ip }),
+            helperStore: store,
+            discovered: lanDiscovery.infoByIP[client.ip],
+            fallbackIP: client.ip
+        )
+    }
+
+    private func lanGatewayClientDefaultSymbol(_ client: MergedTunnel.LANGatewayClient) -> String {
+        if let dev = allDevices.first(where: { $0.ip == client.ip }) {
+            return Self.deviceSymbol(for: dev)
+        }
+        let discovered = lanDiscovery.infoByIP[client.ip]
+        let specificModel = discovered?.model.flatMap { Self.isGenericDeviceLabel($0) ? nil : $0 }
+        let combined = [lanProxyAliases[client.ip], discovered?.name, specificModel, discovered?.osHint]
+            .compactMap { $0 }
+            .joined(separator: " ")
+            .lowercased()
+        if combined.contains("ipad") || combined.contains(".pad") || combined.contains("apad") { return "ipad" }
+        if combined.contains("iphone") || combined.contains(".phone") || combined.contains("aphone") || combined.contains("ios") || combined.contains("android") || combined.contains("harmony") { return "iphone" }
+        if combined.contains("homepod") { return "homepodmini" }
+        if combined.contains("apple tv") || combined.contains("appletv") || combined.contains("cast") { return "appletv" }
+        if combined.contains("watch") { return "applewatch" }
+        if combined.contains("printer") { return "printer" }
+        if combined.contains("macbook") || combined.contains("mbp") { return "laptopcomputer" }
+        if combined.contains("mac") || combined.contains("imac") { return "desktopcomputer" }
+        if combined.contains("windows") || combined.contains("linux") { return "desktopcomputer" }
+        if combined.contains("playstation") || combined.contains("nintendo") { return "gamecontroller" }
+        return "desktopcomputer"
+    }
+
+    private func lanGatewayClientSymbol(_ client: MergedTunnel.LANGatewayClient) -> String {
+        let key = GatewayDeviceIconStore.ipKey(client.ip)
+        if let custom = deviceIconStore.icon(forKey: key), !custom.isEmpty {
+            return custom
+        }
+        if let dev = allDevices.first(where: { $0.ip == client.ip }),
+           let macCustom = deviceIconStore.icon(forKey: GatewayDeviceIconStore.macKey(dev.mac)), !macCustom.isEmpty {
+            return macCustom
+        }
+        return lanGatewayClientDefaultSymbol(client)
+    }
+
+    private func lanGatewayClientCard(_ client: MergedTunnel.LANGatewayClient) -> some View {
+        let title = lanGatewayClientDisplayName(client)
+        let protoText = client.protocols.isEmpty ? "网关" : client.protocols.joined(separator: " · ")
+        let bottomLeft = (title == client.ip) ? protoText : client.ip
+        let trafficText: String? = client.totalBytes > 0 ? Self.formatCompactBytes(client.totalBytes) : nil
+        let gradient: LinearGradient = client.online ? MetricTileGradient.green : MetricTileGradient.slate
+        let iconKey = GatewayDeviceIconStore.ipKey(client.ip)
+        let defaultSym = lanGatewayClientDefaultSymbol(client)
+
+        return MetricTileCard(
+            icon: lanGatewayClientSymbol(client),
+            gradient: gradient,
+            title: title,
+            titleLineLimit: 1,
+            topTrailing: {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(client.online ? Color(red: 0.36, green: 0.96, blue: 0.54) : Color.white.opacity(0.55))
+                        .frame(width: 6, height: 6)
+                    Text(client.online ? (client.activeConnections > 0 ? "在线 · \(client.activeConnections)" : "在线") : "离线")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(.white.opacity(0.22), in: Capsule())
+            },
+            bottomLeading: {
+                MetricTileCaptionText(text: bottomLeft)
+            },
+            bottomTrailing: {
+                if let trafficText {
+                    MetricTileUnitText(text: trafficText)
+                } else {
+                    TileDisclosureArrow()
+                }
+            }
+        )
+        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
+        .onTapGesture {
+            activeSheet = .lanGatewayClientDetail(client.ip)
+        }
+        .contextMenu {
+            Button("设备详情…") {
+                activeSheet = .lanGatewayClientDetail(client.ip)
+            }
+            Button("备注设备名称…") {
+                aliasDraft = lanProxyAliases[client.ip] ?? ""
+                renamingLANGatewayClient = client
+            }
+            Button("自定义图标…") {
+                customizingIconKey = iconKey
+            }
+            Divider()
+            Button("复制 IP 地址") {
+                copyToPasteboard(client.ip)
+            }
+            Divider()
+            Button("移除记录", role: .destructive) {
+                Task {
+                    await MergedTunnel.removeLANGatewayClient(ip: client.ip)
+                    await refreshLANGatewayClients()
+                }
+            }
+            if !client.online {
+                Button("清除全部离线记录") {
+                    Task {
+                        await MergedTunnel.clearOfflineLANGatewayClients()
+                        await refreshLANGatewayClients()
+                    }
+                }
+            }
+        }
+        .popover(
+            isPresented: Binding(
+                get: { customizingIconKey == iconKey },
+                set: { if !$0 && customizingIconKey == iconKey { customizingIconKey = nil } }
+            ),
+            arrowEdge: .trailing
+        ) {
+            DeviceIconPickerPopover(deviceKey: iconKey, defaultIcon: defaultSym)
+        }
+    }
+
+    @MainActor
+    private func refreshLANGatewayClients() async {
+        let latest = await MergedTunnel.fetchLANGatewayClients().sorted { lhs, rhs in
+            if lhs.online != rhs.online { return lhs.online }
+            let lhsIP = Self.ipv4SortKey(lhs.ip)
+            let rhsIP = Self.ipv4SortKey(rhs.ip)
+            if lhsIP != rhsIP { return lhsIP < rhsIP }
+            return lhs.ip < rhs.ip
+        }
+        if latest != lanGatewayClients {
+            lanGatewayClients = latest
         }
         for client in latest {
             lanDiscovery.probeIfNeeded(ip: client.ip)
@@ -2227,6 +2470,203 @@ private struct GatewayLANProxyClientDetailSheet: View {
     }
 
     private func defaultSymbolName(for client: MergedTunnel.LANProxyClient) -> String {
+        if let dev = helperDevice { return GatewayPane.deviceSymbol(for: dev) }
+        let specificModel = discoveredInfo?.model.flatMap { GatewayPane.isGenericDeviceLabel($0) ? nil : $0 }
+        let combined = [alias, discoveredInfo?.name, specificModel, discoveredInfo?.osHint]
+            .compactMap { $0 }
+            .joined(separator: " ")
+            .lowercased()
+        if combined.contains("ipad") || combined.contains(".pad") || combined.contains("apad") { return "ipad" }
+        if combined.contains("iphone") || combined.contains(".phone") || combined.contains("aphone") || combined.contains("ios") || combined.contains("android") || combined.contains("harmony") { return "iphone" }
+        if combined.contains("homepod") { return "homepodmini" }
+        if combined.contains("apple tv") || combined.contains("appletv") || combined.contains("cast") { return "appletv" }
+        if combined.contains("watch") { return "applewatch" }
+        if combined.contains("printer") { return "printer" }
+        if combined.contains("macbook") || combined.contains("mbp") { return "laptopcomputer" }
+        if combined.contains("mac") || combined.contains("imac") { return "desktopcomputer" }
+        if combined.contains("playstation") || combined.contains("nintendo") { return "gamecontroller" }
+        return "desktopcomputer"
+    }
+}
+
+// MARK: - 局域网网关设备详情 Sheet
+
+private struct GatewayLANGatewayClientDetailSheet: View {
+    let ip: String
+    let clients: [MergedTunnel.LANGatewayClient]
+    let alias: String
+    let discoveredInfo: LANProxyDeviceDiscovery.Info?
+    let helperDevice: DHCPLeaseInfo?
+    @ObservedObject var helperStore: HelperGatewayStore
+    let onSaveAlias: (String) -> Void
+    let onClose: () -> Void
+
+    @ObservedObject private var deviceIconStore = GatewayDeviceIconStore.shared
+    @State private var aliasDraft: String = ""
+    @State private var showIconPicker: Bool = false
+
+    private var client: MergedTunnel.LANGatewayClient? {
+        clients.first { $0.ip == ip }
+    }
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let client {
+                let iconKey = GatewayDeviceIconStore.ipKey(ip)
+                let defaultSym = defaultSymbolName(for: client)
+                let activeIcon = deviceIconStore.icon(forKey: iconKey)
+                    ?? helperDevice.flatMap { deviceIconStore.icon(forKey: GatewayDeviceIconStore.macKey($0.mac)) }
+                    ?? defaultSym
+                Form {
+                    Section {
+                        HStack(spacing: 12) {
+                            Button {
+                                showIconPicker = true
+                            } label: {
+                                Image(systemName: activeIcon)
+                                    .font(.system(size: 24, weight: .semibold))
+                                    .foregroundStyle(client.online ? Color.green : Color.secondary)
+                                    .frame(width: 34, height: 34)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("点击自定义设备图标")
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(displayTitle(for: client))
+                                    .font(.headline)
+                                Text(client.ip)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 4)
+
+                        LabeledContent("状态") {
+                            Text(client.online ? "在线" : "离线")
+                                .foregroundStyle(client.online ? .green : .secondary)
+                        }
+
+                        if !client.protocols.isEmpty {
+                            LabeledContent("协议", value: client.protocols.joined(separator: " / "))
+                        }
+
+                        if let host = resolvedHostname, !host.isEmpty {
+                            LabeledContent("设备名 / 主机名", value: host)
+                        }
+
+                        if let model = resolvedModel, !model.isEmpty {
+                            LabeledContent("设备型号", value: model)
+                        }
+
+                        if let os = resolvedOS, !os.isEmpty {
+                            LabeledContent("系统", value: os)
+                        }
+                    }
+
+                    Section("连接与流量") {
+                        LabeledContent("活跃连接", value: "\(client.activeConnections)")
+                        LabeledContent("累计连接", value: "\(client.totalConnections)")
+                        LabeledContent("下行流量", value: GatewayPane.formatCompactBytes(client.bytesIn))
+                        LabeledContent("上行流量", value: GatewayPane.formatCompactBytes(client.bytesOut))
+                        LabeledContent("最近活跃", value: Self.timeFormatter.string(from: client.lastSeen))
+                    }
+
+                    Section("自定义设置") {
+                        LabeledContent("设备图标") {
+                            HStack(spacing: 8) {
+                                Image(systemName: activeIcon)
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 22, height: 22)
+                                Button("选择图标…") {
+                                    showIconPicker = true
+                                }
+                                .popover(isPresented: $showIconPicker, arrowEdge: .trailing) {
+                                    DeviceIconPickerPopover(deviceKey: iconKey, defaultIcon: defaultSym)
+                                }
+                            }
+                        }
+
+                        HStack {
+                            TextField("备注名称", text: $aliasDraft, prompt: Text("留空恢复自动识别"))
+                            Button("保存") {
+                                onSaveAlias(aliasDraft)
+                            }
+                        }
+                    }
+                }
+                .formStyle(.grouped)
+                .onAppear {
+                    aliasDraft = alias
+                }
+            } else {
+                Text("设备记录已清除")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            Divider()
+
+            HStack {
+                Button("复制 IP") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(ip, forType: .string)
+                }
+                Spacer()
+                Button("完成", action: onClose)
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+            }
+            .padding(14)
+        }
+        .frame(width: 440, height: 470)
+    }
+
+    private var resolvedHostname: String? {
+        let hName = helperDevice?.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dName = discoveredInfo?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let dName, !dName.isEmpty {
+            if let hName, !hName.isEmpty {
+                return LANProxyDeviceDiscovery.nameRichness(dName) > LANProxyDeviceDiscovery.nameRichness(hName) ? dName : hName
+            }
+            return dName
+        }
+        if let hName, !hName.isEmpty { return hName }
+        return nil
+    }
+
+    private var resolvedModel: String? {
+        if let dev = helperDevice, let m = dev.model, !m.isEmpty { return m }
+        if let m = discoveredInfo?.model, !m.isEmpty { return m }
+        return nil
+    }
+
+    private var resolvedOS: String? {
+        if let dev = helperDevice, let os = dev.osHint, !os.isEmpty { return os }
+        if let os = discoveredInfo?.osHint, !os.isEmpty { return os }
+        return nil
+    }
+
+    private func displayTitle(for client: MergedTunnel.LANGatewayClient) -> String {
+        let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        return GatewayPane.preferAutoDeviceName(
+            helperDev: helperDevice,
+            helperStore: helperStore,
+            discovered: discoveredInfo,
+            fallbackIP: client.ip
+        )
+    }
+
+    private func defaultSymbolName(for client: MergedTunnel.LANGatewayClient) -> String {
         if let dev = helperDevice { return GatewayPane.deviceSymbol(for: dev) }
         let specificModel = discoveredInfo?.model.flatMap { GatewayPane.isGenericDeviceLabel($0) ? nil : $0 }
         let combined = [alias, discoveredInfo?.name, specificModel, discoveredInfo?.osHint]

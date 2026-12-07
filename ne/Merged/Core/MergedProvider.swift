@@ -627,6 +627,21 @@ final class MergedProvider: NEPacketTunnelProvider {
                 }
                 completionHandler?(Self.jsonReply(["ok": true]))
                 return
+            case "lan-gateway-clients":
+                completionHandler?(Self.jsonReply(LANGatewayClientTracker.shared.snapshot()))
+                return
+            case "lan-gateway-clients-clear":
+                LANGatewayClientTracker.shared.clearOffline()
+                completionHandler?(Self.jsonReply(["ok": true]))
+                return
+            case let cmd where cmd.hasPrefix("lan-gateway-client-remove:"):
+                let ip = String(cmd.dropFirst("lan-gateway-client-remove:".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !ip.isEmpty {
+                    LANGatewayClientTracker.shared.remove(ip: ip)
+                }
+                completionHandler?(Self.jsonReply(["ok": true]))
+                return
             case "requests":
                 // 实时请求列表（含瞬时速率）：只在内存里，不落到 state.json。
                 completionHandler?(Self.jsonReply(RequestLog.shared.liveSnapshot()))

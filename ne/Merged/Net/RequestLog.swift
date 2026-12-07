@@ -1,4 +1,249 @@
 import Foundation
+import Darwin
+
+/// 局域网网关（旁路由）接入的外部设备追踪器。
+/// 统计经内核 IP 转发进入 `utun` 的非本机局域网设备（排除本机所有网卡 IP 与 `LocalProxyServer` 代理流量）。
+final class LANGatewayClientTracker: @unchecked Sendable {
+    static let shared = LANGatewayClientTracker()
+
+    struct ClientRecord {
+        let ip: String
+        let firstSeen: TimeInterval
+        var lastSeen: TimeInterval
+        var activeConnections: Int
+        var totalConnections: Int
+        var bytesIn: UInt64
+        var bytesOut: UInt64
+        var protocols: Set<String>
+    }
+
+    private let lock = NSLock()
+    private var clients: [String: ClientRecord] = [:]
+    private var cachedSelfIPs: Set<String> = []
+    private var lastSelfIPsRefresh: TimeInterval = 0
+
+    private static let maxClients = 64
+    private static let onlineWindow: TimeInterval = 30
+    private static let selfIPCacheTTL: TimeInterval = 5
+
+    private init() {}
+
+    /// 从 `localAddress`（如 `192.168.1.50:54321`）提取外部局域网网关设备 IPv4；本机或非私网地址返回 nil。
+    func externalGatewayIP(from localAddress: String?) -> String? {
+        guard let localAddress, !localAddress.isEmpty else { return nil }
+        var ip = localAddress
+        if ip.hasPrefix("["), let close = ip.firstIndex(of: "]") {
+            ip = String(ip[ip.index(after: ip.startIndex)..<close])
+        } else if let colon = ip.lastIndex(of: ":") {
+            ip = String(ip[..<colon])
+        }
+        if let pct = ip.firstIndex(of: "%") {
+            ip = String(ip[..<pct])
+        }
+        if ip.lowercased().hasPrefix("::ffff:") {
+            ip = String(ip.dropFirst(7))
+        }
+        guard !ip.isEmpty, Self.isPrivateLANIPv4(ip) else { return nil }
+        if ip.hasPrefix("198.18.") || ip.hasPrefix("198.19.") || ip.hasPrefix("127.") || ip.hasPrefix("169.254.") {
+            return nil
+        }
+        if selfInterfaceIPs().contains(ip) {
+            return nil
+        }
+        return ip
+    }
+
+    private func selfInterfaceIPs() -> Set<String> {
+        let now = Date().timeIntervalSince1970
+        lock.lock()
+        if now - lastSelfIPsRefresh < Self.selfIPCacheTTL, !cachedSelfIPs.isEmpty {
+            let snap = cachedSelfIPs
+            lock.unlock()
+            return snap
+        }
+        lock.unlock()
+
+        var fresh = Set<String>()
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&ifap) == 0, let first = ifap {
+            defer { freeifaddrs(first) }
+            var ptr: UnsafeMutablePointer<ifaddrs>? = first
+            while let cur = ptr {
+                if let addr = cur.pointee.ifa_addr, Int32(addr.pointee.sa_family) == AF_INET {
+                    var sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                    var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                    if inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                        let ip = String(cString: buf)
+                        if !ip.isEmpty { fresh.insert(ip) }
+                    }
+                }
+                ptr = cur.pointee.ifa_next
+            }
+        }
+
+        lock.lock()
+        cachedSelfIPs = fresh
+        lastSelfIPsRefresh = now
+        lock.unlock()
+        return fresh
+    }
+
+    private static func isPrivateLANIPv4(_ ip: String) -> Bool {
+        var addr = in_addr()
+        guard ip.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else { return false }
+        let h = UInt32(bigEndian: addr.s_addr)
+        let b0 = (h >> 24) & 0xFF
+        let b1 = (h >> 16) & 0xFF
+        if b0 == 10 { return true }
+        if b0 == 172 && (16...31).contains(b1) { return true }
+        if b0 == 192 && b1 == 168 { return true }
+        return false
+    }
+
+    func recordConnect(ip: String, proto: String?) {
+        let now = Date().timeIntervalSince1970
+        let normalizedProto = Self.normalizeProto(proto)
+        lock.lock()
+        if var rec = clients[ip] {
+            rec.lastSeen = now
+            rec.activeConnections += 1
+            rec.totalConnections += 1
+            if let normalizedProto { rec.protocols.insert(normalizedProto) }
+            clients[ip] = rec
+        } else {
+            evictIfNeededLocked()
+            var protos = Set<String>()
+            if let normalizedProto { protos.insert(normalizedProto) }
+            clients[ip] = ClientRecord(
+                ip: ip,
+                firstSeen: now,
+                lastSeen: now,
+                activeConnections: 1,
+                totalConnections: 1,
+                bytesIn: 0,
+                bytesOut: 0,
+                protocols: protos
+            )
+        }
+        lock.unlock()
+    }
+
+    func recordTrafficDelta(ip: String, bytesIn: UInt64, bytesOut: UInt64) {
+        guard bytesIn > 0 || bytesOut > 0 else { return }
+        let now = Date().timeIntervalSince1970
+        lock.lock()
+        if var rec = clients[ip] {
+            rec.lastSeen = now
+            rec.bytesIn &+= bytesIn
+            rec.bytesOut &+= bytesOut
+            clients[ip] = rec
+        }
+        lock.unlock()
+    }
+
+    func recordDisconnect(ip: String, bytesInDelta: UInt64, bytesOutDelta: UInt64) {
+        let now = Date().timeIntervalSince1970
+        lock.lock()
+        if var rec = clients[ip] {
+            rec.lastSeen = now
+            rec.activeConnections = max(0, rec.activeConnections - 1)
+            rec.bytesIn &+= bytesInDelta
+            rec.bytesOut &+= bytesOutDelta
+            clients[ip] = rec
+        }
+        lock.unlock()
+    }
+
+    func recordTerminal(ip: String, proto: String?) {
+        let now = Date().timeIntervalSince1970
+        let normalizedProto = Self.normalizeProto(proto)
+        lock.lock()
+        if var rec = clients[ip] {
+            rec.lastSeen = now
+            rec.totalConnections += 1
+            if let normalizedProto { rec.protocols.insert(normalizedProto) }
+            clients[ip] = rec
+        } else {
+            evictIfNeededLocked()
+            var protos = Set<String>()
+            if let normalizedProto { protos.insert(normalizedProto) }
+            clients[ip] = ClientRecord(
+                ip: ip,
+                firstSeen: now,
+                lastSeen: now,
+                activeConnections: 0,
+                totalConnections: 1,
+                bytesIn: 0,
+                bytesOut: 0,
+                protocols: protos
+            )
+        }
+        lock.unlock()
+    }
+
+    func snapshot() -> [[String: Any]] {
+        let now = Date().timeIntervalSince1970
+        lock.lock()
+        let records = Array(clients.values)
+        lock.unlock()
+        let sorted = records.sorted { lhs, rhs in
+            let lOnline = (now - lhs.lastSeen) < Self.onlineWindow || lhs.activeConnections > 0
+            let rOnline = (now - rhs.lastSeen) < Self.onlineWindow || rhs.activeConnections > 0
+            if lOnline != rOnline { return lOnline }
+            return lhs.ip.localizedStandardCompare(rhs.ip) == .orderedAscending
+        }
+        return sorted.map { rec in
+            let online = (now - rec.lastSeen) < Self.onlineWindow || rec.activeConnections > 0
+            return [
+                "ip": rec.ip,
+                "firstSeen": rec.firstSeen,
+                "lastSeen": rec.lastSeen,
+                "activeConnections": rec.activeConnections,
+                "totalConnections": rec.totalConnections,
+                "bytesIn": rec.bytesIn,
+                "bytesOut": rec.bytesOut,
+                "protocols": rec.protocols.sorted(),
+                "online": online,
+            ]
+        }
+    }
+
+    func clearOffline() {
+        let now = Date().timeIntervalSince1970
+        lock.lock()
+        clients = clients.filter { _, rec in
+            (now - rec.lastSeen) < Self.onlineWindow || rec.activeConnections > 0
+        }
+        lock.unlock()
+    }
+
+    func remove(ip: String) {
+        lock.lock()
+        clients.removeValue(forKey: ip)
+        lock.unlock()
+    }
+
+    private func evictIfNeededLocked() {
+        if clients.count >= Self.maxClients,
+           let victim = clients.values
+            .filter({ $0.activeConnections == 0 })
+            .min(by: { $0.lastSeen < $1.lastSeen }) {
+            clients.removeValue(forKey: victim.ip)
+        }
+    }
+
+    private static func normalizeProto(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let upper = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !upper.isEmpty else { return nil }
+        if upper.hasPrefix("HTTP") { return "HTTP" }
+        if upper.hasPrefix("TLS") || upper == "HTTPS" { return "HTTPS" }
+        if upper == "QUIC" { return "QUIC" }
+        if upper == "UDP" { return "UDP" }
+        if upper == "TCP" { return "TCP" }
+        return upper
+    }
+}
 
 /// 最近请求记录。
 ///
@@ -77,6 +322,8 @@ final class RequestLog: @unchecked Sendable {
         var httpContentType: String? = nil
         /// 连接生命周期事件时间线（按相对耗时递增，供详情页按需拉取）。
         var events: [Event] = []
+        /// 若为局域网网关接入设备（非本机、非 LocalProxy），记录其源 IP 以便同步统计。
+        var gatewayClientIP: String? = nil
     }
 
     private let lock = NSLock()
@@ -104,8 +351,10 @@ final class RequestLog: @unchecked Sendable {
                proto: String? = nil,
                localAddress: String? = nil, remoteAddress: String? = nil,
                country: String? = nil,
-               initialEvents: [(String, String)] = []) -> UUID {
+               initialEvents: [(String, String)] = [],
+               isLocalProxy: Bool = false) -> UUID {
         let id = UUID()
+        let gwIP = isLocalProxy ? nil : LANGatewayClientTracker.shared.externalGatewayIP(from: localAddress)
         var entry = Entry(id: id, host: host, port: port,
                           localAddress: localAddress,
                           remoteAddress: remoteAddress, country: country,
@@ -113,7 +362,8 @@ final class RequestLog: @unchecked Sendable {
                           policy: policy, kind: kind, proto: proto, relayID: nil,
                           startedAt: Date(),
                           connectMs: nil, firstByteMs: nil, proxyMs: nil,
-                          bytes: (0, 0), endedAt: nil, error: nil)
+                          bytes: (0, 0), endedAt: nil, error: nil,
+                          gatewayClientIP: gwIP)
         if !initialEvents.isEmpty {
             entry.events = initialEvents.prefix(24).map { Event(offsetMs: 0, category: $0.0, message: $0.1) }
         } else {
@@ -131,8 +381,12 @@ final class RequestLog: @unchecked Sendable {
             seeded.append(Event(offsetMs: 0, category: "Socket", message: "Connecting with address: \(targetAddr):\(port)"))
             entry.events = seeded
         }
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         insertLocked(entry)
+        lock.unlock()
+        if let gwIP {
+            LANGatewayClientTracker.shared.recordConnect(ip: gwIP, proto: proto)
+        }
         if let localAddress, let port = Self.port(of: localAddress) {
             Self.pushPortToHelper(port)
         }
@@ -154,21 +408,24 @@ final class RequestLog: @unchecked Sendable {
                       group: String? = nil, policy: String = "REJECT",
                       proto: String? = nil,
                       localAddress: String? = nil, remoteAddress: String? = nil,
-                      country: String? = nil) {
+                      country: String? = nil,
+                      isLocalProxy: Bool = false) {
         noteTerminal(host: host, port: port, rule: rule, group: group,
                      policy: policy, kind: "reject", proto: proto,
                      localAddress: localAddress, remoteAddress: remoteAddress,
-                     country: country)
+                     country: country, isLocalProxy: isLocalProxy)
     }
 
     /// 被主动阻断的连接（如 QUIC 阻断）。Surge 的会话列表里同样有这类条目。
     func noteBlocked(host: String, port: UInt16, policy: String,
                      proto: String? = nil, rule: String? = nil,
                      localAddress: String? = nil,
-                     remoteAddress: String? = nil, country: String? = nil) {
+                     remoteAddress: String? = nil, country: String? = nil,
+                     isLocalProxy: Bool = false) {
         noteTerminal(host: host, port: port, rule: rule, group: nil,
                      policy: policy, kind: "block", proto: proto,
-                     localAddress: localAddress, remoteAddress: remoteAddress, country: country)
+                     localAddress: localAddress, remoteAddress: remoteAddress,
+                     country: country, isLocalProxy: isLocalProxy)
     }
 
     /// 拒绝 / 阻断这类"没有连接就结束"的记录。
@@ -179,7 +436,8 @@ final class RequestLog: @unchecked Sendable {
     private func noteTerminal(host: String, port: UInt16, rule: String?,
                               group: String?, policy: String, kind: String,
                               proto: String?, localAddress: String?,
-                              remoteAddress: String?, country: String?) {
+                              remoteAddress: String?, country: String?,
+                              isLocalProxy: Bool) {
         let now = Date()
         let key = "\(kind)|\(host):\(port)"
         lock.lock(); defer { lock.unlock() }
@@ -197,13 +455,18 @@ final class RequestLog: @unchecked Sendable {
             seeded.append(Event(offsetMs: 0, category: "Rule", message: "Policy selected: \(policy)"))
         }
         seeded.append(Event(offsetMs: 0, category: "Finish", message: kind == "block" ? "Blocked (\(policy))" : "Rejected (\(policy))"))
+        let gwIP = isLocalProxy ? nil : LANGatewayClientTracker.shared.externalGatewayIP(from: localAddress)
         insertLocked(Entry(id: UUID(), host: host, port: port,
                            localAddress: localAddress,
                            remoteAddress: remoteAddress, country: country,
                            rule: rule, group: group,
                            policy: policy, kind: kind, proto: proto, relayID: nil,
                            startedAt: now, connectMs: nil, firstByteMs: nil, proxyMs: nil,
-                           bytes: (0, 0), endedAt: now, error: nil, events: seeded))
+                           bytes: (0, 0), endedAt: now, error: nil, events: seeded,
+                           gatewayClientIP: gwIP))
+        if let gwIP {
+            LANGatewayClientTracker.shared.recordTerminal(ip: gwIP, proto: proto)
+        }
         if let localAddress, let port = Self.port(of: localAddress), port > 0 {
             Self.pushPortToHelper(port)
         }
@@ -214,19 +477,22 @@ final class RequestLog: @unchecked Sendable {
     /// 长连接（IMAP、WebSocket、HTTP keep-alive）可能几分钟都不结束，
     /// 只等 `finish` 会让界面一直是 0。这里单独提供「更新但不算结束」的入口。
     func updateTraffic(_ id: UUID, bytesIn: UInt64, bytesOut: UInt64) {
-        let delta: (policy: String, dIn: UInt64, dOut: UInt64)?
+        let delta: (policy: String, dIn: UInt64, dOut: UInt64, gwIP: String?)?
         lock.lock()
         if let i = indexByID[id], let entry = ring[i] {
             let dIn = bytesIn >= entry.bytes.in ? (bytesIn - entry.bytes.in) : 0
             let dOut = bytesOut >= entry.bytes.out ? (bytesOut - entry.bytes.out) : 0
             ring[i]?.bytes = (bytesIn, bytesOut)
-            delta = (dIn > 0 || dOut > 0) ? (Self.statsPolicyName(for: entry), dIn, dOut) : nil
+            delta = (dIn > 0 || dOut > 0) ? (Self.statsPolicyName(for: entry), dIn, dOut, entry.gatewayClientIP) : nil
         } else {
             delta = nil
         }
         lock.unlock()
         if let delta {
             TrafficStatsStore.shared.recordPolicyDelta(policy: delta.policy, deltaIn: delta.dIn, deltaOut: delta.dOut)
+            if let gwIP = delta.gwIP {
+                LANGatewayClientTracker.shared.recordTrafficDelta(ip: gwIP, bytesIn: delta.dIn, bytesOut: delta.dOut)
+            }
         }
     }
 
@@ -327,6 +593,7 @@ final class RequestLog: @unchecked Sendable {
     /// 更新流量与结束状态。
     func finish(_ id: UUID, bytesIn: UInt64, bytesOut: UInt64, error: String?) {
         let delta: (policy: String, dIn: UInt64, dOut: UInt64)?
+        let gwFinish: (ip: String, dIn: UInt64, dOut: UInt64)?
         lock.lock()
         // 记录可能已被容量挤掉，找不到就直接返回——请求记录是诊断用的，
         // 不该为了它给转发路径增加失败分支。
@@ -343,12 +610,17 @@ final class RequestLog: @unchecked Sendable {
                                   message: "Connection completed (↑ \(Self.formatBytes(bytesOut)) · ↓ \(Self.formatBytes(bytesIn)))")
             }
             delta = (dIn > 0 || dOut > 0) ? (Self.statsPolicyName(for: entry), dIn, dOut) : nil
+            gwFinish = entry.gatewayClientIP.map { ($0, dIn, dOut) }
         } else {
             delta = nil
+            gwFinish = nil
         }
         lock.unlock()
         if let delta {
             TrafficStatsStore.shared.recordPolicyDelta(policy: delta.policy, deltaIn: delta.dIn, deltaOut: delta.dOut)
+        }
+        if let gwFinish {
+            LANGatewayClientTracker.shared.recordDisconnect(ip: gwFinish.ip, bytesInDelta: gwFinish.dIn, bytesOutDelta: gwFinish.dOut)
         }
     }
 

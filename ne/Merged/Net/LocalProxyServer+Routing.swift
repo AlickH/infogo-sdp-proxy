@@ -411,7 +411,8 @@ extension LocalProxyServer {
                                            proto: "TCP",
                                            localAddress: localAddress,
                                            remoteAddress: rejectedIP ?? host,
-                                           country: rejectedIP.flatMap { StreamProxyEngine.countryText(for: $0) })
+                                           country: rejectedIP.flatMap { StreamProxyEngine.countryText(for: $0) },
+                                           isLocalProxy: true)
             throw LocalProxyError.rejected(effective)
         }
     }

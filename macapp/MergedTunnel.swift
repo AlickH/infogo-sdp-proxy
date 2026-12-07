@@ -1630,6 +1630,78 @@ final class MergedTunnel: @unchecked Sendable {
         }
     }
 
+    /// 局域网网关（旁路由）接入的客户端设备记录（经 `sendProviderMessage("lan-gateway-clients")` 获取）。
+    struct LANGatewayClient: Identifiable, Equatable, Sendable {
+        var id: String { ip }
+        let ip: String
+        let firstSeen: Date
+        let lastSeen: Date
+        let activeConnections: Int
+        let totalConnections: Int
+        let bytesIn: UInt64
+        let bytesOut: UInt64
+        let protocols: [String]
+        let online: Bool
+
+        var totalBytes: UInt64 { bytesIn &+ bytesOut }
+    }
+
+    /// 异步向 NE 拉取通过局域网网关（旁路由）接入的设备列表。
+    static func fetchLANGatewayClients() async -> [LANGatewayClient] {
+        guard let session = await resolveConnectedSession() else { return [] }
+        let data: Data? = await withCheckedContinuation { cont in
+            sendProviderMessageWithTimeout(session, payload: Data("lan-gateway-clients".utf8)) { data in
+                cont.resume(returning: data)
+            }
+        }
+        guard let data else { return [] }
+        return await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .utility).async {
+                guard let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+                    cont.resume(returning: [])
+                    return
+                }
+                let clients: [LANGatewayClient] = arr.compactMap { item in
+                    guard let ip = item["ip"] as? String, !ip.isEmpty else { return nil }
+                    let firstTs = (item["firstSeen"] as? NSNumber)?.doubleValue ?? 0
+                    let lastTs = (item["lastSeen"] as? NSNumber)?.doubleValue ?? 0
+                    return LANGatewayClient(
+                        ip: ip,
+                        firstSeen: Date(timeIntervalSince1970: firstTs),
+                        lastSeen: Date(timeIntervalSince1970: lastTs),
+                        activeConnections: (item["activeConnections"] as? NSNumber)?.intValue ?? 0,
+                        totalConnections: (item["totalConnections"] as? NSNumber)?.intValue ?? 0,
+                        bytesIn: (item["bytesIn"] as? NSNumber)?.uint64Value ?? 0,
+                        bytesOut: (item["bytesOut"] as? NSNumber)?.uint64Value ?? 0,
+                        protocols: item["protocols"] as? [String] ?? [],
+                        online: (item["online"] as? NSNumber)?.boolValue ?? false
+                    )
+                }
+                cont.resume(returning: clients)
+            }
+        }
+    }
+
+    /// 清除 NE 内存中已离线的局域网网关设备记录。
+    static func clearOfflineLANGatewayClients() async {
+        guard let session = await resolveConnectedSession() else { return }
+        _ = await withCheckedContinuation { (cont: CheckedContinuation<Data?, Never>) in
+            sendProviderMessageWithTimeout(session, payload: Data("lan-gateway-clients-clear".utf8)) { data in
+                cont.resume(returning: data)
+            }
+        }
+    }
+
+    /// 移除 NE 内存中指定 IP 的局域网网关设备记录。
+    static func removeLANGatewayClient(ip: String) async {
+        guard let session = await resolveConnectedSession() else { return }
+        _ = await withCheckedContinuation { (cont: CheckedContinuation<Data?, Never>) in
+            sendProviderMessageWithTimeout(session, payload: Data("lan-gateway-client-remove:\(ip)".utf8)) { data in
+                cont.resume(returning: data)
+            }
+        }
+    }
+
     /// 不带引擎名的命令：扩展会广播给所有引擎，取第一个非空回复。
     /// 用于「节点名由用户随便改」的场景（例如 Tailscale 节点叫「测试TS」），
     /// 避免命令前缀写死导致消息被静默丢弃。
