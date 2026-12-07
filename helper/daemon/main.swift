@@ -145,6 +145,11 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     func setDevicePolicy(mac: String, allowed: Bool, staticIP: String?) -> (Bool, String?) {
         dhcp.setDevicePolicy(mac: mac, allowed: allowed, staticIP: staticIP)
     }
+
+    func rescanDevices() -> (Bool, String?) {
+        dhcp.triggerRescan(gatewayNet: gateway.currentActiveNetwork())
+        return (true, nil)
+    }
 }
 
 let daemon = HelperDaemon()

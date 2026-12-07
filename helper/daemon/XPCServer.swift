@@ -8,6 +8,7 @@ protocol HelperControlHandler: AnyObject, Sendable {
     func applyDHCPConfig(_ configData: Data) -> (Bool, String?)
     func stopDHCP() -> (Bool, String?)
     func setDevicePolicy(mac: String, allowed: Bool, staticIP: String?) -> (Bool, String?)
+    func rescanDevices() -> (Bool, String?)
 }
 
 final class XPCServer: NSObject, NSXPCListenerDelegate, FlameHelperXPCProtocol, @unchecked Sendable {
@@ -134,6 +135,15 @@ final class XPCServer: NSObject, NSXPCListenerDelegate, FlameHelperXPCProtocol, 
             return
         }
         let (ok, err) = handler.setDevicePolicy(mac: mac, allowed: allowed, staticIP: staticIP)
+        reply(ok, err)
+    }
+
+    func rescanDevices(_ reply: @escaping (Bool, String?) -> Void) {
+        guard let handler else {
+            reply(false, "helper not ready")
+            return
+        }
+        let (ok, err) = handler.rescanDevices()
         reply(ok, err)
     }
 }

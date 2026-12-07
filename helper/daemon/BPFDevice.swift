@@ -236,6 +236,23 @@ public enum RawFrameCodec {
             | UInt32(b[31])
         return senderH.bigEndian == targetIP
     }
+
+    /// 解析任意合法 ARP Reply 帧，返回发送方 (IPv4, 小写冒号 MAC)。
+    public static func parseARPReply(_ frame: Data) -> (ip: String, mac: String)? {
+        guard frame.count >= 42 else { return nil }
+        let b = Array(frame)
+        guard b[12] == 0x08 && b[13] == 0x06 else { return nil }
+        guard b[20] == 0x00 && b[21] == 0x02 else { return nil }
+        let macBytes = Array(b[22..<28])
+        guard (macBytes[0] & 0x01) == 0, !macBytes.allSatisfy({ $0 == 0 }) else { return nil }
+        let senderH = (UInt32(b[28]) << 24)
+            | (UInt32(b[29]) << 16)
+            | (UInt32(b[30]) << 8)
+            | UInt32(b[31])
+        guard senderH != 0 else { return nil }
+        let ip = "\((senderH >> 24) & 0xFF).\((senderH >> 16) & 0xFF).\((senderH >> 8) & 0xFF).\(senderH & 0xFF)"
+        return (ip, formatMAC(macBytes))
+    }
 }
 
 #if !HELPER_ATTRIBUTION_STANDALONE_TEST
@@ -493,6 +510,97 @@ final class BPFDevice: @unchecked Sendable {
             }
         }
         return detectedServer
+    }
+
+    /// 主动 ARP 扫描当前局域网子网（最多扫描所属 /24 的 254 个主机），收集存活设备的 IP/MAC 映射。
+    static func arpSweep(
+        interfaceName: String,
+        senderMAC: [UInt8],
+        senderIP: UInt32,
+        subnetMask: UInt32,
+        waitMs: Int = 650
+    ) -> [(ip: String, mac: String)] {
+        guard senderMAC.count == 6, senderIP != 0, subnetMask != 0 else { return [] }
+        var actualLen: UInt32 = 0
+        let fd = flame_bpf_open_and_configure_arp(interfaceName, &actualLen)
+        guard fd >= 0, actualLen > 0 else { return [] }
+        defer { Darwin.close(fd) }
+
+        let sHost = UInt32(bigEndian: senderIP)
+        let maskHost = UInt32(bigEndian: subnetMask)
+        let netHost = sHost & maskHost
+        let bcastHost = netHost | ~maskHost
+
+        // 限制扫描范围为包含本机 IP 的 /24 子网交集，最多 254 个目标
+        let slash24Net = sHost & 0xFFFF_FF00
+        let slash24Bcast = slash24Net | 0x0000_00FF
+        let scanStart = max(netHost &+ 1, slash24Net &+ 1)
+        let scanEnd = min(bcastHost > 0 ? bcastHost - 1 : slash24Bcast - 1, slash24Bcast - 1)
+        guard scanStart <= scanEnd else { return [] }
+
+        var targets: [UInt32] = []
+        targets.reserveCapacity(254)
+        var cur = scanStart
+        while cur <= scanEnd {
+            if cur != sHost {
+                targets.append(cur.bigEndian)
+            }
+            if targets.count >= 254 || cur == UInt32.max { break }
+            cur += 1
+        }
+        guard !targets.isEmpty else { return [] }
+
+        for (idx, targetNet) in targets.enumerated() {
+            if let req = RawFrameCodec.buildARPRequestFrame(
+                senderMAC: senderMAC,
+                senderIP: senderIP,
+                targetIP: targetNet
+            ) {
+                req.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    while true {
+                        let w = Darwin.write(fd, base, raw.count)
+                        if w < 0 && errno == EINTR { continue }
+                        break
+                    }
+                }
+            }
+            if idx % 16 == 15 {
+                usleep(1500)
+            }
+        }
+
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(100, waitMs)) * 1_000_000
+        var buf = [UInt8](repeating: 0, count: Int(actualLen))
+        var seen = Set<String>()
+        var results: [(ip: String, mac: String)] = []
+
+        while true {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            guard nowNs < deadline else { break }
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let remMs = Int32(max(1, Int((deadline - nowNs) / 1_000_000)))
+            let pr = poll(&pfd, 1, min(remMs, 50))
+            if pr < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                break
+            }
+            if pr > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
+                let n = Darwin.read(fd, &buf, buf.count)
+                if n > 0 {
+                    extractFrames(from: buf, count: n) { frame in
+                        if let reply = RawFrameCodec.parseARPReply(frame),
+                           seen.insert(reply.mac).inserted {
+                            results.append(reply)
+                        }
+                    }
+                }
+            }
+        }
+        return results
     }
 }
 #endif

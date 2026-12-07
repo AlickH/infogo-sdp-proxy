@@ -158,8 +158,7 @@ public struct DHCPMessage: Equatable, Sendable {
                 }
                 msg.dnsServers = servers
             case 12 where len > 0:
-                let raw = String(decoding: val, as: UTF8.self)
-                let cleaned = raw.trimmingCharacters(in: .controlCharacters.union(.whitespacesAndNewlines))
+                let cleaned = DeviceFingerprinter.decodeLANHostname(val)
                 if !cleaned.isEmpty { msg.hostname = String(cleaned.prefix(64)) }
             case 50 where len == 4:
                 msg.requestedIP = readBE32(Array(val), 0).bigEndian
@@ -500,10 +499,11 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
         for rec in copy.values {
             let hasActiveLease = !rec.ip.isEmpty && (rec.expiresAt > now || rec.staticIP != nil)
             let isOnline = (now - rec.lastSeen) < 3600 || rec.expiresAt > now
+            let cleanHostname = rec.hostname.contains("\u{FFFD}") ? "" : rec.hostname
             let info = DHCPLeaseInfo(
                 mac: rec.mac,
                 ip: rec.ip,
-                hostname: rec.hostname,
+                hostname: cleanHostname,
                 expiresAt: rec.expiresAt,
                 staticBound: rec.staticIP != nil,
                 staticIP: rec.staticIP,
@@ -544,8 +544,23 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
         let mac = RawFrameCodec.formatMAC(msg.chaddr)
         let inferredOS = DeviceFingerprinter.osHintFromDHCP(
             vendorClass: msg.vendorClassID,
-            paramRequestList: msg.paramRequestList
+            paramRequestList: msg.paramRequestList,
+            hostname: msg.hostname
         )
+        let observedIPNet: UInt32? = msg.ciaddr != 0 ? msg.ciaddr : msg.requestedIP
+        var observedLANIP: String? = nil
+        if let observedIPNet {
+            let obsHost = UInt32(bigEndian: observedIPNet)
+            if obsHost != 0 {
+                lock.lock()
+                let maskHost = UInt32(bigEndian: settings.subnetMask)
+                let serverNet = UInt32(bigEndian: settings.serverIP) & maskHost
+                lock.unlock()
+                if maskHost == 0 || (obsHost & maskHost) == serverNet {
+                    observedLANIP = GatewayRuleBuilder.formatIPv4(in_addr(s_addr: observedIPNet))
+                }
+            }
+        }
 
         lock.lock()
         var dirty = false
@@ -557,12 +572,23 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
                 rec.lastSeen = now
                 dirty = true
             }
+            if rec.hostname.contains("\u{FFFD}") {
+                rec.hostname = ""
+                dirty = true
+            }
             if let hn = msg.hostname, !hn.isEmpty, hn != rec.hostname {
                 rec.hostname = hn
                 dirty = true
             }
-            if let inferredOS, rec.osHint != inferredOS {
+            if let inferredOS, rec.osHint == nil || (rec.osHint == "Apple" && inferredOS != "Apple") {
                 rec.osHint = inferredOS
+                dirty = true
+            }
+            if let observedLANIP,
+               rec.ip.isEmpty,
+               rec.expiresAt <= now,
+               rec.staticIP == nil {
+                rec.ip = observedLANIP
                 dirty = true
             }
             devices[mac] = rec
@@ -581,7 +607,7 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
             }
             rec = PersistedDHCPState.DeviceRecord(
                 mac: mac,
-                ip: "",
+                ip: observedLANIP ?? "",
                 hostname: msg.hostname ?? "",
                 expiresAt: 0,
                 staticIP: nil,
@@ -912,7 +938,10 @@ final class DHCPServer: @unchecked Sendable {
     }
     private let frameQueue = DispatchQueue(label: "com.alick.flame.helper.dhcp.frame", qos: .userInitiated)
     private let persistQueue = DispatchQueue(label: "com.alick.flame.helper.dhcp.persist", qos: .utility)
+    private let scanQueue = DispatchQueue(label: "com.alick.flame.helper.dhcp.scan", qos: .utility)
     private var persistTimer: DispatchSourceTimer?
+    private var sweptNeighbors: [(ip: String, mac: String, seenAt: Double)] = []
+    private var isScanning = false
 
     private var config = DHCPConfigPayload(enabled: false)
     private var isRunning = false
@@ -1048,18 +1077,75 @@ final class DHCPServer: @unchecked Sendable {
         return (true, nil)
     }
 
+    func triggerRescan(gatewayNet: GatewayController.ActiveNetwork?) {
+        discovery?.rescan()
+        lock.lock()
+        if isScanning {
+            lock.unlock()
+            return
+        }
+        isScanning = true
+        let candidateIface = activeInterface.isEmpty ? config.interfaceName : activeInterface
+        lock.unlock()
+
+        scanQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.lock.lock()
+                self.isScanning = false
+                self.lock.unlock()
+            }
+
+            let interfaces = GatewayController.listPhysicalInterfaces()
+            let targetName = !candidateIface.isEmpty
+                ? candidateIface
+                : (gatewayNet?.interfaceName ?? interfaces.first(where: \.isPrimary)?.name ?? interfaces.first?.name ?? "")
+            guard let iface = interfaces.first(where: { $0.name == targetName }),
+                  let macBytes = RawFrameCodec.parseMAC(iface.macAddress),
+                  let senderIP = GatewayRuleBuilder.parseIPv4(iface.ipAddress)?.s_addr,
+                  let maskNet = GatewayRuleBuilder.parseIPv4(iface.subnetMask)?.s_addr else {
+                return
+            }
+
+            let swept = BPFDevice.arpSweep(
+                interfaceName: iface.name,
+                senderMAC: macBytes,
+                senderIP: senderIP,
+                subnetMask: maskNet
+            )
+            let now = Date().timeIntervalSince1970
+            self.lock.lock()
+            self.sweptNeighbors = swept.map { ($0.ip, $0.mac, now) }
+            self.lock.unlock()
+
+            for item in swept.prefix(64) {
+                self.discovery?.probeDeviceIfNeeded(
+                    ip: item.ip,
+                    needsHostname: true,
+                    needsModel: true,
+                    force: true
+                )
+            }
+        }
+    }
+
     func leasesPayload() -> DHCPLeasesPayload {
         let now = Date().timeIntervalSince1970
         lock.lock()
         let run = isRunning
         let cfg = config
-        let iface = activeInterface.isEmpty ? cfg.interfaceName : activeInterface
+        var iface = activeInterface.isEmpty ? cfg.interfaceName : activeInterface
         let conflict = conflictDetected
         let conflictIP = conflictServerIP
         let err = lastError
         let eng = engine
         let sIPNet = serverIPNet
+        let freshSwept = sweptNeighbors.filter { now - $0.seenAt < 600 }
         lock.unlock()
+
+        if iface.isEmpty {
+            iface = GatewayController.listPhysicalInterfaces().first(where: \.isPrimary)?.name ?? ""
+        }
 
         var leases: [DHCPLeaseInfo]
         var discovered: [DHCPLeaseInfo]
@@ -1083,10 +1169,14 @@ final class DHCPServer: @unchecked Sendable {
             (leases, discovered) = dummyEngine.snapshotLeases(now: now)
         }
 
-        // 合并当前物理网卡 ARP 邻居表中的局域网活跃设备（白名单模式下默认未勾选，便于用户直接勾选授权）
+        // 合并当前物理网卡 ARP 邻居表与主动 ARP 扫描结果，并建立 MAC -> IP 映射回填缺失 IP
+        var arpByMAC: [String: String] = [:]
+        for item in freshSwept {
+            arpByMAC[item.mac.lowercased()] = item.ip
+        }
+
         let routerIP = GatewayController.readPhysicalRouterIP(forInterface: iface.isEmpty ? nil : iface)
         if !iface.isEmpty, GatewayRuleBuilder.isValidPhysicalInterfaceName(iface) {
-            let knownMACs = Set((leases + discovered).map { $0.mac.lowercased() })
             let ifaceInfo = GatewayController.listPhysicalInterfaces().first(where: { $0.name == iface })
             let effectiveServerIPNet = sIPNet != 0 ? sIPNet : (ifaceInfo.flatMap { GatewayRuleBuilder.parseIPv4($0.ipAddress)?.s_addr } ?? 0)
             let selfIPStr = effectiveServerIPNet != 0
@@ -1099,10 +1189,16 @@ final class DHCPServer: @unchecked Sendable {
                 subnetMaskNet: subnetMask,
                 excludeIP: selfIPStr
             )
-            for neighbor in arpNeighbors where !knownMACs.contains(neighbor.mac) {
+            for neighbor in arpNeighbors {
+                arpByMAC[neighbor.mac.lowercased()] = neighbor.ip
+            }
+
+            let knownMACs = Set((leases + discovered).map { $0.mac.lowercased() })
+            var appendedMACs = Set<String>()
+            for (mac, ip) in arpByMAC where !knownMACs.contains(mac) && appendedMACs.insert(mac).inserted {
                 discovered.append(DHCPLeaseInfo(
-                    mac: neighbor.mac,
-                    ip: neighbor.ip,
+                    mac: mac,
+                    ip: ip,
                     hostname: "",
                     expiresAt: 0,
                     staticBound: false,
@@ -1110,26 +1206,52 @@ final class DHCPServer: @unchecked Sendable {
                     allowed: cfg.mode != .whitelist,
                     lastSeen: now,
                     online: true,
-                    vendor: DeviceFingerprinter.vendorForMAC(neighbor.mac),
-                    isPrivateMAC: DeviceFingerprinter.isPrivateMAC(neighbor.mac)
+                    vendor: DeviceFingerprinter.vendorForMAC(mac),
+                    isPrivateMAC: DeviceFingerprinter.isPrivateMAC(mac)
                 ))
             }
         }
 
         func enrich(_ item: DHCPLeaseInfo) -> DHCPLeaseInfo {
-            let mdns = item.ip.isEmpty ? nil : discovery?.lookup(ip: item.ip)
-            let resolvedHostname = item.hostname.isEmpty ? (mdns?.name ?? "") : item.hostname
-            if resolvedHostname.isEmpty && !item.ip.isEmpty {
-                discovery?.probeNetBIOSIfNeeded(ip: item.ip)
+            let normMAC = item.mac.lowercased()
+            let resolvedIP = item.ip.isEmpty ? (arpByMAC[normMAC] ?? "") : item.ip
+            let mdns = discovery?.lookup(ip: resolvedIP, mac: normMAC)
+
+            let cleanItemHost = item.hostname.contains("\u{FFFD}") ? "" : item.hostname
+            let cleanMDNSHost = (mdns?.name?.contains("\u{FFFD}") == false) ? mdns?.name : nil
+            let resolvedHostname = cleanItemHost.isEmpty ? (cleanMDNSHost ?? "") : cleanItemHost
+
+            var resolvedModel = item.model ?? mdns?.model
+            if (resolvedModel?.isEmpty ?? true), !resolvedHostname.isEmpty {
+                resolvedModel = DeviceFingerprinter.modelHintFromHostname(resolvedHostname)
             }
-            let resolvedModel = item.model ?? mdns?.model
-            let resolvedOS = item.osHint ?? mdns?.osHint
-            let resolvedVendor = item.vendor ?? DeviceFingerprinter.vendorForMAC(item.mac)
-            let priv = item.isPrivateMAC ?? DeviceFingerprinter.isPrivateMAC(item.mac)
-            let routerFlag = (routerIP != nil && item.ip == routerIP)
+
+            if !resolvedIP.isEmpty {
+                discovery?.probeDeviceIfNeeded(
+                    ip: resolvedIP,
+                    needsHostname: resolvedHostname.isEmpty,
+                    needsModel: resolvedModel == nil
+                )
+            }
+
+            var resolvedOS = item.osHint
+            if mdns?.osHint == "iOS" {
+                resolvedOS = "iOS"
+            } else if resolvedOS == nil {
+                resolvedOS = mdns?.osHint
+            }
+            if !resolvedHostname.isEmpty,
+               let hostOS = DeviceFingerprinter.osHintFromDHCP(vendorClass: nil, paramRequestList: [], hostname: resolvedHostname),
+               resolvedOS == nil || (resolvedOS == "Apple" && hostOS != "Apple") {
+                resolvedOS = hostOS
+            }
+
+            let resolvedVendor = item.vendor ?? DeviceFingerprinter.vendorForMAC(normMAC)
+            let priv = item.isPrivateMAC ?? DeviceFingerprinter.isPrivateMAC(normMAC)
+            let routerFlag = (routerIP != nil && !resolvedIP.isEmpty && resolvedIP == routerIP)
             return DHCPLeaseInfo(
                 mac: item.mac,
-                ip: item.ip,
+                ip: resolvedIP,
                 hostname: resolvedHostname,
                 expiresAt: item.expiresAt,
                 staticBound: item.staticBound,

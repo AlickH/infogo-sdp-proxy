@@ -21,6 +21,7 @@ public protocol FlameHelperXPCProtocol {
     func applyDHCPConfig(_ configData: Data, reply: @escaping (Bool, String?) -> Void)
     func stopDHCP(_ reply: @escaping (Bool, String?) -> Void)
     func setDevicePolicy(mac: String, allowed: Bool, staticIP: String?, reply: @escaping (Bool, String?) -> Void)
+    func rescanDevices(_ reply: @escaping (Bool, String?) -> Void)
 }
 
 public struct HelperStatusPayload: Codable, Equatable, Sendable {

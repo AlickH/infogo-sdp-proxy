@@ -376,11 +376,13 @@ struct Suite07Main {
                 let macStr = RawFrameCodec.formatMAC(mac)
                 let xid = Gen.uint32(&rng)
 
-                // 1. Whitelist mode: unauthorized MAC is silently ignored, but recorded in discoveredDevices
-                let disc = DHCPMessage(op: 1, xid: xid, flags: 0x8000, chaddr: mac, messageType: .discover, hostname: "iPhone-Test")
+                // 1. Whitelist mode: unauthorized MAC is silently ignored, but recorded in discoveredDevices (preserving observed ciaddr/requestedIP without creating active lease)
+                let observedIP = GatewayRuleBuilder.parseIPv4("192.168.1.77")!.s_addr
+                let disc = DHCPMessage(op: 1, xid: xid, flags: 0x8000, chaddr: mac, messageType: .discover, hostname: "iPhone-Test", requestedIP: observedIP)
                 try propAssert(engine.handleMessage(disc, now: now) == nil, "unauthorized MAC ignored in whitelist mode")
                 let snap1 = engine.snapshotLeases(now: now)
-                try propAssert(snap1.discovered.contains(where: { $0.mac == macStr && $0.hostname == "iPhone-Test" }), "discovered device recorded")
+                try propAssert(snap1.discovered.contains(where: { $0.mac == macStr && $0.hostname == "iPhone-Test" && $0.ip == "192.168.1.77" }), "discovered device recorded with observed IP")
+                try propAssert(snap1.leases.isEmpty, "unauthorized device must not enter active leases")
 
                 // 2. Authorize MAC → DISCOVER yields OFFER, REQUEST yields ACK with Router=DNS=serverIP & 1800s lease
                 try propAssert(engine.setDevicePolicy(mac: macStr, allowed: true, staticIP: nil, now: now), "authorize MAC")
@@ -466,18 +468,54 @@ struct Suite07Main {
             try propAssertEqual(DeviceFingerprinter.vendorForMAC("a0:36:bc:66:fe:67"), "华硕", "OUI lookup for ASUSTek")
             try propAssertEqual(DeviceFingerprinter.vendorForMAC("10:90:fa:38:d9:83"), "Apple", "OUI lookup for Apple")
 
-            // Apple model prettifier
+            // Apple model prettifier (including Mac17,x) & hostname model hint
             try propAssertEqual(DeviceFingerprinter.friendlyAppleModel("MacBookPro18,1"), "MacBook Pro", "MacBook Pro model")
+            try propAssertEqual(DeviceFingerprinter.friendlyAppleModel("Mac17,5"), "Mac", "Mac17,5 model")
             try propAssertEqual(DeviceFingerprinter.friendlyAppleModel("iPhone16,2"), "iPhone", "iPhone model")
             try propAssertEqual(DeviceFingerprinter.friendlyAppleModel("AudioAccessory5,1"), "HomePod", "HomePod model")
+            try propAssertEqual(DeviceFingerprinter.modelHintFromHostname("APhone"), nil, "APhone doesn't force iPhone without mobdev2")
+            try propAssertEqual(DeviceFingerprinter.modelHintFromHostname("iPhone-15"), "iPhone", "hostname iPhone hint")
+            try propAssertEqual(DeviceFingerprinter.modelHintFromHostname("iPad-Pro"), "iPad", "hostname iPad hint")
 
-            // DHCP Option 55/60 OS fingerprinting + codec round-trip
+            // GB18030 / UTF-8 hostname decoding
+            try propAssertEqual(DeviceFingerprinter.decodeLANHostname(Array("MacBook-Pro".utf8)), "MacBook-Pro", "UTF-8 hostname")
+            let gbBytes: [UInt8] = [0xCD, 0xF5, 0xD0, 0xA1, 0xC3, 0xF7, 0x2D, 0x50, 0x43, 0x20, 0x00] // "王小明-PC" in GB18030
+            try propAssertEqual(DeviceFingerprinter.decodeLANHostname(gbBytes), "王小明-PC", "GB18030 hostname")
+
+            // DHCP Option 55/60 OS fingerprinting + HarmonyOS/Android non-Apple regression
             let applePRL: [UInt8] = [1, 121, 3, 6, 15, 114, 119, 252]
             try propAssertEqual(DeviceFingerprinter.osHintFromDHCP(vendorClass: nil, paramRequestList: applePRL), "Apple", "Apple PRL")
+            let harmonyPRL: [UInt8] = [1, 3, 6, 15, 26, 28, 51, 58, 59, 114, 121]
+            try propAssertEqual(DeviceFingerprinter.osHintFromDHCP(vendorClass: nil, paramRequestList: harmonyPRL, hostname: "ALN-AL80"), "Android", "HarmonyOS ALN-AL80 must not be tagged Apple")
             let winPRL: [UInt8] = [1, 3, 6, 15, 44, 46, 47, 249]
             try propAssertEqual(DeviceFingerprinter.osHintFromDHCP(vendorClass: "MSFT 5.0", paramRequestList: winPRL), "Windows", "Windows PRL")
             let androidPRL: [UInt8] = [1, 3, 6, 15, 26, 28, 51, 58, 59]
             try propAssertEqual(DeviceFingerprinter.osHintFromDHCP(vendorClass: "android-dhcp-14", paramRequestList: androidPRL), "Android", "Android PRL")
+
+            // mDNS reverse PTR codec & RawFrameCodec.parseARPReply
+            guard let ptrQuery = MDNSCodec.buildReversePTRQuery(ip: "192.168.77.5", transactionID: 0x1234) else {
+                throw PropFailure("failed to build reverse mDNS PTR query")
+            }
+            try propAssert(ptrQuery.count > 20, "mDNS PTR query non-empty")
+            var ptrResp: [UInt8] = [
+                0x12, 0x34, 0x84, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+                0x01, 0x35, 0x00, // name "5"
+                0x00, 0x0C, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78,
+                0x00, 14, // RDLENGTH = 14
+                6, 0x41, 0x50, 0x68, 0x6F, 0x6E, 0x65, // "APhone"
+                5, 0x6C, 0x6F, 0x63, 0x61, 0x6C,       // "local"
+                0x00
+            ]
+            try propAssertEqual(MDNSCodec.parseReversePTRResponse(Data(ptrResp)), "APhone", "mDNS PTR response decode")
+            var arpReplyFrame = [UInt8](repeating: 0, count: 42)
+            arpReplyFrame[12] = 0x08; arpReplyFrame[13] = 0x06
+            arpReplyFrame[20] = 0x00; arpReplyFrame[21] = 0x02
+            arpReplyFrame[22] = 0x10; arpReplyFrame[23] = 0x90; arpReplyFrame[24] = 0xFA
+            arpReplyFrame[25] = 0x38; arpReplyFrame[26] = 0xD9; arpReplyFrame[27] = 0x83
+            arpReplyFrame[28] = 192; arpReplyFrame[29] = 168; arpReplyFrame[30] = 77; arpReplyFrame[31] = 15
+            let parsedARP = RawFrameCodec.parseARPReply(Data(arpReplyFrame))
+            try propAssertEqual(parsedARP?.ip, "192.168.77.15", "ARP reply IP")
+            try propAssertEqual(parsedARP?.mac, "10:90:fa:38:d9:83", "ARP reply MAC")
 
             for i in 0..<max(trials, 200) {
                 let tid = Gen.uint16(&rng)

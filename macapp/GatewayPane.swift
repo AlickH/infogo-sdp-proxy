@@ -79,11 +79,18 @@ struct GatewayPane: View {
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    store.refreshAll()
+                    store.rescanAll()
                 } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
+                    if store.isRescanning {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(width: 16, height: 16)
+                    } else {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                    }
                 }
-                .help("刷新网关与设备状态")
+                .disabled(store.isRescanning)
+                .help("重新扫描局域网设备与网关状态")
                 .transaction { $0.animation = nil }
             }
         }
@@ -463,24 +470,24 @@ struct GatewayPane: View {
             .compactMap { $0 }
             .joined(separator: " ")
             .lowercased()
-        if combined.contains("iphone") { return "iphone" }
         if combined.contains("ipad") { return "ipad" }
+        if combined.contains("iphone") || combined.contains("ios") || combined.contains("aphone") { return "iphone" }
         if combined.contains("macbook") || combined.contains("mbp") { return "laptopcomputer" }
         if combined.contains("mac") || combined.contains("imac") { return "desktopcomputer" }
         if combined.contains("apple tv") || combined.contains("appletv") || combined.contains("tv") || combined.contains("cast") {
             return "appletv"
         }
-        if combined.contains("homepod") { return "homepod" }
+        if combined.contains("homepod") { return "homepodmini" }
         if combined.contains("watch") { return "applewatch" }
         if combined.contains("printer") { return "printer" }
         if combined.contains("synology") || combined.contains("qnap") || combined.contains("nas") {
             return "externaldrive.connected.to.line.below"
         }
-        if combined.contains("android") || combined.contains("pixel") || combined.contains("小米") ||
+        if combined.contains("android") || combined.contains("harmony") || combined.contains("pixel") || combined.contains("小米") ||
             combined.contains("华为") || combined.contains("oppo") || combined.contains("oneplus") ||
             combined.contains("vivo") || combined.contains("三星") || combined.contains("xiaomi") ||
-            combined.contains("huawei") {
-            return "smartphone"
+            combined.contains("huawei") || combined.contains("iqoo") || combined.contains("aln-") {
+            return "iphone"
         }
         if combined.contains("apple") { return "iphone" }
         if dev.isPrivateMAC == true { return "iphone.gen3" }

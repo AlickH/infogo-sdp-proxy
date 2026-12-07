@@ -29,13 +29,71 @@ public enum DeviceFingerprinter {
         return ouiTable[prefix]
     }
 
-    /// 根据 DHCP Option 60 (Vendor Class) 与 Option 55 (Parameter Request List) 推断操作系统。
-    public static func osHintFromDHCP(vendorClass: String?, paramRequestList: [UInt8]) -> String? {
+    /// 解码局域网主机名（优先严格 UTF-8，回退 GB18030 / Big5 / ISO-Latin1，消除中文乱码）。
+    public static func decodeLANHostname(_ bytes: ArraySlice<UInt8>) -> String {
+        decodeLANHostname(Array(bytes))
+    }
+
+    public static func decodeLANHostname(_ bytes: [UInt8]) -> String {
+        var trimmed = bytes
+        while let last = trimmed.last, last == 0x00 || last == 0x20 {
+            trimmed.removeLast()
+        }
+        guard !trimmed.isEmpty else { return "" }
+        let data = Data(trimmed)
+        let trimSet = CharacterSet.controlCharacters.union(.whitespacesAndNewlines)
+
+        func clean(_ str: String?) -> String? {
+            guard let str else { return nil }
+            let s = str.trimmingCharacters(in: trimSet)
+            guard !s.isEmpty, !s.contains("\u{FFFD}") else { return nil }
+            return s
+        }
+
+        if let utf8 = clean(String(bytes: data, encoding: .utf8)) {
+            return utf8
+        }
+        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        ))
+        if let gb = clean(String(bytes: data, encoding: gb18030)) {
+            return gb
+        }
+        let big5 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.big5_HKSCS_1999.rawValue)
+        ))
+        if let b5 = clean(String(bytes: data, encoding: big5)) {
+            return b5
+        }
+        return clean(String(bytes: data, encoding: .isoLatin1)) ?? ""
+    }
+
+    /// 根据 DHCP Option 60 (Vendor Class)、Option 55 (Parameter Request List) 与主机名推断操作系统。
+    public static func osHintFromDHCP(vendorClass: String?, paramRequestList: [UInt8], hostname: String? = nil) -> String? {
         if let vc = vendorClass?.lowercased(), !vc.isEmpty {
             if vc.contains("android") || vc.contains("dhcpcd") { return "Android" }
             if vc.contains("msft") { return "Windows" }
             if vc.contains("udhcp") || vc.contains("openwrt") || vc.contains("linux") { return "Linux" }
             if vc.contains("aaplbsdpc") { return "macOS" }
+        }
+        if let hn = hostname?.lowercased(), !hn.isEmpty {
+            if hn.contains("iphone") || hn.contains("ipad") || hn.contains("macbook") ||
+                hn.contains("imac") || hn.contains("mac-mini") || hn.contains("macmini") ||
+                hn.contains("mac-studio") || hn.contains("macstudio") || hn.contains("homepod") ||
+                hn.contains("apple-tv") || hn.contains("appletv") {
+                return "Apple"
+            }
+            if hn.hasPrefix("desktop-") || hn.hasPrefix("laptop-") || hn.hasPrefix("win-") {
+                return "Windows"
+            }
+            let androidMarkers = [
+                "huawei", "honor", "aln-", "bra-", "lna-", "ada-", "els-", "noh-", "oce-",
+                "vog-", "pgt-", "bvl-", "vivo", "iqoo", "oppo", "oneplus", "redmi",
+                "xiaomi", "poco", "galaxy", "sm-", "m20", "m21",
+            ]
+            if androidMarkers.contains(where: { hn.contains($0) }) {
+                return "Android"
+            }
         }
         guard !paramRequestList.isEmpty else { return nil }
         let set = Set(paramRequestList)
@@ -43,17 +101,35 @@ public enum DeviceFingerprinter {
         if set.contains(249) || (set.contains(44) && set.contains(46)) {
             return "Windows"
         }
-        // Apple (iOS / macOS / iPadOS / tvOS): 请求 1, 121, 3, 6, 15 + 119 (Domain Search) 或 252 (WPAD) 或 114 (Captive Portal)，且不含 NetBIOS 44/46
-        if !set.contains(44) && !set.contains(46) &&
-            set.contains(1) && set.contains(3) && set.contains(6) && set.contains(15) &&
-            (set.contains(119) || set.contains(252) || set.contains(114) || set.contains(121)) {
-            return "Apple"
-        }
-        // Android: 常见 dhcpcd 组合 (1, 3, 6, 15, 26, 28, 51, 58, 59)，不带 119/252/249
-        if set.contains(1) && set.contains(3) && set.contains(6) && set.contains(28) &&
-            set.contains(51) && !set.contains(119) && !set.contains(249) {
+        // Android / HarmonyOS: 先于 Apple 判断！部分安卓/鸿蒙机型也会请求 114/121，但必带 51/58/59 (Lease/T1/T2) 或 28 (Broadcast)
+        if (set.contains(51) && (set.contains(58) || set.contains(59))) ||
+            (set.contains(28) && set.contains(51) && !set.contains(119) && !set.contains(252)) {
             return "Android"
         }
+        // Apple (iOS / macOS / iPadOS / tvOS): 不请求 44/46/51/58/59，通常带 119 (Domain Search) 与 252 (WPAD) 或 121+119/252
+        if !set.contains(44) && !set.contains(46) &&
+            !set.contains(51) && !set.contains(58) && !set.contains(59) &&
+            set.contains(1) && set.contains(3) && set.contains(6) && set.contains(15) &&
+            ((set.contains(119) && set.contains(252)) || (set.contains(121) && (set.contains(119) || set.contains(252)))) {
+            return "Apple"
+        }
+        return nil
+    }
+
+    /// 从主机名推断 Apple 常见设备类型（如 `APhone` / `iPhone` / `iPad` / `MacBook`）。
+    public static func modelHintFromHostname(_ hostname: String) -> String? {
+        let lower = hostname.lowercased()
+        guard !lower.isEmpty else { return nil }
+        if lower.contains("ipad") { return "iPad" }
+        if lower.contains("iphone") { return "iPhone" }
+        if lower.contains("macbook pro") || lower.contains("macbookpro") { return "MacBook Pro" }
+        if lower.contains("macbook air") || lower.contains("macbookair") { return "MacBook Air" }
+        if lower.contains("macbook") { return "MacBook" }
+        if lower.contains("imac") { return "iMac" }
+        if lower.contains("mac mini") || lower.contains("macmini") { return "Mac mini" }
+        if lower.contains("mac studio") || lower.contains("macstudio") { return "Mac Studio" }
+        if lower.contains("homepod") { return "HomePod" }
+        if lower.contains("apple tv") || lower.contains("appletv") { return "Apple TV" }
         return nil
     }
 
@@ -69,7 +145,9 @@ public enum DeviceFingerprinter {
         if lower.hasPrefix("macmini") { return "Mac mini" }
         if lower.hasPrefix("macstudio") { return "Mac Studio" }
         if lower.hasPrefix("macpro") { return "Mac Pro" }
-        if lower.hasPrefix("mac14,") || lower.hasPrefix("mac15,") || lower.hasPrefix("mac16,") { return "Mac" }
+        if lower.hasPrefix("mac"), lower.dropFirst(3).first?.isNumber == true, lower.contains(",") {
+            return "Mac"
+        }
         if lower.hasPrefix("iphone") { return "iPhone" }
         if lower.hasPrefix("ipad") { return "iPad" }
         if lower.hasPrefix("appletv") { return "Apple TV" }
@@ -207,8 +285,7 @@ public enum NetBIOSCodec {
             let isGroup = (flags & 0x8000) != 0
             // 0x00 unique = Workstation name
             if suffix == 0x00 && !isGroup {
-                let rawName = String(decoding: b[entryStart..<(entryStart + 15)], as: UTF8.self)
-                    .trimmingCharacters(in: .whitespacesAndNewlines.union(.controlCharacters))
+                let rawName = DeviceFingerprinter.decodeLANHostname(b[entryStart..<(entryStart + 15)])
                 if !rawName.isEmpty && !rawName.hasPrefix("__MSBROWSE__") {
                     return rawName
                 }
@@ -218,7 +295,123 @@ public enum NetBIOSCodec {
     }
 }
 
-// MARK: - 运行时多源局域网发现服务（Bonjour / mDNS + 单播 NetBIOS）
+// MARK: - mDNS 反向 PTR 查询编解码（纯函数）
+
+public enum MDNSCodec {
+    public static func buildReversePTRQuery(ip: String, transactionID: UInt16 = 0) -> Data? {
+        let parts = ip.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ".")
+        guard parts.count == 4 else { return nil }
+        for p in parts {
+            guard let v = UInt8(p), Int(v) >= 0 else { return nil }
+        }
+        var pkt: [UInt8] = [
+            UInt8((transactionID >> 8) & 0xFF), UInt8(transactionID & 0xFF),
+            0x00, 0x00, // Flags: standard query
+            0x00, 0x01, // QDCOUNT = 1
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]
+        let labels = parts.reversed().map(String.init) + ["in-addr", "arpa"]
+        for label in labels {
+            let utf8 = Array(label.utf8)
+            guard !utf8.isEmpty, utf8.count <= 63 else { return nil }
+            pkt.append(UInt8(utf8.count))
+            pkt.append(contentsOf: utf8)
+        }
+        pkt.append(0x00)
+        pkt.append(contentsOf: [0x00, 0x0C]) // QTYPE = PTR (12)
+        pkt.append(contentsOf: [0x80, 0x01]) // QCLASS = IN + QU bit (unicast response preferred)
+        return Data(pkt)
+    }
+
+    public static func parseReversePTRResponse(_ data: Data) -> String? {
+        let b = Array(data)
+        guard b.count >= 12 else { return nil }
+        guard (b[2] & 0x80) != 0 else { return nil } // Must be response
+        let qdCount = (Int(b[4]) << 8) | Int(b[5])
+        let anCount = (Int(b[6]) << 8) | Int(b[7])
+        guard anCount > 0 else { return nil }
+
+        var idx = 12
+        for _ in 0..<qdCount {
+            guard let next = skipName(b, at: idx), next + 4 <= b.count else { return nil }
+            idx = next + 4
+        }
+
+        for _ in 0..<anCount {
+            guard let afterName = skipName(b, at: idx), afterName + 10 <= b.count else { return nil }
+            let rrType = (UInt16(b[afterName]) << 8) | UInt16(b[afterName + 1])
+            let rdLength = (Int(b[afterName + 8]) << 8) | Int(b[afterName + 9])
+            let rdataIdx = afterName + 10
+            guard rdataIdx + rdLength <= b.count else { return nil }
+            if rrType == 12 { // PTR
+                if let name = readName(b, at: rdataIdx) {
+                    let cleaned = stripLocalSuffix(name)
+                    if !cleaned.isEmpty {
+                        return cleaned
+                    }
+                }
+            }
+            idx = rdataIdx + rdLength
+        }
+        return nil
+    }
+
+    private static func stripLocalSuffix(_ name: String) -> String {
+        var s = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasSuffix(".") { s.removeLast() }
+        if s.lowercased().hasSuffix(".local") {
+            s = String(s.dropLast(6))
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func skipName(_ b: [UInt8], at start: Int) -> Int? {
+        var idx = start
+        var steps = 0
+        while idx < b.count && steps < 64 {
+            steps += 1
+            let len = Int(b[idx])
+            if len == 0 { return idx + 1 }
+            if (len & 0xC0) == 0xC0 {
+                return idx + 2 <= b.count ? idx + 2 : nil
+            }
+            idx += 1 + len
+        }
+        return nil
+    }
+
+    private static func readName(_ b: [UInt8], at start: Int) -> String? {
+        var idx = start
+        var labels: [String] = []
+        var hops = 0
+        var steps = 0
+        while idx < b.count && steps < 64 {
+            steps += 1
+            let len = Int(b[idx])
+            if len == 0 {
+                return labels.isEmpty ? nil : labels.joined(separator: ".")
+            }
+            if (len & 0xC0) == 0xC0 {
+                guard idx + 1 < b.count else { return nil }
+                let ptr = ((len & 0x3F) << 8) | Int(b[idx + 1])
+                guard ptr < b.count, hops < 16 else { return nil }
+                hops += 1
+                idx = ptr
+                continue
+            }
+            idx += 1
+            guard idx + len <= b.count else { return nil }
+            let label = DeviceFingerprinter.decodeLANHostname(b[idx..<(idx + len)])
+            if !label.isEmpty {
+                labels.append(label)
+            }
+            idx += len
+        }
+        return nil
+    }
+}
+
+// MARK: - 运行时多源局域网发现服务（Bonjour / mDNS + 单播 NetBIOS + Apple lockdownd）
 
 #if !HELPER_ATTRIBUTION_STANDALONE_TEST
 final class LANDeviceDiscoveryService: NSObject, NetServiceBrowserDelegate, NetServiceDelegate, @unchecked Sendable {
@@ -230,6 +423,9 @@ final class LANDeviceDiscoveryService: NSObject, NetServiceBrowserDelegate, NetS
     }
 
     private static let serviceTypes = [
+        "_apple-mobdev2._tcp.",
+        "_raop._tcp.",
+        "_rdlink._tcp.",
         "_companion-link._tcp.",
         "_airplay._tcp.",
         "_device-info._tcp.",
@@ -240,10 +436,11 @@ final class LANDeviceDiscoveryService: NSObject, NetServiceBrowserDelegate, NetS
     ]
 
     private let lock = NSLock()
-    private let netbiosQueue = DispatchQueue(label: "com.alick.flame.helper.netbios", qos: .utility, attributes: .concurrent)
+    private let probeQueue = DispatchQueue(label: "com.alick.flame.helper.probe", qos: .utility, attributes: .concurrent)
 
     private var byIP: [String: DiscoveredInfo] = [:]
-    private var lastNetBIOSProbe: [String: Double] = [:]
+    private var byMAC: [String: DiscoveredInfo] = [:]
+    private var lastProbe: [String: Double] = [:]
     private var browsers: [NetServiceBrowser] = []
     private var activeServices: [NetService] = []
     private var browserThread: Thread?
@@ -292,34 +489,104 @@ final class LANDeviceDiscoveryService: NSObject, NetServiceBrowserDelegate, NetS
         }
     }
 
-    func lookup(ip: String) -> DiscoveredInfo? {
+    /// 主动重启所有 Bonjour 浏览器并清空单播探测冷却时间。
+    func rescan() {
         lock.lock()
-        defer { lock.unlock() }
-        return byIP[ip]
+        lastProbe.removeAll()
+        let rl = browserRunLoop
+        lock.unlock()
+
+        guard let rl else {
+            start()
+            return
+        }
+        CFRunLoopPerformBlock(rl.getCFRunLoop(), CFRunLoopMode.defaultMode.rawValue) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let oldBrowsers = self.browsers
+            let oldServices = self.activeServices
+            self.browsers.removeAll()
+            self.activeServices.removeAll()
+            let stopped = self.stopRequested
+            self.lock.unlock()
+
+            for b in oldBrowsers { b.stop() }
+            for s in oldServices { s.stop() }
+            guard !stopped else { return }
+
+            var created: [NetServiceBrowser] = []
+            for svcType in Self.serviceTypes {
+                let browser = NetServiceBrowser()
+                browser.delegate = self
+                browser.schedule(in: rl, forMode: .default)
+                browser.searchForServices(ofType: svcType, inDomain: "local.")
+                created.append(browser)
+            }
+            self.lock.lock()
+            self.browsers = created
+            self.lock.unlock()
+        }
+        CFRunLoopWakeUp(rl.getCFRunLoop())
     }
 
-    /// 异步触发 NetBIOS UDP 137 单播名称查询（每 IP 最多 5 分钟一次，绝不阻塞 HTTP 响应）。
-    func probeNetBIOSIfNeeded(ip: String) {
+    func lookup(ip: String, mac: String? = nil) -> DiscoveredInfo? {
+        lock.lock()
+        defer { lock.unlock() }
+        let ipInfo = ip.isEmpty ? nil : byIP[ip]
+        let macInfo = mac.flatMap { $0.isEmpty ? nil : byMAC[$0.lowercased()] }
+        switch (ipInfo, macInfo) {
+        case (nil, nil):
+            return nil
+        case let (a?, nil):
+            return a
+        case let (nil, b?):
+            return b
+        case let (a?, b?):
+            return DiscoveredInfo(
+                name: (a.name?.isEmpty == false ? a.name : b.name),
+                model: (a.model?.isEmpty == false ? a.model : b.model),
+                osHint: (a.osHint?.isEmpty == false ? a.osHint : b.osHint),
+                updatedAt: max(a.updatedAt, b.updatedAt)
+            )
+        }
+    }
+
+    /// 异步触发局域网设备单播探测（反向 mDNS PTR + NetBIOS UDP 137 + iOS lockdownd TCP 62078），绝不阻塞 HTTP 响应。
+    func probeDeviceIfNeeded(ip: String, needsHostname: Bool, needsModel: Bool, force: Bool = false) {
+        guard needsHostname || needsModel else { return }
         guard GatewayRuleBuilder.parseIPv4(ip) != nil else { return }
         let now = Date().timeIntervalSince1970
         lock.lock()
-        if let info = byIP[ip], let name = info.name, !name.isEmpty {
+        if !force, let last = lastProbe[ip], now - last < 300 {
             lock.unlock()
             return
         }
-        if let last = lastNetBIOSProbe[ip], now - last < 300 {
-            lock.unlock()
-            return
+        if lastProbe.count > 256 {
+            lastProbe = lastProbe.filter { now - $0.value < 300 }
         }
-        if lastNetBIOSProbe.count > 256 {
-            lastNetBIOSProbe = lastNetBIOSProbe.filter { now - $0.value < 300 }
-        }
-        lastNetBIOSProbe[ip] = now
+        lastProbe[ip] = now
         lock.unlock()
 
-        netbiosQueue.async { [weak self] in
-            guard let name = Self.queryNetBIOSName(ip: ip), !name.isEmpty else { return }
-            self?.record(ip: ip, name: name, model: nil, osHint: nil)
+        probeQueue.async { [weak self] in
+            var resolvedName: String?
+            if needsHostname {
+                if let ptrName = Self.queryReverseMDNS(ip: ip), !ptrName.isEmpty {
+                    resolvedName = ptrName
+                    let modelHint = DeviceFingerprinter.modelHintFromHostname(ptrName)
+                    let osHint = DeviceFingerprinter.osHintFromDHCP(vendorClass: nil, paramRequestList: [], hostname: ptrName)
+                    self?.record(ip: ip, mac: nil, name: ptrName, model: modelHint, osHint: osHint)
+                } else if let nbName = Self.queryNetBIOSName(ip: ip), !nbName.isEmpty {
+                    resolvedName = nbName
+                    let osHint = DeviceFingerprinter.osHintFromDHCP(vendorClass: nil, paramRequestList: [], hostname: nbName)
+                    self?.record(ip: ip, mac: nil, name: nbName, model: nil, osHint: osHint)
+                }
+            }
+            if needsModel {
+                let alreadyHasModel = (resolvedName.flatMap { DeviceFingerprinter.modelHintFromHostname($0) } != nil)
+                if !alreadyHasModel && Self.probeTCPPort(ip: ip, port: 62078, timeoutMs: 200) {
+                    self?.record(ip: ip, mac: nil, name: nil, model: "iPhone / iPad", osHint: "iOS")
+                }
+            }
         }
     }
 
@@ -371,31 +638,75 @@ final class LANDeviceDiscoveryService: NSObject, NetServiceBrowserDelegate, NetS
 
     func netServiceDidResolveAddress(_ sender: NetService) {
         let ips = Self.extractIPv4Addresses(from: sender)
-        guard !ips.isEmpty else {
-            cleanupService(sender)
-            return
-        }
-
         let txt = sender.txtRecordData().map { NetService.dictionary(fromTXTRecord: $0) } ?? [:]
         func txtString(_ keys: [String]) -> String? {
             for key in keys {
-                if let data = txt[key],
-                   let val = String(data: data, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines.union(.controlCharacters)),
-                   !val.isEmpty {
-                    return val
+                if let data = txt[key] {
+                    let val = DeviceFingerprinter.decodeLANHostname(Array(data))
+                    if !val.isEmpty { return val }
                 }
             }
             return nil
         }
 
         let svcType = sender.type.lowercased()
-        let rawName = txtString(["fn"]) ?? sender.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let svcName = sender.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        var extractedMAC: String? = nil
+        var rawName = txtString(["fn"]) ?? svcName
+
+        if svcType.contains("_apple-mobdev2") {
+            if let atIdx = svcName.firstIndex(of: "@") {
+                let prefix = String(svcName[..<atIdx]).lowercased()
+                if prefix.split(separator: ":").count == 6 {
+                    extractedMAC = prefix
+                }
+            }
+            if let hn = sender.hostName {
+                var stripped = hn.trimmingCharacters(in: .whitespacesAndNewlines)
+                if stripped.hasSuffix(".") { stripped.removeLast() }
+                if stripped.lowercased().hasSuffix(".local") { stripped = String(stripped.dropLast(6)) }
+                if !stripped.isEmpty {
+                    rawName = stripped
+                } else if extractedMAC != nil {
+                    rawName = ""
+                }
+            } else if extractedMAC != nil {
+                rawName = ""
+            }
+        } else if svcType.contains("_raop"), let atIdx = svcName.firstIndex(of: "@") {
+            let prefix = String(svcName[..<atIdx])
+            let afterAt = String(svcName[svcName.index(after: atIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if prefix.count == 12, prefix.allSatisfy(\.isHexDigit) {
+                let lowerHex = prefix.lowercased()
+                var pairs: [String] = []
+                var idx = lowerHex.startIndex
+                for _ in 0..<6 {
+                    let next = lowerHex.index(idx, offsetBy: 2)
+                    pairs.append(String(lowerHex[idx..<next]))
+                    idx = next
+                }
+                extractedMAC = pairs.joined(separator: ":")
+            }
+            if !afterAt.isEmpty {
+                rawName = afterAt
+            }
+        }
+
         let rawModel = txtString(["rpMd", "model", "md", "am", "ty"])
-        let friendlyModel = rawModel.map { DeviceFingerprinter.friendlyAppleModel($0) }
+        var friendlyModel = rawModel.map { DeviceFingerprinter.friendlyAppleModel($0) }
+        if (friendlyModel?.isEmpty ?? true), !rawName.isEmpty {
+            friendlyModel = DeviceFingerprinter.modelHintFromHostname(rawName)
+        }
 
         var osHint: String? = nil
-        if svcType.contains("_companion-link") || svcType.contains("_airplay") || svcType.contains("_device-info") {
+        if svcType.contains("_apple-mobdev2") {
+            osHint = "iOS"
+            if friendlyModel == nil {
+                friendlyModel = "iPhone / iPad"
+            }
+        } else if svcType.contains("_companion-link") || svcType.contains("_airplay") ||
+                    svcType.contains("_device-info") || svcType.contains("_raop") ||
+                    svcType.contains("_rdlink") {
             osHint = "Apple"
         } else if svcType.contains("_googlecast") {
             osHint = "Cast"
@@ -403,8 +714,15 @@ final class LANDeviceDiscoveryService: NSObject, NetServiceBrowserDelegate, NetS
             osHint = "Printer"
         }
 
+        guard !ips.isEmpty || extractedMAC != nil else {
+            return
+        }
+        if ips.isEmpty, let mac = extractedMAC {
+            record(ip: nil, mac: mac, name: rawName.isEmpty ? nil : rawName, model: friendlyModel, osHint: osHint)
+            return
+        }
         for ip in ips {
-            record(ip: ip, name: rawName, model: friendlyModel, osHint: osHint)
+            record(ip: ip, mac: extractedMAC, name: rawName.isEmpty ? nil : rawName, model: friendlyModel, osHint: osHint)
         }
         cleanupService(sender)
     }
@@ -420,24 +738,41 @@ final class LANDeviceDiscoveryService: NSObject, NetServiceBrowserDelegate, NetS
         lock.unlock()
     }
 
-    private func record(ip: String, name: String?, model: String?, osHint: String?) {
+    private func record(ip: String?, mac: String?, name: String?, model: String?, osHint: String?) {
         let now = Date().timeIntervalSince1970
         lock.lock()
-        var existing = byIP[ip] ?? DiscoveredInfo(name: nil, model: nil, osHint: nil, updatedAt: now)
-        if let name, !name.isEmpty {
-            existing.name = name
+        if let ip, !ip.isEmpty {
+            var existing = byIP[ip] ?? DiscoveredInfo(name: nil, model: nil, osHint: nil, updatedAt: now)
+            if let name, !name.isEmpty { existing.name = name }
+            if let model, !model.isEmpty { existing.model = model }
+            if let osHint, !osHint.isEmpty {
+                if existing.osHint == nil || osHint == "iOS" {
+                    existing.osHint = osHint
+                }
+            }
+            existing.updatedAt = now
+            byIP[ip] = existing
+            if byIP.count > 256 {
+                let sorted = byIP.sorted { $0.value.updatedAt > $1.value.updatedAt }.prefix(192)
+                byIP = Dictionary(uniqueKeysWithValues: sorted.map { ($0.key, $0.value) })
+            }
         }
-        if let model, !model.isEmpty {
-            existing.model = model
-        }
-        if let osHint, !osHint.isEmpty, existing.osHint == nil {
-            existing.osHint = osHint
-        }
-        existing.updatedAt = now
-        byIP[ip] = existing
-        if byIP.count > 256 {
-            let sorted = byIP.sorted { $0.value.updatedAt > $1.value.updatedAt }.prefix(192)
-            byIP = Dictionary(uniqueKeysWithValues: sorted.map { ($0.key, $0.value) })
+        if let mac, !mac.isEmpty {
+            let norm = mac.lowercased()
+            var existing = byMAC[norm] ?? DiscoveredInfo(name: nil, model: nil, osHint: nil, updatedAt: now)
+            if let name, !name.isEmpty { existing.name = name }
+            if let model, !model.isEmpty { existing.model = model }
+            if let osHint, !osHint.isEmpty {
+                if existing.osHint == nil || osHint == "iOS" {
+                    existing.osHint = osHint
+                }
+            }
+            existing.updatedAt = now
+            byMAC[norm] = existing
+            if byMAC.count > 256 {
+                let sorted = byMAC.sorted { $0.value.updatedAt > $1.value.updatedAt }.prefix(192)
+                byMAC = Dictionary(uniqueKeysWithValues: sorted.map { ($0.key, $0.value) })
+            }
         }
         lock.unlock()
     }
@@ -498,6 +833,73 @@ final class LANDeviceDiscoveryService: NSObject, NetServiceBrowserDelegate, NetS
         let r = recv(sock, &buf, buf.count, 0)
         guard r > 0 else { return nil }
         return NetBIOSCodec.parseNameStatusResponse(Data(buf[0..<r]), expectedTransactionID: tid)
+    }
+
+    private static func queryReverseMDNS(ip: String) -> String? {
+        guard let query = MDNSCodec.buildReversePTRQuery(ip: ip),
+              let mdnsAddr = GatewayRuleBuilder.parseIPv4("224.0.0.251") else { return nil }
+        let sock = socket(AF_INET, SOCK_DGRAM, 0)
+        guard sock >= 0 else { return nil }
+        defer { close(sock) }
+
+        var tv = timeval(tv_sec: 0, tv_usec: 200_000)
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var sin = sockaddr_in()
+        sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        sin.sin_family = sa_family_t(AF_INET)
+        sin.sin_port = UInt16(5353).bigEndian
+        sin.sin_addr = mdnsAddr
+
+        let sent = query.withUnsafeBytes { raw -> ssize_t in
+            guard let base = raw.baseAddress else { return -1 }
+            return withUnsafePointer(to: &sin) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    sendto(sock, base, raw.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+        guard sent == query.count else { return nil }
+
+        var buf = [UInt8](repeating: 0, count: 1024)
+        let r = recv(sock, &buf, buf.count, 0)
+        guard r > 0 else { return nil }
+        return MDNSCodec.parseReversePTRResponse(Data(buf[0..<r]))
+    }
+
+    private static func probeTCPPort(ip: String, port: UInt16, timeoutMs: Int32) -> Bool {
+        guard let addr = GatewayRuleBuilder.parseIPv4(ip) else { return false }
+        let sock = socket(AF_INET, SOCK_STREAM, 0)
+        guard sock >= 0 else { return false }
+        defer { close(sock) }
+
+        let flags = fcntl(sock, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(sock, F_SETFL, flags | O_NONBLOCK)
+        }
+
+        var sin = sockaddr_in()
+        sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        sin.sin_family = sa_family_t(AF_INET)
+        sin.sin_port = port.bigEndian
+        sin.sin_addr = addr
+
+        let rc = withUnsafePointer(to: &sin) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                connect(sock, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if rc == 0 { return true }
+        guard errno == EINPROGRESS else { return false }
+
+        var pfd = pollfd(fd: sock, events: Int16(POLLOUT), revents: 0)
+        let pr = poll(&pfd, 1, timeoutMs)
+        guard pr > 0, (pfd.revents & Int16(POLLOUT)) != 0 else { return false }
+
+        var soErr: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(sock, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 else { return false }
+        return soErr == 0
     }
 }
 #endif

@@ -20,6 +20,7 @@ final class HelperGatewayStore: ObservableObject {
     @Published private(set) var dhcpLeases = DHCPLeasesPayload()
     @Published var lastActionError: String?
     @Published var isApplying = false
+    @Published private(set) var isRescanning = false
 
     var supportsGateway: Bool {
         isHelperRunning && features.contains("gateway")
@@ -105,6 +106,47 @@ final class HelperGatewayStore: ObservableObject {
     func refreshAll() {
         pollStatus()
         pollDetails()
+    }
+
+    /// 触发一次主动局域网重扫（ARP 全网段扫描 + Bonjour 重置 + mDNS/NetBIOS/iOS 探测），随后分阶段拉取结果。
+    func rescanAll() {
+        guard !isRescanning else { return }
+        isRescanning = true
+        refreshAll()
+
+        let conn = makeXPCConnection()
+        let proxy = conn.remoteObjectProxyWithErrorHandler { [weak self] _ in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    conn.invalidate()
+                    self?.refreshAll()
+                }
+            }
+        } as? FlameHelperXPCProtocol
+
+        if let proxy {
+            proxy.rescanDevices { [weak self] _, _ in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        conn.invalidate()
+                        self?.refreshAll()
+                    }
+                }
+            }
+        } else {
+            conn.invalidate()
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.pollDetails()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            self?.pollDetails()
+            self?.isRescanning = false
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            self?.pollDetails()
+        }
     }
 
     func pollStatus() {
@@ -396,7 +438,7 @@ final class HelperGatewayStore: ObservableObject {
         if let custom = deviceAliases[dev.mac.lowercased()], !custom.isEmpty {
             return custom
         }
-        if !dev.hostname.isEmpty {
+        if !dev.hostname.isEmpty, !dev.hostname.contains("\u{FFFD}") {
             return dev.hostname
         }
         if dev.isRouter == true {
