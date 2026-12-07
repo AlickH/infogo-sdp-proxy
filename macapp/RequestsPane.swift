@@ -1259,6 +1259,8 @@ private struct RequestsTableContainer: View {
             return rows.sorted { asc ? ($0.state < $1.state) : ($0.state > $1.state) }
         case \RequestRow.duration:
             return rows.sorted { asc ? ($0.duration < $1.duration) : ($0.duration > $1.duration) }
+        case \RequestRow.endedAt:
+            return rows.sorted { asc ? ($0.endedAt < $1.endedAt) : ($0.endedAt > $1.endedAt) }
         default:
             return rows.sorted { asc ? ($0.startedAt < $1.startedAt) : ($0.startedAt > $1.startedAt) }
         }
@@ -1406,6 +1408,8 @@ private struct RequestsNativeTableView: NSViewRepresentable {
             .init(id: RequestsColumn.bytesOut.rawValue, title: "已上传", minWidth: 60, idealWidth: 80, sortKey: "bytesOut"),
             .init(id: RequestsColumn.state.rawValue, title: "状态", minWidth: 62, idealWidth: 78, sortKey: "state"),
             .init(id: RequestsColumn.duration.rawValue, title: "耗时", minWidth: 52, idealWidth: 70, sortKey: "duration"),
+            .init(id: RequestsColumn.startedAt.rawValue, title: "开始时间", minWidth: 64, idealWidth: 76, sortKey: "startedAt"),
+            .init(id: RequestsColumn.endedAt.rawValue, title: "完成时间", minWidth: 64, idealWidth: 76, sortKey: "endedAt"),
         ]
 
         private static let appColumnExplicitKey = "sdp.requests.appColumnExplicit"
@@ -1648,6 +1652,8 @@ private struct RequestsNativeTableView: NSViewRepresentable {
             case \RequestRow.bytesOut: key = "bytesOut"
             case \RequestRow.state: key = "state"
             case \RequestRow.duration: key = "duration"
+            case \RequestRow.startedAt: key = "startedAt"
+            case \RequestRow.endedAt: key = "endedAt"
             default: return
             }
             let desc = [NSSortDescriptor(key: key, ascending: first.order == .forward)]
@@ -1753,6 +1759,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
             case "bytesOut": comparator = KeyPathComparator(\RequestRow.bytesOut, order: order)
             case "state": comparator = KeyPathComparator(\RequestRow.state, order: order)
             case "duration": comparator = KeyPathComparator(\RequestRow.duration, order: order)
+            case "endedAt": comparator = KeyPathComparator(\RequestRow.endedAt, order: order)
             default: comparator = KeyPathComparator(\RequestRow.startedAt, order: order)
             }
             onSortChange([comparator])
@@ -1875,6 +1882,18 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                 let cell = textCell(tableView, id: "cell.numRight", font: Self.digit11, alignment: .right, lineBreak: .byClipping)
                 cell.label.stringValue = item.durationText
                 cell.label.textColor = .labelColor
+                return cell
+
+            case RequestsColumn.startedAt.rawValue:
+                let cell = textCell(tableView, id: "cell.numRight", font: Self.digit11, alignment: .right, lineBreak: .byClipping)
+                cell.label.stringValue = item.startedAtText
+                cell.label.textColor = item.startedAt > 0 ? .labelColor : .tertiaryLabelColor
+                return cell
+
+            case RequestsColumn.endedAt.rawValue:
+                let cell = textCell(tableView, id: "cell.numRight", font: Self.digit11, alignment: .right, lineBreak: .byClipping)
+                cell.label.stringValue = item.endedAtText
+                cell.label.textColor = item.endedAt > 0 ? .labelColor : .tertiaryLabelColor
                 return cell
 
             default:
@@ -2557,7 +2576,7 @@ enum RequestsLimit {
 /// 对应回具体列，改了名字等于丢配置。
 enum RequestsColumn: String, CaseIterable {
     case target, port, remote, country, proto, policy, downloadRate, uploadRate, bytesIn, bytesOut,
-         state, duration
+         state, duration, startedAt, endedAt
 }
 
 /// 请求表格排序状态持久化（按列名 + 升降序存入 UserDefaults）。
@@ -2582,6 +2601,7 @@ private enum RequestSortStorage {
         case "bytesOut": return [KeyPathComparator(\RequestRow.bytesOut, order: order)]
         case "state": return [KeyPathComparator(\RequestRow.state, order: order)]
         case "duration": return [KeyPathComparator(\RequestRow.duration, order: order)]
+        case "endedAt": return [KeyPathComparator(\RequestRow.endedAt, order: order)]
         default: return [KeyPathComparator(\RequestRow.startedAt, order: order)]
         }
     }
@@ -2602,6 +2622,7 @@ private enum RequestSortStorage {
         case \RequestRow.bytesOut: col = "bytesOut"
         case \RequestRow.state: col = "state"
         case \RequestRow.duration: col = "duration"
+        case \RequestRow.endedAt: col = "endedAt"
         default: col = "startedAt"
         }
         UserDefaults.standard.set(col, forKey: columnKey)
@@ -3785,6 +3806,9 @@ struct RequestRow: Identifiable, Equatable, Sendable {
     let durationText: String
     let ended: Bool
     let startedAt: Double
+    let endedAt: Double
+    let startedAtText: String
+    let endedAtText: String
     let error: String?
     /// 源地址（本地 IP:端口），连接流向卡片按来源分组
     let localAddress: String?
@@ -3895,6 +3919,9 @@ struct RequestRow: Identifiable, Equatable, Sendable {
             : Self.short(duration)
         self.ended = ended
         self.startedAt = started
+        self.endedAt = endedAt ?? 0
+        self.startedAtText = Self.clockText(started > 0 ? started : nil)
+        self.endedAtText = Self.clockText(endedAt)
         self.error = errorText
         self.localAddress = r.localAddress
         self.localPort = Self.port(from: r.localAddress)
@@ -3991,6 +4018,9 @@ struct RequestRow: Identifiable, Equatable, Sendable {
         self.durationText = Self.short(duration)
         self.ended = ended
         self.startedAt = started
+        self.endedAt = endedAt ?? 0
+        self.startedAtText = Self.clockText(started > 0 ? started : nil)
+        self.endedAtText = Self.clockText(endedAt)
         self.error = r.error
         self.localAddress = r.localAddress
         self.localPort = Self.port(from: r.localAddress)
@@ -4136,6 +4166,21 @@ struct RequestRow: Identifiable, Equatable, Sendable {
         if total < 60 { return "\(total)s" }
         if total < 3600 { return "\(total / 60)m\(total % 60)s" }
         return "\(total / 3600)h\((total % 3600) / 60)m"
+    }
+
+    private static let clockLock = NSLock()
+    private nonisolated(unsafe) static let clockFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    private static func clockText(_ ts: Double?) -> String {
+        guard let ts, ts > 0 else { return "—" }
+        clockLock.lock()
+        let str = clockFormatter.string(from: Date(timeIntervalSince1970: ts))
+        clockLock.unlock()
+        return str
     }
 }
 
