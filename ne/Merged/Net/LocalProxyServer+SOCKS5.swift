@@ -164,13 +164,17 @@ extension LocalProxyServer {
                     ("Rule", meta.group.map { "Policy: \($0) → \(meta.policy ?? "DIRECT")" } ?? "Policy: \(meta.policy ?? "DIRECT")"),
                     ("Proxy", meta.isProxy ? "Connected via「\(meta.policy ?? "")」→ \(host):\(port)" : "Direct connected to \(host):\(port)"),
                 ]
+                let remoteInfo = initialRemoteAndCountry(host: host, realIP: meta.realIP)
                 let reqID = RequestLog.shared.begin(
                     host: host, port: port, rule: nil,
                     group: meta.group, policy: meta.policy,
                     kind: meta.isProxy ? "stream" : "direct",
                     proto: "SOCKS5",
                     localAddress: clientLocalAddr,
+                    remoteAddress: remoteInfo.remote,
+                    country: remoteInfo.country,
                     initialEvents: socksEvents)
+                backfillRemoteInfoIfNeeded(reqID: reqID, host: host, needsResolve: remoteInfo.needsResolve)
                 await relayStreams(client, upstream,
                                    isProxy: meta.isProxy,
                                    groupName: meta.group,

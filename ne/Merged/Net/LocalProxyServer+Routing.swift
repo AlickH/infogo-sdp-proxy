@@ -390,27 +390,48 @@ extension LocalProxyServer {
                               userAgent: String? = nil,
                               inType: String? = nil,
                               inPort: UInt16? = nil,
-                              localAddress: String? = nil) async throws -> (stream: ByteStream, isProxy: Bool, group: String?, policy: String?) {
+                              localAddress: String? = nil) async throws -> (stream: ByteStream, isProxy: Bool, group: String?, policy: String?, realIP: UInt32?) {
         do {
             switch try await plan(host: host, port: port, userAgent: userAgent,
                                   inType: inType, inPort: inPort) {
             case .direct:
-                return (try await direct(host: host, port: port), false, nil, nil)
+                return (try await direct(host: host, port: port), false, nil, nil, IPPrefix.parseIP(host))
             case .stream(let policy, let group, let ip):
                 return (try await dialStream(policy: policy, host: host, port: port,
                                              group: group, realIP: ip),
-                        true, group, policy)
+                        true, group, policy, ip ?? IPPrefix.parseIP(host))
             }
         } catch LocalProxyError.rejected(let requestedPolicy) {
             let effective = RejectAutoDropTracker.shared.effectiveMode(
                 for: requestedPolicy, host: host)
+            let rejectedIP = IPPrefix.parseIP(host).map { IPPrefix.string($0) }
             // 系统代理这条路上的拒绝同样要能在「最近请求」里看到。
             RequestLog.shared.noteRejected(host: host, port: port, rule: nil,
                                            policy: effective.rawValue,
                                            proto: "TCP",
                                            localAddress: localAddress,
-                                           remoteAddress: nil)
+                                           remoteAddress: rejectedIP ?? host,
+                                           country: rejectedIP.flatMap { StreamProxyEngine.countryText(for: $0) })
             throw LocalProxyError.rejected(effective)
+        }
+    }
+
+    /// 计算本地代理请求的初始对端地址与国家代码；若仅有域名尚未解析，则在后台异步解析后回填 RequestLog（零阻塞建连）。
+    func initialRemoteAndCountry(host: String, realIP: UInt32?) -> (remote: String, country: String?, needsResolve: Bool) {
+        if let ip = realIP ?? IPPrefix.parseIP(host) {
+            let ipStr = IPPrefix.string(ip)
+            return (ipStr, StreamProxyEngine.countryText(for: ipStr), false)
+        }
+        return (host, StreamProxyEngine.countryText(for: host), true)
+    }
+
+    func backfillRemoteInfoIfNeeded(reqID: UUID, host: String, needsResolve: Bool) {
+        guard needsResolve else { return }
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self, let ip = await self.resolvedIP(for: host) else { return }
+            let ipStr = IPPrefix.string(ip)
+            let country = StreamProxyEngine.countryText(for: ipStr)
+            RequestLog.shared.setRemoteInfo(reqID, remoteAddress: ipStr, country: country)
         }
     }
 

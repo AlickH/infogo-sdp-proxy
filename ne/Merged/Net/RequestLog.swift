@@ -41,9 +41,9 @@ final class RequestLog: @unchecked Sendable {
         /// 源地址（本地 IP:端口）。排查「是不是某台设备的流量」时要用。
         let localAddress: String?
         /// 远端真实 IP。假 IP 已还原，这里是最终拨号的地址。
-        let remoteAddress: String?
+        var remoteAddress: String?
         /// 远端 IP 的国家/地区代码（CN / US …），来自 GeoIP。
-        let country: String?
+        var country: String?
         /// 命中的规则原文，如 `DOMAIN-SUFFIX,google.com,PROXY`
         let rule: String?
         /// 规则指向的策略组名（规则第三段就是它）
@@ -290,6 +290,14 @@ final class RequestLog: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard let i = indexByID[id] else { return }
         ring[i]?.proto = proto
+    }
+
+    /// 异步解析完真实 IP 后回填远端地址与 GeoIP 国家代码（用于本地代理未预先解析 DNS 的连接）。
+    func setRemoteInfo(_ id: UUID, remoteAddress: String?, country: String?) {
+        lock.lock(); defer { lock.unlock() }
+        guard let i = indexByID[id] else { return }
+        if let remoteAddress, !remoteAddress.isEmpty { ring[i]?.remoteAddress = remoteAddress }
+        if let country, !country.isEmpty { ring[i]?.country = country }
     }
 
     /// 补充明文 HTTP 事务摘要与预览引用（供 UI 统一展示详情与请求/响应内容）。

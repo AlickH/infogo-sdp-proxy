@@ -443,12 +443,16 @@ final class LocalProxyServer: @unchecked Sendable {
                         ("Rule", meta.group.map { "Policy: \($0) → \(meta.policy)" } ?? "Policy: \(meta.policy)"),
                         ("Proxy", meta.isProxy ? "Connected via「\(meta.policy)」→ \(req.host):\(req.port)" : "Direct connected to \(req.host):\(req.port)"),
                     ]
+                    let remoteInfo = initialRemoteAndCountry(host: req.host, realIP: meta.realIP)
                     let reqID = RequestLog.shared.begin(
                         host: req.host, port: req.port, rule: nil,
                         group: meta.group, policy: meta.policy,
                         kind: meta.isProxy ? "stream" : "direct", proto: "HTTP",
                         localAddress: clientLocalAddr,
+                        remoteAddress: remoteInfo.remote,
+                        country: remoteInfo.country,
                         initialEvents: localInitialEvents)
+                    backfillRemoteInfoIfNeeded(reqID: reqID, host: req.host, needsResolve: remoteInfo.needsResolve)
                     let maskSensitive = mitmRuntimeSnapshot()?.capture.headerPolicy.maskSensitive ?? true
                     let httpTap = PlainHTTPPreviewTap(
                         store: TransactionStore.shared,
@@ -520,12 +524,16 @@ final class LocalProxyServer: @unchecked Sendable {
                                                                       inType: "HTTP",
                                                                       inPort: inbound.httpPort,
                                                                       localAddress: clientLocalAddr)
+                            let remoteInfo = initialRemoteAndCountry(host: host, realIP: meta.realIP)
                             let reqID = RequestLog.shared.begin(
                                 host: host, port: port, rule: nil,
                                 group: meta.group, policy: meta.policy,
                                 kind: meta.isProxy ? "stream" : "direct",
                                 proto: port == 443 ? "HTTPS" : "HTTP",
-                                localAddress: clientLocalAddr)
+                                localAddress: clientLocalAddr,
+                                remoteAddress: remoteInfo.remote,
+                                country: remoteInfo.country)
+                            backfillRemoteInfoIfNeeded(reqID: reqID, host: host, needsResolve: remoteInfo.needsResolve)
                             await relay(FDByteStream(fd: bridge.fd), meta.stream)
                             RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0, error: nil)
                         } catch {
@@ -536,10 +544,13 @@ final class LocalProxyServer: @unchecked Sendable {
                     }
 
                     Diag.log("proxy", "[CONNECT] MITM 接管 \(host):\(port)")
+                    let mitmRemoteInfo = initialRemoteAndCountry(host: host, realIP: nil)
                     nonisolated(unsafe) let opener = self
                     let ok = await mitm.intercept(
                         clientFD: bridge.fd, host: host, port: port,
                         localAddress: clientLocalAddr,
+                        remoteAddress: mitmRemoteInfo.remote,
+                        country: mitmRemoteInfo.country,
                         dialUpstream: { upstreamHost, upstreamPort, override in
                             // 请求级规则写 DIRECT 时强制直连（绕过连接级策略）。
                             if override == "DIRECT" {
@@ -579,13 +590,17 @@ final class LocalProxyServer: @unchecked Sendable {
                     ("Rule", meta.group.map { "Policy: \($0) → \(meta.policy ?? "DIRECT")" } ?? "Policy: \(meta.policy ?? "DIRECT")"),
                     ("Proxy", meta.isProxy ? "Connected via「\(meta.policy ?? "")」→ \(host):\(port)" : "Direct connected to \(host):\(port)"),
                 ]
+                let remoteInfo = initialRemoteAndCountry(host: host, realIP: meta.realIP)
                 let reqID = RequestLog.shared.begin(
                     host: host, port: port, rule: nil,
                     group: meta.group, policy: meta.policy,
                     kind: meta.isProxy ? "stream" : "direct",
                     proto: port == 443 ? "HTTPS" : "HTTP",
                     localAddress: clientLocalAddr,
+                    remoteAddress: remoteInfo.remote,
+                    country: remoteInfo.country,
                     initialEvents: connectEvents)
+                backfillRemoteInfoIfNeeded(reqID: reqID, host: host, needsResolve: remoteInfo.needsResolve)
                 await relayStreams(client, upstream,
                                    isProxy: meta.isProxy,
                                    groupName: meta.group,
