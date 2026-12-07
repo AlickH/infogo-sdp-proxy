@@ -916,12 +916,12 @@ struct GatewayPane: View {
         return String(format: "%.2f GB", d / (1024 * 1024 * 1024))
     }
 
-    // MARK: - 第二 / 三 / 四区：接管设备与局域网设备卡片
+    // MARK: - 第二 / 三 / 四区：DHCP 接管设备与局域网设备卡片
 
     private var managedDevicesSection: some View {
         let folded = isFolded("managed")
         return VStack(alignment: .leading, spacing: 12) {
-            TileSectionHeader(title: "接管设备", count: managedDevices.count) {
+            TileSectionHeader(title: "DHCP 接管设备", count: managedDevices.count) {
                 HStack(spacing: 4) {
                     if !lanDevices.isEmpty {
                         Menu {
@@ -937,7 +937,7 @@ struct GatewayPane: View {
                                     toastModel.show(
                                         icon: "checkmark.circle.fill",
                                         tint: .green,
-                                        message: "已将「\(name)」添加到接管设备",
+                                        message: "已将「\(name)」添加到 DHCP 接管设备",
                                         duration: 3.0
                                     )
                                 } label: {
@@ -954,7 +954,7 @@ struct GatewayPane: View {
                         .menuStyle(.borderlessButton)
                         .menuIndicator(.hidden)
                         .fixedSize()
-                        .help("从局域网设备添加到接管设备")
+                        .help("从局域网设备添加到 DHCP 接管设备")
                     }
 
                     if !managedDevices.isEmpty {
@@ -972,7 +972,7 @@ struct GatewayPane: View {
             }
 
             if managedDevices.isEmpty {
-                Text("暂未添加接管设备。可点击右上角「+」或下方设备卡片上的「+」按钮添加。")
+                Text("暂未添加 DHCP 接管设备。可点击右上角「+」或下方设备卡片上的「+」按钮添加。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 8)
@@ -1092,7 +1092,7 @@ struct GatewayPane: View {
                         toastModel.show(
                             icon: "checkmark.circle.fill",
                             tint: .green,
-                            message: "已将「\(title)」添加到接管设备",
+                            message: "已将「\(title)」添加到 DHCP 接管设备",
                             duration: 3.0
                         )
                     } label: {
@@ -1103,7 +1103,7 @@ struct GatewayPane: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("添加到接管设备")
+                    .help("添加到 DHCP 接管设备")
                 } else if dhcp.mode != .global {
                     Button {
                         store.setDevicePolicy(
@@ -1114,7 +1114,7 @@ struct GatewayPane: View {
                         toastModel.show(
                             icon: "minus.circle.fill",
                             tint: .secondary,
-                            message: "已将「\(title)」移出接管设备",
+                            message: "已将「\(title)」移出 DHCP 接管设备",
                             duration: 3.0
                         )
                     } label: {
@@ -1125,7 +1125,7 @@ struct GatewayPane: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("移出接管设备")
+                    .help("移出 DHCP 接管设备")
                 } else {
                     TileDisclosureArrow()
                 }
@@ -1136,7 +1136,7 @@ struct GatewayPane: View {
             activeSheet = .deviceDetail(dev.mac)
         }
         .contextMenu {
-            Button(dev.allowed ? "移出接管设备" : "添加到接管设备") {
+            Button(dev.allowed ? "移出 DHCP 接管设备" : "添加到 DHCP 接管设备") {
                 store.setDevicePolicy(
                     mac: dev.mac,
                     allowed: !dev.allowed,
@@ -1408,7 +1408,7 @@ struct GatewayPane: View {
                 Section("接管模式说明") {
                     modeGuideRow(
                         title: "白名单模式（推荐）",
-                        detail: "默认不接管新设备，仅接管手动添加到「接管设备」的设备，可与主路由 DHCP 安全共存。"
+                        detail: "默认不接管新设备，仅接管手动添加到「DHCP 接管设备」的设备，可与主路由 DHCP 安全共存。"
                     )
                     modeGuideRow(
                         title: "排除名单模式",
