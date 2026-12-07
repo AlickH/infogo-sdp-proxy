@@ -12,6 +12,10 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     private let watchdog = GatewayWatchdog()
     private var httpServer: LocalHTTPServer?
     private var xpcServer: XPCServer?
+    private let sigQueue = DispatchQueue(label: "com.alick.flame.helper.signals")
+    private var signalSources: [DispatchSourceSignal] = []
+    private let shutdownLock = NSLock()
+    private var hasShutDown = false
     private let selfBinaryHash: String? = {
         guard let path = Bundle.main.executablePath ?? ProcessInfo.processInfo.arguments.first,
               let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe) else {
@@ -67,7 +71,32 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
         restorePersistedServicesAsync()
     }
 
+    /// 在 nonisolated 类方法内注册信号处理器，避免 Swift 6 顶层代码的隐式 @MainActor 隔离
+    /// 导致后台 `sigQueue` 收到 SIGTERM/SIGINT 时触发 `_swift_task_checkIsolatedSwift` (SIGTRAP)。
+    func installSignalHandlers() {
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+        var sources: [DispatchSourceSignal] = []
+        for sig in [SIGTERM, SIGINT] {
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: sigQueue)
+            source.setEventHandler { [weak self] in
+                self?.shutdown()
+                exit(0)
+            }
+            source.resume()
+            sources.append(source)
+        }
+        signalSources = sources
+    }
+
     func shutdown() {
+        shutdownLock.lock()
+        if hasShutDown {
+            shutdownLock.unlock()
+            return
+        }
+        hasShutDown = true
+        shutdownLock.unlock()
         // 严格按顺序清理：先停入口（XPC/HTTP）→ 停看门狗 → 同步落盘并停 DHCP → 停 :53 DNS → 清空 pf Anchor + 释放 pfctl token → 恢复 sysctl 原始值 → 停归属扫描
         xpcServer?.stop()
         httpServer?.stop()
@@ -283,23 +312,6 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
 
 let daemon = HelperDaemon()
 daemon.start()
-
-let sigQueue = DispatchQueue(label: "com.alick.flame.helper.signals")
-signal(SIGTERM, SIG_IGN)
-signal(SIGINT, SIG_IGN)
-
-let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: sigQueue)
-termSource.setEventHandler {
-    daemon.shutdown()
-    exit(0)
-}
-termSource.resume()
-
-let intSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
-intSource.setEventHandler {
-    daemon.shutdown()
-    exit(0)
-}
-intSource.resume()
+daemon.installSignalHandlers()
 
 dispatchMain()
