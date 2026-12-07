@@ -637,11 +637,76 @@ struct GatewayPane: View {
 
     // MARK: - 局域网代理设备分组（纯沙盒可用）
 
+    private var visibleLANProxyClients: [MergedTunnel.LANProxyClient] {
+        deduplicateClients(
+            lanProxyClients,
+            ip: \.ip,
+            online: \.online,
+            displayName: { lanProxyClientDisplayName($0) }
+        )
+    }
+
+    private var visibleLANGatewayClients: [MergedTunnel.LANGatewayClient] {
+        deduplicateClients(
+            lanGatewayClients,
+            ip: \.ip,
+            online: \.online,
+            displayName: { lanGatewayClientDisplayName($0) }
+        )
+    }
+
+    /// 当同一台设备切换 IP（例如从主路由 IP 切到 DHCP 分配 IP）时，NE 按 IP 建表会短暂残留旧 IP 记录。
+    /// 结合 Helper 在线 ARP 表（或在线态）自动隐藏已失效的同设备旧 IP，但若两个 IP 同时在 ARP 在线则保留。
+    private func deduplicateClients<T>(
+        _ clients: [T],
+        ip: KeyPath<T, String>,
+        online: KeyPath<T, Bool>,
+        displayName: (T) -> String
+    ) -> [T] {
+        guard clients.count > 1 else { return clients }
+        let onlineARPIPs = Set(allDevices.filter { $0.online && !$0.ip.isEmpty }.map(\.ip))
+        var groupedIndices: [String: [Int]] = [:]
+        for (idx, item) in clients.enumerated() {
+            let name = displayName(item).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty,
+                  name != item[keyPath: ip],
+                  !Self.isGenericDeviceLabel(name),
+                  name != "未命名设备",
+                  name != "隐私地址设备" else {
+                continue
+            }
+            let key = LANProxyDeviceDiscovery.normalizedHostKey(name)
+            guard !key.isEmpty else { continue }
+            groupedIndices[key, default: []].append(idx)
+        }
+        var hidden = Set<Int>()
+        for indices in groupedIndices.values where indices.count > 1 {
+            if !onlineARPIPs.isEmpty {
+                let activeInARP = indices.filter { onlineARPIPs.contains(clients[$0][keyPath: ip]) }
+                if !activeInARP.isEmpty {
+                    for idx in indices where !onlineARPIPs.contains(clients[idx][keyPath: ip]) {
+                        hidden.insert(idx)
+                    }
+                    continue
+                }
+            }
+            let activeOnline = indices.filter { clients[$0][keyPath: online] }
+            if !activeOnline.isEmpty {
+                for idx in indices where !clients[idx][keyPath: online] {
+                    hidden.insert(idx)
+                }
+            }
+        }
+        guard !hidden.isEmpty else { return clients }
+        return clients.enumerated().compactMap { hidden.contains($0.offset) ? nil : $0.element }
+    }
+
     private var lanProxyDevicesSection: some View {
         let folded = isFolded("lanProxyDevices")
+        let displayed = visibleLANProxyClients
         let hasOffline = lanProxyClients.contains { !$0.online }
         return VStack(alignment: .leading, spacing: 12) {
-            TileSectionHeader(title: "局域网代理设备", count: lanProxyClients.count) {
+            TileSectionHeader(title: "局域网代理设备", count: displayed.count) {
                 HStack(spacing: 4) {
                     if hasOffline {
                         Button {
@@ -659,7 +724,7 @@ struct GatewayPane: View {
                         .buttonStyle(.plain)
                         .help("清除离线设备记录")
                     }
-                    if !lanProxyClients.isEmpty {
+                    if !displayed.isEmpty {
                         TileFoldButton(folded: folded) {
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 if folded {
@@ -673,14 +738,14 @@ struct GatewayPane: View {
                 }
             }
 
-            if lanProxyClients.isEmpty {
+            if displayed.isEmpty {
                 Text("暂未检测到通过局域网代理连接的设备。其他设备配置代理并发起请求后将自动显示。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 8)
             } else {
                 TileFlow(minimumCardWidth: minimumCardWidth, folded: folded) {
-                    ForEach(lanProxyClients) { client in
+                    ForEach(displayed) { client in
                         lanProxyClientCard(client)
                     }
                 }
@@ -693,7 +758,7 @@ struct GatewayPane: View {
     }
 
     /// 在手动备注、Helper 设备名与主进程 Bonjour 发现名之间择优：
-    /// 手动备注始终优先；自动识别名中保留带点/空格/中文的 Bonjour 富显示名（如 `A.Phone` 优于 `.local` 简化名 `APhone`）。
+    /// 手动备注始终优先；自动识别名过滤 UUID 等内部标识符，并保留带点/空格/中文的 Bonjour 富显示名（如 `A.Phone` 优于 `.local` 简化名 `APhone`）。
     @MainActor
     static func preferAutoDeviceName(
         helperDev: DHCPLeaseInfo?,
@@ -706,10 +771,14 @@ struct GatewayPane: View {
            !macAlias.isEmpty {
             return macAlias
         }
-        let dName = discovered?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dName: String? = discovered?.name.flatMap { raw in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !LANProxyDeviceDiscovery.isOpaqueIdentifierName(trimmed) else { return nil }
+            return trimmed
+        }
         let helperName: String? = helperDev.flatMap { dev in
             let name = helperStore.displayName(for: dev).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty, name != fallbackIP else { return nil }
+            guard !name.isEmpty, name != fallbackIP, !LANProxyDeviceDiscovery.isOpaqueIdentifierName(name) else { return nil }
             return name
         }
         let helperIsGeneric = helperName == "未命名设备" || helperName == "隐私地址设备"
@@ -934,9 +1003,10 @@ struct GatewayPane: View {
 
     private var lanGatewayDevicesSection: some View {
         let folded = isFolded("lanGatewayDevices")
+        let displayed = visibleLANGatewayClients
         let hasOffline = lanGatewayClients.contains { !$0.online }
         return VStack(alignment: .leading, spacing: 12) {
-            TileSectionHeader(title: "局域网网关设备", count: lanGatewayClients.count) {
+            TileSectionHeader(title: "局域网网关设备", count: displayed.count) {
                 HStack(spacing: 4) {
                     if hasOffline {
                         Button {
@@ -954,7 +1024,7 @@ struct GatewayPane: View {
                         .buttonStyle(.plain)
                         .help("清除离线设备记录")
                     }
-                    if !lanGatewayClients.isEmpty {
+                    if !displayed.isEmpty {
                         TileFoldButton(folded: folded) {
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 if folded {
@@ -968,14 +1038,14 @@ struct GatewayPane: View {
                 }
             }
 
-            if lanGatewayClients.isEmpty {
+            if displayed.isEmpty {
                 Text("暂未检测到通过局域网网关连接的设备。其他设备将网关设为本机 IP 并发起流量后将自动显示。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 8)
             } else {
                 TileFlow(minimumCardWidth: minimumCardWidth, folded: folded) {
-                    ForEach(lanGatewayClients) { client in
+                    ForEach(displayed) { client in
                         lanGatewayClientCard(client)
                     }
                 }

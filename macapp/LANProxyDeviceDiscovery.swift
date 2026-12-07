@@ -70,6 +70,29 @@ final class LANProxyDeviceDiscovery: ObservableObject {
         return score
     }
 
+    /// 判断名称是否为无可读性的系统内部标识符（如 `_rdlink` / `_remotepairing` 广播的 UUID、纯十六进制串或 MAC 地址）。
+    nonisolated static func isOpaqueIdentifierName(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if UUID(uuidString: trimmed) != nil { return true }
+        if trimmed.count >= 12 {
+            var hexCount = 0
+            var allHexOrSep = true
+            for ch in trimmed {
+                if ch.isHexDigit {
+                    hexCount += 1
+                } else if ch == "-" || ch == ":" {
+                    continue
+                } else {
+                    allHexOrSep = false
+                    break
+                }
+            }
+            if allHexOrSep && hexCount >= 12 { return true }
+        }
+        return false
+    }
+
     /// 将设备显示名或 `.local` 主机名归一化为字母数字小写键（如 `A.Phone` 与 `APhone.local.` 均归一为 `aphone`），
     /// 用于将仅携带 IPv6 地址的 Bonjour 服务显示名关联到对应 IPv4 设备。
     nonisolated static func normalizedHostKey(_ name: String) -> String {
@@ -352,11 +375,11 @@ final class LANProxyDeviceDiscovery: ObservableObject {
             let svcName = sender.name.trimmingCharacters(in: .whitespacesAndNewlines)
             var rawName = txtString(["fn"]) ?? svcName
 
-            if svcType.contains("_apple-mobdev2") {
+            if svcType.contains("_apple-mobdev2") || svcType.contains("_rdlink") || svcType.contains("_remotepairing") {
                 if let hn = sender.hostName {
                     let stripped = Self.stripLocalSuffix(hn)
-                    rawName = stripped
-                } else if svcName.contains("@") {
+                    rawName = LANProxyDeviceDiscovery.isOpaqueIdentifierName(stripped) ? "" : stripped
+                } else if svcName.contains("@") || LANProxyDeviceDiscovery.isOpaqueIdentifierName(rawName) {
                     rawName = ""
                 }
             } else if svcType.contains("_raop"), let atIdx = svcName.firstIndex(of: "@") {
@@ -364,6 +387,14 @@ final class LANProxyDeviceDiscovery: ObservableObject {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !afterAt.isEmpty {
                     rawName = afterAt
+                }
+            }
+            if LANProxyDeviceDiscovery.isOpaqueIdentifierName(rawName) {
+                if let hn = sender.hostName {
+                    let stripped = Self.stripLocalSuffix(hn)
+                    rawName = LANProxyDeviceDiscovery.isOpaqueIdentifierName(stripped) ? "" : stripped
+                } else {
+                    rawName = ""
                 }
             }
 
@@ -439,11 +470,12 @@ final class LANProxyDeviceDiscovery: ObservableObject {
         }
 
         private func recordHostAliases(keys: Set<String>, name: String?, model: String?, osHint: String?) {
+            let safeName = name.flatMap { LANProxyDeviceDiscovery.isOpaqueIdentifierName($0) ? nil : $0 }
             var upgraded: [(String, Info)] = []
             lock.lock()
             for key in keys {
                 var cached = byHostKey[key] ?? Info(name: nil, model: nil, osHint: nil)
-                if let name, !name.isEmpty {
+                if let name = safeName, !name.isEmpty {
                     if let existing = cached.name, !existing.isEmpty {
                         if LANProxyDeviceDiscovery.nameRichness(name) >= LANProxyDeviceDiscovery.nameRichness(existing) {
                             cached.name = name
@@ -503,7 +535,7 @@ final class LANProxyDeviceDiscovery: ObservableObject {
 
         private func record(ip: String, name: String?, model: String?, osHint: String?) {
             lock.lock()
-            var effectiveName = name
+            var effectiveName = name.flatMap { LANProxyDeviceDiscovery.isOpaqueIdentifierName($0) ? nil : $0 }
             var effectiveModel = model
             var effectiveOS = osHint
             if let n = effectiveName, !n.isEmpty {

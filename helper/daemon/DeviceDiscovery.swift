@@ -673,6 +673,15 @@ final class LANDeviceDiscoveryService: NSObject, NetServiceBrowserDelegate, NetS
             } else if extractedMAC != nil {
                 rawName = ""
             }
+        } else if svcType.contains("_rdlink") || svcType.contains("_remotepairing") {
+            if let hn = sender.hostName {
+                var stripped = hn.trimmingCharacters(in: .whitespacesAndNewlines)
+                if stripped.hasSuffix(".") { stripped.removeLast() }
+                if stripped.lowercased().hasSuffix(".local") { stripped = String(stripped.dropLast(6)) }
+                rawName = Self.isOpaqueIdentifierName(stripped) ? "" : stripped
+            } else if Self.isOpaqueIdentifierName(rawName) {
+                rawName = ""
+            }
         } else if svcType.contains("_raop"), let atIdx = svcName.firstIndex(of: "@") {
             let prefix = String(svcName[..<atIdx])
             let afterAt = String(svcName[svcName.index(after: atIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -689,6 +698,16 @@ final class LANDeviceDiscoveryService: NSObject, NetServiceBrowserDelegate, NetS
             }
             if !afterAt.isEmpty {
                 rawName = afterAt
+            }
+        }
+        if Self.isOpaqueIdentifierName(rawName) {
+            if let hn = sender.hostName {
+                var stripped = hn.trimmingCharacters(in: .whitespacesAndNewlines)
+                if stripped.hasSuffix(".") { stripped.removeLast() }
+                if stripped.lowercased().hasSuffix(".local") { stripped = String(stripped.dropLast(6)) }
+                rawName = Self.isOpaqueIdentifierName(stripped) ? "" : stripped
+            } else {
+                rawName = ""
             }
         }
 
@@ -749,6 +768,28 @@ final class LANDeviceDiscoveryService: NSObject, NetServiceBrowserDelegate, NetS
         return score
     }
 
+    static func isOpaqueIdentifierName(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if UUID(uuidString: trimmed) != nil { return true }
+        if trimmed.count >= 12 {
+            var hexCount = 0
+            var allHexOrSep = true
+            for ch in trimmed {
+                if ch.isHexDigit {
+                    hexCount += 1
+                } else if ch == "-" || ch == ":" {
+                    continue
+                } else {
+                    allHexOrSep = false
+                    break
+                }
+            }
+            if allHexOrSep && hexCount >= 12 { return true }
+        }
+        return false
+    }
+
     static func normalizedHostKey(_ name: String) -> String {
         var s = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.hasSuffix(".") { s.removeLast() }
@@ -759,6 +800,7 @@ final class LANDeviceDiscoveryService: NSObject, NetServiceBrowserDelegate, NetS
     }
 
     private func record(ip: String?, mac: String?, name: String?, model: String?, osHint: String?) {
+        let name = name.flatMap { Self.isOpaqueIdentifierName($0) ? nil : $0 }
         let now = Date().timeIntervalSince1970
         lock.lock()
         if let ip, !ip.isEmpty {
