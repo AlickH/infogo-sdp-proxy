@@ -2073,8 +2073,13 @@ private final class RequestTargetCellView: NSTableCellView {
 
 /// 20×20 站点图标：favicon 缩小至 80%（16×16）居中，非透明图取边缘背景色填充，透明图保持透明。
 private final class FaviconBadgeNSView: NSView {
-    private let imageView = NSImageView(frame: NSRect(x: 2, y: 2, width: 16, height: 16))
-    private let symbolView = NSImageView(frame: NSRect(x: 2, y: 2, width: 16, height: 16))
+    private static let insetImageFrame = NSRect(x: 2, y: 2, width: 16, height: 16)
+    private static let fullImageFrame = NSRect(x: 0, y: 0, width: 20, height: 20)
+
+    private let imageView = NSImageView(frame: FaviconBadgeNSView.insetImageFrame)
+    private let symbolView = NSImageView(frame: FaviconBadgeNSView.insetImageFrame)
+    /// 暗色模式下对纯白高亮底图叠加极淡遮罩，统一整列视觉体量、避免纯白块光渗显得偏大。
+    private let dimOverlay = NSView(frame: FaviconBadgeNSView.fullImageFrame)
     private var lastEntry: CachedFavicon?
     private var lastInfra = false
 
@@ -2100,6 +2105,11 @@ private final class FaviconBadgeNSView: NSView {
 
         symbolView.imageScaling = .scaleNone
         addSubview(symbolView)
+
+        dimOverlay.wantsLayer = true
+        dimOverlay.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.08).cgColor
+        dimOverlay.isHidden = true
+        addSubview(dimOverlay)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -2113,6 +2123,12 @@ private final class FaviconBadgeNSView: NSView {
         lastEntry = entry
         lastInfra = isInfrastructure
         if let entry {
+            let targetFrame = (entry.backgroundNSColor == nil && entry.isFullBleedCard)
+                ? Self.fullImageFrame
+                : Self.insetImageFrame
+            if imageView.frame != targetFrame {
+                imageView.frame = targetFrame
+            }
             imageView.image = entry.image
             imageView.isHidden = false
             symbolView.isHidden = true
@@ -2134,26 +2150,35 @@ private final class FaviconBadgeNSView: NSView {
                 layer?.borderColor = (isDark ? NSColor.white : NSColor.black)
                     .withAlphaComponent(isDark ? 0.14 : 0.10).cgColor
                 layer?.borderWidth = 0.5
-            } else {
+                dimOverlay.isHidden = !(isDark && entry.isBrightBackground)
+            } else if entry.isFullBleedCard {
                 layer?.backgroundColor = nil
                 layer?.borderColor = (isDark ? NSColor.white : NSColor.black)
-                    .withAlphaComponent(isDark ? 0.18 : 0.12).cgColor
+                    .withAlphaComponent(isDark ? 0.14 : 0.10).cgColor
                 layer?.borderWidth = 0.5
+                dimOverlay.isHidden = !(isDark && entry.isBrightBackground)
+            } else {
+                layer?.backgroundColor = (isDark ? NSColor(white: 0.17, alpha: 1.0) : NSColor(white: 0.96, alpha: 1.0)).cgColor
+                layer?.borderColor = (isDark ? NSColor.white : NSColor.black)
+                    .withAlphaComponent(isDark ? 0.16 : 0.10).cgColor
+                layer?.borderWidth = 0.5
+                dimOverlay.isHidden = true
             }
         } else {
+            dimOverlay.isHidden = true
             let bgColor: NSColor
             if isDark {
-                bgColor = NSColor(white: 0.11, alpha: 1.0)
+                bgColor = NSColor(white: 0.17, alpha: 1.0)
             } else if isInfrastructure {
                 bgColor = NSColor(white: 0.84, alpha: 1.0)
             } else {
                 bgColor = NSColor(hue: 0.59, saturation: 0.56, brightness: 0.90, alpha: 1.0)
             }
             layer?.backgroundColor = bgColor.cgColor
-            layer?.borderColor = NSColor.white.withAlphaComponent(isDark ? 0.14 : 0.24).cgColor
+            layer?.borderColor = NSColor.white.withAlphaComponent(isDark ? 0.16 : 0.24).cgColor
             layer?.borderWidth = 0.5
             symbolView.contentTintColor = isDark
-                ? NSColor.white.withAlphaComponent(0.62)
+                ? NSColor.white.withAlphaComponent(0.72)
                 : NSColor.white.withAlphaComponent(0.95)
         }
     }
@@ -2723,12 +2748,18 @@ final class AppAttributionStore: ObservableObject {
 /// 时间淘汰，不再整体清空。IP 字面量与同一次运行内已失败的域名不重复拉。
 final class CachedFavicon: @unchecked Sendable {
     let image: NSImage
-    /// nil 表示图标本身是透明背景（展示时保持透明）；非 nil 为边缘采样出的主背景色。
+    /// nil 表示图标本身是透明背景；非 nil 为边缘采样出的主背景色。
     let backgroundNSColor: NSColor?
+    /// 透明角但主体几乎铺满画布的自带圆角卡片图标（如 iCloud），展示时铺满 20×20 避免框套框。
+    let isFullBleedCard: Bool
+    /// 整体偏纯白高亮的卡片，暗色模式下柔和压暗以消除光渗膨胀感。
+    let isBrightBackground: Bool
 
-    init(image: NSImage, backgroundNSColor: NSColor?) {
+    init(image: NSImage, backgroundNSColor: NSColor?, isFullBleedCard: Bool = false, isBrightBackground: Bool = false) {
         self.image = image
         self.backgroundNSColor = backgroundNSColor
+        self.isFullBleedCard = isFullBleedCard
+        self.isBrightBackground = isBrightBackground
     }
 }
 
@@ -2799,8 +2830,13 @@ final class FaviconStore {
             Task.detached(priority: urgent ? .userInitiated : .utility) {
                 let decoded: CachedFavicon? = {
                     guard let image = NSImage(contentsOf: url), image.size.width > 0 else { return nil }
-                    let bg = Self.sampleBackgroundNSColor(from: image)
-                    return CachedFavicon(image: image, backgroundNSColor: bg)
+                    let style = Self.analyzeFaviconStyle(from: image)
+                    return CachedFavicon(
+                        image: image,
+                        backgroundNSColor: style.background,
+                        isFullBleedCard: style.isFullBleedCard,
+                        isBrightBackground: style.isBrightBackground
+                    )
                 }()
                 await MainActor.run { [weak self] in
                     guard let self else { return }
@@ -2883,8 +2919,13 @@ final class FaviconStore {
 
     private nonisolated static func decodeFavicon(from data: Data) -> CachedFavicon? {
         guard let image = NSImage(data: data), image.size.width > 0 else { return nil }
-        let bg = sampleBackgroundNSColor(from: image)
-        return CachedFavicon(image: image, backgroundNSColor: bg)
+        let style = analyzeFaviconStyle(from: image)
+        return CachedFavicon(
+            image: image,
+            backgroundNSColor: style.background,
+            isFullBleedCard: style.isFullBleedCard,
+            isBrightBackground: style.isBrightBackground
+        )
     }
 
     private func load(host: String) async {
@@ -2958,8 +2999,10 @@ final class FaviconStore {
         updatedHost.send(key)
     }
 
-    /// 从 16×16 缩略位图边缘采样 favicon 背景色：若四角或 ≥25% 边缘透明则返回 nil（保持透明）。
-    private nonisolated static func sampleBackgroundNSColor(from image: NSImage) -> NSColor? {
+    /// 从 16×16 缩略位图分析 favicon 的背景色、是否为自带圆角卡片及是否偏亮白。
+    private nonisolated static func analyzeFaviconStyle(
+        from image: NSImage
+    ) -> (background: NSColor?, isFullBleedCard: Bool, isBrightBackground: Bool) {
         let dim = 16
         var pixels = [UInt8](repeating: 0, count: dim * dim * 4)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -2972,10 +3015,10 @@ final class FaviconStore {
             bytesPerRow: dim * 4,
             space: colorSpace,
             bitmapInfo: bitmapInfo
-        ) else { return nil }
+        ) else { return (nil, false, false) }
 
         guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-            return nil
+            return (nil, false, false)
         }
         ctx.interpolationQuality = .low
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: dim, height: dim))
@@ -2985,9 +3028,29 @@ final class FaviconStore {
             return (pixels[offset], pixels[offset + 1], pixels[offset + 2], pixels[offset + 3])
         }
 
+        var opaquePixels = 0
+        var brightOpaquePixels = 0
+        for y in 0..<dim {
+            for x in 0..<dim {
+                let p = pixel(x: x, y: y)
+                if p.a >= 180 {
+                    opaquePixels += 1
+                    let alpha = Double(p.a) / 255.0
+                    let r = min(255.0, Double(p.r) / alpha)
+                    let g = min(255.0, Double(p.g) / alpha)
+                    let b = min(255.0, Double(p.b) / alpha)
+                    let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+                    if lum >= 0.86 { brightOpaquePixels += 1 }
+                }
+            }
+        }
+        let coverage = Double(opaquePixels) / Double(dim * dim)
+        let isFullBleedCard = coverage >= 0.62
+        let brightRatio = opaquePixels > 0 ? (Double(brightOpaquePixels) / Double(opaquePixels)) : 0
+
         let corners = [pixel(x: 0, y: 0), pixel(x: dim - 1, y: 0), pixel(x: 0, y: dim - 1), pixel(x: dim - 1, y: dim - 1)]
         if corners.allSatisfy({ $0.a < 128 }) {
-            return nil
+            return (nil, isFullBleedCard, isFullBleedCard && brightRatio >= 0.45)
         }
 
         var transparentCount = 0
@@ -3025,16 +3088,19 @@ final class FaviconStore {
         }
 
         if totalBorder > 0 && Double(transparentCount) / Double(totalBorder) >= 0.25 {
-            return nil
+            return (nil, isFullBleedCard, isFullBleedCard && brightRatio >= 0.45)
         }
         guard let best = buckets.values.max(by: { $0.count < $1.count }), best.count > 0 else {
-            return nil
+            return (nil, isFullBleedCard, isFullBleedCard && brightRatio >= 0.45)
         }
-        return NSColor(
-            srgbRed: CGFloat(best.rSum) / CGFloat(best.count) / 255.0,
-            green: CGFloat(best.gSum) / CGFloat(best.count) / 255.0,
-            blue: CGFloat(best.bSum) / CGFloat(best.count) / 255.0,
-            alpha: 1.0
+        let r = CGFloat(best.rSum) / CGFloat(best.count) / 255.0
+        let g = CGFloat(best.gSum) / CGFloat(best.count) / 255.0
+        let b = CGFloat(best.bSum) / CGFloat(best.count) / 255.0
+        let bgLum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        return (
+            NSColor(srgbRed: r, green: g, blue: b, alpha: 1.0),
+            false,
+            bgLum >= 0.88
         )
     }
 
