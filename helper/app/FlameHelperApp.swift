@@ -8,7 +8,7 @@ struct FlameHelperApp: App {
     var body: some Scene {
         Window("Flame Helper", id: "main") {
             HelperMainView()
-                .frame(width: 420)
+                .frame(width: 460)
         }
         .windowResizability(.contentSize)
     }
@@ -22,12 +22,24 @@ final class HelperServiceManager: ObservableObject {
     let destDir = "/Library/Application Support/Flame"
     let destBinary = "/Library/Application Support/Flame/FlameHelper"
     let plistPath = "/Library/LaunchDaemons/com.alick.flame.helper.plist"
-    private let endpoint = URL(string: "http://127.0.0.1:19517/mapping")!
+    private let mappingURL = URL(string: "http://127.0.0.1:19517/mapping")!
+    private let statusURL = URL(string: "http://127.0.0.1:19517/status")!
+    private let gatewayURL = URL(string: "http://127.0.0.1:19517/gateway/status")!
+    private let leasesURL = URL(string: "http://127.0.0.1:19517/dhcp/leases")!
 
     @Published private(set) var isInstalled = false
     @Published private(set) var isRunning = false
+    @Published private(set) var daemonVersion = 0
     @Published private(set) var portCount = 0
     @Published private(set) var appCount = 0
+    @Published private(set) var gatewayRunning = false
+    @Published private(set) var gatewayInterface = ""
+    @Published private(set) var lanIP = ""
+    @Published private(set) var dnsActive = false
+    @Published private(set) var degradedToDirect = false
+    @Published private(set) var dhcpRunning = false
+    @Published private(set) var leaseCount = 0
+    @Published private(set) var deviceCount = 0
     @Published private(set) var busy = false
     @Published var notice: String?
     @Published var errorMessage: String?
@@ -46,6 +58,54 @@ final class HelperServiceManager: ObservableObject {
             let name: String
         }
         let ports: [String: Entry]
+    }
+
+    private struct StatusResponse: Decodable {
+        let version: Int?
+        let gatewayRunning: Bool?
+        let dhcpRunning: Bool?
+    }
+
+    private struct GatewayResponse: Decodable {
+        let interfaceName: String?
+        let lanIP: String?
+        let gatewayActive: Bool?
+        let dnsActive: Bool?
+        let degradedToDirect: Bool?
+    }
+
+    private struct LeasesResponse: Decodable {
+        struct Item: Decodable { let mac: String }
+        let running: Bool?
+        let leases: [Item]?
+        let discoveredDevices: [Item]?
+    }
+
+    private final class RefreshBox: @unchecked Sendable {
+        private let lock = NSLock()
+        var ok = false
+        var version = 0
+        var ports = 0
+        var apps = 0
+        var gwRunning = false
+        var gwIface = ""
+        var lanIP = ""
+        var dnsActive = false
+        var degraded = false
+        var dhcpRunning = false
+        var leaseCount = 0
+        var deviceCount = 0
+        func update(_ body: (RefreshBox) -> Void) {
+            lock.lock()
+            body(self)
+            lock.unlock()
+        }
+    }
+
+    private func makeCloseRequest(_ url: URL) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.setValue("close", forHTTPHeaderField: "Connection")
+        return req
     }
 
     func startMonitoring() {
@@ -68,23 +128,89 @@ final class HelperServiceManager: ObservableObject {
     func refresh() {
         let fm = FileManager.default
         isInstalled = fm.fileExists(atPath: plistPath) && fm.fileExists(atPath: destBinary)
-        let req = URLRequest(url: endpoint)
-        session.dataTask(with: req) { [weak self] data, resp, _ in
+        let box = RefreshBox()
+        let group = DispatchGroup()
+
+        group.enter()
+        session.dataTask(with: makeCloseRequest(mappingURL)) { data, resp, _ in
             let ok = (resp as? HTTPURLResponse)?.statusCode == 200
             var ports = 0
             var apps = 0
             if ok, let data, let decoded = try? JSONDecoder().decode(MappingResponse.self, from: data) {
                 ports = decoded.ports.count
-                let names = Set(decoded.ports.values.map(\.name).filter { !$0.isEmpty })
-                apps = names.count
+                apps = Set(decoded.ports.values.map(\.name).filter { !$0.isEmpty }).count
             }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.isRunning = ok
-                self.portCount = ports
-                self.appCount = apps
+            box.update {
+                if ok { $0.ok = true }
+                $0.ports = ports
+                $0.apps = apps
             }
+            group.leave()
         }.resume()
+
+        group.enter()
+        session.dataTask(with: makeCloseRequest(statusURL)) { data, resp, _ in
+            if (resp as? HTTPURLResponse)?.statusCode == 200,
+               let data,
+               let decoded = try? JSONDecoder().decode(StatusResponse.self, from: data) {
+                box.update {
+                    $0.ok = true
+                    $0.version = decoded.version ?? 0
+                    $0.gwRunning = decoded.gatewayRunning ?? false
+                    $0.dhcpRunning = decoded.dhcpRunning ?? false
+                }
+            }
+            group.leave()
+        }.resume()
+
+        group.enter()
+        session.dataTask(with: makeCloseRequest(gatewayURL)) { data, resp, _ in
+            if (resp as? HTTPURLResponse)?.statusCode == 200,
+               let data,
+               let decoded = try? JSONDecoder().decode(GatewayResponse.self, from: data) {
+                box.update {
+                    $0.gwRunning = decoded.gatewayActive ?? $0.gwRunning
+                    $0.gwIface = decoded.interfaceName ?? ""
+                    $0.lanIP = decoded.lanIP ?? ""
+                    $0.dnsActive = decoded.dnsActive ?? false
+                    $0.degraded = decoded.degradedToDirect ?? false
+                }
+            }
+            group.leave()
+        }.resume()
+
+        group.enter()
+        session.dataTask(with: makeCloseRequest(leasesURL)) { data, resp, _ in
+            if (resp as? HTTPURLResponse)?.statusCode == 200,
+               let data,
+               let decoded = try? JSONDecoder().decode(LeasesResponse.self, from: data) {
+                let leases = decoded.leases ?? []
+                let discovered = decoded.discoveredDevices ?? []
+                let totalDevices = Set((leases + discovered).map { $0.mac.lowercased() }).count
+                box.update {
+                    $0.dhcpRunning = decoded.running ?? $0.dhcpRunning
+                    $0.leaseCount = leases.count
+                    $0.deviceCount = totalDevices
+                }
+            }
+            group.leave()
+        }.resume()
+
+        group.notify(queue: .main) { [weak self] in
+            guard let self else { return }
+            self.isRunning = box.ok
+            self.daemonVersion = box.version
+            self.portCount = box.ports
+            self.appCount = box.apps
+            self.gatewayRunning = box.gwRunning
+            self.gatewayInterface = box.gwIface
+            self.lanIP = box.lanIP
+            self.dnsActive = box.dnsActive
+            self.degradedToDirect = box.degraded
+            self.dhcpRunning = box.dhcpRunning
+            self.leaseCount = box.leaseCount
+            self.deviceCount = box.deviceCount
+        }
     }
 
     func install() {
@@ -136,12 +262,12 @@ final class HelperServiceManager: ObservableObject {
             "launchctl bootstrap system \(qPlist)",
         ].joined(separator: " && ")
 
-        runElevated(script: script, prompt: "Flame 进程归属助手需要管理员权限以安装并启动后台服务。") { [weak self] result in
+        runElevated(script: script, prompt: "Flame 增强助手需要管理员权限以安装并启动后台服务。") { [weak self] result in
             guard let self else { return }
             self.busy = false
             switch result {
             case .success:
-                self.notice = "已安装并启动，Flame 请求页将自动显示「应用程序」列"
+                self.notice = "已安装并启动，Flame 将自动启用「应用程序」归属与「网关」功能"
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                     self.refresh()
                 }
@@ -164,7 +290,7 @@ final class HelperServiceManager: ObservableObject {
         let qLabel = shellQuote("system/\(label)")
         let script = "launchctl bootout \(qLabel) 2>/dev/null || true; rm -f \(qPlist) \(qDest)"
 
-        runElevated(script: script, prompt: "Flame 进程归属助手需要管理员权限以停止并卸载后台服务。") { [weak self] result in
+        runElevated(script: script, prompt: "Flame 增强助手需要管理员权限以停止并卸载后台服务。") { [weak self] result in
             guard let self else { return }
             self.busy = false
             switch result {
@@ -362,6 +488,7 @@ private struct HelperMainView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             header
+            capabilitiesCard
             statusCard
             if let err = mgr.errorMessage {
                 banner(err, isError: true)
@@ -382,13 +509,14 @@ private struct HelperMainView: View {
                 .frame(width: 44, height: 44)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
-                    Text("Flame 进程归属助手")
+                    Text("Flame 增强助手")
                         .font(.system(size: 14, weight: .semibold))
                     statusPill
                 }
-                Text("独立外挂组件 · 为沙箱版 Flame 提供全机进程归属")
+                Text("独立外挂组件 · 为沙箱版 Flame 提供进程归属、局域网网关与 DHCP 服务")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
         }
@@ -411,18 +539,95 @@ private struct HelperMainView: View {
         .background(color.opacity(0.14), in: Capsule())
     }
 
+    private var capabilitiesCard: some View {
+        VStack(spacing: 0) {
+            capabilityRow(
+                icon: "app.badge.checkmark",
+                title: "全机进程归属",
+                detail: mgr.isRunning
+                    ? "\(mgr.portCount) 个活跃端口 · \(mgr.appCount) 个应用"
+                    : "启用后在 Flame 请求页自动显示来源应用",
+                active: mgr.isRunning
+            )
+            Divider().padding(.leading, 36).opacity(0.45)
+            capabilityRow(
+                icon: "network",
+                title: "局域网网关（旁路由）",
+                detail: {
+                    if !mgr.isRunning {
+                        return "支持三层透明转发、pf NAT 与防断网降级"
+                    }
+                    if mgr.gatewayRunning {
+                        let ifaceText = mgr.gatewayInterface.isEmpty ? "" : " (\(mgr.gatewayInterface))"
+                        let dnsText = mgr.dnsActive
+                            ? (mgr.degradedToDirect ? " · DNS 已降级直连" : " · DNS :53")
+                            : ""
+                        return "\(mgr.lanIP)\(ifaceText)\(dnsText)"
+                    }
+                    return "待机 · 在 Flame 侧边栏「网关」页管理"
+                }(),
+                active: mgr.gatewayRunning
+            )
+            Divider().padding(.leading, 36).opacity(0.45)
+            capabilityRow(
+                icon: "wifi.router",
+                title: "DHCP 与设备发现",
+                detail: {
+                    if !mgr.isRunning {
+                        return "支持白名单接管、Bonjour/OUI 型号识别"
+                    }
+                    if mgr.dhcpRunning {
+                        return "\(mgr.leaseCount) 个租约 · 已发现 \(mgr.deviceCount) 台设备"
+                    }
+                    if mgr.deviceCount > 0 {
+                        return "待机 · 已发现 \(mgr.deviceCount) 台局域网设备"
+                    }
+                    return "待机 · 支持白名单接管与多源型号识别"
+                }(),
+                active: mgr.dhcpRunning
+            )
+        }
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.5)
+        )
+    }
+
+    private func capabilityRow(icon: String, title: String, detail: String, active: Bool) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(active ? Color.accentColor : Color.secondary)
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+                Text(detail)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Spacer(minLength: 4)
+            if active {
+                Text("运行中")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.green)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.green.opacity(0.14), in: Capsule())
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
     private var statusCard: some View {
         VStack(spacing: 0) {
             infoRow("服务标识", "\(mgr.label) (root LaunchDaemon)")
             Divider().padding(.leading, 12).opacity(0.45)
-            infoRow("本机接口", "127.0.0.1:19517")
-            Divider().padding(.leading, 12).opacity(0.45)
-            infoRow(
-                "实时识别",
-                mgr.isRunning
-                    ? "\(mgr.portCount) 个活跃端口 · \(mgr.appCount) 个应用"
-                    : "安装并启用后，Flame 请求页将自动显示「应用程序」列"
-            )
+            infoRow("通信接口", "HTTP 127.0.0.1:19517 · Mach XPC")
         }
         .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
         .overlay(
