@@ -445,6 +445,17 @@ final class StreamProxyEngine: TunnelEngine {
         if let m = config["mtu"] as? Int, m >= 576 { mtu = m }
     }
 
+    /// 同步最终下发给 utun 的实际 MTU（如 WireGuard/Tailscale 将 utun 封顶至 1280 时），
+    /// 避免 hev/lwIP 仍按 4064 通告 MSS，导致局域网旁路由设备（en0 MTU 1500）出现 Path MTU 黑洞。
+    func syncTunnelMTU(_ tunnelMTU: Int) {
+        guard tunnelMTU >= 576 else { return }
+        hevLock.lock()
+        if !hevStarting && !running {
+            mtu = min(mtu, tunnelMTU)
+        }
+        hevLock.unlock()
+    }
+
     /// 所有流式节点声明的网段（例如 SDP 的企业内网）。
     ///
     /// 这些网段没有对应的 L3 引擎，但**必须**进 utun 的 includedRoutes，

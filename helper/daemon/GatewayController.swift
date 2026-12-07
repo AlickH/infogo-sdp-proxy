@@ -98,6 +98,7 @@ public enum GatewayRuleBuilder {
 
         return """
 # Managed by FlameHelper anchor \(FlameHelperConstants.pfAnchorName)
+scrub in on \(interfaceName) inet from \(cidr) to any max-mss 1240
 no nat on \(interfaceName) inet from \(cidr) to 198.18.0.0/16
 no nat on \(interfaceName) inet from \(cidr) to \(cidr)
 nat on \(interfaceName) inet from \(cidr) to any -> (\(interfaceName))

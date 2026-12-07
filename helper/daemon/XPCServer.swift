@@ -3,6 +3,8 @@ import Security
 import FlameShared
 
 protocol HelperControlHandler: AnyObject, Sendable {
+    func wakeUp() -> (Bool, String?)
+    func shutdownDaemon() -> (Bool, String?)
     func applyGatewayConfig(_ configData: Data) -> (Bool, String?)
     func stopGateway() -> (Bool, String?)
     func applyDHCPConfig(_ configData: Data) -> (Bool, String?)
@@ -92,6 +94,24 @@ final class XPCServer: NSObject, NSXPCListenerDelegate, FlameHelperXPCProtocol, 
     }
 
     // MARK: - FlameHelperXPCProtocol
+
+    func wakeUp(_ reply: @escaping (Bool, String?) -> Void) {
+        guard let handler else {
+            reply(false, "helper not ready")
+            return
+        }
+        let (ok, err) = handler.wakeUp()
+        reply(ok, err)
+    }
+
+    func shutdownDaemon(_ reply: @escaping (Bool, String?) -> Void) {
+        guard let handler else {
+            reply(false, "helper not ready")
+            return
+        }
+        let (ok, err) = handler.shutdownDaemon()
+        reply(ok, err)
+    }
 
     func applyGatewayConfig(_ configData: Data, reply: @escaping (Bool, String?) -> Void) {
         guard let handler else {

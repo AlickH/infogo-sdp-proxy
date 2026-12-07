@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import Combine
 import FlameShared
 
@@ -28,6 +29,20 @@ final class HelperGatewayStore: ObservableObject {
 
     var supportsDHCP: Bool {
         isHelperRunning && features.contains("dhcp")
+    }
+
+    /// 后台运行的 FlameHelper 版本低于主 App 期望版本时为 true，用于提示用户打开增强助手点击「更新」。
+    var helperNeedsUpdate: Bool {
+        isHelperRunning && helperVersion < FlameHelperConstants.helperBuildVersion
+    }
+
+    func openHelperApp() {
+        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.alick.flame.helper.app") {
+            NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
+            return
+        }
+        let fallback = URL(fileURLWithPath: "/Applications/FlameHelper.app")
+        NSWorkspace.shared.openApplication(at: fallback, configuration: NSWorkspace.OpenConfiguration())
     }
 
     /// 局域网源 IP → DHCP 租约/设备信息映射（供请求页设备关联查询，O(1) 查找）。
@@ -227,6 +242,8 @@ final class HelperGatewayStore: ObservableObject {
     // MARK: - Mach XPC 写控制面
 
     private enum XPCAction: Sendable {
+        case wakeUp
+        case shutdownDaemon
         case applyGateway(Data)
         case stopGateway
         case applyDHCP(Data)
@@ -285,6 +302,10 @@ final class HelperGatewayStore: ObservableObject {
         }
 
         switch action {
+        case .wakeUp:
+            proxy.wakeUp { ok, err in finish(.success((ok, err))) }
+        case .shutdownDaemon:
+            proxy.shutdownDaemon { ok, err in finish(.success((ok, err))) }
         case .applyGateway(let data):
             proxy.applyGatewayConfig(data) { ok, err in finish(.success((ok, err))) }
         case .stopGateway:
@@ -299,6 +320,25 @@ final class HelperGatewayStore: ObservableObject {
             }
         case .rescanDevices:
             proxy.rescanDevices { ok, err in finish(.success((ok, err))) }
+        }
+    }
+
+    /// 通过 Mach XPC 按需拉起已安装的 FlameHelper 守护进程；未安装时静默忽略。
+    func wakeHelperIfInstalled() {
+        Self.performXPC(.wakeUp) { [weak self] result in
+            guard let self else { return }
+            if case .success(let (ok, _)) = result, ok {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    self?.pollStatus()
+                }
+            }
+        }
+    }
+
+    /// 退出并断开 VPN 时通过 Mach XPC 通知 FlameHelper 清理并正常退出（exit 0），不常驻后台。
+    func shutdownHelper(completion: (@MainActor () -> Void)? = nil) {
+        Self.performXPC(.shutdownDaemon) { _ in
+            completion?()
         }
     }
 

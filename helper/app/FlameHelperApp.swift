@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import Security
+import CryptoKit
 import Darwin
 
 @main
@@ -29,6 +30,7 @@ final class HelperServiceManager: ObservableObject {
 
     @Published private(set) var isInstalled = false
     @Published private(set) var isRunning = false
+    @Published private(set) var needsUpdate = false
     @Published private(set) var appCount = 0
     @Published private(set) var gatewayRunning = false
     @Published private(set) var lanIP = ""
@@ -42,6 +44,18 @@ final class HelperServiceManager: ObservableObject {
     @Published var errorMessage: String?
 
     private var timer: Timer?
+    private var noticeDismissWork: DispatchWorkItem?
+
+    private func showNotice(_ text: String, duration: TimeInterval = 4.0) {
+        noticeDismissWork?.cancel()
+        notice = text
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.notice == text else { return }
+            self.notice = nil
+        }
+        noticeDismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 1.5
@@ -58,8 +72,10 @@ final class HelperServiceManager: ObservableObject {
     }
 
     private struct StatusResponse: Decodable {
+        let version: Int?
         let gatewayRunning: Bool?
         let dhcpRunning: Bool?
+        let binaryHash: String?
     }
 
     private struct GatewayResponse: Decodable {
@@ -76,6 +92,16 @@ final class HelperServiceManager: ObservableObject {
         let discoveredDevices: [Item]?
     }
 
+    private lazy var bundledBinaryHash: String? = {
+        guard let url = Bundle.main.resourceURL?.appendingPathComponent("FlameHelper") else { return nil }
+        return Self.sha256Hex(of: url)
+    }()
+
+    private static func sha256Hex(of url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
     private final class RefreshBox: @unchecked Sendable {
         private let lock = NSLock()
         var ok = false
@@ -87,6 +113,7 @@ final class HelperServiceManager: ObservableObject {
         var dhcpRunning = false
         var leaseCount = 0
         var deviceCount = 0
+        var runningHash: String?
         func update(_ body: (RefreshBox) -> Void) {
             lock.lock()
             body(self)
@@ -123,6 +150,8 @@ final class HelperServiceManager: ObservableObject {
         if isInstalled != installed {
             isInstalled = installed
         }
+        let expectedHash = bundledBinaryHash
+        let installedHash = installed ? Self.sha256Hex(of: URL(fileURLWithPath: destBinary)) : nil
         let box = RefreshBox()
         let group = DispatchGroup()
 
@@ -149,6 +178,7 @@ final class HelperServiceManager: ObservableObject {
                     $0.ok = true
                     $0.gwRunning = decoded.gatewayRunning ?? false
                     $0.dhcpRunning = decoded.dhcpRunning ?? false
+                    $0.runningHash = decoded.binaryHash
                 }
             }
             group.leave()
@@ -188,7 +218,11 @@ final class HelperServiceManager: ObservableObject {
 
         group.notify(queue: .main) { [weak self] in
             guard let self else { return }
+            let diskMismatch = installed && expectedHash != nil && installedHash != expectedHash
+            let runningMismatch = installed && box.ok && expectedHash != nil && box.runningHash != expectedHash
+            let updateNeeded = diskMismatch || runningMismatch
             if self.isRunning != box.ok { self.isRunning = box.ok }
+            if self.needsUpdate != updateNeeded { self.needsUpdate = updateNeeded }
             if self.appCount != box.apps { self.appCount = box.apps }
             if self.gatewayRunning != box.gwRunning { self.gatewayRunning = box.gwRunning }
             if self.lanIP != box.lanIP { self.lanIP = box.lanIP }
@@ -230,7 +264,7 @@ final class HelperServiceManager: ObservableObject {
 \t<dict>
 \t\t<key>\(machServiceName)</key><true/>
 \t</dict>
-\t<key>RunAtLoad</key><true/>
+\t<key>RunAtLoad</key><false/>
 \t<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 \t<key>ProcessType</key><string>Background</string>
 \t<key>LowPriorityIO</key><true/>
@@ -247,19 +281,27 @@ final class HelperServiceManager: ObservableObject {
             "chown root:wheel \(qPlist)",
             "chmod 644 \(qPlist)",
             "launchctl bootstrap system \(qPlist)",
+            "launchctl kickstart -k \(qLabel)",
         ].joined(separator: " && ")
 
-        runElevated(script: script, prompt: "Flame 增强助手需要管理员权限以安装并启动后台服务。") { [weak self] result in
+        let wasUpdate = isInstalled && needsUpdate
+        let wasRestartOnly = isInstalled && !needsUpdate
+        let authPrompt = wasUpdate
+            ? "Flame 增强助手需要管理员权限以更新并重启后台服务。"
+            : (wasRestartOnly ? "Flame 增强助手需要管理员权限以重启后台服务。" : "Flame 增强助手需要管理员权限以安装并启动后台服务。")
+        runElevated(script: script, prompt: authPrompt) { [weak self] result in
             guard let self else { return }
             self.busy = false
             switch result {
             case .success:
-                self.notice = "已安装并启动，Flame 已解锁全部扩展功能"
+                self.showNotice(wasUpdate
+                    ? "已更新并重启后台服务"
+                    : (wasRestartOnly ? "已重启后台服务" : "已安装并启动，Flame 已解锁全部扩展功能"))
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                     self.refresh()
                 }
             case .canceled:
-                self.notice = "已取消授权"
+                self.showNotice("已取消授权", duration: 3.0)
             case .failure(let msg):
                 self.errorMessage = msg
             }
@@ -282,10 +324,10 @@ final class HelperServiceManager: ObservableObject {
             self.busy = false
             switch result {
             case .success:
-                self.notice = "已停止并卸载后台服务"
+                self.showNotice("已停止并卸载后台服务")
                 self.refresh()
             case .canceled:
-                self.notice = "已取消授权"
+                self.showNotice("已取消授权", duration: 3.0)
             case .failure(let msg):
                 self.errorMessage = msg
             }
@@ -702,6 +744,25 @@ private struct HelperMainView: View {
                     .foregroundStyle(.white.opacity(0.84))
                     .fixedSize(horizontal: false, vertical: true)
 
+                if mgr.needsUpdate && mgr.errorMessage == nil {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(Color(red: 1.0, green: 0.78, blue: 0.28))
+                        Text("检测到新版本后台服务，请点击下方「更新」替换并重启生效")
+                            .font(.caption)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        Color.orange.opacity(0.28),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                }
+
                 if let err = mgr.errorMessage {
                     feedbackPill(err, isError: true)
                 } else if let notice = mgr.notice {
@@ -742,6 +803,12 @@ private struct HelperMainView: View {
 
                 Spacer(minLength: 8)
 
+                let isUpdateAction = mgr.isInstalled && mgr.needsUpdate
+                let actionTitle: String = {
+                    if mgr.busy { return "处理中" }
+                    if !mgr.isInstalled { return "安装并启用" }
+                    return mgr.needsUpdate ? "更新" : "重启"
+                }()
                 Button {
                     mgr.install()
                 } label: {
@@ -749,15 +816,21 @@ private struct HelperMainView: View {
                         if mgr.busy {
                             ProgressView()
                                 .controlSize(.small)
-                                .tint(.black)
+                                .tint(isUpdateAction ? .white : .black)
+                        } else if isUpdateAction {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.system(size: 11, weight: .semibold))
                         }
-                        Text(mgr.busy ? "处理中" : (mgr.isInstalled ? "更新并重启" : "安装并启用"))
+                        Text(actionTitle)
                             .font(.caption.weight(.semibold))
                     }
-                    .foregroundStyle(Color.black.opacity(0.88))
+                    .foregroundStyle(isUpdateAction ? Color.white : Color.black.opacity(0.88))
                     .padding(.horizontal, 14)
                     .frame(height: 28)
-                    .background(Color.white, in: Capsule())
+                    .background(
+                        isUpdateAction ? Color(red: 0.96, green: 0.52, blue: 0.08) : Color.white,
+                        in: Capsule()
+                    )
                 }
                 .buttonStyle(.plain)
                 .disabled(mgr.busy)
@@ -781,6 +854,7 @@ private struct HelperMainView: View {
 
     private var heroStatusChip: some View {
         let (title, dotColor): (String, Color) = {
+            if mgr.needsUpdate { return ("需更新", .orange) }
             if mgr.isRunning { return ("运行中", .green) }
             if mgr.isInstalled { return ("未运行", .orange) }
             return ("未安装", Color.white.opacity(0.55))
@@ -793,7 +867,7 @@ private struct HelperMainView: View {
             return "服务运行正常，Flame 已解锁全部扩展功能"
         }
         if mgr.isInstalled {
-            return "服务已安装但未启动，点击下方按钮即可重新启用"
+            return "服务已就绪（按需启动），打开 Flame 时会自动拉起"
         }
         return "启用后可解锁应用识别、局域网网关与设备接管"
     }

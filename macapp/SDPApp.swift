@@ -491,6 +491,7 @@ final class SDPAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         NSApp.setActivationPolicy(.regular)
+        HelperGatewayStore.shared.wakeHelperIfInstalled()
         // 启动完成即激活应用，避免主窗口先以非激活态绘制一帧、再在 onAppear 切回激活态
         // 触发 Liquid Glass 工具栏按钮图标的二次过渡动画。
         NSApp.activate(ignoringOtherApps: true)

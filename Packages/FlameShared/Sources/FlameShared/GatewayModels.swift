@@ -7,6 +7,8 @@ public enum FlameHelperConstants {
     public static let httpPort: UInt16 = 19517
     public static let pushPort: UInt16 = 19518
     public static let pfAnchorName = "com.apple/com.alick.flame.gateway"
+    /// 每次更新 FlameHelper 守护进程行为或规则时递增，用于主 App 与增强助手检测后台进程是否待更新。
+    public static let helperBuildVersion = 6
     public static let teamID = "KLU8GF65GP"
     public static let allowedBundleIDs: Set<String> = [
         "com.alick.flame",
@@ -16,6 +18,8 @@ public enum FlameHelperConstants {
 
 @objc(FlameHelperXPCProtocol)
 public protocol FlameHelperXPCProtocol {
+    func wakeUp(_ reply: @escaping (Bool, String?) -> Void)
+    func shutdownDaemon(_ reply: @escaping (Bool, String?) -> Void)
     func applyGatewayConfig(_ configData: Data, reply: @escaping (Bool, String?) -> Void)
     func stopGateway(_ reply: @escaping (Bool, String?) -> Void)
     func applyDHCPConfig(_ configData: Data, reply: @escaping (Bool, String?) -> Void)
@@ -30,19 +34,22 @@ public struct HelperStatusPayload: Codable, Equatable, Sendable {
     public let features: [String]
     public let gatewayRunning: Bool
     public let dhcpRunning: Bool
+    public let binaryHash: String?
 
     public init(
-        version: Int = 2,
+        version: Int = FlameHelperConstants.helperBuildVersion,
         pid: Int32,
         features: [String],
         gatewayRunning: Bool,
-        dhcpRunning: Bool
+        dhcpRunning: Bool,
+        binaryHash: String? = nil
     ) {
         self.version = version
         self.pid = pid
         self.features = features
         self.gatewayRunning = gatewayRunning
         self.dhcpRunning = dhcpRunning
+        self.binaryHash = binaryHash
     }
 }
 

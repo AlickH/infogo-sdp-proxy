@@ -267,6 +267,7 @@ struct MetricTileCard<TopTrailing: View, BottomLeading: View, BottomTrailing: Vi
     let gradient: LinearGradient
     /// 主标题：节点名 / 组名 / 当前出口。
     let title: String
+    let titleLineLimit: Int
     let compact: Bool
     let adaptive: Bool
     let isSelected: Bool
@@ -279,6 +280,7 @@ struct MetricTileCard<TopTrailing: View, BottomLeading: View, BottomTrailing: Vi
     init(icon: String,
          gradient: LinearGradient,
          title: String,
+         titleLineLimit: Int = 2,
          compact: Bool = false,
          adaptive: Bool = false,
          isSelected: Bool = false,
@@ -288,6 +290,7 @@ struct MetricTileCard<TopTrailing: View, BottomLeading: View, BottomTrailing: Vi
         self.icon = icon
         self.gradient = gradient
         self.title = title
+        self.titleLineLimit = titleLineLimit
         self.compact = compact
         self.adaptive = adaptive
         self.isSelected = isSelected
@@ -316,7 +319,7 @@ struct MetricTileCard<TopTrailing: View, BottomLeading: View, BottomTrailing: Vi
             Text(title)
                 .font(.system(size: compact ? 12.5 : 17, weight: .bold))
                 .foregroundStyle(Color.white)
-                .lineLimit(2)
+                .lineLimit(titleLineLimit)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
 

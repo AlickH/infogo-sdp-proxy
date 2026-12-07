@@ -48,7 +48,7 @@ extension StreamProxyEngine {
         """
         let yamlBytes = Array(yaml.utf8)
         running = true
-        Diag.log("proxy", "\(name) hev starting port=\(listening)")
+        Diag.log("proxy", "\(name) hev starting port=\(listening) mtu=\(mtu)")
 
         let thread = Thread { [weak self] in
             let rc = yamlBytes.withUnsafeBufferPointer { buf in

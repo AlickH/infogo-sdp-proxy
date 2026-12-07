@@ -172,6 +172,7 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
 
         MergedVPN.shared.restore(allowAutoStart: openUIOnLaunch)
         PolicySwitchNotifier.shared.start()
+        HelperGatewayStore.shared.wakeHelperIfInstalled()
 
         if openUIOnLaunch {
             openMainWindow()
@@ -329,6 +330,7 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
     @objc private func quitAndDisconnect() {
         terminateSiblingUIProcesses()
         MergedVPN.shared.setWanted(false)
+        HelperGatewayStore.shared.shutdownHelper()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
             NSApp.terminate(nil)
         }

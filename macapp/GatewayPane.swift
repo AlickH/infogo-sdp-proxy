@@ -51,6 +51,17 @@ struct GatewayPane: View {
             ?? ""
     }
 
+    private static func ipv4SortKey(_ ip: String) -> UInt32 {
+        let parts = ip.split(separator: ".")
+        guard parts.count == 4 else { return UInt32.max }
+        var val: UInt32 = 0
+        for p in parts {
+            guard let b = UInt32(p), b <= 255 else { return UInt32.max }
+            val = (val << 8) | b
+        }
+        return val
+    }
+
     private var allDevices: [DHCPLeaseInfo] {
         var seen = Set<String>()
         var merged: [DHCPLeaseInfo] = []
@@ -60,30 +71,25 @@ struct GatewayPane: View {
             }
         }
         return merged.sorted {
-            if $0.allowed != $1.allowed { return $0.allowed }
-            if ($0.isRouter == true) != ($1.isRouter == true) { return $0.isRouter == true }
-            let lhsNamed = !$0.hostname.isEmpty || !($0.model?.isEmpty ?? true) || !($0.vendor?.isEmpty ?? true)
-            let rhsNamed = !$1.hostname.isEmpty || !($1.model?.isEmpty ?? true) || !($1.vendor?.isEmpty ?? true)
-            if lhsNamed != rhsNamed { return lhsNamed }
-            if $0.online != $1.online { return $0.online }
-            return $0.lastSeen > $1.lastSeen
+            let lhsIP = Self.ipv4SortKey($0.ip)
+            let rhsIP = Self.ipv4SortKey($1.ip)
+            if lhsIP != rhsIP { return lhsIP < rhsIP }
+            return $0.mac < $1.mac
         }
     }
 
     private var managedDevices: [DHCPLeaseInfo] {
-        allDevices.filter(\.allowed)
+        allDevices.filter(\.allowed).sorted {
+            if $0.online != $1.online { return $0.online }
+            let lhsIP = Self.ipv4SortKey($0.ip)
+            let rhsIP = Self.ipv4SortKey($1.ip)
+            if lhsIP != rhsIP { return lhsIP < rhsIP }
+            return $0.mac < $1.mac
+        }
     }
 
-    private var onlineDevices: [DHCPLeaseInfo] {
+    private var lanDevices: [DHCPLeaseInfo] {
         allDevices.filter { !$0.allowed && $0.online }
-    }
-
-    private var offlineDevices: [DHCPLeaseInfo] {
-        allDevices.filter { !$0.allowed && !$0.online }
-    }
-
-    private var unmanagedDevices: [DHCPLeaseInfo] {
-        onlineDevices + offlineDevices
     }
 
     private var currentAlert: (key: String, icon: String, tint: Color, message: String)? {
@@ -102,24 +108,18 @@ struct GatewayPane: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
+                if store.helperNeedsUpdate {
+                    helperUpdateBanner
+                }
                 servicesSection
                 if store.supportsDHCP {
                     managedDevicesSection
-                    if !onlineDevices.isEmpty || allDevices.isEmpty {
-                        devicesSection(
-                            title: "在线设备",
-                            key: "online",
-                            devices: onlineDevices,
-                            showEmptyHint: allDevices.isEmpty
-                        )
-                    }
-                    if !offlineDevices.isEmpty {
-                        devicesSection(
-                            title: "离线设备",
-                            key: "offline",
-                            devices: offlineDevices
-                        )
-                    }
+                    devicesSection(
+                        title: "局域网设备",
+                        key: "lan",
+                        devices: lanDevices,
+                        showEmptyHint: lanDevices.isEmpty
+                    )
                 }
             }
             .padding(.vertical, 16)
@@ -218,6 +218,45 @@ struct GatewayPane: View {
         guard alert.key != lastAlertKey else { return }
         lastAlertKey = alert.key
         toastModel.show(icon: alert.icon, tint: alert.tint, message: alert.message, duration: 5.0)
+    }
+
+    // MARK: - 增强助手更新提示
+
+    private var helperUpdateBanner: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(.orange)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Flame 增强助手需要更新")
+                    .font(.subheadline.weight(.semibold))
+                Text("后台服务版本落后，请打开增强助手并点击「更新」以应用最新修复并重启生效。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 8)
+
+            Button("打开增强助手") {
+                store.openHelperApp()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.orange)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color.orange.opacity(0.10),
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.orange.opacity(0.28), lineWidth: 0.8)
+        }
     }
 
     // MARK: - 第一区：网关与服务卡片
@@ -358,9 +397,9 @@ struct GatewayPane: View {
         return VStack(alignment: .leading, spacing: 12) {
             TileSectionHeader(title: "接管设备", count: managedDevices.count) {
                 HStack(spacing: 4) {
-                    if !unmanagedDevices.isEmpty {
+                    if !lanDevices.isEmpty {
                         Menu {
-                            ForEach(unmanagedDevices) { dev in
+                            ForEach(lanDevices) { dev in
                                 let name = store.displayName(for: dev)
                                 let detail = dev.ip.isEmpty ? dev.mac : dev.ip
                                 Button {
@@ -481,9 +520,21 @@ struct GatewayPane: View {
             icon: Self.deviceSymbol(for: dev),
             gradient: gradient,
             title: title,
+            titleLineLimit: 1,
             topTrailing: {
                 if dev.allowed {
-                    TileCaptionTag(text: dev.online ? (dev.staticBound ? "静态接管" : "已接管") : "已接管 · 离线")
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(dev.online ? Color(red: 0.36, green: 0.96, blue: 0.54) : Color.white.opacity(0.55))
+                            .frame(width: 6, height: 6)
+                        Text(dev.online ? (dev.staticBound ? "在线 · 静态" : "在线") : "离线")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(.white.opacity(0.22), in: Capsule())
                 } else if dev.isRouter == true {
                     TileCaptionTag(text: "主路由器")
                 } else if let secondaryTag {
@@ -1184,6 +1235,12 @@ private struct GatewayDeviceDetailSheet: View {
                     }
 
                     Section("识别信息") {
+                        if dev.allowed {
+                            LabeledContent("状态") {
+                                Text(dev.online ? "在线" : "离线")
+                                    .foregroundStyle(dev.online ? .green : .secondary)
+                            }
+                        }
                         if !dev.hostname.isEmpty {
                             LabeledContent("主机名", value: dev.hostname)
                         }

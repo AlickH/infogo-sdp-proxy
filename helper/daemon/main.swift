@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CryptoKit
 import FlameShared
 
 final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
@@ -11,6 +12,13 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     private let watchdog = GatewayWatchdog()
     private var httpServer: LocalHTTPServer?
     private var xpcServer: XPCServer?
+    private let selfBinaryHash: String? = {
+        guard let path = Bundle.main.executablePath ?? ProcessInfo.processInfo.arguments.first,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe) else {
+            return nil
+        }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }()
 
     func start() {
         signal(SIGPIPE, SIG_IGN)
@@ -55,6 +63,8 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
         let xpc = XPCServer(handler: self)
         xpc.start()
         self.xpcServer = xpc
+
+        restorePersistedServicesAsync()
     }
 
     func shutdown() {
@@ -82,11 +92,12 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
 
     private func buildStatusJSON() -> Data {
         let payload = HelperStatusPayload(
-            version: 2,
+            version: FlameHelperConstants.helperBuildVersion,
             pid: getpid(),
             features: ["attribution", "gateway", "dhcp"],
             gatewayRunning: gateway.isGatewayActive,
-            dhcpRunning: dhcp.running
+            dhcpRunning: dhcp.running,
+            binaryHash: selfBinaryHash
         )
         return (try? JSONEncoder().encode(payload)) ?? Data("{}".utf8)
     }
@@ -106,7 +117,82 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
         return (try? JSONEncoder().encode(payload)) ?? Data("{}".utf8)
     }
 
+    private let configLock = NSLock()
+    private static let runtimeConfigPath = "/Library/Application Support/Flame/gateway-config.json"
+
+    private struct PersistedRuntimeConfig: Codable, Equatable {
+        var gateway: GatewayConfigPayload?
+        var dhcp: DHCPConfigPayload?
+    }
+
+    private func loadPersistedRuntimeConfig() -> PersistedRuntimeConfig {
+        let url = URL(fileURLWithPath: Self.runtimeConfigPath)
+        guard let data = try? Data(contentsOf: url),
+              let cfg = try? JSONDecoder().decode(PersistedRuntimeConfig.self, from: data) else {
+            return PersistedRuntimeConfig()
+        }
+        return cfg
+    }
+
+    private func mutatePersistedRuntimeConfig(_ mutate: (inout PersistedRuntimeConfig) -> Void) {
+        configLock.lock()
+        defer { configLock.unlock() }
+        var state = loadPersistedRuntimeConfig()
+        mutate(&state)
+        let url = URL(fileURLWithPath: Self.runtimeConfigPath)
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o755]
+        )
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? enc.encode(state) {
+            try? data.write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.runtimeConfigPath)
+        }
+    }
+
+    private func restorePersistedServicesAsync() {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            self.configLock.lock()
+            let saved = self.loadPersistedRuntimeConfig()
+            self.configLock.unlock()
+
+            if let gwCfg = saved.gateway, gwCfg.enabled {
+                let (ok, err) = self.gateway.applyConfig(gwCfg)
+                if ok {
+                    self.syncDNSWithGateway(activeNet: self.gateway.currentActiveNetwork())
+                } else {
+                    fputs("FlameHelper: restore gateway failed: \(err ?? "unknown")\n", stderr)
+                }
+            }
+            if let dhcpCfg = saved.dhcp, dhcpCfg.enabled, self.gateway.isGatewayActive {
+                let (ok, err) = self.dhcp.applyConfig(dhcpCfg, gatewayNet: self.gateway.currentActiveNetwork())
+                if !ok {
+                    fputs("FlameHelper: restore DHCP failed: \(err ?? "unknown")\n", stderr)
+                }
+            }
+        }
+    }
+
     // MARK: - HelperControlHandler
+
+    func wakeUp() -> (Bool, String?) {
+        (true, nil)
+    }
+
+    func shutdownDaemon() -> (Bool, String?) {
+        // 先返回 XPC 应答，再异步有序清理（保留持久化开关配置）并以 exit(0) 正常退出，
+        // 配合 plist 中 KeepAlive.SuccessfulExit = false，launchd 不会自动重启它。
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            self?.shutdown()
+            exit(0)
+        }
+        return (true, nil)
+    }
 
     func applyGatewayConfig(_ configData: Data) -> (Bool, String?) {
         guard let cfg = try? JSONDecoder().decode(GatewayConfigPayload.self, from: configData) else {
@@ -118,6 +204,7 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
         let (ok, err) = gateway.applyConfig(cfg)
         if ok {
             syncDNSWithGateway(activeNet: gateway.currentActiveNetwork())
+            mutatePersistedRuntimeConfig { $0.gateway = cfg }
         } else {
             lanDNS.stop()
         }
@@ -127,18 +214,30 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     func stopGateway() -> (Bool, String?) {
         dhcp.stop(syncPersist: true)
         lanDNS.stop()
-        return gateway.stop()
+        let res = gateway.stop()
+        mutatePersistedRuntimeConfig {
+            if var gw = $0.gateway { gw.enabled = false; $0.gateway = gw }
+            if var d = $0.dhcp { d.enabled = false; $0.dhcp = d }
+        }
+        return res
     }
 
     func applyDHCPConfig(_ configData: Data) -> (Bool, String?) {
         guard let cfg = try? JSONDecoder().decode(DHCPConfigPayload.self, from: configData) else {
             return (false, "DHCP 配置格式无效")
         }
-        return dhcp.applyConfig(cfg, gatewayNet: gateway.currentActiveNetwork())
+        let res = dhcp.applyConfig(cfg, gatewayNet: gateway.currentActiveNetwork())
+        if res.0 {
+            mutatePersistedRuntimeConfig { $0.dhcp = cfg }
+        }
+        return res
     }
 
     func stopDHCP() -> (Bool, String?) {
         dhcp.stop(syncPersist: true)
+        mutatePersistedRuntimeConfig {
+            if var d = $0.dhcp { d.enabled = false; $0.dhcp = d }
+        }
         return (true, nil)
     }
 

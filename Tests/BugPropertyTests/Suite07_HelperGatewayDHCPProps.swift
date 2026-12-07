@@ -205,6 +205,7 @@ struct Suite07Main {
                 ) else {
                     throw PropFailure("generatePFAnchorRules returned nil")
                 }
+                try propAssert(rules.contains("scrub in on \(iface) inet from \(netInfo.cidr) to any max-mss 1240"), "PF scrub max-mss 1240 rule")
                 try propAssert(rules.contains("no nat on \(iface) inet from \(netInfo.cidr) to 198.18.0.0/16"), "PF no nat fake-ip rule")
                 try propAssert(rules.contains("no nat on \(iface) inet from \(netInfo.cidr) to \(netInfo.cidr)"), "PF no nat lan rule")
                 try propAssert(rules.contains("nat on \(iface) inet from \(netInfo.cidr) to any -> (\(iface))"), "PF nat rule")

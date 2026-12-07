@@ -630,6 +630,11 @@ final class PacketDispatcher: @unchecked Sendable {
 
         let l3MTUs = list.filter { !$0.terminatesFlows }.map(\.mtu)
         let chosenMTU = l3MTUs.min() ?? (list.map(\.mtu).max() ?? 1280)
+        for engine in list {
+            if let stream = engine as? StreamProxyEngine {
+                stream.syncTunnelMTU(chosenMTU)
+            }
+        }
         settings.mtu = NSNumber(value: chosenMTU)
         return settings
     }

@@ -498,7 +498,7 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
         var discovered: [DHCPLeaseInfo] = []
         for rec in copy.values {
             let hasActiveLease = !rec.ip.isEmpty && (rec.expiresAt > now || rec.staticIP != nil)
-            let isOnline = (now - rec.lastSeen) < 3600 || rec.expiresAt > now
+            let isOnline = (now - rec.lastSeen) < 600 || rec.expiresAt > now
             let cleanHostname = rec.hostname.contains("\u{FFFD}") ? "" : rec.hostname
             let info = DHCPLeaseInfo(
                 mac: rec.mac,
@@ -657,15 +657,18 @@ public final class DHCPLeaseEngine: @unchecked Sendable {
                 if canAssignIP(targetHost, toMAC: mac, settings: curSettings, now: now) {
                     chosenHost = targetHost
                 } else {
-                    // Coexistence safety (RFC 2131 §4.3.2): if Server ID is absent and client is renewing/rebinding an IP outside our pool (e.g. from main router) with no Flame lease, stay silent.
+                    // 共存与接管平衡：若用户已在白名单中明确授权接管此设备（whitelist 模式或 whitelisted == true），
+                    // 当设备以 INIT-REBOOT（serverIdentifier == nil）继续续约主路由旧 IP 时，立即回复 DHCPNAK 促使设备发起 DHCPDISCOVER，
+                    // 从而平滑切换到 Flame 的地址池与旁路由网关/DNS；仅对非白名单自动放行设备保持静默共存。
                     if msg.serverIdentifier == nil {
                         let maskHost = UInt32(bigEndian: curSettings.subnetMask)
                         let serverNet = UInt32(bigEndian: curSettings.serverIP) & maskHost
                         let inOurPool = (targetHost >= curSettings.poolStartHost && targetHost <= curSettings.poolEndHost)
                         lock.lock()
+                        let explicitlyWhitelisted = (curSettings.mode == .whitelist) || (devices[mac]?.whitelisted == true)
                         let hasFlameRecord = (devices[mac]?.staticIP != nil) || (!(devices[mac]?.ip.isEmpty ?? true) && (devices[mac]?.expiresAt ?? 0) > now)
                         lock.unlock()
-                        if (targetHost & maskHost) == serverNet && !inOurPool && !hasFlameRecord {
+                        if !explicitlyWhitelisted && (targetHost & maskHost) == serverNet && !inOurPool && !hasFlameRecord {
                             return (nil, dirty)
                         }
                     }
@@ -1249,6 +1252,7 @@ final class DHCPServer: @unchecked Sendable {
             let resolvedVendor = item.vendor ?? DeviceFingerprinter.vendorForMAC(normMAC)
             let priv = item.isPrivateMAC ?? DeviceFingerprinter.isPrivateMAC(normMAC)
             let routerFlag = (routerIP != nil && !resolvedIP.isEmpty && resolvedIP == routerIP)
+            let resolvedOnline = (arpByMAC[normMAC] != nil) || item.online
             return DHCPLeaseInfo(
                 mac: item.mac,
                 ip: resolvedIP,
@@ -1258,7 +1262,7 @@ final class DHCPServer: @unchecked Sendable {
                 staticIP: item.staticIP,
                 allowed: item.allowed,
                 lastSeen: item.lastSeen,
-                online: item.online,
+                online: resolvedOnline,
                 model: resolvedModel,
                 vendor: resolvedVendor,
                 osHint: resolvedOS,
@@ -1268,7 +1272,8 @@ final class DHCPServer: @unchecked Sendable {
         }
 
         leases = leases.map(enrich)
-        discovered = discovered.map(enrich)
+        // 仅保留接管设备/静态绑定设备与当前在线的局域网设备，避免临时连入过的设备变成长期僵尸记录
+        discovered = discovered.map(enrich).filter { $0.allowed || $0.staticBound || $0.online }
 
         return DHCPLeasesPayload(
             running: run,
@@ -1453,17 +1458,23 @@ final class DHCPServer: @unchecked Sendable {
         let persisted = prevEngine?.exportPersistedState() ?? persistQueue.sync { Self.loadPersistedState() }
         let leaseEngine = DHCPLeaseEngine(settings: settings, initialState: persisted)
         leaseEngine.setPaused(pausedNow)
-        let ifaceNameCopy = iface.name
-        let macCopy = macBytes
-        let serverIPCopy = serverAddr.s_addr
-        leaseEngine.arpConflictChecker = { targetNetIP in
-            BPFDevice.arpProbe(
-                interfaceName: ifaceNameCopy,
-                senderMAC: macCopy,
-                senderIP: serverIPCopy,
-                targetIP: targetNetIP,
-                timeoutMs: 120
-            )
+        // 避免在 DHCPDISCOVER 热路径同步阻塞 120ms 发 ARP 探测导致抢答永远输给主路由（主路由 1–3ms 即回包）；
+        // 改用内存 ARP 邻居快照（0ms）做冲突规避，将 DHCPOFFER 延迟压到 1ms 内。
+        let initialNeighbors = Self.readARPNeighbors(
+            interfaceName: iface.name,
+            serverIPNet: serverAddr.s_addr,
+            subnetMaskNet: maskAddr.s_addr,
+            excludeIP: iface.ipAddress
+        )
+        let arpOccupiedIPs = Set(initialNeighbors.compactMap { GatewayRuleBuilder.parseIPv4($0.ip)?.s_addr })
+        leaseEngine.arpConflictChecker = { [weak self] targetNetIP in
+            if arpOccupiedIPs.contains(targetNetIP) { return true }
+            guard let self else { return false }
+            let targetStr = GatewayRuleBuilder.formatIPv4(in_addr(s_addr: targetNetIP))
+            self.lock.lock()
+            let hit = self.sweptNeighbors.contains(where: { $0.ip == targetStr })
+            self.lock.unlock()
+            return hit
         }
 
         let opened = bpf.open(interfaceName: iface.name) { [weak self] rawFrame in
@@ -1504,6 +1515,27 @@ final class DHCPServer: @unchecked Sendable {
         return (true, nil)
     }
 
+    private static let helperLogPath = "/tmp/flame-helper.log"
+
+    private static func appendLog(_ line: String) {
+        let ts = ISO8601DateFormatter().string(from: Date())
+        let full = "\(ts) [dhcp] \(line)\n"
+        guard let data = full.data(using: .utf8) else { return }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: helperLogPath),
+           let size = attrs[.size] as? UInt64, size > 512 * 1024 {
+            try? Data().write(to: URL(fileURLWithPath: helperLogPath), options: .atomic)
+        }
+        if FileManager.default.fileExists(atPath: helperLogPath),
+           let fh = FileHandle(forWritingAtPath: helperLogPath) {
+            defer { try? fh.close() }
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: data)
+        } else {
+            try? data.write(to: URL(fileURLWithPath: helperLogPath), options: .atomic)
+            chmod(helperLogPath, 0o644)
+        }
+    }
+
     private func handleInboundFrame(_ frame: Data) {
         guard let udp = RawFrameCodec.parseEthernetIPv4UDPFrame(frame),
               udp.dstPort == 67,
@@ -1519,12 +1551,23 @@ final class DHCPServer: @unchecked Sendable {
         guard let eng, sMAC.count == 6 else { return }
 
         let now = Date().timeIntervalSince1970
+        let macStr = RawFrameCodec.formatMAC(msg.chaddr)
+        let reqIPStr = msg.requestedIP.map { GatewayRuleBuilder.formatIPv4(in_addr(s_addr: $0)) } ?? "-"
+        let ciStr = msg.ciaddr != 0 ? GatewayRuleBuilder.formatIPv4(in_addr(s_addr: msg.ciaddr)) : "-"
+        let sidStr = msg.serverIdentifier.map { GatewayRuleBuilder.formatIPv4(in_addr(s_addr: $0)) } ?? "-"
+
         let (action, dirty) = eng.handleMessageWithDirtyFlag(msg, now: now)
         if dirty {
             scheduleSaveLeases()
         }
 
-        guard let action else { return }
+        guard let action else {
+            Self.appendLog("RX \(msg.messageType.map { String(describing: $0) } ?? "?") mac=\(macStr) host=\(msg.hostname ?? "-") ci=\(ciStr) req=\(reqIPStr) sid=\(sidStr) -> ignored")
+            return
+        }
+        let yiStr = action.reply.yiaddr != 0 ? GatewayRuleBuilder.formatIPv4(in_addr(s_addr: action.reply.yiaddr)) : "-"
+        Self.appendLog("RX \(msg.messageType.map { String(describing: $0) } ?? "?") mac=\(macStr) host=\(msg.hostname ?? "-") ci=\(ciStr) req=\(reqIPStr) sid=\(sidStr) -> TX \(action.reply.messageType.map { String(describing: $0) } ?? "?") yi=\(yiStr) bcast=\(action.broadcast)")
+
         let payload = action.reply.encode()
         let dstMAC = action.broadcast ? RawFrameCodec.broadcastMAC : action.reply.chaddr
         let dstIP: UInt32 = action.broadcast
@@ -1581,6 +1624,15 @@ final class DHCPServer: @unchecked Sendable {
     }
 
     private static func writePersistedState(_ state: PersistedDHCPState) {
+        let now = Date().timeIntervalSince1970
+        let prunedDevices = state.devices.filter { _, rec in
+            rec.whitelisted == true
+                || rec.blacklisted == true
+                || rec.staticIP != nil
+                || rec.expiresAt > now
+                || (now - rec.lastSeen) < 600
+        }
+        let prunedState = PersistedDHCPState(devices: prunedDevices)
         let url = URL(fileURLWithPath: leasesFilePath)
         let dir = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(
@@ -1590,7 +1642,7 @@ final class DHCPServer: @unchecked Sendable {
         )
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? enc.encode(state) {
+        if let data = try? enc.encode(prunedState) {
             try? data.write(to: url, options: .atomic)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: leasesFilePath)
         }
