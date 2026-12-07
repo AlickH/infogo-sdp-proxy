@@ -114,27 +114,8 @@ final class HelperGatewayStore: ObservableObject {
         isRescanning = true
         refreshAll()
 
-        let conn = makeXPCConnection()
-        let proxy = conn.remoteObjectProxyWithErrorHandler { [weak self] _ in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    conn.invalidate()
-                    self?.refreshAll()
-                }
-            }
-        } as? FlameHelperXPCProtocol
-
-        if let proxy {
-            proxy.rescanDevices { [weak self] _, _ in
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        conn.invalidate()
-                        self?.refreshAll()
-                    }
-                }
-            }
-        } else {
-            conn.invalidate()
+        Self.performXPC(.rescanDevices) { [weak self] _ in
+            self?.refreshAll()
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
@@ -245,11 +226,80 @@ final class HelperGatewayStore: ObservableObject {
 
     // MARK: - Mach XPC 写控制面
 
-    private nonisolated func makeXPCConnection() -> NSXPCConnection {
+    private enum XPCAction: Sendable {
+        case applyGateway(Data)
+        case stopGateway
+        case applyDHCP(Data)
+        case stopDHCP
+        case setDevicePolicy(mac: String, allowed: Bool, staticIP: String?)
+        case rescanDevices
+    }
+
+    private final class XPCOnceGuard: @unchecked Sendable {
+        private let lock = NSLock()
+        private var claimed = false
+        private let conn: NSXPCConnection
+
+        init(conn: NSXPCConnection) {
+            self.conn = conn
+        }
+
+        func finishOnce() -> Bool {
+            lock.lock()
+            let already = claimed
+            claimed = true
+            lock.unlock()
+            guard !already else { return false }
+            conn.invalidate()
+            return true
+        }
+    }
+
+    /// 必须在 `nonisolated` 上下文中创建与回调 `NSXPCConnection`：
+    /// 若在 `@MainActor` 方法内直接构造 `remoteObjectProxyWithErrorHandler` / XPC reply 闭包，
+    /// Swift 6 会为非 `@Sendable` ObjC block 隐式注入 `_swift_task_checkIsolatedSwift` 主线程断言，
+    /// 当 XPC 在后台队列回调时直接触发 `SIGTRAP`。
+    private nonisolated static func performXPC(
+        _ action: XPCAction,
+        completion: @escaping @MainActor @Sendable (Result<(Bool, String?), Error>) -> Void
+    ) {
         let conn = NSXPCConnection(machServiceName: FlameHelperConstants.machServiceName, options: .privileged)
         conn.remoteObjectInterface = NSXPCInterface(with: FlameHelperXPCProtocol.self)
         conn.resume()
-        return conn
+
+        let once = XPCOnceGuard(conn: conn)
+        let finish: @Sendable (Result<(Bool, String?), Error>) -> Void = { result in
+            guard once.finishOnce() else { return }
+            Task { @MainActor in
+                completion(result)
+            }
+        }
+
+        let proxy = conn.remoteObjectProxyWithErrorHandler { error in
+            finish(.failure(error))
+        } as? FlameHelperXPCProtocol
+
+        guard let proxy else {
+            finish(.success((false, "无法创建 Helper XPC 代理")))
+            return
+        }
+
+        switch action {
+        case .applyGateway(let data):
+            proxy.applyGatewayConfig(data) { ok, err in finish(.success((ok, err))) }
+        case .stopGateway:
+            proxy.stopGateway { ok, err in finish(.success((ok, err))) }
+        case .applyDHCP(let data):
+            proxy.applyDHCPConfig(data) { ok, err in finish(.success((ok, err))) }
+        case .stopDHCP:
+            proxy.stopDHCP { ok, err in finish(.success((ok, err))) }
+        case .setDevicePolicy(let mac, let allowed, let staticIP):
+            proxy.setDevicePolicy(mac: mac, allowed: allowed, staticIP: staticIP) { ok, err in
+                finish(.success((ok, err)))
+            }
+        case .rescanDevices:
+            proxy.rescanDevices { ok, err in finish(.success((ok, err))) }
+        }
     }
 
     func applyGatewayConfig(_ config: GatewayConfigPayload) {
@@ -258,32 +308,15 @@ final class HelperGatewayStore: ObservableObject {
         isApplying = true
         lastActionError = nil
 
-        let conn = makeXPCConnection()
-        let proxy = conn.remoteObjectProxyWithErrorHandler { [weak self] error in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    conn.invalidate()
-                    self?.isApplying = false
-                    self?.lastActionError = "XPC 连接失败：\(error.localizedDescription)"
-                }
-            }
-        } as? FlameHelperXPCProtocol
-
-        guard let proxy else {
-            conn.invalidate()
-            isApplying = false
-            lastActionError = "无法创建 Helper XPC 代理"
-            return
-        }
-
-        proxy.applyGatewayConfig(data) { [weak self] ok, err in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    conn.invalidate()
-                    self?.isApplying = false
-                    self?.lastActionError = ok ? nil : (err ?? "网关配置应用失败")
-                    self?.refreshAll()
-                }
+        Self.performXPC(.applyGateway(data)) { [weak self] result in
+            guard let self else { return }
+            self.isApplying = false
+            switch result {
+            case .success(let (ok, err)):
+                self.lastActionError = ok ? nil : (err ?? "网关配置应用失败")
+                self.refreshAll()
+            case .failure(let error):
+                self.lastActionError = "XPC 连接失败：\(error.localizedDescription)"
             }
         }
     }
@@ -293,31 +326,15 @@ final class HelperGatewayStore: ObservableObject {
         isApplying = true
         lastActionError = nil
 
-        let conn = makeXPCConnection()
-        let proxy = conn.remoteObjectProxyWithErrorHandler { [weak self] error in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    conn.invalidate()
-                    self?.isApplying = false
-                    self?.lastActionError = "XPC 连接失败：\(error.localizedDescription)"
-                }
-            }
-        } as? FlameHelperXPCProtocol
-
-        guard let proxy else {
-            conn.invalidate()
-            isApplying = false
-            return
-        }
-
-        proxy.stopGateway { [weak self] ok, err in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    conn.invalidate()
-                    self?.isApplying = false
-                    self?.lastActionError = ok ? nil : (err ?? "停止网关失败")
-                    self?.refreshAll()
-                }
+        Self.performXPC(.stopGateway) { [weak self] result in
+            guard let self else { return }
+            self.isApplying = false
+            switch result {
+            case .success(let (ok, err)):
+                self.lastActionError = ok ? nil : (err ?? "停止网关失败")
+                self.refreshAll()
+            case .failure(let error):
+                self.lastActionError = "XPC 连接失败：\(error.localizedDescription)"
             }
         }
     }
@@ -328,31 +345,15 @@ final class HelperGatewayStore: ObservableObject {
         isApplying = true
         lastActionError = nil
 
-        let conn = makeXPCConnection()
-        let proxy = conn.remoteObjectProxyWithErrorHandler { [weak self] error in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    conn.invalidate()
-                    self?.isApplying = false
-                    self?.lastActionError = "XPC 连接失败：\(error.localizedDescription)"
-                }
-            }
-        } as? FlameHelperXPCProtocol
-
-        guard let proxy else {
-            conn.invalidate()
-            isApplying = false
-            return
-        }
-
-        proxy.applyDHCPConfig(data) { [weak self] ok, err in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    conn.invalidate()
-                    self?.isApplying = false
-                    self?.lastActionError = ok ? nil : (err ?? "DHCP 配置应用失败")
-                    self?.refreshAll()
-                }
+        Self.performXPC(.applyDHCP(data)) { [weak self] result in
+            guard let self else { return }
+            self.isApplying = false
+            switch result {
+            case .success(let (ok, err)):
+                self.lastActionError = ok ? nil : (err ?? "DHCP 配置应用失败")
+                self.refreshAll()
+            case .failure(let error):
+                self.lastActionError = "XPC 连接失败：\(error.localizedDescription)"
             }
         }
     }
@@ -362,60 +363,30 @@ final class HelperGatewayStore: ObservableObject {
         isApplying = true
         lastActionError = nil
 
-        let conn = makeXPCConnection()
-        let proxy = conn.remoteObjectProxyWithErrorHandler { [weak self] error in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    conn.invalidate()
-                    self?.isApplying = false
-                    self?.lastActionError = "XPC 连接失败：\(error.localizedDescription)"
-                }
-            }
-        } as? FlameHelperXPCProtocol
-
-        guard let proxy else {
-            conn.invalidate()
-            isApplying = false
-            return
-        }
-
-        proxy.stopDHCP { [weak self] ok, err in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    conn.invalidate()
-                    self?.isApplying = false
-                    self?.lastActionError = ok ? nil : (err ?? "停止 DHCP 失败")
-                    self?.refreshAll()
-                }
+        Self.performXPC(.stopDHCP) { [weak self] result in
+            guard let self else { return }
+            self.isApplying = false
+            switch result {
+            case .success(let (ok, err)):
+                self.lastActionError = ok ? nil : (err ?? "停止 DHCP 失败")
+                self.refreshAll()
+            case .failure(let error):
+                self.lastActionError = "XPC 连接失败：\(error.localizedDescription)"
             }
         }
     }
 
     func setDevicePolicy(mac: String, allowed: Bool, staticIP: String?) {
-        let conn = makeXPCConnection()
-        let proxy = conn.remoteObjectProxyWithErrorHandler { [weak self] error in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    conn.invalidate()
-                    self?.lastActionError = "更新设备策略失败：\(error.localizedDescription)"
+        Self.performXPC(.setDevicePolicy(mac: mac, allowed: allowed, staticIP: staticIP)) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let (ok, err)):
+                if !ok {
+                    self.lastActionError = err ?? "更新设备策略失败"
                 }
-            }
-        } as? FlameHelperXPCProtocol
-
-        guard let proxy else {
-            conn.invalidate()
-            return
-        }
-
-        proxy.setDevicePolicy(mac: mac, allowed: allowed, staticIP: staticIP) { [weak self] ok, err in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    conn.invalidate()
-                    if !ok {
-                        self?.lastActionError = err ?? "更新设备策略失败"
-                    }
-                    self?.pollDetails()
-                }
+                self.pollDetails()
+            case .failure(let error):
+                self.lastActionError = "更新设备策略失败：\(error.localizedDescription)"
             }
         }
     }
