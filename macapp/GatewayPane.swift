@@ -244,37 +244,30 @@ struct GatewayPane: View {
             if status.degradedToDirect || !status.neHealthy { return MetricTileGradient.orange }
             return MetricTileGradient.green
         }()
-        let title = (status.gatewayActive && !status.lanIP.isEmpty) ? status.lanIP : "局域网网关"
-        let stateLabel: String = {
-            if !status.gatewayActive { return "已停用" }
-            if status.degradedToDirect { return "已降级直连" }
-            if status.neHealthy { return "正常代理" }
-            return "等待 VPN"
-        }()
+        let title = status.gatewayActive
+            ? (status.lanIP.isEmpty ? "正常代理" : status.lanIP)
+            : "已停用"
         let subtitle: String = {
             if status.gatewayActive {
-                if status.dnsActive {
-                    return status.degradedToDirect ? "DNS 已降级直连" : "DNS 代理已开启"
-                }
-                let ifaceName = status.availableInterfaces.first(where: { $0.name == status.interfaceName })?.displayName
-                return ifaceName ?? (status.subnetCIDR.isEmpty ? "旁路由已开启" : status.subnetCIDR)
+                if status.degradedToDirect { return "已降级直连 · 防断网保护" }
+                if !status.neHealthy { return "等待 VPN 连接" }
+                if status.dnsActive { return "正常代理 · DNS 代理已开启" }
+                return "正常代理"
             }
-            return "点击配置并启用旁路由"
+            return "点击配置旁路由参数"
         }()
 
-        return MetricTileCard(
+        return GatewayServiceTileCard(
             icon: "network",
+            headerTitle: "局域网网关",
             gradient: gradient,
             title: title,
-            topTrailing: {
-                MetricTileUnitText(text: stateLabel)
-            },
-            bottomLeading: {
-                MetricTileCaptionText(text: subtitle)
-            },
-            bottomTrailing: {
-                TileDisclosureArrow()
-            }
+            subtitle: subtitle,
+            isOn: Binding(
+                get: { status.gatewayActive },
+                set: { toggleGateway($0) }
+            ),
+            toggleDisabled: store.isApplying
         )
         .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
         .onTapGesture {
@@ -310,7 +303,7 @@ struct GatewayPane: View {
             case .global: return "全局接管"
             }
         }()
-        let title = dhcp.running ? modeShortTitle : "DHCP 服务"
+        let title = dhcp.running ? modeShortTitle : "已停用"
         let subtitle: String = {
             if dhcp.running {
                 let endTail = dhcp.poolEnd.split(separator: ".").last.map(String.init) ?? dhcp.poolEnd
@@ -320,22 +313,26 @@ struct GatewayPane: View {
                 }
                 return "租约 \(mins) 分钟"
             }
-            return status.gatewayActive ? "点击配置地址池与接管模式" : "需先启用局域网网关"
+            return status.gatewayActive ? "点击配置地址池与接管模式" : "请先打开网关"
         }()
 
-        return MetricTileCard(
+        return GatewayServiceTileCard(
             icon: "wifi.router",
+            headerTitle: "DHCP 服务",
             gradient: gradient,
             title: title,
-            topTrailing: {
-                MetricTileUnitText(text: dhcp.running ? "运行中" : "已停用")
-            },
-            bottomLeading: {
-                MetricTileCaptionText(text: subtitle)
-            },
-            bottomTrailing: {
-                TileDisclosureArrow()
-            }
+            subtitle: subtitle,
+            isOn: Binding(
+                get: { dhcp.running },
+                set: { wantOn in
+                    if wantOn {
+                        applyCurrentDHCPConfig(enabled: true)
+                    } else {
+                        store.stopDHCP()
+                    }
+                }
+            ),
+            toggleDisabled: store.isApplying || (!dhcp.running && !status.gatewayActive)
         )
         .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
         .onTapGesture {
@@ -910,6 +907,70 @@ struct GatewayPane: View {
             return "smartphone"
         }
         return "desktopcomputer"
+    }
+}
+
+// MARK: - 网关与 DHCP 带开关控制卡片
+
+private struct GatewayServiceTileCard: View {
+    let icon: String
+    let headerTitle: String
+    let gradient: LinearGradient
+    let title: String
+    let subtitle: String
+    @Binding var isOn: Bool
+    let toggleDisabled: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 22, height: 22)
+
+                Text(headerTitle)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+
+                Spacer(minLength: 6)
+
+                Toggle("", isOn: $isOn)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .tint(Color.white.opacity(0.40))
+                    .disabled(toggleDisabled)
+                    .opacity(toggleDisabled ? 0.45 : 1.0)
+            }
+            .frame(height: 22)
+
+            Spacer(minLength: 12)
+
+            Text(title)
+                .font(.system(size: 17, weight: .bold))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 6) {
+                MetricTileCaptionText(text: subtitle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                TileDisclosureArrow()
+                    .fixedSize()
+            }
+            .frame(height: 16)
+            .padding(.top, 4)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .environment(\.colorScheme, .dark)
+        .background {
+            RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous)
+                .fill(gradient)
+        }
     }
 }
 
