@@ -8,6 +8,7 @@ import FlameShared
 /// 视觉语言与「代理」「策略」页保持一致：分组标题 + 折叠按钮 + `MetricTileCard` 网格 + 配置详情 Sheet。
 struct GatewayPane: View {
     @ObservedObject private var store = HelperGatewayStore.shared
+    @ObservedObject private var lanDiscovery = LANProxyDeviceDiscovery.shared
     @State private var selectedInterface: String = ""
     @State private var dnsEnabled: Bool = true
 
@@ -204,6 +205,7 @@ struct GatewayPane: View {
                     ip: ip,
                     clients: lanProxyClients,
                     alias: lanProxyAliases[ip] ?? "",
+                    discoveredInfo: lanDiscovery.infoByIP[ip],
                     helperDevice: allDevices.first(where: { $0.ip == ip }),
                     helperStore: store,
                     onSaveAlias: { newAlias in
@@ -229,6 +231,7 @@ struct GatewayPane: View {
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     store.rescanAll()
+                    lanDiscovery.rescan(ips: lanProxyClients.map(\.ip))
                     Task { await refreshLANProxyClients() }
                 } label: {
                     if store.isRescanning {
@@ -246,12 +249,16 @@ struct GatewayPane: View {
         }
         .onAppear {
             store.addDetailObserver()
+            if MergedTunnel.shared.localProxyConfig.allowLAN || !lanProxyClients.isEmpty {
+                lanDiscovery.start()
+            }
             syncInitialFields()
             presentAlertToastIfNeeded()
         }
         .task {
             while !Task.isCancelled {
                 if MergedTunnel.shared.localProxyConfig.allowLAN || !lanProxyClients.isEmpty {
+                    lanDiscovery.start()
                     await refreshLANProxyClients()
                 }
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -259,6 +266,7 @@ struct GatewayPane: View {
         }
         .onDisappear {
             store.removeDetailObserver()
+            lanDiscovery.stop()
             toastModel.cancel()
         }
         .onChange(of: currentAlert?.key ?? "") { _, _ in
@@ -650,6 +658,10 @@ struct GatewayPane: View {
                 return helperName
             }
         }
+        if let discovered = lanDiscovery.infoByIP[client.ip] {
+            if let name = discovered.name, !name.isEmpty { return name }
+            if let model = discovered.model, !model.isEmpty { return model }
+        }
         if let hint = client.deviceHint, !hint.isEmpty {
             return hint
         }
@@ -660,15 +672,19 @@ struct GatewayPane: View {
         if let dev = allDevices.first(where: { $0.ip == client.ip }) {
             return Self.deviceSymbol(for: dev)
         }
-        let combined = [lanProxyAliases[client.ip], client.deviceHint, client.lastUserAgent]
+        let discovered = lanDiscovery.infoByIP[client.ip]
+        let combined = [lanProxyAliases[client.ip], discovered?.name, discovered?.model, discovered?.osHint, client.deviceHint, client.lastUserAgent]
             .compactMap { $0 }
             .joined(separator: " ")
             .lowercased()
         if combined.contains("ipad") { return "ipad" }
-        if combined.contains("iphone") || combined.contains("android") || combined.contains("harmony") { return "iphone" }
-        if combined.contains("apple tv") || combined.contains("appletv") { return "appletv" }
+        if combined.contains("iphone") || combined.contains("ios") || combined.contains("android") || combined.contains("harmony") { return "iphone" }
+        if combined.contains("homepod") { return "homepodmini" }
+        if combined.contains("apple tv") || combined.contains("appletv") || combined.contains("cast") { return "appletv" }
         if combined.contains("watch") { return "applewatch" }
-        if combined.contains("mac") { return "laptopcomputer" }
+        if combined.contains("printer") { return "printer" }
+        if combined.contains("macbook") || combined.contains("mbp") { return "laptopcomputer" }
+        if combined.contains("mac") || combined.contains("imac") { return "desktopcomputer" }
         if combined.contains("windows") || combined.contains("linux") { return "desktopcomputer" }
         if combined.contains("playstation") || combined.contains("nintendo") { return "gamecontroller" }
         return "desktopcomputer"
@@ -744,6 +760,9 @@ struct GatewayPane: View {
         let latest = await MergedTunnel.fetchLANProxyClients()
         if latest != lanProxyClients {
             lanProxyClients = latest
+        }
+        for client in latest {
+            lanDiscovery.probeIfNeeded(ip: client.ip)
         }
     }
 
@@ -1849,6 +1868,7 @@ private struct GatewayLANProxyClientDetailSheet: View {
     let ip: String
     let clients: [MergedTunnel.LANProxyClient]
     let alias: String
+    let discoveredInfo: LANProxyDeviceDiscovery.Info?
     let helperDevice: DHCPLeaseInfo?
     @ObservedObject var helperStore: HelperGatewayStore
     let onSaveAlias: (String) -> Void
@@ -1897,12 +1917,16 @@ private struct GatewayLANProxyClientDetailSheet: View {
                             LabeledContent("代理协议", value: client.protocols.joined(separator: " / "))
                         }
 
-                        if let hint = client.deviceHint, !hint.isEmpty {
-                            LabeledContent("识别类型", value: hint)
+                        if let host = resolvedHostname, !host.isEmpty {
+                            LabeledContent("设备名 / 主机名", value: host)
                         }
 
-                        if let dev = helperDevice, !dev.hostname.isEmpty {
-                            LabeledContent("主机名", value: dev.hostname)
+                        if let model = resolvedModel(for: client), !model.isEmpty {
+                            LabeledContent("设备型号", value: model)
+                        }
+
+                        if let os = resolvedOS(for: client), !os.isEmpty {
+                            LabeledContent("系统", value: os)
                         }
                     }
 
@@ -1957,7 +1981,26 @@ private struct GatewayLANProxyClientDetailSheet: View {
             }
             .padding(14)
         }
-        .frame(width: 440, height: 470)
+        .frame(width: 440, height: 480)
+    }
+
+    private var resolvedHostname: String? {
+        if let dev = helperDevice, !dev.hostname.isEmpty { return dev.hostname }
+        if let name = discoveredInfo?.name, !name.isEmpty { return name }
+        return nil
+    }
+
+    private func resolvedModel(for client: MergedTunnel.LANProxyClient) -> String? {
+        if let dev = helperDevice, let m = dev.model, !m.isEmpty { return m }
+        if let m = discoveredInfo?.model, !m.isEmpty { return m }
+        if let hint = client.deviceHint, !hint.isEmpty { return hint }
+        return nil
+    }
+
+    private func resolvedOS(for client: MergedTunnel.LANProxyClient) -> String? {
+        if let dev = helperDevice, let os = dev.osHint, !os.isEmpty { return os }
+        if let os = discoveredInfo?.osHint, !os.isEmpty { return os }
+        return nil
     }
 
     private func displayTitle(for client: MergedTunnel.LANProxyClient) -> String {
@@ -1967,20 +2010,25 @@ private struct GatewayLANProxyClientDetailSheet: View {
             let helperName = helperStore.displayName(for: dev)
             if !helperName.isEmpty && helperName != client.ip { return helperName }
         }
+        if let name = discoveredInfo?.name, !name.isEmpty { return name }
+        if let model = discoveredInfo?.model, !model.isEmpty { return model }
         return client.deviceHint ?? client.ip
     }
 
     private func symbolName(for client: MergedTunnel.LANProxyClient) -> String {
         if let dev = helperDevice { return GatewayPane.deviceSymbol(for: dev) }
-        let combined = [alias, client.deviceHint, client.lastUserAgent]
+        let combined = [alias, discoveredInfo?.name, discoveredInfo?.model, discoveredInfo?.osHint, client.deviceHint, client.lastUserAgent]
             .compactMap { $0 }
             .joined(separator: " ")
             .lowercased()
         if combined.contains("ipad") { return "ipad" }
-        if combined.contains("iphone") || combined.contains("android") || combined.contains("harmony") { return "iphone" }
-        if combined.contains("apple tv") || combined.contains("appletv") { return "appletv" }
+        if combined.contains("iphone") || combined.contains("ios") || combined.contains("android") || combined.contains("harmony") { return "iphone" }
+        if combined.contains("homepod") { return "homepodmini" }
+        if combined.contains("apple tv") || combined.contains("appletv") || combined.contains("cast") { return "appletv" }
         if combined.contains("watch") { return "applewatch" }
-        if combined.contains("mac") { return "laptopcomputer" }
+        if combined.contains("printer") { return "printer" }
+        if combined.contains("macbook") || combined.contains("mbp") { return "laptopcomputer" }
+        if combined.contains("mac") || combined.contains("imac") { return "desktopcomputer" }
         if combined.contains("playstation") || combined.contains("nintendo") { return "gamecontroller" }
         return "desktopcomputer"
     }

@@ -79,6 +79,7 @@ targets:
       - path: "macapp/HelperGatewayStore.swift"
       - path: "macapp/HelperServiceSheet.swift"
       - path: "macapp/GatewayPane.swift"
+      - path: "macapp/LANProxyDeviceDiscovery.swift"
       - path: "macapp/CardKit.swift"
       - path: "macapp/OverviewCharts.swift"
       - path: "macapp/OverviewTopologyChart.swift"
