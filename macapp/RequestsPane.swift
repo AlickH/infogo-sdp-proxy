@@ -33,10 +33,140 @@ private final class RequestsSelectionModel: ObservableObject {
     @Published var composerDraft: ReplayRequestDraft? = nil
 }
 
-/// 底部「HTTP / MITM」过滤状态模型，由表格容器与底部状态栏共享。
+/// 请求来源设备选项（用于表格「来源设备」列与右上角筛选菜单）。
+private struct RequestDeviceOption: Identifiable, Equatable, Hashable {
+    let id: String      // "__self__" 代表本机，其余为来源 IP
+    let name: String
+    let symbol: String
+    let isLocal: Bool
+}
+
+/// 统一的请求来源设备与本机应用解析器。
+@MainActor
+private enum RequestDeviceResolver {
+    static let selfID = "__self__"
+    static let selfOption = RequestDeviceOption(
+        id: selfID,
+        name: "本机",
+        symbol: "laptopcomputer",
+        isLocal: true
+    )
+
+    static func currentSelfLANIPs() -> Set<String> {
+        var set = Set(GatewayPane.detectAllLANIPv4s().map(\.ip))
+        let gwIP = HelperGatewayStore.shared.gatewayStatus.lanIP
+        if !gwIP.isEmpty { set.insert(gwIP) }
+        return set
+    }
+
+    static func normalizedIP(_ raw: String?) -> String? {
+        guard var ip = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !ip.isEmpty else { return nil }
+        if let pct = ip.firstIndex(of: "%") { ip = String(ip[..<pct]) }
+        if ip.lowercased().hasPrefix("::ffff:") { ip = String(ip.dropFirst(7)) }
+        return ip.isEmpty ? nil : ip
+    }
+
+    static func isLocalIP(_ raw: String?, selfLANIPs: Set<String>) -> Bool {
+        guard let ip = normalizedIP(raw) else { return true }
+        let lower = ip.lowercased()
+        if lower == "127.0.0.1" || lower == "::1" || lower == "localhost" || lower.hasPrefix("127.") {
+            return true
+        }
+        if lower.hasPrefix("10.0.0.") || lower.hasPrefix("198.18.") || lower.hasPrefix("198.19.") {
+            return true
+        }
+        if lower.hasPrefix("fc") || lower.hasPrefix("fd") || lower.hasPrefix("fe80:") {
+            return true
+        }
+        return selfLANIPs.contains(ip)
+    }
+
+    static func isRelayProcess(_ app: AppAttribution) -> Bool {
+        let name = app.name ?? ""
+        let path = app.path ?? ""
+        return name == "FlameNE" || name == "FlameHelper" || path.contains("FlameNE.appex")
+    }
+
+    static func appDisplayName(for row: RequestRow) -> String? {
+        guard let port = row.localPort,
+              let app = AppAttributionStore.shared.ports[port],
+              !isRelayProcess(app),
+              !app.displayName.isEmpty else {
+            return nil
+        }
+        return app.displayName
+    }
+
+    static func deviceID(for row: RequestRow, selfLANIPs: Set<String>) -> String {
+        if appDisplayName(for: row) != nil {
+            return selfID
+        }
+        guard let ip = normalizedIP(row.localIP), !isLocalIP(ip, selfLANIPs: selfLANIPs) else {
+            return selfID
+        }
+        return ip
+    }
+
+    static func resolveDevice(for row: RequestRow, selfLANIPs: Set<String>) -> RequestDeviceOption {
+        let id = deviceID(for: row, selfLANIPs: selfLANIPs)
+        if id == selfID { return selfOption }
+        let resolved = GatewayPane.resolveExternalDeviceDisplay(forIP: id)
+        return RequestDeviceOption(id: id, name: resolved.name, symbol: resolved.symbol, isLocal: false)
+    }
+
+    static func ipv4SortKey(_ ip: String) -> UInt32 {
+        let parts = ip.split(separator: ".")
+        guard parts.count == 4 else { return UInt32.max }
+        var val: UInt32 = 0
+        for p in parts {
+            guard let b = UInt32(p), b <= 255 else { return UInt32.max }
+            val = (val << 8) | b
+        }
+        return val
+    }
+}
+
+/// 过滤状态模型（HTTP/MITM + 设备来源 + Helper 应用来源），由表格容器、工具栏菜单叶视图与底部状态栏共享。
 @MainActor
 private final class RequestsFilterModel: ObservableObject {
     @Published var onlyInspectableHTTP = false
+    @Published var selectedDeviceID: String? = nil
+    @Published var selectedAppName: String? = nil
+    @Published private(set) var availableDevices: [RequestDeviceOption] = [RequestDeviceResolver.selfOption]
+    @Published private(set) var availableApps: [String] = []
+    @Published private(set) var helperAvailable: Bool = false
+
+    var hasActiveSourceFilter: Bool {
+        selectedDeviceID != nil || (helperAvailable && selectedAppName != nil)
+    }
+
+    var selectedDeviceOption: RequestDeviceOption? {
+        guard let id = selectedDeviceID else { return nil }
+        return availableDevices.first(where: { $0.id == id })
+            ?? (id == RequestDeviceResolver.selfID
+                ? RequestDeviceResolver.selfOption
+                : RequestDeviceOption(id: id, name: id, symbol: "desktopcomputer", isLocal: false))
+    }
+
+    func clearSourceFilters() {
+        selectedDeviceID = nil
+        selectedAppName = nil
+    }
+
+    func updateOptions(
+        devices: [RequestDeviceOption],
+        apps: [String],
+        helperAvailable: Bool
+    ) {
+        if self.availableDevices != devices { self.availableDevices = devices }
+        if self.availableApps != apps { self.availableApps = apps }
+        if self.helperAvailable != helperAvailable {
+            self.helperAvailable = helperAvailable
+            if !helperAvailable && self.selectedAppName != nil {
+                self.selectedAppName = nil
+            }
+        }
+    }
 }
 
 /// 底部状态栏统计模型：由表格容器在重算分桶时更新，仅在计数变化时触发状态栏重绘。
@@ -59,6 +189,89 @@ private final class RequestsStatusBarModel: ObservableObject {
             self.hasInspectableInCurrentScope = hasInspectableInCurrentScope
         }
         if self.isSearchActive != isSearchActive { self.isSearchActive = isSearchActive }
+    }
+}
+
+/// 工具栏右上角筛选菜单叶视图：独立订阅 RequestsFilterModel，不干扰 NSSegmentedControl 动画。
+private struct RequestsFilterToolbarLeaf: View {
+    @ObservedObject var filterModel: RequestsFilterModel
+
+    private var helpText: String {
+        var parts: [String] = []
+        if let dev = filterModel.selectedDeviceOption {
+            parts.append("设备：\(dev.name)")
+        }
+        if filterModel.helperAvailable, let app = filterModel.selectedAppName {
+            parts.append("应用：\(app)")
+        }
+        return parts.isEmpty ? "按来源设备或应用筛选请求" : "当前筛选：\(parts.joined(separator: " · "))"
+    }
+
+    var body: some View {
+        Menu {
+            if filterModel.hasActiveSourceFilter {
+                Button {
+                    filterModel.clearSourceFilters()
+                } label: {
+                    Label("清除筛选", systemImage: "xmark.circle")
+                }
+                Divider()
+            }
+
+            Section("设备来源") {
+                Button {
+                    filterModel.selectedDeviceID = nil
+                } label: {
+                    Text(filterModel.selectedDeviceID == nil ? "✓ 全部设备" : "全部设备")
+                }
+                ForEach(filterModel.availableDevices) { dev in
+                    let isSelected = (filterModel.selectedDeviceID == dev.id)
+                    let title = (!dev.isLocal && dev.name != dev.id) ? "\(dev.name) (\(dev.id))" : dev.name
+                    Button {
+                        filterModel.selectedDeviceID = isSelected ? nil : dev.id
+                    } label: {
+                        Label {
+                            Text(isSelected ? "✓ \(title)" : title)
+                        } icon: {
+                            Image(systemName: dev.symbol)
+                        }
+                    }
+                }
+            }
+
+            if filterModel.helperAvailable {
+                Section("应用来源") {
+                    Button {
+                        filterModel.selectedAppName = nil
+                    } label: {
+                        Text(filterModel.selectedAppName == nil ? "✓ 全部应用" : "全部应用")
+                    }
+                    if filterModel.availableApps.isEmpty {
+                        Text("暂无可识别应用")
+                    } else {
+                        ForEach(filterModel.availableApps, id: \.self) { appName in
+                            let isSelected = (filterModel.selectedAppName == appName)
+                            Button {
+                                filterModel.selectedAppName = isSelected ? nil : appName
+                            } label: {
+                                Text(isSelected ? "✓ \(appName)" : appName)
+                            }
+                        }
+                    }
+                }
+            }
+        } label: {
+            Label(
+                "筛选",
+                systemImage: filterModel.hasActiveSourceFilter
+                    ? "line.3.horizontal.decrease.circle.fill"
+                    : "line.3.horizontal.decrease.circle"
+            )
+            .foregroundStyle(filterModel.hasActiveSourceFilter ? Color.accentColor : Color.primary)
+        }
+        .menuIndicator(.hidden)
+        .help(helpText)
+        .transaction { $0.animation = nil }
     }
 }
 
@@ -97,10 +310,13 @@ struct RequestsPane: View {
         .searchable(text: $search,
                     isPresented: $searchOpen,
                     placement: .toolbar,
-                    prompt: "搜索目标 / URL / 方法 / 状态 / 策略")
+                    prompt: "搜索目标 / 设备 / 应用 / URL / 策略")
         .toolbar {
             ToolbarItem(placement: .principal) {
                 RequestsScopeSegmentedControl(model: scopeModel)
+            }
+            ToolbarItem(placement: .primaryAction) {
+                RequestsFilterToolbarLeaf(filterModel: filterModel)
             }
         }
         .onChange(of: searchOpen) { _, open in
@@ -249,8 +465,52 @@ private struct RequestsStatusBarLeaf: View {
             }
             .buttonStyle(.plain)
             .help("仅显示可查看请求/响应内容的 HTTP / MITM 条目")
+            if let dev = filterModel.selectedDeviceOption {
+                Button {
+                    filterModel.selectedDeviceID = nil
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: dev.symbol)
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(dev.name)
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8, weight: .bold))
+                            .opacity(0.75)
+                    }
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.teal.opacity(0.18), in: Capsule())
+                    .foregroundStyle(Color.teal)
+                }
+                .buttonStyle(.plain)
+                .help("点击取消按设备「\(dev.name)」筛选")
+            }
+            if filterModel.helperAvailable, let appName = filterModel.selectedAppName {
+                Button {
+                    filterModel.selectedAppName = nil
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "app")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(appName)
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8, weight: .bold))
+                            .opacity(0.75)
+                    }
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.accentColor.opacity(0.16), in: Capsule())
+                    .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .help("点击取消按应用「\(appName)」筛选")
+            }
             Spacer(minLength: 6)
-            Text((onlyHTTP || statusModel.isSearchActive) ? "显示 \(statusModel.visibleCount) / 共 \(c.all) 条" : "共 \(c.all) 条")
+            Text((onlyHTTP || statusModel.isSearchActive || filterModel.hasActiveSourceFilter) ? "显示 \(statusModel.visibleCount) / 共 \(c.all) 条" : "共 \(c.all) 条")
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(.secondary)
@@ -388,6 +648,8 @@ private struct RequestsTableContainer: View {
     @State private var loadTask: Task<Void, Never>?
     @State private var prefetchTask: Task<Void, Never>?
     @State private var sortOrder: [KeyPathComparator<RequestRow>] = RequestSortStorage.load()
+    @State private var selfLANIPs: Set<String> = RequestDeviceResolver.currentSelfLANIPs()
+    @State private var startedLANDiscovery = false
 
     private var scope: RequestsScope { scopeModel.scope }
     private var onlyInspectableHTTP: Bool { filterModel.onlyInspectableHTTP }
@@ -399,6 +661,7 @@ private struct RequestsTableContainer: View {
             buckets: buckets,
             scope: currentScope,
             sortOrder: sortOrder,
+            selfLANIPs: selfLANIPs,
             onSortChange: { nextOrder in
                 sortOrder = nextOrder
                 RequestSortStorage.save(nextOrder)
@@ -415,6 +678,11 @@ private struct RequestsTableContainer: View {
             }
         }
         .onAppear {
+            selfLANIPs = RequestDeviceResolver.currentSelfLANIPs()
+            if MergedTunnel.shared.localProxyConfig.allowLAN && !startedLANDiscovery {
+                LANProxyDeviceDiscovery.shared.start()
+                startedLANDiscovery = true
+            }
             rebuildBuckets()
             loadTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(180))
@@ -429,6 +697,10 @@ private struct RequestsTableContainer: View {
             loadTask = nil
             prefetchTask?.cancel()
             prefetchTask = nil
+            if startedLANDiscovery {
+                LANProxyDeviceDiscovery.shared.stop()
+                startedLANDiscovery = false
+            }
             store.removeMITMObserver()
             store.removeObserver()
             AppAttributionStore.shared.removeObserver()
@@ -441,6 +713,25 @@ private struct RequestsTableContainer: View {
             rebuildBuckets()
         }
         .onChange(of: filterModel.onlyInspectableHTTP) { _, _ in
+            rebuildBuckets()
+        }
+        .onChange(of: filterModel.selectedDeviceID) { _, _ in
+            rebuildBuckets()
+        }
+        .onChange(of: filterModel.selectedAppName) { _, _ in
+            rebuildBuckets()
+        }
+        .onReceive(AppAttributionStore.shared.$ports.map { !$0.isEmpty }.removeDuplicates()) { _ in
+            rebuildBuckets()
+        }
+        .onReceive(LANProxyDeviceDiscovery.shared.$infoByIP) { _ in
+            rebuildBuckets()
+        }
+        .onReceive(GatewayDeviceIconStore.shared.$icons) { _ in
+            rebuildBuckets()
+        }
+        .onReceive(HelperGatewayStore.shared.$gatewayStatus.removeDuplicates()) { _ in
+            selfLANIPs = RequestDeviceResolver.currentSelfLANIPs()
             rebuildBuckets()
         }
         // 切 Tab 后延后 250ms 再触发后台预取，避免在 200ms 液态玻璃滑动动画期间密集回主线程刷新图标。
@@ -597,7 +888,31 @@ private struct RequestsTableContainer: View {
             Image(systemName: "list.bullet.rectangle")
                 .font(.system(size: 28))
                 .foregroundStyle(.tertiary)
-            if onlyInspectableHTTP && scope != .all && !buckets.all.isEmpty {
+            if filterModel.hasActiveSourceFilter {
+                Text("当前筛选条件下没有匹配的请求")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if scope != .all && !buckets.all.isEmpty {
+                    Text("其他状态中共找到 \(buckets.all.count) 条符合筛选条件的请求")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+                HStack(spacing: 8) {
+                    if scope != .all && !buckets.all.isEmpty {
+                        Button("查看全部 (\(buckets.all.count))") {
+                            scopeModel.scope = .all
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    Button("清除筛选") {
+                        filterModel.clearSourceFilters()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(.top, 4)
+            } else if onlyInspectableHTTP && scope != .all && !buckets.all.isEmpty {
                 Text("当前「\(scope.rawValue)」中没有 HTTP / MITM 请求")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -642,10 +957,13 @@ private struct RequestsTableContainer: View {
 
     private func rebuildBuckets() {
         let source = store.rows + store.mitmRows
+        let helperAvailable = AppAttributionStore.shared.isAvailable
         var activeCount = 0
         var inspectableCount = 0
         var blockedCount = 0
         var failedCount = 0
+        var externalIPs = Set<String>()
+        var appNames = Set<String>()
         for row in source {
             if row.hasHTTPDetail { inspectableCount += 1 }
             switch row.state {
@@ -654,7 +972,49 @@ private struct RequestsTableContainer: View {
             case .failed: failedCount += 1
             case .completed: break
             }
+            let devID = RequestDeviceResolver.deviceID(for: row, selfLANIPs: selfLANIPs)
+            if devID != RequestDeviceResolver.selfID {
+                externalIPs.insert(devID)
+            }
+            if helperAvailable, let appName = RequestDeviceResolver.appDisplayName(for: row) {
+                appNames.insert(appName)
+            }
         }
+        if !externalIPs.isEmpty {
+            if !startedLANDiscovery {
+                LANProxyDeviceDiscovery.shared.start()
+                startedLANDiscovery = true
+            }
+            for ip in externalIPs {
+                LANProxyDeviceDiscovery.shared.probeIfNeeded(ip: ip)
+            }
+        }
+        if let selectedID = filterModel.selectedDeviceID, selectedID != RequestDeviceResolver.selfID {
+            externalIPs.insert(selectedID)
+        }
+        if helperAvailable, let selectedApp = filterModel.selectedAppName {
+            appNames.insert(selectedApp)
+        }
+
+        let sortedExternalDevices: [RequestDeviceOption] = externalIPs
+            .sorted { lhs, rhs in
+                let lk = RequestDeviceResolver.ipv4SortKey(lhs)
+                let rk = RequestDeviceResolver.ipv4SortKey(rhs)
+                if lk != rk { return lk < rk }
+                return lhs < rhs
+            }
+            .map { ip in
+                let resolved = GatewayPane.resolveExternalDeviceDisplay(forIP: ip)
+                return RequestDeviceOption(id: ip, name: resolved.name, symbol: resolved.symbol, isLocal: false)
+            }
+        let deviceOptions = [RequestDeviceResolver.selfOption] + sortedExternalDevices
+        let sortedApps = appNames.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        filterModel.updateOptions(
+            devices: deviceOptions,
+            apps: sortedApps,
+            helperAvailable: helperAvailable
+        )
+
         let totalCount = source.count
         let counts = RequestsScopeCounts(
             active: activeCount,
@@ -666,9 +1026,23 @@ private struct RequestsTableContainer: View {
         )
 
         let q = search.trimmingCharacters(in: .whitespaces).lowercased()
+        let selectedDeviceID = filterModel.selectedDeviceID
+        let selectedAppName = helperAvailable ? filterModel.selectedAppName : nil
+        let deviceNameByID: [String: String] = Dictionary(uniqueKeysWithValues: deviceOptions.map { ($0.id, $0.name.lowercased()) })
+
         let matched = source.filter { row in
             if onlyInspectableHTTP && !row.hasHTTPDetail { return false }
-            if !q.isEmpty && !row.searchBlob.contains(q) { return false }
+            let rowDevID = RequestDeviceResolver.deviceID(for: row, selfLANIPs: selfLANIPs)
+            if let selectedDeviceID, rowDevID != selectedDeviceID { return false }
+            let rowApp = helperAvailable ? RequestDeviceResolver.appDisplayName(for: row) : nil
+            if let selectedAppName, rowApp != selectedAppName { return false }
+            if !q.isEmpty {
+                if row.searchBlob.contains(q) { return true }
+                if let devName = deviceNameByID[rowDevID], devName.contains(q) { return true }
+                if rowDevID != RequestDeviceResolver.selfID && rowDevID.lowercased().contains(q) { return true }
+                if let rowApp, rowApp.lowercased().contains(q) { return true }
+                return false
+            }
             return true
         }
 
@@ -758,12 +1132,13 @@ private struct RequestsNativeTableView: NSViewRepresentable {
     let buckets: RequestsScopeBuckets
     let scope: RequestsScope
     let sortOrder: [KeyPathComparator<RequestRow>]
+    let selfLANIPs: Set<String>
     let onSortChange: ([KeyPathComparator<RequestRow>]) -> Void
     let onSelectRow: (RequestRow?) -> Void
     let actionEnvironment: RequestActionEnvironment
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onSortChange: onSortChange, onSelectRow: onSelectRow, actionEnvironment: actionEnvironment)
+        Coordinator(selfLANIPs: selfLANIPs, onSortChange: onSortChange, onSelectRow: onSelectRow, actionEnvironment: actionEnvironment)
     }
 
     func makeNSView(context: Context) -> NSView {
@@ -843,6 +1218,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         let coordinator = context.coordinator
+        coordinator.selfLANIPs = selfLANIPs
         coordinator.onSortChange = onSortChange
         coordinator.onSelectRow = onSelectRow
         coordinator.actionEnvironment = actionEnvironment
@@ -879,6 +1255,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
         static let columnSpecs: [ColumnSpec] = [
             .init(id: RequestsColumn.target.rawValue, title: "目标", minWidth: 160, idealWidth: 240, sortKey: "target"),
             .init(id: RequestsColumn.port.rawValue, title: "端口", minWidth: 44, idealWidth: 56, sortKey: "port"),
+            .init(id: "device", title: "来源设备", minWidth: 84, idealWidth: 112, sortKey: nil),
             .init(id: "app", title: "应用程序", minWidth: 90, idealWidth: 120, sortKey: nil),
             .init(id: RequestsColumn.remote.rawValue, title: "对端", minWidth: 100, idealWidth: 150, sortKey: "remote"),
             .init(id: RequestsColumn.country.rawValue, title: "国家/地区", minWidth: 84, idealWidth: 112, sortKey: "country"),
@@ -898,6 +1275,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
         var tabs: [RequestsScope: TabState] = [:]
         var tableToScope: [ObjectIdentifier: RequestsScope] = [:]
 
+        var selfLANIPs: Set<String>
         var onSortChange: ([KeyPathComparator<RequestRow>]) -> Void
         var onSelectRow: (RequestRow?) -> Void
         var actionEnvironment: RequestActionEnvironment
@@ -913,10 +1291,12 @@ private struct RequestsNativeTableView: NSViewRepresentable {
         private var isTransitioningTab = false
 
         init(
+            selfLANIPs: Set<String>,
             onSortChange: @escaping ([KeyPathComparator<RequestRow>]) -> Void,
             onSelectRow: @escaping (RequestRow?) -> Void,
             actionEnvironment: RequestActionEnvironment
         ) {
+            self.selfLANIPs = selfLANIPs
             self.onSortChange = onSortChange
             self.onSelectRow = onSelectRow
             self.actionEnvironment = actionEnvironment
@@ -946,6 +1326,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                     let available = !ports.isEmpty || HelperGatewayStore.shared.gatewayRunning
                     self.applyAppColumnVisibility(available: available)
                     self.refreshVisibleAppCells()
+                    self.refreshVisibleDeviceCells()
                 }
                 .store(in: &cancellables)
 
@@ -955,6 +1336,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                     let available = AppAttributionStore.shared.isAvailable || HelperGatewayStore.shared.gatewayRunning
                     self.applyAppColumnVisibility(available: available)
                     self.refreshVisibleAppCells()
+                    self.refreshVisibleDeviceCells()
                 }
                 .store(in: &cancellables)
 
@@ -965,6 +1347,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                     let available = AppAttributionStore.shared.isAvailable || gwRunning
                     self.applyAppColumnVisibility(available: available)
                     self.refreshVisibleAppCells()
+                    self.refreshVisibleDeviceCells()
                 }
                 .store(in: &cancellables)
 
@@ -972,6 +1355,19 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                 .removeDuplicates()
                 .sink { [weak self] _ in
                     self?.refreshVisibleAppCells()
+                    self?.refreshVisibleDeviceCells()
+                }
+                .store(in: &cancellables)
+
+            LANProxyDeviceDiscovery.shared.$infoByIP
+                .sink { [weak self] _ in
+                    self?.refreshVisibleDeviceCells()
+                }
+                .store(in: &cancellables)
+
+            GatewayDeviceIconStore.shared.$icons
+                .sink { [weak self] _ in
+                    self?.refreshVisibleDeviceCells()
                 }
                 .store(in: &cancellables)
         }
@@ -1167,6 +1563,21 @@ private struct RequestsNativeTableView: NSViewRepresentable {
             }
         }
 
+        private func refreshVisibleDeviceCells() {
+            guard !isTransitioningTab, let tab = tabs[currentScope] else { return }
+            let tableView = tab.tableView
+            let colIdx = tableView.column(withIdentifier: NSUserInterfaceItemIdentifier("device"))
+            guard colIdx >= 0, !tableView.tableColumns[colIdx].isHidden else { return }
+            let visible = tableView.rows(in: tableView.visibleRect)
+            guard visible.length > 0 else { return }
+            for rowIdx in visible.location..<(visible.location + visible.length) {
+                guard rowIdx < tab.rows.count else { continue }
+                if let cell = tableView.view(atColumn: colIdx, row: rowIdx, makeIfNecessary: false) as? RequestDeviceCellView {
+                    cell.configure(row: tab.rows[rowIdx], selfLANIPs: selfLANIPs)
+                }
+            }
+        }
+
         private func rowsFor(_ tableView: NSTableView) -> [RequestRow] {
             guard let s = tableToScope[ObjectIdentifier(tableView)], let tab = tabs[s] else { return [] }
             return tab.rows
@@ -1234,6 +1645,13 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                 let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? RequestTargetCellView)
                     ?? RequestTargetCellView(identifier: id)
                 cell.configure(host: item.host, target: item.target)
+                return cell
+
+            case "device":
+                let id = NSUserInterfaceItemIdentifier("cell.device")
+                let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? RequestDeviceCellView)
+                    ?? RequestDeviceCellView(identifier: id)
+                cell.configure(row: item, selfLANIPs: selfLANIPs)
                 return cell
 
             case "app":
@@ -1376,7 +1794,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                 }
                 let row = activeTab.rows[rowIdx]
                 pendingMenuRow = row
-                let lanDev = HelperGatewayStore.shared.resolveLANDevice(forIP: row.localIP)
+                let resolvedDev = RequestDeviceResolver.resolveDevice(for: row, selfLANIPs: selfLANIPs)
                 let ctx = RequestActionContext(
                     host: row.host,
                     port: row.port,
@@ -1387,8 +1805,8 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                     state: row.state,
                     method: row.method,
                     mitmTransactionID: row.httpTransactionID,
-                    lanDeviceIP: lanDev?.ip,
-                    lanDeviceName: lanDev?.displayName
+                    lanDeviceIP: resolvedDev.isLocal ? nil : resolvedDev.id,
+                    lanDeviceName: resolvedDev.isLocal ? nil : resolvedDev.name
                 )
                 let actions = RequestAction.allCases.filter { $0.isAvailable(ctx) }
                 for (idx, action) in actions.enumerated() {
@@ -1421,7 +1839,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
         @objc private func performRowAction(_ sender: NSMenuItem) {
             guard let action = sender.representedObject as? RequestAction,
                   let row = pendingMenuRow else { return }
-            let lanDev = HelperGatewayStore.shared.resolveLANDevice(forIP: row.localIP)
+            let resolvedDev = RequestDeviceResolver.resolveDevice(for: row, selfLANIPs: selfLANIPs)
             let ctx = RequestActionContext(
                 host: row.host,
                 port: row.port,
@@ -1432,8 +1850,8 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                 state: row.state,
                 method: row.method,
                 mitmTransactionID: row.httpTransactionID,
-                lanDeviceIP: lanDev?.ip,
-                lanDeviceName: lanDev?.displayName
+                lanDeviceIP: resolvedDev.isLocal ? nil : resolvedDev.id,
+                lanDeviceName: resolvedDev.isLocal ? nil : resolvedDev.name
             )
             action.perform(ctx, actionEnvironment)
         }
@@ -1790,6 +2208,85 @@ private final class RequestAppCellView: NSTableCellView {
         badgeView.isHidden = true
         label.stringValue = "—"
         label.textColor = .tertiaryLabelColor
+    }
+}
+
+private final class RequestDeviceCellView: NSTableCellView {
+    private let badgeView = NSView()
+    private let symbolView = NSImageView()
+    private let label = NSTextField(labelWithString: "")
+    private var isLocalDevice = true
+
+    private static let symbolConfig = NSImage.SymbolConfiguration(pointSize: 7.5, weight: .semibold)
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+
+        badgeView.wantsLayer = true
+        badgeView.layer?.cornerRadius = 2.8
+        badgeView.layer?.cornerCurve = .continuous
+        badgeView.layer?.masksToBounds = true
+
+        symbolView.imageScaling = .scaleNone
+        badgeView.addSubview(symbolView)
+
+        label.font = NSFont.systemFont(ofSize: 11)
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+
+        addSubview(badgeView)
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        let badgeY = floor((bounds.height - 12) / 2)
+        badgeView.frame = NSRect(x: 3, y: badgeY, width: 12, height: 12)
+        symbolView.frame = badgeView.bounds
+        let labelH: CGFloat = 15
+        let labelY = floor((bounds.height - labelH) / 2)
+        label.frame = NSRect(x: 20, y: labelY, width: max(0, bounds.width - 22), height: labelH)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyBadgeAppearance()
+    }
+
+    private func applyBadgeAppearance() {
+        let name = effectiveAppearance.name
+        let isDark = (name == .darkAqua || name == .vibrantDark || name == .accessibilityHighContrastDarkAqua || name == .accessibilityHighContrastVibrantDark)
+        if isLocalDevice {
+            badgeView.layer?.backgroundColor = (isDark
+                ? NSColor(white: 0.28, alpha: 1.0)
+                : NSColor(white: 0.52, alpha: 1.0)).cgColor
+            badgeView.layer?.borderColor = NSColor.white.withAlphaComponent(isDark ? 0.14 : 0.22).cgColor
+            badgeView.layer?.borderWidth = 0.5
+            symbolView.contentTintColor = NSColor.white.withAlphaComponent(0.92)
+        } else {
+            badgeView.layer?.backgroundColor = (isDark
+                ? NSColor(hue: 0.50, saturation: 0.70, brightness: 0.52, alpha: 1.0)
+                : NSColor(hue: 0.50, saturation: 0.72, brightness: 0.74, alpha: 1.0)).cgColor
+            badgeView.layer?.borderColor = NSColor.white.withAlphaComponent(isDark ? 0.18 : 0.25).cgColor
+            badgeView.layer?.borderWidth = 0.5
+            symbolView.contentTintColor = NSColor.white.withAlphaComponent(0.96)
+        }
+    }
+
+    @MainActor
+    func configure(row: RequestRow, selfLANIPs: Set<String>) {
+        let dev = RequestDeviceResolver.resolveDevice(for: row, selfLANIPs: selfLANIPs)
+        isLocalDevice = dev.isLocal
+        symbolView.image = (NSImage(systemSymbolName: dev.symbol, accessibilityDescription: nil)
+            ?? NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: nil))?
+            .withSymbolConfiguration(Self.symbolConfig)
+        label.stringValue = dev.name
+        label.textColor = dev.isLocal ? .secondaryLabelColor : .labelColor
+        toolTip = dev.isLocal ? "本机" : (dev.name == dev.id ? dev.id : "\(dev.name) (\(dev.id))")
+        applyBadgeAppearance()
     }
 }
 

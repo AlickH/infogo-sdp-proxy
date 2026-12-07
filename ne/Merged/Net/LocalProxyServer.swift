@@ -400,10 +400,8 @@ final class LocalProxyServer: @unchecked Sendable {
                 let method = String(parts[0])
                 let target = String(parts[1])
                 let inbound = settingsSnapshot()
-                let clientLocalAddr: String? = {
-                    if case .hostPort(let h, let p) = conn.endpoint { return "\(h):\(p.rawValue)" }
-                    return nil
-                }()
+                let clientLocalAddr = Self.normalizedClientAddress(
+                    from: conn.currentPath?.remoteEndpoint ?? conn.endpoint)
 
                 if !authorizedHTTP(lines) {
                     try? await client.send(Self.proxyAuthRequired)
@@ -517,11 +515,19 @@ final class LocalProxyServer: @unchecked Sendable {
                     if case .passthrough(let reason) = decision {
                         Diag.log("proxy", "[CONNECT] MITM 跳过 \(host):\(port)：\(reason)")
                         do {
-                            let upstream = try await openUpstream(host: host, port: port,
-                                                                  userAgent: ua,
-                                                                  inType: "HTTP",
-                                                                  inPort: inbound.httpPort)
-                            await relay(FDByteStream(fd: bridge.fd), upstream)
+                            let meta = try await openUpstreamWithMeta(host: host, port: port,
+                                                                      userAgent: ua,
+                                                                      inType: "HTTP",
+                                                                      inPort: inbound.httpPort,
+                                                                      localAddress: clientLocalAddr)
+                            let reqID = RequestLog.shared.begin(
+                                host: host, port: port, rule: nil,
+                                group: meta.group, policy: meta.policy,
+                                kind: meta.isProxy ? "stream" : "direct",
+                                proto: port == 443 ? "HTTPS" : "HTTP",
+                                localAddress: clientLocalAddr)
+                            await relay(FDByteStream(fd: bridge.fd), meta.stream)
+                            RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0, error: nil)
                         } catch {
                             Diag.log("proxy", "[CONNECT] 透传拨号失败 \(host):\(port)：\(error)")
                             conn.cancel()
@@ -533,6 +539,7 @@ final class LocalProxyServer: @unchecked Sendable {
                     nonisolated(unsafe) let opener = self
                     let ok = await mitm.intercept(
                         clientFD: bridge.fd, host: host, port: port,
+                        localAddress: clientLocalAddr,
                         dialUpstream: { upstreamHost, upstreamPort, override in
                             // 请求级规则写 DIRECT 时强制直连（绕过连接级策略）。
                             if override == "DIRECT" {
@@ -560,12 +567,25 @@ final class LocalProxyServer: @unchecked Sendable {
 
                 let meta = try await openUpstreamWithMeta(host: host, port: port, userAgent: ua,
                                                           inType: "HTTP",
-                                                          inPort: inbound.httpPort)
+                                                          inPort: inbound.httpPort,
+                                                          localAddress: clientLocalAddr)
                 let upstream = meta.stream
                 try await client.send(Self.http200Established)
                 if !earlyBody.isEmpty {
                     try await upstream.send(earlyBody)
                 }
+                let connectEvents: [(String, String)] = [
+                    ("Connection", "Handled by Local HTTP Proxy (:\(inbound.httpPort))"),
+                    ("Rule", meta.group.map { "Policy: \($0) → \(meta.policy ?? "DIRECT")" } ?? "Policy: \(meta.policy ?? "DIRECT")"),
+                    ("Proxy", meta.isProxy ? "Connected via「\(meta.policy ?? "")」→ \(host):\(port)" : "Direct connected to \(host):\(port)"),
+                ]
+                let reqID = RequestLog.shared.begin(
+                    host: host, port: port, rule: nil,
+                    group: meta.group, policy: meta.policy,
+                    kind: meta.isProxy ? "stream" : "direct",
+                    proto: port == 443 ? "HTTPS" : "HTTP",
+                    localAddress: clientLocalAddr,
+                    initialEvents: connectEvents)
                 await relayStreams(client, upstream,
                                    isProxy: meta.isProxy,
                                    groupName: meta.group,
@@ -574,6 +594,7 @@ final class LocalProxyServer: @unchecked Sendable {
                                        if let ip = lanClientIP {
                                            self?.recordLANClientTraffic(ip: ip, bytesIn: down, bytesOut: up)
                                        }
+                                       RequestLog.shared.finish(reqID, bytesIn: down, bytesOut: up, error: nil)
                                    })
             } catch {
                 if case LocalProxyError.rejected(let rejectPolicy) = error {
@@ -600,6 +621,23 @@ final class LocalProxyServer: @unchecked Sendable {
     }
 
     // MARK: - 局域网代理共享客户端追踪
+
+    /// 提取并规范化客户端地址（去掉 ::ffff: 与 %scope，确保 IPv4 格式干净）。
+    static func normalizedClientAddress(from endpoint: NWEndpoint?) -> String? {
+        guard case let .hostPort(host, port)? = endpoint else { return nil }
+        var text = "\(host)"
+        if let pct = text.firstIndex(of: "%") {
+            text = String(text[..<pct])
+        }
+        if text.lowercased().hasPrefix("::ffff:") {
+            text = String(text.dropFirst(7))
+        }
+        guard !text.isEmpty else { return nil }
+        if text.contains(":") {
+            return "[\(text)]:\(port.rawValue)"
+        }
+        return "\(text):\(port.rawValue)"
+    }
 
     /// 从 NWEndpoint 提取非回环客户端 IP；回环或无法解析时返回 nil。
     static func externalClientIP(from endpoint: NWEndpoint?) -> String? {

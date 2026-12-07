@@ -146,15 +146,31 @@ extension LocalProxyServer {
                 }
                 let pb = try await readExactly(client, 2)
                 let port = UInt16(pb[0]) << 8 | UInt16(pb[1])
+                let inboundPort = settingsSnapshot().socksPort
+                let clientLocalAddr = Self.normalizedClientAddress(
+                    from: conn.currentPath?.remoteEndpoint ?? conn.endpoint)
                 let meta = try await openUpstreamWithMeta(
                     host: host, port: port,
                     inType: "SOCKS5",
-                    inPort: settingsSnapshot().socksPort)
+                    inPort: inboundPort,
+                    localAddress: clientLocalAddr)
                 let upstream = meta.stream
                 try await client.send(Data([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
                 // 握手完成，后面的 relay 不再受 10 秒头超时约束。
                 timeout.cancel()
                 Diag.log("proxy", "[SOCKS5] \(host):\(port)")
+                let socksEvents: [(String, String)] = [
+                    ("Connection", "Handled by Local SOCKS5 Proxy (:\(inboundPort))"),
+                    ("Rule", meta.group.map { "Policy: \($0) → \(meta.policy ?? "DIRECT")" } ?? "Policy: \(meta.policy ?? "DIRECT")"),
+                    ("Proxy", meta.isProxy ? "Connected via「\(meta.policy ?? "")」→ \(host):\(port)" : "Direct connected to \(host):\(port)"),
+                ]
+                let reqID = RequestLog.shared.begin(
+                    host: host, port: port, rule: nil,
+                    group: meta.group, policy: meta.policy,
+                    kind: meta.isProxy ? "stream" : "direct",
+                    proto: "SOCKS5",
+                    localAddress: clientLocalAddr,
+                    initialEvents: socksEvents)
                 await relayStreams(client, upstream,
                                    isProxy: meta.isProxy,
                                    groupName: meta.group,
@@ -163,6 +179,7 @@ extension LocalProxyServer {
                                        if let ip = lanClientIP {
                                            self?.recordLANClientTraffic(ip: ip, bytesIn: down, bytesOut: up)
                                        }
+                                       RequestLog.shared.finish(reqID, bytesIn: down, bytesOut: up, error: nil)
                                    })
             } catch {
                 if case LocalProxyError.rejected(let rejectPolicy) = error {

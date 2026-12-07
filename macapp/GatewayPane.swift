@@ -33,7 +33,7 @@ struct GatewayPane: View {
     @ObservedObject private var toastModel = GatewayToastModel.shared
 
     private let minimumCardWidth: CGFloat = 210
-    private static let lanProxyAliasesKey = "flame.lanProxy.deviceAliases"
+    static let lanProxyAliasesKey = "flame.lanProxy.deviceAliases"
 
     private enum ActiveSheet: Identifiable {
         case gatewaySettings
@@ -371,7 +371,7 @@ struct GatewayPane: View {
         lanProxyRefreshTick &+= 1
     }
 
-    fileprivate static func detectAllLANIPv4s() -> [(interface: String, ip: String)] {
+    static func detectAllLANIPv4s() -> [(interface: String, ip: String)] {
         var addrs: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&addrs) == 0, let first = addrs else { return [] }
         defer { freeifaddrs(addrs) }
@@ -650,8 +650,59 @@ struct GatewayPane: View {
         }
     }
 
-    fileprivate static func isGenericDeviceLabel(_ label: String) -> Bool {
+    static func isGenericDeviceLabel(_ label: String) -> Bool {
         label == "iPhone / iPad" || label == "Apple 设备"
+    }
+
+    /// 统一解析外部局域网设备（含局域网代理与旁路由/DHCP）的展示名称与 SF Symbol 图标（供请求页复用）。
+    @MainActor
+    static func resolveExternalDeviceDisplay(forIP ip: String) -> (name: String, symbol: String) {
+        let aliases = (UserDefaults.standard.dictionary(forKey: lanProxyAliasesKey) as? [String: String]) ?? [:]
+        let customAlias = aliases[ip]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let helperDev = HelperGatewayStore.shared.deviceByIP[ip]
+        let discovered = LANProxyDeviceDiscovery.shared.infoByIP[ip]
+
+        let name: String = {
+            if let customAlias, !customAlias.isEmpty { return customAlias }
+            if let helperDev {
+                let helperName = HelperGatewayStore.shared.displayName(for: helperDev)
+                if !helperName.isEmpty && helperName != ip { return helperName }
+            }
+            if let dName = discovered?.name, !dName.isEmpty { return dName }
+            if let dModel = discovered?.model, !dModel.isEmpty { return dModel }
+            return ip
+        }()
+
+        let symbol: String = {
+            let iconStore = GatewayDeviceIconStore.shared
+            if let custom = iconStore.icon(forKey: GatewayDeviceIconStore.ipKey(ip)), !custom.isEmpty {
+                return custom
+            }
+            if let helperDev,
+               let macCustom = iconStore.icon(forKey: GatewayDeviceIconStore.macKey(helperDev.mac)), !macCustom.isEmpty {
+                return macCustom
+            }
+            if let helperDev {
+                return deviceSymbol(for: helperDev)
+            }
+            let specificModel = discovered?.model.flatMap { isGenericDeviceLabel($0) ? nil : $0 }
+            let combined = [customAlias, discovered?.name, specificModel, discovered?.osHint]
+                .compactMap { $0 }
+                .joined(separator: " ")
+                .lowercased()
+            if combined.contains("ipad") || combined.contains(".pad") || combined.contains("apad") { return "ipad" }
+            if combined.contains("iphone") || combined.contains(".phone") || combined.contains("aphone") || combined.contains("ios") || combined.contains("android") || combined.contains("harmony") { return "iphone" }
+            if combined.contains("homepod") { return "homepodmini" }
+            if combined.contains("apple tv") || combined.contains("appletv") || combined.contains("cast") { return "appletv" }
+            if combined.contains("watch") { return "applewatch" }
+            if combined.contains("printer") { return "printer" }
+            if combined.contains("macbook") || combined.contains("mbp") { return "laptopcomputer" }
+            if combined.contains("mac") || combined.contains("imac") { return "desktopcomputer" }
+            if combined.contains("playstation") || combined.contains("nintendo") { return "gamecontroller" }
+            return "desktopcomputer"
+        }()
+
+        return (name, symbol)
     }
 
     private func lanProxyClientDisplayName(_ client: MergedTunnel.LANProxyClient) -> String {
