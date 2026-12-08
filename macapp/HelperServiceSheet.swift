@@ -373,7 +373,7 @@ struct HelperServiceSheet: View {
 
         return SheetGlassCard(
             title: "局域网网关",
-            systemImage: "network",
+            systemImage: "rectangle.connected.to.line.below",
             gradient: gradient
         ) {
             SheetStatusChip(title: chipTitle)

@@ -521,7 +521,7 @@ struct GatewayPane: View {
         }()
 
         return GatewayServiceTileCard(
-            icon: "network",
+            icon: "rectangle.connected.to.line.below",
             headerTitle: "局域网网关",
             gradient: gradient,
             title: title,
