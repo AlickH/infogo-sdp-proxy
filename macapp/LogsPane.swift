@@ -1,31 +1,34 @@
 import SwiftUI
 import AppKit
-import Combine
 
-/// 日志级别页签（与请求页工具栏分段控件形态一致）。
-private enum LogLevelScope: String, CaseIterable {
-    case all = "全部"
-    case info = "信息"
-    case warning = "警告"
-    case error = "错误"
-}
-
-@MainActor
-private final class LogsLevelScopeModel: ObservableObject {
-    @Published var scope: LogLevelScope = .all
-}
-
-/// 日志来源 / 模块多选筛选模型，由表格容器、工具栏筛选菜单与底部状态栏共享。
+/// 日志级别与来源/模块多选筛选模型，由表格容器、工具栏筛选菜单与底部状态栏共享。
 @MainActor
 private final class LogsFilterModel: ObservableObject {
+    @Published var selectedLevels: Set<LogLevel> = []
     @Published var selectedSources: Set<String> = []
     @Published private(set) var availableSources: [String] = ["sdp", "ts", "ne"]
 
-    var hasActiveFilter: Bool {
+    var hasActiveSourceFilter: Bool {
         !selectedSources.isEmpty
     }
 
-    func toggle(_ src: String) {
+    var hasActiveLevelFilter: Bool {
+        !selectedLevels.isEmpty
+    }
+
+    var hasActiveFilter: Bool {
+        hasActiveSourceFilter || hasActiveLevelFilter
+    }
+
+    func toggleLevel(_ level: LogLevel) {
+        if selectedLevels.contains(level) {
+            selectedLevels.remove(level)
+        } else {
+            selectedLevels.insert(level)
+        }
+    }
+
+    func toggleSource(_ src: String) {
         if selectedSources.contains(src) {
             selectedSources.remove(src)
         } else {
@@ -33,10 +36,21 @@ private final class LogsFilterModel: ObservableObject {
         }
     }
 
-    func clearAll() {
+    func clearSources() {
         if !selectedSources.isEmpty {
             selectedSources.removeAll()
         }
+    }
+
+    func clearLevels() {
+        if !selectedLevels.isEmpty {
+            selectedLevels.removeAll()
+        }
+    }
+
+    func clearAll() {
+        clearSources()
+        clearLevels()
     }
 
     func updateAvailableSources(_ sources: [String]) {
@@ -68,18 +82,15 @@ private final class LogsStatusBarModel: ObservableObject {
     }
 }
 
-/// 日志页外壳：不观察 LogStore / LogsLevelScopeModel，
-/// 切 Tab 与刷新日志不触发 .toolbar 重估，保留 macOS 26 分段控件液态玻璃滑动动画。
+/// 日志页外壳：不直接观察 LogStore，避免日志刷新牵连工具栏重估。
 struct LogsPane: View {
     @Binding var search: String
-    @State private var levelModel = LogsLevelScopeModel()
     @State private var filterModel = LogsFilterModel()
     @State private var statusModel = LogsStatusBarModel()
 
     var body: some View {
         VStack(spacing: 0) {
             LogsTableContainer(
-                levelModel: levelModel,
                 filterModel: filterModel,
                 statusModel: statusModel,
                 search: search
@@ -93,80 +104,8 @@ struct LogsPane: View {
         }
         .clipped()
         .toolbar {
-            ToolbarItem(placement: .principal) {
-                LogsLevelSegmentedControl(model: levelModel)
-            }
             ToolbarItem(placement: .primaryAction) {
                 LogsFilterToolbarLeaf(filterModel: filterModel)
-            }
-        }
-    }
-}
-
-// MARK: - 工具栏级别分段控件（与请求页 RequestsScopeSegmentedControl 一致）
-
-private struct LogsLevelSegmentedControl: NSViewRepresentable {
-    let model: LogsLevelScopeModel
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(model: model)
-    }
-
-    func makeNSView(context: Context) -> NSSegmentedControl {
-        let labels = LogLevelScope.allCases.map(\.rawValue)
-        let control = NSSegmentedControl(
-            labels: labels,
-            trackingMode: .selectOne,
-            target: context.coordinator,
-            action: #selector(Coordinator.changed(_:))
-        )
-        control.segmentStyle = .automatic
-        control.selectedSegment = LogLevelScope.allCases.firstIndex(of: model.scope) ?? 0
-        control.setContentHuggingPriority(.required, for: .horizontal)
-        control.setContentCompressionResistancePriority(.required, for: .horizontal)
-        context.coordinator.bind(control: control, model: model)
-        return control
-    }
-
-    func updateNSView(_ nsView: NSSegmentedControl, context: Context) {
-        context.coordinator.bind(control: nsView, model: model)
-    }
-
-    @MainActor
-    final class Coordinator: NSObject {
-        var model: LogsLevelScopeModel
-        private weak var control: NSSegmentedControl?
-        private var cancellable: AnyCancellable?
-
-        init(model: LogsLevelScopeModel) {
-            self.model = model
-        }
-
-        func bind(control: NSSegmentedControl, model: LogsLevelScopeModel) {
-            let modelChanged = (self.model !== model)
-            let controlChanged = (self.control !== control)
-            self.control = control
-            guard modelChanged || controlChanged || cancellable == nil else { return }
-            self.model = model
-            cancellable = model.$scope
-                .receive(on: DispatchQueue.main)
-                .sink { [weak control] scope in
-                    guard let control else { return }
-                    let idx = LogLevelScope.allCases.firstIndex(of: scope) ?? 0
-                    if control.selectedSegment != idx {
-                        control.selectedSegment = idx
-                    }
-                }
-        }
-
-        @objc func changed(_ sender: NSSegmentedControl) {
-            let idx = sender.selectedSegment
-            guard idx >= 0, idx < LogLevelScope.allCases.count else { return }
-            let next = LogLevelScope.allCases[idx]
-            guard model.scope != next else { return }
-            DispatchQueue.main.async { [weak model] in
-                guard let model, model.scope != next else { return }
-                model.scope = next
             }
         }
     }
@@ -179,7 +118,7 @@ private struct LogsFilterToolbarLeaf: View {
     @StateObject private var presenter = LogsFilterMenuPresenter()
 
     private var helpText: String {
-        guard filterModel.hasActiveFilter else { return "按来源或模块筛选日志（支持多选）" }
+        guard filterModel.hasActiveSourceFilter else { return "按来源或模块筛选日志（支持多选）" }
         let names = filterModel.selectedSources.sorted().map(LogsDisplayHelper.label(for:))
         return "当前筛选：\(names.joined(separator: " · "))"
     }
@@ -190,11 +129,11 @@ private struct LogsFilterToolbarLeaf: View {
         } label: {
             Label(
                 "筛选",
-                systemImage: filterModel.hasActiveFilter
+                systemImage: filterModel.hasActiveSourceFilter
                     ? "line.3.horizontal.decrease.circle.fill"
                     : "line.3.horizontal.decrease.circle"
             )
-            .foregroundStyle(filterModel.hasActiveFilter ? Color.accentColor : Color.primary)
+            .foregroundStyle(filterModel.hasActiveSourceFilter ? Color.accentColor : Color.primary)
         }
         .background(LogsFilterMenuAnchor(presenter: presenter))
         .help(helpText)
@@ -294,12 +233,12 @@ private final class LogsFilterMenuPresenter: NSObject, ObservableObject {
         menu.autoenablesItems = false
         menu.showsStateColumn = true
 
-        if filterModel.hasActiveFilter {
+        if filterModel.hasActiveSourceFilter {
             menu.addItem(makeMenuItem(
                 title: "清除筛选（显示全部）",
                 symbol: "xmark.circle",
                 appearance: appearance,
-                action: #selector(clearAll)
+                action: #selector(clearSources)
             ))
             menu.addItem(.separator())
         }
@@ -312,8 +251,8 @@ private final class LogsFilterMenuPresenter: NSObject, ObservableObject {
             title: "全部来源",
             symbol: "rectangle.grid.2x2",
             appearance: appearance,
-            action: #selector(clearAll),
-            selected: !filterModel.hasActiveFilter
+            action: #selector(clearSources),
+            selected: !filterModel.hasActiveSourceFilter
         ))
         for src in topSources {
             menu.addItem(makeMenuItem(
@@ -345,20 +284,19 @@ private final class LogsFilterMenuPresenter: NSObject, ObservableObject {
         menu.popUp(positioning: nil, at: origin, in: anchor)
     }
 
-    @objc private func clearAll() {
-        activeFilterModel?.clearAll()
+    @objc private func clearSources() {
+        activeFilterModel?.clearSources()
     }
 
     @objc private func toggleSource(_ sender: NSMenuItem) {
         guard let src = sender.representedObject as? String else { return }
-        activeFilterModel?.toggle(src)
+        activeFilterModel?.toggleSource(src)
     }
 }
 
 // MARK: - 表格容器
 
 private struct LogsTableContainer: View {
-    @ObservedObject var levelModel: LogsLevelScopeModel
     @ObservedObject var filterModel: LogsFilterModel
     let statusModel: LogsStatusBarModel
     let search: String
@@ -406,7 +344,7 @@ private struct LogsTableContainer: View {
         .onChange(of: store.sources) { _, newSources in
             filterModel.updateAvailableSources(newSources)
         }
-        .onChange(of: levelModel.scope) { _, _ in recomputeDisplayedRows() }
+        .onChange(of: filterModel.selectedLevels) { _, _ in recomputeDisplayedRows() }
         .onChange(of: filterModel.selectedSources) { _, _ in recomputeDisplayedRows() }
         .onChange(of: search) { _, _ in recomputeDisplayedRows() }
         .onChange(of: sortOrder) { _, _ in recomputeDisplayedRows() }
@@ -424,6 +362,7 @@ private struct LogsTableContainer: View {
             }
         }
         let hasSourceFilter = !plainSources.isEmpty || !tagPairs.isEmpty
+        let selectedLevels = filterModel.selectedLevels
 
         var infoCount = 0
         var warnCount = 0
@@ -442,13 +381,9 @@ private struct LogsTableContainer: View {
             error: errCount
         )
 
-        let scope = levelModel.scope
         let filtered = store.entries.filter { e in
-            switch scope {
-            case .all: break
-            case .info: if e.level != .info { return false }
-            case .warning: if e.level != .warning { return false }
-            case .error: if e.level != .error { return false }
+            if !selectedLevels.isEmpty && !selectedLevels.contains(e.level) {
+                return false
             }
             if hasSourceFilter {
                 let matched = plainSources.contains(e.source)
@@ -481,18 +416,18 @@ private struct LogsTableContainer: View {
             Text(store.entries.isEmpty ? "暂无日志" : "没有匹配的日志")
                 .font(.callout)
                 .foregroundStyle(.secondary)
-            if filterModel.hasActiveFilter || levelModel.scope != .all {
+            if filterModel.hasActiveFilter {
                 HStack(spacing: 8) {
-                    if levelModel.scope != .all {
-                        Button("查看全部级别") {
-                            levelModel.scope = .all
+                    if filterModel.hasActiveLevelFilter {
+                        Button("显示全部级别") {
+                            filterModel.clearLevels()
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     }
-                    if filterModel.hasActiveFilter {
+                    if filterModel.hasActiveSourceFilter {
                         Button("清除来源筛选") {
-                            filterModel.clearAll()
+                            filterModel.clearSources()
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -564,7 +499,7 @@ private struct LogsTableContainer: View {
     }
 }
 
-// MARK: - 底部状态栏（与请求页 RequestsStatusBarLeaf 一致）
+// MARK: - 底部状态栏（左下角分级标签可直接点击筛选，支持多选）
 
 private struct LogsStatusBarLeaf: View {
     @ObservedObject var statusModel: LogsStatusBarModel
@@ -572,23 +507,23 @@ private struct LogsStatusBarLeaf: View {
 
     var body: some View {
         let c = statusModel.counts
-        let activeFilters = filterModel.selectedSources.sorted()
-        HStack(spacing: 10) {
-            HStack(spacing: 10) {
-                countText("信息", c.info, .blue)
-                countText("警告", c.warning, .orange)
-                countText("错误", c.error, .red)
+        let activeSources = filterModel.selectedSources.sorted()
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                levelFilterTag(.info, count: c.info, tint: .blue)
+                levelFilterTag(.warning, count: c.warning, tint: .orange)
+                levelFilterTag(.error, count: c.error, tint: .red)
             }
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
 
-            if !activeFilters.isEmpty {
+            if !activeSources.isEmpty {
                 Divider().frame(height: 10)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
-                        ForEach(activeFilters, id: \.self) { src in
+                        ForEach(activeSources, id: \.self) { src in
                             Button {
-                                filterModel.toggle(src)
+                                filterModel.toggleSource(src)
                             } label: {
                                 HStack(spacing: 3) {
                                     Text(LogsDisplayHelper.label(for: src))
@@ -612,7 +547,7 @@ private struct LogsStatusBarLeaf: View {
 
             Spacer(minLength: 6)
 
-            Text((filterModel.hasActiveFilter || statusModel.isSearchActive || statusModel.visibleCount != c.all)
+            Text((filterModel.hasActiveFilter || statusModel.isSearchActive)
                  ? "显示 \(statusModel.visibleCount) / 共 \(c.all) 行"
                  : "共 \(c.all) 行")
                 .lineLimit(1)
@@ -629,12 +564,30 @@ private struct LogsStatusBarLeaf: View {
         }
     }
 
-    private func countText(_ label: String, _ value: Int, _ tint: Color) -> some View {
-        HStack(spacing: 4) {
-            Circle().fill(tint).frame(width: 5, height: 5)
-            Text(label).foregroundStyle(.secondary)
-            Text("\(value)").foregroundStyle(.primary)
+    private func levelFilterTag(_ level: LogLevel, count: Int, tint: Color) -> some View {
+        let selected = filterModel.selectedLevels.contains(level)
+        return Button {
+            filterModel.toggleLevel(level)
+        } label: {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(selected ? Color.white : tint)
+                    .frame(width: 5, height: 5)
+                Text(level.title)
+                Text("\(count)")
+            }
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(
+                selected ? tint : tint.opacity(0.12),
+                in: Capsule()
+            )
+            .foregroundStyle(selected ? Color.white : Color.primary)
         }
+        .buttonStyle(.plain)
+        .help(selected ? "点击取消筛选「\(level.title)」" : "点击筛选「\(level.title)」日志（可多选）")
     }
 }
 
