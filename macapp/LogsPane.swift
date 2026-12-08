@@ -308,30 +308,34 @@ private struct LogsTableContainer: View {
         KeyPathComparator(\LogEntry.sortTime, order: .reverse),
     ]
     @State private var displayedRows: [LogEntry] = []
+    @State private var sourceLabels: [String: String] = [:]
 
     var body: some View {
-        Group {
+        // 始终保持 Table 挂载，空态用 overlay 覆盖：
+        // 避免在「0 行 ↔ 数百行」之间反复销毁和重建整张 NSTableView 导致取消筛选时卡顿。
+        Table(displayedRows, sortOrder: $sortOrder,
+              columnCustomization: $columnCustomization) {
+            TableColumn("时间", value: \.sortTime) { timeCell($0) }
+                .width(min: 62, ideal: 76)
+                .customizationID(LogColumn.time.rawValue)
+            TableColumn("级别", value: \.level) { levelCell($0) }
+                .width(min: 58, ideal: 72)
+                .customizationID(LogColumn.level.rawValue)
+            TableColumn("来源", value: \.displaySource) { sourceCell($0) }
+                .width(min: 64, ideal: 92)
+                .customizationID(LogColumn.source.rawValue)
+            TableColumn("类型", value: \.tag) { tagCell($0) }
+                .width(min: 56, ideal: 104)
+                .customizationID(LogColumn.tag.rawValue)
+            TableColumn("内容") { textCell($0) }
+                .width(min: 320, ideal: 740)
+                .customizationID(LogColumn.text.rawValue)
+        }
+        .transaction { $0.animation = nil }
+        .overlay {
             if displayedRows.isEmpty {
                 emptyState
-            } else {
-                Table(displayedRows, sortOrder: $sortOrder,
-                      columnCustomization: $columnCustomization) {
-                    TableColumn("时间", value: \.sortTime) { timeCell($0) }
-                        .width(min: 62, ideal: 76)
-                        .customizationID(LogColumn.time.rawValue)
-                    TableColumn("级别", value: \.level) { levelCell($0) }
-                        .width(min: 58, ideal: 72)
-                        .customizationID(LogColumn.level.rawValue)
-                    TableColumn("来源", value: \.displaySource) { sourceCell($0) }
-                        .width(min: 64, ideal: 92)
-                        .customizationID(LogColumn.source.rawValue)
-                    TableColumn("类型", value: \.tag) { tagCell($0) }
-                        .width(min: 56, ideal: 104)
-                        .customizationID(LogColumn.tag.rawValue)
-                    TableColumn("内容") { textCell($0) }
-                        .width(min: 320, ideal: 740)
-                        .customizationID(LogColumn.text.rawValue)
-                }
+                    .background(Color(nsColor: .controlBackgroundColor))
             }
         }
         .onAppear {
@@ -367,13 +371,21 @@ private struct LogsTableContainer: View {
         var infoCount = 0
         var warnCount = 0
         var errCount = 0
+        var uniqueSources = Set<String>()
         for e in store.entries {
             switch e.level {
             case .info: infoCount += 1
             case .warning: warnCount += 1
             case .error: errCount += 1
             }
+            uniqueSources.insert(e.source)
         }
+        var labelMap: [String: String] = [:]
+        labelMap.reserveCapacity(uniqueSources.count)
+        for src in uniqueSources {
+            labelMap[src] = LogsDisplayHelper.label(for: src)
+        }
+
         let counts = LogsLevelCounts(
             all: store.entries.count,
             info: infoCount,
@@ -399,7 +411,12 @@ private struct LogsTableContainer: View {
         }
 
         let sorted = filtered.sorted(using: sortOrder)
-        displayedRows = sorted
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            if sourceLabels != labelMap { sourceLabels = labelMap }
+            displayedRows = sorted
+        }
         statusModel.update(
             counts: counts,
             visibleCount: sorted.count,
@@ -476,7 +493,7 @@ private struct LogsTableContainer: View {
     }
 
     private func sourceCell(_ e: LogEntry) -> some View {
-        Text(LogsDisplayHelper.label(for: e.source))
+        Text(sourceLabels[e.source] ?? e.displaySource)
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(LogsDisplayHelper.color(for: e.source))
             .lineLimit(1)
@@ -493,9 +510,18 @@ private struct LogsTableContainer: View {
         Text(e.text)
             .font(.system(size: 11, design: .monospaced))
             .foregroundStyle(e.level == .error ? Color.red : (e.level == .warning ? Color.orange : Color.primary))
-            .textSelection(.enabled)
             .lineLimit(1)
             .truncationMode(.tail)
+            .contextMenu {
+                Button("复制内容") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(e.text, forType: .string)
+                }
+                Button("复制整行") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(e.raw, forType: .string)
+                }
+            }
     }
 }
 

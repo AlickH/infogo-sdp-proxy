@@ -108,6 +108,7 @@ final class LogStore: ObservableObject, @unchecked Sendable {
 
     private var cancellables = Set<AnyCancellable>()
     private var reloadScheduled = false
+    private var pollTimer: Timer?
     private weak var engineRef: Engine?
     private weak var tsRef: TSManager?
     private let ioQueue = DispatchQueue(label: "com.infogo.sdp.logstore.io", qos: .utility)
@@ -123,14 +124,33 @@ final class LogStore: ObservableObject, @unchecked Sendable {
         let mtimeNsec: Int
     }
 
-    /// 日志页是否可见。不可见时完全不读文件、不解析——
-    /// 原先任何来源变化（引擎每秒都在动）都会触发一次「读 3000 行 +
-    /// 解析 + 重建行 id + 刷新界面」，即使日志页根本没打开。
+    /// 日志页是否可见。不可见时完全不读文件、不解析、不轮询；
+    /// 可见时开启 1.5 秒轻量 stat() 轮询（仅挂在 RunLoop .default 模式，不打断滚动），
+    /// 让扩展侧写入 sdpne.log 的新日志自动浮现，不再需要手动刷新按钮。
     var isVisible = false {
         didSet {
             guard isVisible != oldValue else { return }
-            if isVisible { reload() }
+            if isVisible {
+                reload()
+                startPolling()
+            } else {
+                stopPolling()
+            }
         }
+    }
+
+    private func startPolling() {
+        guard pollTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+            self?.reload()
+        }
+        RunLoop.main.add(timer, forMode: .default)
+        pollTimer = timer
+    }
+
+    private func stopPolling() {
+        pollTimer?.invalidate()
+        pollTimer = nil
     }
 
     func clearMemoryCache() {

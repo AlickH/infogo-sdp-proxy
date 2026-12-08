@@ -315,15 +315,8 @@ struct MainWindowView: View {
             ToolbarItem(placement: .primaryAction) { EmptyView() }
 
         case .logs:
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    LogStore.shared.scheduleReload()
-                } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
-                }
-                .help("重新读取日志")
-                .transaction { $0.animation = nil }
-            }
+            // 日志页可见时自动轻量轮询 sdpne.log，不再需要手动刷新按钮。
+            ToolbarItem(placement: .primaryAction) { EmptyView() }
 
         case .policy:
             ToolbarItem(placement: .primaryAction) {
