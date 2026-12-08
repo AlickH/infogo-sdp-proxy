@@ -945,64 +945,91 @@ private struct NetworkInfoContent: View {
     private let probes = OverviewProbeStore.shared
 
     var body: some View {
+        let local = probes.localNetworkInfo
         let infos = probes.networkInfos
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(infos.enumerated()), id: \.element.id) { index, info in
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            Image(systemName: info.symbolName)
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(.white)
-                            Menu {
-                                if info.id == "domestic" {
-                                    ForEach(OverviewProbeStore.DomesticIPSource.allCases) { src in
-                                        Button {
-                                            probes.selectDomesticIPSource(src)
-                                        } label: {
-                                            if probes.domesticIPSource == src {
-                                                Label(src.displayName, systemImage: "checkmark")
-                                            } else {
-                                                Text(src.displayName)
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    ForEach(OverviewProbeStore.GlobalIPSource.allCases) { src in
-                                        Button {
-                                            probes.selectGlobalIPSource(src)
-                                        } label: {
-                                            if probes.globalIPSource == src {
-                                                Label(src.displayName, systemImage: "checkmark")
-                                            } else {
-                                                Text(src.displayName)
-                                            }
-                                        }
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text(info.source)
-                                        .font(.subheadline.weight(.semibold))
-                                        .lineLimit(1)
-                                    Image(systemName: "chevron.down")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(.white.opacity(0.75))
-                                }
-                                .foregroundStyle(.white)
-                                .contentShape(Rectangle())
-                            }
-                            .menuStyle(.button)
-                            .buttonStyle(.plain)
-                            .menuIndicator(.hidden)
-                            .fixedSize()
-                            Spacer(minLength: 8)
-                            Text(info.title)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .frame(height: 22)
-                                .overviewOutlinedCapsuleTag(tint: Color.white.opacity(0.82))
-                        }
 
+        VStack(alignment: .leading, spacing: 0) {
+            // 1. 内网（本机物理网卡 IPv4 / IPv6）
+            localInfoSection(
+                symbol: "laptopcomputer",
+                leftTitle: local.interfaceName.isEmpty ? "本机接口" : local.interfaceName,
+                badge: "内网",
+                ipv4: local.lanIPv4,
+                ipv6: local.lanIPv6
+            )
+
+            sectionDivider
+
+            // 2. 网关（默认路由 IPv4 / IPv6）
+            localInfoSection(
+                symbol: "wifi.router",
+                leftTitle: local.interfaceName.isEmpty ? "默认路由" : "默认路由 · \(local.interfaceName)",
+                badge: "网关",
+                ipv4: local.gatewayIPv4,
+                ipv6: local.gatewayIPv6
+            )
+
+            sectionDivider
+
+            // 3 & 4. 国内 / 海外公网 IPv4 + IPv6
+            ForEach(Array(infos.enumerated()), id: \.element.id) { index, info in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Image(systemName: info.symbolName)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Menu {
+                            if info.id == "domestic" {
+                                ForEach(OverviewProbeStore.DomesticIPSource.allCases) { src in
+                                    Button {
+                                        probes.selectDomesticIPSource(src)
+                                    } label: {
+                                        if probes.domesticIPSource == src {
+                                            Label(src.displayName, systemImage: "checkmark")
+                                        } else {
+                                            Text(src.displayName)
+                                        }
+                                    }
+                                }
+                            } else {
+                                ForEach(OverviewProbeStore.GlobalIPSource.allCases) { src in
+                                    Button {
+                                        probes.selectGlobalIPSource(src)
+                                    } label: {
+                                        if probes.globalIPSource == src {
+                                            Label(src.displayName, systemImage: "checkmark")
+                                        } else {
+                                            Text(src.displayName)
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(info.source)
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.75))
+                            }
+                            .foregroundStyle(.white)
+                            .contentShape(Rectangle())
+                        }
+                        .menuStyle(.button)
+                        .buttonStyle(.plain)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        Spacer(minLength: 8)
+                        Text(info.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(height: 22)
+                            .overviewOutlinedCapsuleTag(tint: Color.white.opacity(0.82))
+                    }
+
+                    // IPv4 行
+                    HStack(alignment: .center, spacing: 6) {
                         if info.loading {
                             Text("查询中…")
                                 .font(.title3.weight(.bold))
@@ -1020,20 +1047,125 @@ private struct NetworkInfoContent: View {
                                 .minimumScaleFactor(0.75)
                                 .textSelection(.enabled)
                         }
+                        ipVersionTag("v4", active: !info.loading && !info.failed && !info.ip.isEmpty)
+                        Spacer(minLength: 0)
+                    }
 
-                        Text(info.location.isEmpty ? " " : info.location)
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.78))
-                            .lineLimit(1)
+                    // IPv6 行
+                    HStack(alignment: .center, spacing: 6) {
+                        if info.ipv6Loading {
+                            Text("探测中…")
+                                .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.68))
+                        } else if info.ipv6Failed || info.ipv6.isEmpty {
+                            Text("未检测到 IPv6")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.58))
+                        } else {
+                            Text(hidePrivateIP ? "••••:••••:••••:••••" : info.ipv6)
+                                .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.72)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                        }
+                        ipVersionTag("v6", active: !info.ipv6Loading && !info.ipv6Failed && !info.ipv6.isEmpty)
+                        Spacer(minLength: 0)
                     }
-                    if index < infos.count - 1 {
-                        Rectangle()
-                            .fill(Color.white.opacity(0.18))
-                            .frame(height: 0.5)
-                            .padding(.vertical, 12)
-                    }
+
+                    Text(info.location.isEmpty ? " " : info.location)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.78))
+                        .lineLimit(1)
+                }
+                if index < infos.count - 1 {
+                    sectionDivider
                 }
             }
+        }
+        .onAppear {
+            probes.refreshLocalNetworkInfo()
+        }
+    }
+
+    private var sectionDivider: some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.18))
+            .frame(height: 0.5)
+            .padding(.vertical, 10)
+    }
+
+    private func localInfoSection(
+        symbol: String,
+        leftTitle: String,
+        badge: String,
+        ipv4: String,
+        ipv6: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                Text(leftTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Text(badge)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(height: 22)
+                    .overviewOutlinedCapsuleTag(tint: Color.white.opacity(0.82))
+            }
+
+            HStack(alignment: .center, spacing: 6) {
+                if ipv4.isEmpty {
+                    Text("未获取")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.68))
+                } else {
+                    Text(hidePrivateIP ? "•••.•••.•••.•••" : ipv4)
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.white)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .textSelection(.enabled)
+                }
+                ipVersionTag("v4", active: !ipv4.isEmpty)
+                Spacer(minLength: 0)
+            }
+
+            HStack(alignment: .center, spacing: 6) {
+                if ipv6.isEmpty {
+                    Text("未检测到 IPv6")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.58))
+                } else {
+                    Text(hidePrivateIP ? "••••:••••:••••:••••" : ipv6)
+                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.72)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+                ipVersionTag("v6", active: !ipv6.isEmpty)
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private func ipVersionTag(_ label: String, active: Bool) -> some View {
+        Text(label)
+            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+            .foregroundStyle(.white.opacity(active ? 0.94 : 0.52))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(Color.white.opacity(active ? 0.22 : 0.10), in: Capsule())
+            .fixedSize()
     }
 }
 

@@ -2,6 +2,8 @@ import SwiftUI
 import FlameShared
 import Combine
 import Observation
+import Darwin
+import SystemConfiguration
 
 // MARK: - 概览
 
@@ -316,6 +318,14 @@ final class OverviewProbeStore {
         var testing = false
     }
 
+    struct LocalNetworkInfo: Equatable, Sendable {
+        var interfaceName: String = ""
+        var lanIPv4: String = ""
+        var lanIPv6: String = ""
+        var gatewayIPv4: String = ""
+        var gatewayIPv6: String = ""
+    }
+
     struct NetworkIdentity: Identifiable {
         let id: String
         let title: String
@@ -325,7 +335,12 @@ final class OverviewProbeStore {
         var location: String = ""
         var loading = false
         var failed = false
+        var ipv6: String = ""
+        var ipv6Loading = false
+        var ipv6Failed = false
     }
+
+    var localNetworkInfo = LocalNetworkInfo()
 
     struct ProviderTrafficSummary: Identifiable, Equatable {
         let id: String
@@ -429,6 +444,7 @@ final class OverviewProbeStore {
         }
         networkInfos[0].source = domesticIPSource.displayName
         networkInfos[1].source = globalIPSource.displayName
+        localNetworkInfo = Self.detectLocalNetworkInfo()
         latencyItems = Self.applyOrder(latencyItems,
                                        order: d.stringArray(forKey: Self.latencyOrderKey),
                                        id: \.id)
@@ -697,8 +713,16 @@ final class OverviewProbeStore {
     }
 
     func refreshNetworkInfo(force: Bool = false) {
+        refreshLocalNetworkInfo()
         refreshDomesticNetworkInfo(force: force)
         refreshGlobalNetworkInfo(force: force)
+    }
+
+    func refreshLocalNetworkInfo() {
+        let next = Self.detectLocalNetworkInfo()
+        if localNetworkInfo != next {
+            localNetworkInfo = next
+        }
     }
 
     func refreshDomesticNetworkInfo(force: Bool = false) {
@@ -712,11 +736,14 @@ final class OverviewProbeStore {
             networkInfos[0].source = source.displayName
             networkInfos[0].loading = true
             networkInfos[0].failed = false
+            networkInfos[0].ipv6Loading = true
+            networkInfos[0].ipv6Failed = false
         }
         domesticNetworkTask = Task {
-            let domRes = await Self.fetchDomesticIP(source: source)
-            guard self.domesticNetworkGeneration == gen else { return }
-            if !self.networkInfos.isEmpty {
+            async let v4Task = Self.fetchDomesticIP(source: source)
+            async let v6Task = Self.fetchDomesticIPv6()
+            let domRes = await v4Task
+            if self.domesticNetworkGeneration == gen, !self.networkInfos.isEmpty {
                 self.networkInfos[0].loading = false
                 if let domRes {
                     self.networkInfos[0].ip = domRes.ip
@@ -724,6 +751,18 @@ final class OverviewProbeStore {
                     self.networkInfos[0].failed = false
                 } else {
                     self.networkInfos[0].failed = true
+                }
+            }
+            let domV6 = await v6Task
+            guard self.domesticNetworkGeneration == gen else { return }
+            if !self.networkInfos.isEmpty {
+                self.networkInfos[0].ipv6Loading = false
+                if let domV6 {
+                    self.networkInfos[0].ipv6 = domV6
+                    self.networkInfos[0].ipv6Failed = false
+                } else {
+                    self.networkInfos[0].ipv6 = ""
+                    self.networkInfos[0].ipv6Failed = true
                 }
             }
             self.isProbingDomesticNetwork = false
@@ -741,11 +780,14 @@ final class OverviewProbeStore {
             networkInfos[1].source = source.displayName
             networkInfos[1].loading = true
             networkInfos[1].failed = false
+            networkInfos[1].ipv6Loading = true
+            networkInfos[1].ipv6Failed = false
         }
         globalNetworkTask = Task {
-            let gloRes = await Self.fetchGlobalIP(source: source)
-            guard self.globalNetworkGeneration == gen else { return }
-            if self.networkInfos.count >= 2 {
+            async let v4Task = Self.fetchGlobalIP(source: source)
+            async let v6Task = Self.fetchGlobalIPv6(source: source)
+            let gloRes = await v4Task
+            if self.globalNetworkGeneration == gen, self.networkInfos.count >= 2 {
                 self.networkInfos[1].loading = false
                 if let gloRes {
                     self.networkInfos[1].ip = gloRes.ip
@@ -755,7 +797,202 @@ final class OverviewProbeStore {
                     self.networkInfos[1].failed = true
                 }
             }
+            let gloV6 = await v6Task
+            guard self.globalNetworkGeneration == gen else { return }
+            if self.networkInfos.count >= 2 {
+                self.networkInfos[1].ipv6Loading = false
+                if let gloV6 {
+                    self.networkInfos[1].ipv6 = gloV6
+                    self.networkInfos[1].ipv6Failed = false
+                } else {
+                    self.networkInfos[1].ipv6 = ""
+                    self.networkInfos[1].ipv6Failed = true
+                }
+            }
             self.isProbingGlobalNetwork = false
+        }
+    }
+
+    private static func isValidIPv6(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.contains(":") else { return false }
+        var addr = in6_addr()
+        return trimmed.withCString { inet_pton(AF_INET6, $0, &addr) } == 1
+    }
+
+    private static func stripZoneID(_ ip: String) -> String {
+        if let idx = ip.firstIndex(of: "%") {
+            return String(ip[..<idx])
+        }
+        return ip
+    }
+
+    /// 读取本机物理网卡（en*）的内网 IPv4/IPv6 与路由器默认网关 IPv4/IPv6（即使 VPN 开启也绕开 utun 取真实物理网卡）。
+    private static func detectLocalNetworkInfo() -> LocalNetworkInfo {
+        var ipv4ByIface: [String: String] = [:]
+        var ipv6ByIface: [String: [String]] = [:]
+
+        var addrs: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&addrs) == 0, let first = addrs {
+            defer { freeifaddrs(addrs) }
+            var ptr: UnsafeMutablePointer<ifaddrs>? = first
+            while let cur = ptr {
+                defer { ptr = cur.pointee.ifa_next }
+                guard let sa = cur.pointee.ifa_addr else { continue }
+                let flags = Int32(cur.pointee.ifa_flags)
+                guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+                let name = String(cString: cur.pointee.ifa_name)
+                guard name.hasPrefix("en") else { continue }
+                let family = sa.pointee.sa_family
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if family == UInt8(AF_INET) {
+                    if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let ip = String(cString: host)
+                        if !ip.hasPrefix("169.254."), ipv4ByIface[name] == nil {
+                            ipv4ByIface[name] = ip
+                        }
+                    }
+                } else if family == UInt8(AF_INET6) {
+                    if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let ip = stripZoneID(String(cString: host))
+                        if ip != "::1" {
+                            ipv6ByIface[name, default: []].append(ip)
+                        }
+                    }
+                }
+            }
+        }
+
+        let candidateIfaces = Set(ipv4ByIface.keys).union(ipv6ByIface.keys).sorted { lhs, rhs in
+            let lHasV4 = ipv4ByIface[lhs] != nil
+            let rHasV4 = ipv4ByIface[rhs] != nil
+            if lHasV4 != rHasV4 { return lHasV4 }
+            if lhs == "en0" { return true }
+            if rhs == "en0" { return false }
+            return lhs < rhs
+        }
+        let primaryIface = candidateIfaces.first ?? ""
+        let lanIPv4 = ipv4ByIface[primaryIface] ?? ""
+
+        let v6List = ipv6ByIface[primaryIface] ?? []
+        let lanIPv6: String = {
+            if let global = v6List.first(where: {
+                let lower = $0.lowercased()
+                return lower.hasPrefix("2") || lower.hasPrefix("3")
+            }) { return global }
+            if let ula = v6List.first(where: {
+                let lower = $0.lowercased()
+                return lower.hasPrefix("fc") || lower.hasPrefix("fd")
+            }) { return ula }
+            return v6List.first ?? ""
+        }()
+
+        var gatewayIPv4 = ""
+        var gatewayIPv6 = ""
+        if let store = SCDynamicStoreCreate(nil, "FlameOverviewNetInfo" as CFString, nil, nil) {
+            func findRouter(proto: String, preferIface: String) -> String {
+                var fallback = ""
+                if let keys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/[^/]+/\(proto)" as CFString) as? [String] {
+                    for key in keys {
+                        guard let dict = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any],
+                              let routerRaw = dict["Router"] as? String,
+                              !routerRaw.isEmpty else { continue }
+                        let router = stripZoneID(routerRaw)
+                        let iface = (dict["InterfaceName"] as? String) ?? ""
+                        if !preferIface.isEmpty && iface == preferIface {
+                            return router
+                        }
+                        if fallback.isEmpty && iface.hasPrefix("en") {
+                            fallback = router
+                        }
+                    }
+                }
+                if !fallback.isEmpty { return fallback }
+                if let global = SCDynamicStoreCopyValue(store, "State:/Network/Global/\(proto)" as CFString) as? [String: Any],
+                   let routerRaw = global["Router"] as? String,
+                   !routerRaw.isEmpty {
+                    let iface = (global["PrimaryInterface"] as? String) ?? ""
+                    if iface.hasPrefix("en") || iface.isEmpty {
+                        return stripZoneID(routerRaw)
+                    }
+                }
+                return ""
+            }
+            gatewayIPv4 = findRouter(proto: "IPv4", preferIface: primaryIface)
+            gatewayIPv6 = findRouter(proto: "IPv6", preferIface: primaryIface)
+        }
+
+        return LocalNetworkInfo(
+            interfaceName: primaryIface,
+            lanIPv4: lanIPv4,
+            lanIPv6: lanIPv6,
+            gatewayIPv4: gatewayIPv4,
+            gatewayIPv6: gatewayIPv6
+        )
+    }
+
+    private static func makeHTTPSURL(host: String, path: String = "/", queryItems: [URLQueryItem]? = nil) -> URL? {
+        var comps = URLComponents()
+        comps.scheme = "https"
+        comps.host = host
+        comps.path = path
+        comps.queryItems = queryItems
+        return comps.url
+    }
+
+    private static func fetchDomesticIPv6() async -> String? {
+        let session = makeSession(timeout: 4)
+        defer { session.finishTasksAndInvalidate() }
+        let hosts = ["6.ipw.cn", "v6.ident.me"]
+        for host in hosts {
+            guard let url = makeHTTPSURL(host: host) else { continue }
+            var req = URLRequest(url: url, timeoutInterval: 4)
+            applyBrowserHeaders(to: &req)
+            if let (data, resp) = try? await session.data(for: req),
+               let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+               let text = String(data: data, encoding: .utf8) {
+                let candidate = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if isValidIPv6(candidate) { return candidate }
+            }
+        }
+        return nil
+    }
+
+    private static func fetchGlobalIPv6(source: GlobalIPSource) async -> String? {
+        let session = makeSession(timeout: 4)
+        defer { session.finishTasksAndInvalidate() }
+
+        func probeIPSB() async -> String? {
+            let ts = "\(Int(Date().timeIntervalSince1970))"
+            guard let url = makeHTTPSURL(host: "api-ipv6.ip.sb", path: "/geoip",
+                                         queryItems: [URLQueryItem(name: "t", value: ts)]) else { return nil }
+            let req = URLRequest(url: url, timeoutInterval: 4)
+            guard let (data, resp) = try? await session.data(for: req),
+                  let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let ip = (obj["ip"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  isValidIPv6(ip) else { return nil }
+            return ip
+        }
+
+        func probeIPInfo() async -> String? {
+            guard let url = makeHTTPSURL(host: "v6.ipinfo.io", path: "/json") else { return nil }
+            let req = URLRequest(url: url, timeoutInterval: 4)
+            guard let (data, resp) = try? await session.data(for: req),
+                  let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let ip = (obj["ip"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  isValidIPv6(ip) else { return nil }
+            return ip
+        }
+
+        switch source {
+        case .ipInfo:
+            if let ip = await probeIPInfo() { return ip }
+            return await probeIPSB()
+        case .ipSB, .cloudflare, .ipWhois, .ipAPI:
+            if let ip = await probeIPSB() { return ip }
+            return await probeIPInfo()
         }
     }
 
