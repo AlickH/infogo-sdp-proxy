@@ -367,7 +367,7 @@ final class OverviewProbeStore {
             case .restrictedCone: return "地址受限锥形 NAT（NAT2），大多数 P2P 可正常打洞"
             case .portRestrictedCone: return "端口受限锥形 NAT（NAT3），常规家用宽带常见类型"
             case .symmetric: return "对称型 NAT（NAT4），P2P 直连打洞困难，通常需要中继"
-            case .udpBlocked: return "STUN UDP 探测无响应，当前链路或代理节点可能不支持 UDP"
+            case .udpBlocked: return "物理网卡直连 STUN UDP 探测无响应，当前网络或防火墙可能屏蔽了 UDP"
             }
         }
     }
@@ -764,6 +764,7 @@ final class OverviewProbeStore {
     }
 
     func refreshLocalNetworkInfo() {
+        let prevIface = localNetworkInfo.interfaceName
         let next = Self.detectLocalNetworkInfo()
         if localNetworkInfo != next {
             localNetworkInfo = next
@@ -772,6 +773,9 @@ final class OverviewProbeStore {
             refreshGatewayDeviceInfo(force: true)
         } else if gatewayDeviceName.isEmpty && !next.gatewayIPv4.isEmpty {
             refreshGatewayDeviceInfo(force: false)
+        }
+        if !prevIface.isEmpty, next.interfaceName != prevIface, !next.interfaceName.isEmpty {
+            refreshNATType(force: true)
         }
     }
 
@@ -843,9 +847,10 @@ final class OverviewProbeStore {
         natGeneration &+= 1
         let gen = natGeneration
         let localIPv4 = localNetworkInfo.lanIPv4
+        let iface = localNetworkInfo.interfaceName
         natProbing = true
         natTask = Task.detached(priority: .utility) { [weak self] in
-            let detected = STUNNATDetector.detect(localIPv4: localIPv4)
+            let detected = STUNNATDetector.detect(localIPv4: localIPv4, interfaceName: iface)
             await MainActor.run {
                 guard let self, self.natGeneration == gen else { return }
                 self.natType = detected
@@ -1602,10 +1607,20 @@ private enum STUNNATDetector {
         ("stun.qq.com", 3478),
     ]
 
-    static func detect(localIPv4: String) -> OverviewProbeStore.NATType {
+    static func detect(localIPv4: String, interfaceName: String) -> OverviewProbeStore.NATType {
         let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else { return .udpBlocked }
         defer { Darwin.close(fd) }
+
+        var boundIfIndex: UInt32 = 0
+        if !interfaceName.isEmpty {
+            let idx = if_nametoindex(interfaceName)
+            if idx != 0 {
+                boundIfIndex = idx
+                var ifIdx = idx
+                setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifIdx, socklen_t(MemoryLayout<UInt32>.size))
+            }
+        }
 
         var localAddr = sockaddr_in()
         localAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -1620,7 +1635,7 @@ private enum STUNNATDetector {
         guard bindOK else { return .udpBlocked }
 
         for server in servers {
-            guard let primaryIP = resolveIPv4(host: server.host) else { continue }
+            guard let primaryIP = resolveIPv4Direct(host: server.host, boundIfIndex: boundIfIndex) else { continue }
             let primary = Endpoint(ip: primaryIP, port: server.port)
 
             // Test 1：标准 Binding Request，拿到公网映射地址与 OTHER/CHANGED-ADDRESS
@@ -1638,7 +1653,7 @@ private enum STUNNATDetector {
             }
 
             // Test 2：向备用 IP:Port（或另一台 STUN 服务器）发请求，比对映射端口是否变化（Symmetric 判定）
-            let secondaryTarget: Endpoint? = reply1.other ?? fallbackSecondaryEndpoint(excluding: server.host)
+            let secondaryTarget: Endpoint? = reply1.other ?? fallbackSecondaryEndpoint(excluding: server.host, boundIfIndex: boundIfIndex)
             if let secondary = secondaryTarget,
                let reply2 = sendBinding(fd: fd, to: secondary, changeFlags: nil, attempts: 2, timeoutMs: 700) {
                 if reply2.mapped != reply1.mapped {
@@ -1656,16 +1671,34 @@ private enum STUNNATDetector {
         return .udpBlocked
     }
 
-    private static func fallbackSecondaryEndpoint(excluding host: String) -> Endpoint? {
+    private static func fallbackSecondaryEndpoint(excluding host: String, boundIfIndex: UInt32) -> Endpoint? {
         for s in servers where s.host != host {
-            if let ip = resolveIPv4(host: s.host) {
+            if let ip = resolveIPv4Direct(host: s.host, boundIfIndex: boundIfIndex) {
                 return Endpoint(ip: ip, port: s.port)
             }
         }
         return nil
     }
 
-    private static func resolveIPv4(host: String) -> String? {
+    /// 解析真实 IPv4：若系统解析命中 Fake-IP（198.18.0.0/15）或失败，则经物理网卡直连公共 DNS 查 A 记录。
+    private static func resolveIPv4Direct(host: String, boundIfIndex: UInt32) -> String? {
+        if let ip = resolveIPv4System(host: host), !isFakeOrLoopbackIPv4(ip) {
+            return ip
+        }
+        for dnsServer in ["223.5.5.5", "119.29.29.29", "1.1.1.1"] {
+            if let ip = queryDNSARecord(host: host, dnsServer: dnsServer, boundIfIndex: boundIfIndex),
+               !isFakeOrLoopbackIPv4(ip) {
+                return ip
+            }
+        }
+        return nil
+    }
+
+    private static func isFakeOrLoopbackIPv4(_ ip: String) -> Bool {
+        ip.hasPrefix("198.18.") || ip.hasPrefix("198.19.") || ip.hasPrefix("127.") || ip == "0.0.0.0"
+    }
+
+    private static func resolveIPv4System(host: String) -> String? {
         var hints = addrinfo()
         hints.ai_family = AF_INET
         hints.ai_socktype = SOCK_DGRAM
@@ -1680,6 +1713,91 @@ private enum STUNNATDetector {
             if getnameinfo(sa, info.pointee.ai_addrlen, &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST) == 0 {
                 return String(cString: buf)
             }
+        }
+        return nil
+    }
+
+    private static func queryDNSARecord(host: String, dnsServer: String, boundIfIndex: UInt32) -> String? {
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        if boundIfIndex != 0 {
+            var ifIdx = boundIfIndex
+            setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifIdx, socklen_t(MemoryLayout<UInt32>.size))
+        }
+
+        var dst = sockaddr_in()
+        dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        dst.sin_family = sa_family_t(AF_INET)
+        dst.sin_port = CFSwapInt16HostToBig(53)
+        guard dnsServer.withCString({ inet_pton(AF_INET, $0, &dst.sin_addr) }) == 1 else { return nil }
+
+        let tx0 = UInt8.random(in: 0...255)
+        let tx1 = UInt8.random(in: 0...255)
+        var query: [UInt8] = [
+            tx0, tx1, 0x01, 0x00, // ID + RD=1
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // QDCOUNT=1
+        ]
+        for label in host.split(separator: ".") {
+            let bytes = Array(label.utf8)
+            guard !bytes.isEmpty, bytes.count <= 63 else { return nil }
+            query.append(UInt8(bytes.count))
+            query.append(contentsOf: bytes)
+        }
+        query.append(contentsOf: [0x00, 0x00, 0x01, 0x00, 0x01]) // QTYPE=A, QCLASS=IN
+
+        let sent = query.withUnsafeBytes { buf -> Int in
+            withUnsafePointer(to: &dst) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.sendto(fd, buf.baseAddress, buf.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+        guard sent == query.count else { return nil }
+
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        guard Darwin.poll(&pfd, 1, 600) > 0 else { return nil }
+
+        var resp = [UInt8](repeating: 0, count: 512)
+        let n = Darwin.recv(fd, &resp, resp.count, 0)
+        guard n >= 12, resp[0] == tx0, resp[1] == tx1 else { return nil }
+
+        let qdCount = Int((UInt16(resp[4]) << 8) | UInt16(resp[5]))
+        let anCount = Int((UInt16(resp[6]) << 8) | UInt16(resp[7]))
+        guard anCount > 0 else { return nil }
+
+        func skipName(_ offset: inout Int) -> Bool {
+            while offset < n {
+                let len = Int(resp[offset])
+                if len == 0 {
+                    offset += 1
+                    return true
+                }
+                if (len & 0xC0) == 0xC0 {
+                    offset += 2
+                    return offset <= n
+                }
+                offset += 1 + len
+            }
+            return false
+        }
+
+        var off = 12
+        for _ in 0..<qdCount {
+            guard skipName(&off), off + 4 <= n else { return nil }
+            off += 4
+        }
+        for _ in 0..<anCount {
+            guard skipName(&off), off + 10 <= n else { return nil }
+            let rtype = (UInt16(resp[off]) << 8) | UInt16(resp[off + 1])
+            let rdlen = Int((UInt16(resp[off + 8]) << 8) | UInt16(resp[off + 9]))
+            off += 10
+            guard off + rdlen <= n else { return nil }
+            if rtype == 1 && rdlen == 4 {
+                return "\(resp[off]).\(resp[off + 1]).\(resp[off + 2]).\(resp[off + 3])"
+            }
+            off += rdlen
         }
         return nil
     }
