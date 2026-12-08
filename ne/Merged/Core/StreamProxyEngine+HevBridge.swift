@@ -498,6 +498,10 @@ extension StreamProxyEngine {
                         RequestLog.shared.markFirstByte(reqID, milliseconds: ms)
                     }
                     relay.onFirstPayload = { data in
+                        guard !ProtocolSniffer.shared.shouldKeepRawTCP(host: target, port: port) else {
+                            RequestLog.shared.setProtocol(reqID, "TCP")
+                            return
+                        }
                         let proto = ProtocolSniffer.sniff(payload: data, isTCP: true, port: port)
                         RequestLog.shared.setProtocol(reqID, proto)
                         if proto == "HTTPS" {
@@ -862,6 +866,10 @@ extension StreamProxyEngine {
                                                                   status: status, contentType: ct)
                                 })
                             relay.onFirstPayload = { data in
+                                guard !ProtocolSniffer.shared.shouldKeepRawTCP(host: target, port: port) else {
+                                    RequestLog.shared.setProtocol(reqID, "TCP")
+                                    return
+                                }
                                 let proto = ProtocolSniffer.sniff(payload: data, isTCP: true, port: port)
                                 RequestLog.shared.setProtocol(reqID, proto)
                                 if proto == "HTTPS" {

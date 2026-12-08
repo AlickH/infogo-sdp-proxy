@@ -477,7 +477,7 @@ private struct ProxyOptionsPopover: View {
         Binding(
             get: {
                 let raw = (store.profile.general.blockQUICMode ?? "per-policy").lowercased()
-                return ["per-policy", "all-proxy", "all"].contains(raw) ? raw : "per-policy"
+                return ["per-policy", "all-proxy", "all", "always-allow"].contains(raw) ? raw : "per-policy"
             },
             set: { newValue in
                 guard !readOnly else { return }
@@ -511,6 +511,7 @@ private struct ProxyOptionsPopover: View {
                     Text("按代理设置").tag("per-policy")
                     Text("所有代理").tag("all-proxy")
                     Text("全部（含直连）").tag("all")
+                    Text("始终放行").tag("always-allow")
                 }
                 .pickerStyle(.menu)
                 .font(.system(size: 12))

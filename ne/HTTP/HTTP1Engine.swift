@@ -247,7 +247,8 @@ enum HTTP1Engine {
                     client.cancel()
                     return
                 case .reject, .noDrop:
-                    _ = try? await client.send(RejectResponder.forbiddenHTTPResponse)
+                    let rejectHost = head.headers.first { $0.name.caseInsensitiveCompare("Host") == .orderedSame }?.value ?? ""
+                    _ = try? await client.send(RejectResponder.httpRejectResponse(host: rejectHost))
                     if let transactionID {
                         let reqHeaders = head.headers.map { (name: $0.name, value: $0.value) }
                         // 403 是我们自己生成的响应，不把头当源站响应存；只留请求头，

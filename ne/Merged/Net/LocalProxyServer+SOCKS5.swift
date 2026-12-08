@@ -8,7 +8,14 @@ extension LocalProxyServer {
     func startSocks5() {
         let box = settingsSnapshot()
         guard let p = NWEndpoint.Port(rawValue: box.socksPort) else { return }
-        let hosts = box.allowLAN ? ["0.0.0.0", "::"] : ["127.0.0.1"]
+        let bindHost = box.effectiveSOCKSBindHost
+        let hosts: [String]
+        if bindHost == "0.0.0.0" || bindHost == "::" {
+            hosts = ["0.0.0.0", "::"]
+        } else {
+            hosts = [bindHost]
+        }
+        let allowsLAN = box.socksAllowsLAN
         var bound = false
         for host in hosts {
             let params = NWParameters.tcp
@@ -24,8 +31,12 @@ extension LocalProxyServer {
                 }
             }
             listener.newConnectionHandler = { [weak self] conn in
-                if !box.allowLAN,
-                   !Self.isLoopback(conn.currentPath?.remoteEndpoint ?? conn.endpoint) {
+                let remote = conn.currentPath?.remoteEndpoint ?? conn.endpoint
+                if !allowsLAN, !Self.isLoopback(remote) {
+                    conn.cancel(); return
+                }
+                if allowsLAN, box.restrictedToLAN, !Self.isPrivateOrLoopback(remote) {
+                    Diag.log("proxy", "拒绝非局域网 SOCKS5 来源：\(conn.endpoint)")
                     conn.cancel(); return
                 }
                 conn.start(queue: .global())
@@ -34,7 +45,7 @@ extension LocalProxyServer {
             listener.start(queue: .global())
             lock.lock(); socksListener = listener; lock.unlock()
             Diag.log("proxy", "本地 SOCKS5 代理监听 \(host):\(box.socksPort)"
-                     + (box.allowLAN ? "（LAN）" : ""))
+                     + (allowsLAN ? "（LAN）" : ""))
             bound = true
             break
         }
@@ -781,6 +792,28 @@ extension LocalProxyServer {
         let text = "\(host)"
         return text == "127.0.0.1" || text == "::1" || text == "localhost"
             || text.hasPrefix("::ffff:127.")
+    }
+
+    static func isPrivateOrLoopback(_ endpoint: NWEndpoint?) -> Bool {
+        if isLoopback(endpoint) { return true }
+        guard case let .hostPort(host, _)? = endpoint else { return false }
+        var text = "\(host)".lowercased()
+        if let pct = text.firstIndex(of: "%") { text = String(text[..<pct]) }
+        if text.hasPrefix("::ffff:") { text = String(text.dropFirst("::ffff:".count)) }
+        if let ip = IPPrefix.parseIP(text) {
+            let a = (ip >> 24) & 0xFF
+            let b = (ip >> 16) & 0xFF
+            if a == 127 || a == 10 { return true }
+            if a == 172 && (16...31).contains(b) { return true }
+            if a == 192 && b == 168 { return true }
+            if a == 169 && b == 254 { return true }
+            if a == 100 && (64...127).contains(b) { return true }
+            return false
+        }
+        if text.hasPrefix("fe80:") || text.hasPrefix("fc") || text.hasPrefix("fd") {
+            return true
+        }
+        return false
     }
 
     /// 解析明文 HTTP 代理的 absolute-form：http://host[:port]/path?query。

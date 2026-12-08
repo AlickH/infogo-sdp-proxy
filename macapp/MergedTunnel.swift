@@ -68,7 +68,10 @@ final class MergedTunnel: @unchecked Sendable {
     /// 本地代理：端口、LAN、认证、外部流量 MITM。
     private static let localHTTPPortKey = "sdp.merged.localProxy.httpPort"
     private static let localSOCKSPortKey = "sdp.merged.localProxy.socksPort"
+    private static let localHTTPBindHostKey = "sdp.merged.localProxy.httpBindHost"
+    private static let localSOCKSBindHostKey = "sdp.merged.localProxy.socksBindHost"
     private static let localAllowLANKey = "sdp.merged.localProxy.allowLAN"
+    private static let localRestrictedToLANKey = "sdp.merged.localProxy.restrictedToLAN"
     private static let localMITMExternalKey = "sdp.merged.localProxy.mitmExternal"
     private static let localUserKey = "sdp.merged.localProxy.username"
     private static let localPassKey = "sdp.merged.localProxy.password"
@@ -103,7 +106,10 @@ final class MergedTunnel: @unchecked Sendable {
     private var _dnsFallbackDomains: [String]
     private var _localHTTPPort: Int
     private var _localSOCKSPort: Int
+    private var _localHTTPBindHost: String
+    private var _localSOCKSBindHost: String
     private var _localAllowLAN: Bool
+    private var _localRestrictedToLAN: Bool
     private var _localMITMExternal: Bool
     private var _localUser: String
     private var _localPass: String
@@ -138,7 +144,10 @@ final class MergedTunnel: @unchecked Sendable {
         _dnsFallbackDomains = []
         _localHTTPPort = 11096
         _localSOCKSPort = 11095
+        _localHTTPBindHost = ""
+        _localSOCKSBindHost = ""
         _localAllowLAN = false
+        _localRestrictedToLAN = true
         _localMITMExternal = false
         _localUser = ""
         _localPass = ""
@@ -201,7 +210,10 @@ final class MergedTunnel: @unchecked Sendable {
         _dnsFallbackDomains = d.stringArray(forKey: Self.dnsFallbackDomainsKey) ?? []
         _localHTTPPort = d.object(forKey: Self.localHTTPPortKey) as? Int ?? 11096
         _localSOCKSPort = d.object(forKey: Self.localSOCKSPortKey) as? Int ?? 11095
+        _localHTTPBindHost = d.string(forKey: Self.localHTTPBindHostKey) ?? ""
+        _localSOCKSBindHost = d.string(forKey: Self.localSOCKSBindHostKey) ?? ""
         _localAllowLAN = d.bool(forKey: Self.localAllowLANKey)
+        _localRestrictedToLAN = d.object(forKey: Self.localRestrictedToLANKey) as? Bool ?? true
         _localMITMExternal = d.bool(forKey: Self.localMITMExternalKey)
         _localUser = d.string(forKey: Self.localUserKey) ?? ""
         _localPass = d.string(forKey: Self.localPassKey) ?? ""
@@ -238,7 +250,10 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_dnsFallbackDomains, forKey: Self.dnsFallbackDomainsKey)
         d.set(_localHTTPPort, forKey: Self.localHTTPPortKey)
         d.set(_localSOCKSPort, forKey: Self.localSOCKSPortKey)
+        d.set(_localHTTPBindHost, forKey: Self.localHTTPBindHostKey)
+        d.set(_localSOCKSBindHost, forKey: Self.localSOCKSBindHostKey)
         d.set(_localAllowLAN, forKey: Self.localAllowLANKey)
+        d.set(_localRestrictedToLAN, forKey: Self.localRestrictedToLANKey)
         d.set(_localMITMExternal, forKey: Self.localMITMExternalKey)
         d.set(_localUser, forKey: Self.localUserKey)
         d.set(_localPass, forKey: Self.localPassKey)
@@ -293,7 +308,10 @@ final class MergedTunnel: @unchecked Sendable {
         out["localProxy"] = [
             "httpPort": _localHTTPPort,
             "socksPort": _localSOCKSPort,
+            "httpBindHost": _localHTTPBindHost,
+            "socksBindHost": _localSOCKSBindHost,
             "allowLAN": _localAllowLAN,
+            "restrictedToLAN": _localRestrictedToLAN,
             "mitmExternal": _localMITMExternal,
             "username": _localUser,
             "password": _localPass,
@@ -547,7 +565,10 @@ final class MergedTunnel: @unchecked Sendable {
     struct LocalProxyConfig: Equatable {
         var httpPort: Int
         var socksPort: Int
+        var httpBindHost: String = ""
+        var socksBindHost: String = ""
         var allowLAN: Bool
+        var restrictedToLAN: Bool = true
         var mitmExternal: Bool = false
         var username: String
         var password: String
@@ -556,7 +577,10 @@ final class MergedTunnel: @unchecked Sendable {
     var localProxyConfig: LocalProxyConfig {
         lock.lock(); defer { lock.unlock() }
         return LocalProxyConfig(httpPort: _localHTTPPort, socksPort: _localSOCKSPort,
+                                httpBindHost: _localHTTPBindHost,
+                                socksBindHost: _localSOCKSBindHost,
                                 allowLAN: _localAllowLAN,
+                                restrictedToLAN: _localRestrictedToLAN,
                                 mitmExternal: _localMITMExternal,
                                 username: _localUser, password: _localPass)
     }
@@ -564,13 +588,19 @@ final class MergedTunnel: @unchecked Sendable {
     func setLocalProxyConfig(_ config: LocalProxyConfig) {
         lock.lock(); defer { lock.unlock() }
         let current = LocalProxyConfig(httpPort: _localHTTPPort, socksPort: _localSOCKSPort,
+                                       httpBindHost: _localHTTPBindHost,
+                                       socksBindHost: _localSOCKSBindHost,
                                        allowLAN: _localAllowLAN,
+                                       restrictedToLAN: _localRestrictedToLAN,
                                        mitmExternal: _localMITMExternal,
                                        username: _localUser, password: _localPass)
         guard current != config else { return }
         _localHTTPPort = config.httpPort
         _localSOCKSPort = config.socksPort
+        _localHTTPBindHost = config.httpBindHost
+        _localSOCKSBindHost = config.socksBindHost
         _localAllowLAN = config.allowLAN
+        _localRestrictedToLAN = config.restrictedToLAN
         _localMITMExternal = config.mitmExternal
         _localUser = config.username
         _localPass = config.password
@@ -588,6 +618,16 @@ final class MergedTunnel: @unchecked Sendable {
         var hijackDNS: [String] = []
         var logLevel: String = ""
         var hosts: [[String: String]] = []
+        var alwaysRealIP: [String] = []
+        var tunIncludedRoutes: [String] = []
+        var ipv6: Bool? = nil
+        var ipv6VIF: String = ""
+        var forceHTTPEngineHosts: [String] = []
+        var rawTCPHosts: [String] = []
+        var showErrorPageForReject: Bool = false
+        var useLocalHostItemForProxy: Bool = false
+        var keepAliveInterval: Int = 0
+        var globalClientFingerprint: String = ""
 
         func toDictionary() -> [String: Any] {
             var out: [String: Any] = [
@@ -600,9 +640,21 @@ final class MergedTunnel: @unchecked Sendable {
                 "hijackDNS": hijackDNS,
                 "logLevel": logLevel,
                 "hosts": hosts,
+                "alwaysRealIP": alwaysRealIP,
+                "tunIncludedRoutes": tunIncludedRoutes,
+                "ipv6VIF": ipv6VIF,
+                "forceHTTPEngineHosts": forceHTTPEngineHosts,
+                "rawTCPHosts": rawTCPHosts,
+                "showErrorPageForReject": showErrorPageForReject,
+                "useLocalHostItemForProxy": useLocalHostItemForProxy,
+                "keepAliveInterval": keepAliveInterval,
+                "globalClientFingerprint": globalClientFingerprint,
             ]
             if let excludeSimpleHostnames {
                 out["excludeSimpleHostnames"] = excludeSimpleHostnames
+            }
+            if let ipv6 {
+                out["ipv6"] = ipv6
             }
             return out
         }
@@ -622,6 +674,18 @@ final class MergedTunnel: @unchecked Sendable {
             opts.hijackDNS = dict["hijackDNS"] as? [String] ?? []
             opts.logLevel = dict["logLevel"] as? String ?? ""
             opts.hosts = dict["hosts"] as? [[String: String]] ?? []
+            opts.alwaysRealIP = dict["alwaysRealIP"] as? [String] ?? []
+            opts.tunIncludedRoutes = dict["tunIncludedRoutes"] as? [String] ?? []
+            if let b = dict["ipv6"] as? Bool {
+                opts.ipv6 = b
+            }
+            opts.ipv6VIF = dict["ipv6VIF"] as? String ?? ""
+            opts.forceHTTPEngineHosts = dict["forceHTTPEngineHosts"] as? [String] ?? []
+            opts.rawTCPHosts = dict["rawTCPHosts"] as? [String] ?? []
+            opts.showErrorPageForReject = dict["showErrorPageForReject"] as? Bool ?? false
+            opts.useLocalHostItemForProxy = dict["useLocalHostItemForProxy"] as? Bool ?? false
+            opts.keepAliveInterval = (dict["keepAliveInterval"] as? NSNumber)?.intValue ?? 0
+            opts.globalClientFingerprint = dict["globalClientFingerprint"] as? String ?? ""
             return opts
         }
     }
@@ -753,7 +817,8 @@ final class MergedTunnel: @unchecked Sendable {
         runtime: SurgeRuntimeOptions,
         externalController: String = "",
         externalControllerSecret: String = "",
-        externalControllerWebDashboard: Bool = false
+        externalControllerWebDashboard: Bool = false,
+        dnsFallbackSystem: Bool? = nil
     ) {
         lock.lock(); defer { lock.unlock() }
         var changed = false
@@ -790,13 +855,19 @@ final class MergedTunnel: @unchecked Sendable {
 
         if let localProxy {
             let currentLocal = LocalProxyConfig(httpPort: _localHTTPPort, socksPort: _localSOCKSPort,
+                                                httpBindHost: _localHTTPBindHost,
+                                                socksBindHost: _localSOCKSBindHost,
                                                 allowLAN: _localAllowLAN,
+                                                restrictedToLAN: _localRestrictedToLAN,
                                                 mitmExternal: _localMITMExternal,
                                                 username: _localUser, password: _localPass)
             if currentLocal != localProxy {
                 _localHTTPPort = localProxy.httpPort
                 _localSOCKSPort = localProxy.socksPort
+                _localHTTPBindHost = localProxy.httpBindHost
+                _localSOCKSBindHost = localProxy.socksBindHost
                 _localAllowLAN = localProxy.allowLAN
+                _localRestrictedToLAN = localProxy.restrictedToLAN
                 _localMITMExternal = localProxy.mitmExternal
                 _localUser = localProxy.username
                 _localPass = localProxy.password
@@ -819,6 +890,11 @@ final class MergedTunnel: @unchecked Sendable {
         }
         if _externalControllerWebDashboard != externalControllerWebDashboard {
             _externalControllerWebDashboard = externalControllerWebDashboard
+            changed = true
+        }
+
+        if let dnsFallbackSystem, _dnsFallbackPhysical != dnsFallbackSystem {
+            _dnsFallbackPhysical = dnsFallbackSystem
             changed = true
         }
 

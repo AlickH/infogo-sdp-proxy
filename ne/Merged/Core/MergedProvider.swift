@@ -295,7 +295,12 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 内网场景成立。接管全部 DNS 后，互联网流量都会「未命中」，
         // 全塞给只能访问内网的引擎，结果就是整机断网。
         d.setSkipProxy(skipProxy)
+        d.setExtraIncludes(surge.tunIncludedRoutes)
         d.setHosts(surge.hosts.map { ($0.host, $0.value) }, readEtcHosts: surge.readEtcHosts)
+        d.setAlwaysRealIP(surge.alwaysRealIP)
+        d.setIPv6Options(enabled: surge.ipv6, vifMode: surge.ipv6VIF)
+        RejectResponder.setShowErrorPageForReject(surge.showErrorPageForReject)
+        ProtocolSniffer.shared.configureHostLists(forceHTTP: surge.forceHTTPEngineHosts, rawTCP: surge.rawTCPHosts)
         d.setExcludeSimpleHostnames(surge.excludeSimpleHostnames)
         d.setHijackDNS(surge.hijackDNS)
         d.setOutboundDomains(Self.outboundServerDomains(profile: profile))
@@ -964,7 +969,12 @@ final class MergedProvider: NEPacketTunnelProvider {
         for spec in nodeSpecs { lastEngineConfigs[spec.id] = spec.config }
 
         d.setSkipProxy((cfg["skipProxy"] as? [String]) ?? [])
+        d.setExtraIncludes(surge.tunIncludedRoutes)
         d.setHosts(surge.hosts.map { ($0.host, $0.value) }, readEtcHosts: surge.readEtcHosts)
+        d.setAlwaysRealIP(surge.alwaysRealIP)
+        d.setIPv6Options(enabled: surge.ipv6, vifMode: surge.ipv6VIF)
+        RejectResponder.setShowErrorPageForReject(surge.showErrorPageForReject)
+        ProtocolSniffer.shared.configureHostLists(forceHTTP: surge.forceHTTPEngineHosts, rawTCP: surge.rawTCPHosts)
         d.setExcludeSimpleHostnames(surge.excludeSimpleHostnames)
         d.setHijackDNS(surge.hijackDNS)
         d.setCustomDNSUpstreams((cfg["dnsUpstreams"] as? [String]) ?? [])

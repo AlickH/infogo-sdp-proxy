@@ -331,6 +331,38 @@ enum RejectResponder {
     static let forbiddenHTTPResponse = Data(
         "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8
     )
+
+    private static let errorPageLock = NSLock()
+    private nonisolated(unsafe) static var _showErrorPageForReject = false
+
+    static func setShowErrorPageForReject(_ enabled: Bool) {
+        errorPageLock.lock()
+        _showErrorPageForReject = enabled
+        errorPageLock.unlock()
+    }
+
+    static var showErrorPageForReject: Bool {
+        errorPageLock.lock(); defer { errorPageLock.unlock() }
+        return _showErrorPageForReject
+    }
+
+    static func httpRejectResponse(host: String = "") -> Data {
+        guard showErrorPageForReject else { return forbiddenHTTPResponse }
+        let safeHost = host
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+        let body = """
+        <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>403 已拦截 - Flame</title>
+        <style>body{font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#f5f6f8;color:#111827}
+        .box{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:24px 28px;max-width:440px;box-shadow:0 4px 16px rgba(0,0,0,.06)}
+        h1{margin:0 0 8px;font-size:18px}p{margin:0;color:#6b7280;font-size:13px;line-height:1.5}code{background:#f3f4f6;padding:2px 6px;border-radius:4px;color:#111827}</style></head>
+        <body><div class="box"><h1>连接已被 Flame 规则拦截</h1><p>请求目标 \(safeHost.isEmpty ? "当前地址" : "<code>\(safeHost)</code>") 命中了 REJECT 策略。</p></div></body></html>
+        """
+        let bodyData = Data(body.utf8)
+        let head = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(bodyData.count)\r\nConnection: close\r\n\r\n"
+        return Data(head.utf8) + bodyData
+    }
 }
 
 /// 同主机高频 REJECT 自动升级为 REJECT-DROP 的滑窗追踪器。

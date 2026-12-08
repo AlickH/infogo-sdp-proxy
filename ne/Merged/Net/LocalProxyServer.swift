@@ -36,12 +36,37 @@ import Darwin
 struct LocalProxySettings: Equatable, Sendable {
     var httpPort: UInt16 = 11096
     var socksPort: UInt16 = 11095
+    var httpBindHost: String = ""
+    var socksBindHost: String = ""
     var allowLAN = false
+    var restrictedToLAN = true
     var mitmExternal = false
     var username = ""
     var password = ""
 
     var requiresAuth: Bool { !username.isEmpty }
+
+    var effectiveHTTPBindHost: String {
+        let h = httpBindHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !h.isEmpty { return h == "*" ? "0.0.0.0" : h }
+        return allowLAN ? "0.0.0.0" : "127.0.0.1"
+    }
+
+    var effectiveSOCKSBindHost: String {
+        let h = socksBindHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !h.isEmpty { return h == "*" ? "0.0.0.0" : h }
+        return allowLAN ? "0.0.0.0" : "127.0.0.1"
+    }
+
+    static func isLoopbackHost(_ raw: String) -> Bool {
+        let h = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .lowercased()
+        return h == "127.0.0.1" || h == "::1" || h == "localhost"
+    }
+
+    var httpAllowsLAN: Bool { allowLAN || !Self.isLoopbackHost(effectiveHTTPBindHost) }
+    var socksAllowsLAN: Bool { allowLAN || !Self.isLoopbackHost(effectiveSOCKSBindHost) }
 
     static func parse(_ raw: [String: Any]?) -> (settings: LocalProxySettings,
                                                    issues: [String]) {
@@ -67,7 +92,12 @@ struct LocalProxySettings: Equatable, Sendable {
             issues.append("HTTP 与 SOCKS 端口不能相同（\(settings.httpPort)）")
             settings.socksPort = settings.httpPort == 11095 ? 11096 : 11095
         }
+        settings.httpBindHost = (raw["httpBindHost"] as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        settings.socksBindHost = (raw["socksBindHost"] as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         if let value = raw["allowLAN"] as? Bool { settings.allowLAN = value }
+        if let value = raw["restrictedToLAN"] as? Bool { settings.restrictedToLAN = value }
         if let value = raw["mitmExternal"] as? Bool { settings.mitmExternal = value }
         settings.username = (raw["username"] as? String ?? "")
             .trimmingCharacters(in: .whitespaces)
@@ -282,9 +312,17 @@ final class LocalProxyServer: @unchecked Sendable {
             lock.lock(); running = false; lock.unlock()
             return
         }
-        // 回环默认同时监听 v4/v6（残留的 SDP 2 服务可能指向 ::1）；允许 LAN
-        // 时绑通配地址，并强制要求认证（parse 已保证）。
-        let hosts = box.allowLAN ? ["0.0.0.0", "::"] : ["127.0.0.1", "::1"]
+        let bindHost = box.effectiveHTTPBindHost
+        let hosts: [String]
+        if bindHost == "0.0.0.0" || bindHost == "::" {
+            hosts = ["0.0.0.0", "::"]
+        } else if LocalProxySettings.isLoopbackHost(bindHost) {
+            hosts = ["127.0.0.1", "::1"]
+        } else {
+            // 指定特定网卡 IP 时，同时保留 127.0.0.1 以保证 macOS 系统代理（127.0.0.1:port）始终可用
+            hosts = [bindHost, "127.0.0.1"]
+        }
+        let allowsLAN = box.httpAllowsLAN
         for host in hosts {
             let params = NWParameters.tcp
             params.allowLocalEndpointReuse = true
@@ -299,11 +337,14 @@ final class LocalProxyServer: @unchecked Sendable {
                 }
             }
             listener.newConnectionHandler = { [weak self] conn in
-                // 仅回环模式下的双保险：即使 bind 落到了通配地址，也拒绝
-                // 非回环来源。允许 LAN 时由认证把关。
-                if !box.allowLAN,
-                   !Self.isLoopback(conn.currentPath?.remoteEndpoint ?? conn.endpoint) {
+                let remote = conn.currentPath?.remoteEndpoint ?? conn.endpoint
+                if !allowsLAN, !Self.isLoopback(remote) {
                     Diag.log("proxy", "拒绝非回环来源：\(conn.endpoint)")
+                    conn.cancel()
+                    return
+                }
+                if allowsLAN, box.restrictedToLAN, !Self.isPrivateOrLoopback(remote) {
+                    Diag.log("proxy", "拒绝非局域网来源（proxy-restricted-to-lan）：\(conn.endpoint)")
                     conn.cancel()
                     return
                 }
@@ -313,7 +354,7 @@ final class LocalProxyServer: @unchecked Sendable {
             listener.start(queue: .global())
             lock.lock(); listeners.append(listener); lock.unlock()
             Diag.log("proxy", "本地 HTTP 代理监听 \(host):\(box.httpPort)"
-                     + (box.allowLAN ? "（LAN）" : ""))
+                     + (allowsLAN ? "（LAN）" : ""))
         }
         lock.lock()
         let up = !listeners.isEmpty
@@ -633,7 +674,10 @@ final class LocalProxyServer: @unchecked Sendable {
                     case .tinygif where methodLabel == "HTTP":
                         try? await client.send(RejectResponder.tinyGIFHTTPResponse)
                     case .tinygif, .reject, .noDrop:
-                        try? await client.send(RejectResponder.forbiddenHTTPResponse)
+                        let payload = methodLabel == "HTTP"
+                            ? RejectResponder.httpRejectResponse()
+                            : RejectResponder.forbiddenHTTPResponse
+                        try? await client.send(payload)
                     }
                     conn.cancel()
                     return

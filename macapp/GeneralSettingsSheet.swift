@@ -93,8 +93,9 @@ struct GeneralPane: View {
                     nav.push(.generalItem(.encryptedDNSServers))
                 }
                 boolRow("DNS 回退系统",
-                        subtitle: "自定义 DNS 全部解析失败时，自动回退到系统默认 DNS。",
-                        isOn: g.dnsFallbackSystem ?? false) { val in
+                        subtitle: "自定义/加密 DNS 全部解析失败时，自动回退到系统物理 DNS。",
+                        isOn: g.dnsFallbackSystem ?? MergedTunnel.shared.dnsFallbackPhysical) { val in
+                    MergedTunnel.shared.setDNSFallbackPhysical(val)
                     updateGeneral { $0.dnsFallbackSystem = val }
                 }
                 navRow("总是返回真实 IP", summary: "\(g.alwaysRealIP.count) 条") {
@@ -339,6 +340,7 @@ struct GeneralPane: View {
         switch g.blockQUICMode?.lowercased() {
         case "all-proxy": return "所有代理"
         case "all": return "全部（含直连）"
+        case "always-allow": return "始终放行"
         default: return "按代理设置"
         }
     }
@@ -607,13 +609,14 @@ struct GeneralItemDetailPage: View {
                 footer: "屏蔽 UDP 443（QUIC）流量以促使客户端回退为更可控的 HTTPS/TCP。",
                 selection: {
                     let raw = (g.blockQUICMode ?? "per-policy").lowercased()
-                    return ["per-policy", "all-proxy", "all"].contains(raw) ? raw : "per-policy"
+                    return ["per-policy", "all-proxy", "all", "always-allow"].contains(raw) ? raw : "per-policy"
                 }(),
                 readOnly: readOnly,
                 options: [
                     ("per-policy", "按代理设置", "仅对开启屏蔽 QUIC 的代理节点生效。"),
                     ("all-proxy", "所有代理", "所有走代理的流量一律屏蔽 QUIC。"),
-                    ("all", "全部（含直连）", "含直连在内的全部流量均屏蔽 QUIC。")
+                    ("all", "全部（含直连）", "含直连在内的全部流量均屏蔽 QUIC。"),
+                    ("always-allow", "始终放行", "忽略单节点的阻止 QUIC 设置，放行全部 QUIC 流量。")
                 ],
                 onSelect: { val in updateGeneral { $0.blockQUICMode = val } }
             )
@@ -941,11 +944,15 @@ private struct GeneralListenDetailPage: View {
     @ObservedObject private var store = ProfileStore.shared
 
     @State private var portText = ""
+    @State private var bindHost = ""
     @State private var allowLAN = MergedTunnel.shared.localProxyConfig.allowLAN
+    @State private var restrictedToLAN = MergedTunnel.shared.localProxyConfig.restrictedToLAN
     @State private var user = MergedTunnel.shared.localProxyConfig.username
     @State private var pass = MergedTunnel.shared.localProxyConfig.password
     @State private var savedPortText = ""
+    @State private var savedBindHost = ""
     @State private var savedAllowLAN = false
+    @State private var savedRestrictedToLAN = true
     @State private var savedUser = ""
     @State private var savedPass = ""
     @State private var error = ""
@@ -956,7 +963,9 @@ private struct GeneralListenDetailPage: View {
     private var hasUnsavedChanges: Bool {
         !readOnly && (
             portText.trimmingCharacters(in: .whitespacesAndNewlines) != savedPortText ||
+            bindHost.trimmingCharacters(in: .whitespacesAndNewlines) != savedBindHost ||
             allowLAN != savedAllowLAN ||
+            restrictedToLAN != savedRestrictedToLAN ||
             user.trimmingCharacters(in: .whitespaces) != savedUser ||
             pass != savedPass
         )
@@ -965,6 +974,15 @@ private struct GeneralListenDetailPage: View {
     var body: some View {
         Form {
             Section {
+                LabeledContent("监听地址") {
+                    TextField("", text: $bindHost, prompt: Text(allowLAN ? "0.0.0.0" : "127.0.0.1"))
+                        .labelsHidden()
+                        .frame(width: 150)
+                        .multilineTextAlignment(.trailing)
+                        .font(.system(size: 12, design: .monospaced))
+                        .disabled(readOnly)
+                        .onSubmit { _ = apply() }
+                }
                 LabeledContent(isHTTP ? "HTTP 端口" : "SOCKS5 端口") {
                     TextField("", text: $portText, prompt: Text(isHTTP ? "11096" : "11095"))
                         .labelsHidden()
@@ -974,9 +992,22 @@ private struct GeneralListenDetailPage: View {
                         .disabled(readOnly)
                         .onSubmit { _ = apply() }
                 }
-                Toggle("允许局域网连接", isOn: $allowLAN)
+                Toggle("允许局域网连接", isOn: Binding(
+                    get: { allowLAN },
+                    set: { on in
+                        allowLAN = on
+                        let cur = bindHost.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if on && (cur.isEmpty || cur == "127.0.0.1" || cur == "::1") {
+                            bindHost = "0.0.0.0"
+                        } else if !on && (cur == "0.0.0.0" || cur == "::" || cur == "*") {
+                            bindHost = "127.0.0.1"
+                        }
+                    }
+                ))
                     .disabled(readOnly)
-                if allowLAN {
+                if allowLAN || (!bindHost.isEmpty && bindHost != "127.0.0.1" && bindHost != "::1") {
+                    Toggle("仅限局域网访问", isOn: $restrictedToLAN)
+                        .disabled(readOnly)
                     LabeledContent("用户名") {
                         TextField("", text: $user, prompt: Text("可选"))
                             .labelsHidden()
@@ -1039,15 +1070,21 @@ private struct GeneralListenDetailPage: View {
             let rawListen = isHTTP ? store.profile.general.httpListen : store.profile.general.socks5Listen
             if let rawListen, let parsed = Profile.GeneralSettings.parseListenAddress(rawListen) {
                 portText = String(parsed.port)
+                bindHost = parsed.host
                 allowLAN = parsed.isWildcard || cfg.allowLAN
             } else {
                 portText = String(isHTTP ? cfg.httpPort : cfg.socksPort)
+                let savedHost = isHTTP ? cfg.httpBindHost : cfg.socksBindHost
+                bindHost = savedHost.isEmpty ? (cfg.allowLAN ? "0.0.0.0" : "127.0.0.1") : savedHost
                 allowLAN = cfg.allowLAN
             }
+            restrictedToLAN = cfg.restrictedToLAN
             user = cfg.username
             pass = cfg.password
             savedPortText = portText
+            savedBindHost = bindHost
             savedAllowLAN = allowLAN
+            savedRestrictedToLAN = restrictedToLAN
             savedUser = user.trimmingCharacters(in: .whitespaces)
             savedPass = pass
         }
@@ -1076,16 +1113,21 @@ private struct GeneralListenDetailPage: View {
             error = "HTTP 与 SOCKS5 端口不能相同"
             return false
         }
+        let trimmedHost = bindHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = trimmedHost.isEmpty ? (allowLAN ? "0.0.0.0" : "127.0.0.1") : trimmedHost
         let trimmedUser = user.trimmingCharacters(in: .whitespaces)
         error = ""
         MergedTunnel.shared.setLocalProxyConfig(.init(
             httpPort: httpPort,
             socksPort: socksPort,
+            httpBindHost: isHTTP ? host : cfg.httpBindHost,
+            socksBindHost: isHTTP ? cfg.socksBindHost : host,
             allowLAN: allowLAN,
+            restrictedToLAN: restrictedToLAN,
+            mitmExternal: cfg.mitmExternal,
             username: trimmedUser,
             password: pass
         ))
-        let host = allowLAN ? "0.0.0.0" : "127.0.0.1"
         updateGeneral { general in
             if isHTTP {
                 general.httpListen = "\(host):\(httpPort)"
@@ -1097,9 +1139,12 @@ private struct GeneralListenDetailPage: View {
             general.localProxyPassword = pass
         }
         portText = String(port)
+        bindHost = host
         user = trimmedUser
         savedPortText = portText
+        savedBindHost = host
         savedAllowLAN = allowLAN
+        savedRestrictedToLAN = restrictedToLAN
         savedUser = trimmedUser
         savedPass = pass
         return true

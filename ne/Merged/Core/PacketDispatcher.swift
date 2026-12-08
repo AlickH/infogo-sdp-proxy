@@ -107,6 +107,10 @@ final class PacketDispatcher: @unchecked Sendable {
     /// WG endpoint、TS controlplane）。这些流量由扩展进程自己发起，必须走
     /// 物理网卡，否则会被自己的 utun 吸回去、永远收不到回包。
     var extraExcludes: [String] = []
+    var extraIncludes: [String] = []
+    var alwaysRealIPPatterns: [String] = []
+    var ipv6Explicit: Bool? = nil
+    var ipv6VIFMode: String = ""
 
     /// 全接管（`.full`）时额外必须排除的网段。
     ///
@@ -382,6 +386,28 @@ final class PacketDispatcher: @unchecked Sendable {
         extraExcludes = cidrs
     }
 
+    func setExtraIncludes(_ cidrs: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        extraIncludes = cidrs
+    }
+
+    func setAlwaysRealIP(_ patterns: [String]) {
+        lock.lock()
+        alwaysRealIPPatterns = patterns
+        let proxy = dnsProxy
+        lock.unlock()
+        proxy?.setAlwaysRealIP(patterns)
+    }
+
+    func setIPv6Options(enabled: Bool?, vifMode: String) {
+        lock.lock()
+        ipv6Explicit = enabled
+        ipv6VIFMode = vifMode.lowercased()
+        let proxy = dnsProxy
+        lock.unlock()
+        proxy?.setIPv6Explicit(enabled)
+    }
+
     /// 把所有启用引擎的路由/地址/DNS 合并成一份网络设置。
     /// 网络设置的「内容指纹」：地址 / 包含路由 / 排除路由 / DNS / MTU。
     ///
@@ -405,6 +431,8 @@ final class PacketDispatcher: @unchecked Sendable {
         let chosenMTU = l3MTUs.min() ?? (list.map(\.mtu).max() ?? 1280)
         parts.append("t:" + String(chosenMTU))
         parts.append("v6fake:" + (lock.withLock { fakeIPv6Enabled } ? "1" : "0"))
+        parts.append("v6vif:" + lock.withLock { ipv6VIFMode })
+        parts.append("inc:" + lock.withLock { extraIncludes }.sorted().joined(separator: ","))
         return parts.joined(separator: "|")
     }
 
@@ -536,6 +564,11 @@ final class PacketDispatcher: @unchecked Sendable {
             // 结果 DNS 回程写回 flow 后又被送回 utun，形成回环。
             // 两种模式都需要：全接管下它被 /1 覆盖，但显式写出来能避免
             // 将来改路由策略时把它漏掉。
+            for cidr in lock.withLock({ extraIncludes }) where !cidr.contains(":") {
+                guard IPPrefix(cidr: cidr) != nil, seenIncluded.insert(cidr).inserted else { continue }
+                routes.append(NEIPv4Route(destinationAddress: cidrHost(cidr),
+                                          subnetMask: cidrMask(cidr)))
+            }
             routes.append(NEIPv4Route(destinationAddress: "198.18.0.0",
                                       subnetMask: "255.255.0.0"))
             ipv4.includedRoutes = routes
@@ -574,10 +607,14 @@ final class PacketDispatcher: @unchecked Sendable {
         // IPv6：地址/前缀来自 CONNECT-IP 的 ADDRESS_ASSIGN，路由来自
         // ROUTE_ADVERTISEMENT（区间已在 C 层展开成 CIDR）。汇编逻辑放在
         // EngineProtocol.makeIPv6Settings，便于不启 VPN 单独自检。
-        if let ipv6 = makeIPv6Settings(engines: list,
-                                       extraExcludes: lock.withLock { extraExcludes },
-                                       fakeIPv6: lock.withLock { fakeIPv6Enabled }) {
-            settings.ipv6Settings = ipv6
+        let (v6Fake, v6VIF) = lock.withLock { (fakeIPv6Enabled, ipv6VIFMode) }
+        let effectiveFakeV6 = v6Fake || v6VIF == "always"
+        if v6VIF != "disabled" || list.contains(where: { $0.addresses.contains { $0.contains(":") } }) {
+            if let ipv6 = makeIPv6Settings(engines: list,
+                                           extraExcludes: lock.withLock { extraExcludes },
+                                           fakeIPv6: effectiveFakeV6) {
+                settings.ipv6Settings = ipv6
+            }
         }
 
         // 系统 DNS 指向我们自己的代理：只有查询经过这里，才能建立
@@ -684,10 +721,14 @@ final class PacketDispatcher: @unchecked Sendable {
             let fbFilter = dnsFallbackFilter
             let fbGeo = dnsGeoIPCheck
             let fakeV6 = fakeIPv6Enabled
+            let realIPs = alwaysRealIPPatterns
+            let v6Exp = ipv6Explicit
             lock.unlock()
             proxy.setFallback(servers: fbServers, filter: fbFilter,
                               geoipIsCN: fbGeo)
             proxy.setFakeIPv6Enabled(fakeV6)
+            proxy.setAlwaysRealIP(realIPs)
+            proxy.setIPv6Explicit(v6Exp)
             dnsProxy = proxy
             Diag.log("dns", "DNS 代理就绪 @ \(FakeIPPool.dnsAddress):53 上游=\(upstreams.joined(separator: ","))")
             // 自检：立刻解析一个域名，确认「假IP ↔ 真实IP」双向映射建立，

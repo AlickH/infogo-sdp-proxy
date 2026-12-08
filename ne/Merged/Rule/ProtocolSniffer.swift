@@ -36,8 +36,71 @@ final class ProtocolSniffer: @unchecked Sendable {
     private var entries: [RuleHitStore.ConnKey: Entry] = [:]
     private let lock = NSLock()
     private var lastSweepNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    private var forceHTTPHosts: [String] = []
+    private var rawTCPHosts: [String] = []
 
     private init() {}
+
+    func configureHostLists(forceHTTP: [String], rawTCP: [String]) {
+        lock.lock()
+        forceHTTPHosts = forceHTTP.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        rawTCPHosts = rawTCP.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        lock.unlock()
+    }
+
+    func shouldKeepRawTCP(host: String, port: UInt16) -> Bool {
+        lock.lock()
+        let patterns = rawTCPHosts
+        lock.unlock()
+        return Self.matchesHostList(patterns, host: host, port: port)
+    }
+
+    func shouldForceHTTPEngine(host: String, port: UInt16) -> Bool {
+        lock.lock()
+        let patterns = forceHTTPHosts
+        lock.unlock()
+        return Self.matchesHostList(patterns, host: host, port: port)
+    }
+
+    private static func matchesHostList(_ patterns: [String], host: String, port: UInt16) -> Bool {
+        guard !patterns.isEmpty, !host.isEmpty else { return false }
+        let h = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        var matched = false
+        for raw in patterns {
+            let negated = raw.hasPrefix("-")
+            let body = negated ? String(raw.dropFirst()) : raw
+            let patHost: String
+            let patPort: UInt16?
+            if let colon = body.lastIndex(of: ":"), let p = UInt16(body[body.index(after: colon)...]) {
+                patHost = String(body[..<colon])
+                patPort = p
+            } else {
+                patHost = body
+                patPort = nil
+            }
+            if let patPort, patPort != 0, patPort != port { continue }
+            let hostMatch: Bool
+            if patHost == "*" {
+                hostMatch = true
+            } else if patHost.hasPrefix("*.") {
+                let s = String(patHost.dropFirst(2))
+                hostMatch = (h == s || h.hasSuffix("." + s))
+            } else if patHost.hasPrefix(".") {
+                let s = String(patHost.dropFirst())
+                hostMatch = (h == s || h.hasSuffix("." + s))
+            } else if patHost.contains("*") {
+                let esc = NSRegularExpression.escapedPattern(for: patHost).replacingOccurrences(of: "\\*", with: ".*")
+                hostMatch = h.range(of: "^\(esc)$", options: .regularExpression) != nil
+            } else {
+                hostMatch = (h == patHost)
+            }
+            if hostMatch {
+                if negated { return false }
+                matched = true
+            }
+        }
+        return matched
+    }
 
     /// 取某条连接已识别的协议名；没识别过返回 nil（调用方应调用 `identify`）。
     func cached(_ key: RuleHitStore.ConnKey) -> String?? {

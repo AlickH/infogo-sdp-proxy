@@ -155,7 +155,8 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
 
         var localOverride: MergedTunnel.LocalProxyConfig?
         if g.hasGeneralSection {
-            if g.httpListen != nil || g.socks5Listen != nil || g.allowWiFiAccess != nil {
+            if g.httpListen != nil || g.socks5Listen != nil || g.allowWiFiAccess != nil
+                || !g.localProxyUser.isEmpty || !g.localProxyPassword.isEmpty {
                 let prev = MergedTunnel.shared.localProxyConfig
                 var local = prev
                 var wildcardListen = false
@@ -164,12 +165,14 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
                    let parsedHTTP = Profile.GeneralSettings.parseListenAddress(rawHTTP),
                    (1024...65535).contains(parsedHTTP.port) {
                     local.httpPort = parsedHTTP.port
+                    local.httpBindHost = parsedHTTP.host
                     if parsedHTTP.isWildcard { wildcardListen = true }
                 }
                 if let rawSOCKS = g.socks5Listen,
                    let parsedSOCKS = Profile.GeneralSettings.parseListenAddress(rawSOCKS),
                    (1024...65535).contains(parsedSOCKS.port) {
                     local.socksPort = parsedSOCKS.port
+                    local.socksBindHost = parsedSOCKS.host
                     if parsedSOCKS.isWildcard { wildcardListen = true }
                 }
                 if local.httpPort == local.socksPort {
@@ -190,6 +193,12 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
                     desiredAllowLAN = prev.allowLAN
                 }
                 local.allowLAN = desiredAllowLAN
+                if !g.localProxyUser.isEmpty {
+                    local.username = g.localProxyUser.trimmingCharacters(in: .whitespaces)
+                }
+                if !g.localProxyPassword.isEmpty {
+                    local.password = g.localProxyPassword
+                }
                 localOverride = local
             }
             if let geoURL = g.geoipMaxmindURL?.trimmingCharacters(in: .whitespaces),
@@ -209,7 +218,17 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             blockQUICMode: g.blockQUICMode ?? "per-policy",
             hijackDNS: g.hijackDNS,
             logLevel: g.logLevel ?? "",
-            hosts: parsed.hosts.map { ["host": $0.host, "value": $0.value] }
+            hosts: parsed.hosts.map { ["host": $0.host, "value": $0.value] },
+            alwaysRealIP: g.hasGeneralSection ? g.alwaysRealIP : [],
+            tunIncludedRoutes: g.hasGeneralSection ? g.tunIncludedRoutes.filter(Profile.GeneralSettings.isValidIPv4CIDR) : [],
+            ipv6: g.hasGeneralSection ? g.ipv6 : nil,
+            ipv6VIF: g.hasGeneralSection ? (g.ipv6VIF ?? "") : "",
+            forceHTTPEngineHosts: g.hasGeneralSection ? g.forceHTTPEngineHosts : [],
+            rawTCPHosts: g.hasGeneralSection ? g.rawTCPHosts : [],
+            showErrorPageForReject: g.hasGeneralSection ? (g.showErrorPageForReject ?? false) : false,
+            useLocalHostItemForProxy: g.hasGeneralSection ? (g.useLocalHostItemForProxy ?? false) : false,
+            keepAliveInterval: g.hasGeneralSection ? (g.keepAliveInterval ?? 0) : 0,
+            globalClientFingerprint: g.hasGeneralSection ? (g.globalClientFingerprint ?? "") : ""
         )
         let ec = MergedTunnel.parseHTTPAPI(g.hasGeneralSection ? g.httpAPI : nil)
         MergedTunnel.shared.applyProfileSettingsBatch(
@@ -221,7 +240,8 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             runtime: runtime,
             externalController: ec.address,
             externalControllerSecret: ec.secret,
-            externalControllerWebDashboard: g.hasGeneralSection ? (g.httpAPIWebDashboard ?? false) : false
+            externalControllerWebDashboard: g.hasGeneralSection ? (g.httpAPIWebDashboard ?? false) : false,
+            dnsFallbackSystem: g.hasGeneralSection ? g.dnsFallbackSystem : nil
         )
         let hasMITM = parsed.mitm.hasMITMSection
         let hasRewrites = !parsed.urlRewrites.isEmpty

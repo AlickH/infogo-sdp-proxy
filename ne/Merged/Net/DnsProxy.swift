@@ -755,6 +755,52 @@ final class DnsProxy: @unchecked Sendable {
         fakeIPv6Lock.unlock()
     }
 
+    private var _alwaysRealIPPatterns: [String] = []
+    private var _ipv6Explicit: Bool? = nil
+
+    func setAlwaysRealIP(_ patterns: [String]) {
+        fakeIPv6Lock.lock()
+        _alwaysRealIPPatterns = patterns
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        fakeIPv6Lock.unlock()
+    }
+
+    func setIPv6Explicit(_ enabled: Bool?) {
+        fakeIPv6Lock.lock()
+        _ipv6Explicit = enabled
+        fakeIPv6Lock.unlock()
+    }
+
+    private func isAlwaysRealIP(_ domain: String) -> Bool {
+        fakeIPv6Lock.lock()
+        let list = _alwaysRealIPPatterns
+        fakeIPv6Lock.unlock()
+        guard !list.isEmpty else { return false }
+        let d = domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        for pat in list {
+            if pat == "*" { return true }
+            if pat.hasPrefix("*.") {
+                let suffix = String(pat.dropFirst(2))
+                if d == suffix || d.hasSuffix("." + suffix) { return true }
+            } else if pat.hasPrefix(".") {
+                let suffix = String(pat.dropFirst())
+                if d == suffix || d.hasSuffix("." + suffix) { return true }
+            } else if pat.contains("*") {
+                let escaped = NSRegularExpression.escapedPattern(for: pat).replacingOccurrences(of: "\\*", with: ".*")
+                if d.range(of: "^\(escaped)$", options: .regularExpression) != nil { return true }
+            } else if d == pat {
+                return true
+            }
+        }
+        return false
+    }
+
+    private var isIPv6ExplicitlyDisabled: Bool {
+        fakeIPv6Lock.lock(); defer { fakeIPv6Lock.unlock() }
+        return _ipv6Explicit == false
+    }
+
     func setServeStale(_ enabled: Bool) {
         responseCache.setServeStale(enabled)
     }
@@ -1055,6 +1101,8 @@ final class DnsProxy: @unchecked Sendable {
         let hostHit = hostsResolver.lookup(domain)
         let decision = decide?(domain, nil) ?? .pass
 
+        let forceRealIP = isAlwaysRealIP(domain)
+
         if case .ipv4(let ips) = hostHit, let firstIP = ips.first {
             if qtype == 28, let nodata = DnsMessage.noDataResponse(query) {
                 Diag.log("dns", "\(domain) AAAA → NODATA（Hosts 仅 IPv4）")
@@ -1068,7 +1116,7 @@ final class DnsProxy: @unchecked Sendable {
                     completion(null)
                     return true
                 }
-                if decision == .proxy, let fake = pool.allocate(domain: domain) {
+                if decision == .proxy, !forceRealIP, let fake = pool.allocate(domain: domain) {
                     pool.setRealIPs(domain: domain, ips: ips)
                     if let fakeResp = DnsMessage.rewriteARecord(query, ip: fake) {
                         Diag.log("dns", "Hosts 命中 \(domain) ⇒ 假IP \(fake) (真实 \(firstIP))")
@@ -1101,13 +1149,19 @@ final class DnsProxy: @unchecked Sendable {
         // 代理域的 HTTPS(65) 记录若原样返回，其中的 ipv4hint/ipv6hint 会让浏览器直接连真实 IP
         // 绕过 fake-IP（且在本地 DNS 污染时拿到错误 IP 导致证书异常），alpn=h3 也会强推 QUIC。
         // 统一回 NODATA，让客户端严格走 A 记录的 fake-IP。
-        if qtype == 65, decision == .proxy,
+        if qtype == 28, isIPv6ExplicitlyDisabled,
+           let nodata = DnsMessage.noDataResponse(query) {
+            Diag.log("dns", "\(domain) AAAA → NODATA（ipv6=false）")
+            completion(nodata)
+            return true
+        }
+        if qtype == 65, decision == .proxy, !forceRealIP,
            let nodata = DnsMessage.noDataResponse(query) {
             Diag.log("dns", "\(domain) HTTPS → NODATA（代理域避免 ipv4hint/ipv6hint 绕过 fake-IP）")
             completion(nodata)
             return true
         }
-        if qtype == 28, decision == .proxy {
+        if qtype == 28, decision == .proxy, !forceRealIP {
             if isFakeIPv6Enabled {
                 // 策略性伪造的 AAAA 响应不进入 DNSResponseCache。
                 guard let fake6 = pool.allocateIPv6(domain: domain),
@@ -1125,7 +1179,7 @@ final class DnsProxy: @unchecked Sendable {
                 return true
             }
         }
-        let wantsFake = (qtype == 1) && (decision == .proxy)
+        let wantsFake = (qtype == 1) && (decision == .proxy) && !forceRealIP
         // 直连域名拿到的地址必须是真的：假 IP 段里的地址是不可路由的本机
         // 标记，应用连过去只会进我们自己的 utun，而 DIRECT 无法从隧道里
         // 发出去（这正是「直连超时」的根因）。上游若返回假 IP 段地址

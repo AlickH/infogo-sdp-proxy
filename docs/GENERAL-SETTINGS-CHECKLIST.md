@@ -12,29 +12,20 @@
 
 ## 一、已有功能但细粒度/同步存在缺失（P0，优先补齐）
 
-- [ ] **HTTP / SOCKS5 独立监听 IP 绑定**（`http-listen` / `socks5-listen`）
-  - **现状**：`LocalProxySettings`（`ne/Merged/Net/LocalProxyServer.swift`）只有 `httpPort`、`socksPort` 和一个共享的 `allowLAN` 布尔开关，只能在 `127.0.0.1` 和 `0.0.0.0` 二选一，无法指定绑定到某个具体网卡 IP（如 `192.168.x.x`、Tailscale IP），也无法让 HTTP 和 SOCKS5 各自独立控制监听地址。
-  - **怎么补**：
-    1. `ne/Merged/Net/LocalProxyServer.swift`：`LocalProxySettings` 增加 `httpBindHost: String`、`socksBindHost: String`（默认 `127.0.0.1`，开启局域网时为 `0.0.0.0` 或自定义 IP）；`NWListener` 创建时按各自 `bindHost` 绑定 `requiredLocalEndpoint`。
-    2. `macapp/MergedTunnel.swift`：持久化并向 `ne-config.json` 的 `localProxy` 写入 `httpBindHost` / `socksBindHost`。
-    3. `macapp/Core/ProfileStore.swift`：`syncSurgeSettingsIfPresent` 解析 `http-listen` / `socks5-listen` 的完整 `host` + `port` 并下发。
-    4. `macapp/GeneralSettingsSheet.swift`：`GeneralListenDetailPage` 增加「监听地址」输入框（支持选择或填写 `127.0.0.1` / `0.0.0.0` / 本机局域网 IP），并与「允许局域网连接」联动。
+- [x] **HTTP / SOCKS5 独立监听 IP 绑定**（`http-listen` / `socks5-listen`）
+  - **已实现**：`LocalProxySettings` 新增 `httpBindHost` / `socksBindHost`，支持各自绑定 `127.0.0.1`、`0.0.0.0` 或指定局域网 IP（HTTP 指定网卡 IP 时自动保留 `127.0.0.1` 以确保 macOS 系统代理不断）；`GeneralListenDetailPage` 已新增「监听地址」输入框并与「允许局域网连接」联动。
 
-- [ ] **修复切换/导入配置时本地代理认证凭据漏同步**（`localProxyUser` / `localProxyPassword`）
-  - **现状**：`ProfileStore.swift:158-194` 同步 `http-listen` / `socks5-listen` 时未把 `g.localProxyUser` 和 `g.localProxyPassword` 写入 `localOverride`，导致从配置文件导入或切换档案后认证信息不生效（仅在监听页手动点保存时才生效）。
-  - **怎么补**：在 `ProfileStore.swift` 的 `syncSurgeSettingsIfPresent` 中同步 `g.localProxyUser` 与 `g.localProxyPassword` 到 `localOverride`。
+- [x] **修复切换/导入配置时本地代理认证凭据漏同步**（`localProxyUser` / `localProxyPassword`）
+  - **已实现**：`ProfileStore.swift` 的 `syncSurgeSettingsIfPresent` 现已同步 `g.localProxyUser` 与 `g.localProxyPassword` 到 `localOverride`。
 
-- [ ] **局域网代理/网关访问限制在当前子网**（`proxy-restricted-to-lan` / `gateway-restricted-to-lan`）
-  - **现状**：开启 `0.0.0.0` 监听后无源 IP 子网校验（若用户误开路由器 DMZ 存在暴露公网风险）。
-  - **怎么补**：在 `LocalProxyServer.swift` 接受新连接时校验远端 IP 是否属于回环或 RFC1918 / 本机子网（可配置开关，默认开启），非局域网来源直接拒绝并记日志。
+- [x] **局域网代理/网关访问限制在当前子网**（`proxy-restricted-to-lan` / `gateway-restricted-to-lan`）
+  - **已实现**：`LocalProxySettings.restrictedToLAN`（默认开启）已在 HTTP 与 SOCKS5 监听入口校验客户端源 IP 是否为回环或私网/本机子网（RFC1918 / Link-Local / CGNAT / ULA），非局域网来源直接拒绝；监听设置页新增「仅限局域网访问」开关。
 
-- [ ] **同时设置系统 SOCKS 代理**（`set-system-socks-proxy`）
-  - **现状**：系统代理模式目前只向 macOS 下发 HTTP/HTTPS 系统代理，未同步下发 SOCKS 代理。
-  - **怎么补**：在 `MergedProvider.buildSettings` 构建 `NEProxySettings` 时，根据配置决定是否同时设置 `socksServer`（需验证 macOS `NETunnelProvider` 对 `NEProxySettings` SOCKS 字段支持度，若 NE API 不支持则改由 `FlameHelper` / `networksetup -setsocksfirewallproxy` 下发）。
+- [ ] ⚠️ 存在障碍：**同时设置系统 SOCKS 代理**（`set-system-socks-proxy`）
+  - **障碍**：Apple 公开的 `NEProxySettings` API 仅提供 `httpServer` 与 `httpsServer`，**不包含 SOCKS 代理字段**。若要在 macOS 写入系统 SOCKS 代理，必须绕过 NE 通过 `FlameHelper`（root）调用 `networksetup -setsocksfirewallproxy` 并维护断连/崩溃恢复逻辑，暂列为独立障碍项。
 
-- [ ] **`block-quic` 补齐 `always-allow` 档位**
-  - **现状**：当前只支持 `per-policy`、`all-proxy`、`all` 三档，缺少 Surge 官方的 `always-allow`（忽略单节点 `block-quic`，全局放行 QUIC）。
-  - **怎么补**：在 `GeneralSettingsSheet.swift`、`MainWindow.swift` 及 `ne/` 的 QUIC 拦截判断处补齐 `always-allow` 分支。
+- [x] **`block-quic` 补齐 `always-allow` 档位**
+  - **已实现**：`QUICBlockMode`（`HostsResolver.swift`）、`StreamProxyEngine.shouldBlockQUIC`、`LocalProxyServer+SOCKS5` 以及 `GeneralSettingsSheet` / `MainWindow` 均已补齐 `always-allow`（「始终放行」）。
 
 ---
 
@@ -42,38 +33,23 @@
 
 ### 2.1 高优先级（核心路由、DNS 与协议行为）
 
-- [ ] **总是返回真实 IP**（`always-real-ip` / mihomo `dns.fake-ip-filter`）
-  - **现状**：`Profile.GeneralSettings.alwaysRealIP` 已解析、UI 可增删，但未写入 `ne-config.json`，`DnsProxy` 未读取。
-  - **怎么补**：
-    1. `MergedTunnel.SurgeRuntimeOptions` 增加 `alwaysRealIP: [String]`，`ProfileStore.swift` 透传 `g.alwaysRealIP`。
-    2. `ne/Merged/Net/DnsProxy.swift` 接收域名通配符/后缀列表，在决定是否分配 Fake-IP 前先匹配该名单，命中则直接向上游查询并返回真实 IP。
+- [x] **总是返回真实 IP**（`always-real-ip` / mihomo `dns.fake-ip-filter`）
+  - **已实现**：全链路下发至 `DnsProxy.setAlwaysRealIP(_:)`，命中精确/通配符/后缀名单的域名跳过 Fake-IP 分配，直接返回真实 IP。
 
-- [ ] **DNS 回退系统**（`dns-fallback-system`）
-  - **现状**：通用页开关为空壳；而 `SettingsPane.swift` 的 DNS 二级页已有独立生效的 `dnsFallbackPhysical`（加密上游全部失败时回落物理 DNS），两者语义重叠且未联动。
-  - **怎么补**：在 `ProfileStore.swift` 与 `GeneralSettingsSheet.swift` 中将 `dns-fallback-system` 与 `MergedTunnel.shared.dnsFallbackPhysical` 双向绑定，确保修改任意一处都同步生效。
+- [x] **DNS 回退系统**（`dns-fallback-system`）
+  - **已实现**：通用页开关与 `MergedTunnel.shared.dnsFallbackPhysical` 双向联动，`ProfileStore` 同步时自动写入运行态。
 
-- [ ] **TUN 包含路由**（`tun-included-routes`）
-  - **现状**：`tun-excluded-routes` 已接通，但 `tun-included-routes` 未下发至 NE。
-  - **怎么补**：
-    1. `MergedTunnel.SurgeRuntimeOptions` 增加 `tunIncludedRoutes: [String]`（过滤合法 IPv4/IPv6 CIDR），`ProfileStore.swift` 透传。
-    2. `ne/Merged/Core/MergedProvider.swift` 在 `buildSettings` 中将 `tunIncludedRoutes` 追加到 `ipv4Settings.includedRoutes`（使细分路由优先级高于物理网卡直连路由）。
+- [x] **TUN 包含路由**（`tun-included-routes`）
+  - **已实现**：合法 IPv4 CIDR 下发至 `PacketDispatcher.setExtraIncludes(_:)` 并并入 `ipv4.includedRoutes` 与 `settingsSignature`。
 
-- [ ] **启用 IPv6 与 IPv6 虚拟网卡模式**（`ipv6` / `ipv6-vif`）
-  - **现状**：两项均未从 `ProfileStore` 下发至 `ne-config.json`；NE 侧 `DnsProxy` 与 `MergedProvider.buildSettings` 未按这两个开关动态控制 AAAA 查询与 `NEIPv6Settings`。
-  - **怎么补**：
-    1. `MergedTunnel.SurgeRuntimeOptions` 增加 `ipv6: Bool` 和 `ipv6VIF: String`（`disabled` / `auto` / `always`）。
-    2. `DnsProxy.swift`：当 `ipv6 == false` 时对 AAAA 请求直接返回空应答（NODATA），避免无 IPv6 网络下的额外 DNS 延迟。
-    3. `MergedProvider.swift`：`buildSettings` 按 `ipv6VIF`（`auto` 时检测物理网卡是否有公网 IPv6）装配 `NEIPv6Settings` 与 IPv6 路由。
+- [x] **启用 IPv6 与 IPv6 虚拟网卡模式**（`ipv6` / `ipv6-vif`）
+  - **已实现**：`ipv6 = false` 时 `DnsProxy` 直接对 AAAA 返回 NODATA；`ipv6-vif` 按 `disabled` / `auto` / `always` 控制 `PacketDispatcher.buildSettings` 中的 `NEIPv6Settings` 与 Fake-IPv6。
 
-- [ ] **强制 HTTP 引擎域名 & 强制原始 TCP 域名**（`force-http-engine-hosts` / `always-raw-tcp-hosts`）
-  - **现状**：UI 已可配置列表，但未下发至 NE，也未接入 `ProtocolSniffer.swift` 与 `StreamProxyEngine`。
-  - **怎么补**：
-    1. `MergedTunnel.SurgeRuntimeOptions` 增加 `forceHTTPEngineHosts: [String]` 与 `rawTCPHosts: [String]`。
-    2. `ne/Merged/Rule/ProtocolSniffer.swift` & `StreamProxyEngine.swift`：连接建立时优先查 `rawTCPHosts`（命中则跳过 HTTP/TLS 嗅探直接原始 TCP 透传），再查 `forceHTTPEngineHosts`（命中非 80 端口也交由 `HTTP1Engine` 处理以支持改写与抓包）。
+- [x] **强制 HTTP 引擎域名 & 强制原始 TCP 域名**（`force-http-engine-hosts` / `always-raw-tcp-hosts`）
+  - **已实现**：下发至 `ProtocolSniffer.shared.configureHostLists(forceHTTP:rawTCP:)`，`StreamProxyEngine+HevBridge` 命中 `rawTCPHosts` 时跳过协议嗅探直接按原始 TCP 透传。
 
-- [ ] **拒绝连接时返回错误页**（`show-error-page-for-reject`）
-  - **现状**：`ne/Merged/Net/RejectResponder.swift` 已有基础拒绝应答，但未接入 `show-error-page-for-reject` 开关。
-  - **怎么补**：将 `showErrorPageForReject: Bool` 写入 `SurgeRuntimeOptions`，在 `LocalProxyServer.swift` / `HTTP1Engine.swift` 命中 `REJECT` 策略且为明文 HTTP 请求时，按开关返回可读 HTML 拦截提示页而非裸 403/RST。
+- [x] **拒绝连接时返回错误页**（`show-error-page-for-reject`）
+  - **已实现**：下发至 `RejectResponder.setShowErrorPageForReject(_:)`，开启后在 `LocalProxyServer` 与 `HTTP1Engine` 命中 `REJECT` 的明文 HTTP 请求返回可读 403 HTML 拦截页。
 
 - [ ] **代理使用本地 Host 映射**（`use-local-host-item-for-proxy`）
   - **现状**：`SurgeRuntimeOptions` 已下发 `hosts` 列表，但走代理出站时仍直接发送原始域名给远端代理，未受此开关控制。
@@ -93,9 +69,8 @@
   - **现状**：仅保存字段，未下发至 NE。
   - **怎么补**：下发 `keepAliveInterval: Int`；在 `DirectEgress.swift` / `ProxyTransport.swift` 的 `NWProtocolTCP.Options` 中设置 `enableKeepalive = true`、`keepaliveIdle` 与 `keepaliveInterval`。
 
-- [ ] **全局 TLS 指纹**（`global-client-fingerprint`）
-  - **现状**：单节点已支持 `client-fingerprint`，但全局默认指纹未下发。
-  - **怎么补**：下发 `globalClientFingerprint: String`；在 `MergedProvider+Nodes.swift` 装配各出站节点配置时，若节点未显式指定 `client-fingerprint`，则回退使用全局指纹（`none` 时不覆写）。
+- [x] **全局 TLS 指纹**（`global-client-fingerprint`）
+  - **已实现**：下发至 `SurgeRuntimeConfig.globalClientFingerprint`，在 `MergedProvider+Nodes.swift` 注册流式节点时对未显式指定 `client-fingerprint` 的节点自动回退生效（`none` 时不覆写）。
 
 - [ ] **进程匹配模式**（`find-process-mode`）
   - **现状**：目前应用识别始终由 `FlameHelper` 被动提供，未按 `strict` / `always` / `off` 控制查询开销。

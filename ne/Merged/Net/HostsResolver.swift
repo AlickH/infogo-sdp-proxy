@@ -197,11 +197,12 @@ struct HijackDNSFilter: Sendable {
     }
 }
 
-/// Surge `block-quic`：全局 QUIC 屏蔽模式（per-policy / all-proxy / all）。
+/// Surge `block-quic`：全局 QUIC 屏蔽模式（per-policy / all-proxy / all / always-allow）。
 enum QUICBlockMode: String, Equatable, Sendable {
     case perPolicy = "per-policy"
     case allProxy = "all-proxy"
     case all = "all"
+    case alwaysAllow = "always-allow"
 
     static func parse(_ raw: String?) -> QUICBlockMode? {
         guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
@@ -228,6 +229,16 @@ struct SurgeRuntimeConfig: Equatable, Sendable {
     var hijackDNS: [String] = []
     var logLevel: String? = nil
     var hosts: [Profile.HostEntry] = []
+    var alwaysRealIP: [String] = []
+    var tunIncludedRoutes: [String] = []
+    var ipv6: Bool? = nil
+    var ipv6VIF: String = ""
+    var forceHTTPEngineHosts: [String] = []
+    var rawTCPHosts: [String] = []
+    var showErrorPageForReject: Bool = false
+    var useLocalHostItemForProxy: Bool = false
+    var keepAliveInterval: Int = 0
+    var globalClientFingerprint: String = ""
 
     static func resolve(cfg: [String: Any], profile: Profile) -> SurgeRuntimeConfig {
         if let raw = cfg["surgeRuntime"] as? [String: Any] {
@@ -265,6 +276,16 @@ struct SurgeRuntimeConfig: Equatable, Sendable {
                     return Profile.HostEntry(host: h, value: v)
                 }
             }
+            out.alwaysRealIP = (raw["alwaysRealIP"] as? [String]) ?? []
+            out.tunIncludedRoutes = (raw["tunIncludedRoutes"] as? [String]) ?? []
+            out.ipv6 = raw["ipv6"] as? Bool
+            out.ipv6VIF = (raw["ipv6VIF"] as? String) ?? ""
+            out.forceHTTPEngineHosts = (raw["forceHTTPEngineHosts"] as? [String]) ?? []
+            out.rawTCPHosts = (raw["rawTCPHosts"] as? [String]) ?? []
+            out.showErrorPageForReject = (raw["showErrorPageForReject"] as? Bool) ?? false
+            out.useLocalHostItemForProxy = (raw["useLocalHostItemForProxy"] as? Bool) ?? false
+            out.keepAliveInterval = (raw["keepAliveInterval"] as? NSNumber)?.intValue ?? 0
+            out.globalClientFingerprint = (raw["globalClientFingerprint"] as? String) ?? ""
             return out
         }
 
@@ -281,6 +302,16 @@ struct SurgeRuntimeConfig: Equatable, Sendable {
         out.hijackDNS = g.hijackDNS
         out.logLevel = g.logLevel
         out.hosts = profile.hosts
+        out.alwaysRealIP = g.alwaysRealIP
+        out.tunIncludedRoutes = g.tunIncludedRoutes
+        out.ipv6 = g.ipv6
+        out.ipv6VIF = g.ipv6VIF ?? ""
+        out.forceHTTPEngineHosts = g.forceHTTPEngineHosts
+        out.rawTCPHosts = g.rawTCPHosts
+        out.showErrorPageForReject = g.showErrorPageForReject ?? false
+        out.useLocalHostItemForProxy = g.useLocalHostItemForProxy ?? false
+        out.keepAliveInterval = g.keepAliveInterval ?? 0
+        out.globalClientFingerprint = g.globalClientFingerprint ?? ""
         return out
     }
 }

@@ -968,6 +968,8 @@ final class StreamProxyEngine: TunnelEngine {
             return policy != Self.directPolicy
         case .perPolicy:
             return policy != Self.directPolicy && policies.contains(policy)
+        case .alwaysAllow:
+            return false
         }
     }
 

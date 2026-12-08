@@ -113,6 +113,11 @@ extension MergedProvider {
             }
             let runtime = Self.runtimeConfig(for: proxy, cfg: cfg) ?? [:]
             for (k, v) in runtime { fields[k] = String(describing: v) }
+            let globalFP = surge.globalClientFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !globalFP.isEmpty, globalFP != "none",
+               (fields["client-fingerprint"]?.trimmingCharacters(in: .whitespaces).isEmpty ?? true) {
+                fields["client-fingerprint"] = globalFP
+            }
             upstreams.append(.init(policy: proxy.name, type: proxy.type,
                                    config: fields, maps: proxy.maps))
             let nodeRoutes = Self.streamNodeRoutes(for: proxy, runtime: runtime)
