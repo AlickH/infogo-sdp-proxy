@@ -628,6 +628,14 @@ final class MergedTunnel: @unchecked Sendable {
         var useLocalHostItemForProxy: Bool = false
         var keepAliveInterval: Int = 0
         var globalClientFingerprint: String = ""
+        var unifiedDelay: Bool = true
+        var tcpConcurrent: Bool = false
+        var findProcessMode: String = "strict"
+        var rawTCPKeywords: [String] = []
+        var allowDNSSVCB: Bool = false
+        var encryptedDNSSkipCertVerification: Bool = false
+        var icmpForwarding: Bool = true
+        var interfaceName: String = ""
 
         func toDictionary() -> [String: Any] {
             var out: [String: Any] = [
@@ -649,6 +657,14 @@ final class MergedTunnel: @unchecked Sendable {
                 "useLocalHostItemForProxy": useLocalHostItemForProxy,
                 "keepAliveInterval": keepAliveInterval,
                 "globalClientFingerprint": globalClientFingerprint,
+                "unifiedDelay": unifiedDelay,
+                "tcpConcurrent": tcpConcurrent,
+                "findProcessMode": findProcessMode,
+                "rawTCPKeywords": rawTCPKeywords,
+                "allowDNSSVCB": allowDNSSVCB,
+                "encryptedDNSSkipCertVerification": encryptedDNSSkipCertVerification,
+                "icmpForwarding": icmpForwarding,
+                "interfaceName": interfaceName,
             ]
             if let excludeSimpleHostnames {
                 out["excludeSimpleHostnames"] = excludeSimpleHostnames
@@ -686,6 +702,14 @@ final class MergedTunnel: @unchecked Sendable {
             opts.useLocalHostItemForProxy = dict["useLocalHostItemForProxy"] as? Bool ?? false
             opts.keepAliveInterval = (dict["keepAliveInterval"] as? NSNumber)?.intValue ?? 0
             opts.globalClientFingerprint = dict["globalClientFingerprint"] as? String ?? ""
+            opts.unifiedDelay = dict["unifiedDelay"] as? Bool ?? true
+            opts.tcpConcurrent = dict["tcpConcurrent"] as? Bool ?? false
+            opts.findProcessMode = dict["findProcessMode"] as? String ?? "strict"
+            opts.rawTCPKeywords = dict["rawTCPKeywords"] as? [String] ?? []
+            opts.allowDNSSVCB = dict["allowDNSSVCB"] as? Bool ?? false
+            opts.encryptedDNSSkipCertVerification = dict["encryptedDNSSkipCertVerification"] as? Bool ?? false
+            opts.icmpForwarding = dict["icmpForwarding"] as? Bool ?? true
+            opts.interfaceName = dict["interfaceName"] as? String ?? ""
             return opts
         }
     }

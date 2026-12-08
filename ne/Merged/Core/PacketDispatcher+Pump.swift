@@ -97,6 +97,9 @@ extension PacketDispatcher {
                 if (packet.first ?? 0) >> 4 == 6 {
                     guard let dst6 = IPv6Prefix.destination(of: packet) else { continue }
                     seq &+= 1
+                    if IPv6Prefix.ipProtocol(of: packet) == 58 && !self.lock.withLock({ self.icmpForwardingEnabled }) {
+                        continue
+                    }
                     let hit6 = self.fakeIPPool.lookup(fakeIPv6: dst6)
                     let domain6 = hit6?.domain
                     let realIP6String = hit6?.realIPs6.first
@@ -236,6 +239,9 @@ extension PacketDispatcher {
                     continue
                 }
                 guard let hdr = IPPrefix.parseHeader(packet) else { continue }
+                if hdr.proto == 1 && !self.lock.withLock({ self.icmpForwardingEnabled }) {
+                    continue
+                }
                 let dst = hdr.dst
                 seq &+= 1
 

@@ -474,6 +474,7 @@ extension LocalProxyServer {
 
     func dialStreamProxy(policy: String, host: String, port: UInt16,
                          group: String? = nil, realIP: UInt32? = nil) async throws -> ProxyStream {
+        let dialHost = HostsResolver.proxyTargetHost(for: host)
         let asn = realIP.flatMap { GeoIPStore.shared.autonomousSystem(of: $0)?.number }
         guard let initialDialer = DialerRegistry.shared.dialer(for: policy) else {
             Diag.log("proxy", "策略「\(policy)」没有原生实现；该应用请走 TUN")
@@ -485,7 +486,7 @@ extension LocalProxyServer {
             let start = Date()
             do {
                 let stream: ProxyStream = try await withCheckedThrowingContinuation { cont in
-                    initialDialer.connect(host: host, port: port, queue: .global()) { result in
+                    initialDialer.connect(host: dialHost, port: port, queue: .global()) { result in
                         cont.resume(with: result)
                     }
                 }
@@ -647,7 +648,7 @@ extension LocalProxyServer {
 
         return try await withCheckedThrowingContinuation { cont in
             let race = LocalDialRace(
-                host: host, port: port, group: group, realIP: realIP, asn: asn,
+                host: dialHost, port: port, group: group, realIP: realIP, asn: asn,
                 nextFailover: { [weak self] g, d, ip, excl in
                     self?.nextSmartFailover(group: g, domain: d, realIP: ip, excluding: excl)
                 },

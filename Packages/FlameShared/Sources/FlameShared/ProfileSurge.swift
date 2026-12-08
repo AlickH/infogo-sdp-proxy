@@ -537,6 +537,24 @@ public enum ProfileSurge {
             if let v = g.geodataMode {
                 lines.append("geodata-mode = \(v ? "true" : "false")")
             }
+            if let v = g.setSystemSocksProxy {
+                lines.append("set-system-socks-proxy = \(v ? "true" : "false")")
+            }
+            if !g.rawTCPKeywords.isEmpty {
+                lines.append("always-raw-tcp-keywords = \(g.rawTCPKeywords.joined(separator: ", "))")
+            }
+            if let v = g.allowDNSSVCB {
+                lines.append("allow-dns-svcb = \(v ? "true" : "false")")
+            }
+            if let v = g.encryptedDNSSkipCertVerification {
+                lines.append("encrypted-dns-skip-cert-verification = \(v ? "true" : "false")")
+            }
+            if let v = g.icmpForwarding {
+                lines.append("icmp-forwarding = \(v ? "true" : "false")")
+            }
+            if let v = g.interfaceName, !v.isEmpty {
+                lines.append("interface-name = \(v)")
+            }
             sections.append(lines.joined(separator: "\n"))
         }
 
@@ -879,6 +897,30 @@ public enum ProfileSurge {
         case "geodata-mode":
             if let b = parseBool(unquote(value)) {
                 general.geodataMode = b
+            }
+        case "set-system-socks-proxy":
+            if let b = parseBool(unquote(value)) {
+                general.setSystemSocksProxy = b
+            }
+        case "always-raw-tcp-keywords":
+            mergeSurgeList(value, into: &general.rawTCPKeywords,
+                           filter: { !$0.isEmpty })
+        case "allow-dns-svcb":
+            if let b = parseBool(unquote(value)) {
+                general.allowDNSSVCB = b
+            }
+        case "encrypted-dns-skip-cert-verification":
+            if let b = parseBool(unquote(value)) {
+                general.encryptedDNSSkipCertVerification = b
+            }
+        case "icmp-forwarding":
+            if let b = parseBool(unquote(value)) {
+                general.icmpForwarding = b
+            }
+        case "interface-name":
+            let v = unquote(value).trimmingCharacters(in: .whitespaces)
+            if !v.isEmpty {
+                general.interfaceName = v
             }
         default:
             break

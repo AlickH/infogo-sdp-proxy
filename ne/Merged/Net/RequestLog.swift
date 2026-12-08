@@ -687,9 +687,22 @@ final class RequestLog: @unchecked Sendable {
     /// 轮询扫描会漏掉短连接，建立时推送是唯一可靠的时机。
     private static let pushLock = NSLock()
     nonisolated(unsafe) private static var pushFD: Int32 = -1
+    nonisolated(unsafe) private static var findProcessMode: String = "strict"
+
+    static func setFindProcessMode(_ mode: String) {
+        let normalized = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let valid = ["strict", "always", "off"].contains(normalized) ? normalized : "strict"
+        pushLock.lock()
+        findProcessMode = valid
+        pushLock.unlock()
+    }
 
     static func pushSourcePort(_ port: UInt16) {
         guard port > 0 else { return }
+        pushLock.lock()
+        let mode = findProcessMode
+        pushLock.unlock()
+        guard mode != "off" else { return }
         pushPortToHelper(port)
     }
 

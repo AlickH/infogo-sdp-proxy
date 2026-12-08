@@ -421,7 +421,7 @@ final class DoTChannel: @unchecked Sendable {
         let tls = NWProtocolTLS.Options()
         sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions,
                                                  endpoint.serverName)
-        if endpoint.skipCertVerify {
+        if endpoint.skipCertVerify || DnsProxy.encryptedDNSSkipCertVerification {
             sec_protocol_options_set_verify_block(
                 tls.securityProtocolOptions,
                 { _, _, complete in complete(true) },

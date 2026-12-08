@@ -6,6 +6,35 @@ import Darwin
 ///
 /// 保持无 NetworkExtension/Tsbridge 依赖，便于纯 Swift 6 独立自检编译。
 final class HostsResolver: @unchecked Sendable {
+    private static let proxyOverrideLock = NSLock()
+    private static let proxyOverrideResolver = HostsResolver()
+    private nonisolated(unsafe) static var _useLocalHostItemForProxy = false
+
+    static func configureProxyHostOverride(
+        entries: [(host: String, value: String)],
+        readEtcHosts: Bool,
+        enabled: Bool
+    ) {
+        proxyOverrideResolver.configure(entries: entries, readEtcHosts: readEtcHosts)
+        proxyOverrideLock.lock()
+        _useLocalHostItemForProxy = enabled
+        proxyOverrideLock.unlock()
+    }
+
+    /// 当开启 `use-local-host-item-for-proxy` 且目标域名命中本地 `[Host]` / `/etc/hosts` 静态 IPv4 时，
+    /// 返回映射后的 IPv4 地址供代理拨号使用；否则原样返回。
+    static func proxyTargetHost(for host: String) -> String {
+        proxyOverrideLock.lock()
+        let enabled = _useLocalHostItemForProxy
+        proxyOverrideLock.unlock()
+        guard enabled, !host.isEmpty, !Profile.GeneralSettings.isValidIPv4(host), !host.contains(":") else {
+            return host
+        }
+        if case .ipv4(let ips) = proxyOverrideResolver.lookup(host), let first = ips.first {
+            return first
+        }
+        return host
+    }
     enum LookupResult: Equatable, Sendable {
         case ipv4([String])
         case upstream(String)
@@ -239,6 +268,14 @@ struct SurgeRuntimeConfig: Equatable, Sendable {
     var useLocalHostItemForProxy: Bool = false
     var keepAliveInterval: Int = 0
     var globalClientFingerprint: String = ""
+    var unifiedDelay: Bool = true
+    var tcpConcurrent: Bool = false
+    var findProcessMode: String = "strict"
+    var rawTCPKeywords: [String] = []
+    var allowDNSSVCB: Bool = false
+    var encryptedDNSSkipCertVerification: Bool = false
+    var icmpForwarding: Bool = true
+    var interfaceName: String = ""
 
     static func resolve(cfg: [String: Any], profile: Profile) -> SurgeRuntimeConfig {
         if let raw = cfg["surgeRuntime"] as? [String: Any] {
@@ -286,6 +323,14 @@ struct SurgeRuntimeConfig: Equatable, Sendable {
             out.useLocalHostItemForProxy = (raw["useLocalHostItemForProxy"] as? Bool) ?? false
             out.keepAliveInterval = (raw["keepAliveInterval"] as? NSNumber)?.intValue ?? 0
             out.globalClientFingerprint = (raw["globalClientFingerprint"] as? String) ?? ""
+            out.unifiedDelay = (raw["unifiedDelay"] as? Bool) ?? true
+            out.tcpConcurrent = (raw["tcpConcurrent"] as? Bool) ?? false
+            out.findProcessMode = (raw["findProcessMode"] as? String) ?? "strict"
+            out.rawTCPKeywords = (raw["rawTCPKeywords"] as? [String]) ?? []
+            out.allowDNSSVCB = (raw["allowDNSSVCB"] as? Bool) ?? false
+            out.encryptedDNSSkipCertVerification = (raw["encryptedDNSSkipCertVerification"] as? Bool) ?? false
+            out.icmpForwarding = (raw["icmpForwarding"] as? Bool) ?? true
+            out.interfaceName = (raw["interfaceName"] as? String) ?? ""
             return out
         }
 
@@ -312,6 +357,14 @@ struct SurgeRuntimeConfig: Equatable, Sendable {
         out.useLocalHostItemForProxy = g.useLocalHostItemForProxy ?? false
         out.keepAliveInterval = g.keepAliveInterval ?? 0
         out.globalClientFingerprint = g.globalClientFingerprint ?? ""
+        out.unifiedDelay = g.unifiedDelay ?? true
+        out.tcpConcurrent = g.tcpConcurrent ?? false
+        out.findProcessMode = g.findProcessMode ?? "strict"
+        out.rawTCPKeywords = g.rawTCPKeywords
+        out.allowDNSSVCB = g.allowDNSSVCB ?? false
+        out.encryptedDNSSkipCertVerification = g.encryptedDNSSkipCertVerification ?? false
+        out.icmpForwarding = g.icmpForwarding ?? true
+        out.interfaceName = g.interfaceName ?? ""
         return out
     }
 }

@@ -156,6 +156,18 @@ public struct Profile: Equatable, Sendable {
         public var globalClientFingerprint: String? = nil
         /// mihomo `geodata-mode`：使用 GeoIP/GeoSite `.dat` 数据格式。
         public var geodataMode: Bool? = nil
+        /// Surge Mac `set-system-socks-proxy`：启用系统代理时同步写入 macOS 系统 SOCKS 代理（需 FlameHelper）。
+        public var setSystemSocksProxy: Bool? = nil
+        /// Surge `always-raw-tcp-keywords`：按关键词跳过协议嗅探，保持原始 TCP。
+        public var rawTCPKeywords: [String] = []
+        /// Surge `allow-dns-svcb`：允许 DNS SVCB/HTTPS 记录查询（默认屏蔽以防绕过 Fake-IP）。
+        public var allowDNSSVCB: Bool? = nil
+        /// Surge `encrypted-dns-skip-cert-verification`：加密 DNS 跳过 TLS 证书校验。
+        public var encryptedDNSSkipCertVerification: Bool? = nil
+        /// Surge `icmp-forwarding`：增强模式 ICMP 转发开关（默认开启）。
+        public var icmpForwarding: Bool? = nil
+        /// mihomo `interface-name`：全局默认出站物理网卡名称（如 `en0`）。
+        public var interfaceName: String? = nil
         public var hasGeneralSection: Bool = false
 
         public var hasAnyValue: Bool {
@@ -199,6 +211,12 @@ public struct Profile: Equatable, Sendable {
                 || keepAliveInterval != nil
                 || globalClientFingerprint != nil
                 || geodataMode != nil
+                || setSystemSocksProxy != nil
+                || !rawTCPKeywords.isEmpty
+                || allowDNSSVCB != nil
+                || encryptedDNSSkipCertVerification != nil
+                || icmpForwarding != nil
+                || interfaceName != nil
         }
 
         /// `ipv6-vif` 的合法取值。旧写法 `off` 归一成 `disabled`。

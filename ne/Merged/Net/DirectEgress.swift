@@ -225,12 +225,136 @@ enum DirectEgress {
 
     private static let resolverLock = NSLock()
     nonisolated(unsafe) private static var _dnsResolver: (@Sendable (String) -> String?)?
+    nonisolated(unsafe) private static var _keepAliveInterval: Int = 0
+    nonisolated(unsafe) private static var _tcpConcurrent: Bool = false
+    nonisolated(unsafe) private static var _defaultInterfaceName: String = ""
+
+    static func setKeepAliveInterval(_ seconds: Int) {
+        resolverLock.lock()
+        _keepAliveInterval = max(0, seconds)
+        resolverLock.unlock()
+    }
+
+    static func setTCPConcurrent(_ enabled: Bool) {
+        resolverLock.lock()
+        _tcpConcurrent = enabled
+        resolverLock.unlock()
+    }
+
+    static func setDefaultInterfaceName(_ name: String) {
+        resolverLock.lock()
+        _defaultInterfaceName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        resolverLock.unlock()
+    }
+
+    private static var keepAliveInterval: Int {
+        resolverLock.lock(); defer { resolverLock.unlock() }
+        return _keepAliveInterval
+    }
+
+    private static var tcpConcurrent: Bool {
+        resolverLock.lock(); defer { resolverLock.unlock() }
+        return _tcpConcurrent
+    }
+
+    private static var defaultInterfaceName: String {
+        resolverLock.lock(); defer { resolverLock.unlock() }
+        return _defaultInterfaceName
+    }
 
     /// 注入直连 DNS 解析器（供本地 HTTP/SOCKS5 代理传入域名时解析出真实 IPv4）。
     static func setDNSResolver(_ resolver: (@Sendable (String) -> String?)?) {
         resolverLock.lock()
         _dnsResolver = resolver
         resolverLock.unlock()
+    }
+
+    private static func resolveDomainAll(_ host: String, limit: Int = 4) -> [(ip: String, family: Int32)] {
+        var out: [(ip: String, family: Int32)] = []
+        var seen = Set<String>()
+        resolverLock.lock()
+        let fn = _dnsResolver
+        resolverLock.unlock()
+        if let ip = fn?(host), !ip.isEmpty, let fam = addressFamily(of: ip), seen.insert(ip).inserted {
+            out.append((ip, fam))
+        }
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        if getaddrinfo(host, nil, &hints, &res) == 0, let first = res {
+            defer { freeaddrinfo(first) }
+            var cur: UnsafeMutablePointer<addrinfo>? = first
+            while let info = cur, out.count < limit {
+                if info.pointee.ai_family == AF_INET, let sa = info.pointee.ai_addr {
+                    var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                    var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                    if inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                        let ip = String(cString: buf)
+                        if !ip.hasPrefix(FakeIPPool.networkPrefix), seen.insert(ip).inserted {
+                            out.append((ip, AF_INET))
+                        }
+                    }
+                } else if info.pointee.ai_family == AF_INET6, let sa = info.pointee.ai_addr {
+                    var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                    var addr = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+                    if inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                        let ip = String(cString: buf)
+                        if !FakeIPPool.isFakeIPv6String(ip), seen.insert(ip).inserted {
+                            out.append((ip, AF_INET6))
+                        }
+                    }
+                }
+                cur = info.pointee.ai_next
+            }
+        }
+        return out
+    }
+
+    private static func dialPOSIXConcurrent(
+        targets: [(ip: String, family: Int32)],
+        port: UInt16,
+        displayHost: String,
+        queue: DispatchQueue,
+        net: NetOptions,
+        completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void
+    ) {
+        final class RaceState: @unchecked Sendable {
+            let lock = NSLock()
+            var settled = false
+            var remaining: Int
+            var lastError: Error = DialerError.transport("直连并发建连失败")
+            init(total: Int) { self.remaining = total }
+        }
+        let state = RaceState(total: targets.count)
+        for target in targets {
+            dialPOSIX(ip: target.ip, family: target.family, port: port,
+                      displayHost: displayHost, queue: queue, net: net) { result in
+                switch result {
+                case .success(let stream):
+                    state.lock.lock()
+                    let won = !state.settled
+                    if won { state.settled = true }
+                    state.lock.unlock()
+                    if won {
+                        completion(.success(stream))
+                    } else {
+                        stream.cancel()
+                    }
+                case .failure(let err):
+                    state.lock.lock()
+                    state.lastError = err
+                    state.remaining -= 1
+                    let allFailed = !state.settled && state.remaining <= 0
+                    if allFailed { state.settled = true }
+                    let finalErr = state.lastError
+                    state.lock.unlock()
+                    if allFailed {
+                        completion(.failure(finalErr))
+                    }
+                }
+            }
+        }
     }
 
     private static func resolveDomain(_ host: String) -> String? {
@@ -345,6 +469,18 @@ enum DirectEgress {
         }
         // 域名（通常来自本地 HTTP/SOCKS5 代理的 DIRECT 请求）：先在后台用直连 DNS 解析为真实 IP
         DispatchQueue.global(qos: .userInitiated).async {
+            if tcpConcurrent {
+                let targets = resolveDomainAll(resolvedHost)
+                if targets.count > 1 {
+                    dialPOSIXConcurrent(targets: targets, port: port,
+                                        displayHost: host, queue: queue, net: net, completion: completion)
+                    return
+                } else if let first = targets.first {
+                    dialPOSIX(ip: first.ip, family: first.family, port: port,
+                              displayHost: host, queue: queue, net: net, completion: completion)
+                    return
+                }
+            }
             guard let ip = resolveDomain(resolvedHost),
                   let family = addressFamily(of: ip) else {
                 queue.async {
@@ -369,15 +505,24 @@ enum DirectEgress {
         var one: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         _ = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+        let ka = keepAliveInterval
+        if ka > 0 {
+            var kaOn: Int32 = 1
+            var kaSec = Int32(ka)
+            _ = setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &kaOn, socklen_t(MemoryLayout<Int32>.size))
+            _ = setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &kaSec, socklen_t(MemoryLayout<Int32>.size))
+            _ = setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &kaSec, socklen_t(MemoryLayout<Int32>.size))
+        }
 
         let loopback = isLoopbackTarget(ip)
         var boundIfIndex: UInt32 = 0
+        let effectiveIface = !net.interfaceName.isEmpty ? net.interfaceName : defaultInterfaceName
         if !loopback {
-            if !net.interfaceName.isEmpty {
-                let idx = if_nametoindex(net.interfaceName)
+            if !effectiveIface.isEmpty {
+                let idx = if_nametoindex(effectiveIface)
                 guard idx != 0 else {
                     Darwin.close(fd)
-                    completion(.failure(DialerError.badConfig("指定直连网卡不存在：\(net.interfaceName)")))
+                    completion(.failure(DialerError.badConfig("指定直连网卡不存在：\(effectiveIface)")))
                     return
                 }
                 var ifIdx = Int32(bitPattern: idx)
@@ -386,7 +531,7 @@ enum DirectEgress {
                 guard setsockopt(fd, level, option, &ifIdx, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
                     let err = errno
                     Darwin.close(fd)
-                    completion(.failure(DialerError.transport("绑定网卡 \(net.interfaceName) 失败 errno=\(err)")))
+                    completion(.failure(DialerError.transport("绑定网卡 \(effectiveIface) 失败 errno=\(err)")))
                     return
                 }
                 boundIfIndex = idx

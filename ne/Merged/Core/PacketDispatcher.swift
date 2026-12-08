@@ -111,6 +111,8 @@ final class PacketDispatcher: @unchecked Sendable {
     var alwaysRealIPPatterns: [String] = []
     var ipv6Explicit: Bool? = nil
     var ipv6VIFMode: String = ""
+    var allowDNSSVCB: Bool = false
+    var icmpForwardingEnabled: Bool = true
 
     /// 全接管（`.full`）时额外必须排除的网段。
     ///
@@ -406,6 +408,20 @@ final class PacketDispatcher: @unchecked Sendable {
         let proxy = dnsProxy
         lock.unlock()
         proxy?.setIPv6Explicit(enabled)
+    }
+
+    func setAllowDNSSVCB(_ allow: Bool) {
+        lock.lock()
+        allowDNSSVCB = allow
+        let proxy = dnsProxy
+        lock.unlock()
+        proxy?.setAllowDNSSVCB(allow)
+    }
+
+    func setICMPForwarding(_ enabled: Bool) {
+        lock.lock()
+        icmpForwardingEnabled = enabled
+        lock.unlock()
     }
 
     /// 把所有启用引擎的路由/地址/DNS 合并成一份网络设置。
@@ -723,12 +739,14 @@ final class PacketDispatcher: @unchecked Sendable {
             let fakeV6 = fakeIPv6Enabled
             let realIPs = alwaysRealIPPatterns
             let v6Exp = ipv6Explicit
+            let svcb = allowDNSSVCB
             lock.unlock()
             proxy.setFallback(servers: fbServers, filter: fbFilter,
                               geoipIsCN: fbGeo)
             proxy.setFakeIPv6Enabled(fakeV6)
             proxy.setAlwaysRealIP(realIPs)
             proxy.setIPv6Explicit(v6Exp)
+            proxy.setAllowDNSSVCB(svcb)
             dnsProxy = proxy
             Diag.log("dns", "DNS 代理就绪 @ \(FakeIPPool.dnsAddress):53 上游=\(upstreams.joined(separator: ","))")
             // 自检：立刻解析一个域名，确认「假IP ↔ 真实IP」双向映射建立，

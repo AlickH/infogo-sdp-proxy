@@ -246,6 +246,7 @@ final class HelperGatewayStore: ObservableObject {
         case stopDHCP
         case setDevicePolicy(mac: String, allowed: Bool, staticIP: String?)
         case rescanDevices
+        case setSystemSocksProxy(enabled: Bool, host: String, port: Int)
     }
 
     private final class XPCOnceGuard: @unchecked Sendable {
@@ -320,7 +321,16 @@ final class HelperGatewayStore: ObservableObject {
             }
         case .rescanDevices:
             proxy.rescanDevices { ok, err in finish(.success((ok, err))) }
+        case .setSystemSocksProxy(let enabled, let host, let port):
+            proxy.setSystemSocksProxy(enabled: enabled, host: host, port: port) { ok, err in
+                finish(.success((ok, err)))
+            }
         }
+    }
+
+    /// 通过 Mach XPC 让 FlameHelper 设置或关闭 macOS 系统 SOCKS 代理（需已安装并更新后台服务）。
+    func setSystemSocksProxy(enabled: Bool, host: String, port: Int) {
+        Self.performXPC(.setSystemSocksProxy(enabled: enabled, host: host, port: port)) { _ in }
     }
 
     /// 通过 Mach XPC 按需拉起已安装的 FlameHelper 守护进程；未安装时静默忽略。

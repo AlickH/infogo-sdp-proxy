@@ -38,20 +38,29 @@ final class ProtocolSniffer: @unchecked Sendable {
     private var lastSweepNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     private var forceHTTPHosts: [String] = []
     private var rawTCPHosts: [String] = []
+    private var rawTCPKeywords: [String] = []
 
     private init() {}
 
-    func configureHostLists(forceHTTP: [String], rawTCP: [String]) {
+    func configureHostLists(forceHTTP: [String], rawTCP: [String], rawTCPKeywords: [String] = []) {
         lock.lock()
         forceHTTPHosts = forceHTTP.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
         rawTCPHosts = rawTCP.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        self.rawTCPKeywords = rawTCPKeywords.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
         lock.unlock()
     }
 
     func shouldKeepRawTCP(host: String, port: UInt16) -> Bool {
         lock.lock()
         let patterns = rawTCPHosts
+        let keywords = rawTCPKeywords
         lock.unlock()
+        if !keywords.isEmpty, !host.isEmpty {
+            let lower = host.lowercased()
+            if keywords.contains(where: { lower.contains($0) }) {
+                return true
+            }
+        }
         return Self.matchesHostList(patterns, host: host, port: port)
     }
 

@@ -40,6 +40,11 @@ struct GeneralPane: View {
                 navRow("SOCKS5 代理监听", summary: socks5ListenSummary) {
                     nav.push(.generalItem(.socks5Listen))
                 }
+                boolRow("同时设置系统 SOCKS 代理",
+                        subtitle: "系统代理模式下同步配置 macOS 系统 SOCKS 代理，需启用后台增强助手。",
+                        isOn: g.setSystemSocksProxy ?? false) { val in
+                    updateGeneral { $0.setSystemSocksProxy = val }
+                }
                 boolRow("允许 Wi-Fi 访问",
                         subtitle: "允许同 Wi-Fi 下的局域网设备接入本机代理端口。",
                         isOn: g.allowWiFiAccess ?? false) { val in
@@ -119,6 +124,16 @@ struct GeneralPane: View {
                         isOn: g.readEtcHosts ?? false) { val in
                     updateGeneral { $0.readEtcHosts = val }
                 }
+                boolRow("允许 DNS SVCB/HTTPS 查询",
+                        subtitle: "放行 TYPE 64/65 记录；默认屏蔽以防止浏览器通过 ipv4hint 绕过 Fake-IP。",
+                        isOn: g.allowDNSSVCB ?? false) { val in
+                    updateGeneral { $0.allowDNSSVCB = val }
+                }
+                boolRow("加密 DNS 跳过证书校验",
+                        subtitle: "允许连接自签名证书的 DoH / DoT / DoQ 服务器（适用于内网自建加密 DNS）。",
+                        isOn: g.encryptedDNSSkipCertVerification ?? false) { val in
+                    updateGeneral { $0.encryptedDNSSkipCertVerification = val }
+                }
             }
 
             Section("测速与连通性") {
@@ -170,6 +185,10 @@ struct GeneralPane: View {
                        summary: g.keepAliveInterval.map { "\($0) 秒" } ?? "默认") {
                     nav.push(.generalItem(.keepAliveInterval))
                 }
+                navRow("默认出站网卡",
+                       summary: (g.interfaceName?.isEmpty == false) ? g.interfaceName! : "自动") {
+                    nav.push(.generalItem(.interfaceName))
+                }
             }
 
             Section("UDP、QUIC 与协议") {
@@ -194,9 +213,18 @@ struct GeneralPane: View {
                        summary: "\(g.forceHTTPEngineHosts.count) 条") {
                     nav.push(.generalItem(.forceHTTPEngineHosts))
                 }
+                boolRow("增强模式 ICMP 转发",
+                        subtitle: "关闭后将丢弃进入虚拟网卡的 ICMP 数据包（如 ping），用于高隐私场景。",
+                        isOn: g.icmpForwarding ?? true) { val in
+                    updateGeneral { $0.icmpForwarding = val }
+                }
                 navRow("强制原始 TCP 域名",
                        summary: "\(g.rawTCPHosts.count) 条") {
                     nav.push(.generalItem(.alwaysRawTCPHosts))
+                }
+                navRow("强制原始 TCP 关键词",
+                       summary: "\(g.rawTCPKeywords.count) 条") {
+                    nav.push(.generalItem(.alwaysRawTCPKeywords))
                 }
                 navRow("全局 TLS 指纹",
                        summary: fingerprintSummary) {
@@ -483,6 +511,31 @@ struct GeneralItemDetailPage: View {
                 readOnly: readOnly,
                 onAdd: { item in updateGeneral { $0.rawTCPHosts.append(item) } },
                 onRemove: { item in updateGeneral { $0.rawTCPHosts.removeAll { $0 == item } } }
+            )
+        case .alwaysRawTCPKeywords:
+            GeneralListDetailPage(
+                title: "强制原始 TCP 关键词",
+                key: "always-raw-tcp-keywords",
+                footer: "主机名包含任一关键词时跳过 HTTP/TLS 协议嗅探，保持原始 TCP 透传。",
+                placeholder: "如 internal 或 ssh",
+                items: g.rawTCPKeywords,
+                readOnly: readOnly,
+                onAdd: { item in updateGeneral { $0.rawTCPKeywords.append(item) } },
+                onRemove: { item in updateGeneral { $0.rawTCPKeywords.removeAll { $0 == item } } }
+            )
+        case .interfaceName:
+            GeneralTextDetailPage(
+                title: "默认出站网卡",
+                key: "interface-name",
+                placeholder: "如 en0（留空自动选择）",
+                footer: "指定全局默认直连与代理出站绑定的物理网卡名称；节点自身设置优先级更高。",
+                initialValue: g.interfaceName ?? "",
+                readOnly: readOnly,
+                nav: nav,
+                onSave: { val in
+                    updateGeneral { $0.interfaceName = val.isEmpty ? nil : val }
+                    return nil
+                }
             )
         case .httpAPI:
             GeneralTextDetailPage(

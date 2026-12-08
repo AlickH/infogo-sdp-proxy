@@ -755,8 +755,34 @@ final class DnsProxy: @unchecked Sendable {
         fakeIPv6Lock.unlock()
     }
 
+    private static let encryptedDNSTLSLock = NSLock()
+    private nonisolated(unsafe) static var _encryptedDNSSkipCertVerification: Bool = false
+
+    static func setEncryptedDNSSkipCertVerification(_ skip: Bool) {
+        encryptedDNSTLSLock.lock()
+        _encryptedDNSSkipCertVerification = skip
+        encryptedDNSTLSLock.unlock()
+    }
+
+    static var encryptedDNSSkipCertVerification: Bool {
+        encryptedDNSTLSLock.lock(); defer { encryptedDNSTLSLock.unlock() }
+        return _encryptedDNSSkipCertVerification
+    }
+
     private var _alwaysRealIPPatterns: [String] = []
     private var _ipv6Explicit: Bool? = nil
+    private var _allowDNSSVCB: Bool = false
+
+    func setAllowDNSSVCB(_ allow: Bool) {
+        fakeIPv6Lock.lock()
+        _allowDNSSVCB = allow
+        fakeIPv6Lock.unlock()
+    }
+
+    private var isAllowDNSSVCB: Bool {
+        fakeIPv6Lock.lock(); defer { fakeIPv6Lock.unlock() }
+        return _allowDNSSVCB
+    }
 
     func setAlwaysRealIP(_ patterns: [String]) {
         fakeIPv6Lock.lock()
@@ -1155,9 +1181,9 @@ final class DnsProxy: @unchecked Sendable {
             completion(nodata)
             return true
         }
-        if qtype == 65, decision == .proxy, !forceRealIP,
+        if (qtype == 64 || qtype == 65), !isAllowDNSSVCB, decision == .proxy, !forceRealIP,
            let nodata = DnsMessage.noDataResponse(query) {
-            Diag.log("dns", "\(domain) HTTPS → NODATA（代理域避免 ipv4hint/ipv6hint 绕过 fake-IP）")
+            Diag.log("dns", "\(domain) TYPE\(qtype) → NODATA（代理域避免 ipv4hint/ipv6hint 绕过 fake-IP）")
             completion(nodata)
             return true
         }
@@ -1548,6 +1574,13 @@ final class DnsProxy: @unchecked Sendable {
         let path = url.path.isEmpty ? "/dns-query" : url.path
         let tls = NWProtocolTLS.Options()
         sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, host)
+        if Self.encryptedDNSSkipCertVerification {
+            sec_protocol_options_set_verify_block(
+                tls.securityProtocolOptions,
+                { _, _, complete in complete(true) },
+                DispatchQueue.global(qos: .utility)
+            )
+        }
         let tcp = NWProtocolTCP.Options(); tcp.noDelay = true
         let params = NWParameters(tls: tls, tcp: tcp)
         params.requiredInterface = iface
@@ -2314,6 +2347,13 @@ final class DoHConnectionPool: @unchecked Sendable {
 
                 let tls = NWProtocolTLS.Options()
                 sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, self.host)
+                if DnsProxy.encryptedDNSSkipCertVerification {
+                    sec_protocol_options_set_verify_block(
+                        tls.securityProtocolOptions,
+                        { _, _, complete in complete(true) },
+                        self.queue
+                    )
+                }
                 let tcp = NWProtocolTCP.Options()
                 tcp.noDelay = true
                 let params = NWParameters(tls: tls, tcp: tcp)
@@ -2649,6 +2689,13 @@ final class DoQConnectionPool: @unchecked Sendable {
         let options = NWProtocolQUIC.Options(alpn: ["doq"])
         options.idleTimeout = 60_000
         sec_protocol_options_set_tls_server_name(options.securityProtocolOptions, host)
+        if DnsProxy.encryptedDNSSkipCertVerification {
+            sec_protocol_options_set_verify_block(
+                options.securityProtocolOptions,
+                { _, _, complete in complete(true) },
+                queue
+            )
+        }
         let params = NWParameters(quic: options)
         params.requiredInterface = iface
 

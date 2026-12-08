@@ -9,6 +9,7 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     private let lanDNS = LANDnsForwarder()
     private let discovery = LANDeviceDiscoveryService()
     private lazy var dhcp = DHCPServer(discovery: discovery)
+    private let socksProxy = SystemSocksProxyController()
     private let watchdog = GatewayWatchdog()
     private var httpServer: LocalHTTPServer?
     private var xpcServer: XPCServer?
@@ -41,6 +42,7 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
             let upstreams = GatewayController.readPhysicalUpstreamDNS(forInterface: iface)
             self.lanDNS.setDegraded(wdState.shouldDegrade, directUpstreams: upstreams)
             self.dhcp.setPaused(wdState.shouldDegrade)
+            self.socksProxy.setDegraded(wdState.shouldDegrade)
         }
         watchdog.start()
 
@@ -101,6 +103,7 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
         xpcServer?.stop()
         httpServer?.stop()
         watchdog.stop()
+        socksProxy.clearAll()
         dhcp.stop(syncPersist: true)
         lanDNS.stop()
         _ = gateway.stop()
@@ -123,7 +126,7 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
         let payload = HelperStatusPayload(
             version: FlameHelperConstants.helperBuildVersion,
             pid: getpid(),
-            features: ["attribution", "gateway", "dhcp"],
+            features: ["attribution", "gateway", "dhcp", "socks-proxy"],
             gatewayRunning: gateway.isGatewayActive,
             dhcpRunning: dhcp.running,
             binaryHash: selfBinaryHash
@@ -307,6 +310,138 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     func rescanDevices() -> (Bool, String?) {
         dhcp.triggerRescan(gatewayNet: gateway.currentActiveNetwork())
         return (true, nil)
+    }
+
+    func setSystemSocksProxy(enabled: Bool, host: String, port: Int) -> (Bool, String?) {
+        socksProxy.setProxy(enabled: enabled, host: host, port: port)
+    }
+}
+
+/// 通过 `/usr/sbin/networksetup` 管理系统级 SOCKS 代理（绕过 Apple `NEProxySettings` 无 SOCKS 字段的限制）。
+/// 当 NE 看门狗检测到隧道异常/休眠或守护进程退出时自动关闭，避免残留无效系统代理。
+final class SystemSocksProxyController: @unchecked Sendable {
+    private let lock = NSLock()
+    private var desiredEnabled = false
+    private var desiredHost = "127.0.0.1"
+    private var desiredPort = 0
+    private var isApplied = false
+    private var isDegraded = false
+    private var appliedServices: [String] = []
+
+    func setProxy(enabled: Bool, host: String, port: Int) -> (Bool, String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if enabled {
+            guard !cleanHost.isEmpty, (1...65535).contains(port) else {
+                return (false, "无效的 SOCKS 代理地址或端口")
+            }
+            desiredEnabled = true
+            desiredHost = cleanHost
+            desiredPort = port
+            if isDegraded {
+                return (true, nil)
+            }
+            return applyLocked(host: cleanHost, port: port)
+        } else {
+            desiredEnabled = false
+            clearLocked()
+            return (true, nil)
+        }
+    }
+
+    func setDegraded(_ degraded: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard degraded != isDegraded else { return }
+        isDegraded = degraded
+        if degraded {
+            if isApplied {
+                clearLocked()
+            }
+        } else if desiredEnabled, !isApplied, (1...65535).contains(desiredPort) {
+            _ = applyLocked(host: desiredHost, port: desiredPort)
+        }
+    }
+
+    func clearAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        desiredEnabled = false
+        if isApplied || !appliedServices.isEmpty {
+            clearLocked()
+        }
+    }
+
+    private func applyLocked(host: String, port: Int) -> (Bool, String?) {
+        let services = activeNetworkServices()
+        guard !services.isEmpty else {
+            return (false, "未找到可用的网络服务接口")
+        }
+        var succeeded: [String] = []
+        for svc in services {
+            if runNetworkSetup(["-setsocksfirewallproxy", svc, host, "\(port)"]) == 0,
+               runNetworkSetup(["-setsocksfirewallproxystate", svc, "on"]) == 0 {
+                succeeded.append(svc)
+            }
+        }
+        if succeeded.isEmpty {
+            return (false, "设置系统 SOCKS 代理失败")
+        }
+        appliedServices = succeeded
+        isApplied = true
+        return (true, nil)
+    }
+
+    private func clearLocked() {
+        let targets = appliedServices.isEmpty ? activeNetworkServices() : appliedServices
+        for svc in targets {
+            _ = runNetworkSetup(["-setsocksfirewallproxystate", svc, "off"])
+        }
+        appliedServices = []
+        isApplied = false
+    }
+
+    private func activeNetworkServices() -> [String] {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
+        proc.arguments = ["-listallnetworkservices"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {
+            return []
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        guard let text = String(data: data, encoding: .utf8) else { return [] }
+        let lines = text.components(separatedBy: .newlines)
+        var result: [String] = []
+        for (idx, raw) in lines.enumerated() {
+            if idx == 0 && raw.contains("*") { continue }
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("*") { continue }
+            result.append(line)
+        }
+        return result
+    }
+
+    @discardableResult
+    private func runNetworkSetup(_ args: [String]) -> Int32 {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
+        proc.arguments = args
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            return proc.terminationStatus
+        } catch {
+            return -1
+        }
     }
 }
 

@@ -40,6 +40,8 @@ enum GeneralItemKind: String, Hashable, CaseIterable {
     case blockQUIC
     case forceHTTPEngineHosts
     case alwaysRawTCPHosts
+    case alwaysRawTCPKeywords
+    case interfaceName
     case globalClientFingerprint
     case findProcessMode
     case logLevel

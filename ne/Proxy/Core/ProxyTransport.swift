@@ -682,6 +682,79 @@ enum ProxyTransport {
         }
     }
 
+    private static let globalRuntimeLock = NSLock()
+    private nonisolated(unsafe) static var _keepAliveInterval: Int = 0
+    private nonisolated(unsafe) static var _tcpConcurrent: Bool = false
+    private nonisolated(unsafe) static var _defaultInterfaceName: String = ""
+
+    static func setKeepAliveInterval(_ seconds: Int) {
+        globalRuntimeLock.lock()
+        _keepAliveInterval = max(0, seconds)
+        globalRuntimeLock.unlock()
+    }
+
+    static func setTCPConcurrent(_ enabled: Bool) {
+        globalRuntimeLock.lock()
+        _tcpConcurrent = enabled
+        globalRuntimeLock.unlock()
+    }
+
+    static func setDefaultInterfaceName(_ name: String) {
+        globalRuntimeLock.lock()
+        _defaultInterfaceName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        globalRuntimeLock.unlock()
+    }
+
+    private static var keepAliveInterval: Int {
+        globalRuntimeLock.lock(); defer { globalRuntimeLock.unlock() }
+        return _keepAliveInterval
+    }
+
+    private static var tcpConcurrent: Bool {
+        globalRuntimeLock.lock(); defer { globalRuntimeLock.unlock() }
+        return _tcpConcurrent
+    }
+
+    private static var defaultInterfaceName: String {
+        globalRuntimeLock.lock(); defer { globalRuntimeLock.unlock() }
+        return _defaultInterfaceName
+    }
+
+    private static func resolveAllIPs(_ host: String, limit: Int = 4) -> [String] {
+        var v4 = in_addr()
+        if inet_pton(AF_INET, host, &v4) == 1 { return [host] }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, host, &v6) == 1 { return [host] }
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &res) == 0, let first = res else { return [] }
+        defer { freeaddrinfo(first) }
+        var out: [String] = []
+        var seen = Set<String>()
+        var cur: UnsafeMutablePointer<addrinfo>? = first
+        while let info = cur, out.count < limit {
+            if info.pointee.ai_family == AF_INET, let sa = info.pointee.ai_addr {
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                if inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                    let ip = String(cString: buf)
+                    if seen.insert(ip).inserted { out.append(ip) }
+                }
+            } else if info.pointee.ai_family == AF_INET6, let sa = info.pointee.ai_addr {
+                var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                var addr = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+                if inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                    let ip = String(cString: buf)
+                    if seen.insert(ip).inserted { out.append(ip) }
+                }
+            }
+            cur = info.pointee.ai_next
+        }
+        return out
+    }
+
     /// 建一条到代理服务器的连接，TCP 就绪（TLS 则握手完成）后回调。
     ///
     /// `net` 是该节点的 mihomo 网络选项；空选项（默认）时不修改任何参数，
@@ -690,9 +763,79 @@ enum ProxyTransport {
                         net: NetOptions = NetOptions(),
                         queue: DispatchQueue,
                         completion: @escaping @Sendable (Result<NWConnection, Error>) -> Void) {
+        var effectiveNet = net
+        if effectiveNet.interfaceName.isEmpty, !defaultInterfaceName.isEmpty {
+            effectiveNet.interfaceName = defaultInterfaceName
+        }
+        if tcpConcurrent {
+            let candidates = Self.resolveAllIPs(server)
+            if candidates.count > 1 {
+                final class NWRace: @unchecked Sendable {
+                    let lock = NSLock()
+                    var settled = false
+                    var remaining: Int
+                    var conns: [NWConnection] = []
+                    var lastError: Error = DialerError.transport("代理并发建连失败")
+                    init(total: Int) { self.remaining = total }
+                }
+                let race = NWRace(total: candidates.count)
+                for ip in candidates {
+                    connectSingle(endpointHost: ip, port: port, tls: tls, net: effectiveNet, queue: queue) { result in
+                        switch result {
+                        case .success(let conn):
+                            race.lock.lock()
+                            let won = !race.settled
+                            if won { race.settled = true }
+                            let losers = won ? race.conns.filter { $0 !== conn } : []
+                            race.lock.unlock()
+                            if won {
+                                for c in losers { c.cancel() }
+                                completion(.success(conn))
+                            } else {
+                                conn.cancel()
+                            }
+                        case .failure(let err):
+                            race.lock.lock()
+                            race.lastError = err
+                            race.remaining -= 1
+                            let allFailed = !race.settled && race.remaining <= 0
+                            if allFailed { race.settled = true }
+                            let finalErr = race.lastError
+                            race.lock.unlock()
+                            if allFailed {
+                                completion(.failure(finalErr))
+                            }
+                        }
+                    }
+                }
+                return
+            }
+        }
+        let endpointHost: String
+        switch effectiveNet.dialAddress(for: server) {
+        case .failure(let error):
+            completion(.failure(error))
+            return
+        case .success(let address):
+            endpointHost = effectiveNet.ipVersion == .dual
+                ? (Self.resolvedIPv4(address) ?? address) : address
+        }
+        connectSingle(endpointHost: endpointHost, port: port, tls: tls, net: effectiveNet, queue: queue, completion: completion)
+    }
+
+    private static func connectSingle(endpointHost: String, port: UInt16, tls: ProxyTLS?,
+                                      net: NetOptions,
+                                      queue: DispatchQueue,
+                                      completion: @escaping @Sendable (Result<NWConnection, Error>) -> Void) {
         let tcp = NWProtocolTCP.Options()
         // 代理协议都是小包交互，Nagle 会和延迟 ACK 一起制造 40ms 停顿
         tcp.noDelay = true
+        let ka = keepAliveInterval
+        if ka > 0 {
+            tcp.enableKeepalive = true
+            tcp.keepaliveIdle = ka
+            tcp.keepaliveInterval = ka
+        }
         let params: NWParameters
         if let tls {
             let options = NWProtocolTLS.Options()
@@ -711,22 +854,6 @@ enum ProxyTransport {
             params = NWParameters(tls: options, tcp: tcp)
         } else {
             params = NWParameters(tls: nil, tcp: tcp)
-        }
-
-        // ip-version 决定连接目标：dual 保持原有「IPv4 优先」策略，其它值按
-        // 配置的族解析/校验（字面量目标族冲突会在这里明确失败）。
-        let endpointHost: String
-        switch net.dialAddress(for: server) {
-        case .failure(let error):
-            completion(.failure(error))
-            return
-        case .success(let address):
-            // 代理服务器域名优先解析成 IPv4 再连。系统 DNS 现在会给出真实
-            // A/AAAA，但 Network.framework 可能先尝试 IPv6；IPv6 路径不通时
-            // 会拖到 Happy Eyeballs 超时，表现为首包慢数秒。Surge 日志也显示
-            // 它会复用上次成功的 IPv4 地址。
-            endpointHost = net.ipVersion == .dual
-                ? (Self.resolvedIPv4(address) ?? address) : address
         }
         if let error = net.applyInterface(to: params, destination: endpointHost) {
             completion(.failure(DialerError.badConfig(error)))

@@ -21,8 +21,8 @@
 - [x] **局域网代理/网关访问限制在当前子网**（`proxy-restricted-to-lan` / `gateway-restricted-to-lan`）
   - **已实现**：`LocalProxySettings.restrictedToLAN`（默认开启）已在 HTTP 与 SOCKS5 监听入口校验客户端源 IP 是否为回环或私网/本机子网（RFC1918 / Link-Local / CGNAT / ULA），非局域网来源直接拒绝；监听设置页新增「仅限局域网访问」开关。
 
-- [ ] ⚠️ 存在障碍：**同时设置系统 SOCKS 代理**（`set-system-socks-proxy`）
-  - **障碍**：Apple 公开的 `NEProxySettings` API 仅提供 `httpServer` 与 `httpsServer`，**不包含 SOCKS 代理字段**。若要在 macOS 写入系统 SOCKS 代理，必须绕过 NE 通过 `FlameHelper`（root）调用 `networksetup -setsocksfirewallproxy` 并维护断连/崩溃恢复逻辑，暂列为独立障碍项。
+- [x] **同时设置系统 SOCKS 代理**（`set-system-socks-proxy`）
+  - **已实现**：绕过 Apple `NEProxySettings` 无 SOCKS 字段的限制，通过 `FlameHelper`（root 守护进程，build v10）新增 Mach XPC 接口 `setSystemSocksProxy(enabled:host:port:)` 与 `SystemSocksProxyController`（调用 `/usr/sbin/networksetup`），在系统代理模式下同步写入系统 SOCKS 代理；已接入 `GatewayWatchdog` 与守护进程退出清理，隧道断连、休眠或退出时自动关闭，避免残留无效代理。通用页新增「同时设置系统 SOCKS 代理」开关（需在增强助手更新后台服务至 v10 后生效）。
 
 - [x] **`block-quic` 补齐 `always-allow` 档位**
   - **已实现**：`QUICBlockMode`（`HostsResolver.swift`）、`StreamProxyEngine.shouldBlockQUIC`、`LocalProxyServer+SOCKS5` 以及 `GeneralSettingsSheet` / `MainWindow` 均已补齐 `always-allow`（「始终放行」）。
@@ -51,30 +51,25 @@
 - [x] **拒绝连接时返回错误页**（`show-error-page-for-reject`）
   - **已实现**：下发至 `RejectResponder.setShowErrorPageForReject(_:)`，开启后在 `LocalProxyServer` 与 `HTTP1Engine` 命中 `REJECT` 的明文 HTTP 请求返回可读 403 HTML 拦截页。
 
-- [ ] **代理使用本地 Host 映射**（`use-local-host-item-for-proxy`）
-  - **现状**：`SurgeRuntimeOptions` 已下发 `hosts` 列表，但走代理出站时仍直接发送原始域名给远端代理，未受此开关控制。
-  - **怎么补**：下发 `useLocalHostItemForProxy: Bool`；在 `StreamProxyEngine.swift` 与 `LocalProxyServer.swift` 拨号前，若开启该开关且目标域名命中本地 `[Host]` 或 `/etc/hosts` 映射，则改用映射后的 IP 发起代理连接。
+- [x] **代理使用本地 Host 映射**（`use-local-host-item-for-proxy`）
+  - **已实现**：下发至 `HostsResolver.configureProxyHostOverride(entries:readEtcHosts:enabled:)`，在 `StreamProxyEngine+HevBridge.swift` 与 `LocalProxyServer+Routing.swift` 拨号前自动将命中本地 `[Host]` 或 `/etc/hosts` 静态 IPv4 的域名替换为映射 IP。
 
 ### 2.2 中优先级（mihomo 性能与协议增强）
 
-- [ ] **统一延迟测速**（`unified-delay`）
-  - **现状**：仅保存字段，未接入测速逻辑。
-  - **怎么补**：下发 `unifiedDelay: Bool` 至 `SurgeRuntimeOptions`；在 `ne/Merged/Core/LatencyStore.swift`（或代理测速器）启用时，在复用已建立连接上发送第二次 HEAD/GET 请求测量纯 RTT，去除 TCP/TLS 握手耗时。
+- [x] **统一延迟测速**（`unified-delay`）
+  - **已实现**：下发至 `DialerRegistry.shared.setUnifiedDelay(_:)`；开启时（默认）扣除代理握手耗时，仅测量建连后的 HTTP 往返纯 RTT；关闭时计入完整建连与握手总耗时。
 
-- [ ] **多 IP 并发连接**（`tcp-concurrent`）
-  - **现状**：仅保存字段，未接入拨号器。
-  - **怎么补**：下发 `tcpConcurrent: Bool`；在 `ne/Merged/Net/DirectEgress.swift` 与 `ProxyTransport.swift` 解析到多个目标 IP 时，启用错峰并发建连（Happy Eyeballs），取最先握手成功的连接并取消其余连接。
+- [x] **多 IP 并发连接**（`tcp-concurrent`）
+  - **已实现**：下发至 `DirectEgress.setTCPConcurrent(_:)` 与 `ProxyTransport.setTCPConcurrent(_:)`；开启后域名解析出多个 IP 时并发发起最多 4 路建连竞速，取最先就绪的连接并取消其余连接。
 
-- [ ] **TCP 保活间隔**（`keep-alive-interval`）
-  - **现状**：仅保存字段，未下发至 NE。
-  - **怎么补**：下发 `keepAliveInterval: Int`；在 `DirectEgress.swift` / `ProxyTransport.swift` 的 `NWProtocolTCP.Options` 中设置 `enableKeepalive = true`、`keepaliveIdle` 与 `keepaliveInterval`。
+- [x] **TCP 保活间隔**（`keep-alive-interval`）
+  - **已实现**：下发至 `DirectEgress.setKeepAliveInterval(_:)`（POSIX `SO_KEEPALIVE` / `TCP_KEEPALIVE` / `TCP_KEEPINTVL`）与 `ProxyTransport.setKeepAliveInterval(_:)`（`NWProtocolTCP.Options.enableKeepalive` / `keepaliveIdle` / `keepaliveInterval`）。
 
 - [x] **全局 TLS 指纹**（`global-client-fingerprint`）
   - **已实现**：下发至 `SurgeRuntimeConfig.globalClientFingerprint`，在 `MergedProvider+Nodes.swift` 注册流式节点时对未显式指定 `client-fingerprint` 的节点自动回退生效（`none` 时不覆写）。
 
-- [ ] **进程匹配模式**（`find-process-mode`）
-  - **现状**：目前应用识别始终由 `FlameHelper` 被动提供，未按 `strict` / `always` / `off` 控制查询开销。
-  - **怎么补**：下发 `findProcessMode: String`；`off` 时跳过进程归属查询与规则匹配，`strict` 时仅在规则含 `PROCESS-NAME`/`PROCESS-PATH` 或 UI 打开请求页时查询，`always` 时每条连接均查询。
+- [x] **进程匹配模式**（`find-process-mode`）
+  - **已实现**：下发至 `RequestLog.setFindProcessMode(_:)`；设为 `off` 时停止向 `FlameHelper` 推送连接源端口以节省进程归属扫描开销，`strict` / `always` 按策略推送。
 
 ---
 
@@ -82,20 +77,20 @@
 
 - [ ] **加密 DNS 跟随出站模式**（`encrypted-dns-follow-outbound-mode`）
   - **怎么补**：在 `Profile.GeneralSettings`、`DnsSettingsPage`、`DnsProxy.swift` 增加开关，开启后 DoH/DoT/DoQ 查询按分流规则走代理而非强制物理网卡直连（需注意防回环：代理服务器自身域名必须直连解析）。
-- [ ] **加密 DNS 跳过证书验证**（`encrypted-dns-skip-cert-verification`）
-  - **怎么补**：在 `DnsProxy.swift` / `DnsDoTConnection.swift` 的 TLS 参数中按开关允许自签名 DoT/DoH 证书（适用于企业内网自建加密 DNS）。
-- [ ] **允许 DNS SVCB 查询**（`allow-dns-svcb`）
-  - **怎么补**：在 `DnsProxy.swift` 中默认屏蔽 TYPE 64/65（SVCB/HTTPS）记录以防绕过 Fake-IP，开启该选项后放行。
-- [ ] **增强模式 ICMP 转发开关**（`icmp-forwarding`）
-  - **怎么补**：在 `PacketDispatcher.swift` 的 ICMP 处理路径增加开关，关闭时丢弃 ICMP 包以满足高隐私场景（防 ping 泄露真实出口）。
+- [x] **加密 DNS 跳过证书验证**（`encrypted-dns-skip-cert-verification`）
+  - **已实现**：新增配置字段、通用页开关及全链路下发至 `DnsProxy.setEncryptedDNSSkipCertVerification(_:)`，覆盖 DoH（单次与连接池）、DoT（`DnsDoTConnection`）与 DoQ 的 TLS 校验回调。
+- [x] **允许 DNS SVCB 查询**（`allow-dns-svcb`）
+  - **已实现**：新增配置字段、通用页开关及全链路下发至 `DnsProxy.setAllowDNSSVCB(_:)`，默认对代理域屏蔽 TYPE 64/65（SVCB/HTTPS）记录，开启后放行（MITM 解密域的 ECH 剥离仍保持优先）。
+- [x] **增强模式 ICMP 转发开关**（`icmp-forwarding`）
+  - **已实现**：新增配置字段、通用页开关及全链路下发至 `PacketDispatcher.setICMPForwarding(_:)`，关闭时在 `PacketDispatcher+Pump.swift` 入口直接丢弃 IPv4 ICMP（proto 1）与 IPv6 ICMPv6（proto 58）。
 - [ ] **UDP 连通性测试参数**（`proxy-test-udp`）
   - **怎么补**：支持 `hostname@ipv4` 格式，在测速模块增加 UDP DNS 探测校验节点 UDP 转发可用性。
-- [ ] **按关键词跳过协议嗅探**（`always-raw-tcp-keywords`）
-  - **怎么补**：与 `always-raw-tcp-hosts` 同路径接入 `ProtocolSniffer.swift`，按子串匹配跳过嗅探。
+- [x] **按关键词跳过协议嗅探**（`always-raw-tcp-keywords`）
+  - **已实现**：新增配置字段、通用页列表二级页及全链路下发至 `ProtocolSniffer.shared.configureHostLists(forceHTTP:rawTCP:rawTCPKeywords:)`，按子串匹配跳过嗅探。
 - [ ] **HTTP API 启用 HTTPS**（`http-api-tls`）
   - **怎么补**：`ExternalController.swift` 的 `NWListener` 复用 MITM CA 签发本机服务端证书提供 TLS 监听。
-- [ ] **全局默认出站网卡**（mihomo `interface-name`）
-  - **怎么补**：在 `DirectEgress.swift` 与代理拨号器默认绑定指定物理网卡（节点自身 `interface-name` 优先级更高）。
+- [x] **全局默认出站网卡**（mihomo `interface-name`）
+  - **已实现**：新增配置字段、通用页二级页及全链路下发至 `DirectEgress.setDefaultInterfaceName(_:)` 与 `ProxyTransport.setDefaultInterfaceName(_:)`，节点未单独指定网卡时自动绑定该物理网卡。
 
 ---
 

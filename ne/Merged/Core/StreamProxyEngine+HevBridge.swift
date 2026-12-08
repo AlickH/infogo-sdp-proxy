@@ -361,8 +361,9 @@ extension StreamProxyEngine {
                         throw DialerError.transport(
                             "MITM 上游没有原生实现（策略 \(effective ?? "nil")）")
                     }
+                    let dialTarget = HostsResolver.proxyTargetHost(for: upstreamHost)
                     return try await withCheckedThrowingContinuation { continuation in
-                        native.connectTimed(host: upstreamHost, port: upstreamPort,
+                        native.connectTimed(host: dialTarget, port: upstreamPort,
                                             queue: .global(), timing: { _ in }) { result in
                             continuation.resume(with: result)
                         }
@@ -781,7 +782,8 @@ extension StreamProxyEngine {
                         connQueue.asyncAfter(deadline: .now() + slowThresholdSec, execute: timer)
                     }
 
-                    dialer.connectTimed(host: dialHost, port: port, queue: connQueue,
+                    let effectiveDialHost = HostsResolver.proxyTargetHost(for: dialHost)
+                    dialer.connectTimed(host: effectiveDialHost, port: port, queue: connQueue,
                                         timing: { [reqID, target, port] ms in
                         RequestLog.shared.markProxyReady(reqID, milliseconds: ms)
                         Diag.log("timing", "\(target):\(port) 代理就绪=\(ms)ms")
@@ -1530,7 +1532,8 @@ extension StreamProxyEngine {
             localAddress: "\(srcIP):\(srcPort)",
             remoteAddress: h?.realIP ?? target,
             country: Self.countryText(for: h?.realIP ?? target))
-        native.connectTimed(host: target, port: dstPort, queue: connQueue, timing: { ms in
+        let effectiveTarget = HostsResolver.proxyTargetHost(for: target)
+        native.connectTimed(host: effectiveTarget, port: dstPort, queue: connQueue, timing: { ms in
             RequestLog.shared.markProxyReady(reqID, milliseconds: ms)
         }) { result in
             switch result {

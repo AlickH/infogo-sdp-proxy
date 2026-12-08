@@ -13,6 +13,7 @@ protocol HelperControlHandler: AnyObject, Sendable {
     func stopDHCP() -> (Bool, String?)
     func setDevicePolicy(mac: String, allowed: Bool, staticIP: String?) -> (Bool, String?)
     func rescanDevices() -> (Bool, String?)
+    func setSystemSocksProxy(enabled: Bool, host: String, port: Int) -> (Bool, String?)
 }
 
 final class XPCServer: NSObject, NSXPCListenerDelegate, FlameHelperXPCProtocol, @unchecked Sendable {
@@ -184,6 +185,15 @@ final class XPCServer: NSObject, NSXPCListenerDelegate, FlameHelperXPCProtocol, 
             return
         }
         let (ok, err) = handler.rescanDevices()
+        reply(ok, err)
+    }
+
+    func setSystemSocksProxy(enabled: Bool, host: String, port: Int, reply: @escaping (Bool, String?) -> Void) {
+        guard let handler else {
+            reply(false, "helper not ready")
+            return
+        }
+        let (ok, err) = handler.setSystemSocksProxy(enabled: enabled, host: host, port: port)
         reply(ok, err)
     }
 }

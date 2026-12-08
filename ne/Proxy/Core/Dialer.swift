@@ -495,6 +495,14 @@ final class DialerRegistry: @unchecked Sendable {
         }
     }
 
+    private var unifiedDelayEnabled: Bool = true
+
+    func setUnifiedDelay(_ enabled: Bool) {
+        lock.lock()
+        unifiedDelayEnabled = enabled
+        lock.unlock()
+    }
+
     /// 校验 HTTP 状态码是否满足 expected-status（支持 `204`、`200/302`、`200-299`）。
     static func matchesExpectedStatus(_ code: Int, spec: String) -> Bool {
         let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -573,6 +581,11 @@ final class DialerRegistry: @unchecked Sendable {
         }
         timer.resume()
 
+        let unifiedDelay: Bool = {
+            lock.lock(); defer { lock.unlock() }
+            return unifiedDelayEnabled
+        }()
+        let connectStart = DispatchTime.now()
         dialer.connect(host: probeHost, port: probePort, queue: queue) { result in
             switch result {
             case .failure:
@@ -617,7 +630,8 @@ final class DialerRegistry: @unchecked Sendable {
                                 return
                             }
                         }
-                        let ns = DispatchTime.now().uptimeNanoseconds - httpStart.uptimeNanoseconds
+                        let startRef = unifiedDelay ? httpStart : connectStart
+                        let ns = DispatchTime.now().uptimeNanoseconds - startRef.uptimeNanoseconds
                         let ms = max(1.0, Double(ns) / 1_000_000)
                         completion(ms)
                     }

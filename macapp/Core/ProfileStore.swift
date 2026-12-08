@@ -228,7 +228,15 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             showErrorPageForReject: g.hasGeneralSection ? (g.showErrorPageForReject ?? false) : false,
             useLocalHostItemForProxy: g.hasGeneralSection ? (g.useLocalHostItemForProxy ?? false) : false,
             keepAliveInterval: g.hasGeneralSection ? (g.keepAliveInterval ?? 0) : 0,
-            globalClientFingerprint: g.hasGeneralSection ? (g.globalClientFingerprint ?? "") : ""
+            globalClientFingerprint: g.hasGeneralSection ? (g.globalClientFingerprint ?? "") : "",
+            unifiedDelay: g.hasGeneralSection ? (g.unifiedDelay ?? true) : true,
+            tcpConcurrent: g.hasGeneralSection ? (g.tcpConcurrent ?? false) : false,
+            findProcessMode: g.hasGeneralSection ? (g.findProcessMode ?? "strict") : "strict",
+            rawTCPKeywords: g.hasGeneralSection ? g.rawTCPKeywords : [],
+            allowDNSSVCB: g.hasGeneralSection ? (g.allowDNSSVCB ?? false) : false,
+            encryptedDNSSkipCertVerification: g.hasGeneralSection ? (g.encryptedDNSSkipCertVerification ?? false) : false,
+            icmpForwarding: g.hasGeneralSection ? (g.icmpForwarding ?? true) : true,
+            interfaceName: g.hasGeneralSection ? (g.interfaceName ?? "") : ""
         )
         let ec = MergedTunnel.parseHTTPAPI(g.hasGeneralSection ? g.httpAPI : nil)
         MergedTunnel.shared.applyProfileSettingsBatch(

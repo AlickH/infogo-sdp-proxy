@@ -407,6 +407,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         if on != connected {
             on = connected
             note("状态 → on=\(connected) (\(text)) NEVPNStatus=\(status.rawValue)")
+            syncSystemSocksProxy()
         }
         if status == .connected {
             let date = manager?.connection.connectedDate ?? connectedDate ?? Date()
@@ -632,7 +633,29 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     /// **完全不碰 NE**。
     func applyConfigLive(completion: (() -> Void)? = nil) {
         SharedStore.writeConfig(MergedTunnel.shared.providerConfiguration())
+        syncSystemSocksProxy()
         completion?()
+    }
+
+    private var lastSyncedSystemSocksKey = "0"
+
+    /// 根据接管模式、隧道状态与配置中的 `set-system-socks-proxy`，
+    /// 通过 FlameHelper 同步系统 SOCKS 代理（仅系统代理模式下生效）。
+    func syncSystemSocksProxy() {
+        let enabled = on
+            && takeoverMode.appliesSystemProxy
+            && (ProfileStore.shared.profile.general.setSystemSocksProxy ?? false)
+        let port = MergedTunnel.shared.localProxyConfig.socksPort
+        let key = enabled ? "1:127.0.0.1:\(port)" : "0"
+        guard key != lastSyncedSystemSocksKey else { return }
+        lastSyncedSystemSocksKey = key
+        Task { @MainActor in
+            HelperGatewayStore.shared.setSystemSocksProxy(
+                enabled: enabled,
+                host: "127.0.0.1",
+                port: port
+            )
+        }
     }
 
     /// 把当前 onDemand 与代理接管设置写进已加载的 manager（不一致才 save）。
@@ -767,6 +790,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         proxyRestartToken += 1
         UserDefaults.standard.set(mode.rawValue, forKey: Self.takeoverModeKey)
         MergedTunnel.shared.setTakeoverMode(mode)
+        syncSystemSocksProxy()
         note("接管模式 → \(mode.title)（运行时下发）")
         // macOS 不会在同一个 tunnel session 里撤销已经生效的系统代理：
         // setTunnelNetworkSettings 传 disabled settings 后 scutil 仍保留旧值，
