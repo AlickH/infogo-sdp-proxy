@@ -373,10 +373,14 @@ final class OverviewProbeStore {
     }
 
     var localNetworkInfo = LocalNetworkInfo()
+    var gatewayDeviceName: String = ""
     var natType: NATType? = nil
     var natProbing: Bool = false
     @ObservationIgnored private var natTask: Task<Void, Never>?
     @ObservationIgnored private var natGeneration = 0
+    @ObservationIgnored private var gatewayProbeTask: Task<Void, Never>?
+    @ObservationIgnored private var gatewayProbeGeneration = 0
+    @ObservationIgnored private var lastGatewayProbeIP = ""
 
     struct ProviderTrafficSummary: Identifiable, Equatable {
         let id: String
@@ -753,6 +757,7 @@ final class OverviewProbeStore {
         if force {
             WiFiName.shared.refresh()
         }
+        refreshGatewayDeviceInfo(force: force)
         refreshDomesticNetworkInfo(force: force)
         refreshGlobalNetworkInfo(force: force)
         refreshNATType(force: force)
@@ -763,6 +768,73 @@ final class OverviewProbeStore {
         if localNetworkInfo != next {
             localNetworkInfo = next
         }
+        if next.gatewayIPv4 != lastGatewayProbeIP {
+            refreshGatewayDeviceInfo(force: true)
+        } else if gatewayDeviceName.isEmpty && !next.gatewayIPv4.isEmpty {
+            refreshGatewayDeviceInfo(force: false)
+        }
+    }
+
+    func refreshGatewayDeviceInfo(force: Bool = false) {
+        let gwIP = localNetworkInfo.gatewayIPv4.trimmingCharacters(in: .whitespacesAndNewlines)
+        let iface = localNetworkInfo.interfaceName
+        guard !gwIP.isEmpty else {
+            gatewayProbeTask?.cancel()
+            gatewayProbeGeneration &+= 1
+            lastGatewayProbeIP = ""
+            if !gatewayDeviceName.isEmpty { gatewayDeviceName = "" }
+            return
+        }
+        if !force, gwIP == lastGatewayProbeIP, (!gatewayDeviceName.isEmpty || gatewayProbeTask != nil) {
+            return
+        }
+        lastGatewayProbeIP = gwIP
+
+        // 先尝试从 HelperGatewayStore 已有设备缓存读取（零网络开销）
+        if let dev = HelperGatewayStore.shared.deviceByIP[gwIP] {
+            let cached = Self.formatGatewayDeviceLabel(
+                model: dev.model,
+                vendor: dev.vendor,
+                hostname: dev.hostname
+            )
+            if !cached.isEmpty, gatewayDeviceName != cached {
+                gatewayDeviceName = cached
+            }
+        }
+
+        gatewayProbeTask?.cancel()
+        gatewayProbeGeneration &+= 1
+        let gen = gatewayProbeGeneration
+        gatewayProbeTask = Task.detached(priority: .utility) { [weak self] in
+            let detected = await GatewayDeviceDetector.detect(gatewayIP: gwIP, interfaceName: iface)
+            await MainActor.run {
+                guard let self, self.gatewayProbeGeneration == gen else { return }
+                self.gatewayProbeTask = nil
+                if let detected, !detected.isEmpty {
+                    if self.gatewayDeviceName != detected {
+                        self.gatewayDeviceName = detected
+                    }
+                } else if self.localNetworkInfo.gatewayIPv4 != gwIP {
+                    if !self.gatewayDeviceName.isEmpty {
+                        self.gatewayDeviceName = ""
+                    }
+                }
+            }
+        }
+    }
+
+    private static func formatGatewayDeviceLabel(model: String?, vendor: String?, hostname: String?) -> String {
+        if let model = model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+            return model
+        }
+        if let vendor = vendor?.trimmingCharacters(in: .whitespacesAndNewlines), !vendor.isEmpty {
+            return vendor.contains("路由") ? vendor : "\(vendor) 路由器"
+        }
+        if let hn = hostname?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !hn.isEmpty, !hn.contains("\u{FFFD}") {
+            return hn
+        }
+        return ""
     }
 
     func refreshNATType(force: Bool = false) {
@@ -1734,5 +1806,342 @@ private enum STUNNATDetector {
         guard let finalMapped = xorMapped ?? mapped else { return nil }
         return BindingReply(mapped: finalMapped, other: other)
     }
+}
+
+// MARK: - 默认网关路由器型号 / 厂商轻量探测
+
+private enum GatewayDeviceDetector {
+    static func detect(gatewayIP: String, interfaceName: String) async -> String? {
+        // 1. UPnP SSDP 探测（最快且常能拿到精确 modelName）
+        if let upnp = await probeUPnP(gatewayIP: gatewayIP, interfaceName: interfaceName), !upnp.isEmpty {
+            return upnp
+        }
+        // 2. HTTP 管理页标题 / Server 头探测
+        if let httpLabel = await probeHTTPTitle(gatewayIP: gatewayIP), !httpLabel.isEmpty {
+            return httpLabel
+        }
+        // 3. 内核 ARP 表 MAC + OUI 厂商兜底
+        if let mac = lookupGatewayMAC(gatewayIP: gatewayIP, interfaceName: interfaceName),
+           let vendor = vendorForMAC(mac) {
+            return vendor.contains("路由") ? vendor : "\(vendor) 路由器"
+        }
+        return nil
+    }
+
+    // MARK: UPnP SSDP
+
+    private static func probeUPnP(gatewayIP: String, interfaceName: String) async -> String? {
+        let locationURL: URL? = await Task.detached(priority: .utility) {
+            ssdpDiscoverLocation(gatewayIP: gatewayIP, interfaceName: interfaceName)
+        }.value
+        guard let locationURL else { return nil }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 1.2
+        cfg.timeoutIntervalForResource = 1.5
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        let session = URLSession(configuration: cfg)
+        defer { session.finishTasksAndInvalidate() }
+
+        guard let (data, resp) = try? await session.data(from: locationURL),
+              let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              !data.isEmpty else {
+            return nil
+        }
+        let xml = String(data: data.prefix(24_576), encoding: .utf8)
+            ?? String(data: data.prefix(24_576), encoding: .isoLatin1)
+            ?? ""
+        guard !xml.isEmpty else { return nil }
+
+        let modelName = extractXMLTag("modelName", in: xml)
+        let modelNumber = extractXMLTag("modelNumber", in: xml)
+        let friendlyName = extractXMLTag("friendlyName", in: xml)
+        let manufacturer = extractXMLTag("manufacturer", in: xml)
+
+        let rawModel = firstMeaningful([modelName, friendlyName, modelNumber])
+        if let rawModel {
+            if let mfg = manufacturer, !mfg.isEmpty,
+               !rawModel.localizedCaseInsensitiveContains(mfg),
+               rawModel.count <= 20 {
+                return cleanRouterLabel("\(mfg) \(rawModel)")
+            }
+            return cleanRouterLabel(rawModel)
+        }
+        if let mfg = firstMeaningful([manufacturer]) {
+            return cleanRouterLabel(mfg)
+        }
+        return nil
+    }
+
+    private static func ssdpDiscoverLocation(gatewayIP: String, interfaceName: String) -> URL? {
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        var tv = timeval(tv_sec: 0, tv_usec: 700_000)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        if !interfaceName.isEmpty {
+            var ifIdx = if_nametoindex(interfaceName)
+            if ifIdx != 0 {
+                setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifIdx, socklen_t(MemoryLayout<UInt32>.size))
+            }
+        }
+
+        let targets = [gatewayIP, "239.255.255.250"]
+        for host in targets {
+            let msg = "M-SEARCH * HTTP/1.1\r\nHOST: \(host):1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
+            var dst = sockaddr_in()
+            dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            dst.sin_family = sa_family_t(AF_INET)
+            dst.sin_port = CFSwapInt16HostToBig(1900)
+            guard inet_pton(AF_INET, host, &dst.sin_addr) == 1 else { continue }
+            _ = msg.withCString { ptr in
+                withUnsafePointer(to: &dst) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.sendto(fd, ptr, strlen(ptr), 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+        }
+
+        var buf = [UInt8](repeating: 0, count: 2048)
+        let deadline = Date().addingTimeInterval(0.75)
+        while Date() < deadline {
+            var src = sockaddr_in()
+            var srcLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let n = withUnsafeMutablePointer(to: &src) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.recvfrom(fd, &buf, buf.count, 0, sa, &srcLen)
+                }
+            }
+            guard n > 0 else { break }
+            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            inet_ntop(AF_INET, &src.sin_addr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
+            let senderIP = String(cString: ipBuf)
+            let text = String(bytes: buf[0..<n], encoding: .utf8) ?? ""
+            if senderIP == gatewayIP, let url = parseSSDPHeaderLocation(text, expectedHost: gatewayIP) {
+                return url
+            }
+        }
+        return nil
+    }
+
+    private static func parseSSDPHeaderLocation(_ raw: String, expectedHost: String) -> URL? {
+        for line in raw.components(separatedBy: "\r\n") {
+            let parts = line.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2,
+                  parts[0].trimmingCharacters(in: .whitespaces).caseInsensitiveCompare("LOCATION") == .orderedSame else {
+                continue
+            }
+            let val = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            if let url = URL(string: val), url.host == expectedHost {
+                return url
+            }
+        }
+        return nil
+    }
+
+    private static func extractXMLTag(_ tag: String, in xml: String) -> String? {
+        let open = "<\(tag)>"
+        let close = "</\(tag)>"
+        guard let r1 = xml.range(of: open, options: .caseInsensitive),
+              let r2 = xml.range(of: close, options: .caseInsensitive, range: r1.upperBound..<xml.endIndex) else {
+            return nil
+        }
+        let val = String(xml[r1.upperBound..<r2.lowerBound])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return val.isEmpty ? nil : val
+    }
+
+    // MARK: HTTP Title / Server
+
+    private static func probeHTTPTitle(gatewayIP: String) async -> String? {
+        guard let url = URL(string: "http://\(gatewayIP)/") else { return nil }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 1.0
+        cfg.timeoutIntervalForResource = 1.2
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        let session = URLSession(configuration: cfg)
+        defer { session.finishTasksAndInvalidate() }
+
+        var req = URLRequest(url: url, timeoutInterval: 1.0)
+        req.setValue("close", forHTTPHeaderField: "Connection")
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse else {
+            return nil
+        }
+        let html = String(data: data.prefix(16_384), encoding: .utf8)
+            ?? String(data: data.prefix(16_384), encoding: .isoLatin1)
+            ?? ""
+        if let title = extractXMLTag("title", in: html),
+           let clean = firstMeaningful([title]) {
+            return cleanRouterLabel(clean)
+        }
+        if let server = http.value(forHTTPHeaderField: "Server"),
+           let clean = firstMeaningful([server]) {
+            return cleanRouterLabel(clean)
+        }
+        return nil
+    }
+
+    private static func firstMeaningful(_ candidates: [String?]) -> String? {
+        let generic: Set<String> = [
+            "login", "log in", "sign in", "index", "home", "welcome", "untitled",
+            "router", "gateway", "wireless router", "internet gateway device",
+            "404", "404 not found", "403 forbidden", "401 unauthorized",
+            "nginx", "apache", "lighttpd", "uhttpd", "httpd", "goahead", "boa", "mini_httpd",
+            "登录", "管理", "路由器", "欢迎", "首页", "跳转中", "redirect", "loading", "document"
+        ]
+        for item in candidates {
+            guard let raw = item?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else { continue }
+            let lower = raw.lowercased()
+            if generic.contains(lower) { continue }
+            if lower.hasPrefix("404 ") || lower.hasPrefix("301 ") || lower.hasPrefix("302 ") { continue }
+            if raw.count > 40 { continue }
+            return raw
+        }
+        return nil
+    }
+
+    private static func cleanRouterLabel(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for suffix in [" - 登录", " - Login", " Login", " Web Management", " 管理界面"] {
+            if s.hasSuffix(suffix) {
+                s = String(s.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        if s.count > 26 {
+            s = String(s.prefix(25)) + "…"
+        }
+        return s
+    }
+
+    // MARK: 内核 ARP 表 + OUI 厂商查询
+
+    private static func lookupGatewayMAC(gatewayIP: String, interfaceName: String) -> String? {
+        if let mac = readKernelARPMAC(forIP: gatewayIP) {
+            return mac
+        }
+        // 触发一次绑定物理网卡的轻量 UDP 包以填充内核 ARP 缓存
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        if fd >= 0 {
+            if !interfaceName.isEmpty {
+                var ifIdx = if_nametoindex(interfaceName)
+                if ifIdx != 0 {
+                    setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifIdx, socklen_t(MemoryLayout<UInt32>.size))
+                }
+            }
+            var dst = sockaddr_in()
+            dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            dst.sin_family = sa_family_t(AF_INET)
+            dst.sin_port = CFSwapInt16HostToBig(9)
+            if inet_pton(AF_INET, gatewayIP, &dst.sin_addr) == 1 {
+                var byte: UInt8 = 0
+                _ = withUnsafePointer(to: &dst) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.sendto(fd, &byte, 1, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+            Darwin.close(fd)
+            usleep(35_000)
+        }
+        return readKernelARPMAC(forIP: gatewayIP)
+    }
+
+    private static func readKernelARPMAC(forIP targetIP: String) -> String? {
+        var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_LLINFO]
+        var len: size_t = 0
+        guard sysctl(&mib, UInt32(mib.count), nil, &len, nil, 0) == 0, len > 0 else {
+            return nil
+        }
+        var buf = [UInt8](repeating: 0, count: len)
+        guard sysctl(&mib, UInt32(mib.count), &buf, &len, nil, 0) == 0 else {
+            return nil
+        }
+
+        let rtmHeaderSize = MemoryLayout<rt_msghdr>.stride
+        var offset = 0
+        while offset + rtmHeaderSize <= len {
+            let msglen = buf.withUnsafeBytes { raw -> Int in
+                let hdr = raw.load(fromByteOffset: offset, as: rt_msghdr.self)
+                return Int(hdr.rtm_msglen)
+            }
+            guard msglen > rtmHeaderSize, offset + msglen <= len else { break }
+
+            let saOffset = offset + rtmHeaderSize
+            if saOffset + MemoryLayout<sockaddr_in>.size <= offset + msglen {
+                let ipString: String? = buf.withUnsafeBytes { raw in
+                    let sin = raw.load(fromByteOffset: saOffset, as: sockaddr_in.self)
+                    guard sin.sin_family == sa_family_t(AF_INET) else { return nil }
+                    var addr = sin.sin_addr
+                    var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                    inet_ntop(AF_INET, &addr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
+                    return String(cString: ipBuf)
+                }
+                if ipString == targetIP {
+                    let sinLen = Int(buf[saOffset])
+                    let saRound = sinLen > 0 ? ((sinLen + 3) & ~3) : 16
+                    let sdlOffset = saOffset + saRound
+                    if sdlOffset + 8 <= offset + msglen {
+                        let family = buf[sdlOffset + 1]
+                        let nlen = Int(buf[sdlOffset + 5])
+                        let alen = Int(buf[sdlOffset + 6])
+                        let macStart = sdlOffset + 8 + nlen
+                        if family == UInt8(AF_LINK), alen == 6, macStart + 6 <= offset + msglen {
+                            let bytes = (0..<6).map { buf[macStart + $0] }
+                            if bytes.contains(where: { $0 != 0 }) {
+                                return bytes.map { String(format: "%02x", $0) }.joined(separator: ":")
+                            }
+                        }
+                    }
+                }
+            }
+            offset += msglen
+        }
+        return nil
+    }
+
+    private static func vendorForMAC(_ mac: String) -> String? {
+        let parts = mac.lowercased().split(separator: ":")
+        guard parts.count == 6, let first = UInt8(parts[0], radix: 16) else { return nil }
+        guard (first & 0x03) != 0x02 else { return nil } // 跳过隐私随机 MAC
+        let prefix = "\(parts[0]):\(parts[1]):\(parts[2])"
+        return routerOUITable[prefix]
+    }
+
+    private static let routerOUITable: [String: String] = [
+        // 华为
+        "00:e0:fc": "华为", "04:f9:38": "华为", "10:47:80": "华为", "20:0b:c7": "华为",
+        "24:09:95": "华为", "28:31:52": "华为", "34:6b:d3": "华为", "48:46:fb": "华为",
+        "88:cf:98": "华为", "9c:28:ef": "华为", "ac:85:3d": "华为", "c4:ff:1f": "华为",
+        "d4:6a:a8": "华为", "e4:c2:d1": "华为", "f4:cb:52": "华为",
+        // 小米 / Redmi
+        "04:cf:8c": "小米", "10:2a:b3": "小米", "14:f6:5a": "小米", "28:6c:07": "小米",
+        "34:ce:00": "小米", "38:a4:ed": "小米", "4c:63:71": "小米", "50:64:2b": "小米",
+        "64:09:80": "小米", "78:11:dc": "小米", "8c:be:be": "小米", "9c:99:a0": "小米",
+        // 华硕
+        "04:92:26": "华硕", "0c:9d:92": "华硕", "1c:87:2c": "华硕", "2c:56:dc": "华硕",
+        "30:5a:3a": "华硕", "38:d5:47": "华硕", "50:46:5d": "华硕", "70:8b:cd": "华硕",
+        "a0:36:bc": "华硕", "ac:22:0b": "华硕", "b0:6e:bf": "华硕", "d8:50:e6": "华硕",
+        "f0:79:59": "华硕", "f8:32:e4": "华硕",
+        // TP-Link
+        "14:cf:92": "TP-Link", "50:c7:bf": "TP-Link", "60:e3:27": "TP-Link", "98:da:c4": "TP-Link",
+        "b0:4e:26": "TP-Link", "c0:25:e9": "TP-Link", "d8:07:b6": "TP-Link", "ec:08:6b": "TP-Link",
+        "f4:ec:38": "TP-Link",
+        // Netgear / D-Link / Linksys
+        "00:14:6c": "Netgear", "20:e5:2a": "Netgear", "9c:3d:cf": "Netgear",
+        "a0:40:a0": "Netgear", "c4:04:15": "Netgear", "00:1e:58": "D-Link", "1c:7e:e5": "D-Link",
+        "00:23:69": "Linksys", "c0:56:27": "Linksys",
+        // Ubiquiti / MikroTik / H3C / 锐捷 / GL.iNet
+        "04:18:d6": "Ubiquiti", "18:e8:29": "Ubiquiti", "24:a4:3c": "Ubiquiti",
+        "74:83:c2": "Ubiquiti", "80:2a:a8": "Ubiquiti", "f0:9f:c2": "Ubiquiti",
+        "4c:5e:0c": "MikroTik", "64:d1:54": "MikroTik", "b8:69:f4": "MikroTik", "d4:ca:6d": "MikroTik",
+        "00:0f:e2": "H3C", "38:22:d6": "H3C", "70:f9:6d": "H3C",
+        "58:69:6c": "锐捷", "00:d0:f8": "锐捷",
+        "94:83:c4": "GL.iNet",
+    ]
 }
 

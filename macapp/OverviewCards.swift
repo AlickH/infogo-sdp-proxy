@@ -974,10 +974,7 @@ private struct NetworkInfoContent: View {
                     ipv4: local.gatewayIPv4,
                     ipv6: local.gatewayIPv6
                 ) {
-                    Text(local.interfaceName.isEmpty ? "默认路由" : "默认路由 · \(local.interfaceName)")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
+                    GatewayTitleLeaf(interfaceName: local.interfaceName)
                 }
 
                 sectionDivider
@@ -1137,13 +1134,12 @@ private struct NetworkInfoContent: View {
                         .fill(natDotColor(nat))
                         .frame(width: 6, height: 6)
                     Text(nat.shortTitle)
-                        .font(.caption.weight(.regular))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Color.white.opacity(0.18), in: Capsule())
+                .frame(height: 22)
+                .overviewOutlinedCapsuleTag(tint: Color.white.opacity(0.82))
                 .help(nat.detailHint)
             } else {
                 Text("未探测")
@@ -1258,7 +1254,27 @@ private struct LocalInterfaceTitleLeaf: View {
         let ssid = isWiFi ? wifi.ssid : nil
         let displayTitle: String = {
             guard let ssid, !ssid.isEmpty else { return baseTitle }
-            return interfaceName.isEmpty ? ssid : "\(interfaceName) · \(ssid)"
+            return interfaceName.isEmpty ? ssid : "\(ssid) · \(interfaceName)"
+        }()
+        Text(displayTitle)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.white)
+            .lineLimit(1)
+    }
+}
+
+/// 网关标题叶：单独订阅探测到的路由器型号/厂商，避免异步探测回包触发整张网络信息卡重绘。
+private struct GatewayTitleLeaf: View {
+    let interfaceName: String
+    private let probes = OverviewProbeStore.shared
+
+    var body: some View {
+        let model = probes.gatewayDeviceName
+        let displayTitle: String = {
+            if !model.isEmpty {
+                return interfaceName.isEmpty ? model : "\(model) · \(interfaceName)"
+            }
+            return interfaceName.isEmpty ? "默认路由" : "默认路由 · \(interfaceName)"
         }()
         Text(displayTitle)
             .font(.subheadline.weight(.semibold))
