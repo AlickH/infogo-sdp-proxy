@@ -340,7 +340,42 @@ final class OverviewProbeStore {
         var ipv6Failed = false
     }
 
+    enum NATType: Equatable, Sendable {
+        case openInternet
+        case fullCone
+        case restrictedCone
+        case portRestrictedCone
+        case symmetric
+        case udpBlocked
+
+        var shortTitle: String {
+            switch self {
+            case .openInternet: return "公网直连"
+            case .fullCone: return "NAT1 · Full Cone"
+            case .restrictedCone: return "NAT2 · Restricted"
+            case .portRestrictedCone: return "NAT3 · Port Restricted"
+            case .symmetric: return "NAT4 · Symmetric"
+            case .udpBlocked: return "UDP 不可用"
+            }
+        }
+
+        var detailHint: String {
+            switch self {
+            case .openInternet: return "本机直接拥有公网 IPv4，无 NAT 转换"
+            case .fullCone: return "完全锥形 NAT（NAT1），P2P / 游戏联机穿透效果最好"
+            case .restrictedCone: return "地址受限锥形 NAT（NAT2），大多数 P2P 可正常打洞"
+            case .portRestrictedCone: return "端口受限锥形 NAT（NAT3），常规家用宽带常见类型"
+            case .symmetric: return "对称型 NAT（NAT4），P2P 直连打洞困难，通常需要中继"
+            case .udpBlocked: return "STUN UDP 探测无响应，当前链路或代理节点可能不支持 UDP"
+            }
+        }
+    }
+
     var localNetworkInfo = LocalNetworkInfo()
+    var natType: NATType? = nil
+    var natProbing: Bool = false
+    @ObservationIgnored private var natTask: Task<Void, Never>?
+    @ObservationIgnored private var natGeneration = 0
 
     struct ProviderTrafficSummary: Identifiable, Equatable {
         let id: String
@@ -716,12 +751,30 @@ final class OverviewProbeStore {
         refreshLocalNetworkInfo()
         refreshDomesticNetworkInfo(force: force)
         refreshGlobalNetworkInfo(force: force)
+        refreshNATType(force: force)
     }
 
     func refreshLocalNetworkInfo() {
         let next = Self.detectLocalNetworkInfo()
         if localNetworkInfo != next {
             localNetworkInfo = next
+        }
+    }
+
+    func refreshNATType(force: Bool = false) {
+        if !force, natProbing { return }
+        natTask?.cancel()
+        natGeneration &+= 1
+        let gen = natGeneration
+        let localIPv4 = localNetworkInfo.lanIPv4
+        natProbing = true
+        natTask = Task.detached(priority: .utility) { [weak self] in
+            let detected = STUNNATDetector.detect(localIPv4: localIPv4)
+            await MainActor.run {
+                guard let self, self.natGeneration == gen else { return }
+                self.natType = detected
+                self.natProbing = false
+            }
         }
     }
 
@@ -1439,6 +1492,233 @@ struct OverviewCardLayoutPopover: View {
             .padding(.bottom, 12)
         }
         .frame(width: 260)
+    }
+}
+
+// MARK: - UDP STUN NAT 类型探测（RFC 3489 / RFC 5780）
+
+private enum STUNNATDetector {
+    private struct Endpoint: Equatable {
+        let ip: String
+        let port: UInt16
+    }
+
+    private struct BindingReply {
+        let mapped: Endpoint
+        let other: Endpoint?
+    }
+
+    /// 优先选用支持双 IP / 双端口 CHANGE-REQUEST 的公共 STUN 服务器。
+    private static let servers: [(host: String, port: UInt16)] = [
+        ("stun.miwifi.com", 3478),
+        ("stun.chat.bilibili.com", 3478),
+        ("stun.syncthing.net", 3478),
+        ("stun.qq.com", 3478),
+    ]
+
+    static func detect(localIPv4: String) -> OverviewProbeStore.NATType {
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return .udpBlocked }
+        defer { Darwin.close(fd) }
+
+        var localAddr = sockaddr_in()
+        localAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        localAddr.sin_family = sa_family_t(AF_INET)
+        localAddr.sin_port = 0
+        localAddr.sin_addr.s_addr = INADDR_ANY.bigEndian
+        let bindOK = withUnsafePointer(to: &localAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+        guard bindOK else { return .udpBlocked }
+
+        for server in servers {
+            guard let primaryIP = resolveIPv4(host: server.host) else { continue }
+            let primary = Endpoint(ip: primaryIP, port: server.port)
+
+            // Test 1：标准 Binding Request，拿到公网映射地址与 OTHER/CHANGED-ADDRESS
+            guard let reply1 = sendBinding(fd: fd, to: primary, changeFlags: nil, attempts: 2, timeoutMs: 700) else {
+                continue
+            }
+
+            if !localIPv4.isEmpty && reply1.mapped.ip == localIPv4 {
+                return .openInternet
+            }
+
+            // Test 1B：要求服务器换 IP + 换端口回包（Full Cone 判定）
+            if sendBinding(fd: fd, to: primary, changeFlags: 0x06, attempts: 2, timeoutMs: 650) != nil {
+                return .fullCone
+            }
+
+            // Test 2：向备用 IP:Port（或另一台 STUN 服务器）发请求，比对映射端口是否变化（Symmetric 判定）
+            let secondaryTarget: Endpoint? = reply1.other ?? fallbackSecondaryEndpoint(excluding: server.host)
+            if let secondary = secondaryTarget,
+               let reply2 = sendBinding(fd: fd, to: secondary, changeFlags: nil, attempts: 2, timeoutMs: 700) {
+                if reply2.mapped != reply1.mapped {
+                    return .symmetric
+                }
+            }
+
+            // Test 3：要求服务器仅换端口回包（Restricted vs Port Restricted 判定）
+            if sendBinding(fd: fd, to: primary, changeFlags: 0x02, attempts: 2, timeoutMs: 650) != nil {
+                return .restrictedCone
+            }
+            return .portRestrictedCone
+        }
+
+        return .udpBlocked
+    }
+
+    private static func fallbackSecondaryEndpoint(excluding host: String) -> Endpoint? {
+        for s in servers where s.host != host {
+            if let ip = resolveIPv4(host: s.host) {
+                return Endpoint(ip: ip, port: s.port)
+            }
+        }
+        return nil
+    }
+
+    private static func resolveIPv4(host: String) -> String? {
+        var hints = addrinfo()
+        hints.ai_family = AF_INET
+        hints.ai_socktype = SOCK_DGRAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &res) == 0, let first = res else { return nil }
+        defer { freeaddrinfo(res) }
+        var cur: UnsafeMutablePointer<addrinfo>? = first
+        while let info = cur {
+            defer { cur = info.pointee.ai_next }
+            guard let sa = info.pointee.ai_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
+            var buf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(sa, info.pointee.ai_addrlen, &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                return String(cString: buf)
+            }
+        }
+        return nil
+    }
+
+    private static func sendBinding(
+        fd: Int32,
+        to target: Endpoint,
+        changeFlags: UInt32?,
+        attempts: Int,
+        timeoutMs: Int32
+    ) -> BindingReply? {
+        var dest = sockaddr_in()
+        dest.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        dest.sin_family = sa_family_t(AF_INET)
+        dest.sin_port = target.port.bigEndian
+        guard target.ip.withCString({ inet_pton(AF_INET, $0, &dest.sin_addr) }) == 1 else {
+            return nil
+        }
+
+        var txID = [UInt8](repeating: 0, count: 12)
+        for i in 0..<12 { txID[i] = UInt8.random(in: 0...255) }
+
+        var packet: [UInt8] = [
+            0x00, 0x01,                                 // Binding Request
+            0x00, changeFlags == nil ? 0x00 : 0x08,     // Message Length
+            0x21, 0x12, 0xA4, 0x42,                     // RFC 5389 Magic Cookie
+        ]
+        packet.append(contentsOf: txID)
+        if let flags = changeFlags {
+            packet.append(contentsOf: [0x00, 0x03, 0x00, 0x04]) // CHANGE-REQUEST
+            packet.append(UInt8((flags >> 24) & 0xFF))
+            packet.append(UInt8((flags >> 16) & 0xFF))
+            packet.append(UInt8((flags >> 8) & 0xFF))
+            packet.append(UInt8(flags & 0xFF))
+        }
+
+        var recvBuf = [UInt8](repeating: 0, count: 1024)
+        for _ in 0..<attempts {
+            let sent = packet.withUnsafeBytes { buf -> Int in
+                withUnsafePointer(to: &dest) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.sendto(fd, buf.baseAddress, buf.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+            guard sent == packet.count else { continue }
+
+            let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutMs) * 1_000_000
+            while true {
+                let now = DispatchTime.now().uptimeNanoseconds
+                if now >= deadline { break }
+                let remainMs = Int32(max(1, (deadline - now) / 1_000_000))
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let ready = Darwin.poll(&pfd, 1, remainMs)
+                if ready <= 0 { break }
+                var from = sockaddr_storage()
+                var fromLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                let n = recvBuf.withUnsafeMutableBytes { buf -> Int in
+                    withUnsafeMutablePointer(to: &from) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                            Darwin.recvfrom(fd, buf.baseAddress, buf.count, 0, sa, &fromLen)
+                        }
+                    }
+                }
+                guard n >= 20 else { continue }
+                if let parsed = parseBindingResponse(Array(recvBuf[0..<n]), expectedTxID: txID) {
+                    return parsed
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func parseBindingResponse(_ data: [UInt8], expectedTxID: [UInt8]) -> BindingReply? {
+        guard data.count >= 20 else { return nil }
+        let msgType = (UInt16(data[0]) << 8) | UInt16(data[1])
+        guard msgType == 0x0101 else { return nil } // Binding Success Response
+        let msgLen = Int((UInt16(data[2]) << 8) | UInt16(data[3]))
+        guard 20 + msgLen <= data.count else { return nil }
+        for i in 0..<12 where data[8 + i] != expectedTxID[i] {
+            return nil
+        }
+
+        var xorMapped: Endpoint?
+        var mapped: Endpoint?
+        var other: Endpoint?
+
+        var offset = 20
+        let end = 20 + msgLen
+        while offset + 4 <= end {
+            let attrType = (UInt16(data[offset]) << 8) | UInt16(data[offset + 1])
+            let attrLen = Int((UInt16(data[offset + 2]) << 8) | UInt16(data[offset + 3]))
+            offset += 4
+            guard offset + attrLen <= end else { break }
+
+            if attrLen >= 8 {
+                let family = data[offset + 1]
+                if family == 0x01 { // IPv4
+                    let rawPort = (UInt16(data[offset + 2]) << 8) | UInt16(data[offset + 3])
+                    let b0 = data[offset + 4]
+                    let b1 = data[offset + 5]
+                    let b2 = data[offset + 6]
+                    let b3 = data[offset + 7]
+                    switch attrType {
+                    case 0x0020: // XOR-MAPPED-ADDRESS
+                        let port = rawPort ^ 0x2112
+                        let ip = "\(b0 ^ 0x21).\(b1 ^ 0x12).\(b2 ^ 0xA4).\(b3 ^ 0x42)"
+                        xorMapped = Endpoint(ip: ip, port: port)
+                    case 0x0001: // MAPPED-ADDRESS
+                        let ip = "\(b0).\(b1).\(b2).\(b3)"
+                        mapped = Endpoint(ip: ip, port: rawPort)
+                    case 0x802B, 0x0005: // OTHER-ADDRESS / CHANGED-ADDRESS
+                        let ip = "\(b0).\(b1).\(b2).\(b3)"
+                        other = Endpoint(ip: ip, port: rawPort)
+                    default:
+                        break
+                    }
+                }
+            }
+            let padded = (attrLen + 3) & ~3
+            offset += padded
+        }
+
+        guard let finalMapped = xorMapped ?? mapped else { return nil }
+        return BindingReply(mapped: finalMapped, other: other)
     }
 }
 
