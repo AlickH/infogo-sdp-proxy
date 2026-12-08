@@ -43,11 +43,16 @@ struct OverviewPane: View {
         .onDisappear {
             OverviewScrollCoordinator.shared.isScrolling = false
         }
-        .onReceive(HelperGatewayStore.shared.$isHelperRunning.removeDuplicates()) { _ in
-            syncHelperAvailability()
-        }
-        .onReceive(HelperGatewayStore.shared.$features.removeDuplicates()) { _ in
-            syncHelperAvailability()
+        .onReceive(
+            HelperGatewayStore.shared.$isHelperRunning
+                .combineLatest(HelperGatewayStore.shared.$features)
+                .map { running, features in
+                    (running && features.contains("gateway"), running && features.contains("dhcp"))
+                }
+                .removeDuplicates { $0 == $1 }
+        ) { gw, dhcp in
+            if hasGatewayHelper != gw { hasGatewayHelper = gw }
+            if hasDHCPHelper != dhcp { hasDHCPHelper = dhcp }
         }
     }
 
