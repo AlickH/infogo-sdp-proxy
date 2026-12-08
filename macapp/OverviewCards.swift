@@ -1129,7 +1129,7 @@ private struct NetworkInfoContent: View {
                         .fill(natDotColor(nat))
                         .frame(width: 6, height: 6)
                     Text(nat.shortTitle)
-                        .font(.caption.weight(.semibold))
+                        .font(.caption.weight(.regular))
                         .foregroundStyle(.white)
                         .lineLimit(1)
                 }
@@ -1139,7 +1139,7 @@ private struct NetworkInfoContent: View {
                 .help(nat.detailHint)
             } else {
                 Text("未探测")
-                    .font(.caption.weight(.medium))
+                    .font(.caption.weight(.regular))
                     .foregroundStyle(.white.opacity(0.62))
             }
         }
@@ -1233,7 +1233,7 @@ private struct NetworkInfoContent: View {
 
     private func ipVersionTag(_ label: String, active: Bool) -> some View {
         Text(label)
-            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+            .font(.system(size: 9.5, weight: .regular, design: .monospaced))
             .foregroundStyle(.white.opacity(active ? 0.94 : 0.52))
             .padding(.horizontal, 5)
             .padding(.vertical, 1.5)

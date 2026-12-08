@@ -351,10 +351,10 @@ final class OverviewProbeStore {
         var shortTitle: String {
             switch self {
             case .openInternet: return "公网直连"
-            case .fullCone: return "NAT1 · Full Cone"
-            case .restrictedCone: return "NAT2 · Restricted"
-            case .portRestrictedCone: return "NAT3 · Port Restricted"
-            case .symmetric: return "NAT4 · Symmetric"
+            case .fullCone: return "NAT1 · 完全锥形"
+            case .restrictedCone: return "NAT2 · 地址受限"
+            case .portRestrictedCone: return "NAT3 · 端口受限"
+            case .symmetric: return "NAT4 · 对称型"
             case .udpBlocked: return "UDP 不可用"
             }
         }
