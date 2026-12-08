@@ -1040,7 +1040,7 @@ enum OverviewCardID: String, CaseIterable, Identifiable, Codable, Sendable {
         case .recentRequests: return "list.bullet.rectangle"
         case .capabilities: return "switch.2"
         case .lanProxy: return "antenna.radiowaves.left.and.right"
-        case .lanGateway: return "network"
+        case .lanGateway: return "rectangle.connected.to.line.below"
         case .dhcpServer: return "wifi.router"
         case .latency: return "speedometer"
         case .availability: return "checkmark.seal"

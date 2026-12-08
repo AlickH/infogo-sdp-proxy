@@ -1362,7 +1362,7 @@ struct OverviewLANGatewayCard: View {
     var body: some View {
         OverviewGlassCard(
             title: "局域网网关",
-            systemImage: "network",
+            systemImage: "rectangle.connected.to.line.below",
             gradient: gradient
         ) {
             OverviewGlassCapsuleButton(title: "网关") {
