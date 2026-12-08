@@ -320,6 +320,7 @@ final class OverviewProbeStore {
 
     struct LocalNetworkInfo: Equatable, Sendable {
         var interfaceName: String = ""
+        var isWiFi: Bool = false
         var lanIPv4: String = ""
         var lanIPv6: String = ""
         var gatewayIPv4: String = ""
@@ -749,6 +750,9 @@ final class OverviewProbeStore {
 
     func refreshNetworkInfo(force: Bool = false) {
         refreshLocalNetworkInfo()
+        if force {
+            WiFiName.shared.refresh()
+        }
         refreshDomesticNetworkInfo(force: force)
         refreshGlobalNetworkInfo(force: force)
         refreshNATType(force: force)
@@ -975,8 +979,18 @@ final class OverviewProbeStore {
             gatewayIPv6 = findRouter(proto: "IPv6", preferIface: primaryIface)
         }
 
+        var isWiFi = false
+        if !primaryIface.isEmpty,
+           let allIfaces = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] {
+            isWiFi = allIfaces.contains { iface in
+                (SCNetworkInterfaceGetBSDName(iface) as String?) == primaryIface
+                    && SCNetworkInterfaceGetInterfaceType(iface) == kSCNetworkInterfaceTypeIEEE80211
+            }
+        }
+
         return LocalNetworkInfo(
             interfaceName: primaryIface,
+            isWiFi: isWiFi,
             lanIPv4: lanIPv4,
             lanIPv6: lanIPv6,
             gatewayIPv4: gatewayIPv4,

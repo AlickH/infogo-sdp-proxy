@@ -42,7 +42,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .general: return "switch.2"
         case .policy: return "point.3.connected.trianglepath.dotted"
         case .requests: return "arrow.up.arrow.down.circle"
-        case .gateway: return "network"
+        case .gateway: return "rectangle.connected.to.line.below"
         case .diagnostics: return "waveform.path.ecg"
         case .logs: return "text.alignleft"
         case .proxies: return "target"

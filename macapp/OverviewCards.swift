@@ -955,22 +955,30 @@ private struct NetworkInfoContent: View {
                 // 1. 内网（本机物理网卡 IPv4 / IPv6）
                 localInfoSection(
                     symbol: "laptopcomputer",
-                    leftTitle: local.interfaceName.isEmpty ? "本机接口" : local.interfaceName,
                     badge: "内网",
                     ipv4: local.lanIPv4,
                     ipv6: local.lanIPv6
-                )
+                ) {
+                    LocalInterfaceTitleLeaf(
+                        interfaceName: local.interfaceName,
+                        isWiFi: local.isWiFi
+                    )
+                }
 
                 sectionDivider
 
                 // 2. 网关（默认路由 IPv4 / IPv6）
                 localInfoSection(
                     symbol: "wifi.router",
-                    leftTitle: local.interfaceName.isEmpty ? "默认路由" : "默认路由 · \(local.interfaceName)",
                     badge: "网关",
                     ipv4: local.gatewayIPv4,
                     ipv6: local.gatewayIPv6
-                )
+                ) {
+                    Text(local.interfaceName.isEmpty ? "默认路由" : "默认路由 · \(local.interfaceName)")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                }
 
                 sectionDivider
 
@@ -1169,22 +1177,19 @@ private struct NetworkInfoContent: View {
             .padding(.vertical, 10)
     }
 
-    private func localInfoSection(
+    private func localInfoSection<TitleView: View>(
         symbol: String,
-        leftTitle: String,
         badge: String,
         ipv4: String,
-        ipv6: String
+        ipv6: String,
+        @ViewBuilder title: () -> TitleView
     ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Image(systemName: symbol)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.white)
-                Text(leftTitle)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
+                title()
                 Spacer(minLength: 8)
                 Text(badge)
                     .font(.caption.weight(.semibold))
@@ -1239,6 +1244,26 @@ private struct NetworkInfoContent: View {
             .padding(.vertical, 1.5)
             .background(Color.white.opacity(active ? 0.22 : 0.10), in: Capsule())
             .fixedSize()
+    }
+}
+
+/// 内网接口标题叶：仅在 Wi-Fi 接口时订阅 WiFiName.shared.ssid，避免 SSID 变化触发整张网络信息卡重绘。
+private struct LocalInterfaceTitleLeaf: View {
+    let interfaceName: String
+    let isWiFi: Bool
+    private let wifi = WiFiName.shared
+
+    var body: some View {
+        let baseTitle = interfaceName.isEmpty ? "本机接口" : interfaceName
+        let ssid = isWiFi ? wifi.ssid : nil
+        let displayTitle: String = {
+            guard let ssid, !ssid.isEmpty else { return baseTitle }
+            return interfaceName.isEmpty ? ssid : "\(interfaceName) · \(ssid)"
+        }()
+        Text(displayTitle)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.white)
+            .lineLimit(1)
     }
 }
 
