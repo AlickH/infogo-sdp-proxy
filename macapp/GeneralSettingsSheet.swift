@@ -379,6 +379,7 @@ struct GeneralPane: View {
 
 struct GeneralItemDetailPage: View {
     let kind: GeneralItemKind
+    @ObservedObject var nav: Navigation
     @ObservedObject private var store = ProfileStore.shared
 
     private var g: Profile.GeneralSettings { store.profile.general }
@@ -387,9 +388,9 @@ struct GeneralItemDetailPage: View {
     var body: some View {
         switch kind {
         case .httpListen:
-            GeneralListenDetailPage(isHTTP: true)
+            GeneralListenDetailPage(isHTTP: true, nav: nav)
         case .socks5Listen:
-            GeneralListenDetailPage(isHTTP: false)
+            GeneralListenDetailPage(isHTTP: false, nav: nav)
         case .skipProxy:
             GeneralListDetailPage(
                 title: "跳过代理",
@@ -489,6 +490,7 @@ struct GeneralItemDetailPage: View {
                 footer: "用于外部脚本或仪表盘控制接口，格式为 密钥@监听地址:端口（或仅 地址:端口）。",
                 initialValue: g.httpAPI ?? "",
                 readOnly: readOnly,
+                nav: nav,
                 onSave: { val in
                     updateGeneral { $0.httpAPI = val.isEmpty ? nil : val }
                     return nil
@@ -502,6 +504,7 @@ struct GeneralItemDetailPage: View {
                 footer: "全局默认代理测速 URL；策略组或节点自身设置的测速 URL 优先级更高。",
                 initialValue: g.proxyTestURL ?? "",
                 readOnly: readOnly,
+                nav: nav,
                 onSave: { val in
                     if !val.isEmpty && !Profile.GeneralSettings.isValidHTTPURL(val) {
                         return "请输入有效的 http:// 或 https:// 地址"
@@ -518,6 +521,7 @@ struct GeneralItemDetailPage: View {
                 footer: "用于直连检测互联网可达性的测试 URL。",
                 initialValue: g.internetTestURL ?? "",
                 readOnly: readOnly,
+                nav: nav,
                 onSave: { val in
                     if !val.isEmpty && !Profile.GeneralSettings.isValidHTTPURL(val) {
                         return "请输入有效的 http:// 或 https:// 地址"
@@ -534,6 +538,7 @@ struct GeneralItemDetailPage: View {
                 footer: "全局测速超时时间（秒），留空则使用默认值。",
                 initialValue: g.testTimeout.map(String.init) ?? "",
                 readOnly: readOnly,
+                nav: nav,
                 onSave: { val in
                     if val.isEmpty {
                         updateGeneral { $0.testTimeout = nil }
@@ -554,6 +559,7 @@ struct GeneralItemDetailPage: View {
                 footer: "定期发送 TCP Keep-Alive 探测包的间隔（秒），避免长连接被网关静默断开。",
                 initialValue: g.keepAliveInterval.map(String.init) ?? "",
                 readOnly: readOnly,
+                nav: nav,
                 onSave: { val in
                     if val.isEmpty {
                         updateGeneral { $0.keepAliveInterval = nil }
@@ -825,19 +831,26 @@ private struct GeneralTextDetailPage: View {
     let footer: String
     let initialValue: String
     let readOnly: Bool
+    @ObservedObject var nav: Navigation
     let onSave: (String) -> String?
 
     @State private var text = ""
+    @State private var savedValue = ""
     @State private var error = ""
-    @State private var savedTip = false
+    @State private var confirmingDiscard = false
+
+    private var hasUnsavedChanges: Bool {
+        !readOnly && text.trimmingCharacters(in: .whitespacesAndNewlines) != savedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     var body: some View {
         Form {
             Section {
-                TextField(title, text: $text, prompt: Text(placeholder))
+                TextField("", text: $text, prompt: Text(placeholder))
+                    .labelsHidden()
                     .font(.system(size: 12, design: .monospaced))
                     .disabled(readOnly)
-                    .onSubmit { commit(text) }
+                    .onSubmit { _ = commit(text) }
                 if !error.isEmpty {
                     Text(error)
                         .font(.system(size: 11))
@@ -851,40 +864,71 @@ private struct GeneralTextDetailPage: View {
                     .foregroundStyle(.secondary)
             }
 
-            if !readOnly {
+            if !readOnly && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Section {
-                    HStack {
-                        Button("保存") { commit(text) }
-                        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Button("清除（恢复默认）") {
-                                text = ""
-                                commit("")
-                            }
-                            .foregroundStyle(.secondary)
-                        }
-                        if savedTip {
-                            Spacer()
-                            Text("已保存")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.green)
-                        }
+                    Button("清除（恢复默认）") {
+                        text = ""
+                        _ = commit("")
                     }
+                    .foregroundStyle(.secondary)
                 }
             }
         }
         .formStyle(.grouped)
-        .navigationTitle(title)
-        .onAppear { text = initialValue }
+        .navigationTitle(hasUnsavedChanges ? "\(title) •" : title)
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    if hasUnsavedChanges { confirmingDiscard = true } else { nav.back() }
+                } label: {
+                    Image(systemName: "chevron.backward")
+                }
+                .help("返回")
+            }
+            if !readOnly {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        _ = commit(text)
+                    } label: {
+                        Image(systemName: "checkmark")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(nsColor: .controlAccentColor))
+                    .backgroundStyle(.quaternary)
+                    .help(hasUnsavedChanges ? "保存（⌘S）" : "没有未保存的改动")
+                    .disabled(!hasUnsavedChanges)
+                    .keyboardShortcut("s", modifiers: .command)
+                    .opacity(hasUnsavedChanges ? 1 : 0.45)
+                }
+            }
+        }
+        .onAppear {
+            text = initialValue
+            savedValue = initialValue
+        }
+        .confirmationDialog("有未保存的改动", isPresented: $confirmingDiscard) {
+            Button("保存并返回") {
+                if commit(text) { nav.back() }
+            }
+            Button("丢弃改动", role: .destructive) { nav.back() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("返回后这些改动会丢失。")
+        }
     }
 
-    private func commit(_ raw: String) {
+    @discardableResult
+    private func commit(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if let msg = onSave(trimmed) {
             error = msg
-            savedTip = false
+            return false
         } else {
             error = ""
-            savedTip = true
+            text = trimmed
+            savedValue = trimmed
+            return true
         }
     }
 }
@@ -893,38 +937,58 @@ private struct GeneralTextDetailPage: View {
 
 private struct GeneralListenDetailPage: View {
     let isHTTP: Bool
+    @ObservedObject var nav: Navigation
     @ObservedObject private var store = ProfileStore.shared
 
     @State private var portText = ""
     @State private var allowLAN = MergedTunnel.shared.localProxyConfig.allowLAN
     @State private var user = MergedTunnel.shared.localProxyConfig.username
     @State private var pass = MergedTunnel.shared.localProxyConfig.password
+    @State private var savedPortText = ""
+    @State private var savedAllowLAN = false
+    @State private var savedUser = ""
+    @State private var savedPass = ""
     @State private var error = ""
-    @State private var savedTip = false
+    @State private var confirmingDiscard = false
 
     private var readOnly: Bool { store.activeIsSubscription }
+    private var pageTitle: String { isHTTP ? "HTTP 代理监听" : "SOCKS5 代理监听" }
+    private var hasUnsavedChanges: Bool {
+        !readOnly && (
+            portText.trimmingCharacters(in: .whitespacesAndNewlines) != savedPortText ||
+            allowLAN != savedAllowLAN ||
+            user.trimmingCharacters(in: .whitespaces) != savedUser ||
+            pass != savedPass
+        )
+    }
 
     var body: some View {
         Form {
             Section {
                 LabeledContent(isHTTP ? "HTTP 端口" : "SOCKS5 端口") {
-                    TextField(isHTTP ? "11096" : "11095", text: $portText)
-                        .frame(width: 84)
+                    TextField("", text: $portText, prompt: Text(isHTTP ? "11096" : "11095"))
+                        .labelsHidden()
+                        .frame(width: 96)
                         .multilineTextAlignment(.trailing)
                         .font(.system(size: 12, design: .monospaced))
                         .disabled(readOnly)
+                        .onSubmit { _ = apply() }
                 }
                 Toggle("允许局域网连接", isOn: $allowLAN)
                     .disabled(readOnly)
                 if allowLAN {
                     LabeledContent("用户名") {
-                        TextField("user", text: $user)
-                            .frame(width: 160)
+                        TextField("", text: $user, prompt: Text("可选"))
+                            .labelsHidden()
+                            .frame(width: 180)
+                            .multilineTextAlignment(.trailing)
                             .disabled(readOnly)
                     }
                     LabeledContent("密码") {
-                        TextField("password", text: $pass)
-                            .frame(width: 160)
+                        TextField("", text: $pass, prompt: Text("可选"))
+                            .labelsHidden()
+                            .frame(width: 180)
+                            .multilineTextAlignment(.trailing)
                             .disabled(readOnly)
                     }
                 }
@@ -933,19 +997,8 @@ private struct GeneralListenDetailPage: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.red)
                 }
-                if !readOnly {
-                    HStack {
-                        Button("应用设置") { apply() }
-                        if savedTip {
-                            Spacer()
-                            Text("已应用")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.green)
-                        }
-                    }
-                }
             } header: {
-                Text(isHTTP ? "HTTP 代理监听" : "SOCKS5 代理监听")
+                Text(pageTitle)
             } footer: {
                 Text("系统代理指向本机 HTTP 端口。允许局域网连接时用户名与密码为可选项，留空则免认证连接。")
                     .font(.system(size: 10))
@@ -953,7 +1006,34 @@ private struct GeneralListenDetailPage: View {
             }
         }
         .formStyle(.grouped)
-        .navigationTitle(isHTTP ? "HTTP 代理监听" : "SOCKS5 代理监听")
+        .navigationTitle(hasUnsavedChanges ? "\(pageTitle) •" : pageTitle)
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    if hasUnsavedChanges { confirmingDiscard = true } else { nav.back() }
+                } label: {
+                    Image(systemName: "chevron.backward")
+                }
+                .help("返回")
+            }
+            if !readOnly {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        _ = apply()
+                    } label: {
+                        Image(systemName: "checkmark")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(nsColor: .controlAccentColor))
+                    .backgroundStyle(.quaternary)
+                    .help(hasUnsavedChanges ? "应用设置（⌘S）" : "没有未保存的改动")
+                    .disabled(!hasUnsavedChanges)
+                    .keyboardShortcut("s", modifiers: .command)
+                    .opacity(hasUnsavedChanges ? 1 : 0.45)
+                }
+            }
+        }
         .onAppear {
             let cfg = MergedTunnel.shared.localProxyConfig
             let rawListen = isHTTP ? store.profile.general.httpListen : store.profile.general.socks5Listen
@@ -966,23 +1046,35 @@ private struct GeneralListenDetailPage: View {
             }
             user = cfg.username
             pass = cfg.password
+            savedPortText = portText
+            savedAllowLAN = allowLAN
+            savedUser = user.trimmingCharacters(in: .whitespaces)
+            savedPass = pass
+        }
+        .confirmationDialog("有未保存的改动", isPresented: $confirmingDiscard) {
+            Button("保存并返回") {
+                if apply() { nav.back() }
+            }
+            Button("丢弃改动", role: .destructive) { nav.back() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("返回后这些改动会丢失。")
         }
     }
 
-    private func apply() {
+    @discardableResult
+    private func apply() -> Bool {
         let cfg = MergedTunnel.shared.localProxyConfig
         guard let port = Int(portText.trimmingCharacters(in: .whitespaces)),
               (1024...65535).contains(port) else {
             error = "端口必须是 1024...65535 的整数"
-            savedTip = false
-            return
+            return false
         }
         let httpPort = isHTTP ? port : cfg.httpPort
         let socksPort = isHTTP ? cfg.socksPort : port
         guard httpPort != socksPort else {
             error = "HTTP 与 SOCKS5 端口不能相同"
-            savedTip = false
-            return
+            return false
         }
         let trimmedUser = user.trimmingCharacters(in: .whitespaces)
         error = ""
@@ -1004,6 +1096,12 @@ private struct GeneralListenDetailPage: View {
             general.localProxyUser = trimmedUser
             general.localProxyPassword = pass
         }
-        savedTip = true
+        portText = String(port)
+        user = trimmedUser
+        savedPortText = portText
+        savedAllowLAN = allowLAN
+        savedUser = trimmedUser
+        savedPass = pass
+        return true
     }
 }

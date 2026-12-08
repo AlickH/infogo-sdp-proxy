@@ -395,6 +395,29 @@ struct MITMSettingsPage: View {
     @State private var newCertPEM = ""
     @State private var newKeyPEM = ""
     @State private var newCertError: String?
+    @State private var confirmingDiscard = false
+    @State private var savedSnapshot = ""
+
+    private var currentSnapshot: String {
+        [
+            String(mitmEnabled),
+            String(mitmSkipServerCertVerify),
+            String(mitmH2),
+            String(mitmAutoQUICBlock),
+            mitmHosts,
+            String(mitmCapture),
+            String(mitmMaskSensitiveHeaders),
+            rewriteText,
+            upstreamCAPath,
+            mitmScriptRequest,
+            mitmScriptResponse,
+            mitmServerCerts.map { "\($0.hostname)|\($0.certPEM)|\($0.keyPEM)" }.joined(separator: "\u{1f}")
+        ].joined(separator: "\u{1e}")
+    }
+
+    private var hasUnsavedChanges: Bool {
+        !savedSnapshot.isEmpty && currentSnapshot != savedSnapshot
+    }
 
     var body: some View {
         Form {
@@ -500,7 +523,8 @@ struct MITMSettingsPage: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("上游信任根（PEM 文件路径，可留空）")
                         .font(.system(size: 11))
-                    TextField("/path/to/upstream-ca.pem", text: $upstreamCAPath)
+                    TextField("", text: $upstreamCAPath, prompt: Text("/path/to/upstream-ca.pem"))
+                        .labelsHidden()
                         .font(.system(size: 10, design: .monospaced))
                     Text("上游是自签/内网证书时可显式指定信任根，或开启上方「跳过服务端证书验证」。")
                         .font(.system(size: 9))
@@ -605,14 +629,44 @@ struct MITMSettingsPage: View {
             } header: {
                 Text("改写与脚本")
             }
-
-            Section {
-                Button("应用 MITM 设置") { applyMITMSettings() }
-            }
         }
         .formStyle(.grouped)
-        .navigationTitle("HTTPS 解密（MITM）")
+        .navigationTitle(hasUnsavedChanges ? "HTTPS 解密（MITM） •" : "HTTPS 解密（MITM）")
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    if hasUnsavedChanges { confirmingDiscard = true } else { nav.back() }
+                } label: {
+                    Image(systemName: "chevron.backward")
+                }
+                .help("返回")
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    _ = applyMITMSettings()
+                } label: {
+                    Image(systemName: "checkmark")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(nsColor: .controlAccentColor))
+                .backgroundStyle(.quaternary)
+                .help(hasUnsavedChanges ? "应用 MITM 设置（⌘S）" : "没有未保存的改动")
+                .disabled(!hasUnsavedChanges)
+                .keyboardShortcut("s", modifiers: .command)
+                .opacity(hasUnsavedChanges ? 1 : 0.45)
+            }
+        }
         .onAppear { reloadState() }
+        .confirmationDialog("有未保存的改动", isPresented: $confirmingDiscard) {
+            Button("保存并返回") {
+                if applyMITMSettings() { nav.back() }
+            }
+            Button("丢弃改动", role: .destructive) { nav.back() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("返回后这些改动会丢失。")
+        }
         .sheet(isPresented: $showP12Export) { p12ExportSheet }
         .sheet(isPresented: $showAddServerCert) { addServerCertSheet }
         .alert("重新生成 CA 证书？", isPresented: $showRegenerateConfirm) {
@@ -649,13 +703,15 @@ struct MITMSettingsPage: View {
         upstreamCAPath = MITMSettings.upstreamCAPath
         mitmScriptRequest = MITMSettings.scriptRequestText
         mitmScriptResponse = MITMSettings.scriptResponseText
+        savedSnapshot = currentSnapshot
     }
 
-    private func applyMITMSettings() {
+    @discardableResult
+    private func applyMITMSettings() -> Bool {
         let parsed = MITMSettings.parseRewrites(raw: rewriteText)
         if let error = parsed.error {
             rewriteError = error
-            return
+            return false
         }
         rewriteError = nil
         MITMSettings.save(enabled: mitmEnabled, hostnameText: mitmHosts,
@@ -669,7 +725,9 @@ struct MITMSettingsPage: View {
                           serverCertificates: mitmServerCerts,
                           maskSensitiveHeaders: mitmMaskSensitiveHeaders)
         MergedTunnel.shared.refreshMITMConfig()
+        savedSnapshot = currentSnapshot
         refreshCAStatusAsync()
+        return true
     }
 
     private func exportCRT() {
@@ -900,6 +958,34 @@ struct DnsSettingsPage: View {
     @State private var newPlain = ""
     @State private var newEncrypted = ""
     @State private var newFallback = ""
+    @State private var confirmingDiscard = false
+    @State private var savedSnapshot = ""
+
+    private var currentSnapshot: String {
+        [
+            mode,
+            plain.joined(separator: "\n"),
+            encrypted.joined(separator: "\n"),
+            deadline,
+            cooldown,
+            String(fallbackPhysical),
+            policyText,
+            fallback.joined(separator: "\n"),
+            String(fallbackGeoIP),
+            fallbackDomainsText,
+            fallbackCIDRsText
+        ].joined(separator: "\u{1e}")
+    }
+
+    private var hasUnsavedChanges: Bool {
+        !savedSnapshot.isEmpty && currentSnapshot != savedSnapshot
+    }
+
+    private var canApply: Bool {
+        hasUnsavedChanges
+            && !plain.contains { $0.trimmingCharacters(in: .whitespaces).isEmpty }
+            && !encrypted.contains { $0.trimmingCharacters(in: .whitespaces).isEmpty }
+    }
 
     var body: some View {
         Form {
@@ -927,9 +1013,11 @@ struct DnsSettingsPage: View {
                 }
                 ForEach(plain.indices, id: \.self) { i in
                     HStack(spacing: 8) {
-                        TextField("223.5.5.5", text: Binding(
+                        TextField("", text: Binding(
                             get: { i < plain.count ? plain[i] : "" },
-                            set: { if i < plain.count { plain[i] = $0 } }))
+                            set: { if i < plain.count { plain[i] = $0 } }),
+                            prompt: Text("223.5.5.5"))
+                            .labelsHidden()
                         Button {
                             if i < plain.count { plain.remove(at: i) }
                         } label: {
@@ -939,7 +1027,8 @@ struct DnsSettingsPage: View {
                     }
                 }
                 HStack(spacing: 8) {
-                    TextField("增加自定义 DNS…", text: $newPlain)
+                    TextField("", text: $newPlain, prompt: Text("增加自定义 DNS…"))
+                        .labelsHidden()
                         .onSubmit { add(&plain, newPlain); newPlain = "" }
                     Button("增加") {
                         add(&plain, newPlain); newPlain = ""
@@ -962,9 +1051,11 @@ struct DnsSettingsPage: View {
                 }
                 ForEach(encrypted.indices, id: \.self) { i in
                     HStack(spacing: 8) {
-                        TextField("tls://1.1.1.1", text: Binding(
+                        TextField("", text: Binding(
                             get: { i < encrypted.count ? encrypted[i] : "" },
-                            set: { if i < encrypted.count { encrypted[i] = $0 } }))
+                            set: { if i < encrypted.count { encrypted[i] = $0 } }),
+                            prompt: Text("tls://1.1.1.1"))
+                            .labelsHidden()
                         Button {
                             if i < encrypted.count { encrypted.remove(at: i) }
                         } label: {
@@ -974,7 +1065,8 @@ struct DnsSettingsPage: View {
                     }
                 }
                 HStack(spacing: 8) {
-                    TextField("增加加密 DNS…", text: $newEncrypted)
+                    TextField("", text: $newEncrypted, prompt: Text("增加加密 DNS…"))
+                        .labelsHidden()
                         .onSubmit { add(&encrypted, newEncrypted); newEncrypted = "" }
                     Button("增加") {
                         add(&encrypted, newEncrypted); newEncrypted = ""
@@ -1016,9 +1108,11 @@ struct DnsSettingsPage: View {
                 }
                 ForEach(fallback.indices, id: \.self) { i in
                     HStack(spacing: 8) {
-                        TextField("tls://1.1.1.1", text: Binding(
+                        TextField("", text: Binding(
                             get: { i < fallback.count ? fallback[i] : "" },
-                            set: { if i < fallback.count { fallback[i] = $0 } }))
+                            set: { if i < fallback.count { fallback[i] = $0 } }),
+                            prompt: Text("tls://1.1.1.1"))
+                            .labelsHidden()
                         Button {
                             if i < fallback.count { fallback.remove(at: i) }
                         } label: {
@@ -1028,7 +1122,8 @@ struct DnsSettingsPage: View {
                     }
                 }
                 HStack(spacing: 8) {
-                    TextField("增加备用 DNS…", text: $newFallback)
+                    TextField("", text: $newFallback, prompt: Text("增加备用 DNS…"))
+                        .labelsHidden()
                         .onSubmit { add(&fallback, newFallback); newFallback = "" }
                     Button("增加") {
                         add(&fallback, newFallback); newFallback = ""
@@ -1068,7 +1163,8 @@ struct DnsSettingsPage: View {
             Section {
                 LabeledContent("查询超时") {
                     HStack(spacing: 6) {
-                        TextField("2.0", text: $deadline)
+                        TextField("", text: $deadline, prompt: Text("2.0"))
+                            .labelsHidden()
                             .frame(width: 70)
                             .multilineTextAlignment(.trailing)
                         Text("秒").foregroundStyle(.secondary)
@@ -1076,7 +1172,8 @@ struct DnsSettingsPage: View {
                 }
                 LabeledContent("上游冷却") {
                     HStack(spacing: 6) {
-                        TextField("30", text: $cooldown)
+                        TextField("", text: $cooldown, prompt: Text("30"))
+                            .labelsHidden()
                             .frame(width: 70)
                             .multilineTextAlignment(.trailing)
                         Text("秒").foregroundStyle(.secondary)
@@ -1095,15 +1192,49 @@ struct DnsSettingsPage: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-
-            Section {
-                Button("应用 DNS 设置") { apply() }
-                    .disabled(plain.contains { $0.trimmingCharacters(in: .whitespaces).isEmpty }
-                              || encrypted.contains { $0.trimmingCharacters(in: .whitespaces).isEmpty })
-            }
         }
         .formStyle(.grouped)
-        .navigationTitle("DNS")
+        .navigationTitle(hasUnsavedChanges ? "DNS •" : "DNS")
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    if hasUnsavedChanges { confirmingDiscard = true } else { nav.back() }
+                } label: {
+                    Image(systemName: "chevron.backward")
+                }
+                .help("返回")
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    apply()
+                } label: {
+                    Image(systemName: "checkmark")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(nsColor: .controlAccentColor))
+                .backgroundStyle(.quaternary)
+                .help(canApply ? "应用 DNS 设置（⌘S）" : "没有未保存的改动")
+                .disabled(!canApply)
+                .keyboardShortcut("s", modifiers: .command)
+                .opacity(canApply ? 1 : 0.45)
+            }
+        }
+        .onAppear {
+            if savedSnapshot.isEmpty {
+                savedSnapshot = currentSnapshot
+            }
+        }
+        .confirmationDialog("有未保存的改动", isPresented: $confirmingDiscard) {
+            Button("保存并返回") {
+                apply()
+                nav.back()
+            }
+            Button("丢弃改动", role: .destructive) { nav.back() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("返回后这些改动会丢失。")
+        }
     }
 
     private func add(_ list: inout [String], _ value: String) {
@@ -1137,5 +1268,6 @@ struct DnsSettingsPage: View {
             geoip: fallbackGeoIP,
             cidrs: lines(fallbackCIDRsText),
             domains: lines(fallbackDomainsText)))
+        savedSnapshot = currentSnapshot
     }
 }

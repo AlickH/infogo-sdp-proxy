@@ -47,7 +47,8 @@ struct GeoIPSettingsPage: View {
             }
 
             Section {
-                TextField("https://geoip.example.com", text: $customURL)
+                TextField("", text: $customURL, prompt: Text("https://geoip.example.com"))
+                    .labelsHidden()
                     .onSubmit { saveCustomURL() }
                 if !customURL.isEmpty {
                     Button("清除（改用 MaxMind 官方）") {

@@ -166,7 +166,7 @@ struct MainWindowView: View {
                 case .capture:
                     CapturePane()
                 case .generalItem(let kind):
-                    GeneralItemDetailPage(kind: kind)
+                    GeneralItemDetailPage(kind: kind, nav: nav)
                 }
             }
             .toolbarTitleDisplayMode(.inlineLarge)
