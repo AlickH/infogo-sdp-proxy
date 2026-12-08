@@ -1047,7 +1047,7 @@ private struct NetworkInfoContent: View {
                                 .minimumScaleFactor(0.75)
                                 .textSelection(.enabled)
                         }
-                        ipVersionTag("v4", active: !info.loading && !info.failed && !info.ip.isEmpty)
+                        ipVersionTag("IPv4", active: !info.loading && !info.failed && !info.ip.isEmpty)
                         Spacer(minLength: 0)
                     }
 
@@ -1070,7 +1070,7 @@ private struct NetworkInfoContent: View {
                                 .truncationMode(.middle)
                                 .textSelection(.enabled)
                         }
-                        ipVersionTag("v6", active: !info.ipv6Loading && !info.ipv6Failed && !info.ipv6.isEmpty)
+                        ipVersionTag("IPv6", active: !info.ipv6Loading && !info.ipv6Failed && !info.ipv6.isEmpty)
                         Spacer(minLength: 0)
                     }
 
@@ -1134,7 +1134,7 @@ private struct NetworkInfoContent: View {
                         .minimumScaleFactor(0.75)
                         .textSelection(.enabled)
                 }
-                ipVersionTag("v4", active: !ipv4.isEmpty)
+                ipVersionTag("IPv4", active: !ipv4.isEmpty)
                 Spacer(minLength: 0)
             }
 
@@ -1152,7 +1152,7 @@ private struct NetworkInfoContent: View {
                         .truncationMode(.middle)
                         .textSelection(.enabled)
                 }
-                ipVersionTag("v6", active: !ipv6.isEmpty)
+                ipVersionTag("IPv6", active: !ipv6.isEmpty)
                 Spacer(minLength: 0)
             }
         }
