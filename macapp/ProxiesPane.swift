@@ -1388,14 +1388,14 @@ struct ProxyGroupEditSheet: View {
                                 .frame(width: 60)
                                 .multilineTextAlignment(.trailing)
                                 .disabled(readOnly)
-                            Text("ms（0=默认）")
+                            Text("ms（0 表示默认）")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                         }
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Toggle("懒惰测速", isOn: $lazy)
+                        Toggle("按需测速", isOn: $lazy)
                             .font(.system(size: 12))
                             .toggleStyle(.switch)
                             .disabled(readOnly)
@@ -1406,11 +1406,11 @@ struct ProxyGroupEditSheet: View {
 
                     if groupType == "smart" {
                         VStack(alignment: .leading, spacing: 2) {
-                            Toggle("按目标 ASN 优先选优", isOn: $preferASN)
+                            Toggle("按目标运营商（ASN）优先选优", isOn: $preferASN)
                                 .font(.system(size: 12))
                                 .toggleStyle(.switch)
                                 .disabled(readOnly)
-                            Text("优先参考节点在相同目标 ASN 下的历史表现。")
+                            Text("优先参考节点访问同一运营商/机房（ASN）的历史表现。")
                                 .font(.system(size: 10))
                                 .foregroundStyle(.secondary)
                         }
@@ -1430,7 +1430,7 @@ struct ProxyGroupEditSheet: View {
 
             Section("选项") {
                 VStack(alignment: .leading, spacing: 2) {
-                    Picker("通过另一个代理连接", selection: $underlyingProxy) {
+                    Picker("前置代理（代理链）", selection: $underlyingProxy) {
                         ForEach(underlyingChoices, id: \.value) { item in
                             Text(item.label).tag(item.value)
                         }
@@ -2186,7 +2186,7 @@ private struct ProviderOverrideSheet: View {
                 .font(.system(size: 12))
                 .disabled(readOnly)
 
-                Picker("前置代理（dialer-proxy）", selection: $dialerProxy) {
+                Picker("前置代理（代理链）", selection: $dialerProxy) {
                     ForEach(dialerChoices, id: \.value) { item in
                         Text(item.label).tag(item.value)
                     }

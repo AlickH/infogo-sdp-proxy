@@ -267,7 +267,7 @@ private final class LogsFilterMenuPresenter: NSObject, ObservableObject {
 
         if !tagSources.isEmpty {
             menu.addItem(.separator())
-            menu.addItem(NSMenuItem.sectionHeader(title: "扩展模块（可多选）"))
+            menu.addItem(NSMenuItem.sectionHeader(title: "核心模块（可多选）"))
             for src in tagSources {
                 menu.addItem(makeMenuItem(
                     title: LogsDisplayHelper.label(for: src),
@@ -620,7 +620,7 @@ private struct LogsStatusBarLeaf: View {
 private enum LogsDisplayHelper {
     @MainActor
     static func label(for src: String) -> String {
-        if src == "ne" { return "扩展" }
+        if src == "ne" { return "隧道核心" }
         if src.hasPrefix("ne:") { return String(src.dropFirst(3)) }
         let names = AppModel.engineNodeNames(for: src)
         if !names.isEmpty { return names.joined(separator: "/") }

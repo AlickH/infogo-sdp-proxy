@@ -1414,29 +1414,29 @@ struct RequestDetailInspectorView: View {
             if let local = row.localAddress { parts.append(local) }
             return parts.joined(separator: " · ")
         }()
-        out.append(RequestTimelineEvent(offsetMs: 0, category: "Connection", message: sourceDesc))
+        out.append(RequestTimelineEvent(offsetMs: 0, category: "连接", message: sourceDesc))
         if row.isMITM {
-            out.append(RequestTimelineEvent(offsetMs: 0, category: "TLS", message: "MITM TLS intercepted (\(row.host):\(row.port))"))
+            out.append(RequestTimelineEvent(offsetMs: 0, category: "TLS", message: "HTTPS 解密已接管（\(row.host):\(row.port)）"))
         } else if row.protoText.uppercased().contains("HTTPS") {
-            out.append(RequestTimelineEvent(offsetMs: 0, category: "TLS", message: "TLS Client Hello SNI: \(row.host)"))
+            out.append(RequestTimelineEvent(offsetMs: 0, category: "TLS", message: "TLS 握手 SNI：\(row.host)"))
         }
         if let rule = row.rule, !rule.isEmpty {
-            out.append(RequestTimelineEvent(offsetMs: 0, category: "Rule", message: "Rule matched: \(rule)"))
+            out.append(RequestTimelineEvent(offsetMs: 0, category: "规则", message: "命中规则：\(rule)"))
         }
         if !row.policyText.isEmpty && row.policyText != "—" {
-            out.append(RequestTimelineEvent(offsetMs: 0, category: "Rule", message: "Policy selected: \(row.policyText)"))
+            out.append(RequestTimelineEvent(offsetMs: 0, category: "规则", message: "选定策略：\(row.policyText)"))
         }
         if let proxyMs = row.proxyMs {
-            out.append(RequestTimelineEvent(offsetMs: proxyMs, category: "Proxy", message: "Proxy handshake completed (\(proxyMs) ms)"))
+            out.append(RequestTimelineEvent(offsetMs: proxyMs, category: "代理", message: "代理握手完成（\(proxyMs) ms）"))
         }
         let targetAddr = row.remoteText.isEmpty ? "\(row.host):\(row.port)" : row.remoteText
         if let connectMs = row.connectMs {
-            out.append(RequestTimelineEvent(offsetMs: connectMs, category: "Socket", message: "Connected to \(targetAddr) (\(connectMs) ms)"))
+            out.append(RequestTimelineEvent(offsetMs: connectMs, category: "网络", message: "已连接至 \(targetAddr)（\(connectMs) ms）"))
         } else {
-            out.append(RequestTimelineEvent(offsetMs: 0, category: "Socket", message: "Connecting with address: \(targetAddr)"))
+            out.append(RequestTimelineEvent(offsetMs: 0, category: "网络", message: "正在连接：\(targetAddr)"))
         }
         if let firstByteMs = row.firstByteMs {
-            out.append(RequestTimelineEvent(offsetMs: firstByteMs, category: "Socket", message: "First response byte received (\(firstByteMs) ms)"))
+            out.append(RequestTimelineEvent(offsetMs: firstByteMs, category: "网络", message: "收到首个响应字节（\(firstByteMs) ms）"))
         }
         if let method = row.method, let fullURL = row.fullURL {
             out.append(RequestTimelineEvent(offsetMs: row.firstByteMs ?? row.connectMs ?? 0, category: "HTTP", message: "\(method) \(fullURL)"))
@@ -1447,23 +1447,23 @@ struct RequestDetailInspectorView: View {
         }
         let endMs = max(0, Int((row.duration * 1000).rounded()))
         if let err = row.error, !err.isEmpty {
-            out.append(RequestTimelineEvent(offsetMs: endMs, category: "Error", message: "Connection failed: \(err)"))
+            out.append(RequestTimelineEvent(offsetMs: endMs, category: "错误", message: "连接失败：\(err)"))
         } else if row.ended {
-            out.append(RequestTimelineEvent(offsetMs: endMs, category: "Finish", message: "Connection completed (↑ \(row.bytesOutText) · ↓ \(row.bytesInText))"))
+            out.append(RequestTimelineEvent(offsetMs: endMs, category: "完成", message: "连接已完成（↑ \(row.bytesOutText) · ↓ \(row.bytesInText)）"))
         }
         return out
     }
 
     private func eventCategoryColor(_ category: String) -> Color {
         switch category {
-        case "Connection": return .red
+        case "Connection", "连接": return .red
         case "TLS": return .teal
-        case "Rule": return .pink
+        case "Rule", "规则": return .pink
         case "DNS": return .indigo
-        case "Proxy", "Socket": return .cyan
+        case "Proxy", "Socket", "代理", "网络": return .cyan
         case "HTTP", "MITM": return .purple
-        case "Finish": return .green
-        case "Error": return .orange
+        case "Finish", "完成": return .green
+        case "Error", "错误": return .orange
         default: return .secondary
         }
     }
@@ -1636,7 +1636,7 @@ struct RequestDetailInspectorView: View {
     private func requestSplitPane(_ detail: MITMTransactionDetailPayload) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                Text("Request")
+                Text("请求")
                     .font(.system(size: 11, weight: .semibold))
                 ForEach(ReqSubTab.allCases) { tab in
                     let label = (tab == .query && !queryItems.isEmpty) ? "Query (\(queryItems.count))" : tab.rawValue
@@ -1699,7 +1699,7 @@ struct RequestDetailInspectorView: View {
     private func responseSplitPane(_ detail: MITMTransactionDetailPayload) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                Text("Response")
+                Text("响应")
                     .font(.system(size: 11, weight: .semibold))
                 ForEach(RespSubTab.allCases) { tab in
                     subTabButton(tab.rawValue, isActive: respSubTab == tab) {

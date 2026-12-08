@@ -34,159 +34,174 @@ struct GeneralPane: View {
             }
 
             Section("网络与代理监听") {
-                navRow("HTTP 代理监听", key: "http-listen", summary: httpListenSummary) {
+                navRow("HTTP 代理监听", summary: httpListenSummary) {
                     nav.push(.generalItem(.httpListen))
                 }
-                navRow("SOCKS5 代理监听", key: "socks5-listen", summary: socks5ListenSummary) {
+                navRow("SOCKS5 代理监听", summary: socks5ListenSummary) {
                     nav.push(.generalItem(.socks5Listen))
                 }
-                boolRow("允许 Wi-Fi 访问", key: "allow-wifi-access",
+                boolRow("允许 Wi-Fi 访问",
+                        subtitle: "允许同 Wi-Fi 下的局域网设备接入本机代理端口。",
                         isOn: g.allowWiFiAccess ?? false) { val in
                     updateGeneral { $0.allowWiFiAccess = val }
                 }
-                boolRow("允许热点访问", key: "allow-hotspot-access",
+                boolRow("允许热点访问",
+                        subtitle: "允许连接本机个人热点的设备接入本机代理端口。",
                         isOn: g.allowHotspotAccess ?? false) { val in
                     updateGeneral { $0.allowHotspotAccess = val }
                 }
-                navRow("跳过代理", key: "skip-proxy", summary: "\(g.skipProxy.count) 条") {
+                navRow("跳过代理", summary: "\(g.skipProxy.count) 条") {
                     nav.push(.generalItem(.skipProxy))
                 }
-                navRow("TUN 排除路由", key: "tun-excluded-routes", summary: "\(g.tunExcludedRoutes.count) 条") {
+                navRow("TUN 排除路由", summary: "\(g.tunExcludedRoutes.count) 条") {
                     nav.push(.generalItem(.tunExcludedRoutes))
                 }
-                navRow("TUN 包含路由", key: "tun-included-routes", summary: "\(g.tunIncludedRoutes.count) 条") {
+                navRow("TUN 包含路由", summary: "\(g.tunIncludedRoutes.count) 条") {
                     nav.push(.generalItem(.tunIncludedRoutes))
                 }
-                navRow("HTTP API 控制", key: "http-api", summary: (g.httpAPI?.isEmpty == false) ? g.httpAPI! : "未开启") {
+                navRow("HTTP API 控制", summary: (g.httpAPI?.isEmpty == false) ? g.httpAPI! : "未开启") {
                     nav.push(.generalItem(.httpAPI))
                 }
-                boolRow("HTTP API Web 控制台", key: "http-api-web-dashboard",
+                boolRow("HTTP API Web 控制台",
+                        subtitle: "通过浏览器访问内置控制面板，需先启用 HTTP API 控制。",
                         isOn: g.httpAPIWebDashboard ?? false) { val in
                     updateGeneral { $0.httpAPIWebDashboard = val }
                 }
             }
 
             Section("DNS 与主机名") {
-                navRow("上游 DNS 服务器", key: "dns-server", summary: dnsSummary) {
+                navRow("上游 DNS 服务器", summary: dnsSummary) {
                     nav.push(.dns)
                 }
-                navRow("加密 DNS 服务器", key: "encrypted-dns-server", summary: "\(g.encryptedDNSServers.count) 条") {
+                navRow("加密 DNS 服务器", summary: "\(g.encryptedDNSServers.count) 条") {
                     nav.push(.generalItem(.encryptedDNSServers))
                 }
-                boolRow("DNS 回退系统", key: "dns-fallback-system",
+                boolRow("DNS 回退系统",
+                        subtitle: "自定义 DNS 全部解析失败时，自动回退到系统默认 DNS。",
                         isOn: g.dnsFallbackSystem ?? false) { val in
                     updateGeneral { $0.dnsFallbackSystem = val }
                 }
-                navRow("总是返回真实 IP", key: "always-real-ip", summary: "\(g.alwaysRealIP.count) 条") {
+                navRow("总是返回真实 IP", summary: "\(g.alwaysRealIP.count) 条") {
                     nav.push(.generalItem(.alwaysRealIP))
                 }
-                navRow("劫持 DNS", key: "hijack-dns", summary: "\(g.hijackDNS.count) 条") {
+                navRow("劫持 DNS", summary: "\(g.hijackDNS.count) 条") {
                     nav.push(.generalItem(.hijackDNS))
                 }
-                boolRow("跳过单标签主机名", key: "exclude-simple-hostnames",
+                boolRow("直连局域网短主机名",
+                        subtitle: "不含点号的主机名（如 nas、printer）不经过代理。",
                         isOn: g.excludeSimpleHostnames ?? false) { val in
                     updateGeneral { $0.excludeSimpleHostnames = val }
                 }
-                boolRow("代理使用本地 Host 映射", key: "use-local-host-item-for-proxy",
+                boolRow("代理使用本地 Host 映射",
+                        subtitle: "走代理时优先采用本地 /etc/hosts 解析出的 IP 连接目标。",
                         isOn: g.useLocalHostItemForProxy ?? false) { val in
                     updateGeneral { $0.useLocalHostItemForProxy = val }
                 }
-                boolRow("读取 /etc/hosts", key: "read-etc-hosts",
+                boolRow("读取 /etc/hosts",
+                        subtitle: "解析域名时自动读取系统 /etc/hosts 中的映射记录。",
                         isOn: g.readEtcHosts ?? false) { val in
                     updateGeneral { $0.readEtcHosts = val }
                 }
             }
 
             Section("测速与连通性") {
-                navRow("代理测速地址", key: "proxy-test-url",
+                navRow("代理测速地址",
                        summary: (g.proxyTestURL?.isEmpty == false) ? g.proxyTestURL! : "默认") {
                     nav.push(.generalItem(.proxyTestURL))
                 }
-                navRow("互联网连通性测试地址", key: "internet-test-url",
+                navRow("互联网连通性测试地址",
                        summary: (g.internetTestURL?.isEmpty == false) ? g.internetTestURL! : "默认") {
                     nav.push(.generalItem(.internetTestURL))
                 }
-                navRow("测速超时", key: "test-timeout",
+                navRow("测速超时",
                        summary: g.testTimeout.map { "\($0) 秒" } ?? "默认") {
                     nav.push(.generalItem(.testTimeout))
                 }
-                boolRow("统一端到端测速（mihomo）", key: "unified-delay",
+                boolRow("统一延迟测速",
+                        subtitle: "扣除握手耗时，仅统计端到端往返延迟以更公平地对比节点。",
                         isOn: g.unifiedDelay ?? true) { val in
                     updateGeneral { $0.unifiedDelay = val }
                 }
             }
 
             Section("IPv6 与多网络") {
-                boolRow("启用 IPv6", key: "ipv6",
+                boolRow("启用 IPv6",
+                        subtitle: "允许解析与转发 IPv6 流量；网络环境无 IPv6 时保持关闭即可。",
                         isOn: g.ipv6 ?? false) { val in
                     updateGeneral { $0.ipv6 = val }
                 }
-                navRow("IPv6 虚拟网卡模式", key: "ipv6-vif",
-                       summary: (g.ipv6VIF?.isEmpty == false) ? g.ipv6VIF! : "默认") {
+                navRow("IPv6 虚拟网卡模式",
+                       summary: ipv6VIFSummary) {
                     nav.push(.generalItem(.ipv6VIF))
                 }
-                boolRow("Wi-Fi 助理", key: "wifi-assist",
+                boolRow("Wi-Fi 助理",
+                        subtitle: "Wi-Fi 信号差或不可用时自动切换至其他可用网络接口。",
                         isOn: g.wifiAssist ?? false) { val in
                     updateGeneral { $0.wifiAssist = val }
                 }
-                boolRow("混合网络", key: "all-hybrid",
+                boolRow("混合网络",
+                        subtitle: "同时通过多个可用网络接口发起连接以提升弱网稳定性。",
                         isOn: g.allHybrid ?? false) { val in
                     updateGeneral { $0.allHybrid = val }
                 }
-                boolRow("TCP 并发竞速（mihomo）", key: "tcp-concurrent",
+                boolRow("多 IP 并发连接",
+                        subtitle: "域名解析出多个 IP 时同时尝试建连，择优使用最快响应。",
                         isOn: g.tcpConcurrent ?? false) { val in
                     updateGeneral { $0.tcpConcurrent = val }
                 }
-                navRow("TCP 保活间隔（mihomo）", key: "keep-alive-interval",
+                navRow("TCP 保活间隔",
                        summary: g.keepAliveInterval.map { "\($0) 秒" } ?? "默认") {
                     nav.push(.generalItem(.keepAliveInterval))
                 }
             }
 
             Section("UDP、QUIC 与协议") {
-                navRow("UDP 回退行为", key: "udp-policy-not-supported-behaviour",
-                       summary: (g.udpPolicyNotSupportedBehaviour?.uppercased() == "DIRECT") ? "直连（DIRECT）" : "阻止（REJECT）") {
+                navRow("UDP 回退行为",
+                       summary: (g.udpPolicyNotSupportedBehaviour?.uppercased() == "DIRECT") ? "直连" : "阻止") {
                     nav.push(.generalItem(.udpNotSupportedBehaviour))
                 }
-                boolRow("UDP 优先", key: "udp-priority",
+                boolRow("UDP 优先",
+                        subtitle: "高负载时优先调度 UDP 流量，适合游戏与音视频通话。",
                         isOn: g.udpPriority ?? false) { val in
                     updateGeneral { $0.udpPriority = val }
                 }
-                navRow("QUIC 屏蔽模式", key: "block-quic", summary: blockQUICSummary) {
+                navRow("QUIC 屏蔽模式", summary: blockQUICSummary) {
                     nav.push(.generalItem(.blockQUIC))
                 }
-                boolRow("REJECT 返回错误页", key: "show-error-page-for-reject",
+                boolRow("拒绝连接时返回错误页",
+                        subtitle: "浏览器访问被拒绝的 HTTP 页面时显示拦截提示页，而非直接断开。",
                         isOn: g.showErrorPageForReject ?? false) { val in
                     updateGeneral { $0.showErrorPageForReject = val }
                 }
-                navRow("强制 HTTP 引擎域名", key: "force-http-engine-hosts",
+                navRow("强制 HTTP 引擎域名",
                        summary: "\(g.forceHTTPEngineHosts.count) 条") {
                     nav.push(.generalItem(.forceHTTPEngineHosts))
                 }
-                navRow("强制原始 TCP 域名", key: "always-raw-tcp-hosts",
+                navRow("强制原始 TCP 域名",
                        summary: "\(g.rawTCPHosts.count) 条") {
                     nav.push(.generalItem(.alwaysRawTCPHosts))
                 }
-                navRow("全局 TLS 指纹（mihomo）", key: "global-client-fingerprint",
-                       summary: (g.globalClientFingerprint?.isEmpty == false) ? g.globalClientFingerprint! : "默认") {
+                navRow("全局 TLS 指纹",
+                       summary: fingerprintSummary) {
                     nav.push(.generalItem(.globalClientFingerprint))
                 }
             }
 
             Section("进程、GeoIP 与日志") {
-                navRow("进程匹配模式（mihomo）", key: "find-process-mode",
-                       summary: (g.findProcessMode?.isEmpty == false) ? g.findProcessMode! : "strict") {
+                navRow("进程匹配模式",
+                       summary: findProcessModeSummary) {
                     nav.push(.generalItem(.findProcessMode))
                 }
-                boolRow("GeoData 模式（mihomo）", key: "geodata-mode",
+                boolRow("GeoData 模式",
+                        subtitle: "使用 .dat 规则库替代 .mmdb，开启后支持 GeoSite 分类匹配。",
                         isOn: g.geodataMode ?? false) { val in
                     updateGeneral { $0.geodataMode = val }
                 }
-                navRow("GeoIP 数据库地址", key: "geoip-maxmind-url", summary: geoIPSummary) {
+                navRow("GeoIP 数据库地址", summary: geoIPSummary) {
                     nav.push(.geoip)
                 }
-                navRow("日志级别", key: "loglevel",
-                       summary: (g.logLevel?.isEmpty == false) ? g.logLevel! : "默认") {
+                navRow("日志级别",
+                       summary: logLevelSummary) {
                     nav.push(.generalItem(.logLevel))
                 }
             }
@@ -207,29 +222,24 @@ struct GeneralPane: View {
         }
     }
 
-    private func boolRow(_ title: String, key: String, isOn: Bool,
+    private func boolRow(_ title: String, subtitle: String, isOn: Bool,
                          onChange: @escaping (Bool) -> Void) -> some View {
         Toggle(isOn: Binding(get: { isOn }, set: onChange)) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.system(size: 12))
-                Text(key)
-                    .font(.system(size: 10, design: .monospaced))
+                Text(subtitle)
+                    .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             }
         }
         .disabled(readOnly)
     }
 
-    private func navRow(_ title: String, key: String, summary: String,
+    private func navRow(_ title: String, summary: String,
                         action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.system(size: 12))
-                    Text(key)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                }
+                Text(title).font(.system(size: 12))
                 Spacer(minLength: 8)
                 Text(summary)
                     .font(.system(size: 11))
@@ -243,6 +253,48 @@ struct GeneralPane: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    private var ipv6VIFSummary: String {
+        switch (g.ipv6VIF ?? "").lowercased() {
+        case "disabled": return "禁用"
+        case "auto": return "自动"
+        case "always": return "始终启用"
+        default: return "默认"
+        }
+    }
+
+    private var fingerprintSummary: String {
+        switch (g.globalClientFingerprint ?? "").lowercased() {
+        case "chrome": return "Chrome"
+        case "firefox": return "Firefox"
+        case "safari": return "Safari"
+        case "ios": return "iOS"
+        case "android": return "Android"
+        case "edge": return "Edge"
+        case "random": return "随机"
+        case "none": return "禁用"
+        default: return "默认"
+        }
+    }
+
+    private var findProcessModeSummary: String {
+        switch (g.findProcessMode ?? "strict").lowercased() {
+        case "always": return "始终匹配"
+        case "off": return "关闭"
+        default: return "按需匹配"
+        }
+    }
+
+    private var logLevelSummary: String {
+        switch (g.logLevel ?? "").lowercased() {
+        case "verbose": return "详细调试"
+        case "info": return "常规信息"
+        case "notify": return "重要通知"
+        case "warning": return "警告与错误"
+        case "error": return "仅错误"
+        default: return "默认"
+        }
     }
 
     private var httpListenSummary: String {
@@ -269,9 +321,9 @@ struct GeneralPane: View {
 
     private var blockQUICSummary: String {
         switch g.blockQUICMode?.lowercased() {
-        case "all-proxy": return "所有代理（all-proxy）"
-        case "all": return "全部（all）"
-        default: return "按代理设置（per-policy）"
+        case "all-proxy": return "所有代理"
+        case "all": return "全部（含直连）"
+        default: return "按代理设置"
         }
     }
 
@@ -455,7 +507,7 @@ struct GeneralItemDetailPage: View {
             )
         case .keepAliveInterval:
             GeneralTextDetailPage(
-                title: "TCP 保活间隔（mihomo）",
+                title: "TCP 保活间隔",
                 key: "keep-alive-interval",
                 placeholder: "30",
                 footer: "定期发送 TCP Keep-Alive 探测包的间隔（秒），避免长连接被网关静默断开。",
@@ -482,9 +534,9 @@ struct GeneralItemDetailPage: View {
                 readOnly: readOnly,
                 options: [
                     ("", "默认", "未显式指定，由运行环境决定。"),
-                    ("disabled", "disabled", "禁用虚拟网卡的 IPv6 接管。"),
-                    ("auto", "auto", "仅当主物理网卡存在公网 IPv6 地址时启用。"),
-                    ("always", "always", "始终启用虚拟网卡的 IPv6 接管。")
+                    ("disabled", "禁用", "禁用虚拟网卡的 IPv6 接管。"),
+                    ("auto", "自动", "仅当主物理网卡存在公网 IPv6 地址时启用。"),
+                    ("always", "始终启用", "始终启用虚拟网卡的 IPv6 接管。")
                 ],
                 onSelect: { val in updateGeneral { $0.ipv6VIF = val.isEmpty ? nil : val } }
             )
@@ -496,8 +548,8 @@ struct GeneralItemDetailPage: View {
                 selection: (g.udpPolicyNotSupportedBehaviour ?? "REJECT").uppercased() == "DIRECT" ? "DIRECT" : "REJECT",
                 readOnly: readOnly,
                 options: [
-                    ("REJECT", "阻止（REJECT）", "直接拒绝不支持的 UDP 转发请求，避免真实 IP 泄漏。"),
-                    ("DIRECT", "直连（DIRECT）", "回退为走物理网卡直连发送。")
+                    ("REJECT", "阻止", "直接拒绝不支持的 UDP 转发请求，避免真实 IP 泄漏。"),
+                    ("DIRECT", "直连", "回退为走物理网卡直连发送。")
                 ],
                 onSelect: { val in updateGeneral { $0.udpPolicyNotSupportedBehaviour = val } }
             )
@@ -512,43 +564,43 @@ struct GeneralItemDetailPage: View {
                 }(),
                 readOnly: readOnly,
                 options: [
-                    ("per-policy", "按代理设置（per-policy）", "仅对开启屏蔽 QUIC 的代理节点生效。"),
-                    ("all-proxy", "所有代理（all-proxy）", "所有走代理的流量一律屏蔽 QUIC。"),
-                    ("all", "全部（all）", "含直连在内的全部流量均屏蔽 QUIC。")
+                    ("per-policy", "按代理设置", "仅对开启屏蔽 QUIC 的代理节点生效。"),
+                    ("all-proxy", "所有代理", "所有走代理的流量一律屏蔽 QUIC。"),
+                    ("all", "全部（含直连）", "含直连在内的全部流量均屏蔽 QUIC。")
                 ],
                 onSelect: { val in updateGeneral { $0.blockQUICMode = val } }
             )
         case .globalClientFingerprint:
             GeneralChoiceDetailPage(
-                title: "全局 TLS 指纹（mihomo）",
+                title: "全局 TLS 指纹",
                 key: "global-client-fingerprint",
                 footer: "为支持 TLS 指纹伪装的出站协议提供全局默认 ClientHello 指纹。",
                 selection: g.globalClientFingerprint ?? "",
                 readOnly: readOnly,
                 options: [
                     ("", "默认", "使用节点自身配置，不全局覆盖。"),
-                    ("chrome", "chrome", "模拟 Chrome 浏览器 TLS 指纹。"),
-                    ("firefox", "firefox", "模拟 Firefox 浏览器 TLS 指纹。"),
-                    ("safari", "safari", "模拟 Safari 浏览器 TLS 指纹。"),
-                    ("ios", "ios", "模拟 iOS 系统 TLS 指纹。"),
-                    ("android", "android", "模拟 Android 系统 TLS 指纹。"),
-                    ("edge", "edge", "模拟 Edge 浏览器 TLS 指纹。"),
-                    ("random", "random", "每次握手随机挑选常见指纹。"),
-                    ("none", "none", "禁用 TLS 指纹伪装。")
+                    ("chrome", "Chrome", "模拟 Chrome 浏览器 TLS 指纹。"),
+                    ("firefox", "Firefox", "模拟 Firefox 浏览器 TLS 指纹。"),
+                    ("safari", "Safari", "模拟 Safari 浏览器 TLS 指纹。"),
+                    ("ios", "iOS", "模拟 iOS 系统 TLS 指纹。"),
+                    ("android", "Android", "模拟 Android 系统 TLS 指纹。"),
+                    ("edge", "Edge", "模拟 Edge 浏览器 TLS 指纹。"),
+                    ("random", "随机", "每次握手随机挑选常见指纹。"),
+                    ("none", "禁用", "禁用 TLS 指纹伪装。")
                 ],
                 onSelect: { val in updateGeneral { $0.globalClientFingerprint = val.isEmpty ? nil : val } }
             )
         case .findProcessMode:
             GeneralChoiceDetailPage(
-                title: "进程匹配模式（mihomo）",
+                title: "进程匹配模式",
                 key: "find-process-mode",
                 footer: "控制 PROCESS-NAME / PROCESS-PATH 规则匹配本地进程的策略。",
                 selection: g.findProcessMode ?? "strict",
                 readOnly: readOnly,
                 options: [
-                    ("strict", "strict（推荐）", "仅在配置存在进程规则或需要时查询进程信息。"),
-                    ("always", "always", "为每条连接始终查询来源进程。"),
-                    ("off", "off", "完全关闭进程匹配以减少系统调用开销。")
+                    ("strict", "按需匹配（推荐）", "仅在配置存在进程规则或需要时查询进程信息。"),
+                    ("always", "始终匹配", "为每条连接始终查询来源进程。"),
+                    ("off", "关闭", "完全关闭进程匹配以减少系统调用开销。")
                 ],
                 onSelect: { val in updateGeneral { $0.findProcessMode = val } }
             )
@@ -561,11 +613,11 @@ struct GeneralItemDetailPage: View {
                 readOnly: readOnly,
                 options: [
                     ("", "默认", "由运行环境默认级别决定。"),
-                    ("verbose", "verbose", "输出最详细的调试诊断信息。"),
-                    ("info", "info", "输出常规运行与连接信息。"),
-                    ("notify", "notify", "仅输出重要通知事件。"),
-                    ("warning", "warning", "仅输出警告与错误。"),
-                    ("error", "error", "仅输出错误信息。")
+                    ("verbose", "详细调试", "输出最详细的调试诊断信息。"),
+                    ("info", "常规信息", "输出常规运行与连接信息。"),
+                    ("notify", "重要通知", "仅输出重要通知事件。"),
+                    ("warning", "警告与错误", "仅输出警告与错误。"),
+                    ("error", "仅错误", "仅输出错误信息。")
                 ],
                 onSelect: { val in updateGeneral { $0.logLevel = val.isEmpty ? nil : val } }
             )
@@ -622,7 +674,7 @@ private struct GeneralListDetailPage: View {
                         .foregroundStyle(.red)
                 }
             } header: {
-                Text("\(title)（\(key)）")
+                Text(title)
             } footer: {
                 HStack(alignment: .top, spacing: 12) {
                     Text(footer)
@@ -711,7 +763,7 @@ private struct GeneralChoiceDetailPage: View {
                     .disabled(readOnly)
                 }
             } header: {
-                Text("\(title)（\(key)）")
+                Text(title)
             } footer: {
                 Text(footer)
                     .font(.system(size: 10))
@@ -741,7 +793,7 @@ private struct GeneralTextDetailPage: View {
     var body: some View {
         Form {
             Section {
-                TextField(key, text: $text, prompt: Text(placeholder))
+                TextField(title, text: $text, prompt: Text(placeholder))
                     .font(.system(size: 12, design: .monospaced))
                     .disabled(readOnly)
                     .onSubmit { commit(text) }
@@ -751,7 +803,7 @@ private struct GeneralTextDetailPage: View {
                         .foregroundStyle(.red)
                 }
             } header: {
-                Text("\(title)（\(key)）")
+                Text(title)
             } footer: {
                 Text(footer)
                     .font(.system(size: 10))
@@ -852,7 +904,7 @@ private struct GeneralListenDetailPage: View {
                     }
                 }
             } header: {
-                Text(isHTTP ? "HTTP 代理监听（http-listen）" : "SOCKS5 代理监听（socks5-listen）")
+                Text(isHTTP ? "HTTP 代理监听" : "SOCKS5 代理监听")
             } footer: {
                 Text("系统代理指向本机 HTTP 端口。允许局域网连接时用户名与密码为可选项，留空则免认证连接。")
                     .font(.system(size: 10))

@@ -592,7 +592,7 @@ struct GatewayPane: View {
                 }
                 return "租约 \(mins) 分钟"
             }
-            return status.gatewayActive ? "点击配置地址池与接管模式" : "请先打开网关"
+            return status.gatewayActive ? "点击配置地址池与接管模式" : "需先启用局域网网关"
         }()
 
         return GatewayServiceTileCard(
@@ -1687,7 +1687,7 @@ struct GatewayPane: View {
                         }
                     )) {
                         HStack(spacing: 8) {
-                            Text("启用 DHCP 服务器（BPF）")
+                            Text("启用 DHCP 服务器")
                             if dhcp.running {
                                 Text("运行中")
                                     .font(.system(size: 10.5, weight: .medium))
@@ -1776,7 +1776,7 @@ struct GatewayPane: View {
                 } header: {
                     Text("高级租约与冲突检测")
                 } footer: {
-                    Text("客户端主动请求租期（Option 51）时，会自动钳位在最短与最长租约之间；冲突检测采用零延迟 ARP 邻居表比对，不阻塞抢答。")
+                    Text("设备主动申请租期时，会自动限制在最短与最长租约之间；冲突检测直接比对本机 ARP 表，不影响分配速度。")
                 }
 
                 Section("接管模式说明") {
@@ -1857,7 +1857,7 @@ struct GatewayPane: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("3. 常见注意事项与局限性")
                         .font(.subheadline.weight(.semibold))
-                    guideBullet(title: "主路由未关 DHCP 的局限", body: "受 RFC 2131 协议限制，双 DHCP 共存时主路由仍可能抢先响应设备的广播续租/重连（INIT-REBOOT），把网关和 DNS 改回主路由；且服务器无法主动推送改配。若无法修改主路由，建议把主路由池与 Flame 错开，或干脆关闭 DHCP，仅用网关模式在目标设备手动填一次路由器/DNS（\(lanIP)）。")
+                    guideBullet(title: "主路由未关 DHCP 的局限", body: "双 DHCP 共存时，设备重连或续租阶段主路由仍可能抢先响应，把网关和 DNS 改回主路由；且服务器无法主动推送改配。若无法修改主路由，建议把主路由池与 Flame 错开，或干脆关闭 DHCP，仅用网关模式在目标设备手动填一次路由器/DNS（\(lanIP)）。")
                     guideBullet(title: "IPv6 旁路", body: "若主路由开启了 IPv6，手机/电脑可能优先走 IPv6 绕过 IPv4 旁路由；如需全部流量经 Flame 代理，建议在主路由关闭局域网 IPv6。")
                     guideBullet(title: "DNS 指向", body: "被接管设备通常无需手动改 DNS；Flame 网关会自动把局域网 \(lanIP):53 转发至内置 Fake-IP DNS（198.18.0.2）。")
                     guideBullet(title: "退出 / 休眠影响", body: "Mac 休眠、关机或退出 Flame 后，若关闭了主路由 DHCP，新接入设备将无法获取 IP；已接管设备在 Flame 断开时会由看门狗自动降级直连防断网。")

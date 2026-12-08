@@ -201,7 +201,7 @@ struct AddonsPane: View {
                 Section(content: {
                     TextField("名称", text: $renameText)
                         .font(.system(size: 12))
-                    Text("只改显示名，文件名（\(id).add）不变。")
+                    Text("仅修改显示名称，不影响配置内容。")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                 })
@@ -315,7 +315,7 @@ struct AddonCreateSheet: View {
                 HStack(spacing: 5) {
                     Image(systemName: "doc.text")
                         .font(.system(size: 10))
-                    Text("内容（\(isSurgeFormat ? "自有样式" : "将被转换")）")
+                    Text("内容（\(isSurgeFormat ? "Flame 配置格式" : "保存时将自动转换")）")
                         .font(.system(size: 11, weight: .semibold))
                     Spacer()
                 }

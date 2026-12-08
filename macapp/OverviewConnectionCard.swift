@@ -98,6 +98,7 @@ struct OverviewConnectionCard: View {
                     .toggleStyle(.switch)
                     .controlSize(.small)
                 }
+                .help("联网时由系统自动保持 VPN 隧道连接")
             }
             .frame(minHeight: 20)
             .padding(.horizontal, OverviewCardStyle.contentHorizontalPadding)

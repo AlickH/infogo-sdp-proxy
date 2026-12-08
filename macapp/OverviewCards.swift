@@ -367,7 +367,7 @@ struct OverviewCapabilitiesCard: View {
                 )
                 capabilityDivider
                 capabilityRow(
-                    title: "增强模式（全接管）",
+                    title: "全局接管（TUN）",
                     systemImage: "globe.badge.chevron.backward",
                     toggle: Binding(
                         get: { takeoverMode.installsDefaultRoute },
@@ -926,7 +926,7 @@ struct OverviewNetworkInfoCard: View {
         ) {
             HStack(spacing: 4) {
                 OverviewGlassCapsuleButton(
-                    title: hidePrivateIP ? "显示" : "隐藏",
+                    title: hidePrivateIP ? "显示 IP" : "隐藏 IP",
                     systemImage: hidePrivateIP ? "eye" : "eye.slash"
                 ) {
                     hidePrivateIP.toggle()

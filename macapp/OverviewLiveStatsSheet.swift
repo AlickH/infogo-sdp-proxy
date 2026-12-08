@@ -573,7 +573,7 @@ private struct LiveStatsActivityCard: View {
                             HStack(spacing: 3) {
                                 Image(systemName: "wifi")
                                     .font(.system(size: 9, weight: .semibold))
-                                Text("名称")
+                                Text("显示 Wi-Fi 名")
                                     .font(.system(size: 10, weight: .medium))
                             }
                             .foregroundStyle(.white.opacity(0.88))

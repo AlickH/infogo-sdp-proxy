@@ -329,7 +329,7 @@ struct ProfileListView: View {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.plainText, .yaml, .data]
         panel.allowsMultipleSelection = false
-        panel.message = "选择要导入的配置（Surge .conf 或 Clash YAML，导入后转换为本 App 的样式）"
+        panel.message = "选择要导入的配置（Surge .conf 或 Clash YAML，导入后将转为 Flame 配置格式）"
         guard panel.runModal() == .OK, let url = panel.url,
               let raw = try? String(contentsOf: url, encoding: .utf8) else { return }
         importPreview = ImportPreview(
@@ -379,7 +379,7 @@ struct ImportPreviewSheet: View {
             HStack(spacing: 6) {
                 Image(systemName: "arrow.right.doc.on.clipboard")
                     .foregroundStyle(.secondary)
-                Text("识别为\(formatLabel)，保存时将转换为本 App 的样式")
+                Text("识别为\(formatLabel)，保存时将转换为 Flame 配置格式")
                     .font(.system(size: 11))
                 Spacer()
             }
@@ -530,7 +530,7 @@ struct ProfileEditorPage: View {
             }
             if editable, !isSurgeFormat {
                 ToolbarItem(placement: .primaryAction) {
-                    Button("转为 Surge 格式") {
+                    Button("转为 Flame 格式") {
                         let parsed = ProfileCodec.parse(text)
                         text = ProfileCodec.serialize(parsed, format: .surge)
                         problems = store.validate(text)
@@ -712,7 +712,7 @@ struct ProfileEditorSheet: View {
                 Spacer()
 
                 if editable, !isSurgeFormat {
-                    Button("转为 Surge 格式") {
+                    Button("转为 Flame 格式") {
                         let parsed = ProfileCodec.parse(text)
                         text = ProfileCodec.serialize(parsed, format: .surge)
                         problems = store.validate(text)

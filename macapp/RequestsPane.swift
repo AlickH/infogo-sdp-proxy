@@ -1075,7 +1075,7 @@ private struct RequestsTableContainer: View {
                 Text(search.isEmpty ? (onlyInspectableHTTP ? "暂无 HTTP / MITM 请求" : emptyTitle) : "没有匹配的请求")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                Text(onlyInspectableHTTP ? "开启 MITM 或发起 HTTP 请求后，可解析的明文事务将显示在此" : "连接建立时由扩展记录，随隧道运行累计")
+                Text(onlyInspectableHTTP ? "开启 MITM 或发起 HTTP 请求后，可解析的明文事务将显示在此" : "连接建立时由隧道核心记录，随隧道运行累计")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
             }
@@ -3310,7 +3310,7 @@ enum RequestAction: CaseIterable {
         case .addDeviceSrcIPRule:
             let label = context.lanDeviceName ?? context.lanDeviceIP ?? ""
             return "为设备创建 SRC-IP 规则（\(label)）"
-        case .enableMITM: return "开启 MitM：\(context.host)"
+        case .enableMITM: return "开启 HTTPS 解密：\(context.host)"
         case .copyURL: return "复制 URL"
         case .copyResponseBody: return "复制响应正文"
         case .copyAsCURL: return "复制为 cURL"
@@ -4215,12 +4215,12 @@ struct DiagnosticsPane: View {
                 LabeledContent("引擎", value: "\(state["engines"] as? [[String: Any]] ?? [])")
                 LabeledContent("资源规则", value: "\(state["resourceCount"] ?? "-")")
                 LabeledContent("资源路由", value: "\(state["resourceRoutes"] ?? "-")")
-                LabeledContent("网络设置 generation", value: "\(state["networkGeneration"] ?? "-")")
+                LabeledContent("网络配置版本", value: "\(state["networkGeneration"] ?? "-")")
                 LabeledContent("代理接管生效", value: state["proxyTakeoverApplied"] as? Bool == true ? "是" : "否")
             }
             Section("数据面") {
-                LabeledContent("fake-IP 池", value: "\(metrics["fakeIPCount"] ?? "-")")
-                LabeledContent("fakeNAT 表", value: "\(metrics["fakeNATCount"] ?? "-")")
+                LabeledContent("虚拟 IP 池（Fake-IP）", value: "\(metrics["fakeIPCount"] ?? "-")")
+                LabeledContent("虚拟 NAT 映射表", value: "\(metrics["fakeNATCount"] ?? "-")")
                 LabeledContent("入站包", value: "\(metrics["inboundPackets"] ?? "-")")
                 LabeledContent("出站包", value: "\(metrics["outboundPackets"] ?? "-")")
                 LabeledContent("活跃 TCP", value: "\(stream["activeTcpConnections"] ?? "-")")
@@ -4241,7 +4241,7 @@ struct DiagnosticsPane: View {
                 LabeledContent("最近刷新", value: "\(providers["lastRefresh"] ?? "-")")
                 LabeledContent("刷新数量", value: "\(providers["refreshedCount"] ?? "-")")
             }
-            Section("Provider 缓存") {
+            Section("订阅与规则集缓存") {
                 if !cacheMessage.isEmpty {
                     Text(cacheMessage).font(.caption).foregroundStyle(.orange)
                 }

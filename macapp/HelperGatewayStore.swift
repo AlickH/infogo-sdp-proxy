@@ -293,7 +293,7 @@ final class HelperGatewayStore: ObservableObject {
         } as? FlameHelperXPCProtocol
 
         guard let proxy else {
-            finish(.success((false, "无法创建 Helper XPC 代理")))
+            finish(.success((false, "无法连接本地后台服务")))
             return
         }
 
@@ -404,7 +404,7 @@ final class HelperGatewayStore: ObservableObject {
                 self.lastActionError = ok ? nil : (err ?? "网关配置应用失败")
                 self.refreshAll()
             case .failure(let error):
-                self.lastActionError = "XPC 连接失败：\(error.localizedDescription)"
+                self.lastActionError = "本地后台服务通信失败：\(error.localizedDescription)"
             }
         }
     }
@@ -422,7 +422,7 @@ final class HelperGatewayStore: ObservableObject {
                 self.lastActionError = ok ? nil : (err ?? "停止网关失败")
                 self.refreshAll()
             case .failure(let error):
-                self.lastActionError = "XPC 连接失败：\(error.localizedDescription)"
+                self.lastActionError = "本地后台服务通信失败：\(error.localizedDescription)"
             }
         }
     }
@@ -441,7 +441,7 @@ final class HelperGatewayStore: ObservableObject {
                 self.lastActionError = ok ? nil : (err ?? "DHCP 配置应用失败")
                 self.refreshAll()
             case .failure(let error):
-                self.lastActionError = "XPC 连接失败：\(error.localizedDescription)"
+                self.lastActionError = "本地后台服务通信失败：\(error.localizedDescription)"
             }
         }
     }
@@ -459,7 +459,7 @@ final class HelperGatewayStore: ObservableObject {
                 self.lastActionError = ok ? nil : (err ?? "停止 DHCP 失败")
                 self.refreshAll()
             case .failure(let error):
-                self.lastActionError = "XPC 连接失败：\(error.localizedDescription)"
+                self.lastActionError = "本地后台服务通信失败：\(error.localizedDescription)"
             }
         }
     }

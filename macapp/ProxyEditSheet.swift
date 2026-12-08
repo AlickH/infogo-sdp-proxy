@@ -255,20 +255,20 @@ struct ProxyEditSheet: View {
             if supportsChaining {
                 Section {
                     VStack(alignment: .leading, spacing: 2) {
-                        Picker("跳板代理", selection: binding("underlying-proxy")) {
+                        Picker("前置代理", selection: binding("underlying-proxy")) {
                             ForEach(underlyingProxyChoices, id: \.value) { item in
                                 Text(item.label).tag(item.value)
                             }
                         }
                         .pickerStyle(.menu)
                         .font(.system(size: 12))
-                        Text("使用一个代理连接另一个代理，该功能又被称为代理链或跳板代理。")
+                        Text("通过所选前置代理中转连接此节点（代理链）。")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     }
                     .disabled(readOnly)
                 } header: {
-                    Text("通过另一个代理连接")
+                    Text("前置代理（代理链）")
                 }
             }
 
@@ -877,7 +877,7 @@ struct SDPAuthSheet: View {
                                     .font(.system(size: 10))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
-                                Text("resid \(r.resid)")
+                                Text("资源 ID：\(r.resid)")
                                     .font(.system(size: 10))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -1185,10 +1185,10 @@ private struct ProxyAdvancedSheet: View {
                     .disabled(readOnly)
 
                     HStack(spacing: 8) {
-                        TextField("S1", text: amneziaBinding("s1"), prompt: Text("S1"))
-                        TextField("S2", text: amneziaBinding("s2"), prompt: Text("S2"))
-                        TextField("S3", text: amneziaBinding("s3"), prompt: Text("S3"))
-                        TextField("S4", text: amneziaBinding("s4"), prompt: Text("S4"))
+                        TextField("S1", text: amneziaBinding("s1"), prompt: Text("初始化填充"))
+                        TextField("S2", text: amneziaBinding("s2"), prompt: Text("响应填充"))
+                        TextField("S3", text: amneziaBinding("s3"), prompt: Text("Cookie填充"))
+                        TextField("S4", text: amneziaBinding("s4"), prompt: Text("传输填充"))
                     }
                     .font(.system(size: 12, design: .monospaced))
                     .disabled(readOnly)

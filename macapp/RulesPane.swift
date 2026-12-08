@@ -218,7 +218,7 @@ struct RulesPane: View {
         let rows = cachedDisplayedRows
         if rows.isEmpty {
             emptyState(title: search.isEmpty ? "暂无规则" : "没有匹配的规则",
-                       detail: search.isEmpty ? "所有引擎路由都走默认出口"
+                       detail: search.isEmpty ? "当前没有分流规则，所有流量将按默认出口处理"
                                               : "换个关键字再试")
         } else {
             Table(of: RuleRow.self,
@@ -929,7 +929,7 @@ struct RuleEditSheet: View {
         case "GEOSITE": return "域名属于该 geosite 分类时命中，如 cn / gfw（需要 geosite.dat）"
         case "PORT", "DEST-PORT": return "目的端口匹配时命中；支持 8080、100-200、>=50000"
         case "IP-CIDR6": return "目的 IPv6 地址落在该网段时命中"
-        case "IP-SUFFIX": return "目的 IPv4 的后缀匹配，如 1.2.3.4 命中 10.0.1.2.3.4"
+        case "IP-SUFFIX": return "目的 IPv4 后缀匹配，如 0.0.0.4/8 命中末段为 .4 的地址"
         case "SRC-IP-CIDR": return "源 IPv4 落在该网段时命中（TUN 源地址/系统代理 127.0.0.1）"
         case "SRC-IP-CIDR6": return "源 IPv6 落在该网段时命中"
         case "NETWORK": return "按传输层协议匹配，仅 TCP / UDP"

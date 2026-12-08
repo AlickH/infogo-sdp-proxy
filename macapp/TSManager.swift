@@ -515,7 +515,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = "请先启动隧道"
-        alert.informativeText = "交互式登录 Tailscale 需要先启动隧道扩展；如使用 Auth Key，可直接填入配置并保存，无需提前启动。"
+        alert.informativeText = "交互式登录 Tailscale 需要先启动 VPN 隧道；如使用 Auth Key，可直接填入配置并保存，无需提前启动。"
         alert.addButton(withTitle: "立即启动")
         alert.addButton(withTitle: "取消")
         NSApp.activate(ignoringOtherApps: true)

@@ -184,8 +184,9 @@ struct CapturePane: View {
             }
             Button(capturing ? "停止抓包" : "开始抓包") { toggleCapture() }
                 .disabled(captureBusy)
-            Button(pcapActive ? "停止 pcap" : "开始 pcap") { togglePcap() }
+            Button(pcapActive ? "停止录制数据包" : "录制数据包") { togglePcap() }
                 .disabled(pcapBusy)
+                .help("录制原始网络数据包（PCAP），可用 Wireshark 分析")
             Button("刷新") { reloadSessions() }
             Button("打开目录") { openSessionDirectory() }
                 .disabled(sessionDirectory == nil)
@@ -229,7 +230,7 @@ struct CapturePane: View {
             .padding(.vertical, 4)
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
 
-            Toggle("全文", isOn: $fullTextSearch)
+            Toggle("搜正文", isOn: $fullTextSearch)
                 .toggleStyle(.checkbox)
                 .font(.system(size: 10.5))
                 .help("在当前会话的请求/响应头与解码正文中全文检索")
@@ -710,16 +711,16 @@ struct CapturePane: View {
             if start {
                 if let name = Self.jsonString(from: text, key: "file"), !name.isEmpty {
                     pcapActive = true
-                    notice = "pcap 正在写入：\(name)（原始 IP，含 fake-IP）"
+                    notice = "数据包正在写入：\(name)（原始 IP 流量）"
                 } else {
                     pcapActive = false
-                    notice = "pcap 未开始：隧道未连接或目录不可用"
+                    notice = "数据包录制未开始：隧道未连接或目录不可用"
                 }
             } else {
                 pcapActive = false
                 let bytes = Self.jsonInt(from: text, key: "bytes") ?? 0
                 let dropped = Self.jsonInt(from: text, key: "dropped") ?? 0
-                notice = "pcap 已停止（\(bytes / 1024)KB，丢弃 \(dropped) 包）"
+                notice = "数据包录制已停止（\(bytes / 1024)KB，丢弃 \(dropped) 包）"
             }
         }
     }

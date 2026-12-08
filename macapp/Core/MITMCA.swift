@@ -180,7 +180,7 @@ enum MITMCAError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notGenerated:
-            return "还没有 CA 证书。请先启用 MITM 并连接一次隧道，NE 会生成证书。"
+            return "还没有 CA 证书。请先启用 HTTPS 解密并连接一次隧道，系统会自动生成证书。"
         case .notEffective:
             return "已执行安装命令，但证书仍未进入信任域。请检查系统弹窗是否被取消。"
         case .stillTrusted:

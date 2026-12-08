@@ -281,11 +281,11 @@ private struct OverviewLatencyTargetCard: View {
                     .frame(height: 48)
 
                 HStack(spacing: 0) {
-                    OverviewLatencyStat(label: "min", value: item.statistics?.min)
+                    OverviewLatencyStat(label: "最低", value: item.statistics?.min)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    OverviewLatencyStat(label: "avg", value: item.statistics?.avg)
+                    OverviewLatencyStat(label: "平均", value: item.statistics?.avg)
                         .frame(maxWidth: .infinity, alignment: .center)
-                    OverviewLatencyStat(label: "max", value: item.statistics?.max)
+                    OverviewLatencyStat(label: "最高", value: item.statistics?.max)
                         .frame(maxWidth: .infinity, alignment: .trailing)
                 }
                 .frame(height: 18)

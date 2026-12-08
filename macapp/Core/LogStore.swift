@@ -57,7 +57,7 @@ struct LogEntry: Identifiable, Equatable {
         switch source {
         case "sdp": return "SDP"
         case "ts": return "Tailscale"
-        case "ne": return "扩展"
+        case "ne": return "隧道核心"
         default: return source
         }
     }

@@ -136,7 +136,7 @@ struct SettingsPane: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("解密抓包")
                                 .font(.system(size: 12))
-                            Text("浏览解密的请求、响应头与 body，导出 HAR")
+                            Text("浏览解密的请求、响应头与正文，导出 HAR")
                                 .font(.system(size: 10))
                                 .foregroundStyle(.secondary)
                         }
@@ -287,7 +287,7 @@ struct SettingsPane: View {
             } header: {
                 Text("最近请求")
             } footer: {
-                Text("请求记录保存在扩展进程内存里，隧道断开即清空。条数越多，扩展占用的内存越大。")
+                Text("请求记录保存在隧道核心内存里，隧道断开即清空。条数越多，占用的内存越大。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -450,21 +450,26 @@ struct MITMSettingsPage: View {
             } footer: {
                 Text(caStatus.isTrusted
                      ? "CA 证书已安装且已被信任，不需要再次进行安装。"
-                     : "只有装了根证书，配置里 hostname 命中的 HTTPS 才能被解密（抓包、URL 改写、USER-AGENT 规则）。证书由 NE 在启用 MITM 后生成。")
+                     : "只有安装并信任根证书后，解密名单中的 HTTPS 流量才能被解密（用于抓包、URL 改写与 USER-AGENT 规则）。开启 HTTPS 解密并连接隧道后会自动生成根证书。")
             }
 
             Section {
                 Toggle("启用 HTTPS 解密", isOn: $mitmEnabled)
-                Toggle("跳过服务端证书验证", isOn: $mitmSkipServerCertVerify)
                 VStack(alignment: .leading, spacing: 2) {
-                    Toggle("MitM over HTTP/2", isOn: $mitmH2)
-                    Text("使用 HTTP/2 协议进行 MITM 解密，可在高并发下优化性能。")
+                    Toggle("跳过服务端证书验证", isOn: $mitmSkipServerCertVerify)
+                    Text("允许连接自签名或证书异常的上游站点，会降低安全性，仅建议调试时开启。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("通过 HTTP/2 进行 HTTPS 解密", isOn: $mitmH2)
+                    Text("使用 HTTP/2 协议进行 HTTPS 解密，可在高并发下优化性能。")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Toggle("自动屏蔽 QUIC", isOn: $mitmAutoQUICBlock)
-                    Text("当 QUIC 连接（即 HTTP/3）命中 MITM 主机名列表时，自动阻止该 QUIC 连接，使得连接回退至 HTTP/2 或 HTTP/1.1，以使得其可被 MITM。")
+                    Text("当 QUIC 连接（即 HTTP/3）命中解密名单时，自动阻止该连接，使其回退至 HTTP/2 或 HTTP/1.1 以便解密。")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                 }
@@ -540,7 +545,7 @@ struct MITMSettingsPage: View {
             } header: {
                 Text("服务器证书")
             } footer: {
-                Text("为匹配的主机名出示你自己的证书，而不是由 CA 签发的证书，例如用于调试固定了证书的应用。使用第一个匹配的条目，且主机名也必须在 MitM 主机名列表中。")
+                Text("为匹配的主机名出示你自己的证书，而不是由 CA 签发的证书，例如用于调试固定了证书的应用。使用第一个匹配的条目，且主机名也必须在解密名单中。")
             }
 
             Section {
@@ -1005,7 +1010,7 @@ struct DnsSettingsPage: View {
 
             Section {
                 if fallback.isEmpty {
-                    Text("未配置 fallback DNS")
+                    Text("未配置备用 DNS")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
@@ -1023,14 +1028,14 @@ struct DnsSettingsPage: View {
                     }
                 }
                 HStack(spacing: 8) {
-                    TextField("增加 fallback DNS…", text: $newFallback)
+                    TextField("增加备用 DNS…", text: $newFallback)
                         .onSubmit { add(&fallback, newFallback); newFallback = "" }
                     Button("增加") {
                         add(&fallback, newFallback); newFallback = ""
                     }
                     .disabled(newFallback.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
-                Toggle("GEOIP 污染检测（应答里出现非 CN 地址时改用 fallback）",
+                Toggle("GEOIP 污染检测（应答里出现非 CN 地址时改用备用 DNS）",
                        isOn: $fallbackGeoIP)
                 Text("触发条件（可组合）：上面域名后缀命中、应答 IP 落在下面 CIDR、或 GEOIP 检测到非 CN。")
                     .font(.system(size: 10))
@@ -1040,7 +1045,7 @@ struct DnsSettingsPage: View {
                     .frame(minHeight: 44)
                     .overlay(RoundedRectangle(cornerRadius: 6)
                         .stroke(Color.secondary.opacity(0.25)))
-                Text("触发 fallback 的域名后缀，一行一个（可空）")
+                Text("触发备用 DNS 的域名后缀，一行一个（可空）")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
                 TextEditor(text: $fallbackCIDRsText)
@@ -1048,20 +1053,20 @@ struct DnsSettingsPage: View {
                     .frame(minHeight: 44)
                     .overlay(RoundedRectangle(cornerRadius: 6)
                         .stroke(Color.secondary.opacity(0.25)))
-                Text("触发 fallback 的 IP 网段，一行一个，如 203.0.113.0/24（可空）")
+                Text("触发备用 DNS 的 IP 网段，一行一个，如 203.0.113.0/24（可空）")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             } header: {
-                Text("Fallback / 污染过滤")
+                Text("备用 DNS / 污染过滤")
             } footer: {
-                Text("主上游的应答像被污染时才问 fallback；fallback 全部失败会保留主应答。")
+                Text("主上游的应答疑似被污染时才请求备用 DNS；备用 DNS 全部失败时会保留主应答。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             Section {
-                LabeledContent("查询 deadline") {
+                LabeledContent("查询超时") {
                     HStack(spacing: 6) {
                         TextField("2.0", text: $deadline)
                             .frame(width: 70)

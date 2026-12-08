@@ -384,37 +384,37 @@ struct PolicyCardSymbolCategory: Identifiable {
     let symbols: [String]
 
     static let fallback: [PolicyCardSymbolCategory] = [
-        .init(id: "network", title: "NETWORK", symbols: [
+        .init(id: "network", title: "网络", symbols: [
             "globe", "globe.asia.australia", "network", "wifi",
             "antenna.radiowaves.left.and.right", "bolt.fill", "sparkles", "shield.lefthalf.filled",
             "lock.shield", "paperplane.fill", "arrow.triangle.branch", "arrow.left.arrow.right",
             "arrow.down.forward.circle", "hand.tap", "dot.radiowaves.left.and.right", "cloud.fill",
         ]),
-        .init(id: "maps", title: "MAPS", symbols: [
+        .init(id: "maps", title: "地图", symbols: [
             "car.fill", "bus.fill", "tram.fill", "bicycle",
             "fuelpump.fill", "binoculars.fill", "map.fill", "figure.walk",
             "location.fill", "mappin.and.ellipse", "arrow.up.and.down.and.arrow.left.and.right", "arrow.triangle.turn.up.right.diamond.fill",
             "arrowshape.turn.up.right.fill", "airplane", "ferry.fill", "signpost.right.fill",
         ]),
-        .init(id: "devices", title: "DEVICES", symbols: [
+        .init(id: "devices", title: "设备", symbols: [
             "laptopcomputer", "desktopcomputer", "display", "iphone",
             "ipad", "applewatch", "airpodspro", "headphones",
             "gamecontroller.fill", "keyboard.fill", "printer.fill", "server.rack",
             "externaldrive.fill", "cpu.fill", "tv.fill", "hifispeaker.fill",
         ]),
-        .init(id: "media", title: "MEDIA", symbols: [
+        .init(id: "media", title: "媒体", symbols: [
             "play.circle.fill", "music.note", "film.fill", "photo.fill",
             "camera.fill", "mic.fill", "video.fill", "sparkles.tv.fill",
             "book.fill", "newspaper.fill", "safari.fill", "envelope.fill",
             "bubble.left.and.bubble.right.fill", "bell.fill", "bookmark.fill", "star.fill",
         ]),
-        .init(id: "work", title: "WORK & HOME", symbols: [
+        .init(id: "work", title: "工作与居家", symbols: [
             "house.fill", "building.2.fill", "briefcase.fill", "folder.fill",
             "tray.full.fill", "terminal.fill", "chevron.left.forwardslash.chevron.right", "hammer.fill",
             "wrench.and.screwdriver.fill", "gearshape.fill", "creditcard.fill", "cart.fill",
             "bag.fill", "gift.fill", "key.fill", "crown.fill",
         ]),
-        .init(id: "nature", title: "NATURE & OBJECTS", symbols: [
+        .init(id: "nature", title: "自然与物品", symbols: [
             "flame.fill", "drop.fill", "leaf.fill", "pawprint.fill",
             "sun.max.fill", "moon.fill", "snowflake", "tornado",
             "hare.fill", "tortoise.fill", "cup.and.saucer.fill", "fork.knife",
@@ -606,7 +606,7 @@ private struct PolicyCardCustomizePopover: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
-                TextField("Search Symbols", text: $searchText)
+                TextField("搜索图标", text: $searchText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                 if !searchText.isEmpty {
