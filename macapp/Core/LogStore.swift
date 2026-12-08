@@ -2,15 +2,44 @@ import Foundation
 import FlameShared
 import Combine
 
+/// 日志严重级别（与 NE 扩展 `Diag.inferredLevel` 口径对齐）。
+enum LogLevel: Int, Comparable, CaseIterable, Sendable {
+    case info = 0
+    case warning = 1
+    case error = 2
+
+    static func < (lhs: LogLevel, rhs: LogLevel) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    var title: String {
+        switch self {
+        case .info: return "信息"
+        case .warning: return "警告"
+        case .error: return "错误"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .info: return "info.circle"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .error: return "xmark.octagon.fill"
+        }
+    }
+}
+
 /// 统一日志条目。
 ///
 /// 两个 App 侧来源的原始格式不同（engine 是 `yyyy/MM/dd HH:mm:ss`，Tailscale
-/// 是 `HH:mm:ss`；扩展侧是 `ISO8601 [tag] 文本`），这里统一成「时间 + 来源 +
-/// 类型 + 正文」，界面按列展示、按来源过滤与按文本搜索，不再关心原始格式。
+/// 是 `HH:mm:ss`；扩展侧是 `ISO8601 [tag] 文本`），这里统一成「时间 + 级别 + 来源 +
+/// 类型 + 正文」，界面按列展示、按级别页签与来源菜单过滤、按文本搜索。
 struct LogEntry: Identifiable, Equatable {
     /// 由「来源 + 原始行 + 同内容出现序号」决定：内容不变时行 id 不变，
     /// 追加日志不会让整张表所有行都变成新行。
     let id: String
+    /// 日志分级：信息 / 警告 / 错误
+    let level: LogLevel
     /// 来源：sdp / ts / ne
     let source: String
     /// 扩展日志里的 [tag]，没有则为空
@@ -302,6 +331,7 @@ private final class LogLineParser {
         occurrences[base] = occurrence + 1
         return LogEntry(
             id: "\(base)#\(occurrence)",
+            level: Self.inferLevel(tag: tag, text: text),
             source: source,
             tag: tag,
             text: text,
@@ -309,6 +339,23 @@ private final class LogLineParser {
             timeText: timestamp.map { clockFormatter.string(from: $0) } ?? "—",
             raw: raw
         )
+    }
+
+    private static func inferLevel(tag: String, text: String) -> LogLevel {
+        let lower = text.lowercased()
+        if lower.contains("失败") || lower.contains("错误") || lower.contains("崩溃")
+            || lower.contains("异常") || lower.contains("无效") || lower.contains("拒绝")
+            || lower.contains("error") || lower.contains("failed") || lower.contains("panic")
+            || lower.contains("fatal") || lower.contains("err=") {
+            return .error
+        }
+        if lower.contains("警告") || lower.contains("超时") || lower.contains("熔断")
+            || lower.contains("已满") || lower.contains("冷却") || lower.contains("丢失")
+            || lower.contains("丢弃") || lower.contains("阻断") || lower.contains("降级")
+            || lower.contains("重试") || lower.contains("warn") || lower.contains("timeout") {
+            return .warning
+        }
+        return .info
     }
 
     /// 去掉行首的时间戳，返回（时间戳, 剩余内容）。
