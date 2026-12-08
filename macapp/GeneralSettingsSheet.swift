@@ -67,6 +67,22 @@ struct GeneralPane: View {
                         isOn: g.httpAPIWebDashboard ?? false) { val in
                     updateGeneral { $0.httpAPIWebDashboard = val }
                 }
+                if (g.httpAPIWebDashboard ?? false), let url = webDashboardURL {
+                    Button {
+                        NSWorkspace.shared.open(url)
+                    } label: {
+                        HStack {
+                            Label("在浏览器中打开 Web 控制台", systemImage: "safari")
+                                .font(.system(size: 12))
+                            Spacer()
+                            Text(url.absoluteString)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
             }
 
             Section("DNS 与主机名") {
@@ -325,6 +341,31 @@ struct GeneralPane: View {
         case "all": return "全部（含直连）"
         default: return "按代理设置"
         }
+    }
+
+    private var webDashboardURL: URL? {
+        let addr = MergedTunnel.parseHTTPAPI(g.httpAPI).address
+        guard !addr.isEmpty else { return nil }
+        let host: String
+        let portStr: String
+        if addr.hasPrefix("["), let close = addr.firstIndex(of: "]") {
+            let h = String(addr[addr.index(after: addr.startIndex)..<close])
+            let rest = addr[addr.index(after: close)...]
+            guard rest.hasPrefix(":") else { return nil }
+            host = (h == "::" || h.isEmpty) ? "127.0.0.1" : "[\(h)]"
+            portStr = String(rest.dropFirst())
+        } else if addr.hasPrefix(":") {
+            host = "127.0.0.1"
+            portStr = String(addr.dropFirst())
+        } else if let colon = addr.lastIndex(of: ":") {
+            let h = String(addr[..<colon]).trimmingCharacters(in: .whitespaces)
+            host = (h.isEmpty || h == "0.0.0.0") ? "127.0.0.1" : h
+            portStr = String(addr[addr.index(after: colon)...])
+        } else {
+            return nil
+        }
+        guard let port = Int(portStr), (1...65535).contains(port) else { return nil }
+        return URL(string: "http://\(host):\(port)/")
     }
 
     private var geoIPSummary: String {

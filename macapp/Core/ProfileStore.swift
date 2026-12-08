@@ -211,13 +211,17 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             logLevel: g.logLevel ?? "",
             hosts: parsed.hosts.map { ["host": $0.host, "value": $0.value] }
         )
+        let ec = MergedTunnel.parseHTTPAPI(g.hasGeneralSection ? g.httpAPI : nil)
         MergedTunnel.shared.applyProfileSettingsBatch(
             skipProxy: g.hasGeneralSection && !g.skipProxy.isEmpty ? g.skipProxy : nil,
             dnsServers: g.hasGeneralSection ? g.dnsServers : [],
             dnsEncrypted: g.hasGeneralSection ? g.encryptedDNSServers : [],
             directRoutes: validRoutes,
             localProxy: localOverride,
-            runtime: runtime
+            runtime: runtime,
+            externalController: ec.address,
+            externalControllerSecret: ec.secret,
+            externalControllerWebDashboard: g.hasGeneralSection ? (g.httpAPIWebDashboard ?? false) : false
         )
         let hasMITM = parsed.mitm.hasMITMSection
         let hasRewrites = !parsed.urlRewrites.isEmpty

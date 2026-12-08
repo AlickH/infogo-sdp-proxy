@@ -361,6 +361,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         ExternalController.shared.configure(
             address: cfg["externalController"] as? String,
             secret: cfg["externalControllerSecret"] as? String,
+            webDashboard: (cfg["externalControllerWebDashboard"] as? Bool) ?? false,
             backend: self)
         // 四个定时刷新器统一交给 RefresherScheduler：注册与启停只有一个入口，
         // 重复调用幂等（不会出现双份 timer），stop 时统一取消。
@@ -1061,6 +1062,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         ExternalController.shared.configure(
             address: cfg["externalController"] as? String,
             secret: cfg["externalControllerSecret"] as? String,
+            webDashboard: (cfg["externalControllerWebDashboard"] as? Bool) ?? false,
             backend: self)
 
         // 移除的引擎不立刻 stop：它可能还在承载已建立的连接。

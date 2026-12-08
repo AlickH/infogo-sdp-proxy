@@ -73,6 +73,9 @@ final class MergedTunnel: @unchecked Sendable {
     private static let localUserKey = "sdp.merged.localProxy.username"
     private static let localPassKey = "sdp.merged.localProxy.password"
     private static let surgeRuntimeKey = "sdp.merged.surgeRuntime"
+    private static let externalControllerKey = "sdp.merged.externalController"
+    private static let externalControllerSecretKey = "sdp.merged.externalControllerSecret"
+    private static let externalControllerWebDashboardKey = "sdp.merged.externalControllerWebDashboard"
 
     private let lock = NSLock()
     private var _configs: [String: [String: Any]]
@@ -105,6 +108,9 @@ final class MergedTunnel: @unchecked Sendable {
     private var _localUser: String
     private var _localPass: String
     private var _surgeRuntime: SurgeRuntimeOptions
+    private var _externalController: String
+    private var _externalControllerSecret: String
+    private var _externalControllerWebDashboard: Bool
 
     private init() {
         _configs = [:]
@@ -137,6 +143,9 @@ final class MergedTunnel: @unchecked Sendable {
         _localUser = ""
         _localPass = ""
         _surgeRuntime = SurgeRuntimeOptions()
+        _externalController = ""
+        _externalControllerSecret = ""
+        _externalControllerWebDashboard = false
         loadAllFromDefaultsLocked()
     }
 
@@ -197,6 +206,9 @@ final class MergedTunnel: @unchecked Sendable {
         _localUser = d.string(forKey: Self.localUserKey) ?? ""
         _localPass = d.string(forKey: Self.localPassKey) ?? ""
         _surgeRuntime = SurgeRuntimeOptions.fromDictionary(d.dictionary(forKey: Self.surgeRuntimeKey))
+        _externalController = d.string(forKey: Self.externalControllerKey) ?? ""
+        _externalControllerSecret = d.string(forKey: Self.externalControllerSecretKey) ?? ""
+        _externalControllerWebDashboard = d.bool(forKey: Self.externalControllerWebDashboardKey)
     }
 
     private func persistLocked() {
@@ -231,6 +243,9 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_localUser, forKey: Self.localUserKey)
         d.set(_localPass, forKey: Self.localPassKey)
         d.set(_surgeRuntime.toDictionary(), forKey: Self.surgeRuntimeKey)
+        d.set(_externalController, forKey: Self.externalControllerKey)
+        d.set(_externalControllerSecret, forKey: Self.externalControllerSecretKey)
+        d.set(_externalControllerWebDashboard, forKey: Self.externalControllerWebDashboardKey)
         // 同时写共享文件：扩展读它来应用配置。
         // 扩展是沙箱进程，读不到本进程的 UserDefaults。
         SharedStore.writeConfigIfChanged(providerConfigurationLocked())
@@ -288,6 +303,9 @@ final class MergedTunnel: @unchecked Sendable {
         out["geoipAutoUpdate"] = GeoIPSource.autoUpdate
         out["geoipCustomURL"] = GeoIPSource.customURL
         out["surgeRuntime"] = _surgeRuntime.toDictionary()
+        out["externalController"] = _externalController
+        out["externalControllerSecret"] = _externalControllerSecret
+        out["externalControllerWebDashboard"] = _externalControllerWebDashboard
         // MITM / 抓包：本机能力开关，不随配置档案走（见 MITMSettings）。
         // 证书路径不在这里写：由 NE 在共享容器里生成并回报到 state.json。
         var mitmPayload: [String: Any] = [
@@ -713,6 +731,18 @@ final class MergedTunnel: @unchecked Sendable {
         persistLocked()
     }
 
+    /// 解析 Surge `http-api`（`secret@host:port` 或 `host:port`）为监听地址与密钥。
+    static func parseHTTPAPI(_ raw: String?) -> (address: String, secret: String) {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", "") }
+        if let at = trimmed.lastIndex(of: "@") {
+            let secret = String(trimmed[..<at]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let addr = String(trimmed[trimmed.index(after: at)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return (addr, secret)
+        }
+        return (trimmed, "")
+    }
+
     /// 批量应用从激活配置解析出的运行时设置，避免多次调用 `persistLocked()` 重复写 UserDefaults 与 ne-config.json。
     func applyProfileSettingsBatch(
         skipProxy: [String]?,
@@ -720,7 +750,10 @@ final class MergedTunnel: @unchecked Sendable {
         dnsEncrypted: [String],
         directRoutes: [String],
         localProxy: LocalProxyConfig?,
-        runtime: SurgeRuntimeOptions
+        runtime: SurgeRuntimeOptions,
+        externalController: String = "",
+        externalControllerSecret: String = "",
+        externalControllerWebDashboard: Bool = false
     ) {
         lock.lock(); defer { lock.unlock() }
         var changed = false
@@ -773,6 +806,19 @@ final class MergedTunnel: @unchecked Sendable {
 
         if _surgeRuntime != runtime {
             _surgeRuntime = runtime
+            changed = true
+        }
+
+        if _externalController != externalController {
+            _externalController = externalController
+            changed = true
+        }
+        if _externalControllerSecret != externalControllerSecret {
+            _externalControllerSecret = externalControllerSecret
+            changed = true
+        }
+        if _externalControllerWebDashboard != externalControllerWebDashboard {
+            _externalControllerWebDashboard = externalControllerWebDashboard
             changed = true
         }
 

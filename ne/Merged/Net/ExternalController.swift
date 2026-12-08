@@ -12,6 +12,7 @@ struct ExternalControllerSettings: Equatable, Sendable {
     var bindHost: String = "127.0.0.1"
     var port: UInt16 = 0
     var secret: String = ""
+    var webDashboard: Bool = false
 
     var enabled: Bool { port > 0 }
     var isLoopback: Bool { Self.isLoopbackHost(bindHost) }
@@ -23,13 +24,14 @@ struct ExternalControllerSettings: Equatable, Sendable {
         return h == "127.0.0.1" || h == "::1" || h == "localhost"
     }
 
-    static func parse(address: String?, secret: String?)
+    static func parse(address: String?, secret: String?, webDashboard: Bool = false)
         -> (settings: ExternalControllerSettings, issues: [String])
     {
         var settings = ExternalControllerSettings()
         var issues: [String] = []
         let trimmedSecret = (secret ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         settings.secret = trimmedSecret
+        settings.webDashboard = webDashboard
 
         let rawAddr = (address ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawAddr.isEmpty else {
@@ -192,6 +194,16 @@ struct ExternalHTTPResponse: Sendable {
         )
     }
 
+    static func html(_ status: Int, _ body: String) -> ExternalHTTPResponse {
+        ExternalHTTPResponse(
+            status: status,
+            reason: Self.reasonPhrase(status),
+            contentType: "text/html; charset=utf-8",
+            body: Data(body.utf8),
+            extraHeaders: [("Cache-Control", "no-store")]
+        )
+    }
+
     static func empty(_ status: Int) -> ExternalHTTPResponse {
         ExternalHTTPResponse(
             status: status,
@@ -248,18 +260,21 @@ enum ExternalControllerAction: Sendable {
 final class ExternalControllerRouter: @unchecked Sendable {
     private let lock = NSLock()
     private var secret: String
+    private var webDashboard: Bool
     private weak var backend: ExternalControllerBackend?
 
     static let wsMagicGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
-    init(secret: String, backend: ExternalControllerBackend?) {
+    init(secret: String, webDashboard: Bool = false, backend: ExternalControllerBackend?) {
         self.secret = secret
+        self.webDashboard = webDashboard
         self.backend = backend
     }
 
-    func update(secret: String, backend: ExternalControllerBackend?) {
+    func update(secret: String, webDashboard: Bool = false, backend: ExternalControllerBackend?) {
         lock.lock()
         self.secret = secret
+        self.webDashboard = webDashboard
         self.backend = backend
         lock.unlock()
     }
@@ -332,6 +347,22 @@ final class ExternalControllerRouter: @unchecked Sendable {
             completion(.http(.empty(204)))
             return
         }
+
+        let path = req.path.hasSuffix("/") && req.path.count > 1
+            ? String(req.path.dropLast())
+            : req.path
+
+        // 内置 Web 控制台（静态壳，不含敏感数据；页面内所有 API 请求均走 Bearer 鉴权）
+        if req.method == "GET", (path == "/" || path == "/ui" || path == "/dashboard") {
+            lock.lock()
+            let dashboardOn = webDashboard
+            lock.unlock()
+            if dashboardOn {
+                completion(.http(.html(200, ExternalControllerDashboard.html)))
+                return
+            }
+        }
+
         guard isAuthorized(req) else {
             completion(.http(.json(401, ["message": "Unauthorized"])))
             return
@@ -340,10 +371,6 @@ final class ExternalControllerRouter: @unchecked Sendable {
         lock.lock()
         let backend = self.backend
         lock.unlock()
-
-        let path = req.path.hasSuffix("/") && req.path.count > 1
-            ? String(req.path.dropLast())
-            : req.path
 
         // WebSocket 端点：/traffic 与 /logs
         if req.method == "GET", req.isWebSocketUpgrade,
@@ -500,26 +527,26 @@ final class ExternalController: @unchecked Sendable {
         return settings
     }
 
-    func configure(address: String?, secret: String?, backend: ExternalControllerBackend?) {
-        let parsed = ExternalControllerSettings.parse(address: address, secret: secret)
+    func configure(address: String?, secret: String?, webDashboard: Bool = false, backend: ExternalControllerBackend?) {
+        let parsed = ExternalControllerSettings.parse(address: address, secret: secret, webDashboard: webDashboard)
         for issue in parsed.issues {
             Diag.log("controller", issue)
         }
         let next = parsed.settings
         lock.lock()
-        let changed = (next != settings) || (self.backend !== backend)
+        let listenerChanged = (next.bindHost != settings.bindHost) || (next.port != settings.port)
         let wasRunning = listener != nil
         settings = next
         self.backend = backend
         lock.unlock()
 
-        router.update(secret: next.secret, backend: backend)
+        router.update(secret: next.secret, webDashboard: next.webDashboard, backend: backend)
 
         if !next.enabled {
             if wasRunning { stop() }
             return
         }
-        if changed || !wasRunning {
+        if listenerChanged || !wasRunning {
             stop()
             startListener(next)
         }
@@ -784,4 +811,164 @@ final class ExternalController: @unchecked Sendable {
             return false
         }
     }
+}
+
+// MARK: - 内置 Web 控制台（单文件零外链）
+
+private enum ExternalControllerDashboard {
+    static let html = #"""
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Flame Web 控制台</title>
+<style>
+:root{--bg:#f5f6f8;--card:#fff;--border:#e5e7eb;--text:#111827;--muted:#6b7280;--accent:#2563eb;--ok:#16a34a;--warn:#d97706;--err:#dc2626;--chip:#f3f4f6}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#181b22;--border:#2a2f3a;--text:#f3f4f6;--muted:#9ca3af;--accent:#3b82f6;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;--chip:#232834}}
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;background:var(--bg);color:var(--text);font-size:13px}
+header{position:sticky;top:0;z-index:10;background:var(--card);border-bottom:1px solid var(--border);padding:10px 18px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.brand{font-weight:700;font-size:15px;display:flex;align-items:center;gap:8px}.ver{font-size:11px;color:var(--muted);background:var(--chip);padding:2px 7px;border-radius:99px}
+.modes{display:flex;background:var(--chip);border-radius:8px;padding:2px;gap:2px}
+.modes button{border:0;background:transparent;color:var(--muted);padding:5px 11px;border-radius:6px;cursor:pointer;font-size:12px;font-weight:500}
+.modes button.active{background:var(--accent);color:#fff}
+.stats{margin-left:auto;display:flex;gap:14px;align-items:center;font-variant-numeric:tabular-nums}
+.stat{font-size:12px;color:var(--muted)}.stat b{color:var(--text);font-weight:600}
+.btn{border:1px solid var(--border);background:var(--card);color:var(--text);padding:5px 10px;border-radius:6px;cursor:pointer;font-size:12px}
+.btn:hover{border-color:var(--accent);color:var(--accent)}.btn.danger:hover{border-color:var(--err);color:var(--err)}
+nav{display:flex;gap:4px;padding:10px 18px 0;border-bottom:1px solid var(--border);background:var(--card)}
+nav button{border:0;background:transparent;color:var(--muted);padding:8px 14px;cursor:pointer;font-size:13px;border-bottom:2px solid transparent;font-weight:500}
+nav button.active{color:var(--accent);border-bottom-color:var(--accent)}
+main{max-width:1200px;margin:0 auto;padding:16px 18px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:14px}
+.group-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;gap:8px}
+.group-title{font-weight:600;font-size:14px}.tag{font-size:11px;color:var(--muted);background:var(--chip);padding:2px 7px;border-radius:6px;margin-left:6px}
+.nodes{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:8px}
+.node{border:1px solid var(--border);border-radius:8px;padding:9px 11px;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:6px;background:var(--bg);transition:.12s}
+.node:hover{border-color:var(--accent)}.node.now{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,var(--card))}
+.node-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+.delay{font-size:11px;font-variant-numeric:tabular-nums;color:var(--muted);flex-shrink:0}
+.delay.ok{color:var(--ok)}.delay.warn{color:var(--warn)}.delay.err{color:var(--err)}
+.toolbar{display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap}
+input[type=text],input[type=password]{border:1px solid var(--border);background:var(--card);color:var(--text);padding:6px 10px;border-radius:6px;font-size:12px;min-width:220px}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--border);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:280px}
+th{color:var(--muted);font-weight:600;font-size:11px}
+.logs{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px;height:62vh;overflow:auto;white-space:pre-wrap;word-break:break-all}
+.log-err{color:var(--err)}.log-warn{color:var(--warn)}.log-info{color:var(--text)}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;align-items:center;justify-content:center;z-index:50}
+.modal.show{display:flex}.modal-box{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:20px;width:360px;max-width:92vw}
+.modal-box h3{margin:0 0 8px;font-size:15px}.modal-box p{margin:0 0 12px;color:var(--muted);font-size:12px}
+.empty{text-align:center;color:var(--muted);padding:32px 0}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">🔥 Flame 控制台 <span class="ver" id="ver">连接中…</span></div>
+  <div class="modes" id="modes">
+    <button data-mode="rule">规则</button>
+    <button data-mode="global">全局</button>
+    <button data-mode="direct">直连</button>
+  </div>
+  <div class="stats">
+    <span class="stat">↑ <b id="up">0 B/s</b></span>
+    <span class="stat">↓ <b id="down">0 B/s</b></span>
+    <span class="stat">连接 <b id="connCount">0</b></span>
+    <button class="btn" id="authBtn">密钥</button>
+  </div>
+</header>
+<nav id="tabs">
+  <button class="active" data-tab="proxies">策略组</button>
+  <button data-tab="connections">连接</button>
+  <button data-tab="rules">规则</button>
+  <button data-tab="logs">日志</button>
+</nav>
+<main id="app"><div class="empty">正在加载…</div></main>
+<div class="modal" id="authModal">
+  <div class="modal-box">
+    <h3>API 访问密钥</h3>
+    <p>请输入配置中的 HTTP API 密钥（Bearer Token）。未设置密钥时可留空。</p>
+    <input type="password" id="secretInput" placeholder="输入密钥" style="width:100%;margin-bottom:12px">
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button class="btn" id="authCancel">取消</button>
+      <button class="btn" style="background:var(--accent);color:#fff;border-color:var(--accent)" id="authSave">保存并连接</button>
+    </div>
+  </div>
+</div>
+<script>
+const S={tab:'proxies',secret:localStorage.getItem('flame_api_secret')||'',proxies:{},rules:[],conns:[],logs:[],logsPaused:false,filter:'',wsTraffic:null,wsLogs:null};
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtB=n=>{n=+n||0;if(n<1024)return n+' B';if(n<1048576)return(n/1024).toFixed(1)+' KB';if(n<1073741824)return(n/1048576).toFixed(2)+' MB';return(n/1073741824).toFixed(2)+' GB'};
+async function api(p,opt={}){
+  const headers=Object.assign({'Content-Type':'application/json'},opt.headers||{});
+  if(S.secret)headers['Authorization']='Bearer '+S.secret;
+  const r=await fetch(p,Object.assign({},opt,{headers}));
+  if(r.status===401){openAuth();throw new Error('Unauthorized')}
+  if(r.status===204)return null;
+  const t=await r.text();try{return JSON.parse(t)}catch{return t}
+}
+function openAuth(){$('#secretInput').value=S.secret;$('#authModal').classList.add('show');$('#secretInput').focus()}
+function closeAuth(){$('#authModal').classList.remove('show')}
+$('#authBtn').onclick=openAuth;$('#authCancel').onclick=closeAuth;
+$('#authSave').onclick=()=>{S.secret=$('#secretInput').value.trim();localStorage.setItem('flame_api_secret',S.secret);closeAuth();boot()};
+$('#modes').onclick=async e=>{const m=e.target.dataset.mode;if(!m)return;try{await api('/configs',{method:'PATCH',body:JSON.stringify({mode:m})});setModeUI(m)}catch{}};
+function setModeUI(m){document.querySelectorAll('#modes button').forEach(b=>b.classList.toggle('active',b.dataset.mode===String(m||'').toLowerCase()))}
+$('#tabs').onclick=e=>{const t=e.target.dataset.tab;if(!t)return;S.tab=t;S.filter='';document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('active',b.dataset.tab===t));refreshTab()};
+async function refreshTab(){
+  if(S.tab==='proxies'){const d=await api('/proxies').catch(()=>null);if(d){S.proxies=d.proxies||{};render()}}
+  else if(S.tab==='connections'){const d=await api('/connections').catch(()=>null);if(d){S.conns=d.connections||[];$('#connCount').textContent=S.conns.length;render()}}
+  else if(S.tab==='rules'){const d=await api('/rules').catch(()=>null);if(d){S.rules=d.rules||[];render()}}
+  else render();
+}
+function delayCls(ms){return ms<=0?'err':ms<200?'ok':ms<600?'warn':'err'}
+function lastDelay(p){const h=p&&p.history;return h&&h.length?h[h.length-1].delay:null}
+function render(){
+  const app=$('#app');
+  if(S.tab==='proxies'){
+    const groups=Object.values(S.proxies).filter(p=>Array.isArray(p.all)&&p.all.length);
+    if(!groups.length){app.innerHTML='<div class="empty">暂无策略组</div>';return}
+    app.innerHTML=groups.map(g=>`<div class="card"><div class="group-head"><div><span class="group-title">${esc(g.name)}</span><span class="tag">${esc(g.type)}</span><span class="tag">当前：${esc(g.now||'-')}</span></div><button class="btn" onclick="probeGroup('${encodeURIComponent(g.name)}')">测速</button></div><div class="nodes">${g.all.map(n=>{const np=S.proxies[n];const d=lastDelay(np);const dt=d===null?'--':(d>0?d+' ms':'超时');return`<div class="node ${g.now===n?'now':''}" onclick="pick('${encodeURIComponent(g.name)}','${encodeURIComponent(n)}')"><span class="node-name" title="${esc(n)}">${esc(n)}</span><span class="delay ${d===null?'':delayCls(d)}">${dt}</span></div>`}).join('')}</div></div>`).join('');
+  }else if(S.tab==='connections'){
+    const q=S.filter.toLowerCase();
+    const rows=S.conns.filter(c=>!q||JSON.stringify(c).toLowerCase().includes(q));
+    app.innerHTML=`<div class="card"><div class="toolbar"><input type="text" placeholder="搜索主机 / 规则 / 策略…" value="${esc(S.filter)}" oninput="S.filter=this.value;render()"><button class="btn" onclick="refreshTab()">刷新</button><button class="btn danger" onclick="closeAll()">断开全部连接</button><span class="stat" style="margin-left:auto">共 <b>${rows.length}</b> 条</span></div><div style="overflow:auto"><table><thead><tr><th>目标</th><th>协议</th><th>策略</th><th>规则</th><th>上传 / 下载</th><th>操作</th></tr></thead><tbody>${rows.map(c=>{const m=c.metadata||{};const host=(m.host||m.destinationIP||'-')+(m.destinationPort?':'+m.destinationPort:'');return`<tr><td title="${esc(host)}">${esc(host)}</td><td>${esc((m.network||'').toUpperCase())}</td><td>${esc((c.chains||[]).join(' → '))}</td><td title="${esc(c.rule||'')}">${esc(c.rule||'-')}</td><td>${fmtB(c.upload)} / ${fmtB(c.download)}</td><td><button class="btn danger" onclick="closeOne('${encodeURIComponent(c.id)}')">断开</button></td></tr>`}).join('')||'<tr><td colspan="6" class="empty">暂无活跃连接</td></tr>'}</tbody></table></div></div>`;
+  }else if(S.tab==='rules'){
+    const q=S.filter.toLowerCase();
+    const rows=S.rules.filter(r=>!q||(r.payload+' '+r.type+' '+r.proxy).toLowerCase().includes(q));
+    app.innerHTML=`<div class="card"><div class="toolbar"><input type="text" placeholder="搜索规则类型 / 内容 / 策略…" value="${esc(S.filter)}" oninput="S.filter=this.value;render()"><span class="stat" style="margin-left:auto">共 <b>${rows.length}</b> 条</span></div><div style="overflow:auto"><table><thead><tr><th>#</th><th>类型</th><th>内容</th><th>策略</th></tr></thead><tbody>${rows.slice(0,500).map((r,i)=>`<tr><td>${i+1}</td><td>${esc(r.type)}</td><td title="${esc(r.payload)}">${esc(r.payload||'-')}</td><td>${esc(r.proxy)}</td></tr>`).join('')||'<tr><td colspan="4" class="empty">暂无规则</td></tr>'}</tbody></table></div></div>`;
+  }else if(S.tab==='logs'){
+    app.innerHTML=`<div class="card"><div class="toolbar"><button class="btn" onclick="S.logsPaused=!S.logsPaused;render()">${S.logsPaused?'继续':'暂停'}</button><button class="btn" onclick="S.logs=[];render()">清空</button><span class="stat" style="margin-left:auto">保留最近 <b>${S.logs.length}</b> 条</span></div><div class="logs" id="logBox">${S.logs.map(l=>`<div class="log-${l.type==='error'?'err':l.type==='warning'?'warn':'info'}">[${esc((l.type||'info').toUpperCase())}] ${esc(l.payload)}</div>`).join('')||'<div class="empty">等待实时日志…</div>'}</div></div>`;
+    const box=$('#logBox');if(box&&!S.logsPaused)box.scrollTop=box.scrollHeight;
+  }
+}
+window.pick=async(g,n)=>{try{await api('/proxies/'+g,{method:'PUT',body:JSON.stringify({name:decodeURIComponent(n)})});refreshTab()}catch{}};
+window.probeGroup=async g=>{const name=decodeURIComponent(g);const grp=S.proxies[name];if(!grp||!grp.all)return;await Promise.all(grp.all.slice(0,30).map(n=>api('/proxies/'+encodeURIComponent(n)+'/delay?timeout=4000').catch(()=>null)));refreshTab()};
+window.closeOne=async id=>{try{await api('/connections/'+id,{method:'DELETE'});refreshTab()}catch{}};
+window.closeAll=async()=>{try{await api('/connections',{method:'DELETE'});refreshTab()}catch{}};
+function connectWS(){
+  if(S.wsTraffic)try{S.wsTraffic.close()}catch{}
+  if(S.wsLogs)try{S.wsLogs.close()}catch{}
+  const proto=location.protocol==='https:'?'wss:':'ws:';
+  const q=S.secret?('?token='+encodeURIComponent(S.secret)):'';
+  S.wsTraffic=new WebSocket(proto+'//'+location.host+'/traffic'+q);
+  S.wsTraffic.onmessage=e=>{try{const d=JSON.parse(e.data);$('#up').textContent=fmtB(d.up)+'/s';$('#down').textContent=fmtB(d.down)+'/s'}catch{}};
+  S.wsLogs=new WebSocket(proto+'//'+location.host+'/logs'+q);
+  S.wsLogs.onmessage=e=>{if(S.logsPaused)return;try{S.logs.push(JSON.parse(e.data));if(S.logs.length>400)S.logs.shift();if(S.tab==='logs')render()}catch{}};
+}
+async function boot(){
+  try{
+    const [v,cfg]=await Promise.all([api('/version'),api('/configs')]);
+    $('#ver').textContent=v.version||'Flame';
+    setModeUI(cfg.mode);
+    connectWS();
+    await refreshTab();
+  }catch{}
+}
+setInterval(()=>{if(S.tab==='connections')refreshTab()},3000);
+boot();
+</script>
+</body>
+</html>
+"""#
 }
