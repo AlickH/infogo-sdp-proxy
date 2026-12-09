@@ -304,6 +304,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         d.setAllowDNSSVCB(surge.allowDNSSVCB)
         d.setICMPForwarding(surge.icmpForwarding)
         DnsProxy.setEncryptedDNSSkipCertVerification(surge.encryptedDNSSkipCertVerification)
+        DnsProxy.setEncryptedDNSFollowOutboundMode(surge.encryptedDNSFollowOutboundMode)
         DirectEgress.setKeepAliveInterval(surge.keepAliveInterval)
         DirectEgress.setTCPConcurrent(surge.tcpConcurrent)
         DirectEgress.setDefaultInterfaceName(surge.interfaceName)
@@ -334,6 +335,13 @@ final class MergedProvider: NEPacketTunnelProvider {
         lastSelections = initialSelections
         lastRouteMode = Self.routingMode(cfg)
         lastGlobalProxy = (cfg["globalProxy"] as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
+        DnsProxy.setProxiedEncryptedDNSHandler(Self.makeProxiedEncryptedDNSHandler(
+            ruleEngine: ruleEngine,
+            routingMode: lastRouteMode,
+            globalProxy: lastGlobalProxy,
+            outboundDomains: Self.outboundServerDomains(profile: profile),
+            dnsUpstreams: (cfg["dnsUpstreams"] as? [String]) ?? []
+        ))
         nonisolated(unsafe) weak var weakSelf = self
         LatencyStore.shared.onReprobeRequested = { node in
             weakSelf?.streamEngine?.probeSingle(policy: node)
@@ -376,10 +384,15 @@ final class MergedProvider: NEPacketTunnelProvider {
         for issue in localProxy.issues { Diag.log("proxy", issue) }
         LocalProxyServer.shared.setLocalProxySettings(localProxy.settings)
         LocalProxyServer.shared.start()
+        nonisolated(unsafe) weak var ecWeakSelf = self
         ExternalController.shared.configure(
             address: cfg["externalController"] as? String,
             secret: cfg["externalControllerSecret"] as? String,
             webDashboard: (cfg["externalControllerWebDashboard"] as? Bool) ?? false,
+            tlsEnabled: (cfg["externalControllerTLS"] as? Bool) ?? false,
+            tlsIdentityProvider: { bindHost in
+                ecWeakSelf?.makeExternalControllerTLSIdentity(bindHost: bindHost)
+            },
             backend: self)
         // 四个定时刷新器统一交给 RefresherScheduler：注册与启停只有一个入口，
         // 重复调用幂等（不会出现双份 timer），stop 时统一取消。
@@ -713,6 +726,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                         streamEngine?.setMITMRuntime(newRuntime)
                         Self.installECHStrip(runtime: newRuntime, dispatcher: d)
                         LocalProxyServer.shared.setMITMRuntime(newRuntime)
+                        ExternalController.shared.reloadTLSListenerIfNeeded()
                     }
                     publishState()
                     completionHandler?(Self.jsonReply([
@@ -991,6 +1005,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         d.setAllowDNSSVCB(surge.allowDNSSVCB)
         d.setICMPForwarding(surge.icmpForwarding)
         DnsProxy.setEncryptedDNSSkipCertVerification(surge.encryptedDNSSkipCertVerification)
+        DnsProxy.setEncryptedDNSFollowOutboundMode(surge.encryptedDNSFollowOutboundMode)
         DirectEgress.setKeepAliveInterval(surge.keepAliveInterval)
         DirectEgress.setTCPConcurrent(surge.tcpConcurrent)
         DirectEgress.setDefaultInterfaceName(surge.interfaceName)
@@ -1031,6 +1046,13 @@ final class MergedProvider: NEPacketTunnelProvider {
             || (newRouteMode == .global && newGlobalProxy != lastGlobalProxy)
         lastRouteMode = newRouteMode
         lastGlobalProxy = newGlobalProxy
+        DnsProxy.setProxiedEncryptedDNSHandler(Self.makeProxiedEncryptedDNSHandler(
+            ruleEngine: newRuleEngine,
+            routingMode: newRouteMode,
+            globalProxy: newGlobalProxy,
+            outboundDomains: Self.outboundServerDomains(profile: profile),
+            dnsUpstreams: (cfg["dnsUpstreams"] as? [String]) ?? []
+        ))
         lastRuleInputs = ruleInputFingerprint(profile: profile, cfg: cfg)
         lastRuleRefreshStamp = ""
         autoGroupMembers = Self.collectAutoGroupMembers(profile: profile, selections: newSelections)
@@ -1095,10 +1117,15 @@ final class MergedProvider: NEPacketTunnelProvider {
             quicBlockPolicies: quicPolicies,
             udpDisabledPolicies: udpDisabled,
             resolveDirect: { [weak d] host in d?.resolveDirectIPv4(host) })
+        nonisolated(unsafe) weak var ecWeakSelf = self
         ExternalController.shared.configure(
             address: cfg["externalController"] as? String,
             secret: cfg["externalControllerSecret"] as? String,
             webDashboard: (cfg["externalControllerWebDashboard"] as? Bool) ?? false,
+            tlsEnabled: (cfg["externalControllerTLS"] as? Bool) ?? false,
+            tlsIdentityProvider: { bindHost in
+                ecWeakSelf?.makeExternalControllerTLSIdentity(bindHost: bindHost)
+            },
             backend: self)
 
         // 移除的引擎不立刻 stop：它可能还在承载已建立的连接。
@@ -1483,10 +1510,35 @@ extension MergedProvider: ExternalControllerBackend {
 
     func testProxyDelay(name: String, url: String, timeoutMs: Int,
                         completion: @escaping @Sendable (Result<Int, Error>) -> Void) {
+        let timeout = TimeInterval(timeoutMs) / 1000.0
+        if url.lowercased().hasPrefix("udp://") || Profile.GeneralSettings.parseProxyTestUDP(url) != nil {
+            let rawSpec = url.lowercased().hasPrefix("udp://")
+                ? String(url.dropFirst("udp://".count))
+                : url
+            let fallback = streamEngine?.currentDefaultUDPProbeTarget() ?? ("google.com", "1.1.1.1")
+            let target = Profile.GeneralSettings.parseProxyTestUDP(rawSpec) ?? fallback
+            let started = DialerRegistry.shared.probeUDP(
+                policy: name,
+                hostname: target.hostname,
+                serverIP: target.serverIP,
+                timeout: timeout
+            ) { ms in
+                if let ms {
+                    completion(.success(Int(ms.rounded())))
+                } else {
+                    completion(.failure(NSError(domain: "ExternalController", code: 504,
+                                                userInfo: [NSLocalizedDescriptionKey: "UDP probe timeout or unsupported"])))
+                }
+            }
+            if !started {
+                completion(.failure(NSError(domain: "ExternalController", code: 404,
+                                            userInfo: [NSLocalizedDescriptionKey: "Proxy not found or not probeable"])))
+            }
+            return
+        }
         let parsed = URL(string: url)
         let host = (parsed?.host?.isEmpty == false) ? parsed!.host! : "www.gstatic.com"
         let port = UInt16(parsed?.port ?? (parsed?.scheme?.lowercased() == "https" ? 443 : 80))
-        let timeout = TimeInterval(timeoutMs) / 1000.0
         let started = DialerRegistry.shared.probe(policy: name, host: host, port: port, timeout: timeout) { ms in
             LatencyStore.shared.report(engine: name, rtt: ms.map { $0 / 1000.0 })
             if let ms {
@@ -1500,6 +1552,235 @@ extension MergedProvider: ExternalControllerBackend {
             completion(.failure(NSError(domain: "ExternalController", code: 404,
                                         userInfo: [NSLocalizedDescriptionKey: "Proxy not found or not probeable"])))
         }
+    }
+
+    /// 复用 MITM CA 为外部控制面（`http-api-tls`）签发覆盖本机与监听地址的服务端证书。
+    private func makeExternalControllerTLSIdentity(bindHost: String) -> SecIdentity? {
+        guard let runtime = mitmRuntime else { return nil }
+        var hosts = ["127.0.0.1", "localhost", "::1"]
+        let trimmed = bindHost
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if !trimmed.isEmpty, trimmed != "0.0.0.0", trimmed != "::", !hosts.contains(trimmed) {
+            hosts.insert(trimmed, at: 0)
+        }
+        return runtime.makeServerTLSIdentity(hosts: hosts)
+    }
+
+    /// 构造加密 DNS 跟随出站模式（`encrypted-dns-follow-outbound-mode`）处理器：
+    /// 开启后按当前出站模式（全局/规则）通过 `ProxyDialer` + `BoringTLSStream` 转发 DoH/DoT 查询，
+    /// 并对代理服务器自身域名与 DNS 上游主机名严格直连防回环。
+    private static func makeProxiedEncryptedDNSHandler(
+        ruleEngine: RuleEngine?,
+        routingMode: RoutingMode,
+        globalProxy: String,
+        outboundDomains: [String],
+        dnsUpstreams: [String]
+    ) -> DnsProxy.ProxiedEncryptedDNSHandler? {
+        #if BORING_TLS
+        guard routingMode != .direct else { return nil }
+        var bypassDomains = Set(outboundDomains.map { $0.lowercased() })
+        for server in dnsUpstreams {
+            if let host = URL(string: server)?.host?.lowercased(), !host.isEmpty {
+                bypassDomains.insert(host)
+            }
+        }
+        let frozenBypass = bypassDomains
+        nonisolated(unsafe) let capturedRuleEngine = ruleEngine
+        return { server, query, timeout, completion in
+            // 防回环：查询代理服务器域名或加密 DNS 服务器自身域名时，强制走物理网卡直连。
+            if let qName = DnsMessage.parseQuestion(query)?.name.lowercased() {
+                let normalized = qName.hasSuffix(".") ? String(qName.dropLast()) : qName
+                if frozenBypass.contains(normalized) {
+                    return false
+                }
+            }
+            let isDoH = server.hasPrefix("https://")
+            let isDoT = server.hasPrefix("tls://")
+            guard isDoH || isDoT,
+                  let url = URL(string: server),
+                  let host = url.host, !host.isEmpty else {
+                return false
+            }
+            let port = UInt16(url.port ?? (isDoH ? 443 : 853))
+            let path = url.path.isEmpty ? "/dns-query" : url.path
+
+            // 按当前出站模式选择代理策略
+            let policy: String?
+            switch routingMode {
+            case .direct:
+                policy = nil
+            case .global:
+                let gp = globalProxy.trimmingCharacters(in: .whitespaces)
+                let upper = gp.uppercased()
+                policy = (!gp.isEmpty && upper != "DIRECT" && upper != "REJECT") ? gp : nil
+            case .rule:
+                if let rules = capturedRuleEngine {
+                    let ipVal = IPPrefix.parseIP(host) ?? (IPPrefix.parseIP(FakeIPPool.dnsAddress) ?? 0)
+                    let domainVal = IPPrefix.parseIP(host) == nil ? host : nil
+                    let ctx = MatchContext(destination: ipVal, port: port, domain: domainVal)
+                    let out = rules.outbound(for: ctx) ?? rules.finalOutbound
+                    if case .stream(_, let name) = out {
+                        policy = name
+                    } else {
+                        policy = nil
+                    }
+                } else {
+                    policy = nil
+                }
+            }
+            guard let policy, let dialer = DialerRegistry.shared.dialer(for: policy) else {
+                return false
+            }
+
+            let queue = DispatchQueue.global(qos: .utility)
+            final class Box: @unchecked Sendable {
+                private let lock = NSLock()
+                private var done = false
+                private var stream: ProxyStream?
+                func attach(_ s: ProxyStream) -> Bool {
+                    lock.lock()
+                    if done { lock.unlock(); s.cancel(); return false }
+                    stream = s
+                    lock.unlock()
+                    return true
+                }
+                func finish() -> (won: Bool, stream: ProxyStream?) {
+                    lock.lock()
+                    if done { lock.unlock(); return (false, nil) }
+                    done = true
+                    let s = stream
+                    stream = nil
+                    lock.unlock()
+                    return (true, s)
+                }
+            }
+
+            let box = Box()
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + max(1.0, timeout))
+            timer.setEventHandler {
+                let res = box.finish()
+                guard res.won else { return }
+                res.stream?.cancel()
+                completion(nil)
+            }
+            timer.resume()
+
+            let complete: @Sendable (Data?) -> Void = { data in
+                let res = box.finish()
+                guard res.won else { return }
+                timer.cancel()
+                res.stream?.cancel()
+                completion(data)
+            }
+
+            dialer.connect(host: host, port: port, queue: queue) { result in
+                switch result {
+                case .failure:
+                    complete(nil)
+                case .success(let base):
+                    guard box.attach(base) else { return }
+                    let tlsOpts = BoringTLSOptions()
+                    tlsOpts.serverName = host
+                    tlsOpts.skipVerify = DnsProxy.encryptedDNSSkipCertVerification
+                    if isDoH {
+                        tlsOpts.alpn = ["http/1.1"]
+                    }
+                    BoringTLSStream.connect(base: base, options: tlsOpts, queue: queue) { tlsResult in
+                        switch tlsResult {
+                        case .failure:
+                            complete(nil)
+                        case .success(let tlsStream):
+                            guard box.attach(tlsStream) else { return }
+                            let payload: Data
+                            if isDoH {
+                                var req = "POST \(path) HTTP/1.1\r\nHost: \(host)\r\n"
+                                req += "Content-Type: application/dns-message\r\n"
+                                req += "Accept: application/dns-message\r\n"
+                                req += "Content-Length: \(query.count)\r\nConnection: close\r\n\r\n"
+                                var d = Data(req.utf8)
+                                d.append(query)
+                                payload = d
+                            } else {
+                                var d = Data(capacity: 2 + query.count)
+                                d.append(UInt8((query.count >> 8) & 0xFF))
+                                d.append(UInt8(query.count & 0xFF))
+                                d.append(query)
+                                payload = d
+                            }
+                            tlsStream.send(payload) { sendErr in
+                                if sendErr != nil { complete(nil); return }
+                                final class Acc: @unchecked Sendable {
+                                    var buf = Data()
+                                }
+                                let acc = Acc()
+                                func readMore() {
+                                    tlsStream.receive(maximumLength: 65535) { chunk, isComplete, recvErr in
+                                        if recvErr != nil { complete(nil); return }
+                                        if let chunk {
+                                            if acc.buf.count + chunk.count > 131_072 {
+                                                complete(nil)
+                                                return
+                                            }
+                                            acc.buf.append(chunk)
+                                        }
+                                        if isDoH {
+                                            let sep = Data([13, 10, 13, 10])
+                                            if let range = acc.buf.range(of: sep) {
+                                                let head = String(decoding: acc.buf[..<range.lowerBound], as: UTF8.self)
+                                                guard head.hasPrefix("HTTP/1.1 200") || head.hasPrefix("HTTP/1.0 200") else {
+                                                    complete(nil)
+                                                    return
+                                                }
+                                                let body = Data(acc.buf[range.upperBound...])
+                                                var expectedLen: Int?
+                                                for line in head.components(separatedBy: "\r\n") {
+                                                    if line.lowercased().hasPrefix("content-length:") {
+                                                        let parts = line.split(separator: ":", maxSplits: 1)
+                                                        if parts.count == 2,
+                                                           let n = Int(parts[1].trimmingCharacters(in: .whitespaces)),
+                                                           n >= 0, n <= 131_072 {
+                                                            expectedLen = n
+                                                        }
+                                                    }
+                                                }
+                                                if let n = expectedLen, body.count >= n {
+                                                    complete(Data(body.prefix(n)))
+                                                    return
+                                                }
+                                                if isComplete && !body.isEmpty {
+                                                    complete(body)
+                                                    return
+                                                }
+                                            }
+                                        } else {
+                                            if acc.buf.count >= 2 {
+                                                let msgLen = (Int(acc.buf[0]) << 8) | Int(acc.buf[1])
+                                                if msgLen > 0, acc.buf.count >= 2 + msgLen {
+                                                    complete(Data(acc.buf[2..<(2 + msgLen)]))
+                                                    return
+                                                }
+                                            }
+                                        }
+                                        if isComplete {
+                                            complete(nil)
+                                            return
+                                        }
+                                        readMore()
+                                    }
+                                }
+                                readMore()
+                            }
+                        }
+                    }
+                }
+            }
+            return true
+        }
+        #else
+        return nil
+        #endif
     }
 
     func getRules() -> [[String: Any]] {

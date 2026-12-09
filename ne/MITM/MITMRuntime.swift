@@ -489,6 +489,52 @@ final class MITMRuntime: @unchecked Sendable {
         return .success(p12)
     }
 
+    /// 复用当前 MITM CA 为本机服务（如 HTTP API HTTPS）签发叶子证书并返回 `SecIdentity`。
+    func makeServerTLSIdentity(hosts: [String]) -> SecIdentity? {
+        let certURL: URL
+        let keyURL: URL?
+        if let certPath = mitm.caCertificatePath, let keyPath = mitm.caKeyPath {
+            certURL = URL(fileURLWithPath: certPath)
+            keyURL = URL(fileURLWithPath: keyPath)
+        } else if let certPath = caCertificatePath {
+            certURL = URL(fileURLWithPath: certPath)
+            keyURL = nil
+        } else {
+            return nil
+        }
+        guard let certPEM = try? Data(contentsOf: certURL), !certPEM.isEmpty else {
+            return nil
+        }
+        let keyPEM: Data
+        if let keyURL, let fileKey = try? Data(contentsOf: keyURL), !fileKey.isEmpty {
+            keyPEM = fileKey
+        } else {
+            let account = MITMRuntimeCAKeychain.account(forCertificate: certURL)
+            guard case .success(let data?) = MITMRuntimeCAKeychain.load(account: account) else {
+                return nil
+            }
+            keyPEM = data
+        }
+        let pass = UUID().uuidString
+        var error: NSError?
+        guard let p12 = MITMTLSExportLeafPKCS12(certPEM, keyPEM, hosts, pass, "Flame HTTP API", &error) else {
+            return nil
+        }
+        var items: CFArray?
+        let status = SecPKCS12Import(
+            p12 as CFData,
+            [kSecImportExportPassphrase as String: pass] as CFDictionary,
+            &items
+        )
+        guard status == errSecSuccess,
+              let list = items as? [[String: Any]],
+              let first = list.first,
+              let rawIdentity = first[kSecImportItemIdentity as String] else {
+            return nil
+        }
+        return (rawIdentity as! SecIdentity)
+    }
+
     // MARK: - CA 加载
 
     /// 确保证书与私钥都存在；返回私钥 PEM（自动生成时私钥进 Keychain）。

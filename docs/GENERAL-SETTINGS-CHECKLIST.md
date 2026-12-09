@@ -75,20 +75,20 @@
 
 ## 三、Surge Mac / mihomo 官方有、但 Flame 模型与 UI 均缺失的新增项
 
-- [ ] **加密 DNS 跟随出站模式**（`encrypted-dns-follow-outbound-mode`）
-  - **怎么补**：在 `Profile.GeneralSettings`、`DnsSettingsPage`、`DnsProxy.swift` 增加开关，开启后 DoH/DoT/DoQ 查询按分流规则走代理而非强制物理网卡直连（需注意防回环：代理服务器自身域名必须直连解析）。
+- [x] **加密 DNS 跟随出站模式**（`encrypted-dns-follow-outbound-mode`）
+  - **已实现**：新增配置字段、通用页开关及全链路下发至 `DnsProxy.setEncryptedDNSFollowOutboundMode(_:)` 与 `DnsProxy.setProxiedEncryptedDNSHandler(_:)`；开启后 DoH/DoT 查询按当前出站模式（规则/全局）经 `ProxyDialer` + `BoringTLSStream` 转发，同时对代理服务器自身域名与加密 DNS 服务器域名强制直连防回环。
 - [x] **加密 DNS 跳过证书验证**（`encrypted-dns-skip-cert-verification`）
   - **已实现**：新增配置字段、通用页开关及全链路下发至 `DnsProxy.setEncryptedDNSSkipCertVerification(_:)`，覆盖 DoH（单次与连接池）、DoT（`DnsDoTConnection`）与 DoQ 的 TLS 校验回调。
 - [x] **允许 DNS SVCB 查询**（`allow-dns-svcb`）
   - **已实现**：新增配置字段、通用页开关及全链路下发至 `DnsProxy.setAllowDNSSVCB(_:)`，默认对代理域屏蔽 TYPE 64/65（SVCB/HTTPS）记录，开启后放行（MITM 解密域的 ECH 剥离仍保持优先）。
 - [x] **增强模式 ICMP 转发开关**（`icmp-forwarding`）
   - **已实现**：新增配置字段、通用页开关及全链路下发至 `PacketDispatcher.setICMPForwarding(_:)`，关闭时在 `PacketDispatcher+Pump.swift` 入口直接丢弃 IPv4 ICMP（proto 1）与 IPv6 ICMPv6（proto 58）。
-- [ ] **UDP 连通性测试参数**（`proxy-test-udp`）
-  - **怎么补**：支持 `hostname@ipv4` 格式，在测速模块增加 UDP DNS 探测校验节点 UDP 转发可用性。
+- [x] **UDP 连通性测试参数**（`proxy-test-udp`）
+  - **已实现**：支持 `hostname@ipv4` 格式校验、通用页二级设置页及全链路下发至 `StreamProxyEngine.setDefaultProbeConfig(url:timeout:udpTarget:)`；`DialerRegistry.probeUDP(policy:hostname:serverIP:timeout:completion:)` 通过节点 `UDPFlowTransport` 发送 RFC 1035 DNS A 查询并校验回包与延迟，外部控制面 `/proxies/:name/delay?udp=true` 亦已接通。
 - [x] **按关键词跳过协议嗅探**（`always-raw-tcp-keywords`）
   - **已实现**：新增配置字段、通用页列表二级页及全链路下发至 `ProtocolSniffer.shared.configureHostLists(forceHTTP:rawTCP:rawTCPKeywords:)`，按子串匹配跳过嗅探。
-- [ ] **HTTP API 启用 HTTPS**（`http-api-tls`）
-  - **怎么补**：`ExternalController.swift` 的 `NWListener` 复用 MITM CA 签发本机服务端证书提供 TLS 监听。
+- [x] **HTTP API 启用 HTTPS**（`http-api-tls`）
+  - **已实现**：新增配置字段、通用页开关及 Web 控制台 `https://` 地址联动；在 `MITMTLSServer.mm` 新增 `MITMTLSExportLeafPKCS12` 复用 MITM CA 为 `127.0.0.1` / `localhost` / `::1` 及自定义监听地址签发多 SAN 叶子证书，经 `MITMRuntime.makeServerTLSIdentity(hosts:)` 注入 `ExternalController` 的 `NWProtocolTLS.Options`（未生成 MITM CA 时优雅回退明文 HTTP 并记日志，重签 CA 时自动热重载 TLS 监听）。
 - [x] **全局默认出站网卡**（mihomo `interface-name`）
   - **已实现**：新增配置字段、通用页二级页及全链路下发至 `DirectEgress.setDefaultInterfaceName(_:)` 与 `ProxyTransport.setDefaultInterfaceName(_:)`，节点未单独指定网卡时自动绑定该物理网卡。
 

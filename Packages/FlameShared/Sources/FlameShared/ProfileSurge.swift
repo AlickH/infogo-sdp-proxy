@@ -519,6 +519,15 @@ public enum ProfileSurge {
             if let v = g.httpAPIWebDashboard {
                 lines.append("http-api-web-dashboard = \(v ? "true" : "false")")
             }
+            if let v = g.httpAPITLS {
+                lines.append("http-api-tls = \(v ? "true" : "false")")
+            }
+            if let v = g.proxyTestUDP, !v.isEmpty {
+                lines.append("proxy-test-udp = \(v)")
+            }
+            if let v = g.encryptedDNSFollowOutboundMode {
+                lines.append("encrypted-dns-follow-outbound-mode = \(v ? "true" : "false")")
+            }
             if let v = g.tcpConcurrent {
                 lines.append("tcp-concurrent = \(v ? "true" : "false")")
             }
@@ -870,6 +879,19 @@ public enum ProfileSurge {
         case "http-api-web-dashboard":
             if let b = parseBool(unquote(value)) {
                 general.httpAPIWebDashboard = b
+            }
+        case "http-api-tls":
+            if let b = parseBool(unquote(value)) {
+                general.httpAPITLS = b
+            }
+        case "proxy-test-udp":
+            let v = unquote(value).trimmingCharacters(in: .whitespaces)
+            if Profile.GeneralSettings.parseProxyTestUDP(v) != nil {
+                general.proxyTestUDP = v
+            }
+        case "encrypted-dns-follow-outbound-mode":
+            if let b = parseBool(unquote(value)) {
+                general.encryptedDNSFollowOutboundMode = b
             }
         case "tcp-concurrent":
             if let b = parseBool(unquote(value)) {

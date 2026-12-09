@@ -90,7 +90,7 @@ extension MergedProvider {
         engine.setUDPDisabledPolicies(Self.udpDisabledPolicies(profile: profile))
         engine.setUDPTimeouts(UDPTimeoutConfig.parse(cfg["udpTimeouts"] as? [String: Any]))
         engine.clearProbeOverrides()
-        engine.setDefaultProbeConfig(url: surge.proxyTestURL, timeout: surge.testTimeout)
+        engine.setDefaultProbeConfig(url: surge.proxyTestURL, timeout: surge.testTimeout, udpTarget: surge.proxyTestUDP)
         // 组级前置代理：组内所有流式成员都通过同一个前置代理。
         // 节点自己的配置优先；dialer-proxy（mihomo）与 underlying-proxy（Surge）
         // 在节点上同时出现时由 DialerRegistry 按 mihomo 语义取 dialer-proxy。

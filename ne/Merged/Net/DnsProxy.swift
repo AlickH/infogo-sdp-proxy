@@ -757,6 +757,16 @@ final class DnsProxy: @unchecked Sendable {
 
     private static let encryptedDNSTLSLock = NSLock()
     private nonisolated(unsafe) static var _encryptedDNSSkipCertVerification: Bool = false
+    private nonisolated(unsafe) static var _encryptedDNSFollowOutboundMode: Bool = false
+    /// 可选代理加密 DNS 处理器：返回 true 表示已接管并通过代理发送 DoH/DoT 查询；
+    /// 返回 false 表示继续走物理网卡直连（如直连模式、防回环域名或规则命中 DIRECT）。
+    typealias ProxiedEncryptedDNSHandler = @Sendable (
+        _ server: String,
+        _ query: Data,
+        _ timeout: TimeInterval,
+        _ completion: @escaping @Sendable (Data?) -> Void
+    ) -> Bool
+    private nonisolated(unsafe) static var _proxiedEncryptedDNSHandler: ProxiedEncryptedDNSHandler?
 
     static func setEncryptedDNSSkipCertVerification(_ skip: Bool) {
         encryptedDNSTLSLock.lock()
@@ -767,6 +777,28 @@ final class DnsProxy: @unchecked Sendable {
     static var encryptedDNSSkipCertVerification: Bool {
         encryptedDNSTLSLock.lock(); defer { encryptedDNSTLSLock.unlock() }
         return _encryptedDNSSkipCertVerification
+    }
+
+    static func setEncryptedDNSFollowOutboundMode(_ follow: Bool) {
+        encryptedDNSTLSLock.lock()
+        _encryptedDNSFollowOutboundMode = follow
+        encryptedDNSTLSLock.unlock()
+    }
+
+    static var encryptedDNSFollowOutboundMode: Bool {
+        encryptedDNSTLSLock.lock(); defer { encryptedDNSTLSLock.unlock() }
+        return _encryptedDNSFollowOutboundMode
+    }
+
+    static func setProxiedEncryptedDNSHandler(_ handler: ProxiedEncryptedDNSHandler?) {
+        encryptedDNSTLSLock.lock()
+        _proxiedEncryptedDNSHandler = handler
+        encryptedDNSTLSLock.unlock()
+    }
+
+    static var proxiedEncryptedDNSHandler: ProxiedEncryptedDNSHandler? {
+        encryptedDNSTLSLock.lock(); defer { encryptedDNSTLSLock.unlock() }
+        return _proxiedEncryptedDNSHandler
     }
 
     private var _alwaysRealIPPatterns: [String] = []
@@ -1824,6 +1856,18 @@ final class DnsProxy: @unchecked Sendable {
     static func askAsync(server: String, query: Data, timeout: Int = 2,
                          completion: @escaping @Sendable (Data?) -> Void) {
         let t = TimeInterval(max(1, timeout))
+        if Self.encryptedDNSFollowOutboundMode,
+           (server.hasPrefix("https://") || server.hasPrefix("tls://")),
+           let handler = Self.proxiedEncryptedDNSHandler,
+           handler(server, query, t, { result in
+               guard let result, validResponse(result, query: query) else {
+                   completion(nil)
+                   return
+               }
+               completion(result)
+           }) {
+            return
+        }
         if server.hasPrefix("tls://") {
             guard let endpoint = DoTEndpoint.parse(server) else {
                 completion(nil)

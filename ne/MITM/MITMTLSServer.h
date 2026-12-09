@@ -51,6 +51,14 @@ FOUNDATION_EXPORT NSData * _Nullable MITMTLSExportPKCS12(NSData *certPEM,
                                                          NSString * _Nullable friendlyName,
                                                          NSError **error);
 
+/// 使用 MITM CA 签发包含多个 SAN 主机名/IP 的服务端叶子证书并打包为 PKCS#12（供 HTTP API HTTPS 监听使用）。
+FOUNDATION_EXPORT NSData * _Nullable MITMTLSExportLeafPKCS12(NSData *caCertPEM,
+                                                             NSData *caKeyPEM,
+                                                             NSArray<NSString *> *hosts,
+                                                             NSString *password,
+                                                             NSString * _Nullable friendlyName,
+                                                             NSError **error);
+
 /// 控制服务端 ALPN 是否允许协商 HTTP/2（h2）。默认 YES。
 FOUNDATION_EXPORT void MITMTLSSetEnableH2(void *server, BOOL enable);
 

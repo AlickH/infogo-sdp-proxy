@@ -32,6 +32,7 @@ enum GeneralItemKind: String, Hashable, CaseIterable {
     case alwaysRealIP
     case hijackDNS
     case proxyTestURL
+    case proxyTestUDP
     case internetTestURL
     case testTimeout
     case ipv6VIF

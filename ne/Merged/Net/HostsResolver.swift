@@ -274,6 +274,8 @@ struct SurgeRuntimeConfig: Equatable, Sendable {
     var rawTCPKeywords: [String] = []
     var allowDNSSVCB: Bool = false
     var encryptedDNSSkipCertVerification: Bool = false
+    var encryptedDNSFollowOutboundMode: Bool = false
+    var proxyTestUDP: String = ""
     var icmpForwarding: Bool = true
     var interfaceName: String = ""
 
@@ -329,6 +331,8 @@ struct SurgeRuntimeConfig: Equatable, Sendable {
             out.rawTCPKeywords = (raw["rawTCPKeywords"] as? [String]) ?? []
             out.allowDNSSVCB = (raw["allowDNSSVCB"] as? Bool) ?? false
             out.encryptedDNSSkipCertVerification = (raw["encryptedDNSSkipCertVerification"] as? Bool) ?? false
+            out.encryptedDNSFollowOutboundMode = (raw["encryptedDNSFollowOutboundMode"] as? Bool) ?? false
+            out.proxyTestUDP = (raw["proxyTestUDP"] as? String) ?? ""
             out.icmpForwarding = (raw["icmpForwarding"] as? Bool) ?? true
             out.interfaceName = (raw["interfaceName"] as? String) ?? ""
             return out
@@ -363,6 +367,8 @@ struct SurgeRuntimeConfig: Equatable, Sendable {
         out.rawTCPKeywords = g.rawTCPKeywords
         out.allowDNSSVCB = g.allowDNSSVCB ?? false
         out.encryptedDNSSkipCertVerification = g.encryptedDNSSkipCertVerification ?? false
+        out.encryptedDNSFollowOutboundMode = g.encryptedDNSFollowOutboundMode ?? false
+        out.proxyTestUDP = g.proxyTestUDP ?? ""
         out.icmpForwarding = g.icmpForwarding ?? true
         out.interfaceName = g.interfaceName ?? ""
         return out

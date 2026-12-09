@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import CryptoKit
+import Security
 
 // MARK: - 配置与安全策略
 
@@ -13,6 +14,7 @@ struct ExternalControllerSettings: Equatable, Sendable {
     var port: UInt16 = 0
     var secret: String = ""
     var webDashboard: Bool = false
+    var tlsEnabled: Bool = false
 
     var enabled: Bool { port > 0 }
     var isLoopback: Bool { Self.isLoopbackHost(bindHost) }
@@ -24,7 +26,7 @@ struct ExternalControllerSettings: Equatable, Sendable {
         return h == "127.0.0.1" || h == "::1" || h == "localhost"
     }
 
-    static func parse(address: String?, secret: String?, webDashboard: Bool = false)
+    static func parse(address: String?, secret: String?, webDashboard: Bool = false, tlsEnabled: Bool = false)
         -> (settings: ExternalControllerSettings, issues: [String])
     {
         var settings = ExternalControllerSettings()
@@ -32,6 +34,7 @@ struct ExternalControllerSettings: Equatable, Sendable {
         let trimmedSecret = (secret ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         settings.secret = trimmedSecret
         settings.webDashboard = webDashboard
+        settings.tlsEnabled = tlsEnabled
 
         let rawAddr = (address ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawAddr.isEmpty else {
@@ -428,7 +431,15 @@ final class ExternalControllerRouter: @unchecked Sendable {
             if sub.hasSuffix("/delay"), req.method == "GET" {
                 let rawName = String(sub.dropLast("/delay".count))
                 let name = rawName.removingPercentEncoding ?? rawName
-                let url = req.queryItems["url"] ?? "http://www.gstatic.com/generate_204"
+                let isUDP = (req.queryItems["udp"]?.lowercased() == "true")
+                    || (req.queryItems["type"]?.lowercased() == "udp")
+                let url: String
+                if isUDP {
+                    let udpTarget = req.queryItems["url"] ?? ""
+                    url = udpTarget.hasPrefix("udp://") ? udpTarget : "udp://\(udpTarget)"
+                } else {
+                    url = req.queryItems["url"] ?? "http://www.gstatic.com/generate_204"
+                }
                 let timeoutMs = Int(req.queryItems["timeout"] ?? "") ?? 5000
                 backend.testProxyDelay(name: name, url: url, timeoutMs: max(500, min(timeoutMs, 30_000))) { result in
                     switch result {
@@ -527,17 +538,34 @@ final class ExternalController: @unchecked Sendable {
         return settings
     }
 
-    func configure(address: String?, secret: String?, webDashboard: Bool = false, backend: ExternalControllerBackend?) {
-        let parsed = ExternalControllerSettings.parse(address: address, secret: secret, webDashboard: webDashboard)
+    private var tlsIdentityProvider: (@Sendable (_ bindHost: String) -> SecIdentity?)?
+
+    func configure(address: String?,
+                   secret: String?,
+                   webDashboard: Bool = false,
+                   tlsEnabled: Bool = false,
+                   tlsIdentityProvider: (@Sendable (_ bindHost: String) -> SecIdentity?)? = nil,
+                   backend: ExternalControllerBackend?) {
+        let parsed = ExternalControllerSettings.parse(
+            address: address,
+            secret: secret,
+            webDashboard: webDashboard,
+            tlsEnabled: tlsEnabled
+        )
         for issue in parsed.issues {
             Diag.log("controller", issue)
         }
         let next = parsed.settings
         lock.lock()
-        let listenerChanged = (next.bindHost != settings.bindHost) || (next.port != settings.port)
+        let listenerChanged = (next.bindHost != settings.bindHost)
+            || (next.port != settings.port)
+            || (next.tlsEnabled != settings.tlsEnabled)
         let wasRunning = listener != nil
         settings = next
         self.backend = backend
+        if let tlsIdentityProvider {
+            self.tlsIdentityProvider = tlsIdentityProvider
+        }
         lock.unlock()
 
         router.update(secret: next.secret, webDashboard: next.webDashboard, backend: backend)
@@ -571,12 +599,41 @@ final class ExternalController: @unchecked Sendable {
         for c in lClients { c.cancel() }
     }
 
+    /// 当 MITM CA 重新生成时强制重启 HTTPS 监听以换用新证书。
+    func reloadTLSListenerIfNeeded() {
+        lock.lock()
+        let cfg = settings
+        let running = listener != nil
+        lock.unlock()
+        guard running, cfg.enabled, cfg.tlsEnabled else { return }
+        stop()
+        startListener(cfg)
+    }
+
     private func startListener(_ cfg: ExternalControllerSettings) {
         guard let port = NWEndpoint.Port(rawValue: cfg.port) else {
             Diag.log("controller", "外部控制面端口无效：\(cfg.port)")
             return
         }
-        let params = NWParameters.tcp
+        var activeTLS = false
+        let params: NWParameters
+        if cfg.tlsEnabled {
+            lock.lock()
+            let provider = tlsIdentityProvider
+            lock.unlock()
+            if let identity = provider?(cfg.bindHost),
+               let secIdentity = sec_identity_create(identity) {
+                let tls = NWProtocolTLS.Options()
+                sec_protocol_options_set_local_identity(tls.securityProtocolOptions, secIdentity)
+                params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+                activeTLS = true
+            } else {
+                Diag.log("controller", "外部控制面启用 HTTPS 失败（未就绪或缺少 MITM 根证书），已回退明文 HTTP")
+                params = NWParameters.tcp
+            }
+        } else {
+            params = NWParameters.tcp
+        }
         params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(cfg.bindHost), port: port)
         guard let newListener = try? NWListener(using: params) else {
@@ -602,7 +659,8 @@ final class ExternalController: @unchecked Sendable {
         lock.lock()
         listener = newListener
         lock.unlock()
-        Diag.log("controller", "外部控制面监听 \(cfg.bindHost):\(cfg.port)"
+        let scheme = activeTLS ? "https" : "http"
+        Diag.log("controller", "外部控制面监听 \(scheme)://\(cfg.bindHost):\(cfg.port)"
                  + (cfg.secret.isEmpty ? "（仅回环无密钥）" : "（Bearer 鉴权已启用）"))
     }
 

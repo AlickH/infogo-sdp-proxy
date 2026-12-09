@@ -171,27 +171,36 @@ static bool MITMAddRawExtension(X509 *cert, int nid,
 ///
 /// 没有 SAN 的证书在现代客户端上会被直接拒绝——Common Name 早就不参与
 /// 主机名校验了。
-static bool MITMAddSAN(X509 *cert, const std::string &host) {
-    struct in_addr v4;
-    struct in6_addr v6;
-    std::vector<unsigned char> value;
-    unsigned char tag = 0x82; // dNSName [2]
-    if (inet_pton(AF_INET, host.c_str(), &v4) == 1) {
-        const auto *bytes = reinterpret_cast<const unsigned char *>(&v4);
-        value.assign(bytes, bytes + sizeof(v4));
-        tag = 0x87; // iPAddress [7] (4 bytes)
-    } else if (inet_pton(AF_INET6, host.c_str(), &v6) == 1) {
-        const auto *bytes = reinterpret_cast<const unsigned char *>(&v6);
-        value.assign(bytes, bytes + sizeof(v6));
-        tag = 0x87; // iPAddress [7] (16 bytes)
-    } else {
-        value.assign(host.begin(), host.end());
+static bool MITMAddSANList(X509 *cert, const std::vector<std::string> &hosts) {
+    if (hosts.empty()) { return false; }
+    std::vector<unsigned char> generalNames;
+    for (const auto &host : hosts) {
+        if (host.empty()) { continue; }
+        struct in_addr v4;
+        struct in6_addr v6;
+        std::vector<unsigned char> value;
+        unsigned char tag = 0x82; // dNSName [2]
+        if (inet_pton(AF_INET, host.c_str(), &v4) == 1) {
+            const auto *bytes = reinterpret_cast<const unsigned char *>(&v4);
+            value.assign(bytes, bytes + sizeof(v4));
+            tag = 0x87; // iPAddress [7] (4 bytes)
+        } else if (inet_pton(AF_INET6, host.c_str(), &v6) == 1) {
+            const auto *bytes = reinterpret_cast<const unsigned char *>(&v6);
+            value.assign(bytes, bytes + sizeof(v6));
+            tag = 0x87; // iPAddress [7] (16 bytes)
+        } else {
+            value.assign(host.begin(), host.end());
+        }
+        MITMPushTLV(generalNames, tag, value);
     }
-    std::vector<unsigned char> generalName;
-    MITMPushTLV(generalName, tag, value);
+    if (generalNames.empty()) { return false; }
     std::vector<unsigned char> san;
-    MITMPushTLV(san, 0x30, generalName);
+    MITMPushTLV(san, 0x30, generalNames);
     return MITMAddRawExtension(cert, NID_subject_alt_name, san, false);
+}
+
+static bool MITMAddSAN(X509 *cert, const std::string &host) {
+    return MITMAddSANList(cert, {host});
 }
 
 /// basicConstraints。CA 用 `SEQUENCE { BOOLEAN TRUE }`，叶子用空 SEQUENCE
@@ -778,6 +787,141 @@ NSData * MITMTLSExportPKCS12(NSData *certPEM,
     if (result == nil && error) {
         *error = MITMError(MITMTLSErrorCertificate,
                            [NSString stringWithFormat:@"序列化 PKCS#12 失败：%@", MITMLastSSLError()]);
+    }
+    return result;
+}
+
+NSData * MITMTLSExportLeafPKCS12(NSData *caCertPEM,
+                                 NSData *caKeyPEM,
+                                 NSArray<NSString *> *hosts,
+                                 NSString *password,
+                                 NSString * _Nullable friendlyName,
+                                 NSError **error) {
+    if (caCertPEM.length == 0 || caKeyPEM.length == 0) {
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"CA 证书或私钥为空"); }
+        return nil;
+    }
+    BIO *certBIO = BIO_new_mem_buf(caCertPEM.bytes, (int)caCertPEM.length);
+    BIO *keyBIO = BIO_new_mem_buf(caKeyPEM.bytes, (int)caKeyPEM.length);
+    if (certBIO == nullptr || keyBIO == nullptr) {
+        if (certBIO) { BIO_free(certBIO); }
+        if (keyBIO) { BIO_free(keyBIO); }
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"BIO 创建失败"); }
+        return nil;
+    }
+    X509 *caCert = PEM_read_bio_X509(certBIO, nullptr, nullptr, nullptr);
+    EVP_PKEY *caKey = PEM_read_bio_PrivateKey(keyBIO, nullptr, nullptr, nullptr);
+    BIO_free(certBIO);
+    BIO_free(keyBIO);
+    if (caCert == nullptr || caKey == nullptr) {
+        if (caCert) { X509_free(caCert); }
+        if (caKey) { EVP_PKEY_free(caKey); }
+        if (error) {
+            *error = MITMError(MITMTLSErrorCertificate,
+                               [NSString stringWithFormat:@"CA PEM 解析失败：%@", MITMLastSSLError()]);
+        }
+        return nil;
+    }
+
+    std::vector<std::string> sanHosts;
+    for (NSString *h in hosts) {
+        NSString *trimmed = [h stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (trimmed.length > 0 && trimmed.UTF8String != nullptr) {
+            sanHosts.emplace_back(trimmed.UTF8String);
+        }
+    }
+    if (sanHosts.empty()) {
+        sanHosts.emplace_back("127.0.0.1");
+        sanHosts.emplace_back("localhost");
+    }
+
+    EVP_PKEY *leafKey = MITMNewECKey();
+    X509 *leafCert = X509_new();
+    if (leafKey == nullptr || leafCert == nullptr) {
+        if (leafKey) { EVP_PKEY_free(leafKey); }
+        if (leafCert) { X509_free(leafCert); }
+        X509_free(caCert);
+        EVP_PKEY_free(caKey);
+        if (error) { *error = MITMError(MITMTLSErrorCertificate, @"生成叶子证书密钥失败"); }
+        return nil;
+    }
+
+    bool ok = false;
+    do {
+        X509_set_version(leafCert, 2);
+        MITMSetRandomSerial(leafCert);
+        X509_gmtime_adj(X509_getm_notBefore(leafCert), -3600);
+        X509_gmtime_adj(X509_getm_notAfter(leafCert), 60LL * 60 * 24 * 365);
+        X509_set_pubkey(leafCert, leafKey);
+
+        std::string cn = sanHosts.front();
+        if (cn.size() > 64) { cn = cn.substr(0, 64); }
+        X509_NAME *subject = X509_get_subject_name(leafCert);
+        if (X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
+                                       (const unsigned char *)cn.c_str(),
+                                       -1, -1, 0) != 1) { break; }
+        if (X509_set_issuer_name(leafCert, X509_get_subject_name(caCert)) != 1) { break; }
+        if (!MITMAddSANList(leafCert, sanHosts)) { break; }
+        if (!MITMAddBasicConstraints(leafCert, false)) { break; }
+        if (!MITMAddKeyUsage(leafCert, 0x80, 0)) { break; }
+        if (!MITMAddServerAuthEKU(leafCert)) { break; }
+        if (!MITMAddAuthorityKeyIdentifier(leafCert, caCert)) { break; }
+        if (X509_sign(leafCert, caKey, EVP_sha256()) <= 0) { break; }
+        ok = true;
+    } while (false);
+
+    EVP_PKEY_free(caKey);
+    if (!ok) {
+        if (error) {
+            *error = MITMError(MITMTLSErrorCertificate,
+                               [NSString stringWithFormat:@"签发本地 TLS 证书失败：%@", MITMLastSSLError()]);
+        }
+        X509_free(leafCert);
+        EVP_PKEY_free(leafKey);
+        X509_free(caCert);
+        return nil;
+    }
+
+    STACK_OF(X509) *caStack = sk_X509_new_null();
+    if (caStack != nullptr) {
+        sk_X509_push(caStack, caCert);
+    }
+    const char *pass = password.UTF8String ?: "";
+    const char *name = friendlyName.UTF8String ?: "Flame HTTP API";
+    PKCS12 *p12 = PKCS12_create(pass, name, leafKey, leafCert, caStack, 0, 0, 0, 0, 0);
+    if (caStack != nullptr) {
+        sk_X509_free(caStack);
+    }
+    X509_free(caCert);
+    X509_free(leafCert);
+    EVP_PKEY_free(leafKey);
+
+    if (p12 == nullptr) {
+        if (error) {
+            *error = MITMError(MITMTLSErrorCertificate,
+                               [NSString stringWithFormat:@"生成本地 TLS PKCS#12 失败：%@", MITMLastSSLError()]);
+        }
+        return nil;
+    }
+    BIO *outBIO = BIO_new(BIO_s_mem());
+    if (outBIO == nullptr) {
+        PKCS12_free(p12);
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"输出 BIO 创建失败"); }
+        return nil;
+    }
+    NSData *result = nil;
+    if (i2d_PKCS12_bio(outBIO, p12) == 1) {
+        char *ptr = nullptr;
+        long size = BIO_get_mem_data(outBIO, &ptr);
+        if (size > 0 && ptr != nullptr) {
+            result = [NSData dataWithBytes:ptr length:(NSUInteger)size];
+        }
+    }
+    BIO_free(outBIO);
+    PKCS12_free(p12);
+    if (result == nil && error) {
+        *error = MITMError(MITMTLSErrorCertificate,
+                           [NSString stringWithFormat:@"序列化本地 TLS PKCS#12 失败：%@", MITMLastSSLError()]);
     }
     return result;
 }

@@ -144,6 +144,12 @@ public struct Profile: Equatable, Sendable {
         public var httpAPI: String? = nil
         /// 是否启用 HTTP API Web 控制台（`http-api-web-dashboard`）。
         public var httpAPIWebDashboard: Bool? = nil
+        /// 是否为 HTTP API 启用 HTTPS（`http-api-tls`）。
+        public var httpAPITLS: Bool? = nil
+        /// Surge `proxy-test-udp`：UDP 连通性测试参数（`hostname@ipv4`，如 `google.com@1.1.1.1`）。
+        public var proxyTestUDP: String? = nil
+        /// Surge `encrypted-dns-follow-outbound-mode`：加密 DNS 查询跟随出站模式（规则/全局走代理，直连走物理网卡）。
+        public var encryptedDNSFollowOutboundMode: Bool? = nil
         /// mihomo `tcp-concurrent`：并发竞速连接多个解析 IP。
         public var tcpConcurrent: Bool? = nil
         /// mihomo `unified-delay`：统一采用端到端 HTTP 往返测速。
@@ -205,6 +211,9 @@ public struct Profile: Equatable, Sendable {
                 || dnsFallbackSystem != nil
                 || httpAPI != nil
                 || httpAPIWebDashboard != nil
+                || httpAPITLS != nil
+                || proxyTestUDP != nil
+                || encryptedDNSFollowOutboundMode != nil
                 || tcpConcurrent != nil
                 || unifiedDelay != nil
                 || findProcessMode != nil
@@ -217,6 +226,20 @@ public struct Profile: Equatable, Sendable {
                 || encryptedDNSSkipCertVerification != nil
                 || icmpForwarding != nil
                 || interfaceName != nil
+        }
+
+        /// 解析并校验 `proxy-test-udp`（`hostname@ipv4`，例如 `google.com@1.1.1.1`）。
+        public static func parseProxyTestUDP(_ raw: String) -> (hostname: String, serverIP: String)? {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let parts = trimmed.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2 else { return nil }
+            let host = String(parts[0]).trimmingCharacters(in: .whitespaces)
+            let ip = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            guard !host.isEmpty,
+                  host.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+                  isValidIPv4(ip) else { return nil }
+            return (host, ip)
         }
 
         /// `ipv6-vif` 的合法取值。旧写法 `off` 归一成 `disabled`。

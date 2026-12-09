@@ -72,6 +72,11 @@ struct GeneralPane: View {
                         isOn: g.httpAPIWebDashboard ?? false) { val in
                     updateGeneral { $0.httpAPIWebDashboard = val }
                 }
+                boolRow("HTTP API 启用 HTTPS",
+                        subtitle: "复用本机 MITM 根证书为控制面签发 TLS 证书，访问时需使用 https://。",
+                        isOn: g.httpAPITLS ?? false) { val in
+                    updateGeneral { $0.httpAPITLS = val }
+                }
                 if (g.httpAPIWebDashboard ?? false), let url = webDashboardURL {
                     Button {
                         NSWorkspace.shared.open(url)
@@ -129,6 +134,11 @@ struct GeneralPane: View {
                         isOn: g.allowDNSSVCB ?? false) { val in
                     updateGeneral { $0.allowDNSSVCB = val }
                 }
+                boolRow("加密 DNS 跟随出站模式",
+                        subtitle: "开启后 DoH / DoT 查询按当前出站模式（规则/全局）走代理，代理服务器自身域名仍保持直连。",
+                        isOn: g.encryptedDNSFollowOutboundMode ?? false) { val in
+                    updateGeneral { $0.encryptedDNSFollowOutboundMode = val }
+                }
                 boolRow("加密 DNS 跳过证书校验",
                         subtitle: "允许连接自签名证书的 DoH / DoT / DoQ 服务器（适用于内网自建加密 DNS）。",
                         isOn: g.encryptedDNSSkipCertVerification ?? false) { val in
@@ -140,6 +150,10 @@ struct GeneralPane: View {
                 navRow("代理测速地址",
                        summary: (g.proxyTestURL?.isEmpty == false) ? g.proxyTestURL! : "默认") {
                     nav.push(.generalItem(.proxyTestURL))
+                }
+                navRow("UDP 连通性测试",
+                       summary: (g.proxyTestUDP?.isEmpty == false) ? g.proxyTestUDP! : "默认") {
+                    nav.push(.generalItem(.proxyTestUDP))
                 }
                 navRow("互联网连通性测试地址",
                        summary: (g.internetTestURL?.isEmpty == false) ? g.internetTestURL! : "默认") {
@@ -395,7 +409,8 @@ struct GeneralPane: View {
             return nil
         }
         guard let port = Int(portStr), (1...65535).contains(port) else { return nil }
-        return URL(string: "http://\(host):\(port)/")
+        let scheme = (g.httpAPITLS ?? false) ? "https" : "http"
+        return URL(string: "\(scheme)://\(host):\(port)/")
     }
 
     private var geoIPSummary: String {
@@ -565,6 +580,23 @@ struct GeneralItemDetailPage: View {
                         return "请输入有效的 http:// 或 https:// 地址"
                     }
                     updateGeneral { $0.proxyTestURL = val.isEmpty ? nil : val }
+                    return nil
+                }
+            )
+        case .proxyTestUDP:
+            GeneralTextDetailPage(
+                title: "UDP 连通性测试",
+                key: "proxy-test-udp",
+                placeholder: "google.com@1.1.1.1",
+                footer: "用于检测节点 UDP 转发可用性的 DNS 探测参数，格式为 域名@DNS服务器IPv4（如 google.com@1.1.1.1）。",
+                initialValue: g.proxyTestUDP ?? "",
+                readOnly: readOnly,
+                nav: nav,
+                onSave: { val in
+                    if !val.isEmpty && Profile.GeneralSettings.parseProxyTestUDP(val) == nil {
+                        return "格式应为 域名@IPv4（例如 google.com@1.1.1.1）"
+                    }
+                    updateGeneral { $0.proxyTestUDP = val.isEmpty ? nil : val }
                     return nil
                 }
             )

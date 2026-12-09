@@ -79,6 +79,7 @@ final class MergedTunnel: @unchecked Sendable {
     private static let externalControllerKey = "sdp.merged.externalController"
     private static let externalControllerSecretKey = "sdp.merged.externalControllerSecret"
     private static let externalControllerWebDashboardKey = "sdp.merged.externalControllerWebDashboard"
+    private static let externalControllerTLSKey = "sdp.merged.externalControllerTLS"
 
     private let lock = NSLock()
     private var _configs: [String: [String: Any]]
@@ -117,6 +118,7 @@ final class MergedTunnel: @unchecked Sendable {
     private var _externalController: String
     private var _externalControllerSecret: String
     private var _externalControllerWebDashboard: Bool
+    private var _externalControllerTLS: Bool
 
     private init() {
         _configs = [:]
@@ -155,6 +157,7 @@ final class MergedTunnel: @unchecked Sendable {
         _externalController = ""
         _externalControllerSecret = ""
         _externalControllerWebDashboard = false
+        _externalControllerTLS = false
         loadAllFromDefaultsLocked()
     }
 
@@ -221,6 +224,7 @@ final class MergedTunnel: @unchecked Sendable {
         _externalController = d.string(forKey: Self.externalControllerKey) ?? ""
         _externalControllerSecret = d.string(forKey: Self.externalControllerSecretKey) ?? ""
         _externalControllerWebDashboard = d.bool(forKey: Self.externalControllerWebDashboardKey)
+        _externalControllerTLS = d.bool(forKey: Self.externalControllerTLSKey)
     }
 
     private func persistLocked() {
@@ -261,6 +265,7 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_externalController, forKey: Self.externalControllerKey)
         d.set(_externalControllerSecret, forKey: Self.externalControllerSecretKey)
         d.set(_externalControllerWebDashboard, forKey: Self.externalControllerWebDashboardKey)
+        d.set(_externalControllerTLS, forKey: Self.externalControllerTLSKey)
         // 同时写共享文件：扩展读它来应用配置。
         // 扩展是沙箱进程，读不到本进程的 UserDefaults。
         SharedStore.writeConfigIfChanged(providerConfigurationLocked())
@@ -324,6 +329,7 @@ final class MergedTunnel: @unchecked Sendable {
         out["externalController"] = _externalController
         out["externalControllerSecret"] = _externalControllerSecret
         out["externalControllerWebDashboard"] = _externalControllerWebDashboard
+        out["externalControllerTLS"] = _externalControllerTLS
         // MITM / 抓包：本机能力开关，不随配置档案走（见 MITMSettings）。
         // 证书路径不在这里写：由 NE 在共享容器里生成并回报到 state.json。
         var mitmPayload: [String: Any] = [
@@ -634,6 +640,8 @@ final class MergedTunnel: @unchecked Sendable {
         var rawTCPKeywords: [String] = []
         var allowDNSSVCB: Bool = false
         var encryptedDNSSkipCertVerification: Bool = false
+        var encryptedDNSFollowOutboundMode: Bool = false
+        var proxyTestUDP: String = ""
         var icmpForwarding: Bool = true
         var interfaceName: String = ""
 
@@ -663,6 +671,8 @@ final class MergedTunnel: @unchecked Sendable {
                 "rawTCPKeywords": rawTCPKeywords,
                 "allowDNSSVCB": allowDNSSVCB,
                 "encryptedDNSSkipCertVerification": encryptedDNSSkipCertVerification,
+                "encryptedDNSFollowOutboundMode": encryptedDNSFollowOutboundMode,
+                "proxyTestUDP": proxyTestUDP,
                 "icmpForwarding": icmpForwarding,
                 "interfaceName": interfaceName,
             ]
@@ -708,6 +718,8 @@ final class MergedTunnel: @unchecked Sendable {
             opts.rawTCPKeywords = dict["rawTCPKeywords"] as? [String] ?? []
             opts.allowDNSSVCB = dict["allowDNSSVCB"] as? Bool ?? false
             opts.encryptedDNSSkipCertVerification = dict["encryptedDNSSkipCertVerification"] as? Bool ?? false
+            opts.encryptedDNSFollowOutboundMode = dict["encryptedDNSFollowOutboundMode"] as? Bool ?? false
+            opts.proxyTestUDP = dict["proxyTestUDP"] as? String ?? ""
             opts.icmpForwarding = dict["icmpForwarding"] as? Bool ?? true
             opts.interfaceName = dict["interfaceName"] as? String ?? ""
             return opts
@@ -842,6 +854,7 @@ final class MergedTunnel: @unchecked Sendable {
         externalController: String = "",
         externalControllerSecret: String = "",
         externalControllerWebDashboard: Bool = false,
+        externalControllerTLS: Bool = false,
         dnsFallbackSystem: Bool? = nil
     ) {
         lock.lock(); defer { lock.unlock() }
@@ -914,6 +927,10 @@ final class MergedTunnel: @unchecked Sendable {
         }
         if _externalControllerWebDashboard != externalControllerWebDashboard {
             _externalControllerWebDashboard = externalControllerWebDashboard
+            changed = true
+        }
+        if _externalControllerTLS != externalControllerTLS {
+            _externalControllerTLS = externalControllerTLS
             changed = true
         }
 

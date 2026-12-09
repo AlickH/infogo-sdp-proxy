@@ -641,6 +641,104 @@ final class DialerRegistry: @unchecked Sendable {
         return true
     }
 
+    /// 构造最小 RFC 1035 DNS A 查询报文，供 `proxy-test-udp` 节点 UDP 连通性探测使用。
+    private static func buildDNSQuery(hostname: String, txID: UInt16) -> Data {
+        var packet = Data()
+        packet.reserveCapacity(64)
+        packet.append(UInt8((txID >> 8) & 0xFF))
+        packet.append(UInt8(txID & 0xFF))
+        packet.append(contentsOf: [0x01, 0x00]) // RD=1
+        packet.append(contentsOf: [0x00, 0x01]) // QDCOUNT=1
+        packet.append(contentsOf: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00]) // AN/NS/AR=0
+        for label in hostname.split(separator: ".") {
+            let bytes = Array(label.utf8)
+            guard !bytes.isEmpty, bytes.count <= 63 else { continue }
+            packet.append(UInt8(bytes.count))
+            packet.append(contentsOf: bytes)
+        }
+        packet.append(0x00) // root
+        packet.append(contentsOf: [0x00, 0x01]) // QTYPE=A
+        packet.append(contentsOf: [0x00, 0x01]) // QCLASS=IN
+        return packet
+    }
+
+    /// 通过节点 UDP 转发通道发送 DNS A 查询（`proxy-test-udp`：`hostname@ipv4`），
+    /// 校验节点 UDP 转发可用性并返回往返延迟（ms）。
+    @discardableResult
+    func probeUDP(policy: String, hostname: String, serverIP: String,
+                  timeout: TimeInterval = 5,
+                  completion: @escaping @Sendable (Double?) -> Void) -> Bool {
+        guard let dialer = dialer(for: policy) else { return false }
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        guard let rawTransport = dialer.udpTransport(host: serverIP, port: 53, queue: queue) else {
+            completion(nil)
+            return true
+        }
+        nonisolated(unsafe) let transport = rawTransport
+        let txID = UInt16.random(in: 1...UInt16.max)
+        let query = Self.buildDNSQuery(hostname: hostname, txID: txID)
+
+        final class UDPProbeBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            func claim() -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                if done { return false }
+                done = true
+                return true
+            }
+        }
+
+        let box = UDPProbeBox()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + max(0.5, timeout))
+        timer.setEventHandler {
+            guard box.claim() else { return }
+            transport.close()
+            completion(nil)
+        }
+        timer.resume()
+
+        let start = DispatchTime.now()
+        let finishWithPacket: @Sendable ((payload: Data, address: String)?) -> Void = { reply in
+            guard let reply, reply.payload.count >= 12,
+                  reply.payload[reply.payload.startIndex] == UInt8((txID >> 8) & 0xFF),
+                  reply.payload[reply.payload.startIndex + 1] == UInt8(txID & 0xFF),
+                  (reply.payload[reply.payload.startIndex + 2] & 0x80) != 0 else {
+                guard box.claim() else { return }
+                timer.cancel()
+                transport.close()
+                completion(nil)
+                return
+            }
+            guard box.claim() else { return }
+            timer.cancel()
+            transport.close()
+            let ns = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
+            completion(max(1.0, Double(ns) / 1_000_000))
+        }
+
+        let pushed = transport.startReceiving(on: queue) { reply in
+            finishWithPacket(reply)
+        }
+        if let err = transport.send(query, host: serverIP, port: 53) {
+            _ = err
+            if box.claim() {
+                timer.cancel()
+                transport.close()
+                completion(nil)
+            }
+            return true
+        }
+        if !pushed {
+            queue.async {
+                let reply = transport.receive()
+                finishWithPacket(reply)
+            }
+        }
+        return true
+    }
+
     func removeAll() {
         lock.lock()
         dialers.removeAll()

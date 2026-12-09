@@ -864,8 +864,9 @@ final class StreamProxyEngine: TunnelEngine {
         return defaultProbeTarget
     }
 
-    /// 默认探测目标与超时（来自 Surge `[General]` `proxy-test-url` / `test-timeout`）。
+    /// 默认探测目标与超时（来自 Surge `[General]` `proxy-test-url` / `proxy-test-udp` / `test-timeout`）。
     var defaultProbeTarget: (host: String, port: Int) = ("www.gstatic.com", 80)
+    var defaultUDPProbeTarget: (hostname: String, serverIP: String) = ("google.com", "1.1.1.1")
     var defaultProbeTimeout: TimeInterval = 5
     /// 每个上游自己的探测目标（来自其配置的 test-host / test-port 或所属组 url）
     var probeTargets: [String: (host: String, port: Int)] = [:]
@@ -874,7 +875,7 @@ final class StreamProxyEngine: TunnelEngine {
     /// 每个上游自己的期望 HTTP 状态码（来自所属组 `expected-status`）
     var probeExpectedStatus: [String: String] = [:]
 
-    func setDefaultProbeConfig(url: String?, timeout: Int?) {
+    func setDefaultProbeConfig(url: String?, timeout: Int?, udpTarget: String? = nil) {
         handleLock.lock(); defer { handleLock.unlock() }
         if let url, let parsed = URL(string: url), let host = parsed.host, !host.isEmpty {
             let port = parsed.port ?? (parsed.scheme?.lowercased() == "http" ? 80 : 443)
@@ -882,11 +883,21 @@ final class StreamProxyEngine: TunnelEngine {
         } else {
             defaultProbeTarget = ("www.gstatic.com", 80)
         }
+        if let udpTarget, let parsedUDP = Profile.GeneralSettings.parseProxyTestUDP(udpTarget) {
+            defaultUDPProbeTarget = parsedUDP
+        } else {
+            defaultUDPProbeTarget = ("google.com", "1.1.1.1")
+        }
         if let timeout, timeout > 0 {
             defaultProbeTimeout = TimeInterval(timeout)
         } else {
             defaultProbeTimeout = 5
         }
+    }
+
+    func currentDefaultUDPProbeTarget() -> (hostname: String, serverIP: String) {
+        handleLock.lock(); defer { handleLock.unlock() }
+        return defaultUDPProbeTarget
     }
 
     func setProbeTarget(policy: String, host: String, port: Int) {

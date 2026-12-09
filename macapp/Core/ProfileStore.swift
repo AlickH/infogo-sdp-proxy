@@ -235,6 +235,8 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             rawTCPKeywords: g.hasGeneralSection ? g.rawTCPKeywords : [],
             allowDNSSVCB: g.hasGeneralSection ? (g.allowDNSSVCB ?? false) : false,
             encryptedDNSSkipCertVerification: g.hasGeneralSection ? (g.encryptedDNSSkipCertVerification ?? false) : false,
+            encryptedDNSFollowOutboundMode: g.hasGeneralSection ? (g.encryptedDNSFollowOutboundMode ?? false) : false,
+            proxyTestUDP: g.hasGeneralSection ? (g.proxyTestUDP ?? "") : "",
             icmpForwarding: g.hasGeneralSection ? (g.icmpForwarding ?? true) : true,
             interfaceName: g.hasGeneralSection ? (g.interfaceName ?? "") : ""
         )
@@ -249,6 +251,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             externalController: ec.address,
             externalControllerSecret: ec.secret,
             externalControllerWebDashboard: g.hasGeneralSection ? (g.httpAPIWebDashboard ?? false) : false,
+            externalControllerTLS: g.hasGeneralSection ? (g.httpAPITLS ?? false) : false,
             dnsFallbackSystem: g.hasGeneralSection ? g.dnsFallbackSystem : nil
         )
         let hasMITM = parsed.mitm.hasMITMSection
