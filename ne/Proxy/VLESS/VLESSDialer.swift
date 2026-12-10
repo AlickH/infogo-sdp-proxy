@@ -1,3 +1,5 @@
+import CommonCrypto
+import CryptoKit
 import Foundation
 import FlameShared
 import Network
@@ -444,9 +446,12 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         if unsupportedModifier(config: config, maps: maps) != nil {
             return false
         }
-        // VLESS encryption 只允许空或 "none"；其它（如 mlkem768x25519plus.*）尚未实现，明确拒绝（C-6）。
-        let encryption = (config["encryption"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
-        guard encryption.isEmpty || encryption == "none" else { return false }
+        // VLESS Encryption（VL-1）：空/"none" 走现状直连；其余按 Xray
+        // `mlkem768x25519plus.<mode>.<rtt>[.<padding>].<keys>` 规范解析，
+        // 格式非法或与 vision/xhttp/gRPC 连接池组合时明确拒绝。
+        guard Self.encryptionConfig(config: config, maps: maps).error == nil else {
+            return false
+        }
         // packet-addr / packet-encoding=packetaddr 尚未实现，明确拒绝（C-6）。
         let packetEncoding = (config["packet-encoding"] ?? "")
             .trimmingCharacters(in: .whitespaces).lowercased()
@@ -549,6 +554,109 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             .trimmingCharacters(in: .whitespaces)
         return RealityConfig(publicKey: publicKey, shortId: shortId,
                              serverName: serverName)
+    }
+
+    /// VLESS Encryption 配置解析；与 Xray `infra/conf/vless.go`
+    /// `parseVLESSEncryption`（出站分支）逐字段对照：
+    ///
+    ///   `mlkem768x25519plus.<mode>.<rtt>[.<padding>...].<key>...`
+    ///   - mode: native→xorMode 0、xorpub→1、random→2
+    ///   - rtt: 1rtt→seconds 0、0rtt→seconds 1（允许 0-RTT ticket 复用）
+    ///   - 第 4 段起长度 < 20 的短段是 padding 配置（以 "." 连接），
+    ///     第一个 ≥20 的短段起是 key 段：base64.RawURL 解码后须是
+    ///     32 字节（X25519 公钥）或 1184 字节（ML-KEM-768 封装密钥）之一。
+    ///
+    /// 返回 (nil, nil) = encryption 为空/"none"（现状直连）；
+    /// (nil, error) = 配错或组合不支持；(config, nil) = 可用。
+    /// 组合拒绝：vision（Direct 切换要读明文 TLS 记录层）、xhttp
+    /// （多连接/请求形态与单连接握手不合）、gRPC 连接池（池的建连工厂
+    /// 不走握手包装）。
+    static func encryptionConfig(config: [String: String],
+                                 maps: [String: [String: String]])
+        -> (config: VLESSEncryptionConfig?, error: String?) {
+        let raw = (config["encryption"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        if raw.isEmpty || raw == "none" { return (nil, nil) }
+        let fail = { (msg: String) in
+            (nil, "vless encryption 配置无效：\(msg)") as (VLESSEncryptionConfig?, String?)
+        }
+        let segments = raw.split(separator: ".", omittingEmptySubsequences: false)
+            .map(String.init)
+        guard segments.count >= 4, segments[0] == "mlkem768x25519plus" else {
+            return fail("只支持 mlkem768x25519plus.<mode>.<rtt>[.<padding>].<keys> 形态，收到 \(raw)")
+        }
+        let xorMode: UInt32
+        switch segments[1] {
+        case "native": xorMode = 0
+        case "xorpub": xorMode = 1
+        case "random": xorMode = 2
+        default:
+            return fail("不支持的 mode=\(segments[1])（只支持 native/xorpub/random）")
+        }
+        let seconds: UInt32
+        switch segments[2] {
+        case "1rtt": seconds = 0
+        case "0rtt": seconds = 1
+        default:
+            return fail("不支持的 rtt=\(segments[2])（只支持 1rtt/0rtt）")
+        }
+        var paddingSegments: [String] = []
+        var nfsPKeys: [[UInt8]] = []
+        var index = 3
+        while index < segments.count, segments[index].count < 20 {
+            paddingSegments.append(segments[index])
+            index += 1
+        }
+        guard index < segments.count else {
+            return fail("缺少 key 段")
+        }
+        for segment in segments[index...] {
+            guard let key = base64URLDecode(segment),
+                  key.count == 32 || key.count == 1184 else {
+                return fail("key 段非法（解码后须是 32 或 1184 字节）")
+            }
+            nfsPKeys.append(key)
+        }
+        guard !nfsPKeys.isEmpty else { return fail("缺少 key 段") }
+        let padding = paddingSegments.joined(separator: ".")
+        switch VLESSEncryptionConfig.parsePadding(padding) {
+        case .failure(let error):
+            return fail(error.message)
+        case .success:
+            break
+        }
+        let flow = (config["flow"] ?? "").lowercased()
+        if flow == "xtls-rprx-vision" || flow == "xtls-rprx-vision-udp443" {
+            return fail("与 flow=\(flow) 互斥：vision 的 Direct 切换需要明文 TLS 记录层，"
+                + "VLESS Encryption 记录层在其下没有对应语义")
+        }
+        let network = (config["network"] ?? "tcp").lowercased()
+        if network == "xhttp" {
+            return fail("与 network=xhttp 组合未实现（xhttp 的多请求/多连接形态没有单连接握手点）")
+        }
+        if network == "grpc",
+           TransportLayer.grpcPoolingEnabled(config: config, maps: maps) {
+            return fail("与 gRPC 连接池组合未实现（池的建连工厂不走 Encryption 握手）")
+        }
+        let parsed = VLESSEncryptionConfig.parsePadding(padding)
+        var lens: [[Int]] = []
+        var gaps: [[Int]] = []
+        if case .success(let result) = parsed {
+            lens = result.lens
+            gaps = result.gaps
+        }
+        var relaysLength = 0
+        for key in nfsPKeys {
+            relaysLength += key.count == 32 ? 64 : 1120
+        }
+        relaysLength -= 32
+        let cfg = VLESSEncryptionConfig(
+            xorMode: xorMode, seconds: seconds,
+            paddingLens: lens, paddingGaps: gaps,
+            nfsPKeys: nfsPKeys,
+            hash32s: nfsPKeys.map { Blake3.hash($0) },
+            relaysLength: relaysLength)
+        return (cfg, nil)
     }
 
     struct RealityConfig {
@@ -774,6 +882,10 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     /// 通用 TLS 修饰器与 REALITY/明文链路的组合错误（connect 时明确失败）。
     private let tlsModifiersError: String?
     private let encryptionError: String?
+    /// VLESS Encryption 配置（nil = encryption 为空/"none"，走现状直连）。
+    private let encryption: VLESSEncryptionConfig?
+    /// 0-RTT ticket 缓存（同 Xray ClientInstance 的 PfsKey/Ticket/Expire）。
+    private let encryptionTickets = VLESSEncryptionTicketStore()
     /// ShadowTLS v3 外层（nil = 普通系统 TLS / BoringTLS / REALITY 路径）。
     private let shadowTLS: ShadowTLSClientOptions?
     /// shadow-tls-opts 的解析/组合错误（connect 时明确失败）。
@@ -833,12 +945,9 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         } else {
             self.xudpEnabled = true
         }
-        let enc = (config["encryption"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
-        if enc.isEmpty || enc == "none" {
-            self.encryptionError = nil
-        } else {
-            self.encryptionError = "vless encryption=\(enc) 尚未实现（只支持空或 none）"
-        }
+        let encParsed = Self.encryptionConfig(config: config, maps: maps)
+        self.encryption = encParsed.config
+        self.encryptionError = encParsed.error
         let smuxParsed = SingMuxOption.parse(maps: maps)
         self.smuxEnabled = smuxParsed.enabled
         self.smuxOption = smuxParsed.option
@@ -1277,12 +1386,20 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                 case .failure(let error):
                     reject(error.localizedDescription)
                 case .success(let inner):
-                    inner.send(request) { error in
-                        if let error {
+                    self.wrapEncryption(stream: inner, queue: queue) { wrapped in
+                        switch wrapped {
+                        case .failure(let e):
                             inner.cancel()
-                            completion(.failure(error))
-                        } else {
-                            completion(.success(VLESSStream(inner: inner)))
+                            completion(.failure(e))
+                        case .success(let encrypted):
+                            encrypted.send(request) { error in
+                                if let error {
+                                    encrypted.cancel()
+                                    completion(.failure(error))
+                                } else {
+                                    completion(.success(VLESSStream(inner: encrypted)))
+                                }
+                            }
                         }
                     }
                 }
@@ -1387,13 +1504,21 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             _ = sem.wait(timeout: .now() + 10)
             return box.transport
         }
-        let sendHeader: @Sendable (ProxyStream) -> Void = { stream in
-            stream.send(Data(header)) { error in
-                if error != nil {
+        let sendHeader: @Sendable (ProxyStream) -> Void = { [self] stream in
+            wrapEncryption(stream: stream, queue: queue) { wrapped in
+                switch wrapped {
+                case .failure:
                     stream.cancel()
                     sem.signal()
-                } else {
-                    finish(stream)
+                case .success(let encrypted):
+                    encrypted.send(Data(header)) { error in
+                        if error != nil {
+                            encrypted.cancel()
+                            sem.signal()
+                        } else {
+                            finish(encrypted)
+                        }
+                    }
                 }
             }
         }
@@ -1557,6 +1682,22 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         openConnection(header: header, queue: queue, completion: completion)
     }
 
+    /// 在已建好的传输流（TLS/REALITY/ws/grpc…已封装）之上做 VLESS
+    /// Encryption 握手：与 Xray outbound 同一位置（`encryption.Handshake`
+    /// 作用在 dialer 返回的 conn 上，VLESS 请求头跑在加密记录层里）。
+    /// encryption 为空/"none" 时原样返回，现状直连。
+    private func wrapEncryption(stream: ProxyStream, queue: DispatchQueue,
+                                completion: @escaping @Sendable
+                                (Result<ProxyStream, Error>) -> Void) {
+        guard let encryption else {
+            completion(.success(stream))
+            return
+        }
+        VLESSEncryptionStream.handshake(inner: stream, config: encryption,
+                                        tickets: encryptionTickets,
+                                        queue: queue, completion: completion)
+    }
+
     /// 拨一条 VLESS 连接、发请求头，返回其上的字节流（响应头由 VLESSStream 剥）。
     private func openConnection(header: [UInt8], queue: DispatchQueue,
                                 completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
@@ -1639,13 +1780,21 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                     adapter.cancel()
                     finish(.failure(e))
                 case .success(let inner):
-                    inner.send(Data(header)) { error in
-                        if let error {
+                    self.wrapEncryption(stream: inner, queue: finish.queue) { wrapped in
+                        switch wrapped {
+                        case .failure(let e):
                             inner.cancel()
-                            finish(.failure(error))
-                            return
+                            finish(.failure(e))
+                        case .success(let encrypted):
+                            encrypted.send(Data(header)) { error in
+                                if let error {
+                                    encrypted.cancel()
+                                    finish(.failure(error))
+                                    return
+                                }
+                                finish(.success(VLESSStream(inner: encrypted)))
+                            }
                         }
-                        finish(.success(VLESSStream(inner: inner)))
                     }
                 }
             }
@@ -1657,7 +1806,16 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                 server: server, sni: sni)
             VLESSHTTPUpgrade.open(conn: adapter, path: opts.path, host: opts.host,
                                   headers: opts.headers,
-                                  header: Data(header), queue: finish.queue) { wrapped in
+                                  header: Data(header), queue: finish.queue,
+                                  wrapStream: { [weak self] stream, done in
+                                      guard let self else {
+                                          done(.failure(DialerError.transport("vless dialer 已释放")))
+                                          return
+                                      }
+                                      self.wrapEncryption(stream: stream,
+                                                          queue: finish.queue,
+                                                          completion: done)
+                                  }) { wrapped in
                 switch wrapped {
                 case .failure(let e):
                     adapter.cancel()
@@ -1678,6 +1836,28 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         }
         let uuidBytes = VLESSUUID.bytes(uuid) ?? []
         let vision = visionEnabled
+        // VLESS Encryption（裸 tcp）：握手跑在 REALITY TLS 记录层之上，
+        // 请求头经加密记录发出，响应头在解密层之上剥（vision 已在配置
+        // 阶段被互斥拒绝，不会走到这里与 encryption 叠加）。
+        if encryption != nil {
+            wrapEncryption(stream: adapter, queue: finish.queue) { wrapped in
+                switch wrapped {
+                case .failure(let e):
+                    adapter.cancel()
+                    finish(.failure(e))
+                case .success(let encrypted):
+                    encrypted.send(Data(header)) { error in
+                        if let error {
+                            encrypted.cancel()
+                            finish(.failure(error))
+                            return
+                        }
+                        finish(.success(VLESSStream(inner: encrypted)))
+                    }
+                }
+            }
+            return
+        }
         // VLESS 响应头在 vision 解帧之前，所以顺序是：TLS → 剥响应头 → vision
         let stripped = VLESSStream(inner: adapter)
         let body: ProxyStream
@@ -2377,13 +2557,21 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                 completion(.failure(error))
             case .success(let base):
                 let finish: @Sendable (ProxyStream) -> Void = { inner in
-                    inner.send(header) { error in
-                        if let error {
+                    self.wrapEncryption(stream: inner, queue: queue) { wrapped in
+                        switch wrapped {
+                        case .failure(let e):
                             inner.cancel()
-                            completion(.failure(error))
-                            return
+                            completion(.failure(e))
+                        case .success(let encrypted):
+                            encrypted.send(header) { error in
+                                if let error {
+                                    encrypted.cancel()
+                                    completion(.failure(error))
+                                    return
+                                }
+                                completion(.success(VLESSStream(inner: encrypted)))
+                            }
                         }
-                        completion(.success(VLESSStream(inner: inner)))
                     }
                 }
                 guard self.config.bool("tls") else {
@@ -2416,7 +2604,16 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                 config: config, maps: maps, server: server, sni: sni)
             VLESSHTTPUpgrade.open(conn: base, path: opts.path, host: opts.host,
                                   headers: opts.headers, header: header,
-                                  queue: queue, completion: completion)
+                                  queue: queue,
+                                  wrapStream: { [weak self] stream, done in
+                                      guard let self else {
+                                          done(.failure(DialerError.transport("vless dialer 已释放")))
+                                          return
+                                      }
+                                      self.wrapEncryption(stream: stream,
+                                                          queue: queue,
+                                                          completion: done)
+                                  }, completion: completion)
             return
         }
         if network == "xhttp" {
@@ -2431,9 +2628,21 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             case .failure(let e):
                 completion(.failure(e))
             case .success(let inner):
-                inner.send(header) { err in
-                    if let err { completion(.failure(err)); return }
-                    completion(.success(VLESSStream(inner: inner)))
+                self.wrapEncryption(stream: inner, queue: queue) { encryptedResult in
+                    switch encryptedResult {
+                    case .failure(let e):
+                        inner.cancel()
+                        completion(.failure(e))
+                    case .success(let encrypted):
+                        encrypted.send(header) { err in
+                            if let err {
+                                encrypted.cancel()
+                                completion(.failure(err))
+                                return
+                            }
+                            completion(.success(VLESSStream(inner: encrypted)))
+                        }
+                    }
                 }
             }
         }
@@ -2488,6 +2697,1361 @@ private final class ConnectCompletion: @unchecked Sendable {
     }
 }
 
+// MARK: - VLESS Encryption（VL-1）
+
+/// BLAKE3 key derivation with raw-byte context.
+///
+/// 本地 `Blake3.deriveKey(context:material:)` 只接受 String 上下文（内部取
+/// utf8），而 Xray encryption 的 DeriveKey 上下文是任意二进制（iv、PFS 公钥、
+/// 整条记录……），String 化会破坏字节。这里按 BLAKE3 规范实现 context stage
+/// （DERIVE_KEY_CONTEXT，IV 为 keyWords）与 material stage
+/// （DERIVE_KEY_MATERIAL，context CV 为 keyWords），与 Go
+/// `lukechampine.com/blake3.DeriveKey` 逐字节对照验证过（ctx 长度
+/// 0/1/16/32/63/64/65/100/1023/1024/1025/1216/2048/8213、material 长度
+/// 0/32/64/96/1024/1025 与 "VLESS" 上下文）。
+private enum VLESSBlake3 {
+    private static let iv: [UInt32] = [
+        0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+        0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+    ]
+    private static let chunkStart: UInt32 = 1 << 0
+    private static let chunkEnd: UInt32 = 1 << 1
+    private static let parentFlag: UInt32 = 1 << 2
+    private static let rootFlag: UInt32 = 1 << 3
+    private static let deriveContextFlag: UInt32 = 1 << 5
+    private static let deriveMaterialFlag: UInt32 = 1 << 6
+    private static let blockLength = 64
+    private static let chunkLength = 1024
+    private static let permutation = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+
+    private static func rotr(_ x: UInt32, _ n: UInt32) -> UInt32 {
+        (x >> n) | (x << (32 - n))
+    }
+
+    private static func g(_ s: inout [UInt32], _ a: Int, _ b: Int,
+                          _ c: Int, _ d: Int, _ mx: UInt32, _ my: UInt32) {
+        s[a] = s[a] &+ s[b] &+ mx
+        s[d] = rotr(s[d] ^ s[a], 16)
+        s[c] = s[c] &+ s[d]
+        s[b] = rotr(s[b] ^ s[c], 12)
+        s[a] = s[a] &+ s[b] &+ my
+        s[d] = rotr(s[d] ^ s[a], 8)
+        s[c] = s[c] &+ s[d]
+        s[b] = rotr(s[b] ^ s[c], 7)
+    }
+
+    private static func compress(cv: [UInt32], block: [UInt8], counter: UInt64,
+                                 blockLen: UInt32, flags: UInt32) -> [UInt32] {
+        var m = [UInt32](repeating: 0, count: 16)
+        for i in 0..<16 {
+            let o = i * 4
+            m[i] = UInt32(block[o]) | UInt32(block[o + 1]) << 8
+                | UInt32(block[o + 2]) << 16 | UInt32(block[o + 3]) << 24
+        }
+        var s = cv + [iv[0], iv[1], iv[2], iv[3],
+                      UInt32(truncatingIfNeeded: counter),
+                      UInt32(truncatingIfNeeded: counter >> 32),
+                      blockLen, flags]
+        for round in 0..<7 {
+            g(&s, 0, 4, 8, 12, m[0], m[1])
+            g(&s, 1, 5, 9, 13, m[2], m[3])
+            g(&s, 2, 6, 10, 14, m[4], m[5])
+            g(&s, 3, 7, 11, 15, m[6], m[7])
+            g(&s, 0, 5, 10, 15, m[8], m[9])
+            g(&s, 1, 6, 11, 12, m[10], m[11])
+            g(&s, 2, 7, 8, 13, m[12], m[13])
+            g(&s, 3, 4, 9, 14, m[14], m[15])
+            if round < 6 {
+                m = permutation.map { m[$0] }
+            }
+        }
+        return (0..<8).map { s[$0] ^ s[$0 + 8] }
+    }
+
+    private static func wordsToBytes(_ words: [UInt32]) -> [UInt8] {
+        var out = [UInt8](repeating: 0, count: words.count * 4)
+        for (i, w) in words.enumerated() {
+            out[i * 4] = UInt8(truncatingIfNeeded: w)
+            out[i * 4 + 1] = UInt8(truncatingIfNeeded: w >> 8)
+            out[i * 4 + 2] = UInt8(truncatingIfNeeded: w >> 16)
+            out[i * 4 + 3] = UInt8(truncatingIfNeeded: w >> 24)
+        }
+        return out
+    }
+
+    private struct Output {
+        var inputCV: [UInt32]
+        var block: [UInt8]
+        var counter: UInt64
+        var blockLen: UInt32
+        var flags: UInt32
+
+        func cv() -> [UInt32] {
+            VLESSBlake3.compress(cv: inputCV, block: block, counter: counter,
+                                 blockLen: blockLen, flags: flags)
+        }
+
+        func rootCV() -> [UInt32] {
+            VLESSBlake3.compress(cv: inputCV, block: block, counter: counter,
+                                 blockLen: blockLen, flags: flags | rootFlag)
+        }
+    }
+
+    private struct Hasher {
+        let keyWords: [UInt32]
+        let flags: UInt32
+        var chunkBuf: [UInt8] = []
+        var chunkCounter: UInt64 = 0
+        var stack: [[UInt32]] = []
+
+        init(keyWords: [UInt32], flags: UInt32) {
+            self.keyWords = keyWords
+            self.flags = flags
+        }
+
+        mutating func update(_ bytes: [UInt8]) {
+            var index = 0
+            while index < bytes.count {
+                if chunkBuf.count == chunkLength {
+                    pushChunk()
+                }
+                let take = min(chunkLength - chunkBuf.count, bytes.count - index)
+                chunkBuf.append(contentsOf: bytes[index..<(index + take)])
+                index += take
+            }
+        }
+
+        private func chunkOutput() -> Output {
+            var cv = keyWords
+            let blockCount = max(1, (chunkBuf.count + blockLength - 1) / blockLength)
+            for blockIndex in 0..<(blockCount - 1) {
+                let start = blockIndex * blockLength
+                var block = [UInt8](repeating: 0, count: blockLength)
+                block.replaceSubrange(0..<blockLength,
+                                      with: chunkBuf[start..<(start + blockLength)])
+                var blockFlags = flags
+                if blockIndex == 0 { blockFlags |= chunkStart }
+                cv = compress(cv: cv, block: block, counter: chunkCounter,
+                             blockLen: UInt32(blockLength), flags: blockFlags)
+            }
+            let lastStart = (blockCount - 1) * blockLength
+            let lastLen = chunkBuf.count - lastStart
+            var lastBlock = [UInt8](repeating: 0, count: blockLength)
+            if lastLen > 0 {
+                lastBlock.replaceSubrange(0..<lastLen,
+                                          with: chunkBuf[lastStart..<(chunkBuf.count)])
+            }
+            var lastFlags = flags | chunkEnd
+            if blockCount == 1 { lastFlags |= chunkStart }
+            return Output(inputCV: cv, block: lastBlock, counter: chunkCounter,
+                          blockLen: UInt32(lastLen), flags: lastFlags)
+        }
+
+        private func parentOutput(left: [UInt32], right: [UInt32]) -> Output {
+            Output(inputCV: keyWords, block: wordsToBytes(left + right),
+                   counter: 0, blockLen: UInt32(blockLength),
+                   flags: flags | parentFlag)
+        }
+
+        private mutating func pushChunk() {
+            var current = chunkOutput().cv()
+            var total = chunkCounter + 1
+            while total % 2 == 0 {
+                let left = stack.removeLast()
+                current = parentOutput(left: left, right: current).cv()
+                total >>= 1
+            }
+            stack.append(current)
+            chunkCounter += 1
+            chunkBuf = []
+        }
+
+        func finalizeRootCV() -> [UInt32] {
+            var output = chunkOutput()
+            for left in stack.reversed() {
+                output = parentOutput(left: left, right: output.cv())
+            }
+            return output.rootCV()
+        }
+
+        func finalize32() -> [UInt8] {
+            wordsToBytes(finalizeRootCV())
+        }
+    }
+
+    /// `blake3.DeriveKey(out32, context, material)`：context 是原始字节（不是
+    /// String 的 utf8），material 是密钥材料，输出固定 32 字节。
+    static func deriveKey(context: [UInt8], material: [UInt8]) -> [UInt8] {
+        var contextHasher = Hasher(keyWords: iv, flags: deriveContextFlag)
+        contextHasher.update(context)
+        let contextCV = contextHasher.finalizeRootCV()
+        var materialHasher = Hasher(keyWords: contextCV, flags: deriveMaterialFlag)
+        materialHasher.update(material)
+        return materialHasher.finalize32()
+    }
+}
+
+/// VLESS Encryption 客户端配置（Xray account 的 encryption/xorMode/seconds/
+/// padding 解析后形态）。NFS 公钥长度决定 relay 类型：32 = X25519，
+/// 1184 = ML-KEM-768 封装密钥。
+struct VLESSEncryptionConfig {
+    let xorMode: UInt32
+    let seconds: UInt32
+    let paddingLens: [[Int]]
+    let paddingGaps: [[Int]]
+    let nfsPKeys: [[UInt8]]
+    let hash32s: [[UInt8]]
+    let relaysLength: Int
+
+    struct PaddingError: Error {
+        let message: String
+    }
+
+    /// Xray `ParsePadding`：以 "." 分段、每段 "prob-min-max"；偶数段是长度
+    /// 规则，奇数段是间隔规则。错误文案与上游一致的语义（本地化措辞）。
+    static func parsePadding(_ padding: String)
+        -> Result<(lens: [[Int]], gaps: [[Int]]), PaddingError> {
+        if padding.isEmpty { return .success(([], [])) }
+        var lens: [[Int]] = []
+        var gaps: [[Int]] = []
+        var maxLen = 0
+        let segments = padding.split(separator: ".", omittingEmptySubsequences: false)
+        for (i, segment) in segments.enumerated() {
+            let parts = segment.split(separator: "-", omittingEmptySubsequences: false)
+            guard parts.count == 3, parts.allSatisfy({ !$0.isEmpty }),
+                  let a = Int(parts[0]), let b = Int(parts[1]), let c = Int(parts[2]) else {
+                return .failure(PaddingError(message: "padding 参数非法：\(segment)（须是 prob-min-max）"))
+            }
+            let y = [a, b, c]
+            if i == 0, y[0] < 100 || y[1] < 35 || y[2] < 35 {
+                return .failure(PaddingError(message: "第一段 padding 长度规则不合法：prob 须为 100、min/max 须不小于 35（\(segment)）"))
+            }
+            if i % 2 == 0 {
+                lens.append(y)
+                maxLen += max(y[1], y[2])
+            } else {
+                gaps.append(y)
+            }
+        }
+        if maxLen > 18 + 65535 {
+            return .failure(PaddingError(message: "padding 总长度超过 65553"))
+        }
+        return .success((lens, gaps))
+    }
+
+    /// Xray `CreatPadding` + `crypto.RandBetween`（[from, to)）语义。
+    func createPadding() -> (length: Int, lens: [Int], gaps: [TimeInterval]) {
+        var lensRules = paddingLens
+        var gapRules = paddingGaps
+        if lensRules.isEmpty {
+            lensRules = [[100, 111, 1111], [50, 0, 3333]]
+            gapRules = [[75, 0, 111]]
+        }
+        func randBetween(_ from: Int, _ to: Int) -> Int {
+            let lo = min(from, to)
+            let hi = max(from, to)
+            if hi - lo <= 1 { return lo }
+            return lo + Int.random(in: 0..<(hi - lo))
+        }
+        var length = 0
+        var lens: [Int] = []
+        for y in lensRules {
+            var l = 0
+            if y[0] >= randBetween(0, 100) {
+                l = randBetween(y[1], y[2])
+            }
+            lens.append(l)
+            length += l
+        }
+        var gaps: [TimeInterval] = []
+        for y in gapRules {
+            var g = 0
+            if y[0] >= randBetween(0, 100) {
+                g = randBetween(y[1], y[2])
+            }
+            gaps.append(TimeInterval(g) / 1000.0)
+        }
+        return (length, lens, gaps)
+    }
+}
+
+/// 0-RTT ticket 缓存（Xray ClientInstance 的 PfsKey/Ticket/Expire 状态）。
+final class VLESSEncryptionTicketStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pfsKey: [UInt8]?
+    private var ticket: [UInt8]?
+    private var expire = Date.distantPast
+
+    func validTicket() -> (pfsKey: [UInt8], ticket: [UInt8])? {
+        lock.lock(); defer { lock.unlock() }
+        guard let pfsKey, let ticket, Date() < expire else { return nil }
+        return (pfsKey, ticket)
+    }
+
+    func store(pfsKey: [UInt8], ticket: [UInt8], seconds: Int) {
+        lock.lock(); defer { lock.unlock() }
+        self.pfsKey = pfsKey
+        self.ticket = ticket
+        self.expire = Date().addingTimeInterval(TimeInterval(seconds))
+    }
+
+    /// 首记录解码失败时与上游一致地让 ticket 立即过期
+    /// （`bytes.HasPrefix(UnitedKey, PfsKey)` 才失效）。
+    func expire(unitedKey: [UInt8]) {
+        lock.lock(); defer { lock.unlock() }
+        guard let pfsKey, unitedKey.starts(with: pfsKey) else { return }
+        expire = Date.distantPast
+    }
+}
+
+/// Xray encryption 的 AEAD 封装：key = BLAKE3.DeriveKey(32, context, material)，
+/// nonce 从 12 字节 context 派生状态递增（首次 Seal/Open 先自增到 …01，
+/// 服务端 PFS 公钥用显式 MaxNonce 全 0xFF），AES-256-GCM（本地固定用 AES；
+/// 服务端首记录会先试 AES 再回落 ChaCha20-Poly1305，见 server.go）。
+private struct VLESSEncryptionAEAD {
+    private let key: SymmetricKey
+    private(set) var nonce: [UInt8]
+
+    var isMaxNonce: Bool { nonce.allSatisfy { $0 == 0xff } }
+
+    init(context: [UInt8], material: [UInt8]) {
+        key = SymmetricKey(data: Data(VLESSBlake3.deriveKey(context: context,
+                                                            material: material)))
+        nonce = [UInt8](repeating: 0, count: 12)
+    }
+
+    private mutating func nextNonce(explicit: [UInt8]?) -> [UInt8] {
+        if let explicit {
+            precondition(explicit.count == 12)
+            return explicit
+        }
+        for i in stride(from: 11, through: 0, by: -1) {
+            nonce[i] &+= 1
+            if nonce[i] != 0 { break }
+        }
+        return nonce
+    }
+
+    mutating func seal(plaintext: [UInt8], aad: [UInt8]?) throws -> [UInt8] {
+        let sealed = try AES.GCM.seal(Data(plaintext), using: key,
+                                      nonce: AES.GCM.Nonce(data: Data(nextNonce(explicit: nil))),
+                                      authenticating: aad.map(Data.init) ?? Data())
+        return [UInt8](sealed.ciphertext) + [UInt8](sealed.tag)
+    }
+
+    mutating func open(sealed: [UInt8], aad: [UInt8]?,
+                       explicitNonce: [UInt8]? = nil) throws -> [UInt8] {
+        guard sealed.count >= 16 else {
+            throw DialerError.transport("vless encryption 记录过短（\(sealed.count)B）")
+        }
+        let body = Data(sealed.dropLast(16))
+        let tag = Data(sealed.suffix(16))
+        let box = try AES.GCM.SealedBox(
+            nonce: AES.GCM.Nonce(data: Data(nextNonce(explicit: explicitNonce))),
+            ciphertext: body,
+            tag: tag)
+        let plain = try AES.GCM.open(box, using: key,
+                                     authenticating: aad.map(Data.init) ?? Data())
+        return [UInt8](plain)
+    }
+}
+
+/// Xray encryption 的 CTR 流（xor.go `NewCTR`）：key =
+/// BLAKE3.DeriveKey(32, "VLESS", key)，AES-256-CTR，IV 为给定的 16 字节。
+/// 流式：只对实际 xor 的字节推进 keystream。
+private final class VLESSEncryptionCTR: @unchecked Sendable {
+    private var cryptor: CCCryptorRef?
+
+    init?(keyMaterial: [UInt8], iv: [UInt8]) {
+        guard iv.count == 16 else { return nil }
+        let key = Blake3.deriveKey(context: "VLESS", material: keyMaterial)
+        guard key.count == 32 else { return nil }
+        var reference: CCCryptorRef?
+        let status = key.withUnsafeBytes { keyBytes in
+            iv.withUnsafeBytes { ivBytes in
+                CCCryptorCreateWithMode(CCOperation(kCCEncrypt),
+                                        CCMode(kCCModeCTR), CCAlgorithm(kCCAlgorithmAES),
+                                        CCPadding(ccNoPadding),
+                                        ivBytes.baseAddress, keyBytes.baseAddress,
+                                        key.count, nil, 0, 0, 0, &reference)
+            }
+        }
+        guard status == kCCSuccess, let reference else { return nil }
+        cryptor = reference
+    }
+
+    deinit {
+        if let cryptor { CCCryptorRelease(cryptor) }
+    }
+
+    /// 对一段字节做 in-place xor（只推进这段长度的 keystream）。
+    func xor(_ bytes: inout [UInt8]) {
+        guard !bytes.isEmpty, let cryptor else { return }
+        var moved = 0
+        let count = bytes.count
+        bytes.withUnsafeMutableBytes { raw in
+            _ = CCCryptorUpdate(cryptor, raw.baseAddress, count,
+                                raw.baseAddress, count, &moved)
+        }
+    }
+}
+
+/// Xray `XorConn`（xor.go）：只 xor 每条 AEAD 记录的 5 字节头（23,3,3,len），
+/// 记录体原样；头跨多次读写时用 OutHeader/InHeader 缓冲拼齐后解长度跳过体。
+/// 初始 OutSkip/InSkip 是握手已收发字节的跳过量（0-RTT 的 PreWrite 与
+/// 服务端随机数、1-RTT 的服务端 padding 都不 xor）。
+private final class VLESSXorStream: ProxyStream, @unchecked Sendable {
+    private let inner: ProxyStream
+    private let work = DispatchQueue(label: "vless.encryption.xor")
+    var uploadCTR: VLESSEncryptionCTR?
+    var downloadCTR: VLESSEncryptionCTR?
+    private var outSkip: Int
+    private var inSkip: Int
+    private var outHeader: [UInt8] = []
+    private var inHeader: [UInt8] = []
+    private var closed = false
+
+    private let lock = NSLock()
+    private var failureHandler: ((Error) -> Void)?
+
+    var onFailure: ((Error) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return failureHandler }
+        set {
+            lock.lock(); failureHandler = newValue; lock.unlock()
+            inner.onFailure = { [weak self] error in
+                _ = self?.onFailure?(error)
+            }
+        }
+    }
+
+    init(inner: ProxyStream, uploadCTR: VLESSEncryptionCTR?,
+         downloadCTR: VLESSEncryptionCTR?, outSkip: Int, inSkip: Int) {
+        self.inner = inner
+        self.uploadCTR = uploadCTR
+        self.downloadCTR = downloadCTR
+        self.outSkip = outSkip
+        self.inSkip = inSkip
+    }
+
+    private static func decodeHeaderLength(_ header: [UInt8]) -> Int {
+        guard header.count >= 5, header[0] == 23, header[1] == 3, header[2] == 3 else {
+            return 0
+        }
+        let length = Int(header[3]) << 8 | Int(header[4])
+        return (17...16640).contains(length) ? length : 0
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        work.async {
+            if self.closed {
+                completion(DialerError.transport("vless encryption xor 流已关闭"))
+                return
+            }
+            var bytes = [UInt8](data)
+            self.transformSend(&bytes)
+            self.inner.send(Data(bytes), completion: completion)
+        }
+    }
+
+    private func transformSend(_ bytes: inout [UInt8]) {
+        guard let uploadCTR else { return }
+        var start = bytes.startIndex
+        while start < bytes.endIndex {
+            if bytes.endIndex - start <= outSkip {
+                outSkip -= bytes.endIndex - start
+                return
+            }
+            start += outSkip
+            outSkip = 0
+            let need = 5 - outHeader.count
+            if bytes.endIndex - start < need {
+                outHeader.append(contentsOf: bytes[start..<bytes.endIndex])
+                var segment = Array(bytes[start..<bytes.endIndex])
+                uploadCTR.xor(&segment)
+                bytes.replaceSubrange(start..<bytes.endIndex, with: segment)
+                return
+            }
+            var head = outHeader
+            head.append(contentsOf: bytes[start..<(start + need)])
+            outSkip = Self.decodeHeaderLength(head)
+            outHeader = []
+            var headSegment = Array(bytes[start..<(start + need)])
+            uploadCTR.xor(&headSegment)
+            bytes.replaceSubrange(start..<(start + need), with: headSegment)
+            start += need
+        }
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        inner.receive(maximumLength: maximumLength) { [weak self] data, done, error in
+            guard let self else {
+                completion(data, done, error)
+                return
+            }
+            self.work.async {
+                if let error {
+                    completion(nil, done, error)
+                    return
+                }
+                guard var data, !data.isEmpty else {
+                    completion(data, done, error)
+                    return
+                }
+                guard let downloadCTR = self.downloadCTR else {
+                    // downloadCTR 未就绪时只可能在跳过区间（0-RTT 服务端随机数
+                    // 由上层读满 16B 后才设置 PeerCTR）；只记账跳过量。
+                    self.inSkip = max(0, self.inSkip - data.count)
+                    completion(data, done, error)
+                    return
+                }
+                var bytes = [UInt8](data)
+                self.transformReceive(&bytes, downloadCTR: downloadCTR)
+                data = Data(bytes)
+                completion(data, done, error)
+            }
+        }
+    }
+
+    private func transformReceive(_ bytes: inout [UInt8],
+                                  downloadCTR: VLESSEncryptionCTR) {
+        var start = bytes.startIndex
+        while start < bytes.endIndex {
+            if bytes.endIndex - start <= inSkip {
+                inSkip -= bytes.endIndex - start
+                return
+            }
+            start += inSkip
+            inSkip = 0
+            let need = 5 - inHeader.count
+            if bytes.endIndex - start < need {
+                var segment = Array(bytes[start..<bytes.endIndex])
+                downloadCTR.xor(&segment)
+                bytes.replaceSubrange(start..<bytes.endIndex, with: segment)
+                inHeader.append(contentsOf: bytes[start..<bytes.endIndex])
+                return
+            }
+            var headSegment = Array(bytes[start..<(start + need)])
+            downloadCTR.xor(&headSegment)
+            bytes.replaceSubrange(start..<(start + need), with: headSegment)
+            var head = inHeader
+            head.append(contentsOf: bytes[start..<(start + need)])
+            inSkip = Self.decodeHeaderLength(head)
+            inHeader = []
+            start += need
+        }
+    }
+
+    func finishSend() { inner.finishSend() }
+
+    func cancel() {
+        work.async {
+            self.closed = true
+            self.inner.cancel()
+        }
+    }
+}
+
+/// VLESS Encryption 客户端流（Xray `proxy/vless/encryption` 的
+/// ClientInstance.Handshake + CommonConn + XorConn 语义，逐字段对照
+/// client.go/common.go/xor.go）：
+///
+/// 握手（1-RTT）：
+///   client → iv(16) || relays || AEAD(nfsAEAD, len=1250-18) ||
+///            AEAD(pfsPublicKey 1216) || AEAD(len) || AEAD(padding…)
+///   server → AEAD(nfsAEAD, MaxNonce, pfsPublicKey应答 1120) ||
+///            AEAD(peerAEAD, ticket 16) || AEAD(peerAEAD, len) ||
+///            padding（首个 record 读时消费）
+///   nfsAEAD.key = BLAKE3.DeriveKey(ctx=iv, nfsKey)；
+///   unitedKey = pfsKey(MLKEM ss32||X25519 ss32) || nfsKey；
+///   上行 AEAD ctx = pfsPublicKey、下行 ctx = 应答公开钥；
+///   ticket 首 2 字节是秒数 u16，seconds>0 时才缓存供 0-RTT 复用。
+///
+/// 0-RTT（ticket 未过期）：client → iv||relays||AEAD(len=32)||AEAD(ticket16)
+///   作为 PreWrite 随首条上行记录先行发出；下行 AEAD ctx = 服务端随机数 16B。
+///
+/// 数据面：每 ≤8192B 明文一记录：`23,3,3,len16 || AEAD(明文, aad=头5B)`，
+/// nonce 每记录自增（大端从末字节加），nonce 到全 FF 时本条照常用（FF→00
+/// 回绕由自增产生），下一条起换 key = DeriveKey(ctx=整条记录, unitedKey)。
+/// xorMode=2（random）时记录头再经一层 XorConn 只 xor 头 5B（见 xor.go）。
+final class VLESSEncryptionStream: ProxyStream, @unchecked Sendable {
+    private let rawInner: ProxyStream
+    private let config: VLESSEncryptionConfig
+    private let tickets: VLESSEncryptionTicketStore
+    private let work = DispatchQueue(label: "vless.encryption.stream")
+
+    // 握手中间状态（都在 work 队列上读写；存属性避免 @Sendable 闭包捕获局部变量）。
+    private var hsCompletion: ((Result<Void, Error>) -> Void)?
+    private var hsNFSAD: VLESSEncryptionAEAD?
+    private var hsNFSKey: [UInt8] = []
+    private var hsIV: [UInt8] = []
+    private var hsPfsPublicKey: [UInt8] = []
+    private var hsHybridHandle: UnsafeMutableRawPointer?
+    private var hsDownloadAEAD: VLESSEncryptionAEAD?
+    private var hsTicketPlain: [UInt8] = []
+    private var hsSharedKey: [UInt8] = []
+
+    private func finishHandshake(_ result: Result<Void, Error>) {
+        if let handle = hsHybridHandle {
+            vless_hybrid_client_free(handle)
+            hsHybridHandle = nil
+        }
+        let completion = hsCompletion
+        hsCompletion = nil
+        completion?(result)
+    }
+
+    private var xorStream: VLESSXorStream?
+    private var unitedKey: [UInt8] = []
+    private var uploadAEAD: VLESSEncryptionAEAD?
+    private var downloadAEAD: VLESSEncryptionAEAD?
+    private var peerPadding: Data?
+    private var is0RTT = false
+    private var handshakeDone = false
+    private var closed = false
+    private var failure: Error?
+
+    private var inbound = Data()
+    private var inboundOffset = 0
+    private var pendingReceive: ((Data?, Bool, Error?) -> Void)?
+    private var pendingMaximum = 0
+    private var reading = false
+    private var eof = false
+
+    private let lock = NSLock()
+    private var failureHandler: ((Error) -> Void)?
+
+    var onFailure: ((Error) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return failureHandler }
+        set {
+            lock.lock(); let failed = failure; failureHandler = newValue; lock.unlock()
+            if let failed { newValue?(failed) }
+        }
+    }
+
+    private var recordStream: ProxyStream { xorStream ?? rawInner }
+
+    private init(inner: ProxyStream, config: VLESSEncryptionConfig,
+                 tickets: VLESSEncryptionTicketStore) {
+        self.rawInner = inner
+        self.config = config
+        self.tickets = tickets
+    }
+
+    // MARK: - 握手入口
+
+    static func handshake(inner: ProxyStream, config: VLESSEncryptionConfig,
+                          tickets: VLESSEncryptionTicketStore,
+                          queue: DispatchQueue,
+                          completion: @escaping @Sendable
+                          (Result<ProxyStream, Error>) -> Void) {
+        let stream = VLESSEncryptionStream(inner: inner, config: config,
+                                           tickets: tickets)
+        inner.onFailure = { [weak stream] error in
+            stream?.failFromInner(error)
+        }
+        stream.work.async {
+            stream.runHandshake { result in
+                queue.async {
+                    switch result {
+                    case .success:
+                        completion(.success(stream))
+                    case .failure(let error):
+                        inner.cancel()
+                        completion(.failure(error))
+                    }
+                }
+            }
+        }
+    }
+
+    private func failFromInner(_ error: Error) {
+        work.async { self.fail(error) }
+    }
+
+    private func handshakeError(_ message: String) -> Error {
+        DialerError.transport("vless encryption 握手失败（ML-KEM-768 handshake failed）：\(message)")
+    }
+
+    private func runHandshake(completion: @escaping (Result<Void, Error>) -> Void) {
+        hsCompletion = completion
+        let padding = config.createPadding()
+        let ivAndRelaysLength = 16 + config.relaysLength
+        let pfsKeyExchangeLength = 18 + 1184 + 32 + 16
+        guard padding.length >= 34 else {
+            finishHandshake(.failure(handshakeError(
+                "padding 总长 \(padding.length)B 小于 34（上游实现在此会越界）")))
+            return
+        }
+        var hello = [UInt8](repeating: 0,
+                             count: ivAndRelaysLength + pfsKeyExchangeLength
+                                 + padding.length)
+        let iv = [UInt8](SSRandom.bytes(16))
+        hello.replaceSubrange(0..<16, with: iv)
+
+        var nfsKey: [UInt8] = []
+        var lastCTR: VLESSEncryptionCTR?
+        var relayOffset = 16
+        for (j, pubkey) in config.nfsPKeys.enumerated() {
+            let index = pubkey.count == 32 ? 32 : 1088
+            if pubkey.count == 32 {
+                do {
+                    let privateKey = Curve25519.KeyAgreement.PrivateKey()
+                    let publicKey = try Curve25519.KeyAgreement.PublicKey(
+                        rawRepresentation: Data(pubkey))
+                    let shared = try privateKey.sharedSecretFromKeyAgreement(with: publicKey)
+                    hello.replaceSubrange(
+                        relayOffset..<(relayOffset + 32),
+                        with: [UInt8](privateKey.publicKey.rawRepresentation))
+                    nfsKey = shared.withUnsafeBytes { [UInt8]($0) }
+                } catch {
+                    finishHandshake(.failure(handshakeError("X25519 relay 协商失败：\(error)")))
+                    return
+                }
+            } else {
+                var ciphertext = [UInt8](repeating: 0, count: 1088)
+                var secret = [UInt8](repeating: 0, count: 32)
+                let ciphertextCount = ciphertext.count
+                let secretCount = secret.count
+                let rc = ciphertext.withUnsafeMutableBufferPointer { ctBuf in
+                    secret.withUnsafeMutableBufferPointer { ssBuf in
+                        pubkey.withUnsafeBytes { pubRaw in
+                            vless_mlkem768_encap(
+                                pubRaw.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                                pubkey.count,
+                                ctBuf.baseAddress, ciphertextCount,
+                                ssBuf.baseAddress, secretCount)
+                        }
+                    }
+                }
+                guard rc == 0 else {
+                    finishHandshake(.failure(handshakeError("ML-KEM-768 relay 封装失败（\(rc)）")))
+                    return
+                }
+                hello.replaceSubrange(relayOffset..<(relayOffset + 1088),
+                                      with: ciphertext)
+                nfsKey = secret
+            }
+            if config.xorMode > 0 {
+                guard let ctr = VLESSEncryptionCTR(keyMaterial: pubkey, iv: iv) else {
+                    finishHandshake(.failure(handshakeError("xorpub CTR 初始化失败")))
+                    return
+                }
+                var segment = Array(hello[relayOffset..<(relayOffset + index)])
+                ctr.xor(&segment)
+                hello.replaceSubrange(relayOffset..<(relayOffset + index),
+                                      with: segment)
+            }
+            if let lastCTR {
+                var segment = Array(hello[relayOffset..<(relayOffset + 32)])
+                lastCTR.xor(&segment)
+                hello.replaceSubrange(relayOffset..<(relayOffset + 32),
+                                      with: segment)
+            }
+            if j == config.nfsPKeys.count - 1 { break }
+            guard let ctr = VLESSEncryptionCTR(keyMaterial: nfsKey, iv: iv) else {
+                finishHandshake(.failure(handshakeError("relay CTR 初始化失败")))
+                return
+            }
+            lastCTR = ctr
+            hello.replaceSubrange((relayOffset + index)..<(relayOffset + index + 32),
+                                  with: config.hash32s[j + 1])
+            var hashSegment = Array(hello[(relayOffset + index)..<(relayOffset + index + 32)])
+            ctr.xor(&hashSegment)
+            hello.replaceSubrange((relayOffset + index)..<(relayOffset + index + 32),
+                                  with: hashSegment)
+            relayOffset += index + 32
+        }
+
+        var nfsAEAD = VLESSEncryptionAEAD(context: iv, material: nfsKey)
+
+        // 0-RTT：ticket 未过期时直接复用（Xray client.go 的 Seconds 分支）。
+        if config.seconds > 0, let cached = tickets.validTicket() {
+            let united = cached.pfsKey + nfsKey
+            do {
+                let sealedLen = try nfsAEAD.seal(
+                    plaintext: [0, 32], aad: nil)
+                hello.replaceSubrange(ivAndRelaysLength..<(ivAndRelaysLength + 18),
+                                      with: sealedLen)
+                let sealedTicket = try nfsAEAD.seal(
+                    plaintext: cached.ticket, aad: nil)
+                let ticketOffset = ivAndRelaysLength + 18
+                hello.replaceSubrange(ticketOffset..<(ticketOffset + 32),
+                                      with: sealedTicket)
+            } catch {
+                finishHandshake(.failure(handshakeError("0-RTT ticket 密封失败：\(error)")))
+                return
+            }
+            let preWriteEnd = ivAndRelaysLength + 18 + 32
+            let preWrite = Data(Array(hello[0..<preWriteEnd]))
+            unitedKey = united
+            uploadAEAD = VLESSEncryptionAEAD(
+                context: Array(hello[(ivAndRelaysLength + 18)..<preWriteEnd]),
+                material: united)
+            is0RTT = true
+            handshakeDone = true
+            if config.xorMode == 2 {
+                guard let uploadCTR = VLESSEncryptionCTR(keyMaterial: united, iv: iv) else {
+                    finishHandshake(.failure(handshakeError("0-RTT xor CTR 初始化失败")))
+                    return
+                }
+                let xor = VLESSXorStream(inner: rawInner, uploadCTR: uploadCTR,
+                                         downloadCTR: nil,
+                                         outSkip: preWrite.count, inSkip: 16)
+                xorStream = xor
+            }
+            recordStream.send(preWrite) { [weak self] error in
+                guard let self else { return }
+                self.work.async {
+                    if let error {
+                        self.finishHandshake(.failure(self.handshakeError(
+                            "0-RTT PreWrite 发送失败：\(error)")))
+                    } else {
+                        self.finishHandshake(.success(()))
+                    }
+                }
+            }
+            return
+        }
+
+        // 1-RTT：PFS 混合密钥（ML-KEM-768 decap key + X25519 临时私钥）
+        // 由 shim 生成（client share 1216B），句柄存属性等解封后释放。
+        let pfsOffset = ivAndRelaysLength
+        var pfsPublicKey = [UInt8](repeating: 0, count: 1216)
+        let pfsPublicKeyCount = pfsPublicKey.count
+        let hybridHandle = pfsPublicKey.withUnsafeMutableBufferPointer { buf -> UnsafeMutableRawPointer? in
+            guard let handle = vless_hybrid_client_keygen(buf.baseAddress, pfsPublicKeyCount) else {
+                return nil
+            }
+            return UnsafeMutableRawPointer(handle)
+        }
+        guard let hybridHandle else {
+            finishHandshake(.failure(handshakeError("X25519MLKEM768 密钥生成失败")))
+            return
+        }
+        hsHybridHandle = hybridHandle
+        hsNFSKey = nfsKey
+        hsIV = iv
+        hsPfsPublicKey = pfsPublicKey
+        do {
+            let sealedLen = try nfsAEAD.seal(
+                plaintext: Self.encodeLength(pfsKeyExchangeLength - 18), aad: nil)
+            hello.replaceSubrange(pfsOffset..<(pfsOffset + 18), with: sealedLen)
+            let sealedPfs = try nfsAEAD.seal(plaintext: pfsPublicKey, aad: nil)
+            hello.replaceSubrange((pfsOffset + 18)..<(pfsOffset + 18 + sealedPfs.count),
+                                  with: sealedPfs)
+            let paddingOffset = pfsOffset + pfsKeyExchangeLength
+            let sealedPadLen = try nfsAEAD.seal(
+                plaintext: Self.encodeLength(padding.length - 18), aad: nil)
+            hello.replaceSubrange(paddingOffset..<(paddingOffset + 18),
+                                  with: sealedPadLen)
+            let padPlainCount = max(0, padding.length - 18 - 16)
+            let sealedPad = try nfsAEAD.seal(
+                plaintext: [UInt8](repeating: 0, count: padPlainCount), aad: nil)
+            hello.replaceSubrange((paddingOffset + 18)..<(paddingOffset + 18 + sealedPad.count),
+                                  with: sealedPad)
+        } catch {
+            finishHandshake(.failure(handshakeError("PFS 公钥密封失败：\(error)")))
+            return
+        }
+        hsNFSAD = nfsAEAD
+        var remaining = Data(hello)
+        var fragmentLens = padding.lens
+        if !fragmentLens.isEmpty {
+            fragmentLens[0] += ivAndRelaysLength + pfsKeyExchangeLength
+        } else {
+            fragmentLens = [ivAndRelaysLength + pfsKeyExchangeLength + padding.length]
+        }
+        let gaps = padding.gaps
+        func sendStep(_ index: Int) {
+            guard index < fragmentLens.count else {
+                self.readServerHello()
+                return
+            }
+            let l = fragmentLens[index]
+            if l > 0 {
+                let chunk = remaining.prefix(l)
+                remaining = Data(remaining.dropFirst(l))
+                self.rawInner.send(chunk) { [weak self] error in
+                    guard let self else { return }
+                    self.work.async {
+                        if let error {
+                            self.finishHandshake(.failure(self.handshakeError(
+                                "ClientHello 发送失败：\(error)")))
+                            return
+                        }
+                        let gap = index < gaps.count ? gaps[index] : 0
+                        if gap > 0 {
+                            self.work.asyncAfter(deadline: .now() + gap) {
+                                sendStep(index + 1)
+                            }
+                        } else {
+                            sendStep(index + 1)
+                        }
+                    }
+                }
+            } else {
+                let gap = index < gaps.count ? gaps[index] : 0
+                if gap > 0 {
+                    work.asyncAfter(deadline: .now() + gap) { sendStep(index + 1) }
+                } else {
+                    sendStep(index + 1)
+                }
+            }
+        }
+        sendStep(0)
+    }
+
+    private static func encodeLength(_ value: Int) -> [UInt8] {
+        [UInt8(truncatingIfNeeded: value >> 8), UInt8(truncatingIfNeeded: value)]
+    }
+
+    private static func decodeLength(_ bytes: ArraySlice<UInt8>) -> Int {
+        Int(bytes[bytes.startIndex]) << 8 | Int(bytes[bytes.index(after: bytes.startIndex)])
+    }
+
+    private func readServerHello() {
+        StreamRead.exactly(stream: rawInner, 1136) { [weak self] result in
+            guard let self else { return }
+            self.work.async { self.continueServerHello(result) }
+        }
+    }
+
+    private func continueServerHello(_ result: Result<Data?, Error>) {
+        let encryptedShare: [UInt8]
+        switch result {
+        case .failure(let error):
+            finishHandshake(.failure(handshakeError("读取服务端 PFS 公钥失败：\(error)")))
+            return
+        case .success(.none):
+            finishHandshake(.failure(handshakeError("服务端在 PFS 公钥处关闭了连接")))
+            return
+        case .success(.some(let data)):
+            encryptedShare = [UInt8](data)
+        }
+        guard var nfsAEAD = hsNFSAD else {
+            finishHandshake(.failure(handshakeError("nfsAEAD 未初始化")))
+            return
+        }
+        let plainShare: [UInt8]
+        do {
+            plainShare = try nfsAEAD.open(
+                sealed: encryptedShare, aad: nil,
+                explicitNonce: [UInt8](repeating: 0xff, count: 12))
+        } catch {
+            finishHandshake(.failure(handshakeError("服务端 PFS 公钥解密失败：\(error)")))
+            return
+        }
+        hsNFSAD = nfsAEAD
+        guard plainShare.count >= 1120 else {
+            finishHandshake(.failure(handshakeError("服务端 PFS 公钥长度不足（\(plainShare.count)B）")))
+            return
+        }
+        guard let hybridHandle = hsHybridHandle else {
+            finishHandshake(.failure(handshakeError("X25519MLKEM768 句柄缺失")))
+            return
+        }
+        var shared = [UInt8](repeating: 0, count: 64)
+        let sharedCount = shared.count
+        let rc = shared.withUnsafeMutableBufferPointer { ssBuf in
+            plainShare.withUnsafeBytes { shareRaw in
+                vless_hybrid_client_shared(
+                    hybridHandle,
+                    shareRaw.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                    1120, ssBuf.baseAddress, sharedCount)
+            }
+        }
+        guard rc == 0 else {
+            finishHandshake(.failure(handshakeError("X25519MLKEM768 解封失败（\(rc)）")))
+            return
+        }
+        hsSharedKey = shared
+        let united = shared + hsNFSKey
+        unitedKey = united
+        uploadAEAD = VLESSEncryptionAEAD(context: hsPfsPublicKey,
+                                         material: united)
+        hsDownloadAEAD = VLESSEncryptionAEAD(
+            context: Array(plainShare[0..<1120]), material: united)
+        StreamRead.exactly(stream: rawInner, 32) { [weak self] ticketResult in
+            guard let self else { return }
+            self.work.async { self.continueTicket(ticketResult) }
+        }
+    }
+
+    private func continueTicket(_ result: Result<Data?, Error>) {
+        guard var download = hsDownloadAEAD else {
+            finishHandshake(.failure(handshakeError("下行 AEAD 未初始化")))
+            return
+        }
+        let ticketPlain: [UInt8]
+        switch result {
+        case .failure(let error):
+            finishHandshake(.failure(handshakeError("读取 ticket 失败：\(error)")))
+            return
+        case .success(.none):
+            finishHandshake(.failure(handshakeError("服务端在 ticket 处关闭了连接")))
+            return
+        case .success(.some(let data)):
+            do {
+                ticketPlain = try download.open(sealed: [UInt8](data), aad: nil)
+            } catch {
+                finishHandshake(.failure(handshakeError("ticket 解密失败：\(error)")))
+                return
+            }
+        }
+        hsDownloadAEAD = download
+        hsTicketPlain = ticketPlain
+        StreamRead.exactly(stream: rawInner, 18) { [weak self] lenResult in
+            guard let self else { return }
+            self.work.async { self.continuePaddingLength(lenResult) }
+        }
+    }
+
+    private func continuePaddingLength(_ result: Result<Data?, Error>) {
+        guard var download = hsDownloadAEAD else {
+            finishHandshake(.failure(handshakeError("下行 AEAD 未初始化")))
+            return
+        }
+        let paddingLength: Int
+        switch result {
+        case .failure(let error):
+            finishHandshake(.failure(handshakeError("读取 padding 长度失败：\(error)")))
+            return
+        case .success(.none):
+            finishHandshake(.failure(handshakeError("服务端在 padding 长度处关闭了连接")))
+            return
+        case .success(.some(let data)):
+            do {
+                let plain = try download.open(sealed: [UInt8](data), aad: nil)
+                guard plain.count >= 2 else {
+                    finishHandshake(.failure(handshakeError("padding 长度字段过短")))
+                    return
+                }
+                paddingLength = Int(plain[0]) << 8 | Int(plain[1])
+            } catch {
+                finishHandshake(.failure(handshakeError("padding 长度解密失败：\(error)")))
+                return
+            }
+        }
+        downloadAEAD = download
+        handshakeDone = true
+        peerPadding = paddingLength > 0 ? Data(count: paddingLength) : nil
+        let ticketPlain = hsTicketPlain
+        if config.seconds > 0, ticketPlain.count >= 16 {
+            let seconds = Int(ticketPlain[0]) << 8 | Int(ticketPlain[1])
+            if seconds > 0 {
+                tickets.store(pfsKey: hsSharedKey,
+                              ticket: Array(ticketPlain[0..<16]),
+                              seconds: seconds)
+            }
+        }
+        if config.xorMode == 2 {
+            guard let up = VLESSEncryptionCTR(keyMaterial: unitedKey, iv: hsIV),
+                  ticketPlain.count >= 16,
+                  let down = VLESSEncryptionCTR(
+                      keyMaterial: unitedKey,
+                      iv: Array(ticketPlain[0..<16]))
+            else {
+                finishHandshake(.failure(handshakeError("xor CTR 初始化失败")))
+                return
+            }
+            xorStream = VLESSXorStream(
+                inner: rawInner, uploadCTR: up,
+                downloadCTR: down, outSkip: 0,
+                inSkip: paddingLength)
+        }
+        finishHandshake(.success(()))
+    }
+
+    // MARK: - ProxyStream（记录层）
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        work.async {
+            if let failure = self.failure {
+                completion(failure)
+                return
+            }
+            if self.closed {
+                completion(DialerError.transport("vless encryption 流已关闭"))
+                return
+            }
+            guard self.handshakeDone, var upload = self.uploadAEAD else {
+                completion(self.handshakeError("握手未完成就发送数据"))
+                return
+            }
+            guard !data.isEmpty else { completion(nil); return }
+            var out = Data()
+            var offset = data.startIndex
+            do {
+                while offset < data.endIndex {
+                    let end = min(offset + 8192, data.endIndex)
+                    let chunk = [UInt8](data[offset..<end])
+                    offset = end
+                    let header: [UInt8] = [23, 3, 3,
+                                            UInt8((chunk.count + 16) >> 8),
+                                            UInt8(truncatingIfNeeded: chunk.count + 16)]
+                    let wasMax = upload.isMaxNonce
+                    let sealed = try upload.seal(plaintext: chunk, aad: header)
+                    var record = header
+                    record += sealed
+                    out.append(contentsOf: record)
+                    if wasMax {
+                        upload = VLESSEncryptionAEAD(context: record,
+                                                     material: self.unitedKey)
+                    }
+                }
+            } catch {
+                completion(DialerError.transport("vless encryption 加密失败：\(error)"))
+                return
+            }
+            self.uploadAEAD = upload
+            self.recordStream.send(out, completion: completion)
+        }
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        work.async {
+            if let failure = self.failure {
+                completion(nil, false, failure)
+                return
+            }
+            if self.inbound.count > self.inboundOffset {
+                let chunk = self.consumeInbound(maximumLength: max(1, maximumLength))
+                completion(chunk, false, nil)
+                return
+            }
+            if self.eof {
+                completion(nil, true, nil)
+                return
+            }
+            if self.pendingReceive != nil {
+                completion(nil, false, DialerError.transport("vless encryption 并发读取"))
+                return
+            }
+            guard self.handshakeDone else {
+                completion(nil, false, self.handshakeError("握手未完成就读取"))
+                return
+            }
+            self.pendingReceive = completion
+            self.pendingMaximum = max(1, maximumLength)
+            self.pumpRead()
+        }
+    }
+
+    private func consumeInbound(maximumLength: Int) -> Data {
+        let available = inbound.count - inboundOffset
+        let n = min(available, maximumLength)
+        if inboundOffset == 0 && n == inbound.count {
+            let chunk = inbound
+            inbound = Data()
+            return chunk
+        }
+        let start = inbound.startIndex + inboundOffset
+        let chunk = Data(inbound[start..<(start + n)])
+        inboundOffset += n
+        if inboundOffset == inbound.count {
+            inbound = Data()
+            inboundOffset = 0
+        }
+        return chunk
+    }
+
+    private func deliverPending() {
+        guard let completion = pendingReceive else { return }
+        if inbound.count > inboundOffset {
+            let chunk = consumeInbound(maximumLength: pendingMaximum)
+            pendingReceive = nil
+            pendingMaximum = 0
+            completion(chunk, false, nil)
+        } else if let failure {
+            pendingReceive = nil
+            pendingMaximum = 0
+            completion(nil, false, failure)
+        } else if eof {
+            pendingReceive = nil
+            pendingMaximum = 0
+            completion(nil, true, nil)
+        }
+    }
+
+    private func pumpRead() {
+        guard !closed, failure == nil, !reading, pendingReceive != nil else { return }
+        reading = true
+        if is0RTT, downloadAEAD == nil {
+            readServerRandom()
+            return
+        }
+        if let padding = peerPadding {
+            peerPadding = nil
+            readPeerPadding(padding)
+            return
+        }
+        readRecord()
+    }
+
+    private func readServerRandom() {
+        StreamRead.exactly(stream: recordStream, 16) { [weak self] result in
+            guard let self else { return }
+            self.work.async {
+                self.reading = false
+                switch result {
+                case .failure(let error):
+                    self.fail(error)
+                case .success(.none):
+                    self.eof = true
+                    self.deliverPending()
+                case .success(.some(let data)):
+                    let random = [UInt8](data)
+                    self.downloadAEAD = VLESSEncryptionAEAD(
+                        context: random, material: self.unitedKey)
+                    if let xor = self.xorStream {
+                        xor.downloadCTR = VLESSEncryptionCTR(
+                            keyMaterial: self.unitedKey, iv: random)
+                    }
+                    self.pumpRead()
+                }
+            }
+        }
+    }
+
+    private func readPeerPadding(_ padding: Data) {
+        StreamRead.exactly(stream: recordStream, padding.count) { [weak self] result in
+            guard let self else { return }
+            self.work.async {
+                self.reading = false
+                switch result {
+                case .failure(let error):
+                    self.fail(error)
+                case .success(.none):
+                    self.eof = true
+                    self.deliverPending()
+                case .success(.some(let data)):
+                    guard var download = self.downloadAEAD else {
+                        self.fail(self.handshakeError("下行 AEAD 未初始化"))
+                        return
+                    }
+                    do {
+                        _ = try download.open(sealed: [UInt8](data), aad: nil)
+                        self.downloadAEAD = download
+                    } catch {
+                        self.fail(DialerError.transport(
+                            "vless encryption 服务端 padding 解密失败：\(error)"))
+                        return
+                    }
+                    self.pumpRead()
+                }
+            }
+        }
+    }
+
+    private func readRecord() {
+        StreamRead.exactly(stream: recordStream, 5) { [weak self] headerResult in
+            guard let self else { return }
+            self.work.async {
+                self.reading = false
+                let header: [UInt8]
+                switch headerResult {
+                case .failure(let error):
+                    self.fail(error)
+                    return
+                case .success(.none):
+                    self.eof = true
+                    self.deliverPending()
+                    return
+                case .success(.some(let data)):
+                    header = [UInt8](data)
+                }
+                let length = Int(header[3]) << 8 | Int(header[4])
+                guard header[0] == 23, header[1] == 3, header[2] == 3,
+                      (17...16640).contains(length) else {
+                    if self.is0RTT {
+                        self.tickets.expire(unitedKey: self.unitedKey)
+                        self.fail(DialerError.transport(
+                            "vless encryption 0-RTT 记录头非法（new handshake needed）：\(header)"))
+                    } else {
+                        self.fail(DialerError.transport(
+                            "vless encryption 记录头非法：\(header)"))
+                    }
+                    return
+                }
+                self.reading = true
+                StreamRead.exactly(stream: self.recordStream, length) { [weak self] bodyResult in
+                    guard let self else { return }
+                    self.work.async {
+                        self.reading = false
+                        let body: [UInt8]
+                        switch bodyResult {
+                        case .failure(let error):
+                            self.fail(error)
+                            return
+                        case .success(.none):
+                            self.fail(DialerError.transport("vless encryption 记录被截断"))
+                            return
+                        case .success(.some(let data)):
+                            body = [UInt8](data)
+                        }
+                        guard var download = self.downloadAEAD else {
+                            self.fail(self.handshakeError("下行 AEAD 未初始化"))
+                            return
+                        }
+                        let wasMax = download.isMaxNonce
+                        do {
+                            let plain = try download.open(sealed: body, aad: header)
+                            if wasMax {
+                                download = VLESSEncryptionAEAD(
+                                    context: header + body,
+                                    material: self.unitedKey)
+                            }
+                            self.downloadAEAD = download
+                            if self.inboundOffset == self.inbound.count {
+                                self.inbound = Data(plain)
+                                self.inboundOffset = 0
+                            } else {
+                                self.inbound.append(contentsOf: plain)
+                            }
+                        } catch {
+                            self.fail(DialerError.transport(
+                                "vless encryption 记录解密失败：\(error)"))
+                            return
+                        }
+                        self.deliverPending()
+                        if self.pendingReceive != nil || self.inbound.count > self.inboundOffset {
+                            self.pumpRead()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func finishSend() {
+        recordStream.finishSend()
+    }
+
+    func cancel() {
+        work.async {
+            self.closed = true
+            let pending = self.pendingReceive
+            self.pendingReceive = nil
+            self.pendingMaximum = 0
+            self.rawInner.cancel()
+            pending?(nil, false, DialerError.transport("vless encryption 流已关闭"))
+        }
+    }
+
+    private func fail(_ error: Error) {
+        guard failure == nil else { return }
+        failure = error
+        let pending = pendingReceive
+        pendingReceive = nil
+        pendingMaximum = 0
+        pending?(nil, false, error)
+        lock.lock(); let handler = failureHandler; lock.unlock()
+        handler?(error)
+    }
+}
+
 // MARK: - HTTPUpgrade（VLESS）
 
 /// `network: httpupgrade` 的路径/主机。Xray 的 `httpupgradeSettings` 与此对应；
@@ -2528,6 +4092,8 @@ enum VLESSHTTPUpgrade {
     static func open(conn: ProxyStream, path: String, host: String,
                      headers: [(String, String)] = [],
                      header: Data, queue: DispatchQueue,
+                     wrapStream: (@Sendable (ProxyStream,
+                         @escaping @Sendable (Result<ProxyStream, Error>) -> Void) -> Void)? = nil,
                      completion: @escaping @Sendable
                      (Result<ProxyStream, Error>) -> Void) {
         let target = path.isEmpty ? "/" : path
@@ -2557,13 +4123,30 @@ enum VLESSHTTPUpgrade {
                         try validate(head: head)
                         let buffered = VLESSBufferedStream(inner: conn,
                                                           prefix: leftover)
-                        buffered.send(header) { error in
-                            if let error {
-                                buffered.cancel()
-                                completion(.failure(error))
-                                return
+                        // VLESS Encryption：101 之后先握手再发请求头
+                        //（wrapStream 为 nil 时保持原有直发）。
+                        let sendHeader: @Sendable (ProxyStream) -> Void = { stream in
+                            stream.send(header) { error in
+                                if let error {
+                                    stream.cancel()
+                                    completion(.failure(error))
+                                    return
+                                }
+                                completion(.success(VLESSStream(inner: stream)))
                             }
-                            completion(.success(VLESSStream(inner: buffered)))
+                        }
+                        if let wrapStream {
+                            wrapStream(buffered) { wrapped in
+                                switch wrapped {
+                                case .failure(let e):
+                                    buffered.cancel()
+                                    completion(.failure(e))
+                                case .success(let encrypted):
+                                    sendHeader(encrypted)
+                                }
+                            }
+                        } else {
+                            sendHeader(buffered)
                         }
                     } catch {
                         completion(.failure(error))

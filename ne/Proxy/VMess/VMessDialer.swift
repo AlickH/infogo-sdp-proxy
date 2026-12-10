@@ -1,3 +1,4 @@
+import CommonCrypto
 import CryptoKit
 import FlameShared
 import Foundation
@@ -34,15 +35,24 @@ import Network
 ///   - ws early data：把头 N 字节以 base64url 放进握手请求，剩余字节升级后发送。
 /// 未实现的子变体（如 HTTP 传输的自定义 headers 数组）会明确报错/记录，不静默降级。
 ///
-/// UDP（见 `VMessUDPTransport.swift`）：
+/// UDP（见 `VMessUDPTransport.swift` 与本文件的 VM-2 transport）：
 ///   - 默认走 CommandUDP（cmd=0x02）：请求头里带目标，每条数据报一条 chunk 记录，
 ///     与 mihomo 不开 `xudp` 时的行为一致；
 ///   - `xudp: true`（或 `packet-encoding: xudp`）走 CommandMux（cmd=0x03）上的
-///     mux.cool XUDP 关联；
-///   - `packet-addr` / `packet-encoding: packetaddr` 没有实现，`supports()` 明确拒绝。
+///     mux.cool XUDP 关联（xudp 优先于 packet-addr，与 mihomo 一致）；
+///   - `packet-addr` / `packet-encoding: packetaddr` 走本文件的
+///     VMessPacketAddrTransport（magic 目标 + 每包地址前缀）。
 ///
-/// 未实现：`aes-128-cfb` 旧数据加密（legacy chunk + FNV 校验）、
-/// chunk masking / global padding / authenticated length 这些可选混淆项。
+/// VM-1：`mux: true` 时 TCP 走 mux.cool 连接池（CommandMux 物理连接 +
+/// VLESSMuxSession 帧流，见 vmessMuxPool）；UDP 在 xudp 时挂同一池。
+///
+/// VM-2 数据层（option 位驱动，见 declaredOption 与 VMessStream）：
+///   - AEAD cipher 恒声明 ChunkMasking；global-padding /
+///     authenticated-length 按节点配置声明并在 TCP/mux/XUDP 与
+///     CommandUDP（framed transport）上完整编解码；
+///   - `cipher: aes-128-cfb` 旧数据层已实现：security 字节 1、
+///     CFB 流（SSRCFB = Go CFB128）+ len||fnv1a||明文 chunk；
+///     与 alterId>0 的组合明确拒绝（见 vm2ComboError）。
 final class VMessDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["vmess"] }
 
@@ -63,8 +73,8 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         // 拒绝，与 VLESS/Trojan 同一套文案。
         let flatKeys = ["jls", "ech"]
         for key in flatKeys where config.bool(key) { return key }
-        if config.bool("mux") { return "mux" }
-        if let mux = maps["mux"], mux.bool("enabled") { return "mux" }
+        // `mux`（mux.cool over VMess，VM-1）已在 VMessDialer 内实现
+        // （见 muxConfig / vmessMuxPool），不再拒绝。
         if UnsupportedSmux.isEnabled(maps: maps) { return "smux" }
         return nil
     }
@@ -328,23 +338,65 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         return out
     }
 
-    /// 当前没实现的 UDP 变体。
+    /// UDP 变体选择（VM-2 packet-addr 已接线，不再拒绝）。
     ///
-    /// `packet-addr` / `packet-encoding: packetaddr` 是 sing-vmess 的 packetaddr
-    /// wrapper（所有数据报统一发到 magic 地址，包头再带目标）；没有实现，必须
-    /// 明确拒绝，不能把节点当成普通 CommandUDP 用。未知的 packet-encoding 值
-    /// mihomo 自己也是忽略，这里保持一致（只有已知的 packetaddr 形态拒绝）。
+    /// - xudp 优先：同时写了 xudp 与 packetaddr 时按 xudp 走（mihomo
+    ///   `if option.XUDP { option.PacketAddr = false }`），packetaddr 关闭；
+    /// - `packet-addr` / `packet-encoding: packetaddr|packet`：走
+    ///   VMessPacketAddrTransport（magic 目标 + 每包地址前缀，见文件内实现）；
+    /// - 未知 packet-encoding 值 mihomo 自己也是忽略，这里保持一致。
     static func unsupportedUDPVariant(config: [String: String]) -> String? {
-        // mihomo 里 XUDP 优先：同时写了 xudp 与 packetaddr 时按 xudp 走
-        //（`if option.XUDP { option.PacketAddr = false }`），所以这种组合能接受。
-        if xudpEnabled(config: config) { return nil }
-        if config.bool("packet-addr") { return "packet-addr" }
+        return nil
+    }
+
+    /// packet-addr 是否生效（xudp 优先时关闭，与 mihomo 一致）。
+    static func packetAddrEnabled(config: [String: String]) -> Bool {
+        if xudpEnabled(config: config) { return false }
+        if config.bool("packet-addr") { return true }
         let encoding = (config["packet-encoding"] ?? "")
             .trimmingCharacters(in: .whitespaces).lowercased()
-        if encoding == "packetaddr" || encoding == "packet" {
-            return "packet-encoding=\(encoding)"
+        return encoding == "packetaddr" || encoding == "packet"
+    }
+
+    /// VMess mux.cool 配置（VM-1）：`mux: true` / `mux-concurrency: 8`，
+    /// 或 Xray JSON 风格 `mux: {enabled: true, concurrency: 8}`。
+    /// 语义与 VLESSDialer.muxConfig 一致（本地既有约定）；未启用时零值。
+    static func muxConfig(config: [String: String],
+                          maps: [String: [String: String]])
+        -> (enabled: Bool, concurrency: Int, error: String?) {
+        let nested = maps["mux"]
+        let enabled = nested.map { $0.bool("enabled") } ?? config.bool("mux")
+        guard enabled else { return (false, 8, nil) }
+        let text = (nested?["concurrency"] ?? config["mux-concurrency"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        if text.isEmpty { return (true, 8, nil) }
+        guard let concurrency = Int(text) else {
+            return (true, 8, "mux-concurrency 不是整数：\(text)")
         }
-        return nil
+        return (true, concurrency, nil)
+    }
+
+    /// VM-2 可选混淆对 cipher 的组合校验（返回错误说明，nil = 可用）。
+    ///
+    /// authenticated-length / global-padding 只对 AEAD cipher
+    /// （aes-128-gcm / chacha20-poly1305）有定义：Xray outbound 对
+    /// masking/global-padding/authenticated-length 的设置条件
+    /// （proxy/vmess/outbound/outbound.go）、sing-vmess client 对
+    /// legacy 不设这些位（client.go dialRaw），据此明确拒绝而不是
+    /// 静默忽略配置。aes-128-cfb 与 alterId>0 的组合亦拒绝：旧响应头
+    /// 走一条 CFB 流、旧数据走 CFB 流，两条流的续接本地未实现。
+    static func vm2ComboError(config: [String: String]) -> String? {
+        let authLen = config.bool("authenticated-length")
+        let globalPadding = config.bool("global-padding")
+        guard authLen || globalPadding else { return nil }
+        switch cipherKind(named: config["cipher"] ?? "auto") {
+        case nil, .some(.aes128gcm), .some(.chacha20poly1305):
+            return nil
+        case .some(.aes128cfb):
+            return "vmess authenticated-length/global-padding 不适用于 cipher=aes-128-cfb（旧数据层）"
+        case .some(.none):
+            return "vmess authenticated-length/global-padding 不适用于 cipher=none"
+        }
     }
 
     /// UDP 走 xudp（CommandMux + mux.cool）还是默认的 CommandUDP。
@@ -547,7 +599,11 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
 
         let alterId = Int(config["alterId"] ?? config["alter-id"] ?? "0") ?? 0
         guard alterId >= 0, alterId <= 65535 else { return false }
-        guard Self.security(named: config["cipher"] ?? "auto") != nil else { return false }
+        guard Self.cipherKind(named: config["cipher"] ?? "auto") != nil else { return false }
+        if Self.vm2ComboError(config: config) != nil { return false }
+        if Self.cipherKind(named: config["cipher"] ?? "auto") == .aes128cfb,
+           alterId > 0 { return false }
+        if Self.muxConfig(config: config, maps: maps).error != nil { return false }
         guard let uuid = config["uuid"], VLESSUUID.bytes(uuid) != nil else { return false }
         return true
     }
@@ -584,11 +640,55 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         }
     }
 
+    /// Clash 的 `cipher` 字段 → VMessDialer 内部数据层种类。
+    ///
+    /// `aes-128-cfb` 是旧数据层（security 字节 1，sing-vmess
+    /// SecurityTypeLegacy）：请求头仍可走 AEAD（alterId=0）或旧认证头
+    /// （alterId>0），数据层是 AES-128-CFB 流 + chunk + FNV 校验和，
+    /// 与 AEAD 记录层完全不同。VMessSecurity 枚举（VMessCrypto.swift，
+    /// 不在本文件独占范围）没有这个 case，所以 Dialer 内用 legacyCFB
+    /// 标记单独承载，`security` 属性对它返回占位 .aes128gcm（只作
+    /// Tunnel 兼容字段，数据路径必须先判 legacyCFB）。
+    enum CipherKind {
+        case aes128gcm
+        case chacha20poly1305
+        case none
+        case aes128cfb
+
+        var rawSecurityByte: UInt8 {
+            switch self {
+            case .aes128gcm: return 3
+            case .chacha20poly1305: return 4
+            case .none: return 5
+            case .aes128cfb: return 1
+            }
+        }
+    }
+
+    static func cipherKind(named name: String) -> CipherKind? {
+        switch name.lowercased() {
+        case "auto", "aes-128-gcm": return .aes128gcm
+        case "chacha20-poly1305": return .chacha20poly1305
+        case "aes-128-cfb": return .aes128cfb
+        case "none", "zero": return .none
+        default: return nil
+        }
+    }
+
     private let name: String
     private let server: String
     private let port: UInt16
     private let uuid: String
     private let security: VMessSecurity
+    /// cipher=aes-128-cfb（旧数据层）标记；security 此时是占位值（见 CipherKind）。
+    private let legacyCFB: Bool
+    /// VM-2：authenticated-length / global-padding 配置（只对 AEAD 生效，
+    /// 组合校验见 vm2ComboError；实际声明位按 command 在 buildHandshake 算）。
+    private let authenticatedLength: Bool
+    private let globalPadding: Bool
+    /// VM-1：mux.cool over VMess 的启用与上限。
+    private let muxEnabled: Bool
+    private let muxConcurrency: Int
     private let alterId: Int
     private let config: [String: String]
     private let maps: [String: [String: String]]
@@ -620,6 +720,12 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         self.port = UInt16(config["port"] ?? "") ?? 0
         self.uuid = config["uuid"] ?? ""
         self.security = Self.security(named: config["cipher"] ?? "auto") ?? .aes128gcm
+        self.legacyCFB = Self.cipherKind(named: config["cipher"] ?? "auto") == .aes128cfb
+        self.authenticatedLength = config.bool("authenticated-length")
+        self.globalPadding = config.bool("global-padding")
+        let muxParsed = Self.muxConfig(config: config, maps: maps)
+        self.muxEnabled = muxParsed.enabled
+        self.muxConcurrency = muxParsed.concurrency
         self.alterId = Int(config["alterId"] ?? config["alter-id"] ?? "0") ?? 0
         self.xudp = Self.xudpEnabled(config: config)
         let network = (config["network"] ?? "tcp").lowercased()
@@ -680,6 +786,13 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         self.net = netParsed.options
         if let netError = netParsed.error {
             self.configError = "vmess 网络选项无效：\(netError)"
+        } else if let muxError = muxParsed.error {
+            self.configError = "vmess mux 配置无效：\(muxError)"
+        } else if let vm2Error = Self.vm2ComboError(config: config) {
+            self.configError = vm2Error
+        } else if legacyCFB, alterId > 0 {
+            self.configError = "vmess cipher=aes-128-cfb 与 alterId>0 组合未实现"
+                + "（旧响应头 CFB 流与旧数据 CFB 流的续接未接）"
         } else if let modifier = Self.unsupportedModifier(config: config, maps: maps) {
             self.configError = "vmess 暂不支持修饰器 \(modifier)"
         } else if let realityError {
@@ -794,7 +907,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     ///  padding | fnv1a32`
     static func requestHeader(requestNonce: Data, requestKey: Data,
                               responseHeader: UInt8, option: UInt8,
-                              security: VMessSecurity, paddingLength: Int,
+                              securityByte: UInt8, paddingLength: Int,
                               command: UInt8 = VMessDialer.commandTCP,
                               address: [UInt8]?) -> Data {
         var header = Data()
@@ -803,7 +916,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         header.append(requestKey)                  // 16
         header.append(responseHeader)              // 1
         header.append(option)                      // 1
-        header.append(UInt8(paddingLength << 4) | security.rawValue)
+        header.append(UInt8(paddingLength << 4) | securityByte)
         header.append(0x00)                        // reserved
         header.append(command)
         // CommandMux 的目标地址在第一条 mux New 帧里；其余命令写在请求头。
@@ -835,6 +948,21 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     func connect(host: String, port targetPort: UInt16,
                  queue: DispatchQueue,
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        // VM-1：mux.enabled 时走 mux.cool 连接池（cmd=CommandMux 的物理
+        // 连接之上是帧流，逻辑 TCP 流是 mux session）。
+        if muxEnabled {
+            if let configError {
+                completion(.failure(DialerError.badConfig(configError)))
+                return
+            }
+            guard let pool = vmessMuxPool else {
+                completion(.failure(DialerError.badConfig("vmess mux 会话池不可用")))
+                return
+            }
+            pool.openStream(host: host, port: targetPort, queue: queue,
+                            completion: completion)
+            return
+        }
         guard let address = V2RayAddress.encode(host: host, port: targetPort) else {
             completion(.failure(DialerError.badConfig("目标地址过长")))
             return
@@ -847,6 +975,76 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
                 completion(.success(Self.makeStream(tunnel: tunnel)))
             }
         }
+    }
+
+    // MARK: - VM-1 mux.cool 连接池
+
+    private let vmessMuxPoolLock = NSLock()
+    private var vmessMuxPoolStorage: VLESSMuxPool?
+
+    /// mux 物理连接工厂：CommandMux 握手 + VMessStream（数据层 options
+    /// 按 commandMux 声明），之后就是 mux.cool 帧流（VLESSMuxSession 直接
+    /// 复用，与 VLESS 的 mux 帧格式完全相同）。池在调用方 queue 上回调
+    /// listener 流，物理连接的 idleTimeout 与本地既有用法一致（60s）。
+    private var vmessMuxPool: VLESSMuxPool? {
+        guard muxEnabled, configError == nil else { return nil }
+        vmessMuxPoolLock.lock()
+        defer { vmessMuxPoolLock.unlock() }
+        if let vmessMuxPoolStorage { return vmessMuxPoolStorage }
+        let pool = VLESSMuxPool(maxConcurrency: muxConcurrency,
+                                idleTimeout: 60) { [weak self] queue, completion in
+            guard let self else {
+                completion(.failure(DialerError.transport("vmess dialer 已释放")))
+                return
+            }
+            self.openMuxPhysical(queue: queue, completion: completion)
+        }
+        vmessMuxPoolStorage = pool
+        return pool
+    }
+
+    private func openMuxPhysical(queue: DispatchQueue,
+                                 completion: @escaping @Sendable
+                                 (Result<ProxyStream, Error>) -> Void) {
+        openTunnel(command: Self.commandMux, address: nil, queue: queue) { result in
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let tunnel):
+                completion(.success(Self.makeStream(tunnel: tunnel)))
+            }
+        }
+    }
+
+    func resetPooledConnections() {
+        vmessMuxPoolLock.lock()
+        let pool = vmessMuxPoolStorage
+        vmessMuxPoolStorage = nil
+        vmessMuxPoolLock.unlock()
+        pool?.closeAll()
+    }
+
+    /// 在 CommandMux tunnel 上建 XUDP 关联（与 VMessUDPTransport.swift 的
+    /// VMessXUDPTransport.open 同构，但把 VM-2 选项传进 VMessStream——
+    /// commandMux 的握手声明了 masking 等位，缺省构造会与声明不一致）。
+    private func openMuxXUDPVia(tunnel: Tunnel, host: String, port: UInt16,
+                                queue: DispatchQueue) -> UDPFlowTransport? {
+        let stream = VMessStream(
+            inner: tunnel.stream, requestKey: tunnel.requestKey,
+            requestNonce: tunnel.requestNonce, security: tunnel.security,
+            legacyHeader: tunnel.legacyHeader,
+            responseHeader: tunnel.responseHeader,
+            option: tunnel.option, legacyCFB: tunnel.legacyCFB)
+        stream.start()
+        let session = VLESSMuxSession(inner: stream, queue: queue,
+                                      maxConcurrency: 1, idleTimeout: 60)
+        session.start()
+        guard let transport = session.openXUDP(host: host, port: port,
+                                               ownsSession: true) else {
+            stream.cancel()
+            return nil
+        }
+        return transport
     }
 
     var upstreamServer: (host: String, port: UInt16)? { (server, port) }
@@ -875,6 +1073,12 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig(configError)))
             return
         }
+        if muxEnabled {
+            base.cancel()
+            completion(.failure(DialerError.badConfig(
+                "vmess 链式拨号：mux 节点不支持在已有流上建链（mux 池需要自拨物理连接）")))
+            return
+        }
         guard let reality else {
             base.cancel()
             completion(.failure(DialerError.badConfig(
@@ -886,8 +1090,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("目标地址过长")))
             return
         }
-        let built: (handshake: Data, requestKey: Data, requestNonce: Data,
-                    responseHeader: UInt8)
+        let built: BuiltHandshake
         switch buildHandshake(command: Self.commandTCP, address: address) {
         case .failure(let error):
             base.cancel()
@@ -935,7 +1138,8 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
             inner: tunnel.stream, requestKey: tunnel.requestKey,
             requestNonce: tunnel.requestNonce, security: tunnel.security,
             legacyHeader: tunnel.legacyHeader,
-            responseHeader: tunnel.responseHeader)
+            responseHeader: tunnel.responseHeader,
+            option: tunnel.option, legacyCFB: tunnel.legacyCFB)
         stream.start()
         return stream
     }
@@ -949,12 +1153,61 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         let responseHeader: UInt8
         let security: VMessSecurity
         let legacyHeader: Bool
+        /// 请求头里实际声明的 option 位（VM-2 数据层按此驱动；
+        /// 默认值保持 VMessUDPTransport.swift 等既有构造点可编译）。
+        var option: UInt8 = 0x01
+        /// cipher=aes-128-cfb 旧数据层标记（security 此时为占位 .aes128gcm）。
+        var legacyCFB: Bool = false
+    }
+
+    /// buildHandshake 的结果：握手字节 + 数据层驱动参数（option 按 command
+    /// 在 buildHandshake 内算出，见 declaredOption）。
+    typealias BuiltHandshake = (handshake: Data, requestKey: Data,
+                                requestNonce: Data, responseHeader: UInt8,
+                                option: UInt8)
+
+    /// 按 command 与 cipher 算请求头 option 位（VM-2，上游语义）：
+    ///   - ChunkStream 0x01：除 none+TCP/mux 外恒设（sing-vmess 对
+    ///     CommandUDP && option==0 直接拒绝；TCP 的 none 用 0 走原始字节，
+    ///     与现有行为一致）；
+    ///   - aes-128-cfb：恒 0x01（sing-vmess dialRaw 的 Legacy 分支）；
+    ///   - AEAD：ChunkMasking 0x04 恒设（Xray outbound 与 sing-vmess
+    ///     client 均对 AEAD 无条件置 masking 位），唯独 CommandUDP 且
+    ///     未开 authenticated-length/global-padding 时例外——那条路径
+    ///     仍走 VMessCommandUDPTransport（不支持 masking），声明无
+    ///     masking 它就按明文长度读，与既有行为一致；
+    ///   - GlobalPadding 0x08：仅在 masking 置位且配置了 global-padding
+    ///     时（Xray：`shouldEnablePadding && masking`）；
+    ///   - AuthenticatedLength 0x10：配置了 authenticated-length 且
+    ///     本条命令的数据层支持（TCP/mux，或 UDP 的 VM-2 新 transport）。
+    private func declaredOption(command: UInt8) -> UInt8 {
+        if legacyCFB { return 0x01 }
+        if security == .none {
+            return command == Self.commandUDP ? 0x01 : 0
+        }
+        var option: UInt8 = 0x01
+        let vm2UDP = command == Self.commandUDP && (authenticatedLength || globalPadding)
+        if command != Self.commandUDP || vm2UDP {
+            option |= 0x04
+        }
+        if globalPadding, option & 0x04 != 0 {
+            option |= 0x08
+        }
+        if authenticatedLength, command != Self.commandUDP || vm2UDP {
+            option |= 0x10
+        }
+        return option
+    }
+
+    /// 本条连接的数据层是否需要 VM-2 新 UDP transport（VMessUDPTransport
+    /// 里的既有 CommandUDP 不支持 masking/authlen/legacyCFB）。
+    private var needsFramedUDPTransport: Bool {
+        legacyCFB || authenticatedLength || globalPadding
     }
 
     /// 生成请求头 + 握手字节（AEAD 头或 alterId>0 的旧认证头）。
     private func buildHandshake(command: UInt8, address: [UInt8]?)
-        -> Result<(handshake: Data, requestKey: Data, requestNonce: Data,
-                   responseHeader: UInt8), Error> {
+        -> Result<BuiltHandshake, Error> {
         guard !server.isEmpty, port > 0 else {
             return .failure(DialerError.badConfig("vmess 需要 server 与 port"))
         }
@@ -966,16 +1219,16 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         let requestKey = SSRandom.bytes(16)
         let requestNonce = SSRandom.bytes(16)
         let responseHeader = SSRandom.bytes(1)[0]
-        // CommandUDP 必须声明 ChunkStream：sing-vmess 服务端对
-        // `command == CommandUDP && option == 0` 直接拒绝（bad packet connection）。
-        // security=none 的 TCP/mux 用 option=0（原始字节），与现有 TCP 实现一致。
-        let option: UInt8 = security == .none && command != Self.commandUDP ? 0 : 0x01
+        // option 位语义见 declaredOption（VM-2）。
+        let option = declaredOption(command: command)
         let paddingLength = Int.random(in: 0...15)
 
         let header = Self.requestHeader(
             requestNonce: requestNonce, requestKey: requestKey,
             responseHeader: responseHeader, option: option,
-            security: security, paddingLength: paddingLength,
+            securityByte: legacyCFB ? CipherKind.aes128cfb.rawSecurityByte
+                                    : security.rawValue,
+            paddingLength: paddingLength,
             command: command, address: address)
 
         if alterId > 0 {
@@ -984,7 +1237,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
                 timestamp: UInt64(Date().timeIntervalSince1970)) else {
                 return .failure(DialerError.transport("vmess 旧请求头初始化失败"))
             }
-            return .success((legacy, requestKey, requestNonce, responseHeader))
+            return .success((legacy, requestKey, requestNonce, responseHeader, option))
         }
 
         guard let authID = VMessCrypto.authID(key: cmdKey) else {
@@ -1011,7 +1264,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
             wire.append(encryptedLength)
             wire.append(connectionNonce)
             wire.append(encryptedHeader)
-            return .success((wire, requestKey, requestNonce, responseHeader))
+            return .success((wire, requestKey, requestNonce, responseHeader, option))
         } catch {
             return .failure(DialerError.transport("vmess 头加密失败：\(error)"))
         }
@@ -1024,8 +1277,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig(configError)))
             return
         }
-        let built: (handshake: Data, requestKey: Data, requestNonce: Data,
-                    responseHeader: UInt8)
+        let built: BuiltHandshake
         switch buildHandshake(command: command, address: address) {
         case .success(let value): built = value
         case .failure(let error): completion(.failure(error)); return
@@ -1081,7 +1333,8 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
                             requestNonce: built.requestNonce,
                             responseHeader: built.responseHeader,
                             security: self.security,
-                            legacyHeader: self.alterId > 0)))
+                            legacyHeader: self.alterId > 0,
+                            option: built.option, legacyCFB: self.legacyCFB)))
                     }
                 }
             }
@@ -1160,7 +1413,8 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
                                 requestNonce: built.requestNonce,
                                 responseHeader: built.responseHeader,
                                 security: self.security,
-                                legacyHeader: self.alterId > 0)))
+                                legacyHeader: self.alterId > 0,
+                            option: built.option, legacyCFB: self.legacyCFB)))
                         }
                     }
                 }
@@ -1171,13 +1425,13 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     /// 建链结果：传输层已包装好、VMess 请求头也已写出。
     private func makeTunnel(
         stream: ProxyStream,
-        built: (handshake: Data, requestKey: Data, requestNonce: Data,
-                responseHeader: UInt8)
+        built: BuiltHandshake
     ) -> Tunnel {
         Tunnel(stream: stream, requestKey: built.requestKey,
                requestNonce: built.requestNonce,
                responseHeader: built.responseHeader,
-               security: security, legacyHeader: alterId > 0)
+               security: security, legacyHeader: alterId > 0,
+               option: built.option, legacyCFB: legacyCFB)
     }
 
     /// TLSMirror：与 mihomo vmess inbound 的 `tlsmirror-config` 建链。
@@ -1192,8 +1446,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     /// `servername` 时用 ws 的 Host 头作为 SNI（mihomo ws 分支的 serverName
     /// 取值顺序）；其余（tcp/http/httpupgrade）用节点 `alpn`，不强制。
     private func openTLSMirrorTunnel(
-        built: (handshake: Data, requestKey: Data, requestNonce: Data,
-                responseHeader: UInt8),
+        built: BuiltHandshake,
         options: TLSMirrorClientOptions, queue: DispatchQueue,
         completion: @escaping @Sendable (Result<Tunnel, Error>) -> Void
     ) {
@@ -1281,8 +1534,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     /// 所以 `wrapTransport` 用一份只带 SNI/skip 的 ProxyTLS 保持 ws Host 与
     /// h2/grpc 的 :scheme 语义（不会再套 TLS），与 ShadowTLS 路径同一结构。
     private func openJLSTunnel(
-        built: (handshake: Data, requestKey: Data, requestNonce: Data,
-                responseHeader: UInt8),
+        built: BuiltHandshake,
         options: JLSClientOptions, queue: DispatchQueue,
         completion: @escaping @Sendable (Result<Tunnel, Error>) -> Void
     ) {
@@ -1328,8 +1580,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     /// ws/httpupgrade/http 说 http/1.1，其余用节点 `alpn`。mihomo 的 vmess
     /// 在 ws 分支里也用 ws 的 Host 头决定 Restls 的 SNI，这里保持一致。
     private func openRestlsTunnel(
-        built: (handshake: Data, requestKey: Data, requestNonce: Data,
-                responseHeader: UInt8),
+        built: BuiltHandshake,
         options: RestlsClientOptions, queue: DispatchQueue,
         completion: @escaping @Sendable (Result<Tunnel, Error>) -> Void
     ) {
@@ -1380,8 +1631,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
 
     /// ShadowTLS v3：外层握手到掩蔽站点，之后按 `network` 套传输层再发 VMess 头。
     private func openShadowTunnel(
-        built: (handshake: Data, requestKey: Data, requestNonce: Data,
-                responseHeader: UInt8),
+        built: BuiltHandshake,
         config: ShadowTLSClientOptions, queue: DispatchQueue,
         completion: @escaping @Sendable (Result<Tunnel, Error>) -> Void
     ) {
@@ -1418,8 +1668,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
 
     /// REALITY：自写 TLS 1.3 握手完成后直接发 VMess 请求头（裸 tcp）。
     private func openRealityTunnel(
-        built: (handshake: Data, requestKey: Data, requestNonce: Data,
-                responseHeader: UInt8),
+        built: BuiltHandshake,
         reality: RealityConfig, queue: DispatchQueue,
         completion: @escaping @Sendable (Result<Tunnel, Error>) -> Void
     ) {
@@ -1454,8 +1703,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     /// mKCP 没有自己的连接握手：`MKCP.open` 在 UDP socket ready 后即返回，
     /// 首包/错误 seed 的失败由 MKCP 的 8 秒首包超时给出明确错误。
     private func openMKCPTunnel(
-        built: (handshake: Data, requestKey: Data, requestNonce: Data,
-                responseHeader: UInt8),
+        built: BuiltHandshake,
         options: MKCPOptions, queue: DispatchQueue,
         completion: @escaping @Sendable (Result<Tunnel, Error>) -> Void
     ) {
@@ -1478,7 +1726,8 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
                             requestNonce: built.requestNonce,
                             responseHeader: built.responseHeader,
                             security: self.security,
-                            legacyHeader: self.alterId > 0)))
+                            legacyHeader: self.alterId > 0,
+                            option: built.option, legacyCFB: self.legacyCFB)))
                     }
                 }
                 guard self.config.bool("tls") else {
@@ -1508,8 +1757,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     /// TLS/URL/HTTP 层的问题在 `connect` 阶段就明确失败；seed/header 与服务端
     /// 不一致由 mKCP 的 10 秒首包超时给出明确错误，不会让上层一直等。
     private func openMekyaTunnel(
-        built: (handshake: Data, requestKey: Data, requestNonce: Data,
-                responseHeader: UInt8),
+        built: BuiltHandshake,
         options: MekyaOptions, queue: DispatchQueue,
         completion: @escaping @Sendable (Result<Tunnel, Error>) -> Void
     ) {
@@ -1533,7 +1781,8 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
                         requestNonce: built.requestNonce,
                         responseHeader: built.responseHeader,
                         security: self.security,
-                        legacyHeader: self.alterId > 0)))
+                        legacyHeader: self.alterId > 0,
+                            option: built.option, legacyCFB: self.legacyCFB)))
                 }
             }
         }
@@ -1569,26 +1818,60 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
                       queue: DispatchQueue) -> UDPFlowTransport? {
         guard configError == nil, !server.isEmpty, port > 0 else { return nil }
         guard VLESSUUID.bytes(uuid) != nil else { return nil }
-        guard let address = V2RayAddress.encode(host: host, port: targetPort) else {
-            return nil
-        }
 
         let semaphore = DispatchSemaphore(value: 0)
         let box = VMessUDPTransportBox()
         let udpQueue = DispatchQueue(label: "vmess.udp")
         if xudp {
-            openTunnel(command: Self.commandMux, address: nil, queue: udpQueue) { result in
+            if muxEnabled, let pool = vmessMuxPool {
+                // VM-1 + XUDP：关联挂在 mux 池的物理连接上（与 VLESS 一致）。
+                pool.openXUDP(host: host, port: targetPort, queue: udpQueue) { result in
+                    if case .success(let transport) = result {
+                        box.transport = transport
+                    }
+                    semaphore.signal()
+                }
+            } else {
+                openTunnel(command: Self.commandMux, address: nil, queue: udpQueue) { [self] result in
+                    if case .success(let tunnel) = result {
+                        box.transport = openMuxXUDPVia(
+                            tunnel: tunnel, host: host, port: targetPort, queue: udpQueue)
+                    }
+                    semaphore.signal()
+                }
+            }
+        } else if Self.packetAddrEnabled(config: config) {
+            // VM-2 packet-addr：物理目标固定 sp.packet-addr.v2fly.arpa:443，
+            // 每包在负载前加 sing packetaddr 地址前缀（见 VMessPacketAddrTransport）。
+            openTunnel(command: Self.commandUDP,
+                       address: V2RayAddress.encode(
+                           host: Self.packetAddrMagicHost, port: 443),
+                       queue: udpQueue) { [self] result in
                 if case .success(let tunnel) = result {
-                    box.transport = VMessXUDPTransport.open(
-                        tunnel: tunnel, host: host, port: targetPort, queue: udpQueue)
+                    let inner: UDPFlowTransport = needsFramedUDPTransport
+                        ? VMessFramedUDPTransport(
+                            tunnel: tunnel,
+                            targetHost: Self.packetAddrMagicHost,
+                            targetPort: 443)
+                        : VMessCommandUDPTransport(
+                            tunnel: tunnel,
+                            targetHost: Self.packetAddrMagicHost,
+                            targetPort: 443)
+                    box.transport = VMessPacketAddrTransport(inner: inner)
                 }
                 semaphore.signal()
             }
         } else {
-            openTunnel(command: Self.commandUDP, address: address, queue: udpQueue) { result in
+            guard let address = V2RayAddress.encode(host: host, port: targetPort) else {
+                return nil
+            }
+            openTunnel(command: Self.commandUDP, address: address, queue: udpQueue) { [self] result in
                 if case .success(let tunnel) = result {
-                    box.transport = VMessCommandUDPTransport(
-                        tunnel: tunnel, targetHost: host, targetPort: targetPort)
+                    box.transport = needsFramedUDPTransport
+                        ? VMessFramedUDPTransport(
+                            tunnel: tunnel, targetHost: host, targetPort: targetPort)
+                        : VMessCommandUDPTransport(
+                            tunnel: tunnel, targetHost: host, targetPort: targetPort)
                 }
                 semaphore.signal()
             }
@@ -1596,6 +1879,9 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         guard semaphore.wait(timeout: .now() + 8) == .success else { return nil }
         return box.transport
     }
+
+    /// sing-vmess packetaddr 的 magic 目标（packetaddr.SeqPacketMagicAddress）。
+    static let packetAddrMagicHost = "sp.packet-addr.v2fly.arpa"
 
     /// 链式 UDP：base 到达 VMess 服务器后发 CommandUDP / mux 握手，再在
     /// tunnel 上建 CommandUDP 或 XUDP transport。暂支持 tcp（含普通 TLS），
@@ -1608,11 +1894,18 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
               network == "tcp" || network.isEmpty
         else { base.cancel(); return nil }
 
+        let packetAddr = Self.packetAddrEnabled(config: config)
         let command = xudp ? Self.commandMux : Self.commandUDP
-        let address = xudp ? nil : V2RayAddress.encode(host: host, port: targetPort)
+        let address: [UInt8]?
+        if xudp {
+            address = nil
+        } else if packetAddr {
+            address = V2RayAddress.encode(host: Self.packetAddrMagicHost, port: 443)
+        } else {
+            address = V2RayAddress.encode(host: host, port: targetPort)
+        }
         if !xudp, address == nil { base.cancel(); return nil }
-        let built: (handshake: Data, requestKey: Data, requestNonce: Data,
-                    responseHeader: UInt8)
+        let built: BuiltHandshake
         switch buildHandshake(command: command, address: address) {
         case .failure:
             base.cancel(); return nil
@@ -1632,8 +1925,22 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
                 }
                 let tunnel = self.makeTunnel(stream: stream, built: built)
                 if self.xudp {
-                    box.transport = VMessXUDPTransport.open(
+                    box.transport = self.openMuxXUDPVia(
                         tunnel: tunnel, host: host, port: targetPort, queue: queue)
+                } else if packetAddr {
+                    let inner: UDPFlowTransport = self.needsFramedUDPTransport
+                        ? VMessFramedUDPTransport(
+                            tunnel: tunnel,
+                            targetHost: Self.packetAddrMagicHost,
+                            targetPort: 443)
+                        : VMessCommandUDPTransport(
+                            tunnel: tunnel,
+                            targetHost: Self.packetAddrMagicHost,
+                            targetPort: 443)
+                    box.transport = VMessPacketAddrTransport(inner: inner)
+                } else if self.needsFramedUDPTransport {
+                    box.transport = VMessFramedUDPTransport(
+                        tunnel: tunnel, targetHost: host, targetPort: targetPort)
                 } else {
                     box.transport = VMessCommandUDPTransport(
                         tunnel: tunnel, targetHost: host, targetPort: targetPort)
@@ -1852,6 +2159,128 @@ enum VMessResponseHeader {
     }
 }
 
+/// SHAKE128（Xray/sing-vmess chunk masking 与 global padding 的长度掩码
+/// 与填充长度来源）：以方向 nonce 为种子 absorb，逐 chunk 顺序取 u16。
+/// CryptoKit 无 SHAKE 接口，这里按 Keccak-f1600 海绵（rate 168、后缀
+/// 0x1F）实现并对 python hashlib.shake_128 向量验证。
+private struct VMessShake128 {
+    private static let rate = 168
+    private var state = [UInt64](repeating: 0, count: 25)
+    private var absorbPos = 0
+    private var squeezePos = 0
+    private var squeezing = false
+
+    init(seed: Data) {
+        absorb(seed)
+        // pad10*1 with SHAKE suffix 1111: 在 absorbPos 处放 0x1F，
+        // rate 最后一个字节最高位放 1。
+        state[absorbPos / 8] ^= UInt64(0x1F) << UInt64((absorbPos % 8) * 8)
+        let last = Self.rate - 1
+        state[last / 8] ^= UInt64(0x80) << UInt64((last % 8) * 8)
+        permute()
+        squeezing = true
+        squeezePos = 0
+    }
+
+    private mutating func absorb(_ data: Data) {
+        for byte in data {
+            state[absorbPos / 8] ^= UInt64(byte) << UInt64((absorbPos % 8) * 8)
+            absorbPos += 1
+            if absorbPos == Self.rate {
+                permute()
+                absorbPos = 0
+            }
+        }
+    }
+
+    mutating func nextBytes(_ count: Int) -> [UInt8] {
+        var out = [UInt8]()
+        out.reserveCapacity(count)
+        while out.count < count {
+            if squeezePos == Self.rate {
+                permute()
+                squeezePos = 0
+            }
+            let lane = state[squeezePos / 8]
+            let shift = UInt64((squeezePos % 8) * 8)
+            out.append(UInt8(truncatingIfNeeded: lane >> shift))
+            squeezePos += 1
+        }
+        return out
+    }
+
+    mutating func nextU16() -> UInt16 {
+        let b = nextBytes(2)
+        return UInt16(b[0]) << 8 | UInt16(b[1])
+    }
+
+    private static let roundConstants: [UInt64] = [
+        0x0000000000000001, 0x0000000000008082, 0x800000000000808a,
+        0x8000000080008000, 0x000000000000808b, 0x0000000080000001,
+        0x8000000080008081, 0x8000000000008009, 0x000000000000008a,
+        0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+        0x000000008000808b, 0x800000000000008b, 0x8000000000008089,
+        0x8000000000008003, 0x8000000000008002, 0x8000000000000080,
+        0x000000000000800a, 0x800000008000000a, 0x8000000080008081,
+        0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+    ]
+
+    /// rho 偏移，lane 索引 x + 5*y。
+    private static let rhoOffsets: [UInt64] = [
+        0, 1, 62, 28, 27,
+        36, 44, 6, 55, 20,
+        3, 10, 43, 25, 39,
+        41, 45, 15, 21, 8,
+        18, 2, 61, 56, 14,
+    ]
+
+    private static func rotl(_ x: UInt64, _ n: UInt64) -> UInt64 {
+        n == 0 ? x : (x << n) | (x >> (64 - n))
+    }
+
+    private mutating func permute() {
+        for round in 0..<24 {
+            // θ
+            var c = [UInt64](repeating: 0, count: 5)
+            for x in 0..<5 {
+                c[x] = state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20]
+            }
+            var d = [UInt64](repeating: 0, count: 5)
+            for x in 0..<5 {
+                d[x] = c[(x + 4) % 5] ^ Self.rotl(c[(x + 1) % 5], 1)
+            }
+            for y in 0..<5 {
+                for x in 0..<5 {
+                    state[x + 5 * y] ^= d[x]
+                }
+            }
+            // ρ 与 π
+            var b = [UInt64](repeating: 0, count: 25)
+            for y in 0..<5 {
+                for x in 0..<5 {
+                    let src = x + 5 * y
+                    let dst = y + 5 * ((2 * x + 3 * y) % 5)
+                    b[dst] = Self.rotl(state[src], Self.rhoOffsets[src])
+                }
+            }
+            // χ
+            for y in 0..<5 {
+                for x in 0..<5 {
+                    state[x + 5 * y] = b[x + 5 * y]
+                        ^ (~b[(x + 1) % 5 + 5 * y] & b[(x + 2) % 5 + 5 * y])
+                }
+            }
+            // ι
+            state[0] ^= Self.roundConstants[round]
+        }
+    }
+}
+
+// VMess 旧数据层（aes-128-cfb）的 CFB 流直接复用 SSRCFB：Go 的
+// `cipher.NewCFBEncrypter` 是 CFB128（整块反馈），与 CommonCrypto
+// kCCModeCFB / OpenSSL aes-128-cfb 逐字节一致（已用 Go 标准库向量
+// 对拍）；注意不是 kCCModeCFB8（每字节反馈，与 Go 不一致）。
+
 /// VMess 的字节流：请求头一次写出，响应头延迟到第一次 receive 再读。
 ///
 /// inner 是下层传输：非 ws 时是系统 TLS / BoringTLS 字节流，ws 时是 WebSocketStream。
@@ -1868,6 +2297,26 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
     private let recvSymmetricKey: SymmetricKey?
     private var sendNonce: VMessNonce
     private var recvNonce: VMessNonce
+
+    // VM-2 数据层选项（由请求头 option 位驱动，见 declaredOption）。
+    private let option: UInt8
+    private let legacyCFB: Bool
+    private var chunkMasking: Bool { option & 0x04 != 0 }
+    private var globalPadding: Bool { option & 0x08 != 0 }
+    private var authenticatedLength: Bool { option & 0x10 != 0 }
+    private var sendShake: VMessShake128?
+    private var recvShake: VMessShake128?
+    // authenticated-length 的长度 AEAD：key = KDF16(requestKey, "auth_len")，
+    // nonce 种子两方向都用 requestNonce（Xray client.go/server.go 一致），
+    // 每方向独立计数器。ChaCha 时密钥再经 GenerateChacha20Poly1305Key 展开。
+    private let sendAuthLenKey: SymmetricKey?
+    private let recvAuthLenKey: SymmetricKey?
+    private var sendAuthLenNonce: VMessNonce
+    private var recvAuthLenNonce: VMessNonce
+    // aes-128-cfb 旧数据层 CFB 流（SSRCFB = Go CFB128，见文件内说明）。
+    private let sendCFB: SSRCFB?
+    private let recvCFB: SSRCFB?
+    private var pendingPaddingLength = 0
 
     private var inbound = Data()
     private var inboundOffset = 0
@@ -1898,13 +2347,16 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
     }
 
     init(inner: ProxyStream, requestKey: Data, requestNonce: Data,
-         security: VMessSecurity, legacyHeader: Bool, responseHeader: UInt8) {
+         security: VMessSecurity, legacyHeader: Bool, responseHeader: UInt8,
+         option: UInt8 = 0x01, legacyCFB: Bool = false) {
         self.inner = inner
         self.requestKey = requestKey
         self.requestNonce = requestNonce
         self.security = security
         self.legacyHeader = legacyHeader
         self.responseHeader = responseHeader
+        self.option = option
+        self.legacyCFB = legacyCFB
         let respKey: Data
         let respNonce: Data
         if legacyHeader {
@@ -1915,7 +2367,7 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
             respKey = Data(SHA256.hash(data: requestKey)).prefix(16)
             respNonce = Data(SHA256.hash(data: requestNonce)).prefix(16)
         }
-        if let cipher = security.dataCipher {
+        if let cipher = security.dataCipher, !legacyCFB {
             self.sendSymmetricKey = VMessCrypto.dataSymmetricKey(cipher, key: requestKey)
             self.recvSymmetricKey = VMessCrypto.dataSymmetricKey(cipher, key: respKey)
         } else {
@@ -1924,6 +2376,39 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
         }
         self.sendNonce = VMessNonce(requestNonce)
         self.recvNonce = VMessNonce(respNonce)
+        // VM-2：masking/padding/authenticated-length 只对 AEAD 数据层生效；
+        // shake 种子是方向 nonce（上行 requestNonce、下行 respNonce），
+        // masking 与 padding 共用同一条 shake 序列（每 chunk 先抽 padding
+        // 再抽 mask，与 Xray AuthenticationWriter/Reader 一致）。
+        let masking = option & 0x04 != 0
+        let padding = option & 0x08 != 0
+        let authLen = option & 0x10 != 0
+        if !legacyCFB, masking || padding {
+            self.sendShake = VMessShake128(seed: requestNonce)
+            self.recvShake = VMessShake128(seed: respNonce)
+        } else {
+            self.sendShake = nil
+            self.recvShake = nil
+        }
+        if !legacyCFB, authLen, let cipher = security.dataCipher {
+            let authLenKey = Data(VMessCrypto.kdf(key: requestKey,
+                                                  salt: "auth_len").prefix(16))
+            let key = VMessCrypto.dataSymmetricKey(cipher, key: authLenKey)
+            self.sendAuthLenKey = key
+            self.recvAuthLenKey = key
+        } else {
+            self.sendAuthLenKey = nil
+            self.recvAuthLenKey = nil
+        }
+        self.sendAuthLenNonce = VMessNonce(requestNonce)
+        self.recvAuthLenNonce = VMessNonce(requestNonce)
+        if legacyCFB {
+            self.sendCFB = SSRCFB(key: requestKey, iv: requestNonce, encrypt: true)
+            self.recvCFB = SSRCFB(key: respKey, iv: respNonce, encrypt: false)
+        } else {
+            self.sendCFB = nil
+            self.recvCFB = nil
+        }
     }
 
     // MARK: - 建链
@@ -1945,6 +2430,33 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
             if self.closed { completion(DialerError.transport("流已关闭")); return }
             guard !data.isEmpty else { completion(nil); return }
 
+            // aes-128-cfb 旧数据层：每 chunk 是 len(2) || fnv1a(4) || 明文，
+            // 整段走一条 CFB 流（长度字段在加密流内，不 masking——sing-vmess
+            // 对 legacy 只声明 ChunkStream）。分块上限 15000 与 AEAD 路径一致。
+            if self.legacyCFB {
+                guard let sendCFB = self.sendCFB else {
+                    completion(DialerError.transport("vmess aes-128-cfb 初始化失败"))
+                    return
+                }
+                var plain = Data()
+                var offset = 0
+                while offset < data.count {
+                    let n = min(data.count - offset, Self.maxChunk)
+                    let start = data.startIndex + offset
+                    offset += n
+                    let chunk = data[start..<(start + n)]
+                    var head = Data()
+                    appendUInt16BE(&head, UInt16(4 + n))
+                    appendUInt32BE(&head, VMessCrypto.fnv1a32(Data(chunk)))
+                    plain.append(head)
+                    plain.append(chunk)
+                }
+                self.inner.send(sendCFB.process(plain)) { err in
+                    completion(err.map { DialerError.transport("vmess 发送失败：\($0)") })
+                }
+                return
+            }
+
             guard let cipher = self.security.dataCipher,
                   let sendKey = self.sendSymmetricKey else {
                 self.inner.send(data, completion: completion)
@@ -1959,10 +2471,36 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
                     let n = min(data.count - offset, Self.maxChunk)
                     let start = data.startIndex + offset
                     offset += n
+                    // global padding 先抽（与 masking 共用同一 shake 时
+                    // 顺序是 padding 在前、mask 在后；authlen 时只抽 padding）。
+                    var paddingLen = 0
+                    if self.globalPadding {
+                        paddingLen = Int(self.sendShake?.nextU16() ?? 0) % 64
+                    }
                     // AES-128-GCM / ChaCha20-Poly1305 密文+tag 长度恒等于 n + 16
-                    appendUInt16BE(&out, UInt16(n + 16))
+                    var sealed = Data()
                     try VMessCrypto.seal(cipher, key: sendKey, nonce: &self.sendNonce,
-                                         plaintext: data[start..<(start + n)], into: &out)
+                                         plaintext: data[start..<(start + n)], into: &sealed)
+                    let total = sealed.count + paddingLen
+                    if self.authenticatedLength, let authKey = self.sendAuthLenKey {
+                        // 长度字段是 AEAD 密封的 18B：明文 = total - 16。
+                        var lenPlain = Data()
+                        appendUInt16BE(&lenPlain, UInt16(total - 16))
+                        var lenSealed = Data()
+                        try VMessCrypto.seal(cipher, key: authKey,
+                                             nonce: &self.sendAuthLenNonce,
+                                             plaintext: lenPlain, into: &lenSealed)
+                        out.append(lenSealed)
+                    } else if self.chunkMasking {
+                        let mask = self.sendShake?.nextU16() ?? 0
+                        appendUInt16BE(&out, UInt16(total) ^ mask)
+                    } else {
+                        appendUInt16BE(&out, UInt16(total))
+                    }
+                    out.append(sealed)
+                    if paddingLen > 0 {
+                        out.append(SSRandom.bytes(paddingLen))
+                    }
                 }
             } catch {
                 completion(DialerError.transport("vmess 加密失败：\(error)"))
@@ -2095,18 +2633,26 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
     }
 
     private func drainRaw() {
+        if legacyCFB {
+            drainLegacyRaw()
+            return
+        }
         guard let cipher = security.dataCipher, let recvKey = recvSymmetricKey else { return }
         var produced = false
+        let sizeBytes = authenticatedLength ? 18 : 2
         loop: while !closed && failure == nil && !eof {
             if let length = pendingChunkLength {
-                guard let sealed = takeRawSlice(length) else {
+                guard let record = takeRawSlice(length) else {
                     if rawRxEOF {
                         fail(DialerError.transport("vmess 数据块被截断"))
                     }
                     break loop
                 }
                 pendingChunkLength = nil
+                let paddingLen = pendingPaddingLength
+                pendingPaddingLength = 0
                 do {
+                    let sealed = record.prefix(record.count - paddingLen)
                     let plain = try VMessCrypto.open(cipher, key: recvKey,
                                                      nonce: &recvNonce, sealed: sealed)
                     if !plain.isEmpty {
@@ -2121,6 +2667,104 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
                 } catch {
                     fail(error)
                     break loop
+                }
+            } else {
+                guard let lengthBytes = takeRawSlice(sizeBytes) else {
+                    if rawRxEOF {
+                        if rawRxAvailable > 0 {
+                            fail(DialerError.transport("vmess 长度头被截断"))
+                        } else {
+                            eof = true
+                        }
+                    }
+                    break loop
+                }
+                // 每 chunk 先抽 padding（与 masking 共用 shake 时在 mask 前），
+                // 再解长度（masking 抽 mask / authenticated-length 开长度 AEAD）。
+                let paddingLen = globalPadding
+                    ? Int(recvShake?.nextU16() ?? 0) % 64 : 0
+                let total: Int
+                if authenticatedLength {
+                    guard let authKey = recvAuthLenKey else {
+                        fail(DialerError.transport("vmess authenticated-length 未初始化"))
+                        break loop
+                    }
+                    do {
+                        let plain = try VMessCrypto.open(
+                            cipher, key: authKey, nonce: &recvAuthLenNonce,
+                            sealed: Data(lengthBytes))
+                        guard plain.count == 2 else {
+                            fail(DialerError.transport("vmess authenticated-length 长度字段错误"))
+                            break loop
+                        }
+                        total = (Int(plain[plain.startIndex]) << 8
+                            | Int(plain[plain.startIndex + 1])) + 16
+                    } catch {
+                        fail(DialerError.transport("vmess authenticated-length 长度解密失败：\(error)"))
+                        break loop
+                    }
+                } else {
+                    var value = Int(lengthBytes[lengthBytes.startIndex]) << 8
+                        | Int(lengthBytes[lengthBytes.startIndex + 1])
+                    if chunkMasking {
+                        value ^= Int(recvShake?.nextU16() ?? 0)
+                    }
+                    total = value
+                }
+                let plainLength = total - paddingLen - 16
+                if plainLength == 0 {
+                    // 终止 chunk（明文为空）：与上游 AuthenticationReader 一致。
+                    eof = true
+                    break loop
+                }
+                guard plainLength > 0, total <= 65535 else {
+                    fail(DialerError.transport("vmess 数据块长度非法：\(total)"))
+                    break loop
+                }
+                pendingChunkLength = total
+                pendingPaddingLength = paddingLen
+            }
+        }
+        compactRawIfNeeded()
+        if produced || eof {
+            deliver()
+        }
+    }
+
+    /// aes-128-cfb 旧数据层接收：rawRx 已在 readData 里经 CFB 流解密，
+    /// 这里按 len(2) || fnv1a(4) || 明文 切 chunk 并校验 FNV。
+    /// length==0 是 EOF（明文长度含 4B 校验和，故最小合法 chunk 是 4）。
+    private func drainLegacyRaw() {
+        var produced = false
+        loop: while !closed && failure == nil && !eof {
+            if let length = pendingChunkLength {
+                guard let record = takeRawSlice(length) else {
+                    if rawRxEOF {
+                        fail(DialerError.transport("vmess 旧数据块被截断"))
+                    }
+                    break loop
+                }
+                pendingChunkLength = nil
+                guard record.count >= 4 else {
+                    fail(DialerError.transport("vmess 旧数据块过短（\(record.count)B）"))
+                    break loop
+                }
+                let s = record.startIndex
+                let expected = UInt32(record[s]) << 24 | UInt32(record[s + 1]) << 16
+                    | UInt32(record[s + 2]) << 8 | UInt32(record[s + 3])
+                let payload = Data(record[(s + 4)..<record.endIndex])
+                guard VMessCrypto.fnv1a32(payload) == expected else {
+                    fail(DialerError.transport("vmess 旧数据块 FNV 校验失败"))
+                    break loop
+                }
+                if !payload.isEmpty {
+                    if inboundOffset == inbound.count {
+                        inbound = payload
+                        inboundOffset = 0
+                    } else {
+                        inbound.append(payload)
+                    }
+                    produced = true
                 }
             } else {
                 guard let lengthBytes = takeRawSlice(2) else {
@@ -2139,8 +2783,8 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
                     eof = true
                     break loop
                 }
-                guard length >= 16, length <= 65535 else {
-                    fail(DialerError.transport("vmess 数据块长度非法：\(length)"))
+                guard length >= 4, length <= 65535 else {
+                    fail(DialerError.transport("vmess 旧数据块长度非法：\(length)"))
                     break loop
                 }
                 pendingChunkLength = length
@@ -2188,11 +2832,17 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
                     return
                 }
                 if let data, !data.isEmpty {
-                    if self.rawRxOffset == self.rawRx.count {
-                        self.rawRx = data
-                        self.rawRxOffset = 0
-                    } else {
-                        self.rawRx.append(data)
+                    // aes-128-cfb：长度字段也在 CFB 流内，读入时先解密整段。
+                    let arrived = self.legacyCFB
+                        ? (self.recvCFB?.process(data) ?? Data())
+                        : data
+                    if !arrived.isEmpty {
+                        if self.rawRxOffset == self.rawRx.count {
+                            self.rawRx = arrived
+                            self.rawRxOffset = 0
+                        } else {
+                            self.rawRx.append(arrived)
+                        }
                     }
                 }
                 if isDone { self.rawRxEOF = true }
@@ -2601,6 +3251,469 @@ final class VMessBufferedStream: ProxyStream, @unchecked Sendable {
 
     func finishSend() { inner.finishSend() }
     func cancel() { inner.cancel() }
+}
+
+/// VM-2 的 CommandUDP transport：与 VMessCommandUDPTransport（既有文件、
+/// 不支持 masking/authlen/legacyCFB）同构，但数据报 framing 按请求头
+/// option 位执行（packet 语义：每条 send 一个 chunk、空包不发）。
+/// 只在 needsFramedUDPTransport（legacyCFB / authenticated-length /
+/// global-padding）时使用；其余路径保持既有 transport 不变。
+final class VMessFramedUDPTransport: UDPFlowTransport, @unchecked Sendable {
+    private static let maxQueuedReplies = 1024
+
+    private let stream: ProxyStream
+    private let requestKey: Data
+    private let requestNonce: Data
+    private let responseHeader: UInt8
+    private let security: VMessSecurity
+    private let legacyHeader: Bool
+    private let legacyCFB: Bool
+    private let option: UInt8
+    private let targetHost: String
+    private let targetPort: UInt16
+    private let targetAddress: String
+    private let requestSymKey: SymmetricKey?
+    private let responseSymKey: SymmetricKey?
+    private let readQueue: DispatchQueue
+
+    private let sendLock = NSLock()
+    private var writeNonce: VMessNonce
+    private var sendShake: VMessShake128?
+    private var sendAuthLenKey: SymmetricKey?
+    private var sendAuthLenNonce: VMessNonce
+    private let sendCFB: SSRCFB?
+
+    private let lock = NSLock()
+    private let semaphore = DispatchSemaphore(value: 0)
+    private var replies: [Data] = []
+    private var repliesHead = 0
+    private var closed = false
+    private var readNonce: VMessNonce
+    private var recvShake: VMessShake128?
+    private var recvAuthLenKey: SymmetricKey?
+    private var recvAuthLenNonce: VMessNonce
+    private let recvCFB: SSRCFB?
+    private var rxBuffer = Data()
+    private var rxOffset = 0
+    private var pendingTotal: Int?
+    private var pendingPadding = 0
+    private var responseHeaderRead = false
+
+    private var masking: Bool { option & 0x04 != 0 }
+    private var globalPadding: Bool { option & 0x08 != 0 }
+    private var authenticatedLength: Bool { option & 0x10 != 0 }
+
+    init(tunnel: VMessDialer.Tunnel, targetHost: String, targetPort: UInt16) {
+        self.stream = tunnel.stream
+        self.requestKey = tunnel.requestKey
+        self.requestNonce = tunnel.requestNonce
+        self.responseHeader = tunnel.responseHeader
+        self.security = tunnel.security
+        self.legacyHeader = tunnel.legacyHeader
+        self.legacyCFB = tunnel.legacyCFB
+        self.option = tunnel.option
+        self.targetHost = targetHost
+        self.targetPort = targetPort
+        self.targetAddress = targetHost.contains(":")
+            ? "[\(targetHost)]:\(targetPort)" : "\(targetHost):\(targetPort)"
+        let respKey: Data
+        let respNonce: Data
+        if tunnel.legacyHeader {
+            respKey = Data(Insecure.MD5.hash(data: tunnel.requestKey))
+            respNonce = Data(Insecure.MD5.hash(data: tunnel.requestNonce))
+        } else {
+            respKey = Data(SHA256.hash(data: tunnel.requestKey)).prefix(16)
+            respNonce = Data(SHA256.hash(data: tunnel.requestNonce)).prefix(16)
+        }
+        if let cipher = tunnel.security.dataCipher, !tunnel.legacyCFB {
+            self.requestSymKey = VMessCrypto.dataSymmetricKey(cipher, key: tunnel.requestKey)
+            self.responseSymKey = VMessCrypto.dataSymmetricKey(cipher, key: respKey)
+            let authLenKey = Data(VMessCrypto.kdf(key: tunnel.requestKey,
+                                                  salt: "auth_len").prefix(16))
+            let derived = VMessCrypto.dataSymmetricKey(cipher, key: authLenKey)
+            self.sendAuthLenKey = derived
+            self.recvAuthLenKey = derived
+        } else {
+            self.requestSymKey = nil
+            self.responseSymKey = nil
+            self.sendAuthLenKey = nil
+            self.recvAuthLenKey = nil
+        }
+        self.writeNonce = VMessNonce(tunnel.requestNonce)
+        self.readNonce = VMessNonce(respNonce)
+        self.sendAuthLenNonce = VMessNonce(tunnel.requestNonce)
+        self.recvAuthLenNonce = VMessNonce(tunnel.requestNonce)
+        if tunnel.legacyCFB {
+            self.sendCFB = SSRCFB(key: tunnel.requestKey,
+                                  iv: tunnel.requestNonce, encrypt: true)
+            self.recvCFB = SSRCFB(key: respKey, iv: respNonce, encrypt: false)
+        } else {
+            self.sendCFB = nil
+            self.recvCFB = nil
+            if tunnel.option & 0x04 != 0 || tunnel.option & 0x08 != 0 {
+                self.sendShake = VMessShake128(seed: tunnel.requestNonce)
+                self.recvShake = VMessShake128(seed: respNonce)
+            }
+        }
+        self.readQueue = DispatchQueue(label: "vmess.udp.framed.read")
+        stream.onFailure = { [weak self] _ in self?.close() }
+        readNextRecord()
+    }
+
+    func send(_ payload: Data, host: String, port: UInt16) -> Error? {
+        if isClosed { return nil }
+        guard host == targetHost, port == targetPort else {
+            return DialerError.badConfig(
+                "vmess CommandUDP 的目标固定为 \(targetAddress)，不接受 \(host):\(port)")
+        }
+        // packet 语义：空包不发（上游 AuthenticationWriter.writePacket 跳过空 buffer）。
+        guard !payload.isEmpty else { return nil }
+        let wire: Data
+        if legacyCFB {
+            guard let sendCFB, payload.count + 4 <= 65535 else {
+                return DialerError.badConfig(
+                    "vmess UDP(legacy) 单包 \(payload.count)B 超过记录长度上限 65531B")
+            }
+            var plain = Data()
+            appendUInt16BE(&plain, UInt16(payload.count + 4))
+            appendUInt32BE(&plain, VMessCrypto.fnv1a32(payload))
+            plain.append(payload)
+            wire = sendCFB.process(plain)
+        } else if let cipher = security.dataCipher, let symKey = requestSymKey {
+            sendLock.lock()
+            defer { sendLock.unlock() }
+            do {
+                let paddingLen = globalPadding
+                    ? Int(sendShake?.nextU16() ?? 0) % 64 : 0
+                var sealed = Data()
+                try VMessCrypto.seal(cipher, key: symKey, nonce: &writeNonce,
+                                     plaintext: payload, into: &sealed)
+                let total = sealed.count + paddingLen
+                guard total <= 65535 else {
+                    return DialerError.badConfig(
+                        "vmess UDP 单包 \(payload.count)B 超过记录长度上限")
+                }
+                var buf = Data()
+                if authenticatedLength, let authKey = sendAuthLenKey {
+                    var lenPlain = Data()
+                    appendUInt16BE(&lenPlain, UInt16(total - 16))
+                    var lenSealed = Data()
+                    try VMessCrypto.seal(cipher, key: authKey,
+                                         nonce: &sendAuthLenNonce,
+                                         plaintext: lenPlain, into: &lenSealed)
+                    buf.append(lenSealed)
+                } else if masking {
+                    appendUInt16BE(&buf, UInt16(total) ^ (sendShake?.nextU16() ?? 0))
+                } else {
+                    appendUInt16BE(&buf, UInt16(total))
+                }
+                buf.append(sealed)
+                if paddingLen > 0 { buf.append(SSRandom.bytes(paddingLen)) }
+                wire = buf
+            } catch {
+                return DialerError.transport("vmess UDP 加密失败：\(error)")
+            }
+        } else {
+            return DialerError.badConfig("vmess framed UDP 需要 AEAD cipher 或 aes-128-cfb")
+        }
+        stream.send(wire) { [weak self] error in
+            if error != nil { self?.close() }
+        }
+        return nil
+    }
+
+    func receive() -> (payload: Data, address: String)? {
+        semaphore.wait()
+        lock.lock()
+        defer { lock.unlock() }
+        guard repliesHead < replies.count else { return nil }
+        let payload = replies[repliesHead]
+        repliesHead += 1
+        if repliesHead == replies.count {
+            replies.removeAll(keepingCapacity: true)
+            repliesHead = 0
+        } else if repliesHead >= 64 && repliesHead * 2 >= replies.count {
+            replies.removeFirst(repliesHead)
+            repliesHead = 0
+        }
+        return (payload, targetAddress)
+    }
+
+    func close() {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        closed = true
+        lock.unlock()
+        stream.cancel()
+        semaphore.signal()
+    }
+
+    private var isClosed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return closed
+    }
+
+    private func readNextRecord() {
+        if isClosed { return }
+        if responseHeaderRead {
+            readChunk()
+            return
+        }
+        VMessResponseHeader.read(stream: stream, requestKey: requestKey,
+                                 requestNonce: requestNonce,
+                                 legacyHeader: legacyHeader,
+                                 responseHeader: responseHeader) { [weak self] result in
+            guard let self else { return }
+            self.readQueue.async {
+                guard !self.isClosed else { return }
+                switch result {
+                case .failure, .success(.eof):
+                    self.close()
+                case .success(.ok):
+                    self.responseHeaderRead = true
+                    self.readChunk()
+                }
+            }
+        }
+    }
+
+    private func readChunk() {
+        if isClosed { return }
+        stream.receive(maximumLength: 262_144) { [weak self] data, eof, error in
+            guard let self else { return }
+            self.readQueue.async {
+                guard !self.isClosed else { return }
+                if let data, !data.isEmpty {
+                    let arrived = self.legacyCFB
+                        ? (self.recvCFB?.process(data) ?? Data())
+                        : data
+                    if !arrived.isEmpty {
+                        if self.rxOffset == self.rxBuffer.count {
+                            self.rxBuffer = arrived
+                            self.rxOffset = 0
+                        } else {
+                            self.rxBuffer.append(arrived)
+                        }
+                    }
+                }
+
+                var batch: [Data] = []
+                var shouldClose = false
+                let sizeBytes = self.authenticatedLength && !self.legacyCFB ? 18 : 2
+
+                // 长度字段解析后把 total 存进 pendingTotal（shake 抽取与
+                // authlen nonce 只消耗一次），数据不足整包时下次续读，
+                // 不能重抽。
+                while !shouldClose {
+                    if self.pendingTotal == nil {
+                        guard self.rxBuffer.count - self.rxOffset >= sizeBytes else { break }
+                        let b = self.rxBuffer.startIndex + self.rxOffset
+                        let paddingLen = self.globalPadding && !self.legacyCFB
+                            ? Int(self.recvShake?.nextU16() ?? 0) % 64 : 0
+                        let total: Int
+                        if self.legacyCFB {
+                            total = Int(self.rxBuffer[b]) << 8 | Int(self.rxBuffer[b + 1])
+                            if total == 0 {
+                                shouldClose = true
+                                break
+                            }
+                            guard total >= 4 else {
+                                shouldClose = true
+                                break
+                            }
+                        } else if self.authenticatedLength {
+                            guard let cipher = self.security.dataCipher,
+                                  let authKey = self.recvAuthLenKey else {
+                                shouldClose = true
+                                break
+                            }
+                            let lenBytes = Data(self.rxBuffer[b..<(b + 18)])
+                            do {
+                                let plain = try VMessCrypto.open(
+                                    cipher, key: authKey, nonce: &self.recvAuthLenNonce,
+                                    sealed: lenBytes)
+                                guard plain.count == 2 else {
+                                    shouldClose = true
+                                    break
+                                }
+                                total = (Int(plain[plain.startIndex]) << 8
+                                    | Int(plain[plain.startIndex + 1])) + 16
+                            } catch {
+                                shouldClose = true
+                                break
+                            }
+                            if total - paddingLen - 16 <= 0 {
+                                shouldClose = true
+                                break
+                            }
+                        } else {
+                            var value = Int(self.rxBuffer[b]) << 8 | Int(self.rxBuffer[b + 1])
+                            if self.masking {
+                                value ^= Int(self.recvShake?.nextU16() ?? 0)
+                            }
+                            total = value
+                            if total - paddingLen - 16 <= 0 {
+                                shouldClose = true
+                                break
+                            }
+                        }
+                        self.pendingTotal = total
+                        self.pendingPadding = paddingLen
+                        self.rxOffset += sizeBytes
+                    }
+                    let total = self.pendingTotal!
+                    let paddingLen = self.pendingPadding
+                    guard self.rxBuffer.count - self.rxOffset >= total else { break }
+                    let b = self.rxBuffer.startIndex + self.rxOffset
+                    self.pendingTotal = nil
+                    self.pendingPadding = 0
+                    self.rxOffset += total
+                    if self.legacyCFB {
+                        let expected = UInt32(self.rxBuffer[b]) << 24
+                            | UInt32(self.rxBuffer[b + 1]) << 16
+                            | UInt32(self.rxBuffer[b + 2]) << 8
+                            | UInt32(self.rxBuffer[b + 3])
+                        let payload = Data(self.rxBuffer[(b + 4)..<(b + total)])
+                        guard VMessCrypto.fnv1a32(payload) == expected else {
+                            shouldClose = true
+                            break
+                        }
+                        batch.append(payload)
+                    } else {
+                        let sealed = self.rxBuffer[b..<(b + total - paddingLen)]
+                        guard let cipher = self.security.dataCipher,
+                              let symKey = self.responseSymKey else {
+                            shouldClose = true
+                            break
+                        }
+                        do {
+                            let plain = try VMessCrypto.open(
+                                cipher, key: symKey, nonce: &self.readNonce,
+                                sealed: sealed)
+                            batch.append(plain)
+                        } catch {
+                            shouldClose = true
+                            break
+                        }
+                    }
+                }
+
+                if self.rxOffset == self.rxBuffer.count {
+                    self.rxBuffer.removeAll(keepingCapacity: true)
+                    self.rxOffset = 0
+                } else if self.rxOffset >= 65536 && self.rxOffset * 2 >= self.rxBuffer.count {
+                    self.rxBuffer.removeFirst(self.rxOffset)
+                    self.rxOffset = 0
+                }
+
+                if !batch.isEmpty {
+                    var signals = 0
+                    self.lock.lock()
+                    if !self.closed {
+                        for payload in batch {
+                            if self.replies.count - self.repliesHead >= Self.maxQueuedReplies {
+                                self.repliesHead += 1
+                            } else {
+                                signals += 1
+                            }
+                            self.replies.append(payload)
+                        }
+                        if self.repliesHead >= 64 && self.repliesHead * 2 >= self.replies.count {
+                            self.replies.removeFirst(self.repliesHead)
+                            self.repliesHead = 0
+                        }
+                    }
+                    self.lock.unlock()
+                    for _ in 0..<signals { self.semaphore.signal() }
+                }
+
+                if shouldClose || error != nil || eof {
+                    self.close()
+                    return
+                }
+                self.readChunk()
+            }
+        }
+    }
+}
+
+/// packet-addr（VM-2）：物理目标是 sing-vmess 的 magic 地址
+/// `sp.packet-addr.v2fly.arpa:443`，每包负载前加地址前缀
+/// （port BE || atyp || addr；atyp 1=IPv4、2=IPv6——sing packetaddr
+/// serializer 的编号，IPv6 是 0x02 不是 Xray 的 0x03），回包同理剥前缀
+/// 还原真实源地址。域名目标按 sing-box 语义明确拒绝。
+private final class VMessPacketAddrTransport: UDPFlowTransport, @unchecked Sendable {
+    private let inner: UDPFlowTransport
+
+    var isEndpointIndependent: Bool { true }
+
+    init(inner: UDPFlowTransport) {
+        self.inner = inner
+    }
+
+    private static func encodePrefix(host: String, port: UInt16) -> Data? {
+        var out = Data()
+        appendUInt16BE(&out, port)
+        if let v4 = IPv4Address(host) {
+            out.append(0x01)
+            out.append(contentsOf: v4.rawValue)
+            return out
+        }
+        if let v6 = IPv6Address(host) {
+            out.append(0x02)
+            out.append(contentsOf: v6.rawValue)
+            return out
+        }
+        return nil
+    }
+
+    private static func decodePrefix(_ data: Data)
+        -> (host: String, port: UInt16, consumed: Int)? {
+        guard data.count >= 3 else { return nil }
+        let s = data.startIndex
+        let port = UInt16(data[s]) << 8 | UInt16(data[s + 1])
+        switch data[s + 2] {
+        case 0x01:
+            guard data.count >= 7 else { return nil }
+            let host = (0..<4).map { String(data[s + 3 + $0]) }.joined(separator: ".")
+            return (host, port, 7)
+        case 0x02:
+            guard data.count >= 19 else { return nil }
+            var address = in6_addr()
+            withUnsafeMutableBytes(of: &address) { out in
+                out.copyBytes(from: data[(s + 3)..<(s + 19)])
+            }
+            var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            inet_ntop(AF_INET6, &address, &buffer, socklen_t(INET6_ADDRSTRLEN))
+            return (String(cString: buffer), port, 19)
+        default:
+            return nil
+        }
+    }
+
+    func send(_ payload: Data, host: String, port: UInt16) -> Error? {
+        guard let prefix = Self.encodePrefix(host: host, port: port) else {
+            return DialerError.badConfig(
+                "packetaddr: domain destination is not supported（\(host)）")
+        }
+        var wire = prefix
+        wire.append(payload)
+        return inner.send(wire, host: VMessDialer.packetAddrMagicHost, port: 443)
+    }
+
+    func receive() -> (payload: Data, address: String)? {
+        while let (payload, _) = inner.receive() {
+            guard let decoded = Self.decodePrefix(payload) else { continue }
+            let body = Data(payload.dropFirst(decoded.consumed))
+            let address = decoded.host.contains(":")
+                ? "[\(decoded.host)]:\(decoded.port)"
+                : "\(decoded.host):\(decoded.port)"
+            return (body, address)
+        }
+        return nil
+    }
+
+    func close() { inner.close() }
 }
 
 private func vmessBase64URL(_ data: Data) -> String {
