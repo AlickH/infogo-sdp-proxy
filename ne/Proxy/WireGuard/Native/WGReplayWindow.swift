@@ -1,14 +1,16 @@
 import Foundation
 
-/// WireGuard 2048 位防重放滑动窗口（对齐 RFC 6479 与 wireguard-go `replay.Filter`）。
+/// WireGuard 8192 位防重放滑动窗口（对齐 RFC 6479 与 wireguard-go `replay.Filter`：
+/// 128 个 64 位块，windowSize=(128-1)*64=8128 位）。
 ///
-/// 相比 `ETWireGuard` 的 64 位窗口，2048 位窗口在高吞吐/乱序 UDP 环境下不会误杀正常到达的包。
+/// 相比 `ETWireGuard` 的 64 位窗口，8192 位窗口在高吞吐/深度乱序 UDP 环境下
+/// 不会误杀正常到达的包。
 struct WGReplayWindow: Sendable {
     private static let blockBitLog: UInt64 = 6        // 64 bits per word
     private static let blockBits: UInt64 = 64
-    private static let ringBlocks: Int = 32           // 32 * 64 = 2048 bits (power of 2)
+    private static let ringBlocks: Int = 128          // 128 * 64 = 8192 bits (power of 2，与上游一致)
     private static let ringMask: UInt64 = UInt64(ringBlocks - 1)
-    private static let windowSize: UInt64 = UInt64(ringBlocks - 1) * blockBits // 1984 bits guaranteed
+    private static let windowSize: UInt64 = UInt64(ringBlocks - 1) * blockBits // 8128 bits guaranteed
 
     private var last: UInt64 = 0
     private var ring: [UInt64] = [UInt64](repeating: 0, count: ringBlocks)
