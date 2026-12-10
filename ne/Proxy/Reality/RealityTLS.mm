@@ -340,6 +340,10 @@ bool reality_seal_session_id(const Bytes &serverPublicKey, const Bytes &shortId,
     if (hello.size() < 71 || serverPublicKey.size() != 32 || clientPrivateKey.size() != 32) {
         return false;
     }
+    // 服务端按零化的 session_id 字段做 AEAD AAD（xtls/reality tls.go 先把
+    // sessionId 覆盖为零再 Open），客户端必须以同样的零占位密封；混合模板
+    // 的 builder 写的是随机占位，不能依赖调用方的占位内容，这里统一清零。
+    memset(hello.data() + 39, 0, 32);
     Bytes shared(32);
     if (X25519(shared.data(), clientPrivateKey.data(), serverPublicKey.data()) != 1) {
         return false;
@@ -1994,6 +1998,13 @@ public:
         plainPassword.clear();
     }
 
+    /// REALITY 模式专用：只把 ClientHello 模板切到 chrome-133 混合形态，
+    /// 不置 plainMode（置位会跳过 REALITY session_id 密封与临时证书校验，
+    /// 整条认证路径被 plain 分支取代）。仅供 REALITY 的两个入口在 start 前调用。
+    void enableHybridKeyShare() {
+        chrome133Profile = true;
+    }
+
     void enableFirefox148Profile() {
         firefox148Profile = true;
         plainMode = true;
@@ -3554,7 +3565,7 @@ void RTLSClient::drainRead() {
         }
         _impl = std::make_shared<RTLSClient>(host.UTF8String ?: "", port, sni.UTF8String ?: "", pk,
                                              sid, protos);
-        if (preferHybridKeyShare) { _impl->enableChrome133Profile(); }
+        if (preferHybridKeyShare) { _impl->enableHybridKeyShare(); }
         auto impl = _impl;
         dispatch_async(impl->queue, ^{ impl->start(); });
     }
@@ -3587,7 +3598,7 @@ void RTLSClient::drainRead() {
         _impl = std::make_shared<RTLSClient>("", 0, sni.UTF8String ?: "", pk, sid, protos);
         // 与直连入口一致默认带混合 key_share；链式路径无法在本层重拨，
         // 老服务端不兼容时由上层整链路重试（本入口无法回退）。
-        _impl->enableChrome133Profile();
+        _impl->enableHybridKeyShare();
         auto impl = _impl;
         dispatch_async(impl->queue, ^{ impl->startWithConnectedFD(connectedFD); });
     }
