@@ -862,8 +862,14 @@ struct EasyTierPeersSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var loading = true
+    @State private var refreshing = false
     @State private var snapshot: EasyTierStatusSnapshot?
     @State private var errorMessage: String?
+    @State private var totalSpeed: (rx: Double, tx: Double) = (0, 0)
+    @State private var peerSpeeds: [Int: (rx: Double, tx: Double)] = [:]
+    @State private var lastSample: (date: Date, totalRx: Int64, totalTx: Int64, peers: [Int: (rx: Int64, tx: Int64)])?
+
+    private let refreshTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
         Form {
@@ -899,7 +905,7 @@ struct EasyTierPeersSheet: View {
                     Text("本机节点（\(proxyName)）")
                     Spacer()
                     Button {
-                        refresh()
+                        refresh(silent: false)
                     } label: {
                         Label("刷新", systemImage: "arrow.clockwise")
                             .font(.system(size: 11))
@@ -942,27 +948,67 @@ struct EasyTierPeersSheet: View {
         }
         .formStyle(.grouped)
         .sheetChrome(confirmTitle: "完成", onCancel: { dismiss() }, onConfirm: { dismiss() })
-        .frame(width: 520, height: 480)
+        .frame(width: 540, height: 500)
         .onAppear {
-            refresh()
+            refresh(silent: false)
+        }
+        .onReceive(refreshTimer) { _ in
+            if !refreshing {
+                refresh(silent: true)
+            }
         }
     }
 
-    private func refresh() {
-        loading = true
-        errorMessage = nil
+    private func refresh(silent: Bool) {
+        guard !refreshing else { return }
+        refreshing = true
+        if !silent {
+            loading = true
+            errorMessage = nil
+        }
         MergedTunnel.fetchEasyTierStatus(engineName: proxyName) { data in
             DispatchQueue.main.async {
+                refreshing = false
                 loading = false
                 guard let data, !data.isEmpty else {
-                    snapshot = nil
-                    errorMessage = "隧道未连接，或 EasyTier 节点「\(proxyName)」尚未启动"
+                    if !silent || snapshot == nil {
+                        snapshot = nil
+                        errorMessage = "隧道未连接，或 EasyTier 节点「\(proxyName)」尚未启动"
+                    }
                     return
                 }
                 if let parsed = EasyTierStatusSnapshot.parse(data) {
+                    let now = Date()
+                    if let prev = lastSample {
+                        let dt = now.timeIntervalSince(prev.date)
+                        if dt >= 0.2 {
+                            totalSpeed = (
+                                rx: Double(max(0, parsed.totalRxBytes - prev.totalRx)) / dt,
+                                tx: Double(max(0, parsed.totalTxBytes - prev.totalTx)) / dt
+                            )
+                            var nextSpeeds: [Int: (rx: Double, tx: Double)] = [:]
+                            for peer in parsed.peers {
+                                if let old = prev.peers[peer.id] {
+                                    nextSpeeds[peer.id] = (
+                                        rx: Double(max(0, peer.rxBytes - old.rx)) / dt,
+                                        tx: Double(max(0, peer.txBytes - old.tx)) / dt
+                                    )
+                                } else {
+                                    nextSpeeds[peer.id] = (0, 0)
+                                }
+                            }
+                            peerSpeeds = nextSpeeds
+                        }
+                    }
+                    lastSample = (
+                        date: now,
+                        totalRx: parsed.totalRxBytes,
+                        totalTx: parsed.totalTxBytes,
+                        peers: Dictionary(uniqueKeysWithValues: parsed.peers.map { ($0.id, ($0.rxBytes, $0.txBytes)) })
+                    )
                     snapshot = parsed
                     errorMessage = nil
-                } else {
+                } else if !silent || snapshot == nil {
                     snapshot = nil
                     errorMessage = "无法解析 EasyTier 状态响应"
                 }
@@ -971,37 +1017,48 @@ struct EasyTierPeersSheet: View {
     }
 
     private func localNodeRow(_ snap: EasyTierStatusSnapshot) -> some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(snap.running ? Color.green : Color.orange)
-                .frame(width: 6, height: 6)
-            Text(snap.localHostname.isEmpty ? proxyName : snap.localHostname)
-                .font(.system(size: 12, weight: .medium))
-                .lineLimit(1)
-            Text("本机")
-                .font(.system(size: 9))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 4).padding(.vertical, 1)
-                .background(Color.secondary.opacity(0.12))
-                .clipShape(RoundedRectangle(cornerRadius: 3))
-            Spacer(minLength: 8)
-            if !snap.localIPv4.isEmpty {
-                Text(snap.localIPv4)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(snap.running ? Color.green : Color.orange)
+                    .frame(width: 6, height: 6)
+                Text(snap.localHostname.isEmpty ? proxyName : snap.localHostname)
+                    .font(.system(size: 12, weight: .medium))
                     .lineLimit(1)
-                    .textSelection(.enabled)
-                copyIPButton(snap.localIPv4)
+                Text("本机")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4).padding(.vertical, 1)
+                    .background(Color.secondary.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                Spacer(minLength: 8)
+                if !snap.localIPv4.isEmpty {
+                    Text(snap.localIPv4)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .textSelection(.enabled)
+                    copyIPButton(snap.localIPv4)
+                }
+                Text(snap.running ? "运行中" : "未运行")
+                    .font(.system(size: 11))
+                    .foregroundStyle(snap.running ? .green : .secondary)
             }
-            Text(snap.running ? "运行中" : "未运行")
-                .font(.system(size: 11))
-                .foregroundStyle(snap.running ? .green : .secondary)
+            Text(
+                "速率 ↓\(EasyTierPeerEntry.formatSpeed(totalSpeed.rx)) ↑\(EasyTierPeerEntry.formatSpeed(totalSpeed.tx))"
+                + "  ·  总计 ↓\(EasyTierPeerEntry.formatBytes(snap.totalRxBytes)) ↑\(EasyTierPeerEntry.formatBytes(snap.totalTxBytes))"
+            )
+            .font(.system(size: 10, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .padding(.leading, 14)
         }
-        .frame(height: 24)
+        .padding(.vertical, 2)
     }
 
     private func peerRow(_ p: EasyTierPeerEntry) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let speed = peerSpeeds[p.id] ?? (0, 0)
+        return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 8) {
                 Circle()
                     .fill(p.isDirect ? Color.green : Color.blue.opacity(0.8))
@@ -1031,14 +1088,22 @@ struct EasyTierPeersSheet: View {
                     .foregroundStyle(p.isDirect ? .green : .secondary)
                     .lineLimit(1)
             }
-            if !p.secondaryDetail.isEmpty {
-                Text(p.secondaryDetail)
+            if !p.linkDetail.isEmpty {
+                Text(p.linkDetail)
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .padding(.leading, 14)
             }
+            Text(
+                "速率 ↓\(EasyTierPeerEntry.formatSpeed(speed.rx)) ↑\(EasyTierPeerEntry.formatSpeed(speed.tx))"
+                + "  ·  总计 ↓\(EasyTierPeerEntry.formatBytes(p.rxBytes)) ↑\(EasyTierPeerEntry.formatBytes(p.txBytes))"
+            )
+            .font(.system(size: 10, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .padding(.leading, 14)
         }
         .padding(.vertical, 2)
     }
@@ -1064,6 +1129,7 @@ private struct EasyTierPeerEntry: Identifiable {
     let latencyMs: Int?
     let tunnelType: String
     let remoteURL: String
+    let nextHopLabel: String
     let proxyCIDRs: [String]
     let rxBytes: Int64
     let txBytes: Int64
@@ -1090,25 +1156,32 @@ private struct EasyTierPeerEntry: Identifiable {
         return mode
     }
 
-    var secondaryDetail: String {
+    var linkDetail: String {
         var parts: [String] = []
         if !remoteURL.isEmpty {
             parts.append(remoteURL)
+        } else if !nextHopLabel.isEmpty {
+            parts.append(nextHopLabel)
         }
         if !proxyCIDRs.isEmpty {
             parts.append("子网: " + proxyCIDRs.joined(separator: ", "))
         }
-        if rxBytes > 0 || txBytes > 0 {
-            parts.append("↓\(Self.formatBytes(rxBytes)) ↑\(Self.formatBytes(txBytes))")
-        }
         return parts.joined(separator: "  ·  ")
     }
 
-    private static func formatBytes(_ n: Int64) -> String {
+    static func formatBytes(_ n: Int64) -> String {
+        if n < 1024 {
+            return "\(max(0, n)) B"
+        }
         let formatter = ByteCountFormatter()
         formatter.allowedUnits = [.useKB, .useMB, .useGB]
         formatter.countStyle = .binary
         return formatter.string(fromByteCount: n)
+    }
+
+    static func formatSpeed(_ bytesPerSec: Double) -> String {
+        let rounded = Int64(max(0, bytesPerSec).rounded())
+        return "\(formatBytes(rounded))/s"
     }
 }
 
@@ -1116,6 +1189,8 @@ private struct EasyTierStatusSnapshot {
     let running: Bool
     let localHostname: String
     let localIPv4: String
+    let totalRxBytes: Int64
+    let totalTxBytes: Int64
     let errorMsg: String?
     let peers: [EasyTierPeerEntry]
 
@@ -1165,36 +1240,70 @@ private struct EasyTierStatusSnapshot {
             }
         }
 
+        // 先建立 peer_id -> (hostname, ipv4) 索引，便于为中继节点解析“经由哪一跳”。
+        let rawRoutes = root["routes"] as? [[String: Any]] ?? []
+        var routeMetaByPeerID: [Int: (hostname: String, ipv4: String)] = [:]
+        for route in rawRoutes {
+            guard let pid = Self.intValue(route["peer_id"]) else { continue }
+            let host = (route["hostname"] as? String) ?? ""
+            let ip = Self.extractIPv4(from: route["ipv4_addr"] as? [String: Any], includeMask: false) ?? ""
+            routeMetaByPeerID[pid] = (host, ip)
+        }
+
         var entries: [EasyTierPeerEntry] = []
         var seenPeerIDs = Set<Int>()
-        if let rawRoutes = root["routes"] as? [[String: Any]] {
-            for route in rawRoutes {
-                guard let pid = Self.intValue(route["peer_id"]) else { continue }
-                seenPeerIDs.insert(pid)
-                let link = linkByPeerID[pid]
-                let routeHost = (route["hostname"] as? String) ?? ""
-                let ipv4 = Self.extractIPv4(from: route["ipv4_addr"] as? [String: Any], includeMask: false) ?? ""
-                let cost = Self.intValue(route["cost"]) ?? (link != nil ? 1 : 2)
-                let routeLatency = Self.intValue(route["path_latency"])
-                let effectiveLatency: Int? = {
-                    if let l = link?.latencyMs, l > 0 { return l }
-                    if let r = routeLatency, r > 0 { return r }
-                    return nil
+        for route in rawRoutes {
+            guard let pid = Self.intValue(route["peer_id"]) else { continue }
+            seenPeerIDs.insert(pid)
+            let link = linkByPeerID[pid]
+            let routeHost = (route["hostname"] as? String) ?? ""
+            let ipv4 = Self.extractIPv4(from: route["ipv4_addr"] as? [String: Any], includeMask: false) ?? ""
+            let cost = Self.intValue(route["cost"]) ?? (link != nil ? 1 : 2)
+            let effectiveCost = link != nil ? 1 : max(1, cost)
+            let routeLatency = Self.intValue(route["path_latency"])
+            let effectiveLatency: Int? = {
+                if let l = link?.latencyMs, l > 0 { return l }
+                if let r = routeLatency, r > 0 { return r }
+                return nil
+            }()
+            let cidrs = route["proxy_cidrs"] as? [String] ?? []
+            let routeRx = Self.int64Value(route["rx_bytes"]) ?? 0
+            let routeTx = Self.int64Value(route["tx_bytes"]) ?? 0
+
+            var nextHopLabel = ""
+            if effectiveCost > 1,
+               let hopID = Self.intValue(route["next_hop_peer_id"]),
+               hopID != pid {
+                let hopLink = linkByPeerID[hopID]
+                let hopMeta = routeMetaByPeerID[hopID]
+                let hopName: String = {
+                    if let h = hopMeta?.hostname, !h.isEmpty { return h }
+                    if let h = hopLink?.hostname, !h.isEmpty { return h }
+                    if let ip = hopMeta?.ipv4, !ip.isEmpty { return ip }
+                    return "Peer #\(hopID)"
                 }()
-                let cidrs = route["proxy_cidrs"] as? [String] ?? []
-                entries.append(EasyTierPeerEntry(
-                    id: pid,
-                    hostname: routeHost.isEmpty ? (link?.hostname ?? "") : routeHost,
-                    ipv4: ipv4,
-                    cost: link != nil ? 1 : max(1, cost),
-                    latencyMs: effectiveLatency,
-                    tunnelType: link?.tunnelType ?? "",
-                    remoteURL: link?.remoteURL ?? "",
-                    proxyCIDRs: cidrs,
-                    rxBytes: link?.rxBytes ?? 0,
-                    txBytes: link?.txBytes ?? 0
-                ))
+                if let hopURL = hopLink?.remoteURL, !hopURL.isEmpty {
+                    nextHopLabel = "经由 \(hopName) (\(hopURL))"
+                } else if let hopIP = hopMeta?.ipv4, !hopIP.isEmpty, hopIP != hopName {
+                    nextHopLabel = "经由 \(hopName) (\(hopIP))"
+                } else {
+                    nextHopLabel = "经由 \(hopName)"
+                }
             }
+
+            entries.append(EasyTierPeerEntry(
+                id: pid,
+                hostname: routeHost.isEmpty ? (link?.hostname ?? "") : routeHost,
+                ipv4: ipv4,
+                cost: effectiveCost,
+                latencyMs: effectiveLatency,
+                tunnelType: link?.tunnelType ?? "",
+                remoteURL: link?.remoteURL ?? "",
+                nextHopLabel: nextHopLabel,
+                proxyCIDRs: cidrs,
+                rxBytes: link?.rxBytes ?? routeRx,
+                txBytes: link?.txBytes ?? routeTx
+            ))
         }
 
         // 兜底：已在直连表里但尚未同步路由的节点也显示出来。
@@ -1207,6 +1316,7 @@ private struct EasyTierStatusSnapshot {
                 latencyMs: link.latencyMs,
                 tunnelType: link.tunnelType,
                 remoteURL: link.remoteURL,
+                nextHopLabel: "",
                 proxyCIDRs: [],
                 rxBytes: link.rxBytes,
                 txBytes: link.txBytes
@@ -1218,10 +1328,17 @@ private struct EasyTierStatusSnapshot {
             return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
         }
 
+        let fallbackTotalRx = linkByPeerID.values.reduce(Int64(0)) { $0 + $1.rxBytes }
+        let fallbackTotalTx = linkByPeerID.values.reduce(Int64(0)) { $0 + $1.txBytes }
+        let totalRxBytes = Self.int64Value(myNode["rx_bytes"]) ?? fallbackTotalRx
+        let totalTxBytes = Self.int64Value(myNode["tx_bytes"]) ?? fallbackTotalTx
+
         return EasyTierStatusSnapshot(
             running: running,
             localHostname: localHostname,
             localIPv4: localIPv4,
+            totalRxBytes: totalRxBytes,
+            totalTxBytes: totalTxBytes,
             errorMsg: errorMsg,
             peers: entries
         )

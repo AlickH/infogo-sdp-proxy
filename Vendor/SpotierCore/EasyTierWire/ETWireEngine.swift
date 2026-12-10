@@ -81,6 +81,10 @@ final class ETWireEngine: @unchecked Sendable {
     // MARK: - 内部状态
 
     private let stateLock = NSLock()
+    private let trafficLock = NSLock()
+    private var peerTrafficStats: [UInt32: (rxBytes: UInt64, txBytes: UInt64)] = [:]
+    private var closedLinksRxBytes: UInt64 = 0
+    private var closedLinksTxBytes: UInt64 = 0
     private var configuration: MeshEngineConfiguration?
     private var links: [UInt32: ETPeerLink] = [:]
     private var routes: [UInt32: RouteInfo] = [:]
@@ -220,6 +224,7 @@ final class ETWireEngine: @unchecked Sendable {
             runningListenerURLs.removeAll()
             dynamicPortMappings.removeAll()
         }
+        resetTrafficStats()
         resetRoutesForStart()
 
         seedSelfRoute()
@@ -336,6 +341,11 @@ final class ETWireEngine: @unchecked Sendable {
         wireGuardListeners.removeAll()
         for listener in currentWGListeners { listener.close() }
         stateLock.unlock()
+        trafficLock.lock()
+        peerTrafficStats.removeAll()
+        closedLinksRxBytes = 0
+        closedLinksTxBytes = 0
+        trafficLock.unlock()
         if !oldMappings.isEmpty {
             DispatchQueue.global().async {
                 for mapping in oldMappings { NATPortMapper.deleteMapping(mapping) }
@@ -353,12 +363,19 @@ final class ETWireEngine: @unchecked Sendable {
         let currentVirtualIPv4 = virtualIPv4
         stateLock.unlock()
 
+        trafficLock.lock()
+        let trafficSnapshot = peerTrafficStats
+        let closedRx = closedLinksRxBytes
+        let closedTx = closedLinksTxBytes
+        trafficLock.unlock()
+
         var routeRows: [[String: Any]] = []
         for route in routesSnapshot.sorted(by: { $0.peerID < $1.peerID }) {
             let hopEntry = withStateLock { nextHopTable[route.peerID] }
             let resolvedHop = hopEntry?.nextHop ?? nextHopPeerID(for: route.peerID) ?? route.peerID
             let resolvedCost = hopEntry?.pathLen ?? Int(route.cost)
             let resolvedLatency = Int(hopEntry?.pathLatencyMs ?? 0)
+            let peerTraffic = trafficSnapshot[route.peerID] ?? (0, 0)
             var row: [String: Any] = [
                 "peer_id": Int(route.peerID),
                 "next_hop_peer_id": Int(resolvedHop),
@@ -368,6 +385,8 @@ final class ETWireEngine: @unchecked Sendable {
                 "hostname": route.hostname,
                 "inst_id": "",
                 "version": route.agentVersion,
+                "rx_bytes": peerTraffic.rxBytes,
+                "tx_bytes": peerTraffic.txBytes,
             ]
             if let ip = route.ipv4, let value = Self.ipv4Value(ip) {
                 row["ipv4_addr"] = [
@@ -409,32 +428,33 @@ final class ETWireEngine: @unchecked Sendable {
             ])
         }
 
+        let totalRxBytes = linksSnapshot.reduce(closedRx) { $0 &+ UInt64(max(0, $1.rxBytes)) }
+        let totalTxBytes = linksSnapshot.reduce(closedTx) { $0 &+ UInt64(max(0, $1.txBytes)) }
+        var myNodeInfo: [String: Any] = [
+            "hostname": hostname,
+            "version": "2.6.4-wire",
+            "peer_id": Int(localPeerID),
+            "rx_bytes": totalRxBytes,
+            "tx_bytes": totalTxBytes,
+        ]
+        if let currentVirtualIPv4,
+           let address = currentVirtualIPv4.split(separator: "/").first,
+           let value = Self.ipv4Value(String(address)) {
+            myNodeInfo["virtual_ipv4"] = [
+                "address": ["addr": Int(value)],
+                "network_length": virtualIPv4NetworkLength,
+            ]
+        }
+
         var info: [String: Any] = [
             "dev_name": hostname,
-            "my_node_info": [
-                "hostname": hostname,
-                "version": "2.6.4-wire",
-                "peer_id": Int(localPeerID),
-            ],
+            "my_node_info": myNodeInfo,
             "events": events,
             "routes": routeRows,
             "peers": peerRows,
             "peer_route_pairs": [],
             "running": status == .running,
         ]
-        if let currentVirtualIPv4,
-           let address = currentVirtualIPv4.split(separator: "/").first,
-           let value = Self.ipv4Value(String(address)) {
-            info["my_node_info"] = [
-                "virtual_ipv4": [
-                    "address": ["addr": Int(value)],
-                    "network_length": virtualIPv4NetworkLength,
-                ],
-                "hostname": hostname,
-                "version": "2.6.4-wire",
-                "peer_id": Int(localPeerID),
-            ]
-        }
         if let lastError {
             info["error_msg"] = lastError
         }
@@ -503,14 +523,45 @@ final class ETWireEngine: @unchecked Sendable {
         }
         do {
             try link.sendData(data, to: destinationPeer)
+            recordPeerTx(peerID: destinationPeer, bytes: data.count)
         } catch {
             log("发送数据包失败：\(error.localizedDescription)")
         }
     }
 
+    private func resetTrafficStats() {
+        trafficLock.lock()
+        peerTrafficStats.removeAll()
+        closedLinksRxBytes = 0
+        closedLinksTxBytes = 0
+        trafficLock.unlock()
+    }
+
+    private func recordPeerTx(peerID: UInt32, bytes: Int) {
+        guard bytes > 0 else { return }
+        trafficLock.lock()
+        var stat = peerTrafficStats[peerID] ?? (0, 0)
+        stat.txBytes &+= UInt64(bytes)
+        peerTrafficStats[peerID] = stat
+        trafficLock.unlock()
+    }
+
+    private func recordPeerRx(peerID: UInt32, bytes: Int) {
+        guard bytes > 0 else { return }
+        trafficLock.lock()
+        var stat = peerTrafficStats[peerID] ?? (0, 0)
+        stat.rxBytes &+= UInt64(bytes)
+        peerTrafficStats[peerID] = stat
+        trafficLock.unlock()
+    }
+
     // MARK: - 链路管理
 
     func linkClosed(_ link: ETPeerLink) {
+        trafficLock.lock()
+        closedLinksRxBytes &+= UInt64(max(0, link.rxBytes))
+        closedLinksTxBytes &+= UInt64(max(0, link.txBytes))
+        trafficLock.unlock()
         stateLock.lock()
         if links[link.remotePeerID] === link {
             links.removeValue(forKey: link.remotePeerID)
@@ -1308,6 +1359,7 @@ final class ETWireEngine: @unchecked Sendable {
             log("收到 KCP 代理包但未开启 KCP，type=\(type) from=\(peerID)")
             return
         }
+        recordPeerRx(peerID: peerID, bytes: payload.count)
         kcpProxy.handlePeerKCPPacket(type: type, payload: payload)
     }
 
@@ -1316,6 +1368,7 @@ final class ETWireEngine: @unchecked Sendable {
         let destination = Self.ipv4String(payload.etReadUInt32BE(at: 16))
         // 目标是自己（虚拟 IP）或本机同网段 → 交给 utun/上层。
         if destination == localIPv4 || destinationPeerID == localPeerID {
+            recordPeerRx(peerID: peerID, bytes: payload.count)
             outboundContinuation.yield(PacketTunnelPacket(data: payload, protocolFamily: AF_INET))
             outboundHandler?(payload)
             return
@@ -1380,6 +1433,7 @@ final class ETWireEngine: @unchecked Sendable {
         }
         do {
             try link.sendPayload(type: type, to: peerID, payload: payload)
+            recordPeerTx(peerID: peerID, bytes: payload.count)
         } catch {
             log("KCP 代理：发送 type=\(type) 失败：\(error.localizedDescription)")
         }
