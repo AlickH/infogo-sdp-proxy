@@ -177,8 +177,9 @@ final class ZeroTierEngine: TunnelEngine {
         if let value = config["primaryPort"] as? Int, value > 0 {
             bridge["primaryPort"] = value
         }
-        if let value = config["tcpFallback"] as? Bool {
-            bridge["tcpFallback"] = value
+        if (config["tcpFallback"] as? Bool) == true {
+            // Z4：官方 VL1 仅 UDP，tcpFallback 已废弃；旧配置保留兼容但忽略。
+            Diag.log("zerotier", "tcpFallback 配置已废弃，忽略（官方根不提供 TCP VL1）")
         }
         if !parsedOrbits.isEmpty {
             bridge["orbit"] = parsedOrbits

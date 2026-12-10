@@ -5,8 +5,8 @@ import Foundation
 ///
 /// 负责：
 /// - Planet / Moon 根服务器全端点连接（IPv4/IPv6 多端点探测 + RTT 选优）与 `HELLO` / `OK` / `WHOIS` / `ECHO` / `RENDEZVOUS` / `PUSH_DIRECT_PATHS` 信令
+/// - `HELLO`/`OK(HELLO)` 携带的世界（planet/moon）更新接收、验签、替换与持久化（stateDir）
 /// - `NETWORK_CONFIG_REQUEST` / `NETWORK_CONFIG` 分片重组、本地磁盘缓存预热与配置应用
-/// - 经物理网卡直连（`DirectEgress.dial`）的 TCP 443 回退中继（全控制/数据面统一走回退）
 /// - Per-peer VL1 `packetID` 防重放窗口与新节点 2 MiB PoW 身份校验
 /// - `FRAME` / `EXT_FRAME` / `MULTICAST_FRAME` 虚拟以太网帧收发
 final class ZTNode: @unchecked Sendable {
@@ -16,6 +16,7 @@ final class ZTNode: @unchecked Sendable {
         var directEndpoint: WGEndpoint?
         var candidateEndpoints: [WGEndpoint] = []
         var lastReceive: Date = .distantPast
+        var lastPathProbeAt: Date = .distantPast
         var rtt: TimeInterval? = nil
         var isRoot: Bool = false
         var lastComSentAt: Date = .distantPast
@@ -54,16 +55,24 @@ final class ZTNode: @unchecked Sendable {
     }
 
     static let maxUDPPayload = 1432
+    /// 直连路径过期阈值（对齐官方 `ZT_PEER_PATH_EXPIRATION = 60000*4+3000` ms = 243s）。
+    static let peerPathExpiration: TimeInterval = 243
+    /// 过期路径重探最小间隔（对齐官方 `ZT_PEER_PING_PERIOD` = 60s 量级）。
+    static let peerPathProbeInterval: TimeInterval = 60
 
     let identity: ZTIdentity
     let networkID: UInt64
+    /// 初始 planet（信任锚）；运行期以 `currentPlanet` 为准（可被根的签名更新替换）。
     let planet: ZTWorld
     private let listenPort: UInt16
-    private let orbitSeeds: [(worldID: UInt64, seed: ZTAddress)]
+    private var orbitSeeds: [(worldID: UInt64, seed: ZTAddress)]
     private let stateDir: String?
-    private let tcpFallbackEnabled: Bool
     private let lock = NSLock()
-    private let tcpQueue = DispatchQueue(label: "com.alick.flame.zt.tcpfallback", qos: .utility)
+    /// 当前 planet 与已接受的 moons（锁内访问）；启动时先以初始 planet 为准。
+    private var currentPlanet: ZTWorld
+    private var moons: [UInt64: ZTWorld] = [:]
+    /// init 传入的额外根（Runtime 从 moons.d 加载）地址集合，重算根表时保留。
+    private let extraRootAddrs: [ZTAddress]
 
     private let udp: WGUDPTransport
     private var peers: [ZTAddress: PeerState] = [:]
@@ -84,10 +93,6 @@ final class ZTNode: @unchecked Sendable {
     private var onIPPacket: ((Data) -> Void)?
     private var onConfigUpdated: ((ZTNetworkConfig) -> Void)?
     private var timer: DispatchSourceTimer?
-    private var tcpFallbackStream: ProxyStream?
-    private var tcpFallbackRxBuf = Data()
-    private var tcpFallbackReady = false
-    private var tcpFallbackConnecting = false
     private var startedAt = Date()
     private var running = false
     private var lastConfigRequest: Date = .distantPast
@@ -101,14 +106,20 @@ final class ZTNode: @unchecked Sendable {
          extraRoots: [ZTWorldRoot] = [],
          orbitSeeds: [(worldID: UInt64, seed: ZTAddress)] = [],
          stateDir: String? = nil,
+         // 兼容旧配置：官方 VL1 仅 UDP 承载、根服务器不提供 TCP VL1 服务，
+         // 该参数已无代码路径，仅为保留旧调用方签名而忽略（见 Z4）。
          tcpFallback: Bool = false) {
         self.identity = identity
         self.networkID = networkID
         self.planet = planet
+        self.currentPlanet = planet
         self.listenPort = listenPort
         self.orbitSeeds = orbitSeeds
         self.stateDir = stateDir
-        self.tcpFallbackEnabled = tcpFallback
+        self.extraRootAddrs = extraRoots.map { $0.identity.address }
+        if tcpFallback {
+            Diag.log("zerotier", "tcpFallback 配置已废弃（官方根不提供 TCP VL1），忽略")
+        }
         self.udp = WGUDPTransport(listenPort: listenPort)
 
         for root in planet.roots + extraRoots {
@@ -164,6 +175,7 @@ final class ZTNode: @unchecked Sendable {
             self?.handleDatagram(datagram, from: srcEP)
         }
 
+        loadPersistedWorlds()
         sendHelloToRoots()
         for entry in orbitSeeds {
             sendWhois(target: entry.seed)
@@ -183,17 +195,12 @@ final class ZTNode: @unchecked Sendable {
         lock.lock()
         running = false
         let t = timer; timer = nil
-        let tcp = tcpFallbackStream; tcpFallbackStream = nil
-        tcpFallbackReady = false
-        tcpFallbackConnecting = false
-        tcpFallbackRxBuf.removeAll()
         pendingHellos.removeAll()
         onIPPacket = nil
         onConfigUpdated = nil
         ipLink = nil
         lock.unlock()
         t?.cancel()
-        tcp?.cancel()
         udp.stop()
     }
 
@@ -213,7 +220,7 @@ final class ZTNode: @unchecked Sendable {
         let cfg = config
         let now = Date()
         let peerList = peers.values.filter { !$0.isRoot || now.timeIntervalSince($0.lastReceive) < 120 }
-        let online = peers.values.contains { $0.isRoot && now.timeIntervalSince($0.lastReceive) < 120 } || tcpFallbackReady
+        let online = peers.values.contains { $0.isRoot && now.timeIntervalSince($0.lastReceive) < 120 }
         var rootEPs: [String] = []
         for addr in rootAddresses {
             guard let p = peers[addr] else { continue }
@@ -281,20 +288,28 @@ final class ZTNode: @unchecked Sendable {
         lock.lock()
         let alive = running
         let activeLeaves = peers.values.filter { !$0.isRoot && now.timeIntervalSince($0.lastReceive) < 120 }
-        let hasConfig = (config != nil)
-        let udpRootAlive = rootAddresses.contains {
-            if let last = peers[$0]?.lastReceive { return now.timeIntervalSince(last) < 60 }
-            return false
+        // Z3：直连路径过期（>=243s 无入站）后清掉 directEndpoint，改向候选端点集
+        // 主动重探（HELLO），不等自然流量；重探节流为 60s 一轮。不做完整多路径优选。
+        var staleProbes: [(peer: PeerState, endpoints: [WGEndpoint])] = []
+        for addr in Array(peers.keys) {
+            guard var p = peers[addr], !p.isRoot,
+                  now.timeIntervalSince(p.lastReceive) >= Self.peerPathExpiration,
+                  now.timeIntervalSince(p.lastPathProbeAt) >= Self.peerPathProbeInterval else { continue }
+            var eps = p.candidateEndpoints
+            if let direct = p.directEndpoint {
+                p.directEndpoint = nil
+                if !eps.contains(direct) { eps.insert(direct, at: 0) }
+            }
+            guard !eps.isEmpty else { continue }
+            p.lastPathProbeAt = now
+            peers[addr] = p
+            staleProbes.append((p, eps))
         }
-        let shouldStartTCPFallback = tcpFallbackEnabled && !udpRootAlive && tcpFallbackStream == nil && !tcpFallbackConnecting
-            && now.timeIntervalSince(startedAt) >= 5
+        let hasConfig = (config != nil)
         fragAssemblies = fragAssemblies.filter { now.timeIntervalSince($0.value.updatedAt) < 10 }
         pendingHellos = pendingHellos.filter { now.timeIntervalSince($0.value.sentAt) < 15 }
         lock.unlock()
         guard alive else { return }
-        if shouldStartTCPFallback {
-            startTCPFallback()
-        }
         sendHelloToRoots()
         requestNetworkConfigIfNeeded(force: false)
         if hasConfig {
@@ -304,6 +319,11 @@ final class ZTNode: @unchecked Sendable {
         for leaf in activeLeaves {
             if let ep = leaf.directEndpoint {
                 sendHello(to: leaf, endpoint: ep)
+            }
+        }
+        for probe in staleProbes {
+            for ep in probe.endpoints.prefix(4) {
+                sendHello(to: probe.peer, endpoint: ep)
             }
         }
     }
@@ -346,25 +366,7 @@ final class ZTNode: @unchecked Sendable {
 
     // MARK: - VL1 报文构造与发送
 
-    private func shouldUseTCPFallback(forDirectEndpoint ep: WGEndpoint?) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard tcpFallbackEnabled && tcpFallbackReady else { return false }
-        let now = Date()
-        let udpRootAlive = rootAddresses.contains {
-            if let last = peers[$0]?.lastReceive { return now.timeIntervalSince(last) < 60 }
-            return false
-        }
-        if udpRootAlive { return false }
-        if case .virtual = ep { return true }
-        return true
-    }
-
     private func sendWire(_ data: Data, to endpoint: WGEndpoint) {
-        if shouldUseTCPFallback(forDirectEndpoint: endpoint) {
-            sendOverTCPFallback(data)
-            return
-        }
         udp.send(data, to: endpoint)
     }
 
@@ -386,10 +388,32 @@ final class ZTNode: @unchecked Sendable {
         appendBE64(&body, UInt64(Date().timeIntervalSince1970 * 1000))
         identity.appendBinary(to: &body, includePrivate: false)
         ZTWorld.appendInetAddress(endpoint, to: &body)
-        appendBE64(&body, planet.id)
-        appendBE64(&body, planet.timestamp)
+        lock.lock()
+        let curPlanet = currentPlanet
+        let curMoons = moons
+        let seeds = orbitSeeds
+        lock.unlock()
+        appendBE64(&body, curPlanet.id)
+        appendBE64(&body, curPlanet.timestamp)
+        // 尾随 moon 列表（对齐 Peer::sendHELLO）：已有 moons + 尚在 orbitSeeds 中待加入的 world。
+        var wanted: [(id: UInt64, ts: UInt64)] = curMoons.values.map { ($0.id, $0.timestamp) }
+        for seed in seeds where curMoons[seed.worldID] == nil {
+            wanted.append((seed.worldID, 0))
+        }
+        appendBE16(&body, UInt16(wanted.count))
+        let moonStart = body.count
+        for m in wanted {
+            body.append(ZTWorldType.moon.rawValue)
+            appendBE64(&body, m.id)
+            appendBE64(&body, m.ts)
+        }
 
         var pkt = ZTPacket(destination: peer.identity.address, source: identity.address, verb: .hello, payload: body)
+        if wanted.count > 0 {
+            pkt.cryptField(sharedKey: peer.sharedKey,
+                           start: ZTPacket.payloadOffset + moonStart,
+                           length: body.count - moonStart)
+        }
         if (try? pkt.armor(sharedKey: peer.sharedKey, encrypt: false)) != nil {
             lock.lock()
             pendingHellos[pkt.packetID] = (peer.identity.address, Date())
@@ -739,17 +763,8 @@ final class ZTNode: @unchecked Sendable {
 
         lock.lock()
         let relayEP = bestRootRelayEndpointLocked()
-        let udpRootAlive = rootAddresses.contains {
-            if let last = peers[$0]?.lastReceive { return Date().timeIntervalSince(last) < 60 }
-            return false
-        }
-        let useTCP = tcpFallbackEnabled && tcpFallbackReady && !udpRootAlive && peer.directEndpoint == nil
         lock.unlock()
 
-        if useTCP {
-            for w in wireParts { sendOverTCPFallback(w) }
-            return
-        }
         let targetEP = peer.directEndpoint ?? relayEP
         guard let targetEP else { return }
         for w in wireParts {
@@ -804,13 +819,20 @@ final class ZTNode: @unchecked Sendable {
         peers[srcAddr]?.lastReceive = Date()
         if pkt.hops == 0, case .udp = srcEP {
             peers[srcAddr]?.directEndpoint = srcEP
+            // 学习到的直连端点也记入候选集，供路径过期后重探（Z3 最小语义）。
+            if peers[srcAddr]?.candidateEndpoints.contains(srcEP) != true {
+                peers[srcAddr]?.candidateEndpoints.append(srcEP)
+            }
         }
         lock.unlock()
 
         let payload = pkt.payload
         switch pkt.verb {
         case .hello:
-            replyOK(inRePacketID: pkt.packetID, inReVerb: .hello, to: peer, endpoint: srcEP)
+            let req = Self.parseHelloWorldRequest(payload: payload, sharedKey: peer.sharedKey, packetID: pkt.packetID)
+            replyOK(inRePacketID: pkt.packetID, inReVerb: .hello, to: peer, endpoint: srcEP,
+                    peerPlanetID: req?.planetID ?? 0, peerPlanetTS: req?.planetTS ?? 0,
+                    peerMoons: req?.moons ?? [])
 
         case .echo:
             replyOK(inRePacketID: pkt.packetID, inReVerb: .echo, to: peer, endpoint: srcEP)
@@ -912,6 +934,9 @@ final class ZTNode: @unchecked Sendable {
         state.sharedKey = sharedKey
         if pkt.hops == 0, case .udp = srcEP {
             state.directEndpoint = srcEP
+            if !state.candidateEndpoints.contains(srcEP) {
+                state.candidateEndpoints.append(srcEP)
+            }
         }
         state.lastReceive = Date()
         guard state.acceptPacketID(pkt.packetID) else {
@@ -921,10 +946,66 @@ final class ZTNode: @unchecked Sendable {
         peers[senderID.address] = state
         lock.unlock()
 
-        replyOK(inRePacketID: pkt.packetID, inReVerb: .hello, to: state, endpoint: srcEP)
+        let req = Self.parseHelloWorldRequest(payload: pkt.payload, sharedKey: sharedKey, packetID: pkt.packetID)
+        replyOK(inRePacketID: pkt.packetID, inReVerb: .hello, to: state, endpoint: srcEP,
+                peerPlanetID: req?.planetID ?? 0, peerPlanetTS: req?.planetTS ?? 0,
+                peerMoons: req?.moons ?? [])
     }
 
-    private func replyOK(inRePacketID: UInt64, inReVerb: ZTVerb, to peer: PeerState, endpoint: WGEndpoint) {
+    /// 解析 HELLO 尾随的世界请求段（对齐 `_doHELLO`）：
+    /// `[externalAddr][planetID][planetTS][moonCount:u16BE][type,id,ts]…`，
+    /// moon 段在 armor 之外另以 cryptField 加密，解析前先解密副本。
+    static func parseHelloWorldRequest(payload: Data, sharedKey: Data, packetID: UInt64)
+        -> (planetID: UInt64, planetTS: UInt64, moons: [(id: UInt64, ts: UInt64)])? {
+        // 身份从 offset 13 起（proto1+major1+minor1+rev2+ts8）
+        guard let (_, consumed) = try? ZTIdentity.parseBinary(payload, offset: 13) else { return nil }
+        var pos = 13 + consumed
+        guard let (_, epN) = try? ZTWorld.parseInetAddress(payload, offset: pos) else { return (0, 0, []) }
+        pos += epN
+        guard payload.count - pos >= 16 else { return (0, 0, []) }
+        func be64(_ at: Int) -> UInt64 {
+            var v: UInt64 = 0
+            for k in 0..<8 { v = (v << 8) | UInt64(payload[payload.startIndex + at + k]) }
+            return v
+        }
+        let planetID = be64(pos); let planetTS = be64(pos + 8)
+        pos += 16
+        var moons: [(UInt64, UInt64)] = []
+        if payload.count - pos >= 2 {
+            // cryptField 解密：构造仅含 packetID 头的临时包复用 ZTPacket.cryptField，
+            // IV 取 packetID 大端字节（末字节掩低3位）。
+            var tail = Data(payload[pos..<payload.endIndex])
+            var tmp = Data(count: ZTPacket.payloadOffset)
+            var idBytes = Data()
+            for shift in stride(from: 56, through: 0, by: -8) {
+                idBytes.append(UInt8((packetID >> UInt64(shift)) & 0xFF))
+            }
+            tmp.replaceSubrange(0..<8, with: idBytes)
+            tmp.append(tail)
+            var wrap = ZTPacket(wire: tmp) ?? ZTPacket(destination: ZTAddress(0), source: ZTAddress(0), verb: .nop)
+            wrap.cryptField(sharedKey: sharedKey, start: ZTPacket.payloadOffset, length: tail.count)
+            tail = Data(wrap.data[wrap.data.startIndex + ZTPacket.payloadOffset..<wrap.data.endIndex])
+            let count = (Int(tail[tail.startIndex]) << 8) | Int(tail[tail.startIndex + 1])
+            var off = 2
+            for _ in 0..<count {
+                guard off + 17 <= tail.count else { break }
+                if tail[tail.startIndex + off] == ZTWorldType.moon.rawValue {
+                    var id: UInt64 = 0; var ts: UInt64 = 0
+                    for k in 0..<8 {
+                        id = (id << 8) | UInt64(tail[tail.startIndex + off + 1 + k])
+                        ts = (ts << 8) | UInt64(tail[tail.startIndex + off + 9 + k])
+                    }
+                    moons.append((id, ts))
+                }
+                off += 17
+            }
+        }
+        return (planetID, planetTS, moons)
+    }
+
+    private func replyOK(inRePacketID: UInt64, inReVerb: ZTVerb, to peer: PeerState, endpoint: WGEndpoint,
+                         peerPlanetID: UInt64 = 0, peerPlanetTS: UInt64 = 0,
+                         peerMoons: [(id: UInt64, ts: UInt64)] = []) {
         var body = Data()
         body.append(inReVerb.rawValue)
         appendBE64(&body, inRePacketID)
@@ -932,6 +1013,23 @@ final class ZTNode: @unchecked Sendable {
             appendBE64(&body, UInt64(Date().timeIntervalSince1970 * 1000))
             body.append(12); body.append(1); body.append(14); appendBE16(&body, 0)
             ZTWorld.appendInetAddress(endpoint, to: &body)
+            // 世界更新段（对齐 _doHELLO 的 OK 构建）：peer 的 planet 比 ours 旧（同 id）
+            // 或 peer 请求的 moon 比 ours 旧时回带新版世界，2B BE16 长度占位后回填。
+            lock.lock()
+            let curPlanet = currentPlanet
+            let curMoons = moons
+            lock.unlock()
+            var worlds = Data()
+            if peerPlanetID != 0, peerPlanetID == curPlanet.id, curPlanet.timestamp > peerPlanetTS {
+                worlds.append(curPlanet.serialize(forSign: false))
+            }
+            for m in curMoons.values {
+                if let req = peerMoons.first(where: { $0.id == m.id }), m.timestamp > req.ts {
+                    worlds.append(m.serialize(forSign: false))
+                }
+            }
+            appendBE16(&body, UInt16(worlds.count))
+            body.append(worlds)
         }
         var pkt = ZTPacket(destination: peer.identity.address, source: identity.address, verb: .ok, payload: body)
         if (try? pkt.armor(sharedKey: peer.sharedKey, encrypt: true)) != nil {
@@ -957,6 +1055,7 @@ final class ZTNode: @unchecked Sendable {
                 }
             }
             lock.unlock()
+            handleHelloWorldUpdates(rest: rest, from: srcAddr)
         case .whois:
             if let (peerID, _) = try? ZTIdentity.parseBinary(rest, offset: 0),
                (try? peerID.validate()) != nil,
@@ -1002,6 +1101,174 @@ final class ZTNode: @unchecked Sendable {
         default:
             break
         }
+    }
+
+    // MARK: - 世界（planet/moon）更新（Z2，对齐 _doOK 的处理与 Topology::addWorld）
+
+    /// OK(HELLO) 尾段：`[ts8][ver5][externalAddr][worldsLen:u16BE][world…]`。
+    /// 仅当发送方是当前根（planet/moon 根表）或 orbitSeed 时才反序列化接受（shouldAcceptWorldUpdateFrom）。
+    private func handleHelloWorldUpdates(rest: Data, from srcAddr: ZTAddress) {
+        // rest = ts(8) + proto/major/minor/rev(5) + external + worldsLen + worlds
+        var pos = 13
+        guard rest.count > pos,
+              let (_, epN) = try? ZTWorld.parseInetAddress(rest, offset: pos) else { return }
+        pos += epN
+        guard rest.count - pos >= 2 else { return }
+        let worldsLen = Int(readBE16(rest, pos))
+        pos += 2
+        guard worldsLen > 0, pos + worldsLen <= rest.count else { return }
+        lock.lock()
+        let accept = shouldAcceptWorldUpdateFromLocked(srcAddr)
+        lock.unlock()
+        guard accept else { return }
+        let end = pos + worldsLen
+        while pos < end {
+            guard let (world, consumed) = try? ZTWorld.parseWorld(rest, offset: pos), consumed > 0 else { break }
+            pos += consumed
+            if applyWorldUpdate(world, from: srcAddr) {
+                Diag.log("zerotier", "世界更新已接受 type=\(world.type.rawValue) id=\(world.id) ts=\(world.timestamp)")
+            }
+        }
+    }
+
+    private func shouldAcceptWorldUpdateFromLocked(_ addr: ZTAddress) -> Bool {
+        if rootAddresses.contains(addr) { return true }
+        return orbitSeeds.contains { $0.seed == addr }
+    }
+
+    /// 验签并替换世界；成功才持久化。返回是否接受。
+    private func applyWorldUpdate(_ world: ZTWorld, from srcAddr: ZTAddress) -> Bool {
+        guard world.type == .planet || world.type == .moon, world.validateRoots() else { return false }
+        lock.lock()
+        let accepted: Bool
+        switch world.type {
+        case .planet:
+            accepted = currentPlanet.shouldBeReplacedBy(world)
+            if accepted { currentPlanet = world }
+        case .moon:
+            if let existing = moons[world.id] {
+                accepted = existing.shouldBeReplacedBy(world)
+                if accepted { moons[world.id] = world }
+            } else {
+                // 新 moon：仅当 orbitSeed 指认该 world 且其根包含 seed 时接受（对齐 addWorld）。
+                let seedOK = orbitSeeds.contains { seed in
+                    seed.worldID == world.id && world.roots.contains { $0.identity.address == seed.seed }
+                }
+                accepted = seedOK
+                if accepted {
+                    moons[world.id] = world
+                    orbitSeeds.removeAll { $0.worldID == world.id }
+                }
+            }
+        case .null:
+            accepted = false
+        }
+        if accepted {
+            installRootPeersLocked(world.roots)
+            refreshRootAddressesLocked()
+        }
+        lock.unlock()
+        if accepted {
+            persistWorld(world)
+            sendHelloToRoots()
+        }
+        return accepted
+    }
+
+    /// 把世界根并入 peers：新根建 PeerState；已有 peer 合并候选端点并标记为根。
+    private func installRootPeersLocked(_ roots: [ZTWorldRoot]) {
+        for root in roots {
+            let sorted = root.endpoints.sorted { lhs, rhs in
+                let lV6 = lhs.description.hasPrefix("[")
+                let rV6 = rhs.description.hasPrefix("[")
+                return !lV6 && rV6
+            }
+            if var p = peers[root.identity.address] {
+                p.identity = root.identity
+                p.isRoot = true
+                for ep in sorted where !p.candidateEndpoints.contains(ep) {
+                    p.candidateEndpoints.append(ep)
+                }
+                if p.directEndpoint == nil { p.directEndpoint = sorted.first }
+                peers[root.identity.address] = p
+            } else if let key = try? identity.agree(with: root.identity) {
+                peers[root.identity.address] = PeerState(
+                    identity: root.identity, sharedKey: key,
+                    directEndpoint: sorted.first, candidateEndpoints: sorted,
+                    lastReceive: .distantPast, isRoot: true)
+            }
+        }
+    }
+
+    /// 根表 = 当前 planet 根 ∪ 已接受 moons 根 ∪ init 额外根（保持顺序、去重）。
+    private func refreshRootAddressesLocked() {
+        var result: [ZTAddress] = []
+        func appendAddr(_ a: ZTAddress) { if !result.contains(a) { result.append(a) } }
+        for r in currentPlanet.roots { appendAddr(r.identity.address) }
+        for m in moons.values.sorted(by: { $0.id < $1.id }) {
+            for r in m.roots { appendAddr(r.identity.address) }
+        }
+        for a in extraRootAddrs { appendAddr(a) }
+        rootAddresses = result
+        for addr in Array(peers.keys) {
+            peers[addr]?.isRoot = result.contains(addr)
+        }
+    }
+
+    private var planetCacheURL: URL? {
+        guard let stateDir, !stateDir.isEmpty else { return nil }
+        return URL(fileURLWithPath: stateDir, isDirectory: true).appendingPathComponent("planet")
+    }
+
+    private func persistWorld(_ world: ZTWorld) {
+        guard let stateDir, !stateDir.isEmpty else { return }
+        let dir = URL(fileURLWithPath: stateDir, isDirectory: true)
+        let url: URL
+        switch world.type {
+        case .planet:
+            url = dir.appendingPathComponent("planet")
+        case .moon:
+            let moonsDir = dir.appendingPathComponent("moons.d", isDirectory: true)
+            try? FileManager.default.createDirectory(at: moonsDir, withIntermediateDirectories: true,
+                                                     attributes: [.posixPermissions: 0o700])
+            url = moonsDir.appendingPathComponent(String(format: "%016llx.moon", world.id))
+        case .null:
+            return
+        }
+        try? world.serialize(forSign: false).write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    /// 启动加载持久化世界：planet 文件在同 id 且 ts>=初始信任锚时优先（不回退旧根）；
+    /// moons.d/*.moon 全部载入 moons。文件不可信边界与官方 stateObject 相同（本地状态目录）。
+    private func loadPersistedWorlds() {
+        guard let stateDir, !stateDir.isEmpty else { return }
+        let dir = URL(fileURLWithPath: stateDir, isDirectory: true)
+        lock.lock()
+        var changed = false
+        if let url = planetCacheURL, let data = try? Data(contentsOf: url),
+           let (cached, consumed) = try? ZTWorld.parseWorld(data),
+           consumed == data.count, cached.type == .planet,
+           cached.id == planet.id, cached.timestamp >= planet.timestamp,
+           cached.validateRoots() {
+            currentPlanet = cached
+            installRootPeersLocked(cached.roots)
+            changed = true
+            Diag.log("zerotier", "加载持久化 planet id=\(cached.id) ts=\(cached.timestamp)")
+        }
+        let moonsDir = dir.appendingPathComponent("moons.d", isDirectory: true)
+        if let files = try? FileManager.default.contentsOfDirectory(at: moonsDir, includingPropertiesForKeys: nil) {
+            for f in files where f.pathExtension == "moon" {
+                guard let data = try? Data(contentsOf: f),
+                      let (moon, consumed) = try? ZTWorld.parseWorld(data),
+                      consumed == data.count, moon.type == .moon, moon.validateRoots() else { continue }
+                moons[moon.id] = moon
+                installRootPeersLocked(moon.roots)
+                changed = true
+            }
+        }
+        if changed { refreshRootAddressesLocked() }
+        lock.unlock()
     }
 
     private func handleNetworkConfigChunk(payload: Data, packetID: UInt64) {
@@ -1184,104 +1451,6 @@ final class ZTNode: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return Self.reassembleFragmentParts(into: &fragAssemblies, data: data)
-    }
-
-    // MARK: - TCP Fallback Relay (443，经 DirectEgress 物理网卡直连，绕过 utun)
-
-    private func startTCPFallback() {
-        lock.lock()
-        guard running, tcpFallbackStream == nil, !tcpFallbackConnecting else { lock.unlock(); return }
-        let rootHost: String? = rootAddresses.compactMap { addr in
-            if case let .udp(host, _) = peers[addr]?.directEndpoint { return host }
-            return nil
-        }.first
-        guard let rootHost else { lock.unlock(); return }
-        tcpFallbackConnecting = true
-        tcpFallbackReady = false
-        tcpFallbackRxBuf.removeAll()
-        lock.unlock()
-
-        DirectEgress.dial(host: rootHost, port: 443, queue: tcpQueue) { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case .failure:
-                self.lock.lock()
-                self.tcpFallbackConnecting = false
-                self.tcpFallbackReady = false
-                self.lock.unlock()
-            case .success(let stream):
-                self.lock.lock()
-                guard self.running else {
-                    self.tcpFallbackConnecting = false
-                    self.lock.unlock()
-                    stream.cancel()
-                    return
-                }
-                self.tcpFallbackStream = stream
-                self.tcpFallbackConnecting = false
-                self.tcpFallbackReady = true
-                self.lock.unlock()
-                self.receiveTCPFallbackLoop(stream)
-                self.sendHelloToRoots()
-                self.requestNetworkConfigIfNeeded(force: true)
-            }
-        }
-    }
-
-    private func sendOverTCPFallback(_ packet: Data) {
-        lock.lock()
-        let stream = tcpFallbackStream
-        let ready = tcpFallbackReady
-        lock.unlock()
-        guard ready, let stream, packet.count <= 65535 else { return }
-        var framed = Data(capacity: 5 + packet.count)
-        framed.append(contentsOf: [0x17, 0x03, 0x03, UInt8((packet.count >> 8) & 0xFF), UInt8(packet.count & 0xFF)])
-        framed.append(packet)
-        stream.send(framed) { _ in }
-    }
-
-    private func receiveTCPFallbackLoop(_ stream: ProxyStream) {
-        stream.receive(maximumLength: 262_144) { [weak self] data, isDone, err in
-            guard let self else { return }
-            if let data, !data.isEmpty {
-                var packets: [Data] = []
-                self.lock.lock()
-                self.tcpFallbackRxBuf.append(data)
-                var offset = 0
-                let base = self.tcpFallbackRxBuf.startIndex
-                let total = self.tcpFallbackRxBuf.count
-                while total - offset >= 5 {
-                    let pos = base + offset
-                    let len = (Int(self.tcpFallbackRxBuf[pos + 3]) << 8) | Int(self.tcpFallbackRxBuf[pos + 4])
-                    guard total - offset >= 5 + len else { break }
-                    packets.append(Data(self.tcpFallbackRxBuf[(pos + 5)..<(pos + 5 + len)]))
-                    offset += 5 + len
-                }
-                if offset == total {
-                    self.tcpFallbackRxBuf.removeAll(keepingCapacity: true)
-                } else if offset > 0 {
-                    self.tcpFallbackRxBuf.removeFirst(offset)
-                }
-                self.lock.unlock()
-                for p in packets {
-                    self.handleDatagram(p, from: .virtual(id: "tcp-fallback"))
-                }
-            }
-            if err != nil || isDone {
-                stream.cancel()
-                self.lock.lock()
-                if self.tcpFallbackStream === stream {
-                    self.tcpFallbackStream = nil
-                    self.tcpFallbackReady = false
-                }
-                self.lock.unlock()
-                return
-            }
-            self.lock.lock()
-            let active = self.running && self.tcpFallbackStream === stream
-            self.lock.unlock()
-            if active { self.receiveTCPFallbackLoop(stream) }
-        }
     }
 
     private func deliverL2ToIPLink(srcMAC: Data, etherType: UInt16, payload: Data) {

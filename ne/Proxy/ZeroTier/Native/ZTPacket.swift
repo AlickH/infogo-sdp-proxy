@@ -98,6 +98,26 @@ struct ZTPacket: Sendable {
         Data(data[(data.startIndex + Self.payloadOffset)..<data.endIndex])
     }
 
+    /// 选择性加密尾随字段（对齐 `Packet::cryptField`）：Salsa20/12，IV 为 packetID
+    /// 大端字节且末字节掩掉低 3 位。HELLO 的 moon 列表用它加密（独立于整包 armor）。
+    mutating func cryptField(sharedKey: Data, start: Int, length: Int) {
+        guard sharedKey.count >= 32, length > 0, start >= 0,
+              start + length <= data.count - data.startIndex else { return }
+        var iv = [UInt8](repeating: 0, count: 8)
+        for i in 0..<8 { iv[i] = data[data.startIndex + i] }
+        iv[7] &= 0xF8
+        let key32 = [UInt8](sharedKey.prefix(32))
+        data.withUnsafeMutableBytes { raw in
+            let base = raw.bindMemory(to: UInt8.self).baseAddress!
+            let ptr = base + start
+            key32.withUnsafeBufferPointer { kPtr in
+                iv.withUnsafeBufferPointer { ivPtr in
+                    native_salsa20_xor(kPtr.baseAddress!, ivPtr.baseAddress!, 0, 12, ptr, ptr, length)
+                }
+            }
+        }
+    }
+
     /// 原始 LZ4 块压缩（无帧头/无长度前缀，对齐 `Packet.Compress()`）。
     mutating func compressIfSmaller() {
         guard !isCompressed, data.count > Self.payloadOffset else { return }

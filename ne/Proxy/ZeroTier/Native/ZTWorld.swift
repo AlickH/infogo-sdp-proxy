@@ -93,6 +93,66 @@ struct ZTWorld: Sendable {
                 pos - start)
     }
 
+    /// 序列化（对齐 `World::serialize` / zerotier-go `World.AppendTo`）。
+    /// `forSign=true` 时省略签名字段并加 0x7f…/0xf7… 分隔标记（验签专用）。
+    /// Moon 的附带字典上游 serialize 恒写 0 长度，这里同样写 0（解析时跳过的字典内容不保留）。
+    func serialize(forSign: Bool = false) -> Data {
+        var out = Data()
+        if forSign {
+            out.append(contentsOf: [0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f])
+        }
+        out.append(type.rawValue)
+        for v in [id, timestamp] {
+            for shift in stride(from: 56, through: 0, by: -8) {
+                out.append(UInt8((v >> UInt64(shift)) & 0xFF))
+            }
+        }
+        out.append(updatesMustBeSignedBy)
+        if !forSign {
+            out.append(signature)
+        }
+        out.append(UInt8(roots.count))
+        for root in roots {
+            root.identity.appendBinary(to: &out, includePrivate: false)
+            out.append(UInt8(root.endpoints.count))
+            for ep in root.endpoints {
+                ZTWorld.appendInetAddress(ep, to: &out)
+            }
+        }
+        if type == .moon {
+            out.append(contentsOf: [0, 0])
+        }
+        if forSign {
+            out.append(contentsOf: [0xf7, 0xf7, 0xf7, 0xf7, 0xf7, 0xf7, 0xf7, 0xf7])
+        }
+        return out
+    }
+
+    /// 根集合合法性（对齐 zerotier-go `validateRoots`，含根身份 PoW 校验）。
+    func validateRoots() -> Bool {
+        guard id != 0, type == .planet || type == .moon,
+              !roots.isEmpty, roots.count <= Self.maxRoots else { return false }
+        var seen = Set<ZTAddress>()
+        for root in roots {
+            guard seen.insert(root.identity.address).inserted,
+                  root.endpoints.count <= Self.maxRootEndpoints,
+                  (try? root.identity.validate()) != nil else { return false }
+            for ep in root.endpoints {
+                guard case let .udp(_, port) = ep, port > 0 else { return false }
+            }
+        }
+        return true
+    }
+
+    /// 本世界是否应被 `update` 取代（对齐 `World::shouldBeReplacedBy`）：
+    /// 同 id、同 type、更新时间戳更新、且由本世界的 `updatesMustBeSignedBy` 验签通过。
+    func shouldBeReplacedBy(_ update: ZTWorld) -> Bool {
+        if type == .null || id == 0 { return true }
+        guard id == update.id, type == update.type, update.timestamp > timestamp else { return false }
+        let signer = ZTIdentity(address: ZTAddress(0), publicKey: updatesMustBeSignedBy, privateKey: nil)
+        return signer.verify(update.serialize(forSign: true), signature: update.signature)
+    }
+
     /// 解析 ZeroTier 带类型标签的物理端点（0=空, 4=IPv4+Port(7B), 6=IPv6+Port(19B)）。
     static func parseInetAddress(_ data: Data, offset: Int = 0) throws -> (endpoint: WGEndpoint?, consumed: Int) {
         let pos = data.startIndex + offset
