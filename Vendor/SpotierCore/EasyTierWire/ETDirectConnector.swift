@@ -81,7 +81,10 @@ enum ETDirectConnector {
             return false
         }
 
-        let listeners = sortListeners(response.listeners)
+        let listeners = sortListeners(
+            response.listeners,
+            defaultProtocol: engine.configurationSnapshot?.defaultProtocol ?? ""
+        )
         guard !listeners.isEmpty else {
             engine.log("P2P：peer=\(peerID) 没有可用的 listener（对端未监听）")
             return false
@@ -123,28 +126,36 @@ enum ETDirectConnector {
         }
         guard !candidates.isEmpty else { return false }
 
-        // 并发竞速拨号（与官方 Rust DirectConnector 一致），避免串行等几十个不可达网卡超时
-        // 卡死数分钟导致 UDP 打洞迟迟无法开始。限制并发度为 6，任意一条连上即取消其余。
+        // 并发竞速拨号（官方按 scheme 分组 join_all 全等待；本地改 gate 版本）：
+        // 任意一条连上即 resume 返回、不等待同步阻塞的败者拨号（败者任务被取消，
+        // 入链前由各 connect*Link 查 Task.isCancelled 关链）。并发窗口 6。
         let maxConcurrency = 6
-        return await withTaskGroup(of: Bool.self) { group in
-            var nextIndex = 0
-            func enqueueOne() {
-                guard nextIndex < candidates.count else { return }
-                let c = candidates[nextIndex]
-                nextIndex += 1
-                group.addTask {
-                    if engine.hasDirectLink(peerID) { return true }
+        let stunGate = ETSTUNPreStepGate()
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            let gate = ETDialRaceGate(continuation: continuation, total: candidates.count)
+            func launchNext() {
+                guard let index = gate.takeNextIndex() else { return }
+                let c = candidates[index]
+                let task = Task {
+                    if engine.hasDirectLink(peerID) {
+                        gate.claimWin()
+                        return
+                    }
+                    let ok: Bool
                     switch c.scheme {
                     case "udp":
-                        return await connectUDPLink(engine: engine, peerID: peerID, host: c.host, port: c.port)
+                        ok = await connectUDPLink(
+                            engine: engine, peerID: peerID, host: c.host, port: c.port,
+                            runSTUNPreStep: !isPrivateIPv4(c.host) && stunGate.claim()
+                        )
                     case "quic":
-                        return await connectQUICLink(engine: engine, peerID: peerID, host: c.host, port: c.port)
+                        ok = await connectQUICLink(engine: engine, peerID: peerID, host: c.host, port: c.port)
                     case "wg":
-                        return await connectWGLink(engine: engine, peerID: peerID, host: c.host, port: c.port)
+                        ok = await connectWGLink(engine: engine, peerID: peerID, host: c.host, port: c.port)
                     case "tcp":
-                        return await connectTCPLink(engine: engine, peerID: peerID, host: c.host, port: c.port)
+                        ok = await connectTCPLink(engine: engine, peerID: peerID, host: c.host, port: c.port)
                     case "ws", "wss":
-                        return await connectWebSocketLink(
+                        ok = await connectWebSocketLink(
                             engine: engine,
                             peerID: peerID,
                             host: c.host,
@@ -153,21 +164,22 @@ enum ETDirectConnector {
                             path: c.path
                         )
                     default:
-                        return false
+                        ok = false
+                    }
+                    if ok || engine.hasDirectLink(peerID) {
+                        gate.claimWin()
+                    } else if !gate.failOne() {
+                        gate.requestLaunch()
                     }
                 }
+                gate.add(task)
             }
+            // launch 回调在同步上下文登记、由 gate 方法从任务内触发，
+            // 避免在 Task 闭包中直接捕获本地递归函数（RegionIsolation）。
+            gate.onNeedLaunch = launchNext
             for _ in 0..<min(maxConcurrency, candidates.count) {
-                enqueueOne()
+                launchNext()
             }
-            while let ok = await group.next() {
-                if ok {
-                    group.cancelAll()
-                    return true
-                }
-                enqueueOne()
-            }
-            return false
         }
     }
 
@@ -197,8 +209,10 @@ enum ETDirectConnector {
         engine: ETWireEngine,
         peerID: UInt32,
         host: String,
-        port: UInt16
+        port: UInt16,
+        runSTUNPreStep: Bool
     ) async -> Bool {
+        guard !Task.isCancelled else { return false }
         let remote = TransportEndpoint(scheme: "udp", host: host, port: port)
         let socket: UDPSocket
         do {
@@ -212,31 +226,39 @@ enum ETDirectConnector {
 
         // 端口限制型 NAT 下对端必须先收到我们的包，所以仅对公网候选地址请求对端
         // 从它的 listener 端口向我们发打洞包（内网/Docker 地址跳过 STUN，避免白等超时）。
-        if !isPrivateIPv4(host),
-           let mapping = await ETUDPMapping.discover(
-            socket: socket,
-            servers: engine.configuredSTUNServers()
-        ), mapping.port > 0 {
-            let request = ETProto.SendUdpHolePunchPacketRequest(
-                connectorAddr: ETProto.SocketAddr(endpoint: mapping),
-                listenerPort: UInt32(port)
-            )
-            _ = try? await rpc(
-                engine: engine,
-                to: peerID,
-                descriptor: ETProto.directConnectorDescriptor(
-                    networkName: engine.networkName,
-                    method: 2
-                ),
-                request: request.encode(),
-                timeout: 5
-            )
+        // 竞速内只允许首个公网候选做这步前置 STUN，且预算压到 600ms/服务器（第 15 项）。
+        if runSTUNPreStep {
+            if let mapping = await ETUDPMapping.discover(
+                socket: socket,
+                servers: engine.configuredSTUNServers(),
+                timeout: 0.6
+            ), mapping.port > 0 {
+                let request = ETProto.SendUdpHolePunchPacketRequest(
+                    connectorAddr: ETProto.SocketAddr(endpoint: mapping),
+                    listenerPort: UInt32(port)
+                )
+                _ = try? await rpc(
+                    engine: engine,
+                    to: peerID,
+                    descriptor: ETProto.directConnectorDescriptor(
+                        networkName: engine.networkName,
+                        method: 2
+                    ),
+                    request: request.encode(),
+                    timeout: 2
+                )
+            }
         }
 
         let tunnel: ETUDPTunnelSession
         let dialTimeout: TimeInterval = isPrivateIPv4(host) ? 1.0 : 2.0
         do {
             tunnel = try transport.connect(remote: remote, timeout: dialTimeout)
+            if Task.isCancelled {
+                transport.stop()
+                socket.closeSocket()
+                return false
+            }
         } catch {
             engine.log("P2P：UDP 直连 \(remote) 失败：\(error.localizedDescription)")
             transport.stop()
@@ -253,6 +275,12 @@ enum ETDirectConnector {
                 engine.log(
                     "P2P：\(remote) 握手得到 peer=\(link.remotePeerID)，与期望的 \(peerID) 不符，断开"
                 )
+                link.close()
+                transport.stop()
+                socket.closeSocket()
+                return false
+            }
+            if Task.isCancelled {
                 link.close()
                 transport.stop()
                 socket.closeSocket()
@@ -297,6 +325,10 @@ enum ETDirectConnector {
                 link.close()
                 return false
             }
+            if Task.isCancelled {
+                link.close()
+                return false
+            }
             engine.addDirectLink(link)
             engine.log("P2P：TCP 直连成功 peer=\(peerID) via tcp://\(host):\(port)")
             return true
@@ -322,6 +354,7 @@ enum ETDirectConnector {
                             port: port,
                             networkName: engine.networkName,
                             networkSecret: engine.networkSecret,
+                            timeout: 3,
                             log: { engine.log($0) }
                         )
                         continuation.resume(returning: try ETPeerLink.connect(
@@ -335,6 +368,10 @@ enum ETDirectConnector {
                 }
             }
             guard link.remotePeerID == peerID else {
+                link.close()
+                return false
+            }
+            if Task.isCancelled {
                 link.close()
                 return false
             }
@@ -378,6 +415,10 @@ enum ETDirectConnector {
                 link.close()
                 return false
             }
+            if Task.isCancelled {
+                link.close()
+                return false
+            }
             engine.addDirectLink(link)
             engine.log("P2P：quic 直连成功 peer=\(peerID) via quic://\(host):\(port)")
             return true
@@ -387,22 +428,16 @@ enum ETDirectConnector {
         }
     }
 
-    /// 候选排序优先级：udp > quic > wg > tcp > ws/wss。
-    static func sortListeners(_ listeners: [String]) -> [String] {
+    /// 候选排序与官方 `direct.rs` 一致：default_protocol 优先，其次 udp，其余同级
+    ///（组内保持输入顺序；官方组内为随机，此处用稳定排序代替）。
+    static func sortListeners(_ listeners: [String], defaultProtocol: String = "") -> [String] {
         func priority(_ s: String) -> Int {
-            if s.hasPrefix("udp://") { return 0 }
-            if s.hasPrefix("quic://") { return 1 }
-            if s.hasPrefix("wg://") { return 2 }
-            if s.hasPrefix("tcp://") { return 3 }
-            if s.hasPrefix("ws://") { return 4 }
-            if s.hasPrefix("wss://") { return 5 }
-            return 6
+            let scheme = s.split(separator: "://", maxSplits: 1).first.map(String.init) ?? ""
+            if !defaultProtocol.isEmpty, scheme == defaultProtocol { return 0 }
+            if scheme == "udp" { return 1 }
+            return 2
         }
-        return listeners.filter { !$0.isEmpty }.sorted { lhs, rhs in
-            let pl = priority(lhs), pr = priority(rhs)
-            if pl != pr { return pl < pr }
-            return lhs < rhs
-        }
+        return listeners.filter { !$0.isEmpty }.sorted { priority($0) < priority($1) }
     }
 
     static func expandCandidateHosts(
@@ -439,7 +474,8 @@ enum ETDirectConnector {
                             host: host,
                             port: port,
                             secure: secure,
-                            path: path
+                            path: path,
+                            timeout: 2.5
                         )
                         continuation.resume(returning: try ETPeerLink.connect(
                             engine: engine,
@@ -452,6 +488,10 @@ enum ETDirectConnector {
                 }
             }
             guard link.remotePeerID == peerID else {
+                link.close()
+                return false
+            }
+            if Task.isCancelled {
                 link.close()
                 return false
             }
@@ -515,6 +555,101 @@ enum ETDirectConnector {
         }
         var seen = Set<UInt32>()
         return values.filter { seen.insert($0).inserted }
+    }
+}
+
+/// 直连竞速门控：首个胜利者 resume 并取消其余任务；败者任务仍被同步拨号阻塞时
+/// 不再等待（`withTaskGroup` 会等最慢败者），其晚到结果由各 `connect*Link` 的
+/// `Task.isCancelled` 检查在入链前关掉。全部候选失败时 resume false。
+private final class ETDialRaceGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private var tasks: [Task<Void, Never>] = []
+    private var nextIndex = 0
+    private var completed = 0
+    private let total: Int
+    private var finished = false
+    /// 失败后补发下一个候选的回调（同步上下文登记、任务内经 requestLaunch 触发）。
+    var onNeedLaunch: (() -> Void)?
+
+    func requestLaunch() {
+        onNeedLaunch?()
+    }
+
+    init(continuation: CheckedContinuation<Bool, Never>, total: Int) {
+        self.continuation = continuation
+        self.total = total
+    }
+
+    func add(_ task: Task<Void, Never>) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            task.cancel()
+            return
+        }
+        tasks.append(task)
+        lock.unlock()
+    }
+
+    func takeNextIndex() -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finished, nextIndex < total else { return nil }
+        defer { nextIndex += 1 }
+        return nextIndex
+    }
+
+    @discardableResult
+    func claimWin() -> Bool {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return false
+        }
+        finished = true
+        let pending = continuation
+        let current = tasks
+        continuation = nil
+        lock.unlock()
+        current.forEach { $0.cancel() }
+        pending?.resume(returning: true)
+        return true
+    }
+
+    /// 记一次失败；全部候选都失败时 resume false 并返回 true。
+    @discardableResult
+    func failOne() -> Bool {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            return false
+        }
+        completed += 1
+        guard completed >= total else {
+            lock.unlock()
+            return false
+        }
+        finished = true
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(returning: false)
+        return true
+    }
+}
+
+/// 同一次直连竞速内只允许第一个公网候选做 STUN 前置（第 15 项预算控制）。
+private final class ETSTUNPreStepGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if claimed { return false }
+        claimed = true
+        return true
     }
 }
 
