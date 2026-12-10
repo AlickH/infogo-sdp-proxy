@@ -20,6 +20,8 @@ final class ZTNode: @unchecked Sendable {
         var isRoot: Bool = false
         var lastComSentAt: Date = .distantPast
         var lastComRevision: UInt64 = 0
+        /// 上次向该 peer 发送 NEED_MEMBERSHIP_CERTIFICATE 错误的时间（限流）。
+        var comErrorSentAt: Date = .distantPast
         var recentPacketIDs: Set<UInt64> = []
         var recentPacketRing: [UInt64] = []
         var recentPacketCursor: Int = 0
@@ -69,6 +71,13 @@ final class ZTNode: @unchecked Sendable {
     private var multicastMembers: Set<ZTAddress> = []
     private var pendingHellos: [UInt64: (addr: ZTAddress, sentAt: Date)] = [:]
     private var config: ZTNetworkConfig?
+    /// 已验签成员 COM 缓存（键为 issuedTo）：private 网络入站门控用。
+    private var memberCOMs: [ZTAddress: ZTCertificateOfMembership] = [:]
+    /// 控制器身份未知时暂存的原始 COM，等 WHOIS 回来再验签。
+    private var pendingCOMs: [ZTAddress: Data] = [:]
+    /// 本节点 COM（配置应用时从 comRaw 解析；无 COM 时门控按无持有处理）。
+    private var ourCOM: ZTCertificateOfMembership?
+    private var lastPolicyWarnRevision: UInt64 = 0
     private var assemblies: [UInt64: ConfigAssembly] = [:]
     private var fragAssemblies: [UInt64: FragmentAssembly] = [:]
     private var ipLink: ZTIPLink?
@@ -145,6 +154,7 @@ final class ZTNode: @unchecked Sendable {
         lock.unlock()
 
         if let cachedCfg {
+            noteConfigApplied(cachedCfg)
             link.updateAssignedAddresses(cachedCfg.assigned)
             link.updateManagedRoutes(cachedCfg.routes)
             onConfigUpdated(cachedCfg)
@@ -512,6 +522,115 @@ final class ZTNode: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// private 网络入站门控（对齐上游 `Network::gate` 与 zerotier-go 的 `allows`）：
+    /// public 网络全放行；private 时须持有对方已验签 COM，且其各 qualifier 与
+    /// 本节点 COM 在各自 maxDelta 内一致（含身份哈希校验）。配置未到达时不门控
+    /// （保持现状的保守兼容：配置到达后立即生效）。
+    private func peerAllowedOnNetwork(_ addr: ZTAddress, identity: ZTIdentity) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let cfg = config else { return true }
+        if cfg.isPublic { return true }
+        guard let ourCOM, let peerCOM = memberCOMs[addr] else { return false }
+        let hash = ZTCertificateOfMembership.publicKeyHash(address: addr, publicKey: identity.publicKey)
+        return ourCOM.agrees(with: peerCOM, otherPublicKeyHash: hash)
+    }
+
+    /// 向未通过门控的 peer 回一个 ERROR_NEED_MEMBERSHIP_CERTIFICATE（0x06）
+    /// 索要凭据（对齐上游 `_sendErrorNeedCredentials`），每 peer 至多 1 秒一条。
+    private func sendNeedCredentials(to peer: PeerState, endpoint: WGEndpoint,
+                                     inReVerb: ZTVerb, packetID: UInt64) {
+        lock.lock()
+        let now = Date()
+        let last = peers[peer.identity.address]?.comErrorSentAt ?? .distantPast
+        if now.timeIntervalSince(last) < 1 {
+            lock.unlock()
+            return
+        }
+        peers[peer.identity.address]?.comErrorSentAt = now
+        lock.unlock()
+        var body = Data()
+        body.append(inReVerb.rawValue)
+        appendBE64(&body, packetID)
+        body.append(0x06)
+        appendBE64(&body, networkID)
+        var pkt = ZTPacket(destination: peer.identity.address, source: identity.address,
+                           verb: .error, payload: body)
+        if (try? pkt.armor(sharedKey: peer.sharedKey, encrypt: true)) != nil {
+            sendWire(pkt.data, to: endpoint)
+        }
+    }
+
+    /// 安装对端 COM：签名须由控制器身份验证、issuedTo 须为签发对象；
+    /// 控制器身份未知时暂存并 WHOIS，身份到达后经 retryPendingCOMs 补验。
+    private func installCOM(_ com: ZTCertificateOfMembership, raw: Data) {
+        guard com.networkID == networkID, !com.issuedTo.isZero else { return }
+        let ctrlAddr = ZTAddress.controller(ofNetworkID: networkID)
+        lock.lock()
+        guard let ctrlPeer = peers[ctrlAddr] else {
+            if pendingCOMs[com.issuedTo] == nil {
+                pendingCOMs[com.issuedTo] = raw
+            }
+            lock.unlock()
+            sendWhois(target: ctrlAddr)
+            return
+        }
+        lock.unlock()
+        guard com.verify(controller: ctrlPeer.identity) else {
+            Diag.log("zerotier", "COM 验签失败 issuedTo=\(com.issuedTo) signedBy=\(com.signedBy)")
+            return
+        }
+        lock.lock()
+        if let existing = memberCOMs[com.issuedTo], com.timestamp < existing.timestamp {
+            lock.unlock()
+            return
+        }
+        memberCOMs[com.issuedTo] = com
+        pendingCOMs.removeValue(forKey: com.issuedTo)
+        lock.unlock()
+        Diag.log("zerotier", "COM 已安装 issuedTo=\(com.issuedTo) ts=\(com.timestamp)")
+    }
+
+    private func retryPendingCOMs() {
+        lock.lock()
+        let pending = pendingCOMs
+        pendingCOMs.removeAll()
+        lock.unlock()
+        for (_, raw) in pending {
+            if let (com, _) = try? ZTCertificateOfMembership.parse(raw, offset: 0) {
+                installCOM(com, raw: raw)
+            }
+        }
+    }
+
+    /// 解析 NETWORK_CREDENTIALS 载荷中的 COM 序列（0x00 终结符之后的能力/标签
+    /// 段第一阶段不处理，与上游解析循环一致地在终结符处停手）。
+    private func handleNetworkCredentials(payload: Data, from srcAddr: ZTAddress) {
+        var pos = payload.startIndex
+        while pos < payload.endIndex, payload[pos] != 0 {
+            guard let (com, consumed) = try? ZTCertificateOfMembership.parse(
+                payload, offset: pos - payload.startIndex) else { break }
+            let raw = Data(payload[pos..<(pos + consumed)])
+            installCOM(com, raw: raw)
+            pos += consumed
+        }
+    }
+
+    /// 配置应用后的附带处理：解析本节点 COM，检测策略网络并告警（每 revision 一次）。
+    private func noteConfigApplied(_ cfg: ZTNetworkConfig) {
+        let parsed: ZTCertificateOfMembership? = cfg.comRaw.flatMap { raw in
+            (try? ZTCertificateOfMembership.parse(raw, offset: 0)).map { $0.cert }
+        }
+        lock.lock()
+        ourCOM = parsed
+        let shouldWarn = (cfg.hasRules || cfg.hasCapabilities || cfg.hasTags)
+            && cfg.revision != lastPolicyWarnRevision
+        if shouldWarn { lastPolicyWarnRevision = cfg.revision }
+        lock.unlock()
+        if shouldWarn {
+            Diag.log("zerotier", "网络配置含 rules/capabilities/tags（rev=\(cfg.revision)）：本节点仅执行 COM 门控、未实现规则求值，策略隔离网络可能出现连通性差异")
+        }
+    }
+
     private func ensureCredentialsSent(to peer: PeerState) {
         guard !peer.isRoot else { return }
         let now = Date()
@@ -533,9 +652,12 @@ final class ZTNode: @unchecked Sendable {
     }
 
     private func sendNetworkCredentials(comRaw: Data, to peer: PeerState) {
-        var body = Data(capacity: 1 + comRaw.count)
-        body.append(0)
+        // 与上游 Membership::pushCredentials 一致：COM 原文 + 0x00 终结符 +
+        // cap/tag/revocation/coo 四个 u16 计数（第一阶段不发送能力/标签，计数全零）。
+        // 此前误把 0x00 放在 COM 之前，对端解析循环会直接在该字节停手。
+        var body = Data(capacity: comRaw.count + 9)
         body.append(comRaw)
+        body.append(contentsOf: [0, 0, 0, 0, 0, 0, 0, 0, 0])
         var pkt = ZTPacket(destination: peer.identity.address, source: identity.address,
                            verb: .networkCredentials, payload: body)
         pkt.compressIfSmaller()
@@ -697,9 +819,12 @@ final class ZTNode: @unchecked Sendable {
             handleOK(payload: payload, from: srcAddr)
 
         case .error:
-            if payload.count >= 10 {
+            if payload.count >= 18 {
                 let errCode = payload[payload.startIndex + 9]
-                if errCode == 0x05 {
+                // 0x06 = ERROR_NEED_MEMBERSHIP_CERTIFICATE（对端索要我方 COM）；
+                // 此前误判为 0x05（UNSUPPORTED_OPERATION），官方 peer 的凭据请求
+                // 会被漏掉、COM 永不送达。载荷在错误码后带 nwid（BE64）。
+                if errCode == 0x06, readBE64(payload, 10) == networkID {
                     lock.lock()
                     let com = config?.comRaw
                     lock.unlock()
@@ -710,7 +835,7 @@ final class ZTNode: @unchecked Sendable {
             }
 
         case .networkCredentials:
-            break
+            handleNetworkCredentials(payload: payload, from: srcAddr)
 
         case .rendezvous:
             handleRendezvous(payload: payload)
@@ -725,6 +850,10 @@ final class ZTNode: @unchecked Sendable {
             guard payload.count >= 10 else { return }
             let nwid = readBE64(payload, 0)
             guard nwid == networkID else { return }
+            guard peerAllowedOnNetwork(srcAddr, identity: peer.identity) else {
+                sendNeedCredentials(to: peer, endpoint: srcEP, inReVerb: pkt.verb, packetID: pkt.packetID)
+                return
+            }
             let etherType = readBE16(payload, 8)
             let ethPayload = Data(payload.dropFirst(10))
             let srcMAC = ZTIPLink.virtualMAC(networkID: nwid, address: srcAddr)
@@ -734,6 +863,10 @@ final class ZTNode: @unchecked Sendable {
             guard payload.count >= 23 else { return }
             let nwid = readBE64(payload, 0)
             guard nwid == networkID else { return }
+            guard peerAllowedOnNetwork(srcAddr, identity: peer.identity) else {
+                sendNeedCredentials(to: peer, endpoint: srcEP, inReVerb: pkt.verb, packetID: pkt.packetID)
+                return
+            }
             let srcMAC = Data(payload[15..<21])
             let etherType = readBE16(payload, 21)
             let ethPayload = Data(payload.dropFirst(23))
@@ -743,6 +876,10 @@ final class ZTNode: @unchecked Sendable {
             guard payload.count >= 21 else { return }
             let nwid = readBE64(payload, 0)
             guard nwid == networkID else { return }
+            guard peerAllowedOnNetwork(srcAddr, identity: peer.identity) else {
+                sendNeedCredentials(to: peer, endpoint: srcEP, inReVerb: pkt.verb, packetID: pkt.packetID)
+                return
+            }
             let etherType = readBE16(payload, 19)
             let ethPayload = Data(payload.dropFirst(21))
             let srcMAC = ZTIPLink.virtualMAC(networkID: nwid, address: srcAddr)
@@ -831,6 +968,8 @@ final class ZTNode: @unchecked Sendable {
                 let ctrlPeer = peers[ZTAddress.controller(ofNetworkID: networkID)]
                 lock.unlock()
                 if peerID.address == ZTAddress.controller(ofNetworkID: networkID), let ctrlPeer {
+                    // 控制器身份刚到达：补验此前因缺身份而暂存的 COM。
+                    retryPendingCOMs()
                     sendNetworkConfigRequest(to: ctrlPeer)
                 }
             }
@@ -911,6 +1050,7 @@ final class ZTNode: @unchecked Sendable {
             let link = self.ipLink
             let cb = self.onConfigUpdated
             lock.unlock()
+            noteConfigApplied(parsed)
             link?.updateAssignedAddresses(parsed.assigned)
             link?.updateManagedRoutes(parsed.routes)
             sendMulticastLikeToRoots()

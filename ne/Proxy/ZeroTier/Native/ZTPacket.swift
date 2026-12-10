@@ -1,4 +1,5 @@
 import Compression
+import CryptoKit
 import Foundation
 
 /// ZeroTier VL1 报文与配置字典编解码（严格对齐 `zerotier-go/packet.go` 与 `dictionary.go`）。
@@ -335,6 +336,13 @@ struct ZTNetworkConfig: Sendable {
     let dnsDomain: String
     let dnsServers: [String]
     let comRaw: Data?
+    /// 网络类型（字典 "t"，1=public）：缺省按官方默认 PRIVATE。public 网络
+    /// 不做 COM 门控；private 网络的入站门控见 ZTNode 的 peerAllowedOnNetwork。
+    let isPublic: Bool
+    /// 配置是否带规则/能力/标签条目：第一阶段只检测告警、不执行求值（见 Z1）。
+    let hasRules: Bool
+    let hasCapabilities: Bool
+    let hasTags: Bool
 
     static func parse(_ raw: Data) throws -> ZTNetworkConfig {
         let dict = try ZTDictionary.parse(raw)
@@ -409,7 +417,144 @@ struct ZTNetworkConfig: Sendable {
             routes: routes,
             dnsDomain: dnsDomain,
             dnsServers: dnsServers,
-            comRaw: dict.entries["C"]
+            comRaw: dict.entries["C"],
+            isPublic: dict.uintHex("t") == 1,
+            hasRules: !(dict.entries["R"]?.isEmpty ?? true),
+            hasCapabilities: !(dict.entries["CAP"]?.isEmpty ?? true),
+            hasTags: !(dict.entries["TAG"]?.isEmpty ?? true)
         )
+    }
+}
+
+/// ZeroTier 成员证书（COM）：线格式与 zerotier-go `ParseCertificateOfMembership`
+/// 及 C++ `CertificateOfMembership::deserialize` 一致：
+/// `[1B type=1][u16BE qualifierCount]{id,value,maxDelta 各 u64BE}…[signedBy 5B][signature 96B]`。
+struct ZTCertificateOfMembership: Sendable {
+    struct Qualifier: Sendable {
+        let id: UInt64
+        let value: UInt64
+        let maxDelta: UInt64
+    }
+
+    static let maxQualifiers = 8
+    static let signatureSize = 96
+
+    let qualifiers: [Qualifier]
+    let signedBy: ZTAddress
+    let signature: Data
+
+    /// 保留 id：0=timestamp，1=networkId，2=issuedTo 地址，3..6=身份公钥哈希字。
+    var timestamp: UInt64 { qualifierValue(0) ?? 0 }
+    var networkID: UInt64 { qualifierValue(1) ?? 0 }
+    var issuedTo: ZTAddress { ZTAddress(qualifierValue(2) ?? 0) }
+
+    /// 与上游一致：重复 id 取最后一个（C++ map 覆盖语义）。
+    func qualifierValue(_ id: UInt64) -> UInt64? {
+        for q in qualifiers.reversed() where q.id == id { return q.value }
+        return nil
+    }
+
+    func qualifierMaxDelta(_ id: UInt64) -> UInt64? {
+        for q in qualifiers.reversed() where q.id == id { return q.maxDelta }
+        return nil
+    }
+
+    static func parse(_ data: Data, offset: Int) throws -> (cert: ZTCertificateOfMembership, consumed: Int) {
+        let bytes = [UInt8](data)
+        guard offset >= 0, offset + 3 <= bytes.count, bytes[offset] == 1 else {
+            throw ZTError.invalidPacket
+        }
+        let count = Int(bytes[offset + 1]) << 8 | Int(bytes[offset + 2])
+        guard count > 0, count <= maxQualifiers else { throw ZTError.invalidPacket }
+        var pos = offset + 3
+        var qualifiers: [Qualifier] = []
+        qualifiers.reserveCapacity(count)
+        var lastID: UInt64 = 0
+        for i in 0..<count {
+            guard pos + 24 <= bytes.count else { throw ZTError.invalidPacket }
+            func be64(_ at: Int) -> UInt64 {
+                var v: UInt64 = 0
+                for k in 0..<8 { v = (v << 8) | UInt64(bytes[at + k]) }
+                return v
+            }
+            let qid = be64(pos)
+            if i > 0 && qid < lastID { throw ZTError.invalidPacket }
+            lastID = qid
+            qualifiers.append(Qualifier(id: qid, value: be64(pos + 8), maxDelta: be64(pos + 16)))
+            pos += 24
+        }
+        guard pos + 5 <= bytes.count else { throw ZTError.invalidPacket }
+        var signerBytes = [UInt8](repeating: 0, count: 5)
+        signerBytes[0] = bytes[pos]
+        signerBytes[1] = bytes[pos + 1]
+        signerBytes[2] = bytes[pos + 2]
+        signerBytes[3] = bytes[pos + 3]
+        signerBytes[4] = bytes[pos + 4]
+        guard let signedBy = ZTAddress(bytes: Data(signerBytes)) else { throw ZTError.invalidPacket }
+        pos += 5
+        var signature = Data()
+        if !signedBy.isZero {
+            guard pos + signatureSize <= bytes.count else { throw ZTError.invalidPacket }
+            signature = Data(bytes[pos..<(pos + signatureSize)])
+            pos += signatureSize
+        }
+        return (ZTCertificateOfMembership(qualifiers: qualifiers, signedBy: signedBy,
+                                          signature: signature), pos - offset)
+    }
+
+    /// 被签名的字节序列：每 qualifier 的三元组大端拼接（与上游 signedData 一致）。
+    func signedData() -> Data {
+        var out = Data(capacity: qualifiers.count * 24)
+        for q in qualifiers {
+            for v in [q.id, q.value, q.maxDelta] {
+                for shift in stride(from: 56, through: 0, by: -8) {
+                    out.append(UInt8((v >> UInt64(shift)) & 0xff))
+                }
+            }
+        }
+        return out
+    }
+
+    /// 与 zerotier-go `Verify` 一致：signedBy 须等于控制器身份地址且等于
+    /// `controllerFor(networkID)`，签名由控制器身份验证。
+    func verify(controller: ZTIdentity) -> Bool {
+        guard !signedBy.isZero,
+              signedBy == controller.address,
+              signedBy == ZTAddress.controller(ofNetworkID: networkID) else { return false }
+        return controller.verify(signedData(), signature: signature)
+    }
+
+    /// 与 zerotier-go `agreesWithPublicKeyHash` 一致：本证书每个 qualifier 都须在
+    /// 对方证书中存在且差值不超过本证书的 maxDelta；本证书含 3..6 号 qualifier
+    /// 时再核对对方身份哈希四字。
+    func agrees(with other: ZTCertificateOfMembership, otherPublicKeyHash: [UInt8]) -> Bool {
+        guard !qualifiers.isEmpty, !other.qualifiers.isEmpty, otherPublicKeyHash.count >= 48 else {
+            return false
+        }
+        var checkIdentityHash = false
+        for q in qualifiers {
+            guard let value = other.qualifierValue(q.id) else { return false }
+            let diff = q.value >= value ? q.value - value : value - q.value
+            if diff > q.maxDelta { return false }
+            if q.id >= 3 && q.id <= 6 { checkIdentityHash = true }
+        }
+        if checkIdentityHash {
+            for i in 0..<4 {
+                guard let value = other.qualifierValue(UInt64(i + 3)) else { return false }
+                var word: UInt64 = 0
+                for k in 0..<8 { word = (word << 8) | UInt64(otherPublicKeyHash[i * 8 + k]) }
+                if value != word { return false }
+            }
+        }
+        return true
+    }
+
+    /// 与 zerotier-go `Identity.publicKeyHash` 一致：
+    /// SHA-384(address(5B) ‖ publicKey(64B)) 前 48 字节。
+    static func publicKeyHash(address: ZTAddress, publicKey: Data) -> [UInt8] {
+        var input = Data(capacity: 5 + publicKey.count)
+        input.append(address.bytes)
+        input.append(publicKey)
+        return [UInt8](SHA384.hash(data: input))
     }
 }
