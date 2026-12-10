@@ -103,6 +103,17 @@ final class TSStateStore: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// 只轮换 `nodeKey` 并落盘，登录态（machineKey 身份）不变：
+    /// 控制面告知 NodeKeyExpired 时静默续期用，不需要重新 SSO。
+    func rotateNodeKey() {
+        lock.lock()
+        let freshNode = WGCrypto.KeyPair.generate()
+        _nodeKey = freshNode
+        state.nodePrivateHex = WGCrypto.hex(from: freshNode.privateKeyData)
+        saveLocked()
+        lock.unlock()
+    }
+
     /// 退出登录并轮换本地 `nodeKey`，确保下次登录必须重新完成 SSO 授权（支持换号）。
     func clearLogin() {
         lock.lock()

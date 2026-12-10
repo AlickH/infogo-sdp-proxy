@@ -62,6 +62,9 @@ final class TSControlClient: @unchecked Sendable {
 
     private var netMap = NetMapSnapshot()
     private var backendState = "Stopped"
+    /// NodeKeyExpired 静默轮换的连续尝试次数，授权成功后清零，上限 2 次
+    /// （官方 regen 后仍过期直接报错；这里回落 NeedsLogin 给用户兜底）。
+    private var nodeKeyRotationAttempts = 0
     private var lastAuthURL = ""
     private var registerInFlight = false
     private var reconnectAttempt = 0
@@ -488,6 +491,18 @@ final class TSControlClient: @unchecked Sendable {
                 }
                 if resp.NodeKeyExpired == true {
                     self.lock.lock()
+                    let attempts = self.nodeKeyRotationAttempts
+                    self.nodeKeyRotationAttempts += 1
+                    self.lock.unlock()
+                    if attempts < 2 {
+                        // 与官方 controlclient 一致：node key 过期只轮换重注册，
+                        // machine key 才是持久身份，不需要重新走浏览器 SSO。
+                        Diag.log("ts", "NodeKey 已过期，轮换并静默重注册")
+                        self.stateStore.rotateNodeKey()
+                        self.sendRegister(interactive: false, followupURL: nil)
+                        return
+                    }
+                    self.lock.lock()
                     self.backendState = "NeedsLogin"
                     let authURL = resp.AuthURL ?? ""
                     if !authURL.isEmpty { self.lastAuthURL = authURL }
@@ -501,6 +516,7 @@ final class TSControlClient: @unchecked Sendable {
                 }
                 if resp.MachineAuthorized == true {
                     self.lock.lock()
+                    self.nodeKeyRotationAttempts = 0
                     self.lastAuthURL = ""
                     self.backendState = "Running"
                     self.lock.unlock()
@@ -550,7 +566,7 @@ final class TSControlClient: @unchecked Sendable {
         lock.unlock()
         guard let c, let session else { return }
 
-        let reqObj = TSControlTypes.MapRequest(
+        var reqObj = TSControlTypes.MapRequest(
             NodeKey: stateStore.nodePublicString,
             DiscoKey: stateStore.discoPublicString,
             Endpoints: eps,
@@ -559,6 +575,9 @@ final class TSControlClient: @unchecked Sendable {
             ReadOnly: false,
             OmitPeers: false
         )
+        // KeepAlive=true：请控制面定期回保活帧（官方流式请求恒为 true），
+        // 否则空闲时 NAT/防火墙老化会让 map 流静默断连。收端处理已就绪。
+        reqObj.KeepAlive = true
         guard let body = try? JSONEncoder().encode(reqObj) else { return }
 
         let sid = allocateStreamID()
