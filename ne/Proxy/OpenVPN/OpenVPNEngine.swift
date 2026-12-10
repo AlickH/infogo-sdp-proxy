@@ -30,6 +30,11 @@ struct OVPNClientConfiguration {
     var mtu: Int?
     var ping: Int?
     var pingRestart: Int?
+    /// `reneg-sec`（秒）：数据密钥年龄上限，超过后由客户端主动发起重协商。
+    /// nil = 未配置（用 PUSH_REPLY 的值，再缺省按上游默认 3600）；
+    /// 0 = never，永不主动重协商（上游语义：renegotiate_seconds 为 0 时
+    /// `should_trigger_renegotiation` 的时间条件恒假）。
+    var renegSec: Int?
     /// `comp-lzo` / `compress` 配置（数据面压缩帧）。配置出 `.lzo` 同时是
     /// 「显式允许服务端推送 LZO 压缩」的开关：没配过时推送的实际压缩默认拒绝。
     var compression: OVPNCompression = .none
@@ -68,6 +73,7 @@ struct OVPNClientConfiguration {
         "routes", "addresses", "address", "dns",
         // `tun-mtu` 是 client.ovpn 里的标准写法，语义与本引擎的 `mtu` 相同
         "mtu", "tun-mtu", "tunMTU", "ping", "ping-restart", "pingRestart",
+        "reneg-sec", "renegSec",
         "comp-lzo", "compLZO", "compress",
         "tls-version-min", "tlsVersionMin",
         "remote-cert-tls", "remoteCertTLS",
@@ -111,8 +117,6 @@ struct OVPNClientConfiguration {
         "tls-client": "结构性指令：引擎固定以 TLS client 角色连接"
             + "（key-method 2 + PULL），不需要该行。",
         "pull": "结构性指令：引擎固定发送 PUSH_REQUEST 拉取 PUSH_REPLY，不需要该行。",
-        "reneg-sec": "重协商由服务端发起（引擎接受 soft reset）；"
-            + "不支持客户端配置重协商周期。",
         "ping-exit": "只支持 ping / ping-restart（超时后按 ping-restart 重连）。",
         "inactive": "空闲断连阈值不参与隧道生命周期管理。",
         "bind-dev": "请用 mihomo 的 interface-name"
@@ -315,6 +319,23 @@ struct OVPNClientConfiguration {
         if let mtu, mtu < 576 { throw OVPNError.config("mtu/tun-mtu 不能小于 576") }
         let ping = int("ping")
         let pingRestart = int("ping-restart") ?? int("pingRestart")
+        // `reneg-sec`：整数秒，0 或字符串 "never" 表示永不主动重协商。
+        // 上游 ovpn 语法还有第二段 min（客户端生效值恒等 max，见
+        // doc/man-sections/renegotiation.rst），mihomo 字段只有一个整数，
+        // 故只取第一段。
+        var renegSec: Int?
+        if let value = int("reneg-sec") ?? int("renegSec") {
+            renegSec = value
+        } else if let raw = str("reneg-sec") ?? str("renegSec") {
+            if raw.lowercased() == "never" {
+                renegSec = 0
+            } else {
+                throw OVPNError.config("reneg-sec 应为非负整数秒或 never（收到 \(raw)）")
+            }
+        }
+        if let renegSec, renegSec < 0 {
+            throw OVPNError.config("reneg-sec 不能为负（收到 \(renegSec)）")
+        }
 
         // `dev`：本引擎永远按 L3 tun 工作；tap/pfn 等其它设备类型没有实现。
         if let raw = str("dev") {
@@ -425,6 +446,7 @@ struct OVPNClientConfiguration {
                                        username: username, password: str("password") ?? "",
                                        routes: routes, addresses: addresses, dns: dns,
                                        mtu: mtu, ping: ping, pingRestart: pingRestart,
+                                       renegSec: renegSec,
                                        compression: compression,
                                        tlsVersionMin: tlsVersionMin,
                                        remoteCertTLS: remoteCertTLS,
@@ -1539,6 +1561,9 @@ final class OVPNClient: @unchecked Sendable {
     private var authPass: String
     private var pingInterval: Int = 0
     private var pingRestart: Int = 0
+    /// 当前数据密钥建立时刻（installDataChannel 时打戳，客户端主动
+    /// 重协商的 key 龄从这里算）。只在控制线程（runSession）读写。
+    private var dataKeyEstablishedAt: Date?
     /// 本次会话的握手硬截止时间（`handshake-timeout`）；nil 表示不设总上限。
     /// 只在控制线程（runSession 及其被调函数）上读写。
     private var handshakeHardDeadline: Date?
@@ -1850,6 +1875,10 @@ final class OVPNClient: @unchecked Sendable {
             if let reset = control.takePendingSoftReset() {
                 try performRekey(reset: reset)
             }
+            // 客户端主动重协商（O2）：key 龄超过 reneg-sec 时走与服务端
+            // 发起同一条 soft-reset 路径（performRekeyClientInitiated →
+            // finishRekey），不另起一套 TLS/密钥流程。
+            try maybeInitiateRenegotiation()
             // 服务端可能在已建立阶段主动推送 auth-token / AUTH_FAILED / RESTART。
             // 不读 TLS 的话这些字节会一直堆在 tlsInbox 里（内存增长），而且
             // 下一次重协商会因为令牌过期而失败。
@@ -2101,6 +2130,7 @@ final class OVPNClient: @unchecked Sendable {
         stateLock.unlock()
         self.pingInterval = push.ping ?? config.ping ?? 0
         self.pingRestart = push.pingRestart ?? config.pingRestart ?? 0
+        dataKeyEstablishedAt = Date()
         stateLock.lock()
         lastDataReceive = Date()
         lastDataSend = Date()
@@ -2165,6 +2195,49 @@ final class OVPNClient: @unchecked Sendable {
 
     // MARK: 重协商
 
+    /// 生效 reneg-sec（秒）：PUSH_REPLY 里的 `reneg-sec` 优先，其次本地
+    /// 配置，最后上游默认 3600（options.c 的 renegotiate_seconds 初值）。
+    /// 0 表示禁用——上游 `should_trigger_renegotiation` 在值为 0 时时间
+    /// 条件恒假，两侧各自的 0 只禁用自己这侧的触发。
+    private func effectiveRenegSec() -> Int {
+        if let push = self.push {
+            for option in push.raw.split(separator: ",") {
+                let fields = option.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                    .map(String.init)
+                guard fields.first == "reneg-sec", fields.count >= 2 else { continue }
+                if fields[1].lowercased() == "never" { return 0 }
+                if let value = Int(fields[1]) { return value }
+            }
+        }
+        return config.renegSec ?? 3600
+    }
+
+    /// 数据密钥年龄到达 reneg-sec 时由客户端发起 soft reset（O2）。
+    /// 与上游一致：只按时间触发（字节/包数触发 reneg-bytes/pkts 不实现，
+    /// 配置里出现会经通用分支明确拒绝）；客户端生效值恒等配置上限、无
+    /// 服务端那侧的 10% 抖动（renegotiation.rst）。
+    private func maybeInitiateRenegotiation() throws {
+        let renegSec = effectiveRenegSec()
+        guard renegSec > 0, let establishedAt = dataKeyEstablishedAt,
+              Date().timeIntervalSince(establishedAt) >= Double(renegSec) else {
+            return
+        }
+        try performRekeyClientInitiated()
+    }
+
+    private func performRekeyClientInitiated() throws {
+        guard push != nil, let control else {
+            throw OVPNError.protocolViolation("客户端主动重协商时还没有可用的会话状态")
+        }
+        let newKeyID = OVPN.nextKeyID(control.keyID)
+        Diag.log("openvpn", "\(engineName) 客户端发起重协商（reneg-sec=\(effectiveRenegSec())s 到期）keyID=\(newKeyID)")
+        // 与服务端发起时的回复对称：先切到新 epoch（清可靠层状态），
+        // 再以新 keyID 发 soft reset，后续 TLS/密钥流程共用 finishRekey。
+        control.adoptEpoch(newKeyID)
+        try control.sendSoftReset()
+        try finishRekey()
+    }
+
     private func performRekey(reset: OVPNControlPacket) throws {
         guard let push else {
             throw OVPNError.protocolViolation("收到 soft reset 但还没有可用的会话状态")
@@ -2178,6 +2251,15 @@ final class OVPNClient: @unchecked Sendable {
         control.adoptEpoch(newKeyID)
         control.markReceived(reset.messageID)
         try control.sendSoftReset()
+        try finishRekey()
+    }
+
+    /// 两种发起方向共用的重协商尾段：关旧 TLS、新 TLS 握手、key-method-2、
+    /// 短暂探测新 auth-token 的 PUSH_REPLY、安装新数据密钥。
+    private func finishRekey() throws {
+        guard let push, let control else {
+            throw OVPNError.protocolViolation("重协商时还没有可用的会话状态")
+        }
 
         tls?.close()
         tls = nil
