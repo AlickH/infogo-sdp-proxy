@@ -575,7 +575,8 @@ enum ProxyTransport {
     /// 认证失败时刻，TTL 内同一目标直接走无混合组形态，避免连老服务端时
     /// 每次建连都先交一轮必然失败的 PQ 握手。
     private static let pqFailureLock = NSLock()
-    private static var pqFailureCache: [String: Date] = [:]
+    // 由 pqFailureLock 保护，Swift 6 并发检查需要 unsafe 标注。
+    nonisolated(unsafe) private static var pqFailureCache: [String: Date] = [:]
     private static let pqFailureTTL: TimeInterval = 600
 
     private static func realityPQFailureCached(host: String, port: UInt16) -> Bool {
@@ -612,7 +613,7 @@ enum ProxyTransport {
     /// 要求）；仅当握手以认证拒绝失败时回退无混合组重试一次并记短期缓存。
     static func connectRealityStream(host: String, port: UInt16, sni: String,
                                      publicKey: Data, shortId: Data?,
-                                     alpn: [String], queue: DispatchQueue,
+                                     alpn: [String]?, queue: DispatchQueue,
                                      completion: @escaping (RealityTLSStream, Error?) -> Void) {
         func attempt(preferHybrid: Bool) {
             let stream = RealityTLSStream(host: host, port: port, sni: sni,
@@ -623,13 +624,13 @@ enum ProxyTransport {
                 if let error, preferHybrid, isRealityAuthError(error) {
                     recordRealityPQFailure(host: host, port: port)
                     stream.cancel()
-                    attempt(false)
+                    attempt(preferHybrid: false)
                     return
                 }
                 queue.async { completion(stream, error) }
             }
         }
-        attempt(!realityPQFailureCached(host: host, port: port))
+        attempt(preferHybrid: !realityPQFailureCached(host: host, port: port))
     }
 
     /// 判断是否为公网 IPv4（排除回环、RFC1918 私网、CGNAT 100.64/10、链路本地），
