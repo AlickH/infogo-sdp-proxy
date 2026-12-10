@@ -1586,19 +1586,19 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig(error)))
             return
         }
-        let stream = RealityTLSStream(host: server, port: port, sni: sni,
-                                      publicKey: Data(reality.publicKey),
-                                      shortId: Data(reality.shortId),
-                                      alpn: alpnResolution.alpn)
-        let adapter = VLESSChromeTLSStream(stream: stream, queue: queue)
         // 握手失败与握手完成都会回调，completion 只能给一次
         let finish = ConnectCompletion(queue: queue, completion: completion)
-        stream.whenReady { [weak self] error in
+        ProxyTransport.connectRealityStream(host: server, port: port, sni: sni,
+                                            publicKey: Data(reality.publicKey),
+                                            shortId: Data(reality.shortId),
+                                            alpn: alpnResolution.alpn,
+                                            queue: queue) { [weak self] stream, error in
             guard let self else {
                 stream.cancel()
                 finish(.failure(DialerError.badConfig("vless dialer 已释放")))
                 return
             }
+            let adapter = VLESSChromeTLSStream(stream: stream, queue: queue)
             self.finishReality(stream: stream, adapter: adapter,
                                header: header, sni: sni,
                                requiredALPN: alpnResolution.required,
@@ -2167,7 +2167,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         let stream = RealityTLSStream(host: dialHost, port: port, sni: sni,
                                       alpn: alpnResolution.alpn,
                                       skipVerify: tlsOptions.skipVerify,
-                                      profile: clientFingerprint ?? "chrome")
+                                      profile: clientFingerprint ?? "chrome-133")
         let adapter = RealityTLSProxyStream(stream: stream, queue: queue)
         let finish = ConnectCompletion(queue: queue, completion: completion)
         stream.whenReady { [weak self] error in

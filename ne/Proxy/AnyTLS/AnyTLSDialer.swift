@@ -538,7 +538,7 @@ final class AnyTLSClient: @unchecked Sendable {
                                               sni: tls.serverName,
                                               alpn: tls.alpn,
                                               skipVerify: tls.skipVerify,
-                                              profile: fingerprintProfile ?? "chrome")
+                                              profile: fingerprintProfile ?? "chrome-133")
                 let adapter = AnyTLSChromeTLSStream(stream: stream, queue: queue)
                 stream.whenReady { error in
                     if let error {

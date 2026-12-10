@@ -25,14 +25,16 @@
 //
 // ── ClientHello 指纹 ──────────────────────────────────────────────────────
 //
-// Chrome 形态：GREASE、Chrome 的 cipher suite 列表、扩展集合与顺序、
-// supported_groups、signature_algorithms、ALPN h2+http/1.1、X25519 key_share。
+// Chrome 形态（无 profile 时的缺省 builder）：GREASE、Chrome 的 cipher suite
+// 列表、扩展集合与顺序、supported_groups、signature_algorithms、ALPN
+// h2+http/1.1、X25519 key_share，不带 X25519MLKEM768。
 //
-// **故意不提供 X25519MLKEM768**（Chrome 133 会带）：带上它，新版服务端会按
-// 自己的偏好选中混合组，我们就必须实现 ML-KEM 封装/解封与 64 字节混合密钥
-// 调度，否则服务端会回 HelloRetryRequest。不带它则任何版本的服务端都退到
-// X25519，握手路径唯一、可预测。代价是指纹比最新 Chrome 少一个后量子组
-// （Chrome 124 之前的形态），REALITY 服务端不校验指纹，只影响伪装相似度。
+// REALITY 模式默认走 chrome-133 混合形态（init 时 enableChrome133Profile）：
+// 当前版 XTLS REALITY 服务端要求 ClientHello 先带 X25519MLKEM768 share 才肯
+// 走 REALITY 认证路径，只带 X25519 会被整单拒绝并回落真实站点。混合组的
+// 封装/解封与密钥调度已在本文件实现（hybrid_client_generate 与解封路径）。
+// preferHybridKeyShare=NO 时退回上面这个缺省 builder，供对老版本服务端
+// 认证失败时回退一次使用（选择面不在本文件，由 Swift 层缓存与触发）。
 //
 // ── vision "Direct" 与外层 TLS ────────────────────────────────────────────
 //
@@ -3518,6 +3520,21 @@ void RTLSClient::drainRead() {
                    publicKey:(NSData *)publicKey
                      shortId:(nullable NSData *)shortId
                         alpn:(nullable NSArray<NSString *> *)alpn {
+    // 默认带 X25519MLKEM768 混合 key_share（chrome-133 形态）：当前版 XTLS
+    // REALITY 服务端要求 ClientHello 先有混合组才肯走 REALITY 认证路径，
+    // 只带 X25519 会被整单拒绝并回落真实站点。老服务端（< Xray 25.5.16）
+    // 对混合组不友好时由 Swift 层凭 RTLErrorRealityAuth 回退本入口的 NO 变体。
+    return [self initWithHost:host port:port sni:sni publicKey:publicKey
+                      shortId:shortId alpn:alpn preferHybridKeyShare:YES];
+}
+
+- (instancetype)initWithHost:(NSString *)host
+                        port:(uint16_t)port
+                         sni:(nullable NSString *)sni
+                   publicKey:(NSData *)publicKey
+                     shortId:(nullable NSData *)shortId
+                        alpn:(nullable NSArray<NSString *> *)alpn
+        preferHybridKeyShare:(BOOL)preferHybridKeyShare {
     self = [super init];
     if (self) {
         Bytes pk((const uint8_t *)publicKey.bytes,
@@ -3537,6 +3554,7 @@ void RTLSClient::drainRead() {
         }
         _impl = std::make_shared<RTLSClient>(host.UTF8String ?: "", port, sni.UTF8String ?: "", pk,
                                              sid, protos);
+        if (preferHybridKeyShare) { _impl->enableChrome133Profile(); }
         auto impl = _impl;
         dispatch_async(impl->queue, ^{ impl->start(); });
     }
@@ -3567,6 +3585,9 @@ void RTLSClient::drainRead() {
         }
         // host/port 只用于错误信息；建连由调用方完成（fd 已经是连好的字节流）。
         _impl = std::make_shared<RTLSClient>("", 0, sni.UTF8String ?: "", pk, sid, protos);
+        // 与直连入口一致默认带混合 key_share；链式路径无法在本层重拨，
+        // 老服务端不兼容时由上层整链路重试（本入口无法回退）。
+        _impl->enableChrome133Profile();
         auto impl = _impl;
         dispatch_async(impl->queue, ^{ impl->startWithConnectedFD(connectedFD); });
     }

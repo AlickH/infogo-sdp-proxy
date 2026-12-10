@@ -80,6 +80,18 @@ typedef void (^RTLReadCompletion)(NSData * _Nullable data, BOOL eof,
                      shortId:(nullable NSData *)shortId
                         alpn:(nullable NSArray<NSString *> *)alpn NS_DESIGNATED_INITIALIZER;
 
+/// 同上，显式控制是否在 ClientHello 里带 X25519MLKEM768 混合 key_share：
+/// YES（默认入口即此语义）走 chrome-133 形态；NO 回退旧形态（仅 X25519），
+/// 供对老版本 REALITY 服务端认证失败后的单次回退使用。
+- (instancetype)initWithHost:(NSString *)host
+                        port:(uint16_t)port
+                         sni:(nullable NSString *)sni
+                   publicKey:(NSData *)publicKey
+                     shortId:(nullable NSData *)shortId
+                        alpn:(nullable NSArray<NSString *> *)alpn
+        preferHybridKeyShare:(BOOL)preferHybridKeyShare
+    NS_SWIFT_NAME(init(host:port:sni:publicKey:shortId:alpn:preferHybridKeyShare:));
+
 /// 在一条**已经建立好**的双向字节流上跑 REALITY 握手（链式拨号 /
 /// underlying-proxy：REALITY 跑在任意 `ProxyStream` 之上）。
 ///

@@ -526,27 +526,37 @@ func isPeerClosed(_ error: Error?) -> Bool {
 
 /// 订阅/节点常见的 `client-fingerprint` 短名归一化（对齐 mihomo/Xray uTLS 常用别名）。
 enum ClientFingerprint {
-    private static let randomPool = ["chrome", "firefox-120", "safari-16"]
+    private static let randomPool = ["chrome-133", "firefox-148", "safari-26"]
 
     /// 将用户输入归一化为 `RealityTLSStream` 支持的 profile 名；不支持时返回 nil。
+    ///
+    /// 裸短名（chrome/firefox/safari 等）默认指向带 X25519MLKEM768 的当前浏览器
+    /// 形态；显式写出旧版本号（chrome-120/firefox-120/safari-16）仍走旧形态，
+    /// 作为老版本 REALITY 服务端的回退选项保留。
     static func normalize(_ raw: String) -> String? {
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !value.isEmpty else { return nil }
         switch value {
         case "chrome", "edge", "android", "360", "qq":
+            return "chrome-133"
+        case "chrome-120":
             return "chrome"
         case "chrome-133":
             return "chrome-133"
-        case "firefox", "firefox-120":
+        case "firefox":
+            return "firefox-148"
+        case "firefox-120":
             return "firefox-120"
         case "firefox-148":
             return "firefox-148"
-        case "safari", "ios", "safari-16":
+        case "safari", "ios":
+            return "safari-26"
+        case "safari-16":
             return "safari-16"
         case "safari-26":
             return "safari-26"
         case "random", "randomized":
-            return randomPool.randomElement() ?? "chrome"
+            return randomPool.randomElement() ?? "chrome-133"
         default:
             return nil
         }
@@ -558,6 +568,69 @@ enum ProxyTransport {
     /// 当节点未指定 `interface-name` 且目标为公网 IP 时自动绑定，避免外联依赖脆弱的 `/32` 排除路由。
     nonisolated(unsafe) static var defaultPhysicalInterface: (@Sendable () -> NWInterface?)?
     nonisolated(unsafe) static var defaultPhysicalInterfaceIndex: (@Sendable () -> UInt32)?
+
+    // MARK: - REALITY 直连建流（混合 key_share 回退）
+
+    /// 混合 key_share（X25519MLKEM768）握手失败缓存：按 host:port 记一次
+    /// 认证失败时刻，TTL 内同一目标直接走无混合组形态，避免连老服务端时
+    /// 每次建连都先交一轮必然失败的 PQ 握手。
+    private static let pqFailureLock = NSLock()
+    private static var pqFailureCache: [String: Date] = [:]
+    private static let pqFailureTTL: TimeInterval = 600
+
+    private static func realityPQFailureCached(host: String, port: UInt16) -> Bool {
+        pqFailureLock.lock()
+        defer { pqFailureLock.unlock() }
+        let key = "\(host):\(port)"
+        guard let at = pqFailureCache[key] else { return false }
+        if Date().timeIntervalSince(at) > pqFailureTTL {
+            pqFailureCache.removeValue(forKey: key)
+            return false
+        }
+        return true
+    }
+
+    private static func recordRealityPQFailure(host: String, port: UInt16) {
+        pqFailureLock.lock()
+        let now = Date()
+        pqFailureCache["\(host):\(port)"] = now
+        let cutoff = now.addingTimeInterval(-pqFailureTTL)
+        pqFailureCache = pqFailureCache.filter { $0.value >= cutoff }
+        pqFailureLock.unlock()
+    }
+
+    /// 是否是 REALITY 认证拒绝（拿到真实站证书）：RTLErrorCode 顺序
+    /// Config=1, Resolve=2, Socket=3, HandshakeTimeout=4, Handshake=5,
+    /// RealityAuth=6（见 RealityTLS.h）。普通网络超时/RST 不算在内，
+    /// 不触发回退。
+    private static func isRealityAuthError(_ error: Error?) -> Bool {
+        guard let ns = error as NSError? else { return false }
+        return ns.domain == RTLErrorDomain && ns.code == 6
+    }
+
+    /// REALITY 直连建流：默认带 X25519MLKEM768 混合 key_share（当前版服务端
+    /// 要求）；仅当握手以认证拒绝失败时回退无混合组重试一次并记短期缓存。
+    static func connectRealityStream(host: String, port: UInt16, sni: String,
+                                     publicKey: Data, shortId: Data?,
+                                     alpn: [String], queue: DispatchQueue,
+                                     completion: @escaping (RealityTLSStream, Error?) -> Void) {
+        func attempt(preferHybrid: Bool) {
+            let stream = RealityTLSStream(host: host, port: port, sni: sni,
+                                          publicKey: publicKey, shortId: shortId,
+                                          alpn: alpn,
+                                          preferHybridKeyShare: preferHybrid)
+            stream.whenReady { error in
+                if let error, preferHybrid, isRealityAuthError(error) {
+                    recordRealityPQFailure(host: host, port: port)
+                    stream.cancel()
+                    attempt(false)
+                    return
+                }
+                queue.async { completion(stream, error) }
+            }
+        }
+        attempt(!realityPQFailureCached(host: host, port: port))
+    }
 
     /// 判断是否为公网 IPv4（排除回环、RFC1918 私网、CGNAT 100.64/10、链路本地），
     /// 防止把经 WG/Tailnet 内网可达的代理服务器错误绑到物理网卡。

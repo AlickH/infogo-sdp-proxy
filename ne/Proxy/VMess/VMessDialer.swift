@@ -1424,18 +1424,18 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         completion: @escaping @Sendable (Result<Tunnel, Error>) -> Void
     ) {
         let sni = reality.serverName.isEmpty ? server : reality.serverName
-        let tls = RealityTLSStream(host: server, port: port, sni: sni,
-                                   publicKey: reality.publicKey,
-                                   shortId: reality.shortId.isEmpty ? nil : reality.shortId,
-                                   alpn: realityALPN)
-        let adapter = RealityTLSProxyStream(stream: tls, queue: queue)
         let once = OnceFlag()
-        tls.whenReady { [weak self] error in
+        ProxyTransport.connectRealityStream(host: server, port: port, sni: sni,
+                                            publicKey: reality.publicKey,
+                                            shortId: reality.shortId.isEmpty ? nil : reality.shortId,
+                                            alpn: realityALPN,
+                                            queue: queue) { [weak self] tls, error in
             guard let self, once.fire() else { return }
             if let error {
                 queue.async { completion(.failure(error)) }
                 return
             }
+            let adapter = RealityTLSProxyStream(stream: tls, queue: queue)
             tls.sendBytes(built.handshake) { error in
                 if let error {
                     tls.cancel()

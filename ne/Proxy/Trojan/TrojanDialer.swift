@@ -987,13 +987,12 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig(error)))
             return
         }
-        let tls = RealityTLSStream(host: server, port: port, sni: sni,
-                                   publicKey: reality.publicKey,
-                                   shortId: reality.shortId.isEmpty ? nil : reality.shortId,
-                                   alpn: alpnResolution.alpn)
-        let adapter = RealityTLSProxyStream(stream: tls, queue: queue)
         let once = OnceFlag()
-        tls.whenReady { [weak self] error in
+        ProxyTransport.connectRealityStream(host: server, port: port, sni: sni,
+                                            publicKey: reality.publicKey,
+                                            shortId: reality.shortId.isEmpty ? nil : reality.shortId,
+                                            alpn: alpnResolution.alpn,
+                                            queue: queue) { [weak self] tls, error in
             guard let self else {
                 tls.cancel()
                 queue.async {
@@ -1002,6 +1001,7 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
                 return
             }
             guard once.fire() else { return }
+            let adapter = RealityTLSProxyStream(stream: tls, queue: queue)
             self.finishReality(stream: tls, adapter: adapter, header: header,
                                sni: sni, requiredALPN: alpnResolution.required,
                                handshakeError: error, queue: queue,
@@ -1135,7 +1135,7 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         let stream = RealityTLSStream(host: server, port: port, sni: sni,
                                       alpn: alpnResolution.alpn,
                                       skipVerify: tls.skipVerify,
-                                      profile: clientFingerprint ?? "chrome")
+                                      profile: clientFingerprint ?? "chrome-133")
         let adapter = RealityTLSProxyStream(stream: stream, queue: queue)
         let once = OnceFlag()
         stream.whenReady { [weak self] error in
