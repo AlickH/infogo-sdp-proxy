@@ -583,7 +583,8 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
             guard let self, let client, once.fire() else { return }
             self.dropH2(client)
         }
-        healthQueue.asyncAfter(deadline: .now() + 5, execute: timeout)
+        // 健康检查超时取规范默认值 7s（PROTOCOL.md 参数表 health check timeout 7000ms）。
+        healthQueue.asyncAfter(deadline: .now() + 7, execute: timeout)
         client.openConnect(authority: TrustTunnelProtocol.healthCheckMagicAddress,
                            extraHeaders: headers) { [weak self, weak client] result in
             guard let self, let client else { return }
@@ -620,7 +621,7 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
             guard let self, let client, once.fire() else { return }
             self.dropH3(client)
         }
-        healthQueue.asyncAfter(deadline: .now() + 5, execute: timeout)
+        healthQueue.asyncAfter(deadline: .now() + 7, execute: timeout)
         client.openConnect(headers: headers) { [weak self, weak client] result in
             guard let self, let client else { return }
             switch result {
