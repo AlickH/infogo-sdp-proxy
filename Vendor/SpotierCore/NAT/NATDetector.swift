@@ -153,7 +153,7 @@ final class NATDetector: @unchecked Sendable {
         }
 
         let localIPv4 = Self.localIPv4()
-        let extraMapped: TransportEndpoint?
+        var extraMapped: TransportEndpoint?
         if let extraServer, !servers.contains(extraServer) {
             let observation = await demux.request(
                 server: extraServer,
@@ -162,8 +162,23 @@ final class NATDetector: @unchecked Sendable {
                 timeout: timeout
             )
             extraMapped = observation?.mapped
-        } else {
-            extraMapped = nil
+        }
+        // 兜底（与官方 Rust easytier-core 一致）：若 extraServer 未配置或超时，
+        // 另绑一个新本地端口的临时 UDPSocket，向主探测已确认可达的 STUN 发一次 Binding，
+        // 借新五元组拿到下一条 NAT 映射端口，从而准确区分 SymmetricEasyInc / Dec。
+        if extraMapped == nil,
+           let reachableServer = observations.first(where: { $0.mapped != nil })?.server,
+           let extraSocket = try? UDPSocket(port: 0) {
+            defer { extraSocket.closeSocket() }
+            let extraDemux = STUNDemultiplexer(socket: extraSocket)
+            defer { extraDemux.close() }
+            let observation = await extraDemux.request(
+                server: reachableServer,
+                changeIP: false,
+                changePort: false,
+                timeout: timeout
+            )
+            extraMapped = observation?.mapped
         }
 
         return Self.classify(

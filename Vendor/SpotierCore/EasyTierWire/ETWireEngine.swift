@@ -1844,8 +1844,8 @@ final class ETWireEngine: @unchecked Sendable {
                     let detector = NATDetector(localPort: socket.localPort)
                     let result = await detector.detect(
                         socket: socket,
-                        servers: Array(servers.prefix(2)),
-                        extraServer: servers.count > 2 ? servers[2] : nil
+                        servers: Array(servers.prefix(3)),
+                        extraServer: servers.count > 3 ? servers[3] : (servers.count > 2 ? servers[2] : nil)
                     )
                     socket.closeSocket()
                     guard !Task.isCancelled else { return }

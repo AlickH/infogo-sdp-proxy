@@ -90,73 +90,106 @@ enum ETDirectConnector {
         let publicHost = response.publicIPv4.map { ETIPv4.string($0) }
         let interfaceHosts = response.interfaceIPv4s.map { ETIPv4.string($0) }
 
+        struct DialCandidate: Hashable {
+            let scheme: String
+            let host: String
+            let port: UInt16
+            let path: String
+        }
+
+        // 先按协议优先级展开并去重（避免 `0.0.0.0` 与 `::` 重复展开同一批 IPv4，
+        // 同时过滤 0.0.0.0 / :: / 198.18.0.0/15 等无效地址）。
+        var candidates: [DialCandidate] = []
+        var seenCandidates = Set<DialCandidate>()
         for listener in listeners {
             guard let url = URL(string: listener),
-                  let scheme = url.scheme,
+                  let scheme = url.scheme?.lowercased(),
                   let port = url.port,
                   port > 0, port <= Int(UInt16.max),
                   let host = url.host else { continue }
-            switch scheme {
-            case "udp":
-                let hosts = expandCandidateHosts(host: host, publicHost: publicHost, interfaceHosts: interfaceHosts)
-                for candidate in hosts {
-                    if await connectUDPLink(
-                        engine: engine,
-                        peerID: peerID,
-                        host: candidate,
-                        port: UInt16(port)
-                    ) {
-                        return true
-                    }
-                }
-            case "quic":
-                let hosts = expandCandidateHosts(host: host, publicHost: publicHost, interfaceHosts: interfaceHosts)
-                for candidate in hosts {
-                    if await connectQUICLink(
-                        engine: engine,
-                        peerID: peerID,
-                        host: candidate,
-                        port: UInt16(port)
-                    ) {
-                        return true
-                    }
-                }
-            case "tcp":
-                if await connectTCPLink(
-                    engine: engine,
-                    peerID: peerID,
-                    host: host,
-                    port: UInt16(port)
-                ) {
-                    return true
-                }
-            case "ws", "wss":
-                if await connectWebSocketLink(
-                    engine: engine,
-                    peerID: peerID,
-                    host: host,
-                    port: UInt16(port),
-                    secure: scheme == "wss",
-                    path: url.path.isEmpty ? "/" : url.path
-                ) {
-                    return true
-                }
-            case "wg":
-                let hosts = expandCandidateHosts(host: host, publicHost: publicHost, interfaceHosts: interfaceHosts)
-                for candidate in hosts {
-                    if await connectWGLink(
-                        engine: engine,
-                        peerID: peerID,
-                        host: candidate,
-                        port: UInt16(port)
-                    ) {
-                        return true
-                    }
-                }
-            default:
+            guard ["udp", "quic", "wg", "tcp", "ws", "wss"].contains(scheme) else {
                 engine.log("P2P：暂不支持 \(listener) 的直连")
+                continue
+            }
+            let hosts = expandCandidateHosts(host: host, publicHost: publicHost, interfaceHosts: interfaceHosts)
+                .filter { !isUnreachableCandidateHost($0) }
+            let path = url.path.isEmpty ? "/" : url.path
+            for candidateHost in hosts {
+                let item = DialCandidate(scheme: scheme, host: candidateHost, port: UInt16(port), path: path)
+                if seenCandidates.insert(item).inserted {
+                    candidates.append(item)
+                }
             }
         }
+        guard !candidates.isEmpty else { return false }
+
+        // 并发竞速拨号（与官方 Rust DirectConnector 一致），避免串行等几十个不可达网卡超时
+        // 卡死数分钟导致 UDP 打洞迟迟无法开始。限制并发度为 6，任意一条连上即取消其余。
+        let maxConcurrency = 6
+        return await withTaskGroup(of: Bool.self) { group in
+            var nextIndex = 0
+            func enqueueOne() {
+                guard nextIndex < candidates.count else { return }
+                let c = candidates[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    if engine.hasDirectLink(peerID) { return true }
+                    switch c.scheme {
+                    case "udp":
+                        return await connectUDPLink(engine: engine, peerID: peerID, host: c.host, port: c.port)
+                    case "quic":
+                        return await connectQUICLink(engine: engine, peerID: peerID, host: c.host, port: c.port)
+                    case "wg":
+                        return await connectWGLink(engine: engine, peerID: peerID, host: c.host, port: c.port)
+                    case "tcp":
+                        return await connectTCPLink(engine: engine, peerID: peerID, host: c.host, port: c.port)
+                    case "ws", "wss":
+                        return await connectWebSocketLink(
+                            engine: engine,
+                            peerID: peerID,
+                            host: c.host,
+                            port: c.port,
+                            secure: c.scheme == "wss",
+                            path: c.path
+                        )
+                    default:
+                        return false
+                    }
+                }
+            }
+            for _ in 0..<min(maxConcurrency, candidates.count) {
+                enqueueOne()
+            }
+            while let ok = await group.next() {
+                if ok {
+                    group.cancelAll()
+                    return true
+                }
+                enqueueOne()
+            }
+            return false
+        }
+    }
+
+    private static func isUnreachableCandidateHost(_ host: String) -> Bool {
+        if host.isEmpty || host == "0.0.0.0" || host == "::" || host == "::1" { return true }
+        guard let v = ETIPv4.value(host) else { return false }
+        let a = (v >> 24) & 0xFF
+        let b = (v >> 16) & 0xFF
+        if a == 0 || a == 127 { return true }
+        if a == 169 && b == 254 { return true }
+        if a == 198 && (b == 18 || b == 19) { return true }
+        return false
+    }
+
+    private static func isPrivateIPv4(_ host: String) -> Bool {
+        guard let v = ETIPv4.value(host) else { return false }
+        let a = (v >> 24) & 0xFF
+        let b = (v >> 16) & 0xFF
+        if a == 10 { return true }
+        if a == 172 && (16...31).contains(b) { return true }
+        if a == 192 && b == 168 { return true }
+        if a == 100 && (64...127).contains(b) { return true }
         return false
     }
 
@@ -177,9 +210,10 @@ enum ETDirectConnector {
         let transport = ETUDPTransport(socket: socket)
         transport.start()
 
-        // 端口限制型 NAT 下对端必须先收到我们的包，所以先请对端从它的
-        // listener 端口向我们发一个打洞包（官方同样做，失败不阻塞）。
-        if let mapping = await ETUDPMapping.discover(
+        // 端口限制型 NAT 下对端必须先收到我们的包，所以仅对公网候选地址请求对端
+        // 从它的 listener 端口向我们发打洞包（内网/Docker 地址跳过 STUN，避免白等超时）。
+        if !isPrivateIPv4(host),
+           let mapping = await ETUDPMapping.discover(
             socket: socket,
             servers: engine.configuredSTUNServers()
         ), mapping.port > 0 {

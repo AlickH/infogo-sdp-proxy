@@ -653,12 +653,9 @@ enum ETUDPHolePunchClient {
             throw ETWireError.socketFailure("本机没有公网 IP，无法做对称 NAT 打洞")
         }
         let servers = engine.configuredSTUNServers()
-        let array = try ETUDPSocketArray(count: 84)
-        let tid = UInt32.random(in: 1...UInt32.max)
-        let punched = ETUDPPunchedSignal()
-        array.addInterest(transactionID: tid, signal: punched)
-        array.sendAll(ETUDPFrame.makeHolePunch(transactionID: tid), to: remote)
-
+        // 关键顺序：EasySym 下必须先测基准端口 basePort，再让 84 个 socket 发包
+        // 占用 basePort+1 ... basePort+84（或递减区间）；若先发包再测 basePort，
+        // 预测窗口会正好错开已占用的端口段。
         let basePort: UInt16?
         if my.isEasySymmetricNAT {
             basePort = await baseMappedPort(servers: servers)
@@ -666,13 +663,21 @@ enum ETUDPHolePunchClient {
             basePort = nil
         }
 
+        let array = try ETUDPSocketArray(count: 84)
+        let tid = UInt32.random(in: 1...UInt32.max)
+        let punched = ETUDPPunchedSignal()
+        array.addInterest(transactionID: tid, signal: punched)
+        array.sendAll(ETUDPFrame.makeHolePunch(transactionID: tid), to: remote)
+
+        let usedEasySym: Bool
         if let basePort, let incremental = my.easySymmetricIncremental {
+            usedEasySym = true
             let request = ETProto.SendPunchPacketEasySymRequest(
                 listenerMappedAddr: ETProto.SocketAddr(endpoint: remote),
                 publicIPs: publicIPs,
                 transactionID: tid,
                 basePortNum: UInt32(basePort),
-                maxPortNum: 50,
+                maxPortNum: 100,
                 isIncremental: incremental
             )
             Task {
@@ -687,28 +692,40 @@ enum ETUDPHolePunchClient {
                     timeout: 6
                 )
             }
+        } else {
+            usedEasySym = false
         }
 
-        let hardRequest = ETProto.SendPunchPacketHardSymRequest(
-            listenerMappedAddr: ETProto.SocketAddr(endpoint: remote),
-            publicIPs: publicIPs,
-            transactionID: tid,
-            portIndex: UInt32.random(in: 0..<65535),
-            round: 1
-        )
-        Task {
-            _ = try? await ETDirectConnector.rpc(
-                engine: engine,
-                to: peerID,
-                descriptor: ETProto.udpPunchDescriptor(
-                    networkName: engine.networkName,
-                    method: 3
-                ),
-                request: hardRequest.encode(),
-                timeout: 6
+        // EasySym 先给预测打洞 2.5s 专用窗口；未命中再追加随机生日攻击兜底。
+        var hardDispatched = false
+        func dispatchHardSym() {
+            guard !hardDispatched else { return }
+            hardDispatched = true
+            let hardRequest = ETProto.SendPunchPacketHardSymRequest(
+                listenerMappedAddr: ETProto.SocketAddr(endpoint: remote),
+                publicIPs: publicIPs,
+                transactionID: tid,
+                portIndex: UInt32.random(in: 0..<65535),
+                round: 1
             )
+            Task {
+                _ = try? await ETDirectConnector.rpc(
+                    engine: engine,
+                    to: peerID,
+                    descriptor: ETProto.udpPunchDescriptor(
+                        networkName: engine.networkName,
+                        method: 3
+                    ),
+                    request: hardRequest.encode(),
+                    timeout: 6
+                )
+            }
+        }
+        if !usedEasySym {
+            dispatchHardSym()
         }
 
+        let hardFallbackAt = Date().addingTimeInterval(2.5)
         let deadline = Date().addingTimeInterval(10)
         while Date() < deadline {
             if let hit = punched.take() {
@@ -718,10 +735,13 @@ enum ETUDPHolePunchClient {
                     socket: hit.socket,
                     transport: hit.transport,
                     remote: remote,
-                    description: "UDP 打洞（对称→cone）"
+                    description: usedEasySym ? "UDP 打洞（easy-sym→cone）" : "UDP 打洞（对称→cone）"
                 )
                 array.stop(keeping: ok ? hit.socket : nil)
                 return ok
+            }
+            if usedEasySym && !hardDispatched && Date() >= hardFallbackAt {
+                dispatchHardSym()
             }
             array.sendAll(
                 ETUDPFrame.makeHolePunch(transactionID: tid),

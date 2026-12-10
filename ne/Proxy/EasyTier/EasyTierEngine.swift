@@ -62,12 +62,14 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
 
     var supportsBatchedDeliver: Bool { true }
 
-    /// 官方 `default_stun_servers` 里常用的几个。前两个做 NAT 类型的主探测，
-    /// 第三个只用于「额外映射探测」（区分端口步长可预测的对称 NAT）。
+    /// 默认 STUN 服务器列表：优先使用国内物理网卡直出可达的节点，避免因
+    /// `stun.l.google.com` 超时导致对称 NAT 退化成硬对称（错过 EasySym 端口预测）。
     static let defaultSTUNServers = [
         "udp://stun.miwifi.com:3478",
+        "udp://stun.chat.bilibili.com:3478",
+        "udp://stun.hitv.com:3478",
         "udp://stun.nextcloud.com:3478",
-        "udp://stun.l.google.com:19302"
+        "udp://stun.cdnbye.com:3478"
     ]
 
     init(name: String) {
