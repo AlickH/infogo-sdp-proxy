@@ -31,6 +31,8 @@ xcrun swiftc -O -swift-version 5 -parse-as-library -strict-concurrency=minimal \
   -import-objc-header "$BRIDGE_DIR/bridge.h" \
   "${SELFTEST_INCLUDES[@]}" \
   ne/Proxy/Core/ProxyStream.swift \
+  Tools/PhysicalPathStub.swift \
+  ne/Merged/Core/Diag.swift \
   ne/Proxy/SwiftQUIC/QUICVarint.swift \
   ne/Proxy/SwiftQUIC/QUICCrypto.swift \
   ne/Proxy/SwiftQUIC/QUICCongestionControl.swift \
