@@ -234,8 +234,9 @@ enum ETDirectConnector {
         }
 
         let tunnel: ETUDPTunnelSession
+        let dialTimeout: TimeInterval = isPrivateIPv4(host) ? 1.0 : 2.0
         do {
-            tunnel = try transport.connect(remote: remote, timeout: 2)
+            tunnel = try transport.connect(remote: remote, timeout: dialTimeout)
         } catch {
             engine.log("P2P：UDP 直连 \(remote) 失败：\(error.localizedDescription)")
             transport.stop()
@@ -275,6 +276,7 @@ enum ETDirectConnector {
         host: String,
         port: UInt16
     ) async -> Bool {
+        let dialTimeout: TimeInterval = isPrivateIPv4(host) ? 1.0 : 2.0
         do {
             let link = try await withCheckedThrowingContinuation {
                 (continuation: CheckedContinuation<ETPeerLink, Error>) in
@@ -284,7 +286,7 @@ enum ETDirectConnector {
                             engine: engine,
                             host: host,
                             port: port,
-                            timeout: 2
+                            timeout: dialTimeout
                         ))
                     } catch {
                         continuation.resume(throwing: error)
@@ -351,6 +353,7 @@ enum ETDirectConnector {
         host: String,
         port: UInt16
     ) async -> Bool {
+        let dialTimeout: TimeInterval = isPrivateIPv4(host) ? 1.2 : 3.0
         do {
             let link = try await withCheckedThrowingContinuation {
                 (continuation: CheckedContinuation<ETPeerLink, Error>) in
@@ -359,7 +362,7 @@ enum ETDirectConnector {
                         let tunnel = try ETQUICTunnel.connect(
                             host: host,
                             port: port,
-                            timeout: 4
+                            timeout: dialTimeout
                         )
                         continuation.resume(returning: try ETPeerLink.connect(
                             engine: engine,

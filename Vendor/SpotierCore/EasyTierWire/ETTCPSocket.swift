@@ -9,6 +9,7 @@ final class ETTCPSocket: @unchecked Sendable {
     static let maximumFrameLength = 2000
 
     private var descriptor: Int32
+    var rawDescriptor: Int32 { descriptor }
     private let writeLock = NSLock()
     private var closed = false
 

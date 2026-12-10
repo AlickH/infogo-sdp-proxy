@@ -117,21 +117,27 @@ final class ETUDPTransport: @unchecked Sendable {
 
         var syn = Data()
         syn.append(contentsOf: withUnsafeBytes(of: magic.littleEndian) { Array($0) })
-        do {
-            try socket.send(
-                ETUDPFrame.make(connID: session.connID, type: .syn, body: syn),
-                to: remote
-            )
-        } catch {
-            remove(session)
-            throw ETWireError.socketFailure("UDP Syn 发送失败：\(error.localizedDescription)")
+        let synFrame = ETUDPFrame.make(connID: session.connID, type: .syn, body: syn)
+        let deadline = Date().addingTimeInterval(timeout)
+        var sentOnce = false
+        while true {
+            do {
+                try socket.send(synFrame, to: remote)
+                sentOnce = true
+            } catch {
+                if !sentOnce {
+                    remove(session)
+                    throw ETWireError.socketFailure("UDP Syn 发送失败：\(error.localizedDescription)")
+                }
+            }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 { break }
+            if session.waitEstablished(timeout: min(0.25, remaining)) {
+                return session
+            }
         }
-
-        if !session.waitEstablished(timeout: timeout) {
-            remove(session)
-            throw ETWireError.timeout
-        }
-        return session
+        remove(session)
+        throw ETWireError.timeout
     }
 
     /// 等待监听侧接受的隧道。

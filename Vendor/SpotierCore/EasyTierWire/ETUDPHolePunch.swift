@@ -225,7 +225,14 @@ final class ETUDPHolePunchServer: @unchecked Sendable {
         forceNew: Bool,
         preferPortMapping: Bool
     ) async throws -> ETProto.SelectPunchListenerResponse {
-        _ = preferPortMapping // 未实现 UPnP/NAT-PMP，映射地址一律由 STUN 得到
+        if preferPortMapping, let mapped = engine?.activeUDPMappedEndpoint {
+            if let existing = findListener(mapped: mapped) {
+                existing.touch()
+                return ETProto.SelectPunchListenerResponse(
+                    listenerMappedAddr: ETProto.SocketAddr(endpoint: existing.mapped)
+                )
+            }
+        }
         let (reusable, count) = withLock {
             pruneLocked()
             return (pickReusableLocked(), listeners.count)
@@ -667,7 +674,9 @@ enum ETUDPHolePunchClient {
         let tid = UInt32.random(in: 1...UInt32.max)
         let punched = ETUDPPunchedSignal()
         array.addInterest(transactionID: tid, signal: punched)
-        array.sendAll(ETUDPFrame.makeHolePunch(transactionID: tid), to: remote)
+        let punchPacket = ETUDPFrame.makeHolePunch(transactionID: tid)
+        // 初始仅每 socket 发 2 包打开 NAT 映射，避免刚启动就触发家用路由/CGNAT 限流。
+        array.sendAll(punchPacket, to: remote, repeatCount: 2)
 
         let usedEasySym: Bool
         if let basePort, let incremental = my.easySymmetricIncremental {
@@ -696,20 +705,22 @@ enum ETUDPHolePunchClient {
             usedEasySym = false
         }
 
-        // EasySym 先给预测打洞 2.5s 专用窗口；未命中再追加随机生日攻击兜底。
-        var hardDispatched = false
-        func dispatchHardSym() {
-            guard !hardDispatched else { return }
-            hardDispatched = true
-            let hardRequest = ETProto.SendPunchPacketHardSymRequest(
-                listenerMappedAddr: ETProto.SocketAddr(endpoint: remote),
-                publicIPs: publicIPs,
-                transactionID: tid,
-                portIndex: UInt32.random(in: 0..<65535),
-                round: 1
-            )
-            Task {
-                _ = try? await ETDirectConnector.rpc(
+        // HardSym 多轮连续扫口（每轮接续上一轮返回的 nextPortIndex，累计覆盖 ~2600 端口）。
+        let hardLoopTask = Task {
+            if usedEasySym {
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+            }
+            var portIndex = UInt32.random(in: 0..<65535)
+            for round in UInt32(1)...4 {
+                if Task.isCancelled || engine.hasDirectLink(peerID) { return }
+                let hardRequest = ETProto.SendPunchPacketHardSymRequest(
+                    listenerMappedAddr: ETProto.SocketAddr(endpoint: remote),
+                    publicIPs: publicIPs,
+                    transactionID: tid,
+                    portIndex: portIndex,
+                    round: round
+                )
+                if let raw = try? await ETDirectConnector.rpc(
                     engine: engine,
                     to: peerID,
                     descriptor: ETProto.udpPunchDescriptor(
@@ -718,17 +729,22 @@ enum ETUDPHolePunchClient {
                     ),
                     request: hardRequest.encode(),
                     timeout: 6
-                )
+                ), let rsp = try? ETProto.SendPunchPacketHardSymResponse.decode(raw) {
+                    portIndex = rsp.nextPortIndex
+                }
+                if round < 4 {
+                    try? await Task.sleep(nanoseconds: 2_200_000_000)
+                }
             }
         }
-        if !usedEasySym {
-            dispatchHardSym()
-        }
+        defer { hardLoopTask.cancel() }
 
-        let hardFallbackAt = Date().addingTimeInterval(2.5)
-        let deadline = Date().addingTimeInterval(10)
+        let deadline = Date().addingTimeInterval(11)
+        var lastKeepaliveAt = Date()
         while Date() < deadline {
-            if let hit = punched.take() {
+            let step = min(0.5, max(0.05, deadline.timeIntervalSinceNow))
+            if let hit = punched.wait(timeout: step) {
+                hardLoopTask.cancel()
                 let ok = finishPunchSession(
                     engine: engine,
                     peerID: peerID,
@@ -740,17 +756,15 @@ enum ETUDPHolePunchClient {
                 array.stop(keeping: ok ? hit.socket : nil)
                 return ok
             }
-            if usedEasySym && !hardDispatched && Date() >= hardFallbackAt {
-                dispatchHardSym()
+            // 每 1.5s 每 socket 发 1 包保活（~56 pps，避免高并发 UDP 洪泛丢包）。
+            if Date().timeIntervalSince(lastKeepaliveAt) >= 1.5 {
+                array.sendAll(punchPacket, to: remote, repeatCount: 1)
+                lastKeepaliveAt = Date()
             }
-            array.sendAll(
-                ETUDPFrame.makeHolePunch(transactionID: tid),
-                to: remote
-            )
-            try? await Task.sleep(nanoseconds: 200_000_000)
         }
+        hardLoopTask.cancel()
         array.stop()
-        engine.log("P2P：对称 NAT 打洞 peer=\(peerID) 超时（84 端口生日攻击未命中），回退中继")
+        engine.log("P2P：对称 NAT 打洞 peer=\(peerID) 超时（84 端口多轮生日攻击未命中），回退中继")
         return false
     }
 
@@ -910,6 +924,17 @@ final class ETUDPPunchedSignal: @unchecked Sendable {
         hit = nil
         return current
     }
+
+    func wait(timeout: TimeInterval) -> Hit? {
+        condition.lock()
+        defer { condition.unlock() }
+        if hit == nil {
+            _ = condition.wait(until: Date().addingTimeInterval(timeout))
+        }
+        let current = hit
+        hit = nil
+        return current
+    }
 }
 
 /// 一簇临时 UDP 端口，用于对称 NAT 的生日攻击。
@@ -947,9 +972,10 @@ final class ETUDPSocketArray: @unchecked Sendable {
         }
     }
 
-    func sendAll(_ packet: Data, to endpoint: TransportEndpoint) {
+    func sendAll(_ packet: Data, to endpoint: TransportEndpoint, repeatCount: Int = 3) {
+        let count = max(1, repeatCount)
         for socket in sockets {
-            for _ in 0..<3 {
+            for _ in 0..<count {
                 try? socket.send(packet, to: endpoint)
             }
         }
@@ -1006,7 +1032,7 @@ enum ETTCPHolePunch {
         localPeerID < remotePeerID
     }
 
-    /// 绑定一个带 SO_REUSEADDR + SO_REUSEPORT 的本地 TCP 端口，返回实际本地端口。
+    /// 绑定一个带 SO_REUSEADDR + SO_REUSEPORT + 物理网卡绑定的本地 TCP 端口，返回实际本地端口。
     static func bindReusableLocalPort() -> (fd: Int32, port: UInt16)? {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
@@ -1014,6 +1040,7 @@ enum ETTCPHolePunch {
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = PhysicalPath.bind(fd, family: AF_INET)
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = 0
@@ -1056,6 +1083,7 @@ enum ETTCPHolePunch {
             setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            _ = PhysicalPath.bind(fd, family: AF_INET)
 
             var local = sockaddr_in()
             local.sin_family = sa_family_t(AF_INET)
@@ -1104,6 +1132,48 @@ enum ETTCPHolePunch {
             }
             _ = fcntl(fd, F_SETFL, flags)
             return ETTCPSocket(descriptor: fd)
+        }
+        return nil
+    }
+
+    /// 从指定 `SO_REUSEPORT` 本地端口向 STUN 服务器发一次 TCP Binding，获取真实外部 TCP 映射。
+    static func discoverTCPMappedEndpoint(
+        localPort: UInt16,
+        servers: [TransportEndpoint],
+        timeout: TimeInterval = 1.5
+    ) -> TransportEndpoint? {
+        for server in servers.prefix(3) {
+            guard let sock = connectSimultaneous(
+                localPort: localPort,
+                remoteHost: server.host,
+                remotePort: server.port,
+                retries: 1,
+                perAttemptTimeout: timeout
+            ) else { continue }
+            defer { sock.close() }
+            var tid = Data(count: 12)
+            for idx in 0..<12 { tid[idx] = UInt8.random(in: 0...255) }
+            guard let req = STUNMessage.bindingRequest(
+                transactionID: tid,
+                changeIP: false,
+                changePort: false
+            ) else { continue }
+            do {
+                let fd = sock.rawDescriptor
+                var rcvTo = timeval(tv_sec: 1, tv_usec: 500_000)
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTo, socklen_t(MemoryLayout<timeval>.size))
+                let sent = req.withUnsafeBytes { ptr in
+                    send(fd, ptr.baseAddress, ptr.count, 0)
+                }
+                guard sent == req.count else { continue }
+                var buf = [UInt8](repeating: 0, count: 512)
+                let n = recv(fd, &buf, buf.count, 0)
+                guard n >= 20,
+                      let msg = STUNMessage.decode(Data(buf.prefix(n))),
+                      msg.transactionID == tid,
+                      let mapped = msg.mappedEndpoint else { continue }
+                return mapped
+            }
         }
         return nil
     }
@@ -1200,15 +1270,26 @@ final class ETTCPHolePunchServer: @unchecked Sendable {
 enum ETTCPHolePunchClient {
     static func attempt(engine: ETWireEngine, peerID: UInt32) async -> Bool {
         guard !engine.hasDirectLink(peerID) else { return true }
-        guard let publicIP = ETTCPHolePunch.resolvePublicIPv4(engine: engine),
-              let bound = ETTCPHolePunch.bindReusableLocalPort() else {
+        // 对称 NAT 下 TCP 同时打开的外部端口不可预测，跳过无效尝试。
+        if engine.myNATType.isSymmetricNAT || engine.natType(for: peerID).isSymmetricNAT {
+            return false
+        }
+        guard let bound = ETTCPHolePunch.bindReusableLocalPort() else {
             return false
         }
         let localPort = bound.port
         close(bound.fd)
 
+        let mappedEndpoint = ETTCPHolePunch.discoverTCPMappedEndpoint(
+            localPort: localPort,
+            servers: engine.configuredSTUNServers()
+        )
+        let publicIP = mappedEndpoint?.host ?? ETTCPHolePunch.resolvePublicIPv4(engine: engine)
+        let mappedPort = mappedEndpoint?.port ?? localPort
+        guard let publicIP else { return false }
+
         let req = ETProto.TcpHolePunchRequest(
-            connectorMappedAddr: ETProto.SocketAddr(host: publicIP, port: localPort)
+            connectorMappedAddr: ETProto.SocketAddr(host: publicIP, port: mappedPort)
         )
         do {
             let raw = try await ETDirectConnector.rpc(

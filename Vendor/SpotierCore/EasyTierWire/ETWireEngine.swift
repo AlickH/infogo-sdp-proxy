@@ -1422,7 +1422,7 @@ final class ETWireEngine: @unchecked Sendable {
 
     private func startListeners(_ listeners: [String]) {
         for raw in listeners {
-            guard let endpoint = Self.parseEndpoint(raw, defaultScheme: "tcp") else {
+            guard let endpoint = Self.parseEndpoint(raw, defaultScheme: "tcp", allowZeroPort: true) else {
                 log("忽略无法解析的监听地址 \(raw)")
                 continue
             }
@@ -1916,6 +1916,16 @@ final class ETWireEngine: @unchecked Sendable {
         addLink(link)
     }
 
+    /// 当前通过 UPnP/NAT-PMP 活跃的 UDP 外部映射地址（供打洞优先复用）。
+    var activeUDPMappedEndpoint: TransportEndpoint? {
+        withStateLock {
+            guard let first = dynamicPortMappings.first(where: { $0.proto.lowercased() == "udp" }) else {
+                return nil
+            }
+            return TransportEndpoint(scheme: "udp", host: first.publicIP, port: first.externalPort)
+        }
+    }
+
     var configuredMappedListeners: [String] {
         let configured = configuration?.mappedListeners ?? []
         let dynamic = withStateLock { dynamicPortMappings.map(\.listenerURL) }
@@ -2030,16 +2040,35 @@ final class ETWireEngine: @unchecked Sendable {
 
     private func attemptP2P(peerID: UInt32) async {
         log("P2P：尝试与 peer=\(peerID) 建立直连（当前经 relay）")
-        let directConnected = await ETDirectConnector.attempt(engine: self, peerID: peerID)
-        var punched = false
-        if !directConnected,
-           let configuration,
-           !configuration.disableUDPHolePunching {
-            punched = await ETUDPHolePunchClient.attempt(engine: self, peerID: peerID)
+        let canPunchUDP = configuration.map { !$0.disableUDPHolePunching } ?? false
+        let canPunchTCP = configuration.map { !$0.disableTCPHolePunching } ?? false
+
+        // 并发竞速：DirectConnector（固定监听/内网直连）与 UDPHolePunch 独立并发，
+        // 打洞延后 0.8s 起跑以优先让同局域网直连胜出；任一方建连成功即取消另一方。
+        let connectedInRace = await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                await ETDirectConnector.attempt(engine: self, peerID: peerID)
+            }
+            if canPunchUDP {
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: 800_000_000)
+                    guard !Task.isCancelled, !self.hasDirectLink(peerID) else { return false }
+                    return await ETUDPHolePunchClient.attempt(engine: self, peerID: peerID)
+                }
+            }
+            var anyOK = false
+            while let ok = await group.next() {
+                if ok || hasDirectLink(peerID) {
+                    anyOK = true
+                    group.cancelAll()
+                    break
+                }
+            }
+            return anyOK
         }
-        if !directConnected && !punched,
-           let configuration,
-           !configuration.disableTCPHolePunching {
+
+        var punched = connectedInRace
+        if !connectedInRace && !hasDirectLink(peerID) && canPunchTCP {
             punched = await ETTCPHolePunchClient.attempt(engine: self, peerID: peerID)
         }
         let connected = withStateLock { links[peerID] != nil }
@@ -2055,7 +2084,7 @@ final class ETWireEngine: @unchecked Sendable {
         configureP2PBackoff(
             peerID: peerID,
             delay: delay,
-            error: directConnected || punched ? "直连未完成" : "直连与 UDP 打洞均失败"
+            error: connectedInRace || punched ? "直连未完成" : "直连与打洞均失败"
         )
         log(
             "P2P：peer=\(peerID) 直连/\(punched ? "打洞成功但链路未建立" : "打洞失败")，"
@@ -2138,17 +2167,19 @@ final class ETWireEngine: @unchecked Sendable {
 
     private static func parseEndpoint(
         _ raw: String,
-        defaultScheme: String
+        defaultScheme: String,
+        allowZeroPort: Bool = false
     ) -> ETEndpoint? {
         var text = raw.trimmingCharacters(in: .whitespaces)
         if !text.contains("://") {
             text = "\(defaultScheme)://\(text)"
         }
+        let minPort = allowZeroPort ? 0 : 1
         guard let url = URL(string: text),
               let scheme = url.scheme?.lowercased(),
               let host = url.host,
               let port = url.port,
-              (1...65535).contains(port) else {
+              (minPort...65535).contains(port) else {
             return nil
         }
         return ETEndpoint(
