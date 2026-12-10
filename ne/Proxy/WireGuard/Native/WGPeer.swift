@@ -218,7 +218,10 @@ final class WGPeer: @unchecked Sendable {
                 peerPublicKey: publicKey,
                 localIndex: localIndex,
                 cookieGen: cookieGenerator,
-                hybrid: _hybridHandshake
+                hybrid: _hybridHandshake,
+                // 本 Peer 已有在途握手被超时重发过（attempts>0）即重传，与上游
+                // SendHandshakeInitiation(isRetry) 的计数联动一致；首次发送不置位。
+                isRetry: handshakeAttempts > 0
             )
             activeHandshake = state
             activeHandshakeJitter = Double.random(in: 0...0.333)
@@ -261,7 +264,9 @@ final class WGPeer: @unchecked Sendable {
                 from: parsed,
                 localIndex: localIndex,
                 presharedKey: _presharedKey,
-                cookieGen: cookieGenerator
+                cookieGen: cookieGenerator,
+                // 上游 SendHandshakeResponse(msg.IsRetry)：响应沿用 initiation 的重传标记。
+                isRetry: parsed.isRetry
             )
             lastHandshakeTimestamp = parsed.timestamp
             if allowEndpointRoaming {

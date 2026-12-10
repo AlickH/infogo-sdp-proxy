@@ -22,6 +22,10 @@ final class NativeWGDevice: @unchecked Sendable {
     private var initWindowStart: Date = .distantPast
     private var initWindowCount: Int = 0
     private static let underLoadThresholdPerSec = 50
+    /// 触发负载后保持时长（对齐 wireguard-go UnderLoadAfterTime=1s）；
+    /// 负载判定看 underLoadUntil 是否已过期，而不是当前固定窗计数本身。
+    private var underLoadUntil: Date = .distantPast
+    private static let underLoadHoldInterval: TimeInterval = 1
 
     private var peersByPubKey: [Data: WGPeer] = [:]
     private var indexTable: [UInt32: WGPeer] = [:]
@@ -257,7 +261,13 @@ final class NativeWGDevice: @unchecked Sendable {
         } else {
             initWindowCount += 1
         }
-        let underLoad = !cookiesDisabled && (initWindowCount > Self.underLoadThresholdPerSec)
+        // 固定窗计数只作负载触发器（本设备没有上游那个握手等待队列深度可测）；
+        // 一旦触发，underLoad 保持到 now+1s（UnderLoadAfterTime 语义），
+        // 窗口边界附近不再出现「计数未满窗就漏判/双倍计数窗」的判定跳变。
+        if initWindowCount > Self.underLoadThresholdPerSec {
+            underLoadUntil = now.addingTimeInterval(Self.underLoadHoldInterval)
+        }
+        let underLoad = !cookiesDisabled && (now < underLoadUntil)
         lock.unlock()
 
         // 高负载 DoS 防护（对齐 wireguard-go）：要求有效 mac2，否则回发 Type 3 Cookie Reply 并跳过昂贵 X25519

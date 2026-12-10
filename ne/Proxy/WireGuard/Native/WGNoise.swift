@@ -306,7 +306,8 @@ enum WGNoiseHandshake {
         peerPublicKey: Data,
         localIndex: UInt32,
         cookieGen: WGCookieGenerator,
-        hybrid: Bool = false
+        hybrid: Bool = false,
+        isRetry: Bool = false
     ) throws -> (Data, WGHandshakeState) {
         var ck = hybrid ? hybridInitialChainKey : initialChainKey
         var hash = WGCrypto.hash(hybrid ? hybridInitialHash : initialHash, peerPublicKey)
@@ -346,7 +347,12 @@ enum WGNoiseHandshake {
         hash = WGCrypto.hash(hash, encryptedTimestamp)
 
         var msg = Data(capacity: hybrid ? WGConstants.hybridInitiationSize : WGConstants.initiationSize)
-        msg.appendLE32(WGConstants.msgInitiation)
+        // tailscale fork 的 putTypeField：重传在 type 字段置 bit31。仅限 hybrid 握手——
+        // 上游 send.go 只在 HasKEM 时给 IsRetry 赋值，因为标准 wireguard-go 收端
+        // 按原始 type 全等分发（不 mask 该位），置位会让标准对端直接丢弃重传包。
+        let typeField = WGConstants.msgInitiation
+            | (isRetry && hybrid ? WGConstants.handshakeRetryMask : 0)
+        msg.appendLE32(typeField)
         msg.appendLE32(localIndex)
         msg.append(ephPub)
         if let encryptedKEM {
@@ -375,6 +381,7 @@ enum WGNoiseHandshake {
         let peerStaticPublicKey: Data
         let peerEphemeralPublicKey: Data
         let hasKEM: Bool
+        let isRetry: Bool
         let peerKEM: MLKEM768.PublicKey?
         let timestamp: Data
         let chainingKey: Data
@@ -454,6 +461,7 @@ enum WGNoiseHandshake {
             peerStaticPublicKey: peerStatic,
             peerEphemeralPublicKey: peerEphemeral,
             hasKEM: isHybrid,
+            isRetry: (message.readLE32(at: 0) & WGConstants.handshakeRetryMask) != 0,
             peerKEM: peerKEM,
             timestamp: ts,
             chainingKey: ck,
@@ -466,7 +474,8 @@ enum WGNoiseHandshake {
         from initiation: ParsedInitiation,
         localIndex: UInt32,
         presharedKey: Data,
-        cookieGen: WGCookieGenerator
+        cookieGen: WGCookieGenerator,
+        isRetry: Bool = false
     ) throws -> (Data, WGKeypair) {
         let psk = presharedKey.count == 32 ? presharedKey : WGCrypto.zeroKey
         let ephemeral = WGCrypto.KeyPair.generate()
@@ -502,7 +511,10 @@ enum WGNoiseHandshake {
         let encryptedNothing = try WGCrypto.aeadSeal(key: key, counter: 0, plaintext: Data(), aad: hash)
 
         var msg = Data(capacity: initiation.hasKEM ? WGConstants.hybridResponseSize : WGConstants.responseSize)
-        msg.appendLE32(WGConstants.msgResponse)
+        // 与 initiation 同一门控：仅 hybrid 且为重传时置 bit31（上游 putTypeField）。
+        let typeField = WGConstants.msgResponse
+            | (isRetry && initiation.hasKEM ? WGConstants.handshakeRetryMask : 0)
+        msg.appendLE32(typeField)
         msg.appendLE32(localIndex)
         msg.appendLE32(initiation.senderIndex)
         msg.append(ephPub)
