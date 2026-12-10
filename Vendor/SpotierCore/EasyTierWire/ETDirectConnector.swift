@@ -92,8 +92,9 @@ enum ETDirectConnector {
             return false
         }
 
-        let publicHost = response.publicIPv4.map { ETIPv4.string($0) }
-        let interfaceHosts = response.interfaceIPv4s.map { ETIPv4.string($0) }
+        let publicHost = response.publicIPv4.map { ETIPv4.string($0) } ?? response.publicIPv6
+        var interfaceHosts = response.interfaceIPv4s.map { ETIPv4.string($0) }
+        interfaceHosts.append(contentsOf: response.interfaceIPv6s)
 
         struct DialCandidate: Hashable {
             let scheme: String
@@ -216,9 +217,10 @@ enum ETDirectConnector {
     ) async -> Bool {
         guard !Task.isCancelled else { return false }
         let remote = TransportEndpoint(scheme: "udp", host: host, port: port)
+        let socketFamily: Int32 = host.contains(":") ? AF_INET6 : AF_INET
         let socket: UDPSocket
         do {
-            socket = try UDPSocket(port: 0)
+            socket = try UDPSocket(port: 0, family: socketFamily)
         } catch {
             engine.log("P2P：UDP 直连 \(remote) 无法绑定本地端口：\(error.localizedDescription)")
             return false
@@ -229,7 +231,8 @@ enum ETDirectConnector {
         // 端口限制型 NAT 下对端必须先收到我们的包，所以仅对公网候选地址请求对端
         // 从它的 listener 端口向我们发打洞包（内网/Docker 地址跳过 STUN，避免白等超时）。
         // 竞速内只允许首个公网候选做这步前置 STUN，且预算压到 600ms/服务器（第 15 项）。
-        if runSTUNPreStep {
+        // v6 候选不做此前置（v6 路径多为无 NAT，且前置的 v4-holepunch 帧不适用）。
+        if runSTUNPreStep && socketFamily == AF_INET {
             if let mapping = await ETUDPMapping.discover(
                 socket: socket,
                 servers: engine.configuredSTUNServers(),
@@ -577,7 +580,7 @@ enum ETDirectConnector {
             if isUp && !isVirtual,
                let address = info.pointee.ifa_addr, address.pointee.sa_family == UInt8(AF_INET6) {
                 let bytes = address.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { ptr in
-                    [UInt8](UnsafeRawBufferPointer(start: &ptr.pointee.sin6_addr, count: 16))
+                    withUnsafeBytes(of: ptr.pointee.sin6_addr) { [UInt8]($0) }
                 }
                 // 排除 ::1 环回、fe80::/10 链路本地、ff00::/8 组播、全零未指定。
                 let firstByte = bytes[0]

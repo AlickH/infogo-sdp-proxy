@@ -125,6 +125,48 @@ final class NATDetector: @unchecked Sendable {
         }
     }
 
+    /// 从既有 v6 socket 发 Binding 取映射公网 IPv6（打洞 listener 创建用）：
+    /// 与 discoverPublicIPv6 同样的逐台尝试与 XOR-MAPPED 解析，区别只是 socket 由调用方持有。
+    static func mappedIPv6(socket: UDPSocket, urls: [String], timeout: TimeInterval = 2) async -> String? {
+        let endpoints = await resolveSTUNEndpoints(urls: urls)
+        guard !endpoints.isEmpty else { return nil }
+        for endpoint in endpoints.prefix(3) {
+            var tid = Data(count: 12)
+            for index in 0..<12 { tid[index] = UInt8.random(in: 0...255) }
+            guard let request = STUNMessage.bindingRequest(
+                transactionID: tid, changeIP: false, changePort: false) else { continue }
+            let mapped: String? = await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+                final class OnceBox: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var continuation: CheckedContinuation<String?, Never>?
+                    init(_ continuation: CheckedContinuation<String?, Never>) { self.continuation = continuation }
+                    func resume(_ value: String?) {
+                        lock.lock()
+                        let pending = continuation
+                        continuation = nil
+                        lock.unlock()
+                        pending?.resume(returning: value)
+                    }
+                }
+                let box = OnceBox(continuation)
+                let token = socket.addHandler { datagram in
+                    guard let message = STUNMessage.decode(datagram.data),
+                          message.transactionID == tid,
+                          message.messageClass == .successResponse,
+                          let value = xorMappedIPv6(message) else { return }
+                    box.resume(value)
+                }
+                try? socket.send(request, to: endpoint)
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                    socket.removeHandler(token)
+                    box.resume(nil)
+                }
+            }
+            if let mapped { return mapped }
+        }
+        return nil
+    }
+
     private static func publicIPv6(endpoints: [TransportEndpoint], timeout: TimeInterval) -> String? {
         let fd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else { return nil }

@@ -20,8 +20,8 @@ final class UDPTransport: Transport, @unchecked Sendable {
 
     var localPort: UInt16 { socket.localPort }
 
-    init(port: UInt16, reusePort: Bool = false) throws {
-        let socket = try UDPSocket(port: port, reusePort: reusePort)
+    init(port: UInt16, reusePort: Bool = false, family: Int32 = AF_INET) throws {
+        let socket = try UDPSocket(port: port, reusePort: reusePort, family: family)
         self.socket = socket
         let stream = AsyncStream<TransportInboundFrame>.makeStream(
             bufferingPolicy: .bufferingNewest(2048)

@@ -159,7 +159,9 @@ final class MeshEngine: @unchecked Sendable {
             switch endpoint.scheme {
             case "udp":
                 guard udpTransport == nil else { continue }
-                let transport = try UDPTransport(port: endpoint.port)
+                let transport = try UDPTransport(
+                    port: endpoint.port,
+                    family: endpoint.host.contains(":") ? AF_INET6 : AF_INET)
                 try await transport.start()
                 udpTransport = transport
                 transports.append(transport)

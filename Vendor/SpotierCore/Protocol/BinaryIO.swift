@@ -86,13 +86,11 @@ extension Data {
 
 extension Data {
     /// 点分/冒号形式的地址文本，用于路由与日志。
+    /// 必须输出 inet_ntop 的规范压缩形式（如 fd00::2）：路由表里的地址
+    /// （ETIPv6.canonical 同源）也是压缩形式，未压缩形式会让精确匹配落空。
     func ipv6String(at offset: Int) -> String {
-        var groups: [String] = []
         let base = startIndex + offset
-        for index in stride(from: base, to: base + 16, by: 2) {
-            let value = (UInt16(self[index]) << 8) | UInt16(self[index + 1])
-            groups.append(String(value, radix: 16))
-        }
-        return groups.joined(separator: ":")
+        let bytes = [UInt8](self[base..<(base + 16)])
+        return ETIPv6.string(bytes: bytes) ?? "::"
     }
 }

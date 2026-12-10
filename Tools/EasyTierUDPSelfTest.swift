@@ -55,6 +55,37 @@ struct EasyTierUDPSelfTest {
             check("流程异常: \(error)", false)
         }
         await a.stop(); await b.stop()
+
+        // IPv6 环回直连：双引擎仅开 v6 listener + 虚拟 v6 地址，验证 v6 会话与包透传。
+        let c = MeshEngine(deviceSeed: Data(repeating: 0xC3, count: 32))
+        let d = MeshEngine(deviceSeed: Data(repeating: 0xD4, count: 32))
+        do {
+            try await c.start(configuration: MeshEngineConfiguration(
+                networkName: "udp-selftest", networkSecret: "secret",
+                virtualIPv6: "fd00::1/64",
+                listeners: ["udp://[::1]:21012"]))
+            try await d.start(configuration: MeshEngineConfiguration(
+                networkName: "udp-selftest", networkSecret: "secret",
+                virtualIPv6: "fd00::2/64",
+                peers: ["udp://[::1]:21012"],
+                listeners: ["udp://[::1]:21013"]))
+            guard let cid = c.localIdentity?.peerID, let did = d.localIdentity?.peerID else {
+                print("FAIL v6 缺少 identity"); exit(1)
+            }
+            try await waitUntil(c.hasEstablishedSession(with: did), timeout: .seconds(5))
+            try await waitUntil(d.hasEstablishedSession(with: cid), timeout: .seconds(5))
+            check("v6 C→D 会话", c.hasEstablishedSession(with: did))
+            check("v6 D→C 会话", d.hasEstablishedSession(with: cid))
+
+            let ping6 = ipv6Packet(sourceLast: 1, destinationLast: 2)
+            var outD = d.outboundPackets.makeAsyncIterator()
+            await c.receivePacket(PacketTunnelPacket(data: ping6, protocolFamily: AF_INET6))
+            let got6 = await withTimeout(milliseconds: 2000) { await outD.next() }
+            check("IPv6 C→D", got6 == PacketTunnelPacket(data: ping6, protocolFamily: AF_INET6))
+        } catch {
+            check("v6 流程异常: \(error)", false)
+        }
+        await c.stop(); await d.stop()
         print("通过 \(passed) 项，失败 \(failed) 项")
         exit(failed == 0 ? 0 : 1)
     }
@@ -62,6 +93,20 @@ struct EasyTierUDPSelfTest {
     private static func ipv4Packet(source: [UInt8], destination: [UInt8]) -> Data {
         var data = Data([0x45, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 64, 17, 0, 0])
         data.append(contentsOf: source); data.append(contentsOf: destination)
+        return data
+    }
+
+    /// 最小 IPv6 包头（无载荷，nextHeader=59 No Next Header）；src/dst 为 fd00::N。
+    private static func ipv6Packet(sourceLast: UInt8, destinationLast: UInt8) -> Data {
+        var data = Data([0x60, 0, 0, 0, 0, 0, 59, 64])
+        var src = [UInt8](repeating: 0, count: 16)
+        src[0] = 0xFD
+        src[15] = sourceLast
+        var dst = [UInt8](repeating: 0, count: 16)
+        dst[0] = 0xFD
+        dst[15] = destinationLast
+        data.append(contentsOf: src)
+        data.append(contentsOf: dst)
         return data
     }
 

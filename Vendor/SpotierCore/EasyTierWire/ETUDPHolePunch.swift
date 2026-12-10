@@ -278,7 +278,11 @@ final class ETUDPHolePunchServer: @unchecked Sendable {
             || (reusable == nil && count < Self.maxListeners)
 
         if shouldCreate {
-            let listener = try await createListener()
+            // 无 v4 公网但已发现公网 v6 时建 v6 listener（v6 多为无 NAT，映射即地址本身）；
+            // 其余路径与既有 v4 行为一致。
+            let preferV6 = (engine?.natInfo?.publicIPs.isEmpty ?? true)
+                && engine?.publicIPv6 != nil
+            let listener = try await createListener(family: preferV6 ? AF_INET6 : AF_INET)
             // await 期间并发请求可能已把计数推到上限：append 前在同一把锁内复查，
             // 超限则关掉刚建的这个（其租约由 stop() 释放）并改走复用路径。
             let accepted = withLock { () -> Bool in
@@ -311,8 +315,26 @@ final class ETUDPHolePunchServer: @unchecked Sendable {
         )
     }
 
-    private func createListener() async throws -> ETUDPPunchListener {
+    private func createListener(family: Int32 = AF_INET) async throws -> ETUDPPunchListener {
         guard let engine else { throw ETWireError.notRunning }
+        if family == AF_INET6 {
+            let socket = try UDPSocket(port: 0, family: AF_INET6)
+            let v6URLs = engine.configurationSnapshot?.stunServersV6.isEmpty == false
+                ? (engine.configurationSnapshot?.stunServersV6 ?? [])
+                : NATDetector.officialUDPV6STUNURLs
+            guard let mapped6 = await NATDetector.mappedIPv6(socket: socket, urls: v6URLs) else {
+                socket.closeSocket()
+                throw ETWireError.timeout
+            }
+            let transport = ETUDPTransport(socket: socket)
+            return ETUDPPunchListener(
+                engine: engine,
+                socket: socket,
+                transport: transport,
+                mapped: TransportEndpoint(scheme: "udp", host: mapped6, port: socket.localPort),
+                portMappingLease: nil
+            )
+        }
         let servers = engine.configuredSTUNServers()
         guard !servers.isEmpty else {
             throw ETWireError.socketFailure("未配置 STUN，无法获取打洞 listener 的公网映射")
@@ -504,7 +526,9 @@ final class ETUDPHolePunchServer: @unchecked Sendable {
                 }
             }
             guard let self else { return }
-            let array = try? ETUDPSocketArray(count: socketCount)
+            let array = try? ETUDPSocketArray(
+                count: socketCount,
+                family: destination.host.contains(":") ? AF_INET6 : AF_INET)
             guard let array else { return }
             let punched = await array.waitForPunch(
                 transactionID: tid,
@@ -736,8 +760,8 @@ enum ETUDPHolePunchClient {
 
         let my = engine.myNATType
         let publicIPs = (engine.natInfo?.publicIPs ?? []).compactMap { ETIPv4.value($0) }
-        guard !publicIPs.isEmpty else {
-            throw ETWireError.socketFailure("本机没有公网 IP，无法做对称 NAT 打洞")
+        guard !publicIPs.isEmpty || engine.publicIPv6 != nil else {
+            throw ETWireError.socketFailure("本机没有公网 IP（v4/v6），无法做对称 NAT 打洞")
         }
         let servers = engine.configuredSTUNServers()
         // 关键顺序：EasySym 下必须先测基准端口 basePort，再让 84 个 socket 发包
@@ -750,7 +774,8 @@ enum ETUDPHolePunchClient {
             basePort = nil
         }
 
-        let array = try ETUDPSocketArray(count: 84)
+        let array = try ETUDPSocketArray(
+            count: 84, family: remote.host.contains(":") ? AF_INET6 : AF_INET)
         let tid = UInt32.random(in: 1...UInt32.max)
         let punched = ETUDPPunchedSignal()
         array.addInterest(transactionID: tid, signal: punched)
@@ -934,7 +959,8 @@ enum ETUDPHolePunchClient {
             host: remoteBase.host,
             port: UInt16(remotePort)
         )
-        let array = try ETUDPSocketArray(count: 25)
+        let array = try ETUDPSocketArray(
+            count: 25, family: remote.host.contains(":") ? AF_INET6 : AF_INET)
         let punched = ETUDPPunchedSignal()
         array.addInterest(transactionID: tid, signal: punched)
         let packet = ETUDPFrame.makeHolePunch(transactionID: tid)
@@ -1146,9 +1172,9 @@ final class ETUDPSocketArray: @unchecked Sendable {
     private var transactionID: UInt32 = 0
     private var signal: ETUDPPunchedSignal?
 
-    init(count: Int) throws {
+    init(count: Int, family: Int32 = AF_INET) throws {
         for _ in 0..<count {
-            let socket = try UDPSocket(port: 0)
+            let socket = try UDPSocket(port: 0, family: family)
             let transport = ETUDPTransport(socket: socket)
             transport.start()
             sockets.append(socket)
