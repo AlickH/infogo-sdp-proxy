@@ -41,7 +41,8 @@ Quantumult / Shadowrocket 用户也熟。Surge `.conf` 与 Clash/mihomo YAML
 | `exclude-simple-hostnames` | 无点主机名不走代理 |
 | `udp-policy-not-supported-behaviour` | UDP 不支持时的行为 |
 | `hijack-dns` | 劫持指定 DNS 查询 |
-| `loglevel` | 日志级别 |
+| `loglevel` | 日志级别（设置页「日志级别」可做本机覆盖；选「默认」时跟随此项） |
+| `takeover-mode` / `compatibility-mode` | 接管模式（`full` / `proxyFirst` / `standard`）；未显式声明 `takeover-mode` 时兼容映射 Surge `compatibility-mode`（`0`/`3`/`5` → `full`，`1`/`2`/`4` → `proxyFirst`） |
 
 ### 1.2 仅保存，引擎未接 🟡
 
@@ -77,7 +78,6 @@ Quantumult / Shadowrocket 用户也熟。Surge `.conf` 与 Clash/mihomo YAML
 | `always-raw-tcp-keywords` | 按关键词跳过嗅探 | |
 | `block-quic` | 全局 QUIC 拦截 | 现在只有 MITM 的 `auto-quic-block` |
 | `show-error-page` / `show-error-page-for-reject` | 错误页 | |
-| `compatibility-mode` | 工作模式（iOS） | ➖ macOS 无此概念 |
 | `set-system-socks-proxy` | 同时设置系统 SOCKS 代理 | 待确认设置页是否已覆盖 |
 | `subnet-exp-wifi-always-match` | 子网表达式匹配 | ➖ 本项目无子网设置 |
 

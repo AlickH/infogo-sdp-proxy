@@ -291,12 +291,12 @@ struct SurgeRuntimeSelfTest {
         let compat2 = ProfileSurge.parse("[General]\ncompatibility-mode = 2\n")
         let compat5 = ProfileSurge.parse("[General]\ncompatibility-mode = 5\n")
         check("[General] Surge compatibility-mode 0-5 映射到 takeoverMode",
-              compat3.general.takeoverMode == "full"
-              && compat0.general.takeoverMode == "proxyFirst"
-              && compat4.general.takeoverMode == "proxyFirst"
-              && compat1.general.takeoverMode == "standard"
-              && compat2.general.takeoverMode == "standard"
-              && compat5.general.takeoverMode == "standard")
+              compat0.general.takeoverMode == "full"
+              && compat3.general.takeoverMode == "full"
+              && compat5.general.takeoverMode == "full"
+              && compat1.general.takeoverMode == "proxyFirst"
+              && compat2.general.takeoverMode == "proxyFirst"
+              && compat4.general.takeoverMode == "proxyFirst")
 
         let explicitTakeover = ProfileSurge.parse("""
         [General]

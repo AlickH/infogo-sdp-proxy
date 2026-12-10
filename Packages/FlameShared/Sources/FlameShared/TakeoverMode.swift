@@ -12,7 +12,7 @@ import Foundation
 ///
 /// 未保存过配置时是 `full`（TUN 模式）。
 public enum TakeoverMode: String, CaseIterable, Sendable {
-    /// 默认路由：用分割默认路由接管全部 IPv4 流量。
+    /// 默认路由：用标准默认路由（`0.0.0.0/0`）接管全部 IPv4 流量。
     ///
     /// 不漏流量，但所有包都进用户态处理，且可能影响局域网发现类应用
     /// （HomeKit 等）。代理服务器、DNS 上游、局域网必须进 excludedRoutes。
@@ -70,7 +70,7 @@ public enum TakeoverMode: String, CaseIterable, Sendable {
     /// 是否下发系统代理。
     public var appliesSystemProxy: Bool { self == .proxyFirst }
 
-    /// 是否用分割默认路由全接管（`full` 与 `proxyFirst` 均启用全局 TUN 兜底）。
+    /// 是否安装标准默认路由（`0.0.0.0/0`）全接管（`full` 与 `proxyFirst` 均启用全局 TUN 兜底）。
     public var installsDefaultRoute: Bool { self == .full || self == .proxyFirst }
 
     /// 解析配置值，未知或缺省时回退到 `full`（TUN 模式）。

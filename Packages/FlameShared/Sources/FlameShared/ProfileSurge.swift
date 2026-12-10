@@ -1021,16 +1021,15 @@ public enum ProfileSurge {
             }
         case "compatibility-mode":
             // 兼容 Surge 的 compatibility-mode（0–5）：仅在未显式声明 takeover-mode 时映射。
-            // 3 -> full（TUN 模式），0/4 -> proxyFirst（系统代理优先），1/2/5 -> standard（非默认路由）。
+            // 0（Auto，5.8+ 同 3）/ 3（VIF Only）/ 5（VIF Only 多路由）-> full（TUN 模式）
+            // 1（Proxy + VIF）/ 2（Proxy Only，近似）/ 4（Proxy + VIF via VIF addr）-> proxyFirst（系统代理优先）
             guard general.takeoverMode == nil else { return }
             let v = unquote(value).trimmingCharacters(in: .whitespaces)
             switch Int(v) {
-            case 3:
+            case 0, 3, 5:
                 general.takeoverMode = TakeoverMode.full.rawValue
-            case 0, 4:
+            case 1, 2, 4:
                 general.takeoverMode = TakeoverMode.proxyFirst.rawValue
-            case 1, 2, 5:
-                general.takeoverMode = TakeoverMode.standard.rawValue
             default:
                 return
             }

@@ -57,7 +57,7 @@ NE（`FlameNE.appex`，Bundle ID `com.alick.flame.tunnel`，App Group `KLU8GF65G
 代价是同一个字段可能有两个来源：用户改 profile 里的 `server` / `password` 后，如果该节点同时有运行时配置，运行时字段仍会覆盖，直到 App 重新同步 `ne-config.json`。因此：
 
 - 节点字段的权威来源是 `ne-config.json`；profile 里的同名值是初始值/兜底。
-- DNS、接管模式、skip-proxy、抓包开关等**不在 profile 里**，只在 App 设置里；改 profile 的 `dns:` 段当前不会生效（解析器不读）。
+- 配置级 `[General]` 项（如 `takeover-mode`、`dns-server`、`encrypted-dns-server`、`skip-proxy`、`geoip-maxmind-url` 等）已与本地配置双向同步，由主 App 解析后写入 `ne-config.json` 供 NE 运行时读取；应用级偏好（如本机日志级别覆盖、最近请求保留条数、MITM 开关等）仅保存在本机 `UserDefaults` / `ne-config.json`，不随配置切换变化。
 - 运行时字段与静态字段的边界由各协议的 `runtimeConfig` 使用点决定；新增字段时要明确它属于哪一侧。
 
 这解决的是「两套来源」的可见性。若要进一步收敛，应把「运行时专属字段」显式白名单化，而不是让整个字典无条件覆盖。
@@ -391,27 +391,22 @@ build/DerivedData/Build/Intermediates.noindex/XCBuildData/PIFCache/
 
 ## 接管模式
 
-`TakeoverMode`（`Shared/TakeoverMode.swift`，App 与 NE 共用）定义了三种模式。
-设置页「接管模式」是下拉菜单，选中项的下方逐行显示该模式的说明与代价。
+`TakeoverMode`（`Packages/FlameShared/Sources/FlameShared/TakeoverMode.swift`，App 与 NE 共用）定义了三种模式。
+通用页「接管模式」是下拉菜单，选中项的下方逐行显示该模式的说明与代价，并与配置 `[General]` 中的 `takeover-mode` 双向同步。
 
 | 模式 | UI 名称 | 路由范围 | 系统代理 | 说明 |
 |---|---|---|---|---|
-| `full`（默认） | TUN 模式 | **分割默认路由** `0/1` + `128/1` | 关 | 全部流量进隧道 |
+| `full`（默认） | TUN 模式 | **标准默认路由** `0.0.0.0/0` + L3 隧道精细网段 + 假 IP 段 | 关 | 全部流量进隧道 |
 | `proxyFirst` | 系统代理优先 | 同上 | **开** | 在 TUN 全接管之上叠加系统代理，省一层转发，UA 规则可用 |
-| `standard` | 非默认路由 | 引擎声明的网段 + 假 IP 段 | 关 | 不把隧道设为默认路由 |
+| `standard` | 非默认路由 | 引擎声明的网段 + 规则隧道网段 + 假 IP 段 | 关 | 不把隧道设为默认路由 |
 
-### 为什么 `full` 用 `0/1` + `128/1` 而不是 `0.0.0.0/0`
+### 为什么 `full` 使用标准默认路由 `0.0.0.0/0` 而不是 `0/1` + `128/1`
 
-两条 `/1` 更具体、覆盖整个 IPv4 地址空间，按最长前缀匹配必定胜出，
-**不依赖系统如何处理重复的默认路由**。
+`PacketDispatcher.buildSettings(takeover:)` 在 `installsDefaultRoute` 为 `true` 时使用 `NEIPv4Route.default()`（`0.0.0.0/0`），而不是 `0/1` + `128/1` 分割路由：
 
-macOS 允许 en0 与 utun 各自持有一条 `default`（实测：VPN 连上后
-`netstat -rn` 同时列出 `default 192.168.77.1 UGScg en0` 与
-`default link#38 UCSIg utun14`，但后者带 `I` 标志、且选路仍走 en0）。
-也就是说「隧道也有一条 default」并不等于「流量会进隧道」。
+macOS 只有在 `utun` 声明标准默认路由 `0.0.0.0/0` 时，才会把物理网卡（`en0`）的原默认路由降级为 scoped 路由（`UGScIg en0`）；若改为 `0/1` + `128/1`，`en0` 只保留 unscoped default（`UGScg`），导致所有绑定物理网卡（`IP_BOUND_IF = en0`）的直连与外联 socket 查表返回 `not in table`（`ENETUNREACH`）。
 
-下发 `/0` 时最终落到哪条默认路由上，依赖 macOS 的选路实现细节，
-本项目**没有实测过**。用 `/1` 分割则是确定的行为，不引入这种不确定性。
+同时，L3 隧道（WireGuard / Tailscale 等）的精细网段与规则网段也会显式加入 `includedRoutes`，确保按最长前缀匹配优先于 `excludedRoutes` 里更宽泛的 `/8`、`/16` 私网段；假 IP 段 `198.18.0.0/16` 在所有模式下都会显式加入 `includedRoutes`。
 
 ### `full` 的排除列表：只排除「隧道里到不了的对端」
 
@@ -419,15 +414,16 @@ macOS 允许 en0 与 utun 各自持有一条 `default`（实测：VPN 连上后
 表现为整机断网。但**不能笼统排除私有地址空间**——SDP 是自描述的，企业内网就在
 `10.240.0.0/12`、`172.30.0.0/16` 里，排掉会把企业资源一起挤出隧道。
 
-因此排除项只有：
+因此排除项包括：
 
-- `PhysicalPath.localSubnet()`：**本机当前所在局域网**（按物理网卡实际取值）
-- `169.254.0.0/16`、`224.0.0.0/4`、`255.255.255.255/32`：链路本地、组播、广播
+- `PhysicalPath.allLocalSubnets()`：**本机当前活跃的物理局域网网段**（含主网卡与次级网卡）
+- `169.254.0.0/16`、`224.0.0.0/4`、`255.255.255.255/32`：链路本地、组播、广播（`fullTakeoverExcludes`）
+- 引擎声明的 `excludeRoutes` 与用户配置的 `tun-excluded-routes`（同时保护 `claimedTunnelCIDRs` 不被覆盖，并过滤 `127.0.0.1`）
 
 ### 配置兼容
 
-配置键是 `takeoverMode`（字符串）。旧版本只有布尔 `proxyTakeover`，
-`true` 迁移为 `proxyFirst`，`false` 与缺省回退 `full`（TUN 模式）。
+- **运行时配置（`ne-config.json`）**：键名为 `takeoverMode`（字符串）。旧版本只有布尔 `proxyTakeover`，`true` 迁移为 `proxyFirst`，`false` 与缺省回退 `full`（TUN 模式）。
+- **静态配置（`[General]`）**：自有键名为 `takeover-mode`（`full` / `proxyFirst` / `standard`）。未显式声明 `takeover-mode` 时，自动兼容映射 Surge 的 `compatibility-mode`（`0`/`3`/`5` → `full`，`1`/`2`/`4` → `proxyFirst`）。
 
 `networkFingerprint` 必须包含**模式本身**而不是「是否下发系统代理」：`standard`
 与 `full` 都不下发系统代理，但路由完全不同，只比对布尔会把两者当成没变化、
