@@ -87,13 +87,6 @@ final class SSRDialer: ProxyDialer, @unchecked Sendable {
         }
     }
 
-    /// 随机填充长度依赖 protocol overhead 的 auth_chain 变体（b/c/d）。
-    /// a 的规则只看数据长度；e/f 尚未实现，不会走到这里。
-    private static func isOverheadSensitiveChain(_ proto: String) -> Bool {
-        proto == "auth_chain_b" || proto == "auth_chain_c"
-            || proto == "auth_chain_d"
-    }
-
     static func supports(config: [String: String],
                          maps: [String: [String: String]] = [:]) -> Bool {
         if NetOptions.parse(config: config).error != nil { return false }
@@ -107,16 +100,6 @@ final class SSRDialer: ProxyDialer, @unchecked Sendable {
         let obfs = (config["obfs"] ?? "plain").lowercased()
         guard SSRProtocolKind.named(proto) != nil,
               SSRObfsKind.named(obfs) != nil else { return false }
-        // auth_chain_b/c/d 的随机填充长度依赖「协议 overhead」；上游服务端
-        // 会把这个值再加上 obfs 的 overhead（tls1.2_ticket_* 是 5）。
-        // b + tls1.2_ticket_fastauth 在 3.4.0 上实测填充长度对不上（首帧
-        // checksum 失败）；c/d 用的是同一套 overhead 机制，在和服务端对齐前
-        // 一并明确拒绝，不能注册成功后在连接时报错。auth_chain_a 的填充规则
-        // 不读 overhead，不受影响。
-        if isOverheadSensitiveChain(proto)
-            && obfs.hasPrefix("tls1.2_ticket_fastauth") {
-            return false
-        }
         return true
     }
 
@@ -147,12 +130,6 @@ final class SSRDialer: ProxyDialer, @unchecked Sendable {
         guard let obfsKind = SSRObfsKind.named(obfsName) else {
             completion(.failure(DialerError.badConfig(
                 "ssr 暂不支持 obfs=\(obfsName)")))
-            return
-        }
-        if Self.isOverheadSensitiveChain(protocolName),
-           obfsName.hasPrefix("tls1.2_ticket_fastauth") {
-            completion(.failure(DialerError.badConfig(
-                "ssr auth_chain_b/c/d + tls1.2_ticket_fastauth 尚未对齐，暂不支持")))
             return
         }
         guard let address = SOCKS5Address.encode(host: host, port: targetPort) else {
@@ -964,7 +941,7 @@ struct SSRXorShift128Plus {
 /// 数据帧：LE16(长度 ^ lastClientHash[14:16]) + 随机/数据混合 + HMAC-MD5(userKey+packID,...)[0..2]。
 ///
 /// 所有变体共用这套帧格式（也共用 UDP 数据报格式），差异只在随机填充长度：
-/// a/b/c/d 的规则见 `randDataLength`，其中 b/c/d 读 protocol overhead（=4）。
+/// a/b/c/d 的规则见 `randDataLength`，其中 b/c/d 读总 overhead（= protocol 注册值 4 + obfs overhead，tls1.2_ticket_* 时为 9）。
 final class SSRAuthChain: SSRProtocolClient {
     static let unitLength = 2800
     static let baseOverhead = 4
@@ -1318,6 +1295,7 @@ final class SSRAuthChain: SSRProtocolClient {
 enum SSRObfsKind {
     case plain
     case tls12TicketAuth
+    case tls12TicketFastauth
     case httpSimple
     case httpPost
     case randomHead
@@ -1325,9 +1303,10 @@ enum SSRObfsKind {
     static func named(_ name: String) -> SSRObfsKind? {
         switch name {
         case "", "plain": return .plain
-        case "tls1.2_ticket_auth", "tls1.2_ticket_auth_compatible",
-             "tls1.2_ticket_fastauth", "tls1.2_ticket_fastauth_compatible":
+        case "tls1.2_ticket_auth", "tls1.2_ticket_auth_compatible":
             return .tls12TicketAuth
+        case "tls1.2_ticket_fastauth", "tls1.2_ticket_fastauth_compatible":
+            return .tls12TicketFastauth
         case "http_simple", "http_simple_compatible": return .httpSimple
         case "http_post", "http_post_compatible": return .httpPost
         case "random_head", "random_head_compatible": return .randomHead
@@ -1335,9 +1314,17 @@ enum SSRObfsKind {
         }
     }
 
-    /// tls1.2_ticket_auth / tls1.2_ticket_fastauth 的记录层开销为 5 字节，其余为 0。
+    /// 记录层开销：tls1.2_ticket_auth / tls1.2_ticket_fastauth 均为 5，其余为 0。
+    /// 口径对齐 mihomo（obfs/tls1.2_ticket_auth.go 两变体同注册值 5、同构造器）与
+    /// SSR 3.4.0（obfs_tls.py 两名同类、`overhead = 5`）；auth_chain 的总 overhead
+    /// 由 protocol 注册值（auth_chain_* 为 4）叠加本值 = 9，与 SSR 3.4.0
+    /// tcprelay 的 `_overhead = obfs.get_overhead() + protocol.get_overhead()` 一致，
+    /// 该总值写入 auth_chain 认证头且用于 b/c/d 随机填充长度表。
     var overhead: Int {
-        self == .tls12TicketAuth ? 5 : 0
+        switch self {
+        case .tls12TicketAuth, .tls12TicketFastauth: return 5
+        case .plain, .httpSimple, .httpPost, .randomHead: return 0
+        }
     }
 
     func make(param: String, host: String, port: UInt16, key: Data,
@@ -1345,7 +1332,8 @@ enum SSRObfsKind {
         switch self {
         case .plain:
             return SSRPlainObfs()
-        case .tls12TicketAuth:
+        case .tls12TicketAuth, .tls12TicketFastauth:
+            // 两变体线格式相同（SSR 3.4.0 同类、mihomo 同构造器），共用同一实现。
             return SSRTLS12TicketAuthObfs(key: key, param: param, host: host)
         case .httpSimple, .httpPost:
             return SSRHTTPObfs(post: self == .httpPost, param: param, host: host,
