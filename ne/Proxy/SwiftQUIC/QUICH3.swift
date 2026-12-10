@@ -580,9 +580,10 @@ private final class HTTP3ControlStreamReader {
                 return false
             }
             return true
-        case .goaway:
-            // GOAWAY 只影响服务端主动发起的流；MASQUE 的请求流可以继续。
-            return true
+        case .goaway(let streamID):
+            // RFC 9114 §7.3：收到 GOAWAY 后不得再开 ≥ 该 ID 的新流；
+            // 已有流继续，排空后由 client 关连接。ID 增大为连接错误。
+            return client.noteGoaway(streamID)
         case .data, .headers, .ignored:
             return true
         }
@@ -596,6 +597,11 @@ final class HTTP3Client: @unchecked Sendable {
     private var datagram: SwiftQUICDatagramTransport?
 
     private var requests: [UInt64: HTTP3Request] = [:]
+    /// 服务端 GOAWAY 声明的最大可接受流 ID；非 nil 后拒绝开启 > 该值的新请求流。
+    private var goawayID: UInt64?
+    /// 本客户端下一个双向流 ID（从 0 起、步长 4；控制/QPACK 流是单向流不占此计数），
+    /// 供 GOAWAY 门控在开流前预判而非开出后再取消。
+    private var nextRequestStreamID: UInt64 = 0
     private var peerSettings: [UInt64: UInt64] = [:]
     private var peerSettingsReceived = false
     private var started = false
@@ -733,7 +739,13 @@ final class HTTP3Client: @unchecked Sendable {
 
     private func createRequest(headers: [(String, String)],
                                completion: @escaping (Result<HTTP3Request, Error>) -> Void) {
+        if let goawayID, nextRequestStreamID > goawayID {
+            completion(.failure(HTTP3Error.streamClosed(
+                "服务端已 GOAWAY（id=\(goawayID)），拒绝新请求流")))
+            return
+        }
         let stream = connection.openStream()
+        nextRequestStreamID = stream.id + 4
         let qsid = UInt64(stream.id / 4)
         let overhead = QUICVarint.length(qsid)
         let limit = datagramPayloadLimit
@@ -930,8 +942,34 @@ final class HTTP3Client: @unchecked Sendable {
         request.deliverDatagram(data.dropFirst(used))
     }
 
+    /// 控制流收到 GOAWAY 时调用（已在连接队列上）：记录门槛、拒绝后续新流；
+    /// 已无在途请求时直接排空关连接。返回 false 表示协议违例（ID 增大），
+    /// 调用方应停止继续处理控制流。
+    fileprivate func noteGoaway(_ id: UInt64) -> Bool {
+        // GOAWAY 的流 ID 必须是客户端双向流（%4==0），否则 H3_ID_ERROR（quic-go 同）。
+        guard id % 4 == 0 else {
+            failOnQueue(HTTP3Error.protocolViolation("GOAWAY 流 ID 非客户端双向流：\(id)"))
+            return false
+        }
+        if let current = goawayID, id > current {
+            failOnQueue(HTTP3Error.protocolViolation(
+                "GOAWAY 流 ID 增大（\(current) → \(id)）"))
+            return false
+        }
+        goawayID = id
+        masqueLog("H3 收到 GOAWAY id=\(id)，停止开启新请求流（在途 \(requests.count) 条）")
+        if requests.isEmpty {
+            close()
+        }
+        return true
+    }
+
     fileprivate func removeRequest(_ request: HTTP3Request) {
         requests.removeValue(forKey: request.streamID)
+        // GOAWAY 排空完成：最后一条请求结束即关连接，迁移到新连接。
+        if goawayID != nil, requests.isEmpty, !closing, failed == nil {
+            close()
+        }
     }
 
     fileprivate func failOnQueue(_ error: Error) {
