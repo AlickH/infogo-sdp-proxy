@@ -286,8 +286,29 @@ final class ETWireEngine: @unchecked Sendable {
         }
         relayPeerMap.reset()
 
+        // 切网后旧 socket 仍绑在旧接口（IP_BOUND_IF 在创建时拍快照）：打洞
+        // listener 全部停掉、按需在新接口上重建；配置的 UDP listener 经
+        // etUDPOpenSocket 同样在创建时绑了 IP_BOUND_IF，必须关闭后按配置
+        // 重建，否则其入站流量在新网卡上永远收不到。runningListenerURLs 里
+        // 的 udp:// 条目同步摘掉，稍后由 startListeners 重新追加实际端口。
+        let newHolePunchServer = ETUDPHolePunchServer(engine: self)
+        holePunchServer?.stop()
+        holePunchServer = newHolePunchServer
+        stateLock.lock()
+        let staleUDPListeners = udpListeners
+        udpListeners.removeAll()
+        runningListenerURLs.removeAll { $0.hasPrefix("udp://") }
+        stateLock.unlock()
+        for listener in staleUDPListeners { listener.close() }
+
         log("网络变更复位：已关闭 \(oldLinks.count) 条旧链路，清空 P2P 退避与 NAT 缓存")
         if isRunning {
+            if let configuration {
+                let udpRaws = configuration.listeners.filter { raw in
+                    Self.parseEndpoint(raw, defaultScheme: "tcp", allowZeroPort: true)?.scheme == "udp"
+                }
+                if !udpRaws.isEmpty { startListeners(udpRaws) }
+            }
             startNATDetection()
             startPortMapping()
             dialConfiguredPeers()

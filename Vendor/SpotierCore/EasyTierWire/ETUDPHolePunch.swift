@@ -167,6 +167,9 @@ final class ETUDPHolePunchServer: @unchecked Sendable {
     private var listeners: [ETUDPPunchListener] = []
     private let shuffledPorts: [UInt16]
     private var bothEasySymTask: Task<Void, Never>?
+    /// busy 占位与 bothEasySymTask 同锁（lock）保护：检查+占位原子完成，
+    /// 避免并发 RPC 双双通过 isBusy 检查各开一簇 socket。
+    private var bothEasySymBusy = false
 
     private static let maxListeners = 4
 
@@ -184,8 +187,13 @@ final class ETUDPHolePunchServer: @unchecked Sendable {
     }
 
     func stop() {
-        bothEasySymTask?.cancel()
-        bothEasySymTask = nil
+        let task = withLock { () -> Task<Void, Never>? in
+            let t = bothEasySymTask
+            bothEasySymTask = nil
+            bothEasySymBusy = false
+            return t
+        }
+        task?.cancel()
         lock.lock()
         let current = listeners
         listeners.removeAll()
@@ -401,13 +409,23 @@ final class ETUDPHolePunchServer: @unchecked Sendable {
     func sendPunchPacketBothEasySym(
         _ request: ETProto.SendPunchPacketBothEasySymRequest
     ) async throws -> ETProto.SendPunchPacketBothEasySymResponse {
-        if let existing = bothEasySymTask, !existing.isCancelled {
+        // 检查与占位在同一把锁内原子完成；后续任何 throw 都要先释放。
+        let reserved: Bool = withLock {
+            if bothEasySymBusy { return false }
+            bothEasySymBusy = true
+            return true
+        }
+        guard reserved else {
             return ETProto.SendPunchPacketBothEasySymResponse(isBusy: true)
         }
-        guard let engine else { throw ETWireError.notRunning }
+        guard let engine else {
+            withLock { bothEasySymBusy = false }
+            throw ETWireError.notRunning
+        }
         let servers = engine.configuredSTUNServers()
         guard let publicIP = request.publicIP.map({ ETIPv4.string($0) }),
               let baseMapping = await baseMappedPort(servers: servers) else {
+            withLock { bothEasySymBusy = false }
             throw ETWireError.socketFailure("both-easy-sym 缺少 STUN 公网映射")
         }
         let socketCount = min(max(Int(request.socketCount), 1), 32)
@@ -422,7 +440,10 @@ final class ETUDPHolePunchServer: @unchecked Sendable {
         let task = Task { [weak self] in
             defer {
                 if let self {
-                    self.withLock { self.bothEasySymTask = nil }
+                    self.withLock {
+                        self.bothEasySymTask = nil
+                        self.bothEasySymBusy = false
+                    }
                 }
             }
             guard let self else { return }
@@ -455,7 +476,7 @@ final class ETUDPHolePunchServer: @unchecked Sendable {
             }
             array.stop()
         }
-        bothEasySymTask = task
+        withLock { bothEasySymTask = task }
         return ETProto.SendPunchPacketBothEasySymResponse(
             isBusy: false,
             baseMappedAddr: ETProto.SocketAddr(
