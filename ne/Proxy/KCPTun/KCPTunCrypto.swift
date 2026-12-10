@@ -8,13 +8,17 @@ import Foundation
 /// 解密后校验——这就是错误 key 会被静默丢弃的原因（表现为对端无响应）。
 ///
 /// kcptun 的 `--crypt null` 完全不加密也不带包头；`--crypt none` 只带
-/// nonce+CRC；`aes`/`aes-128`/`aes-192`/`aes-256` 是 kcp-go 的 AES-CFB 变体。
-/// salsa20 / xor / sm4 等其余算法没有系统实现，构造时明确拒绝。
+/// nonce+CRC；`aes`/`aes-128`/`aes-192`/`aes-256` 是 kcp-go 的 AES-CFB 变体；
+/// `salsa20`/`xor` 按 kcp-go 的 BlockCrypt 惯例只换流密码本体，同一套
+/// nonce+CRC 包头/AES-CFB 式整包变换位置不变（见两个 Crypt 类）。
+/// `sm4`（kcp-go 有）仍明确拒绝，拒绝文案在 KCPTunOptions。
 enum KCPTunCipher: String {
     case aes
     case aes128 = "aes-128"
     case aes192 = "aes-192"
     case aes256 = "aes-256"
+    case salsa20
+    case xor
     case none
     case null
 
@@ -24,6 +28,8 @@ enum KCPTunCipher: String {
         case "aes-128": self = .aes128
         case "aes-192": self = .aes192
         case "aes-256": self = .aes256
+        case "salsa20": self = .salsa20
+        case "xor": self = .xor
         case "none": self = .none
         case "null": self = .null
         default: return nil
@@ -33,14 +39,14 @@ enum KCPTunCipher: String {
     /// kcp-go 只取派生密钥的前 N 字节；`aes`（以及没有后缀的默认值）用满 32 字节。
     var keyLength: Int? {
         switch self {
-        case .aes, .aes256: return 32
+        case .aes, .aes256, .salsa20, .xor: return 32
         case .aes192: return 24
         case .aes128: return 16
         case .none, .null: return nil
         }
     }
 
-    static let supportedNames = ["aes", "aes-128", "aes-192", "aes-256", "none", "null"]
+    static let supportedNames = ["aes", "aes-128", "aes-192", "aes-256", "salsa20", "xor", "none", "null"]
 }
 
 protocol KCPTunBlockCrypt {
@@ -62,6 +68,10 @@ enum KCPTunCryptFactory {
             let derived = KCPTunKey.derive(key)
             let length = cipher.keyLength ?? 32
             return KCPTunAESCFBCrypt(key: Data(derived.prefix(length)))
+        case .salsa20:
+            return KCPTunSalsa20Crypt(key: KCPTunKey.derive(key))
+        case .xor:
+            return KCPTunSimpleXORCrypt(key: KCPTunKey.derive(key))
         }
     }
 }
@@ -69,9 +79,13 @@ enum KCPTunCryptFactory {
 /// kcptun 的 PBKDF2：`PBKDF2-HMAC-SHA1(key, salt="kcp-go", 4096, 32)`。
 enum KCPTunKey {
     static func derive(_ key: String) -> [UInt8] {
-        let password = Array(key.utf8)
-        let salt = Array("kcp-go".utf8)
-        var derived = [UInt8](repeating: 0, count: 32)
+        derive(password: Array(key.utf8), salt: Array("kcp-go".utf8),
+               iterations: 4096, length: 32)
+    }
+
+    /// 字节口径的 PBKDF2-HMAC-SHA1（xor 的派生密码是 32 字节二进制密钥，不能走字符串口）。
+    static func derive(password: [UInt8], salt: [UInt8], iterations: Int, length: Int) -> [UInt8] {
+        var derived = [UInt8](repeating: 0, count: length)
         let status = derived.withUnsafeMutableBufferPointer { out in
             password.withUnsafeBytes { pw in
                 salt.withUnsafeBytes { saltBytes in
@@ -81,7 +95,7 @@ enum KCPTunKey {
                         password.count,
                         saltBytes.bindMemory(to: UInt8.self).baseAddress, salt.count,
                         CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA1),
-                        4096,
+                        UInt32(iterations),
                         out.baseAddress, out.count)
                 }
             }
@@ -285,6 +299,155 @@ final class KCPTunAESCFBCrypt: KCPTunBlockCrypt, @unchecked Sendable {
                     body[i] ^= ks[i]
                 }
             }
+        }
+    }
+}
+
+/// kcp-go 的 Salsa20（`NewSalsa20BlockCrypt`）：密钥 32 字节（PBKDF2 派生的
+/// 全量 32 字节），包头前 8 字节明文当 nonce，`dst[8:]` 用 Salsa20/20
+/// XORKeyStream 异或（golang.org/x/crypto/salsa20，20 轮、块计数器从 0 起）。
+/// 包头仍是既有「16B nonce + CRC32 小端」，只是前 8 字节兼作 Salsa20 nonce。
+final class KCPTunSalsa20Crypt: KCPTunBlockCrypt {
+    let headerSize = KCPTunHeader.size
+    private let key: [UInt8]
+
+    init(key: [UInt8]) {
+        precondition(key.count == 32, "Salsa20 密钥必须 32 字节（得到 \(key.count)）")
+        self.key = key
+    }
+
+    func seal(_ payload: [UInt8]) -> [UInt8] {
+        var packet = KCPTunHeader.build(payload)
+        KCPTunSalsa20.apply(key: key, buffer: &packet)
+        return packet
+    }
+
+    func open(_ packet: [UInt8]) -> [UInt8]? {
+        guard packet.count >= headerSize else { return nil }
+        var plain = packet
+        KCPTunSalsa20.apply(key: key, buffer: &plain)
+        guard KCPTunHeader.verify(plain) else { return nil }
+        return Array(plain[headerSize...])
+    }
+}
+
+/// Salsa20/20 核心（x/crypto/salsa20 中 XORKeyStream 的非 XSalsa 分支：
+/// nonce 8 字节 + 64 位块计数器拼成 16 字节 subNonce，计数器从 0 起）。
+enum KCPTunSalsa20 {
+    /// 原地异或：buffer[0..<8] 是明文 nonce 不动，buffer[8...] 与密钥流异或。
+    static func apply(key: [UInt8], buffer: inout [UInt8]) {
+        precondition(key.count == 32 && buffer.count >= 8)
+        guard buffer.count > 8 else { return }
+        let keyWords: [UInt32] = (0..<8).map { load32(key, $0 * 4) }
+        let nonceWords = (load32(buffer, 0), load32(buffer, 4))
+        buffer.withUnsafeMutableBufferPointer { dst in
+            guard let base = dst.baseAddress else { return }
+            var counter: UInt64 = 0
+            var offset = 8
+            while offset < dst.count {
+                let block = keystreamBlock(keyWords: keyWords,
+                                           nonce0: nonceWords.0, nonce1: nonceWords.1,
+                                           counter: counter)
+                let count = min(64, dst.count - offset)
+                for i in 0..<count {
+                    base[offset + i] ^= block[i]
+                }
+                counter &+= 1
+                offset += count
+            }
+        }
+    }
+
+    private static func load32(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
+        UInt32(bytes[offset])
+            | UInt32(bytes[offset + 1]) << 8
+            | UInt32(bytes[offset + 2]) << 16
+            | UInt32(bytes[offset + 3]) << 24
+    }
+
+    private static func rotate(_ value: UInt32, _ count: UInt32) -> UInt32 {
+        (value << count) | (value >> (32 - count))
+    }
+
+    private static func quarterRound(_ x: inout [UInt32],
+                                     _ a: Int, _ b: Int, _ c: Int, _ d: Int) {
+        x[b] ^= rotate(x[a] &+ x[d], 7)
+        x[c] ^= rotate(x[b] &+ x[a], 9)
+        x[d] ^= rotate(x[c] &+ x[b], 13)
+        x[a] ^= rotate(x[d] &+ x[c], 18)
+    }
+
+    private static func keystreamBlock(keyWords: [UInt32],
+                                       nonce0: UInt32, nonce1: UInt32,
+                                       counter: UInt64) -> [UInt8] {
+        // 状态布局（Salsa20 规范）：sigma 常量在 0/5/10/15，key 在 1-4 与 11-14，
+        // nonce 在 6/7，64 位块计数器在 8/9；256 位 key 的 sigma 为 "expand 32-byte k"。
+        let sigma: [UInt32] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]
+        var state: [UInt32] = [
+            sigma[0], keyWords[0], keyWords[1], keyWords[2],
+            keyWords[3], sigma[1], nonce0, nonce1,
+            UInt32(counter & 0xFFFF_FFFF), UInt32((counter >> 32) & 0xFFFF_FFFF),
+            sigma[2], keyWords[4], keyWords[5], keyWords[6],
+            keyWords[7], sigma[3],
+        ]
+        let original = state
+        for _ in 0..<10 { // 10 个 double round = 20 轮
+            // column round
+            quarterRound(&state, 0, 4, 8, 12)
+            quarterRound(&state, 5, 9, 13, 1)
+            quarterRound(&state, 10, 14, 2, 6)
+            quarterRound(&state, 15, 3, 7, 11)
+            // row round
+            quarterRound(&state, 0, 1, 2, 3)
+            quarterRound(&state, 5, 6, 7, 4)
+            quarterRound(&state, 10, 11, 8, 9)
+            quarterRound(&state, 15, 12, 13, 14)
+        }
+        var out = [UInt8](repeating: 0, count: 64)
+        for i in 0..<16 {
+            let word = state[i] &+ original[i]
+            out[i * 4] = UInt8(word & 0xff)
+            out[i * 4 + 1] = UInt8((word >> 8) & 0xff)
+            out[i * 4 + 2] = UInt8((word >> 16) & 0xff)
+            out[i * 4 + 3] = UInt8((word >> 24) & 0xff)
+        }
+        return out
+    }
+}
+
+/// kcp-go 的 SimpleXOR（`NewSimpleXORBlockCrypt`）：整包逐字节异或一张
+/// 1500 字节派生表（mtuLimit）。派生链是两次 PBKDF2-HMAC-SHA1：先以
+/// kcptun 口令派生 32 字节主密钥，再以该二进制密钥为密码、盐
+/// "sH3CIVoF#rWLtJo6"、32 轮迭代派生 1500 字节表。与 Go 的 subtle.XORBytes
+/// 语义一致：只异或前 min(包长, 表长) 字节，超出部分原样不动。
+final class KCPTunSimpleXORCrypt: KCPTunBlockCrypt {
+    let headerSize = KCPTunHeader.size
+    private let table: [UInt8]
+
+    init(key: [UInt8]) {
+        table = KCPTunKey.derive(password: key,
+                                 salt: Array("sH3CIVoF#rWLtJo6".utf8),
+                                 iterations: 32, length: 1500)
+    }
+
+    func seal(_ payload: [UInt8]) -> [UInt8] {
+        var packet = KCPTunHeader.build(payload)
+        xor(&packet)
+        return packet
+    }
+
+    func open(_ packet: [UInt8]) -> [UInt8]? {
+        guard packet.count >= headerSize else { return nil }
+        var plain = packet
+        xor(&plain)
+        guard KCPTunHeader.verify(plain) else { return nil }
+        return Array(plain[headerSize...])
+    }
+
+    private func xor(_ buffer: inout [UInt8]) {
+        let count = min(buffer.count, table.count)
+        for i in 0..<count {
+            buffer[i] ^= table[i]
         }
     }
 }

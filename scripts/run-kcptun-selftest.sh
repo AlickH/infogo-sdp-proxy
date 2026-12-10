@@ -45,6 +45,8 @@ SS_PORT="$(free_port)"
 KCP_AES_PORT="$(free_port)"
 KCP_AES128_PORT="$(free_port)"
 KCP_AES192_PORT="$(free_port)"
+KCP_SALSA_PORT="$(free_port)"
+KCP_XOR_PORT="$(free_port)"
 KCP_NONE_PORT="$(free_port)"
 LOSS_PORT="$(free_port)"
 
@@ -128,10 +130,12 @@ start_kcptun() { # name listen_port crypt
     wait_log "$D/kcptun-$name.log" "listening on"
 }
 
-echo "==> kcptun 服务端：aes / aes-128 / aes-192 / none"
+echo "==> kcptun 服务端：aes / aes-128 / aes-192 / salsa20 / xor / none"
 start_kcptun aes "$KCP_AES_PORT" aes
 start_kcptun aes128 "$KCP_AES128_PORT" aes-128
 start_kcptun aes192 "$KCP_AES192_PORT" aes-192
+start_kcptun salsa20 "$KCP_SALSA_PORT" salsa20
+start_kcptun xor "$KCP_XOR_PORT" xor
 start_kcptun none "$KCP_NONE_PORT" none
 
 echo "==> UDP 丢包代理 10% :$LOSS_PORT -> :$KCP_AES_PORT"
@@ -189,6 +193,10 @@ echo "==> 功能：aes-128（密钥截断到 16 字节）"
 probe basic KCP_PORT="$KCP_AES128_PORT" KCP_CRYPT=aes-128 | tee "$D/basic-aes128.log"
 echo "==> 功能：aes-192（密钥截断到 24 字节）"
 probe basic KCP_PORT="$KCP_AES192_PORT" KCP_CRYPT=aes-192 | tee "$D/basic-aes192.log"
+echo "==> 功能：salsa20"
+probe basic KCP_PORT="$KCP_SALSA_PORT" KCP_CRYPT=salsa20 | tee "$D/basic-salsa20.log"
+echo "==> 功能：xor"
+probe basic KCP_PORT="$KCP_XOR_PORT" KCP_CRYPT=xor | tee "$D/basic-xor.log"
 
 echo
 echo "==> 负向：错误 key / 非 kcptun 对端 / 不支持的 crypt"
