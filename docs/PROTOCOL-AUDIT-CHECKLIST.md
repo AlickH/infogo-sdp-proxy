@@ -4,14 +4,14 @@
 
 ## EasyTier
 
-- [ ] **1.（高）重复 Syn 不重发 Sack，弱网下握手必然超时**
+- [x] **1.（高）重复 Syn 不重发 Sack，弱网下握手必然超时**
   - 位置：`Vendor/SpotierCore/EasyTierWire/ETUDPSession.swift:190-193`、`ETUDPSocket.swift:496`
   - 问题：服务端对已存在会话的重复 Syn 直接丢弃、不回 Sack；客户端 250ms 重传只能救「Syn 丢失」，救不了「Sack 丢失」，该情形下握手必然走满 timeout。
   - 依据：官方对每个 Syn 都回 Sack 且新建会话（`tunnel/udp.rs:481-487,433-435`）；官方客户端只发一次 Syn + 3s 总超时、不重传（`tunnel/udp.rs:854-868`），重传是本地新增，并被本去重逻辑废掉一半。
   - 修复：`existing != nil` 时用本次 Syn 的 body 重发 Sack 后返回，保留单会话（不抄官方的覆盖/新建语义：官方 sock_map 按 remote_addr 单键覆盖、重复 Syn 新建会话，抄之会引入多会话混乱）。
   - 验证：`Tools/easytier_stun_sim.py` 增加「丢首个 Sack」用例，握手应在重传后成功；跑 `scripts/run-easytier-udp-selftest.sh`。
 
-- [ ] **2.（高）`IP_BOUND_IF` 粘旧网卡且打洞 listener 复用/修剪互锁，切网后打洞永久失效**
+- [x] **2.（高）`IP_BOUND_IF` 粘旧网卡且打洞 listener 复用/修剪互锁，切网后打洞永久失效**
   - 位置：`Transport/UDPSocket.swift:51-53`、`ne/Merged/Net/DirectEgress.swift:114-127`、`ETWireEngine.swift:261-301`、`ETUDPHolePunch.swift:208-221,254`
   - 问题：socket 创建时一次性绑定物理接口索引；切网后旧 socket 仍绑旧接口；`resetForNetworkChange` 不重置 punch listener；复用死 listener 时每次 `touch()` 刷新活跃时间，使其永远达不到 40s prune 条件，必须重启引擎才恢复。常规 `udpListeners` 同样经 `etUDPOpenSocket` 在创建时绑 `IP_BOUND_IF`（`ETUDPSocket.swift:136-142,399`），reset 时须一并核查、不能只修打洞 listener。
   - 依据：本地结构性问题，与上游无关（官方在网络变更时重建实例/监听器）。
@@ -74,7 +74,7 @@
   - 修复：`connectSimultaneous` 前统一用 `getaddrinfo` 解析；服务端复用同一套 TCP 发现逻辑。
   - 验证：默认 STUN 配置（hostname 列表）下观测 TCP 映射发现成功率与交换地址可达性。
 
-- [ ] **11.（中）`bothEasySymTask` 读写锁不一致，可双开**
+- [x] **11.（中）`bothEasySymTask` 读写锁不一致，可双开**
   - 位置：`ETUDPHolePunch.swift:404,458`（无锁读写）、`:425`（锁内清零）、`:187-188`
   - 问题：检查与赋值不在同一临界区，两个并发的 `SendPunchPacketBothEasySym` RPC 可双双通过 isBusy 检查各开一簇 socket（形式竞态 + 语义竞态）。
   - 依据：官方为 `Mutex<Option<...>>` + `try_lock` 原子检查并置位（`connector/udp_hole_punch/both_easy_sym.rs:36,54-62,165`）。
@@ -88,7 +88,7 @@
   - 修复：计数上限 + 与旧队列一致的丢弃策略（丢新包并计数），队列改环形或下标窗口。
   - 验证：灌注远超消费速率的 Data 帧，内存与队列长度有界。
 
-- [ ] **13.（中）`punchCone` 的 `onHolePunch` 闭包成环，失败路径对象泄漏**
+- [x] **13.（中）`punchCone` 的 `onHolePunch` 闭包成环，失败路径对象泄漏**
   - 位置：`ETUDPHolePunch.swift:527-530`、`ETUDPSession.swift:56,82-99`
   - 问题：闭包强捕获 transport/socket 并存回 transport 自身，`stop()` 不清 handler；`ETUDPSocketArray.stop` 有清 nil（`:1015,1018`）但 cone 路径没有。每次 cone 打洞失败泄漏一对对象（fd 已由 `closeSocket()` 关掉，是内存泄漏），随重试无界累积。
   - 依据：本地生命周期问题；对照组为同文件 array 路径的正确清法。
@@ -216,7 +216,7 @@
 
 ## WireGuard（`ne/Proxy/WireGuard/Native/`）
 
-- [ ] **W1（中低）防重放窗口 2048 位 vs 官方 8192 位**
+- [x] **W1（中低）防重放窗口 2048 位 vs 官方 8192 位**
   - 位置：`WGReplayWindow.swift:8-14`
   - 问题：32 个 64 位块 = 2048 位窗口（注释称对齐 wireguard-go 不确切），官方是 128 块、窗口 8128 位。深度乱序/多路径重排超过 2048 包时会误杀正常到达的包。
   - 依据：官方 `replay/replay.go` 的 `ringBlocks = 1 << 7`、`windowSize = (ringBlocks-1)*blockBits`；边界语义（`last-counter > windowSize`、counter 上限拒绝）两边一致。
@@ -243,7 +243,7 @@
   - 位置：`ZTNode.swift:712`（入站 credentials 直接 break）、`ZTPacket.swift:326-413`（配置只解析子集）、`ZTNode.swift:724-732`（FRAME 仅校验 nwid）
   - 问题：`ZTNetworkConfig.parse` 不解析 rules 与 capabilities 条目；入站网络凭据被直接忽略，从不验签；FRAME/EXT_FRAME 仅校验目标网络 ID 即上送 IP 转发层，我方不执行控制器下发的 peer 间策略（tag/capability 门控的流量该拒不拒），出方向同样不按规则过滤。误差 0x05 时重发自有 COM 的处理已对齐（`ZTNode.swift:699-711`）。
   - 依据：官方对 COM 做签名验证（`node/CertificateOfMembership.cpp:114-133`：signedBy 须等于 `controllerFor(nwid)` 且签名验证通过、qualifier 数上限），并对入/出帧执行规则集（`node/Network.cpp:1586` 起的 credential 与规则求值）。
-  - 修复：先定产品边界再定实现深度——若只面向自建可信私有网、无策略网络诉求，可在 UI/连接日志明确声明不支持策略网络并对带 rules 的网络配置告警（静默放行是当前最需要避免的点）；若要接入带 Flow Rules 的网络，再补 rules/capabilities 解析、COM 验签与缓存（按 credentialTimeMaxDelta 过期）、入/出帧规则求值（体量不小，不要半吊子地只解析不执行）。
+  - 修复：先定产品边界再定实现深度——若只面向自建可信私有网、无策略网络诉求，可在 UI/连接日志明确声明不支持策略网络并对带 rules 的网络配置告警（静默放行是当前最需要避免的点）；若要接入带 Flow Rules 的网络，再补 rules/capabilities 解析、COM 验签与缓存（按 credentialTimeMaxDelta 过期）、入/出帧规则求值（体量不小，不要半吊子地只解析不执行）。第一阶段已落地（commit ee36730）：COM 解析/验签/缓存、私有网络入站门控、凭据索要错误码修正、策略网络检测告警；规则求值与能力/标签交换为第二阶段。
   - 验证：带规则的私有网络下，违规 peer 的帧被拒、合规 peer 放行，与官方节点行为一致。
 
 - [ ] **Z2（中低）世界（World）更新不处理**
@@ -299,7 +299,7 @@
 
 ## Tailscale（`ne/Proxy/Tailscale/Native/`）
 
-- [ ] **T1（中，建议靠前）NodeKeyExpired 处理与官方相反**
+- [x] **T1（中，建议靠前）NodeKeyExpired 处理与官方相反**
   - 位置：`TSControlClient.swift:489-500`
   - 问题：Swift 置 NeedsLogin 并弹出 AuthURL 要求交互式重新登录；官方在该情形自动轮换 node key 静默重注册（machine key 不变即可续期）。节点密钥到期（默认约 180 天）后 Swift 用户被迫走浏览器 SSO。
   - 依据：官方 `control/controlclient/direct.go:864-871`（NodeKeyExpired 返回 regen，调用方轮换重试）。
@@ -334,7 +334,7 @@
   - 修复：定期跟随官方递增并复核门槛常量。
   - 验证：与控制面协商的 capver 与官方当前版一致。
 
-- [ ] **T6（中）初始 Map 流 KeepAlive=false，控制面不再发心跳**
+- [x] **T6（中）初始 Map 流 KeepAlive=false，控制面不再发心跳**
   - 位置：`TSControlClient.swift:553-562`（startMapStream 未置位）、`TSControlTypes.swift:82`（默认 false）；收端处理已存在（`TSControlClient.swift:751` 已处理 `resp.KeepAlive == true`）
   - 问题：流式 MapRequest 未置 KeepAlive=true，控制面据此不下发保活响应，NAT 老化/空闲超时后 map 流静默断连（靠重连兜底，但有周期性 churn 与状态窗口）。`sendMapUpdate` 的 Stream=false + OmitPeers=true 与官方更新模式一致，无需改。
   - 依据：官方字段语义「whether server should send keep-alives back to us」（`tailcfg/tailcfg.go:1472`），官方流式请求恒为 true（`control/controlclient`）。
@@ -343,7 +343,7 @@
 
 ## REALITY（`ne/Proxy/Reality/`）
 
-- [ ] **RH-1（高）默认指纹不带 X25519MLKEM768 key_share，新版服务端直接拒绝**
+- [x] **RH-1（高）默认指纹不带 X25519MLKEM768 key_share，新版服务端直接拒绝**
   - 位置：`RealityTLS.mm:31-38`（故意省略的注释与理由）、`:1683` 起模板分发、`ne/Proxy/Core/ProxyTransport.swift:529,536-549`（randomPool 与默认映射）
   - 问题：默认 `chrome` 模板是 Chrome 124 前形态、故意不带 MLKEM768；random 池为 chrome/firefox-120/safari-16，三者都不带（带混合组的是 chrome-133/firefox-148/safari-26 模板，`RealityTLS.mm:1172,1345,1505`）。当前 XTLS REALITY 服务端逻辑要求 ClientHello 带 X25519MLKEM768 share 且须在普通 X25519 之前，否则整单拒绝走 fallback。
   - 依据：服务端 `tls.go:214-240`（无 MLKEM768 share 即 break 拒绝，注释为拒绝过时 ClientHello）；Xray go.mod 锁定 2026-11 的 reality 库版本。
@@ -393,7 +393,7 @@
 
 ## ShadowTLS（`ne/Proxy/Core/ShadowTLS.swift`）
 
-- [ ] **ST-1（中低）独立出站只接受 version=3**
+- [x] **ST-1（中低）独立出站只接受 version=3**
   - 位置：`ShadowTLS.swift:44-52`
   - 问题：拒绝 v1/v2 且省略 version 亦报错，而 mihomo 省略时按 v2 处理——默认配置的 v2 ShadowTLS 节点会被拒（文件内已有 v1/v2 分支代码 `:167-233`，内嵌路径如 Snell obfs 的 shadow-tls 也允许 1–3，问题只在独立出站的配置门）。
   - 依据：mihomo `transport/shadowtls` 的默认版本语义；sing-shadowtls 的 v2/v3 客户端（`v2_client.go`/`v3_client.go`）。
@@ -420,7 +420,7 @@
 
 ## Restls（`ne/Proxy/Core/Restls.swift`）
 
-- [ ] **R-1（低）ActResponse 假响应计数在冲刷路径差一**
+- [x] **R-1（低）ActResponse 假响应计数在冲刷路径差一**
   - 位置：`Restls.swift:969-980`
   - 问题：收到命令且 writePending 时先冲刷挂起数据（本身即一条响应记录），随后无条件再发 `responseCount` 条假响应；上游在冲刷发生时把该条计入总数、只补发 `count-1` 条。后果是多一条假记录、消耗一个脚本行，流量形态与脚本预期错位一行，数据面仍正确（记录自带 MAC）。其余深审项（密码派生、session_id 材料、首记录 XOR 掩码、认证头构成、默认记录脚本全文及 `?`/`~` 语义）均已逐项核对一致；TLS 1.2 提示模式未实现且明确拒绝（`:122-126`）。
   - 依据：上游 `conn.go:848-859` 的 `handleRestlsCommand(command, n>0)`（sent 时 `command -= 1`）、`handshake_client.go:175-190`、`common.go:1586-1599`。
@@ -487,7 +487,7 @@
   - 修复：按 quic-go 模型给 NewReno/Cubic 接入 pacer（最小 pacing 率与 burst 由 cwnd/smoothedRTT 推导），并评估初始窗口是否跟随 32×MSS；或记录为有意简化。
   - 验证：显式 cubic/newreno 下大文件发送的包间隔分布与丢包率对比。
 
-- [ ] **Q8（低-中，H3）GOAWAY 被忽略**
+- [x] **Q8（低-中，H3）GOAWAY 被忽略**
   - 位置：`QUICH3.swift` 控制流处理（`.goaway` 分支直接放行）
   - 问题：不阻止再开新请求流、也不在排空后关连接。服务端重启/排空期间仍会往已声明不再接受的流编号开流并被拒，而不是等排空后迁移到新连接。
   - 依据：RFC 9114 §7.3 GOAWAY 语义；quic-go http3 客户端会停止建流并等待排空。
