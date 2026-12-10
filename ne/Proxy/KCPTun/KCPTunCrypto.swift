@@ -11,7 +11,8 @@ import Foundation
 /// nonce+CRC；`aes`/`aes-128`/`aes-192`/`aes-256` 是 kcp-go 的 AES-CFB 变体；
 /// `salsa20`/`xor` 按 kcp-go 的 BlockCrypt 惯例只换流密码本体，同一套
 /// nonce+CRC 包头/AES-CFB 式整包变换位置不变（见两个 Crypt 类）。
-/// `sm4`（kcp-go 有）仍明确拒绝，拒绝文案在 KCPTunOptions。
+/// `sm4` 与 AES 同属 kcp-go 的 16 字节块 CFB 变体（见 KCPTunSM4Crypt），
+/// 只是块函数换成纯 Swift SM4，同一套包头契约。
 enum KCPTunCipher: String {
     case aes
     case aes128 = "aes-128"
@@ -19,6 +20,7 @@ enum KCPTunCipher: String {
     case aes256 = "aes-256"
     case salsa20
     case xor
+    case sm4
     case none
     case null
 
@@ -30,6 +32,7 @@ enum KCPTunCipher: String {
         case "aes-256": self = .aes256
         case "salsa20": self = .salsa20
         case "xor": self = .xor
+        case "sm4": self = .sm4
         case "none": self = .none
         case "null": self = .null
         default: return nil
@@ -41,12 +44,12 @@ enum KCPTunCipher: String {
         switch self {
         case .aes, .aes256, .salsa20, .xor: return 32
         case .aes192: return 24
-        case .aes128: return 16
+        case .aes128, .sm4: return 16
         case .none, .null: return nil
         }
     }
 
-    static let supportedNames = ["aes", "aes-128", "aes-192", "aes-256", "salsa20", "xor", "none", "null"]
+    static let supportedNames = ["aes", "aes-128", "aes-192", "aes-256", "salsa20", "xor", "sm4", "none", "null"]
 }
 
 protocol KCPTunBlockCrypt {
@@ -72,6 +75,9 @@ enum KCPTunCryptFactory {
             return KCPTunSalsa20Crypt(key: KCPTunKey.derive(key))
         case .xor:
             return KCPTunSimpleXORCrypt(key: KCPTunKey.derive(key))
+        case .sm4:
+            let derived = KCPTunKey.derive(key)
+            return KCPTunSM4Crypt(key: Array(derived.prefix(16)))
         }
     }
 }
@@ -448,6 +454,191 @@ final class KCPTunSimpleXORCrypt: KCPTunBlockCrypt {
         let count = min(buffer.count, table.count)
         for i in 0..<count {
             buffer[i] ^= table[i]
+        }
+    }
+}
+
+/// 纯 Swift SM4 分组密码（GB/T 32907-2016 / GM/T 0002-2012）：
+/// 32 轮非线性迭代，S-box 与 FK/CK 常量为标准常量。只提供加密方向——
+/// kcp-go CFB 变体的加解密都只用块加密（解密的密钥流来自密文块），
+/// 与本文件 AES-CFB 只用 ECB 加密的既有结构一致。
+enum KCPTunSM4 {
+    // 标准 S-box（GM/T 0002-2012 表 1），与 tjfoc/gmsm sm4.go 的 sbox 逐项一致。
+    private static let sbox: [UInt8] = [
+        0xd6, 0x90, 0xe9, 0xfe, 0xcc, 0xe1, 0x3d, 0xb7, 0x16, 0xb6, 0x14, 0xc2, 0x28, 0xfb, 0x2c, 0x05,
+        0x2b, 0x67, 0x9a, 0x76, 0x2a, 0xbe, 0x04, 0xc3, 0xaa, 0x44, 0x13, 0x26, 0x49, 0x86, 0x06, 0x99,
+        0x9c, 0x42, 0x50, 0xf4, 0x91, 0xef, 0x98, 0x7a, 0x33, 0x54, 0x0b, 0x43, 0xed, 0xcf, 0xac, 0x62,
+        0xe4, 0xb3, 0x1c, 0xa9, 0xc9, 0x08, 0xe8, 0x95, 0x80, 0xdf, 0x94, 0xfa, 0x75, 0x8f, 0x3f, 0xa6,
+        0x47, 0x07, 0xa7, 0xfc, 0xf3, 0x73, 0x17, 0xba, 0x83, 0x59, 0x3c, 0x19, 0xe6, 0x85, 0x4f, 0xa8,
+        0x68, 0x6b, 0x81, 0xb2, 0x71, 0x64, 0xda, 0x8b, 0xf8, 0xeb, 0x0f, 0x4b, 0x70, 0x56, 0x9d, 0x35,
+        0x1e, 0x24, 0x0e, 0x5e, 0x63, 0x58, 0xd1, 0xa2, 0x25, 0x22, 0x7c, 0x3b, 0x01, 0x21, 0x78, 0x87,
+        0xd4, 0x00, 0x46, 0x57, 0x9f, 0xd3, 0x27, 0x52, 0x4c, 0x36, 0x02, 0xe7, 0xa0, 0xc4, 0xc8, 0x9e,
+        0xea, 0xbf, 0x8a, 0xd2, 0x40, 0xc7, 0x38, 0xb5, 0xa3, 0xf7, 0xf2, 0xce, 0xf9, 0x61, 0x15, 0xa1,
+        0xe0, 0xae, 0x5d, 0xa4, 0x9b, 0x34, 0x1a, 0x55, 0xad, 0x93, 0x32, 0x30, 0xf5, 0x8c, 0xb1, 0xe3,
+        0x1d, 0xf6, 0xe2, 0x2e, 0x82, 0x66, 0xca, 0x60, 0xc0, 0x29, 0x23, 0xab, 0x0d, 0x53, 0x4e, 0x6f,
+        0xd5, 0xdb, 0x37, 0x45, 0xde, 0xfd, 0x8e, 0x2f, 0x03, 0xff, 0x6a, 0x72, 0x6d, 0x6c, 0x5b, 0x51,
+        0x8d, 0x1b, 0xaf, 0x92, 0xbb, 0xdd, 0xbc, 0x7f, 0x11, 0xd9, 0x5c, 0x41, 0x1f, 0x10, 0x5a, 0xd8,
+        0x0a, 0xc1, 0x31, 0x88, 0xa5, 0xcd, 0x7b, 0xbd, 0x2d, 0x74, 0xd0, 0x12, 0xb8, 0xe5, 0xb4, 0xb0,
+        0x89, 0x69, 0x97, 0x4a, 0x0c, 0x96, 0x77, 0x7e, 0x65, 0xb9, 0xf1, 0x09, 0xc5, 0x6e, 0xc6, 0x84,
+        0x18, 0xf0, 0x7d, 0xec, 0x3a, 0xdc, 0x4d, 0x20, 0x79, 0xee, 0x5f, 0x3e, 0xd7, 0xcb, 0x39, 0x48,
+    ]
+
+    private static let fk: [UInt32] = [0xa3b1bac6, 0x56aa3350, 0x677d9197, 0xb27022dc]
+
+    /// 扩展密钥 32 轮的轮密钥（K[4..<36]）。
+    static func roundKeys(key: [UInt8]) -> [UInt32] {
+        precondition(key.count == 16, "SM4 密钥必须 16 字节")
+        var k = (0..<4).map { i -> UInt32 in
+            loadBE(key, i * 4) ^ fk[i]
+        }
+        var roundKeys: [UInt32] = []
+        roundKeys.reserveCapacity(32)
+        for i in 0..<32 {
+            // CK[i] 的第 j 字节为 (4i+j)*7 mod 256（GM/T 0002 标准定义）。
+            var ck: UInt32 = 0
+            for j in 0..<4 {
+                ck = (ck << 8) | UInt32(UInt8(((4 * i + j) * 7) & 0xff))
+            }
+            let next = k[0] ^ linearKey(tau(k[1] ^ k[2] ^ k[3] ^ ck))
+            roundKeys.append(next)
+            k.removeFirst()
+            k.append(next)
+        }
+        return roundKeys
+    }
+
+    static func encryptBlock(roundKeys: [UInt32], block: [UInt8]) -> [UInt8] {
+        precondition(block.count == 16 && roundKeys.count == 32, "SM4 分组必须 16 字节")
+        var x = (0..<4).map { loadBE(block, $0 * 4) }
+        for i in 0..<32 {
+            let next = x[0] ^ feistel(tau(x[1] ^ x[2] ^ x[3] ^ roundKeys[i]))
+            x.removeFirst()
+            x.append(next)
+        }
+        // 输出为 (X35, X34, X33, X32)，即展开后数组逆序。
+        var out = [UInt8](repeating: 0, count: 16)
+        for i in 0..<4 {
+            storeBE(x[3 - i], into: &out, at: i * 4)
+        }
+        return out
+    }
+
+    /// 轮函数 F：L(tau(·))，L 为数据路径线性变换。
+    private static func feistel(_ value: UInt32) -> UInt32 {
+        value ^ rotateLeft(value, 2) ^ rotateLeft(value, 10)
+            ^ rotateLeft(value, 18) ^ rotateLeft(value, 24)
+    }
+
+    /// 密钥扩展的线性变换 L'：旋转 13/23（与数据路径不同，勿混）。
+    private static func linearKey(_ value: UInt32) -> UInt32 {
+        value ^ rotateLeft(value, 13) ^ rotateLeft(value, 23)
+    }
+
+    private static func tau(_ value: UInt32) -> UInt32 {
+        let b0 = sbox[Int((value >> 24) & 0xff)]
+        let b1 = sbox[Int((value >> 16) & 0xff)]
+        let b2 = sbox[Int((value >> 8) & 0xff)]
+        let b3 = sbox[Int(value & 0xff)]
+        return UInt32(b0) << 24 | UInt32(b1) << 16 | UInt32(b2) << 8 | UInt32(b3)
+    }
+
+    private static func rotateLeft(_ value: UInt32, _ count: UInt32) -> UInt32 {
+        (value << count) | (value >> (32 - count))
+    }
+
+    private static func loadBE(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
+        UInt32(bytes[offset]) << 24 | UInt32(bytes[offset + 1]) << 16
+            | UInt32(bytes[offset + 2]) << 8 | UInt32(bytes[offset + 3])
+    }
+
+    private static func storeBE(_ value: UInt32, into bytes: inout [UInt8], at offset: Int) {
+        bytes[offset] = UInt8((value >> 24) & 0xff)
+        bytes[offset + 1] = UInt8((value >> 16) & 0xff)
+        bytes[offset + 2] = UInt8((value >> 8) & 0xff)
+        bytes[offset + 3] = UInt8(value & 0xff)
+    }
+}
+
+/// kcp-go 的 SM4（`NewSM4BlockCrypt` → `newBlockCrypt(sm4.NewCipher(key))`，
+/// tjfoc/gmsm）：16 字节块密码走与 AES 相同的本地 CFB 变体（见
+/// KCPTunSM4Crypt），不是 SM4-CBC；密钥取 PBKDF2 派生结果前 16 字节
+/// （kcptun std/crypt.go 里 sm4 的 keyLen 也是 16）。
+final class KCPTunSM4Crypt: KCPTunBlockCrypt, @unchecked Sendable {
+    let headerSize = KCPTunHeader.size
+
+    private static let initialVector: [UInt8] = [
+        167, 115, 79, 156, 18, 172, 27, 1,
+        164, 21, 242, 193, 252, 120, 230, 107,
+    ]
+    private let roundKeys: [UInt32]
+    private let initialTable: [UInt8]
+
+    init(key: [UInt8]) {
+        precondition(key.count == 16, "SM4 密钥必须 16 字节（得到 \(key.count)）")
+        roundKeys = KCPTunSM4.roundKeys(key: key)
+        initialTable = KCPTunSM4.encryptBlock(roundKeys: roundKeys,
+                                               block: Self.initialVector)
+    }
+
+    func seal(_ payload: [UInt8]) -> [UInt8] {
+        var packet = KCPTunHeader.build(payload)
+        transformEncrypt(&packet)
+        return packet
+    }
+
+    func open(_ packet: [UInt8]) -> [UInt8]? {
+        guard packet.count >= headerSize else { return nil }
+        var plain = packet
+        transformDecrypt(&plain)
+        guard KCPTunHeader.verify(plain) else { return nil }
+        return Array(plain[headerSize...])
+    }
+
+    private func transformEncrypt(_ buffer: inout [UInt8]) {
+        let total = buffer.count
+        guard total > 0 else { return }
+        var table = initialTable
+        buffer.withUnsafeMutableBufferPointer { dst in
+            guard let base = dst.baseAddress else { return }
+            var offset = 0
+            while offset < total {
+                let count = min(16, total - offset)
+                let blockPtr = base.advanced(by: offset)
+                for i in 0..<count {
+                    blockPtr[i] ^= table[i]
+                }
+                if count == 16 && offset + 16 < total {
+                    table = KCPTunSM4.encryptBlock(roundKeys: roundKeys,
+                                                   block: Array(UnsafeBufferPointer(
+                                                       start: blockPtr, count: 16)))
+                }
+                offset += count
+            }
+        }
+    }
+
+    private func transformDecrypt(_ buffer: inout [UInt8]) {
+        let total = buffer.count
+        guard total > 0 else { return }
+        var table = initialTable
+        buffer.withUnsafeMutableBufferPointer { dst in
+            guard let base = dst.baseAddress else { return }
+            var offset = 0
+            while offset < total {
+                let count = min(16, total - offset)
+                let blockPtr = base.advanced(by: offset)
+                // 下一块密钥流由本块密文产生：先拷贝密文（原地异或会改掉它）。
+                let cipherBlock: [UInt8]? = (count == 16 && offset + 16 < total)
+                    ? Array(UnsafeBufferPointer(start: blockPtr, count: 16)) : nil
+                for i in 0..<count {
+                    blockPtr[i] ^= table[i]
+                }
+                if let cipherBlock {
+                    table = KCPTunSM4.encryptBlock(roundKeys: roundKeys,
+                                                   block: cipherBlock)
+                }
+                offset += count
+            }
         }
     }
 }

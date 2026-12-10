@@ -89,11 +89,6 @@ struct KCPTunOptions {
             ? (config["kcptun-crypt"] ?? "aes")
             : (pluginOptions["crypt"] ?? "aes")
         guard let cipher = KCPTunCipher(name: cryptName) else {
-            if cryptName.lowercased() == "sm4" {
-                throw DialerError.badConfig(
-                    "kcptun 不支持 crypt=sm4（kcp-go 有该算法，原生实现明确不接入）；"
-                        + "请改用 " + KCPTunCipher.supportedNames.joined(separator: "/"))
-            }
             throw DialerError.badConfig(
                 "kcptun 不支持 crypt=\(cryptName)；原生实现只支持 "
                     + KCPTunCipher.supportedNames.joined(separator: "/"))
