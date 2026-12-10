@@ -337,7 +337,7 @@ struct OverviewCapabilitiesCard: View {
                             MergedTunnel.shared.refreshMITMConfig()
                         }
                     ),
-                    onTap: { onOpenRoute?(.mitm) }
+                    onTap: { onNavigate?(.mitm) }
                 )
                 capabilityDivider
                 capabilityRow(

@@ -15,6 +15,8 @@ enum MainSection: String, CaseIterable, Identifiable {
     case proxies
     /// 扩展（Addon）：一份叠加在主配置之上的配置，可启用/禁用。
     case addons
+    /// HTTPS 解密（MITM）、改写与脚本。
+    case mitm
     case settings
 
     var id: String { rawValue }
@@ -31,6 +33,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .logs: return "日志"
         case .proxies: return "代理"
         case .addons: return "扩展"
+        case .mitm: return "解密"
         case .settings: return "设置"
         }
     }
@@ -47,6 +50,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .logs: return "text.alignleft"
         case .proxies: return "target"
         case .addons: return "puzzlepiece.extension"
+        case .mitm: return "lock.shield"
         case .settings: return "gearshape"
         }
     }
@@ -58,6 +62,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .overview: return (0.587, 1.00, 1.00)
         case .proxies: return (0.097, 1.00, 1.00)
         case .addons: return (0.935, 0.72, 0.95)
+        case .mitm: return (0.440, 0.72, 0.82)
         case .policy: return (0.777, 0.63, 0.87)
         case .rules: return (0.375, 0.74, 0.78)
         case .general: return (0.580, 0.55, 0.90)
@@ -70,7 +75,7 @@ enum MainSection: String, CaseIterable, Identifiable {
     }
 
     /// 默认顶层入口（按显示顺序）。`gateway` 常驻显示：未连接 Helper 时展示纯沙盒局域网代理与服务状态，连接后自动点亮透明旁路由与 DHCP。
-    static let topLevel: [MainSection] = [.overview, .proxies, .policy, .rules, .general, .addons, .requests, .gateway, .diagnostics, .logs, .settings]
+    static let topLevel: [MainSection] = [.overview, .proxies, .policy, .rules, .general, .addons, .mitm, .requests, .gateway, .diagnostics, .logs, .settings]
 
     static func visibleTopLevel(showGateway: Bool) -> [MainSection] {
         topLevel
@@ -395,7 +400,7 @@ struct MainWindowView: View {
                 .transaction { $0.animation = nil }
             }
 
-        case .settings, .diagnostics, .general, .gateway:
+        case .settings, .diagnostics, .general, .gateway, .mitm:
             ToolbarItem(placement: .primaryAction) { EmptyView() }
         }
     }
@@ -411,6 +416,7 @@ struct MainWindowView: View {
         case .policy: PolicyPane(model: model)
         case .proxies: ProxiesPane()
         case .addons: AddonsPane(model: model)
+        case .mitm: MITMSettingsPage(nav: nav, isStandaloneTab: true)
         case .settings: SettingsPane(model: model, nav: nav)
         // 概览与日志由外层单独渲染，这里不会被走到
         case .overview, .logs: EmptyView()

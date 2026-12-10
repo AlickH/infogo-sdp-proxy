@@ -15,10 +15,6 @@ struct SettingsPane: View {
     @ObservedObject private var icloudSync = ICloudProfileSync.shared
     @ObservedObject private var policyNotifier = PolicySwitchNotifier.shared
     @ObservedObject private var helperStore = HelperGatewayStore.shared
-    /// 供 MITM 入口行展示摘要（返回设置页时刷新）。
-    @State private var caStatus: MITMCA.Status = .notGenerated
-    @State private var mitmEnabled = MITMSettings.isEnabled
-    @State private var mitmHostCount = MITMSettings.hostnames.count
     /// 最近请求保留条数：存在 UserDefaults，写进共享配置后由 NE 热应用。
     @State private var requestLimit = RequestsLimit.value
     @State private var showHelperServiceSheet = false
@@ -82,47 +78,6 @@ struct SettingsPane: View {
                 Text("配置")
             } footer: {
                 Text("每份配置是一套完整的代理、策略组与规则。开启 iCloud Drive 后，完整配置原文将自动同步至「iCloud Drive / Flame」，也可直接在 Finder 中放入或编辑 .conf / .yaml 文件。")
-            }
-
-            Section {
-                Button {
-                    nav.push(.mitm)
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: caStatus.isTrusted
-                                ? "checkmark.seal.fill" : "lock.shield")
-                            .frame(width: 20)
-                            .foregroundStyle(mitmEnabled && caStatus.isTrusted
-                                             ? Color.green : Color.secondary)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("HTTPS 解密（MITM）")
-                                .font(.system(size: 12))
-                            Text(mitmSummary)
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .onAppear {
-                    mitmEnabled = MITMSettings.isEnabled
-                    mitmHostCount = MITMSettings.hostnames.count
-                    DispatchQueue.global(qos: .utility).async {
-                        let status = MITMCA.status()
-                        DispatchQueue.main.async {
-                            caStatus = status
-                        }
-                    }
-                }
-            } header: {
-                Text("HTTPS 解密（MITM）")
-            } footer: {
-                Text("管理 CA 证书信任与导出、HTTP/2 解密、QUIC 屏蔽、解密名单、自定义服务器证书、改写规则与脚本。")
             }
 
             Section {
@@ -340,14 +295,6 @@ struct SettingsPane: View {
         }
     }
 
-    private var mitmSummary: String {
-        var parts = [mitmEnabled ? "已启用" : "未启用", "证书\(caStatus.title)"]
-        if mitmEnabled {
-            parts.append("\(mitmHostCount) 条规则")
-        }
-        return parts.joined(separator: " · ")
-    }
-
     private var helperServiceSummary: String {
         if helperStore.helperNeedsUpdate {
             return "需更新（当前 v\(helperStore.helperVersion)）"
@@ -364,9 +311,10 @@ struct SettingsPane: View {
 }
 
 
-/// HTTPS 解密（MITM）二级设置页。
+/// HTTPS 解密（MITM）页面（可作为侧边栏「解密」一级页，也可从导航栈推入）。
 struct MITMSettingsPage: View {
     @ObservedObject var nav: Navigation
+    var isStandaloneTab: Bool = false
 
     @State private var caStatus: MITMCA.Status = .notGenerated
     @State private var caStatusGeneration = 0
@@ -750,16 +698,20 @@ struct MITMSettingsPage: View {
             }
         }
         .formStyle(.grouped)
-        .navigationTitle(hasUnsavedChanges ? "HTTPS 解密（MITM） •" : "HTTPS 解密（MITM）")
-        .navigationBarBackButtonHidden(true)
+        .navigationTitle(hasUnsavedChanges
+                         ? (isStandaloneTab ? "解密 •" : "HTTPS 解密（MITM） •")
+                         : (isStandaloneTab ? "解密" : "HTTPS 解密（MITM）"))
+        .navigationBarBackButtonHidden(!isStandaloneTab)
         .toolbar {
-            ToolbarItem(placement: .navigation) {
-                Button {
-                    if hasUnsavedChanges { confirmingDiscard = true } else { nav.back() }
-                } label: {
-                    Image(systemName: "chevron.backward")
+            if !isStandaloneTab {
+                ToolbarItem(placement: .navigation) {
+                    Button {
+                        if hasUnsavedChanges { confirmingDiscard = true } else { nav.back() }
+                    } label: {
+                        Image(systemName: "chevron.backward")
+                    }
+                    .help("返回")
                 }
-                .help("返回")
             }
             ToolbarItem(placement: .primaryAction) {
                 Button {
