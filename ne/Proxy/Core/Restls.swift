@@ -968,11 +968,18 @@ final class RestlsStream: ProxyStream, @unchecked Sendable {
                     RestlsLog.write("recv restls data=\(decoded.data.count)B "
                         + "command=\(decoded.command) toClient=\(layer.toClientCounter)")
                 }
+                var fakeResponseCount = decoded.command.responseCount
                 if layer.writePending {
                     let flushed = layer.clearPendingAndFlushPacked()
-                    if !flushed.isEmpty { sendPacked(flushed, completion: { _ in }) }
+                    if !flushed.isEmpty {
+                        sendPacked(flushed, completion: { _ in })
+                        // 上游语义（conn.go handleRestlsCommand 的 sent 分支）：
+                        // 冲刷写出的这一条本身计入响应总数，补发数减一，避免多发
+                        // 一条假响应消耗一个脚本行、造成流量形态错位。
+                        fakeResponseCount = max(0, fakeResponseCount - 1)
+                    }
                 }
-                for _ in 0..<decoded.command.responseCount {
+                for _ in 0..<fakeResponseCount {
                     let resp = layer.encodePacked(RestlsRecordLayer.randomResponseMagic)
                     if !resp.isEmpty { sendPacked(resp, completion: { _ in }) }
                 }
