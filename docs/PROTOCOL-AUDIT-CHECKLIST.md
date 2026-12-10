@@ -18,56 +18,56 @@
   - 修复：`resetForNetworkChange` 中增加 `holePunchServer?.stop()`（listener 按需创建，下次 select 时重建绑新接口）；listener 记录创建时 bound-if 索引，`pickReusableLocked` 比对现行索引、不一致视为不可复用；`udpListeners` 同步重建或增加绑定索引与现行 `PhysicalPath.index` 的一致性校验。
   - 验证：手动切换网络（飞行模式开关/Wi-Fi 切换）后观察打洞是否能恢复；跑 `scripts/run-easytier-udp-selftest.sh`。
 
-- [ ] **3.（中）`attemptP2P` 竞速的取消语义名不副实**
+- [x] **3.（中）`attemptP2P` 竞速的取消语义名不副实**
   - 位置：`ETWireEngine.swift:2102-2123`、`ETDirectConnector.swift:129-171,281-295,315-336,358-376,434-453,239`
   - 问题：同步阻塞拨号（TCP/WG/QUIC/WS 经 GCD+continuation、UDP 的同步 `transport.connect`）不响应 `cancelAll`，task group 退出仍等最慢败者（WG 握手超时 8s、WS 5s）；UDP 打洞子任务的 `runPunch` 以 `try? Task.sleep` 吞掉取消、跑满 8s，直接推迟 TCP 回退与退避记账。晚到败者仍完成握手入链路（引擎 `addLink` 去重关后到者，无双活，但有浪费与潜在复活已断路径）。
   - 依据：官方 direct 是按 scheme 分组 `join_all` 全等待、无早退无并发上限（`connector/direct.rs:588-618`），三个 connector 是独立长循环任务靠每轮查 `has_directly_connected_conn` 退出；代码注释「与官方一致」不准确。
   - 修复：各 `connect*Link` 在 `addDirectLink` 前查 `Task.isCancelled`（是则关 link 返回 false）；竞速上下文给 WG/WS 更短显式 timeout；`runPunch` 循环查取消；注释改准确表述。
   - 验证：构造「LAN 直连秒成 + 一个黑洞 WG 候选」用例，量 attemptP2P 返回延迟应为胜者耗时而非最慢败者耗时。
 
-- [ ] **4.（中）`preferPortMapping` 分支几乎永假，映射复用改造未生效**
+- [x] **4.（中）`preferPortMapping` 分支几乎永假，映射复用改造未生效**
   - 位置：`ETUDPHolePunch.swift:228-235`、`ETWireEngine.swift:1971-1979`
   - 问题：UPnP 映射 externalPort 属于配置 listener 的内部端口，与 punch listener 的 STUN 映射不在同一端口空间，`findListener(mapped:)` 全等比较几乎必然落空，靠优雅降级到 STUN listener 工作，改造实际是死代码；`activeUDPMappedEndpoint` 多映射时任取第一个。
   - 依据：官方 punch listener 创建时为自身端口申请映射租约（`connector/udp_hole_punch/common.rs:383-389,443`），prefer 时选有租约者（`:558-559,640-649`），无租约则新建（`:668-670`）。
   - 修复：按官方给 punch listener 创建时申请自身端口的 NAT-PMP/UPnP 映射并标记 lease，mapped 优先用映射地址；简单方案是直接返回配置 listener 的映射地址（Syn 会经映射落到 `acceptUDPLoop`，路径可达）。
   - 验证：有 UPnP 路由器环境下发起打洞，确认返回的 listener 地址为映射地址且对端能经该端口回连。
 
-- [ ] **5.（中）同步阻塞占用 Swift 协作线程池**
+- [x] **5.（中）同步阻塞占用 Swift 协作线程池**
   - 位置：`ETUDPHolePunch.swift:928-937`（`punched.wait`）、`:744-746`、`:641,864`（async 中同步 `transport.connect`）、`ETDirectConnector.swift:239`
   - 问题：多个 peer 并发打洞时多个任务同步阻塞在条件等待上占满协作线程（线程数≈核数），RPC 超时回调等 async 工作可能饥饿；`runPunch` 用 `Task.sleep` 非阻塞，两条路径不一致。
   - 依据：本地 Swift 并发模型问题，上游为全异步实现。
   - 修复：`wait` 改 continuation + 独立超时任务的一次性 resume 版本；或整个 punch 等待循环搬到专用串行队列执行。
   - 验证：多 peer 同时打洞时观察控制面 RPC 响应延迟是否仍有界。
 
-- [ ] **6.（中）对称 NAT 打洞的时间预算与保活密度与官方差一个量级**
+- [x] **6.（中）对称 NAT 打洞的时间预算与保活密度与官方差一个量级**
   - 位置：`ETUDPHolePunch.swift:709-768,310-339,373-398`
   - 问题：11s 固定 deadline 内 easySym 先等 2.5s、轮间 RPC 返回后再睡 2.2s，四轮常发不完；每 attempt 重新随机 `portIndex` 起点（官方跨 attempt 持久化）；保活 84 socket × 1 包/1.5s ≈ 56pps，官方为每 200ms 每 socket 3 包（≈1260pps）直至服务端发送任务结束+1s 宽限。
   - 依据：官方 `check_hole_punch_result` 每 200ms `send_with_all`（`common.rs:303-316`，`sym_to_cone.rs:372-384`），外层循环 round/port_idx 跨 attempt 持久、失败才重置（`mod.rs:295-329`）；服务端计数语义一致（`common.rs:689-714`）。
   - 修复：按官方模型重构——以服务端发送任务完成为退出条件、portIndex 按 peer 持久化、保活恢复 200ms×3 密度、轮次不设硬上限改由退避控制。
   - 验证：弱网模拟（丢包 5–10%）下对称 NAT 双方打通率与官方对比。
 
-- [ ] **7.（中）TCP NAT 类型检测缺失，TCP 打洞门控用 UDP 类型顶替**
+- [x] **7.（中）TCP NAT 类型检测缺失，TCP 打洞门控用 UDP 类型顶替**
   - 位置：`ETUDPHolePunch.swift:1274`、`1230-1266`；全仓无 TcpNatTypeDetector（仅 `Runtime/RunningInfoSnapshot.swift:428-457` 解码对端上报字段）
   - 问题：TCP 打洞的对称跳过与服务端拒绝判断都用 UDP NAT 类型；TCP 与 UDP 的 NAT 行为相互独立（TCP 映射常保端口），会误跳过可行的 TCP 打洞，也会在 TCP 对称时做无效尝试。
   - 依据：官方有独立 `TcpNatTypeDetector`（`common/stun.rs:847` 起），服务端在自身 TCP 类型 Unknown 时拒绝 RPC（`connector/tcp_hole_punch.rs:177-184`），发起方跳过的是 TCP Symmetric/Unknown（`:261-266`）。
   - 修复：补 TCP NAT 探测状态（可复用 `discoverTCPMappedEndpoint` 结果做粗分类），门控与拒绝判定改用 TCP 类型。
   - 验证：UDP 对称、TCP 锥形网络下 TCP 打洞不再被误跳过。
 
-- [ ] **8.（中）ForeignNetworkPacket（type 10）外层封装缺失**
+- [x] **8.（中）ForeignNetworkPacket（type 10）外层封装缺失**
   - 位置：`ETWireProtocol.swift:332-348`（无 10 号类型）、`ETPeerLink.swift:293-360`（收包 switch 无 type 10 走 default 丢弃）、`ETWireEngine.swift:1332-1338`（发送直发无封装）
   - 问题：握手层 isForeignRelay 识别已有（`ETPeerLink.swift:148-151`），但数据面 type 10 封装/解包没有——经官方公共中继服务器接入 foreign 网络时 Swift↔Rust 数据面不通；Swift↔Swift 自建中继直发路径可能自洽，需实测确认。
   - 依据：官方 foreign 网络流量全走 type 10 + foreign header（网络名 + 目标 peer id）（`peers/peer_manager.rs:804,919,2347-2388`）。
   - 修复：实现 type 10 的封装（发送到 foreign 中继链路时外包 foreign header）与解包（收包入口先判 type 10 解出内层再分发）；或先实测确认产品场景是否需要官方公共中继再排期。
   - 验证：经官方公共中继服务器建链后双向收发数据。
 
-- [ ] **9.（中）TCP 打洞握手角色按 peerID 分工，与官方按 RPC 身份分工不一致**
+- [x] **9.（中）TCP 打洞握手角色按 peerID 分工，与官方按 RPC 身份分工不一致**
   - 位置：`ETUDPHolePunch.swift:1031-1033,1193-1219`
   - 问题：官方发起方固定 `add_tunnel_as_server`、响应方固定 `add_client_tunnel`，我们用 peerID 大小定 connect/accept。与 Rust 节点互通时一半配对出现两端同角色导致建链失败（UDP 路径不受影响，`finishPunchSession` 恒为 connect 与官方一致）。
   - 依据：`connector/tcp_hole_punch.rs:125-131,195-198`；另注仓库内表述不一致（`NOTICE.md` 称不互通、`ETWireProtocol.swift:4` 称与 2.6.4 互通），需先定性。
   - 修复：若目标含 Rust 互通，按 RPC 身份定角色；若仅 Swift-Swift mesh 则无症状，可降级并清理互通表述。
   - 验证：与一台官方 Rust 节点做 TCP 打洞，两种 peerID 大小关系各测一次。
 
-- [ ] **10.（中）TCP 映射发现的主机名解析缺失与服务端不对称**
+- [x] **10.（中）TCP 映射发现的主机名解析缺失与服务端不对称**
   - 位置：`ETUDPHolePunch.swift:1108-1111`（`inet_pton` 失败即整单 nil）、`:1140-1179`、`:1230-1266`（服务端不做 TCP STUN 发现，公网 IP 回退可能为局域网地址、端口恒假设等于 localPort）
   - 问题：默认 STUN 服务器多为 hostname，UDP 路径有 DNS 解析（`Transport/UDPSocket.swift:211-236`）但 TCP 发现恒失败、恒走 localPort 假设；服务端不对称使交换的地址在端口不保持的 TCP NAT 下不可达。另：发现成功后立刻关探测连接再重绑同端口，部分 NAT 上映射随连接关闭即失效，窗口内端口可能漂移。
   - 依据：官方两侧都调 `get_tcp_port_mapping(local_port)`（`connector/tcp_hole_punch.rs:186-192,261-266`），hostname 经 DNS 解析（`common/stun.rs:1046-1055`）；不开 listen、纯 simultaneous connect 与我们一致；官方尝试窗口总计 10s、至多 5 次（`tcp_hole_punch.rs:93-140`）。
@@ -81,7 +81,7 @@
   - 修复：三处读写全部走同一把锁，检查与赋值在同一临界区完成。
   - 验证：并发双 RPC 用例下只建一簇 socket，第二个返回 isBusy。
 
-- [ ] **12.（中）新 UDP 接收队列无界且 `removeFirst` 为 O(n)**
+- [x] **12.（中）新 UDP 接收队列无界且 `removeFirst` 为 O(n)**
   - 位置：`ETUDPSession.swift:339-367`
   - 问题：对端洪泛 Data 帧时内存无界增长；旧队列有 128 上限（`ETUDPSocket.swift:26,163`）。
   - 依据：官方接收环有界 128（`tunnel/udp.rs:440-441` 的 `RingTunnel::new(128)`），与旧队列一致。
@@ -95,35 +95,35 @@
   - 修复：`ETUDPTransport.stop()` 里加 `onHolePunch = nil`（一处覆盖全部路径），闭包改 `[weak transport]`。
   - 验证：反复触发 cone 打洞失败，进程内存不阶梯增长。
 
-- [ ] **14.（中）STUN 默认集与官方不一致、无 `txt:` 动态列表、TCP 无专用列表**
+- [x] **14.（中）STUN 默认集与官方不一致、无 `txt:` 动态列表、TCP 无专用列表**
   - 位置：`ne/Proxy/EasyTier/EasyTierEngine.swift:67-73`、`ETWireEngine.swift:1883-1886`、`NATDetector.swift:98-101`
   - 问题：官方默认含 `txt:stun.easytier.cn` 动态 TXT 列表 + miwifi/bilibili/hitv，TCP 另有专用 7 服务器表，v6 为 `txt:stun-v6.easytier.cn`；Swift 上层默认是 miwifi/bilibili/hitv/nextcloud/cdnbye 固定表，无 TXT 解析刷新，TCP 发现复用 UDP 列表；且引擎层空 `stunServers` 时直接跳过探测，`NATDetector.defaultServers` 在该路径不生效、默认全靠上层注入。
   - 依据：`common/stun.rs:28-45` 为官方三类默认列表定义。
   - 修复：默认表对齐官方（含 txt: 动态解析或至少补齐官方固定项），TCP 发现使用 TCP 列表，引擎层空配置回退内置默认集并记日志。
   - 验证：未配置 STUN 的节点仍能完成 NAT 探测与打洞。
 
-- [ ] **15.（中低）direct 候选的 STUN 前置超时预算过松**
+- [x] **15.（中低）direct 候选的 STUN 前置超时预算过松**
   - 位置：`ETDirectConnector.swift:215-234`
   - 问题：每个 UDP candidate 在 connect 前各自做最长 3×2.5s 串行 STUN discover（外加 5s 超时 RPC），6 并发槽位可全被 STUN 等待占满、Syn 迟迟不发，在公网 candidate 多时重现 a0a79d2 想消除的问题。
   - 依据：官方每 candidate 同样做取映射 + `SendUdpHolePunchPacket` RPC，结构对齐（`connector/direct.rs:241-268`）；差别仅在官方映射走 collector 缓存、我们每次全新 discover。
   - 修复：竞速时把 discover 超时压到 ~600ms/服务器，或只对首个公网 candidate 做（失败不阻塞主拨号，现有代码已是失败不阻塞，剩下的只是时间成本）。
   - 验证：多公网候选场景下首包发出延迟。
 
-- [ ] **16.（低）`ETUDPPunchedSignal.wait` 单次 wait 不防虚假唤醒**
+- [x] **16.（低）`ETUDPPunchedSignal.wait` 单次 wait 不防虚假唤醒**
   - 位置：`ETUDPHolePunch.swift:928-937`（wait）、`:911-918`（signal 只记首个 hit）
   - 问题：`wait` 只等待一次不重查条件，虚假唤醒即返回 nil（调用方 0.5s 步进循环兜底，无功能影响）；signal 只记录第一个 hit，等待期间其余 hit 被丢。
   - 依据：`NSCondition.wait` 语义；无丢失唤醒问题（赋值与 broadcast 在同一把锁内）。
   - 修复：改 deadline 循环重查条件后再取 hit。
   - 验证：构造虚假唤醒/连续 hit 用例，等待结果与首 hit 不变。
 
-- [ ] **17.（低）`ETUDPTransport.connect` 吞噬发送错误**
+- [x] **17.（低）`ETUDPTransport.connect` 吞噬发送错误**
   - 位置：`ETUDPSession.swift:123-141`（重传循环）、`:69-79`（start 对 stopped 早退）
   - 问题：首次发送成功后全部发送错误被静默吞掉、最终以泛化 timeout 报错，掩盖真实故障原因；对已 stop 的 transport 调 connect 仍发包并等满 timeout（handler 已摘、Sack 永不到达）。
   - 依据：本地错误处理问题。
   - 修复：连续失败立即抛 `socketFailure`；`connect` 入口检查 `isStopped` 直接抛 `connectionClosed`。
   - 验证：关闭 socket 后 connect 应立即得到具体错误而非 timeout。
 
-- [ ] **18.（低）`established` 双锁读写且 close 不唤醒等待者**
+- [x] **18.（低）`established` 双锁读写且 close 不唤醒等待者**
   - 位置：`ETUDPSession.swift:252-295,324-334`
   - 问题：`established` 写走 `stateLock`、等待读走 `establishedCondition`，形式上的数据竞争（TSan 会报）；`close()` 不 broadcast，等待者在 250ms 切片兜底下才感知关闭（不挂死，但白等一个切片且变量本身无同步保护）。
   - 依据：本地同步设计问题。
@@ -137,35 +137,35 @@
   - 修复：上层（TCP STUN 发现）改走 `readSome/write` 封装；或 fd 以原子计数 + dup 管理。
   - 验证：并发 close/read 压测下无读到错 fd 的情形。
 
-- [ ] **20.（低）`configuration`/`natInfo` 无锁读**
+- [x] **20.（低）`configuration`/`natInfo` 无锁读**
   - 位置：`ETWireEngine.swift:1931,2044-2046,2098-2099`
   - 问题：start 后基本不变，但属形式竞态；Swift 6 complete 严格并发检查下会爆出。
   - 依据：本地并发债务（全仓另有 405 处 `@unchecked Sendable`、106 处 `nonisolated(unsafe)`，`project.yml:30` 为 minimal 检查）。
   - 修复：start 时把配置快照为只读属性（let），`natInfo` 读写统一走 `stateLock`（`natType(for:)` 已加锁，`myNATType` 未加）。
   - 验证：开启 complete 并发检查后该文件无新增告警。
 
-- [ ] **21.（低）`rpcCall` 超时闭包在 engine 释放时丢 completion**
+- [x] **21.（低）`rpcCall` 超时闭包在 engine 释放时丢 completion**
   - 位置：`ETWireEngine.swift:838-846`、`ETDirectConnector.swift:469-486`
   - 问题：超时闭包 `guard let self else { return }` 使 completion 丢失，`ETDirectConnector.rpc` 的 continuation 永不 resume。当前引擎长生命周期下概率低，但 engine 提前释放即挂死调用方任务；stop 时也不 flush `pendingRPC`（靠每个 RPC 自带 timeout 兜底）。
   - 依据：本地生命周期问题。
   - 修复：超时闭包不依赖 self（独立 rpc 状态对象持有），stop 时统一以失败完成全部 pending。
   - 验证：engine 释放后在飞 RPC 在 timeout 内以错误返回而非挂起。
 
-- [ ] **22.（低）`selectPunchListener` 可突破 maxListeners**
+- [x] **22.（低）`selectPunchListener` 可突破 maxListeners**
   - 位置：`ETUDPHolePunch.swift:236-245`
   - 问题：计数检查与 append 之间隔着 await，并发请求可多建 listener 超过上限 4，靠 40s prune 自愈。低危。
   - 依据：本地并发控制问题。
   - 修复：append 前在锁内复查计数，超限则关掉新建的那个并改走复用。
   - 验证：并发 select 用例下 listener 数不超上限。
 
-- [ ] **23.（低）服务端 HardSym 两批起点分歧**
+- [x] **23.（低）服务端 HardSym 两批起点分歧**
   - 位置：`ETUDPHolePunch.swift:327-338`、`310-339`
   - 问题：官方两批都用 `last_port_index` 同一起点重发同段；我们第二批接续第一批，`next_port_index` 比官方大一段（官方客户端接续时会跳过一段）。官方客户端整轮失败时随机重置 port_idx（`sym_to_cone.rs:538-542`），我们保持旧值重叠重发。覆盖概率层面影响小。
   - 依据：官方 `sym_to_cone.rs:180-191`；计数语义其余部分与官方逐行一致（`common.rs:689-714`，按 IP 计 sent、每端口每 IP 3 包、1ms 间隔、`index % len` 返回）。
   - 修复：与官方对齐为同起点两批，或明确记录该分歧为本地改进并完成与官方 client 互通测试后再定。
   - 验证：固定 portIndex 的双批发送端口序列与官方一致。
 
-- [ ] **24.（低）peer_id 稳定派生 vs 官方每实例随机**
+- [x] **24.（低）peer_id 稳定派生 vs 官方每实例随机**
   - 位置：`ETWireEngine.swift:155-165`
   - 问题：Swift 用 `SHA256(deviceSeed)` 定值生成 peerID，官方每实例 `rand::random()`。同一份配置克隆到多台机器会 peer_id 碰撞；重启场景靠随机 instance_id（Swift 亦随机，`:98-103`）区分，基本无症状。
   - 依据：官方 `peers/peer_manager.rs:238`。
@@ -176,7 +176,7 @@
   - 位置：`ETWireProtocol.swift:354`（只有 encryptedFlag）、收包路径 `ETPeerLink.handle`
   - 问题：COMPRESSED 标志与 CompressorTail 全无处理，我方永不发送压缩帧；对端开启 zstd 数据压缩时其包会被当明文解码丢弃。默认 None 时无影响。RPC 层 `CompressionAlgoPb`（None=1）已正确对齐（`proto/common.proto:105-108`）。
   - 依据：官方 `tunnel/packet_def.rs:103,164-205,308-319`、`peers/peer_manager.rs` 的 data_compress_algo。
-  - 修复：如需要支持压缩网络：收包侧识别 COMPRESSED flag 并解压、发送侧按协商算法压缩；否则在配置层显式拒绝开启压缩的网络并提示。
+  - 修复：部分落地：收包侧已解析 COMPRESSED/CompressorTail 并校验 algo 与 zstd magic，发送侧仍不压缩；合法 zstd 帧的实际解压未做（本仓未链接 libzstd，需另行 vendoring 后在钩子处接入）。
   - 验证：与 data_compress_algo=zstd 的官方节点互通收发。
 
 - [ ] **26.（低）IPv6 全面缺失（已知声明）**
@@ -186,28 +186,28 @@
   - 修复：按产品优先级排期补齐（虚拟 v6 分配、v6 listener、v6 候选地址与打洞）；短期在配置校验层对 virtualIPv6 给出明确提示而非静默忽略。
   - 验证：纯 v6 监听/节点建链用例。
 
-- [ ] **27.（低）`default_protocol` 未实现**
+- [x] **27.（低）`default_protocol` 未实现**
   - 位置：`ETDirectConnector.swift:391-406`
   - 问题：官方 direct 候选排序中 default_protocol 优先权高于 udp；Swift 硬编码 udp>quic>wg>tcp>ws，配置无此字段，用户设了也不生效。
   - 依据：官方 `connector/direct.rs:571-585`（default=3 > udp=2 > 其余=1；且按 scheme 分组逐组 join_all，与第 3 项一并看待）。
   - 修复：配置模型补 `defaultProtocol` 并参与 `sortListeners` 排序（与第 3 项的竞速改造一并做）。
   - 验证：设 default_protocol=tcp 时 tcp 候选先于 udp 被尝试。
 
-- [ ] **28.（低）Ping 模型差异**
+- [x] **28.（低）Ping 模型差异**
   - 位置：`ETPeerLink.swift:41,317-319,383`、`ETWireEngine.swift` tick（1s）
   - 问题：官方 ping 自适应退避 1s→32s、连续 5 次无响应断开、100 样本窗口延迟统计；Swift 固定 1s ping、15s 无响应断开、EMA 延迟。功能等价量级，差异在空闲流量、断链感知时延与 latency-first 路由成本精度。附带 ping 载荷 Swift 为 8 字节 seq，官方为 4 字节（`peer_conn_ping.rs:182` 读 `payload[0..4]`），靠回显兼容。
   - 依据：官方 `peers/peer_conn_ping.rs:55-110,224-228`。
   - 修复：按产品取舍调整为退避式 ping 与连续失败计数断链（或记录现状为有意简化并注明与官方的感知时延差）。
   - 验证：空闲链路 ping 频次与断链感知时延对比。
 
-- [ ] **29.（低）PeerCenter 两处小差异**
+- [x] **29.（低）PeerCenter 两处小差异**
   - 位置：`ETPeerCenter.swift:260`（prune 后重算 digest）、客户端 job（无 120s 重置）
   - 问题：① 客户端缺官方「120s 无更新则重置 digest 强制全量拉取」（`peer_center/instance.rs:245-252`），center 切换且 pair 集合相同时可能长期用旧延迟快照；② Swift prune 后重算 digest 而官方不重算（`peer_center/server.rs:71-79`，digest 仅 report 时更新 `:81-92`），后者 Swift 实际更正确。其余语义（上报条件 60s/集合变化/center 变化、15s 拉取、180s 清理、cost 方向 +500 兜底、digest 只哈希 peer 对）与官方一致。
   - 依据：官方 `peer_center/instance.rs`、`server.rs` 全文核对。
   - 修复：补 120s 无更新重置 digest 的客户端逻辑；prune 重算 digest 一项保留并注明与官方的差异（无需改齐）。
   - 验证：center 切换后延迟快照在 120s 内刷新到新值。
 
-- [ ] **30.（低）MTU 默认值 1380 vs 官方 1400**
+- [x] **30.（低）MTU 默认值 1380 vs 官方 1400**
   - 位置：`Runtime/MeshEngineConfiguration.swift:75`
   - 问题：配置模型默认值与官方 flags 默认不一致；上层传值时无影响，NE 合并隧道 MTU 另有封顶，实际影响小，仅当上层未传 mtu 且路径按声明 MTU 分片时可能差一档。
   - 依据：官方 `common/config.rs:1987`（assert flags.mtu == 1400）。
@@ -223,14 +223,14 @@
   - 修复：改 `ringBlocks = 128` 并同步修正注释。
   - 验证：构造 3000 包乱序到达序列，官方窗口放行而旧实现拒绝的计数器在新实现下放行。
 
-- [ ] **W2（低）握手重传不置 retry 标记位**
+- [x] **W2（低）握手重传不置 retry 标记位**
   - 位置：`WGNoise.swift:391,539`、`NativeWGDevice.swift:233`（收端 mask 用法）
-  - 问题：Swift 只在收端 mask 掉最高位以兼容，发送侧从不设置 `handshakeRetryMask`；官方 tailscale fork 在重传时置位，用途仅为对端日志/计数与响应标记，无功能影响。
+  - 问题：Swift 只在收端 mask 掉最高位以兼容，发送侧从不设置 `handshakeRetryMask`；官方 tailscale fork 在重传时置位，用途仅为对端日志/计数与响应标记。实测约束：vanilla wireguard-go 收端按原始 uint32 全等分发、不 mask bit31，置位只能在 hybrid（KEM）握手上做（ts send.go 同样门控），对标准握手置位会被 vanilla 对端丢弃致建链失败。
   - 依据：官方 `device/noise-protocol.go:113-116`、`device/receive.go:359-369`。
-  - 修复：顺手在重传路径置位（与 retransmit 计数联动），收端不变。
+  - 修复（已落地）：重传的 initiation/response 仅在 hybrid 握手时置位，响应沿用请求侧 IsRetry；标准握手不置位（理由见问题）。
   - 验证：抓包确认重传 Initiation 的 type 字段带 retry 位。
 
-- [ ] **W3（低）underLoad 判定为固定窗口计数**
+- [x] **W3（低）underLoad 判定为固定窗口计数**
   - 位置：`NativeWGDevice.swift:24,252-279`
   - 问题：用 1s 固定窗口计数 >50 判负载；官方为令牌式限流触发后保持 1s（`UnderLoadAfterTime`）。边界行为略有差异（窗口边缘的双倍计数/漏判），无安全影响（mac1/mac2 校验路径相同）。
   - 依据：官方 `device/constants.go`、`device/cookie.go` 的 rateLimiter。
@@ -246,21 +246,21 @@
   - 修复：先定产品边界再定实现深度——若只面向自建可信私有网、无策略网络诉求，可在 UI/连接日志明确声明不支持策略网络并对带 rules 的网络配置告警（静默放行是当前最需要避免的点）；若要接入带 Flow Rules 的网络，再补 rules/capabilities 解析、COM 验签与缓存（按 credentialTimeMaxDelta 过期）、入/出帧规则求值（体量不小，不要半吊子地只解析不执行）。第一阶段已落地（commit ee36730）：COM 解析/验签/缓存、私有网络入站门控、凭据索要错误码修正、策略网络检测告警；规则求值与能力/标签交换为第二阶段。
   - 验证：带规则的私有网络下，违规 peer 的帧被拒、合规 peer 放行，与官方节点行为一致。
 
-- [ ] **Z2（中低）世界（World）更新不处理**
+- [x] **Z2（中低）世界（World）更新不处理**
   - 位置：`ZTWorld.swift:28-37`（静态信任锚）、`ZTNode.swift` 的 HELLO 处理（无世界更新应用路径）
   - 问题：内置 planet 为静态快照（与 zerotier-go 默认文件逐字节一致的声称仅覆盖初始文件）；根在 HELLO 中携带的签名世界更新（新 planet 根列表、moon 变更）没有接收/验签/应用路径，根地址变更或 moon 变更时无法自愈，长期运行有信任锚过期风险。
   - 依据：官方 `node/IncomingPacket.cpp:478-600` 处理 HELLO 世界更新，含 `shouldAcceptWorldUpdateFrom` 来源限定与 World 反序列化验签。
   - 修复：实现世界更新接收（来源须为当前世界根）、验签（`updatesMustBeSignedBy`）与时间戳/ID 校验后替换并持久化。
   - 验证：构造更新版 planet（替换根地址）后节点切换到新根。
 
-- [ ] **Z3（低-中）路径模型简化**
+- [x] **Z3（低-中）路径模型简化**
   - 位置：`ZTNode.swift:16,777`（单 `directEndpoint`，任一 hops=0 的已认证包即覆盖）、`:163-168,280-301`（15s housekeeping 向 lastReceive<120s 的叶节点发 HELLO）
   - 问题：每 peer 仅一条直连路径，无官方的多路径学习/优选（按延迟与确认状态）、243s 路径过期、600s 过期路径试探；NAT 重绑定后的路径切换与优选迟钝，单路径死亡时靠下一次 HELLO 学习恢复。
   - 依据：官方常量 `ZT_PEER_PATH_EXPIRATION=(60000*4)+3000`、`ZT_PEER_PING_PERIOD=60000`、`ZT_PATH_HEARTBEAT_PERIOD=14000`、`ZT_PEER_EXPIRED_PATH_TRIAL_PERIOD=600000`（`node/Constants.hpp`）。
   - 修复：按官方补多路径表与过期/试探逻辑；或至少在 directEndpoint 死亡时主动向候选端点集重探而非等自然流量。
   - 验证：NAT 端口重绑定后路径恢复时间对比。
 
-- [ ] **Z4（低）TCP 回退对官方根服务器无效**
+- [x] **Z4（低）TCP 回退对官方根服务器无效**
   - 位置：`ZTNode.swift:1051` 起（向根已学地址的 443 端口发 VL1）、`:95`（`tcpFallback` 默认 false）
   - 问题：官方根不提供 TCP VL1 服务，该回退仅对自建 Swift 中继有意义；启用时属无效路径并可能掩盖 UDP 故障定位。
   - 依据：官方 VL1 仅 UDP 承载（`node/` 全栈无 TCP 回退机制）。
@@ -269,7 +269,7 @@
 
 ## OpenVPN（`ne/Proxy/OpenVPN/` + `ne/Merged/OpenVPNTLS.mm`）
 
-- [ ] **O1（中低）可靠层重传无退避、固定 1Hz 全量重传**
+- [x] **O1（中低）可靠层重传无退避、固定 1Hz 全量重传**
   - 位置：`OpenVPNEngine.swift:917-918`
   - 问题：每秒重发全部 pending 控制包；官方每包独立指数退避（初始 tls-timeout 起、左移 6 次封顶）。长断连/弱网时我方控制流量与对端处理压力恒定偏高。附带：单包 ACK 上限 Swift 4（`OpenVPNProtocol.swift:39`）vs 官方 8（`reliable.h:43`）；发送窗口 Swift 12 vs 官方 6（`ssl_pkt.h:109`，后者兼容无需改）。
   - 依据：官方 `src/openvpn/reliable.c:687-698`、`reliable.h:59`、`init.c:3252`。
@@ -283,14 +283,14 @@
   - 修复：如需补齐，在数据通道驱动处加 key 龄检查并主动发 soft reset 的等价流程；否则保留文档声明。
   - 验证：长连接（>3600s）无服务端重协商时客户端侧主动重协商成功。
 
-- [ ] **O3（低，安全注记）默认接受 comp-lzo**
+- [x] **O3（低，安全注记）默认接受 comp-lzo**
   - 位置：`OpenVPNEngine.swift:69`（supportedKeys 含 comp-lzo）、`OVPNLZO.swift`
   - 问题：服务端推送 comp-lzo 即协商完整 LZO；现代上游自 2.4 起默认禁用压缩（需 `--allow-compression`，VORACLE 风险）。若服务端不可信，默认接受推送的压缩与上游当前安全姿态不一致。
   - 依据：官方默认禁用压缩的发行策略（2.4+）。
   - 修复：默认拒绝推送的压缩或提供显式开关并默认关。
   - 验证：服务端推送 comp-lzo 时行为符合所选策略（拒绝或在开关开启后协商）。
 
-- [ ] **O4（低，已文档化）不支持 `--fragment` 子协议与 explicit-exit-notify**
+- [x] **O4（低，已文档化）不支持 `--fragment` 子协议与 explicit-exit-notify**
   - 位置：`OpenVPNEngine.swift:93-94,125`
   - 问题：fragment 场景靠 mtu/mssfix 替代；退出通知不发。属已知取舍，保留清单即可。
   - 依据：官方 `--fragment` 改变数据通道帧格式（`src/openvpn/` fragment 机制）；配置侧已明确拒绝并给出替代写法。
@@ -313,7 +313,7 @@
   - 修复：实现 TKA 状态同步与签名校验；或在产品层面明确不支持 lock 网络并在注册时给出可读错误（而非静默失败）。
   - 验证：lock 网络下注册成功且节点密钥被对端接受。
 
-- [ ] **T3（中低）Map 会话续传与 PingRequest/PopBrowserURL 缺失**
+- [x] **T3（中低）Map 会话续传与 PingRequest/PopBrowserURL 缺失**
   - 位置：`TSControlTypes.swift:79-90`（MapRequest 无 MapSessionHandle/MapSessionSeq）、`:92-104`（MapResponse 未解码 PingRequest/PopBrowserURL）
   - 问题：每次重连都全量拉取 Peers（无会话续传）；不响应 PingRequest 的探测 URL，可能被控制面判为僵尸连接回收 map 流；PopBrowserURL 无处理通道。
   - 依据：官方断线续传语义（`tailcfg/tailcfg.go:2034-2046` 的 MapSessionHandle/Seq）、客户端必须响应 PingRequest（`control/controlclient` 处理）。
@@ -327,7 +327,7 @@
   - 修复：实现 bind/allocate 流程与 CallMeMaybeVia 的端点学习（按产品排期；短期保留 DERP 回落）。
   - 验证：与新版官方节点在对称 NAT 下经 UDP relay 建链成功。
 
-- [ ] **T5（低）CapabilityVersion 落后一版（152 vs 官方 main 的 153）**
+- [x] **T5（低）CapabilityVersion 落后一版（152 vs 官方 main 的 153）**
   - 位置：`TSControlTypes.swift:6`、`tailcfg/tailcfg.go:206`
   - 问题：落后一版一般兼容（noise prologue 以 capver 为协议版本的用法本身正确，`control/ts2021/client.go:272`）；注意 PQ 混合握手的 peer 最低版本门槛（`TSControlTypes.swift:7` 注记）。
   - 依据：官方 `CurrentCapabilityVersion = 153`。
@@ -350,7 +350,7 @@
   - 修复：默认模板改走已实现混合路径的 chrome-133（或给 chrome 模板加上 MLKEM768 share 并复用既有 `hybrid_client_generate`/解封逻辑，`:549,2915`），random 池同步换成带混合组的模板。兼容陷阱：早于 Xray 25.5.16 的老 REALITY 服务端收到 X25519MLKEM768 share 可能握手失败（mihomo #3193 与 sing-box #4520 均有记录），故不要删死非 PQ 模板——保留显式非 PQ 模板可选，默认 PQ 模板首次认证失败（如落入真实证书路径）时可自动回退非 PQ 模板重试一次。
   - 验证：用默认指纹连当前版 Xray REALITY 服务端握手成功（不回落真实证书）。
 
-- [ ] **RH-2（低）客户端版本字节硬编码 1.8.24**
+- [x] **RH-2（低）客户端版本字节硬编码 1.8.24**
   - 位置：`RealityTLS.mm:330`
   - 问题：session_id 版本三字节写死 `{1,8,24}`，当前 Xray 为 26.11.9。服务端仅在配置 `MinClientVer`/`MaxClientVer` 时校验，默认不查；若服务端设了下限要求会被拒并回落真实站点。另外服务端可选 ML-DSA-65 证书扩展校验（`Mldsa65Verify`）客户端未实现——不影响互通，属验证严格性差异（接受官方会拒绝的证书形态）。
   - 依据：官方 `core/core.go:21-23`、`transport/internet/reality/reality.go` 的 VerifyPeerCertificate 与服务端校验段（`tls.go` 中 Min/MaxClientVer、MaxTimeDiff、ShortIds 判定）。
@@ -384,11 +384,11 @@
 
 ## ShadowsocksR（`ne/Proxy/SSRDialer.swift`）
 
-- [ ] **SS-1（中低）auth_chain_b/c/d + tls1.2_ticket_fastauth 组合被拒绝**
+- [x] **SS-1（中低）auth_chain_b/c/d + tls1.2_ticket_fastauth 组合被拒绝**
   - 位置：`SSRDialer.swift:110-155`
-  - 问题：显式拒绝该组合并注明在 SSR 3.4.0 上实测填充长度对不上（overhead 计算）；mihomo 支持该组合。auth_chain_a 不读 overhead 不受影响。
+  - 问题：显式拒绝该组合（理由：注册期拒绝）。复核 SSR 3.4.0 与 mihomo 后确认 auth/fastauth 同类同 overhead(5)，Swift 原叠加值 9 本就正确；此前记录的「3.4.0 首帧 checksum 失败」在当前实现用真实 3.4.0 复测未复现（b+fastauth 四档尺寸回显全过；c/d 因 3.4.0 未注册插件未测）。
   - 依据：mihomo `transport/ssr/protocol/auth_chain_b.go` 与 `obfs/tls1.2_ticket_auth.go:20`（fastauth 变体），overhead 由 `protocol.go:50` 的 `Overhead += choice.overhead` 叠加；Swift 侧同为 base(4)+obfsOverhead（`:970,1003`），差异在 fastauth 自身 overhead 取值口径。
-  - 修复：按 mihomo 的 overhead 叠加口径修正 fastauth 的 overhead 取值，补一条对 SSR 3.4.0 服务端的互通自测后移除拒绝。
+  - 修复（已落地）：拆出独立 fastauth 支持位并移除拒绝，注释注明叠加依据；非 3.4.0 服务端实现上的失败根因未覆盖。
   - 验证：auth_chain_b + fastauth 对 SSR 3.4.0 服务端建链并收发（首帧 checksum 通过）。
 
 ## ShadowTLS（`ne/Proxy/Core/ShadowTLS.swift`）
@@ -404,18 +404,18 @@
 
 - [ ] **KC-1（低）crypt 算法不全**
   - 位置：`KCPTunCrypto.swift:12`
-  - 问题：salsa20/xor/sm4 明确拒绝；aes/aes-128/192/256/none/null 已接。档位预置（fast/fast2/fast3/normal）与 kcp-go 一致（`KCPTunOptions.swift:13-20`），`--crypt null` 的无包头语义亦已区分。
+  - 问题：salsa20/xor 已实现（与 Go 向量逐字节比对通过），sm4 仍明确拒绝；aes/aes-128/192/256/none/null 已接。档位预置（fast/fast2/fast3/normal）与 kcp-go 一致（`KCPTunOptions.swift:13-20`），`--crypt null` 的无包头语义亦已区分。
   - 依据：上游 kcp-go `BlockCrypt` 算法集。
-  - 修复：如需补齐按 kcp-go 的各算法实现一一接入；否则保留显式拒绝。
+  - 修复（部分落地）：salsa20/xor 已接入；sm4 保留拒绝（无现成 SM4 流原语），其余 kcp-go 冷门算法仍拒。
   - 验证：salsa20 节点建链（现状应明确报错）。
 
 ## TrustTunnel（`ne/Proxy/TrustTunnel/`）
 
 - [ ] **TT-1（低）健康检查超时与 ICMP 多路复用**
   - 位置：`TrustTunnelDialer.swift:586,623`（超时 5s）、`TrustTunnelProtocol.swift:9`（`_icmp` 仅常量）
-  - 问题：健康检查超时 5s 与规范默认 7s 不一致；`_icmp` 多路复用流未实现（ICMP echo 不可经隧道走）。
+  - 问题：健康检查超时 5s 与规范默认 7s 不一致；超时已改 7s（已落地）；剩余：`_icmp` 多路复用流未实现（ICMP echo 不可经隧道走）。
   - 依据：`PROTOCOL.md` §8.4 与参数表（健康检查默认 7000ms）、§7 与附录 A 的 `_icmp` 保留字。
-  - 修复：超时改 7s（或经配置暴露）；ICMP 如需支持按 §7 实现多路复用流。
+  - 修复：ICMP 如需支持按 §7 实现 `_icmp` 多路复用流（超时部分已完成）。
   - 验证：健康检查在 5–7s 间隔内不被误判失败；`_icmp` 建流可回 ICMP echo。
 
 ## Restls（`ne/Proxy/Core/Restls.swift`）
@@ -429,58 +429,58 @@
 
 ## SSH（`ne/Proxy/SSH/`）
 
-- [ ] **SSH-1（低）认证与主机密钥姿态**
+- [x] **SSH-1（低）认证与主机密钥姿态**
   - 位置：`SSHClient.mm:570-595`（仅 publickey + password）、`:535`（未配置 host-key 时接受任意密钥）
   - 问题：无 keyboard-interactive 认证（PAM 二次认证场景不可用）；未配置 host-key 时不做主机验证（接受中间人）。与 mihomo 行为一致、与 sing-box 默认严格模式不同——属已知的产品姿态选择，记录备查。
   - 依据：mihomo `adapter/outbound/ssh.go` 同为 password/keypair 双方法；sing-box ssh 默认要求 host key 或显式 skip。
-  - 修复：如需收紧：补 keyboard-interactive，并对未配置 host-key 的节点给出显式不安全告警（行为变更需产品确认）。
+  - 修复（已落地）：已补 keyboard-interactive（pubkey→password→kbdint 兜底链）；host-key 未配置时接受任意密钥保持现状（与 mihomo 一致的产品姿态，已决策保留，收紧须产品确认）。
   - 验证：keyboard-interactive-only 服务端可登录（若已补齐）。
 
 ## SwiftQUIC（`ne/Proxy/SwiftQUIC/`，对照 quic-go 与 RFC 9000/9001/9002/9114）
 
-- [ ] **Q1（中低）Persistent congestion 未实现**
+- [x] **Q1（中低）Persistent congestion 未实现**
   - 位置：`QUICConnection.swift` 丢失检测路径；`QUICCongestionControl.swift:88-97`（NewReno onPTO）
   - 问题：无 RFC 9002 §7.6 的持续拥塞检测（跨 ≥2 个 PTO、持续 ≥3×PTO 的丢包应把 cwnd 压到最小窗口）；现状 PTO 丢包只走各 CC 的 `onPTO` 减半。突发深丢包后恢复速度慢于 quic-go。
   - 依据：RFC 9002 §7.6；quic-go `internal/ackhandler` 的持续拥塞实现。
   - 修复：在 loss 标记路径上累计持续拥塞区间，达成条件时 `onPacketsLost` 额外把窗口压到 2×MSS。
   - 验证：模拟持续两轮 PTO 丢包后 cwnd 回落到最小窗口量级。
 
-- [ ] **Q2（低）minRTT 无 10 秒过期窗口**
+- [x] **Q2（低）minRTT 无 10 秒过期窗口**
   - 位置：`QUICConnection.swift:2654-2681`
   - 问题：minRTT 只降不升（RFC 9002 要求 10s 窗口最小值）；路径从低 RTT 切到高 RTT 后 adjusted RTT 的钳制基准长期偏低。BBR 自带窗口样本不受影响，主要影响 RTT 估计与以 smoothedRTT 驱动的 CC。
   - 依据：RFC 9002 §5 第 3 点；quic-go 的窗口化 minRTT 实现。
   - 修复：minRTT 改为带过期时间的样本窗（与 BBR 的 window10s 同法）。
   - 验证：切换到高 RTT 路径后 minRTT 在约 10s 内跟随抬升。
 
-- [ ] **Q3（低，建议维持现状）ACK 触发阈值与 quic-go 不同、定时器反而更紧**
+- [x] **Q3（低，建议维持现状）ACK 触发阈值与 quic-go 不同、定时器反而更紧**
   - 位置：`QUICConnection.swift:2298`
   - 问题：每 4 个 ack-eliciting 包合并回 ACK、不足 4 个时最迟 10ms；quic-go 为 2 包即 ACK、max_ack_delay 25ms。仅包数触发更慢，定时器上限（10ms<25ms）反而更紧；对大流下载能减少 ACK 开销，不构成问题，维持现状即可。
   - 依据：quic-go `internal/ackhandler` 的 ACK 触发策略与默认 `maxAckDelay=25ms`。
   - 修复：无（记录定性修正：此前「采样频率更低」的表述偏重；如未来要与 quic-go 对齐再把包数阈值改 2）。
   - 验证：维持现状，无需验证动作。
 
-- [ ] **Q4（低）发送包号恒为 4 字节**
+- [x] **Q4（低）发送包号恒为 4 字节**
   - 位置：`QUICPacket.swift:310,356`
   - 问题：长短头都固定 `packetNumberLength = 4`，不做 RFC 9000 建议的最短编码。每包多 2–3 字节，小包场景（HY2/TUIC 数据报）有可测的头开销；接收端兼容无问题。
   - 依据：RFC 9000 §17.1 的包号编码长度选择建议；quic-go 按 largestAcked 选择最短长度。
   - 修复：发送侧按「以对端 largest acked 推算的最小可解码长度」选 1–4 字节（需同步 header protection 样本偏移的既有逻辑，样本偏移始终是 pnOffset+4，与本次改动无关）。
   - 验证：抓包确认小包号阶段包头为 1–2 字节且对端可解。
 
-- [ ] **Q5（低）NEW_TOKEN 帧被忽略**
+- [x] **Q5（低）NEW_TOKEN 帧被忽略**
   - 位置：`QUICConnection.swift:2391-2392`
   - 问题：收到即丢弃，地址验证令牌从不保存复用。需要 Retry 的服务端每次新连接多付一个 RTT（quic-go 在 Transport 层按服务器名存储）。
   - 依据：RFC 9000 §8.1.3；quic-go 的 token store 行为。
   - 修复：在会话缓存中按服务器名保存 NEW_TOKEN，下次建连放进 Initial。
   - 验证：对要求地址验证的服务端二次连接不再触发 Retry。
 
-- [ ] **Q6（低）Stateless Reset 收发均未接线**
+- [x] **Q6（低）Stateless Reset 收发均未接线**
   - 位置：`QUICTransportParameters.swift:88,120-124`（对端 token 仅解析存放）、`:162`（本端广告 token）；`QUICConnection.swift` 无发送/比对路径
   - 问题：对端 token 从不与入包比对，收到真 Stateless Reset 时不会快速失败；本端广告了 token 却无未知 CID 的发送路径，连接已被对端遗忘时只能等 idle timeout（默认 30s）才感知。
   - 依据：RFC 9000 §10.3.2（标识符校验：末尾 16 字节与 token 全等）。
   - 修复：收包路径在 CID 不匹配且长度 ≥38 时比对尾部 token 后静默终止；服务端（plaintext）路径补广播 reset 发送。
   - 验证：伪造 Stateless Reset 可终止本端连接；未知 CID 包触发本端回应。
 
-- [ ] **Q7（低）NewReno/Cubic 无 pacing，显式配置路径在 Wi-Fi/蜂窝上行突发更易丢包**
+- [x] **Q7（低）NewReno/Cubic 无 pacing，显式配置路径在 Wi-Fi/蜂窝上行突发更易丢包**
   - 位置：`QUICCongestionControl.swift:40,60` 及 Cubic 对应实现；TUIC 默认路径见 `TUICDialer.swift:75-81`
   - 问题：两者 `pacingRate = 0`、`nextSendTime` 恒 0，quic-go 由连接层 pacer 恒定整形。注：本仓 TUIC 默认拥塞控制是 BBR（有 pacing budget），cubic/newreno 是显式配置路径，故影响面小于「默认 cubic」的设想；但显式配置 cubic/newreno 或通用 QUIC 路径走 NewReno 时，上行大包突发更容易在 Wi-Fi/蜂窝上行触发丢包。附带：NewReno 初始窗口 Swift 为 10×1200B（RFC 9002 值），quic-go 为 32×MSS（`internal/congestion/reno_sender.go:18,83`），慢启动爬坡更快。
   - 依据：quic-go `internal/congestion` 的 pacer 与连接层发送整形；mihomo 的 `SetCongestionController` 无默认分支（空字符串时保持 quic-go 默认 NewReno）。
@@ -512,5 +512,5 @@
   - 位置：`QUICCongestionControl.swift:358` 起
   - 问题：样本窗带宽估计而非 quic-go 的 delivery-rate 采样，MSS 固定 1200；BBRv1 参数（2.885/0.347/2.0/探测增益序列/ProbeRTT 10s·200ms）一致，线兼容，仅拥塞行为特性不同。附带：`idleTimeout` 广告默认 30s（`QUICConnection.swift:142`）与 HY2 上游一致、与 quic-go 库默认 0 不同，属应用层选择，记录备查。
   - 依据：quic-go `internal/congestion` 的 BBR 实现与默认配置（库默认 MaxIdleTimeout=0，`internal/protocol/params.go:82` 为 30s 库默认连接参数）。
-  - 修复：如需对齐吞吐特性，改 delivery-rate 采样；否则记录为有意简化。
+  - 修复（评估后维持现状）：真 delivery-rate 需 per-packet 投递快照（发送记录+ACK 接口改造），单独立项再做；BBRv1 参数与 draft 一致、线兼容。
   - 验证：标准带宽延迟积场景下吞吐与 quic-go 对端互通时的表现差异在可接受范围。
