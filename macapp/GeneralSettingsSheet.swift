@@ -40,21 +40,25 @@ struct GeneralPane: View {
                 navRow("SOCKS5 代理监听", summary: socks5ListenSummary) {
                     nav.push(.generalItem(.socks5Listen))
                 }
+                #if os(macOS)
                 boolRow("同时设置系统 SOCKS 代理",
                         subtitle: "系统代理模式下同步配置 macOS 系统 SOCKS 代理，需启用后台增强助手。",
                         isOn: g.setSystemSocksProxy ?? false) { val in
                     updateGeneral { $0.setSystemSocksProxy = val }
                 }
+                #endif
                 boolRow("允许 Wi-Fi 访问",
                         subtitle: "允许同 Wi-Fi 下的局域网设备接入本机代理端口。",
                         isOn: g.allowWiFiAccess ?? false) { val in
                     updateGeneral { $0.allowWiFiAccess = val }
                 }
+                #if os(iOS)
                 boolRow("允许热点访问",
                         subtitle: "允许连接本机个人热点的设备接入本机代理端口。",
                         isOn: g.allowHotspotAccess ?? false) { val in
                     updateGeneral { $0.allowHotspotAccess = val }
                 }
+                #endif
                 navRow("跳过代理", summary: "\(g.skipProxy.count) 条") {
                     nav.push(.generalItem(.skipProxy))
                 }
@@ -180,6 +184,7 @@ struct GeneralPane: View {
                        summary: ipv6VIFSummary) {
                     nav.push(.generalItem(.ipv6VIF))
                 }
+                #if os(iOS)
                 boolRow("Wi-Fi 助理",
                         subtitle: "Wi-Fi 信号差或不可用时自动切换至其他可用网络接口。",
                         isOn: g.wifiAssist ?? false) { val in
@@ -190,6 +195,7 @@ struct GeneralPane: View {
                         isOn: g.allHybrid ?? false) { val in
                     updateGeneral { $0.allHybrid = val }
                 }
+                #endif
                 boolRow("多 IP 并发连接",
                         subtitle: "域名解析出多个 IP 时同时尝试建连，择优使用最快响应。",
                         isOn: g.tcpConcurrent ?? false) { val in

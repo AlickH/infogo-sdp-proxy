@@ -640,11 +640,13 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     private var lastSyncedSystemSocksKey = "0"
 
     /// 根据接管模式、隧道状态与配置中的 `set-system-socks-proxy`，
-    /// 通过 FlameHelper 同步系统 SOCKS 代理（仅系统代理模式下生效）。
+    /// 通过 FlameHelper 同步系统 SOCKS 代理（仅 macOS 系统代理模式下生效）。
     func syncSystemSocksProxy() {
+        #if os(macOS)
+        let g = ProfileStore.shared.profile.general.filtered(for: .current)
         let enabled = on
             && takeoverMode.appliesSystemProxy
-            && (ProfileStore.shared.profile.general.setSystemSocksProxy ?? false)
+            && (g.setSystemSocksProxy ?? false)
         let port = MergedTunnel.shared.localProxyConfig.socksPort
         let key = enabled ? "1:127.0.0.1:\(port)" : "0"
         guard key != lastSyncedSystemSocksKey else { return }
@@ -656,6 +658,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                 port: port
             )
         }
+        #endif
     }
 
     /// 把当前 onDemand 与代理接管设置写进已加载的 manager（不一致才 save）。

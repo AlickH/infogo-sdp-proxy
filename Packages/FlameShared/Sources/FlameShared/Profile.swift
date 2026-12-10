@@ -90,6 +90,85 @@ public struct Profile: Equatable, Sendable {
 
     /// Surge `[General]` 段落中与本机网络行为直接对应的配置项。
     public struct GeneralSettings: Equatable, Sendable {
+        /// `[General]` 配置项的平台作用域（区分全平台 / 仅 iOS / 仅 macOS）。
+        public enum PlatformScope: String, CaseIterable, Equatable, Hashable, Sendable {
+            case all = "all"
+            case iOS = "ios"
+            case macOS = "macos"
+
+            /// 当前编译目标所属平台。
+            public static var current: PlatformScope {
+                #if os(iOS)
+                return .iOS
+                #elseif os(macOS)
+                return .macOS
+                #else
+                return .all
+                #endif
+            }
+
+            /// 判断当前作用域在指定平台上是否应当生效。
+            public func applies(to platform: PlatformScope = .current) -> Bool {
+                switch self {
+                case .all:
+                    return true
+                case .iOS:
+                    return platform == .iOS || platform == .all
+                case .macOS:
+                    return platform == .macOS || platform == .all
+                }
+            }
+
+            /// 解析平台标识字符串（`all` / `ios` / `macos`）。
+            public static func parse(_ raw: String) -> PlatformScope? {
+                switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                case "all": return .all
+                case "ios": return .iOS
+                case "macos": return .macOS
+                default: return nil
+                }
+            }
+
+            /// 写回 `.conf` 时的平台注释标记行。
+            public var directiveLine: String {
+                "#!platform=\(rawValue)"
+            }
+        }
+
+        /// 内置 `[General]` 字段的默认平台归属表（键名统一小写）。
+        /// 未列出的字段默认归属 `.all`（全平台生效）。
+        public static let builtinFieldPlatformScopes: [String: PlatformScope] = [
+            "allow-hotspot-access": .iOS,
+            "wifi-assist": .iOS,
+            "all-hybrid": .iOS,
+            "set-system-socks-proxy": .macOS,
+        ]
+
+        /// 规范化 `[General]` 配置键名（小写、去空白并归并历史别名）。
+        public static func canonicalKey(_ key: String) -> String {
+            let lower = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            switch lower {
+            case "bypass-tun": return "tun-excluded-routes"
+            case "udp-block-quic": return "block-quic"
+            default: return lower
+            }
+        }
+
+        /// 返回指定字段的内置默认平台作用域。
+        public static func defaultPlatformScope(for key: String) -> PlatformScope {
+            builtinFieldPlatformScopes[canonicalKey(key)] ?? .all
+        }
+
+        /// 解析 `[General]` 中的平台注释标记（如 `#!platform=ios` / `#!platform=macos` / `#!platform=all`）。
+        public static func parsePlatformDirective(_ rawLine: String) -> PlatformScope? {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.lowercased().hasPrefix("#!platform") else { return nil }
+            let rest = trimmed.dropFirst("#!platform".count).trimmingCharacters(in: .whitespaces)
+            guard rest.hasPrefix("=") else { return nil }
+            let value = String(rest.dropFirst()).trimmingCharacters(in: .whitespaces)
+            return PlatformScope.parse(value)
+        }
+
         public var dnsServers: [String] = []
         public var encryptedDNSServers: [String] = []
         public var skipProxy: [String] = []
@@ -174,7 +253,79 @@ public struct Profile: Equatable, Sendable {
         public var icmpForwarding: Bool? = nil
         /// mihomo `interface-name`：全局默认出站物理网卡名称（如 `en0`）。
         public var interfaceName: String? = nil
+        /// 通过 `#!platform=ios|macos|all` 显式标注的字段平台覆盖表（键名统一规范为小写）。
+        /// 仅保存与内置默认归属不同的标记，序列化写回时用于无损保留跨端配置元数据。
+        public var fieldPlatformScopes: [String: PlatformScope] = [:]
         public var hasGeneralSection: Bool = false
+
+        /// 返回指定字段实际生效的平台作用域（优先显式 `#!platform=...` 标注，其次内置归属表）。
+        public func platformScope(for key: String) -> PlatformScope {
+            let canonical = Self.canonicalKey(key)
+            return fieldPlatformScopes[canonical] ?? Self.defaultPlatformScope(for: canonical)
+        }
+
+        /// 判断指定字段在目标平台上是否应当生效。
+        public func isApplicable(key: String, on platform: PlatformScope = .current) -> Bool {
+            platformScope(for: key).applies(to: platform)
+        }
+
+        /// 判断指定字段在目标平台上是否应当被忽略。
+        public func shouldIgnore(key: String, on platform: PlatformScope = .current) -> Bool {
+            !isApplicable(key: key, on: platform)
+        }
+
+        /// 返回按目标平台过滤后的运行时视图：非目标平台字段清零为默认值，原模型不受影响。
+        public func filtered(for platform: PlatformScope = .current) -> Profile.GeneralSettings {
+            var out = self
+            if shouldIgnore(key: "dns-server", on: platform) { out.dnsServers = [] }
+            if shouldIgnore(key: "encrypted-dns-server", on: platform) { out.encryptedDNSServers = [] }
+            if shouldIgnore(key: "skip-proxy", on: platform) { out.skipProxy = [] }
+            if shouldIgnore(key: "http-listen", on: platform) { out.httpListen = nil }
+            if shouldIgnore(key: "socks5-listen", on: platform) { out.socks5Listen = nil }
+            if shouldIgnore(key: "allow-wifi-access", on: platform) { out.allowWiFiAccess = nil }
+            if shouldIgnore(key: "tun-excluded-routes", on: platform) { out.tunExcludedRoutes = [] }
+            if shouldIgnore(key: "tun-included-routes", on: platform) { out.tunIncludedRoutes = [] }
+            if shouldIgnore(key: "proxy-test-url", on: platform) { out.proxyTestURL = nil }
+            if shouldIgnore(key: "internet-test-url", on: platform) { out.internetTestURL = nil }
+            if shouldIgnore(key: "test-timeout", on: platform) { out.testTimeout = nil }
+            if shouldIgnore(key: "geoip-maxmind-url", on: platform) { out.geoipMaxmindURL = nil }
+            if shouldIgnore(key: "read-etc-hosts", on: platform) { out.readEtcHosts = nil }
+            if shouldIgnore(key: "exclude-simple-hostnames", on: platform) { out.excludeSimpleHostnames = nil }
+            if shouldIgnore(key: "udp-policy-not-supported-behaviour", on: platform) { out.udpPolicyNotSupportedBehaviour = nil }
+            if shouldIgnore(key: "block-quic", on: platform) { out.blockQUICMode = nil }
+            if shouldIgnore(key: "hijack-dns", on: platform) { out.hijackDNS = [] }
+            if shouldIgnore(key: "loglevel", on: platform) { out.logLevel = nil }
+            if shouldIgnore(key: "ipv6", on: platform) { out.ipv6 = nil }
+            if shouldIgnore(key: "ipv6-vif", on: platform) { out.ipv6VIF = nil }
+            if shouldIgnore(key: "allow-hotspot-access", on: platform) { out.allowHotspotAccess = nil }
+            if shouldIgnore(key: "udp-priority", on: platform) { out.udpPriority = nil }
+            if shouldIgnore(key: "use-local-host-item-for-proxy", on: platform) { out.useLocalHostItemForProxy = nil }
+            if shouldIgnore(key: "always-real-ip", on: platform) { out.alwaysRealIP = [] }
+            if shouldIgnore(key: "wifi-assist", on: platform) { out.wifiAssist = nil }
+            if shouldIgnore(key: "all-hybrid", on: platform) { out.allHybrid = nil }
+            if shouldIgnore(key: "force-http-engine-hosts", on: platform) { out.forceHTTPEngineHosts = [] }
+            if shouldIgnore(key: "always-raw-tcp-hosts", on: platform) { out.rawTCPHosts = [] }
+            if shouldIgnore(key: "show-error-page-for-reject", on: platform) { out.showErrorPageForReject = nil }
+            if shouldIgnore(key: "dns-fallback-system", on: platform) { out.dnsFallbackSystem = nil }
+            if shouldIgnore(key: "http-api", on: platform) { out.httpAPI = nil }
+            if shouldIgnore(key: "http-api-web-dashboard", on: platform) { out.httpAPIWebDashboard = nil }
+            if shouldIgnore(key: "http-api-tls", on: platform) { out.httpAPITLS = nil }
+            if shouldIgnore(key: "proxy-test-udp", on: platform) { out.proxyTestUDP = nil }
+            if shouldIgnore(key: "encrypted-dns-follow-outbound-mode", on: platform) { out.encryptedDNSFollowOutboundMode = nil }
+            if shouldIgnore(key: "tcp-concurrent", on: platform) { out.tcpConcurrent = nil }
+            if shouldIgnore(key: "unified-delay", on: platform) { out.unifiedDelay = nil }
+            if shouldIgnore(key: "find-process-mode", on: platform) { out.findProcessMode = nil }
+            if shouldIgnore(key: "keep-alive-interval", on: platform) { out.keepAliveInterval = nil }
+            if shouldIgnore(key: "global-client-fingerprint", on: platform) { out.globalClientFingerprint = nil }
+            if shouldIgnore(key: "geodata-mode", on: platform) { out.geodataMode = nil }
+            if shouldIgnore(key: "set-system-socks-proxy", on: platform) { out.setSystemSocksProxy = nil }
+            if shouldIgnore(key: "always-raw-tcp-keywords", on: platform) { out.rawTCPKeywords = [] }
+            if shouldIgnore(key: "allow-dns-svcb", on: platform) { out.allowDNSSVCB = nil }
+            if shouldIgnore(key: "encrypted-dns-skip-cert-verification", on: platform) { out.encryptedDNSSkipCertVerification = nil }
+            if shouldIgnore(key: "icmp-forwarding", on: platform) { out.icmpForwarding = nil }
+            if shouldIgnore(key: "interface-name", on: platform) { out.interfaceName = nil }
+            return out
+        }
 
         public var hasAnyValue: Bool {
             hasGeneralSection

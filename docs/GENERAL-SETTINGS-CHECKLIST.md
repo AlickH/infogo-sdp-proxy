@@ -96,13 +96,11 @@
 
 ## 四、存在实施障碍的项（标明障碍与建议）
 
-- [ ] ⚠️ 存在障碍：**允许热点访问**（`allow-hotspot-access`）
-  - **障碍**：这是 **Surge iOS 专属参数**（iOS 个人热点使用独立桥接接口，需要单独授权）。macOS 上没有独立的个人热点网络共享接口控制，开启「互联网共享」时本质仍走局域网接口（由 `allow-wifi-access` / `0.0.0.0` 覆盖）。
-  - **建议**：保留配置解析与序列化以兼容导入 iOS Surge 配置；macOS 侧无需额外实现，或在说明中标注「iOS 配置兼容项，macOS 请使用监听地址 / 允许局域网连接」。
+- [x] **允许热点访问**（`allow-hotspot-access`，iOS 专属）
+  - **已收口（平台作用域）**：已在 `Profile.GeneralSettings.PlatformScope` 归属为仅 iOS（`.iOS`），支持 `#!platform=ios|macos|all` 注释标记；macOS 解析与序列化时无损保留字段原值以兼容跨端配置，运行态自动忽略，通用页已通过 `#if os(iOS)` 仅在 iOS 版本展示（macOS 请使用监听地址 / 允许 Wi-Fi 访问）。
 
-- [ ] ⚠️ 存在障碍：**Wi-Fi 助理**（`wifi-assist`）与 **混合网络**（`all-hybrid`）
-  - **障碍**：两者均为 **Surge iOS 专属参数**，依赖 iOS 的 Wi-Fi + 蜂窝数据双链路。macOS 设备通常无蜂窝网卡，且在 `NEPacketTunnelProvider` 沙箱内强行跨多物理接口双发 TCP/DNS（Multipath）缺乏系统级蜂窝回退语义，收益极低且容易引发非预期流量计费/路由抖动。
-  - **建议**：保留配置字段兼容导入导出；macOS 侧标记为「仅兼容配置，macOS 暂不适用」。
+- [x] **Wi-Fi 助理**（`wifi-assist`）与 **混合网络**（`all-hybrid`）（iOS 专属）
+  - **已收口（平台作用域）**：两者均在 `Profile.GeneralSettings.PlatformScope` 归属为仅 iOS（`.iOS`），支持 `#!platform=ios|macos|all` 注释标记；macOS 解析与序列化时无损保留字段原值以兼容跨端配置，运行态自动忽略，通用页已通过 `#if os(iOS)` 仅在 iOS 版本展示。
 
 - [ ] ⚠️ 存在障碍：**UDP 优先**（`udp-priority`）
   - **障碍**：当前数据面基于 `PacketDispatcher` + `hev-socks5-tunnel` 单泵循环处理 IP 包，并未拆分高/低优先级发送队列；要在高负载下真正做到 UDP 抢占 TCP，需要改造 `PacketDispatcher+Pump.swift` 引入双优先级调度队列与背压控制，改动面大、回归风险高，且在 macOS 桌面端高算力环境下实际收益有限。

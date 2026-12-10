@@ -148,7 +148,9 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 将其非空项同步到本机运行设置并刷新 `ne-config.json`；未声明的段落恢复本机用户设置，
     /// 避免上一个配置的覆盖项残留到下一个配置。
     private func syncSurgeSettingsIfPresent(_ parsed: Profile) {
-        let g = parsed.general
+        // 按当前编译平台过滤 `[General]`：自动忽略非当前平台专属或 `#!platform=` 限定的字段，
+        // 同时保留 `parsed.general` 原值以支持跨端配置无损保存。
+        let g = parsed.general.filtered(for: .current)
         let validRoutes = g.hasGeneralSection
             ? g.tunExcludedRoutes.filter(Profile.GeneralSettings.isValidIPv4CIDR)
             : []

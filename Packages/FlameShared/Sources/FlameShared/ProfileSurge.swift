@@ -255,11 +255,17 @@ public enum ProfileSurge {
         var includeAllGroups: Set<Int> = []
         var includeOtherGroupRefs: [(index: Int, refs: [String])] = []
         var seenSubRules: Set<String> = []
+        var explicitGeneralPlatform: Profile.GeneralSettings.PlatformScope? = nil
 
         for rawLine in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
             if ProfileCodec.subscriptionMarker(in: trimmed) != nil {
                 profile.managed = parseManagedConfig(trimmed)
+                continue
+            }
+            if currentSection.lowercased() == "general",
+               let directiveScope = Profile.GeneralSettings.parsePlatformDirective(trimmed) {
+                explicitGeneralPlatform = directiveScope
                 continue
             }
             if currentSection.lowercased() == "rule", ProfileRule.isDisabledLine(trimmed) {
@@ -276,6 +282,7 @@ public enum ProfileSurge {
             if trimmed.hasPrefix("["), trimmed.hasSuffix("]") {
                 let inner = String(trimmed.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
                 currentSection = inner
+                explicitGeneralPlatform = nil
                 let lower = inner.lowercased()
                 if lower == "general" {
                     profile.general.hasGeneralSection = true
@@ -297,7 +304,7 @@ public enum ProfileSurge {
 
             let sectionLower = currentSection.lowercased()
             if sectionLower == "general" {
-                parseGeneralLine(trimmed, into: &profile.general)
+                parseGeneralLine(trimmed, platformScope: explicitGeneralPlatform, into: &profile.general)
             } else if sectionLower == "proxy" {
                 if let parsed = parseProxyLine(trimmed) {
                     let idx = profile.proxies.count
@@ -417,152 +424,179 @@ public enum ProfileSurge {
     public static func serialize(_ profile: Profile) -> String {
         var sections: [String] = []
 
-        // 1. [General]
+        // 1. [General]（按平台作用域分组输出，保留跨端配置并兼容标准 Surge / mihomo 解析）
         if profile.general.hasAnyValue {
-            var lines = ["[General]"]
             let g = profile.general
+            var entries: [(key: String, line: String)] = []
+            func appendEntry(_ key: String, _ line: String) {
+                entries.append((key, line))
+            }
+
             if let logLevel = g.logLevel, !logLevel.isEmpty {
-                lines.append("loglevel = \(logLevel)")
+                appendEntry("loglevel", "loglevel = \(logLevel)")
             }
             if !g.dnsServers.isEmpty {
-                lines.append("dns-server = \(g.dnsServers.joined(separator: ", "))")
+                appendEntry("dns-server", "dns-server = \(g.dnsServers.joined(separator: ", "))")
             }
             if !g.encryptedDNSServers.isEmpty {
-                lines.append("encrypted-dns-server = \(g.encryptedDNSServers.joined(separator: ", "))")
+                appendEntry("encrypted-dns-server", "encrypted-dns-server = \(g.encryptedDNSServers.joined(separator: ", "))")
             }
             if !g.skipProxy.isEmpty {
-                lines.append("skip-proxy = \(g.skipProxy.joined(separator: ", "))")
+                appendEntry("skip-proxy", "skip-proxy = \(g.skipProxy.joined(separator: ", "))")
             }
             if let httpListen = g.httpListen, !httpListen.isEmpty {
                 // Surge 的监听串只有 `password@`，没有用户名位，因此只带密码。
                 let pass = g.localProxyPassword
-                lines.append("http-listen = \(pass.isEmpty ? "" : "\(pass)@")\(httpListen)")
+                appendEntry("http-listen", "http-listen = \(pass.isEmpty ? "" : "\(pass)@")\(httpListen)")
             }
             if let socks5Listen = g.socks5Listen, !socks5Listen.isEmpty {
-                lines.append("socks5-listen = \(socks5Listen)")
+                appendEntry("socks5-listen", "socks5-listen = \(socks5Listen)")
             }
             if let allowWiFi = g.allowWiFiAccess {
-                lines.append("allow-wifi-access = \(allowWiFi ? "true" : "false")")
+                appendEntry("allow-wifi-access", "allow-wifi-access = \(allowWiFi ? "true" : "false")")
             }
             if !g.tunExcludedRoutes.isEmpty {
-                lines.append("tun-excluded-routes = \(g.tunExcludedRoutes.joined(separator: ", "))")
+                appendEntry("tun-excluded-routes", "tun-excluded-routes = \(g.tunExcludedRoutes.joined(separator: ", "))")
             }
             if let proxyTestURL = g.proxyTestURL, !proxyTestURL.isEmpty {
-                lines.append("proxy-test-url = \(proxyTestURL)")
+                appendEntry("proxy-test-url", "proxy-test-url = \(proxyTestURL)")
             }
             if let internetTestURL = g.internetTestURL, !internetTestURL.isEmpty {
-                lines.append("internet-test-url = \(internetTestURL)")
+                appendEntry("internet-test-url", "internet-test-url = \(internetTestURL)")
             }
             if let testTimeout = g.testTimeout {
-                lines.append("test-timeout = \(testTimeout)")
+                appendEntry("test-timeout", "test-timeout = \(testTimeout)")
             }
             if let geoipURL = g.geoipMaxmindURL, !geoipURL.isEmpty {
-                lines.append("geoip-maxmind-url = \(geoipURL)")
+                appendEntry("geoip-maxmind-url", "geoip-maxmind-url = \(geoipURL)")
             }
             if let readEtcHosts = g.readEtcHosts {
-                lines.append("read-etc-hosts = \(readEtcHosts ? "true" : "false")")
+                appendEntry("read-etc-hosts", "read-etc-hosts = \(readEtcHosts ? "true" : "false")")
             }
             if let excludeSimple = g.excludeSimpleHostnames {
-                lines.append("exclude-simple-hostnames = \(excludeSimple ? "true" : "false")")
+                appendEntry("exclude-simple-hostnames", "exclude-simple-hostnames = \(excludeSimple ? "true" : "false")")
             }
             if let udpBehaviour = g.udpPolicyNotSupportedBehaviour, !udpBehaviour.isEmpty {
-                lines.append("udp-policy-not-supported-behaviour = \(udpBehaviour)")
+                appendEntry("udp-policy-not-supported-behaviour", "udp-policy-not-supported-behaviour = \(udpBehaviour)")
             }
             if let quicMode = g.blockQUICMode, !quicMode.isEmpty {
-                lines.append("block-quic = \(quicMode)")
+                appendEntry("block-quic", "block-quic = \(quicMode)")
             }
             if !g.hijackDNS.isEmpty {
-                lines.append("hijack-dns = \(g.hijackDNS.joined(separator: ", "))")
+                appendEntry("hijack-dns", "hijack-dns = \(g.hijackDNS.joined(separator: ", "))")
             }
             if let v = g.ipv6 {
-                lines.append("ipv6 = \(v ? "true" : "false")")
+                appendEntry("ipv6", "ipv6 = \(v ? "true" : "false")")
             }
             if let v = g.ipv6VIF, !v.isEmpty {
-                lines.append("ipv6-vif = \(v)")
+                appendEntry("ipv6-vif", "ipv6-vif = \(v)")
             }
             if let v = g.allowHotspotAccess {
-                lines.append("allow-hotspot-access = \(v ? "true" : "false")")
+                appendEntry("allow-hotspot-access", "allow-hotspot-access = \(v ? "true" : "false")")
             }
             if let v = g.udpPriority {
-                lines.append("udp-priority = \(v ? "true" : "false")")
+                appendEntry("udp-priority", "udp-priority = \(v ? "true" : "false")")
             }
             if let v = g.useLocalHostItemForProxy {
-                lines.append("use-local-host-item-for-proxy = \(v ? "true" : "false")")
+                appendEntry("use-local-host-item-for-proxy", "use-local-host-item-for-proxy = \(v ? "true" : "false")")
             }
             if !g.alwaysRealIP.isEmpty {
-                lines.append("always-real-ip = \(g.alwaysRealIP.joined(separator: ", "))")
+                appendEntry("always-real-ip", "always-real-ip = \(g.alwaysRealIP.joined(separator: ", "))")
             }
             if let v = g.wifiAssist {
-                lines.append("wifi-assist = \(v ? "true" : "false")")
+                appendEntry("wifi-assist", "wifi-assist = \(v ? "true" : "false")")
             }
             if let v = g.allHybrid {
-                lines.append("all-hybrid = \(v ? "true" : "false")")
+                appendEntry("all-hybrid", "all-hybrid = \(v ? "true" : "false")")
             }
             if !g.forceHTTPEngineHosts.isEmpty {
-                lines.append("force-http-engine-hosts = \(g.forceHTTPEngineHosts.joined(separator: ", "))")
+                appendEntry("force-http-engine-hosts", "force-http-engine-hosts = \(g.forceHTTPEngineHosts.joined(separator: ", "))")
             }
             if !g.rawTCPHosts.isEmpty {
-                lines.append("always-raw-tcp-hosts = \(g.rawTCPHosts.joined(separator: ", "))")
+                appendEntry("always-raw-tcp-hosts", "always-raw-tcp-hosts = \(g.rawTCPHosts.joined(separator: ", "))")
             }
             if !g.tunIncludedRoutes.isEmpty {
-                lines.append("tun-included-routes = \(g.tunIncludedRoutes.joined(separator: ", "))")
+                appendEntry("tun-included-routes", "tun-included-routes = \(g.tunIncludedRoutes.joined(separator: ", "))")
             }
             if let v = g.showErrorPageForReject {
-                lines.append("show-error-page-for-reject = \(v ? "true" : "false")")
+                appendEntry("show-error-page-for-reject", "show-error-page-for-reject = \(v ? "true" : "false")")
             }
             if let v = g.dnsFallbackSystem {
-                lines.append("dns-fallback-system = \(v ? "true" : "false")")
+                appendEntry("dns-fallback-system", "dns-fallback-system = \(v ? "true" : "false")")
             }
             if let v = g.httpAPI, !v.isEmpty {
-                lines.append("http-api = \(v)")
+                appendEntry("http-api", "http-api = \(v)")
             }
             if let v = g.httpAPIWebDashboard {
-                lines.append("http-api-web-dashboard = \(v ? "true" : "false")")
+                appendEntry("http-api-web-dashboard", "http-api-web-dashboard = \(v ? "true" : "false")")
             }
             if let v = g.httpAPITLS {
-                lines.append("http-api-tls = \(v ? "true" : "false")")
+                appendEntry("http-api-tls", "http-api-tls = \(v ? "true" : "false")")
             }
             if let v = g.proxyTestUDP, !v.isEmpty {
-                lines.append("proxy-test-udp = \(v)")
+                appendEntry("proxy-test-udp", "proxy-test-udp = \(v)")
             }
             if let v = g.encryptedDNSFollowOutboundMode {
-                lines.append("encrypted-dns-follow-outbound-mode = \(v ? "true" : "false")")
+                appendEntry("encrypted-dns-follow-outbound-mode", "encrypted-dns-follow-outbound-mode = \(v ? "true" : "false")")
             }
             if let v = g.tcpConcurrent {
-                lines.append("tcp-concurrent = \(v ? "true" : "false")")
+                appendEntry("tcp-concurrent", "tcp-concurrent = \(v ? "true" : "false")")
             }
             if let v = g.unifiedDelay {
-                lines.append("unified-delay = \(v ? "true" : "false")")
+                appendEntry("unified-delay", "unified-delay = \(v ? "true" : "false")")
             }
             if let v = g.findProcessMode, !v.isEmpty {
-                lines.append("find-process-mode = \(v)")
+                appendEntry("find-process-mode", "find-process-mode = \(v)")
             }
             if let v = g.keepAliveInterval, v > 0 {
-                lines.append("keep-alive-interval = \(v)")
+                appendEntry("keep-alive-interval", "keep-alive-interval = \(v)")
             }
             if let v = g.globalClientFingerprint, !v.isEmpty {
-                lines.append("global-client-fingerprint = \(v)")
+                appendEntry("global-client-fingerprint", "global-client-fingerprint = \(v)")
             }
             if let v = g.geodataMode {
-                lines.append("geodata-mode = \(v ? "true" : "false")")
+                appendEntry("geodata-mode", "geodata-mode = \(v ? "true" : "false")")
             }
             if let v = g.setSystemSocksProxy {
-                lines.append("set-system-socks-proxy = \(v ? "true" : "false")")
+                appendEntry("set-system-socks-proxy", "set-system-socks-proxy = \(v ? "true" : "false")")
             }
             if !g.rawTCPKeywords.isEmpty {
-                lines.append("always-raw-tcp-keywords = \(g.rawTCPKeywords.joined(separator: ", "))")
+                appendEntry("always-raw-tcp-keywords", "always-raw-tcp-keywords = \(g.rawTCPKeywords.joined(separator: ", "))")
             }
             if let v = g.allowDNSSVCB {
-                lines.append("allow-dns-svcb = \(v ? "true" : "false")")
+                appendEntry("allow-dns-svcb", "allow-dns-svcb = \(v ? "true" : "false")")
             }
             if let v = g.encryptedDNSSkipCertVerification {
-                lines.append("encrypted-dns-skip-cert-verification = \(v ? "true" : "false")")
+                appendEntry("encrypted-dns-skip-cert-verification", "encrypted-dns-skip-cert-verification = \(v ? "true" : "false")")
             }
             if let v = g.icmpForwarding {
-                lines.append("icmp-forwarding = \(v ? "true" : "false")")
+                appendEntry("icmp-forwarding", "icmp-forwarding = \(v ? "true" : "false")")
             }
             if let v = g.interfaceName, !v.isEmpty {
-                lines.append("interface-name = \(v)")
+                appendEntry("interface-name", "interface-name = \(v)")
+            }
+
+            let allEntries = entries.filter { g.platformScope(for: $0.key) == .all }
+            let macOSEntries = entries.filter { g.platformScope(for: $0.key) == .macOS }
+            let iOSEntries = entries.filter { g.platformScope(for: $0.key) == .iOS }
+
+            var lines = ["[General]"]
+            if !allEntries.isEmpty {
+                let needsExplicitAll = allEntries.contains {
+                    Profile.GeneralSettings.defaultPlatformScope(for: $0.key) != .all
+                }
+                if needsExplicitAll {
+                    lines.append(Profile.GeneralSettings.PlatformScope.all.directiveLine)
+                }
+                lines.append(contentsOf: allEntries.map(\.line))
+            }
+            if !macOSEntries.isEmpty {
+                lines.append(Profile.GeneralSettings.PlatformScope.macOS.directiveLine)
+                lines.append(contentsOf: macOSEntries.map(\.line))
+            }
+            if !iOSEntries.isEmpty {
+                lines.append(Profile.GeneralSettings.PlatformScope.iOS.directiveLine)
+                lines.append(contentsOf: iOSEntries.map(\.line))
             }
             sections.append(lines.joined(separator: "\n"))
         }
@@ -726,11 +760,30 @@ public enum ProfileSurge {
 
     // MARK: - 各段解析实现
 
-    private static func parseGeneralLine(_ line: String, into general: inout Profile.GeneralSettings) {
+    private static func parseGeneralLine(
+        _ line: String,
+        platformScope: Profile.GeneralSettings.PlatformScope? = nil,
+        into general: inout Profile.GeneralSettings
+    ) {
         guard let (key, rawValue) = splitKeyValue(line) else { return }
+        let inlineScope = extractInlinePlatformDirective(rawValue)
+        let effectiveExplicitScope = inlineScope ?? platformScope
         let value = stripInlineComment(rawValue)
         let trimmedUpper = value.trimmingCharacters(in: .whitespaces).uppercased()
         let isInsert = trimmedUpper.hasPrefix("%INSERT%")
+        let canonical = Profile.GeneralSettings.canonicalKey(key)
+
+        // 解析阶段始终保留字段原值（避免跨端保存时丢失另一端配置）；
+        // 若存在显式 `#!platform=...` 标记，记录到 fieldPlatformScopes 供运行态过滤与序列化使用。
+        func recordExplicitPlatformScope(for targetKey: String = canonical) {
+            guard let scope = effectiveExplicitScope else { return }
+            let norm = Profile.GeneralSettings.canonicalKey(targetKey)
+            if scope == Profile.GeneralSettings.defaultPlatformScope(for: norm) {
+                general.fieldPlatformScopes.removeValue(forKey: norm)
+            } else {
+                general.fieldPlatformScopes[norm] = scope
+            }
+        }
 
         switch key.lowercased() {
         case "dns-server":
@@ -943,10 +996,12 @@ public enum ProfileSurge {
             let v = unquote(value).trimmingCharacters(in: .whitespaces)
             if !v.isEmpty {
                 general.interfaceName = v
+                recordExplicitPlatformScope()
             }
         default:
-            break
+            return
         }
+        recordExplicitPlatformScope()
     }
 
     private static func parseHostLine(_ line: String) -> Profile.HostEntry? {
@@ -1622,6 +1677,26 @@ public enum ProfileSurge {
         let tail = buf.trimmingCharacters(in: .whitespaces)
         if !tail.isEmpty { out.append(tail) }
         return out
+    }
+
+    private static func extractInlinePlatformDirective(_ s: String) -> Profile.GeneralSettings.PlatformScope? {
+        var inQuote: Character?
+        var prevWasSpace = false
+        var idx = s.startIndex
+        while idx < s.endIndex {
+            let ch = s[idx]
+            if let q = inQuote {
+                if ch == q { inQuote = nil }
+            } else if ch == "\"" || ch == "'" {
+                inQuote = ch
+            } else if prevWasSpace && ch == "#" {
+                let comment = String(s[idx...])
+                return Profile.GeneralSettings.parsePlatformDirective(comment)
+            }
+            prevWasSpace = (ch == " " || ch == "\t")
+            idx = s.index(after: idx)
+        }
+        return nil
     }
 
     private static func stripInlineComment(_ s: String) -> String {

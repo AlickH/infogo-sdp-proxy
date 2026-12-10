@@ -1,4 +1,5 @@
 import Foundation
+import FlameShared
 
 /// Surge `[General]` 与 `[Host]` 运行时行为独立自检（`HostsResolver` / `read-etc-hosts` /
 /// `exclude-simple-hostnames` / `udp-policy-not-supported-behaviour` / `hijack-dns` / `Diag.Level`）。
@@ -195,6 +196,70 @@ struct SurgeRuntimeSelfTest {
               && fromCfg.hijackDNS == ["8.8.8.8:53"]
               && fromCfg.logLevel == "error"
               && fromCfg.hosts == [Profile.HostEntry(host: "b.test", value: "5.6.7.8")])
+
+        // 7. [General] 平台作用域解析、无损序列化与运行态过滤
+        let scopedConf = """
+        [General]
+        loglevel = info
+        dns-server = 223.5.5.5
+        #!platform=macos
+        set-system-socks-proxy = true
+        #!platform=ios
+        allow-hotspot-access = true
+        wifi-assist = true
+        all-hybrid = true
+        proxy-test-url = http://ios-only.example.com/204
+        #!platform=all
+        test-timeout = 6
+        """
+        let parsedScoped = ProfileSurge.parse(scopedConf)
+        check("[General] 解析保留跨端字段原值",
+              parsedScoped.general.logLevel == "info"
+              && parsedScoped.general.setSystemSocksProxy == true
+              && parsedScoped.general.allowHotspotAccess == true
+              && parsedScoped.general.wifiAssist == true
+              && parsedScoped.general.allHybrid == true
+              && parsedScoped.general.proxyTestURL == "http://ios-only.example.com/204"
+              && parsedScoped.general.testTimeout == 6)
+        check("[General] 内置与显式平台归属判断",
+              parsedScoped.general.platformScope(for: "allow-hotspot-access") == .iOS
+              && parsedScoped.general.platformScope(for: "wifi-assist") == .iOS
+              && parsedScoped.general.platformScope(for: "all-hybrid") == .iOS
+              && parsedScoped.general.platformScope(for: "set-system-socks-proxy") == .macOS
+              && parsedScoped.general.platformScope(for: "proxy-test-url") == .iOS
+              && parsedScoped.general.platformScope(for: "test-timeout") == .all
+              && parsedScoped.general.shouldIgnore(key: "allow-hotspot-access", on: .macOS)
+              && !parsedScoped.general.shouldIgnore(key: "set-system-socks-proxy", on: .macOS)
+              && parsedScoped.general.shouldIgnore(key: "set-system-socks-proxy", on: .iOS))
+
+        let macFiltered = parsedScoped.general.filtered(for: .macOS)
+        let iosFiltered = parsedScoped.general.filtered(for: .iOS)
+        check("[General] macOS 过滤忽略 iOS 项并保留 macOS/全平台项",
+              macFiltered.allowHotspotAccess == nil
+              && macFiltered.wifiAssist == nil
+              && macFiltered.allHybrid == nil
+              && macFiltered.proxyTestURL == nil
+              && macFiltered.setSystemSocksProxy == true
+              && macFiltered.testTimeout == 6)
+        check("[General] iOS 过滤忽略 macOS 项并保留 iOS/全平台项",
+              iosFiltered.setSystemSocksProxy == nil
+              && iosFiltered.allowHotspotAccess == true
+              && iosFiltered.wifiAssist == true
+              && iosFiltered.allHybrid == true
+              && iosFiltered.proxyTestURL == "http://ios-only.example.com/204"
+              && iosFiltered.testTimeout == 6)
+
+        let serializedScoped = ProfileSurge.serialize(parsedScoped)
+        let reparsedScoped = ProfileSurge.parse(serializedScoped)
+        check("[General] 平台作用域序列化分组与无损往返",
+              serializedScoped.contains("#!platform=macos")
+              && serializedScoped.contains("#!platform=ios")
+              && reparsedScoped.general == parsedScoped.general,
+              serializedScoped)
+
+        let runtimeFromScoped = SurgeRuntimeConfig.resolve(cfg: [:], profile: parsedScoped)
+        check("SurgeRuntimeConfig 自动按当前平台忽略非本平台配置项",
+              runtimeFromScoped.proxyTestURL == nil && runtimeFromScoped.testTimeout == 6)
 
         print("  \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }

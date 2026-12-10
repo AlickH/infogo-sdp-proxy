@@ -339,7 +339,8 @@ struct SurgeRuntimeConfig: Equatable, Sendable {
         }
 
         var out = SurgeRuntimeConfig()
-        let g = profile.general
+        // 按当前编译平台自动过滤非本平台的 `[General]` 字段
+        let g = profile.general.filtered(for: .current)
         out.proxyTestURL = g.proxyTestURL
         out.internetTestURL = g.internetTestURL
         out.testTimeout = g.testTimeout
