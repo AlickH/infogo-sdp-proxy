@@ -354,7 +354,7 @@
   - 位置：`RealityTLS.mm:330`
   - 问题：session_id 版本三字节写死 `{1,8,24}`，当前 Xray 为 26.11.9。服务端仅在配置 `MinClientVer`/`MaxClientVer` 时校验，默认不查；若服务端设了下限要求会被拒并回落真实站点。另外服务端可选 ML-DSA-65 证书扩展校验（`Mldsa65Verify`）客户端未实现——不影响互通，属验证严格性差异（接受官方会拒绝的证书形态）。
   - 依据：官方 `core/core.go:21-23`、`transport/internet/reality/reality.go` 的 VerifyPeerCertificate 与服务端校验段（`tls.go` 中 Min/MaxClientVer、MaxTimeDiff、ShortIds 判定）。
-  - 修复：不要盲目硬改成当前 Xray 版本号。现有 1.8.24 是有实测依据的折中（代码注释 `RealityTLS.mm:325-330` 记录：先前写 26.3.27 曾被设了 `maxClientVer` 的现役服务端判定为不认识的客户端而回落；反过来 Xray 26.7.11 起又出现设了下限/内置门槛的服务端对过低版本拒绝，3x-ui #6872）。建议保持现状或做成可配（如按服务端版本区间给出可选项），并在修改前双向各找一台设了 Min 与 Max 的服务端验证；ML-DSA 一项如需严格性再补。
+  - 修复：不要盲目硬改成当前 Xray 版本号。现有 1.8.24 是有实测依据的折中（代码注释 `RealityTLS.mm:325-330` 记录：先前写 26.3.27 曾被设了 `maxClientVer` 的现役服务端判定为不认识的客户端而回落；反过来 Xray 26.7.11 起又出现设了下限/内置门槛的服务端对过低版本拒绝，3x-ui #6872）。决策：保持 1.8.24 现状，不做版本字节的可配改造（收益为零的死代码）；仅当出现「设了 minClientVer 的服务端拒绝 1.8.24」的实测个案时再议。ML-DSA 一项如需严格性再补。
   - 验证：对设了 MinClientVer 的服务端握手成功。
 
 ## VLESS（`ne/Proxy/VLESS/`）
