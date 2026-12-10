@@ -1,4 +1,5 @@
 import SwiftUI
+import FlameShared
 
 /// GeoIP 数据库二级设置页。
 ///
@@ -123,6 +124,14 @@ struct GeoIPSettingsPage: View {
         }
         GeoIPSource.customURL = trimmed
         MergedTunnel.shared.syncGeoIPSettings()
+        if !ProfileStore.shared.activeIsSubscription {
+            var profile = ProfileStore.shared.profile
+            profile.general.geoipMaxmindURL = trimmed.isEmpty ? nil : trimmed
+            _ = ProfileStore.shared.replace(
+                text: ProfileCodec.serialize(profile, matching: ProfileStore.shared.text)
+            )
+            MergedVPN.shared.applyConfigLive()
+        }
         errorText = nil
     }
 

@@ -37,7 +37,10 @@ struct GeneralPane: View {
             Section {
                 Picker("接管模式", selection: Binding(
                     get: { vpn.takeoverMode },
-                    set: { vpn.setTakeoverMode($0) }
+                    set: { mode in
+                        vpn.setTakeoverMode(mode)
+                        updateGeneral { $0.takeoverMode = mode.rawValue }
+                    }
                 )) {
                     ForEach(TakeoverMode.allCases, id: \.self) { mode in
                         Text(mode.title).tag(mode)
@@ -277,7 +280,7 @@ struct GeneralPane: View {
                 }
             }
 
-            Section("进程、GeoIP 与日志") {
+            Section("进程与 GeoIP") {
                 navRow("进程匹配模式",
                        summary: findProcessModeSummary) {
                     nav.push(.generalItem(.findProcessMode))
@@ -289,10 +292,6 @@ struct GeneralPane: View {
                 }
                 navRow("GeoIP 数据库地址", summary: geoIPSummary) {
                     nav.push(.geoip)
-                }
-                navRow("日志级别",
-                       summary: logLevelSummary) {
-                    nav.push(.generalItem(.logLevel))
                 }
             }
         }
@@ -373,17 +372,6 @@ struct GeneralPane: View {
         case "always": return "始终匹配"
         case "off": return "关闭"
         default: return "按需匹配"
-        }
-    }
-
-    private var logLevelSummary: String {
-        switch (g.logLevel ?? "").lowercased() {
-        case "verbose": return "详细调试"
-        case "info": return "常规信息"
-        case "notify": return "重要通知"
-        case "warning": return "警告与错误"
-        case "error": return "仅错误"
-        default: return "默认"
         }
     }
 

@@ -325,7 +325,12 @@ final class MergedTunnel: @unchecked Sendable {
         // 执行（NE 在隧道之外，且主 App 退出后仍要更新），所以必须写进共享配置。
         out["geoipAutoUpdate"] = GeoIPSource.autoUpdate
         out["geoipCustomURL"] = GeoIPSource.customURL
-        out["surgeRuntime"] = _surgeRuntime.toDictionary()
+        var runtimeDict = _surgeRuntime.toDictionary()
+        let localLogLevel = LogLevelPreference.value
+        if !localLogLevel.isEmpty {
+            runtimeDict["logLevel"] = localLogLevel
+        }
+        out["surgeRuntime"] = runtimeDict
         out["externalController"] = _externalController
         out["externalControllerSecret"] = _externalControllerSecret
         out["externalControllerWebDashboard"] = _externalControllerWebDashboard
@@ -875,7 +880,8 @@ final class MergedTunnel: @unchecked Sendable {
         let nextDNSServers: [String]
         let nextDNSEncrypted: [String]
         if !dnsServers.isEmpty || !dnsEncrypted.isEmpty {
-            nextDNSMode = "custom"
+            nextDNSMode = (_userDNSMode == "mixed" && dnsServers == _userDNSServers && dnsEncrypted == _userDNSEncrypted)
+                ? "mixed" : "custom"
             nextDNSServers = dnsServers
             nextDNSEncrypted = dnsEncrypted
         } else {
@@ -1875,6 +1881,29 @@ final class MergedTunnel: @unchecked Sendable {
     /// 避免命令前缀写死导致消息被静默丢弃。
     static func broadcast(_ body: String) -> Data {
         Data(body.utf8)
+    }
+}
+
+/// 本机日志级别偏好（应用级设置，不随配置切换变化；空字符串表示跟随配置中的 loglevel 或使用默认级别）。
+enum LogLevelPreference {
+    static let key = "sdp.app.logLevel"
+
+    /// 规范值：`""`（默认/跟随配置）、`"verbose"`、`"info"`、`"notify"`、`"warning"`、`"error"`。
+    static var value: String {
+        get {
+            let raw = (UserDefaults.standard.string(forKey: key) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            return ["verbose", "info", "notify", "warning", "error"].contains(raw) ? raw : ""
+        }
+        set {
+            let norm = newValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if ["verbose", "info", "notify", "warning", "error"].contains(norm) {
+                UserDefaults.standard.set(norm, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
     }
 }
 

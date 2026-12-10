@@ -283,6 +283,42 @@ struct SurgeRuntimeSelfTest {
               reparsedMITM.mitm.caPassphrase == parsedMITM.mitm.caPassphrase
               && reparsedMITM.mitm.caP12 == parsedMITM.mitm.caP12)
 
+        // 9. [General] takeover-mode 解析、往返与 Surge compatibility-mode 兼容映射
+        let compat3 = ProfileSurge.parse("[General]\ncompatibility-mode = 3\n")
+        let compat0 = ProfileSurge.parse("[General]\ncompatibility-mode = 0\n")
+        let compat4 = ProfileSurge.parse("[General]\ncompatibility-mode = 4\n")
+        let compat1 = ProfileSurge.parse("[General]\ncompatibility-mode = 1\n")
+        let compat2 = ProfileSurge.parse("[General]\ncompatibility-mode = 2\n")
+        let compat5 = ProfileSurge.parse("[General]\ncompatibility-mode = 5\n")
+        check("[General] Surge compatibility-mode 0-5 映射到 takeoverMode",
+              compat3.general.takeoverMode == "full"
+              && compat0.general.takeoverMode == "proxyFirst"
+              && compat4.general.takeoverMode == "proxyFirst"
+              && compat1.general.takeoverMode == "standard"
+              && compat2.general.takeoverMode == "standard"
+              && compat5.general.takeoverMode == "standard")
+
+        let explicitTakeover = ProfileSurge.parse("""
+        [General]
+        compatibility-mode = 1
+        takeover-mode = proxyFirst
+        """)
+        let explicitTakeoverFirst = ProfileSurge.parse("""
+        [General]
+        takeover-mode = full
+        compatibility-mode = 5
+        """)
+        check("[General] 显式 takeover-mode 优先于 compatibility-mode",
+              explicitTakeover.general.takeoverMode == "proxyFirst"
+              && explicitTakeoverFirst.general.takeoverMode == "full")
+
+        let serializedTakeover = ProfileSurge.serialize(explicitTakeover)
+        let reparsedTakeover = ProfileSurge.parse(serializedTakeover)
+        check("[General] takeover-mode 序列化往返无损",
+              serializedTakeover.contains("takeover-mode = proxyFirst")
+              && reparsedTakeover.general.takeoverMode == "proxyFirst",
+              serializedTakeover)
+
         print("  \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

@@ -581,6 +581,9 @@ public enum ProfileSurge {
             if let v = g.interfaceName, !v.isEmpty {
                 appendEntry("interface-name", "interface-name = \(v)")
             }
+            if let v = g.takeoverMode, !v.isEmpty {
+                appendEntry("takeover-mode", "takeover-mode = \(v)")
+            }
 
             let allEntries = entries.filter { g.platformScope(for: $0.key) == .all }
             let macOSEntries = entries.filter { g.platformScope(for: $0.key) == .macOS }
@@ -1004,6 +1007,35 @@ public enum ProfileSurge {
                 general.interfaceName = v
                 recordExplicitPlatformScope()
             }
+        case "takeover-mode":
+            let v = unquote(value).trimmingCharacters(in: .whitespaces).lowercased()
+            switch v {
+            case "full", "tun":
+                general.takeoverMode = TakeoverMode.full.rawValue
+            case "proxyfirst", "proxy-first", "proxy_first", "proxy":
+                general.takeoverMode = TakeoverMode.proxyFirst.rawValue
+            case "standard", "non-default", "nondefault":
+                general.takeoverMode = TakeoverMode.standard.rawValue
+            default:
+                return
+            }
+        case "compatibility-mode":
+            // 兼容 Surge 的 compatibility-mode（0–5）：仅在未显式声明 takeover-mode 时映射。
+            // 3 -> full（TUN 模式），0/4 -> proxyFirst（系统代理优先），1/2/5 -> standard（非默认路由）。
+            guard general.takeoverMode == nil else { return }
+            let v = unquote(value).trimmingCharacters(in: .whitespaces)
+            switch Int(v) {
+            case 3:
+                general.takeoverMode = TakeoverMode.full.rawValue
+            case 0, 4:
+                general.takeoverMode = TakeoverMode.proxyFirst.rawValue
+            case 1, 2, 5:
+                general.takeoverMode = TakeoverMode.standard.rawValue
+            default:
+                return
+            }
+            recordExplicitPlatformScope(for: "takeover-mode")
+            return
         default:
             return
         }

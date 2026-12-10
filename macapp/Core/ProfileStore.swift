@@ -209,6 +209,13 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
                 GeoIPSource.customURL = geoURL
                 MergedTunnel.shared.syncGeoIPSettings()
             }
+            if let rawTakeover = g.takeoverMode?.trimmingCharacters(in: .whitespaces),
+               !rawTakeover.isEmpty {
+                let targetMode = TakeoverMode.parse(rawTakeover)
+                if MergedVPN.shared.takeoverMode != targetMode {
+                    MergedVPN.shared.setTakeoverMode(targetMode)
+                }
+            }
         }
         let runtime = MergedTunnel.SurgeRuntimeOptions(
             proxyTestURL: g.proxyTestURL ?? "",

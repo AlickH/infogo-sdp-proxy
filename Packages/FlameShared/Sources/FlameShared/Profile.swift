@@ -186,6 +186,9 @@ public struct Profile: Equatable, Sendable {
         public var blockQUICMode: String? = nil
         public var hijackDNS: [String] = []
         public var logLevel: String? = nil
+        /// 接管模式：`full`（TUN 模式）/ `proxyFirst`（系统代理优先）/ `standard`（非默认路由）。
+        /// 兼容 Surge 的 `compatibility-mode`（0–5）自动映射。
+        public var takeoverMode: String? = nil
         /// 完整 IPv6 支持：开启后查 AAAA 记录，否则只在直连 IPv6 地址时可用。
         public var ipv6: Bool? = nil
         /// VIF 的 IPv6 模式：`disabled` / `auto` / `always`。
@@ -295,6 +298,7 @@ public struct Profile: Equatable, Sendable {
             if shouldIgnore(key: "block-quic", on: platform) { out.blockQUICMode = nil }
             if shouldIgnore(key: "hijack-dns", on: platform) { out.hijackDNS = [] }
             if shouldIgnore(key: "loglevel", on: platform) { out.logLevel = nil }
+            if shouldIgnore(key: "takeover-mode", on: platform) { out.takeoverMode = nil }
             if shouldIgnore(key: "ipv6", on: platform) { out.ipv6 = nil }
             if shouldIgnore(key: "ipv6-vif", on: platform) { out.ipv6VIF = nil }
             if shouldIgnore(key: "allow-hotspot-access", on: platform) { out.allowHotspotAccess = nil }
@@ -347,6 +351,7 @@ public struct Profile: Equatable, Sendable {
                 || blockQUICMode != nil
                 || !hijackDNS.isEmpty
                 || logLevel != nil
+                || takeoverMode != nil
                 || ipv6 != nil
                 || ipv6VIF != nil
                 || !localProxyUser.isEmpty || !localProxyPassword.isEmpty

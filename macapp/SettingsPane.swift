@@ -16,6 +16,8 @@ struct SettingsPane: View {
     @ObservedObject private var helperStore = HelperGatewayStore.shared
     /// 最近请求保留条数：存在 UserDefaults，写进共享配置后由 NE 热应用。
     @State private var requestLimit = RequestsLimit.value
+    /// 本机日志级别：应用级偏好，不随配置切换变化。
+    @State private var logLevel = LogLevelPreference.value
     @State private var showHelperServiceSheet = false
 
     var body: some View {
@@ -182,6 +184,25 @@ struct SettingsPane: View {
             }
 
             Section {
+                Picker("日志级别", selection: $logLevel) {
+                    Text("默认（跟随配置）").tag("")
+                    Text("详细调试").tag("verbose")
+                    Text("常规信息").tag("info")
+                    Text("重要通知").tag("notify")
+                    Text("警告与错误").tag("warning")
+                    Text("仅错误").tag("error")
+                }
+                .pickerStyle(.menu)
+            } header: {
+                Text("日志")
+            } footer: {
+                Text("控制本机隧道核心与网络事件日志的详细程度，不随配置切换变化；选择「默认」时跟随当前配置的日志级别。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section {
                 Button {
                     showHelperServiceSheet = true
                 } label: {
@@ -220,6 +241,10 @@ struct SettingsPane: View {
         .onChange(of: requestLimit) { _, value in
             RequestsLimit.value = value
             // 写进共享配置；NE 在下一轮配置检查里热应用，不用重连。
+            MergedTunnel.shared.syncSharedConfig()
+        }
+        .onChange(of: logLevel) { _, value in
+            LogLevelPreference.value = value
             MergedTunnel.shared.syncSharedConfig()
         }
         // 调试快照：由 SnapshotTour 打开配置列表
@@ -1938,6 +1963,16 @@ struct DnsSettingsPage: View {
             geoip: fallbackGeoIP,
             cidrs: lines(fallbackCIDRsText),
             domains: lines(fallbackDomainsText)))
+        if !ProfileStore.shared.activeIsSubscription {
+            var profile = ProfileStore.shared.profile
+            profile.general.dnsServers = (mode == "system") ? [] : p
+            profile.general.encryptedDNSServers = (mode == "system") ? [] : e
+            profile.general.dnsFallbackSystem = fallbackPhysical
+            _ = ProfileStore.shared.replace(
+                text: ProfileCodec.serialize(profile, matching: ProfileStore.shared.text)
+            )
+            MergedVPN.shared.applyConfigLive()
+        }
         savedSnapshot = currentSnapshot
     }
 }
