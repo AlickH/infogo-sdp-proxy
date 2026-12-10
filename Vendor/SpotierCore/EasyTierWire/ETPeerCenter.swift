@@ -18,6 +18,9 @@ final class ETPeerCenter: @unchecked Sendable {
     private var globalMap: [UInt32: [UInt32: Int32]] = [:]
     private var pairUpdatedAt: [String: Date] = [:]
     private var digest: UInt64 = 0
+    /// 上次成功应用全局表的时间：超过 120s 未更新则把 digest 清零强制全量
+    /// 拉取（对齐官方 peer_center/instance.rs 的 digest 重置语义）。
+    private var lastGlobalMapUpdate = Date.distantPast
 
     private var running = false
     private var job: Task<Void, Never>?
@@ -120,7 +123,10 @@ final class ETPeerCenter: @unchecked Sendable {
         }
 
         let (needsGet, currentDigest) = withLock {
-            (now.timeIntervalSince(lastGet) >= 15, digest)
+            if digest != 0, now.timeIntervalSince(lastGlobalMapUpdate) > 120 {
+                digest = 0
+            }
+            return (now.timeIntervalSince(lastGet) >= 15, digest)
         }
         guard needsGet else { return }
         do {
@@ -150,6 +156,7 @@ final class ETPeerCenter: @unchecked Sendable {
                     }
                 }
                 digest = response.digest ?? responseDigest(globalMap)
+                lastGlobalMapUpdate = updated
             }
             engine.onPeerCenterMapUpdated()
             engine.log(

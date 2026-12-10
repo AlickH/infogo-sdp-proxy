@@ -336,6 +336,9 @@ enum ETPacketType: UInt8 {
     case pong = 5
     case rpcRequest = 8
     case rpcResponse = 9
+    /// foreign 网络中继封装（官方 `ForeignNetworkPacket=10`）：外层包 payload 为
+    /// `ForeignNetworkPacketHeader` + 内层完整 ZC 包（官方 `new_for_foreign_network`）。
+    case foreignNetworkPacket = 10
     /// KCP 代理：源节点 → 目的节点的 KCP 段（官方 `KcpSrc=11`）。
     case kcpSrc = 11
     /// KCP 代理：目的节点 → 源节点的 KCP 段（官方 `KcpDst=12`）。
@@ -352,6 +355,8 @@ enum ETPacketType: UInt8 {
 struct ETPeerHeader: Equatable {
     static let size = 16
     static let encryptedFlag: UInt8 = 0b0000_0001
+    /// 官方 `PeerManagerHeaderFlags::COMPRESSED`。
+    static let compressedFlag: UInt8 = 0b0001_0000
 
     var from: UInt32
     var to: UInt32
@@ -362,6 +367,7 @@ struct ETPeerHeader: Equatable {
     var length: UInt32
 
     var isEncrypted: Bool { flags & Self.encryptedFlag != 0 }
+    var isCompressed: Bool { flags & Self.compressedFlag != 0 }
 
     init(
         from: UInt32,
@@ -433,6 +439,79 @@ struct ETPacket {
         let start = data.startIndex + ETPeerHeader.size
         let payload = data.subdata(in: start..<data.endIndex)
         return ETPacket(header: header, payload: payload)
+    }
+}
+
+/// 官方 `ForeignNetworkPacketHeader`（`tunnel/packet_def.rs`，小端固定 10 字节 + 网络名）：
+/// `header_len u16 | dst_peer_id u32 | network_name_offset u16 | network_name_len u16 | name`，
+/// 其后紧跟内层完整包（16 字节 PeerManagerHeader + payload）。
+enum ETForeignPacket {
+    static let fixedHeaderSize = 10
+
+    static func header(dstPeerID: UInt32, networkName: String) -> Data {
+        let name = Data(networkName.utf8)
+        var data = Data()
+        data.reserveCapacity(fixedHeaderSize + name.count)
+        data.etAppendLE16(UInt16(fixedHeaderSize + name.count))
+        data.etAppendLE32(dstPeerID)
+        data.etAppendLE16(UInt16(fixedHeaderSize))
+        data.etAppendLE16(UInt16(name.count))
+        data.append(name)
+        return data
+    }
+
+    static func parse(_ payload: Data) -> (dstPeerID: UInt32, networkName: String, inner: Data)? {
+        guard payload.count >= fixedHeaderSize else { return nil }
+        let headerLength = Int(payload.etReadLE16(at: 0))
+        let dstPeerID = payload.etReadLE32(at: 2)
+        let nameOffset = Int(payload.etReadLE16(at: 6))
+        let nameLength = Int(payload.etReadLE16(at: 8))
+        guard headerLength >= fixedHeaderSize, headerLength <= payload.count,
+              nameOffset >= fixedHeaderSize, nameOffset + nameLength <= headerLength else {
+            return nil
+        }
+        let base = payload.startIndex
+        let nameBytes = payload[(base + nameOffset)..<(base + nameOffset + nameLength)]
+        guard let networkName = String(data: Data(nameBytes), encoding: .utf8) else { return nil }
+        let inner = Data(payload[(base + headerLength)..<payload.endIndex])
+        return (dstPeerID: dstPeerID, networkName: networkName, inner: inner)
+    }
+}
+
+/// 数据面压缩收包侧（官方 `common/compressor.rs` 的 `decompress` 语义）：
+/// COMPRESSED 载荷尾部 1 字节 `CompressorTail.algo`，其余为压缩数据，
+/// 解压后长度须与 header.len 一致。发送侧仍不压缩。
+enum ETCompressor {
+    static let tailSize = 1
+    /// 官方 `CompressorAlgo::ZstdDefault`。
+    static let zstdAlgo: UInt8 = 1
+
+    /// 非压缩原样返回成功；压缩但算法未知/帧损坏/解码器不可用返回失败原因（调用方丢弃并记日志）。
+    static func decompressIfNeeded(
+        isCompressed: Bool,
+        headerLength: UInt32,
+        payload: Data
+    ) -> Result<Data, ETWireError> {
+        guard isCompressed else { return .success(payload) }
+        guard payload.count > tailSize, let algo = payload.last else {
+            return .failure(.malformedPacket("COMPRESSED 载荷缺 CompressorTail"))
+        }
+        guard algo == zstdAlgo else {
+            return .failure(.malformedPacket("未知 CompressorAlgo=\(algo)"))
+        }
+        let compressed = payload.dropLast()
+        // zstd 帧 magic 0xFD2FB528（小端序）；非 zstd 帧直接判损坏。
+        guard compressed.count >= 4,
+              compressed[compressed.startIndex] == 0x28,
+              compressed[compressed.startIndex + 1] == 0xB5,
+              compressed[compressed.startIndex + 2] == 0x2F,
+              compressed[compressed.startIndex + 3] == 0xFD else {
+            return .failure(.malformedPacket("zstd 帧头 magic 不符"))
+        }
+        // 本仓未链接 libzstd（iOS/macOS SDK 无该库），合法 zstd 帧在本构建中无法解压；
+        // 接入解码器后此处应按 headerLength 校验解压结果长度再返回。
+        _ = headerLength
+        return .failure(.malformedPacket("未内置 zstd 解码器，丢弃压缩包"))
     }
 }
 

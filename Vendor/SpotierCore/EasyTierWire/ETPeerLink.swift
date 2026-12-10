@@ -34,8 +34,13 @@ final class ETPeerLink: @unchecked Sendable {
     var txPackets = 0
     var lastPingSentAt: Date?
     var lastReceivedAt: Date = Date()
-    var pingSequence: UInt64 = 0
-    private var pendingPings: [UInt64: Date] = [:]
+    var pingSequence: UInt32 = 0
+    private var pendingPings: [UInt32: Date] = [:]
+    private var awaitingPingSeq: UInt32?
+    private var awaitingPingSentAt: Date?
+    private var consecutivePingFailures = 0
+    private var pingBackoffShift = 0
+    private var nextPingAt = Date.distantPast
 
     /// 对齐官方 peer_conn.rs：长时间无任何收包/Pong 视为半开僵尸链路，主动关闭触发重连。
     func isTimedOut(now: Date = Date(), timeout: TimeInterval = 15) -> Bool {
@@ -292,6 +297,15 @@ final class ETPeerLink: @unchecked Sendable {
 
     private func handle(_ packet: ETPacket) {
         guard let engine else { return }
+        if packet.header.type == ETPacketType.foreignNetworkPacket.rawValue {
+            guard let parsed = ETForeignPacket.parse(packet.payload),
+                  let inner = try? ETPacket.decode(parsed.inner) else {
+                engine.log("ForeignNetworkPacket 解包失败，丢弃 len=\(packet.payload.count)")
+                return
+            }
+            handle(inner)
+            return
+        }
         switch packet.header.type {
         case ETPacketType.ping.rawValue:
             // 官方在 PeerConn 层直接回 Pong，载荷原样带回，不加密。
@@ -304,10 +318,17 @@ final class ETPeerLink: @unchecked Sendable {
         case ETPacketType.pong.rawValue:
             let now = Date()
             let sentAt: Date?
-            if packet.payload.count >= 8 {
-                let seq = packet.payload.etReadLE64(at: 0)
+            if packet.payload.count >= 4 {
+                let seq = packet.payload.etReadLE32(at: 0)
                 sendLock.lock()
                 sentAt = pendingPings.removeValue(forKey: seq)
+                if sentAt != nil {
+                    if awaitingPingSeq == seq {
+                        awaitingPingSeq = nil
+                        awaitingPingSentAt = nil
+                    }
+                    consecutivePingFailures = 0
+                }
                 sendLock.unlock()
             } else {
                 sentAt = lastPingSentAt
@@ -355,33 +376,78 @@ final class ETPeerLink: @unchecked Sendable {
     ///     链路和端到端 relay 会话走的是同一张表；
     ///   - legacy：每一跳都用网络级 AES-GCM 解/重加密。
     private func decodeInbound(_ packet: ETPacket, engine: ETWireEngine) -> Data? {
+        let plaintext: Data
         if engine.secureModeEnabled {
             if packet.header.to != engine.localPeerID {
                 engine.forwardPacket(packet)
                 return nil
             }
-            guard packet.header.isEncrypted else { return packet.payload }
-            return engine.openSecure(packet)
-        }
-        if !engine.crypto.isEnabled {
+            if packet.header.isEncrypted {
+                guard let opened = engine.openSecure(packet) else { return nil }
+                plaintext = opened
+            } else {
+                plaintext = packet.payload
+            }
+        } else if !engine.crypto.isEnabled {
             if packet.header.isEncrypted {
                 engine.log("已关闭加密但收到加密包 type=\(packet.header.type)，丢弃")
                 return nil
             }
-            return packet.payload
+            plaintext = packet.payload
+        } else if !packet.header.isEncrypted {
+            plaintext = packet.payload
+        } else {
+            do {
+                plaintext = try engine.crypto.decrypt(packet.payload)
+            } catch {
+                engine.log("AEAD 解密失败 type=\(packet.header.type) flags=\(packet.header.flags) len=\(packet.payload.count)")
+                return nil
+            }
         }
-        guard packet.header.isEncrypted else { return packet.payload }
-        do {
-            return try engine.crypto.decrypt(packet.payload)
-        } catch {
-            engine.log("AEAD 解密失败 type=\(packet.header.type) flags=\(packet.header.flags) len=\(packet.payload.count)")
+        // 压缩在加密之前发送、解密之后还原（官方 `try_compress_and_encrypt` 的逆操作）。
+        switch ETCompressor.decompressIfNeeded(
+            isCompressed: packet.header.isCompressed,
+            headerLength: packet.header.length,
+            payload: plaintext
+        ) {
+        case .success(let decompressed):
+            return decompressed
+        case .failure(let reason):
+            engine.log("压缩包解压失败 type=\(packet.header.type)：\(reason)，丢弃")
             return nil
         }
     }
 
-    /// Ping（不加密）。
-    func sendPing() {
-        let now = Date()
+    /// 自适应 Ping（不加密）：空闲时按 1<<shift 秒退避（上限 32s）发 Ping，
+    /// 在飞 Ping 超 2s 未回记一次失败并清零退避立刻重试，连续 5 次失败断链
+    ///（官方 `peer_conn_ping.rs` 的 `PingIntervalController` + loss_counter 语义）。
+    /// 引擎 tick 另有 15s 无任何收包断链，两者取先到者。
+    func tickPing(now: Date = Date()) {
+        guard !closed else { return }
+        sendLock.lock()
+        var shouldClose = false
+        var failureCount = 0
+        if let seq = awaitingPingSeq, let sentAt = awaitingPingSentAt,
+           now.timeIntervalSince(sentAt) > 2 {
+            awaitingPingSeq = nil
+            awaitingPingSentAt = nil
+            pendingPings.removeValue(forKey: seq)
+            consecutivePingFailures += 1
+            failureCount = consecutivePingFailures
+            pingBackoffShift = 0
+            nextPingAt = now
+            shouldClose = consecutivePingFailures >= 5
+        }
+        let due = awaitingPingSeq == nil && now >= nextPingAt && !shouldClose
+        sendLock.unlock()
+        if shouldClose {
+            engine?.log("Ping 连续 \(failureCount) 次无响应，断开 peer=\(remotePeerID)")
+            close()
+            engine?.linkClosed(self)
+            return
+        }
+        guard due else { return }
+
         sendLock.lock()
         pingSequence &+= 1
         let seq = pingSequence
@@ -391,9 +457,15 @@ final class ETPeerLink: @unchecked Sendable {
             pendingPings = pendingPings.filter { $0.value >= cutoff }
         }
         lastPingSentAt = now
+        awaitingPingSeq = seq
+        awaitingPingSentAt = now
+        let interval = TimeInterval(1 << pingBackoffShift)
+        pingBackoffShift = min(pingBackoffShift + 1, 5)
+        nextPingAt = now.addingTimeInterval(interval)
         sendLock.unlock()
+
         var payload = Data()
-        payload.append(contentsOf: withUnsafeBytes(of: seq.littleEndian) { Array($0) })
+        payload.etAppendLE32(seq)
         try? sendRaw(type: ETPacketType.ping.rawValue, to: remotePeerID, payload: payload, flags: 0)
     }
 
@@ -454,19 +526,37 @@ final class ETPeerLink: @unchecked Sendable {
     }
 
     /// 原样写一个 ZCPacket：relay 转发与 RelayHandshake 不加密、不改 payload。
+    /// 经 foreign 中继链路发送时外包 foreign header（官方 `new_for_foreign_network`）。
     func sendPacket(_ packet: ETPacket) throws {
         guard !closed else { throw ETWireError.connectionClosed }
+        let wirePacket = wrappedForForeignIfNeeded(packet)
         sendLock.lock()
         defer { sendLock.unlock() }
         guard !closed else { throw ETWireError.connectionClosed }
-        try tunnel.writePacket(packet)
-        txBytes += Int(packet.header.length) + ETPeerHeader.size
+        try tunnel.writePacket(wirePacket)
+        txBytes += Int(wirePacket.header.length) + ETPeerHeader.size
         txPackets += 1
+    }
+
+    private func wrappedForForeignIfNeeded(_ packet: ETPacket) -> ETPacket {
+        guard isForeignRelay, let engine else { return packet }
+        var wrapped = ETForeignPacket.header(
+            dstPeerID: packet.header.to, networkName: engine.networkName)
+        wrapped.append(packet.encode())
+        return ETPacket(
+            header: ETPeerHeader(
+                from: 0,
+                to: 0,
+                type: ETPacketType.foreignNetworkPacket.rawValue,
+                length: UInt32(wrapped.count)
+            ),
+            payload: wrapped
+        )
     }
 
     private func sendRaw(type: UInt8, to: UInt32, payload: Data, flags: UInt8) throws {
         guard let engine else { throw ETWireError.notRunning }
-        let packet = ETPacket(
+        let inner = ETPacket(
             header: ETPeerHeader(
                 from: engine.localPeerID,
                 to: to,
@@ -476,11 +566,12 @@ final class ETPeerLink: @unchecked Sendable {
             ),
             payload: payload
         )
+        let packet = wrappedForForeignIfNeeded(inner)
         sendLock.lock()
         defer { sendLock.unlock() }
         guard !closed else { throw ETWireError.connectionClosed }
         try tunnel.writePacket(packet)
-        txBytes += payload.count + ETPeerHeader.size
+        txBytes += packet.payload.count + ETPeerHeader.size
         txPackets += 1
     }
 

@@ -103,6 +103,9 @@ final class ETUDPTransport: @unchecked Sendable {
 
     /// 拨号：在已绑定的端口上向 `remote` 建隧道。
     func connect(remote: TransportEndpoint, timeout: TimeInterval = 3) throws -> ETUDPTunnelSession {
+        if isStopped {
+            throw ETWireError.connectionClosed
+        }
         start()
         let magic = UInt64.random(in: 1...UInt64.max)
         let session = ETUDPTunnelSession(
@@ -122,16 +125,22 @@ final class ETUDPTransport: @unchecked Sendable {
         syn.append(contentsOf: withUnsafeBytes(of: magic.littleEndian) { Array($0) })
         let synFrame = ETUDPFrame.make(connID: session.connID, type: .syn, body: syn)
         let deadline = Date().addingTimeInterval(timeout)
-        var sentOnce = false
+        var consecutiveSendFailures = 0
         while true {
             do {
                 try socket.send(synFrame, to: remote)
-                sentOnce = true
+                consecutiveSendFailures = 0
             } catch {
-                if !sentOnce {
+                consecutiveSendFailures += 1
+                if consecutiveSendFailures >= 3 {
                     remove(session)
-                    throw ETWireError.socketFailure("UDP Syn 发送失败：\(error.localizedDescription)")
+                    throw ETWireError.socketFailure(
+                        "UDP Syn 连续发送失败：\(error.localizedDescription)")
                 }
+            }
+            if session.isClosed {
+                remove(session)
+                throw ETWireError.connectionClosed
             }
             let remaining = deadline.timeIntervalSinceNow
             if remaining <= 0 { break }
@@ -284,20 +293,18 @@ final class ETUDPTunnelSession: ETWireTunnel, @unchecked Sendable {
 
     fileprivate func handleSack(magic: UInt64) {
         if let expectedMagic, expectedMagic != magic { return }
-        stateLock.lock()
-        let already = established
-        established = true
-        stateLock.unlock()
-        guard !already else { return }
         establishedCondition.lock()
-        establishedCondition.broadcast()
+        if !established {
+            established = true
+            establishedCondition.broadcast()
+        }
         establishedCondition.unlock()
     }
 
     fileprivate func waitEstablished(timeout: TimeInterval) -> Bool {
         establishedCondition.lock()
         let deadline = Date().addingTimeInterval(timeout)
-        while !established {
+        while !established, !isClosed {
             if !establishedCondition.wait(until: deadline) { break }
         }
         let result = established
@@ -326,7 +333,7 @@ final class ETUDPTunnelSession: ETWireTunnel, @unchecked Sendable {
         )
     }
 
-    private var isClosed: Bool {
+    fileprivate var isClosed: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
         return closed
@@ -340,21 +347,31 @@ final class ETUDPTunnelSession: ETWireTunnel, @unchecked Sendable {
         }
         closed = true
         stateLock.unlock()
+        establishedCondition.lock()
+        establishedCondition.broadcast()
+        establishedCondition.unlock()
         queue.close()
         transport.remove(self)
     }
 }
 
-/// 与 `ETUDPPacketQueue` 相同的阻塞队列；这里单列一份，避免把
-/// `ETUDPSocket.swift` 的私有类型暴露出去。
+/// 与 `ETUDPPacketQueue` 相同的阻塞队列（上限 128、满时丢新包并计数），
+/// 但用下标窗口消费避免 `removeFirst()` 的 O(n) 搬移。
 private final class ETUDPDatagramQueue: @unchecked Sendable {
+    static let capacity = 128
+
     private let condition = NSCondition()
     private var items: [Data] = []
+    private var head = 0
+    private var droppedCount = 0
     private var closed = false
+
+    private var pendingCount: Int { items.count - head }
 
     func push(_ item: Data) {
         condition.lock()
-        guard !closed else {
+        if closed || pendingCount >= Self.capacity {
+            droppedCount += 1
             condition.unlock()
             return
         }
@@ -365,14 +382,22 @@ private final class ETUDPDatagramQueue: @unchecked Sendable {
 
     func pop() throws -> Data {
         condition.lock()
-        while items.isEmpty && !closed {
+        while pendingCount == 0 && !closed {
             condition.wait()
         }
-        if items.isEmpty {
+        guard pendingCount > 0 else {
             condition.unlock()
             throw ETWireError.connectionClosed
         }
-        let item = items.removeFirst()
+        let item = items[head]
+        head += 1
+        if head == items.count {
+            items.removeAll(keepingCapacity: true)
+            head = 0
+        } else if head >= 64 {
+            items.removeFirst(head)
+            head = 0
+        }
         condition.unlock()
         return item
     }
