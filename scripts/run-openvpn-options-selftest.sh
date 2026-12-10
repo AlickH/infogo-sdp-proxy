@@ -757,11 +757,15 @@ EXPECT_ERROR="没收到 echo reply"
 FAIL_MAX_ELAPSED=8
 run_case compress-mismatch-off-vs-stub
 
-# 按官方语义可以互通的组合：服务端 compress lzo、客户端 comp-lzo no
-#（0xFA 无压缩帧）。LZO 接收侧认 0xFA 帧，服务端发送侧不压缩，两边一致。
+# 服务端 compress lzo、客户端 comp-lzo no：按默认拒绝策略应被拒
+#（对齐上游 2.4+ 默认禁用压缩；此组合实际会协商出真实压缩）。显式启用
+# comp-lzo adaptive 的互通用例在 run-openvpn-selftest.sh。
 reset_case
 S_EXTRA="compress lzo"
 C_EXTRA='{"comp-lzo":"no"}'
+EXPECT="fail"
+EXPECT_ERROR="未显式配置启用压缩"
+FAIL_MAX_ELAPSED=20
 run_case compress-complzo-no-vs-lzo-server
 
 # ── data-ciphers-fallback（配置合法，但 2.5+ NCP 服务端走不到该分支）──

@@ -35,7 +35,17 @@ enum OVPN {
     static let opcodeShift: UInt8 = 3
     static let sessionIDSize = 8
     static let reliableAckSize = 8
-    static let controlSendAckMax = 4
+    /// 单包捎带 ACK 上限，与上游 RELIABLE_ACK_SIZE（reliable.h）一致；
+    /// 无 tls-auth/tls-crypt 时的独立 ACK 包仍在 flushAcks 处按 SoftEther 兼容压到 4。
+    static let controlSendAckMax = 8
+    /// 可靠层初始重传超时（秒）：上游 --tls-timeout 默认 2s（options.c 的
+    /// o->tls_timeout=2），init.c 把它灌进 packet_timeout，ssl.c 再以
+    /// reliable_set_timeout 设给发送可靠层。本引擎没有 tls-timeout 配置项，
+    /// 因此取与上游默认相同的 2s 作为初始值来源。
+    static let reliableInitialTimeout: TimeInterval = 2
+    /// 指数退避最大左移次数（上游 RELIABLE_MAX_TIMEOUT_SHIFT）：每包间隔
+    /// 每次发送后翻倍，封顶 initial << 6 = 64×initial。
+    static let reliableMaxTimeoutShift = 6
     static let reliableCapacity = 12
     static let maxTLSControlPayload = 1100
     static let dataTagSize = 16

@@ -30,7 +30,8 @@ struct OVPNClientConfiguration {
     var mtu: Int?
     var ping: Int?
     var pingRestart: Int?
-    /// `comp-lzo` / `compress` 配置（数据面压缩帧）。
+    /// `comp-lzo` / `compress` 配置（数据面压缩帧）。配置出 `.lzo` 同时是
+    /// 「显式允许服务端推送 LZO 压缩」的开关：没配过时推送的实际压缩默认拒绝。
     var compression: OVPNCompression = .none
     /// 控制通道 TLS 的最低版本（OpenVPN 的 `tls-version-min`，默认 1.2）。
     var tlsVersionMin: String = "1.2"
@@ -794,13 +795,20 @@ final class OVPNControlChannel: @unchecked Sendable {
     private var sendMessage: UInt32 = 0
     private var recvMessage: UInt32 = 0
     private var pending: [UInt32: OVPNControlPacket] = [:]
+    /// 每包独立的可靠层重传状态：下次可重传时刻 + 当前退避间隔
+    /// （每次发送后翻倍，封顶 64×initial，对齐上游 reliable_entry 的
+    /// next_try/timeout 双字段）。与 pending 同步增删。
+    private struct PendingRetry {
+        var nextTry: Date
+        var interval: TimeInterval
+    }
+    private var pendingRetry: [UInt32: PendingRetry] = [:]
     private var recvPending: [UInt32: OVPNControlPacket] = [:]
     private var ackPending: [UInt32] = []
     private var ackMRU: [UInt32] = []
 
     private var sendPacketID: UInt32 = 0
     private var sendPacketTime: UInt32 = 0
-    private var lastRetransmit = Date.distantPast
     private var pendingSoftReset: OVPNControlPacket?
     private(set) var lastReceive = Date()
 
@@ -869,7 +877,24 @@ final class OVPNControlChannel: @unchecked Sendable {
         packet.messageID = messageID
         packet.payload = payload
         pending[messageID] = packet
+        // 与上游 reliable_mark_active 一致：入队即带 initial 间隔，本次发送后
+        // advanceRetry 把 next_try 推到 now+initial 并把间隔翻倍。
+        pendingRetry[messageID] = PendingRetry(nextTry: Date(),
+                                                interval: OVPN.reliableInitialTimeout)
         try write(packet)
+        advanceRetry(messageID, now: Date())
+    }
+
+    /// 一次（重）发送之后推进该包的退避：nextTry=now+当前间隔，间隔翻倍
+    /// 并封顶 64×initial（上游 RELIABLE_MAX_TIMEOUT_SHIFT=6）。
+    private func advanceRetry(_ messageID: UInt32, now: Date) {
+        var state = pendingRetry[messageID]
+            ?? PendingRetry(nextTry: now, interval: OVPN.reliableInitialTimeout)
+        let maxInterval = OVPN.reliableInitialTimeout
+            * Double(1 << OVPN.reliableMaxTimeoutShift)
+        state.nextTry = now.addingTimeInterval(state.interval)
+        state.interval = min(state.interval * 2, maxInterval)
+        pendingRetry[messageID] = state
     }
 
     private func write(_ packet: OVPNControlPacket) throws {
@@ -915,14 +940,21 @@ final class OVPNControlChannel: @unchecked Sendable {
     }
 
     private func retransmitIfNeeded() throws {
-        guard !isTCP, !pending.isEmpty, Date().timeIntervalSince(lastRetransmit) >= 1.0 else { return }
-        lastRetransmit = Date()
+        guard !isTCP, !pending.isEmpty else { return }
+        let now = Date()
+        // 只重传各自到达 next_try 的包（每包独立指数退避），不再 1Hz 全量重传。
+        let due = pending.keys.sorted().filter { messageID in
+            guard let state = pendingRetry[messageID] else { return true }
+            return now >= state.nextTry
+        }
+        guard !due.isEmpty else { return }
         let acks = takeAcks(max: OVPN.controlSendAckMax)
-        for packet in pending.values.sorted(by: { $0.messageID < $1.messageID }) {
-            var copy = packet
-            copy.ackIDs = acks
-            copy.ackRemoteSession = remoteSession
-            try write(copy)
+        for messageID in due {
+            guard var packet = pending[messageID] else { continue }
+            packet.ackIDs = acks
+            packet.ackRemoteSession = remoteSession
+            try write(packet)
+            advanceRetry(messageID, now: now)
         }
     }
 
@@ -948,8 +980,12 @@ final class OVPNControlChannel: @unchecked Sendable {
 
             let now = Date()
             if now >= deadline { return }
-            // 最多睡 0.5s：keepalive/重传都要在这个粒度上被驱动
-            let wake = min(deadline, now.addingTimeInterval(0.5))
+            // 最多睡 0.5s：keepalive/重传都要在这个粒度上被驱动；最近一个
+            // pending 包的 next_try 更早时按它唤醒（上游 reliable_send_timeout）。
+            var wake = min(deadline, now.addingTimeInterval(0.5))
+            if let earliest = pendingRetry.values.map(\.nextTry).min(), earliest > now {
+                wake = min(wake, earliest)
+            }
             condition.lock()
             if rawQueue.isEmpty && !closed {
                 condition.wait(until: wake)
@@ -1003,7 +1039,10 @@ final class OVPNControlChannel: @unchecked Sendable {
         }
 
         if !packet.ackIDs.isEmpty && packet.ackRemoteSession == localSession {
-            for ack in packet.ackIDs { pending.removeValue(forKey: ack) }
+            for ack in packet.ackIDs {
+                pending.removeValue(forKey: ack)
+                pendingRetry.removeValue(forKey: ack)
+            }
         }
         lastReceive = Date()
 
@@ -1138,10 +1177,10 @@ final class OVPNControlChannel: @unchecked Sendable {
         ackPending.removeAll()
         ackMRU.removeAll()
         pending.removeAll()
+        pendingRetry.removeAll()
         recvPending.removeAll()
         tlsInbox.removeAll()
         pendingSoftReset = nil
-        lastRetransmit = .distantPast
     }
 
     func markReceived(_ messageID: UInt32) {
@@ -2038,7 +2077,17 @@ final class OVPNClient: @unchecked Sendable {
 
     private func installDataChannel(keys: OVPNKeyMaterial, push: OVPNPushReply,
                                     cipher: OVPNCipher, keyID: UInt8) throws {
-        // 服务端推送的压缩设置优先于本地配置（与 OpenVPN 的 push 语义一致）。
+        // 服务端推送的压缩设置优先于本地配置（与 OpenVPN 的 push 语义一致）；
+        // 但实际压缩（推送 comp-lzo/compress lzo → .lzo）另受一道门：本地配置
+        // 没显式启用过（config.compression != .lzo）时默认拒绝推送的 LZO，
+        // 对齐上游 2.4+ 默认禁用压缩的姿态（VORACLE）。stub 类帧不压缩数据，
+        // 不受此门限制。OVPNLZO 实现本身不因这道门改动。
+        if push.pushedCompression, push.compression == .lzo, config.compression != .lzo {
+            throw OVPNError.protocolViolation(
+                "服务端推送 comp-lzo 压缩，但本地未显式配置启用压缩；默认拒绝"
+                    + "（对齐上游默认禁用压缩，防 VORACLE）。如需启用，请在节点配置"
+                    + "设置 comp-lzo yes（或 comp-lzo adaptive / compress lzo）")
+        }
         let compression = push.pushedCompression ? push.compression : config.compression
         let channel = try OVPNDataChannel(keys: keys, cipher: cipher, auth: config.auth,
                                           peerID: push.peerID, keyID: keyID,
