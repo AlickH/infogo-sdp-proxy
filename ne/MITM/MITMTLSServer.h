@@ -51,6 +51,12 @@ FOUNDATION_EXPORT NSData * _Nullable MITMTLSExportPKCS12(NSData *certPEM,
                                                          NSString * _Nullable friendlyName,
                                                          NSError **error);
 
+/// 解析 PKCS#12（.p12）字节为 PEM 证书与私钥字典（键：`certPEM`、`keyPEM`）。
+/// 供配置中 `[MITM]` 的 `ca-p12` + `ca-passphrase` 导入生效。
+FOUNDATION_EXPORT NSDictionary * _Nullable MITMTLSImportPKCS12(NSData *p12Data,
+                                                               NSString *password,
+                                                               NSError **error);
+
 /// 使用 MITM CA 签发包含多个 SAN 主机名/IP 的服务端叶子证书并打包为 PKCS#12（供 HTTP API HTTPS 监听使用）。
 FOUNDATION_EXPORT NSData * _Nullable MITMTLSExportLeafPKCS12(NSData *caCertPEM,
                                                              NSData *caKeyPEM,

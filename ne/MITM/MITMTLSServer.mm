@@ -306,6 +306,21 @@ static NSData *MITMCertPEM(X509 *cert) {
     return out;
 }
 
+static NSData *MITMKeyPEM(EVP_PKEY *key) {
+    BIO *bio = BIO_new(BIO_s_mem());
+    if (bio == nullptr) { return nil; }
+    NSData *out = nil;
+    if (PEM_write_bio_PrivateKey(bio, key, nullptr, nullptr, 0, nullptr, nullptr) == 1) {
+        char *ptr = nullptr;
+        long size = BIO_get_mem_data(bio, &ptr);
+        if (size > 0 && ptr != nullptr) {
+            out = [NSData dataWithBytes:ptr length:(NSUInteger)size];
+        }
+    }
+    BIO_free(bio);
+    return out;
+}
+
 NSDictionary * _Nullable MITMTLSGenerateCA(NSError **error) {
     EVP_PKEY *key = MITMNewECKey();
     if (key == nullptr) {
@@ -789,6 +804,51 @@ NSData * MITMTLSExportPKCS12(NSData *certPEM,
                            [NSString stringWithFormat:@"序列化 PKCS#12 失败：%@", MITMLastSSLError()]);
     }
     return result;
+}
+
+NSDictionary * _Nullable MITMTLSImportPKCS12(NSData *p12Data,
+                                             NSString *password,
+                                             NSError **error) {
+    if (p12Data.length == 0) {
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"PKCS#12 数据为空"); }
+        return nil;
+    }
+    const unsigned char *bytes = (const unsigned char *)p12Data.bytes;
+    PKCS12 *p12 = d2i_PKCS12(nullptr, &bytes, (long)p12Data.length);
+    if (p12 == nullptr) {
+        if (error) {
+            *error = MITMError(MITMTLSErrorCertificate,
+                               [NSString stringWithFormat:@"PKCS#12 格式无效：%@", MITMLastSSLError()]);
+        }
+        return nil;
+    }
+    EVP_PKEY *key = nullptr;
+    X509 *cert = nullptr;
+    STACK_OF(X509) *ca = nullptr;
+    const char *pass = password.UTF8String ?: "";
+    int parsed = PKCS12_parse(p12, pass, &key, &cert, &ca);
+    PKCS12_free(p12);
+    if (ca != nullptr) {
+        sk_X509_pop_free(ca, X509_free);
+    }
+    if (parsed != 1 || cert == nullptr || key == nullptr) {
+        if (cert) { X509_free(cert); }
+        if (key) { EVP_PKEY_free(key); }
+        if (error) {
+            *error = MITMError(MITMTLSErrorCertificate,
+                               [NSString stringWithFormat:@"解析 PKCS#12 失败（请检查 ca-passphrase 是否正确）：%@", MITMLastSSLError()]);
+        }
+        return nil;
+    }
+    NSData *certPEM = MITMCertPEM(cert);
+    NSData *keyPEM = MITMKeyPEM(key);
+    X509_free(cert);
+    EVP_PKEY_free(key);
+    if (certPEM == nil || keyPEM == nil) {
+        if (error) { *error = MITMError(MITMTLSErrorCertificate, @"PKCS#12 证书或私钥转为 PEM 失败"); }
+        return nil;
+    }
+    return @{ @"certPEM": certPEM, @"keyPEM": keyPEM };
 }
 
 NSData * MITMTLSExportLeafPKCS12(NSData *caCertPEM,

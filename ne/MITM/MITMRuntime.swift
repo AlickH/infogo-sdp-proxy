@@ -103,15 +103,38 @@ final class MITMRuntime: @unchecked Sendable {
                                    "host 不在 MITM 解密名单里，这条改写不会生效"))
         }
 
-        // CA 来源：配置显式路径 → 默认目录自举生成。
+        // CA 来源：配置自带 ca-p12（导入共享容器 + Keychain）→ 配置显式路径 → 默认目录自举生成。
         //
-        // 为什么 NE 自己生成：CA 只是本地工具，不需要用户交互；放在 NE 里生成
+        // 为什么 NE 自己生成/导入：CA 只是本地工具，不需要用户交互；放在 NE 里处理
         // 可以保证「配置一开就有证书」，App 只负责引导信任，不必在两个进程里
         // 各写一套证书逻辑。
+        var importedCAPair: (certPEM: Data, keyPEM: Data)?
+        if !mitm.caP12.isEmpty, let caDirectory {
+            let certURL = caDirectory.appendingPathComponent("ca-cert.pem")
+            let legacyKeyURL = caDirectory.appendingPathComponent("ca-key.pem")
+            switch Self.importCAPKCS12(p12Base64: mitm.caP12,
+                                       passphrase: mitm.caPassphrase,
+                                       certURL: certURL,
+                                       legacyKeyURL: legacyKeyURL,
+                                       log: log) {
+            case .success(let pair):
+                importedCAPair = pair
+            case .failure(let error):
+                issues.append(.error("mitm.ca-p12",
+                                     "配置中的 ca-p12 导入失败：\(error.localizedDescription)"))
+            }
+        }
+
         var server: UnsafeMutableRawPointer?
         var caPathUsed: String?
         if mitm.enabled {
-            if let certPath = mitm.caCertificatePath, let keyPath = mitm.caKeyPath {
+            if let imported = importedCAPair, let caDirectory {
+                let certURL = caDirectory.appendingPathComponent("ca-cert.pem")
+                server = Self.loadServer(certPEM: imported.certPEM, keyPEM: imported.keyPEM,
+                                         label: "profile ca-p12",
+                                         issues: &issues)
+                caPathUsed = certURL.path
+            } else if let certPath = mitm.caCertificatePath, let keyPath = mitm.caKeyPath {
                 server = Self.loadServer(certPath: certPath, keyPath: keyPath,
                                          issues: &issues)
                 caPathUsed = certPath
@@ -131,6 +154,8 @@ final class MITMRuntime: @unchecked Sendable {
                 issues.append(.error("mitm.ca-cert-path",
                                      "MITM 已启用但既没有 CA 路径也没有可用目录；MITM 不会生效"))
             }
+        } else if importedCAPair != nil, let caDirectory {
+            caPathUsed = caDirectory.appendingPathComponent("ca-cert.pem").path
         }
         if let server {
             MITMTLSSetEnableH2(server, mitm.h2)
@@ -547,6 +572,49 @@ final class MITMRuntime: @unchecked Sendable {
     /// 私钥放 Keychain。旧版本写在共享容器里的 `ca-key.pem` 会在首次启动时
     /// 迁进 Keychain 并删除文件，保证已安装的信任不失效。显式配置
     /// `ca-key-path` 时仍按文件读取（由用户自己管理）。
+    /// 从配置 `[MITM]` 的 `ca-p12`（Base64）+ `ca-passphrase` 导入 CA 证书与私钥，
+    /// 写入共享容器 `ca-cert.pem` 与 Keychain；若内容与当前一致则跳过重复落盘。
+    static func importCAPKCS12(p12Base64: String,
+                               passphrase: String,
+                               certURL: URL,
+                               legacyKeyURL: URL,
+                               log: @Sendable (String) -> Void) -> Result<(certPEM: Data, keyPEM: Data), Error> {
+        let cleaned = p12Base64.filter { !$0.isWhitespace && !$0.isNewline }
+        guard let p12Data = Data(base64Encoded: cleaned), !p12Data.isEmpty else {
+            return .failure(NSError(
+                domain: MITMTLSErrorDomain, code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "ca-p12 不是有效的 Base64 编码"]))
+        }
+        var error: NSError?
+        guard let parsed = MITMTLSImportPKCS12(p12Data, passphrase, &error) as? [String: Data],
+              let certPEM = parsed["certPEM"], !certPEM.isEmpty,
+              let keyPEM = parsed["keyPEM"], !keyPEM.isEmpty else {
+            return .failure(error ?? NSError(
+                domain: MITMTLSErrorDomain, code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "解析 ca-p12 失败"]))
+        }
+        let fm = FileManager.default
+        let account = MITMRuntimeCAKeychain.account(forCertificate: certURL)
+        if let existingCert = try? Data(contentsOf: certURL),
+           existingCert == certPEM,
+           case .success(let existingKey?) = MITMRuntimeCAKeychain.load(account: account),
+           existingKey == keyPEM {
+            return .success((certPEM, keyPEM))
+        }
+        do {
+            try fm.createDirectory(at: certURL.deletingLastPathComponent(),
+                                   withIntermediateDirectories: true,
+                                   attributes: [.posixPermissions: 0o700])
+            try certPEM.write(to: certURL, options: .atomic)
+            try MITMRuntimeCAKeychain.save(keyPEM, account: account)
+            try? fm.removeItem(at: legacyKeyURL)
+            log("已从配置 ca-p12 导入 MITM CA（私钥已存入 Keychain）：\(certURL.path)")
+            return .success((certPEM, keyPEM))
+        } catch {
+            return .failure(error)
+        }
+    }
+
     /// 强制重新生成一对 MITM CA 证书（覆盖旧证书与 Keychain 私钥）。
     static func regenerateCA(certURL: URL,
                              legacyKeyURL: URL,

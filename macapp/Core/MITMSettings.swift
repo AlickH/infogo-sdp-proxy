@@ -32,6 +32,8 @@ enum MITMSettings {
         static let autoQUICBlock = "mitm.autoQUICBlock"
         static let serverCerts = "mitm.serverCerts"
         static let maskSensitiveHeaders = "mitm.maskSensitiveHeaders"
+        static let caP12 = "mitm.caP12"
+        static let caPassphrase = "mitm.caPassphrase"
     }
 
     /// 是否启用 HTTPS 解密。默认关闭——解密是侵入性能力，必须显式打开。
@@ -123,6 +125,15 @@ enum MITMSettings {
         UserDefaults.standard.string(forKey: Key.upstreamCAPath) ?? ""
     }
 
+    /// 配置 `[MITM]` 自带的 CA PKCS#12（Base64）与口令。非空时由隧道核心自动导入生效。
+    static var caP12: String {
+        UserDefaults.standard.string(forKey: Key.caP12) ?? ""
+    }
+
+    static var caPassphrase: String {
+        UserDefaults.standard.string(forKey: Key.caPassphrase) ?? ""
+    }
+
     /// 解析改写规则。返回 nil 表示没配；返回 (nil, 错误) 表示 JSON 不合法。
     static func parseRewrites(raw: String? = nil) -> (rules: [[String: Any]]?, error: String?) {
         let text = (raw ?? rewriteText).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -177,7 +188,9 @@ enum MITMSettings {
                      h2: Bool = MITMSettings.isH2Enabled,
                      autoQUICBlock: Bool = MITMSettings.isAutoQUICBlockEnabled,
                      serverCertificates: [ServerCertificate] = MITMSettings.serverCertificates,
-                     maskSensitiveHeaders: Bool = MITMSettings.maskSensitiveHeaders) {
+                     maskSensitiveHeaders: Bool = MITMSettings.maskSensitiveHeaders,
+                     caP12: String = MITMSettings.caP12,
+                     caPassphrase: String = MITMSettings.caPassphrase) {
         let defaults = UserDefaults.standard
         defaults.set(enabled, forKey: Key.enabled)
         defaults.set(hostnameText, forKey: Key.hostnames)
@@ -190,6 +203,8 @@ enum MITMSettings {
         defaults.set(h2, forKey: Key.h2)
         defaults.set(autoQUICBlock, forKey: Key.autoQUICBlock)
         defaults.set(maskSensitiveHeaders, forKey: Key.maskSensitiveHeaders)
+        defaults.set(caP12, forKey: Key.caP12)
+        defaults.set(caPassphrase, forKey: Key.caPassphrase)
         if serverCertificates.isEmpty {
             defaults.removeObject(forKey: Key.serverCerts)
         } else if let data = try? JSONEncoder().encode(serverCertificates) {

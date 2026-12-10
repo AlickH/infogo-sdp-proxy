@@ -389,6 +389,8 @@ struct MITMSettingsPage: View {
     @State private var showP12Export = false
     @State private var p12Password = ""
     @State private var p12Busy = false
+    @State private var showWriteCAToProfile = false
+    @State private var profileCAPassphrase = ""
     @State private var showRegenerateConfirm = false
     @State private var showAddServerCert = false
     @State private var newCertHost = ""
@@ -458,6 +460,12 @@ struct MITMSettingsPage: View {
                     showP12Export = true
                 }
                 .disabled(caStatus == .notGenerated || p12Busy)
+                Button("将当前证书写入配置…") {
+                    let existingPass = ProfileStore.shared.profile.mitm.caPassphrase
+                    profileCAPassphrase = existingPass.isEmpty ? Self.randomCAPassphrase() : existingPass
+                    showWriteCAToProfile = true
+                }
+                .disabled(caStatus == .notGenerated || p12Busy || ProfileStore.shared.activeIsSubscription)
                 if let caNotice {
                     Text(caNotice)
                         .font(.system(size: 10))
@@ -668,6 +676,7 @@ struct MITMSettingsPage: View {
             Text("返回后这些改动会丢失。")
         }
         .sheet(isPresented: $showP12Export) { p12ExportSheet }
+        .sheet(isPresented: $showWriteCAToProfile) { writeCAToProfileSheet }
         .sheet(isPresented: $showAddServerCert) { addServerCertSheet }
         .alert("重新生成 CA 证书？", isPresented: $showRegenerateConfirm) {
             Button("取消", role: .cancel) {}
@@ -773,6 +782,69 @@ struct MITMSettingsPage: View {
                     case .failure(let error):
                         caError = "导出 .p12 失败：\(error.localizedDescription)"
                     }
+                }
+            }
+        }
+    }
+
+    private var writeCAToProfileSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("将当前 CA 证书写入配置")
+                .font(.headline)
+            Text("将当前隧道核心的 MITM 根证书与私钥打包写入当前配置的 [MITM] 段落（包含证书口令与 PKCS#12 数据），便于跨设备同步或在重新导入配置时自动生效。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField("证书保护口令（可留空）", text: $profileCAPassphrase)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11, design: .monospaced))
+            HStack {
+                Spacer()
+                Button("取消") { showWriteCAToProfile = false }
+                Button("写入配置") { runWriteCAToProfile() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(18)
+        .frame(width: 380)
+    }
+
+    private static func randomCAPassphrase() -> String {
+        String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8))
+    }
+
+    private func runWriteCAToProfile() {
+        let passphrase = profileCAPassphrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        showWriteCAToProfile = false
+        writeCurrentCAToProfile(passphrase: passphrase, silent: false)
+    }
+
+    private func writeCurrentCAToProfile(passphrase: String, silent: Bool) {
+        let store = ProfileStore.shared
+        guard !store.activeIsSubscription else {
+            if !silent { caError = "当前为订阅配置，不支持直接写入，请先切换到本地配置。" }
+            return
+        }
+        if !silent {
+            caError = nil
+            caNotice = nil
+        }
+        p12Busy = true
+        MergedTunnel.exportMITMPKCS12(password: passphrase) { result in
+            p12Busy = false
+            switch result {
+            case .success(let p12Data):
+                var profile = store.profile
+                profile.mitm.hasMITMSection = true
+                profile.mitm.caPassphrase = passphrase
+                profile.mitm.caP12 = p12Data.base64EncodedString()
+                _ = store.replace(text: ProfileCodec.serialize(profile, matching: store.text))
+                MergedVPN.shared.applyConfigLive()
+                if !silent {
+                    caNotice = "已将当前 MITM CA 证书写入配置。"
+                }
+            case .failure(let error):
+                if !silent {
+                    caError = "写入配置失败：\(error.localizedDescription)"
                 }
             }
         }
@@ -888,7 +960,16 @@ struct MITMSettingsPage: View {
             refreshCAStatusAsync()
             switch result {
             case .success:
-                caNotice = "已生成新的 CA 证书，请点击「安装证书」以在本机信任。"
+                let store = ProfileStore.shared
+                if !store.activeIsSubscription, !store.profile.mitm.caP12.isEmpty {
+                    let pass = store.profile.mitm.caPassphrase.isEmpty
+                        ? Self.randomCAPassphrase()
+                        : store.profile.mitm.caPassphrase
+                    writeCurrentCAToProfile(passphrase: pass, silent: true)
+                    caNotice = "已生成新的 CA 证书并同步更新到当前配置，请点击「安装证书」以在本机信任。"
+                } else {
+                    caNotice = "已生成新的 CA 证书，请点击「安装证书」以在本机信任。"
+                }
             case .failure(let error):
                 caError = error.localizedDescription
             }

@@ -261,6 +261,28 @@ struct SurgeRuntimeSelfTest {
         check("SurgeRuntimeConfig 自动按当前平台忽略非本平台配置项",
               runtimeFromScoped.proxyTestURL == nil && runtimeFromScoped.testTimeout == 6)
 
+        // 8. [MITM] 多行 ca-p12 解析与无损往返
+        let multilineMITMConf = """
+        [MITM]
+        h2 = true
+        ca-passphrase = 82C82DA1
+        ca-p12 =
+        MIIKPAIBAzCCCgYGCSqGSIb3DQEHAaCCCfcEggnz
+        MIIJ7zCCBF8GCSqGSIb3DQEHBqCCBF==
+        hostname = *.example.com
+        """
+        let parsedMITM = ProfileSurge.parse(multilineMITMConf)
+        check("[MITM] 多行 ca-p12 无损拼接解析且不吞后续字段",
+              parsedMITM.mitm.caPassphrase == "82C82DA1"
+              && parsedMITM.mitm.caP12 == "MIIKPAIBAzCCCgYGCSqGSIb3DQEHAaCCCfcEggnzMIIJ7zCCBF8GCSqGSIb3DQEHBqCCBF=="
+              && parsedMITM.mitm.hostnames == ["*.example.com"]
+              && parsedMITM.mitm.h2 == true,
+              "caP12=\(parsedMITM.mitm.caP12) hosts=\(String(describing: parsedMITM.mitm.hostnames))")
+        let reparsedMITM = ProfileSurge.parse(ProfileSurge.serialize(parsedMITM))
+        check("[MITM] ca-p12 序列化往返一致",
+              reparsedMITM.mitm.caPassphrase == parsedMITM.mitm.caPassphrase
+              && reparsedMITM.mitm.caP12 == parsedMITM.mitm.caP12)
+
         print("  \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

@@ -256,6 +256,7 @@ public enum ProfileSurge {
         var includeOtherGroupRefs: [(index: Int, refs: [String])] = []
         var seenSubRules: Set<String> = []
         var explicitGeneralPlatform: Profile.GeneralSettings.PlatformScope? = nil
+        var readingMultilineCAP12 = false
 
         for rawLine in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
@@ -283,6 +284,7 @@ public enum ProfileSurge {
                 let inner = String(trimmed.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
                 currentSection = inner
                 explicitGeneralPlatform = nil
+                readingMultilineCAP12 = false
                 let lower = inner.lowercased()
                 if lower == "general" {
                     profile.general.hasGeneralSection = true
@@ -345,7 +347,11 @@ public enum ProfileSurge {
                     profile.subRules[subName, default: []].append(normalizeRuleLine(cleaned))
                 }
             } else if sectionLower == "mitm" {
-                parseMITMLine(trimmed, into: &profile.mitm)
+                if readingMultilineCAP12 && isBase64ContinuationLine(trimmed) {
+                    profile.mitm.caP12 += trimmed
+                } else {
+                    readingMultilineCAP12 = parseMITMLine(trimmed, into: &profile.mitm)
+                }
             } else if sectionLower == "host" {
                 if let entry = parseHostLine(trimmed) {
                     if let idx = profile.hosts.firstIndex(where: {
@@ -1325,8 +1331,10 @@ public enum ProfileSurge {
         return (group, includeAll, includeOtherGroups)
     }
 
-    private static func parseMITMLine(_ line: String, into mitm: inout Profile.MITMProfileSettings) {
-        guard let (k, rawV) = splitKeyValue(line) else { return }
+    /// 解析 `[MITM]` 单行配置；若该行为 `ca-p12 = ...` 则返回 `true`，提示后续行可能为多行 Base64 续行。
+    @discardableResult
+    private static func parseMITMLine(_ line: String, into mitm: inout Profile.MITMProfileSettings) -> Bool {
+        guard let (k, rawV) = splitKeyValue(line) else { return false }
         let val = stripInlineComment(rawV)
         switch k.lowercased() {
         case "enable", "enabled":
@@ -1355,11 +1363,30 @@ public enum ProfileSurge {
         case "tcp-connection":
             mitm.tcpConnection = isTrue(val)
         case "ca-passphrase":
-            mitm.caPassphrase = val
+            mitm.caPassphrase = unquote(val)
         case "ca-p12":
-            mitm.caP12 = val
+            mitm.caP12 = unquote(val).filter { !$0.isWhitespace && !$0.isNewline }
+            return true
         default:
             break
+        }
+        return false
+    }
+
+    /// 判断 `[MITM]` 中紧跟 `ca-p12 =` 之后的行是否为 Base64 续行。
+    private static func isBase64ContinuationLine(_ line: String) -> Bool {
+        let s = line.trimmingCharacters(in: .whitespaces)
+        guard !s.isEmpty else { return false }
+        if let eq = s.firstIndex(of: "=") {
+            if !s[eq...].allSatisfy({ $0 == "=" }) {
+                return false
+            }
+        }
+        return s.unicodeScalars.allSatisfy { sc in
+            (sc.value >= 65 && sc.value <= 90)
+                || (sc.value >= 97 && sc.value <= 122)
+                || (sc.value >= 48 && sc.value <= 57)
+                || sc == "+" || sc == "/" || sc == "="
         }
     }
 

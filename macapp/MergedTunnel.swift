@@ -343,6 +343,11 @@ final class MergedTunnel: @unchecked Sendable {
         if !upstreamCA.isEmpty {
             mitmPayload["upstream-ca-path"] = upstreamCA
         }
+        let caP12 = MITMSettings.caP12.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !caP12.isEmpty {
+            mitmPayload["ca-p12"] = caP12
+            mitmPayload["ca-passphrase"] = MITMSettings.caPassphrase
+        }
         let serverCerts = MITMSettings.serverCertificates
         if !serverCerts.isEmpty {
             mitmPayload["server-certs"] = serverCerts.map {

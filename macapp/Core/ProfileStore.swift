@@ -294,7 +294,19 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
                 skipServerCertVerify: skipVerify,
                 h2: h2,
                 autoQUICBlock: autoQUIC,
-                serverCertificates: MITMSettings.serverCertificates)
+                serverCertificates: MITMSettings.serverCertificates,
+                caP12: parsed.mitm.caP12,
+                caPassphrase: parsed.mitm.caPassphrase)
+            MergedTunnel.shared.refreshMITMConfig()
+        } else if !MITMSettings.caP12.isEmpty || !MITMSettings.caPassphrase.isEmpty {
+            MITMSettings.save(
+                enabled: MITMSettings.isEnabled,
+                hostnameText: MITMSettings.hostnameText,
+                capture: MITMSettings.isCaptureEnabled,
+                rewriteText: MITMSettings.rewriteText,
+                upstreamCAPath: MITMSettings.upstreamCAPath,
+                caP12: "",
+                caPassphrase: "")
             MergedTunnel.shared.refreshMITMConfig()
         }
     }

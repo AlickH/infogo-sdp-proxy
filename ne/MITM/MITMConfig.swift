@@ -53,6 +53,9 @@ struct MITMConfig: Equatable {
     var caCertificatePath: String?
     /// CA 私钥 PEM 文件路径。只在 NE 内部使用，不进日志。
     var caKeyPath: String?
+    /// 配置 `[MITM]` 自带的 PKCS#12 CA（Base64 编码）与口令。
+    var caP12: String = ""
+    var caPassphrase: String = ""
     /// 上游信任根（PEM 文件路径）。上游是内网/自签证书时用它，而不是跳过校验。
     var upstreamCAPath: String?
     /// 自定义服务器证书列表（按顺序首条命中生效，且主机名也需在解密名单中）。
@@ -96,6 +99,12 @@ struct MITMConfig: Equatable {
         config.caKeyPath = ConfigValue.string(raw, "ca-key-path",
                                               path: "mitm.ca-key-path",
                                               issues: &issues)
+        config.caP12 = ConfigValue.string(raw, "ca-p12",
+                                          path: "mitm.ca-p12",
+                                          issues: &issues) ?? ""
+        config.caPassphrase = ConfigValue.string(raw, "ca-passphrase",
+                                                 path: "mitm.ca-passphrase",
+                                                 issues: &issues) ?? ""
         config.upstreamCAPath = ConfigValue.string(raw, "upstream-ca-path",
                                                    path: "mitm.upstream-ca-path",
                                                    issues: &issues)
