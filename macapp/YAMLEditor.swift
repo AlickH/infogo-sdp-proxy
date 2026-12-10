@@ -30,6 +30,8 @@ struct YAMLEditor: NSViewRepresentable {
         if topInset > 0 {
             scroll.automaticallyAdjustsContentInsets = false
             scroll.contentInsets = NSEdgeInsets(top: topInset, left: 0, bottom: 0, right: 0)
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: -topInset))
+            scroll.reflectScrolledClipView(scroll.contentView)
         }
         // 关闭自动替换：YAML 里的引号、破折号被「智能」替换会直接写坏配置
         tv.isAutomaticQuoteSubstitutionEnabled = false
@@ -330,13 +332,10 @@ final class LineNumberRuler: NSRulerView {
     /// 区域（表现为行号区的竖线伸进标题行）。这里只画我们自己的内容，
     /// 完全跳过 super。
     override func draw(_ rect: NSRect) {
-        // 必须自己裁剪：父类的绘制带裁剪，绕过 super 之后就没有了。
-        // 否则向上滚动时，可见区之外的行号会画到标尺外——表现为行号
-        // 浮到标题行上面。
+        // 裁剪在标尺自身 bounds 内，既避免溢出标尺区域，
+        // 又能让行号与背景随正文一起平滑穿过顶部液态玻璃工具栏下方。
         NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(rect: NSRect(x: bounds.minX, y: bounds.minY + topBand,
-                                  width: bounds.width,
-                                  height: max(bounds.height - topBand, 0))).addClip()
+        NSBezierPath(rect: bounds).addClip()
         drawHashMarksAndLabels(in: rect)
         NSGraphicsContext.restoreGraphicsState()
     }

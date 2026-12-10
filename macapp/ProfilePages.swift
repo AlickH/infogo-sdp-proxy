@@ -501,7 +501,7 @@ struct ProfileEditorPage: View {
                 .padding(.horizontal, 16).padding(.vertical, 6)
                 Divider()
             }
-            YAMLEditor(text: $text, isEditable: editable, topInset: 0)
+            YAMLEditor(text: $text, isEditable: editable, topInset: problems.isEmpty ? 44 : 0)
                 .onChange(of: text) { _, newText in
                     validateTask?.cancel()
                     validateTask = Task {
@@ -511,6 +511,8 @@ struct ProfileEditorPage: View {
                         isSurgeFormat = ProfileCodec.detectFormat(newText) == .surge
                     }
                 }
+                // 无告警条时铺到标题栏下方，滚动时内容穿过液态玻璃工具栏底部
+                .ignoresSafeArea(edges: problems.isEmpty ? .top : [])
         }
         // 有未保存改动时标题旁加一个圆点：切走前能看见「还有东西没存」。
         .navigationTitle(hasUnsavedChanges
