@@ -9,6 +9,17 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
     private static let discoPing: UInt8 = 0x01
     private static let discoPong: UInt8 = 0x02
     private static let discoCallMeMaybe: UInt8 = 0x03
+    // 对齐 disco/disco.go 的 TypeBindUDPRelayEndpoint* / CallMeMaybeVia /
+    // TypeAllocateUDPRelayEndpointRequest|Response。
+    private static let discoBindUDPRelayEndpoint: UInt8 = 0x04
+    private static let discoBindUDPRelayEndpointChallenge: UInt8 = 0x05
+    private static let discoBindUDPRelayEndpointAnswer: UInt8 = 0x06
+    private static let discoCallMeMaybeVia: UInt8 = 0x07
+    private static let discoAllocateUDPRelayEndpointRequest: UInt8 = 0x08
+    private static let discoAllocateUDPRelayEndpointResponse: UInt8 = 0x09
+    // Geneve（net/packet/geneve.go）：protocol 字段区分 disco 控制报文与 WG 数据。
+    private static let geneveProtoDisco: UInt16 = 0x7A11
+    private static let geneveProtoWireGuard: UInt16 = 0x7A12
 
     struct PeerPathInfo: Sendable {
         let nodePublicKey: Data
@@ -36,6 +47,44 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         let sentAt: Date
     }
 
+    /// 对齐 disco.UDPRelayEndpoint（mirrors udprelay ServerEndpoint）。
+    /// 生命周期为 TimeInterval 秒（线上为纳秒整数字段）。
+    struct UDPRelayEndpointInfo: Sendable {
+        var serverDisco: Data
+        var clientDisco: [Data]
+        var lamportID: UInt64
+        var vni: UInt32
+        var bindLifetime: TimeInterval
+        var steadyLifetime: TimeInterval
+        var addrPorts: [WGEndpoint]
+    }
+
+    /// UDP relay 绑定握手在途状态（client 角色，对齐 relaymanager 的
+    /// BindSent → AnswerSent 两态；服务端角色未实现）。
+    private struct RelayHandshakeWork: Sendable {
+        var peerNodeKey: Data
+        var remoteDisco: Data
+        var endpoint: UDPRelayEndpointInfo
+        var generation: UInt32
+        var answerSent: Bool = false
+        var sentPings: [Data: Date] = [:]
+        var startedAt: Date = Date()
+    }
+
+    private struct RelayPathState: Sendable {
+        var endpoint: UDPRelayEndpointInfo
+        var addrPort: WGEndpoint
+        var readyAt: Date
+    }
+
+    private struct PendingRelayAlloc: Sendable {
+        var generation: UInt32
+        var serverNodeKey: Data
+        var remoteNodeKey: Data
+        var remoteDisco: Data
+        var sentAt: Date
+    }
+
     private let nodeKey: WGCrypto.KeyPair
     private let discoKey: WGCrypto.KeyPair
     private let lock = NSLock()
@@ -56,6 +105,16 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
     private var pendingDiscoPings: [Data: DiscoPingProbe] = [:]
     private var lastInitiation: [Data: (datagram: Data, sentAt: Date)] = [:]
     private var lastCallMeMaybeSentAt: [Data: Date] = [:]
+    // UDP relay（peer relay server）client 状态：分配在途以
+    // "serverNodeKeyHex:remoteNodeKeyHex" 为键，握手以
+    // "serverDiscoHex:vni" 为键（对齐官方 serverDiscoVNI）。
+    private var pendingRelayAllocs: [String: PendingRelayAlloc] = [:]
+    private var relayHandshakes: [String: RelayHandshakeWork] = [:]
+    private var relayPaths: [Data: RelayPathState] = [:]
+    private var relaySharedKeys: [Data: Data] = [:]
+    private var lastRelayDiscoveryAt: [Data: Date] = [:]
+    private var relayAllocGeneration: UInt32 = 0
+    private var relayHandshakeGeneration: UInt32 = 0
 
     private let udpTransport = WGUDPTransport(listenPort: 0)
     private var wgReceiveHandler: (@Sendable (Data, WGEndpoint) -> Void)?
@@ -247,6 +306,17 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         lastInitiation = lastInitiation.filter { activeNodeKeys.contains($0.key) }
         lastCallMeMaybeSentAt = lastCallMeMaybeSentAt.filter { activeNodeKeys.contains($0.key) }
         sharedDiscoKeys = sharedDiscoKeys.filter { activeDiscoKeys.contains($0.key) }
+        relayPaths = relayPaths.filter { activeNodeKeys.contains($0.key) }
+        pendingRelayAllocs = pendingRelayAllocs.filter {
+            activeNodeKeys.contains($0.value.remoteNodeKey) && activeNodeKeys.contains($0.value.serverNodeKey)
+        }
+        relayHandshakes = relayHandshakes.filter { activeNodeKeys.contains($0.value.peerNodeKey) }
+        lastRelayDiscoveryAt = lastRelayDiscoveryAt.filter { activeNodeKeys.contains($0.key) }
+        let relayServerDiscos = Set(relayPaths.values.map(\.endpoint.serverDisco))
+            .union(relayHandshakes.values.map(\.endpoint.serverDisco))
+        relaySharedKeys = relaySharedKeys.filter {
+            activeDiscoKeys.contains($0.key) || relayServerDiscos.contains($0.key)
+        }
         lock.unlock()
     }
 
@@ -405,6 +475,27 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
             return
         }
 
+        // UDP relay 路径就绪时经 Geneve 封装发往 relay server 的 AddrPort
+        // （对齐官方 epAddr{ap, vni} 的发送形态）；过期即失效回落 DERP，
+        // 不改变既有 DERP-only/直连路径行为。
+        if !onlyDERP {
+            lock.lock()
+            let relay = relayPaths[dstNodeKey]
+            lock.unlock()
+            if let relay, now.timeIntervalSince(relay.readyAt) < relay.endpoint.steadyLifetime,
+               let wrapped = wrapGeneve(datagram, protocol: Self.geneveProtoWireGuard, control: false, vni: relay.endpoint.vni) {
+                udpTransport.send(wrapped, to: relay.addrPort)
+                if isHandshakeInit, targetRegion > 0 {
+                    ensureDERPConnected(regionID: targetRegion, preferred: targetRegion == home)
+                    lock.lock()
+                    let client = derpClients[targetRegion]
+                    lock.unlock()
+                    client?.sendPacket(datagram, toNodeKey: dstNodeKey)
+                }
+                return
+            }
+        }
+
         if targetRegion > 0 {
             ensureDERPConnected(regionID: targetRegion, preferred: targetRegion == home)
             lock.lock()
@@ -444,6 +535,11 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         pendingDiscoPings.removeAll()
         lastInitiation.removeAll()
         lastCallMeMaybeSentAt.removeAll()
+        pendingRelayAllocs.removeAll()
+        relayHandshakes.removeAll()
+        relayPaths.removeAll()
+        relaySharedKeys.removeAll()
+        lastRelayDiscoveryAt.removeAll()
         wgReceiveHandler = nil
         lock.unlock()
 
@@ -544,6 +640,25 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
             handleSTUNResponse(stun)
             return
         }
+        if let geneve = Self.parseGeneveHeader(datagram) {
+            let payload = Data(datagram[(datagram.startIndex + 8)..<datagram.endIndex])
+            switch geneve.protocol {
+            case Self.geneveProtoDisco:
+                handleDiscoPacket(payload, fromUDP: nil, viaDERPSource: nil, viaDERPRegion: nil,
+                                  viaRelay: (addrPort: srcEP, vni: geneve.vni))
+            case Self.geneveProtoWireGuard:
+                lock.lock()
+                let peerKey = relayPaths.first(where: { $0.value.endpoint.vni == geneve.vni })?.key
+                let cb = wgReceiveHandler
+                lock.unlock()
+                if let peerKey {
+                    cb?(payload, .virtual(id: WGCrypto.hex(from: peerKey)))
+                }
+            default:
+                break
+            }
+            return
+        }
         if isDiscoPacket(datagram) {
             handleDiscoPacket(datagram, fromUDP: srcEP, viaDERPSource: nil, viaDERPRegion: nil)
             return
@@ -558,7 +673,8 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         data.count >= 6 + 32 + 24 + 16 && data.prefix(6) == Self.discoMagic
     }
 
-    private func handleDiscoPacket(_ packet: Data, fromUDP srcEP: WGEndpoint?, viaDERPSource: Data?, viaDERPRegion: Int?) {
+    private func handleDiscoPacket(_ packet: Data, fromUDP srcEP: WGEndpoint?, viaDERPSource: Data?, viaDERPRegion: Int?,
+                                   viaRelay: (addrPort: WGEndpoint, vni: UInt32)? = nil) {
         let base = packet.startIndex
         let senderDiscoPub = Data(packet[(base + 6)..<(base + 38)])
         let nonce = Data(packet[(base + 38)..<(base + 62)])
@@ -566,11 +682,14 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
 
         lock.lock()
         let peer = peersByDiscoKey[senderDiscoPub]
-        let shared = sharedDiscoKeys[senderDiscoPub]
+        let cachedShared = sharedDiscoKeys[senderDiscoPub]
         let onlyDERP = derpOnly
         lock.unlock()
 
-        guard let peer, let shared,
+        // relay server 的 disco 公钥一般也在 netmap 中；不在时按需计算
+        // （BindChallenge 等报文以 serverDisco+VNI 索引在途握手，不依赖 peer 表）。
+        let shared = cachedShared ?? sharedKey(withDiscoPub: senderDiscoPub)
+        guard let shared,
               let plain = TSNaClBox.open(ciphertextWithTag: boxed, nonce24: nonce, sharedKey: shared),
               plain.count >= 2 else {
             return
@@ -581,9 +700,20 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
 
         switch msgType {
         case Self.discoPing:
-            guard body.count >= 12 else { return }
+            guard let peer, body.count >= 12 else { return }
             let txID = Data(body.prefix(12))
-            if let srcEP {
+            if let relay = viaRelay {
+                // 经 UDP relay 转发的 Ping：回 Pong（Src 为 relay AddrPort），
+                // 握手已答挑战时再补发一发 Ping（对端 Ping 可能早于本机绑定完成）。
+                guard !onlyDERP else { return }
+                if let pong = buildDiscoPong(txID: txID, srcEP: relay.addrPort, sharedKey: shared),
+                   let wrapped = wrapGeneve(pong, protocol: Self.geneveProtoDisco, control: false, vni: relay.vni) {
+                    udpTransport.send(wrapped, to: relay.addrPort)
+                }
+                if let key = relayHandshakeKey(forPeer: peer.nodePublicKey, vni: relay.vni) {
+                    sendDiscoPingViaRelay(workKey: key, addrPort: relay.addrPort)
+                }
+            } else if let srcEP {
                 guard !onlyDERP else { return }
                 if let pong = buildDiscoPong(txID: txID, srcEP: srcEP, sharedKey: shared) {
                     udpTransport.send(pong, to: srcEP)
@@ -605,7 +735,13 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
             }
 
         case Self.discoPong:
-            guard !onlyDERP, body.count >= 30, let srcEP else { return }
+            guard let peer, !onlyDERP, body.count >= 30 else { return }
+            if let relay = viaRelay {
+                let txID = Data(body.prefix(12))
+                recordRelayPong(peerNodeKey: peer.nodePublicKey, txID: txID, addrPort: relay.addrPort, vni: relay.vni)
+                return
+            }
+            guard let srcEP else { return }
             let txID = Data(body.prefix(12))
             let now = Date()
             lock.lock()
@@ -629,7 +765,7 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
             }
 
         case Self.discoCallMeMaybe:
-            guard !onlyDERP else { return }
+            guard let peer, !onlyDERP else { return }
             let now = Date()
             var off = body.startIndex
             while off + 18 <= body.endIndex {
@@ -664,6 +800,60 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
                 lock.unlock()
                 client?.sendPacket(cmm, toNodeKey: peer.nodePublicKey)
             }
+
+        case Self.discoBindUDPRelayEndpointChallenge:
+            // 服务端挑战（client 角色）：校验 VNI 与 RemoteKey（= 对端 disco）
+            // 后原样回显 Challenge 于 Answer，再向对端发 Ping。
+            // Challenge 本身是 relay 服务端以 BLAKE2s 密钥 MAC 生成的
+            // （net/udprelay/server.go blakeMACFromBindMsg），client 不计算 MAC。
+            guard !onlyDERP, let relay = viaRelay,
+                  let common = Self.parseBindCommon(body) else { return }
+            let key = Self.relayHandshakeKey(serverDisco: senderDiscoPub, vni: common.vni)
+            lock.lock()
+            guard var work = relayHandshakes[key], !work.answerSent,
+                  work.endpoint.vni == common.vni, common.remoteKey == work.remoteDisco else {
+                lock.unlock()
+                return
+            }
+            let expired = Date().timeIntervalSince(work.startedAt) >= min(work.endpoint.bindLifetime, 30)
+            if expired {
+                relayHandshakes.removeValue(forKey: key)
+                lock.unlock()
+                return
+            }
+            work.answerSent = true
+            relayHandshakes[key] = work
+            lock.unlock()
+            var answerCommon = common
+            answerCommon.challenge = common.challenge // 回显服务端挑战（构造与 disco.go 一致）
+            let answerInner = Data([Self.discoBindUDPRelayEndpointAnswer, 0]) + Self.encodeBindCommon(answerCommon)
+            let answerPkt = sealDisco(answerInner, sharedKey: shared)
+            if let wrapped = wrapGeneve(answerPkt, protocol: Self.geneveProtoDisco, control: true, vni: common.vni) {
+                udpTransport.send(wrapped, to: relay.addrPort)
+            }
+            sendDiscoPingViaRelay(workKey: key, addrPort: relay.addrPort)
+
+        case Self.discoBindUDPRelayEndpoint, Self.discoBindUDPRelayEndpointAnswer,
+             Self.discoAllocateUDPRelayEndpointRequest:
+            // 服务端角色（本机作为 relay server 被绑定/被请求分配）：未实现。
+            Diag.log("ts", "收到 UDP relay 服务端角色报文 type=0x\(String(msgType, radix: 16))，本机不提供 UDP relay 服务，忽略")
+
+        case Self.discoAllocateUDPRelayEndpointResponse:
+            guard !onlyDERP, let serverNodeKey = viaDERPSource,
+                  let parsed = parseAllocateResponse(body) else { return }
+            handleRelayAllocResponse(parsed: parsed, serverNodeKey: serverNodeKey)
+
+        case Self.discoCallMeMaybeVia:
+            guard let peer, !onlyDERP, let info = parseCallMeMaybeVia(body) else { return }
+            guard info.serverDisco.count == 32, info.serverDisco != Data(repeating: 0, count: 32),
+                  !info.addrPorts.isEmpty, info.bindLifetime > 0, info.steadyLifetime > 0,
+                  Self.sortedDiscoPair(info.clientDisco) == Self.sortedDiscoPair([discoKey.publicKey, senderDiscoPub]) else {
+                Diag.log("ts", "CallMeMaybeVia 字段校验失败，忽略")
+                return
+            }
+            Diag.log("ts", "收到 CallMeMaybeVia: vni=\(info.vni) addrPorts=\(info.addrPorts.count)")
+            startRelayHandshake(peerNodeKey: peer.nodePublicKey, remoteDisco: senderDiscoPub, endpoint: info)
+
         default:
             break
         }
@@ -783,15 +973,22 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
         if let cmm = buildDiscoCallMeMaybe(sharedKey: shared) {
             client?.sendPacket(cmm, toNodeKey: peer.nodePublicKey)
         }
+        // 直连探测未果时尝试 UDP relay 路径发现（官方 discoverUDPRelayPathsInterval=30s 节流）。
+        maybeStartRelayDiscovery(for: peer)
     }
 
-    private func buildDiscoPing(sharedKey: Data) -> (packet: Data, txID: Data)? {
+    private func buildDiscoPingInner() -> (inner: Data, txID: Data) {
         let txID = WGCrypto.randomBytes(12)
         var inner = Data(capacity: 2 + 12 + 32)
         inner.append(Self.discoPing)
         inner.append(0)
         inner.append(txID)
         inner.append(nodeKey.publicKey)
+        return (inner, txID)
+    }
+
+    private func buildDiscoPing(sharedKey: Data) -> (packet: Data, txID: Data)? {
+        let (inner, txID) = buildDiscoPingInner()
         let sealed = sealDisco(inner, sharedKey: sharedKey)
         return (sealed, txID)
     }
@@ -817,6 +1014,325 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
             }
         }
         return sealDisco(inner, sharedKey: sharedKey)
+    }
+
+    // MARK: - UDP relay 辅助（Geneve / Bind / Allocate / CallMeMaybeVia）
+
+    private func sharedKey(withDiscoPub pub: Data) -> Data? {
+        lock.lock()
+        if let cached = sharedDiscoKeys[pub] ?? relaySharedKeys[pub] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+        guard let sk = try? TSNaClBox.sharedKey(myPrivate: discoKey, peerPublic: pub) else { return nil }
+        lock.lock()
+        relaySharedKeys[pub] = sk
+        lock.unlock()
+        return sk
+    }
+
+    private func wrapGeneve(_ payload: Data, protocol proto: UInt16, control: Bool, vni: UInt32) -> Data? {
+        var out = Data(capacity: 8 + payload.count)
+        out.append(0)
+        out.append(control ? 0x80 : 0)
+        out.append(UInt8(proto >> 8))
+        out.append(UInt8(proto & 0xFF))
+        let v = vni & 0xFF_FFFF
+        out.append(UInt8((v >> 16) & 0xFF))
+        out.append(UInt8((v >> 8) & 0xFF))
+        out.append(UInt8(v & 0xFF))
+        out.append(0)
+        out.append(payload)
+        return out
+    }
+
+    static func parseGeneveHeader(_ data: Data) -> (protocol: UInt16, vni: UInt32)? {
+        guard data.count >= 8 else { return nil }
+        let b = data.startIndex
+        guard (data[b] >> 6) == 0 else { return nil }
+        let proto = (UInt16(data[b + 2]) << 8) | UInt16(data[b + 3])
+        guard proto == geneveProtoDisco || proto == geneveProtoWireGuard else { return nil }
+        let vni = (UInt32(data[b + 4]) << 16) | (UInt32(data[b + 5]) << 8) | UInt32(data[b + 6])
+        return (proto, vni)
+    }
+
+    private static func be64(_ d: Data, _ offset: Int) -> UInt64 {
+        let b = d.startIndex + offset
+        var v: UInt64 = 0
+        for i in 0..<8 { v = (v << 8) | UInt64(d[b + i]) }
+        return v
+    }
+
+    private static func be32(_ d: Data, _ offset: Int) -> UInt32 {
+        let b = d.startIndex + offset
+        return (UInt32(d[b]) << 24) | (UInt32(d[b + 1]) << 16) | (UInt32(d[b + 2]) << 8) | UInt32(d[b + 3])
+    }
+
+    private static func beData32(_ v: UInt32) -> Data {
+        Data([UInt8((v >> 24) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)])
+    }
+
+    private static func beData64(_ v: UInt64) -> Data {
+        (0..<8).reversed().map { UInt8((v >> (8 * $0)) & 0xFF) }.withUnsafeBufferPointer { Data(buffer: $0) }
+    }
+
+    static func sortedDiscoPair(_ pair: [Data]) -> [Data] {
+        guard pair.count == 2 else { return pair }
+        return [UInt8](pair[0]).lexicographicallyPrecedes([UInt8](pair[1])) ? pair : [pair[1], pair[0]]
+    }
+
+    /// 对齐 disco.BindUDPRelayEndpointCommon 的 72B 线格式：
+    /// VNI BE32 | Generation BE32 | RemoteKey 32B | Challenge 32B。
+    private struct BindCommon {
+        var vni: UInt32
+        var generation: UInt32
+        var remoteKey: Data
+        var challenge: Data
+    }
+
+    private static func encodeBindCommon(_ c: BindCommon) -> Data {
+        var out = Data(capacity: 72)
+        out.append(beData32(c.vni))
+        out.append(beData32(c.generation))
+        out.append(c.remoteKey)
+        out.append(c.challenge)
+        return out
+    }
+
+    private static func parseBindCommon(_ body: Data) -> BindCommon? {
+        guard body.count >= 72 else { return nil }
+        let b = body.startIndex
+        return BindCommon(
+            vni: be32(body, 0),
+            generation: be32(body, 4),
+            remoteKey: Data(body[(b + 8)..<(b + 40)]),
+            challenge: Data(body[(b + 40)..<(b + 72)]))
+    }
+
+    private static func relayHandshakeKey(serverDisco: Data, vni: UInt32) -> String {
+        "\(WGCrypto.hex(from: serverDisco)):\(vni)"
+    }
+
+    private func relayHandshakeKey(forPeer nodeKey: Data, vni: UInt32) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return relayHandshakes.first(where: { $0.value.peerNodeKey == nodeKey && $0.value.endpoint.vni == vni })?.key
+    }
+
+    /// 对齐 disco.UDPRelayEndpoint.encode：ServerDisco | ClientDisco[2] |
+    /// LamportID BE64 | VNI BE32 | BindLifetime BE64(ns) |
+    /// SteadyStateLifetime BE64(ns) | AddrPort[18B]…。
+    private func encodeUDPRelayEndpoint(_ info: UDPRelayEndpointInfo) -> Data {
+        var out = Data(capacity: 124 + 18 * info.addrPorts.count)
+        out.append(info.serverDisco)
+        for cd in info.clientDisco { out.append(cd) }
+        out.append(Self.beData64(info.lamportID))
+        out.append(Self.beData32(info.vni))
+        out.append(Self.beData64(UInt64(max(0, info.bindLifetime * 1e9))))
+        out.append(Self.beData64(UInt64(max(0, info.steadyLifetime * 1e9))))
+        for ap in info.addrPorts {
+            if let e = encodeAddrPort18(ap) { out.append(e) }
+        }
+        return out
+    }
+
+    private func decodeUDPRelayEndpoint(_ body: Data) -> UDPRelayEndpointInfo? {
+        guard body.count >= 124 + 18, (body.count - 124) % 18 == 0 else { return nil }
+        let b = body.startIndex
+        var addrPorts: [WGEndpoint] = []
+        var off = b + 124
+        while off < body.endIndex {
+            guard let ep = parseAddrPort18(Data(body[off..<(off + 18)])) else { return nil }
+            addrPorts.append(ep)
+            off += 18
+        }
+        return UDPRelayEndpointInfo(
+            serverDisco: Data(body[b..<(b + 32)]),
+            clientDisco: [Data(body[(b + 32)..<(b + 64)]), Data(body[(b + 64)..<(b + 96)])],
+            lamportID: Self.be64(body, 96),
+            vni: Self.be32(body, 104),
+            bindLifetime: Double(Self.be64(body, 108)) / 1e9,
+            steadyLifetime: Double(Self.be64(body, 116)) / 1e9,
+            addrPorts: addrPorts)
+    }
+
+    private struct AllocateResponseParsed {
+        var generation: UInt32
+        var info: UDPRelayEndpointInfo
+    }
+
+    /// 对齐 disco.AllocateUDPRelayEndpointResponse：Generation BE32 | UDPRelayEndpoint。
+    private func parseAllocateResponse(_ body: Data) -> AllocateResponseParsed? {
+        guard body.count >= 4 + 124 + 18 else { return nil }
+        guard let info = decodeUDPRelayEndpoint(Data(body[(body.startIndex + 4)..<body.endIndex])) else { return nil }
+        return AllocateResponseParsed(generation: Self.be32(body, 0), info: info)
+    }
+
+    private func parseCallMeMaybeVia(_ body: Data) -> UDPRelayEndpointInfo? {
+        decodeUDPRelayEndpoint(body)
+    }
+
+    private func sendDiscoViaDERP(_ packet: Data, toNodeKey: Data, region: Int) {
+        guard region > 0 else { return }
+        ensureDERPConnected(regionID: region, preferred: region == currentHomeRegion)
+        lock.lock()
+        let client = derpClients[region]
+        lock.unlock()
+        client?.sendPacket(packet, toNodeKey: toNodeKey)
+    }
+
+    private func sendDiscoPingViaRelay(workKey: String, addrPort: WGEndpoint) {
+        lock.lock()
+        guard var work = relayHandshakes[workKey], work.answerSent, work.sentPings.count < 10 else {
+            lock.unlock()
+            return
+        }
+        let (inner, txID) = buildDiscoPingInner()
+        work.sentPings[txID] = Date()
+        relayHandshakes[workKey] = work
+        let remoteDisco = work.remoteDisco
+        let vni = work.endpoint.vni
+        lock.unlock()
+        guard let sharedRemote = sharedKey(withDiscoPub: remoteDisco) else { return }
+        let pkt = sealDisco(inner, sharedKey: sharedRemote)
+        guard let wrapped = wrapGeneve(pkt, protocol: Self.geneveProtoDisco, control: false, vni: vni) else { return }
+        udpTransport.send(wrapped, to: addrPort)
+    }
+
+    private func recordRelayPong(peerNodeKey: Data, txID: Data, addrPort: WGEndpoint, vni: UInt32) {
+        lock.lock()
+        guard let key = relayHandshakes.first(where: { $0.value.peerNodeKey == peerNodeKey && $0.value.endpoint.vni == vni })?.key,
+              let work = relayHandshakes[key], let sentAt = work.sentPings[txID] else {
+            lock.unlock()
+            return
+        }
+        let rtt = Date().timeIntervalSince(sentAt)
+        relayPaths[peerNodeKey] = RelayPathState(endpoint: work.endpoint, addrPort: addrPort, readyAt: Date())
+        relayHandshakes.removeValue(forKey: key)
+        lock.unlock()
+        Diag.log("ts", "UDP relay 路径已就绪: vni=\(vni) rtt=\(Int(rtt * 1000))ms")
+    }
+
+    /// 发起 Bind 握手（对齐 relaymanager.handshakeServerEndpoint 的 client 时序）：
+    /// 向 endpoint 的每个 AddrPort 发 Bind（Geneve Control=true），
+    /// 等 Challenge 后在 handleDiscoPacket 中回 Answer + Ping。
+    private func startRelayHandshake(peerNodeKey: Data, remoteDisco: Data, endpoint info: UDPRelayEndpointInfo) {
+        guard info.serverDisco.count == 32, !info.addrPorts.isEmpty else { return }
+        let key = Self.relayHandshakeKey(serverDisco: info.serverDisco, vni: info.vni)
+        lock.lock()
+        if let existing = relayHandshakes[key], existing.endpoint.lamportID >= info.lamportID {
+            lock.unlock()
+            return
+        }
+        relayHandshakeGeneration &+= 1
+        if relayHandshakeGeneration == 0 { relayHandshakeGeneration &+= 1 }
+        let generation = relayHandshakeGeneration
+        relayHandshakes[key] = RelayHandshakeWork(
+            peerNodeKey: peerNodeKey, remoteDisco: remoteDisco, endpoint: info, generation: generation)
+        lock.unlock()
+        guard let sharedServer = sharedKey(withDiscoPub: info.serverDisco) else {
+            lock.lock(); relayHandshakes.removeValue(forKey: key); lock.unlock()
+            return
+        }
+        let common = BindCommon(vni: info.vni, generation: generation, remoteKey: remoteDisco,
+                                challenge: Data(repeating: 0, count: 32))
+        let inner = Data([Self.discoBindUDPRelayEndpoint, 0]) + Self.encodeBindCommon(common)
+        let pkt = sealDisco(inner, sharedKey: sharedServer)
+        guard let wrapped = wrapGeneve(pkt, protocol: Self.geneveProtoDisco, control: true, vni: info.vni) else { return }
+        for ap in info.addrPorts {
+            udpTransport.send(wrapped, to: ap)
+        }
+        Diag.log("ts", "UDP relay bind 已发送: vni=\(info.vni) addrs=\(info.addrPorts.count) gen=\(generation)")
+    }
+
+    private func handleRelayAllocResponse(parsed: AllocateResponseParsed, serverNodeKey: Data) {
+        let info = parsed.info
+        lock.lock()
+        var matchedKey: String?
+        for (k, w) in pendingRelayAllocs
+        where w.generation == parsed.generation && w.serverNodeKey == serverNodeKey {
+            if Self.sortedDiscoPair(info.clientDisco) == Self.sortedDiscoPair([discoKey.publicKey, w.remoteDisco]) {
+                matchedKey = k
+                break
+            }
+        }
+        let work = matchedKey.flatMap { pendingRelayAllocs.removeValue(forKey: $0) }
+        let remotePeer = work.flatMap { peersByNodeKey[$0.remoteNodeKey] }
+        let home = homeRegionID
+        lock.unlock()
+        guard let work else {
+            Diag.log("ts", "UDP relay Allocate 响应无对应在途请求（gen=\(parsed.generation)），丢弃")
+            return
+        }
+        if Date().timeIntervalSince(work.sentAt) > 10 {
+            Diag.log("ts", "UDP relay Allocate 响应迟到（>10s），丢弃")
+            return
+        }
+        guard info.serverDisco.count == 32, info.serverDisco != Data(repeating: 0, count: 32),
+              !info.addrPorts.isEmpty, info.bindLifetime > 0, info.steadyLifetime > 0 else {
+            Diag.log("ts", "UDP relay Allocate 响应字段校验失败，丢弃")
+            return
+        }
+        // 对齐官方时序：分配成功后先向对端发 CallMeMaybeVia（DERP），再发起本机 Bind。
+        if let remotePeer,
+           let sharedRemote = sharedKey(withDiscoPub: work.remoteDisco) {
+            let inner = Data([Self.discoCallMeMaybeVia, 0]) + encodeUDPRelayEndpoint(info)
+            let pkt = sealDisco(inner, sharedKey: sharedRemote)
+            sendDiscoViaDERP(pkt, toNodeKey: work.remoteNodeKey,
+                             region: remotePeer.homeDERP > 0 ? remotePeer.homeDERP : home)
+        }
+        startRelayHandshake(peerNodeKey: work.remoteNodeKey, remoteDisco: work.remoteDisco, endpoint: info)
+    }
+
+    /// 向所有已知 peer relay server 请求为 (本机, remote) 分配端点。
+    /// 官方门控为对端 Cap>=121 且对端持有 RelayTarget peer cap；本机
+    /// PeerPathInfo 不携带 cap/过滤信息（Runtime 不在独占文件内），
+    /// 故对全部 peer 尝试、靠对端 magicsock 自行门控与 10s 超时过滤，
+    /// 无可用 relay 时保持 DERP 回落（见报告边界）。
+    private func maybeStartRelayDiscovery(for peer: PeerPathInfo) {
+        guard !derpOnly, let remoteDisco = peer.discoPublicKey else { return }
+        let now = Date()
+        lock.lock()
+        guard running else { lock.unlock(); return }
+        if let path = relayPaths[peer.nodePublicKey],
+           now.timeIntervalSince(path.readyAt) < path.endpoint.steadyLifetime {
+            lock.unlock()
+            return
+        }
+        if let last = lastRelayDiscoveryAt[peer.nodePublicKey], now.timeIntervalSince(last) < 30 {
+            lock.unlock()
+            return
+        }
+        lastRelayDiscoveryAt[peer.nodePublicKey] = now
+        let servers = peersByNodeKey.values.filter {
+            $0.nodePublicKey != peer.nodePublicKey && $0.discoPublicKey != nil
+        }
+        let home = homeRegionID
+        lock.unlock()
+        guard !servers.isEmpty else { return }
+        let pair = Self.sortedDiscoPair([discoKey.publicKey, remoteDisco])
+        for server in servers {
+            guard let serverDisco = server.discoPublicKey else { continue }
+            lock.lock()
+            relayAllocGeneration &+= 1
+            if relayAllocGeneration == 0 { relayAllocGeneration &+= 1 }
+            let generation = relayAllocGeneration
+            lock.unlock()
+            var inner = Data([Self.discoAllocateUDPRelayEndpointRequest, 0])
+            inner.append(pair[0])
+            inner.append(pair[1])
+            inner.append(Self.beData32(generation))
+            guard let sharedServer = sharedKey(withDiscoPub: serverDisco) else { continue }
+            let pkt = sealDisco(inner, sharedKey: sharedServer)
+            lock.lock()
+            pendingRelayAllocs["\(WGCrypto.hex(from: server.nodePublicKey)):\(WGCrypto.hex(from: peer.nodePublicKey))"] =
+                PendingRelayAlloc(generation: generation, serverNodeKey: server.nodePublicKey,
+                                  remoteNodeKey: peer.nodePublicKey, remoteDisco: remoteDisco, sentAt: now)
+            lock.unlock()
+            sendDiscoViaDERP(pkt, toNodeKey: server.nodePublicKey,
+                             region: server.homeDERP > 0 ? server.homeDERP : home)
+        }
+        Diag.log("ts", "UDP relay 分配请求已发送: servers=\(servers.count)")
     }
 
     private func sealDisco(_ inner: Data, sharedKey: Data) -> Data {

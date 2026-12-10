@@ -19,6 +19,12 @@ final class TSStateStore: @unchecked Sendable {
         var loggedIn: Bool
         var selfIPs: [String]
         var tailnet: String
+        // TKA（tailnet lock）持久化：有序原始 CBOR AUM 链的十六进制
+        // （genesis checkpoint 起）。可选字段保证旧状态文件缺失时解码为 nil。
+        var tkaAUMChainHex: [String]? = nil
+        // 本机 tailnet-lock Ed25519 私钥种子（32B）：节点密钥轮换后重签
+        // NodeKeySignature 用。同样可选以兼容旧状态文件，缺失时首次访问生成。
+        var networkLockPrivateHex: String? = nil
     }
 
     let stateDir: String
@@ -123,11 +129,49 @@ final class TSStateStore: @unchecked Sendable {
         state.loggedIn = false
         state.selfIPs = []
         state.tailnet = ""
+        // 退出登录同时清除 TKA 链与本机 NL 密钥：换号后须重新 bootstrap，
+        // 且旧 NL 私钥不得再用于为新账号的节点密钥签名。
+        state.tkaAUMChainHex = nil
+        state.networkLockPrivateHex = nil
         saveLocked()
         syncLegacyMarkerLocked(loggedIn: false)
         let cachePath = (stateDir as NSString).appendingPathComponent("native-ts-netmap-cache.json")
         try? FileManager.default.removeItem(atPath: cachePath)
         lock.unlock()
+    }
+
+    /// 已持久化的 TKA AUM 原始链（缺失/损坏视为未启用 TKA）。
+    var tkaAUMChain: [Data] {
+        lock.lock(); defer { lock.unlock() }
+        guard let hexes = state.tkaAUMChainHex else { return [] }
+        return hexes.compactMap { WGCrypto.data(fromHex: $0) }
+    }
+
+    func saveTKAAUMChain(_ chain: [Data]) {
+        lock.lock()
+        state.tkaAUMChainHex = chain.map { WGCrypto.hex(from: $0) }
+        saveLocked()
+        lock.unlock()
+    }
+
+    /// 本机 tailnet-lock Ed25519 私钥：旧状态文件缺字段（或已清除）时
+    /// 首次访问生成并落盘；轮换 nodeKey 不轮换此密钥（对齐官方 persist）。
+    var networkLockPrivateKey: Curve25519.Signing.PrivateKey {
+        lock.lock(); defer { lock.unlock() }
+        if let hex = state.networkLockPrivateHex,
+           let seed = WGCrypto.data(fromHex: hex), seed.count == 32,
+           let priv = try? Curve25519.Signing.PrivateKey(rawRepresentation: seed) {
+            return priv
+        }
+        let fresh = Curve25519.Signing.PrivateKey()
+        state.networkLockPrivateHex = WGCrypto.hex(from: fresh.rawRepresentation)
+        saveLocked()
+        return fresh
+    }
+
+    /// 对齐 key.TLPublic.MarshalText 的 "nlpub:<hex>" 形式。
+    var networkLockPublicString: String {
+        "nlpub:\(WGCrypto.hex(from: networkLockPrivateKey.publicKey.rawRepresentation))"
     }
 
     /// 本地 NetMap 缓存（对齐 Tailscale v1.104 netmapcache），加速启动并在控制面短暂不可达时保持连通。

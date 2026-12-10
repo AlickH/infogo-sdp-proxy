@@ -72,6 +72,13 @@ final class TSControlClient: @unchecked Sendable {
     private var mapSessionSeq: Int64?
     private var lastPingURL = ""
     private var lastPopBrowserURL = ""
+    // TKA 同步状态（对齐官方 LocalBackend.tkaSyncIfNeeded 的输入/输出）：
+    // lastTKAInfo 为最近一次 MapResponse.TKAInfo；同步未完成时挂起最新一份
+    // MapResponse，同步成功后补应用（避免用未验证的 netmap 先行上线）。
+    private var lastTKAInfo: TSControlTypes.TKAInfo?
+    private var tkaSyncInFlight = false
+    private var pendingTKAMapResponse: TSControlTypes.MapResponse?
+    private var tkaVerifiedPeerCache: [String: Bool] = [:]
     private var registerInFlight = false
     private var reconnectAttempt = 0
     private var retryAfterDelay: TimeInterval? = nil
@@ -166,6 +173,10 @@ final class TSControlClient: @unchecked Sendable {
         lastAuthURL = ""
         mapSessionHandle = nil
         mapSessionSeq = nil
+        lastTKAInfo = nil
+        tkaSyncInFlight = false
+        pendingTKAMapResponse = nil
+        tkaVerifiedPeerCache.removeAll()
         lastPingURL = ""
         lastPopBrowserURL = ""
         registerInFlight = false
@@ -448,7 +459,8 @@ final class TSControlClient: @unchecked Sendable {
         )
     }
 
-    private func sendRegister(interactive: Bool, followupURL: String? = nil) {
+    private func sendRegister(interactive: Bool, followupURL: String? = nil,
+                              resignSignature: Data? = nil, oldNodeKey: String? = nil) {
         lock.lock()
         if registerInFlight {
             lock.unlock()
@@ -472,7 +484,10 @@ final class TSControlClient: @unchecked Sendable {
             Hostinfo: makeHostinfo(),
             Followup: followupURL,
             Expiry: nil,
-            Ephemeral: cfg.ephemeral
+            Ephemeral: cfg.ephemeral,
+            OldNodeKey: oldNodeKey,
+            NLKey: stateStore.networkLockPublicString,
+            NodeKeySignature: resignSignature?.base64EncodedString()
         )
         guard let body = try? JSONEncoder().encode(reqObj) else {
             lock.lock(); registerInFlight = false; lock.unlock()
@@ -497,6 +512,13 @@ final class TSControlClient: @unchecked Sendable {
                 }
                 if let errMsg = resp.Error, !errMsg.isEmpty {
                     self.emit(.error(errMsg))
+                    return
+                }
+                // 对齐官方 doLogin：NodeKeySignature 非空即要求轮换 nodeKey
+                // 并以 NL 私钥重签旧签名后重新注册（mustRegen 分支），
+                // 优先于 NodeKeyExpired 处理。
+                if let nksB64 = resp.NodeKeySignature, !nksB64.isEmpty {
+                    self.handleRegisterNodeKeySignature(nksB64: nksB64, authorizedNodePub: reqNodePub)
                     return
                 }
                 if resp.NodeKeyExpired == true {
@@ -630,18 +652,23 @@ final class TSControlClient: @unchecked Sendable {
     }
 
     private func postH2JSON(path: String, body: Data, conn c: NWConnection, session: TSNoiseSession,
+                            method: String = "POST",
                             completion: @escaping @Sendable (Result<Data, Error>) -> Void) {
         let sid = allocateStreamID()
         streamBodies[sid] = Data()
         streamCompletions[sid] = completion
-        sendH2Post(streamID: sid, path: path, body: body, conn: c, session: session)
+        sendH2Post(streamID: sid, path: path, body: body, conn: c, session: session, method: method)
     }
 
-    private func sendH2Post(streamID: UInt32, path: String, body: Data, conn c: NWConnection, session: TSNoiseSession) {
+    private func sendH2Post(streamID: UInt32, path: String, body: Data, conn c: NWConnection, session: TSNoiseSession,
+                            method: String = "POST") {
         // HPACK 无索引字面量编码（静态表索引 + 字面量）
         let authority = currentHost.isEmpty ? "unused" : currentHost
         var hdr = Data()
-        hdr.append(0x83) // :method = POST (static table index 3)
+        // :method 索引字段：GET = 静态表索引 2 (0x82)，POST = 索引 3 (0x83)。
+        // TKA 的 bootstrap/sync RPC 官方用 GET 携带 JSON 体（ipnlocal 的
+        // tkaFetchBootstrap/tkaDoSyncOffer/tkaDoSyncSend），这里保持一致。
+        hdr.append(method == "GET" ? 0x82 : 0x83)
         hdr.append(0x87) // :scheme = https (static table index 7)
         appendHPACKLiteral(&hdr, name: ":path", value: path)
         appendHPACKLiteral(&hdr, name: ":authority", value: authority)
@@ -782,11 +809,51 @@ final class TSControlClient: @unchecked Sendable {
 
     private func applyMapResponse(_ resp: TSControlTypes.MapResponse) {
         handleMapSessionAndSideEffects(resp)
+        if let info = resp.TKAInfo {
+            lock.lock()
+            lastTKAInfo = info
+            lock.unlock()
+            if tkaGateIfNeeded(resp, info) { return }
+        }
+        applyMapResponseNow(resp)
+    }
+
+    /// TKA 未就绪（无本地 Authority 或 Head 与控制面不一致）时挂起本响应，
+    /// 待 /machine/tka/bootstrap + sync/offer|send 完成后补应用；
+    /// 返回 true 表示已挂起。Disabled 分支见 runTKASync 的说明。
+    private func tkaGateIfNeeded(_ resp: TSControlTypes.MapResponse, _ info: TSControlTypes.TKAInfo) -> Bool {
+        if info.Disabled == true {
+            // 停用需 Argon2id(p=4) 验证 disablement secret，本仓 Argon2id
+            // 仅支持 p=1（SnellArgon2id），无法验证：记日志保持 TKA 启用，
+            // 不应用未验证的停用（官方tkaApplyDisablementLocked 失败时同理）。
+            if currentTKAAuthority() != nil {
+                Diag.log("ts", "控制面要求停用 Tailnet Lock，但本机不支持 Argon2id(p=4) 校验 disablement secret，保持 TKA 启用")
+            }
+            return false
+        }
+        let wantHead = info.Head ?? ""
+        guard !wantHead.isEmpty else { return false }
+        if let auth = currentTKAAuthority(), auth.headText == wantHead { return false }
+        lock.lock()
+        pendingTKAMapResponse = resp
+        let inFlight = tkaSyncInFlight
+        if !inFlight { tkaSyncInFlight = true }
+        lock.unlock()
+        if !inFlight {
+            Diag.log("ts", "TKA Head 不一致（want=\(wantHead)），启动 bootstrap/sync")
+            runTKASync(wantHead: wantHead)
+        }
+        return true
+    }
+
+    private func applyMapResponseNow(_ resp: TSControlTypes.MapResponse) {
         if resp.KeepAlive == true && resp.Node == nil && resp.Peers == nil
             && resp.PeersChanged == nil && resp.PeersChangedPatch == nil
             && resp.PeersRemoved == nil && resp.DERPMap == nil {
             return
         }
+        // TKA 启用时先重放本地链得到 Authority，过滤在锁内与 netMap 合并一并完成。
+        let tkaAuthority = currentTKAAuthority()
         lock.lock()
         if let node = resp.Node {
             netMap.selfNode = node
@@ -829,6 +896,7 @@ final class TSControlClient: @unchecked Sendable {
                 if let capMap = patch.CapMap { peer.CapMap = capMap }
                 if let eps = patch.Endpoints, !eps.isEmpty { peer.Endpoints = eps }
                 if let key = patch.Key, !key.isEmpty { peer.Key = key }
+                if let sig = patch.KeySignature, !sig.isEmpty { peer.KeySignature = sig }
                 if let disco = patch.DiscoKey, !disco.isEmpty { peer.DiscoKey = disco }
                 if let online = patch.Online { peer.Online = online }
                 netMap.peers[patch.NodeID] = peer
@@ -837,16 +905,257 @@ final class TSControlClient: @unchecked Sendable {
         if let removed = resp.PeersRemoved {
             for id in removed { netMap.peers.removeValue(forKey: id) }
         }
+        // 对齐官方 tkaFilterNetmapLocked：TKA 启用时签名缺失/无效的 peer
+        // 直接从 netmap 剔除（不进快照/缓存）；自身签名无效则锁定为
+        // NeedsLogin、不下发 netmap（任务要求：校验失败保持 NeedsLogin）。
+        var tkaSelfLockedOut = false
+        if let authority = tkaAuthority {
+            if let selfNode = netMap.selfNode,
+               !verifyNodeKeySignatureLocked(nodeKeyString: selfNode.Key, sigB64: selfNode.KeySignature, authority: authority) {
+                tkaSelfLockedOut = true
+                Diag.log("ts", "Tailnet Lock: 本节点签名验证失败，锁定为 NeedsLogin（self nodekey=\(selfNode.Key ?? "")）")
+            }
+            if !tkaSelfLockedOut {
+                var dropped: [Int64] = []
+                for (id, peer) in netMap.peers
+                where !verifyNodeKeySignatureLocked(nodeKeyString: peer.Key, sigB64: peer.KeySignature, authority: authority) {
+                    dropped.append(id)
+                }
+                for id in dropped {
+                    Diag.log("ts", "Tailnet Lock: 剔除未授权 peer id=\(id)（签名缺失或无效）")
+                    netMap.peers.removeValue(forKey: id)
+                }
+            }
+        }
         reconnectAttempt = 0
         retryAfterDelay = nil
         let snapshot = netMap
         lock.unlock()
 
+        if tkaSelfLockedOut {
+            lock.lock()
+            backendState = "NeedsLogin"
+            lock.unlock()
+            emit(.error("Tailnet Lock 节点密钥签名验证失败"))
+            emit(.stateChanged("NeedsLogin"))
+            return
+        }
         if !snapshot.selfIPs.isEmpty {
             stateStore.markLoggedIn(selfIPs: snapshot.selfIPs, tailnet: snapshot.tailnet)
             stateStore.saveNetMapCache(snapshot)
         }
         emit(.netMapUpdated(snapshot))
+    }
+
+    // MARK: - TKA 同步与节点签名处理
+
+    /// 从 StateStore 持久化链重放 Authority（无链即未启用 TKA）。
+    private func currentTKAAuthority() -> TSControlTypes.TKA.AuthorityState? {
+        let chain = stateStore.tkaAUMChain
+        guard !chain.isEmpty else { return nil }
+        return TSControlTypes.TKA.replay(chain: chain)
+    }
+
+    /// 调用方须持有 lock（缓存一致性）。签名缺失一律视为未授权。
+    private func verifyNodeKeySignatureLocked(nodeKeyString: String?, sigB64: String?,
+                                              authority: TSControlTypes.TKA.AuthorityState) -> Bool {
+        guard let nodeKeyString, let raw = TSControlTypes.rawKeyData(nodeKeyString),
+              let sigB64, !sigB64.isEmpty, let sigData = Data(base64Encoded: sigB64) else { return false }
+        let cacheKey = "\(nodeKeyString)|\(sigB64)"
+        if let cached = tkaVerifiedPeerCache[cacheKey] { return cached }
+        let ok = TSControlTypes.TKA.nodeKeyAuthorized(nodePublicRaw: raw, nksRaw: sigData, authority: authority)
+        tkaVerifiedPeerCache[cacheKey] = ok
+        return ok
+    }
+
+    private func tkaLockedOut(_ reason: String) {
+        Diag.log("ts", "Tailnet Lock: \(reason)")
+        lock.lock()
+        backendState = "NeedsLogin"
+        lock.unlock()
+        emit(.error(reason))
+        emit(.stateChanged("NeedsLogin"))
+    }
+
+    /// 处理 RegisterResponse.NodeKeySignature：已有 Authority 时先验证旧签名
+    /// 确实授权本次注册的 nodeKey；随后轮换 nodeKey 并用 NL 私钥重签，
+    /// 以 SigRotation 形式随下一次 register 回带（对齐官方 mustRegen 流程）。
+    private func handleRegisterNodeKeySignature(nksB64: String, authorizedNodePub: String) {
+        guard let nksData = Data(base64Encoded: nksB64), !nksData.isEmpty else {
+            tkaLockedOut("RegisterResponse.NodeKeySignature base64 非法")
+            return
+        }
+        if let authority = currentTKAAuthority() {
+            guard let raw = TSControlTypes.rawKeyData(authorizedNodePub) else {
+                tkaLockedOut("RegisterResponse.NodeKeySignature 对应的 nodeKey 非法")
+                return
+            }
+            guard TSControlTypes.TKA.nodeKeyAuthorized(nodePublicRaw: raw, nksRaw: nksData, authority: authority) else {
+                tkaLockedOut("RegisterResponse.NodeKeySignature 验证失败，拒绝继续注册")
+                return
+            }
+        } else {
+            // 尚无 Authority（首次注册先于 Map）：与官方一致不在此步强验，
+            // 重签后对端/Map 阶段过滤仍会按 Authority 把关。
+            Diag.log("ts", "尚未建立 TKA Authority，暂无法验证 RegisterResponse.NodeKeySignature；先轮换重签")
+        }
+        let oldPub = authorizedNodePub
+        stateStore.rotateNodeKey()
+        guard let newRaw = TSControlTypes.rawKeyData(stateStore.nodePublicString),
+              let resigned = TSControlTypes.TKA.resignNKS(newNodePublicRaw: newRaw, oldNKSRaw: nksData,
+                                                          signer: stateStore.networkLockPrivateKey) else {
+            tkaLockedOut("重签 NodeKeySignature 失败")
+            return
+        }
+        Diag.log("ts", "已用 NL 私钥重签 NodeKeySignature，重新注册")
+        sendRegister(interactive: false, followupURL: nil, resignSignature: resigned, oldNodeKey: oldPub)
+    }
+
+    /// GET 携带 JSON 的 Noise RPC（官方 ipnlocal TKA RPC 同形态）。
+    private func tkaRPC(path: String, body: Data, completion: @escaping @Sendable (Result<Data, Error>) -> Void) {
+        lock.lock()
+        let isRunning = running
+        let c = conn
+        let session = noiseSession
+        lock.unlock()
+        guard isRunning, let c, let session else {
+            completion(.failure(WGError.invalidConfig("TKA RPC 无可用控制面连接")))
+            return
+        }
+        postH2JSON(path: path, body: body, conn: c, session: session, method: "GET", completion: completion)
+    }
+
+    /// 完整引导/同步链：无 Authority 时先 /machine/tka/bootstrap 取 genesis
+    /// checkpoint 并落盘，再走 sync/offer（应用 MissingAUMs，整批原子校验）
+    /// 与 sync/send（回告 Head）。失败即锁定 NeedsLogin 并丢弃挂起的响应。
+    private func runTKASync(wantHead: String) {
+        let finish: @Sendable (Result<Void, Error>) -> Void = { [weak self] result in
+            guard let self else { return }
+            self.lock.lock()
+            self.tkaSyncInFlight = false
+            let pending = self.pendingTKAMapResponse
+            self.pendingTKAMapResponse = nil
+            self.lock.unlock()
+            switch result {
+            case .success:
+                Diag.log("ts", "TKA 同步完成（wantHead=\(wantHead)）")
+                if let pending { self.applyMapResponseNow(pending) }
+            case .failure(let err):
+                self.tkaLockedOut("TKA 同步失败: \(err.localizedDescription)")
+            }
+        }
+        if currentTKAAuthority() != nil {
+            tkaSyncOfferStep(completion: finish)
+        } else {
+            tkaBootstrapStep { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success:
+                    self.tkaSyncOfferStep(completion: finish)
+                case .failure(let err):
+                    finish(.failure(err))
+                }
+            }
+        }
+    }
+
+    private func tkaBootstrapStep(completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
+        let req = TSControlTypes.TKABootstrapRequest(NodeKey: stateStore.nodePublicString, Head: "")
+        guard let body = try? JSONEncoder().encode(req) else {
+            completion(.failure(WGError.invalidConfig("TKABootstrapRequest 编码失败")))
+            return
+        }
+        tkaRPC(path: "/machine/tka/bootstrap", body: body) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let err):
+                completion(.failure(err))
+            case .success(let data):
+                guard let resp = try? JSONDecoder().decode(TSControlTypes.TKABootstrapResponse.self, from: data),
+                      let genesisB64 = resp.GenesisAUM, !genesisB64.isEmpty,
+                      let genesisRaw = Data(base64Encoded: genesisB64),
+                      let authority = TSControlTypes.TKA.bootstrapAuthority(genesisRaw: genesisRaw) else {
+                    completion(.failure(WGError.invalidConfig("/machine/tka/bootstrap 响应非法或缺 genesis AUM")))
+                    return
+                }
+                self.stateStore.saveTKAAUMChain(authority.chain)
+                Diag.log("ts", "TKA bootstrap 完成，genesis head=\(authority.headText)")
+                completion(.success(()))
+            }
+        }
+    }
+
+    private func tkaSyncOfferStep(completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
+        guard let authority = currentTKAAuthority() else {
+            completion(.failure(WGError.invalidConfig("TKA sync/offer 前无 Authority")))
+            return
+        }
+        let req = TSControlTypes.TKASyncOfferRequest(
+            NodeKey: stateStore.nodePublicString,
+            Head: authority.headText,
+            Ancestors: TSControlTypes.TKA.syncOfferAncestors(chain: stateStore.tkaAUMChain))
+        guard let body = try? JSONEncoder().encode(req) else {
+            completion(.failure(WGError.invalidConfig("TKASyncOfferRequest 编码失败")))
+            return
+        }
+        tkaRPC(path: "/machine/tka/sync/offer", body: body) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let err):
+                completion(.failure(err))
+            case .success(let data):
+                guard let resp = try? JSONDecoder().decode(TSControlTypes.TKASyncOfferResponse.self, from: data) else {
+                    completion(.failure(WGError.invalidConfig("/machine/tka/sync/offer 响应解码失败")))
+                    return
+                }
+                let missingB64 = resp.MissingAUMs ?? []
+                let missing = missingB64.compactMap { Data(base64Encoded: $0) }
+                guard missing.count == missingB64.count else {
+                    completion(.failure(WGError.invalidConfig("/machine/tka/sync/offer MissingAUMs base64 非法")))
+                    return
+                }
+                if !missing.isEmpty {
+                    // 线性链原子应用：父哈希不连续（分叉）或任一签名无效整批拒绝。
+                    guard let next = TSControlTypes.TKA.applying(authority: authority, aumRaws: missing) else {
+                        completion(.failure(WGError.invalidConfig("TKA MissingAUMs 校验失败（分叉或签名无效）")))
+                        return
+                    }
+                    self.stateStore.saveTKAAUMChain(next.chain)
+                    Diag.log("ts", "TKA 应用增量 AUM x\(missing.count)，head=\(next.headText)")
+                }
+                self.tkaSyncSendStep(completion: completion)
+            }
+        }
+    }
+
+    private func tkaSyncSendStep(completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
+        guard let authority = currentTKAAuthority() else {
+            completion(.failure(WGError.invalidConfig("TKA sync/send 前无 Authority")))
+            return
+        }
+        // MissingAUMs 恒空：本实现从不生成新的 AUM，无可回告控制面的增量；
+        // 官方的 MissingAUMs(storage, controlOffer) 计算未实现（见报告边界）。
+        let req = TSControlTypes.TKASyncSendRequest(
+            NodeKey: stateStore.nodePublicString,
+            Head: authority.headText,
+            MissingAUMs: [],
+            Interactive: false)
+        guard let body = try? JSONEncoder().encode(req) else {
+            completion(.failure(WGError.invalidConfig("TKASyncSendRequest 编码失败")))
+            return
+        }
+        tkaRPC(path: "/machine/tka/sync/send", body: body) { result in
+            switch result {
+            case .failure(let err):
+                completion(.failure(err))
+            case .success(let data):
+                if let resp = try? JSONDecoder().decode(TSControlTypes.TKASyncSendResponse.self, from: data),
+                   let head = resp.Head, head != authority.headText {
+                    Diag.log("ts", "TKA desync: 本机 head=\(authority.headText) 与控制面=\(head) 不一致")
+                }
+                completion(.success(()))
+            }
+        }
     }
 
     private func sendOverNoise(_ plaintext: Data, conn c: NWConnection, session: TSNoiseSession) {
