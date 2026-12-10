@@ -29,7 +29,7 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
     var addresses: [String] { [] }
     private(set) var dnsServers: [String] = []
     private(set) var dnsMatchDomain = ""
-    private(set) var mtu = 1380
+    private(set) var mtu = 1400
     private(set) var outboundTargets: [String] = []
 
     /// 本节点在 EasyTier 网络里的虚拟 IPv4；dispatcher 用它改写源地址。
@@ -62,14 +62,13 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
 
     var supportsBatchedDeliver: Bool { true }
 
-    /// 默认 STUN 服务器列表：优先使用国内物理网卡直出可达的节点，避免因
-    /// `stun.l.google.com` 超时导致对称 NAT 退化成硬对称（错过 EasySym 端口预测）。
+    /// 默认 STUN 服务器列表（官方 `DEFAULT_UDP_STUN_SERVERS`）：txt 动态列表居首，
+    /// 其后为 miwifi/bilibili/hitv 固定项；引擎层对 txt: 条目做 TXT 解析展开。
     static let defaultSTUNServers = [
+        "txt:stun.easytier.cn",
         "udp://stun.miwifi.com:3478",
         "udp://stun.chat.bilibili.com:3478",
-        "udp://stun.hitv.com:3478",
-        "udp://stun.nextcloud.com:3478",
-        "udp://stun.cdnbye.com:3478"
+        "udp://stun.hitv.com:3478"
     ]
 
     init(name: String) {
@@ -285,7 +284,7 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
             advertisedRoutes: Self.stringList(config, "advertisedRoutes", "advertised-routes", "proxy-networks"),
             exitNodes: Self.stringList(config, "exitNodes", "exit-nodes"),
             enableExitNode: enableExitNode,
-            mtu: Self.int(config, "mtu") ?? 1380,
+            mtu: Self.int(config, "mtu") ?? 1400,
             disableP2P: Self.bool(config, "disableP2P", "disable-p2p"),
             p2pOnly: Self.bool(config, "p2pOnly", "p2p-only"),
             disableUDPHolePunching: Self.bool(config, "disableUDPHolePunching",
@@ -311,7 +310,8 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
             trustedPeerPublicKeys: Self.stringList(
                 config,
                 "trustedPeerPublicKeys", "trusted-peer-public-keys", "peer-public-key"
-            )
+            ),
+            defaultProtocol: Self.string(config, "defaultProtocol", "default-protocol") ?? ""
         )
     }
 

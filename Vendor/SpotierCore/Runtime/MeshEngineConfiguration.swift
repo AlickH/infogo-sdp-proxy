@@ -58,6 +58,8 @@ struct MeshEngineConfiguration: Equatable {
     var disableEncryption: Bool
     /// Secure Mode 可信对端静态公钥白名单（base64 或 hex 32B X25519 公钥；空 = 不启用 Pin）。
     var trustedPeerPublicKeys: [String]
+    /// 官方 `--default-protocol`：直连候选排序中优先于 udp 的协议名（如 tcp）；空 = 不指定，仅 udp 优先。
+    var defaultProtocol: String
 
     init(
         networkName: String,
@@ -71,7 +73,7 @@ struct MeshEngineConfiguration: Equatable {
         advertisedRoutes: [String] = [],
         exitNodes: [String] = [],
         enableExitNode: Bool = false,
-        mtu: Int = 1380,
+        mtu: Int = 1400,
         disableP2P: Bool = false,
         p2pOnly: Bool = false,
         disableUDPHolePunching: Bool = false,
@@ -88,7 +90,8 @@ struct MeshEngineConfiguration: Equatable {
         latencyFirst: Bool = false,
         encryptionAlgorithm: String = "aes-gcm",
         disableEncryption: Bool = false,
-        trustedPeerPublicKeys: [String] = []
+        trustedPeerPublicKeys: [String] = [],
+        defaultProtocol: String = ""
     ) {
         self.networkName = networkName
         self.networkSecret = networkSecret
@@ -119,6 +122,9 @@ struct MeshEngineConfiguration: Equatable {
         self.encryptionAlgorithm = encryptionAlgorithm
         self.disableEncryption = disableEncryption
         self.trustedPeerPublicKeys = trustedPeerPublicKeys
+        self.defaultProtocol = defaultProtocol
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
     }
 
     func validate() throws {

@@ -80,7 +80,9 @@ final class ETWireEngine: @unchecked Sendable {
 
     // MARK: - 内部状态
 
-    private let stateLock = NSLock()
+    // 递归锁：natInfo/configurationSnapshot 等加锁 getter 可能在已持锁的
+    // 内部路径（sendSync→selfPeerInfo）中被调用。
+    private let stateLock = NSRecursiveLock()
     private let trafficLock = NSLock()
     private var peerTrafficStats: [UInt32: (rxBytes: UInt64, txBytes: UInt64)] = [:]
     private var closedLinksRxBytes: UInt64 = 0
@@ -121,13 +123,126 @@ final class ETWireEngine: @unchecked Sendable {
     private var startedAt = Date()
 
     // RPC：所有服务共用一套 transaction 表，响应可能从任意一条链路回来
-    // （经 relay 转发的请求尤其如此）。
+    //（经 relay 转发的请求尤其如此）。pending 项是独立状态盒：超时闭包只捕获盒本身，
+    // 引擎提前释放也不会丢 completion；stop 时统一 flush 为失败。
+    private final class PendingRPCBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var completion: ((Result<Data, Error>) -> Void)?
+
+        init(_ completion: @escaping (Result<Data, Error>) -> Void) {
+            self.completion = completion
+        }
+
+        func complete(with result: Result<Data, Error>) {
+            lock.lock()
+            let pending = completion
+            completion = nil
+            lock.unlock()
+            pending?(result)
+        }
+    }
+
+    /// attemptP2P 双路竞速门控：首胜 resume true 并取消败者；两路都失败 resume false。
+    private final class ETP2PRaceGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Bool, Never>?
+        private var tasks: [Task<Void, Never>] = []
+        private var failures = 0
+        private let expected: Int
+        private var finished = false
+
+        init(continuation: CheckedContinuation<Bool, Never>, expected: Int) {
+            self.continuation = continuation
+            self.expected = expected
+        }
+
+        func add(_ task: Task<Void, Never>) {
+            lock.lock()
+            if finished {
+                lock.unlock()
+                task.cancel()
+                return
+            }
+            tasks.append(task)
+            lock.unlock()
+        }
+
+        func claimWin() {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            let pending = continuation
+            let current = tasks
+            continuation = nil
+            lock.unlock()
+            current.forEach { $0.cancel() }
+            pending?.resume(returning: true)
+        }
+
+        func failOne() {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            failures += 1
+            guard failures >= expected else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            let pending = continuation
+            continuation = nil
+            lock.unlock()
+            pending?.resume(returning: false)
+        }
+    }
+
     private let rpcLock = NSLock()
-    private var pendingRPC: [Int64: (Result<Data, Error>) -> Void] = [:]
+    private var pendingRPC: [Int64: PendingRPCBox] = [:]
     private var rpcTransactionID: Int64 = Int64.random(in: 1..<Int64.max)
 
-    /// 本机 UDP NAT 探测结果（异步更新；为空表示尚未探测 / 未配置 STUN）。
-    private(set) var natInfo: NATDetectionResult?
+    /// 本机 UDP NAT 探测结果（异步更新；为空表示尚未探测 / 未配置 STUN）。读写走 stateLock。
+    private var natInfoStorage: NATDetectionResult?
+    private(set) var natInfo: NATDetectionResult? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return natInfoStorage
+        }
+        set {
+            stateLock.lock()
+            natInfoStorage = newValue
+            stateLock.unlock()
+        }
+    }
+
+    /// 已展开的 STUN 服务器缓存（txt: 动态列表在启动探测时一次性解析）。
+    private var resolvedSTUNServersCache: [TransportEndpoint] = []
+
+    /// 本机 TCP NAT 类型（独立于 UDP 类型；未知时 TCP 打洞门控/服务端拒绝生效）。
+    private var tcpNATTypeStorage: UdpNATType = .unknown
+    var myTCPNATType: UdpNATType {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return tcpNATTypeStorage
+    }
+
+    private func setMyTCPNATType(_ type: UdpNATType) {
+        stateLock.lock()
+        tcpNATTypeStorage = type
+        stateLock.unlock()
+    }
+
+    /// 配置快照（stateLock 保护读，避免与 start 写入形成形式竞态）。
+    var configurationSnapshot: MeshEngineConfiguration? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return configuration
+    }
     private var natTask: Task<Void, Never>?
     /// UPnP IGD / NAT-PMP 动态端口映射结果与续期任务（ET9）。
     private var dynamicPortMappings: [NATPortMappingResult] = []
@@ -148,16 +263,20 @@ final class ETWireEngine: @unchecked Sendable {
         var backoffIndex = 0
         var inFlight = false
         var lastError = ""
+        /// 对称打洞的 round/portIndex 按 peer 持久化（官方外层循环持有，跨 attempt 不清零）。
+        var symRound: UInt32 = 0
+        var symPortIndex: UInt32 = 0
+        var symStateInitialized = false
     }
     private var p2pStates: [UInt32: P2PState] = [:]
 
+    private let deviceSeed: Data
+
     init(deviceSeed: Data) {
-        var hasher = SHA256()
-        hasher.update(data: deviceSeed)
-        hasher.update(data: Data("easytier-wire-peer-id".utf8))
-        let digest = Data(hasher.finalize())
-        // 与官方一样只用 32 位 peer id；避开 0（官方默认无效值）。
-        var value = digest.etReadUInt32BE(at: 0)
+        self.deviceSeed = deviceSeed
+        // 与官方 `peer_manager.rs` 一致：每实例随机 peer_id（避开 0）；
+        // deviceSeed 只再用于默认虚拟 IPv4 派生，保持虚拟 IP 跨重启稳定。
+        var value = UInt32.random(in: 1...UInt32.max)
         if value == 0 { value = 0x5F0A_1D01 }
         localPeerID = value
         let stream = AsyncStream<PacketTunnelPacket>.makeStream()
@@ -209,7 +328,7 @@ final class ETWireEngine: @unchecked Sendable {
                 virtualIPv4 = "\(localIPv4)/\(virtualIPv4NetworkLength)"
             }
         } else if !dhcpEnabled {
-            localIPv4 = Self.defaultIPv4(seed: name + secret, deviceSeed: Data("\(localPeerID)".utf8))
+            localIPv4 = Self.defaultIPv4(seed: name + secret, deviceSeed: deviceSeed)
             virtualIPv4 = "\(localIPv4)/\(virtualIPv4NetworkLength)"
         }
         advertisedRoutes = configuration.advertisedRoutes
@@ -220,6 +339,7 @@ final class ETWireEngine: @unchecked Sendable {
         lastError = nil
         p2pStates.removeAll()
         natInfo = nil
+        setMyTCPNATType(.unknown)
         withStateLock {
             runningListenerURLs.removeAll()
             dynamicPortMappings.removeAll()
@@ -273,6 +393,8 @@ final class ETWireEngine: @unchecked Sendable {
         p2pStates.removeAll()
         pendingDials.removeAll()
         natInfo = nil
+        tcpNATTypeStorage = .unknown
+        resolvedSTUNServersCache.removeAll()
         let isRunning = (status == .running)
         stateLock.unlock()
 
@@ -303,7 +425,7 @@ final class ETWireEngine: @unchecked Sendable {
 
         log("网络变更复位：已关闭 \(oldLinks.count) 条旧链路，清空 P2P 退避与 NAT 缓存")
         if isRunning {
-            if let configuration {
+            if let configuration = configurationSnapshot {
                 let udpRaws = configuration.listeners.filter { raw in
                     Self.parseEndpoint(raw, defaultScheme: "tcp", allowZeroPort: true)?.scheme == "udp"
                 }
@@ -320,6 +442,17 @@ final class ETWireEngine: @unchecked Sendable {
         stateLock.lock()
         defer { stateLock.unlock() }
         return p2pStates.count
+    }
+
+    /// stop 时把全部在飞 RPC 以失败完成（状态盒保证不重复 resume）。
+    private func flushPendingRPC() {
+        rpcLock.lock()
+        let pending = Array(pendingRPC.values)
+        pendingRPC.removeAll()
+        rpcLock.unlock()
+        for box in pending {
+            box.complete(with: .failure(ETWireError.connectionClosed))
+        }
     }
 
     /// 同步收尾，避免在 async 上下文里直接用 NSLock（Swift 6 会报错）。
@@ -340,6 +473,7 @@ final class ETWireEngine: @unchecked Sendable {
         tcpHolePunchServer = nil
         peerCenter?.stop()
         peerCenter = nil
+        flushPendingRPC()
         relayPeerMap.close()
         stateLock.lock()
         let oldMappings = dynamicPortMappings
@@ -483,7 +617,7 @@ final class ETWireEngine: @unchecked Sendable {
     }
 
     func magicDNSAnswer(dnsQuery: Data) -> Data? {
-        guard let configuration, configuration.magicDNS else { return nil }
+        guard let configuration = configurationSnapshot, configuration.magicDNS else { return nil }
         stateLock.lock()
         let routeSnapshot = routes.values
         stateLock.unlock()
@@ -773,11 +907,26 @@ final class ETWireEngine: @unchecked Sendable {
                 respond(Data(), .execute("TcpHolePunchRequest 解析失败"))
                 return
             }
-            do {
-                let response = try server.handleExchangeMappedAddr(from: peerID, request: req)
-                respond(response.encode(), nil)
-            } catch {
-                respond(Data(), .execute(error.localizedDescription))
+            // 服务端含一次同步 TCP 映射发现（最长数秒），与其它重型 RPC 一样异步回包。
+            Task { [weak self] in
+                do {
+                    let response = try server.handleExchangeMappedAddr(from: peerID, request: req)
+                    self?.sendRPCResponse(
+                        to: peerID,
+                        transactionID: transactionID,
+                        descriptor: descriptor,
+                        response: response.encode(),
+                        error: nil
+                    )
+                } catch {
+                    self?.sendRPCResponse(
+                        to: peerID,
+                        transactionID: transactionID,
+                        descriptor: descriptor,
+                        response: Data(),
+                        error: ETProto.RPCError.execute(error.localizedDescription).encode()
+                    )
+                }
             }
         case ("PeerCenterRpc", 1):
             guard let center = peerCenter,
@@ -854,14 +1003,19 @@ final class ETWireEngine: @unchecked Sendable {
         rpcLock.lock()
         rpcTransactionID &+= 1
         let tid = rpcTransactionID
-        pendingRPC[tid] = completion
+        let box = PendingRPCBox(completion)
+        pendingRPC[tid] = box
         rpcLock.unlock()
+        // 超时闭包只捕获状态盒（不依赖 self 存活），引擎释放后 completion 照样触发一次。
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
-            guard let self else { return }
-            self.rpcLock.lock()
-            let pending = self.pendingRPC.removeValue(forKey: tid)
-            self.rpcLock.unlock()
-            pending?(.failure(ETWireError.timeout))
+            if let self {
+                self.rpcLock.lock()
+                if self.pendingRPC[tid] === box {
+                    self.pendingRPC.removeValue(forKey: tid)
+                }
+                self.rpcLock.unlock()
+            }
+            box.complete(with: .failure(ETWireError.timeout))
         }
         let body = ETProto.RpcRequest(
             request: request,
@@ -883,9 +1037,11 @@ final class ETWireEngine: @unchecked Sendable {
             try link.sendRPC(packet)
         } catch {
             rpcLock.lock()
-            pendingRPC.removeValue(forKey: tid)
+            if pendingRPC[tid] === box {
+                pendingRPC.removeValue(forKey: tid)
+            }
             rpcLock.unlock()
-            completion(.failure(error))
+            box.complete(with: .failure(error))
         }
     }
 
@@ -919,18 +1075,18 @@ final class ETWireEngine: @unchecked Sendable {
     func handleRPCResponse(_ payload: Data) {
         guard let rpc = try? ETProto.RpcPacket.decode(payload) else { return }
         rpcLock.lock()
-        let completion = pendingRPC.removeValue(forKey: rpc.transactionID)
+        let box = pendingRPC.removeValue(forKey: rpc.transactionID)
         rpcLock.unlock()
-        guard let completion else { return }
+        guard let box else { return }
         guard let response = try? ETProto.RpcResponse.decode(rpc.body) else {
-            completion(.failure(ETWireError.malformedPacket("RPC 响应格式错误")))
+            box.complete(with: .failure(ETWireError.malformedPacket("RPC 响应格式错误")))
             return
         }
         if let description = response.errorDescription {
-            completion(.failure(ETWireError.socketFailure("RPC 错误：\(description)")))
+            box.complete(with: .failure(ETWireError.socketFailure("RPC 错误：\(description)")))
             return
         }
-        completion(.success(response.response))
+        box.complete(with: .success(response.response))
     }
 
     private func applyPeerInfos(_ infos: [ETProto.RoutePeerInfo], from peerID: UInt32) -> Bool {
@@ -1122,8 +1278,8 @@ final class ETWireEngine: @unchecked Sendable {
             udpNATType: UInt32(natInfo?.type.rawValue ?? 0),
             lastSeen: Date(),
             noiseStaticPublicKey: secureModeEnabled ? secureKeyPair.publicKeyData : Data(),
-            kcpInput: !(configuration?.disableKCPInput ?? false),
-            noRelayKCP: configuration?.disableRelayKCP ?? false
+            kcpInput: !(configurationSnapshot?.disableKCPInput ?? false),
+            noRelayKCP: configurationSnapshot?.disableRelayKCP ?? false
         )
         stateLock.lock()
         routes[localPeerID] = selfInfo
@@ -1144,8 +1300,8 @@ final class ETWireEngine: @unchecked Sendable {
             version: selfRouteVersion,
             easytierVersion: "2.6.4-wire",
             featureFlag: ETProto.PeerFeatureFlag(
-                kcpInput: !(configuration?.disableKCPInput ?? false),
-                noRelayKCP: configuration?.disableRelayKCP ?? false
+                kcpInput: !(configurationSnapshot?.disableKCPInput ?? false),
+                noRelayKCP: configurationSnapshot?.disableRelayKCP ?? false
             ),
             peerRouteID: peerRouteID,
             networkLength: UInt32(virtualIPv4NetworkLength),
@@ -1746,7 +1902,7 @@ final class ETWireEngine: @unchecked Sendable {
     }
 
     private func dialConfiguredPeers() {
-        guard case .running = status, let configuration else { return }
+        guard case .running = status, let configuration = configurationSnapshot else { return }
         for raw in configuration.peers {
             guard let endpoint = Self.parseEndpoint(raw, defaultScheme: "tcp") else { continue }
             let key = "\(endpoint.scheme)://\(endpoint.host):\(endpoint.port)"
@@ -1853,7 +2009,7 @@ final class ETWireEngine: @unchecked Sendable {
                 linkClosed(link)
                 continue
             }
-            link.sendPing()
+            link.tickPing(now: now)
         }
         if tickCount % 5 == 0 {
             scheduleP2P()
@@ -1901,19 +2057,29 @@ final class ETWireEngine: @unchecked Sendable {
     // MARK: - NAT / P2P
 
     func startNATDetection() {
-        guard let configuration, !configuration.stunServers.isEmpty else {
+        guard let configuration = configurationSnapshot else {
             log("未配置 STUN 服务器，跳过 NAT 类型探测（打洞将不可用）")
             return
         }
-        let servers = configuration.stunServers.compactMap { try? TransportEndpoint(urlString: $0) }
-        guard !servers.isEmpty else {
-            log("STUN 服务器地址都无法解析：\(configuration.stunServers)")
-            return
+        // 引擎层空配置回退内置默认集（官方 txt: 动态列表 + 固定项），不再静默跳过探测。
+        let urls = configuration.stunServers.isEmpty
+            ? NATDetector.officialUDPSTUNURLs
+            : configuration.stunServers
+        if configuration.stunServers.isEmpty {
+            log("未配置 STUN 服务器，使用内置默认集：\(NATDetector.officialUDPSTUNURLs.joined(separator: ","))")
         }
         natTask?.cancel()
         natTask = Task { [weak self] in
+            guard let self else { return }
+            let servers = await NATDetector.resolveSTUNEndpoints(urls: urls)
+            guard !servers.isEmpty else {
+                self.log("STUN 服务器地址都无法解析：\(urls)")
+                return
+            }
+            self.withStateLock {
+                self.resolvedSTUNServersCache = servers
+            }
             while !Task.isCancelled {
-                guard let self else { return }
                 do {
                     let socket = try UDPSocket(port: 0)
                     let detector = NATDetector(localPort: socket.localPort)
@@ -1925,12 +2091,36 @@ final class ETWireEngine: @unchecked Sendable {
                     socket.closeSocket()
                     guard !Task.isCancelled else { return }
                     self.applyNATResult(result)
+                    await self.detectTCPNATType()
                 } catch {
                     self.log("NAT 探测失败：\(error.localizedDescription)")
                 }
                 try? await Task.sleep(nanoseconds: 600_000_000_000)
             }
         }
+    }
+
+    /// TCP NAT 粗分类探测（同本地端口连打多台 TCP STUN 服务器比较映射端口）。
+    private func detectTCPNATType() async {
+        guard let bound = ETTCPHolePunch.bindReusableLocalPort() else { return }
+        let localPort = bound.port
+        close(bound.fd)
+        let mapped = await withCheckedContinuation { (continuation: CheckedContinuation<[TransportEndpoint], Never>) in
+            DispatchQueue.global().async {
+                continuation.resume(returning: ETTCPHolePunch.discoverTCPMappedEndpoints(
+                    localPort: localPort,
+                    servers: NATDetector.officialTCPSTUNServers
+                ))
+            }
+        }
+        guard !Task.isCancelled else { return }
+        let type = NATDetector.tcpNATType(
+            mappedEndpoints: mapped,
+            localPort: localPort,
+            localIPv4: NATDetector.localIPv4()
+        )
+        setMyTCPNATType(type)
+        log("TCP NAT 探测完成 type=\(type.label) mapped=\(mapped.map(\.description).joined(separator: ","))")
     }
 
     private func applyNATResult(_ result: NATDetectionResult) {
@@ -2002,7 +2192,7 @@ final class ETWireEngine: @unchecked Sendable {
     }
 
     var configuredMappedListeners: [String] {
-        let configured = configuration?.mappedListeners ?? []
+        let configured = configurationSnapshot?.mappedListeners ?? []
         let dynamic = withStateLock { dynamicPortMappings.map(\.listenerURL) }
         var seen = Set<String>()
         var result: [String] = []
@@ -2063,13 +2253,47 @@ final class ETWireEngine: @unchecked Sendable {
     }
 
     func configuredSTUNServers() -> [TransportEndpoint] {
-        (configuration?.stunServers ?? []).compactMap { try? TransportEndpoint(urlString: $0) }
+        stateLock.lock()
+        let cached = resolvedSTUNServersCache
+        stateLock.unlock()
+        if !cached.isEmpty { return cached }
+        let configured = configurationSnapshot?.stunServers ?? []
+        let urls = configured.isEmpty ? NATDetector.officialUDPSTUNURLs : configured
+        return urls.compactMap { NATDetector.parseSTUNServerString($0) }
+    }
+
+    /// TCP 打洞发现专用服务器集（官方 `DEFAULT_TCP_STUN_SERVERS`）。
+    func tcpSTUNServers() -> [TransportEndpoint] {
+        NATDetector.officialTCPSTUNServers
     }
 
     func listenerURLs() -> [String] {
         stateLock.lock()
         defer { stateLock.unlock() }
         return runningListenerURLs
+    }
+
+    /// 对称打洞的 (round, portIndex) 持久化读取（官方 mod.rs 外层循环持有这两个值）。
+    func symPunchState(for peerID: UInt32) -> (round: UInt32, portIndex: UInt32) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if let state = p2pStates[peerID], state.symStateInitialized {
+            return (state.symRound, state.symPortIndex)
+        }
+        return (0, UInt32.random(in: 0..<65535))
+    }
+
+    /// 一轮对称打洞失败后更新：nextPortIndex 缺失（RPC 失败）按官方随机重置并初始化。
+    func updateSymPunchState(peerID: UInt32, nextPortIndex: UInt32?, roundIncremented: Bool) {
+        stateLock.lock()
+        var state = p2pStates[peerID] ?? P2PState()
+        state.symPortIndex = nextPortIndex ?? UInt32.random(in: 0..<65535)
+        if roundIncremented {
+            state.symRound &+= 1
+        }
+        state.symStateInitialized = true
+        p2pStates[peerID] = state
+        stateLock.unlock()
     }
 
     func configureP2PBackoff(peerID: UInt32, delay: TimeInterval, error: String) {
@@ -2084,7 +2308,7 @@ final class ETWireEngine: @unchecked Sendable {
     }
 
     private func scheduleP2P() {
-        guard let configuration, !configuration.disableP2P else { return }
+        guard let configuration = configurationSnapshot, !configuration.disableP2P else { return }
         stateLock.lock()
         let now = Date()
         var targets: [UInt32] = []
@@ -2115,31 +2339,40 @@ final class ETWireEngine: @unchecked Sendable {
 
     private func attemptP2P(peerID: UInt32) async {
         log("P2P：尝试与 peer=\(peerID) 建立直连（当前经 relay）")
-        let canPunchUDP = configuration.map { !$0.disableUDPHolePunching } ?? false
-        let canPunchTCP = configuration.map { !$0.disableTCPHolePunching } ?? false
+        let snapshot = configurationSnapshot
+        let canPunchUDP = snapshot.map { !$0.disableUDPHolePunching } ?? false
+        let canPunchTCP = snapshot.map { !$0.disableTCPHolePunching } ?? false
 
         // 并发竞速：DirectConnector（固定监听/内网直连）与 UDPHolePunch 独立并发，
-        // 打洞延后 0.8s 起跑以优先让同局域网直连胜出；任一方建连成功即取消另一方。
-        let connectedInRace = await withTaskGroup(of: Bool.self) { group in
-            group.addTask {
-                await ETDirectConnector.attempt(engine: self, peerID: peerID)
+        // 打洞延后 0.8s 起跑以优先让同局域网直连胜出；任一方建连成功即取消另一方并
+        // 立刻返回（不用 task group，避免被同步阻塞的败者拨号拖到其超时）。
+        let connectedInRace = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            let gate = ETP2PRaceGate(continuation: continuation, expected: canPunchUDP ? 2 : 1)
+            let directTask = Task {
+                let ok = await ETDirectConnector.attempt(engine: self, peerID: peerID)
+                if ok || self.hasDirectLink(peerID) {
+                    gate.claimWin()
+                } else {
+                    gate.failOne()
+                }
             }
+            gate.add(directTask)
             if canPunchUDP {
-                group.addTask {
+                let punchTask = Task {
                     try? await Task.sleep(nanoseconds: 800_000_000)
-                    guard !Task.isCancelled, !self.hasDirectLink(peerID) else { return false }
-                    return await ETUDPHolePunchClient.attempt(engine: self, peerID: peerID)
+                    guard !Task.isCancelled, !self.hasDirectLink(peerID) else {
+                        gate.failOne()
+                        return
+                    }
+                    let ok = await ETUDPHolePunchClient.attempt(engine: self, peerID: peerID)
+                    if ok || self.hasDirectLink(peerID) {
+                        gate.claimWin()
+                    } else {
+                        gate.failOne()
+                    }
                 }
+                gate.add(punchTask)
             }
-            var anyOK = false
-            while let ok = await group.next() {
-                if ok || hasDirectLink(peerID) {
-                    anyOK = true
-                    group.cancelAll()
-                    break
-                }
-            }
-            return anyOK
         }
 
         var punched = connectedInRace

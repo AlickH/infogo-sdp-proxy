@@ -97,8 +97,185 @@ final class NATDetector: @unchecked Sendable {
     /// 官方默认 STUN 服务器（可用时优先，失败不影响分类）。
     static let defaultServers: [TransportEndpoint] = [
         TransportEndpoint(scheme: "udp", host: "stun.miwifi.com", port: 3478),
-        TransportEndpoint(scheme: "udp", host: "stun.nextcloud.com", port: 3478)
+        TransportEndpoint(scheme: "udp", host: "stun.chat.bilibili.com", port: 3478),
+        TransportEndpoint(scheme: "udp", host: "stun.hitv.com", port: 3478)
     ]
+
+    /// 官方 `DEFAULT_UDP_STUN_SERVERS`（`common/stun.rs`）：txt 动态列表居首，其后为固定项。
+    static let officialUDPSTUNURLs: [String] = [
+        "txt:stun.easytier.cn",
+        "udp://stun.miwifi.com:3478",
+        "udp://stun.chat.bilibili.com:3478",
+        "udp://stun.hitv.com:3478"
+    ]
+
+    /// 官方 `DEFAULT_TCP_STUN_SERVERS`（`common/stun.rs`）：TCP 映射发现/TCP NAT 探测专用。
+    static let officialTCPSTUNServers: [TransportEndpoint] = [
+        "stun.hot-chilli.net", "stun.fitauto.ru", "fwa.lifesizecloud.com",
+        "global.turn.twilio.com", "turn.cloudflare.com",
+        "stun.voip.blackberry.com", "stun.radiojar.com"
+    ].map { TransportEndpoint(scheme: "tcp", host: $0, port: 3478) }
+
+    /// 解析一条 STUN 配置字符串：支持 `udp://host:port`、`host:port`、裸 `host`（3478）。
+    static func parseSTUNServerString(_ raw: String) -> TransportEndpoint? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !text.hasPrefix("txt:") else { return nil }
+        if text.contains("://") {
+            return try? TransportEndpoint(urlString: text)
+        }
+        let parts = text.split(separator: ":", maxSplits: 1)
+        guard let host = parts.first, !host.isEmpty else { return nil }
+        let port: UInt16 = parts.count == 2
+            ? (UInt16(String(parts[1])).flatMap { $0 > 0 ? $0 : nil } ?? 3478)
+            : 3478
+        return TransportEndpoint(scheme: "udp", host: String(host), port: port)
+    }
+
+    /// 展开配置列表：`txt:` 前缀先查 TXT 记录（空格分隔的主机名列表，缺端口按 3478），
+    /// 其余条目同步解析；txt 查询失败只跳过该项（固定项仍可用）。
+    static func resolveSTUNEndpoints(urls: [String]) async -> [TransportEndpoint] {
+        var endpoints: [TransportEndpoint] = []
+        for raw in urls {
+            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.hasPrefix("txt:") {
+                let domain = String(text.dropFirst(4))
+                if let txt = await txtRecord(domain: domain) {
+                    for host in txt.split(separator: " ").compactMap({ parseSTUNServerString(String($0)) }) {
+                        endpoints.append(host)
+                    }
+                }
+            } else if let endpoint = parseSTUNServerString(text) {
+                endpoints.append(endpoint)
+            }
+        }
+        return endpoints
+    }
+
+    /// 向官方默认公共 DNS（223.5.5.5 / 180.184.1.1，与上游 `get_default_resolver_config` 一致）
+    /// 发一条 UDP DNS TXT 查询，返回首条 TXT 记录的第一个字符串。
+    static func txtRecord(domain: String) async -> String? {
+        for server in ["223.5.5.5", "180.184.1.1"] {
+            if let record = await txtRecord(domain: domain, server: server) {
+                return record
+            }
+        }
+        return nil
+    }
+
+    private static func txtRecord(domain: String, server: String) async -> String? {
+        await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+            DispatchQueue.global().async {
+                continuation.resume(returning: Self.dnsTXTQuery(domain: domain, server: server))
+            }
+        }
+    }
+
+    private static func dnsTXTQuery(domain: String, server: String) -> String? {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var timeout = timeval(tv_sec: 3, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+        var query = Data()
+        let queryID = UInt16.random(in: 0...UInt16.max)
+        query.append(UInt8(queryID >> 8))
+        query.append(UInt8(queryID & 0xFF))
+        query.append(contentsOf: [0x01, 0x00]) // RD
+        query.append(contentsOf: [0x00, 0x01]) // QDCOUNT
+        query.append(contentsOf: [0x00, 0x00]) // ANCOUNT
+        query.append(contentsOf: [0x00, 0x00]) // NSCOUNT
+        query.append(contentsOf: [0x00, 0x00]) // ARCOUNT
+        for label in domain.split(separator: ".") {
+            let bytes = Array(label.utf8)
+            guard !bytes.isEmpty, bytes.count < 64 else { return nil }
+            query.append(UInt8(bytes.count))
+            query.append(contentsOf: bytes)
+        }
+        query.append(0)
+        query.append(contentsOf: [0x00, 0x10]) // TYPE TXT
+        query.append(contentsOf: [0x00, 0x01]) // CLASS IN
+
+        var serverAddr = sockaddr_in()
+        serverAddr.sin_family = sa_family_t(AF_INET)
+        serverAddr.sin_port = UInt16(53).bigEndian
+        guard inet_pton(AF_INET, server, &serverAddr.sin_addr) == 1 else { return nil }
+        let sent = query.withUnsafeBytes { raw in
+            withUnsafePointer(to: &serverAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    sendto(fd, raw.baseAddress, raw.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+        guard sent == query.count else { return nil }
+
+        var buffer = [UInt8](repeating: 0, count: 2048)
+        let received = recv(fd, &buffer, buffer.count, 0)
+        guard received > 12, buffer.count >= received else { return nil }
+        let responseID = (UInt16(buffer[0]) << 8) | UInt16(buffer[1])
+        guard responseID == queryID else { return nil }
+        let questionCount = (Int(buffer[4]) << 8) | Int(buffer[5])
+        let answerCount = (Int(buffer[6]) << 8) | Int(buffer[7])
+        guard answerCount > 0 else { return nil }
+
+        func skipName(_ offset: Int) -> Int? {
+            var position = offset
+            while position < received {
+                let length = Int(buffer[position])
+                if length == 0 { return position + 1 }
+                if length & 0xC0 == 0xC0 { return position + 2 }
+                position += 1 + length
+            }
+            return nil
+        }
+        var cursor = 12
+        for _ in 0..<questionCount {
+            guard let nameEnd = skipName(cursor), nameEnd + 4 <= received else { return nil }
+            cursor = nameEnd + 4
+        }
+        for _ in 0..<answerCount {
+            guard let nameEnd = skipName(cursor), nameEnd + 10 <= received else { return nil }
+            let type = (Int(buffer[nameEnd]) << 8) | Int(buffer[nameEnd + 1])
+            let dataLength = (Int(buffer[nameEnd + 8]) << 8) | Int(buffer[nameEnd + 9])
+            let dataStart = nameEnd + 10
+            guard dataStart + dataLength <= received else { return nil }
+            if type == 16 { // TXT
+                var strings: [String] = []
+                var position = dataStart
+                let end = dataStart + dataLength
+                while position < end {
+                    let length = Int(buffer[position])
+                    position += 1
+                    guard position + length <= end else { return nil }
+                    strings.append(String(decoding: buffer[position..<position + length], as: UTF8.self))
+                    position += length
+                }
+                return strings.first
+            }
+            cursor = dataStart + dataLength
+        }
+        return nil
+    }
+
+    /// TCP NAT 粗分类，与官方 `nat_type_tcp` 对齐（无 CHANGE-REQUEST 换址探测，
+    /// 故不区分 OpenInternet 之外的 cone 子类；映射全等即 cone，端口全等于本地端口再判 NoPat）。
+    static func tcpNATType(
+        mappedEndpoints: [TransportEndpoint],
+        localPort: UInt16,
+        localIPv4: String?
+    ) -> UdpNATType {
+        guard mappedEndpoints.count >= 2 else { return .unknown }
+        let unique = Set(mappedEndpoints)
+        guard unique.count == 1, let only = unique.first else { return .symmetric }
+        if let localIPv4, only.host == localIPv4, only.port == localPort {
+            return .openInternet
+        }
+        if only.port == localPort {
+            return .noPAT
+        }
+        return .fullCone
+    }
 
     private let localPort: UInt16
     private let timeout: TimeInterval
