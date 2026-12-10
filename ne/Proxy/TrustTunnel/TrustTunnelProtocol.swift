@@ -214,6 +214,47 @@ enum TrustTunnelProtocol {
         return nil
     }
 
+    // MARK: - ICMP（PROTOCOL.md §7，`_icmp` 流）
+
+    /// §7.3 Echo 请求头（固定 23 字节）：ID(2) | 目标地址(16) | 序列号(2)
+    /// | TTL/HopLimit(1) | Data Size(2)。echo 数据不上线（Data Size 仅声明
+    /// 大小），服务端据此构造 ICMP Echo。IPv4 目标前补 12 字节 0。
+    static func encodeICMPRequest(identifier: UInt16, destinationHost: String,
+                                  sequence: UInt16, ttl: UInt8,
+                                  dataSize: UInt16) -> Data? {
+        guard let address = ipv4OrIPv6Bytes(destinationHost), address.count == 16 else {
+            return nil
+        }
+        var out = Data(capacity: 23)
+        out.append(UInt8(identifier >> 8)); out.append(UInt8(identifier & 0xff))
+        out.append(contentsOf: address)
+        out.append(UInt8(sequence >> 8)); out.append(UInt8(sequence & 0xff))
+        out.append(ttl)
+        out.append(UInt8(dataSize >> 8)); out.append(UInt8(dataSize & 0xff))
+        return out
+    }
+
+    enum ICMPDecodeResult {
+        case reply(identifier: UInt16, source: String, type: UInt8, code: UInt8,
+                   sequence: UInt16)
+        case needMore
+    }
+
+    /// §7.4 Echo 回包头（固定 22 字节）：ID(2) | 源地址(16) | Type(1)
+    /// | Code(1) | 序列号(2)。流上回包背靠背排布，无长度前缀。
+    static func decodeICMPReplyResult(from buffer: Data, offset: inout Int) -> ICMPDecodeResult {
+        guard buffer.count - offset >= 22 else { return .needMore }
+        let start = buffer.startIndex + offset
+        let identifier = UInt16(buffer[start]) << 8 | UInt16(buffer[start + 1])
+        let source = addressString(buffer, at: offset + 2)
+        let type = buffer[start + 18]
+        let code = buffer[start + 19]
+        let sequence = UInt16(buffer[start + 20]) << 8 | UInt16(buffer[start + 21])
+        offset += 22
+        return .reply(identifier: identifier, source: source, type: type,
+                      code: code, sequence: sequence)
+    }
+
     // MARK: - 地址
 
     static func ipv4OrIPv6Bytes(_ text: String) -> [UInt8]? {

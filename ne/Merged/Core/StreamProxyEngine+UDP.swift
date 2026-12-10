@@ -27,6 +27,54 @@ extension StreamProxyEngine {
         }
     }
 
+    /// 判断裸 IP 包是否为 ICMP（v4 proto=1 或 v6 nextHeader=58；不展开扩展头链，
+    /// 与 isUDPPacket 的既有判定深度一致）。
+    static func isICMPPacket(_ packet: Data) -> Bool {
+        guard let first = packet.first else { return false }
+        let version = first >> 4
+        if version == 4 {
+            return packet.count >= 20 && packet[packet.startIndex + 9] == 1
+        }
+        return version == 6 && packet.count >= 40 && packet[packet.startIndex + 6] == 58
+    }
+
+    /// ICMP 走 _icmp 多路复用（TrustTunnel）：按 policy 懒创建 transport，
+    /// 回包经 outbound 回注数据面。建流在 udpSetupQueue 后台执行，本包随建流发出。
+    func deliverICMP(_ packet: Data, dialer: TrustTunnelDialer, policy: String) {
+        guard !stopped else { return }
+        icmpLock.lock()
+        if let transport = icmpTransports[policy] {
+            icmpLock.unlock()
+            _ = transport.send(ipPacket: packet)
+            return
+        }
+        icmpLock.unlock()
+        Self.udpSetupQueue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            guard let transport = dialer.icmpTransport(
+                queue: DispatchQueue(label: "trusttunnel.icmp.engine")) else {
+                DiagLog("ICMP：_icmp 流建立失败 policy=\(policy)")
+                return
+            }
+            icmpLock.lock()
+            if icmpTransports[policy] == nil {
+                icmpTransports[policy] = transport
+            }
+            let active = icmpTransports[policy]!
+            icmpLock.unlock()
+            if active !== transport {
+                transport.close()
+            }
+            DispatchQueue.global(qos: .utility).async { [weak self, weak active] in
+                guard let self, let active else { return }
+                while let reply = active.receive() {
+                    self.outbound?(reply)
+                }
+            }
+            _ = active.send(ipPacket: packet)
+        }
+    }
+
     private func isEndpointIndependentPolicy(_ policy: String, destinationPort: UInt16) -> Bool {
         // DNS over UDP/53 保持 5-tuple 隔离，不走 EI 合并。
         guard destinationPort != 53 else { return false }

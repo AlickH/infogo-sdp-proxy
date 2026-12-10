@@ -291,6 +291,40 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
                                        queue: DispatchQueue(label: "trusttunnel.udp"))
     }
 
+    /// ICMP 多路复用（PROTOCOL.md §7）：CONNECT `_icmp` 流，载荷即
+    /// §7.3/§7.4 的定长 echo 头（由 TrustTunnelICMPTransport 从 IP 包
+    /// 拆字段/合成 IP 包）。与 udpEnabled 无关：ICMP 转发是数据面独立
+    /// 开关，这里只要求节点配置本身合法。同步等待建流（与 udpTransport
+    /// 同形态）；数据面接线缺的那根线见本文件末尾的报告注记。
+    func icmpTransport(queue: DispatchQueue) -> TrustTunnelICMPTransport? {
+        guard configError == nil else { return nil }
+        let openQueue = DispatchQueue(label: "trusttunnel.icmp.open")
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = StreamBox()
+        openStream(host: TrustTunnelProtocol.icmpMagicAddress, port: 0,
+                   authority: TrustTunnelProtocol.icmpMagicAddress,
+                   queue: openQueue) { result in
+            if case .success(let stream) = result {
+                if !box.accept(stream) {
+                    stream.cancel()
+                    return
+                }
+            }
+            semaphore.signal()
+        }
+        if semaphore.wait(timeout: .now() + 5) == .timedOut {
+            if let late = box.markTimedOut() { late.cancel() }
+            Diag.log(Self.logPrefix, "ICMP 建立 _icmp 超时")
+            return nil
+        }
+        guard let stream = box.takeStream() else {
+            Diag.log(Self.logPrefix, "ICMP 建立 _icmp 失败")
+            return nil
+        }
+        return TrustTunnelICMPTransport(stream: stream,
+                                        queue: DispatchQueue(label: "trusttunnel.icmp"))
+    }
+
     var upstreamServer: (host: String, port: UInt16)? {
         guard !server.isEmpty, port > 0 else { return nil }
         return (server, port)
@@ -1234,5 +1268,277 @@ private final class TrustTunnelUDPTransport: UDPFlowTransport, @unchecked Sendab
             }
             self.readNext()
         }
+    }
+}
+
+// MARK: - ICMP
+
+/// `_icmp` 流包装（PROTOCOL.md §7）。发送面吃整包 IP 字节：校验版本/
+/// 协议/Echo Request 后拆出目标、ID、序列、TTL 组 §7.3 头（echo 数据
+/// 本身不上线）；接收面解 §7.4 定长头并按原请求源地址合成回包 IP
+/// （ICMP 数据为空——协议不回传 echo 数据）。未配对的回包（ID/序列在
+/// 本端无在途请求）直接丢弃。
+final class TrustTunnelICMPTransport: @unchecked Sendable {
+    private struct PendingEcho {
+        let source: String
+        let isV6: Bool
+    }
+
+    private let stream: ProxyStream
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+    private let semaphore = DispatchSemaphore(value: 0)
+    private var replies: [Data] = []
+    private var repliesHead = 0
+    private var buffer = Data()
+    private var bufferOffset = 0
+    private var closed = false
+    /// (identifier << 16) | sequence → 原请求源（合成回包目标）。
+    private var pending: [UInt32: PendingEcho] = [:]
+
+    init(stream: ProxyStream, queue: DispatchQueue) {
+        self.stream = stream
+        self.queue = queue
+        stream.onFailure = { [weak self] _ in self?.close() }
+        readNext()
+    }
+
+    /// 发送一整包 IP（v4 ICMP Echo Request 或 v6 ICMPv6 Echo Request）。
+    /// 非 ICMP echo 包返回明确错误，不静默吞。
+    func send(ipPacket: Data) -> Error? {
+        if isClosed { return DialerError.transport("TrustTunnel ICMP 流已关闭") }
+        guard let parsed = Self.parseEchoRequest(ipPacket) else {
+            return DialerError.badConfig("TrustTunnel _icmp 只接受 ICMP Echo Request IP 包")
+        }
+        guard let frame = TrustTunnelProtocol.encodeICMPRequest(
+            identifier: parsed.identifier, destinationHost: parsed.destination,
+            sequence: parsed.sequence, ttl: parsed.ttl,
+            dataSize: UInt16(clamping: parsed.dataSize)) else {
+            return DialerError.badConfig(
+                "TrustTunnel _icmp 只支持 IP 目标：\(parsed.destination)")
+        }
+        lock.lock()
+        if pending.count > 4096 { pending.removeAll(keepingCapacity: true) }
+        pending[(UInt32(parsed.identifier) << 16) | UInt32(parsed.sequence)] =
+            PendingEcho(source: parsed.source, isV6: parsed.isV6)
+        lock.unlock()
+        stream.send(frame) { [weak self] error in
+            if error != nil { self?.close() }
+        }
+        return nil
+    }
+
+    /// 阻塞读一个合成回包 IP；流关闭/失败返回 nil。
+    func receive() -> Data? {
+        semaphore.wait()
+        lock.lock(); defer { lock.unlock() }
+        guard repliesHead < replies.count else { return nil }
+        let item = replies[repliesHead]
+        replies[repliesHead] = Data()
+        repliesHead += 1
+        if repliesHead == replies.count {
+            replies.removeAll(keepingCapacity: true)
+            repliesHead = 0
+        } else if repliesHead >= 64 && repliesHead * 2 >= replies.count {
+            replies.removeFirst(repliesHead)
+            repliesHead = 0
+        }
+        return item.isEmpty ? nil : item
+    }
+
+    func close() {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        closed = true
+        buffer = Data()
+        bufferOffset = 0
+        lock.unlock()
+        stream.cancel()
+        semaphore.signal()
+    }
+
+    private var isClosed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return closed
+    }
+
+    private func readNext() {
+        if isClosed { return }
+        stream.receive(maximumLength: 256 * 1024) { [weak self] data, isDone, error in
+            guard let self else { return }
+            if error != nil || isDone {
+                self.close()
+                return
+            }
+            if let data, !data.isEmpty {
+                var decodedCount = 0
+                self.lock.lock()
+                if self.bufferOffset == self.buffer.count {
+                    self.buffer = data
+                    self.bufferOffset = 0
+                } else {
+                    self.buffer.append(data)
+                }
+                while true {
+                    switch TrustTunnelProtocol.decodeICMPReplyResult(
+                        from: self.buffer, offset: &self.bufferOffset) {
+                    case .needMore:
+                        break
+                    case .reply(let identifier, let source, let type, let code, let sequence):
+                        let key = (UInt32(identifier) << 16) | UInt32(sequence)
+                        guard let echo = self.pending.removeValue(forKey: key),
+                              self.replies.count < 1024,
+                              let packet = Self.buildReplyPacket(
+                                  source: source, destination: echo.source,
+                                  isV6: echo.isV6, type: type, code: code,
+                                  identifier: identifier, sequence: sequence) else {
+                            continue
+                        }
+                        self.replies.append(packet)
+                        decodedCount += 1
+                    }
+                    // needMore 时必须跳出循环（decode 已推进则继续取下一帧）。
+                    if self.buffer.count - self.bufferOffset < 22 { break }
+                }
+                if self.bufferOffset == self.buffer.count {
+                    if !self.buffer.isEmpty {
+                        self.buffer = Data()
+                        self.bufferOffset = 0
+                    }
+                } else if self.bufferOffset >= 65_536 && self.bufferOffset * 2 >= self.buffer.count {
+                    self.buffer.removeFirst(self.bufferOffset)
+                    self.bufferOffset = 0
+                }
+                self.lock.unlock()
+                for _ in 0..<decodedCount {
+                    self.semaphore.signal()
+                }
+            }
+            self.readNext()
+        }
+    }
+
+    // MARK: IP 包拆解/合成
+
+    private struct ParsedEcho {
+        let source: String
+        let destination: String
+        let ttl: UInt8
+        let identifier: UInt16
+        let sequence: UInt16
+        let dataSize: Int
+        let isV6: Bool
+    }
+
+    private static func parseEchoRequest(_ packet: Data) -> ParsedEcho? {
+        guard !packet.isEmpty else { return nil }
+        let base = packet.startIndex
+        let version = packet[base] >> 4
+        if version == 4 {
+            let ihl = Int(packet[base] & 0x0f) * 4
+            guard ihl >= 20, packet.count >= ihl + 8, packet[base + 9] == 1,
+                  packet[base + ihl] == 8 else { return nil }
+            let src = dotted(packet, base + 12)
+            let dst = dotted(packet, base + 16)
+            let idOff = base + ihl
+            return ParsedEcho(
+                source: src, destination: dst, ttl: packet[base + 8],
+                identifier: be16(packet, idOff + 4),
+                sequence: be16(packet, idOff + 6),
+                dataSize: packet.count - ihl - 8, isV6: false)
+        }
+        if version == 6 {
+            // 只认「下一个头直接是 ICMPv6」形态（扩展头不支持，与 UDPPacket 同取舍）。
+            guard packet.count >= 40 + 8, packet[base + 6] == 58,
+                  packet[base + 40] == 128 else { return nil }
+            return ParsedEcho(
+                source: v6String(packet, base + 8),
+                destination: v6String(packet, base + 24),
+                ttl: packet[base + 7],
+                identifier: be16(packet, base + 44),
+                sequence: be16(packet, base + 46),
+                dataSize: packet.count - 40 - 8, isV6: true)
+        }
+        return nil
+    }
+
+    private static func buildReplyPacket(source: String, destination: String,
+                                         isV6: Bool, type: UInt8, code: UInt8,
+                                         identifier: UInt16,
+                                         sequence: UInt16) -> Data? {
+        guard let src = TrustTunnelProtocol.ipv4OrIPv6Bytes(source),
+              let dst = TrustTunnelProtocol.ipv4OrIPv6Bytes(destination) else {
+            return nil
+        }
+        if !isV6 {
+            var pkt = Data(count: 20 + 8)
+            pkt.withUnsafeMutableBytes { raw in
+                let p = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                p[0] = 0x45
+                p[2] = 0; p[3] = 28
+                p[8] = 64
+                p[9] = 1
+                for i in 0..<4 { p[12 + i] = src[12 + i]; p[16 + i] = dst[12 + i] }
+                p[20] = type; p[21] = code
+                p[22] = UInt8(identifier >> 8); p[23] = UInt8(identifier & 0xff)
+                p[24] = UInt8(sequence >> 8); p[25] = UInt8(sequence & 0xff)
+            }
+            let ipSum = checksum(pkt, offset: 0, length: 20)
+            pkt[10] = UInt8(ipSum >> 8); pkt[11] = UInt8(ipSum & 0xff)
+            let icmpSum = checksum(pkt, offset: 20, length: 8)
+            pkt[22] = UInt8(icmpSum >> 8); pkt[23] = UInt8(icmpSum & 0xff)
+            return pkt
+        }
+        var pkt = Data(count: 40 + 8)
+        pkt.withUnsafeMutableBytes { raw in
+            let p = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            p[0] = 0x60
+            p[4] = 0; p[5] = 8
+            p[6] = 58
+            p[7] = 64
+            for i in 0..<16 { p[8 + i] = src[i]; p[24 + i] = dst[i] }
+            p[40] = type; p[41] = code
+            p[42] = UInt8(identifier >> 8); p[43] = UInt8(identifier & 0xff)
+            p[44] = UInt8(sequence >> 8); p[45] = UInt8(sequence & 0xff)
+        }
+        var pseudo = Data(capacity: 40)
+        pseudo.append(contentsOf: src)
+        pseudo.append(contentsOf: dst)
+        pseudo.append(contentsOf: [0, 0, 0, 8, 0, 0, 0, 58])
+        pseudo.append(pkt)
+        let sum = checksum(pseudo, offset: 0, length: pseudo.count)
+        pkt[42] = UInt8(sum >> 8); pkt[43] = UInt8(sum & 0xff)
+        return pkt
+    }
+
+    private static func checksum(_ data: Data, offset: Int, length: Int) -> UInt16 {
+        var sum: UInt32 = 0
+        var i = offset
+        let end = offset + length
+        while i + 1 < end {
+            sum &+= UInt32(data[i]) << 8 | UInt32(data[i + 1])
+            i += 2
+        }
+        if i < end {
+            sum &+= UInt32(data[i]) << 8
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) &+ (sum >> 16)
+        }
+        return UInt16(~sum & 0xffff)
+    }
+
+    private static func be16(_ data: Data, _ index: Int) -> UInt16 {
+        UInt16(data[index]) << 8 | UInt16(data[index + 1])
+    }
+
+    private static func dotted(_ data: Data, _ offset: Int) -> String {
+        "\(data[offset]).\(data[offset + 1]).\(data[offset + 2]).\(data[offset + 3])"
+    }
+
+    private static func v6String(_ data: Data, _ offset: Int) -> String {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        for i in 0..<16 { bytes[i] = data[offset + i] }
+        return TrustTunnelProtocol.addressString(bytes)
     }
 }

@@ -52,6 +52,9 @@ final class StreamProxyEngine: TunnelEngine {
     /// UDP 5-tuple 会话：key = policy|src:port|dst:port
     var udpFlows: [String: UDPFlow] = [:]
     let udpLock = NSLock()
+    /// ICMP 多路复用 transport（按 policy 懒创建，仅 TrustTunnel 提供）。
+    var icmpTransports: [String: TrustTunnelICMPTransport] = [:]
+    let icmpLock = NSLock()
     var activeConnections = 0
     /// 因并发上限被拒绝的连接数（自进程启动起累计，metric 用）。
     var rejectedConnections = 0
@@ -500,6 +503,11 @@ final class StreamProxyEngine: TunnelEngine {
         pendingUDP.removeAll()
         udpLock.unlock()
         for flow in flows { flow.close() }
+        icmpLock.lock()
+        let icmpFlows = Array(icmpTransports.values)
+        icmpTransports.removeAll()
+        icmpLock.unlock()
+        for transport in icmpFlows { transport.close() }
         if hevFD >= 0 { close(hevFD); hevFD = -1 }
         if bridgeFD >= 0 { close(bridgeFD); bridgeFD = -1 }
         Diag.log("proxy", "\(name) stopped")
@@ -513,6 +521,13 @@ final class StreamProxyEngine: TunnelEngine {
 
     func deliver(_ packet: Data, domain: String?, policy: String?,
                  rule: String?, realIP: String?) {
+        // ICMP：仅当目标策略的拨号器提供 _icmp 多路复用（TrustTunnel）时接管；
+        // 其余保持既有行为（透传型引擎在各自 deliver 内处理 ICMP）。
+        if Self.isICMPPacket(packet), let policy, policy != Self.directPolicy,
+           let ttDialer = DialerRegistry.shared.dialer(for: policy) as? TrustTunnelDialer {
+            deliverICMP(packet, dialer: ttDialer, policy: policy)
+            return
+        }
         // 有 UDP 能力的上游（HY2 / Trojan 等）按 5-tuple 直接处理，不经过 hev。
         // DIRECT 也要走这条：它的 UDP 出口同样是绑定物理网卡的 socket。
         if let policy, let udp = UDPPacket.parse(packet),
