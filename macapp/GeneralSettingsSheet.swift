@@ -18,6 +18,7 @@ private func updateGeneral(_ mutate: (inout Profile.GeneralSettings) -> Void) {
 struct GeneralPane: View {
     @ObservedObject var store = ProfileStore.shared
     let nav: Navigation
+    @ObservedObject private var vpn = MergedVPN.shared
     @State private var geoIPLastUpdated = ""
 
     private var g: Profile.GeneralSettings { store.profile.general }
@@ -31,6 +32,30 @@ struct GeneralPane: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
+            }
+
+            Section {
+                Picker("接管模式", selection: Binding(
+                    get: { vpn.takeoverMode },
+                    set: { vpn.setTakeoverMode($0) }
+                )) {
+                    ForEach(TakeoverMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.menu)
+            } header: {
+                Text("接管模式")
+            } footer: {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(vpn.takeoverMode.explanation)
+                    if let caveat = vpn.takeoverMode.caveat {
+                        Text(caveat)
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
 
             Section("网络与代理监听") {
