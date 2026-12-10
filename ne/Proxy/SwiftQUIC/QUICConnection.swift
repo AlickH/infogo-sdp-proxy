@@ -113,6 +113,44 @@ protocol QUICPacketTransform: AnyObject {
     func decode(_ packet: Data) -> Data?
 }
 
+/// NEW_TOKEN 地址验证令牌存储（RFC 9000 §8.1.3）：按服务器名（SNI host，
+/// 无 SNI 时用目标 host）保存一个令牌，24 小时过期（与 QUICSessionCache
+/// 的 maximumAge 同生命周期）。取用是一次性的（pop 后删除），与 quic-go
+/// TokenStore 语义一致。仅内存：QUICSessionCache.swift 不在本次改动范围，
+/// 未落盘，进程重启后需重新经历 Retry。
+private final class QUICNewTokenStore: @unchecked Sendable {
+    static let shared = QUICNewTokenStore()
+    static let maximumAge: TimeInterval = 24 * 60 * 60
+
+    private struct StoredToken {
+        let token: [UInt8]
+        let savedAt: Date
+    }
+    private let lock = NSLock()
+    private var entries: [String: StoredToken] = [:]
+
+    func store(token: [UInt8], forKey key: String) {
+        guard !token.isEmpty, !key.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        entries[key] = StoredToken(token: token, savedAt: Date())
+    }
+
+    func pop(forKey key: String) -> [UInt8]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = entries.removeValue(forKey: key) else { return nil }
+        guard Date().timeIntervalSince(entry.savedAt) <= Self.maximumAge else { return nil }
+        return entry.token
+    }
+
+    func remove(forKey key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.removeValue(forKey: key)
+    }
+}
+
 /// SwiftQUIC 的连接。所有状态都在内部串行队列上；公开方法可从任意线程调用，
 /// 回调也在该队列上执行。
 final class SwiftQUICConnection: @unchecked Sendable {
@@ -198,6 +236,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
         /// 不做 TLS 握手，只交换裸 transport parameters；包不加密、不做头保护，
         /// 包尾 8 字节是 SeaHash(header+payload)。不能与 TLS 相关配置混用。
         var plaintext: Bool = false
+        /// 服务端广告的 Stateless Reset token（16B）；监听器级注入时多条连接共用
+        /// 同一个，监听层才能对未知 DCID 回出与广告一致的 Reset。nil 时连接自生成。
+        var statelessResetToken: [UInt8]?
 
         init(alpn: [String]) {
             self.alpn = alpn
@@ -318,9 +359,26 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private var rttVariance = 0.05
     private var latestRTT = 0.1
     private var minRTT = Double.infinity
+    /// minRTT 的 10 秒样本窗（RFC 9002 §5）：500ms 桶聚合，保留窗口内最小值。
+    private var minRTTSamples: [(time: Double, value: Double)] = []
     private var ptoCount = 0
     private var ptoDuration = 0.3
     private var maxAckDelay = 0.025
+
+    // RFC 9002 §7.6 持续拥塞：以丢包的发送时刻界定拥塞区间。区间内累计的
+    // PTO 次数单独计数（全局 ptoCount 会在收到 ACK 时清零，不能反映区间跨度）；
+    // ackBatchPTOCount 保存 ACK 到达批次清零前的 ptoCount，供该批次刚声明的
+    // 丢包初始化区间计数。
+    private var congestionPeriodStart: Double?
+    private var congestionPeriodEnd: Double?
+    private var congestionPeriodPTOs = 0
+    private var pendingPersistentCongestion = false
+    private var ackBatchPTOCount = 0
+
+    /// 当前 Initial 携带的 token 是否来自 Retry（区分「存储的 NEW_TOKEN 被拒」）。
+    private var tokenFromRetry = false
+    /// 本端广告的 stateless reset token（仅服务端角色生成，连接生命周期内不变）。
+    private var localStatelessResetToken: [UInt8]?
 
     // 拥塞控制（可插拔：NewReno / Brutal）
     private var congestionControl: QUICCongestionControl = QUICNewRenoCongestionControl()
@@ -1355,7 +1413,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
         let bytes = QUICPacketCodec.buildShort(
             destinationConnectionID: migration.connectionID,
-            packetNumber: number, frames: writer.bytes, keys: write,
+            packetNumber: number, largestAcked: largestAckedPacketNumber[.application],
+            frames: writer.bytes, keys: write,
             keyPhase: applicationWritePhase)
         // 不用全局可靠控制队列：PATH_CHALLENGE 必须在迁移路径上重发，
         // 由 handleTimer 负责；放进全局队列会从旧路径发出去。
@@ -1386,7 +1445,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
         let bytes = QUICPacketCodec.buildShort(
             destinationConnectionID: dcid,
-            packetNumber: number, frames: writer.bytes, keys: write,
+            packetNumber: number, largestAcked: largestAckedPacketNumber[.application],
+            frames: writer.bytes, keys: write,
             keyPhase: applicationWritePhase)
         // PATH_RESPONSE 必须走收到 PATH_CHALLENGE 的那条路径。
         sendDatagram(bytes, on: path)
@@ -1464,6 +1524,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
             destinationConnectionID = originalDestinationConnectionID
             nextLocalStreamID = 0
             nextLocalUniStreamID = 2
+            // 复用按服务器名保存的 NEW_TOKEN：取出即删除（一次性），
+            // Initial 会带上它，服务端验证通过即可省去 Retry 的一个 RTT。
+            token = QUICNewTokenStore.shared.pop(forKey: newTokenStoreKey()) ?? []
+            tokenFromRetry = false
         }
         localConnectionIDs = [0: sourceConnectionID]
         nextLocalConnectionIDSequence = 1
@@ -1490,6 +1554,14 @@ final class SwiftQUICConnection: @unchecked Sendable {
         idleDeadline = SwiftQUICConnection.now() + configuration.handshakeTimeout
         guard startTLS() else { return }
         scheduleTimer()
+    }
+
+    /// NEW_TOKEN 存储键：服务器名优先，无 SNI 时用目标 host。
+    private func newTokenStoreKey() -> String {
+        if let serverName = configuration.serverName, !serverName.isEmpty {
+            return serverName
+        }
+        return host
     }
 
     private func randomConnectionID() -> [UInt8] {
@@ -1676,6 +1748,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
         bytesInFlight = 0
         pendingLossCount = 0
         pendingLossBytes = 0
+        resetCongestionPeriod()
+        pendingPersistentCongestion = false
+        ackBatchPTOCount = 0
     }
 
     private func deriveInitialKeys() {
@@ -1703,6 +1778,21 @@ final class SwiftQUICConnection: @unchecked Sendable {
         if role == .server {
             // 服务端必须回显客户端首个 Initial 的 DCID（RFC 9000 §7.3）。
             parameters.originalDestinationConnectionID = originalDestinationConnectionID
+            // 广告本端 stateless reset token（RFC 9000 §10.3、§18.2）：
+            // 连接生命周期内只生成一次；发送路径见 receiveDatagram 的
+            // 未知 DCID 分支与 QUICPlaintextServer 的监听器路径说明。
+            if localStatelessResetToken == nil {
+                if let configured = configuration.statelessResetToken, configured.count == 16 {
+                    localStatelessResetToken = configured
+                } else {
+                    var resetToken = [UInt8](QUICRandomBytes(16))
+                    if resetToken.count != 16 {
+                        resetToken = (0..<16).map { _ in UInt8.random(in: 0...255) }
+                    }
+                    localStatelessResetToken = resetToken
+                }
+            }
+            parameters.statelessResetToken = localStatelessResetToken
         }
         parameters.initialSourceConnectionID = sourceConnectionID
         localActiveConnectionIDLimit = parameters.activeConnectionIDLimit
@@ -1870,7 +1960,12 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 return  // 不支持的版本，丢弃
             }
             guard isLocalConnectionID(header.destinationConnectionID) else {
-                return  // 不是发给这个连接的包
+                // 不是发给这个连接的包：处理 Stateless Reset（RFC 9000 §10.3.2）。
+                // 只在数据报首包（offset == 0）时判断，合并包的中段不可能是 Reset。
+                if offset == 0 {
+                    handleUnmatchedDestinationPacket(header, datagram: bytes, path: path)
+                }
+                return
             }
             if case .short = header.kind {
                 if let decrypted = decryptApplicationPacket(header: header) {
@@ -1922,6 +2017,38 @@ final class SwiftQUICConnection: @unchecked Sendable {
             sendPending()
             scheduleTimer()
         }
+    }
+
+    /// DCID 不匹配本连接的包：服务端角色回 Stateless Reset，客户端角色
+    /// 比对尾部 16 字节与对端广告的 token，命中后静默终止（不回任何包）。
+    /// 注意 plaintext 服务端监听器（QUICPlaintextServer）按 DCID 解复用时
+    /// 未知 CID 的包不会路由到任何连接对象，那条路径无法在此发送 Reset，
+    /// 需要监听器侧接入后才生效；这里覆盖的是已路由到本连接的未知 DCID 包。
+    private func handleUnmatchedDestinationPacket(_ header: QUICPacketHeader,
+                                                  datagram: [UInt8], path: QUICPath) {
+        if role == .server {
+            guard configuration.plaintext,
+                  let resetToken = localStatelessResetToken,
+                  resetToken.count == 16 else { return }
+            let packet = QUICPacketCodec.buildStatelessReset(
+                destinationConnectionID: header.destinationConnectionID, token: resetToken)
+            sendDatagram(packet, on: path)
+            stats.packetsSent += 1
+            qlog?.event("transport:stateless_reset_sent", [
+                "dcid_length": header.destinationConnectionID.count,
+                "size": packet.count,
+            ])
+            return
+        }
+        guard datagram.count >= 38,
+              let peerToken = peerTransportParameters?.statelessResetToken,
+              peerToken.count == 16,
+              Array(datagram.suffix(16)) == peerToken else { return }
+        qlog?.event("transport:stateless_reset_received", [
+            "size": datagram.count,
+        ])
+        closeWithError(.closed("收到 Stateless Reset"), code: .noError,
+                       application: connectedOnce, sendClose: false)
     }
 
     @inline(__always)
@@ -2388,8 +2515,16 @@ final class SwiftQUICConnection: @unchecked Sendable {
             let limit = bidirectional ? localMaxStreamsBidi : localMaxStreamsUni
             enqueueReliableControl(.maxStreams(bidirectional: bidirectional, maximum: limit))
             sendPending()
-        case .newToken:
-            break
+        case .newToken(let newToken):
+            // RFC 9000 §8.1.3：仅服务端可发 NEW_TOKEN。客户端按服务器名保存，
+            // 下次建连时一次性取出放入 Initial；过期（24h）或被服务端以
+            // Retry 拒绝后作废（Retry 路径见 handleRetry）。
+            if role == .client, !newToken.isEmpty {
+                QUICNewTokenStore.shared.store(token: newToken, forKey: newTokenStoreKey())
+                qlog?.event("connectivity:new_token_stored", [
+                    "token_length": newToken.count,
+                ])
+            }
         case .pathResponse(let data):
             handlePathResponse(data, from: path)
         case .datagram(let data):
@@ -2504,11 +2639,21 @@ final class SwiftQUICConnection: @unchecked Sendable {
             }
         }
         if ackedBytes > 0 {
+            ackBatchPTOCount = ptoCount
             ptoCount = 0
             updatePTO()
         }
+        // 被 ACK 的包落在已打开的拥塞区间内（发送时刻在区间内）说明该区间
+        // 期间链路并非全程阻塞，区间作废；ACK 的探测包发送时刻晚于区间末端，
+        // 不作废区间，其后声明的丢失包仍可延长区间并触发持续拥塞。
+        if let largestPacket, let start = congestionPeriodStart,
+           let end = congestionPeriodEnd,
+           largestPacket.time >= start, largestPacket.time <= end {
+            resetCongestionPeriod()
+        }
         detectLostPackets(space: space, now: now)
         flushCongestionLoss(now: now)
+        ackBatchPTOCount = 0
         qlog?.event("recovery:metrics_updated", [
             "space": "\(space)",
             "latest_rtt": latestRTT * 1000,
@@ -2606,6 +2751,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
         pendingLossCount += 1
         pendingLossBytes += packet.size
+        recordLostPacketForPersistentCongestion(sentAt: packet.time)
         qlog?.event("recovery:packet_lost", [
             "packet_number": packet.number,
             "space": "\(space)",
@@ -2645,6 +2791,56 @@ final class SwiftQUICConnection: @unchecked Sendable {
         pendingLossCount = 0
         pendingLossBytes = 0
         congestionControl.onPacketsLost(bytes: bytes, packets: count, now: now)
+        // RFC 9002 §7.6：区间条件成立后在常规丢包反应之上再把窗口压到最小值。
+        if pendingPersistentCongestion {
+            pendingPersistentCongestion = false
+            congestionControl.onPersistentCongestion(now: now)
+            syncCongestionStats()
+            qlog?.event("recovery:persistent_congestion", [
+                "congestion_window": congestionControl.congestionWindow,
+            ])
+        }
+    }
+
+    /// 未带指数退避的 PTO 时长（RFC 9002 §7.6 的比较基准）。
+    private func baseProbeTimeout() -> Double {
+        let scale = pow(2.0, Double(max(ptoCount, 0)))
+        guard scale > 0 else { return ptoDuration }
+        return ptoDuration / scale
+    }
+
+    private func resetCongestionPeriod() {
+        congestionPeriodStart = nil
+        congestionPeriodEnd = nil
+        congestionPeriodPTOs = 0
+    }
+
+    /// RFC 9002 §7.6：按丢包发送时刻累计持续拥塞区间。相邻丢失包发送间隔
+    /// 不超过一个 base PTO 时视为同一区间，间隔更大则重新起区间；区间持续
+    /// ≥3×PTO 且期间经历 ≥2 次 PTO 时置位 pendingPersistentCongestion，
+    /// 单点丢包（区间时长近 0）永远不会触发。
+    private func recordLostPacketForPersistentCongestion(sentAt: Double) {
+        let basePTO = baseProbeTimeout()
+        if congestionPeriodStart == nil {
+            congestionPeriodStart = sentAt
+            congestionPeriodEnd = sentAt
+            congestionPeriodPTOs = max(ptoCount, ackBatchPTOCount)
+        } else if sentAt < (congestionPeriodStart ?? sentAt) {
+            congestionPeriodStart = sentAt
+        } else if sentAt > (congestionPeriodEnd ?? sentAt) {
+            if sentAt - (congestionPeriodEnd ?? sentAt) <= basePTO {
+                congestionPeriodEnd = sentAt
+            } else {
+                congestionPeriodStart = sentAt
+                congestionPeriodEnd = sentAt
+                congestionPeriodPTOs = max(ptoCount, ackBatchPTOCount)
+            }
+        }
+        if let start = congestionPeriodStart, let end = congestionPeriodEnd,
+           end - start >= 3 * basePTO, congestionPeriodPTOs >= 2 {
+            pendingPersistentCongestion = true
+            resetCongestionPeriod()
+        }
     }
 
     private func lossDetectionDelay() -> Double {
@@ -2654,15 +2850,31 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private func updateRTT(sample: Double, ackDelay: UInt64, space: QUICPacketSpace) {
         latestRTT = sample
         let previousMinRTT = minRTT
-        minRTT = min(minRTT, sample)
+        // RFC 9002 §5：minRTT 是最近 10 秒的最小值（窗口化后路径 RTT 抬升
+        // 时钳制基准能跟随上升）。与 BBR 的 window10s 同法：500ms 桶聚合，
+        // 每桶保留最小样本，窗口外样本过期删除。
+        let now = SwiftQUICConnection.now()
+        let bucketTime = floor(now * 2.0) / 2.0
+        if let lastIndex = minRTTSamples.indices.last,
+           minRTTSamples[lastIndex].time == bucketTime {
+            if sample < minRTTSamples[lastIndex].value {
+                minRTTSamples[lastIndex].value = sample
+            }
+        } else {
+            minRTTSamples.append((time: bucketTime, value: sample))
+        }
+        let cutoff = bucketTime - 10.0
+        if let firstValid = minRTTSamples.firstIndex(where: { $0.time >= cutoff }),
+           firstValid > 0 {
+            minRTTSamples.removeFirst(firstValid)
+        }
+        minRTT = minRTTSamples.map(\.value).min() ?? sample
         var adjusted = sample
         if space == .application {
             let exponent = Double(peerTransportParameters?.ackDelayExponent ?? 3)
-            let delay = Double(ackDelay) * pow(2, exponent) / 1_000_000
-            adjusted = sample - min(delay, maxAckDelay)
-        }
-        if adjusted < minRTT {
-            adjusted = sample
+            let delay = min(Double(ackDelay) * pow(2, exponent) / 1_000_000, maxAckDelay)
+            // RFC 9002 §5.3：adjusted = max(sample - ackDelay, minRTT)。
+            adjusted = max(sample - delay, minRTT)
         }
         if previousMinRTT.isInfinite {
             smoothedRTT = adjusted
@@ -3476,7 +3688,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 type: .zeroRTT,
                 destinationConnectionID: destination,
                 sourceConnectionID: sourceConnectionID, token: [],
-                packetNumber: number, frames: writer.bytes, keys: write)
+                packetNumber: number, largestAcked: largestAckedPacketNumber[space],
+                frames: writer.bytes, keys: write)
             recordAndSend(packet: bytes, space: space, number: number,
                           frames: sentFrames, ackEliciting: true)
             if sentFrames.isEmpty { break }
@@ -3524,7 +3737,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
             let bytes = QUICPacketCodec.buildLong(
                 type: .initial, destinationConnectionID: currentDestinationConnectionID,
                 sourceConnectionID: sourceConnectionID, token: token,
-                packetNumber: number, frames: writer.bytes, keys: initialKeys.write,
+                packetNumber: number, largestAcked: largestAckedPacketNumber[space],
+                frames: writer.bytes, keys: initialKeys.write,
                 padTo: configuration.maxDatagramSize)
             recordAndSend(packet: bytes, space: space, number: number,
                           frames: sentFrames, ackEliciting: ackEliciting)
@@ -3575,7 +3789,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
             let bytes = QUICPacketCodec.buildLong(
                 type: .handshake, destinationConnectionID: currentDestinationConnectionID,
                 sourceConnectionID: sourceConnectionID, token: [],
-                packetNumber: number, frames: writer.bytes, keys: write)
+                packetNumber: number, largestAcked: largestAckedPacketNumber[space],
+                frames: writer.bytes, keys: write)
             recordAndSend(packet: bytes, space: space, number: number,
                           frames: sentFrames, ackEliciting: ackEliciting)
             if sentFrames.isEmpty { break }
@@ -3676,14 +3891,16 @@ final class SwiftQUICConnection: @unchecked Sendable {
             }
             let number = nextPacketNumber[space] ?? 0
             nextPacketNumber[space] = number + 1
-            if usePosixFast, 1 + destination.count + 4 + writer.count + 16 <= txBatchStride {
+            let pnLength = QUICPacketCodec.packetNumberLengthForHeader(
+                packetNumber: number, largestAcked: largestAckedPacketNumber[space])
+            if usePosixFast, 1 + destination.count + pnLength + writer.count + 16 <= txBatchStride {
                 // 零分配批量发送快路径：直接在 txBatchBuf 槽位中组短包头、原地 AEAD 加密、原地加头保护，
                 // 满批（64 包）或循环结束时经 sendmsg_x 一次 syscall 发出。
                 let slotPtr = txBatchBuf.advanced(by: txBatchCount * txBatchStride)
                 let dcidLen = destination.count
                 let pnOffset = 1 + dcidLen
-                let headerLen = pnOffset + 4
-                slotPtr[0] = 0x40 | (applicationWritePhase << 2) | 0x03
+                let headerLen = pnOffset + pnLength
+                slotPtr[0] = 0x40 | (applicationWritePhase << 2) | UInt8(pnLength - 1)
                 if dcidLen > 0 {
                     destination.withUnsafeBufferPointer { dcidBuf in
                         if let dcidBase = dcidBuf.baseAddress {
@@ -3691,11 +3908,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
                         }
                     }
                 }
-                let pn32 = UInt32(truncatingIfNeeded: number)
-                slotPtr[pnOffset] = UInt8(pn32 >> 24)
-                slotPtr[pnOffset + 1] = UInt8((pn32 >> 16) & 0xff)
-                slotPtr[pnOffset + 2] = UInt8((pn32 >> 8) & 0xff)
-                slotPtr[pnOffset + 3] = UInt8(pn32 & 0xff)
+                for index in 0..<pnLength {
+                    let shift = UInt64((pnLength - 1 - index) * 8)
+                    slotPtr[pnOffset + index] = UInt8(truncatingIfNeeded: number >> shift)
+                }
                 let sealedLen: Int? = writer.bytes.withUnsafeBufferPointer { ptBuf in
                     write.sealRaw(packetNumber: number,
                                   aad: slotPtr, aadLen: headerLen,
@@ -3704,16 +3920,17 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 }
                 guard let sealedLen else { fatalError("QUIC AEAD 加密失败") }
                 let totalLen = headerLen + sealedLen
+                // 头保护样本偏移恒为 pnOffset+4，与本次包号长度无关。
                 let sampleOffset = pnOffset + 4
                 guard sampleOffset + 16 <= totalLen,
                       let mask = write.headerMaskRaw(sample: slotPtr.advanced(by: sampleOffset)) else {
                     fatalError("QUIC 数据包太短，无法做头保护")
                 }
                 slotPtr[0] ^= mask.0 & 0x1f
-                slotPtr[pnOffset] ^= mask.1
-                slotPtr[pnOffset + 1] ^= mask.2
-                slotPtr[pnOffset + 2] ^= mask.3
-                slotPtr[pnOffset + 3] ^= mask.4
+                let maskBytes: [UInt8] = [mask.1, mask.2, mask.3, mask.4]
+                for index in 0..<pnLength {
+                    slotPtr[pnOffset + index] ^= maskBytes[index]
+                }
                 stats.bytesSent += totalLen
                 txBatchLens[txBatchCount] = UInt32(totalLen)
                 txBatchCount += 1
@@ -3727,6 +3944,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 flushTXBatch()
                 let bytes = QUICPacketCodec.buildShort(
                     destinationConnectionID: destination, packetNumber: number,
+                    largestAcked: largestAckedPacketNumber[space],
                     frames: writer.bytes, keys: write,
                     keyPhase: applicationWritePhase)
                 recordAndSend(packet: bytes, space: space, number: number,
@@ -3757,7 +3975,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
         nextPacketNumber[space] = number + 1
         let bytes = QUICPacketCodec.buildShort(
             destinationConnectionID: serverConnectionID ?? destinationConnectionID,
-            packetNumber: number, frames: writer.bytes, keys: write,
+            packetNumber: number, largestAcked: largestAckedPacketNumber[space],
+            frames: writer.bytes, keys: write,
             keyPhase: applicationWritePhase)
         sendDatagram(bytes)
         largestSentPacketNumber[space] = max(
@@ -4235,6 +4454,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
     /// RFC 9002 §6.2.4：PTO 到期不将全部在途包标丢，而是绕过拥塞窗口发送 1–2 个探测包。
     private func handlePTO(space: QUICPacketSpace) {
         ptoCount += 1
+        if congestionPeriodStart != nil {
+            congestionPeriodPTOs += 1
+        }
         stats.ptoCount = ptoCount
         updatePTO()
         congestionControl.onPTO(now: SwiftQUICConnection.now())
@@ -4265,7 +4487,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
             let bytes = QUICPacketCodec.buildLong(
                 type: .initial, destinationConnectionID: currentDestinationConnectionID,
                 sourceConnectionID: sourceConnectionID, token: token,
-                packetNumber: number, frames: writer.bytes, keys: initialKeys.write,
+                packetNumber: number, largestAcked: largestAckedPacketNumber[space],
+                frames: writer.bytes, keys: initialKeys.write,
                 padTo: configuration.maxDatagramSize)
             recordAndSend(packet: bytes, space: space, number: number,
                           frames: sentFrames, ackEliciting: true)
@@ -4289,7 +4512,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
             let bytes = QUICPacketCodec.buildLong(
                 type: .handshake, destinationConnectionID: currentDestinationConnectionID,
                 sourceConnectionID: sourceConnectionID, token: [],
-                packetNumber: number, frames: writer.bytes, keys: write)
+                packetNumber: number, largestAcked: largestAckedPacketNumber[space],
+                frames: writer.bytes, keys: write)
             recordAndSend(packet: bytes, space: space, number: number,
                           frames: sentFrames, ackEliciting: true)
 
@@ -4324,6 +4548,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 nextPacketNumber[space] = number + 1
                 let bytes = QUICPacketCodec.buildShort(
                     destinationConnectionID: destination, packetNumber: number,
+                    largestAcked: largestAckedPacketNumber[space],
                     frames: writer.bytes, keys: write,
                     keyPhase: applicationWritePhase)
                 recordAndSend(packet: bytes, space: space, number: number,
@@ -4395,7 +4620,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
     // MARK: - Retry / 版本协商
 
     private func handleRetry(_ header: QUICPacketHeader) {
-        guard !retried, token.isEmpty, serverConnectionID == nil,
+        // tokenFromRetry=false 时当前 token 是存储的 NEW_TOKEN：服务端发
+        // Retry 即表示该 token 被拒，丢弃它并改用 Retry token（pop 时已从
+        // 存储中删除，这里只需显式移除以防并发写入的同键条目被误留）。
+        guard !retried, !tokenFromRetry, serverConnectionID == nil,
               header.destinationConnectionID == sourceConnectionID else { return }
         let bytes = header.bytes
         guard bytes.count >= 16 else { return }
@@ -4408,7 +4636,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
             return
         }
         retried = true
+        QUICNewTokenStore.shared.remove(forKey: newTokenStoreKey())
         token = header.token
+        tokenFromRetry = true
         retryDestinationConnectionID = header.sourceConnectionID
         destinationConnectionID = header.sourceConnectionID
         qlog?.event("connectivity:connection_retry", [
@@ -4588,7 +4818,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
             let number = nextPacketNumber[.application] ?? 0
             let bytes = QUICPacketCodec.buildShort(
                 destinationConnectionID: serverConnectionID ?? destinationConnectionID,
-                packetNumber: number, frames: writer.bytes, keys: write,
+                packetNumber: number, largestAcked: largestAckedPacketNumber[.application],
+                frames: writer.bytes, keys: write,
                 keyPhase: applicationWritePhase)
             sendDatagram(bytes)
         } else if let write = handshakeKeys.write {
@@ -4596,14 +4827,16 @@ final class SwiftQUICConnection: @unchecked Sendable {
             let bytes = QUICPacketCodec.buildLong(
                 type: .handshake, destinationConnectionID: currentDestinationConnectionID,
                 sourceConnectionID: sourceConnectionID, token: [],
-                packetNumber: number, frames: writer.bytes, keys: write)
+                packetNumber: number, largestAcked: largestAckedPacketNumber[.handshake],
+                frames: writer.bytes, keys: write)
             sendDatagram(bytes)
         } else if let initialKeys {
             let number = nextPacketNumber[.initial] ?? 0
             let bytes = QUICPacketCodec.buildLong(
                 type: .initial, destinationConnectionID: currentDestinationConnectionID,
                 sourceConnectionID: sourceConnectionID, token: token,
-                packetNumber: number, frames: writer.bytes, keys: initialKeys.write,
+                packetNumber: number, largestAcked: largestAckedPacketNumber[.initial],
+                frames: writer.bytes, keys: initialKeys.write,
                 padTo: configuration.maxDatagramSize)
             sendDatagram(bytes)
         }

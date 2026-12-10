@@ -25,6 +25,8 @@ final class QUICPlaintextServer: @unchecked Sendable {
     private var closed = false
     private var startError: Error?
     private(set) var localPort: UInt16 = 0
+    /// 监听器级 Stateless Reset token：注入每条连接广告，未知 DCID 回包用它。
+    let statelessResetToken: [UInt8]
     private let debug = ProcessInfo.processInfo.environment["SWIFT_QUIC_DEBUG"] != nil
 
     init(host: String, port: UInt16,
@@ -33,6 +35,12 @@ final class QUICPlaintextServer: @unchecked Sendable {
         self.requestedPort = port
         var configuration = configuration
         configuration.plaintext = true
+        var resetToken = [UInt8](QUICRandomBytes(16))
+        if resetToken.count != 16 {
+            resetToken = (0..<16).map { _ in UInt8.random(in: 0...255) }
+        }
+        self.statelessResetToken = resetToken
+        configuration.statelessResetToken = resetToken
         self.configuration = configuration
     }
 
@@ -245,7 +253,18 @@ final class QUICPlaintextServer: @unchecked Sendable {
                   header.version == QUICPacketCodec.version1,
                   !header.sourceConnectionID.isEmpty,
                   !header.destinationConnectionID.isEmpty,
-                  let server else { return }
+                  let server else {
+                // 非新连接 Initial 又无连接认领此 DCID：回 Stateless Reset
+                // （RFC 9000 §10.3，token 与各连接广告的一致）。
+                if let server, !header.destinationConnectionID.isEmpty {
+                    let reset = QUICPacketCodec.buildStatelessReset(
+                        destinationConnectionID: header.destinationConnectionID,
+                        token: server.statelessResetToken)
+                    connection.send(content: Data(reset), contentContext: .defaultMessage,
+                                    isComplete: true, completion: .contentProcessed { _ in })
+                }
+                return
+            }
             createConnection(header: header, bytes: bytes, server: server)
         }
 

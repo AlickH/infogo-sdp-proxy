@@ -31,12 +31,44 @@ protocol QUICCongestionControl: AnyObject {
     func onRTTUpdate(smoothedRTT: Double)
     /// PTO 到期。NewReno 会减窗，Brutal 保持固定速率。
     func onPTO(now: Double)
+    /// RFC 9002 §7.6 持续拥塞：调用方确认持续拥塞区间成立后调用。
+    /// 丢包型算法应把窗口压到最小窗口（2×MSS）；Brutal/BBR 不响应。
+    func onPersistentCongestion(now: Double)
+}
+
+/// quic-go `internal/congestion` 的 pacer 令牌桶模型（pacer.go）：
+/// 预算按 pacing 速率随时间补充并封顶在 maxBurst，发送时扣减；
+/// maxBurst = max(4ms×rate, 10×MSS)，与本文件 Brutal/BBR 的既有口径一致
+/// （quic-go 原式为 max(rate×(1ms+TimerGranularity), 10×MSS)）。
+/// 速率由各算法按 cwnd/smoothedRTT 推导：慢启动 ×2、拥塞避免 ×5/4。
+struct QUICWindowPacer {
+    private var budget = 0.0
+    private var lastBudgetTime = -1.0
+
+    mutating func nextSendTime(now: Double, rate: Double, mss: Int) -> Double {
+        guard rate > 0 else { return 0 }
+        let maxBurst = max(4 * 0.001 * rate, Double(10 * mss))
+        if lastBudgetTime < 0 {
+            // 未发送前预算视为满額（quic-go pacer 在 lastSentTime 为零时
+            // 返回 maxBurstSize），避免首窗被无谓地延迟一个 pacing 间隔。
+            lastBudgetTime = now
+            budget = maxBurst
+        }
+        let elapsed = max(0, now - lastBudgetTime)
+        budget = min(budget + elapsed * rate, maxBurst)
+        lastBudgetTime = now
+        guard budget < Double(mss) else { return 0 }
+        return now + (Double(mss) - budget) / rate
+    }
+
+    mutating func onSent(bytes: Int, now: Double) {
+        if lastBudgetTime >= 0 { budget -= Double(bytes) }
+    }
 }
 
 /// RFC 9002 的 NewReno。行为与阶段 1 相同：慢启动 + 拥塞避免，丢包减半。
 final class QUICNewRenoCongestionControl: QUICCongestionControl {
     let name = "newreno"
-    let pacingRate: Double = 0
     let ackRate: Double = 1
 
     private let maximumSegmentSize = 1200
@@ -45,10 +77,21 @@ final class QUICNewRenoCongestionControl: QUICCongestionControl {
     private var slowStartThreshold = Int.max
     private var smoothedRTT = 0.1
     private var lastReduction = -Double.infinity
+    private var pacer = QUICWindowPacer()
+
+    /// quic-go renoSender.pacingRate()：带宽估计为 cwnd/smoothedRTT，
+    /// 慢启动取 ×2（允许每 RTT 翻倍），拥塞避免取 ×5/4。
+    var pacingRate: Double {
+        guard smoothedRTT > 0 else { return 0 }
+        let estimate = Double(window) / smoothedRTT
+        return window < slowStartThreshold ? estimate * 2 : estimate * 5 / 4
+    }
 
     /// - Parameter initialCongestionWindow: 初始拥塞窗口（字节）。0 表示用
     ///   RFC 9002 的默认初始窗口（10×MSS = 12000B），与之前的行为完全一致；
     ///   非 0 时按配置值起窗（不低于 2×MSS，RFC 9002 的最小窗口）。
+    ///   不跟随 quic-go 的 32×MSS：32×1200B 首窗在 Wi-Fi/蜂窝上行更易突发
+    ///   丢包，且慢启动 ×2 pacing 下约 1.7 个 RTT 即可达到该量级。
     init(initialCongestionWindow: Int = 0) {
         if initialCongestionWindow > 0 {
             window = max(initialCongestionWindow, 2 * 1200)
@@ -59,9 +102,13 @@ final class QUICNewRenoCongestionControl: QUICCongestionControl {
 
     var congestionWindow: Int { window }
 
-    func nextSendTime(now: Double) -> Double { 0 }
+    func nextSendTime(now: Double) -> Double {
+        pacer.nextSendTime(now: now, rate: pacingRate, mss: maximumSegmentSize)
+    }
 
-    func onPacketSent(bytes: Int, now: Double) {}
+    func onPacketSent(bytes: Int, now: Double) {
+        pacer.onSent(bytes: bytes, now: now)
+    }
 
     func onPacketsAcked(ackedBytes: Int, packets: Int, now: Double) {
         guard ackedBytes > 0 else { return }
@@ -88,6 +135,13 @@ final class QUICNewRenoCongestionControl: QUICCongestionControl {
     func onPTO(now: Double) {
         guard now - lastReduction >= max(smoothedRTT, 0.001) else { return }
         reduceWindow(now: now)
+    }
+
+    func onPersistentCongestion(now: Double) {
+        // RFC 9002 §7.6：持续拥塞后窗口降到最小窗口（2×MSS）。
+        lastReduction = now
+        window = 2 * maximumSegmentSize
+        slowStartThreshold = window
     }
 
     private func reduceWindow(now: Double) {
@@ -184,6 +238,10 @@ final class QUICBrutalCongestionControl: QUICCongestionControl {
         // 固定速率：PTO 不减窗、不降速。
     }
 
+    func onPersistentCongestion(now: Double) {
+        // Brutal 按固定速率 pacing、窗口由 2×BDP 推导，不响应持续拥塞。
+    }
+
     // MARK: - Pacer（token bucket）
 
     private func maximumBurst() -> Double {
@@ -239,11 +297,11 @@ final class QUICBrutalCongestionControl: QUICCongestionControl {
 /// 的线性估计 `W_est`，取两者较大值——这样在低 BDP 链路上不会比 Reno 差。
 ///
 /// 参数：C=0.4、beta=0.7（丢包后窗口乘 0.7，比 NewReno 的 0.5 温和）。
-/// 不做 pacing（nextSendTime 恒为 0），与 NewReno 一致；QUIC 的发送路径
-/// 仍按 congestionWindow 控制。
+/// pacing 与 NewReno 同口径（QUICWindowPacer，速率 = cwnd/smoothedRTT，
+/// 慢启动 ×2、拥塞避免 ×5/4）；quic-go 上游只有 RenoSender，此为按其
+/// pacer 模型移植到 Cubic 的速率推导。
 final class QUICCubicCongestionControl: QUICCongestionControl {
     let name = "cubic"
-    let pacingRate: Double = 0
     let ackRate: Double = 1
 
     private let maximumSegmentSize = 1200
@@ -262,6 +320,13 @@ final class QUICCubicCongestionControl: QUICCongestionControl {
     /// Reno 友好估计（字节）。
     private var windowEstimate: Double = 0
     private var lastReduction = -Double.infinity
+    private var pacer = QUICWindowPacer()
+
+    var pacingRate: Double {
+        guard smoothedRTT > 0 else { return 0 }
+        let estimate = Double(window) / smoothedRTT
+        return window < slowStartThreshold ? estimate * 2 : estimate * 5 / 4
+    }
 
     init(initialCongestionWindow: Int = 0) {
         if initialCongestionWindow > 0 {
@@ -273,9 +338,13 @@ final class QUICCubicCongestionControl: QUICCongestionControl {
 
     var congestionWindow: Int { window }
 
-    func nextSendTime(now: Double) -> Double { 0 }
+    func nextSendTime(now: Double) -> Double {
+        pacer.nextSendTime(now: now, rate: pacingRate, mss: maximumSegmentSize)
+    }
 
-    func onPacketSent(bytes: Int, now: Double) {}
+    func onPacketSent(bytes: Int, now: Double) {
+        pacer.onSent(bytes: bytes, now: now)
+    }
 
     func onPacketsAcked(ackedBytes: Int, packets: Int, now: Double) {
         guard ackedBytes > 0 else { return }
@@ -323,6 +392,17 @@ final class QUICCubicCongestionControl: QUICCongestionControl {
     func onPTO(now: Double) {
         guard now - lastReduction >= max(smoothedRTT, 0.001) else { return }
         reduceWindow(now: now)
+    }
+
+    func onPersistentCongestion(now: Double) {
+        // RFC 9002 §7.6：持续拥塞后窗口降到最小窗口（2×MSS），三次曲线重置。
+        lastReduction = now
+        window = 2 * maximumSegmentSize
+        slowStartThreshold = window
+        windowMax = Double(window)
+        windowEstimate = Double(window)
+        epochStart = now
+        k = 0
     }
 
     private func reduceWindow(now: Double) {
@@ -497,6 +577,10 @@ final class QUICBBRCongestionControl: QUICCongestionControl {
     func onPTO(now: Double) {
         // BBR 保持 pacing/window；PTO 由连接层重传。
         _ = now
+    }
+
+    func onPersistentCongestion(now: Double) {
+        // BBRv1 不以丢包信号调整窗口（模型驱动），持续拥塞不改变其状态机。
     }
 
     private func bdp() -> Int {

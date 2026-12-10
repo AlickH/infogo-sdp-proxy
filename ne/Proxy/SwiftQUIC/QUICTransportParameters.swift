@@ -38,6 +38,9 @@ struct QUICTransportParameters {
     var initialSourceConnectionID: [UInt8] = []
     /// 只有服务端发送：客户端首个 Initial 的 DCID。
     var originalDestinationConnectionID: [UInt8]?
+    /// 只有服务端发送（RFC 9000 §18.2）：本端 stateless reset token（16 字节）。
+    /// 客户端发送该参数是协议错误，故只在服务端角色由调用方填入。
+    var statelessResetToken: [UInt8]?
 
     /// 客户端要发送的参数。客户端不能发送服务端专属参数（ODCID/RETRY SCID/
     /// stateless reset token/preferred address）。
@@ -56,6 +59,10 @@ struct QUICTransportParameters {
                       originalDestinationConnectionID)
         }
         varintParameter(QUICTransportParameterID.maxIdleTimeout.rawValue, maxIdleTimeout)
+        if let statelessResetToken, statelessResetToken.count == 16 {
+            parameter(QUICTransportParameterID.statelessResetToken.rawValue,
+                      statelessResetToken)
+        }
         varintParameter(QUICTransportParameterID.maxUDPPayloadSize.rawValue, maxUDPPayloadSize)
         varintParameter(QUICTransportParameterID.initialMaxData.rawValue, initialMaxData)
         varintParameter(QUICTransportParameterID.initialMaxStreamDataBidiLocal.rawValue,
