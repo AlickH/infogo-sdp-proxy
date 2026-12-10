@@ -99,13 +99,23 @@ echo "=== 编译原生客户端自检程序（与 App 同一份源码）==="
 FW="$ROOT/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
 clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
     -c ne/Proxy/Reality/RealityTLS.mm -o build/RealityTLS.o
+clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
+    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o build/QUICTLSBridge.o
 swiftc -O -swift-version 6 -strict-concurrency=minimal \
     -import-objc-header Tools/RealitySelfTest/bridge.h \
     "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
     Tools/RealitySelfTest/main.swift \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
+    ne/Merged/Core/Diag.swift \
+    ne/Proxy/SwiftQUIC/QUICVarint.swift ne/Proxy/SwiftQUIC/QUICCrypto.swift \
+    ne/Proxy/SwiftQUIC/QUICCongestionControl.swift ne/Proxy/SwiftQUIC/QUICDatagram.swift \
+    ne/Proxy/SwiftQUIC/QUICSessionCache.swift ne/Proxy/SwiftQUIC/QUICPacket.swift \
+    ne/Proxy/SwiftQUIC/QUICFrames.swift ne/Proxy/SwiftQUIC/QUICTransportParameters.swift \
+    ne/Proxy/SwiftQUIC/QUICHandshake.swift ne/Proxy/SwiftQUIC/QUICPlaintextHandshake.swift \
+    ne/Proxy/SwiftQUIC/QUICPlaintextServer.swift ne/Proxy/SwiftQUIC/QUICConnection.swift \
+    ne/Proxy/SwiftQUIC/QUICStream.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/Reality/RealityVision.swift \
-    build/RealityTLS.o \
+    build/RealityTLS.o build/QUICTLSBridge.o \
     -F "$(dirname "$FW")" -framework SDPTransport -framework Foundation \
     -framework Network -lc++ -o build/reality-selftest
 
