@@ -31,6 +31,7 @@ private final class RequestsScopeModel: ObservableObject {
 private final class RequestsSelectionModel: ObservableObject {
     @Published var selectedRow: RequestRow? = nil
     @Published var composerDraft: ReplayRequestDraft? = nil
+    @Published var ruleDraft: RuleDraft? = nil
 }
 
 /// 请求来源设备选项（用于表格「来源设备」列与右上角筛选菜单）。
@@ -533,7 +534,7 @@ private struct RequestsInspectorLeaf: View {
                             NSPasteboard.general.setString(text, forType: .string)
                         },
                         onAddRule: { host, exit in
-                            RequestsTableContainer.addRule(host: host, exit: exit)
+                            selection.ruleDraft = RequestsTableContainer.makeRuleDraft(host: host, exit: exit)
                         },
                         onEnableMITM: { host in
                             MITMSettings.addHostname(host)
@@ -554,6 +555,17 @@ private struct RequestsInspectorLeaf: View {
         }
         .sheet(item: $selection.composerDraft) { draft in
             RequestComposerSheet(draft: draft)
+        }
+        .sheet(item: $selection.ruleDraft) { draft in
+            RuleEditSheet(
+                draft: draft,
+                policyChoices: RulePolicyChoices.current(),
+                onSave: { saved in
+                    RequestsTableContainer.insertRule(saved)
+                    selection.ruleDraft = nil
+                },
+                onCancel: { selection.ruleDraft = nil }
+            )
         }
     }
 }
@@ -894,10 +906,10 @@ private struct RequestsTableContainer: View {
                 MergedTunnel.closeConnection(relayID: relayID) { _ in store.refresh() }
             },
             addRule: { host, exit in
-                Self.addRule(host: host, exit: exit)
+                selectionModel.ruleDraft = Self.makeRuleDraft(host: host, exit: exit)
             },
             addSrcIPRule: { ip, exit in
-                Self.addSrcIPRule(ip: ip, exit: exit)
+                selectionModel.ruleDraft = Self.makeSrcIPRuleDraft(ip: ip, exit: exit)
             },
             enableMITM: { host in
                 MITMSettings.addHostname(host)
@@ -996,23 +1008,29 @@ private struct RequestsTableContainer: View {
         )
     }
 
-    static func addRule(host: String, exit: String) {
-        let policy = exit.isEmpty ? "DIRECT" : exit
-        let line = PublicDNS.isIPv4(host)
-            ? "IP-CIDR,\(host)/32,\(policy)"
-            : "DOMAIN-SUFFIX,\(host),\(policy)"
-        let profile = ProfileStore.shared
-        var rules = profile.profile.rules
-        guard !rules.contains(line) else { return }
-        rules.insert(line, at: 0)
-        profile.setRules(rules)
-        MergedVPN.shared.applyConfigLive()
+    static func makeRuleDraft(host: String, exit: String) -> RuleDraft {
+        var draft = RuleDraft()
+        if PublicDNS.isIPv4(host) {
+            draft.type = "IP-CIDR"
+            draft.value = "\(host)/32"
+        } else {
+            draft.type = "DOMAIN-SUFFIX"
+            draft.value = host
+        }
+        draft.policy = exit.isEmpty ? "DIRECT" : exit
+        return draft
     }
 
-    static func addSrcIPRule(ip: String, exit: String) {
-        guard PublicDNS.isIPv4(ip) else { return }
-        let policy = exit.isEmpty ? "DIRECT" : exit
-        let line = "SRC-IP-CIDR,\(ip)/32,\(policy)"
+    static func makeSrcIPRuleDraft(ip: String, exit: String) -> RuleDraft {
+        var draft = RuleDraft()
+        draft.type = "SRC-IP-CIDR"
+        draft.value = "\(ip)/32"
+        draft.policy = exit.isEmpty ? "DIRECT" : exit
+        return draft
+    }
+
+    static func insertRule(_ draft: RuleDraft) {
+        let line = draft.asRuleLine()
         let profile = ProfileStore.shared
         var rules = profile.profile.rules
         guard !rules.contains(line) else { return }

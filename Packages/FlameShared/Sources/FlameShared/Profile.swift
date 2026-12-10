@@ -1864,6 +1864,18 @@ public struct ProfileRule: Equatable, Sendable {
     /// 逻辑规则的子条件（只有 AND/OR/NOT 有）。子条件由同一套解析器递归
     /// 解析，因此可以嵌套；子条件不能再带策略。
     public var children: [ProfileRule] = []
+    /// 行尾注释（不含 `//` 或 `#` 前缀），默认空串。
+    public let comment: String
+
+    public init(kind: Kind, value: String, policy: String, noResolve: Bool,
+                children: [ProfileRule] = [], comment: String = "") {
+        self.kind = kind
+        self.value = value
+        self.policy = policy
+        self.noResolve = noResolve
+        self.children = children
+        self.comment = comment
+    }
 
     /// 禁用规则的前缀标记。以 `#` 开头，天然被注释跳过且不会与普通注释冲突。
     public static let disabledPrefix = "#!disabled "
@@ -1884,18 +1896,52 @@ public struct ProfileRule: Equatable, Sendable {
         return disabled ? "\(disabledPrefix)\(active)" : active
     }
 
+    /// 拆出规则行尾注释：支持 `// 注释`（默认输出格式）与 `# 注释`（兼容 Clash/YAML）。
+    /// 避开 URL 中的 `://` / `#fragment` 以及逻辑规则括号内的内容。
+    public static func splitInlineComment(_ line: String) -> (body: String, comment: String) {
+        let chars = Array(line)
+        var depth = 0
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "(" {
+                depth += 1
+            } else if ch == ")" {
+                depth = max(0, depth - 1)
+            } else if depth == 0 {
+                let prevIsSpace = i > 0 && (chars[i - 1] == " " || chars[i - 1] == "\t")
+                if ch == "/", i + 1 < chars.count, chars[i + 1] == "/" {
+                    let prevIsColon = i > 0 && chars[i - 1] == ":"
+                    if prevIsSpace || (!prevIsColon && !chars[(i + 2)...].contains(",")) {
+                        let body = String(chars[..<i]).trimmingCharacters(in: .whitespaces)
+                        let comment = String(chars[(i + 2)...]).trimmingCharacters(in: .whitespaces)
+                        return (body, comment)
+                    }
+                } else if ch == "#", prevIsSpace {
+                    let body = String(chars[..<i]).trimmingCharacters(in: .whitespaces)
+                    let comment = String(chars[(i + 1)...]).trimmingCharacters(in: .whitespaces)
+                    return (body, comment)
+                }
+            }
+            i += 1
+        }
+        return (line.trimmingCharacters(in: .whitespaces), "")
+    }
+
     /// 解析一行规则。格式非法返回 nil。
     public static func parse(_ line: String) -> ProfileRule? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { return nil }
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("#"), !trimmed.hasPrefix("//") else { return nil }
+        let (body, comment) = splitInlineComment(trimmed)
+        guard !body.isEmpty else { return nil }
         // 逻辑规则的子条件里带逗号，不能按裸逗号切：括号内的逗号属于 payload。
-        let parts = splitFields(trimmed)
+        let parts = splitFields(body)
         guard let first = parts.first else { return nil }
         let upper = first.uppercased()
         if upper == "AND" || upper == "OR" || upper == "NOT" {
             guard parts.count == 3, !parts[2].isEmpty,
                   let kind = Kind(rawValue: upper) else { return nil }
-            return parseLogical(kind: kind, payload: parts[1], policy: parts[2])
+            return parseLogical(kind: kind, payload: parts[1], policy: parts[2], comment: comment)
         }
         // DEST-PORT / DST-PORT 与 PORT 同义；FINAL 与 MATCH 同义（Surge 用 FINAL 与 DEST-PORT）。
         // 归一化放在解析入口，避免在匹配侧为了等价类型多写一套分支。
@@ -1911,7 +1957,7 @@ public struct ProfileRule: Equatable, Sendable {
 
         if kind == .match {
             guard parts.count >= 2, !parts[1].isEmpty else { return nil }
-            return ProfileRule(kind: .match, value: "", policy: parts[1], noResolve: false)
+            return ProfileRule(kind: .match, value: "", policy: parts[1], noResolve: false, comment: comment)
         }
         // REMATCH-NAME 的名字不能为空；`/` 分隔多个名字（mihomo 语义）。
         // 空名字在 mihomo 里是加载期错误，这里按「无法解析」处理，让
@@ -1919,11 +1965,11 @@ public struct ProfileRule: Equatable, Sendable {
         if kind == .rematchName {
             guard parts.count >= 3, !rematchNames(parts[1]).isEmpty else { return nil }
             return ProfileRule(kind: .rematchName, value: parts[1],
-                               policy: parts[2], noResolve: false)
+                               policy: parts[2], noResolve: false, comment: comment)
         }
         guard parts.count >= 3 else { return nil }
         let noResolve = parts.count >= 4 && parts[3].lowercased() == "no-resolve"
-        return ProfileRule(kind: kind, value: parts[1], policy: parts[2], noResolve: noResolve)
+        return ProfileRule(kind: kind, value: parts[1], policy: parts[2], noResolve: noResolve, comment: comment)
     }
 
     /// 顶层逗号切分：括号内的逗号不切。
@@ -1956,7 +2002,7 @@ public struct ProfileRule: Equatable, Sendable {
     /// `(TYPE,VALUE...)`，内部可以再嵌套一层逻辑规则；MATCH / RULE-SET
     /// 不能作为子条件（前者是兜底、后者要先展开成多条规则）。
     private static func parseLogical(kind: Kind, payload: String,
-                                     policy: String) -> ProfileRule? {
+                                     policy: String, comment: String = "") -> ProfileRule? {
         guard payload.hasPrefix("("), payload.hasSuffix(")") else { return nil }
         let inner = String(payload.dropFirst().dropLast())
         let elements = splitFields(inner)
@@ -1972,7 +2018,7 @@ public struct ProfileRule: Equatable, Sendable {
         if kind == .not, children.count != 1 { return nil }
         if (kind == .and || kind == .or), children.isEmpty { return nil }
         return ProfileRule(kind: kind, value: payload, policy: policy,
-                           noResolve: false, children: children)
+                           noResolve: false, children: children, comment: comment)
     }
 
     /// 子条件：`TYPE,VALUE[,no-resolve]` 或嵌套的逻辑规则，不带策略。

@@ -54,25 +54,7 @@ struct RulesPane: View {
     private var rules: [String] { store.mergedRules }
 
     private var rulePolicyChoices: RulePolicyChoices {
-        let builtins = ["DIRECT"] + RejectPolicy.allNames
-        var seen = Set(builtins)
-        var groups: [String] = []
-        for g in store.effective.proxyGroups where seen.insert(g.name).inserted {
-            groups.append(g.name)
-        }
-        var proxies: [String] = []
-        // 规则里不列出远端订阅展开的节点（节点随时可能被机场增删导致规则失效），
-        // 仅保留当前配置显式定义的本地代理与扩展代理。
-        if !store.activeIsSubscription {
-            for p in store.profile.proxies where seen.insert(p.name).inserted {
-                proxies.append(p.name)
-            }
-        }
-        for p in store.effective.proxies
-        where store.addonProxyNames.contains(p.name) && seen.insert(p.name).inserted {
-            proxies.append(p.name)
-        }
-        return RulePolicyChoices(builtins: builtins, groups: groups, proxies: proxies)
+        RulePolicyChoices.current(from: store)
     }
 
     /// 全局模式当前生效出口，口径与 `AppModel.effectiveGlobalProxyTarget` 相同。
@@ -269,6 +251,17 @@ struct RulesPane: View {
                 }
                 .width(min: 80, ideal: 118).customizationID(RulesColumn.policy.rawValue)
 
+                TableColumn("注释") { row in
+                    Text(row.comment)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .opacity(row.isEnabled ? 1 : 0.45)
+                        .help(row.comment)
+                }
+                .width(min: 70, ideal: 130).customizationID(RulesColumn.comment.rawValue)
+
                 TableColumn("来源") { row in
                     Text(row.isLocal ? "本地" : "订阅")
                         .font(.system(size: 11))
@@ -331,6 +324,7 @@ struct RulesPane: View {
             value: parsed.map { displayValue(for: $0) } ?? activeLine,
             type: parsed?.kind.rawValue ?? "?",
             policy: parsed?.policy ?? "-",
+            comment: parsed?.comment ?? "",
             category: RuleTypeCategory(parsed?.kind.rawValue ?? "?"),
             isEnabled: isEnabled,
             isLocal: isLocal,
@@ -392,6 +386,7 @@ struct RulesPane: View {
                     cachedRows[idx] = RuleRow(
                         id: old.id, line: old.line, activeLine: old.activeLine,
                         value: old.value, type: old.type, policy: old.policy,
+                        comment: old.comment,
                         category: old.category, isEnabled: old.isEnabled,
                         isLocal: old.isLocal, isMatch: old.isMatch, setCount: c
                     )
@@ -605,6 +600,7 @@ struct RuleRow: Identifiable {
     let value: String
     let type: String
     let policy: String
+    let comment: String
     let category: RuleTypeCategory
     let isEnabled: Bool
     let isLocal: Bool
@@ -641,7 +637,7 @@ struct RuleDragItem: Transferable {
 /// 列的稳定标识：`TableColumnCustomization` 靠它把用户调整过的顺序/可见性
 /// 对应回具体列，改了名字等于丢配置。
 enum RulesColumn: String, CaseIterable {
-    case enabled, value, type, policy, source, setCount, hits
+    case enabled, value, type, policy, comment, source, setCount, hits
 }
 
 // MARK: - 命中计数
@@ -732,6 +728,7 @@ struct RuleDraft: Identifiable {
     var type = "IP-CIDR"
     var value = ""
     var policy = "DIRECT"
+    var comment = ""
     var noResolve = false
     var isDisabled = false
 
@@ -752,6 +749,7 @@ struct RuleDraft: Identifiable {
         self.type = r.kind.rawValue
         self.value = r.value
         self.policy = r.policy
+        self.comment = r.comment
         self.noResolve = r.noResolve
     }
 
@@ -765,7 +763,9 @@ struct RuleDraft: Identifiable {
         } else {
             base = "\(type),\(value),\(policy)"
         }
-        return ProfileRule.setDisabled(isDisabled, on: base)
+        let trimmedComment = comment.trimmingCharacters(in: .whitespacesAndNewlines)
+        let withComment = trimmedComment.isEmpty ? base : "\(base) // \(trimmedComment)"
+        return ProfileRule.setDisabled(isDisabled, on: withComment)
     }
 }
 
@@ -783,6 +783,29 @@ struct RulePolicyChoices {
 
     func contains(_ policy: String) -> Bool {
         builtins.contains(policy) || groups.contains(policy) || proxies.contains(policy)
+    }
+
+    @MainActor
+    static func current(from store: ProfileStore = .shared) -> RulePolicyChoices {
+        let builtins = ["DIRECT"] + RejectPolicy.allNames
+        var seen = Set(builtins)
+        var groups: [String] = []
+        for g in store.effective.proxyGroups where seen.insert(g.name).inserted {
+            groups.append(g.name)
+        }
+        var proxies: [String] = []
+        // 规则里不列出远端订阅展开的节点（节点随时可能被机场增删导致规则失效），
+        // 仅保留当前配置显式定义的本地代理与扩展代理。
+        if !store.activeIsSubscription {
+            for p in store.profile.proxies where seen.insert(p.name).inserted {
+                proxies.append(p.name)
+            }
+        }
+        for p in store.effective.proxies
+        where store.addonProxyNames.contains(p.name) && seen.insert(p.name).inserted {
+            proxies.append(p.name)
+        }
+        return RulePolicyChoices(builtins: builtins, groups: groups, proxies: proxies)
     }
 }
 
@@ -929,6 +952,14 @@ struct RuleEditSheet: View {
                     }
                 }
 
+                Section {
+                    TextField("注释", text: $draft.comment, prompt: Text("可选，例如：公司内网接口"))
+                        .onSubmit { save() }
+                } footer: {
+                    Text("默认以 // 附加在规则行尾，同时兼容解析 # 注释。")
+                        .foregroundStyle(.secondary)
+                }
+
                 if !error.isEmpty {
                     Section {
                         Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -942,7 +973,7 @@ struct RuleEditSheet: View {
         .sheetChrome(confirmTitle: "保存",
                      onCancel: onCancel,
                      onConfirm: { save() })
-        .frame(width: 460, height: 440)
+        .frame(width: 460, height: 500)
     }
 
     private var typeHint: String {
@@ -1105,6 +1136,7 @@ struct RuleEditSheet: View {
             }
             draft.value = v
         }
+        draft.comment = draft.comment.trimmingCharacters(in: .whitespacesAndNewlines)
         onSave(draft)
     }
 }
