@@ -84,6 +84,15 @@ final class ZTNode: @unchecked Sendable {
     private var memberCOMs: [ZTAddress: ZTCertificateOfMembership] = [:]
     /// 控制器身份未知时暂存的原始 COM，等 WHOIS 回来再验签。
     private var pendingCOMs: [ZTAddress: Data] = [:]
+    /// 对端已验签能力集/标签集/ownership（键为 issuedTo）：入站规则求值用。
+    private var memberCaps: [ZTAddress: [ZTCapability]] = [:]
+    private var memberTags: [ZTAddress: [ZTTag]] = [:]
+    private var memberOwnerships: [ZTAddress: [ZTCertificateOfOwnership]] = [:]
+    /// 吊销阈值：target -> (credentialType<<32 | credentialID) -> 阈值时间戳。
+    private var revocationThresholds: [ZTAddress: [UInt64: UInt64]] = [:]
+    /// 因控制器/托管链签名者身份未知而暂存的原始凭据（kind: 2=cap 3=tag 4=coo 6=revocation），
+    /// 任一新身份经 WHOIS 到达后整体重试；总量封顶防无界累积。
+    private var pendingCredentials: [(kind: UInt8, raw: Data)] = []
     /// 本节点 COM（配置应用时从 comRaw 解析；无 COM 时门控按无持有处理）。
     private var ourCOM: ZTCertificateOfMembership?
     private var lastPolicyWarnRevision: UInt64 = 0
@@ -464,11 +473,114 @@ final class ZTNode: @unchecked Sendable {
         sendPacket(pkt, to: controller)
     }
 
+    /// 出站规则求值（对齐 Go SendFrame 的 filterFrame）：出站用本端规则集与本端能力集，
+    /// 远端标签/ownership 按目标查已装凭据；组播目标 ZT 地址为 0。DROP 直接丢弃；
+    /// TEE/WATCH 发副本；REDIRECT 改发 EXT_FRAME 到重定向目标并停发原帧。
+    /// 返回 true 表示继续原发送路径。配置未到达时不求值（保持第一阶段行为）。
+    private func outboundRuleGate(frame: ZTRuleFrame, destinationZT: ZTAddress) -> Bool {
+        lock.lock()
+        guard let cfg = config else { lock.unlock(); return true }
+        let context = ZTRuleContext(
+            inbound: false,
+            sourceZT: identity.address,
+            destinationZT: destinationZT,
+            ownership: cfg.ownershipCertificates,
+            localTags: cfg.tags,
+            remoteTags: memberTags[destinationZT] ?? [],
+            capabilities: cfg.capabilities)
+        lock.unlock()
+        let decision = cfg.filterFrame(frame, context: context)
+        guard decision.result == .accept else { return false }
+        sendRuleTees(decision, frame: frame, inbound: false)
+        if let redirect = decision.redirect {
+            sendRuleExtFrame(target: redirect, frame: frame, flags: 0x04, length: 0)
+            return false
+        }
+        return true
+    }
+
+    /// 入站规则求值（对齐 Go handleFrameLocked 的 filterFrame）：入站用对端 membership
+    /// 上下文（对端 caps/tags/ownership）。返回是否应继续本地交付；REDIRECT 时副本发往
+    /// 目标后不再本地交付（对齐 applyInboundRuleEffects）。
+    private func inboundRuleGate(frame: ZTRuleFrame, sourceZT: ZTAddress) -> Bool {
+        lock.lock()
+        guard let cfg = config else { lock.unlock(); return true }
+        let context = ZTRuleContext(
+            inbound: true,
+            sourceZT: sourceZT,
+            destinationZT: identity.address,
+            ownership: memberOwnerships[sourceZT] ?? [],
+            localTags: cfg.tags,
+            remoteTags: memberTags[sourceZT] ?? [],
+            capabilities: memberCaps[sourceZT] ?? [])
+        lock.unlock()
+        let decision = cfg.filterFrame(frame, context: context)
+        guard decision.result == .accept else { return false }
+        sendRuleTees(decision, frame: frame, inbound: true)
+        if let redirect = decision.redirect {
+            sendRuleExtFrame(target: redirect, frame: frame, flags: 0x0a, length: 0)
+            return false
+        }
+        return true
+    }
+
+    /// 发射 TEE/WATCH 副本（EXT_FRAME）：入站 tee=0x08 watch=0x1c，出站 tee=0x02 watch=0x16
+    /// （对齐 Go sendRuleTeesLocked）。主 TEE 在前、能力集 additionalTee 在后。
+    private func sendRuleTees(_ decision: ZTRuleDecision, frame: ZTRuleFrame, inbound: Bool) {
+        var tees: [ZTRuleDecision.Tee] = []
+        if let tee = decision.tee { tees.append(tee) }
+        tees.append(contentsOf: decision.additionalTees)
+        for tee in tees {
+            var flags: UInt8 = inbound ? 0x08 : 0x02
+            if tee.watch { flags = inbound ? 0x1C : 0x16 }
+            sendRuleExtFrame(target: tee.target, frame: frame, flags: flags, length: tee.length)
+        }
+    }
+
+    /// 以 EXT_FRAME 向规则目标发送（截断）帧副本；目标 peer 未知时 WHOIS 索要身份
+    ///（Go 的待发队列不在此实现，见报告）。length<=0 或超长时发全量（对齐 Go）。
+    private func sendRuleExtFrame(target: ZTAddress, frame: ZTRuleFrame, flags: UInt8, length: Int) {
+        lock.lock()
+        let peer = peers[target]
+        lock.unlock()
+        guard let peer else {
+            sendWhois(target: target)
+            return
+        }
+        ensureCredentialsSent(to: peer)
+        var body = Data()
+        appendBE64(&body, networkID)
+        body.append(flags)
+        body.append(frame.destinationMAC)
+        body.append(frame.sourceMAC)
+        appendBE16(&body, frame.etherType)
+        let n = (length <= 0 || length > frame.payload.count) ? frame.payload.count : length
+        body.append(frame.payload.prefix(n))
+        var pkt = ZTPacket(destination: target, source: identity.address, verb: .extFrame, payload: body)
+        compressAdaptively(&pkt)
+        sendPacket(pkt, to: peer)
+    }
+
+    /// EXT_FRAME 的 ACK 请求（flags 0x10）应答：OK(EXT_FRAME)（对齐 Go sendExtFrameACK）。
+    private func sendExtFrameACK(to peer: PeerState, endpoint: WGEndpoint, packetID: UInt64) {
+        var body = Data()
+        body.append(ZTVerb.extFrame.rawValue)
+        appendBE64(&body, packetID)
+        appendBE64(&body, networkID)
+        var pkt = ZTPacket(destination: peer.identity.address, source: identity.address, verb: .ok, payload: body)
+        if (try? pkt.armor(sharedKey: peer.sharedKey, encrypt: true)) != nil {
+            sendWire(pkt.data, to: endpoint)
+        }
+    }
+
     private func sendEthernetFrame(dstMAC: Data, etherType: UInt16, payload: Data) {
         guard dstMAC.count == 6 else { return }
         let isBroadcast = dstMAC.allSatisfy { $0 == 0xFF } || (dstMAC[0] & 0x01) != 0
+        let localMAC = ZTIPLink.virtualMAC(networkID: networkID, address: identity.address)
 
         if isBroadcast {
+            let frame = ZTRuleFrame(sourceMAC: localMAC, destinationMAC: dstMAC, etherType: etherType, payload: payload)
+            guard outboundRuleGate(frame: frame, destinationZT: ZTAddress(0)) else { return }
             var body = Data(capacity: 8 + 1 + 6 + 4 + 2 + payload.count)
             appendBE64(&body, networkID)
             body.append(0) // flags
@@ -499,6 +611,8 @@ final class ZTNode: @unchecked Sendable {
 
         // 单播：按 zerotier-go/mac.go 公式从虚拟 MAC 还原对端 40-bit 地址
         guard let dstAddr = ZTIPLink.address(fromMAC: dstMAC, networkID: networkID), !dstAddr.isReserved else { return }
+        let frame = ZTRuleFrame(sourceMAC: localMAC, destinationMAC: dstMAC, etherType: etherType, payload: payload)
+        guard outboundRuleGate(frame: frame, destinationZT: dstAddr) else { return }
         lock.lock()
         let peer = peers[dstAddr]
         lock.unlock()
@@ -626,32 +740,259 @@ final class ZTNode: @unchecked Sendable {
         }
     }
 
-    /// 解析 NETWORK_CREDENTIALS 载荷中的 COM 序列（0x00 终结符之后的能力/标签
-    /// 段第一阶段不处理，与上游解析循环一致地在终结符处停手）。
+    private func credentialRevokedLocked(target: ZTAddress, type: UInt8, id: UInt32, timestamp: UInt64) -> Bool {
+        guard let thresholds = revocationThresholds[target] else { return false }
+        let key = UInt64(type) << 32 | UInt64(id)
+        if let t = thresholds[key], timestamp <= t { return true }
+        if id != 0, let t = thresholds[UInt64(type) << 32], timestamp <= t { return true }
+        return false
+    }
+
+    private func deferCredential(kind: UInt8, raw: Data) {
+        lock.lock()
+        if pendingCredentials.count < 256 {
+            pendingCredentials.append((kind: kind, raw: raw))
+        }
+        lock.unlock()
+    }
+
+    /// 安装对端标签：signedBy 须为控制器且验签通过（对齐上游 addCredential(Tag) 模板：
+    /// 同 id 旧时间戳拒绝、同 id 新时间戳替换、被吊销拒绝）。控制器未知则暂存并 WHOIS。
+    private func installTag(_ tag: ZTTag, raw: Data) {
+        guard tag.networkID == networkID, !tag.issuedTo.isZero else { return }
+        let ctrlAddr = ZTAddress.controller(ofNetworkID: networkID)
+        lock.lock()
+        guard let ctrlPeer = peers[ctrlAddr] else {
+            lock.unlock()
+            deferCredential(kind: 3, raw: raw)
+            sendWhois(target: ctrlAddr)
+            return
+        }
+        lock.unlock()
+        guard tag.verify(controller: ctrlPeer.identity) else {
+            Diag.log("zerotier", "Tag 验签失败 issuedTo=\(tag.issuedTo) id=\(tag.id)")
+            return
+        }
+        lock.lock()
+        if credentialRevokedLocked(target: tag.issuedTo, type: 3, id: tag.id, timestamp: tag.timestamp) {
+            lock.unlock()
+            return
+        }
+        var tags = memberTags[tag.issuedTo] ?? []
+        if let idx = tags.firstIndex(where: { $0.id == tag.id }) {
+            guard tag.timestamp >= tags[idx].timestamp else { lock.unlock(); return }
+            tags[idx] = tag
+        } else {
+            guard tags.count < 128 else { lock.unlock(); return }
+            tags.append(tag)
+        }
+        memberTags[tag.issuedTo] = tags
+        lock.unlock()
+    }
+
+    /// 安装对端 ownership 证书（语义同 installTag，类型 4）。
+    private func installOwnership(_ cert: ZTCertificateOfOwnership, raw: Data) {
+        guard cert.networkID == networkID, !cert.issuedTo.isZero else { return }
+        let ctrlAddr = ZTAddress.controller(ofNetworkID: networkID)
+        lock.lock()
+        guard let ctrlPeer = peers[ctrlAddr] else {
+            lock.unlock()
+            deferCredential(kind: 4, raw: raw)
+            sendWhois(target: ctrlAddr)
+            return
+        }
+        lock.unlock()
+        guard cert.verify(controller: ctrlPeer.identity) else {
+            Diag.log("zerotier", "COO 验签失败 issuedTo=\(cert.issuedTo) id=\(cert.id)")
+            return
+        }
+        lock.lock()
+        if credentialRevokedLocked(target: cert.issuedTo, type: 4, id: cert.id, timestamp: cert.timestamp) {
+            lock.unlock()
+            return
+        }
+        var certs = memberOwnerships[cert.issuedTo] ?? []
+        if let idx = certs.firstIndex(where: { $0.id == cert.id }) {
+            guard cert.timestamp >= certs[idx].timestamp else { lock.unlock(); return }
+            certs[idx] = cert
+        } else {
+            guard certs.count < 4 else { lock.unlock(); return }
+            certs.append(cert)
+        }
+        memberOwnerships[cert.issuedTo] = certs
+        lock.unlock()
+    }
+
+    /// 安装对端能力：托管链首环 From 须为控制器、逐环验签（签名者身份缺失则暂存并 WHOIS）。
+    private func installCapability(_ cap: ZTCapability, raw: Data) {
+        guard cap.networkID == networkID, !cap.issuedTo.isZero else { return }
+        let (missing, valid) = cap.verify { [self] addr in
+            lock.lock(); defer { lock.unlock() }
+            return peers[addr]?.identity
+        }
+        guard valid else {
+            if let missing {
+                deferCredential(kind: 2, raw: raw)
+                sendWhois(target: missing)
+            } else {
+                Diag.log("zerotier", "Capability 托管链验签失败 id=\(cap.id) issuedTo=\(cap.issuedTo)")
+            }
+            return
+        }
+        lock.lock()
+        if credentialRevokedLocked(target: cap.issuedTo, type: 2, id: cap.id, timestamp: cap.timestamp) {
+            lock.unlock()
+            return
+        }
+        var caps = memberCaps[cap.issuedTo] ?? []
+        if let idx = caps.firstIndex(where: { $0.id == cap.id }) {
+            guard cap.timestamp >= caps[idx].timestamp else { lock.unlock(); return }
+            caps[idx] = cap
+        } else {
+            guard caps.count < 128 else { lock.unlock(); return }
+            caps.append(cap)
+        }
+        memberCaps[cap.issuedTo] = caps
+        lock.unlock()
+    }
+
+    /// 安装吊销：验签后记录阈值并剔除已存储的匹配凭据（对齐 Go addRevocationLocked；
+    /// 快速传播不在此处做——本节点不转发吊销，见报告）。
+    private func installRevocation(_ rev: ZTRevocation, raw: Data) {
+        guard rev.networkID == networkID else { return }
+        let ctrlAddr = ZTAddress.controller(ofNetworkID: networkID)
+        lock.lock()
+        guard let ctrlPeer = peers[ctrlAddr] else {
+            lock.unlock()
+            deferCredential(kind: 6, raw: raw)
+            sendWhois(target: ctrlAddr)
+            return
+        }
+        lock.unlock()
+        guard rev.verify(controller: ctrlPeer.identity) else {
+            Diag.log("zerotier", "Revocation 验签失败 target=\(rev.target) type=\(rev.credentialType)")
+            return
+        }
+        lock.lock()
+        var thresholds = revocationThresholds[rev.target] ?? [:]
+        let key = UInt64(rev.credentialType) << 32 | UInt64(rev.credentialID)
+        if (thresholds[key] ?? 0) < rev.threshold { thresholds[key] = rev.threshold }
+        // 任一吊销同时抬升目标的 COM 阈值（Go addRevocationLocked 语义）。
+        let comKey = UInt64(1) << 32
+        if (thresholds[comKey] ?? 0) < rev.threshold { thresholds[comKey] = rev.threshold }
+        revocationThresholds[rev.target] = thresholds
+        let credID = rev.credentialID
+        let thr = rev.threshold
+        switch rev.credentialType {
+        case 1:
+            if let com = memberCOMs[rev.target], com.timestamp <= thr {
+                memberCOMs.removeValue(forKey: rev.target)
+            }
+        case 2:
+            memberCaps[rev.target] = (memberCaps[rev.target] ?? []).filter {
+                (credID != 0 && $0.id != credID) || $0.timestamp > thr
+            }
+        case 3:
+            memberTags[rev.target] = (memberTags[rev.target] ?? []).filter {
+                (credID != 0 && $0.id != credID) || $0.timestamp > thr
+            }
+        case 4:
+            memberOwnerships[rev.target] = (memberOwnerships[rev.target] ?? []).filter {
+                (credID != 0 && $0.id != credID) || $0.timestamp > thr
+            }
+        default:
+            break
+        }
+        lock.unlock()
+    }
+
+    /// 身份经 WHOIS 到达后补装此前因缺签名者身份而暂存的凭据。
+    private func retryPendingCredentials() {
+        lock.lock()
+        let pending = pendingCredentials
+        pendingCredentials.removeAll()
+        lock.unlock()
+        for (kind, raw) in pending {
+            switch kind {
+            case 2:
+                if let (cap, _) = try? ZTCapability.parse(raw, offset: 0) { installCapability(cap, raw: raw) }
+            case 3:
+                if let (tag, _) = try? ZTTag.parse(raw, offset: 0) { installTag(tag, raw: raw) }
+            case 4:
+                if let (cert, _) = try? ZTCertificateOfOwnership.parse(raw, offset: 0) { installOwnership(cert, raw: raw) }
+            case 6:
+                if let (rev, _) = try? ZTRevocation.parse(raw, offset: 0) { installRevocation(rev, raw: raw) }
+            default:
+                break
+            }
+        }
+    }
+
+    /// 解析 NETWORK_CREDENTIALS 载荷（对齐 Go handleNetworkCredentialsPayloadLocked）：
+    /// COM 序列以 0x00 终结，其后依次为 cap/tag/revocation/coo 四个 u16 计数段。
+    /// 各段计数越上限或条目不可解析即停手（已装凭据保留，与上游逐项安装后报错一致）。
     private func handleNetworkCredentials(payload: Data, from srcAddr: ZTAddress) {
-        var pos = payload.startIndex
-        while pos < payload.endIndex, payload[pos] != 0 {
-            guard let (com, consumed) = try? ZTCertificateOfMembership.parse(
-                payload, offset: pos - payload.startIndex) else { break }
-            let raw = Data(payload[pos..<(pos + consumed)])
-            installCOM(com, raw: raw)
+        let bytes = [UInt8](payload)
+        var pos = 0
+        func be16() -> Int? {
+            guard pos + 2 <= bytes.count else { return nil }
+            let v = (Int(bytes[pos]) << 8) | Int(bytes[pos + 1]); pos += 2; return v
+        }
+        while pos < bytes.count, bytes[pos] != 0 {
+            guard let (com, consumed) = try? ZTCertificateOfMembership.parse(payload, offset: pos),
+                  consumed > 0 else { return }
+            installCOM(com, raw: Data(bytes[pos..<(pos + consumed)]))
+            pos += consumed
+        }
+        guard pos < bytes.count else { return }
+        pos += 1 // COM 终结符
+        guard pos < bytes.count else { return }
+
+        guard let capCount = be16(), capCount <= 128 else { return }
+        for _ in 0..<capCount {
+            guard let (cap, consumed) = try? ZTCapability.parse(payload, offset: pos), consumed > 0 else { return }
+            installCapability(cap, raw: Data(bytes[pos..<(pos + consumed)]))
+            pos += consumed
+        }
+        guard pos < bytes.count else { return }
+
+        guard let tagCount = be16(), tagCount <= 128 else { return }
+        for _ in 0..<tagCount {
+            guard let (tag, consumed) = try? ZTTag.parse(payload, offset: pos), consumed > 0 else { return }
+            installTag(tag, raw: Data(bytes[pos..<(pos + consumed)]))
+            pos += consumed
+        }
+        guard pos < bytes.count else { return }
+
+        guard let revCount = be16(), revCount <= 64 else { return }
+        for _ in 0..<revCount {
+            guard let (rev, consumed) = try? ZTRevocation.parse(payload, offset: pos), consumed > 0 else { return }
+            installRevocation(rev, raw: Data(bytes[pos..<(pos + consumed)]))
+            pos += consumed
+        }
+        guard pos < bytes.count else { return }
+
+        guard let cooCount = be16(), cooCount <= 4 else { return }
+        for _ in 0..<cooCount {
+            guard let (cert, consumed) = try? ZTCertificateOfOwnership.parse(payload, offset: pos), consumed > 0 else { return }
+            installOwnership(cert, raw: Data(bytes[pos..<(pos + consumed)]))
             pos += consumed
         }
     }
 
-    /// 配置应用后的附带处理：解析本节点 COM，检测策略网络并告警（每 revision 一次）。
+    /// 配置应用后的附带处理：解析本节点 COM；策略条目计数每 revision 记录一次。
     private func noteConfigApplied(_ cfg: ZTNetworkConfig) {
         let parsed: ZTCertificateOfMembership? = cfg.comRaw.flatMap { raw in
             (try? ZTCertificateOfMembership.parse(raw, offset: 0)).map { $0.cert }
         }
         lock.lock()
         ourCOM = parsed
-        let shouldWarn = (cfg.hasRules || cfg.hasCapabilities || cfg.hasTags)
+        let shouldLog = (cfg.hasRules || cfg.hasCapabilities || cfg.hasTags)
             && cfg.revision != lastPolicyWarnRevision
-        if shouldWarn { lastPolicyWarnRevision = cfg.revision }
+        if shouldLog { lastPolicyWarnRevision = cfg.revision }
         lock.unlock()
-        if shouldWarn {
-            Diag.log("zerotier", "网络配置含 rules/capabilities/tags（rev=\(cfg.revision)）：本节点仅执行 COM 门控、未实现规则求值，策略隔离网络可能出现连通性差异")
+        if shouldLog {
+            Diag.log("zerotier", "网络配置策略条目已启用（rev=\(cfg.revision) rules=\(cfg.rules.count) caps=\(cfg.capabilities.count) tags=\(cfg.tags.count) coo=\(cfg.ownershipCertificates.count)）：入/出帧按规则集求值")
         }
     }
 
@@ -659,7 +1000,10 @@ final class ZTNode: @unchecked Sendable {
         guard !peer.isRoot else { return }
         let now = Date()
         lock.lock()
-        guard let cfg = config, let comRaw = cfg.comRaw, !comRaw.isEmpty else {
+        guard let cfg = config,
+              (cfg.comRaw != nil && !cfg.comRaw!.isEmpty)
+                || !cfg.capabilities.isEmpty || !cfg.tags.isEmpty
+                || !cfg.ownershipCertificates.isEmpty else {
             lock.unlock()
             return
         }
@@ -671,21 +1015,64 @@ final class ZTNode: @unchecked Sendable {
         lock.unlock()
 
         if needsPush {
-            sendNetworkCredentials(comRaw: comRaw, to: peer)
+            sendNetworkCredentials(to: peer)
         }
     }
 
-    private func sendNetworkCredentials(comRaw: Data, to peer: PeerState) {
-        // 与上游 Membership::pushCredentials 一致：COM 原文 + 0x00 终结符 +
-        // cap/tag/revocation/coo 四个 u16 计数（第一阶段不发送能力/标签，计数全零）。
-        // 此前误把 0x00 放在 COM 之前，对端解析循环会直接在该字节停手。
-        var body = Data(capacity: comRaw.count + 9)
-        body.append(comRaw)
-        body.append(contentsOf: [0, 0, 0, 0, 0, 0, 0, 0, 0])
-        var pkt = ZTPacket(destination: peer.identity.address, source: identity.address,
-                           verb: .networkCredentials, payload: body)
-        pkt.compressIfSmaller()
-        sendPacket(pkt, to: peer)
+    /// 与上游 Membership::pushCredentials 一致：COM 原文 + 0x00 终结符 +
+    /// cap/tag/revocation/coo 四个 u16 计数段；本节点被签发的 caps/tags/COO 全部发出，
+    /// 单包放不下时按段分片续发（COM 仅首包）。吊销段计数恒 0（吊销不由此路径传播）。
+    private func sendNetworkCredentials(to peer: PeerState) {
+        lock.lock()
+        guard let cfg = config else { lock.unlock(); return }
+        let comRaw = (cfg.comRaw?.isEmpty ?? true) ? nil : cfg.comRaw
+        let caps = cfg.capabilities.map { $0.raw }
+        let tags = cfg.tags.map { $0.raw }
+        let coos = cfg.ownershipCertificates.map { $0.raw }
+        lock.unlock()
+        guard comRaw != nil || !caps.isEmpty || !tags.isEmpty || !coos.isEmpty else { return }
+
+        let capacity = ZTPacket.maxSize - ZTPacket.minSize - 16
+        var capAt = 0, tagAt = 0, cooAt = 0
+        var sendCOM = comRaw != nil
+        while sendCOM || capAt < caps.count || tagAt < tags.count || cooAt < coos.count {
+            var body = Data()
+            if sendCOM, let comRaw {
+                body.append(comRaw)
+                sendCOM = false
+            }
+            body.append(0)
+            var counts: [(at: Int, count: Int)] = []
+            func appendSection(_ items: [Data], _ at: inout Int) {
+                let countAt = body.count
+                body.append(contentsOf: [0, 0])
+                var n = 0
+                while at < items.count, body.count + items[at].count <= capacity {
+                    body.append(items[at])
+                    at += 1
+                    n += 1
+                }
+                counts.append((countAt, n))
+            }
+            appendSection(caps, &capAt)
+            appendSection(tags, &tagAt)
+            body.append(contentsOf: [0, 0]) // revocations
+            appendSection(coos, &cooAt)
+            // 某段有待发条目却一条未放入（单条超容）时停手，避免死循环。
+            let progressed = counts.reduce(0) { $0 + $1.count } > 0 || body.count > 9
+            for (at, n) in counts {
+                body[body.startIndex + at] = UInt8((n >> 8) & 0xFF)
+                body[body.startIndex + at + 1] = UInt8(n & 0xFF)
+            }
+            guard progressed else {
+                Diag.log("zerotier", "凭据单包发送停手：单条凭据超过单包容量")
+                return
+            }
+            var pkt = ZTPacket(destination: peer.identity.address, source: identity.address,
+                               verb: .networkCredentials, payload: body)
+            pkt.compressIfSmaller()
+            sendPacket(pkt, to: peer)
+        }
     }
 
     private func sendMulticastLikeToRoots() {
@@ -847,12 +1234,7 @@ final class ZTNode: @unchecked Sendable {
                 // 此前误判为 0x05（UNSUPPORTED_OPERATION），官方 peer 的凭据请求
                 // 会被漏掉、COM 永不送达。载荷在错误码后带 nwid（BE64）。
                 if errCode == 0x06, readBE64(payload, 10) == networkID {
-                    lock.lock()
-                    let com = config?.comRaw
-                    lock.unlock()
-                    if let com, !com.isEmpty {
-                        sendNetworkCredentials(comRaw: com, to: peer)
-                    }
+                    sendNetworkCredentials(to: peer)
                 }
             }
 
@@ -879,20 +1261,46 @@ final class ZTNode: @unchecked Sendable {
             let etherType = readBE16(payload, 8)
             let ethPayload = Data(payload.dropFirst(10))
             let srcMAC = ZTIPLink.virtualMAC(networkID: nwid, address: srcAddr)
+            let dstMAC = ZTIPLink.virtualMAC(networkID: nwid, address: identity.address)
+            let frame = ZTRuleFrame(sourceMAC: srcMAC, destinationMAC: dstMAC, etherType: etherType, payload: ethPayload)
+            guard inboundRuleGate(frame: frame, sourceZT: srcAddr) else { return }
             deliverL2ToIPLink(srcMAC: srcMAC, etherType: etherType, payload: ethPayload)
 
         case .extFrame:
-            guard payload.count >= 23 else { return }
+            guard payload.count >= 9 else { return }
             let nwid = readBE64(payload, 0)
             guard nwid == networkID else { return }
+            let extFlags = payload[payload.startIndex + 8]
+            var pos = 9
+            if extFlags & 0x01 != 0 {
+                // 桥接帧携带的嵌入 COM：先安装再走门控（对齐 Go handleExtFrameLocked）。
+                guard let (com, consumed) = try? ZTCertificateOfMembership.parse(payload, offset: pos),
+                      consumed > 0 else { return }
+                installCOM(com, raw: Data(payload[(payload.startIndex + pos)..<(payload.startIndex + pos + consumed)]))
+                pos += consumed
+            }
+            guard payload.count - pos >= 14 else { return }
+            let ackRequested = extFlags & 0x10 != 0
+            func extAckAndReturn() {
+                if ackRequested { sendExtFrameACK(to: peer, endpoint: srcEP, packetID: pkt.packetID) }
+            }
             guard peerAllowedOnNetwork(srcAddr, identity: peer.identity) else {
                 sendNeedCredentials(to: peer, endpoint: srcEP, inReVerb: pkt.verb, packetID: pkt.packetID)
+                extAckAndReturn()
                 return
             }
-            let srcMAC = Data(payload[15..<21])
-            let etherType = readBE16(payload, 21)
-            let ethPayload = Data(payload.dropFirst(23))
+            let base = payload.startIndex + pos
+            let dstMAC = Data(payload[base..<(base + 6)])
+            let srcMAC = Data(payload[(base + 6)..<(base + 12)])
+            let etherType = readBE16(payload, pos + 12)
+            let ethPayload = Data(payload.dropFirst(pos + 14))
+            let frame = ZTRuleFrame(sourceMAC: srcMAC, destinationMAC: dstMAC, etherType: etherType, payload: ethPayload)
+            guard inboundRuleGate(frame: frame, sourceZT: srcAddr) else {
+                extAckAndReturn()
+                return
+            }
             deliverL2ToIPLink(srcMAC: srcMAC, etherType: etherType, payload: ethPayload)
+            extAckAndReturn()
 
         case .multicastFrame:
             guard payload.count >= 21 else { return }
@@ -902,9 +1310,12 @@ final class ZTNode: @unchecked Sendable {
                 sendNeedCredentials(to: peer, endpoint: srcEP, inReVerb: pkt.verb, packetID: pkt.packetID)
                 return
             }
+            let dstMAC = Data(payload[9..<15])
             let etherType = readBE16(payload, 19)
             let ethPayload = Data(payload.dropFirst(21))
             let srcMAC = ZTIPLink.virtualMAC(networkID: nwid, address: srcAddr)
+            let frame = ZTRuleFrame(sourceMAC: srcMAC, destinationMAC: dstMAC, etherType: etherType, payload: ethPayload)
+            guard inboundRuleGate(frame: frame, sourceZT: srcAddr) else { return }
             deliverL2ToIPLink(srcMAC: srcMAC, etherType: etherType, payload: ethPayload)
 
         default:
@@ -1071,6 +1482,8 @@ final class ZTNode: @unchecked Sendable {
                     retryPendingCOMs()
                     sendNetworkConfigRequest(to: ctrlPeer)
                 }
+                // 托管链签名者等任意身份到达都可能解开此前暂存的 cap/tag/coo/revocation。
+                retryPendingCredentials()
             }
         case .networkConfigRequest:
             handleNetworkConfigChunk(payload: rest, packetID: inRePacketID)
