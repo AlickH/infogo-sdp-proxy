@@ -971,6 +971,9 @@ final class RuleEngine {
         var finalRule: RoutingRule?
 
         for line in lines {
+            if ProfileRule.isDisabledLine(line) {
+                continue
+            }
             guard let r = ProfileRule.parse(line) else {
                 Diag.log("rule", "忽略无法解析的规则: \(line)")
                 continue

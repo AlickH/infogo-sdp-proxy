@@ -397,20 +397,21 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             problems.append("策略组名称重复：\(name)")
         }
 
-        if parsed.rules.isEmpty {
+        let activeRules = parsed.rules.filter { !ProfileRule.isDisabledLine($0) }
+        if activeRules.isEmpty {
             problems.append("没有任何规则：所有流量都会走系统默认路由")
         }
-        let hasMatch = parsed.rules.contains {
+        let hasMatch = activeRules.contains {
             ProfileRule.parse($0)?.kind == .match
         }
         if !hasMatch {
             problems.append("缺少 MATCH 兜底规则：未命中的流量将直连")
         }
 
-        // 规则里引用的策略必须存在
+        // 规则里引用的策略必须存在（已通过 `#!disabled ` 禁用的规则跳过校验）
         let known = Set(parsed.proxies.map(\.name) + parsed.proxyGroups.map(\.name)
                         + ["DIRECT"] + RejectPolicy.allNames)
-        for line in parsed.rules {
+        for line in activeRules {
             guard let r = ProfileRule.parse(line) else {
                 problems.append("无法解析的规则：\(line)")
                 continue

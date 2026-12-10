@@ -383,7 +383,7 @@ struct AddonEditorPage: View {
                 .padding(.vertical, 6)
                 Divider()
             }
-            YAMLEditor(text: $text, isEditable: true, topInset: 44)
+            YAMLEditor(text: $text, isEditable: true, topInset: 0)
                 .onChange(of: text) { _, newText in
                     validateTask?.cancel()
                     validateTask = Task {
@@ -392,7 +392,6 @@ struct AddonEditorPage: View {
                         problems = store.validate(newText)
                     }
                 }
-                .ignoresSafeArea(edges: .top)
         }
         .navigationTitle(addonName + (hasUnsavedChanges ? " •" : ""))
         .navigationBarBackButtonHidden(true)

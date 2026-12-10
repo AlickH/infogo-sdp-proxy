@@ -20,7 +20,6 @@ struct YAMLEditor: NSViewRepresentable {
         guard let tv = scroll.documentView as? NSTextView else { return scroll }
 
         tv.isEditable = isEditable
-        tv.textContainerInset = NSSize(width: 4, height: 8 + topInset)
         tv.isRichText = false
         tv.allowsUndo = true
         tv.font = Self.font
@@ -28,6 +27,10 @@ struct YAMLEditor: NSViewRepresentable {
         tv.backgroundColor = .textBackgroundColor
         tv.drawsBackground = true
         tv.textContainerInset = NSSize(width: 4, height: 8)
+        if topInset > 0 {
+            scroll.automaticallyAdjustsContentInsets = false
+            scroll.contentInsets = NSEdgeInsets(top: topInset, left: 0, bottom: 0, right: 0)
+        }
         // 关闭自动替换：YAML 里的引号、破折号被「智能」替换会直接写坏配置
         tv.isAutomaticQuoteSubstitutionEnabled = false
         tv.isAutomaticDashSubstitutionEnabled = false
@@ -61,6 +64,14 @@ struct YAMLEditor: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let tv = scroll.documentView as? NSTextView else { return }
         tv.isEditable = isEditable
+        if let ruler = scroll.verticalRulerView as? LineNumberRuler, ruler.topBand != topInset {
+            ruler.topBand = topInset
+            ruler.needsDisplay = true
+        }
+        if scroll.contentInsets.top != topInset {
+            scroll.automaticallyAdjustsContentInsets = (topInset == 0)
+            scroll.contentInsets = NSEdgeInsets(top: topInset, left: 0, bottom: 0, right: 0)
+        }
         // 只在外部内容真的变了时回写，否则每次刷新光标都会跳回开头
         if tv.string != text {
             let sel = tv.selectedRange()
