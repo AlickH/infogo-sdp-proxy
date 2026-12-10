@@ -1327,6 +1327,7 @@ struct OverviewRouteFlowsCard: View {
         @State private var cachedTopologyFlows: [OverviewRouteFlow] = []
         @State private var lastFlowsUpdatedAt: Date = .distantPast
         private let minRefreshInterval: TimeInterval = 1.5
+        private let contentHeight: CGFloat = 220
 
         var body: some View {
             Group {
@@ -1338,11 +1339,11 @@ struct OverviewRouteFlowsCard: View {
                             .font(.footnote)
                     }
                     .foregroundStyle(.white.opacity(0.80))
-                    .frame(maxWidth: .infinity, minHeight: 200)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     OverviewTopologyChart(flows: cachedTopologyFlows)
                         .equatable()
-                        .frame(maxWidth: .infinity, minHeight: 220, maxHeight: 260)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .clipShape(
                             UnevenRoundedRectangle(
                                 topLeadingRadius: 0,
@@ -1354,6 +1355,8 @@ struct OverviewRouteFlowsCard: View {
                         )
                 }
             }
+            .frame(maxWidth: .infinity)
+            .frame(height: contentHeight)
             .onAppear {
                 RequestsStore.shared.addObserver()
                 refreshIfChanged(force: true)
