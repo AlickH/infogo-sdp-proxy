@@ -181,7 +181,7 @@
 
 - [ ] **26.（低）IPv6 全面缺失（已知声明）**
   - 位置：`ETWireEngine.swift:20,505`（自述未实现）、`:470,474`（MagicDNS ipv6 恒 nil）
-  - 问题：`config.virtualIPv6` 字段存在但引擎未使用，v6 路由/对端管理、v6 打洞与 v6 STUN 未实现；官方为全栈 v6。仅 v6 或双栈优先环境受限（仍可经 v4 中继）。现状补充：virtualIPv6 配置校验与分配、RoutePeerInfo IPv6Inet(field15)、MagicDNS AAAA、数据面按版本分发、STUN v6 发现与 GetIpList v6 字段交换、UDP listener v6 localPort 已落地；残余为 v6 打洞候选（需 UDPSocket 双族改造）、DHCPv6、官方 public-ipv6 租约。
+  - 问题：`config.virtualIPv6` 字段存在但引擎未使用，v6 路由/对端管理、v6 打洞与 v6 STUN 未实现；官方为全栈 v6。仅 v6 或双栈优先环境受限（仍可经 v4 中继）。现状补充：virtualIPv6 配置校验与分配、RoutePeerInfo IPv6Inet(field15)、MagicDNS AAAA、数据面按版本分发、STUN v6 发现与 GetIpList v6 字段交换、UDP listener v6 localPort 已落地；双族改造与 v6 候选已落地（UDPSocket 双族、直连候选消费 public/interface v6、打洞数组按族、v6 listener 经 STUNv6 映射发现；自测含 v6 环回会话与透传）；DHCPv6 经核上游不存在（DHCP 仅 IPv4），与上游一致。残余仅官方 public-ipv6 租约：依赖 Linux netlink dummy-link 转发机制，macOS NE 客户端无对应移植路径，按平台限制保留未实现。
   - 依据：官方 `common/stun.rs:45`（v6 默认 STUN）、`instance.rs` 的 public-ipv6-provider。
   - 修复：按产品优先级排期补齐（虚拟 v6 分配、v6 listener、v6 候选地址与打洞）；短期在配置校验层对 virtualIPv6 给出明确提示而非静默忽略。
   - 验证：纯 v6 监听/节点建链用例。
