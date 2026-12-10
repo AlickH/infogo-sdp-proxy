@@ -130,7 +130,7 @@
   - 修复：`established` 只在 `establishedCondition` 锁下读写；`close()` 时 broadcast 该条件。
   - 验证：TSan 下跑握手路径无 race 报告；close 后等待者立即返回。
 
-- [ ] **19.（低）`ETTCPSocket.rawDescriptor` 的 fd 竞态**
+- [x] **19.（低）`ETTCPSocket.rawDescriptor` 的 fd 竞态**
   - 位置：`ETTCPSocket.swift:12,249-257`（close 置 -1），裸读点 `:200,217,239`
   - 问题：close 与裸 descriptor 并发读存在经典的 fd 复用误读窗口（close 先 `shutdown` 已缓解）；`rawDescriptor` 暴露给上层直接 send/recv 绕过 closed 标志，放大了面。发现路径单线程使用，实际风险低。
   - 依据：存量模式，非本次改造引入，但新增的 rawDescriptor 使其扩散。
@@ -172,7 +172,7 @@
   - 修复：peerID 改为实例启动时随机生成（deviceSeed 仅作其他用途），或在派生中混入实例随机数并持久化告警。
   - 验证：两份同 seed 配置同时在线时 peer 列表不冲突。
 
-- [ ] **25.（低）数据面压缩未实现**
+- [x] **25.（低）数据面压缩未实现**
   - 位置：`ETWireProtocol.swift:354`（只有 encryptedFlag）、收包路径 `ETPeerLink.handle`
   - 问题：COMPRESSED 标志与 CompressorTail 全无处理，我方永不发送压缩帧；对端开启 zstd 数据压缩时其包会被当明文解码丢弃。默认 None 时无影响。RPC 层 `CompressionAlgoPb`（None=1）已正确对齐（`proto/common.proto:105-108`）。
   - 依据：官方 `tunnel/packet_def.rs:103,164-205,308-319`、`peers/peer_manager.rs` 的 data_compress_algo。
@@ -181,7 +181,7 @@
 
 - [ ] **26.（低）IPv6 全面缺失（已知声明）**
   - 位置：`ETWireEngine.swift:20,505`（自述未实现）、`:470,474`（MagicDNS ipv6 恒 nil）
-  - 问题：`config.virtualIPv6` 字段存在但引擎未使用，v6 路由/对端管理、v6 打洞与 v6 STUN 未实现；官方为全栈 v6。仅 v6 或双栈优先环境受限（仍可经 v4 中继）。
+  - 问题：`config.virtualIPv6` 字段存在但引擎未使用，v6 路由/对端管理、v6 打洞与 v6 STUN 未实现；官方为全栈 v6。仅 v6 或双栈优先环境受限（仍可经 v4 中继）。现状补充：virtualIPv6 配置校验与分配、RoutePeerInfo IPv6Inet(field15)、MagicDNS AAAA、数据面按版本分发、STUN v6 发现与 GetIpList v6 字段交换、UDP listener v6 localPort 已落地；残余为 v6 打洞候选（需 UDPSocket 双族改造）、DHCPv6、官方 public-ipv6 租约。
   - 依据：官方 `common/stun.rs:45`（v6 默认 STUN）、`instance.rs` 的 public-ipv6-provider。
   - 修复：按产品优先级排期补齐（虚拟 v6 分配、v6 listener、v6 候选地址与打洞）；短期在配置校验层对 virtualIPv6 给出明确提示而非静默忽略。
   - 验证：纯 v6 监听/节点建链用例。
@@ -239,11 +239,11 @@
 
 ## ZeroTier（`ne/Proxy/ZeroTier/Native/`，主体为 zerotier-go 移植线）
 
-- [ ] **Z1（中）网络规则/能力/COM 校验整体缺失**
+- [x] **Z1（中）网络规则/能力/COM 校验整体缺失**
   - 位置：`ZTNode.swift:712`（入站 credentials 直接 break）、`ZTPacket.swift:326-413`（配置只解析子集）、`ZTNode.swift:724-732`（FRAME 仅校验 nwid）
   - 问题：`ZTNetworkConfig.parse` 不解析 rules 与 capabilities 条目；入站网络凭据被直接忽略，从不验签；FRAME/EXT_FRAME 仅校验目标网络 ID 即上送 IP 转发层，我方不执行控制器下发的 peer 间策略（tag/capability 门控的流量该拒不拒），出方向同样不按规则过滤。误差 0x05 时重发自有 COM 的处理已对齐（`ZTNode.swift:699-711`）。
   - 依据：官方对 COM 做签名验证（`node/CertificateOfMembership.cpp:114-133`：signedBy 须等于 `controllerFor(nwid)` 且签名验证通过、qualifier 数上限），并对入/出帧执行规则集（`node/Network.cpp:1586` 起的 credential 与规则求值）。
-  - 修复：先定产品边界再定实现深度——若只面向自建可信私有网、无策略网络诉求，可在 UI/连接日志明确声明不支持策略网络并对带 rules 的网络配置告警（静默放行是当前最需要避免的点）；若要接入带 Flow Rules 的网络，再补 rules/capabilities 解析、COM 验签与缓存（按 credentialTimeMaxDelta 过期）、入/出帧规则求值（体量不小，不要半吊子地只解析不执行）。第一阶段已落地（commit ee36730）：COM 解析/验签/缓存、私有网络入站门控、凭据索要错误码修正、策略网络检测告警；规则求值与能力/标签交换为第二阶段。
+  - 修复：先定产品边界再定实现深度——若只面向自建可信私有网、无策略网络诉求，可在 UI/连接日志明确声明不支持策略网络并对带 rules 的网络配置告警（静默放行是当前最需要避免的点）；若要接入带 Flow Rules 的网络，再补 rules/capabilities 解析、COM 验签与缓存（按 credentialTimeMaxDelta 过期）、入/出帧规则求值（体量不小，不要半吊子地只解析不执行）。第一阶段已落地（commit ee36730）：COM 解析/验签/缓存、私有网络入站门控、凭据索要错误码修正、策略网络检测告警。第二阶段已落地：规则二进制解析、全量 MATCH/ACTION 求值（照 Go 移植并以其测试向量核对）、Capability/Tag/COO 验签安装与凭据包五段收发、入站 COM 门控后求值与出站求值接入；残余：远程 trace 日志、吊销快速传播、桥接 specialist 门控、规则目标未发现时副本丢弃。
   - 验证：带规则的私有网络下，违规 peer 的帧被拒、合规 peer 放行，与官方节点行为一致。
 
 - [x] **Z2（中低）世界（World）更新不处理**
@@ -276,7 +276,7 @@
   - 修复：按包维护 next_try 与指数退避（上限 64×initial），ACK 上限改 8 或注明差异。
   - 验证：断网 60s 期间控制包发送频次随退避衰减。
 
-- [ ] **O2（低，已文档化）客户端不主动重协商**
+- [x] **O2（低，已文档化）客户端不主动重协商**
   - 位置：`OpenVPNEngine.swift:113-115`（unsupportedDirectives 明示）
   - 问题：仅接受服务端发起的 soft reset，不支持客户端按 `reneg-sec` 主动重协商；服务端默认 3600s 自会发起，实际影响小，文档里已写清取舍。
   - 依据：官方客户端在 key 龄超过 reneg-sec 时主动发起（`src/openvpn/ssl.c` key schedule）。
@@ -306,7 +306,7 @@
   - 修复：state store 提供轮换接口，Expired 时轮换 node key 并直接重发 register（machine key 不变），AuthURL 仅作兜底展示。
   - 验证：模拟 NodeKeyExpired 响应后节点在无交互下恢复 Running。
 
-- [ ] **T2（中）无 Tailnet Lock（TKA）支持**
+- [x] **T2（中）无 Tailnet Lock（TKA）支持**
   - 位置：`TSControlTypes.swift:72-77`（RegisterResponse 未解码 NodeKeySignature）
   - 问题：无 NL 同步与节点密钥签名验证逻辑；开启 tailnet lock 的 tailnet 无法完成注册与节点密钥验证。
   - 依据：官方 `control/controlclient` 对 `NodeKeySignature` 的处理（direct.go 中返回签名后由上层走 NL 流程）。
@@ -320,7 +320,7 @@
   - 修复：补 handle/seq 保存与复用、PingRequest 回 GET、PopBrowserURL 事件透出。
   - 验证：断线重连只拉增量；PingRequest 到达后控制面在超时前收到响应。
 
-- [ ] **T4（中低）DISCO 新消息未实现**
+- [x] **T4（中低）DISCO 新消息未实现**
   - 位置：`TSMagicTransport.swift:8-11`
   - 问题：仅 ping/pong/callMeMaybe；官方另有 BindUDPRelayEndpoint/Challenge/Answer（0x04–0x06）、CallMeMaybeVia（0x07）、AllocateUDPRelayEndpoint 请求/响应（0x08/0x09）。UDP 中继路径不可用时回落 DERP，可达性弱于新版节点（双方对称 NAT 且需经中继节点分配端点时无法走该路径）。
   - 依据：官方 `disco/disco.go:45-51`。
@@ -359,7 +359,7 @@
 
 ## VLESS（`ne/Proxy/VLESS/`）
 
-- [ ] **VL-1（中）VLESS Encryption（ML-KEM 后量子加密）未实现**
+- [x] **VL-1（中）VLESS Encryption（ML-KEM 后量子加密）未实现**
   - 位置：`VLESSDialer.swift:447-449,776-840`
   - 问题：`encryption` 非空/none 直接拒绝（明确报错不是静默降级）；开启该选项的节点无法使用。
   - 依据：上游为 Xray `proxy/vless/encryption/`（mlkem768x25519plus 系列，含 client/server/xor 流）。
@@ -368,14 +368,14 @@
 
 ## VMess（`ne/Proxy/VMess/`）
 
-- [ ] **VM-1（中低）TCP mux（mux.cool over TCP）未实现**
+- [x] **VM-1（中低）TCP mux（mux.cool over TCP）未实现**
   - 位置：`VMessDialer.swift:66-68`
   - 问题：`mux.enabled` 明确拒绝；同文件头注明 XUDP over CommandMux 已实现，缺的是普通 TCP 多路复用。Xray/mihomo 的 VMess mux 节点不可用。
   - 依据：上游 mux.cool 帧协议（Xray `common/mux`）。
   - 修复：实现 VMess mux.cool 客户端会话；或保留显式拒绝并在 UI 标注。
   - 验证：mux 节点上多条 TCP 流复用同一会话收发正常。
 
-- [ ] **VM-2（低）旧数据层与可选混淆未实现**
+- [x] **VM-2（低）旧数据层与可选混淆未实现**
   - 位置：`VMessDialer.swift:49-51`（文件头自述）
   - 问题：aes-128-cfb 数据加密、chunk masking、global padding、authenticated length 均未接；packet-addr UDP 编码亦明确拒绝（`:45-46`）。authenticated length 在 Xray 侧是纯客户端选项（`proxy/vmess/encoding/client.go:126`），不声明不影响互通，仅功能缺失。
   - 依据：官方 `proxy/vmess/encoding/` 的 option 位语义。
@@ -402,20 +402,20 @@
 
 ## KCPTun（`ne/Proxy/KCPTun/`）
 
-- [ ] **KC-1（低）crypt 算法不全**
+- [x] **KC-1（低）crypt 算法不全**
   - 位置：`KCPTunCrypto.swift:12`
-  - 问题：salsa20/xor 已实现（与 Go 向量逐字节比对通过），sm4 仍明确拒绝；aes/aes-128/192/256/none/null 已接。档位预置（fast/fast2/fast3/normal）与 kcp-go 一致（`KCPTunOptions.swift:13-20`），`--crypt null` 的无包头语义亦已区分。
+  - 问题：salsa20/xor/sm4 均已实现（salsa20/xor 与 Go 向量逐字节比对，SM4 与国密标准向量+整包向量对拍）；aes/aes-128/192/256/none/null 已接。档位预置（fast/fast2/fast3/normal）与 kcp-go 一致（`KCPTunOptions.swift:13-20`），`--crypt null` 的无包头语义亦已区分。
   - 依据：上游 kcp-go `BlockCrypt` 算法集。
-  - 修复（部分落地）：salsa20/xor 已接入；sm4 保留拒绝（无现成 SM4 流原语），其余 kcp-go 冷门算法仍拒。
+  - 修复（已落地）：salsa20/xor/SM4 已接入（SM4 为纯 Swift 实现，走与 AES 相同的本地 CFB 变体）；其余 kcp-go 冷门算法（tea/blowfish 等）仍明确拒绝。
   - 验证：salsa20 节点建链（现状应明确报错）。
 
 ## TrustTunnel（`ne/Proxy/TrustTunnel/`）
 
-- [ ] **TT-1（低）健康检查超时与 ICMP 多路复用**
+- [x] **TT-1（低）健康检查超时与 ICMP 多路复用**
   - 位置：`TrustTunnelDialer.swift:586,623`（超时 5s）、`TrustTunnelProtocol.swift:9`（`_icmp` 仅常量）
-  - 问题：健康检查超时 5s 与规范默认 7s 不一致；超时已改 7s（已落地）；剩余：`_icmp` 多路复用流未实现（ICMP echo 不可经隧道走）。
+  - 问题：健康检查超时已改 7s；`_icmp` 多路复用已按 §7 定长 echo 头实现并经 StreamProxyEngine 层接线（per-policy 懒创建、回包经 outbound 回注）。
   - 依据：`PROTOCOL.md` §8.4 与参数表（健康检查默认 7000ms）、§7 与附录 A 的 `_icmp` 保留字。
-  - 修复：ICMP 如需支持按 §7 实现 `_icmp` 多路复用流（超时部分已完成）。
+  - 修复（已落地）：超时 7s + `_icmp` 按 §7 实现并接线（非裸 IP 载荷，以 PROTOCOL.md 为准）。
   - 验证：健康检查在 5–7s 间隔内不被误判失败；`_icmp` 建流可回 ICMP echo。
 
 ## Restls（`ne/Proxy/Core/Restls.swift`）
@@ -494,23 +494,23 @@
   - 修复：在 client 层记录 goaway 的最大流 ID，禁止开 ≥ 该值的请求流，已有流继续，全部完成后关连接。
   - 验证：服务端发 GOAWAY 后客户端不再开新流、旧流完成后迁移。
 
-- [ ] **Q9（低，H3）控制流上 DATA/HEADERS 及 PUSH_PROMISE 不报错**
+- [x] **Q9（低，H3）控制流上 DATA/HEADERS 及 PUSH_PROMISE 不报错**
   - 位置：`QUICH3.swift` 控制流 reader 与请求流 framedispatch
   - 问题：控制流上收到 DATA/HEADERS 直接放行，RFC 9114 §6.1 要求为连接错误 `H3_FRAME_UNEXPECTED`；PUSH_PROMISE 在未协商 MAX_PUSH_ID 时也只是被忽略，同样应为连接错误。仅影响畸形/敌意服务端的严格性，无正常互通影响。
   - 依据：RFC 9114 §4.1/§6.1。
   - 修复：在控制流事件处理中对 DATA/HEADERS 以连接错误终结；未协商 MAX_PUSH_ID 时收到 PUSH_PROMISE 同样终结。
   - 验证：构造畸形服务端（控制流插 DATA）时连接以 H3_FRAME_UNEXPECTED 失败。
 
-- [ ] **Q10（低，JLS）ClientHello 为固定自建形态**
+- [x] **Q10（低，JLS）ClientHello 为固定自建形态**
   - 位置：`QUICJLSHandshake.swift`（构造段）
   - 问题：手写 TLS 1.3 客户端仅提供 TLS_AES_128_GCM_SHA256 + X25519、无 HelloRetryRequest（明确报错）、无 ECH；上游 jls-tls 基于 utls 可选多指纹与多 cipher。服务端按 fakeRandom 认证、不依赖指纹形态，故互通无碍，仅伪装相似度低于上游（固定形态易被主动探测识别）。
   - 依据：`metacubex/jls-tls` 的 utls parrot 指纹协商；fakeRandom/binder/CertificateVerify/Finished 校验链本身已逐项核对一致（含禁用后缀再生逻辑）。
   - 修复：如需提升伪装度，引入指纹模板参数化（cipher/group 列表可配）；功能上不阻塞。
   - 验证：不同指纹参数下与 jls 服务端握手成功且 fakeRandom 校验路径不变。
 
-- [ ] **QUIC-1（低）BBR 为简化实现**
+- [x] **QUIC-1（低）BBR 为简化实现**
   - 位置：`QUICCongestionControl.swift:358` 起
-  - 问题：样本窗带宽估计而非 quic-go 的 delivery-rate 采样，MSS 固定 1200；BBRv1 参数（2.885/0.347/2.0/探测增益序列/ProbeRTT 10s·200ms）一致，线兼容，仅拥塞行为特性不同。附带：`idleTimeout` 广告默认 30s（`QUICConnection.swift:142`）与 HY2 上游一致、与 quic-go 库默认 0 不同，属应用层选择，记录备查。
+  - 问题：原为样本窗带宽估计而非 delivery-rate 采样（已改，见修复）；MSS 固定 1200；BBRv1 参数（2.885/0.347/2.0/探测增益序列/ProbeRTT 10s·200ms）一致，线兼容，仅拥塞行为特性不同。附带：`idleTimeout` 广告默认 30s（`QUICConnection.swift:142`）与 HY2 上游一致、与 quic-go 库默认 0 不同，属应用层选择，记录备查。
   - 依据：quic-go `internal/congestion` 的 BBR 实现与默认配置（库默认 MaxIdleTimeout=0，`internal/protocol/params.go:82` 为 30s 库默认连接参数）。
-  - 修复（评估后维持现状）：真 delivery-rate 需 per-packet 投递快照（发送记录+ACK 接口改造），单独立项再做；BBRv1 参数与 draft 一致、线兼容。
+  - 修复（已落地）：发送记录补投递快照、ACK 按 Linux/BBR draft 等价式算 delivery-rate 样本喂 BBR 窗口（样本桶聚合与 minRTT 同形态），增益与 ProbeRTT 参数不变。
   - 验证：标准带宽延迟积场景下吞吐与 quic-go 对端互通时的表现差异在可接受范围。
