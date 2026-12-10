@@ -344,19 +344,27 @@ extension LocalProxyServer {
         }
 
         // 2) 交给规则引擎：与 TUN 路径共用同一套规则。IP 字面量直接填；
-        // 域名只在规则里确实有 IP-CIDR/GEOIP 时才按需解析一次真实 IP。
-        var ip = IPPrefix.parseIP(host)
-        if ip == nil, engine?.needsResolvedIP == true {
-            ip = await resolvedIP(for: host)
+        // 域名在规则遍历到未标记 no-resolve 的 IP 类规则时才按需解析一次真实 IP，
+        // 前置域名规则命中或 IP 规则带 no-resolve 时不触发多余 DNS 查询。
+        let literalIP = IPPrefix.parseIP(host)
+        let initialCtx = MatchContext(destination: literalIP ?? 0,
+                                      port: port, domain: host, ipProtocol: 6,
+                                      source: 0x7F00_0001,
+                                      source6: [UInt8](repeating: 0, count: 15) + [1],
+                                      inType: inType, inPort: inPort,
+                                      realIP: literalIP)
+        guard let engine else { return .direct }
+        let (matched, resolved) = await engine.matchedRuleResolvingIP(for: initialCtx) {
+            await self.resolvedIP(for: host)
         }
+        let ip = resolved ?? literalIP
         let ctx = MatchContext(destination: ip ?? 0,
                                port: port, domain: host, ipProtocol: 6,
                                source: 0x7F00_0001,
                                source6: [UInt8](repeating: 0, count: 15) + [1],
                                inType: inType, inPort: inPort,
                                realIP: ip)
-        guard let engine else { return .direct }
-        guard let matched = engine.matchedRule(for: ctx) else {
+        guard let matched else {
             // 未命中任何规则 → FINAL（带上下文以支持 smart 组）
             guard let final = engine.finalOutbound(for: ctx) else { return .direct }
             let group = RuleEngine.groupName(fromRule: engine.finalRuleSource)

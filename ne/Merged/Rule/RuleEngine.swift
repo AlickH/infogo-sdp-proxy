@@ -320,9 +320,13 @@ struct RoutingRule {
     /// 并让规则列表**从头重新匹配**（mihomo tunnel.go 的 match 循环）。
     /// 此时 `outbound` 只是占位，永远不会被投递。
     let rematch: RematchTarget?
+    /// `no-resolve` 选项：为 true 时遇到域名请求跳过本地 DNS 预解析。
+    let noResolve: Bool
+    /// 预计算：该规则条件是否依赖目的真实 IP（IP-CIDR / GEOIP / IP-ASN / IP-SUFFIX）。
+    let needsIP: Bool
 
     init(match: Match, outbound: Outbound, source: String, policy: String? = nil,
-         rematch: RematchTarget? = nil) {
+         rematch: RematchTarget? = nil, noResolve: Bool = false) {
         self.match = match
         self.outbound = outbound
         self.source = source
@@ -331,6 +335,19 @@ struct RoutingRule {
         self.policyKey = key
         self.isStaticDirectOrReject = RejectPolicy.isBuiltinPolicy(key)
         self.rematch = rematch
+        self.noResolve = noResolve
+        self.needsIP = Self.matchNeedsIP(match)
+    }
+
+    static func matchNeedsIP(_ match: Match) -> Bool {
+        switch match {
+        case .ipCIDR, .geoip, .ipASN, .ipSuffix:
+            return true
+        case .logical(_, let children):
+            return children.contains(where: matchNeedsIP)
+        default:
+            return false
+        }
     }
 
     func matches(_ ctx: MatchContext) -> Bool { match.matches(ctx) }
@@ -543,18 +560,8 @@ final class RuleEngine {
             self.rules = rules
             self.finalRule = finalRule
 
-            func needs(_ match: RoutingRule.Match) -> Bool {
-                switch match {
-                case .ipCIDR, .geoip, .ipASN, .ipSuffix:
-                    return true
-                case .logical(_, let children):
-                    return children.contains(where: needs)
-                default:
-                    return false
-                }
-            }
-            self.needsResolvedIP = rules.contains { needs($0.match) }
-                || (finalRule.map { needs($0.match) } ?? false)
+            self.needsResolvedIP = rules.contains { $0.needsIP && !$0.noResolve }
+                || (finalRule.map { $0.needsIP && !$0.noResolve } ?? false)
             self.segments = Self.compileSegments(rules)
         }
 
@@ -608,6 +615,57 @@ final class RuleEngine {
                 case .linear(let range):
                     for idx in range {
                         if rules[idx].matches(ctx) { return rules[idx] }
+                    }
+                case .domainBlock(let exact, let suffix):
+                    guard let host = ctx.domain else { continue }
+                    var best = exact[host] ?? Int.max
+                    if !suffix.isEmpty {
+                        if let idx = suffix[host], idx < best { best = idx }
+                        let utf8 = host.utf8
+                        var pos = utf8.startIndex
+                        let end = utf8.endIndex
+                        while pos < end {
+                            if utf8[pos] == 0x2E { // '.'
+                                let next = utf8.index(after: pos)
+                                if next < end,
+                                   let idx = suffix[String(host[next...])],
+                                   idx < best {
+                                    best = idx
+                                }
+                            }
+                            pos = utf8.index(after: pos)
+                        }
+                    }
+                    if best != Int.max { return rules[best] }
+                }
+            }
+            return nil
+        }
+
+        /// 带按需 DNS 解析的首条命中查找（供异步代理入口使用，对齐 Surge / mihomo 语义）：
+        /// 仅在走到未标记 `no-resolve` 的 IP 类规则且上下文无可用 IP 时才触发一次 `resolveIP()`；
+        /// 标记了 `no-resolve` 的 IP 类规则在无可用 IP 时直接跳过且不触发 DNS。
+        func firstMatchResolvingIP(
+            for ctx: inout MatchContext,
+            didResolve: inout Bool,
+            resolveIP: () async -> UInt32?
+        ) async -> RoutingRule? {
+            for seg in segments {
+                switch seg {
+                case .linear(let range):
+                    for idx in range {
+                        let rule = rules[idx]
+                        if rule.needsIP && ctx.destination == 0 && ctx.realIP == nil {
+                            if rule.noResolve { continue }
+                            if !didResolve {
+                                didResolve = true
+                                if let ip = await resolveIP() {
+                                    ctx.realIP = ip
+                                }
+                            }
+                            if ctx.destination == 0 && ctx.realIP == nil { continue }
+                        }
+                        if rule.matches(ctx) { return rule }
                     }
                 case .domainBlock(let exact, let suffix):
                     guard let host = ctx.domain else { continue }
@@ -803,6 +861,75 @@ final class RuleEngine {
                                    source: "SUB-RULE[\(list.name ?? "?")]:列表无命中→DIRECT")
             }
             return nil
+        }
+    }
+
+    /// 异步入口专用的按需 DNS 规则匹配（`LocalProxyServer` 使用）：
+    /// - 命中前置域名/端口等规则时零 DNS 查询；
+    /// - 遇到带 `no-resolve` 的 IP 类规则且当前无可用 IP 时跳过，不查 DNS；
+    /// - 遇到未带 `no-resolve` 的 IP 类规则且当前无可用 IP 时按需调用 `resolveIP` 一次，并把结果返回给调用方。
+    func matchedRuleResolvingIP(
+        for ctx: MatchContext,
+        resolveIP: () async -> UInt32?
+    ) async -> (rule: RoutingRule?, resolvedIP: UInt32?) {
+        var context = ctx
+        var didResolve = false
+
+        if context.specialRules == nil {
+            if let first = await mainList.firstMatchResolvingIP(
+                for: &context, didResolve: &didResolve, resolveIP: resolveIP
+            ) {
+                if first.rematch == nil { return (first, context.realIP) }
+            } else if let final = mainList.finalRule, final.rematch != nil {
+                // FINAL 自己就是 rematch：落入下方完整 rematch 循环。
+            } else {
+                return (nil, context.realIP)
+            }
+        }
+
+        context = ctx
+        didResolve = false
+        var chain: [String] = []
+        var displayNames: [String: String] = [:]
+        while true {
+            let list = ruleList(for: context.specialRules)
+            let first = await list.firstMatchResolvingIP(
+                for: &context, didResolve: &didResolve, resolveIP: resolveIP
+            )
+            let finalCandidate: RoutingRule?
+            if list.isSubRule || !chain.isEmpty {
+                finalCandidate = list.finalRule
+            } else if let final = list.finalRule, final.rematch != nil {
+                finalCandidate = final
+            } else {
+                finalCandidate = nil
+            }
+            if let rule = first ?? finalCandidate {
+                guard let target = rule.rematch else { return (rule, context.realIP) }
+                let key = target.proxyName.lowercased()
+                if chain.contains(key) {
+                    let path = (chain + [key]).map { displayNames[$0] ?? $0 }
+                        .joined(separator: " → ")
+                    Diag.log("rule", "[REMATCH] 环检测：\(path)；按兜底拒绝"
+                             + "（mihomo 返回 nop 适配器，效果同样是连接立即关闭）")
+                    return (RoutingRule(match: .final, outbound: .reject(.reject),
+                                        source: "REMATCH-CYCLE(\(path))"), context.realIP)
+                }
+                chain.append(key)
+                displayNames[key] = target.proxyName
+                if let name = target.rematchName { context.rematchName = name }
+                if let sub = target.subRule { context.specialRules = sub }
+                Diag.log("rule", "[REMATCH] \(target.proxyName) → rematch-name="
+                         + "\(context.rematchName ?? "-") sub-rule="
+                         + "\(context.specialRules ?? "-")，从头重新匹配")
+                continue
+            }
+            if list.isSubRule {
+                return (RoutingRule(match: .final, outbound: .direct,
+                                    source: "SUB-RULE[\(list.name ?? "?")]:列表无命中→DIRECT"),
+                        context.realIP)
+            }
+            return (nil, context.realIP)
         }
     }
 
@@ -1088,11 +1215,13 @@ final class RuleEngine {
         guard let match = matchCondition(r) else { return nil }
         if let rematch {
             return RoutingRule(match: match, outbound: .direct,
-                               source: source, rematch: rematch)
+                               source: source, rematch: rematch,
+                               noResolve: r.noResolve)
         }
         guard let outbound else { return nil }
         return RoutingRule(match: match, outbound: outbound,
-                           source: source, policy: policy)
+                           source: source, policy: policy,
+                           noResolve: r.noResolve)
     }
 
     /// 编译规则的匹配条件（与出站无关）。nil 表示该规则无法在连接层判定。

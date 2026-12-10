@@ -1859,7 +1859,7 @@ public struct ProfileRule: Equatable, Sendable {
     public let value: String
     /// 策略名：代理名、策略组名、DIRECT 或 REJECT
     public let policy: String
-    /// clash 的 no-resolve 选项，当前不影响行为（我们本来就不预解析）
+    /// IP 类规则的 `no-resolve` 选项：为 true 时遇到域名请求跳过本地 DNS 预解析，仅匹配纯 IP 或已有真实 IP。
     public let noResolve: Bool
     /// 逻辑规则的子条件（只有 AND/OR/NOT 有）。子条件由同一套解析器递归
     /// 解析，因此可以嵌套；子条件不能再带策略。

@@ -732,7 +732,16 @@ struct RuleDraft: Identifiable {
     var type = "IP-CIDR"
     var value = ""
     var policy = "DIRECT"
+    var noResolve = false
     var isDisabled = false
+
+    static let noResolveTypes: Set<String> = [
+        "IP-CIDR", "IP-CIDR6", "IP-SUFFIX", "GEOIP", "IP-ASN"
+    ]
+
+    var supportsNoResolve: Bool {
+        Self.noResolveTypes.contains(type.uppercased())
+    }
 
     init() {}
 
@@ -743,13 +752,19 @@ struct RuleDraft: Identifiable {
         self.type = r.kind.rawValue
         self.value = r.value
         self.policy = r.policy
+        self.noResolve = r.noResolve
     }
 
-    /// 序列化成 Clash 规则行
+    /// 序列化成规则行
     func asRuleLine() -> String {
-        let base = type.uppercased() == "MATCH"
-            ? "MATCH,\(policy)"
-            : "\(type),\(value),\(policy)"
+        let base: String
+        if type.uppercased() == "MATCH" {
+            base = "MATCH,\(policy)"
+        } else if supportsNoResolve && noResolve {
+            base = "\(type),\(value),\(policy),no-resolve"
+        } else {
+            base = "\(type),\(value),\(policy)"
+        }
         return ProfileRule.setDisabled(isDisabled, on: base)
     }
 }
@@ -834,6 +849,9 @@ struct RuleEditSheet: View {
                            !Self.protocols.contains(draft.value.uppercased()) {
                             draft.value = Self.protocols[0]
                         }
+                        if !RuleDraft.noResolveTypes.contains(newType.uppercased()) {
+                            draft.noResolve = false
+                        }
                     }
                 } footer: {
                     Text(typeHint).foregroundStyle(.secondary)
@@ -900,6 +918,15 @@ struct RuleEditSheet: View {
                 } footer: {
                     Text("可选择内置策略、策略组或本地代理节点")
                         .foregroundStyle(.secondary)
+                }
+
+                if draft.supportsNoResolve {
+                    Section {
+                        Toggle("跳过域名解析（no-resolve）", isOn: $draft.noResolve)
+                    } footer: {
+                        Text("开启后仅匹配纯 IP 或已解析的连接，遇到域名请求时不会为了匹配本规则而主动发起本地 DNS 解析。")
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 if !error.isEmpty {
