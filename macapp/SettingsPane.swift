@@ -1327,6 +1327,12 @@ struct MITMSettingsPage: View {
 
 /// 改写规则新增/编辑面板（支持 URL 重写 / Header 重写 / Body 重写 / Mock 四类）。
 private struct MITMRewriteEditorSheet: View {
+    private struct HeaderRow: Identifiable, Equatable {
+        let id = UUID().uuidString
+        var name: String
+        var value: String
+    }
+
     let initial: MITMSettings.RewriteEntry
     let onSave: (MITMSettings.RewriteEntry) -> Void
     let onCancel: () -> Void
@@ -1338,7 +1344,7 @@ private struct MITMRewriteEditorSheet: View {
     @State private var bodyIsFile: Bool
     @State private var hostsText: String
     @State private var statusCodeText: String
-    @State private var responseHeadersText: String
+    @State private var responseHeaders: [HeaderRow]
     @State private var comment: String
     @State private var enabled: Bool
     @State private var errorMessage: String?
@@ -1356,7 +1362,16 @@ private struct MITMRewriteEditorSheet: View {
         _bodyIsFile = State(initialValue: initial.bodyIsFile)
         _hostsText = State(initialValue: initial.hosts.joined(separator: ", "))
         _statusCodeText = State(initialValue: String(initial.statusCode))
-        _responseHeadersText = State(initialValue: initial.responseHeaders.joined(separator: "\n"))
+        let parsedHeaders: [HeaderRow] = initial.responseHeaders.compactMap { line in
+            guard let colon = line.firstIndex(of: ":") else {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                return trimmed.isEmpty ? nil : HeaderRow(name: trimmed, value: "")
+            }
+            let name = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+            let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            return name.isEmpty ? nil : HeaderRow(name: name, value: value)
+        }
+        _responseHeaders = State(initialValue: parsedHeaders)
         _comment = State(initialValue: initial.comment)
         _enabled = State(initialValue: initial.enabled)
     }
@@ -1406,9 +1421,10 @@ private struct MITMRewriteEditorSheet: View {
                 }
 
                 Section {
-                    TextField("正则表达式（如 ^https://example\\.com/api$）", text: $match)
+                    TextField("", text: $match, prompt: Text("^https://example\\.com/api$"))
+                        .labelsHidden()
                         .font(.system(size: 11, design: .monospaced))
-                    TextField("生效主机（可选，逗号分隔，如 api.example.com）", text: $hostsText)
+                    TextField("生效主机", text: $hostsText, prompt: Text("可选，逗号分隔，如 api.example.com"))
                         .font(.system(size: 11, design: .monospaced))
                 } header: {
                     Text("URL 正则表达式")
@@ -1417,7 +1433,8 @@ private struct MITMRewriteEditorSheet: View {
                 switch initial.category {
                 case .url:
                     Section {
-                        TextField("替换目标 URL（支持 $1，如 https://new.example.com/$1）", text: $replace)
+                        TextField("", text: $replace, prompt: Text("支持 $1，如 https://new.example.com/$1"))
+                            .labelsHidden()
                             .font(.system(size: 11, design: .monospaced))
                     } header: {
                         Text("替换目标")
@@ -1425,7 +1442,8 @@ private struct MITMRewriteEditorSheet: View {
 
                 case .header:
                     Section {
-                        TextField("Name: Value（值留空如 User-Agent: 表示删除该头）", text: $replace)
+                        TextField("", text: $replace, prompt: Text("Name: Value（留空值如 User-Agent: 表示删除该头）"))
+                            .labelsHidden()
                             .font(.system(size: 11, design: .monospaced))
                     } header: {
                         Text("Header 内容")
@@ -1435,7 +1453,8 @@ private struct MITMRewriteEditorSheet: View {
                     Section {
                         if bodyIsFile {
                             HStack(spacing: 8) {
-                                TextField("/path/to/body.json", text: $replace)
+                                TextField("", text: $replace, prompt: Text("/path/to/body.json"))
+                                    .labelsHidden()
                                     .font(.system(size: 11, design: .monospaced))
                                 Button("选择文件…") { pickLocalFile() }
                             }
@@ -1453,9 +1472,35 @@ private struct MITMRewriteEditorSheet: View {
                         switch mockDataType {
                         case .file:
                             HStack(spacing: 8) {
-                                TextField("/path/to/mock.json", text: $replace)
+                                TextField("", text: $replace, prompt: Text("选择已有文件或新建空文件…"))
+                                    .labelsHidden()
                                     .font(.system(size: 11, design: .monospaced))
-                                Button("选择文件…") { pickLocalFile() }
+                                Menu("文件") {
+                                    Section("新建空文件") {
+                                        Button("JSON", systemImage: "curlybraces") {
+                                            createMockFile(defaultName: "mock.json", template: "{\n}\n")
+                                        }
+                                        Button("纯文本", systemImage: "doc.text") {
+                                            createMockFile(defaultName: "mock.txt", template: "")
+                                        }
+                                        Button("HTML", systemImage: "chevron.left.forwardslash.chevron.right") {
+                                            createMockFile(defaultName: "mock.html",
+                                                           template: "<!doctype html>\n<html>\n<body></body>\n</html>\n")
+                                        }
+                                    }
+                                    Divider()
+                                    Button("选择或导入…", systemImage: "folder") {
+                                        pickLocalFile()
+                                    }
+                                }
+                                .fixedSize()
+                                let trimmedPath = replace.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !trimmedPath.isEmpty, FileManager.default.fileExists(atPath: trimmedPath) {
+                                    Button("打开") {
+                                        NSWorkspace.shared.open(URL(fileURLWithPath: trimmedPath))
+                                    }
+                                    .fixedSize()
+                                }
                             }
                         case .text:
                             TextEditor(text: $replace)
@@ -1476,29 +1521,67 @@ private struct MITMRewriteEditorSheet: View {
 
                     Section {
                         LabeledContent("自定义状态码") {
-                            TextField("200", text: $statusCodeText)
+                            TextField("", text: $statusCodeText, prompt: Text("200"))
                                 .labelsHidden()
                                 .multilineTextAlignment(.trailing)
                                 .frame(width: 72)
                                 .font(.system(size: 11, design: .monospaced))
                         }
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("自定义响应 Header（每行一条 Name: Value，可选）")
+                    } header: {
+                        Text("状态码")
+                    }
+
+                    Section {
+                        if responseHeaders.isEmpty {
+                            Text("暂无自定义响应 Header")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
-                            TextEditor(text: $responseHeadersText)
-                                .font(.system(size: 10, design: .monospaced))
-                                .frame(minHeight: 54)
-                                .overlay(RoundedRectangle(cornerRadius: 5)
-                                    .stroke(Color.secondary.opacity(0.2)))
+                        } else {
+                            ForEach($responseHeaders) { $row in
+                                HStack(spacing: 6) {
+                                    TextField("", text: $row.name, prompt: Text("Header 名称"))
+                                        .labelsHidden()
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .frame(maxWidth: 160)
+                                    Text(":")
+                                        .foregroundStyle(.secondary)
+                                    TextField("", text: $row.value, prompt: Text("值"))
+                                        .labelsHidden()
+                                        .font(.system(size: 11, design: .monospaced))
+                                    Button {
+                                        responseHeaders.removeAll { $0.id == row.id }
+                                    } label: {
+                                        Image(systemName: "minus.circle.fill")
+                                            .foregroundStyle(.red)
+                                            .font(.system(size: 13))
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .help("删除")
+                                }
+                            }
                         }
                     } header: {
-                        Text("状态码与 Header")
+                        Text("自定义响应 Header")
+                    } footer: {
+                        HStack(alignment: .top, spacing: 12) {
+                            Text("覆盖或追加模拟响应的 HTTP 头，例如 Content-Type: application/json。")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                responseHeaders.append(HeaderRow(name: "", value: ""))
+                            } label: {
+                                Image(systemName: "plus")
+                            }
+                            .fixedSize()
+                            .help("添加自定义响应 Header")
+                        }
                     }
                 }
 
                 Section {
-                    TextField("可选", text: $comment)
+                    TextField("", text: $comment, prompt: Text("可选"))
+                        .labelsHidden()
                         .font(.system(size: 12))
                 } header: {
                     Text("注释")
@@ -1525,7 +1608,7 @@ private struct MITMRewriteEditorSheet: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
         }
-        .frame(width: 500, height: initial.category == .mock ? 560 : 440)
+        .frame(width: 520, height: initial.category == .mock ? 590 : 440)
     }
 
     private func pickLocalFile() {
@@ -1535,6 +1618,21 @@ private struct MITMRewriteEditorSheet: View {
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url {
             replace = url.path
+        }
+    }
+
+    private func createMockFile(defaultName: String, template: String) {
+        let panel = NSSavePanel()
+        panel.title = "新建 Mock 文件"
+        panel.nameFieldStringValue = defaultName
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try Data(template.utf8).write(to: url, options: .atomic)
+            replace = url.path
+            errorMessage = nil
+        } catch {
+            errorMessage = "创建文件失败：\(error.localizedDescription)"
         }
     }
 
@@ -1580,7 +1678,7 @@ private struct MITMRewriteEditorSheet: View {
                 statusCode = parsedStatus
             }
             if mockDataType == .file && trimmedReplace.isEmpty {
-                errorMessage = "请选择或填写本地文件路径"
+                errorMessage = "请选择或新建本地文件"
                 return
             }
             if mockDataType == .base64 {
@@ -1597,10 +1695,12 @@ private struct MITMRewriteEditorSheet: View {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
 
-        let responseHeaders = responseHeadersText
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+        let encodedResponseHeaders: [String] = responseHeaders.compactMap { row in
+            let name = row.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = row.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return nil }
+            return "\(name): \(value)"
+        }
 
         let saved = MITMSettings.RewriteEntry(
             id: initial.id,
@@ -1612,7 +1712,7 @@ private struct MITMRewriteEditorSheet: View {
             bodyIsFile: bodyIsFile,
             hosts: hosts,
             statusCode: statusCode,
-            responseHeaders: responseHeaders,
+            responseHeaders: encodedResponseHeaders,
             comment: comment.trimmingCharacters(in: .whitespacesAndNewlines),
             enabled: enabled
         )
