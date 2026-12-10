@@ -2,9 +2,11 @@ import Foundation
 
 /// Tailscale 官方控制面（`controlplane.tailscale.com`）最小必需协议模型（对齐 `tailscale.com/tailcfg`）。
 enum TSControlTypes {
-    /// 与官方控制面协商的能力版本号（对齐 Tailscale v1.106.4：支持 ts2021 + DERP v2 + DISCO + MagicDNS + PrimaryRoutes + ML-KEM-768 混合后量子握手）。
-    static let capabilityVersion: Int = 152
-    /// 对端支持混合后量子握手的最低 CapabilityVersion（对齐 tailscale/tailscale node_backend.go）。
+    /// 与官方控制面协商的能力版本号（对齐 tailscale/tailscale main 的 `CurrentCapabilityVersion = 153`）。
+    static let capabilityVersion: Int = 153
+    /// 对端支持混合后量子握手的最低 CapabilityVersion（对齐 tailscale/tailscale
+    /// `ipn/ipnlocal/node_backend.go` 的 `peerUsesHybridHandshakes`：`peer.Cap() >= 152`；
+    /// 153 未改变该门槛，tailcfg 中 cap 152 即「支持 hybrid PQ handshakes」）。
     static let hybridHandshakeMinCapVer: Int = 152
     /// 控制面紧急降级混合后量子握手的能力标记（对齐 tailcfg/nodecap）。
     static let disableHybridHandshakesCap = "https://tailscale.com/cap/disable-hybrid-handshakes"
@@ -87,9 +89,26 @@ enum TSControlTypes {
         var Hostinfo: Hostinfo?
         var ReadOnly: Bool = false
         var OmitPeers: Bool = false
+        // 对齐 tailcfg.MapRequest（仅 Stream=true 时适用）：重连时回带上次会话的
+        // handle 与已处理到的最大 Seq，服务端可只补发增量；服务端也可忽略并新开会话。
+        var MapSessionHandle: String? = nil
+        var MapSessionSeq: Int64? = nil
+    }
+
+    /// 对齐 `tailcfg.PingRequest`（仅解码客户端需要响应的字段）。
+    struct PingRequest: Decodable, Sendable {
+        var URL: String?
+        var URLIsNoise: Bool?
+        var Log: Bool?
+        var Types: String?
+        var IP: String?
     }
 
     struct MapResponse: Decodable {
+        var MapSessionHandle: String?
+        var Seq: Int64?
+        var PingRequest: PingRequest?
+        var PopBrowserURL: String?
         var KeepAlive: Bool?
         var Node: NodeInfo?
         var DERPMap: DERPMap?

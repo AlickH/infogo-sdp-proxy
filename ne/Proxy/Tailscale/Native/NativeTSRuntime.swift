@@ -423,6 +423,11 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
         case .authURL(let url):
             Diag.log("ts", "收到交互式授权链接: \(url)")
             lock.lock(); authURL = url; backendState = "NeedsLogin"; lock.unlock()
+        case .popBrowserURL(let url):
+            // 控制面要求用户在浏览器打开该链接（登录过期等场景）：只暂存
+            // 供 UI 展示，不切 backendState（与官方 PopBrowserURL 语义一致）。
+            Diag.log("ts", "控制面要求打开链接: \(url)")
+            lock.lock(); authURL = url; lock.unlock()
         case .error(let msg):
             Diag.log("ts", "控制面错误: \(msg)")
             lock.lock(); lastError = msg; lock.unlock()

@@ -33,6 +33,7 @@ final class TSControlClient: @unchecked Sendable {
         case authURL(String)
         case netMapUpdated(NetMapSnapshot)
         case error(String)
+        case popBrowserURL(String)
     }
 
     private let stateStore: TSStateStore
@@ -66,6 +67,11 @@ final class TSControlClient: @unchecked Sendable {
     /// （官方 regen 后仍过期直接报错；这里回落 NeedsLogin 给用户兜底）。
     private var nodeKeyRotationAttempts = 0
     private var lastAuthURL = ""
+    /// Map 流会话续传状态（对齐 tailcfg.MapSessionHandle/MapSessionSeq）。
+    private var mapSessionHandle: String?
+    private var mapSessionSeq: Int64?
+    private var lastPingURL = ""
+    private var lastPopBrowserURL = ""
     private var registerInFlight = false
     private var reconnectAttempt = 0
     private var retryAfterDelay: TimeInterval? = nil
@@ -158,6 +164,10 @@ final class TSControlClient: @unchecked Sendable {
         mapStreamID = nil
         mapFrameBuffer.removeAll()
         lastAuthURL = ""
+        mapSessionHandle = nil
+        mapSessionSeq = nil
+        lastPingURL = ""
+        lastPopBrowserURL = ""
         registerInFlight = false
         backendState = "NeedsLogin"
         netMap = NetMapSnapshot()
@@ -578,6 +588,10 @@ final class TSControlClient: @unchecked Sendable {
         // KeepAlive=true：请控制面定期回保活帧（官方流式请求恒为 true），
         // 否则空闲时 NAT/防火墙老化会让 map 流静默断连。收端处理已就绪。
         reqObj.KeepAlive = true
+        lock.lock()
+        reqObj.MapSessionHandle = mapSessionHandle
+        reqObj.MapSessionSeq = mapSessionHandle != nil ? mapSessionSeq : nil
+        lock.unlock()
         guard let body = try? JSONEncoder().encode(reqObj) else { return }
 
         let sid = allocateStreamID()
@@ -767,6 +781,7 @@ final class TSControlClient: @unchecked Sendable {
     }
 
     private func applyMapResponse(_ resp: TSControlTypes.MapResponse) {
+        handleMapSessionAndSideEffects(resp)
         if resp.KeepAlive == true && resp.Node == nil && resp.Peers == nil
             && resp.PeersChanged == nil && resp.PeersChangedPatch == nil
             && resp.PeersRemoved == nil && resp.DERPMap == nil {
@@ -923,6 +938,66 @@ final class TSControlClient: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in
             self?.connectControlPlane()
         }
+    }
+
+    /// Map 会话续传记账与 PingRequest/PopBrowserURL 副作用处理（对齐官方
+    /// controlclient 对 MapResponse 的逐项处理；KeepAlive 响应也可能携带后两者）。
+    ///
+    /// Seq 语义（tailcfg.MapResponse.Seq）：无状态变化的响应（KeepAlive / 部分
+    /// PingRequest）可以省略 Seq——省略即「无新序号」，保留已记的最大 Seq 不回退；
+    /// 出现新 handle 即新会话，Seq 从该响应重新起记（缺失记为 nil）。
+    private func handleMapSessionAndSideEffects(_ resp: TSControlTypes.MapResponse) {
+        var pingToAnswer: TSControlTypes.PingRequest?
+        var popURL: String?
+        lock.lock()
+        if let handle = resp.MapSessionHandle, !handle.isEmpty {
+            if handle != mapSessionHandle {
+                mapSessionHandle = handle
+                mapSessionSeq = resp.Seq
+            } else if let seq = resp.Seq {
+                mapSessionSeq = seq
+            }
+        } else if mapSessionHandle != nil, let seq = resp.Seq {
+            mapSessionSeq = seq
+        }
+        if let pr = resp.PingRequest, let url = pr.URL, !url.isEmpty, url != lastPingURL {
+            lastPingURL = url
+            pingToAnswer = pr
+        }
+        if let url = resp.PopBrowserURL, !url.isEmpty, url != lastPopBrowserURL {
+            lastPopBrowserURL = url
+            popURL = url
+        }
+        lock.unlock()
+        if let pingToAnswer {
+            answerPingRequest(pingToAnswer)
+        }
+        if let popURL {
+            Diag.log("ts", "控制面要求打开浏览器 URL: \(popURL)")
+            emit(.popBrowserURL(popURL))
+        }
+    }
+
+    /// 响应 PingRequest（对齐官方 answerHeadPing 的无类型分支）：无 Types 时向 URL
+    /// 发 HTTP 请求证明连接存活；带 Types（TSMP/disco/c2n）或要求走 Noise 时无现成
+    /// 处理通道，只记日志不冒充已响应。不阻塞 map 流：URLSession 异步回调。
+    private func answerPingRequest(_ pr: TSControlTypes.PingRequest) {
+        guard let urlStr = pr.URL, let url = URL(string: urlStr),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            Diag.log("ts", "PingRequest URL 非法，忽略")
+            return
+        }
+        if pr.URLIsNoise == true || !(pr.Types ?? "").isEmpty {
+            Diag.log("ts", "PingRequest 需要 Noise/类型化响应（URLIsNoise=\(pr.URLIsNoise == true) Types=\(pr.Types ?? "")），暂不支持")
+            return
+        }
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.httpMethod = "GET"
+        URLSession.shared.dataTask(with: req) { _, _, err in
+            if let err {
+                Diag.log("ts", "PingRequest 响应失败: \(err.localizedDescription)")
+            }
+        }.resume()
     }
 
     private func emit(_ event: Event) {
