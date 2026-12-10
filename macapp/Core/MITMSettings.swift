@@ -19,9 +19,226 @@ enum MITMSettings {
         var keyPEM: String
     }
 
+    /// 解密范围列表条目：支持启用/禁用、排除（`-` 前缀）与删除。
+    struct HostnameEntry: Codable, Equatable, Identifiable, Sendable {
+        var id: String = UUID().uuidString
+        var pattern: String
+        var enabled: Bool = true
+    }
+
+    /// 改写规则大类：对应 URL 重写 / Header 重写 / Body 重写 / Mock 四类。
+    enum RewriteCategory: String, CaseIterable, Identifiable, Codable, Sendable {
+        case url
+        case header
+        case body
+        case mock
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .url: return "URL 重写"
+            case .header: return "Header 重写"
+            case .body: return "Body 重写"
+            case .mock: return "Mock"
+            }
+        }
+
+        var footer: String {
+            switch self {
+            case .url: return "使用正则匹配完整 URL 并重定向到新地址，替换目标支持 $1 等捕获组。"
+            case .header: return "修改请求头或响应头（Name: Value）；将值留空（Name:）表示删除该头。"
+            case .body: return "替换请求体或响应体内容（支持内联文本或本地文件，≤ 4MB）。"
+            case .mock: return "命中后直接返回本地模拟响应（本地文件 / 文本 / Base64 / TinyGif），不再请求上游。"
+            }
+        }
+    }
+
+    /// Header / Body 重写作用方向。
+    enum RewriteDirection: String, CaseIterable, Identifiable, Codable, Sendable {
+        case request
+        case response
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .request: return "请求"
+            case .response: return "响应"
+            }
+        }
+    }
+
+    /// Mock 响应数据类型。
+    enum MockDataType: String, CaseIterable, Identifiable, Codable, Sendable {
+        case file
+        case text
+        case base64
+        case tinygif
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .file: return "本地文件"
+            case .text: return "文本"
+            case .base64: return "Base64二进制"
+            case .tinygif: return "TinyGif"
+            }
+        }
+    }
+
+    /// 结构化改写规则：UI 列表直接编辑，并双向映射为隧道核心的 `rewrite` JSON 数组。
+    struct RewriteEntry: Codable, Equatable, Identifiable, Sendable {
+        var id: String = UUID().uuidString
+        var category: RewriteCategory
+        var direction: RewriteDirection = .request
+        var mockDataType: MockDataType = .text
+        var match: String
+        var replace: String
+        var bodyIsFile: Bool = false
+        var hosts: [String] = []
+        var statusCode: Int = 200
+        var responseHeaders: [String] = []
+        var comment: String = ""
+        var enabled: Bool = true
+
+        var wireType: String {
+            switch category {
+            case .url: return "url"
+            case .header: return direction == .request ? "header-request" : "header-response"
+            case .body: return direction == .request ? "body-request" : "body-response"
+            case .mock: return "map-local"
+            }
+        }
+
+        var wireReplace: String {
+            switch category {
+            case .url, .header:
+                return replace
+            case .body:
+                if bodyIsFile {
+                    return replace.hasPrefix("file:") ? replace : "file:\(replace)"
+                } else {
+                    return replace.hasPrefix("inline:") ? replace : "inline:\(replace)"
+                }
+            case .mock:
+                switch mockDataType {
+                case .file:
+                    return replace.hasPrefix("file:") ? replace : "file:\(replace)"
+                case .text:
+                    return replace.hasPrefix("inline:") ? replace : "inline:\(replace)"
+                case .base64:
+                    return replace.hasPrefix("base64:") ? replace : "base64:\(replace)"
+                case .tinygif:
+                    return "tinygif:"
+                }
+            }
+        }
+
+        func toWireObject() -> [String: Any] {
+            var obj: [String: Any] = [
+                "id": id,
+                "type": wireType,
+                "match": match,
+                "replace": wireReplace,
+                "enabled": enabled,
+            ]
+            if !hosts.isEmpty {
+                obj["hosts"] = hosts
+            }
+            if category == .mock {
+                obj["status-code"] = statusCode
+                if !responseHeaders.isEmpty {
+                    obj["response-headers"] = responseHeaders
+                }
+            }
+            if !comment.isEmpty {
+                obj["comment"] = comment
+            }
+            return obj
+        }
+
+        static func fromWireObject(_ item: [String: Any]) -> RewriteEntry? {
+            guard let typeRaw = (item["type"] as? String ?? item["kind"] as? String)?.lowercased(),
+                  let match = item["match"] as? String, !match.isEmpty else {
+                return nil
+            }
+            let id = (item["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let safeID = (id?.isEmpty == false) ? id! : UUID().uuidString
+            let rawReplace = (item["replace"] as? String) ?? ""
+            let hosts = (item["hosts"] as? [String])?
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty } ?? []
+            let enabled = (item["enabled"] as? Bool) ?? true
+            let comment = (item["comment"] as? String) ?? ""
+            let statusCode = (item["status-code"] as? Int)
+                ?? (item["status-code"] as? NSNumber)?.intValue
+                ?? 200
+            let responseHeaders = (item["response-headers"] as? [String])?
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty } ?? []
+
+            switch typeRaw {
+            case "url":
+                return RewriteEntry(id: safeID, category: .url, match: match,
+                                    replace: rawReplace, hosts: hosts,
+                                    comment: comment, enabled: enabled)
+            case "header-request":
+                return RewriteEntry(id: safeID, category: .header, direction: .request,
+                                    match: match, replace: rawReplace, hosts: hosts,
+                                    comment: comment, enabled: enabled)
+            case "header-response":
+                return RewriteEntry(id: safeID, category: .header, direction: .response,
+                                    match: match, replace: rawReplace, hosts: hosts,
+                                    comment: comment, enabled: enabled)
+            case "body-request", "body-response":
+                let dir: RewriteDirection = (typeRaw == "body-request") ? .request : .response
+                let isFile = rawReplace.hasPrefix("file:")
+                let payload: String
+                if rawReplace.hasPrefix("file:") {
+                    payload = String(rawReplace.dropFirst(5))
+                } else if rawReplace.hasPrefix("inline:") {
+                    payload = String(rawReplace.dropFirst(7))
+                } else {
+                    payload = rawReplace
+                }
+                return RewriteEntry(id: safeID, category: .body, direction: dir,
+                                    match: match, replace: payload, bodyIsFile: isFile,
+                                    hosts: hosts, comment: comment, enabled: enabled)
+            case "map-local":
+                let dataType: MockDataType
+                let payload: String
+                if rawReplace.hasPrefix("tinygif:") {
+                    dataType = .tinygif
+                    payload = ""
+                } else if rawReplace.hasPrefix("base64:") {
+                    dataType = .base64
+                    payload = String(rawReplace.dropFirst(7))
+                } else if rawReplace.hasPrefix("inline:") {
+                    dataType = .text
+                    payload = String(rawReplace.dropFirst(7))
+                } else if rawReplace.hasPrefix("file:") {
+                    dataType = .file
+                    payload = String(rawReplace.dropFirst(5))
+                } else {
+                    dataType = .file
+                    payload = rawReplace
+                }
+                return RewriteEntry(id: safeID, category: .mock, mockDataType: dataType,
+                                    match: match, replace: payload, hosts: hosts,
+                                    statusCode: statusCode, responseHeaders: responseHeaders,
+                                    comment: comment, enabled: enabled)
+            default:
+                return nil
+            }
+        }
+    }
+
     private enum Key {
         static let enabled = "mitm.enabled"
         static let hostnames = "mitm.hostnames"
+        static let hostnameEntries = "mitm.hostnameEntries"
         static let capture = "mitm.capture"
         static let rewrite = "mitm.rewrite"
         static let upstreamCAPath = "mitm.upstreamCAPath"
@@ -69,17 +286,52 @@ enum MITMSettings {
         return decoded
     }
 
-    /// 解密名单的原始文本：一行一个 Surge 风格 host 模式。
+    /// 解密名单的结构化条目（支持单条禁用与删除）。
+    /// 首次读取若尚无结构化数据，自动从旧版 `mitm.hostnames` 纯文本迁移。
+    static var hostnameEntries: [HostnameEntry] {
+        if let data = UserDefaults.standard.data(forKey: Key.hostnameEntries),
+           let decoded = try? JSONDecoder().decode([HostnameEntry].self, from: data) {
+            return decoded
+        }
+        return parseHostnameLines(hostnameText).map { HostnameEntry(pattern: $0, enabled: true) }
+    }
+
+    /// 把文本按换行或逗号拆成主机模式列表（兼容粘贴多行或逗号分隔）。
+    static func parseHostnameLines(_ text: String) -> [String] {
+        text
+            .split(whereSeparator: { $0.isNewline || $0 == "," })
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// 解密名单的原始文本：一行一个 Surge 风格 host 模式（仅含已启用条目）。
     static var hostnameText: String {
         UserDefaults.standard.string(forKey: Key.hostnames) ?? ""
     }
 
-    /// 解析后的 host 模式列表（去掉空行与行内空白）。
+    /// 解析后的已启用 host 模式列表（传给隧道核心与摘要计数）。
     static var hostnames: [String] {
-        hostnameText
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
+        hostnameEntries
+            .filter(\.enabled)
+            .map { $0.pattern.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
+    }
+
+    /// 结构化改写规则列表（由 `rewriteText` JSON 双向解析）。
+    static var rewriteEntries: [RewriteEntry] {
+        guard let list = parseRewrites().rules else { return [] }
+        return list.compactMap(RewriteEntry.fromWireObject)
+    }
+
+    /// 将结构化改写规则序列化为隧道核心读取的 JSON 文本。
+    static func encodeRewrites(_ entries: [RewriteEntry]) -> String {
+        guard !entries.isEmpty else { return "" }
+        let objs = entries.map { $0.toWireObject() }
+        guard let data = try? JSONSerialization.data(withJSONObject: objs, options: [.prettyPrinted]),
+              let json = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        return json
     }
 
     /// 是否把请求/响应 body、头落盘。默认关闭，只留内存里的最近事务。
@@ -168,16 +420,20 @@ enum MITMSettings {
     static func addHostname(_ host: String) {
         let trimmed = host.trimmingCharacters(in: .whitespaces)
         let lower = trimmed.lowercased()
-        guard !trimmed.isEmpty, !hostnames.contains(where: { $0.lowercased() == lower }) else {
-            if !trimmed.isEmpty { setEnabled(true) }
-            return
+        guard !trimmed.isEmpty else { return }
+        var entries = hostnameEntries
+        if let idx = entries.firstIndex(where: { $0.pattern.lowercased() == lower }) {
+            entries[idx].enabled = true
+        } else {
+            entries.append(HostnameEntry(pattern: trimmed, enabled: true))
         }
-        var text = hostnameText
-        if !text.isEmpty, !text.hasSuffix("\n") { text += "\n" }
-        text += trimmed
         let defaults = UserDefaults.standard
         defaults.set(true, forKey: Key.enabled)
-        defaults.set(text, forKey: Key.hostnames)
+        if let data = try? JSONEncoder().encode(entries) {
+            defaults.set(data, forKey: Key.hostnameEntries)
+        }
+        let activeText = entries.filter(\.enabled).map(\.pattern).joined(separator: "\n")
+        defaults.set(activeText, forKey: Key.hostnames)
     }
 
     static func save(enabled: Bool, hostnameText: String, capture: Bool,
@@ -190,10 +446,23 @@ enum MITMSettings {
                      serverCertificates: [ServerCertificate] = MITMSettings.serverCertificates,
                      maskSensitiveHeaders: Bool = MITMSettings.maskSensitiveHeaders,
                      caP12: String = MITMSettings.caP12,
-                     caPassphrase: String = MITMSettings.caPassphrase) {
+                     caPassphrase: String = MITMSettings.caPassphrase,
+                     hostnameEntries: [HostnameEntry]? = nil) {
         let defaults = UserDefaults.standard
         defaults.set(enabled, forKey: Key.enabled)
-        defaults.set(hostnameText, forKey: Key.hostnames)
+        if let entries = hostnameEntries {
+            if let data = try? JSONEncoder().encode(entries) {
+                defaults.set(data, forKey: Key.hostnameEntries)
+            }
+            let activeText = entries.filter(\.enabled).map(\.pattern).joined(separator: "\n")
+            defaults.set(activeText, forKey: Key.hostnames)
+        } else {
+            defaults.set(hostnameText, forKey: Key.hostnames)
+            let migrated = parseHostnameLines(hostnameText).map { HostnameEntry(pattern: $0, enabled: true) }
+            if let data = try? JSONEncoder().encode(migrated) {
+                defaults.set(data, forKey: Key.hostnameEntries)
+            }
+        }
         defaults.set(capture, forKey: Key.capture)
         defaults.set(rewriteText, forKey: Key.rewrite)
         defaults.set(upstreamCAPath, forKey: Key.upstreamCAPath)

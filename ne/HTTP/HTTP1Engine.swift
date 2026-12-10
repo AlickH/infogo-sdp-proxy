@@ -320,24 +320,39 @@ enum HTTP1Engine {
             }
             if let local = outcome.mapLocal {
                 let body = local.body
+                let hasCustomContentType = local.headers.contains {
+                    $0.name.caseInsensitiveCompare("Content-Type") == .orderedSame
+                }
+                let effectiveContentType = local.headers.first {
+                    $0.name.caseInsensitiveCompare("Content-Type") == .orderedSame
+                }?.value ?? local.contentType
                 // Map Local 的响应头：显式给 Content-Length，连接随后关闭。
-                let headerLines = [
+                var headerLines = [
                     "HTTP/1.1 \(local.status) \(HTTP1HeadParser.statusText(local.status))",
-                    "Content-Type: \(local.contentType)",
-                    "Content-Length: \(body.count)",
-                    "Connection: close",
-                    "",
-                    "",
                 ]
+                var respHeaders: [(name: String, value: String)] = []
+                if !hasCustomContentType {
+                    headerLines.append("Content-Type: \(local.contentType)")
+                    respHeaders.append((name: "Content-Type", value: local.contentType))
+                }
+                for h in local.headers {
+                    if h.name.caseInsensitiveCompare("Content-Length") == .orderedSame
+                        || h.name.caseInsensitiveCompare("Connection") == .orderedSame {
+                        continue
+                    }
+                    headerLines.append("\(h.name): \(h.value)")
+                    respHeaders.append((name: h.name, value: h.value))
+                }
+                headerLines.append("Content-Length: \(body.count)")
+                headerLines.append("Connection: close")
+                headerLines.append("")
+                headerLines.append("")
+                respHeaders.append((name: "Content-Length", value: "\(body.count)"))
+                respHeaders.append((name: "Connection", value: "close"))
                 let headData = Data(headerLines.joined(separator: "\r\n").utf8)
                 try? await client.send(headData + body)
                 if let transactionID {
                     let reqHeaders = requestHead.headers.map { (name: $0.name, value: $0.value) }
-                    let respHeaders: [(name: String, value: String)] = [
-                        (name: "Content-Type", value: local.contentType),
-                        (name: "Content-Length", value: "\(body.count)"),
-                        (name: "Connection", value: "close"),
-                    ]
                     storeHeaders(transactionID: transactionID, store: options.store,
                                  headerStore: options.headerStore,
                                  request: reqHeaders,
@@ -348,13 +363,13 @@ enum HTTP1Engine {
                         responseHeaders: respHeaders,
                         responseBody: body,
                         responseBodyOriginalSize: body.count,
-                        responseContentType: local.contentType,
+                        responseContentType: effectiveContentType,
                         headerPolicy: options.previewHeaderPolicy
                     )
                     options.store?.finish(
                         transactionID,
                         response: .init(status: local.status,
-                                        contentType: local.contentType,
+                                        contentType: effectiveContentType,
                                         declaredLength: body.count, isChunked: false),
                         bytesUp: UInt64(requestHead.headLength),
                         bytesDown: UInt64(headData.count + body.count))
@@ -1158,7 +1173,7 @@ enum HTTP1Engine {
         var notes: [String]
         /// URL 改写后的 path（含 query）；nil 表示没有改写。
         var rewrittenPath: String?
-        var mapLocal: (status: Int, body: Data, contentType: String, rule: String)?
+        var mapLocal: (status: Int, body: Data, contentType: String, headers: [(name: String, value: String)], rule: String)?
     }
 
     /// 按固定阶段应用改写：Map Local → URL → 请求头。
@@ -1179,8 +1194,10 @@ enum HTTP1Engine {
                 log("Map Local 规则 \(rule.id) 读取失败：\(rule.replace)")
                 continue
             }
-            outcome.mapLocal = (status: 200, body: payload.body,
-                                contentType: payload.contentType, rule: rule.id)
+            let customHeaders = rule.responseHeaders.compactMap { headerPair(from: $0) }
+            outcome.mapLocal = (status: rule.statusCode ?? 200, body: payload.body,
+                                contentType: payload.contentType,
+                                headers: customHeaders, rule: rule.id)
             outcome.notes.append("map-local:\(rule.id)")
             return outcome
         }
@@ -1235,13 +1252,27 @@ enum HTTP1Engine {
         return (name, value)
     }
 
-    /// Map Local 的内容：`inline:` 前缀是内联文本，否则按文件路径读。
+    /// Map Local 的内容：支持 `tinygif:`、`base64:`、`inline:` 与 `file:` / 本地路径。
     static func loadLocalPayload(_ spec: String,
                                  log: @escaping @Sendable (String) -> Void)
         -> (body: Data, contentType: String)? {
+        if spec.hasPrefix("tinygif:") {
+            return (RejectResponder.tinyGIFBytes, "image/gif")
+        }
+        if spec.hasPrefix("base64:") {
+            let b64 = String(spec.dropFirst("base64:".count))
+                .components(separatedBy: .whitespacesAndNewlines)
+                .joined()
+            guard let data = Data(base64Encoded: b64) else { return nil }
+            return (data, "application/octet-stream")
+        }
         if spec.hasPrefix("inline:") {
             let text = String(spec.dropFirst("inline:".count))
-            return (Data(text.utf8), "text/plain; charset=utf-8")
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ct = (trimmed.hasPrefix("{") || trimmed.hasPrefix("["))
+                ? "application/json; charset=utf-8"
+                : "text/plain; charset=utf-8"
+            return (Data(text.utf8), ct)
         }
         let path = spec.hasPrefix("file:") ? String(spec.dropFirst(5)) : spec
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {

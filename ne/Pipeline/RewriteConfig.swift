@@ -38,6 +38,26 @@ struct RewriteRule: Identifiable, Equatable {
     /// 只对这些 host 生效；空表示全部。空 hosts 需要 MITM 覆盖才能生效。
     let hosts: [String]
     let enabled: Bool
+    /// Mock（map-local）自定义状态码，nil 表示默认 200。
+    let statusCode: Int?
+    /// Mock（map-local）自定义响应头（每项 `Name: Value`）。
+    let responseHeaders: [String]
+    /// 规则注释（仅用于 UI 展示）。
+    let comment: String
+
+    init(id: String, kind: Kind, match: String, replace: String,
+         hosts: [String], enabled: Bool,
+         statusCode: Int? = nil, responseHeaders: [String] = [], comment: String = "") {
+        self.id = id
+        self.kind = kind
+        self.match = match
+        self.replace = replace
+        self.hosts = hosts
+        self.enabled = enabled
+        self.statusCode = statusCode
+        self.responseHeaders = responseHeaders
+        self.comment = comment
+    }
 }
 
 /// 改写规则集合（`ne-config.json` 的 `rewrite` 数组）。
@@ -99,9 +119,19 @@ struct RewriteConfig: Equatable {
                 .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
                 .filter { !$0.isEmpty } ?? []
             let enabled = (item["enabled"] as? Bool) ?? true
+            let rawStatus = (item["status-code"] as? Int)
+                ?? (item["status-code"] as? NSNumber)?.intValue
+                ?? (item["status-code"] as? String).flatMap(Int.init)
+            let statusCode = rawStatus.flatMap { (100...599).contains($0) ? $0 : nil }
+            let responseHeaders = (item["response-headers"] as? [String])?
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty } ?? []
+            let comment = (item["comment"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             config.rules.append(RewriteRule(id: id, kind: kind, match: match,
                                             replace: replace, hosts: hosts,
-                                            enabled: enabled))
+                                            enabled: enabled, statusCode: statusCode,
+                                            responseHeaders: responseHeaders, comment: comment))
         }
         return (config, issues)
     }

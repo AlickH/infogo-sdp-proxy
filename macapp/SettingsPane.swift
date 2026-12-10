@@ -378,11 +378,10 @@ struct MITMSettingsPage: View {
     @State private var mitmH2 = MITMSettings.isH2Enabled
     @State private var mitmAutoQUICBlock = MITMSettings.isAutoQUICBlockEnabled
     @State private var mitmServerCerts = MITMSettings.serverCertificates
-    @State private var mitmHosts = MITMSettings.hostnameText
+    @State private var mitmHostEntries = MITMSettings.hostnameEntries
     @State private var mitmCapture = MITMSettings.isCaptureEnabled
     @State private var mitmMaskSensitiveHeaders = MITMSettings.maskSensitiveHeaders
-    @State private var rewriteText = MITMSettings.rewriteText
-    @State private var rewriteError: String?
+    @State private var rewriteEntries = MITMSettings.rewriteEntries
     @State private var upstreamCAPath = MITMSettings.upstreamCAPath
     @State private var mitmScriptRequest = MITMSettings.scriptRequestText
     @State private var mitmScriptResponse = MITMSettings.scriptResponseText
@@ -397,6 +396,11 @@ struct MITMSettingsPage: View {
     @State private var newCertPEM = ""
     @State private var newKeyPEM = ""
     @State private var newCertError: String?
+    @State private var showHostEditor = false
+    @State private var editingHostID: String?
+    @State private var hostDraft = ""
+    @State private var hostDraftError: String?
+    @State private var rewriteEditorDraft: MITMSettings.RewriteEntry?
     @State private var confirmingDiscard = false
     @State private var savedSnapshot = ""
 
@@ -406,10 +410,10 @@ struct MITMSettingsPage: View {
             String(mitmSkipServerCertVerify),
             String(mitmH2),
             String(mitmAutoQUICBlock),
-            mitmHosts,
+            mitmHostEntries.map { "\($0.id)|\($0.pattern)|\($0.enabled)" }.joined(separator: "\u{1f}"),
             String(mitmCapture),
             String(mitmMaskSensitiveHeaders),
-            rewriteText,
+            MITMSettings.encodeRewrites(rewriteEntries),
             upstreamCAPath,
             mitmScriptRequest,
             mitmScriptResponse,
@@ -445,27 +449,6 @@ struct MITMSettingsPage: View {
                             .disabled(caBusy || caStatus == .notGenerated)
                     }
                 }
-                Button(caBusy ? "正在生成…" : (caStatus == .notGenerated ? "生成新的 CA 证书" : "重新生成 CA 证书…")) {
-                    if caStatus == .notGenerated {
-                        generateNewCA()
-                    } else {
-                        showRegenerateConfirm = true
-                    }
-                }
-                .disabled(caBusy || p12Busy)
-                Button("将证书导出至 .crt 文件") { exportCRT() }
-                    .disabled(caStatus == .notGenerated)
-                Button(p12Busy ? "正在导出 .p12…" : "将证书导出至 .p12 文件") {
-                    p12Password = ""
-                    showP12Export = true
-                }
-                .disabled(caStatus == .notGenerated || p12Busy)
-                Button("将当前证书写入配置…") {
-                    let existingPass = ProfileStore.shared.profile.mitm.caPassphrase
-                    profileCAPassphrase = existingPass.isEmpty ? Self.randomCAPassphrase() : existingPass
-                    showWriteCAToProfile = true
-                }
-                .disabled(caStatus == .notGenerated || p12Busy || ProfileStore.shared.activeIsSubscription)
                 if let caNotice {
                     Text(caNotice)
                         .font(.system(size: 10))
@@ -479,9 +462,37 @@ struct MITMSettingsPage: View {
             } header: {
                 Text("CA 证书")
             } footer: {
-                Text(caStatus.isTrusted
-                     ? "CA 证书已安装且已被信任，不需要再次进行安装。"
-                     : "只有安装并信任根证书后，解密名单中的 HTTPS 流量才能被解密（用于抓包、URL 改写与 USER-AGENT 规则）。开启 HTTPS 解密并连接隧道后会自动生成根证书。")
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(caStatus.isTrusted
+                         ? "CA 证书已安装且已被信任，不需要再次进行安装。"
+                         : "只有安装并信任根证书后，解密名单中的 HTTPS 流量才能被解密（用于抓包、URL 改写与 USER-AGENT 规则）。开启 HTTPS 解密并连接隧道后会自动生成根证书。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        Button(caBusy ? "正在生成…" : (caStatus == .notGenerated ? "生成新的 CA 证书" : "重新生成 CA 证书…")) {
+                            if caStatus == .notGenerated {
+                                generateNewCA()
+                            } else {
+                                showRegenerateConfirm = true
+                            }
+                        }
+                        .disabled(caBusy || p12Busy)
+                        Button("导出 .crt") { exportCRT() }
+                            .disabled(caStatus == .notGenerated)
+                        Button(p12Busy ? "正在导出 .p12…" : "导出 .p12") {
+                            p12Password = ""
+                            showP12Export = true
+                        }
+                        .disabled(caStatus == .notGenerated || p12Busy)
+                        Button("写入配置…") {
+                            let existingPass = ProfileStore.shared.profile.mitm.caPassphrase
+                            profileCAPassphrase = existingPass.isEmpty ? Self.randomCAPassphrase() : existingPass
+                            showWriteCAToProfile = true
+                        }
+                        .disabled(caStatus == .notGenerated || p12Busy || ProfileStore.shared.activeIsSubscription)
+                        Spacer()
+                    }
+                }
             }
 
             Section {
@@ -516,17 +527,80 @@ struct MITMSettingsPage: View {
             }
 
             Section {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("解密名单")
+                if mitmHostEntries.isEmpty {
+                    Text("暂无解密主机")
                         .font(.system(size: 11))
-                    TextEditor(text: $mitmHosts)
-                        .font(.system(size: 11, design: .monospaced))
-                        .frame(minHeight: 80)
-                        .overlay(RoundedRectangle(cornerRadius: 6)
-                            .stroke(Color.secondary.opacity(0.25)))
-                    Text("一行一个：域名、* 通配符、减号前缀表示排除、冒号后缀指定端口。")
-                        .font(.system(size: 10))
                         .foregroundStyle(.secondary)
+                } else {
+                    ForEach($mitmHostEntries) { $entry in
+                        HStack(spacing: 8) {
+                            Toggle("", isOn: $entry.enabled)
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                                .labelsHidden()
+                                .help(entry.enabled ? "禁用此解密主机" : "启用此解密主机")
+                            Button {
+                                editingHostID = entry.id
+                                hostDraft = entry.pattern
+                                hostDraftError = nil
+                                showHostEditor = true
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text(entry.pattern)
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .foregroundStyle(entry.enabled ? .primary : .secondary)
+                                        .strikethrough(!entry.enabled)
+                                        .lineLimit(1)
+                                    if entry.pattern.hasPrefix("-") {
+                                        Text("排除")
+                                            .font(.system(size: 9, weight: .medium))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.orange.opacity(0.15))
+                                            .foregroundStyle(.orange)
+                                            .clipShape(RoundedRectangle(cornerRadius: 3))
+                                    }
+                                    if !entry.enabled {
+                                        Text("已禁用")
+                                            .font(.system(size: 9))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.secondary.opacity(0.12))
+                                            .foregroundStyle(.secondary)
+                                            .clipShape(RoundedRectangle(cornerRadius: 3))
+                                    }
+                                    Spacer()
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            Button {
+                                mitmHostEntries.removeAll { $0.id == entry.id }
+                            } label: {
+                                Image(systemName: "minus.circle.fill")
+                                    .foregroundStyle(.red)
+                                    .font(.system(size: 13))
+                            }
+                            .buttonStyle(.borderless)
+                            .help("删除")
+                        }
+                        .contextMenu {
+                            Button("编辑", systemImage: "pencil") {
+                                editingHostID = entry.id
+                                hostDraft = entry.pattern
+                                hostDraftError = nil
+                                showHostEditor = true
+                            }
+                            Button(entry.enabled ? "禁用" : "启用",
+                                   systemImage: entry.enabled ? "pause.circle" : "play.circle") {
+                                entry.enabled.toggle()
+                            }
+                            Divider()
+                            Button("删除", systemImage: "trash", role: .destructive) {
+                                mitmHostEntries.removeAll { $0.id == entry.id }
+                            }
+                        }
+                    }
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text("上游信任根（PEM 文件路径，可留空）")
@@ -541,7 +615,22 @@ struct MITMSettingsPage: View {
             } header: {
                 Text("解密范围")
             } footer: {
-                Text("只解密名单命中的站点。抓包默认关闭：关闭时只在内存里保留最近请求，不写磁盘。")
+                HStack(alignment: .top, spacing: 12) {
+                    Text("支持域名、* 通配符、- 前缀排除与 :端口 后缀；关闭开关可临时禁用。只解密名单命中的站点。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        editingHostID = nil
+                        hostDraft = ""
+                        hostDraftError = nil
+                        showHostEditor = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .fixedSize()
+                    .help("添加解密主机")
+                }
             }
 
             Section {
@@ -562,51 +651,73 @@ struct MITMSettingsPage: View {
                             } label: {
                                 Image(systemName: "minus.circle.fill")
                                     .foregroundStyle(.red)
+                                    .font(.system(size: 13))
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.borderless)
+                            .help("删除")
                         }
                     }
-                }
-                Button("添加服务器证书…") {
-                    newCertHost = ""
-                    newCertPEM = ""
-                    newKeyPEM = ""
-                    newCertError = nil
-                    showAddServerCert = true
                 }
             } header: {
                 Text("服务器证书")
             } footer: {
-                Text("为匹配的主机名出示你自己的证书，而不是由 CA 签发的证书，例如用于调试固定了证书的应用。使用第一个匹配的条目，且主机名也必须在解密名单中。")
+                HStack(alignment: .top, spacing: 12) {
+                    Text("为匹配的主机名出示你自己的证书，而不是由 CA 签发的证书，例如用于调试固定了证书的应用。使用第一个匹配的条目，且主机名也必须在解密名单中。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        newCertHost = ""
+                        newCertPEM = ""
+                        newKeyPEM = ""
+                        newCertError = nil
+                        showAddServerCert = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .fixedSize()
+                    .help("添加服务器证书")
+                }
+            }
+
+            ForEach(MITMSettings.RewriteCategory.allCases) { category in
+                let categoryRules = rewriteEntries.filter { $0.category == category }
+                Section {
+                    if categoryRules.isEmpty {
+                        Text("暂无\(category.title)规则")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(categoryRules) { rule in
+                            rewriteRuleRow(rule)
+                        }
+                    }
+                } header: {
+                    Text(category.title)
+                } footer: {
+                    HStack(alignment: .top, spacing: 12) {
+                        Text(category.footer)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            rewriteEditorDraft = MITMSettings.RewriteEntry(
+                                category: category,
+                                direction: category == .body ? .response : .request,
+                                mockDataType: .text,
+                                match: "",
+                                replace: ""
+                            )
+                        } label: {
+                            Image(systemName: "plus")
+                        }
+                        .fixedSize()
+                        .help("添加\(category.title)")
+                    }
+                }
             }
 
             Section {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("改写规则（JSON 数组）")
-                        .font(.system(size: 11))
-                    TextEditor(text: $rewriteText)
-                        .font(.system(size: 10, design: .monospaced))
-                        .frame(minHeight: 96)
-                        .overlay(RoundedRectangle(cornerRadius: 6)
-                            .stroke(Color.secondary.opacity(0.25)))
-                    Text(#"[{"type":"url","match":"^https://a\.com/x$","replace":"https://b.com/y","hosts":["a.com"]}]"#)
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    Text(#"删除头：{"type":"header-request","match":"^https://a\.com/","replace":"User-Agent:"}"#)
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    Text(#"替换响应体：{"type":"body-response","match":"^https://a\.com/api$","replace":"inline:{\"ok\":true}"}"#)
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    Text(#"替换请求体：{"type":"body-request","match":"^https://a\.com/upload$","replace":"inline:REPLACED"}"#)
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    if let rewriteError {
-                        Text(rewriteError)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.red)
-                    }
-                }
                 VStack(alignment: .leading, spacing: 4) {
                     Text("请求脚本（QuickJS）")
                         .font(.system(size: 11))
@@ -635,7 +746,7 @@ struct MITMSettingsPage: View {
                         .foregroundStyle(.secondary)
                 }
             } header: {
-                Text("改写与脚本")
+                Text("脚本")
             }
         }
         .formStyle(.grouped)
@@ -678,6 +789,19 @@ struct MITMSettingsPage: View {
         .sheet(isPresented: $showP12Export) { p12ExportSheet }
         .sheet(isPresented: $showWriteCAToProfile) { writeCAToProfileSheet }
         .sheet(isPresented: $showAddServerCert) { addServerCertSheet }
+        .sheet(isPresented: $showHostEditor) { hostEditorSheet }
+        .sheet(item: $rewriteEditorDraft) { draft in
+            MITMRewriteEditorSheet(initial: draft) { saved in
+                if let idx = rewriteEntries.firstIndex(where: { $0.id == saved.id }) {
+                    rewriteEntries[idx] = saved
+                } else {
+                    rewriteEntries.append(saved)
+                }
+                rewriteEditorDraft = nil
+            } onCancel: {
+                rewriteEditorDraft = nil
+            }
+        }
         .alert("重新生成 CA 证书？", isPresented: $showRegenerateConfirm) {
             Button("取消", role: .cancel) {}
             Button("重新生成", role: .destructive) { generateNewCA() }
@@ -705,10 +829,10 @@ struct MITMSettingsPage: View {
         mitmH2 = MITMSettings.isH2Enabled
         mitmAutoQUICBlock = MITMSettings.isAutoQUICBlockEnabled
         mitmServerCerts = MITMSettings.serverCertificates
-        mitmHosts = MITMSettings.hostnameText
+        mitmHostEntries = MITMSettings.hostnameEntries
         mitmCapture = MITMSettings.isCaptureEnabled
         mitmMaskSensitiveHeaders = MITMSettings.maskSensitiveHeaders
-        rewriteText = MITMSettings.rewriteText
+        rewriteEntries = MITMSettings.rewriteEntries
         upstreamCAPath = MITMSettings.upstreamCAPath
         mitmScriptRequest = MITMSettings.scriptRequestText
         mitmScriptResponse = MITMSettings.scriptResponseText
@@ -717,14 +841,13 @@ struct MITMSettingsPage: View {
 
     @discardableResult
     private func applyMITMSettings() -> Bool {
-        let parsed = MITMSettings.parseRewrites(raw: rewriteText)
-        if let error = parsed.error {
-            rewriteError = error
-            return false
-        }
-        rewriteError = nil
-        MITMSettings.save(enabled: mitmEnabled, hostnameText: mitmHosts,
-                          capture: mitmCapture, rewriteText: rewriteText,
+        let encodedRewrites = MITMSettings.encodeRewrites(rewriteEntries)
+        let activeHostText = mitmHostEntries
+            .filter(\.enabled)
+            .map(\.pattern)
+            .joined(separator: "\n")
+        MITMSettings.save(enabled: mitmEnabled, hostnameText: activeHostText,
+                          capture: mitmCapture, rewriteText: encodedRewrites,
                           upstreamCAPath: upstreamCAPath,
                           scriptRequest: mitmScriptRequest,
                           scriptResponse: mitmScriptResponse,
@@ -732,11 +855,196 @@ struct MITMSettingsPage: View {
                           h2: mitmH2,
                           autoQUICBlock: mitmAutoQUICBlock,
                           serverCertificates: mitmServerCerts,
-                          maskSensitiveHeaders: mitmMaskSensitiveHeaders)
+                          maskSensitiveHeaders: mitmMaskSensitiveHeaders,
+                          hostnameEntries: mitmHostEntries)
         MergedTunnel.shared.refreshMITMConfig()
         savedSnapshot = currentSnapshot
         refreshCAStatusAsync()
         return true
+    }
+
+    private func rewriteRuleRow(_ rule: MITMSettings.RewriteEntry) -> some View {
+        HStack(spacing: 8) {
+            Toggle("", isOn: Binding(
+                get: { rule.enabled },
+                set: { newValue in
+                    if let idx = rewriteEntries.firstIndex(where: { $0.id == rule.id }) {
+                        rewriteEntries[idx].enabled = newValue
+                    }
+                }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .labelsHidden()
+            .help(rule.enabled ? "禁用此改写规则" : "启用此改写规则")
+
+            Button {
+                rewriteEditorDraft = rule
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(rule.comment.isEmpty ? rule.match : rule.comment)
+                            .font(rule.comment.isEmpty
+                                  ? .system(size: 12, design: .monospaced)
+                                  : .system(size: 12))
+                            .foregroundStyle(rule.enabled ? .primary : .secondary)
+                            .strikethrough(!rule.enabled)
+                            .lineLimit(1)
+                        if let badge = rewriteBadge(for: rule) {
+                            Text(badge)
+                                .font(.system(size: 9, weight: .medium))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.accentColor.opacity(0.12))
+                                .foregroundStyle(Color.accentColor)
+                                .clipShape(RoundedRectangle(cornerRadius: 3))
+                        }
+                        if !rule.enabled {
+                            Text("已禁用")
+                                .font(.system(size: 9))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.secondary.opacity(0.12))
+                                .foregroundStyle(.secondary)
+                                .clipShape(RoundedRectangle(cornerRadius: 3))
+                        }
+                        Spacer()
+                    }
+                    Text(rewriteSubtitle(for: rule))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                rewriteEntries.removeAll { $0.id == rule.id }
+            } label: {
+                Image(systemName: "minus.circle.fill")
+                    .foregroundStyle(.red)
+                    .font(.system(size: 13))
+            }
+            .buttonStyle(.borderless)
+            .help("删除")
+        }
+        .contextMenu {
+            Button("编辑", systemImage: "pencil") {
+                rewriteEditorDraft = rule
+            }
+            Button(rule.enabled ? "禁用" : "启用",
+                   systemImage: rule.enabled ? "pause.circle" : "play.circle") {
+                if let idx = rewriteEntries.firstIndex(where: { $0.id == rule.id }) {
+                    rewriteEntries[idx].enabled.toggle()
+                }
+            }
+            Divider()
+            Button("删除", systemImage: "trash", role: .destructive) {
+                rewriteEntries.removeAll { $0.id == rule.id }
+            }
+        }
+    }
+
+    private func rewriteBadge(for rule: MITMSettings.RewriteEntry) -> String? {
+        switch rule.category {
+        case .url:
+            return nil
+        case .header:
+            return rule.direction == .request ? "请求头" : "响应头"
+        case .body:
+            return rule.direction == .request ? "请求体" : "响应体"
+        case .mock:
+            return "\(rule.mockDataType.title) · \(rule.statusCode)"
+        }
+    }
+
+    private func rewriteSubtitle(for rule: MITMSettings.RewriteEntry) -> String {
+        var parts: [String] = []
+        if !rule.comment.isEmpty {
+            parts.append(rule.match)
+        }
+        switch rule.category {
+        case .url:
+            parts.append("→ \(rule.replace)")
+        case .header:
+            parts.append(rule.replace)
+        case .body:
+            parts.append(rule.bodyIsFile ? "文件: \(rule.replace)" : rule.replace)
+        case .mock:
+            if rule.mockDataType == .tinygif {
+                parts.append("1×1 透明 GIF")
+            } else {
+                parts.append(rule.replace.isEmpty ? "（空响应体）" : rule.replace)
+            }
+        }
+        if !rule.hosts.isEmpty {
+            parts.append("主机: \(rule.hosts.joined(separator: ", "))")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var hostEditorSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(editingHostID == nil ? "添加解密主机" : "编辑解密主机")
+                .font(.headline)
+            Text("支持域名、* 通配符、- 前缀排除与 :端口 后缀；新增时可用逗号或换行一次添加多条。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField("例如 *.example.com 或 -*.apple.com", text: $hostDraft)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 12, design: .monospaced))
+                .onSubmit { saveHostDraft() }
+            if let hostDraftError {
+                Text(hostDraftError)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("取消") { showHostEditor = false }
+                Button(editingHostID == nil ? "添加" : "保存") { saveHostDraft() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(18)
+        .frame(width: 400)
+    }
+
+    private func saveHostDraft() {
+        let items = MITMSettings.parseHostnameLines(hostDraft)
+        guard !items.isEmpty else {
+            hostDraftError = "请输入至少一个主机模式"
+            return
+        }
+        if let editingID = editingHostID {
+            guard items.count == 1 else {
+                hostDraftError = "编辑单条记录时只能填写一个主机模式"
+                return
+            }
+            let pattern = items[0]
+            if mitmHostEntries.contains(where: { $0.id != editingID && $0.pattern.lowercased() == pattern.lowercased() }) {
+                hostDraftError = "主机已存在：\(pattern)"
+                return
+            }
+            if let idx = mitmHostEntries.firstIndex(where: { $0.id == editingID }) {
+                mitmHostEntries[idx].pattern = pattern
+            }
+        } else {
+            var added = 0
+            for pattern in items {
+                if !mitmHostEntries.contains(where: { $0.pattern.lowercased() == pattern.lowercased() }) {
+                    mitmHostEntries.append(MITMSettings.HostnameEntry(pattern: pattern, enabled: true))
+                    added += 1
+                }
+            }
+            if added == 0 {
+                hostDraftError = "输入的主机均已在列表中"
+                return
+            }
+        }
+        hostDraftError = nil
+        showHostEditor = false
     }
 
     private func exportCRT() {
@@ -1016,6 +1324,302 @@ struct MITMSettingsPage: View {
     }
 }
 
+
+/// 改写规则新增/编辑面板（支持 URL 重写 / Header 重写 / Body 重写 / Mock 四类）。
+private struct MITMRewriteEditorSheet: View {
+    let initial: MITMSettings.RewriteEntry
+    let onSave: (MITMSettings.RewriteEntry) -> Void
+    let onCancel: () -> Void
+
+    @State private var direction: MITMSettings.RewriteDirection
+    @State private var mockDataType: MITMSettings.MockDataType
+    @State private var match: String
+    @State private var replace: String
+    @State private var bodyIsFile: Bool
+    @State private var hostsText: String
+    @State private var statusCodeText: String
+    @State private var responseHeadersText: String
+    @State private var comment: String
+    @State private var enabled: Bool
+    @State private var errorMessage: String?
+
+    init(initial: MITMSettings.RewriteEntry,
+         onSave: @escaping (MITMSettings.RewriteEntry) -> Void,
+         onCancel: @escaping () -> Void) {
+        self.initial = initial
+        self.onSave = onSave
+        self.onCancel = onCancel
+        _direction = State(initialValue: initial.direction)
+        _mockDataType = State(initialValue: initial.mockDataType)
+        _match = State(initialValue: initial.match)
+        _replace = State(initialValue: initial.replace)
+        _bodyIsFile = State(initialValue: initial.bodyIsFile)
+        _hostsText = State(initialValue: initial.hosts.joined(separator: ", "))
+        _statusCodeText = State(initialValue: String(initial.statusCode))
+        _responseHeadersText = State(initialValue: initial.responseHeaders.joined(separator: "\n"))
+        _comment = State(initialValue: initial.comment)
+        _enabled = State(initialValue: initial.enabled)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(initial.match.isEmpty ? "添加\(initial.category.title)" : "编辑\(initial.category.title)")
+                    .font(.headline)
+                Spacer()
+                Toggle("启用", isOn: $enabled)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 16)
+            .padding(.bottom, 8)
+
+            Form {
+                if initial.category == .mock {
+                    Section {
+                        Picker("数据类型", selection: $mockDataType) {
+                            ForEach(MITMSettings.MockDataType.allCases) { kind in
+                                Text(kind.title).tag(kind)
+                            }
+                        }
+                    } header: {
+                        Text("数据类型")
+                    }
+                } else if initial.category == .header || initial.category == .body {
+                    Section {
+                        Picker("作用阶段", selection: $direction) {
+                            Text(initial.category == .header ? "请求头" : "请求体")
+                                .tag(MITMSettings.RewriteDirection.request)
+                            Text(initial.category == .header ? "响应头" : "响应体")
+                                .tag(MITMSettings.RewriteDirection.response)
+                        }
+                        .pickerStyle(.segmented)
+                        if initial.category == .body {
+                            Picker("内容来源", selection: $bodyIsFile) {
+                                Text("内联文本").tag(false)
+                                Text("本地文件").tag(true)
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                    }
+                }
+
+                Section {
+                    TextField("正则表达式（如 ^https://example\\.com/api$）", text: $match)
+                        .font(.system(size: 11, design: .monospaced))
+                    TextField("生效主机（可选，逗号分隔，如 api.example.com）", text: $hostsText)
+                        .font(.system(size: 11, design: .monospaced))
+                } header: {
+                    Text("URL 正则表达式")
+                }
+
+                switch initial.category {
+                case .url:
+                    Section {
+                        TextField("替换目标 URL（支持 $1，如 https://new.example.com/$1）", text: $replace)
+                            .font(.system(size: 11, design: .monospaced))
+                    } header: {
+                        Text("替换目标")
+                    }
+
+                case .header:
+                    Section {
+                        TextField("Name: Value（值留空如 User-Agent: 表示删除该头）", text: $replace)
+                            .font(.system(size: 11, design: .monospaced))
+                    } header: {
+                        Text("Header 内容")
+                    }
+
+                case .body:
+                    Section {
+                        if bodyIsFile {
+                            HStack(spacing: 8) {
+                                TextField("/path/to/body.json", text: $replace)
+                                    .font(.system(size: 11, design: .monospaced))
+                                Button("选择文件…") { pickLocalFile() }
+                            }
+                        } else {
+                            TextEditor(text: $replace)
+                                .font(.system(size: 11, design: .monospaced))
+                                .frame(minHeight: 84)
+                        }
+                    } header: {
+                        Text("替换 Body")
+                    }
+
+                case .mock:
+                    Section {
+                        switch mockDataType {
+                        case .file:
+                            HStack(spacing: 8) {
+                                TextField("/path/to/mock.json", text: $replace)
+                                    .font(.system(size: 11, design: .monospaced))
+                                Button("选择文件…") { pickLocalFile() }
+                            }
+                        case .text:
+                            TextEditor(text: $replace)
+                                .font(.system(size: 11, design: .monospaced))
+                                .frame(minHeight: 84)
+                        case .base64:
+                            TextEditor(text: $replace)
+                                .font(.system(size: 11, design: .monospaced))
+                                .frame(minHeight: 72)
+                        case .tinygif:
+                            Text("命中后直接返回 1×1 透明 GIF 图像，无需填写正文。")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                    } header: {
+                        Text("响应 Body")
+                    }
+
+                    Section {
+                        LabeledContent("自定义状态码") {
+                            TextField("200", text: $statusCodeText)
+                                .labelsHidden()
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 72)
+                                .font(.system(size: 11, design: .monospaced))
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("自定义响应 Header（每行一条 Name: Value，可选）")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            TextEditor(text: $responseHeadersText)
+                                .font(.system(size: 10, design: .monospaced))
+                                .frame(minHeight: 54)
+                                .overlay(RoundedRectangle(cornerRadius: 5)
+                                    .stroke(Color.secondary.opacity(0.2)))
+                        }
+                    } header: {
+                        Text("状态码与 Header")
+                    }
+                }
+
+                Section {
+                    TextField("可选", text: $comment)
+                        .font(.system(size: 12))
+                } header: {
+                    Text("注释")
+                }
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+
+            Divider()
+            HStack {
+                Spacer()
+                Button("取消") { onCancel() }
+                    .keyboardShortcut(.cancelAction)
+                Button("保存") { commit() }
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+        }
+        .frame(width: 500, height: initial.category == .mock ? 560 : 440)
+    }
+
+    private func pickLocalFile() {
+        let panel = NSOpenPanel()
+        panel.title = "选择本地文件"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        if panel.runModal() == .OK, let url = panel.url {
+            replace = url.path
+        }
+    }
+
+    private func commit() {
+        let trimmedMatch = match.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedMatch.isEmpty else {
+            errorMessage = "请填写 URL 正则表达式"
+            return
+        }
+        do {
+            _ = try NSRegularExpression(pattern: trimmedMatch)
+        } catch {
+            errorMessage = "URL 正则表达式无效：\(error.localizedDescription)"
+            return
+        }
+
+        let trimmedReplace = replace.trimmingCharacters(in: .whitespacesAndNewlines)
+        var statusCode = 200
+        switch initial.category {
+        case .url:
+            guard !trimmedReplace.isEmpty else {
+                errorMessage = "请填写替换目标 URL"
+                return
+            }
+        case .header:
+            guard let colon = trimmedReplace.firstIndex(of: ":"),
+                  !trimmedReplace[..<colon].trimmingCharacters(in: .whitespaces).isEmpty else {
+                errorMessage = "Header 格式应为 Name: Value（删除头请写 Name:）"
+                return
+            }
+        case .body:
+            if bodyIsFile && trimmedReplace.isEmpty {
+                errorMessage = "请选择或填写本地文件路径"
+                return
+            }
+        case .mock:
+            let trimmedStatus = statusCodeText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedStatus.isEmpty {
+                guard let parsedStatus = Int(trimmedStatus), (100...599).contains(parsedStatus) else {
+                    errorMessage = "自定义状态码应为 100–599 之间的整数"
+                    return
+                }
+                statusCode = parsedStatus
+            }
+            if mockDataType == .file && trimmedReplace.isEmpty {
+                errorMessage = "请选择或填写本地文件路径"
+                return
+            }
+            if mockDataType == .base64 {
+                let compact = trimmedReplace.components(separatedBy: .whitespacesAndNewlines).joined()
+                guard !compact.isEmpty, Data(base64Encoded: compact) != nil else {
+                    errorMessage = "请输入有效的 Base64 二进制内容"
+                    return
+                }
+            }
+        }
+
+        let hosts = hostsText
+            .split(whereSeparator: { $0 == "," || $0.isNewline })
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+
+        let responseHeaders = responseHeadersText
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+
+        let saved = MITMSettings.RewriteEntry(
+            id: initial.id,
+            category: initial.category,
+            direction: direction,
+            mockDataType: mockDataType,
+            match: trimmedMatch,
+            replace: initial.category == .body && !bodyIsFile ? replace : (initial.category == .mock && mockDataType == .text ? replace : trimmedReplace),
+            bodyIsFile: bodyIsFile,
+            hosts: hosts,
+            statusCode: statusCode,
+            responseHeaders: responseHeaders,
+            comment: comment.trimmingCharacters(in: .whitespacesAndNewlines),
+            enabled: enabled
+        )
+        errorMessage = nil
+        onSave(saved)
+    }
+}
 
 /// DNS 二级设置页。
 ///

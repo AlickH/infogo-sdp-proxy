@@ -263,7 +263,20 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             let h2 = parsed.mitm.h2 ?? MITMSettings.isH2Enabled
             let skipVerify = parsed.mitm.skipServerCertVerify ?? MITMSettings.skipServerCertVerify
             let autoQUIC = parsed.mitm.autoQUICBlock ?? MITMSettings.isAutoQUICBlockEnabled
-            let hostText = parsed.mitm.hostnames.map { $0.joined(separator: "\n") }
+            var syncedHostEntries: [MITMSettings.HostnameEntry]? = nil
+            if let activeHosts = parsed.mitm.hostnames {
+                var list = activeHosts.map { MITMSettings.HostnameEntry(pattern: $0, enabled: true) }
+                let activeSet = Set(activeHosts.map { $0.lowercased() })
+                for disabled in parsed.mitm.disabledHostnames where !activeSet.contains(disabled.lowercased()) {
+                    list.append(MITMSettings.HostnameEntry(pattern: disabled, enabled: false))
+                }
+                syncedHostEntries = list
+            } else if !parsed.mitm.disabledHostnames.isEmpty {
+                syncedHostEntries = parsed.mitm.disabledHostnames.map {
+                    MITMSettings.HostnameEntry(pattern: $0, enabled: false)
+                }
+            }
+            let hostText = syncedHostEntries.map { $0.filter(\.enabled).map(\.pattern).joined(separator: "\n") }
                 ?? MITMSettings.hostnameText
             var rewriteText = MITMSettings.rewriteText
             if hasRewrites {
@@ -296,7 +309,8 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
                 autoQUICBlock: autoQUIC,
                 serverCertificates: MITMSettings.serverCertificates,
                 caP12: parsed.mitm.caP12,
-                caPassphrase: parsed.mitm.caPassphrase)
+                caPassphrase: parsed.mitm.caPassphrase,
+                hostnameEntries: syncedHostEntries)
             MergedTunnel.shared.refreshMITMConfig()
         } else if !MITMSettings.caP12.isEmpty || !MITMSettings.caPassphrase.isEmpty {
             MITMSettings.save(
