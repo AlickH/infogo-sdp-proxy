@@ -12,9 +12,8 @@ import CommonCrypto
 ///     独立 host 字段，它把节点的 `servername`（缺省 server）当作握手 Host；
 ///     这里优先取 `shadow-tls-opts.host`/`sni`，其次节点 `servername`/`sni`，
 ///     最后 server，兼容两种写法。
-///   - `password`：ShadowTLS v3 的 PSK（必填）。
-///   - `version`：只支持 3。省略时 mihomo 按 v2 处理，本项目各协议只接 v3，
-///     所以缺省也明确拒绝，避免按错误版本握手。
+///   - `password`：ShadowTLS 密码（v3 为 PSK、v1/v2 为 HMAC 密钥，必填）。
+///   - `version`：1/2/3。省略时与 mihomo 一致按 v2 处理。
 ///   - `skip-cert-verify`：不校验掩蔽站点证书链/主机名。缺省用节点级
 ///     `skip-cert-verify`（mihomo 的 skip-cert-verify 就是这个语义）。
 struct ShadowTLSClientOptions: Sendable, Equatable {
@@ -41,19 +40,21 @@ struct ShadowTLSClientOptions: Sendable, Equatable {
                 // 连接。明确要求写成 shadow-tls-opts。
                 return Parsed(options: nil, error:
                     "shadow-tls 是平铺开关，不支持；请用 shadow-tls-opts"
-                    + "（host/password/version=3/skip-cert-verify）")
+                    + "（host/password/version/skip-cert-verify）")
             }
             return Parsed(options: nil, error: nil)
         }
         let versionText = (opts["version"] ?? "").trimmingCharacters(in: .whitespaces)
-        guard let version = Int(versionText), version == 3 else {
+        // 省略时与 mihomo 一致按 v2 处理；1/2/3 均已接线（v3 强制 PSK，
+        // v1 老协议、v2 的 session_id HMAC 均在下方 switch 分派实现）。
+        let version = versionText.isEmpty ? 2 : (Int(versionText) ?? -1)
+        guard (1...3).contains(version) else {
             return Parsed(options: nil, error:
-                "version 只支持 3（收到 \(versionText.isEmpty ? "缺省" : versionText)；"
-                + "mihomo 省略 version 时按 v2 处理，本项目未接 v1/v2）")
+                "version 只支持 1/2/3（收到 \(versionText.isEmpty ? "缺省" : versionText)）")
         }
         let password = opts["password"] ?? ""
         guard !password.isEmpty else {
-            return Parsed(options: nil, error: "需要 password（ShadowTLS v3 的 PSK）")
+            return Parsed(options: nil, error: "需要 password（ShadowTLS 密码）")
         }
         var host = (opts["host"] ?? opts["sni"] ?? "")
             .trimmingCharacters(in: .whitespaces)
