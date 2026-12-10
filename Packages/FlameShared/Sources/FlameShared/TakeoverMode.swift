@@ -37,9 +37,9 @@ public enum TakeoverMode: String, CaseIterable, Sendable {
     /// UI 标题（下拉菜单里显示）。
     public var title: String {
         switch self {
-        case .full: return "TUN 模式"
+        case .full: return "全局接管"
         case .proxyFirst: return "系统代理优先"
-        case .standard: return "非默认路由"
+        case .standard: return "按需接管"
         }
     }
 
@@ -47,11 +47,11 @@ public enum TakeoverMode: String, CaseIterable, Sendable {
     public var explanation: String {
         switch self {
         case .full:
-            return "以默认路由通过 TUN 设备接管全局网络流量。"
+            return "通过 TUN 虚拟网卡接管本机所有网络流量（含终端工具与 UDP），无需应用支持代理，日常默认推荐。"
         case .proxyFirst:
-            return "在 TUN 模式的基础上同时配置系统代理，减少接管请求时的额外开销。"
+            return "浏览器等支持代理的应用优先走本地代理，吞吐更高、更省 CPU，其余流量仍由虚拟网卡兜底。"
         case .standard:
-            return "只用节点声明的网段与假 IP 段接管，不把隧道设为默认路由。"
+            return "采用非默认路由，仅接管需要代理的域名和内网网段，直连流量直接走物理网卡，兼容性最好、对系统干扰最小。"
         }
     }
 
@@ -59,11 +59,11 @@ public enum TakeoverMode: String, CaseIterable, Sendable {
     public var caveat: String? {
         switch self {
         case .full:
-            return "所有流量均经用户态处理，局域网发现类应用（如 HomeKit）可能受影响。"
+            return "极少数局域网设备发现类应用（如 HomeKit）可能受影响。"
         case .proxyFirst:
-            return "部分应用可能拒绝在代理模式下工作。"
+            return "少数检测系统代理的应用可能拒绝联网。"
         case .standard:
-            return "不经过系统 DNS 的流量（直连真实 IP、自带 DoH）不会进隧道。"
+            return "直接访问公网 IP 或自带安全 DNS（DoH）的应用不会经过分流。"
         }
     }
 
