@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// 启动一个 mesh 节点需要的全部参数。
@@ -37,6 +38,9 @@ struct MeshEngineConfiguration: Equatable {
     var magicDNSZone: String
     /// NAT 探测用的 STUN 服务器（`udp://host:port`）。空 = 不探测。
     var stunServers: [String]
+    /// IPv6 公网地址发现用的 STUN 服务器（官方 `stun_servers_v6`，
+    /// 默认 `txt:stun-v6.easytier.cn`）；空 = 用内置默认集。
+    var stunServersV6: [String]
     /// 官方 `--secure-mode`：用 Noise_XX 握手并按 peer session 加密数据面。
     var secureMode: Bool
     /// 固定 secure mode 的 X25519 私钥（base64）；空 = 每次启动随机生成。
@@ -81,6 +85,7 @@ struct MeshEngineConfiguration: Equatable {
         magicDNS: Bool = false,
         magicDNSZone: String = "et.net",
         stunServers: [String] = [],
+        stunServersV6: [String] = [],
         secureMode: Bool = false,
         secureModePrivateKey: String? = nil,
         enableKCPProxy: Bool = false,
@@ -112,6 +117,7 @@ struct MeshEngineConfiguration: Equatable {
         self.magicDNS = magicDNS
         self.magicDNSZone = magicDNSZone
         self.stunServers = stunServers
+        self.stunServersV6 = stunServersV6
         self.secureMode = secureMode
         self.secureModePrivateKey = secureModePrivateKey
         self.enableKCPProxy = enableKCPProxy
@@ -139,6 +145,19 @@ struct MeshEngineConfiguration: Equatable {
                 throw MeshEngineConfigurationError.invalidAdvertisedRoute(cidr)
             }
         }
+        if let virtualIPv6 {
+            let parts = virtualIPv6.split(separator: "/", maxSplits: 1).map(String.init)
+            var address = in6_addr()
+            let hostPart = parts.first ?? ""
+            guard hostPart.withCString({ inet_pton(AF_INET6, $0, &address) }) == 1 else {
+                throw MeshEngineConfigurationError.invalidVirtualIPv6(virtualIPv6)
+            }
+            if parts.count == 2 {
+                guard let length = Int(parts[1]), (0...128).contains(length) else {
+                    throw MeshEngineConfigurationError.invalidVirtualIPv6(virtualIPv6)
+                }
+            }
+        }
     }
 }
 
@@ -146,4 +165,5 @@ enum MeshEngineConfigurationError: Error, Equatable {
     case emptyNetworkName
     case invalidMTU(Int)
     case invalidAdvertisedRoute(String)
+    case invalidVirtualIPv6(String)
 }

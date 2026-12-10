@@ -9,12 +9,21 @@ final class ETTCPSocket: @unchecked Sendable {
     static let maximumFrameLength = 2000
 
     private var descriptor: Int32
-    var rawDescriptor: Int32 { descriptor }
     private let writeLock = NSLock()
     private var closed = false
 
+    /// 锁内快照当前 fd 并确认未关闭；上层 IO 一律经此入口，禁止直接读
+    /// `descriptor`，避免 close 并发置 -1 / fd 被复用后的误读（ET19）。
+    private func snapshotDescriptor() -> Int32? {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        guard !closed, descriptor >= 0 else { return nil }
+        return descriptor
+    }
+
     /// 监听端口 0 时真实绑定的端口，GetIpList 要交换它。
     var localPort: UInt16 {
+        guard let descriptor = snapshotDescriptor() else { return 0 }
         var address = sockaddr_storage()
         var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
         let status = withUnsafeMutablePointer(to: &address) { pointer in
@@ -154,13 +163,27 @@ final class ETTCPSocket: @unchecked Sendable {
 
     func accept() throws -> ETTCPSocket {
         while true {
+            guard let descriptor = snapshotDescriptor() else {
+                throw ETWireError.connectionClosed
+            }
             let client = Darwin.accept(descriptor, nil, nil)
             if client >= 0 {
                 return ETTCPSocket(descriptor: client)
             }
-            if errno == EINTR { continue }
-            throw ETWireError.socketFailure("accept 失败：\(String(cString: strerror(errno)))")
+            let code = errno
+            if code == EINTR { continue }
+            if code == EBADF { throw ETWireError.connectionClosed }
+            throw ETWireError.socketFailure("accept 失败：\(String(cString: strerror(code)))")
         }
+    }
+
+    /// 设置接收超时（TCP STUN 发现用）；socket 已关闭时抛 connectionClosed。
+    func setReceiveTimeout(_ interval: TimeInterval) throws {
+        guard let descriptor = snapshotDescriptor() else {
+            throw ETWireError.connectionClosed
+        }
+        var timeout = timeval(tv_sec: time_t(interval), tv_usec: suseconds_t((interval - TimeInterval(time_t(interval))) * 1_000_000))
+        setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
     }
 
     /// 先读 4 字节长度，再读整个 ZCPacket。
@@ -196,11 +219,16 @@ final class ETTCPSocket: @unchecked Sendable {
     func readSome(maximum: Int) throws -> Data {
         var buffer = [UInt8](repeating: 0, count: maximum)
         while true {
+            guard let descriptor = snapshotDescriptor() else {
+                throw ETWireError.connectionClosed
+            }
             let count = buffer.withUnsafeMutableBytes { pointer in
                 recv(descriptor, pointer.baseAddress, pointer.count, 0)
             }
             if count < 0 {
-                if errno == EINTR { continue }
+                let code = errno
+                if code == EINTR { continue }
+                // EBADF 等错误一律按已关闭处理（close 并发时 fd 可能已被回收）。
                 throw ETWireError.connectionClosed
             }
             if count == 0 { return Data() }
@@ -212,12 +240,16 @@ final class ETTCPSocket: @unchecked Sendable {
         var buffer = Data()
         buffer.reserveCapacity(count)
         while buffer.count < count {
+            guard let descriptor = snapshotDescriptor() else {
+                throw ETWireError.connectionClosed
+            }
             var chunk = [UInt8](repeating: 0, count: count - buffer.count)
             let readCount = chunk.withUnsafeMutableBytes { pointer in
                 recv(descriptor, pointer.baseAddress, pointer.count, 0)
             }
             if readCount < 0 {
-                if errno == EINTR { continue }
+                let code = errno
+                if code == EINTR { continue }
                 throw ETWireError.connectionClosed
             }
             if readCount == 0 {
@@ -239,7 +271,9 @@ final class ETTCPSocket: @unchecked Sendable {
                 return send(descriptor, base + sent, data.count - sent, 0)
             }
             if result < 0 {
-                if errno == EINTR { continue }
+                let code = errno
+                if code == EINTR { continue }
+                // EBADF 等错误一律按已关闭处理。
                 throw ETWireError.connectionClosed
             }
             sent += result

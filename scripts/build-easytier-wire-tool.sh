@@ -21,15 +21,19 @@ FWDIR="$(dirname "$FW")"
 BRIDGE_DIR="$(dirname "$OUT")/quic-bridge"
 
 mkdir -p "$(dirname "$OUT")" "$BRIDGE_DIR"
-printf '#import "QUICTLSBridge.h"\n' > "$BRIDGE_DIR/bridge.h"
+printf '#import "QUICTLSBridge.h"\n#import "ETZstdShim.h"\n' > "$BRIDGE_DIR/bridge.h"
 
 clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
   "${SELFTEST_INCLUDES[@]}" -I"$FW/Headers" \
   -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$BRIDGE_DIR/QUICTLSBridge.o"
 
+# ET25 数据面解压的 vendored zstd 解码器（与 FlameNE target 同源）。
+clang -O2 -I Vendor/Zstd -c Vendor/Zstd/zstddeclib.c -o "$BRIDGE_DIR/zstddeclib.o"
+clang -O2 -I Vendor/Zstd -c Vendor/Zstd/ETZstdShim.c -o "$BRIDGE_DIR/ETZstdShim.o"
+
 xcrun swiftc -O -swift-version 5 -parse-as-library -strict-concurrency=minimal \
   -import-objc-header "$BRIDGE_DIR/bridge.h" \
-  "${SELFTEST_INCLUDES[@]}" \
+  "${SELFTEST_INCLUDES[@]}" -I Vendor/Zstd \
   ne/Proxy/Core/ProxyStream.swift \
   Tools/PhysicalPathStub.swift \
   ne/Merged/Core/Diag.swift \
@@ -48,7 +52,7 @@ xcrun swiftc -O -swift-version 5 -parse-as-library -strict-concurrency=minimal \
   ne/Proxy/SwiftQUIC/QUICStream.swift \
   $(find Vendor/SpotierCore -name '*.swift') \
   "$ENTRY" \
-  "$BRIDGE_DIR/QUICTLSBridge.o" \
+  "$BRIDGE_DIR/QUICTLSBridge.o" "$BRIDGE_DIR/zstddeclib.o" "$BRIDGE_DIR/ETZstdShim.o" \
   -F "$FWDIR" -framework SDPTransport \
   -framework NetworkExtension -framework Network -framework Security -lc++ \
   -Xlinker -rpath -Xlinker "$FWDIR" \

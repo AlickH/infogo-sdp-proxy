@@ -23,6 +23,8 @@ enum ETDirectConnector {
         return ETProto.GetIpListResponse(
             publicIPv4: publicIPv4,
             interfaceIPv4s: interfaceIPv4s(),
+            publicIPv6: engine.publicIPv6,
+            interfaceIPv6s: interfaceIPv6s(),
             listeners: listeners
         )
     }
@@ -554,6 +556,42 @@ enum ETDirectConnector {
             pointer = info.pointee.ifa_next
         }
         var seen = Set<UInt32>()
+        return values.filter { seen.insert($0).inserted }
+    }
+
+    /// 本机接口的全局/ULA IPv6 地址（GetIpList 的 interface_ipv6s 字段）：
+    /// 与 v4 版同口径跳过虚拟接口，排除环回、链路本地与组播。
+    static func interfaceIPv6s() -> [String] {
+        var interfaces: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&interfaces) == 0, let first = interfaces else { return [] }
+        defer { freeifaddrs(interfaces) }
+        var values: [String] = []
+        var pointer: UnsafeMutablePointer<ifaddrs>? = first
+        while let info = pointer {
+            let flags = Int32(info.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0
+            let name = String(cString: info.pointee.ifa_name)
+            let isVirtual = name.hasPrefix("utun") || name.hasPrefix("tun")
+                || name.hasPrefix("lo") || name.hasPrefix("awdl")
+                || name.hasPrefix("llw") || name.hasPrefix("anpi")
+            if isUp && !isVirtual,
+               let address = info.pointee.ifa_addr, address.pointee.sa_family == UInt8(AF_INET6) {
+                let bytes = address.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { ptr in
+                    [UInt8](UnsafeRawBufferPointer(start: &ptr.pointee.sin6_addr, count: 16))
+                }
+                // 排除 ::1 环回、fe80::/10 链路本地、ff00::/8 组播、全零未指定。
+                let firstByte = bytes[0]
+                let isLinkLocal = firstByte == 0xFE && (bytes[1] & 0xC0) == 0x80
+                let isInvalid = bytes.allSatisfy { $0 == 0 }
+                    || (bytes == [UInt8](repeating: 0, count: 15) + [1])
+                    || isLinkLocal || firstByte == 0xFF
+                if !isInvalid, let text = ETIPv6.string(bytes: bytes) {
+                    values.append(text)
+                }
+            }
+            pointer = info.pointee.ifa_next
+        }
+        var seen = Set<String>()
         return values.filter { seen.insert($0).inserted }
     }
 }

@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 /// EasyTier v2.6.x 线协议的 Swift 实现（与官方 `easytier-core` 2.6.4 互通）。
@@ -508,10 +509,27 @@ enum ETCompressor {
               compressed[compressed.startIndex + 3] == 0xFD else {
             return .failure(.malformedPacket("zstd 帧头 magic 不符"))
         }
-        // 本仓未链接 libzstd（iOS/macOS SDK 无该库），合法 zstd 帧在本构建中无法解压；
-        // 接入解码器后此处应按 headerLength 校验解压结果长度再返回。
-        _ = headerLength
-        return .failure(.malformedPacket("未内置 zstd 解码器，丢弃压缩包"))
+        // 官方包长上限 2000（`max_packet_size`）：headerLength 是压缩前长度，
+        // 超过上限必为损坏头，先挡住避免按不可信长度分配/解压。
+        guard headerLength > 0, headerLength <= 2000 else {
+            return .failure(.malformedPacket("COMPRESSED headerLength=\(headerLength) 非法"))
+        }
+        var destination = [UInt8](repeating: 0, count: Int(headerLength))
+        let result: CLong = compressed.withUnsafeBytes { source in
+            destination.withUnsafeMutableBytes { target in
+                et_zstd_decompress(
+                    target.baseAddress, target.count,
+                    source.baseAddress, source.count)
+            }
+        }
+        guard result >= 0 else {
+            return .failure(.malformedPacket("zstd 解压失败（帧损坏或解码器不可用）"))
+        }
+        guard result == CLong(headerLength) else {
+            return .failure(.malformedPacket(
+                "zstd 解压长度 \(result) 与 headerLength=\(headerLength) 不一致"))
+        }
+        return .success(Data(destination.prefix(Int(result))))
     }
 }
 
@@ -661,6 +679,80 @@ enum PBReader {
     }
 }
 
+// MARK: - IPv6 工具
+
+enum ETIPv6 {
+    static func bytes(_ address: String) -> [UInt8]? {
+        var storage = in6_addr()
+        guard inet_pton(AF_INET6, address, &storage) == 1 else { return nil }
+        return withUnsafeBytes(of: storage) { Array($0) }
+    }
+
+    static func string(bytes: [UInt8]) -> String? {
+        guard bytes.count == 16 else { return nil }
+        var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        var value = in6_addr()
+        withUnsafeMutableBytes(of: &value) { raw in
+            raw.copyMemory(from: UnsafeRawBufferPointer(start: bytes, count: 16))
+        }
+        guard inet_ntop(AF_INET6, &value, &buffer, socklen_t(buffer.count)) != nil else {
+            return nil
+        }
+        return String(cString: buffer)
+    }
+
+    /// 规范化地址字符串（`inet_pton`+`inet_ntop` 往返）；非法地址返回 nil。
+    static func canonical(_ address: String) -> String? {
+        bytes(address).flatMap { string(bytes: $0) }
+    }
+
+    /// 官方 `common.Ipv6Addr` 的四个 u32 分段（每段为 4 字节的大端值）。
+    static func parts(_ address: String) -> [UInt32]? {
+        guard let raw = bytes(address) else { return nil }
+        var result: [UInt32] = []
+        result.reserveCapacity(4)
+        for index in 0..<4 {
+            let b0 = UInt32(raw[index * 4])
+            let b1 = UInt32(raw[index * 4 + 1])
+            let b2 = UInt32(raw[index * 4 + 2])
+            let b3 = UInt32(raw[index * 4 + 3])
+            result.append((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+        }
+        return result
+    }
+
+    static func string(parts: [UInt32]) -> String? {
+        guard parts.count == 4 else { return nil }
+        var raw: [UInt8] = []
+        for part in parts {
+            raw.append(contentsOf: withUnsafeBytes(of: part.bigEndian) { Array($0) })
+        }
+        return string(bytes: raw)
+    }
+
+    /// IPv6 前缀包含判断（按位比较前 `prefixLength` 位）。
+    static func cidr(_ cidr: String, contains address: String) -> Bool {
+        let pieces = cidr.split(separator: "/", maxSplits: 1).map(String.init)
+        guard let network = pieces.first.flatMap(bytes),
+              let target = bytes(address) else { return false }
+        let length = pieces.count == 2 ? Int(pieces[1]) ?? 128 : 128
+        guard (0...128).contains(length) else { return false }
+        for index in 0..<16 {
+            let bitPosition = index * 8
+            if bitPosition + 8 <= length {
+                if network[index] != target[index] { return false }
+            } else if bitPosition < length {
+                let remaining = length - bitPosition
+                let mask = UInt8(0xFF) << (8 - remaining)
+                if (network[index] & mask) != (target[index] & mask) { return false }
+            } else {
+                break
+            }
+        }
+        return true
+    }
+}
+
 // MARK: - IPv4 工具
 
 enum ETIPv4 {
@@ -744,6 +836,34 @@ enum ETProto {
         }
     }
 
+    /// 官方 `common.Ipv6Inet`：`address`（Ipv6Addr 四段 u32）+ `network_length`。
+    struct IPv6Inet: Equatable {
+        var address: String
+        var networkLength: Int
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            writer.message(1) { address in
+                let parts = ETIPv6.parts(self.address) ?? [0, 0, 0, 0]
+                for (index, part) in parts.enumerated() {
+                    address.field(index + 1, varint: UInt64(part))
+                }
+            }
+            writer.field(2, varint: UInt64(networkLength))
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> IPv6Inet? {
+            let fields = try PBReader.parse(data)
+            guard let raw = PBReader.bytes(fields, 1),
+                  let inner = try? PBReader.parse(raw) else { return nil }
+            let parts = (1...4).map { UInt32(truncatingIfNeeded: PBReader.varint(inner, $0) ?? 0) }
+            guard let address = ETIPv6.string(parts: parts) else { return nil }
+            let length = PBReader.varint(fields, 2).map { Int($0) } ?? 128
+            return IPv6Inet(address: address, networkLength: length)
+        }
+    }
+
     /// 官方 `common.PeerFeatureFlag`。
     ///
     /// 源节点在截获 TCP SYN 前查目的 peer 的 `kcp_input`，以及下一跳的
@@ -788,6 +908,8 @@ enum ETProto {
         var featureFlag: PeerFeatureFlag
         var peerRouteID: UInt64
         var networkLength: UInt32
+        /// 官方 `RoutePeerInfo.ipv6_addr`（field 15）：虚拟 IPv6 地址。
+        var ipv6: IPv6Inet? = nil
         /// secure mode 的 Noise 静态公钥（官方 `RoutePeerInfo.noise_static_pubkey`，
         /// field 18）。直连与 relay 的 Noise_IK 都靠它拿到对端静态公钥。
         var noiseStaticPublicKey: Data = Data()
@@ -817,6 +939,9 @@ enum ETProto {
             }
             writer.field(12, varint: peerRouteID)
             writer.field(13, varint: UInt64(networkLength))
+            if let ipv6 {
+                writer.field(15, bytes: ipv6.encode())
+            }
             if !noiseStaticPublicKey.isEmpty {
                 writer.field(18, bytes: noiseStaticPublicKey)
             }
@@ -845,6 +970,7 @@ enum ETProto {
             }
             let routeID = PBReader.varint(fields, 12) ?? 0
             let networkLength = UInt32(truncatingIfNeeded: PBReader.varint(fields, 13) ?? 24)
+            let ipv6 = PBReader.bytes(fields, 15).flatMap { try? IPv6Inet.decode($0) } ?? nil
             let noiseStaticPublicKey = PBReader.bytes(fields, 18) ?? Data()
             return RoutePeerInfo(
                 peerID: peerID,
@@ -859,6 +985,7 @@ enum ETProto {
                 featureFlag: featureFlag,
                 peerRouteID: routeID,
                 networkLength: networkLength,
+                ipv6: ipv6,
                 noiseStaticPublicKey: noiseStaticPublicKey
             )
         }
@@ -1181,8 +1308,16 @@ enum ETProto {
 
         func encode() -> Data {
             var writer = PBWriter()
-            writer.message(1) { address in
-                address.field(1, varint: UInt64(ETIPv4.value(host) ?? 0))
+            if let parts = ETIPv6.parts(host) {
+                writer.message(2) { address in
+                    for (index, part) in parts.enumerated() {
+                        address.field(index + 1, varint: UInt64(part))
+                    }
+                }
+            } else {
+                writer.message(1) { address in
+                    address.field(1, varint: UInt64(ETIPv4.value(host) ?? 0))
+                }
             }
             writer.field(3, varint: UInt64(port))
             return writer.data
@@ -1201,17 +1336,8 @@ enum ETProto {
             }
             if let raw = PBReader.bytes(fields, 2),
                let inner = try? PBReader.parse(raw) {
-                // IPv6 打洞未实现；解析出地址只为让调用方给出明确错误。
-                let parts = (1...4).map { PBReader.varint(inner, $0) ?? 0 }
-                var bytes: [UInt8] = []
-                for part in parts {
-                    let value = UInt32(truncatingIfNeeded: part)
-                    bytes.append(contentsOf: withUnsafeBytes(of: value.bigEndian) { Array($0) })
-                }
-                let host = (0..<8).map { index in
-                    String(UInt16(bytes[index * 2]) << 8 | UInt16(bytes[index * 2 + 1]),
-                           radix: 16)
-                }.joined(separator: ":")
+                let parts = (1...4).map { UInt32(truncatingIfNeeded: PBReader.varint(inner, $0) ?? 0) }
+                let host = ETIPv6.string(parts: parts) ?? "::"
                 return SocketAddr(host: host, port: UInt16(truncatingIfNeeded: port))
             }
             return nil
@@ -1221,7 +1347,25 @@ enum ETProto {
     struct GetIpListResponse {
         var publicIPv4: UInt32?
         var interfaceIPv4s: [UInt32]
+        /// 官方 field 3/4：`public_ipv6` / `interface_ipv6s`（Ipv6Addr 四段）。
+        var publicIPv6: String? = nil
+        var interfaceIPv6s: [String] = []
         var listeners: [String]
+
+        private static func ipv6Message(_ address: String) -> Data {
+            var writer = PBWriter()
+            let parts = ETIPv6.parts(address) ?? [0, 0, 0, 0]
+            for (index, part) in parts.enumerated() {
+                writer.field(index + 1, varint: UInt64(part))
+            }
+            return writer.data
+        }
+
+        private static func ipv6String(fromMessage data: Data) -> String? {
+            guard let inner = try? PBReader.parse(data) else { return nil }
+            let parts = (1...4).map { UInt32(truncatingIfNeeded: PBReader.varint(inner, $0) ?? 0) }
+            return ETIPv6.string(parts: parts)
+        }
 
         func encode() -> Data {
             var writer = PBWriter()
@@ -1234,6 +1378,12 @@ enum ETProto {
                 writer.message(2) { item in
                     item.field(1, varint: UInt64(address))
                 }
+            }
+            if let publicIPv6 {
+                writer.field(3, bytes: Self.ipv6Message(publicIPv6))
+            }
+            for address in interfaceIPv6s {
+                writer.field(4, bytes: Self.ipv6Message(address))
             }
             for listener in listeners {
                 writer.message(5) { url in
@@ -1255,6 +1405,8 @@ enum ETProto {
                 guard let inner = try? PBReader.parse(raw) else { return nil }
                 return UInt32(truncatingIfNeeded: PBReader.varint(inner, 1) ?? 0)
             }
+            let publicIPv6 = PBReader.bytes(fields, 3).flatMap { ipv6String(fromMessage: $0) }
+            let interfaceIPv6s = PBReader.all(fields, 4).compactMap { ipv6String(fromMessage: $0) }
             let listeners = PBReader.all(fields, 5).compactMap { raw -> String? in
                 guard let inner = try? PBReader.parse(raw) else { return nil }
                 return PBReader.string(inner, 1)
@@ -1262,6 +1414,8 @@ enum ETProto {
             return GetIpListResponse(
                 publicIPv4: publicIPv4,
                 interfaceIPv4s: interfaces,
+                publicIPv6: publicIPv6,
+                interfaceIPv6s: interfaceIPv6s,
                 listeners: listeners
             )
         }

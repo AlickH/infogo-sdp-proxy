@@ -1379,17 +1379,14 @@ enum ETTCPHolePunch {
                 changeIP: false,
                 changePort: false
             ) else { continue }
-            let fd = sock.rawDescriptor
-            var rcvTo = timeval(tv_sec: 1, tv_usec: 500_000)
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTo, socklen_t(MemoryLayout<timeval>.size))
-            let sent = req.withUnsafeBytes { ptr in
-                send(fd, ptr.baseAddress, ptr.count, 0)
+            try? sock.setReceiveTimeout(1.5)
+            do {
+                try sock.write(req)
+            } catch {
+                continue
             }
-            guard sent == req.count else { continue }
-            var buf = [UInt8](repeating: 0, count: 512)
-            let n = recv(fd, &buf, buf.count, 0)
-            guard n >= 20,
-                  let msg = STUNMessage.decode(Data(buf.prefix(n))),
+            guard let buf = try? sock.readSome(maximum: 512), buf.count >= 20,
+                  let msg = STUNMessage.decode(buf),
                   msg.transactionID == tid,
                   let mapped = msg.mappedEndpoint else { continue }
             results.append(mapped)

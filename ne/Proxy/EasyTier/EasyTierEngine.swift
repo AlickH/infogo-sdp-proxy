@@ -34,7 +34,10 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
 
     /// 本节点在 EasyTier 网络里的虚拟 IPv4；dispatcher 用它改写源地址。
     private(set) var virtualIPv4: String?
+    /// 本节点虚拟 IPv6（配置/内核通告）；IPv6 包按版本分发进同一隧道。
+    private(set) var virtualIPv6: String?
     var tunnelSourceAddress: String? { virtualIPv4 }
+    var tunnelSourceAddress6: String? { virtualIPv6 }
     /// 透传原始 IP 包，源地址必须由 dispatcher 改写成虚拟地址。
     var terminatesFlows: Bool { false }
 
@@ -91,6 +94,7 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
     private func prepareLocked(config: [String: Any]) {
         lastConfig = config
         virtualIPv4 = Self.hostPart(Self.string(config, "virtualIPv4", "virtual-ipv4", "ipv4"))
+        virtualIPv6 = Self.hostPart(Self.string(config, "virtualIPv6", "virtual-ipv6"))
         magicDNSEnabled = Self.bool(config, "magicDNS", "magic-dns", "accept-dns")
         dnsMatchDomain = Self.string(config, "magicDNSZone", "magic-dns-zone", "tld-dns-zone")
             ?? MeshEngineConfiguration.defaultMagicDNSZone
@@ -100,12 +104,16 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
         for raw in Self.stringList(config, "routes")
             + Self.stringList(config, "advertisedRoutes", "advertised-routes", "proxy-networks")
             + runtimeRoutes {
-            if let cidr = Self.normalizedCIDR(raw), !cidr.contains(":") {
+            if let cidr = Self.normalizedCIDR(raw) {
                 merged.append(cidr)
             }
         }
         if let cidr = Self.normalizedCIDR(Self.string(config, "virtualIPv4", "virtual-ipv4", "ipv4") ?? ""),
            !cidr.contains(":") {
+            merged.append(cidr)
+        }
+        if let cidr = Self.normalizedCIDR(Self.string(config, "virtualIPv6", "virtual-ipv6") ?? ""),
+           cidr.contains(":") {
             merged.append(cidr)
         }
         if magicDNSEnabled {
@@ -256,7 +264,7 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
             Diag.log("easytier", "客户端模式不支持作为出口节点提供方（enable-exit-node 已忽略）")
         }
         if virtualIPv6 != nil {
-            Diag.log("easytier", "客户端模式暂不支持虚拟 IPv6（virtual-ipv6 已忽略）")
+            Diag.log("easytier", "虚拟 IPv6 已透传内核：\(virtualIPv6 ?? "")")
         }
 
         var virtualIPv4 = Self.string(config, "virtualIPv4", "virtual-ipv4", "ipv4")
@@ -297,6 +305,7 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
             stunServers: Self.stringList(config, "stunServers", "stun-servers").isEmpty
                 ? Self.defaultSTUNServers
                 : Self.stringList(config, "stunServers", "stun-servers"),
+            stunServersV6: Self.stringList(config, "stunServersV6", "stun-servers-v6"),
             secureMode: Self.bool(config, "secureMode", "secure-mode"),
             secureModePrivateKey: Self.string(config, "secureModePrivateKey",
                                               "secure-mode-private-key", "local-private-key"),
@@ -323,10 +332,16 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
         }
         var discovered: [String] = []
         var discoveredIPv4: String?
+        var discoveredIPv6: String?
         if let ipv4 = snapshot.myNodeInfo?.virtualIPv4 {
             let address = Self.ipv4String(ipv4.address)
             discoveredIPv4 = address
             discovered.append("\(address)/\(ipv4.networkLength)")
+        }
+        if let ipv6 = snapshot.myNodeInfo?.virtualIPv6,
+           let address = Self.ipv6String(ipv6.address) {
+            discoveredIPv6 = address
+            discovered.append("\(address)/\(ipv6.networkLength)")
         }
         for route in snapshot.routes {
             // 对端虚拟地址要作为 /32 进隧道，MagicDNS 返回的地址才能路由过去
@@ -334,7 +349,11 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
             if let ipv4 = route.ipv4Address {
                 discovered.append("\(Self.ipv4String(ipv4.address))/32")
             }
-            for cidr in route.proxyCIDRs where !cidr.contains(":") {
+            if let ipv6 = route.ipv6Address,
+               let address = Self.ipv6String(ipv6.address) {
+                discovered.append("\(address)/128")
+            }
+            for cidr in route.proxyCIDRs {
                 if let normalized = Self.normalizedCIDR(cidr) {
                     discovered.append(normalized)
                 }
@@ -344,6 +363,7 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
         if let discoveredIPv4 { virtualIPv4 = discoveredIPv4 }
         runtimeRoutes = discovered
         prepareLocked(config: lastConfig)
+        if let discoveredIPv6 { virtualIPv6 = discoveredIPv6 }
         stateLock.unlock()
     }
 
@@ -401,6 +421,23 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
     private static func ipv4String(_ value: RunningInfoSnapshot.IPv4Address) -> String {
         let raw = value.addr
         return "\((raw >> 24) & 0xff).\((raw >> 16) & 0xff).\((raw >> 8) & 0xff).\(raw & 0xff)"
+    }
+
+    private static func ipv6String(_ value: RunningInfoSnapshot.IPv6Address) -> String? {
+        var address = in6_addr()
+        let parts = [value.part1, value.part2, value.part3, value.part4]
+        var bytes: [UInt8] = []
+        for part in parts {
+            bytes.append(contentsOf: withUnsafeBytes(of: part.bigEndian) { Array($0) })
+        }
+        withUnsafeMutableBytes(of: &address) { raw in
+            raw.copyMemory(from: UnsafeRawBufferPointer(start: bytes, count: 16))
+        }
+        var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard inet_ntop(AF_INET6, &address, &buffer, socklen_t(buffer.count)) != nil else {
+            return nil
+        }
+        return String(cString: buffer)
     }
 
     private static func loadOrCreateDeviceSeed() -> Data {

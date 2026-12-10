@@ -109,6 +109,103 @@ final class NATDetector: @unchecked Sendable {
         "udp://stun.hitv.com:3478"
     ]
 
+    /// 官方 `DEFAULT_UDP_V6_STUN_SERVERS`（`common/stun.rs`）：IPv6 公网地址发现专用。
+    static let officialUDPV6STUNURLs: [String] = ["txt:stun-v6.easytier.cn"]
+
+    /// 向 IPv6 STUN 服务器发一次 Binding，返回服务器看到的本机公网 IPv6 地址。
+    /// 与官方 `StunInfoCollector::get_public_ipv6` 一致：绑 `[::]:0` 后逐台尝试，
+    /// 任意一台返回 XOR-MAPPED-ADDRESS（IPv6 族）即采用；无 IPv6 出口时返回 nil。
+    static func discoverPublicIPv6(urls: [String], timeout: TimeInterval = 2) async -> String? {
+        let endpoints = await resolveSTUNEndpoints(urls: urls)
+        guard !endpoints.isEmpty else { return nil }
+        return await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+            DispatchQueue.global().async {
+                continuation.resume(returning: Self.publicIPv6(endpoints: endpoints, timeout: timeout))
+            }
+        }
+    }
+
+    private static func publicIPv6(endpoints: [TransportEndpoint], timeout: TimeInterval) -> String? {
+        let fd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var bindAddress = sockaddr_in6()
+        bindAddress.sin6_family = sa_family_t(AF_INET6)
+        let bindResult = withUnsafePointer(to: &bindAddress) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
+        }
+        guard bindResult == 0 else { return nil }
+
+        for endpoint in endpoints.prefix(3) {
+            guard let server = resolveIPv6(endpoint.host, port: endpoint.port) else { continue }
+            var tid = Data(count: 12)
+            for index in 0..<12 { tid[index] = UInt8.random(in: 0...255) }
+            guard let request = STUNMessage.bindingRequest(
+                transactionID: tid, changeIP: false, changePort: false) else { continue }
+            var target = server
+            let sent = request.withUnsafeBytes { raw in
+                withUnsafePointer(to: &target) { pointer in
+                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        sendto(fd, raw.baseAddress, raw.count, 0, sa,
+                               socklen_t(MemoryLayout<sockaddr_in6>.size))
+                    }
+                }
+            }
+            guard sent == request.count else { continue }
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ms = Int32(max(100, min(timeout * 1000, 5000)))
+            guard poll(&pfd, 1, ms) > 0, pfd.revents & Int16(POLLIN) != 0 else { continue }
+            var buffer = [UInt8](repeating: 0, count: 2048)
+            let received = recv(fd, &buffer, buffer.count, 0)
+            guard received >= 20 else { continue }
+            let response = Data(buffer.prefix(received))
+            guard let message = STUNMessage.decode(response),
+                  message.transactionID == tid,
+                  message.messageClass == .successResponse,
+                  let mapped = xorMappedIPv6(message) else { continue }
+            return mapped
+        }
+        return nil
+    }
+
+    private static func xorMappedIPv6(_ message: STUNMessage) -> String? {
+        for attribute in message.attributes where attribute.type == 0x0020 || attribute.type == 0x0001 {
+            let value = attribute.value
+            guard value.count >= 20, value[value.startIndex + 1] == 0x02 else { continue }
+            let xor = attribute.type == 0x0020
+            var mask = Data()
+            mask.append(UInt8((STUNMessage.magicCookie >> 24) & 0xFF))
+            mask.append(UInt8((STUNMessage.magicCookie >> 16) & 0xFF))
+            mask.append(UInt8((STUNMessage.magicCookie >> 8) & 0xFF))
+            mask.append(UInt8(STUNMessage.magicCookie & 0xFF))
+            mask.append(message.transactionID)
+            var addressBytes: [UInt8] = []
+            for index in 0..<16 {
+                var byte = value[value.startIndex + 4 + index]
+                if xor { byte ^= mask[mask.startIndex + index] }
+                addressBytes.append(byte)
+            }
+            guard let mapped = ETIPv6.string(bytes: addressBytes) else { continue }
+            return mapped
+        }
+        return nil
+    }
+
+    private static func resolveIPv6(_ host: String, port: UInt16) -> sockaddr_in6? {
+        var hints = addrinfo()
+        hints.ai_family = AF_INET6
+        hints.ai_socktype = SOCK_DGRAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, String(port), &hints, &result) == 0, let first = result else {
+            return nil
+        }
+        defer { freeaddrinfo(result) }
+        guard first.pointee.ai_addrlen == MemoryLayout<sockaddr_in6>.size else { return nil }
+        return first.pointee.ai_addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+    }
+
     /// 官方 `DEFAULT_TCP_STUN_SERVERS`（`common/stun.rs`）：TCP 映射发现/TCP NAT 探测专用。
     static let officialTCPSTUNServers: [TransportEndpoint] = [
         "stun.hot-chilli.net", "stun.fitauto.ru", "fwa.lifesizecloud.com",

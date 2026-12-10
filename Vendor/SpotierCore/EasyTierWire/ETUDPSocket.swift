@@ -427,6 +427,12 @@ final class ETUDPListener: @unchecked Sendable {
                     UInt16(bigEndian: $0.pointee.sin_port)
                 }
             }
+        } else if nameStatus == 0, bound.ss_family == AF_INET6 {
+            localPort = withUnsafePointer(to: &bound) { pointer in
+                pointer.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) {
+                    UInt16(bigEndian: $0.pointee.sin6_port)
+                }
+            }
         } else {
             localPort = port
         }

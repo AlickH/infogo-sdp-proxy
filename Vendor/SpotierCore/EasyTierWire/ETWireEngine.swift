@@ -49,6 +49,9 @@ final class ETWireEngine: @unchecked Sendable {
         var isPublicServer = false
         /// 官方 `PeerFeatureFlag.avoid_relay_data`：尽量避免经该节点中继数据。
         var avoidRelayData = false
+        /// 官方 `RoutePeerInfo.ipv6_addr`：该 peer 的虚拟 IPv6（规范化字符串）。
+        var ipv6: String? = nil
+        var ipv6NetworkLength: Int = 128
     }
 
     // MARK: - 公开状态
@@ -76,6 +79,10 @@ final class ETWireEngine: @unchecked Sendable {
 
     private(set) var virtualIPv4: String?
     private(set) var virtualIPv4NetworkLength = 24
+    private(set) var virtualIPv6: String?
+    private(set) var virtualIPv6NetworkLength = 128
+    /// STUN v6 发现到的公网 IPv6 地址（无 IPv6 出口时为 nil）。
+    private(set) var publicIPv6: String?
     private(set) var hostname = "spoter"
 
     // MARK: - 内部状态
@@ -107,6 +114,7 @@ final class ETWireEngine: @unchecked Sendable {
     private var sessionID = UInt64.random(in: 1...UInt64.max)
     private var selfRouteVersion: UInt32 = 1
     private var localIPv4 = "127.0.0.1"
+    private var localIPv6: String?
     private var advertisedRoutes: [String] = []
     private var exitNodes: [String] = []
     private var listenerSockets: [ETTCPSocket] = []
@@ -331,6 +339,20 @@ final class ETWireEngine: @unchecked Sendable {
             localIPv4 = Self.defaultIPv4(seed: name + secret, deviceSeed: deviceSeed)
             virtualIPv4 = "\(localIPv4)/\(virtualIPv4NetworkLength)"
         }
+        localIPv6 = nil
+        virtualIPv6 = nil
+        virtualIPv6NetworkLength = 128
+        publicIPv6 = nil
+        if let raw = configuration.virtualIPv6 {
+            let parts = raw.split(separator: "/", maxSplits: 1).map(String.init)
+            if let address = parts.first, let canonical = ETIPv6.canonical(address) {
+                localIPv6 = canonical
+                if parts.count == 2, let length = Int(parts[1]), (0...128).contains(length) {
+                    virtualIPv6NetworkLength = length
+                }
+                virtualIPv6 = "\(canonical)/\(virtualIPv6NetworkLength)"
+            }
+        }
         advertisedRoutes = configuration.advertisedRoutes
             .compactMap(Self.normalizedCIDR)
         exitNodes = configuration.exitNodes
@@ -362,7 +384,7 @@ final class ETWireEngine: @unchecked Sendable {
         startTickTimer()
 
         log(
-            "started peer=\(localPeerID) ip=\(virtualIPv4 ?? "-") name=\(name) secure=\(secureModeEnabled) "
+            "started peer=\(localPeerID) ip=\(virtualIPv4 ?? "-") ipv6=\(virtualIPv6 ?? "-") name=\(name) secure=\(secureModeEnabled) "
                 + "noise_pub=\(secureKeyPair.publicKeyData.etHexPrefix())"
         )
         // 立刻尝试拨号，后续由 dialTimer 重试。
@@ -549,6 +571,15 @@ final class ETWireEngine: @unchecked Sendable {
                     "network_length": route.networkLength,
                 ]
             }
+            if let ip6 = route.ipv6, let parts = ETIPv6.parts(ip6) {
+                row["ipv6_addr"] = [
+                    "address": [
+                        "part1": Int(parts[0]), "part2": Int(parts[1]),
+                        "part3": Int(parts[2]), "part4": Int(parts[3]),
+                    ],
+                    "network_length": route.ipv6NetworkLength,
+                ]
+            }
             routeRows.append(row)
         }
 
@@ -600,6 +631,28 @@ final class ETWireEngine: @unchecked Sendable {
                 "network_length": virtualIPv4NetworkLength,
             ]
         }
+        stateLock.lock()
+        let currentVirtualIPv6 = virtualIPv6
+        let currentIPv6Length = virtualIPv6NetworkLength
+        let currentPublicIPv6 = publicIPv6
+        stateLock.unlock()
+        if let currentVirtualIPv6,
+           let address = currentVirtualIPv6.split(separator: "/").first,
+           let parts = ETIPv6.parts(String(address)) {
+            myNodeInfo["virtual_ipv6"] = [
+                "address": [
+                    "part1": Int(parts[0]), "part2": Int(parts[1]),
+                    "part3": Int(parts[2]), "part4": Int(parts[3]),
+                ],
+                "network_length": currentIPv6Length,
+            ]
+        }
+        if let currentPublicIPv6, let parts = ETIPv6.parts(currentPublicIPv6) {
+            myNodeInfo["public_ipv6"] = [
+                "part1": Int(parts[0]), "part2": Int(parts[1]),
+                "part3": Int(parts[2]), "part4": Int(parts[3]),
+            ]
+        }
 
         var info: [String: Any] = [
             "dev_name": hostname,
@@ -622,11 +675,15 @@ final class ETWireEngine: @unchecked Sendable {
         let routeSnapshot = routes.values
         stateLock.unlock()
         var records: [MagicDNSResponder.Record] = [
-            MagicDNSResponder.Record(hostname: hostname, ipv4: localIPv4, ipv6: nil),
+            MagicDNSResponder.Record(
+                hostname: hostname,
+                ipv4: localIPv4,
+                ipv6: localIPv6),
         ]
         for route in routeSnapshot where route.peerID != localPeerID {
-            guard !route.hostname.isEmpty, let ip = route.ipv4 else { continue }
-            records.append(MagicDNSResponder.Record(hostname: route.hostname, ipv4: ip, ipv6: nil))
+            guard !route.hostname.isEmpty, route.ipv4 != nil || route.ipv6 != nil else { continue }
+            records.append(MagicDNSResponder.Record(
+                hostname: route.hostname, ipv4: route.ipv4, ipv6: route.ipv6))
         }
         let zone = configuration.magicDNSZone.isEmpty
             ? MeshEngineConfiguration.defaultMagicDNSZone
@@ -656,18 +713,31 @@ final class ETWireEngine: @unchecked Sendable {
     /// 同步版本：测试工具/CLI 需要按顺序注入 IP 包，不能引入 Task 调度。
     func receivePacketSync(_ packet: PacketTunnelPacket) {
         let data = packet.data
-        guard data.count >= 20, (data[data.startIndex] >> 4) == 4 else {
-            // 目前只支持 IPv4；IPv6 路由/对端管理尚未实现。
+        guard data.count >= 20 else { return }
+        let version = data[data.startIndex] >> 4
+        let destinationPeer: UInt32?
+        let destinationLabel: String
+        switch version {
+        case 4:
+            // KCP 代理：发往对端虚拟 IP 的 TCP SYN 先由代理终结（能力协商
+            // 不通过时返回 false，继续走普通 TCP）；仅 IPv4（代理按 v4 路由）。
+            if kcpProxy?.handleOutboundIPPacket(data) == true { return }
+            let destination = Self.ipv4String(data.etReadUInt32BE(at: 16))
+            destinationLabel = destination
+            destinationPeer = routePeerID(forIPv4: destination)
+        case 6:
+            guard data.count >= 40,
+                  let destination = Self.ipv6Destination(data) else { return }
+            destinationLabel = destination
+            destinationPeer = routePeerID(forIPv6: destination)
+        default:
             return
         }
-        // KCP 代理：发往对端虚拟 IP 的 TCP SYN 先由代理终结（能力协商
-        // 不通过时返回 false，继续走普通 TCP）。
-        if kcpProxy?.handleOutboundIPPacket(data) == true { return }
-        let destination = Self.ipv4String(data.etReadUInt32BE(at: 16))
-        guard let destinationPeer = routePeerID(forIPv4: destination),
+        guard let destinationPeer,
               destinationPeer != localPeerID else {
             return
         }
+        let destination = destinationLabel
         if p2pOnlyEnabled {
             let hasDirect = withStateLock { links[destinationPeer] != nil }
             guard hasDirect else { return }
@@ -1124,7 +1194,9 @@ final class ETWireEngine: @unchecked Sendable {
                 kcpInput: info.featureFlag.kcpInput,
                 noRelayKCP: info.featureFlag.noRelayKCP,
                 isPublicServer: info.featureFlag.isPublicServer || (links[info.peerID]?.isForeignRelay == true),
-                avoidRelayData: info.featureFlag.avoidRelayData
+                avoidRelayData: info.featureFlag.avoidRelayData,
+                ipv6: info.ipv6?.address,
+                ipv6NetworkLength: info.ipv6?.networkLength ?? 128
             )
             if existing != route {
                 routes[info.peerID] = route
@@ -1279,7 +1351,9 @@ final class ETWireEngine: @unchecked Sendable {
             lastSeen: Date(),
             noiseStaticPublicKey: secureModeEnabled ? secureKeyPair.publicKeyData : Data(),
             kcpInput: !(configurationSnapshot?.disableKCPInput ?? false),
-            noRelayKCP: configurationSnapshot?.disableRelayKCP ?? false
+            noRelayKCP: configurationSnapshot?.disableRelayKCP ?? false,
+            ipv6: localIPv6,
+            ipv6NetworkLength: virtualIPv6NetworkLength
         )
         stateLock.lock()
         routes[localPeerID] = selfInfo
@@ -1305,6 +1379,9 @@ final class ETWireEngine: @unchecked Sendable {
             ),
             peerRouteID: peerRouteID,
             networkLength: UInt32(virtualIPv4NetworkLength),
+            ipv6: localIPv6.map {
+                ETProto.IPv6Inet(address: $0, networkLength: virtualIPv6NetworkLength)
+            },
             noiseStaticPublicKey: secureModeEnabled ? secureKeyPair.publicKeyData : Data()
         )
     }
@@ -1352,6 +1429,9 @@ final class ETWireEngine: @unchecked Sendable {
                 ),
                 peerRouteID: peer.peerRouteID,
                 networkLength: UInt32(peer.networkLength),
+                ipv6: peer.ipv6.map {
+                    ETProto.IPv6Inet(address: $0, networkLength: peer.ipv6NetworkLength)
+                },
                 noiseStaticPublicKey: peer.noiseStaticPublicKey
             ))
         }
@@ -1420,6 +1500,22 @@ final class ETWireEngine: @unchecked Sendable {
                 )
             }) {
                 return peer.peerID
+            }
+        }
+        return nil
+    }
+
+    /// 虚拟 IPv6 路由：精确地址匹配优先，其次 proxy CIDRs（IPv6 前缀）。
+    func routePeerID(forIPv6 address: String) -> UInt32? {
+        guard let canonical = ETIPv6.canonical(address) else { return nil }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if let match = routes.values.first(where: { $0.ipv6 == canonical || $0.ipv6 == address }) {
+            return match.peerID
+        }
+        for route in routes.values where route.peerID != localPeerID {
+            for cidr in route.proxyCIDRs where cidr.contains(":") && ETIPv6.cidr(cidr, contains: canonical) {
+                return route.peerID
             }
         }
         return nil
@@ -1541,17 +1637,29 @@ final class ETWireEngine: @unchecked Sendable {
     }
 
     func receiveDataPacket(from peerID: UInt32, to destinationPeerID: UInt32, payload: Data) {
-        guard payload.count >= 20, (payload[payload.startIndex] >> 4) == 4 else { return }
-        let destination = Self.ipv4String(payload.etReadUInt32BE(at: 16))
+        guard payload.count >= 20 else { return }
+        let version = payload[payload.startIndex] >> 4
+        let isIPv6 = version == 6
+        guard version == 4 || version == 6 else { return }
+        let destination = isIPv6
+            ? Self.ipv6Destination(payload)
+            : Self.ipv4String(payload.etReadUInt32BE(at: 16))
+        let isLocal = isIPv6
+            ? (destination != nil && destination == localIPv6)
+            : destination == localIPv4
         // 目标是自己（虚拟 IP）或本机同网段 → 交给 utun/上层。
-        if destination == localIPv4 || destinationPeerID == localPeerID {
+        if isLocal || destinationPeerID == localPeerID {
             recordPeerRx(peerID: peerID, bytes: payload.count)
-            outboundContinuation.yield(PacketTunnelPacket(data: payload, protocolFamily: AF_INET))
+            outboundContinuation.yield(
+                PacketTunnelPacket(data: payload, protocolFamily: isIPv6 ? AF_INET6 : AF_INET))
             outboundHandler?(payload)
             return
         }
         // 否则按官方行为继续转发（中继/多跳）。
-        guard let destinationPeer = routePeerID(forIPv4: destination),
+        guard let destination,
+              let destinationPeer = isIPv6
+                  ? routePeerID(forIPv6: destination)
+                  : routePeerID(forIPv4: destination),
               destinationPeer != localPeerID,
               let next = nextHopLink(for: destinationPeer) else {
             return
@@ -1670,7 +1778,7 @@ final class ETWireEngine: @unchecked Sendable {
                     thread.name = "et-wire-accept-\(endpoint.port)"
                     thread.start()
                     stateLock.lock()
-                    runningListenerURLs.append("tcp://\(endpoint.host):\(socket.localPort)")
+                    runningListenerURLs.append(Self.listenerURL(scheme: "tcp", host: endpoint.host, port: socket.localPort))
                     stateLock.unlock()
                     log("监听 tcp://\(endpoint.host):\(socket.localPort)")
                 } catch {
@@ -1693,9 +1801,8 @@ final class ETWireEngine: @unchecked Sendable {
                     thread.name = "et-ws-accept-\(endpoint.port)"
                     thread.start()
                     stateLock.lock()
-                    runningListenerURLs.append(
-                        "\(endpoint.scheme)://\(endpoint.host):\(listener.localPort)"
-                    )
+                    runningListenerURLs.append(Self.listenerURL(
+                        scheme: endpoint.scheme, host: endpoint.host, port: listener.localPort))
                     stateLock.unlock()
                     log("监听 \(endpoint.scheme)://\(endpoint.host):\(listener.localPort)")
                 } catch {
@@ -1714,7 +1821,7 @@ final class ETWireEngine: @unchecked Sendable {
                     thread.name = "et-udp-accept-\(endpoint.port)"
                     thread.start()
                     stateLock.lock()
-                    runningListenerURLs.append("udp://\(endpoint.host):\(listener.localPort)")
+                    runningListenerURLs.append(Self.listenerURL(scheme: "udp", host: endpoint.host, port: listener.localPort))
                     stateLock.unlock()
                     log("监听 udp://\(endpoint.host):\(listener.localPort)")
                 } catch {
@@ -1735,9 +1842,8 @@ final class ETWireEngine: @unchecked Sendable {
                     thread.name = "et-quic-accept-\(endpoint.port)"
                     thread.start()
                     stateLock.lock()
-                    runningListenerURLs.append(
-                        "quic://\(endpoint.host):\(listener.localPort)"
-                    )
+                    runningListenerURLs.append(Self.listenerURL(
+                        scheme: "quic", host: endpoint.host, port: listener.localPort))
                     stateLock.unlock()
                     log("监听 quic://\(endpoint.host):\(listener.localPort)")
                 } catch {
@@ -1762,9 +1868,8 @@ final class ETWireEngine: @unchecked Sendable {
                     thread.name = "et-wg-accept-\(endpoint.port)"
                     thread.start()
                     stateLock.lock()
-                    runningListenerURLs.append(
-                        "wg://\(endpoint.host):\(listener.localPort)"
-                    )
+                    runningListenerURLs.append(Self.listenerURL(
+                        scheme: "wg", host: endpoint.host, port: listener.localPort))
                     stateLock.unlock()
                     log("监听 wg://\(endpoint.host):\(listener.localPort)")
                 } catch {
@@ -2092,6 +2197,13 @@ final class ETWireEngine: @unchecked Sendable {
                     guard !Task.isCancelled else { return }
                     self.applyNATResult(result)
                     await self.detectTCPNATType()
+                    let v6URLs = configuration.stunServersV6.isEmpty
+                        ? NATDetector.officialUDPV6STUNURLs
+                        : configuration.stunServersV6
+                    if let mapped6 = await NATDetector.discoverPublicIPv6(urls: v6URLs) {
+                        self.withStateLock { self.publicIPv6 = mapped6 }
+                        self.log("STUN v6 公网 IPv6：\(mapped6)")
+                    }
                 } catch {
                     self.log("NAT 探测失败：\(error.localizedDescription)")
                 }
@@ -2457,6 +2569,14 @@ final class ETWireEngine: @unchecked Sendable {
         "\((value >> 24) & 0xFF).\((value >> 16) & 0xFF).\((value >> 8) & 0xFF).\(value & 0xFF)"
     }
 
+    /// IPv6 包目的地址（偏移 24..<40）；返回规范化字符串。
+    static func ipv6Destination(_ data: Data) -> String? {
+        guard data.count >= 40 else { return nil }
+        let base = data.startIndex
+        let bytes = (0..<16).map { data[base + 24 + $0] }
+        return ETIPv6.string(bytes: bytes)
+    }
+
     private static func normalizedCIDR(_ raw: String) -> String? {
         let text = raw.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return nil }
@@ -2471,6 +2591,12 @@ final class ETWireEngine: @unchecked Sendable {
         var port: UInt16
         /// WebSocket 的 Upgrade 路径；其它传输忽略。
         var path: String
+    }
+
+    /// 监听 URL 格式化：IPv6 host 必须加方括号（否则 `udp://::1:11010` 无法再解析）。
+    static func listenerURL(scheme: String, host: String, port: UInt16) -> String {
+        let displayHost = host.contains(":") ? "[\(host)]" : host
+        return "\(scheme)://\(displayHost):\(port)"
     }
 
     private static func parseEndpoint(

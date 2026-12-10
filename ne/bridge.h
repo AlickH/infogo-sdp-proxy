@@ -12,6 +12,8 @@
 #import "Proxy/SSH/SSHClient.h"
 // VLESS REALITY 的外层传输（自写 TLS 1.3 + REALITY 认证，ObjC++ 实现）
 #import "Proxy/Reality/RealityTLS.h"
+// VLESS Encryption 的 ML-KEM-768 混合密钥交换（C shim，ObjC++ 实现）
+#import "Proxy/VLESS/VLESSHybridKEM.h"
 // OpenVPN 控制通道的 TLS（BoringSSL + memory BIO，ObjC++ 实现）
 #import "Merged/OpenVPNTLS.h"
 // SwiftQUIC：Swift 自实现 QUIC 传输层 + BoringSSL TLS 桥
@@ -26,4 +28,5 @@
 #import "MITM/MITMTLSServer.h"
 // 原生 WG / TS / ZT 共享 C 密码学原语（HChaCha20 / ChaCha20 / Salsa20 / Poly1305 / XSalsa20-Poly1305）
 #include "Proxy/Core/NativeCryptoC.h"
+#import "ETZstdShim.h"
 #endif
