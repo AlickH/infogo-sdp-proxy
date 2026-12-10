@@ -88,6 +88,9 @@ final class ETUDPTransport: @unchecked Sendable {
         stopped = true
         let token = self.token
         self.token = nil
+        // 断开 onHolePunch 闭包对 self/socket 的强引用环（punchCone 路径
+        // 的闭包同时捕获三者，不在 stop 时清掉会整套泄漏）。
+        onHolePunch = nil
         let current = Array(sessions.values)
         sessions.removeAll()
         lock.unlock()
@@ -190,7 +193,15 @@ final class ETUDPTransport: @unchecked Sendable {
             lock.lock()
             let existing = sessions[key]
             lock.unlock()
-            if existing != nil { return }
+            if existing != nil {
+                // 重复 Syn（客户端重传）：上次的 Sack 可能已丢，重新回 Sack，
+                // 但不新建会话、也不重复投递 accept。
+                try? socket.send(
+                    ETUDPFrame.make(connID: connID, type: .sack, body: body),
+                    to: datagram.source
+                )
+                return
+            }
             let session = ETUDPTunnelSession(
                 transport: self,
                 socket: socket,

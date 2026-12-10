@@ -493,7 +493,13 @@ final class ETUDPListener: @unchecked Sendable {
                 stateLock.lock()
                 let existing = connections[key]
                 stateLock.unlock()
-                if existing != nil { continue }
+                if existing != nil {
+                    // 重复 Syn：Sack 可能已丢，重发 Sack 但不新建连接。
+                    var sack = etUDPHeader(connID: connID, type: .sack, length: 8)
+                    sack.append(payload)
+                    _ = etUDPSend(descriptor: descriptor, data: sack, address: sender)
+                    continue
+                }
                 var sack = etUDPHeader(connID: connID, type: .sack, length: 8)
                 sack.append(payload)
                 _ = etUDPSend(descriptor: descriptor, data: sack, address: sender)
