@@ -64,7 +64,9 @@ final class ShadowQUICConnection: @unchecked Sendable {
          sessionCache: QUICSessionCache? = nil,
          enableEarlyData: Bool = false,
          maxDatagramFrameSize: UInt64 = 1400,
-         interfaceName: String = "", ipVersion: String = "dual") {
+         interfaceName: String = "", ipVersion: String = "dual",
+         jlsCipherSuites: [UInt16] = [0x1301],
+         jlsKeyShareGroups: [UInt16] = [0x001d]) {
         let protocols = (alpn ?? "").split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
@@ -109,7 +111,9 @@ final class ShadowQUICConnection: @unchecked Sendable {
         configuration.handshakeProvider = { parameters in
             try QUICJLSHandshakeProvider(parameters: parameters,
                                          username: usernameValue,
-                                         password: passwordValue)
+                                         password: passwordValue,
+                                         cipherSuites: jlsCipherSuites,
+                                         keyShareGroups: jlsKeyShareGroups)
         }
 
         // 缓存键必须与 SwiftQUICConnection.prepareSessionResumption 完全一致。

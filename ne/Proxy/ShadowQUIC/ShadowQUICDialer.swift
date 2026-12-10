@@ -21,6 +21,10 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
     private let alpn: String
     private let username: String
     private let password: String
+    /// JLS ClientHello 的 cipher suite 优先列表（缺省仅 AES-128-GCM）。
+    private let jlsCipherSuites: [UInt16]
+    /// JLS ClientHello 的 key_share 组优先列表（缺省仅 X25519）。
+    private let jlsKeyShareGroups: [UInt16]
     /// 空闲 keep-alive（PING）间隔，毫秒；0 关闭。
     private let keepAliveMillis: UInt64
     /// Brutal 速率（字节/秒）。up 为 0 表示不启用 Brutal。
@@ -97,6 +101,12 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         let ccRaw = (config["congestion-controller"] ?? "")
             .trimmingCharacters(in: .whitespaces).lowercased()
         let cc = Self.parseCongestionControl(ccRaw)
+        let jlsSuitesRaw = (config["jls-cipher-suites"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        let jlsSuites = Self.parseJLSCipherSuites(jlsSuitesRaw)
+        let jlsGroupsRaw = (config["jls-key-share-groups"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        let jlsGroups = Self.parseJLSKeyShareGroups(jlsGroupsRaw)
 
         var error: String?
         if server.isEmpty {
@@ -116,6 +126,13 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
             error = "shadowquic 启用 brutal 需要至少配置 up 或 down（例如 \"20 Mbps\" / \"100 Mbps\"）"
         } else if (up > 0 || down > 0) && (ccRaw == "newreno" || ccRaw == "new_reno") {
             error = "shadowquic congestion-controller=\(ccRaw) 与 up/down 冲突"
+        } else if !jlsSuitesRaw.isEmpty && jlsSuites == nil {
+            error = "shadowquic jls-cipher-suites 无效: \(jlsSuitesRaw)"
+                + "（可选 TLS_AES_128_GCM_SHA256 / TLS_AES_256_GCM_SHA384 /"
+                + " TLS_CHACHA20_POLY1305_SHA256 或 0x1301 形式，逗号分隔）"
+        } else if !jlsGroupsRaw.isEmpty && jlsGroups == nil {
+            error = "shadowquic jls-key-share-groups 无效: \(jlsGroupsRaw)"
+                + "（可选 x25519 / x25519mlkem768 或 0x001d / 0x11ec，逗号分隔）"
         }
         if let udpError = udpOptions.error {
             error = udpError
@@ -138,6 +155,8 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         self.alpn = alpn
         self.username = username
         self.password = password
+        self.jlsCipherSuites = jlsSuites ?? [0x1301]
+        self.jlsKeyShareGroups = jlsGroups ?? [0x001d]
         self.keepAliveMillis = keepAlive
         self.upBps = up
         self.downBps = down
@@ -454,7 +473,9 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
                                          enableEarlyData: zeroRTT,
                                          maxDatagramFrameSize: maxDatagramFrameSize,
                                          interfaceName: net.interfaceName,
-                                         ipVersion: net.ipVersion.rawValue)
+                                         ipVersion: net.ipVersion.rawValue,
+                                         jlsCipherSuites: jlsCipherSuites,
+                                         jlsKeyShareGroups: jlsKeyShareGroups)
         if keepAliveMillis > 0 {
             fresh.setKeepAliveInterval(keepAliveMillis)
         }
@@ -497,6 +518,37 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
 
     func resetPooledConnections() {
         cancel()
+    }
+
+    /// 解析 `jls-cipher-suites`（逗号分隔的 suite 名或 0x 十六进制）。空 → 默认 AES-128-GCM；非法/重复 → nil。
+    static func parseJLSCipherSuites(_ raw: String) -> [UInt16]? {
+        if raw.isEmpty { return [0x1301] }
+        var suites: [UInt16] = []
+        for item in raw.split(separator: ",") {
+            switch item.trimmingCharacters(in: .whitespaces).lowercased() {
+            case "tls_aes_128_gcm_sha256", "0x1301": suites.append(0x1301)
+            case "tls_aes_256_gcm_sha384", "0x1302": suites.append(0x1302)
+            case "tls_chacha20_poly1305_sha256", "0x1303": suites.append(0x1303)
+            default: return nil
+            }
+        }
+        guard !suites.isEmpty, Set(suites).count == suites.count else { return nil }
+        return suites
+    }
+
+    /// 解析 `jls-key-share-groups`（逗号分隔的组名或 0x 十六进制）。空 → 默认仅 X25519；非法/重复 → nil。
+    static func parseJLSKeyShareGroups(_ raw: String) -> [UInt16]? {
+        if raw.isEmpty { return [0x001d] }
+        var groups: [UInt16] = []
+        for item in raw.split(separator: ",") {
+            switch item.trimmingCharacters(in: .whitespaces).lowercased() {
+            case "x25519", "0x001d": groups.append(0x001d)
+            case "x25519mlkem768", "0x11ec": groups.append(0x11ec)
+            default: return nil
+            }
+        }
+        guard !groups.isEmpty, Set(groups).count == groups.count else { return nil }
+        return groups
     }
 
     static func parseCongestionControl(_ raw: String) -> QUICCongestionControlKind? {
