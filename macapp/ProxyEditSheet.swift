@@ -24,6 +24,7 @@ struct ProxyEditSheet: View {
     @State private var maps: [String: [String: String]]
     @State private var error = ""
     @State private var showWGImport = false
+    @State private var showETImport = false
     @State private var showAdvanced = false
     private let cachedProxyNames: [String]
     private let cachedGroupNames: [String]
@@ -197,6 +198,16 @@ struct ProxyEditSheet: View {
                         .buttonStyle(.bordered)
                         .help("支持 wg-quick 的 [Interface] / [Peer] 两段；导入会覆盖下方 WireGuard 字段。")
                     }
+                } else if (type.lowercased() == "easytier" || type.lowercased() == "et"), !readOnly {
+                    actionRow {
+                        Button {
+                            showETImport = true
+                        } label: {
+                            Label("从配置导入", systemImage: "doc.on.clipboard")
+                        }
+                        .buttonStyle(.bordered)
+                        .help("支持 EasyTier 官方 .toml 配置文件或 easytier-core 启动命令；导入会覆盖下方 EasyTier 字段。")
+                    }
                 } else if isTailscale, let app = AppModel.shared {
                     TailscaleAuthRow(app: app, ts: app.ts, buildConfig: buildTailscaleConfig)
                         .disabled(readOnly)
@@ -363,6 +374,12 @@ struct ProxyEditSheet: View {
                 onCancel: { showWGImport = false }
             )
         }
+        .sheet(isPresented: $showETImport) {
+            EasyTierImportSheet(
+                onImport: importEasyTier,
+                onCancel: { showETImport = false }
+            )
+        }
         .sheet(isPresented: $showAdvanced) {
             ProxyAdvancedSheet(
                 fields: $fields,
@@ -392,6 +409,16 @@ struct ProxyEditSheet: View {
         // 导入等于替换整份配置：先清掉本类型的所有字段，再写入解析出的项。
         for field in schema { fields.removeValue(forKey: field.key) }
         fields.merge(cfg.fields) { _, new in new }
+        return nil
+    }
+
+    /// 把 EasyTier `.toml` 配置或 `easytier-core` 命令行解析进表单；返回非 nil 表示错误。
+    private func importEasyTier(_ text: String) -> String? {
+        guard let parsed = EasyTierConfigParser.parse(text) else {
+            return "未识别到有效的 EasyTier 配置（请粘贴 .toml 内容或 easytier-core 命令行）"
+        }
+        for field in schema { fields.removeValue(forKey: field.key) }
+        fields.merge(parsed) { _, new in new }
         return nil
     }
 
@@ -829,6 +856,403 @@ struct TailnetPeersSheet: View {
     }
 }
 
+/// EasyTier 网段节点与连接状态弹窗：由 EasyTier 卡片按钮触发。
+struct EasyTierPeersSheet: View {
+    let proxyName: String
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var loading = true
+    @State private var snapshot: EasyTierStatusSnapshot?
+    @State private var errorMessage: String?
+
+    var body: some View {
+        Form {
+            Section {
+                if loading && snapshot == nil {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在获取 EasyTier 节点状态…")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(height: 24)
+                } else if let errorMessage, snapshot == nil {
+                    Text(errorMessage)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                } else if let snap = snapshot {
+                    localNodeRow(snap)
+                    if let err = snap.errorMsg, !err.isEmpty {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.orange)
+                            Text(err)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.orange)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("本机节点（\(proxyName)）")
+                    Spacer()
+                    Button {
+                        refresh()
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(loading)
+                }
+            }
+
+            Section {
+                if let snap = snapshot {
+                    if snap.peers.isEmpty {
+                        Text(snap.running ? "当前网段暂无其他在线节点" : "EasyTier 引擎未运行")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(snap.peers) { peer in
+                            peerRow(peer)
+                        }
+                    }
+                } else if !loading {
+                    Text("隧道连接并启动 EasyTier 后会在这里列出网段内的所有节点")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                HStack {
+                    Text("网段节点（\(snapshot?.peers.count ?? 0)）")
+                    Spacer()
+                    if let snap = snapshot {
+                        let directCount = snap.peers.filter(\.isDirect).count
+                        if !snap.peers.isEmpty {
+                            Text("直连 \(directCount) / 中继 \(snap.peers.count - directCount)")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .sheetChrome(confirmTitle: "完成", onCancel: { dismiss() }, onConfirm: { dismiss() })
+        .frame(width: 520, height: 480)
+        .onAppear {
+            refresh()
+        }
+    }
+
+    private func refresh() {
+        loading = true
+        errorMessage = nil
+        MergedTunnel.fetchEasyTierStatus(engineName: proxyName) { data in
+            DispatchQueue.main.async {
+                loading = false
+                guard let data, !data.isEmpty else {
+                    snapshot = nil
+                    errorMessage = "隧道未连接，或 EasyTier 节点「\(proxyName)」尚未启动"
+                    return
+                }
+                if let parsed = EasyTierStatusSnapshot.parse(data) {
+                    snapshot = parsed
+                    errorMessage = nil
+                } else {
+                    snapshot = nil
+                    errorMessage = "无法解析 EasyTier 状态响应"
+                }
+            }
+        }
+    }
+
+    private func localNodeRow(_ snap: EasyTierStatusSnapshot) -> some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(snap.running ? Color.green : Color.orange)
+                .frame(width: 6, height: 6)
+            Text(snap.localHostname.isEmpty ? proxyName : snap.localHostname)
+                .font(.system(size: 12, weight: .medium))
+                .lineLimit(1)
+            Text("本机")
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4).padding(.vertical, 1)
+                .background(Color.secondary.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 3))
+            Spacer(minLength: 8)
+            if !snap.localIPv4.isEmpty {
+                Text(snap.localIPv4)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .textSelection(.enabled)
+                copyIPButton(snap.localIPv4)
+            }
+            Text(snap.running ? "运行中" : "未运行")
+                .font(.system(size: 11))
+                .foregroundStyle(snap.running ? .green : .secondary)
+        }
+        .frame(height: 24)
+    }
+
+    private func peerRow(_ p: EasyTierPeerEntry) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(p.isDirect ? Color.green : Color.blue.opacity(0.8))
+                    .frame(width: 6, height: 6)
+                Text(p.displayName)
+                    .font(.system(size: 12))
+                    .lineLimit(1)
+                if !p.protocolBadge.isEmpty {
+                    Text(p.protocolBadge)
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4).padding(.vertical, 1)
+                        .background(Color.secondary.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                }
+                Spacer(minLength: 8)
+                if !p.ipv4.isEmpty {
+                    Text(p.ipv4)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .textSelection(.enabled)
+                    copyIPButton(p.ipv4)
+                }
+                Text(p.connectionSummary)
+                    .font(.system(size: 11))
+                    .foregroundStyle(p.isDirect ? .green : .secondary)
+                    .lineLimit(1)
+            }
+            if !p.secondaryDetail.isEmpty {
+                Text(p.secondaryDetail)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .padding(.leading, 14)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func copyIPButton(_ ip: String) -> some View {
+        let plainIP = ip.split(separator: "/").first.map(String.init) ?? ip
+        return Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(plainIP, forType: .string)
+        } label: {
+            Image(systemName: "doc.on.doc").font(.system(size: 10))
+        }
+        .buttonStyle(.borderless)
+        .help("复制 IP：\(plainIP)")
+    }
+}
+
+private struct EasyTierPeerEntry: Identifiable {
+    let id: Int
+    let hostname: String
+    let ipv4: String
+    let cost: Int
+    let latencyMs: Int?
+    let tunnelType: String
+    let remoteURL: String
+    let proxyCIDRs: [String]
+    let rxBytes: Int64
+    let txBytes: Int64
+
+    var isDirect: Bool { cost <= 1 }
+
+    var displayName: String {
+        if !hostname.isEmpty { return hostname }
+        if !ipv4.isEmpty { return ipv4 }
+        return "Peer #\(id)"
+    }
+
+    var protocolBadge: String {
+        if !tunnelType.isEmpty { return tunnelType.uppercased() }
+        if cost > 1 { return "\(cost) 跳" }
+        return ""
+    }
+
+    var connectionSummary: String {
+        let mode = isDirect ? "直连" : "中继"
+        if let ms = latencyMs, ms > 0 {
+            return "\(mode) · \(ms) ms"
+        }
+        return mode
+    }
+
+    var secondaryDetail: String {
+        var parts: [String] = []
+        if !remoteURL.isEmpty {
+            parts.append(remoteURL)
+        }
+        if !proxyCIDRs.isEmpty {
+            parts.append("子网: " + proxyCIDRs.joined(separator: ", "))
+        }
+        if rxBytes > 0 || txBytes > 0 {
+            parts.append("↓\(Self.formatBytes(rxBytes)) ↑\(Self.formatBytes(txBytes))")
+        }
+        return parts.joined(separator: "  ·  ")
+    }
+
+    private static func formatBytes(_ n: Int64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useKB, .useMB, .useGB]
+        formatter.countStyle = .binary
+        return formatter.string(fromByteCount: n)
+    }
+}
+
+private struct EasyTierStatusSnapshot {
+    let running: Bool
+    let localHostname: String
+    let localIPv4: String
+    let errorMsg: String?
+    let peers: [EasyTierPeerEntry]
+
+    static func parse(_ data: Data) -> EasyTierStatusSnapshot? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let running = (root["running"] as? Bool) ?? false
+        let errorMsg = root["error_msg"] as? String
+        let myNode = root["my_node_info"] as? [String: Any] ?? [:]
+        let localHostname = (myNode["hostname"] as? String) ?? (root["dev_name"] as? String) ?? ""
+        let localIPv4 = Self.extractIPv4(from: myNode["virtual_ipv4"] as? [String: Any], includeMask: true) ?? ""
+
+        // 先收集直连链路表（peers），按 peer_id 建索引，便于和 routes 合并。
+        struct DirectLinkInfo {
+            let hostname: String
+            let tunnelType: String
+            let remoteURL: String
+            let latencyMs: Int?
+            let rxBytes: Int64
+            let txBytes: Int64
+        }
+        var linkByPeerID: [Int: DirectLinkInfo] = [:]
+        if let rawPeers = root["peers"] as? [[String: Any]] {
+            for item in rawPeers {
+                guard let pid = Self.intValue(item["peer_id"]) else { continue }
+                let host = (item["hostname"] as? String) ?? ""
+                let conns = item["conns"] as? [[String: Any]] ?? []
+                let activeConn = conns.first(where: { ($0["is_closed"] as? Bool) != true }) ?? conns.first
+                let tunnel = activeConn?["tunnel"] as? [String: Any]
+                let tunnelType = (tunnel?["tunnel_type"] as? String) ?? ""
+                let remoteAddr = tunnel?["remote_addr"] as? [String: Any]
+                let remoteURL = (remoteAddr?["url"] as? String) ?? ""
+                let stats = activeConn?["stats"] as? [String: Any]
+                let latencyUs = Self.intValue(stats?["latency_us"]) ?? 0
+                let latencyMs = latencyUs > 0 ? max(1, latencyUs / 1000) : nil
+                let rx = Self.int64Value(stats?["rx_bytes"]) ?? 0
+                let tx = Self.int64Value(stats?["tx_bytes"]) ?? 0
+                linkByPeerID[pid] = DirectLinkInfo(
+                    hostname: host,
+                    tunnelType: tunnelType,
+                    remoteURL: remoteURL,
+                    latencyMs: latencyMs,
+                    rxBytes: rx,
+                    txBytes: tx
+                )
+            }
+        }
+
+        var entries: [EasyTierPeerEntry] = []
+        var seenPeerIDs = Set<Int>()
+        if let rawRoutes = root["routes"] as? [[String: Any]] {
+            for route in rawRoutes {
+                guard let pid = Self.intValue(route["peer_id"]) else { continue }
+                seenPeerIDs.insert(pid)
+                let link = linkByPeerID[pid]
+                let routeHost = (route["hostname"] as? String) ?? ""
+                let ipv4 = Self.extractIPv4(from: route["ipv4_addr"] as? [String: Any], includeMask: false) ?? ""
+                let cost = Self.intValue(route["cost"]) ?? (link != nil ? 1 : 2)
+                let routeLatency = Self.intValue(route["path_latency"])
+                let effectiveLatency: Int? = {
+                    if let l = link?.latencyMs, l > 0 { return l }
+                    if let r = routeLatency, r > 0 { return r }
+                    return nil
+                }()
+                let cidrs = route["proxy_cidrs"] as? [String] ?? []
+                entries.append(EasyTierPeerEntry(
+                    id: pid,
+                    hostname: routeHost.isEmpty ? (link?.hostname ?? "") : routeHost,
+                    ipv4: ipv4,
+                    cost: link != nil ? 1 : max(1, cost),
+                    latencyMs: effectiveLatency,
+                    tunnelType: link?.tunnelType ?? "",
+                    remoteURL: link?.remoteURL ?? "",
+                    proxyCIDRs: cidrs,
+                    rxBytes: link?.rxBytes ?? 0,
+                    txBytes: link?.txBytes ?? 0
+                ))
+            }
+        }
+
+        // 兜底：已在直连表里但尚未同步路由的节点也显示出来。
+        for (pid, link) in linkByPeerID where !seenPeerIDs.contains(pid) {
+            entries.append(EasyTierPeerEntry(
+                id: pid,
+                hostname: link.hostname,
+                ipv4: "",
+                cost: 1,
+                latencyMs: link.latencyMs,
+                tunnelType: link.tunnelType,
+                remoteURL: link.remoteURL,
+                proxyCIDRs: [],
+                rxBytes: link.rxBytes,
+                txBytes: link.txBytes
+            ))
+        }
+
+        entries.sort { lhs, rhs in
+            if lhs.isDirect != rhs.isDirect { return lhs.isDirect }
+            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+        }
+
+        return EasyTierStatusSnapshot(
+            running: running,
+            localHostname: localHostname,
+            localIPv4: localIPv4,
+            errorMsg: errorMsg,
+            peers: entries
+        )
+    }
+
+    private static func extractIPv4(from dict: [String: Any]?, includeMask: Bool) -> String? {
+        guard let dict,
+              let addrObj = dict["address"] as? [String: Any],
+              let raw = intValue(addrObj["addr"]) else { return nil }
+        let v = UInt32(truncatingIfNeeded: raw)
+        let ip = "\((v >> 24) & 0xFF).\((v >> 16) & 0xFF).\((v >> 8) & 0xFF).\(v & 0xFF)"
+        if includeMask, let len = intValue(dict["network_length"]), len > 0 && len <= 32 {
+            return "\(ip)/\(len)"
+        }
+        return ip
+    }
+
+    private static func intValue(_ any: Any?) -> Int? {
+        if let v = any as? Int { return v }
+        if let v = any as? NSNumber { return v.intValue }
+        return nil
+    }
+
+    private static func int64Value(_ any: Any?) -> Int64? {
+        if let v = any as? Int64 { return v }
+        if let v = any as? Int { return Int64(v) }
+        if let v = any as? NSNumber { return v.int64Value }
+        return nil
+    }
+}
+
 /// SDP 节点的扫码认证与状态面板。
 /// 仅在配置文件中存在 `XXX = sdp` 条目时展示；点击节点卡打开后，若尚未认证则
 /// 自动进入扫码流程，认证成功后把 gateway/serverName/token 回写到节点 `nodeName`。
@@ -1054,6 +1478,451 @@ private struct WireGuardImportSheet: View {
         } else {
             onCancel()
         }
+    }
+}
+
+/// EasyTier 节点编辑页里的配置导入面板：支持官方 `.toml` 配置文件与 `easytier-core` 命令行参数。
+private struct EasyTierImportSheet: View {
+    let onImport: (String) -> String?
+    let onCancel: () -> Void
+
+    @State private var text = ""
+    @State private var error = ""
+
+    private static let placeholder = """
+    instance_name = "my-node"
+    ipv4 = "10.144.0.3/24"
+    dhcp = false
+
+    [network_identity]
+    network_name = "my-network"
+    network_secret = "my-secret"
+
+    [[peer]]
+    uri = "tcp://101.132.140.150:11010"
+
+    [flags]
+    private_mode = true
+    """
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("从 EasyTier 配置导入").font(.system(size: 13, weight: .semibold))
+            Text("粘贴官方 .toml 配置全文或 easytier-core 启动命令行，也可直接选择 .toml 文件")
+                .font(.system(size: 10)).foregroundStyle(.secondary)
+
+            TextEditor(text: $text)
+                .font(.system(size: 11, design: .monospaced))
+                .frame(height: 240)
+                .overlay(
+                    Group {
+                        if text.isEmpty {
+                            Text(Self.placeholder)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary.opacity(0.6))
+                                .padding(8)
+                                .allowsHitTesting(false)
+                        }
+                    },
+                    alignment: .topLeading
+                )
+                .overlay(RoundedRectangle(cornerRadius: 6)
+                    .stroke(Color.secondary.opacity(0.25), lineWidth: 1))
+
+            if !error.isEmpty {
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 10)).foregroundStyle(.red)
+                    Text(error).font(.system(size: 10)).foregroundStyle(.red)
+                        .lineLimit(2)
+                }
+            }
+
+            HStack(spacing: 12) {
+                Button("从剪贴板粘贴") {
+                    if let s = NSPasteboard.general.string(forType: .string) { text = s }
+                }
+                .buttonStyle(.borderless)
+                Button("选择 .toml 文件…") {
+                    pickFile()
+                }
+                .buttonStyle(.borderless)
+                Spacer()
+            }
+        }
+        .padding(16)
+        .sheetChrome(confirmTitle: "导入", onCancel: onCancel, onConfirm: submit)
+        .frame(width: 480, height: 390)
+    }
+
+    private func pickFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.message = "选择 EasyTier 配置文件（.toml / .conf / .txt）"
+        if panel.runModal() == .OK, let url = panel.url,
+           let content = try? String(contentsOf: url, encoding: .utf8) {
+            text = content
+            error = ""
+        }
+    }
+
+    private func submit() {
+        if let message = onImport(text) {
+            error = message
+        } else {
+            onCancel()
+        }
+    }
+}
+
+/// 解析 EasyTier 官方 `.toml` 配置、Flame `key = value` 片段或 `easytier-core` 启动命令行。
+private enum EasyTierConfigParser {
+    static func parse(_ raw: String) -> [String: String]? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if looksLikeCLI(trimmed) {
+            return parseCLI(trimmed)
+        }
+        return parseTOML(trimmed)
+    }
+
+    private static func looksLikeCLI(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        if lower.hasPrefix("easytier") || lower.contains("easytier-core") { return true }
+        return text.contains("--network-name")
+            || text.contains("--network-secret")
+            || text.contains("--peers")
+            || text.contains("--ipv4")
+            || text.contains(" -p ")
+    }
+
+    private static func parseCLI(_ raw: String) -> [String: String]? {
+        let normalized = raw.replacingOccurrences(of: "\\\n", with: " ")
+        let tokens = tokenizeCLI(normalized)
+        var fields: [String: String] = [:]
+        var peers: [String] = []
+        var listeners: [String] = []
+        var mappedListeners: [String] = []
+        var advertisedRoutes: [String] = []
+        var manualRoutes: [String] = []
+        var exitNodes: [String] = []
+        var stunServers: [String] = []
+
+        func splitList(_ s: String) -> [String] {
+            s.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        }
+
+        var i = 0
+        while i < tokens.count {
+            var tok = tokens[i]
+            var inlineVal: String?
+            if tok.hasPrefix("--"), let eq = tok.firstIndex(of: "=") {
+                inlineVal = String(tok[tok.index(after: eq)...])
+                tok = String(tok[..<eq])
+            }
+            func nextVal() -> String? {
+                if let inlineVal { return inlineVal }
+                if i + 1 < tokens.count {
+                    i += 1
+                    return tokens[i]
+                }
+                return nil
+            }
+            func nextBool() -> String {
+                if let inlineVal { return normalizeBool(inlineVal) }
+                if i + 1 < tokens.count {
+                    let peek = tokens[i + 1].lowercased()
+                    if peek == "true" || peek == "false" || peek == "1" || peek == "0" {
+                        i += 1
+                        return normalizeBool(peek)
+                    }
+                }
+                return "true"
+            }
+
+            switch tok {
+            case "--network-name":
+                if let v = nextVal() { fields["network-name"] = v }
+            case "--network-secret":
+                if let v = nextVal() { fields["network-secret"] = v }
+            case "--instance-name", "--hostname":
+                if let v = nextVal() { fields["instance-name"] = v }
+            case "-i", "--ipv4":
+                if let v = nextVal() { fields["virtual-ipv4"] = v }
+            case "-d", "--dhcp":
+                fields["dhcp"] = nextBool()
+            case "-p", "--peers":
+                if let v = nextVal() { peers.append(contentsOf: splitList(v)) }
+            case "-l", "--listeners":
+                if let v = nextVal() { listeners.append(contentsOf: splitList(v)) }
+            case "--mapped-listeners":
+                if let v = nextVal() { mappedListeners.append(contentsOf: splitList(v)) }
+            case "-n", "--proxy-networks":
+                if let v = nextVal() { advertisedRoutes.append(contentsOf: splitList(v)) }
+            case "--manual-routes", "--routes":
+                if let v = nextVal() { manualRoutes.append(contentsOf: splitList(v)) }
+            case "--exit-nodes":
+                if let v = nextVal() { exitNodes.append(contentsOf: splitList(v)) }
+            case "--stun-servers":
+                if let v = nextVal() { stunServers.append(contentsOf: splitList(v)) }
+            case "--mtu":
+                if let v = nextVal() { fields["mtu"] = v }
+            case "--encryption-algorithm":
+                if let v = nextVal() { fields["encryption-algorithm"] = v }
+            case "--disable-encryption":
+                fields["disable-encryption"] = nextBool()
+            case "--private-mode", "--secure-mode":
+                fields["secure-mode"] = nextBool()
+            case "--disable-p2p":
+                fields["disable-p2p"] = nextBool()
+            case "--p2p-only":
+                fields["p2p-only"] = nextBool()
+            case "--disable-udp-hole-punching":
+                fields["disable-udp-hole-punching"] = nextBool()
+            case "--disable-tcp-hole-punching":
+                fields["disable-tcp-hole-punching"] = nextBool()
+            case "--enable-kcp-proxy":
+                fields["enable-kcp-proxy"] = nextBool()
+            case "--disable-kcp-input":
+                fields["disable-kcp-input"] = nextBool()
+            case "--disable-relay-kcp":
+                fields["disable-relay-kcp"] = nextBool()
+            case "--latency-first":
+                fields["latency-first"] = nextBool()
+            case "--accept-dns", "--magic-dns":
+                fields["magic-dns"] = nextBool()
+            case "--tld-dns-zone", "--magic-dns-zone":
+                if let v = nextVal() { fields["magic-dns-zone"] = v }
+            default:
+                break
+            }
+            i += 1
+        }
+
+        if !peers.isEmpty { fields["peers"] = peers.joined(separator: ",") }
+        if !listeners.isEmpty { fields["listeners"] = listeners.joined(separator: ",") }
+        if !mappedListeners.isEmpty { fields["mapped-listeners"] = mappedListeners.joined(separator: ",") }
+        if !advertisedRoutes.isEmpty { fields["advertised-routes"] = advertisedRoutes.joined(separator: ",") }
+        if !manualRoutes.isEmpty { fields["routes"] = manualRoutes.joined(separator: ",") }
+        if !exitNodes.isEmpty { fields["exit-nodes"] = exitNodes.joined(separator: ",") }
+        if !stunServers.isEmpty { fields["stun-servers"] = stunServers.joined(separator: ",") }
+
+        return isValidResult(fields) ? fields : nil
+    }
+
+    private static func parseTOML(_ raw: String) -> [String: String]? {
+        var fields: [String: String] = [:]
+        var peers: [String] = []
+        var listeners: [String] = []
+        var mappedListeners: [String] = []
+        var advertisedRoutes: [String] = []
+        var manualRoutes: [String] = []
+        var exitNodes: [String] = []
+        var stunServers: [String] = []
+
+        var section = ""
+        let lines = raw.components(separatedBy: .newlines)
+        var idx = 0
+        while idx < lines.count {
+            let clean = stripTOMLComment(lines[idx]).trimmingCharacters(in: .whitespaces)
+            idx += 1
+            if clean.isEmpty { continue }
+
+            if clean.hasPrefix("[[") && clean.hasSuffix("]]") {
+                section = String(clean.dropFirst(2).dropLast(2))
+                    .trimmingCharacters(in: .whitespaces).lowercased()
+                continue
+            }
+            if clean.hasPrefix("[") && clean.hasSuffix("]") {
+                section = String(clean.dropFirst().dropLast())
+                    .trimmingCharacters(in: .whitespaces).lowercased()
+                continue
+            }
+            guard let eq = clean.firstIndex(of: "=") else { continue }
+            let key = String(clean[..<eq]).trimmingCharacters(in: .whitespaces).lowercased()
+            var valueStr = String(clean[clean.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+
+            // 支持跨行数组 `listeners = [\n  "tcp://...",\n]`
+            if valueStr.hasPrefix("[") && !valueStr.contains("]") {
+                while idx < lines.count {
+                    let cont = stripTOMLComment(lines[idx]).trimmingCharacters(in: .whitespaces)
+                    idx += 1
+                    valueStr += " " + cont
+                    if cont.contains("]") { break }
+                }
+            }
+
+            if section == "peer" || section == "peers" {
+                if key == "uri" || key == "url" {
+                    let v = unquote(valueStr)
+                    if !v.isEmpty { peers.append(v) }
+                }
+                continue
+            }
+            if section == "proxy_network" {
+                if key == "cidr" {
+                    let v = unquote(valueStr)
+                    if !v.isEmpty { advertisedRoutes.append(v) }
+                }
+                continue
+            }
+
+            switch key {
+            case "network_name", "network-name":
+                fields["network-name"] = unquote(valueStr)
+            case "network_secret", "network-secret":
+                fields["network-secret"] = unquote(valueStr)
+            case "instance_name", "instance-name", "hostname":
+                fields["instance-name"] = unquote(valueStr)
+            case "ipv4", "virtual_ipv4", "virtual-ipv4":
+                fields["virtual-ipv4"] = unquote(valueStr)
+            case "dhcp":
+                fields["dhcp"] = normalizeBool(valueStr)
+            case "peers":
+                peers.append(contentsOf: parseTOMLArrayOrList(valueStr))
+            case "listeners":
+                listeners.append(contentsOf: parseTOMLArrayOrList(valueStr))
+            case "mapped_listeners", "mapped-listeners":
+                mappedListeners.append(contentsOf: parseTOMLArrayOrList(valueStr))
+            case "routes", "manual_routes", "manual-routes":
+                manualRoutes.append(contentsOf: parseTOMLArrayOrList(valueStr))
+            case "advertised_routes", "advertised-routes", "proxy_networks", "proxy-networks":
+                advertisedRoutes.append(contentsOf: parseTOMLArrayOrList(valueStr))
+            case "exit_nodes", "exit-nodes":
+                exitNodes.append(contentsOf: parseTOMLArrayOrList(valueStr))
+            case "stun_servers", "stun-servers":
+                stunServers.append(contentsOf: parseTOMLArrayOrList(valueStr))
+            case "mtu":
+                fields["mtu"] = unquote(valueStr)
+            case "encryption_algorithm", "encryption-algorithm":
+                fields["encryption-algorithm"] = unquote(valueStr)
+            case "disable_encryption", "disable-encryption":
+                fields["disable-encryption"] = normalizeBool(valueStr)
+            case "private_mode", "private-mode", "secure_mode", "secure-mode":
+                fields["secure-mode"] = normalizeBool(valueStr)
+            case "secure_mode_private_key", "secure-mode-private-key":
+                fields["secure-mode-private-key"] = unquote(valueStr)
+            case "trusted_peer_public_keys", "trusted-peer-public-keys":
+                let list = parseTOMLArrayOrList(valueStr)
+                if !list.isEmpty { fields["trusted-peer-public-keys"] = list.joined(separator: ",") }
+            case "latency_first", "latency-first":
+                fields["latency-first"] = normalizeBool(valueStr)
+            case "disable_p2p", "disable-p2p":
+                fields["disable-p2p"] = normalizeBool(valueStr)
+            case "p2p_only", "p2p-only":
+                fields["p2p-only"] = normalizeBool(valueStr)
+            case "disable_udp_hole_punching", "disable-udp-hole-punching":
+                fields["disable-udp-hole-punching"] = normalizeBool(valueStr)
+            case "disable_tcp_hole_punching", "disable-tcp-hole-punching":
+                fields["disable-tcp-hole-punching"] = normalizeBool(valueStr)
+            case "enable_kcp_proxy", "enable-kcp-proxy":
+                fields["enable-kcp-proxy"] = normalizeBool(valueStr)
+            case "disable_kcp_input", "disable-kcp-input":
+                fields["disable-kcp-input"] = normalizeBool(valueStr)
+            case "disable_relay_kcp", "disable-relay-kcp":
+                fields["disable-relay-kcp"] = normalizeBool(valueStr)
+            case "accept_dns", "magic_dns", "magic-dns":
+                fields["magic-dns"] = normalizeBool(valueStr)
+            case "tld_dns_zone", "magic_dns_zone", "magic-dns-zone":
+                fields["magic-dns-zone"] = unquote(valueStr)
+            default:
+                break
+            }
+        }
+
+        if !peers.isEmpty { fields["peers"] = peers.joined(separator: ",") }
+        if !listeners.isEmpty { fields["listeners"] = listeners.joined(separator: ",") }
+        if !mappedListeners.isEmpty { fields["mapped-listeners"] = mappedListeners.joined(separator: ",") }
+        if !advertisedRoutes.isEmpty { fields["advertised-routes"] = advertisedRoutes.joined(separator: ",") }
+        if !manualRoutes.isEmpty { fields["routes"] = manualRoutes.joined(separator: ",") }
+        if !exitNodes.isEmpty { fields["exit-nodes"] = exitNodes.joined(separator: ",") }
+        if !stunServers.isEmpty { fields["stun-servers"] = stunServers.joined(separator: ",") }
+
+        return isValidResult(fields) ? fields : nil
+    }
+
+    private static func isValidResult(_ fields: [String: String]) -> Bool {
+        let anchors = ["network-name", "peers", "virtual-ipv4", "dhcp", "listeners"]
+        return anchors.contains { !(fields[$0] ?? "").isEmpty }
+    }
+
+    private static func stripTOMLComment(_ line: String) -> String {
+        var inDouble = false
+        var inSingle = false
+        var escaped = false
+        var out = ""
+        for ch in line {
+            if escaped {
+                out.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\" && inDouble {
+                out.append(ch)
+                escaped = true
+                continue
+            }
+            if ch == "\"" && !inSingle { inDouble.toggle() }
+            else if ch == "'" && !inDouble { inSingle.toggle() }
+            else if ch == "#" && !inDouble && !inSingle { break }
+            out.append(ch)
+        }
+        return out
+    }
+
+    private static func unquote(_ s: String) -> String {
+        let t = s.trimmingCharacters(in: .whitespaces)
+        if t.count >= 2 && ((t.hasPrefix("\"") && t.hasSuffix("\"")) || (t.hasPrefix("'") && t.hasSuffix("'"))) {
+            return String(t.dropFirst().dropLast())
+        }
+        return t
+    }
+
+    private static func normalizeBool(_ s: String) -> String {
+        let lower = unquote(s).lowercased()
+        if lower == "true" || lower == "1" || lower == "yes" { return "true" }
+        return "false"
+    }
+
+    private static func parseTOMLArrayOrList(_ raw: String) -> [String] {
+        var s = raw.trimmingCharacters(in: .whitespaces)
+        if s.hasPrefix("[") && s.hasSuffix("]") {
+            s = String(s.dropFirst().dropLast())
+        }
+        return s.split(separator: ",")
+            .map { unquote(String($0)) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func tokenizeCLI(_ input: String) -> [String] {
+        var tokens: [String] = []
+        var cur = ""
+        var quote: Character?
+        var escaped = false
+        for ch in input {
+            if escaped {
+                cur.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\" && quote != "'" {
+                escaped = true
+                continue
+            }
+            if let q = quote {
+                if ch == q { quote = nil } else { cur.append(ch) }
+            } else if ch == "\"" || ch == "'" {
+                quote = ch
+            } else if ch.isWhitespace {
+                if !cur.isEmpty { tokens.append(cur); cur = "" }
+            } else {
+                cur.append(ch)
+            }
+        }
+        if !cur.isEmpty { tokens.append(cur) }
+        return tokens
     }
 }
 

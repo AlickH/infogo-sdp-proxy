@@ -114,6 +114,8 @@ struct ProxiesPane: View {
                 if let app = AppModel.shared {
                     TailnetPeersSheet(ts: app.ts)
                 }
+            case .easytierPeers(let name):
+                EasyTierPeersSheet(proxyName: name)
             }
         }
     }
@@ -214,6 +216,7 @@ struct ProxiesPane: View {
         let family = ProxyFamily.of(p.type)
         let lowerType = p.type.lowercased()
         let isTS = lowerType == "tailscale" || lowerType == "ts"
+        let isET = lowerType == "easytier" || lowerType == "et"
         let isSDP = lowerType == "sdp"
         return MetricTileCard(
             icon: family.icon,
@@ -250,6 +253,18 @@ struct ProxiesPane: View {
                     }
                     .buttonStyle(.borderless)
                     .help("查看 Tailnet 节点列表")
+                } else if isET {
+                    Button {
+                        sheet = .easytierPeers(p.name)
+                    } label: {
+                        Image(systemName: "list.bullet")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .frame(width: 16, height: 16)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .help("查看 EasyTier 网段节点与连接状态")
                 } else {
                     TileDisclosureArrow()
                 }
@@ -262,6 +277,9 @@ struct ProxiesPane: View {
         .contextMenu {
             if isTS {
                 Button("查看 Tailnet 节点…") { sheet = .tailnetPeers }
+            }
+            if isET {
+                Button("查看 EasyTier 节点…") { sheet = .easytierPeers(p.name) }
             }
             if isSDP {
                 Button("重新登录…") { sheet = .reloginSDP(p.name) }
@@ -377,6 +395,7 @@ struct ProxiesPane: View {
         case editGroup(String)
         case policyGroup(String)
         case tailnetPeers
+        case easytierPeers(String)
 
         var id: String {
             switch self {
@@ -387,6 +406,7 @@ struct ProxiesPane: View {
             case .editGroup(let name): return "editGroup:\(name)"
             case .policyGroup(let name): return "policyGroup:\(name)"
             case .tailnetPeers: return "tailnetPeers"
+            case .easytierPeers(let name): return "easytierPeers:\(name)"
             }
         }
     }
@@ -500,10 +520,25 @@ struct ProxiesPane: View {
     }
 
     private func proxySubtitle(_ p: Profile.Proxy) -> String {
+        let lower = p.type.lowercased()
         // Tailscale 节点没有 server/port 这类配置字段，它在本机 tailnet 里的
         // 地址是登录后由控制面分配的运行时状态。配置里取不到，只能读运行时。
-        if p.type.lowercased() == "tailscale", let ip = tailscaleIP {
+        if (lower == "tailscale" || lower == "ts"), let ip = tailscaleIP {
             return ip
+        }
+        // EasyTier 卡片左下角展示首个启动对等节点（和 WireGuard 展示 endpoint 一致）；
+        // 未填 peers 时退回虚拟 IPv4 或网络名。
+        if lower == "easytier" || lower == "et" {
+            if let peers = p.fields["peers"] {
+                let firstPeer = peers
+                    .split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == " " || $0 == "\t" })
+                    .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty }
+                if let firstPeer { return firstPeer }
+            }
+            if let ipv4 = p.fields["virtual-ipv4"], !ipv4.isEmpty { return ipv4 }
+            if let net = p.fields["network-name"], !net.isEmpty { return net }
+            return ""
         }
         if let server = p.fields["server"], let port = p.fields["port"] {
             return "\(server):\(port)"
