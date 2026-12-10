@@ -84,6 +84,32 @@ NSString *SSHErrnoText(int code) {
     return [NSString stringWithUTF8String:strerror(code)] ?: @"未知错误";
 }
 
+// keyboard-interactive 回调的密码暂存：阻塞会话下回调与 authenticate 在同一
+// I/O 线程同步触发，故用 thread_local 按调用传递，不跨线程共享。
+thread_local const char *gSSHKeyboardInteractivePassword = nullptr;
+
+// libssh2 keyboard-interactive 应答回调：无交互输入通道，每个文本提示都以
+// 配置密码应答（responses 文本由 libssh2 在回调返回后释放，故用 strdup）。
+void SSHKeyboardInteractiveCallback(const char *name, int name_len,
+                                    const char *instruction, int instruction_len,
+                                    int num_prompts,
+                                    const LIBSSH2_USERAUTH_KBDINT_PROMPT *prompts,
+                                    LIBSSH2_USERAUTH_KBDINT_RESPONSE *responses,
+                                    void **abstract) {
+    (void)name;
+    (void)name_len;
+    (void)instruction;
+    (void)instruction_len;
+    (void)prompts;
+    (void)abstract;
+    const char *password = gSSHKeyboardInteractivePassword;
+    const char *answer = password ? password : "";
+    for (int i = 0; i < num_prompts; i++) {
+        responses[i].text = strdup(answer);
+        responses[i].length = (unsigned int)strlen(answer);
+    }
+}
+
 }  // namespace
 
 static void *SSHClientThreadMain(void *context);
@@ -591,6 +617,17 @@ static void *SSHClientThreadMain(void *context);
                                               password, (unsigned int)strlen(password), NULL);
         if (rc == 0 && libssh2_userauth_authenticated(session)) return YES;
         lastFailure = SSHSessionError(session, rc, @"SSH 密码认证失败").localizedDescription;
+
+        // keyboard-interactive 兜底（PAM 二次认证、服务端禁用 password 方法时）：
+        // 回退链顺序 pubkey -> password -> keyboard-interactive，password 已能
+        // 成功登录的服务端行为不变；失败文案形态与上面两个分支一致。
+        const char *previousPassword = gSSHKeyboardInteractivePassword;
+        gSSHKeyboardInteractivePassword = password;
+        rc = libssh2_userauth_keyboard_interactive_ex(
+            session, user, (unsigned int)userLength, SSHKeyboardInteractiveCallback);
+        gSSHKeyboardInteractivePassword = previousPassword;
+        if (rc == 0 && libssh2_userauth_authenticated(session)) return YES;
+        lastFailure = SSHSessionError(session, rc, @"SSH keyboard-interactive 认证失败").localizedDescription;
     }
 
     *error = lastFailure ?: @"SSH 没有可用的认证方式";
