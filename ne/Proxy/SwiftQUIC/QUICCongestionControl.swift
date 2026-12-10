@@ -26,6 +26,10 @@ protocol QUICCongestionControl: AnyObject {
     func nextSendTime(now: Double) -> Double
     func onPacketSent(bytes: Int, now: Double)
     func onPacketsAcked(ackedBytes: Int, packets: Int, now: Double)
+    /// delivery-rate 样本（BBR 用）：一次 ACK 批次里按被确认包的在途快照
+    /// 算出的最大投递速率（字节/秒）。默认不响应（批量 ACK 计数已够的
+    /// 丢包型算法）；BBR 以它替代「50ms 窗口 ACK 计数」的近似采样。
+    func onDeliveryRateSample(rate: Double, now: Double)
     /// 一次丢包检测批次结束时调用（可能包含多个包）。
     func onPacketsLost(bytes: Int, packets: Int, now: Double)
     func onRTTUpdate(smoothedRTT: Double)
@@ -34,6 +38,10 @@ protocol QUICCongestionControl: AnyObject {
     /// RFC 9002 §7.6 持续拥塞：调用方确认持续拥塞区间成立后调用。
     /// 丢包型算法应把窗口压到最小窗口（2×MSS）；Brutal/BBR 不响应。
     func onPersistentCongestion(now: Double)
+}
+
+extension QUICCongestionControl {
+    func onDeliveryRateSample(rate: Double, now: Double) {}
 }
 
 /// quic-go `internal/congestion` 的 pacer 令牌桶模型（pacer.go）：
@@ -432,9 +440,19 @@ final class QUICCubicCongestionControl: QUICCongestionControl {
 /// Startup（2.885 增益）→ Drain（排空排队）→ ProbeBW（1.25/0.75/1… 轮转）
 /// → 每 10s 一次 ProbeRTT（200ms 低窗测真实 RTT）。
 ///
-/// 已知边界：没有 ECN、没有 BBRv2 的 loss/ECN 响应、没有 per-packet 投递
-/// 速率采样（用 50ms 的 ACK 批量采样近似）。丢包时不减窗——这是 BBR 的
-/// 设计，不是遗漏。
+/// 已知边界：没有 ECN、没有 BBRv2 的 loss/ECN 响应。丢包时不减窗——
+/// 这是 BBR 的设计，不是遗漏。
+///
+/// 投递速率采样（对照 BBR draft / Linux tcp_rate 的等价式）：连接层给
+/// 每个在途包记下发送时的投递快照（deliveredAtSend + sentTime +
+/// deliveredTimeAtSend），ACK 到达时按
+///   rate = (deliveredNow - deliveredAtSend)
+///        / max(now - deliveredTimeAtSend, now - sentTime)
+/// 算样本（一次 ACK 批次取被确认包样本的最大值喂进来）。样本以 500ms
+/// 桶聚合进 10s 窗口后取 max，与本类 minRTT 桶窗同一形态—— max 滤波
+/// 只在乎窗口最大值，桶内取 max 不丢信息（边缘桶多保留≤500ms）。
+/// 丢包/虚假丢失的包记录随标记删除、永不进入样本，delivered 计数只在
+/// ACK 时推进，因此快照不会双重计数。
 final class QUICBBRCongestionControl: QUICCongestionControl {
     let name = "bbr"
     let ackRate: Double = 1
@@ -445,7 +463,6 @@ final class QUICBBRCongestionControl: QUICCongestionControl {
     private let drainGain = 1.0 / 2.885
     private let cwndGain = 2.0
     private static let probeBWGains: [Double] = [1.25, 0.75, 1, 1, 1, 1, 1, 1]
-    private static let bwSampleInterval = 0.05
     private static let window10s = 10.0
     private static let probeRTTInterval = 10.0
     private static let probeRTTDuration = 0.2
@@ -461,12 +478,11 @@ final class QUICBBRCongestionControl: QUICCongestionControl {
     private var pacingGain = 2.885
     private var currentCwndGain = 2.0
     private var maxBandwidth: Double = 0
+    /// 500ms 桶聚合的 delivery-rate 样本（桶内取 max），10s 窗口外淘汰。
     private var bandwidthSamples: [(time: Double, value: Double)] = []
     private var minRTT: Double = .infinity
     private var minRTTSamples: [(time: Double, value: Double)] = []
     private var delivered: Int = 0
-    private var lastSampleDelivered: Int = 0
-    private var lastSampleTime: Double = -1
     private var inflight: Int = 0
     private var roundTarget: Int = 0
     private var bandwidthAtRoundStart: Double = 0
@@ -510,27 +526,37 @@ final class QUICBBRCongestionControl: QUICCongestionControl {
         if lastBudgetTime >= 0 { pacingBudget -= Double(bytes) }
     }
 
+    func onDeliveryRateSample(rate: Double, now: Double) {
+        guard rate > 0, rate.isFinite else { return }
+        nowRef = now
+        // 按 500ms 桶聚合（10s 最多 20 个桶），桶内保留最大值；窗口内
+        // 过期桶整桶淘汰，maxBandwidth 是窗口桶最大值——与原 50ms 采样
+        // 的「10s 窗口 max」滤波形态一致，只是样本来源换成了真实的
+        // per-packet 投递快照而非 ACK 计数近似。
+        let bucketTime = floor(now * 2.0) / 2.0
+        if let lastIdx = bandwidthSamples.indices.last,
+           bandwidthSamples[lastIdx].time == bucketTime {
+            if rate > bandwidthSamples[lastIdx].value {
+                bandwidthSamples[lastIdx].value = rate
+            }
+        } else {
+            bandwidthSamples.append((bucketTime, rate))
+            let cutoff = bucketTime - Self.window10s
+            if let firstValid = bandwidthSamples.firstIndex(where: { $0.time >= cutoff }),
+               firstValid > 0 {
+                bandwidthSamples.removeFirst(firstValid)
+            }
+        }
+        var best = 0.0
+        for s in bandwidthSamples where s.value > best { best = s.value }
+        maxBandwidth = best
+    }
+
     func onPacketsAcked(ackedBytes: Int, packets: Int, now: Double) {
         guard ackedBytes > 0 else { return }
         nowRef = now
         delivered += ackedBytes
         inflight = max(0, inflight - ackedBytes)
-
-        if lastSampleTime < 0 {
-            lastSampleTime = now
-            lastSampleDelivered = delivered - ackedBytes
-        }
-        if now - lastSampleTime >= Self.bwSampleInterval {
-            let interval = now - lastSampleTime
-            if interval > 0 {
-                let sample = Double(delivered - lastSampleDelivered) / interval
-                bandwidthSamples.append((now, sample))
-                bandwidthSamples.removeAll { now - $0.time > Self.window10s }
-                maxBandwidth = bandwidthSamples.map(\.value).max() ?? 0
-            }
-            lastSampleTime = now
-            lastSampleDelivered = delivered
-        }
 
         if delivered >= roundTarget {
             roundTarget = delivered + max(window, 4 * mss)

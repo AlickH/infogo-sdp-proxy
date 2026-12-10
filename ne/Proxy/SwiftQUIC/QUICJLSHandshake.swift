@@ -18,8 +18,12 @@ import Foundation
 /// 服务端用同样的方式替换 ServerHello.random；客户端解密成功才算 JLS 认证
 /// 通过（通过后与 Go 客户端一致，跳过证书链校验，但仍校验 CertificateVerify）。
 ///
-/// 只实现 1-RTT 与 PSK 会话恢复（0-RTT）：TLS_AES_128_GCM_SHA256、X25519、
-/// 无客户端证书。HelloRetryRequest / 客户端证书会在握手前明确报错，不静默降级。
+/// 只实现 1-RTT 与 PSK 会话恢复（0-RTT）：无客户端证书。
+/// cipher suite 列表与 key_share 组可由构造参数配置（缺省仍是
+/// TLS_AES_128_GCM_SHA256 + X25519 的历史形态）：SHA384 套件的 transcript
+/// 哈希、HKDF、Finished、binder 与 early traffic 派生全部跟随协商套件；
+/// X25519MLKEM768 经 CryptoKit MLKEM768 生成（与 WireGuard 混合握手的
+/// 同一原语）。HelloRetryRequest / 客户端证书仍会在握手前明确报错。
 ///
 /// 0-RTT：NewSessionTicket 里的 PSK 与 ticket 存进 `QUICSessionCache` 的
 /// 不透明 blob（本文件定义线格式），下一次握手带 pre_shared_key + early_data；
@@ -46,6 +50,15 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
     private let configuration: Configuration
     private let username: Data
     private let password: Data
+    /// 构造时可配的 ClientHello 参数（Dialer 传入；缺省 = 历史固定形态）。
+    private let offeredCipherSuites: [UInt16]
+    private let offeredKeyShareGroups: [UInt16]
+    /// 已接受的 resumption 票所属 suite（binder 在协商前按它派生）。
+    private let resumptionCipherSuite: UInt16?
+    /// ServerHello 选定的 suite；0 = 尚未协商。
+    private var negotiatedCipherSuite: UInt16 = 0
+    /// X25519MLKEM768 的本地 KEM 私钥（只配了该组时生成）。
+    private var mlkemPrivateKey: MLKEM768.PrivateKey?
 
     private var state: State = .idle
     private var buffer: [UInt8] = []
@@ -87,8 +100,17 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
     var earlyDataRejectedHandler: (() -> Void)?
     var secretsHandler: ((Int, Data?, Data?, UInt16) -> Void)?
 
+    /// - Parameters:
+    ///   - cipherSuites: ClientHello 提供的 TLS 1.3 cipher suite（优先序）；
+    ///     只接受 0x1301/0x1302/0x1303。
+    ///   - keyShareGroups: ClientHello 提供的 key_share 组（优先序）与
+    ///     supported_groups；只接受 X25519 (0x001d) 与 X25519MLKEM768
+    ///     (0x11ec)。两个组都配时会发两份 share，服务端选哪组都不需要
+    ///     HelloRetryRequest。缺省 [0x001d] 与改造前逐字节一致。
     init(parameters: QUICHandshakeParameters, username: String,
-         password: String) throws {
+         password: String,
+         cipherSuites: [UInt16] = [0x1301],
+         keyShareGroups: [UInt16] = [0x001d]) throws {
         guard !username.isEmpty, !password.isEmpty else {
             throw QUICJLSError.configuration("JLS 需要非空的 username/password")
         }
@@ -101,6 +123,20 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         guard !parameters.alpn.isEmpty else {
             throw QUICJLSError.configuration("ALPN 不能为空")
         }
+        guard !cipherSuites.isEmpty,
+              cipherSuites.allSatisfy({ [0x1301, 0x1302, 0x1303].contains($0) }),
+              Set(cipherSuites).count == cipherSuites.count else {
+            throw QUICJLSError.configuration(
+                "JLS cipherSuites 非法（只接受 0x1301/0x1302/0x1303 且不重复）")
+        }
+        guard !keyShareGroups.isEmpty,
+              keyShareGroups.allSatisfy({ [0x001d, 0x11ec].contains($0) }),
+              Set(keyShareGroups).count == keyShareGroups.count else {
+            throw QUICJLSError.configuration(
+                "JLS keyShareGroups 非法（只接受 X25519/X25519MLKEM768 且不重复）")
+        }
+        self.offeredCipherSuites = cipherSuites
+        self.offeredKeyShareGroups = keyShareGroups
         configuration = Configuration(
             serverName: parameters.serverName,
             alpn: parameters.alpn,
@@ -110,25 +146,57 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         self.username = Data(username.utf8)
         self.password = Data(password.utf8)
         self.enableEarlyData = parameters.enableEarlyData
+        var acceptedResumptionSuite: UInt16?
         if let blob = parameters.session {
             // blob 是 QUICSessionCache 里的不透明数据；身份/ALPN/位数不匹配时
             // 不复用（例如节点换了 username），而不是拿旧票去试探。
             if let parsed = JLSSessionBlob(data: blob),
                parsed.username == username,
                parsed.alpn == (parameters.alpn.first ?? ""),
-               parsed.cipherSuite == 0x1301 {
+               cipherSuites.contains(parsed.cipherSuite) {
                 resumption = parsed.session
+                acceptedResumptionSuite = parsed.cipherSuite
             } else {
                 resumption = nil
             }
         } else {
             resumption = nil
         }
+        self.resumptionCipherSuite = acceptedResumptionSuite
     }
 
     var isHandshakeComplete: Bool { state == .complete }
     var peerTransportParams: Data { peerTransportParameters }
-    var cipherID: UInt16 { 0x1301 }
+    /// 协商后的 suite；协商前回落到 PSK 所属 suite / 首选 suite（level-1
+    /// 秘密在 ClientHello 构造时就要报给连接层）。
+    var cipherID: UInt16 {
+        negotiatedCipherSuite != 0 ? negotiatedCipherSuite
+            : (resumptionCipherSuite ?? offeredCipherSuites.first ?? 0x1301)
+    }
+
+    private func hashFunction(for suite: UInt16) -> QUICHashFunction {
+        suite == 0x1302 ? .sha384 : .sha256
+    }
+
+    /// 当前密钥调度用的哈希：协商后跟协商套件，协商前跟 PSK 套件/首选套件。
+    private var suiteHash: QUICHashFunction {
+        hashFunction(for: cipherID)
+    }
+
+    private func hashData(_ data: Data, _ hash: QUICHashFunction) -> Data {
+        hash == .sha256 ? Data(SHA256.hash(data: data)) : Data(SHA384.hash(data: data))
+    }
+
+    /// Finished/binder 的 HMAC：算法必须与 suite 哈希一致（SHA384 套件用
+    /// HMAC-SHA384、输出 48 字节），这是本文件此前写死 SHA256 的全部位置。
+    private func macData(key: Data, message: Data, hash: QUICHashFunction) -> Data {
+        if hash == .sha256 {
+            return Data(HMAC<SHA256>.authenticationCode(for: message,
+                                                        using: SymmetricKey(data: key)))
+        }
+        return Data(HMAC<SHA384>.authenticationCode(for: message,
+                                                    using: SymmetricKey(data: key)))
+    }
 
     var sessionBlob: Data? { nil }
     var isSessionReused: Bool { usingPSK }
@@ -156,6 +224,13 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
             throw QUICJLSError.crypto("X25519 密钥生成失败")
         }
         self.publicKey = publicKey
+        if offeredKeyShareGroups.contains(0x11ec) {
+            do {
+                mlkemPrivateKey = try MLKEM768.PrivateKey()
+            } catch {
+                throw QUICJLSError.crypto("ML-KEM-768 密钥生成失败：\(error)")
+            }
+        }
         clientHello = try buildClientHello()
         transcript.append(clientHello)
         state = .waitServerHello
@@ -201,13 +276,13 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
 
     func exportKeyingMaterial(label: Data, context: Data, length: Int) -> Data? {
         guard state == .complete, length > 0 else { return nil }
-        let exporterSecret = Data(Self.deriveSecret(
+        let exporterSecret = Data(deriveSecret(
             secret: masterSecret, label: "exp master",
-            transcriptHash: transcriptAfterServerFinished))
+            transcriptHash: transcriptAfterServerFinished, hash: suiteHash))
         // RFC 8446 §7.5：RFC 5705 exporter 的 label 不再加 "tls13 " 前缀。
-        let contextHash = Data(SHA256.hash(data: context))
+        let contextHash = hashData(context, suiteHash)
         guard let derived = QUICHKDFExpand(
-            QUICHash(rawValue: QUICHashFunction.sha256.rawValue)!, exporterSecret, Self.exporterInfo(label: label,
+            suiteHash.bridge, exporterSecret, Self.exporterInfo(label: label,
                                                        context: contextHash,
                                                        length: length),
             UInt(length)) else { return nil }
@@ -279,16 +354,17 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
               jlsAuthenticated, !resumptionMasterSecret.isEmpty else {
             return
         }
-        let psk = Data(Self.expandLabel(
+        // PSK 长度 = 协商套件哈希长度（SHA384 套件 48 字节）。
+        let psk = Data(expandLabel(
             secret: resumptionMasterSecret, label: "resumption",
-            context: Data(nonce), length: 32))
+            context: Data(nonce), length: suiteHash.length, hash: suiteHash))
         let session = JLSSession(ticket: Data(ticket), psk: psk, ageAdd: ageAdd,
                                  receivedAtMillis: UInt64(
                                     Date().timeIntervalSince1970 * 1000),
                                  lifetimeSeconds: lifetime,
                                  earlyData: earlyData)
         let blob = JLSSessionBlob(
-            cipherSuite: 0x1301, alpn: configuration.alpn.first ?? "",
+            cipherSuite: cipherID, alpn: configuration.alpn.first ?? "",
             username: String(decoding: username, as: UTF8.self),
             session: session)
         sessionHandler?(blob.encoded())
@@ -305,14 +381,14 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         _ = try hello.u16()  // legacy_version
         let random = try hello.bytes(32)
         if Data(random) == Self.helloRetryRequestRandom {
-            throw QUICJLSError.protocolViolation("服务端要求 HelloRetryRequest（JLS 只提供 X25519）")
+            throw QUICJLSError.protocolViolation("服务端要求 HelloRetryRequest（JLS 不实现 HRR）")
         }
         let sessionID = try hello.bytes(Int(try hello.u8()))
         _ = sessionID
         let cipherSuite = try hello.u16()
-        guard cipherSuite == 0x1301 else {
+        guard offeredCipherSuites.contains(cipherSuite) else {
             throw QUICJLSError.protocolViolation(
-                "服务端选择了不支持的 cipher suite 0x\(String(cipherSuite, radix: 16))")
+                "服务端选择了未提供的 cipher suite 0x\(String(cipherSuite, radix: 16))")
         }
         guard try hello.u8() == 0 else {
             throw QUICJLSError.protocolViolation("服务端选择了非零压缩方法")
@@ -338,16 +414,56 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         } else {
             usingPSK = false
         }
+        if usingPSK, let resumptionCipherSuite, cipherSuite != resumptionCipherSuite {
+            // binder 在 ClientHello 里已按 PSK 所属 suite 的哈希算好；服务端
+            // 选别的 suite 后整个密钥调度无法自洽，按协议错误拒绝而不是猜。
+            throw QUICJLSError.protocolViolation(
+                "服务端为 PSK 会话选择了与票面不一致的 cipher suite "
+                + "0x\(String(cipherSuite, radix: 16))（票面 0x\(String(resumptionCipherSuite, radix: 16))）")
+        }
+        negotiatedCipherSuite = cipherSuite
         guard let keyShare = extensions[0x0033]?.first else {
             throw QUICJLSError.protocolViolation("ServerHello 缺少 key_share")
         }
         var share = TLSReader(keyShare)
-        guard try share.u16() == 0x001d else {
-            throw QUICJLSError.protocolViolation("服务端没有选择 X25519（JLS 不支持其他组）")
-        }
-        let peerKey = try share.bytes(Int(try share.u16()))
-        guard peerKey.count == 32 else {
-            throw QUICJLSError.protocolViolation("X25519 公钥长度不是 32")
+        let selectedGroup = try share.u16()
+        let peerShare = try share.bytes(Int(try share.u16()))
+        let sharedSecret: Data
+        switch selectedGroup {
+        case 0x001d:
+            guard offeredKeyShareGroups.contains(0x001d) else {
+                throw QUICJLSError.protocolViolation("服务端选择了未提供的 X25519 组")
+            }
+            guard peerShare.count == 32 else {
+                throw QUICJLSError.protocolViolation("X25519 公钥长度不是 32")
+            }
+            guard let secret = QUICX25519SharedSecret(privateKey, Data(peerShare)) else {
+                throw QUICJLSError.crypto("X25519 共享密钥计算失败")
+            }
+            sharedSecret = secret
+        case 0x11ec:
+            // X25519MLKEM768：server share = ML-KEM 密文(1088) || X25519 公钥(32)，
+            // shared secret = ML-KEM ss(32) || X25519 ss(32)（与 HybridKEM.h 同序）。
+            guard offeredKeyShareGroups.contains(0x11ec), peerShare.count == 1120,
+                  let kemPrivateKey = mlkemPrivateKey else {
+                throw QUICJLSError.protocolViolation(
+                    "服务端选择了 X25519MLKEM768，但本端未提供该组或 share 长度非法")
+            }
+            let kemSecret: Data
+            do {
+                kemSecret = try kemPrivateKey.decapsulate(
+                    Data(peerShare.prefix(1088))).withUnsafeBytes { Data($0) }
+            } catch {
+                throw QUICJLSError.crypto("ML-KEM-768 解封失败：\(error)")
+            }
+            guard let xSecret = QUICX25519SharedSecret(
+                privateKey, Data(peerShare.suffix(32))) else {
+                throw QUICJLSError.crypto("混合组中的 X25519 共享密钥计算失败")
+            }
+            sharedSecret = kemSecret + xSecret
+        default:
+            throw QUICJLSError.protocolViolation(
+                "服务端选择了未提供的 key_share 组 0x\(String(selectedGroup, radix: 16))")
         }
 
         // JLS：ServerHello.random 必须能被 username/password 派生的 key 解开。
@@ -366,13 +482,10 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
             throw QUICJLSError.authentication("恢复会话的 ServerHello 没有通过 JLS 认证")
         }
 
-        guard let sharedSecret = QUICX25519SharedSecret(privateKey, Data(peerKey)) else {
-            throw QUICJLSError.crypto("X25519 共享密钥计算失败")
-        }
         transcript.append(raw)
         deriveHandshakeSecrets(sharedSecret: sharedSecret)
         secretsHandler?(2, serverHandshakeTrafficSecret,
-                        clientHandshakeTrafficSecret, 0x1301)
+                        clientHandshakeTrafficSecret, cipherSuite)
         state = .waitServerFlight
     }
 
@@ -470,7 +583,7 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
             // 仅当 ServerHello 32B AES-256-GCM JLS MAC 已验证通过（jlsAuthenticated == true）
             // 时跳过 CertificateVerify 验签（伪装证书无服务端私钥），后续仍强制校验 Finished MAC。
             if !jlsAuthenticated {
-                let hash = SHA256.hash(data: transcript)
+                let hash = hashData(transcript, suiteHash)
                 var content = Data(repeating: 0x20, count: 64)
                 content.append(Data("TLS 1.3, server CertificateVerify".utf8))
                 content.append(0)
@@ -489,19 +602,18 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
             guard gotEncryptedExtensions, (usingPSK || (gotCertificate && gotCertificateVerify)) else {
                 throw QUICJLSError.protocolViolation("握手消息序列不完整（缺少证书或签名校验）")
             }
-            let hash = SHA256.hash(data: transcript)
-            let finishedKey = Self.expandLabel(
+            let hash = hashData(transcript, suiteHash)
+            let finishedKey = expandLabel(
                 secret: serverHandshakeTrafficSecret, label: "finished",
-                context: Data(), length: 32)
-            let expected = Data(HMAC<SHA256>.authenticationCode(
-                for: Data(hash), using: SymmetricKey(data: Data(finishedKey))))
+                context: Data(), length: suiteHash.length, hash: suiteHash)
+            let expected = macData(key: Data(finishedKey), message: hash, hash: suiteHash)
             let received = Data(raw.dropFirst(4))
             guard received.count == expected.count,
                   Self.constantTimeEqual(received, expected) else {
                 throw QUICJLSError.authentication("服务端 Finished 校验失败")
             }
             transcript.append(raw)
-            transcriptAfterServerFinished = Data(SHA256.hash(data: transcript))
+            transcriptAfterServerFinished = hashData(transcript, suiteHash)
             deriveApplicationSecrets()
             emitClientFinished()
             state = .complete
@@ -513,7 +625,8 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
     // MARK: - TLS 1.3 密钥调度
 
     private func deriveHandshakeSecrets(sharedSecret: Data) {
-        let zeros = [UInt8](repeating: 0, count: 32)
+        let hash = suiteHash
+        let zeros = [UInt8](repeating: 0, count: hash.length)
         // 会话恢复时 Early Secret 的 IKM 是 PSK；否则是 Hash.length 个 0。
         let ikm: [UInt8]
         if usingPSK, let psk = resumption?.psk, !psk.isEmpty {
@@ -521,68 +634,67 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         } else {
             ikm = zeros
         }
-        let earlySecret = QUICHKDF.extract(salt: [], ikm: ikm, hash: .sha256)
+        let earlySecret = QUICHKDF.extract(salt: [], ikm: ikm, hash: hash)
         // Derive-Secret(., "derived", "") 的 context 是空 transcript 的哈希，
         // 不是空字节（RFC 8446 §7.1）。
-        let emptyHash = Data(SHA256.hash(data: Data()))
-        let derived = Self.expandLabel(secret: Data(earlySecret), label: "derived",
-                                       context: emptyHash, length: 32)
+        let emptyHash = hashData(Data(), hash)
+        let derived = expandLabel(secret: Data(earlySecret), label: "derived",
+                                  context: emptyHash, length: hash.length, hash: hash)
         handshakeSecret = Data(QUICHKDF.extract(
-            salt: derived, ikm: [UInt8](sharedSecret), hash: .sha256))
-        let transcriptHash = Data(SHA256.hash(data: transcript))
-        clientHandshakeTrafficSecret = Data(Self.deriveSecret(
+            salt: derived, ikm: [UInt8](sharedSecret), hash: hash))
+        let transcriptHash = hashData(transcript, hash)
+        clientHandshakeTrafficSecret = Data(deriveSecret(
             secret: handshakeSecret, label: "c hs traffic",
-            transcriptHash: transcriptHash))
-        serverHandshakeTrafficSecret = Data(Self.deriveSecret(
+            transcriptHash: transcriptHash, hash: hash))
+        serverHandshakeTrafficSecret = Data(deriveSecret(
             secret: handshakeSecret, label: "s hs traffic",
-            transcriptHash: transcriptHash))
-        let derived2 = Self.expandLabel(secret: handshakeSecret, label: "derived",
-                                        context: emptyHash, length: 32)
+            transcriptHash: transcriptHash, hash: hash))
+        let derived2 = expandLabel(secret: handshakeSecret, label: "derived",
+                                   context: emptyHash, length: hash.length, hash: hash)
         masterSecret = Data(QUICHKDF.extract(
-            salt: derived2, ikm: zeros, hash: .sha256))
+            salt: derived2, ikm: zeros, hash: hash))
     }
 
     private func deriveApplicationSecrets() {
         let transcriptHash = transcriptAfterServerFinished
-        let clientSecret = Self.deriveSecret(secret: masterSecret,
-                                             label: "c ap traffic",
-                                             transcriptHash: transcriptHash)
-        let serverSecret = Self.deriveSecret(secret: masterSecret,
-                                             label: "s ap traffic",
-                                             transcriptHash: transcriptHash)
-        secretsHandler?(3, Data(serverSecret), Data(clientSecret), 0x1301)
+        let clientSecret = deriveSecret(secret: masterSecret,
+                                        label: "c ap traffic",
+                                        transcriptHash: transcriptHash, hash: suiteHash)
+        let serverSecret = deriveSecret(secret: masterSecret,
+                                        label: "s ap traffic",
+                                        transcriptHash: transcriptHash, hash: suiteHash)
+        secretsHandler?(3, Data(serverSecret), Data(clientSecret), cipherID)
     }
 
     private func emitClientFinished() {
-        let finishedKey = Self.expandLabel(secret: clientHandshakeTrafficSecret,
-                                           label: "finished", context: Data(),
-                                           length: 32)
+        let finishedKey = expandLabel(secret: clientHandshakeTrafficSecret,
+                                      label: "finished", context: Data(),
+                                      length: suiteHash.length, hash: suiteHash)
         let hash = transcriptAfterServerFinished
-        let verifyData = Data(HMAC<SHA256>.authenticationCode(
-            for: hash, using: SymmetricKey(data: Data(finishedKey))))
+        let verifyData = macData(key: Data(finishedKey), message: hash, hash: suiteHash)
         var message: [UInt8] = [20, 0, 0, UInt8(verifyData.count)]
         message.append(contentsOf: verifyData)
         handshakeDataHandler?(2, Data(message))
         // resumption_master_secret 的 transcript 到客户端 Finished 为止；
         // 下一个 NewSessionTicket 的 PSK 从它派生。
         transcript.append(Data(message))
-        transcriptAfterClientFinished = Data(SHA256.hash(data: transcript))
-        resumptionMasterSecret = Data(Self.deriveSecret(
+        transcriptAfterClientFinished = hashData(transcript, suiteHash)
+        resumptionMasterSecret = Data(deriveSecret(
             secret: masterSecret, label: "res master",
-            transcriptHash: transcriptAfterClientFinished))
+            transcriptHash: transcriptAfterClientFinished, hash: suiteHash))
     }
 
-    private static func expandLabel(secret: Data, label: String,
-                                    context: Data, length: Int) -> [UInt8] {
+    private func expandLabel(secret: Data, label: String,
+                             context: Data, length: Int, hash: QUICHashFunction) -> [UInt8] {
         QUICHKDF.expandLabel(secret: [UInt8](secret), label: label,
                              context: [UInt8](context), length: length,
-                             hash: .sha256)
+                             hash: hash)
     }
 
-    private static func deriveSecret(secret: Data, label: String,
-                                     transcriptHash: Data) -> [UInt8] {
+    private func deriveSecret(secret: Data, label: String,
+                              transcriptHash: Data, hash: QUICHashFunction) -> [UInt8] {
         expandLabel(secret: secret, label: label,
-                    context: transcriptHash, length: 32)
+                    context: transcriptHash, length: hash.length, hash: hash)
     }
 
     private static func constantTimeEqual(_ a: Data, _ b: Data) -> Bool {
@@ -610,8 +722,10 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
             let body = Self.u16(UInt16(entry.count)) + entry
             extensions += Self.tlsExtension(0x0000, body)
         }
-        // supported_groups: x25519
-        extensions += Self.tlsExtension(0x000a, [0x00, 0x02, 0x00, 0x1d])
+        // supported_groups: 按配置的组列表（优先序）。
+        var groupsBody = Self.u16(UInt16(offeredKeyShareGroups.count * 2))
+        for group in offeredKeyShareGroups { groupsBody += Self.u16(group) }
+        extensions += Self.tlsExtension(0x000a, groupsBody)
         // signature_algorithms：覆盖 ECDSA/RSA-PSS/Ed25519，与 BoringSSL 能验的集合一致。
         let algorithms: [UInt16] = [0x0403, 0x0503, 0x0603, 0x0804, 0x0805,
                                     0x0806, 0x0807, 0x0808]
@@ -632,12 +746,35 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         }
         extensions += Self.tlsExtension(0x0010,
                                         Self.u16(UInt16(alpnBody.count)) + alpnBody)
-        // key_share: client_shares 里只有 x25519 一项
-        var share: [UInt8] = [0x00, 0x1d]
-        share += Self.u16(UInt16(publicKey.count))
-        share.append(contentsOf: publicKey)
+        // key_share: 按配置的组顺序发 share（同一份 X25519 临时密钥同时
+        // 做纯 X25519 share 与混合 share 的 X25519 成分）。
+        var shares: [UInt8] = []
+        for group in offeredKeyShareGroups {
+            switch group {
+            case 0x001d:
+                shares += Self.u16(0x001d)
+                shares += Self.u16(UInt16(publicKey.count))
+                shares.append(contentsOf: publicKey)
+            case 0x11ec:
+                guard let kemPrivateKey = mlkemPrivateKey else {
+                    throw QUICJLSError.crypto("MLKEM768 私钥未生成（先调 start()）")
+                }
+                let kemPublic = kemPrivateKey.publicKey.rawRepresentation
+                guard kemPublic.count == 1184 else {
+                    throw QUICJLSError.crypto(
+                        "ML-KEM-768 公钥长度不是 1184（得到 \(kemPublic.count)）")
+                }
+                // client share = ML-KEM 公钥(1184) || X25519 公钥(32)。
+                shares += Self.u16(0x11ec)
+                shares += Self.u16(UInt16(kemPublic.count + publicKey.count))
+                shares.append(contentsOf: kemPublic)
+                shares.append(contentsOf: publicKey)
+            default:
+                throw QUICJLSError.configuration("不支持的 key_share 组 \(group)")
+            }
+        }
         extensions += Self.tlsExtension(0x0033,
-                                        Self.u16(UInt16(share.count)) + share)
+                                        Self.u16(UInt16(shares.count)) + shares)
         // psk_key_exchange_modes: psk_dhe_ke
         extensions += Self.tlsExtension(0x002d, [0x01, 0x01])
         // quic_transport_parameters
@@ -663,6 +800,9 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         if offeringEarlyData {
             extensions += Self.tlsExtension(0x002a, [])
         }
+        // binder 按 PSK 所属 suite 的哈希（协商前唯一能确定的哈希）。
+        let pskHash = hashFunction(for: resumptionCipherSuite ?? cipherID)
+        let binderLength = pskHash.length
         var binderOffsetFromEnd = 0
         if let session = activeResumption {
             guard session.ticket.count > 0, session.ticket.count <= Int(UInt16.max) else {
@@ -676,13 +816,13 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
             identities += Self.u16(UInt16(session.ticket.count))
             identities += [UInt8](session.ticket)
             identities += Self.u32(obfuscatedAge)
-            // binder 先占位 32 个 0：JLS 认证数据要先按零值算 fake random。
-            let bindersCount = 2 + 1 + 32
+            // binder 先占位 Hash.length 个 0：JLS 认证数据要先按零值算 fake random。
+            let bindersCount = 2 + 1 + binderLength
             var body: [UInt8] = Self.u16(UInt16(identities.count))
             body += identities
-            body += Self.u16(UInt16(1 + 32))
-            body += [32]
-            body += [UInt8](repeating: 0, count: 32)
+            body += Self.u16(UInt16(1 + binderLength))
+            body += [UInt8(binderLength)]
+            body += [UInt8](repeating: 0, count: binderLength)
             extensions += Self.tlsExtension(0x0029, body)
             binderOffsetFromEnd = bindersCount
         }
@@ -691,8 +831,8 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         body += [UInt8](repeating: 0, count: 32)  // random 先清零，JLS 用零版本算 authData
         body.append(UInt8(sessionID.count))
         body += sessionID
-        body += Self.u16(2)  // cipher_suites 向量长度
-        body += Self.u16(0x1301)  // TLS_AES_128_GCM_SHA256
+        body += Self.u16(UInt16(offeredCipherSuites.count * 2))  // cipher_suites 向量长度
+        for suite in offeredCipherSuites { body += Self.u16(suite) }
         body += [0x01, 0x00]  // null compression
         body += Self.u16(UInt16(extensions.count))
         body += extensions
@@ -721,28 +861,28 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
 
         if let session = activeResumption {
             // binder 覆盖「random 已被 JLS 替换后」的整条 ClientHello，但按
-            // RFC 8446 §4.2.11.2 截断 binders 向量（2 + 1 + 32 字节）。
+            // RFC 8446 §4.2.11.2 截断 binders 向量（2 + 1 + Hash.length 字节）。
             let truncated = Data(hello[0..<(hello.count - binderOffsetFromEnd)])
             let earlySecret = QUICHKDF.extract(salt: [], ikm: [UInt8](session.psk),
-                                               hash: .sha256)
-            let binderKey = Self.deriveSecret(
+                                               hash: pskHash)
+            let binderKey = deriveSecret(
                 secret: Data(earlySecret), label: "res binder",
-                transcriptHash: Data(SHA256.hash(data: Data())))
-            let finishedKey = Self.expandLabel(secret: Data(binderKey),
-                                               label: "finished",
-                                               context: Data(), length: 32)
-            let binder = Data(HMAC<SHA256>.authenticationCode(
-                for: Data(SHA256.hash(data: truncated)),
-                using: SymmetricKey(data: Data(finishedKey))))
-            hello.replaceSubrange((hello.count - 32)..<hello.count,
+                transcriptHash: hashData(Data(), pskHash), hash: pskHash)
+            let finishedKey = expandLabel(secret: Data(binderKey),
+                                          label: "finished",
+                                          context: Data(), length: binderLength,
+                                          hash: pskHash)
+            let binder = macData(key: Data(finishedKey),
+                                 message: hashData(truncated, pskHash), hash: pskHash)
+            hello.replaceSubrange((hello.count - binderLength)..<hello.count,
                                   with: [UInt8](binder))
             if offeringEarlyData {
                 // c e traffic 的 transcript 是带真实 binder 的整条 ClientHello。
-                let transcriptHash = Data(SHA256.hash(data: Data(hello)))
-                let earlyTraffic = Data(Self.deriveSecret(
+                let transcriptHash = hashData(Data(hello), pskHash)
+                let earlyTraffic = Data(deriveSecret(
                     secret: Data(earlySecret), label: "c e traffic",
-                    transcriptHash: transcriptHash))
-                secretsHandler?(1, nil, earlyTraffic, 0x1301)
+                    transcriptHash: transcriptHash, hash: pskHash))
+                secretsHandler?(1, nil, earlyTraffic, cipherID)
             }
         }
         earlyDataOffered = offeringEarlyData
@@ -859,7 +999,8 @@ private struct JLSSessionBlob {
               let alpn = Self.readLengthPrefixed16(bytes, &offset),
               let psk = Self.readLengthPrefixed8(bytes, &offset),
               let ticket = Self.readLengthPrefixed16(bytes, &offset),
-              psk.count == 32, !ticket.isEmpty,
+              // PSK 长度 = 票面 suite 的哈希长度（0x1302 时 48）。
+              psk.count == (cipher == 0x1302 ? 48 : 32), !ticket.isEmpty,
               let usernameText = String(bytes: username, encoding: .utf8),
               let alpnText = String(bytes: alpn, encoding: .utf8) else {
             return nil

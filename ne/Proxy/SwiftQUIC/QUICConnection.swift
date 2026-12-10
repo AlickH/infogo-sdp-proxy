@@ -383,6 +383,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
     // 拥塞控制（可插拔：NewReno / Brutal）
     private var congestionControl: QUICCongestionControl = QUICNewRenoCongestionControl()
     private var bytesInFlight = 0
+    /// application 空间累计确认字节（只在 ACK 时推进）与最近一次推进
+    /// 时刻：发送记录的 delivery-rate 快照从这两个值取。
+    private var deliveredBytes = 0
+    private var lastDeliveredTime: Double = 0
     private var pendingLossCount = 0
     private var pendingLossBytes = 0
     /// 上次发送尝试是否只被 pacing 挡住（用于补一个准确的唤醒定时器）。
@@ -1746,6 +1750,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
         largestAckedPacketNumber = [:]
         lastAckElicitingTime = [:]
         bytesInFlight = 0
+        deliveredBytes = 0
+        lastDeliveredTime = 0
         pendingLossCount = 0
         pendingLossBytes = 0
         resetCongestionPeriod()
@@ -2567,6 +2573,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         var ackedCount = 0
         var largestPacket: QUICSentPacket?
         var keyUpdateConfirmed = false
+        var ackedAppPackets: [QUICSentPacket] = []
         if let sentMap = sentPackets[space], !sentMap.isEmpty,
            let oldest = oldestSentNumber[space],
            let largestSent = largestSentPacketNumber[space] {
@@ -2590,6 +2597,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                             if num == ack.largestAcknowledged { largestPacket = packet }
                             ackedBytes += packet.size
                             ackedCount += 1
+                            if space == .application { ackedAppPackets.append(packet) }
                             bytesInFlight -= packet.size
                             if keyUpdatePendingAck, packet.keyPhase == applicationWritePhase {
                                 keyUpdateConfirmed = true
@@ -2613,6 +2621,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                     if number == ack.largestAcknowledged { largestPacket = packet }
                     ackedBytes += packet.size
                     ackedCount += 1
+                    if space == .application { ackedAppPackets.append(packet) }
                     bytesInFlight -= packet.size
                     if keyUpdatePendingAck, packet.keyPhase == applicationWritePhase {
                         keyUpdateConfirmed = true
@@ -2629,6 +2638,30 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
         let spaceLargestAcked = max(largestAckedPacketNumber[space] ?? 0, ack.largestAcknowledged)
         largestAckedPacketNumber[space] = spaceLargestAcked
+        if space == .application, ackedCount > 0 {
+            // 先把本批确认计入 delivered 总账，再用各被确认包的发送快照
+            // 算 delivery-rate 样本（Linux tcp_rate / BBR draft 等价式）：
+            //   delta    = deliveredNow - packet.deliveredAtSend
+            //   interval = max(now - packet.deliveredTimeAtSend,
+            //                  now - packet.sentTime)
+            // 一批取最大值后喂给 CC（只有 BBR 消费），先于 onPacketsAcked
+            // 是为了让其本轮的窗口/pacing 模型用上新样本。虚假丢失的包
+            // 记录已在 markLost 时删除，不会进入 ackedAppPackets。
+            deliveredBytes += ackedBytes
+            lastDeliveredTime = now
+            var bestRate = 0.0
+            for packet in ackedAppPackets {
+                let delta = deliveredBytes - packet.deliveredAtSend
+                guard delta > 0 else { continue }
+                let interval = max(now - packet.deliveredTimeAtSend,
+                                   now - packet.time)
+                guard interval >= 0.001 else { continue }
+                bestRate = max(bestRate, Double(delta) / interval)
+            }
+            if bestRate > 0 {
+                congestionControl.onDeliveryRateSample(rate: bestRate, now: now)
+            }
+        }
         if ackedCount > 0 {
             congestionControl.onPacketsAcked(ackedBytes: ackedBytes,
                                              packets: ackedCount, now: now)
@@ -4005,7 +4038,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
             sentPackets[space]?[number] = QUICSentPacket(
                 number: number, time: now,
                 size: packetSize, frames: frames,
-                keyPhase: space == .application ? applicationWritePhase : nil)
+                keyPhase: space == .application ? applicationWritePhase : nil,
+                deliveredAtSend: space == .application ? deliveredBytes : 0,
+                deliveredTimeAtSend: space == .application
+                    ? (lastDeliveredTime > 0 ? lastDeliveredTime : now) : 0)
             if oldestSentNumber[space] == nil { oldestSentNumber[space] = number }
             bytesInFlight += packetSize
             stats.bytesInFlight = bytesInFlight
@@ -5035,6 +5071,12 @@ struct QUICSentPacket {
     let frames: [QUICSentFrame]
     /// 1-RTT 包发送时所在的 Key Phase；握手阶段为 nil。
     let keyPhase: UInt8?
+    /// BBR delivery-rate 快照（仅 application 空间有意义）：发送时刻已
+    /// 确认字节数、以及 delivered 计数最近一次推进的时刻。ACK 时样本
+    /// 分子/分母都从这里取，保证重传（新包号新快照）与虚假丢失（记录
+    /// 已删、不会进 ACK 批次）不双重计数。
+    var deliveredAtSend: Int = 0
+    var deliveredTimeAtSend: Double = 0
 }
 
 /// 按 offset 重组的接收缓冲（QUIC 数据可能乱序到达）。

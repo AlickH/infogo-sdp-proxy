@@ -103,6 +103,7 @@ struct HTTP3FrameParser {
         case settings(Data)
         case goaway(UInt64)
         case data(Data)
+        case pushPromise(Data)
         case ignored(UInt64)
     }
 
@@ -144,6 +145,8 @@ struct HTTP3FrameParser {
                                 "GOAWAY 有多余字节")
                         }
                         return .goaway(streamID)
+                    case HTTP3FrameType.pushPromise.rawValue:
+                        return .pushPromise(payload)
                     default: return .ignored(type)
                     }
                 }
@@ -464,6 +467,15 @@ final class HTTP3Request: @unchecked Sendable {
                     case .data(let chunk):
                         masqueLog("H3 DATA stream=\(self.streamID) \(chunk.count)B")
                         self.emit(.body(chunk))
+                    case .pushPromise:
+                        // 本端从未在控制流上发送 MAX_PUSH_ID 帧（encodeSettings
+                        // 不广告、bootstrap 也不发），服务端推送属于未协商能力：
+                        // RFC 9114 §4.1/§6.1 要求按连接错误 H3_FRAME_UNEXPECTED
+                        // (0x105) 终结整条连接，不能只失败当前请求流。
+                        client?.failOnQueue(HTTP3Error.protocolViolation(
+                            "未协商 MAX_PUSH_ID 时收到 PUSH_PROMISE"
+                                + "（H3_FRAME_UNEXPECTED 0x105）"))
+                        return
                     case .ignored:
                         break
                     case .settings, .goaway:
@@ -584,7 +596,23 @@ private final class HTTP3ControlStreamReader {
             // RFC 9114 §7.3：收到 GOAWAY 后不得再开 ≥ 该 ID 的新流；
             // 已有流继续，排空后由 client 关连接。ID 增大为连接错误。
             return client.noteGoaway(streamID)
-        case .data, .headers, .ignored:
+        case .data:
+            // RFC 9114 §6.1：控制流上只允许控制帧，DATA 是连接错误
+            // H3_FRAME_UNEXPECTED (0x105)，不能放行当作请求体。
+            client.failOnQueue(HTTP3Error.protocolViolation(
+                "控制流上收到 DATA 帧（H3_FRAME_UNEXPECTED 0x105）"))
+            return false
+        case .headers:
+            client.failOnQueue(HTTP3Error.protocolViolation(
+                "控制流上收到 HEADERS 帧（H3_FRAME_UNEXPECTED 0x105）"))
+            return false
+        case .pushPromise:
+            // PUSH_PROMISE 只能出现在请求流上且须先协商 MAX_PUSH_ID；
+            // 控制流上同样是 H3_FRAME_UNEXPECTED (0x105)。
+            client.failOnQueue(HTTP3Error.protocolViolation(
+                "控制流上收到 PUSH_PROMISE 帧（H3_FRAME_UNEXPECTED 0x105）"))
+            return false
+        case .ignored:
             return true
         }
     }
