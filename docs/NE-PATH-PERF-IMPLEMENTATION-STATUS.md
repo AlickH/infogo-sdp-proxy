@@ -81,3 +81,13 @@
 4. 用环境变量做 A/B：`SDP_PROCESS_LOOKUP=sync`、`SDP_HEV_TCP_BUFFER`、
    `SDP_LWIP_INPUT_BATCH=0`、`SDP_RELAY_CHUNK`；每档至少 3 轮。
 5. 回填清单 0.1/4.2/5.3–5.5，按附录 B 判定；未达标项记录后续工作包。
+
+## 2026-12-12 睡前最终状态
+
+- 性能清单可离线实施项已全部落地；`scripts/run-ne-perf-selftests.sh` 十项全 PASS。
+- 形式化审计额外修复 11 个正确性缺陷，`python3 Verification/formal_verifier.py`
+  24/24 PROVED、0 REFUTED。
+- FlameNE 全量 Swift 编译 0 error；本机无签名身份，停在 `Embed FlameHelper`
+  codesign，属环境限制。
+- 醒来后可执行：真机 Release 安装 → 第 0 章四组负载基线 → A/B 与验收；
+  具体命令见 `docs/NE-PATH-PERF-BASELINE.md` 与清单第 0 章。

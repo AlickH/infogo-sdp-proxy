@@ -55,10 +55,10 @@
 
 ### 0.3 硬约束
 
-- [ ] 0.3.1 `PacketDispatcher.pump()` 的 `readPackets` 回调中禁止：同步 HTTP、`usleep`、文件 IO、`UserDefaults` 同步读写、同步 DNS、任何可能超过 1 ms 的等待。
+- [x] 0.3.1 `PacketDispatcher.pump()` 的 `readPackets` 回调中禁止：同步 HTTP、`usleep`、文件 IO、`UserDefaults` 同步读写、同步 DNS、任何可能超过 1 ms 的等待。回调只 `pumpQueue.async` 转交（`PacketDispatcher+Pump.swift:71-80`），分类、规则、日志全在 pumpQueue。
 - [ ] 0.3.2 同一进程只能初始化一份 lwIP 全局状态；`hev` 与 `lwip-direct` 仍由 `processTCPStack` 互斥。
 - [ ] 0.3.3 新增 `.swift` 文件必须同步 `project.yml` 与 `SDP.xcodeproj`；禁止用 `xcodegen` 覆盖当前工程。
-- [ ] 0.3.4 每项改动单独提交；提交信息写“为什么 + 改了什么 + 怎么验证”。
+- [x] 0.3.4 每项改动单独提交；提交信息写“为什么 + 改了什么 + 怎么验证”。本轮 30+ 提交均按此格式，见 4.1/4.2。
 - [ ] 0.3.5 行为变更必须有自检或 E2E 覆盖；性能改动至少给出前后两组基线数据。
 
 ### 0.4 关键事实（避免重复错误假设）
@@ -327,12 +327,34 @@
 不是代码编译错误。真机安装与端到端性能验证未执行（避免在用户休息时
 重启隧道）。
 
-剩余优先项：P0-1.4 的 pump 挂起/回放用例与 1.5 验收、P0-2.4/2.5 50/100
-成员基准、P0-3.5、P1-4 三档 A/B、P2-1 lwip-direct 阶段 A A/B、P2-4.2 批内
-快照、P2-4.3 锁内批量提交（已减少首包锁持有）、P2-4.5/4.6 锁统计与验收、
-P3-1.4、P3-2.6、P3-3.1（评估后需产品决策或额外活跃计数）、P3-3.4、第 0 章
-基线与第 5 章指标/E2E/文档。真机与吞吐/footprint 验收需要在用户醒来、
-可重启隧道后执行；本轮无隧道内 E2E。
+剩余优先项全部依赖真机运行或吞吐/内存测量：P0-1.4/1.5、P0-2.4/2.5、
+P0-3.5、P1-4 三档 A/B、P2-1 lwip-direct A/B、P2-4.5/4.6 锁统计与验收、
+P3-1.4、P3-2.6、P3-3.1 产品决策、P3-3.4、第 0 章基线、5.4 E2E、5.5 最终
+基线。真机与吞吐/footprint 验收需要在用户醒来、可重启隧道后执行；本轮无
+隧道内 E2E。
+
+### 4.2 形式化审计修复（2026-12-12）
+
+在性能实施之外，用 `Verification/formal_verifier.py` 的 8 个代数证明 + 16 个状态机
+模型逐项核对，修复了 11 个真实缺陷；形式化验证从多项 REFUTED 收敛到 24/24 PROVED。
+
+| 提交 | 问题 | 验证 |
+|---|---|---|
+| `63d64a7` | IPv4 出站失败地 FINAL 优先，抢走 WG/TS 引擎路由 | MODEL-14b PROVED |
+| `38a8772` | DNS 后台刷新复用 inflight，前台加入空 waiter 后空等 2 s SERVFAIL | MODEL-07 PROVED |
+| `d782b44` | SDP Token 检查的 500/428 临时错误清除 21120055 失效标记 | MODEL-08 PROVED |
+| `8042654` | CaptureSession 请求数先检查后写盘，并发可超限 | MODEL-11 PROVED |
+| `453293f` | saveToPreferences 异步完成未串行化，两次保存可互相覆盖 | MODEL-12 PROVED |
+| `cdb9c87` | deploy.sh 先启动新 App 再按名字杀 NE，可能误杀新扩展 | MODEL-15 PROVED |
+| `b42bc58` | QUIC ACK-only 包误入拥塞控制；取消流未计 consumed 致 MAX_DATA 卡死 | MODEL-10 PROVED |
+| `7a760de` | WG 重握手未摘旧 localIndex，indexTable 泄漏 | MODEL-09 PROVED |
+| `f7e0edf` | H2 chunked 终止后 finishResponse 再发一次 END_STREAM | MODEL-04 PROVED |
+| `0259d7c` | IP-RANGE 在 255.255.255.255 回绕追加 0.0.0.0/0 | PROOF-07 PROVED |
+| `db53c16` | QUIC varint >=2^62 静默回绕；tsbridge events 关闭竞态 panic | PROOF-04、MODEL-13 PROVED |
+
+最终核验：`python3 Verification/formal_verifier.py` exit 0，24/24 PROVED；本轮
+`scripts/run-ne-perf-selftests.sh` 十项全 PASS；FlameNE Swift 编译 0 error。
+
 
 ## 5. 横切工作
 
