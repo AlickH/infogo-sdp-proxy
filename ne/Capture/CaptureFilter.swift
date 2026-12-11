@@ -13,14 +13,10 @@ import Foundation
 /// 默认排除 Apple / iCloud / 崩溃上报这些「噪声但大量」的目标：它们占请求
 /// 数的绝大多数，对排查没有帮助，还会让真正关心的请求被挤掉。用户可以关掉。
 struct CaptureFilter: Equatable {
-    /// 只保留 HTTP/HTTPS 事务（关掉则连 raw TCP 连接也记录）。
-    var httpOnly = true
     /// 隐藏 Apple / iCloud / App Store 相关域名。
     var hideApple = true
     /// 隐藏崩溃上报与统计域名。
     var hideCrashReporters = true
-    /// 隐藏 UDP 会话记录。
-    var hideUDP = false
     /// 只保留 URL 里含任一关键词的事务；空表示不限制。
     var keywords: [String] = []
     /// 只保留 URL 匹配该通配符模式的事务（`*` / `?`）；nil 表示不限制。

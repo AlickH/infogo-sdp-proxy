@@ -73,6 +73,7 @@ struct MITMDataPathSelfTest {
         let cfg: [String: Any] = [
             "mitm": [
                 "enabled": true,
+                "ca-trusted": true,
                 "hostname": ["spike.example.com"],
                 "ca-cert-path": trustPath,
                 "ca-key-path": keyPEMPath,
@@ -163,7 +164,7 @@ struct MITMDataPathSelfTest {
                 let inner = DispatchSemaphore(value: 0)
                 Task {
                     let ok = await runtime.intercept(
-                        clientFD: clientFD, host: host, port: 443,
+                        clientFD: clientFD, host: host, port: 443, poolEgressID: "DIRECT",
                         dialUpstream: { upstreamHost, _, override in
                             upstreamCount.increment()
                             dialedHosts.append(upstreamHost)
@@ -761,7 +762,8 @@ print(json.dumps(out))
             let inner = DispatchSemaphore(value: 0)
             Task {
                 _ = await runtime.intercept(clientFD: clientFD, host: host,
-                                            port: 443, dialUpstream: { _, _, _ in
+                                            port: 443, poolEgressID: "DIRECT",
+                                            dialUpstream: { _, _, _ in
                     try TestTCPProxyStream.connect(host: "127.0.0.1", port: originPort)
                 })
                 inner.signal()
@@ -820,7 +822,8 @@ print(json.dumps(out))
             let inner = DispatchSemaphore(value: 0)
             Task {
                 _ = await runtime.intercept(clientFD: clientFD, host: host,
-                                            port: 443, dialUpstream: { _, _, _ in
+                                            port: 443, poolEgressID: "DIRECT",
+                                            dialUpstream: { _, _, _ in
                     try TestTCPProxyStream.connect(host: "127.0.0.1", port: originPort)
                 })
                 inner.signal()
@@ -876,7 +879,8 @@ print(json.dumps(out))
             let inner = DispatchSemaphore(value: 0)
             Task {
                 _ = await runtime.intercept(clientFD: clientFD, host: host,
-                                            port: 443, dialUpstream: { _, _, _ in
+                                            port: 443, poolEgressID: "DIRECT",
+                                            dialUpstream: { _, _, _ in
                     try TestTCPProxyStream.connect(host: "127.0.0.1", port: originPort)
                 })
                 inner.signal()
@@ -1039,7 +1043,7 @@ print(json.dumps(out))
         print("== CA 自举 ==")
         let dir = workspace.root.appendingPathComponent("ca-bootstrap", isDirectory: true)
         try? FileManager.default.removeItem(at: dir)
-        let cfg: [String: Any] = ["mitm": ["enabled": true,
+        let cfg: [String: Any] = ["mitm": ["enabled": true, "ca-trusted": true,
                                            "hostname": ["spike.example.com"]]]
         let certURL = dir.appendingPathComponent("ca-cert.pem")
         let keyURL = dir.appendingPathComponent("ca-key.pem")
@@ -1153,6 +1157,7 @@ print(json.dumps(out))
         let cfg: [String: Any] = [
             "mitm": [
                 "enabled": true,
+                "ca-trusted": true,
                 "hostname": ["spike.example.com"],
                 "ca-cert-path": certPath,
                 "ca-key-path": keyPath,

@@ -35,9 +35,7 @@ struct CaptureConfig: Equatable {
                                           fallback: false, issues: &issues)
 
         if let filterRaw = raw["filter"] as? [String: Any] {
-            config.filter.httpOnly = ConfigValue.bool(
-                filterRaw, "http-only", path: "capture.filter.http-only",
-                fallback: true, issues: &issues)
+            // `http-only` / `hide-udp` 已移除：当前通路只有 HTTP 事务，旧键直接忽略。
             config.filter.hideApple = ConfigValue.bool(
                 filterRaw, "hide-apple", path: "capture.filter.hide-apple",
                 fallback: true, issues: &issues)
@@ -45,9 +43,6 @@ struct CaptureConfig: Equatable {
                 filterRaw, "hide-crash-reporters",
                 path: "capture.filter.hide-crash-reporters",
                 fallback: true, issues: &issues)
-            config.filter.hideUDP = ConfigValue.bool(
-                filterRaw, "hide-udp", path: "capture.filter.hide-udp",
-                fallback: false, issues: &issues)
             config.filter.keywords = ConfigValue.stringList(
                 filterRaw, "keywords", path: "capture.filter.keywords", issues: &issues)
             if let pattern = filterRaw["pattern"] as? String, !pattern.isEmpty {
@@ -74,15 +69,35 @@ struct CaptureConfig: Equatable {
         }
 
         if let limitsRaw = raw["limits"] as? [String: Any] {
-            config.limits.seconds = TimeInterval(ConfigValue.int(
-                limitsRaw, "seconds", path: "capture.limits.seconds",
-                fallback: 180, issues: &issues))
-            config.limits.requests = ConfigValue.int(
-                limitsRaw, "requests", path: "capture.limits.requests",
-                fallback: 100, issues: &issues)
-            config.limits.bytes = ConfigValue.uint64(
-                limitsRaw, "bytes", path: "capture.limits.bytes",
-                fallback: 50 * 1024 * 1024, issues: &issues)
+            // 负数回退默认值而不是 0（不限）：`ConfigValue.int` 对负数返回 0，
+            // 在这一层先拦住，避免误写成无限额。
+            if Self.isNegativeNumber(limitsRaw, "seconds") {
+                config.limits.seconds = 180
+                issues.append(.error("capture.limits.seconds",
+                                     "不能为负数，已回退默认值 180"))
+            } else {
+                config.limits.seconds = TimeInterval(ConfigValue.int(
+                    limitsRaw, "seconds", path: "capture.limits.seconds",
+                    fallback: 180, issues: &issues))
+            }
+            if Self.isNegativeNumber(limitsRaw, "requests") {
+                config.limits.requests = 100
+                issues.append(.error("capture.limits.requests",
+                                     "不能为负数，已回退默认值 100"))
+            } else {
+                config.limits.requests = ConfigValue.int(
+                    limitsRaw, "requests", path: "capture.limits.requests",
+                    fallback: 100, issues: &issues)
+            }
+            if Self.isNegativeNumber(limitsRaw, "bytes") {
+                config.limits.bytes = 50 * 1024 * 1024
+                issues.append(.error("capture.limits.bytes",
+                                     "不能为负数，已回退默认值 \(50 * 1024 * 1024)"))
+            } else {
+                config.limits.bytes = ConfigValue.uint64(
+                    limitsRaw, "bytes", path: "capture.limits.bytes",
+                    fallback: 50 * 1024 * 1024, issues: &issues)
+            }
         }
 
         if let bodiesRaw = raw["bodies"] as? [String: Any] {
@@ -134,9 +149,15 @@ struct CaptureConfig: Equatable {
             }
         }
 
-        config.retentionDays = ConfigValue.int(raw, "retention-days",
-                                               path: "capture.retention-days",
-                                               fallback: 7, issues: &issues)
+        if Self.isNegativeNumber(raw, "retention-days") {
+            config.retentionDays = 7
+            issues.append(.error("capture.retention-days",
+                                 "不能为负数，已回退默认值 7"))
+        } else {
+            config.retentionDays = ConfigValue.int(raw, "retention-days",
+                                                   path: "capture.retention-days",
+                                                   fallback: 7, issues: &issues)
+        }
 
         // 交叉校验：body 总量比整个会话的字节上限还大，说明两个数字互相矛盾
         // （会话先因 size-limit 结束，body 永远到不了自己的上限）。
@@ -154,5 +175,18 @@ struct CaptureConfig: Equatable {
                                    "只有关键词过滤，注意匹配的是完整 URL（含域名与路径）"))
         }
         return (config, issues)
+    }
+
+    /// 原始配置值是否为负数（与 `ConfigValue.int` 接受的 Int/Double/字符串一致）。
+    private static func isNegativeNumber(_ raw: [String: Any], _ key: String) -> Bool {
+        guard let value = raw[key] else { return false }
+        if let int = value as? Int { return int < 0 }
+        if let double = value as? Double { return double < 0 }
+        if let number = value as? NSNumber { return number.doubleValue < 0 }
+        if let text = value as? String {
+            if let int = Int(text) { return int < 0 }
+            if let double = Double(text) { return double < 0 }
+        }
+        return false
     }
 }

@@ -144,9 +144,12 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         syncSurgeSettingsIfPresent(parsedProfile)
     }
 
-    /// 当配置（如 Surge `.conf`）显式声明了 `[General]`、`[MITM]`、`[URL Rewrite]` 时，
+    /// 当配置（如 Surge `.conf`）显式声明了 `[General]` 或 `[URL Rewrite]` 时，
     /// 将其非空项同步到本机运行设置并刷新 `ne-config.json`；未声明的段落恢复本机用户设置，
     /// 避免上一个配置的覆盖项残留到下一个配置。
+    ///
+    /// `[MITM]` 的安全开关与 CA 材料不从配置同步：它们只由本机 UI 决定，
+    /// 配置文件无权打开解密、放宽证书校验或改写本机证书材料。
     private func syncSurgeSettingsIfPresent(_ parsed: Profile) {
         // 按当前编译平台过滤 `[General]`：自动忽略非当前平台专属或 `#!platform=` 限定的字段，
         // 同时保留 `parsed.general` 原值以支持跨端配置无损保存。
@@ -263,71 +266,42 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             externalControllerTLS: g.hasGeneralSection ? (g.httpAPITLS ?? false) : false,
             dnsFallbackSystem: g.hasGeneralSection ? g.dnsFallbackSystem : nil
         )
-        let hasMITM = parsed.mitm.hasMITMSection
-        let hasRewrites = !parsed.urlRewrites.isEmpty
-        if hasMITM || hasRewrites {
-            let enabled = parsed.mitm.enabled ?? MITMSettings.isEnabled
-            let h2 = parsed.mitm.h2 ?? MITMSettings.isH2Enabled
-            let skipVerify = parsed.mitm.skipServerCertVerify ?? MITMSettings.skipServerCertVerify
-            let autoQUIC = parsed.mitm.autoQUICBlock ?? MITMSettings.isAutoQUICBlockEnabled
-            var syncedHostEntries: [MITMSettings.HostnameEntry]? = nil
-            if let activeHosts = parsed.mitm.hostnames {
-                var list = activeHosts.map { MITMSettings.HostnameEntry(pattern: $0, enabled: true) }
-                let activeSet = Set(activeHosts.map { $0.lowercased() })
-                for disabled in parsed.mitm.disabledHostnames where !activeSet.contains(disabled.lowercased()) {
-                    list.append(MITMSettings.HostnameEntry(pattern: disabled, enabled: false))
-                }
-                syncedHostEntries = list
-            } else if !parsed.mitm.disabledHostnames.isEmpty {
-                syncedHostEntries = parsed.mitm.disabledHostnames.map {
-                    MITMSettings.HostnameEntry(pattern: $0, enabled: false)
-                }
-            }
-            let hostText = syncedHostEntries.map { $0.filter(\.enabled).map(\.pattern).joined(separator: "\n") }
-                ?? MITMSettings.hostnameText
+        // 只有 URL 重写规则同步到 MITMSettings：`[MITM]` 的开关、解密名单、
+        // CA 材料与服务器证书只认本机 UI 的当前值，配置文件不得覆盖，
+        // 无 `[MITM]` 段时也不得清空本机已存的 CA 材料。
+        if !parsed.urlRewrites.isEmpty {
             var rewriteText = MITMSettings.rewriteText
-            if hasRewrites {
-                let items: [[String: Any]] = parsed.urlRewrites.enumerated().map { idx, rw in
-                    var obj: [String: Any] = [
-                        "id": "surge-rw-\(idx + 1)",
-                        "type": rw.mode == "reject" ? "reject" : "url",
-                        "match": rw.pattern,
-                    ]
-                    if !rw.replacement.isEmpty {
-                        obj["replace"] = rw.replacement
-                    }
-                    return obj
+            let items: [[String: Any]] = parsed.urlRewrites.enumerated().map { idx, rw in
+                var obj: [String: Any] = [
+                    "id": "surge-rw-\(idx + 1)",
+                    "type": rw.mode == "reject" ? "reject" : "url",
+                    "match": rw.pattern,
+                ]
+                if !rw.replacement.isEmpty {
+                    obj["replace"] = rw.replacement
                 }
-                if let data = try? JSONSerialization.data(withJSONObject: items, options: [.prettyPrinted]),
-                   let json = String(data: data, encoding: .utf8) {
-                    rewriteText = json
-                }
+                return obj
+            }
+            if let data = try? JSONSerialization.data(withJSONObject: items, options: [.prettyPrinted]),
+               let json = String(data: data, encoding: .utf8) {
+                rewriteText = json
             }
             MITMSettings.save(
-                enabled: enabled,
-                hostnameText: hostText,
+                enabled: MITMSettings.isEnabled,
+                hostnameText: MITMSettings.hostnameText,
                 capture: MITMSettings.isCaptureEnabled,
                 rewriteText: rewriteText,
                 upstreamCAPath: MITMSettings.upstreamCAPath,
                 scriptRequest: MITMSettings.scriptRequestText,
                 scriptResponse: MITMSettings.scriptResponseText,
-                skipServerCertVerify: skipVerify,
-                h2: h2,
-                autoQUICBlock: autoQUIC,
+                skipServerCertVerify: MITMSettings.skipServerCertVerify,
+                h2: MITMSettings.isH2Enabled,
+                autoQUICBlock: MITMSettings.isAutoQUICBlockEnabled,
                 serverCertificates: MITMSettings.serverCertificates,
-                caP12: parsed.mitm.caP12,
-                caPassphrase: parsed.mitm.caPassphrase,
-                hostnameEntries: syncedHostEntries)
-            MergedTunnel.shared.refreshMITMConfig()
-        } else if !MITMSettings.caP12.isEmpty || !MITMSettings.caPassphrase.isEmpty {
-            MITMSettings.save(
-                enabled: MITMSettings.isEnabled,
-                hostnameText: MITMSettings.hostnameText,
-                capture: MITMSettings.isCaptureEnabled,
-                rewriteText: MITMSettings.rewriteText,
-                upstreamCAPath: MITMSettings.upstreamCAPath,
-                caP12: "",
-                caPassphrase: "")
+                maskSensitiveHeaders: MITMSettings.maskSensitiveHeaders,
+                caP12: MITMSettings.caP12,
+                caPassphrase: MITMSettings.caPassphrase,
+                hostnameEntries: MITMSettings.hostnameEntries)
             MergedTunnel.shared.refreshMITMConfig()
         }
     }
@@ -1157,8 +1131,52 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
 
     /// 导出：写到临时目录，交给调用方弹保存面板
     func exportText(_ id: String) -> String? {
-        if id == activeID { return text }
-        return ProfileCatalog.read(id)
+        let raw = id == activeID ? text : ProfileCatalog.read(id)
+        return raw.map(Self.strippingMITMCredentials)
+    }
+
+    /// 剥离 [MITM] 段的 ca-p12 与 ca-passphrase 两行（含 ca-p12 的 Base64 续行）。
+    /// 续行判定与 ProfileSurge 的解析口径一致：赋值行之后、下一赋值行之前的纯 Base64 行。
+    private static func strippingMITMCredentials(_ text: String) -> String {
+        func isAssignment(_ lower: String, name: String) -> Bool {
+            guard lower.hasPrefix(name) else { return false }
+            return lower.dropFirst(name.count).trimmingCharacters(in: .whitespaces).hasPrefix("=")
+        }
+        func isBase64Continuation(_ trimmed: String) -> Bool {
+            guard !trimmed.isEmpty else { return false }
+            if let eq = trimmed.firstIndex(of: "="),
+               !trimmed[eq...].allSatisfy({ $0 == "=" }) { return false }
+            return trimmed.unicodeScalars.allSatisfy { sc in
+                (sc.value >= 65 && sc.value <= 90) || (sc.value >= 97 && sc.value <= 122)
+                    || (sc.value >= 48 && sc.value <= 57) || sc == "+" || sc == "/" || sc == "="
+            }
+        }
+        var inMITM = false
+        var droppingP12Continuation = false
+        var out: [String] = []
+        for rawLine in text.components(separatedBy: "\n") {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = trimmed.lowercased()
+            if lower.hasPrefix("[") && lower.contains("]") {
+                inMITM = lower == "[mitm]"
+                droppingP12Continuation = false
+                out.append(rawLine)
+                continue
+            }
+            if inMITM {
+                if droppingP12Continuation {
+                    if isBase64Continuation(trimmed) { continue }
+                    droppingP12Continuation = false
+                }
+                if isAssignment(lower, name: "ca-passphrase") { continue }
+                if isAssignment(lower, name: "ca-p12") {
+                    droppingP12Continuation = true
+                    continue
+                }
+            }
+            out.append(rawLine)
+        }
+        return out.joined(separator: "\n")
     }
 
     // MARK: - 默认档案

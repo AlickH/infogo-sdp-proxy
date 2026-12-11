@@ -27,7 +27,12 @@ final class H2UpstreamStream: @unchecked Sendable {
     private var bodyMode: BodyMode = .none
     private var remainingBody = 0
     private var chunkDecoder = ChunkedBodyDecoder()
-    private var pendingBody: [Data] = []
+    /// 未分发完的发送组：开流前积压与分发期间新到的 send 都先进这里，按 FIFO 分发。
+    private var pendingChunks: [PendingSend] = []
+    /// 已有 dispatchPending 在排空 pendingChunks；为 true 时新 send 只追加不直发。
+    private var dispatching = false
+    /// 当前正在等 sendBody completion 的组；终止时用它唤醒挂起的等待。
+    private var inFlightSend: PendingSend?
     private var sendFinished = false
 
     private var responseBuffer = Data()
@@ -46,6 +51,20 @@ final class H2UpstreamStream: @unchecked Sendable {
         case none
         case contentLength(Int)
         case chunked
+    }
+
+    /// 一次 send 调用产生的一组待分发分片；resumed 与在途分片等待均受外层 lock 保护。
+    private final class PendingSend {
+        let chunks: [Data]
+        let continuation: CheckedContinuation<Void, Error>
+        var resumed = false
+        var activeChunkContinuation: CheckedContinuation<Void, Error>?
+        var activeChunkToken: UUID?
+
+        init(chunks: [Data], continuation: CheckedContinuation<Void, Error>) {
+            self.chunks = chunks
+            self.continuation = continuation
+        }
     }
 
     init(client: HTTP2Client, authority: String, scheme: String,
@@ -74,45 +93,215 @@ final class H2UpstreamStream: @unchecked Sendable {
 
     // MARK: - 发送（h1 → h2）
 
+    /// 入队结果：queued 的 continuation 已存入 pendingChunks 等待分发；
+    /// immediate 表示本次没有可分发分片，调用方立即成功返回。
+    private enum EnqueueOutcome {
+        case queued(HTTP2Request?)
+        case immediate(HTTP2Request?)
+        case failure(Error)
+    }
+
     func send(_ data: Data) async throws {
-        let (chunks, bodyComplete) = try prepareSend(data)
-        for chunk in chunks { sendBody(chunk) }
-        if bodyComplete {
-            // 请求体按 Content-Length 或 chunked 0 块收齐后立即发 END_STREAM，
-            // 不必等 HTTP1Engine.closeWrite()（H2 下游需挂起等待响应）。
-            if let req = claimFinishSend() {
-                req.finishSend()
+        // 等待本组所有分片的 sendBody completion 后才返回，直发路径不存在，
+        // 故开流完成与 finishSend 不会越过尚未分发的分片。
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            do {
+                switch try enqueuePrepared(data, continuation: continuation) {
+                case .queued(let request):
+                    if let request { spawnDispatch(request) }
+                case .immediate(let request):
+                    continuation.resume(returning: ())
+                    if let request { spawnDispatch(request) }
+                case .failure(let error):
+                    log("h2 上游拒绝含 Upgrade 头的请求（经 h2 不可达）")
+                    fail(error)
+                    continuation.resume(throwing: error)
+                }
+            } catch {
+                continuation.resume(throwing: error)
             }
         }
     }
 
-    /// 同步关键段：锁只在同步函数里用，Swift 6 才不会报「锁不可用于 async」。
-    private func prepareSend(_ data: Data) throws -> ([Data], Bool) {
+    /// 同步关键段：解析与入队在同一把锁内完成，并发 send 的分片顺序与入队顺序一致。
+    private func enqueuePrepared(_ data: Data,
+                                 continuation: CheckedContinuation<Void, Error>)
+        throws -> EnqueueOutcome {
         lock.lock()
         defer { lock.unlock() }
         if let error = responseError { throw error }
+        let chunks: [Data]
         if opened {
-            let chunks = try collectBody(data)
-            let complete = isBodyCompleteLocked()
-            if complete { sendFinished = true }
-            return (chunks, complete)
+            chunks = try collectBody(data)
+            if isBodyCompleteLocked() { sendFinished = true }
+        } else {
+            requestBuffer.append(data)
+            switch HTTP1HeadParser.parseRequest(requestBuffer) {
+            case .needMore:
+                return .immediate(nil)
+            case .malformed(let reason):
+                throw DialerError.transport("h2 上游请求头无效：\(reason)")
+            case .request(let req):
+                parsed = req
+                let body = requestBuffer.suffix(
+                    from: requestBuffer.startIndex + req.headLength)
+                try parseBodyMode(req)
+                chunks = try collectBody(Data(body))
+                if isBodyCompleteLocked() { sendFinished = true }
+                do {
+                    try openIfNeededLocked()
+                } catch {
+                    return .failure(error)
+                }
+            }
         }
-        requestBuffer.append(data)
-        switch HTTP1HeadParser.parseRequest(requestBuffer) {
-        case .needMore:
-            return ([], false)
-        case .malformed(let reason):
-            throw DialerError.transport("h2 上游请求头无效：\(reason)")
-        case .request(let req):
-            parsed = req
-            let body = requestBuffer.suffix(from: requestBuffer.startIndex + req.headLength)
-            try parseBodyMode(req)
-            let chunks = try collectBody(Data(body))
-            let complete = isBodyCompleteLocked()
-            if complete { sendFinished = true }
-            openIfNeededLocked()
-            return (chunks, complete)
+        if chunks.isEmpty {
+            // 无可分发分片（如 chunked 终止块）：body 已收齐时才需踢分发发 END_STREAM。
+            return .immediate(sendFinished ? kickDispatchLocked() : nil)
         }
+        pendingChunks.append(PendingSend(chunks: chunks, continuation: continuation))
+        return .queued(kickDispatchLocked())
+    }
+
+    /// 调用方持锁；返回非 nil 表示已认领分发权，调用方解锁后须启动 dispatchPending。
+    private func kickDispatchLocked() -> HTTP2Request? {
+        guard !dispatching, let request else { return nil }
+        dispatching = true
+        return request
+    }
+
+    private func kickDispatch() {
+        lock.lock()
+        let request = kickDispatchLocked()
+        lock.unlock()
+        if let request { spawnDispatch(request) }
+    }
+
+    private func spawnDispatch(_ request: HTTP2Request) {
+        Task { [weak self] in
+            await self?.dispatchPending(request)
+        }
+    }
+
+    private func locked<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
+    private enum DispatchStep {
+        case done(shouldFinish: Bool)
+        case batch([PendingSend])
+    }
+
+    /// FIFO 排空 pendingChunks：锁内取走整批，锁外逐块等 completion 分发；
+    /// 分发期间新到的组留在 pendingChunks 里，整批完成后再取下一批。
+    private func dispatchPending(_ request: HTTP2Request) async {
+        while true {
+            let step: DispatchStep = locked {
+                if pendingChunks.isEmpty {
+                    dispatching = false
+                    // 请求体收齐后在此发 END_STREAM，而不是在分发前抢发，避免写侧提前关闭。
+                    let shouldFinish = sendFinished && !endedWithHeaders && !endStreamSent
+                    if shouldFinish { endStreamSent = true }
+                    return .done(shouldFinish: shouldFinish)
+                }
+                let batch = pendingChunks
+                pendingChunks = []
+                return .batch(batch)
+            }
+            switch step {
+            case .done(let shouldFinish):
+                if shouldFinish { request.finishSend() }
+                return
+            case .batch(let batch):
+                var batchError: Error?
+                batchLoop: for (index, group) in batch.enumerated() {
+                    locked { inFlightSend = group }
+                    do {
+                        for chunk in group.chunks where !chunk.isEmpty {
+                            try await sendChunkAndWait(chunk, request: request, group: group)
+                        }
+                        resumeGroup(group, with: .success(()))
+                    } catch {
+                        batchError = error
+                        resumeGroup(group, with: .failure(error))
+                        locked { if inFlightSend === group { inFlightSend = nil } }
+                        for remaining in batch[(index + 1)...] {
+                            resumeGroup(remaining, with: .failure(error))
+                        }
+                        break batchLoop
+                    }
+                    locked { if inFlightSend === group { inFlightSend = nil } }
+                }
+                if let batchError {
+                    fail(batchError)
+                    locked { dispatching = false }
+                    return
+                }
+            }
+        }
+    }
+
+    private func sendChunkAndWait(_ chunk: Data, request: HTTP2Request,
+                                  group: PendingSend) async throws {
+        let token = UUID()
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            lock.lock()
+            group.activeChunkContinuation = continuation
+            group.activeChunkToken = token
+            lock.unlock()
+            request.sendBody(chunk) { [weak self] error in
+                self?.completeChunk(group: group, token: token,
+                                    continuation: continuation, error: error)
+            }
+        }
+    }
+
+    private func completeChunk(group: PendingSend, token: UUID,
+                               continuation: CheckedContinuation<Void, Error>,
+                               error: Error?) {
+        lock.lock()
+        guard group.activeChunkToken == token else {
+            // 已被终止路径唤醒，本次 completion 只须丢弃，不得重复 resume。
+            lock.unlock()
+            return
+        }
+        group.activeChunkToken = nil
+        group.activeChunkContinuation = nil
+        lock.unlock()
+        if let error {
+            continuation.resume(throwing: error)
+        } else {
+            continuation.resume(returning: ())
+        }
+    }
+
+    private func resumeGroup(_ group: PendingSend, with result: Result<Void, Error>) {
+        lock.lock()
+        if group.resumed {
+            lock.unlock()
+            return
+        }
+        group.resumed = true
+        lock.unlock()
+        group.continuation.resume(with: result)
+    }
+
+    /// 调用方持锁；把积压组与在途组摘出，供终止路径统一唤醒其等待者。
+    private func extractPendingSendsLocked()
+        -> (groups: [PendingSend], chunkContinuation: CheckedContinuation<Void, Error>?) {
+        var groups = pendingChunks
+        pendingChunks.removeAll()
+        var chunkContinuation: CheckedContinuation<Void, Error>?
+        if let flight = inFlightSend {
+            groups.append(flight)
+            chunkContinuation = flight.activeChunkContinuation
+            flight.activeChunkContinuation = nil
+            flight.activeChunkToken = nil
+            inFlightSend = nil
+        }
+        return (groups, chunkContinuation)
     }
 
     private func isBodyCompleteLocked() -> Bool {
@@ -126,33 +315,16 @@ final class H2UpstreamStream: @unchecked Sendable {
         }
     }
 
-    /// 原子认领一次 finishSend 机会，确保绝不对同一条流发送重复 END_STREAM。
-    private func claimFinishSend() -> HTTP2Request? {
-        lock.lock()
-        defer { lock.unlock() }
-        sendFinished = true
-        guard !endedWithHeaders, !endStreamSent, let req = request else { return nil }
-        endStreamSent = true
-        return req
-    }
-
     func closeWrite() async {
-        let req = markSendFinished()
-        req?.finishSend()
-    }
-
-    private func markSendFinished() -> HTTP2Request? {
-        lock.lock()
-        defer { lock.unlock() }
-        if bodyMode == .chunked && !chunkDecoder.done {
-            log("h2 上游 chunked 请求体不完整")
+        let requestToKick = locked { () -> HTTP2Request? in
+            if bodyMode == .chunked && !chunkDecoder.done {
+                log("h2 上游 chunked 请求体不完整")
+            }
+            sendFinished = true
+            return kickDispatchLocked()
         }
-        sendFinished = true
-        // HEADERS 已带 END_STREAM 或此前请求体收齐时已发过 END_STREAM，不能重发，
-        // 否则服务端回 RST_STREAM(5)。
-        guard !endedWithHeaders, !endStreamSent, let req = request else { return nil }
-        endStreamSent = true
-        return req
+        // body 收齐后由分发循环在排空后发 END_STREAM；开流未就绪时开流回调负责踢出。
+        if let requestToKick { spawnDispatch(requestToKick) }
     }
 
     func cancel() {
@@ -163,8 +335,13 @@ final class H2UpstreamStream: @unchecked Sendable {
         responseFinished = true
         let error = DialerError.transport("h2 上游已取消")
         if responseError == nil { responseError = error }
+        let (groups, chunkContinuation) = extractPendingSendsLocked()
         lock.unlock()
         req?.cancel()
+        if let chunkContinuation {
+            chunkContinuation.resume(throwing: error)
+        }
+        for group in groups { resumeGroup(group, with: .failure(error)) }
         for waiter in waiters { waiter.resume(throwing: error) }
         releaseOnce()
     }
@@ -212,7 +389,11 @@ final class H2UpstreamStream: @unchecked Sendable {
         }
     }
 
-    private func h2Headers(_ req: HTTP1Request) -> [(String, String)] {
+    private func h2Headers(_ req: HTTP1Request) throws -> [(String, String)] {
+        // Upgrade 在 h2 无对应语义，剥头继续发会把升级请求变成普通请求，必须显式失败。
+        if req.headers.contains(where: { $0.name.lowercased() == "upgrade" }) {
+            throw DialerError.transport("h2 上游请求含 Upgrade 头")
+        }
         let h2Path: String
         if req.target == "*" || req.target.hasPrefix("/") {
             h2Path = req.target
@@ -229,9 +410,8 @@ final class H2UpstreamStream: @unchecked Sendable {
             (":authority", req.value("Host")?.trimmingCharacters(in: .whitespaces)
                 .isEmpty == false ? req.value("Host")! : authority),
         ]
-        let drop: Set<String> = ["host", "connection", "proxy-connection",
-                                 "keep-alive", "transfer-encoding", "upgrade",
-                                 "te", "trailer"]
+        var drop = HTTP1HeadParser.hopByHopHeaderNames(connection: req.value("Connection"))
+        drop.insert("host")
         for field in req.headers {
             if drop.contains(field.name.lowercased()) { continue }
             headers.append((field.name.lowercased(), field.value))
@@ -240,14 +420,16 @@ final class H2UpstreamStream: @unchecked Sendable {
     }
 
     /// 调用方持锁；openRequest 的回调在客户端队列异步执行。
-    private func openIfNeededLocked() {
+    private func openIfNeededLocked() throws {
         guard !opened, let req = parsed else { return }
         opened = true
-        let headers = h2Headers(req)
+        let headers = try h2Headers(req)
         let endStream = bodyMode == .none
         endedWithHeaders = endStream
         if endStream { endStreamSent = true }
-        client.openRequest(headers: headers, endStream: endStream) { [weak self] result in
+        // 手动窗口：不开自动回补，改由 receive 交付字节时回补，约束本端缓冲。
+        client.openRequest(headers: headers, endStream: endStream,
+                           manualReceiveWindow: true) { [weak self] result in
             guard let self else { return }
             switch result {
             case .failure(let error):
@@ -255,10 +437,6 @@ final class H2UpstreamStream: @unchecked Sendable {
             case .success(let request):
                 self.lock.lock()
                 self.request = request
-                let pending = self.pendingBody
-                self.pendingBody = []
-                let shouldFinish = self.sendFinished && !self.endedWithHeaders && !self.endStreamSent
-                if shouldFinish { self.endStreamSent = true }
                 self.lock.unlock()
                 request.install(onHeaders: { [weak self] fields in
                     self?.receiveHeaders(fields)
@@ -269,27 +447,8 @@ final class H2UpstreamStream: @unchecked Sendable {
                 }, onFinish: { [weak self] in
                     self?.receiveFinish()
                 })
-                for chunk in pending {
-                    request.sendBody(chunk) { [weak self] error in
-                        if let error { self?.fail(error) }
-                    }
-                }
-                if shouldFinish { request.finishSend() }
+                self.kickDispatch()
             }
-        }
-    }
-
-    private func sendBody(_ data: Data) {
-        guard !data.isEmpty else { return }
-        lock.lock()
-        guard let request else {
-            pendingBody.append(data)
-            lock.unlock()
-            return
-        }
-        lock.unlock()
-        request.sendBody(data) { [weak self] error in
-            if let error { self?.fail(error) }
         }
     }
 
@@ -304,14 +463,18 @@ final class H2UpstreamStream: @unchecked Sendable {
 
     func receive(max: Int) async throws -> Data? {
         switch try take(max) {
-        case .data(let data): return data
+        case .data(let data):
+            acknowledgeDelivered(data.count)
+            return data
         case .eof: return nil
         case .error(let error): throw error
         case .wait: break
         }
         return try await withCheckedThrowingContinuation { continuation in
             switch enqueue(continuation, max: max) {
-            case .data(let data): continuation.resume(returning: data)
+            case .data(let data):
+                acknowledgeDelivered(data.count)
+                continuation.resume(returning: data)
             case .eof: continuation.resume(returning: nil)
             case .error(let error): continuation.resume(throwing: error)
             case .wait: break
@@ -387,6 +550,13 @@ final class H2UpstreamStream: @unchecked Sendable {
             return
         }
         let status = Int(fields.first { $0.0 == ":status" }?.1 ?? "502") ?? 502
+        if status == 101 {
+            // 101 依赖 Upgrade 切换协议，h2 上游不可达，当临时响应等待只会挂死。
+            lock.unlock()
+            log("h2 上游响应 101 Switching Protocols，已拒绝")
+            fail(DialerError.transport("h2 上游响应 101 不支持"))
+            return
+        }
         if status >= 100 && status < 200 {
             // 1xx 是临时响应，后面还有最终 HEADERS。h1 引擎只吃一个响应头，
             // 这里丢弃 Early Hints（记录一下），不把它当成最终状态。
@@ -397,9 +567,10 @@ final class H2UpstreamStream: @unchecked Sendable {
         }
         bodyForbidden = status == 204 || status == 304
             || parsed?.method.uppercased() == "HEAD"
+        let responseDrop = HTTP1HeadParser.hopByHopHeaderNames(
+            connectionValues: fields.filter { $0.0.lowercased() == "connection" }.map { $0.1 })
         var headers: [HTTP1Field] = fields.filter { !$0.0.hasPrefix(":") }
-            .filter { !["connection", "keep-alive", "transfer-encoding",
-                        "trailer", "upgrade"].contains($0.0.lowercased()) }
+            .filter { !responseDrop.contains($0.0.lowercased()) }
             .map { HTTP1Field(name: $0.0, value: $0.1) }
         let hasLength = headers.contains { $0.name.lowercased() == "content-length" }
         if !bodyForbidden && !hasLength {
@@ -498,6 +669,7 @@ final class H2UpstreamStream: @unchecked Sendable {
                 responseBuffer.removeAll(keepingCapacity: responseBuffer.count <= 64 * 1024)
                 responseOffset = 0
                 lock.unlock()
+                acknowledgeDelivered(data.count)
                 waiter.resume(returning: data)
             } else {
                 let waiter = waiters[index]
@@ -511,14 +683,31 @@ final class H2UpstreamStream: @unchecked Sendable {
 
     private func fail(_ error: Error) {
         lock.lock()
-        if responseError == nil { responseError = error }
+        let firstFailure = responseError == nil
+        if firstFailure { responseError = error }
         responseFinished = true
         let waiters = self.waiters
         self.waiters = []
+        let (groups, chunkContinuation) = extractPendingSendsLocked()
         lock.unlock()
+        if let chunkContinuation {
+            chunkContinuation.resume(throwing: error)
+        }
+        for group in groups { resumeGroup(group, with: .failure(error)) }
         for waiter in waiters { waiter.resume(throwing: error) }
-        log("h2 上游失败：\(error.localizedDescription)")
+        if firstFailure {
+            log("h2 上游失败：\(error.localizedDescription)")
+        }
         releaseOnce()
+    }
+
+    /// 手动窗口回补点：字节真正交给引擎时才按交付量回补流级与连接级窗口。
+    private func acknowledgeDelivered(_ count: Int) {
+        guard count > 0 else { return }
+        lock.lock()
+        let req = request
+        lock.unlock()
+        req?.acknowledgeConsumed(count)
     }
 
     private func deliver(_ data: Data) {
@@ -534,7 +723,10 @@ final class H2UpstreamStream: @unchecked Sendable {
             responseBuffer.append(data)
         }
         lock.unlock()
-        waiter?.resume(returning: data)
+        if let waiter {
+            acknowledgeDelivered(data.count)
+            waiter.resume(returning: data)
+        }
     }
 }
 

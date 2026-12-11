@@ -160,6 +160,87 @@ extension LocalProxyServer {
                 let inboundPort = settingsSnapshot().socksPort
                 let clientLocalAddr = Self.normalizedClientAddress(
                     from: conn.currentPath?.remoteEndpoint ?? conn.endpoint)
+
+                // MITM：与 HTTP CONNECT 分支同一口径（来源门控一致、判定在
+                // 拨号前）。必须先回 SOCKS 成功：客户端收到成功才开始 TLS，
+                // 之后的 MSG_PEEK 才看得到 ClientHello（与 hev 路径同一时序）。
+                let isLoopbackClient = Self.isLoopback(
+                    conn.currentPath?.remoteEndpoint ?? conn.endpoint)
+                let allowMITMForClient = isLoopbackClient
+                    || settingsSnapshot().mitmExternal
+                if allowMITMForClient,
+                   let mitm = mitmRuntimeSnapshot(),
+                   mitm.shouldIntercept(host: host, port: port) {
+                    try await client.send(Data([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
+                    timeout.cancel()
+                    guard let bridge = NWConnectionFD(conn) else {
+                        conn.cancel()
+                        return
+                    }
+                    defer { bridge.close() }
+
+                    let decision = mitm.decideInterception(clientFD: bridge.fd,
+                                                           host: host, port: port)
+                    if case .passthrough(let reason) = decision {
+                        Diag.log("proxy", "[SOCKS5] MITM 跳过 \(host):\(port)：\(reason)")
+                        do {
+                            let meta = try await openUpstreamWithMeta(
+                                host: host, port: port,
+                                inType: "SOCKS5",
+                                inPort: inboundPort,
+                                localAddress: clientLocalAddr)
+                            let remoteInfo = initialRemoteAndCountry(
+                                host: host, realIP: meta.realIP)
+                            let reqID = RequestLog.shared.begin(
+                                host: host, port: port, rule: nil,
+                                group: meta.group, policy: meta.policy,
+                                kind: meta.isProxy ? "stream" : "direct",
+                                proto: "SOCKS5",
+                                localAddress: clientLocalAddr,
+                                remoteAddress: remoteInfo.remote,
+                                country: remoteInfo.country,
+                                isLocalProxy: true)
+                            backfillRemoteInfoIfNeeded(
+                                reqID: reqID, host: host,
+                                needsResolve: remoteInfo.needsResolve)
+                            await relay(FDByteStream(fd: bridge.fd), meta.stream)
+                            RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0,
+                                                     error: nil)
+                        } catch {
+                            Diag.log("proxy", "[SOCKS5] MITM 透传拨号失败 \(host):\(port)：\(error)")
+                            conn.cancel()
+                        }
+                        return
+                    }
+
+                    Diag.log("proxy", "[SOCKS5] MITM 接管 \(host):\(port)")
+                    let mitmRemoteInfo = initialRemoteAndCountry(host: host, realIP: nil)
+                    // 连接池出口标识取规划出的策略名；直连规划传 nil。
+                    // 规划失败时也传 nil，真正的拨号由 dial 闭包重新规划并
+                    // 明确失败，不能在这里提前处理已回成功的连接。
+                    var poolEgressID: String?
+                    if let egressPlan = try? await plan(host: host, port: port,
+                                                        userAgent: nil,
+                                                        inType: "SOCKS5",
+                                                        inPort: inboundPort),
+                       case .stream(let policy, _, _) = egressPlan {
+                        poolEgressID = policy
+                    }
+                    let ok = await mitm.intercept(
+                        clientFD: bridge.fd, host: host, port: port,
+                        localAddress: clientLocalAddr,
+                        remoteAddress: mitmRemoteInfo.remote,
+                        country: mitmRemoteInfo.country,
+                        poolEgressID: poolEgressID,
+                        dialUpstream: mitmUpstreamDialer(userAgent: nil,
+                                                         inPort: inboundPort))
+                    if !ok {
+                        Diag.log("proxy", "[SOCKS5] MITM 接管失败 \(host):\(port)")
+                    }
+                    conn.cancel()
+                    return
+                }
+
                 let meta = try await openUpstreamWithMeta(
                     host: host, port: port,
                     inType: "SOCKS5",
@@ -715,6 +796,15 @@ extension LocalProxyServer {
     /// `dialHost` 是本地解析后的 IP 字面量（出口只能拿 IP 建连）。
     func udpTransport(routeHost: String, dialHost: String,
                               port: UInt16) -> UDPFlowTransport? {
+        // MITM 命中域的 QUIC 先于 skip-proxy 与全局 QUIC 模式阻断：
+        // 名单内的 QUIC 一律拦，迫使客户端回落 TCP/TLS 才能被解密；
+        // 先于 skip 短路判定，否则直连名单会把这类 QUIC 放行到物理网卡。
+        if port == 443, let mitm = mitmRuntimeSnapshot(),
+           mitm.mitm.autoQUICBlock,
+           mitm.shouldIntercept(host: routeHost, port: port) {
+            Diag.log("proxy", "[SOCKS5-UDP] QUIC 已屏蔽(MITM 名单) \(routeHost):\(port)")
+            return nil
+        }
         let (engine, matcher, excludeSimple, udpBehaviour, quicMode, quicPolicies, udpDisabled):
             (RuleEngine?, SkipMatcher, Bool, UDPNotSupportedBehaviour, QUICBlockMode, Set<String>, Set<String>) = {
             lock.lock(); defer { lock.unlock() }

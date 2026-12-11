@@ -29,17 +29,27 @@ for f in quickjs.c libregexp.c libunicode.c cutils.c xsum.c sdp_js.c; do
   QJS_OBJS+=("$o")
 done
 
+echo "==> 编译 FlameShared 模块"
+xcrun swiftc -O -wmo -suppress-warnings -parse-as-library \
+    -module-name FlameShared \
+    -emit-module -emit-module-path "$D/FlameShared.swiftmodule" \
+    -emit-object -o "$D/FlameShared.o" \
+    Packages/FlameShared/Sources/FlameShared/*.swift
+
 echo "==> 编译并链接自检"
 xcrun swiftc -swift-version 6 -O -suppress-warnings -parse-as-library \
     -import-objc-header Tools/MITMProxyBridge.h \
-    -I"$FW/Headers" -Ine -IVendor/QuickJS -F"$FWDIR" \
+    -I"$D" -I"$FW/Headers" -Ine -IVendor/QuickJS -F"$FWDIR" \
     ne/MITM/MITMTLSStream.swift \
     ne/MITM/MITMScriptEngine.swift \
     ne/MITM/MITMHostList.swift \
     ne/MITM/MITMConfig.swift \
     ne/Merged/Rule/WildcardMatch.swift \
     ne/Merged/Rule/HTTPRuleEngine.swift \
+    ne/Merged/Core/EngineProtocol.swift \
+    ne/Merged/Net/RejectResponder.swift \
     ne/HTTP/HTTP1Head.swift \
+    ne/HTTP/HTTPBodyDecoder.swift \
     ne/HTTP/HTTP1Engine.swift \
     ne/Pipeline/RewriteConfig.swift \
     ne/HTTP/HTTPTransaction.swift \
@@ -51,7 +61,7 @@ xcrun swiftc -swift-version 6 -O -suppress-warnings -parse-as-library \
     ne/Capture/BodyStore.swift \
     ne/Capture/HeaderStore.swift \
     Tools/MITMProxySelfTest.swift \
-    "$D/MITMTLSServer.o" "${QJS_OBJS[@]}" \
+    "$D/FlameShared.o" "$D/MITMTLSServer.o" "${QJS_OBJS[@]}" \
     -framework SDPTransport -framework Foundation -framework Network -lc++ \
     -Xlinker -rpath -Xlinker "$FWDIR" \
     -o "$D/MITMProxySelfTest"

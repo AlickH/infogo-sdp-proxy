@@ -77,6 +77,8 @@ enum HTTP1Engine {
         var rewrites: RewriteRuleSet?
         /// MITM 脚本（QuickJS）；nil 表示不跑脚本。
         var script: MITMScriptEngine?
+        /// 事务建好后回调一次（主要给 h2 下游记 trailers 之类的流级备注用）。
+        var onTransactionBegin: (@Sendable (UUID) -> Void)?
         var log: @Sendable (String) -> Void
     }
 
@@ -119,14 +121,22 @@ enum HTTP1Engine {
                 request = parsed
             }
         }
-        guard let head = request else {
+        guard var head = request else {
             options.log("未收到完整请求头（连接提前结束）")
             return
         }
         options.log("请求 \(head.method) \(head.target)")
 
-        let host = head.host ?? options.defaultHost
-        let port = HostPort.port(of: head) ?? options.defaultPort
+        // SNI 一致性比较用事务开始前的 Host 头；absolute-form 的 authority
+        // 会覆盖拨号与记录主机，两者不能混用。
+        let headHostForSNI = head.host
+        let absoluteURL = ParsedURL(head.target)
+        let host = absoluteURL.map { MITMHostList.normalize($0.host) }
+            ?? head.host ?? options.defaultHost
+        let port = absoluteURL?.port ?? HostPort.port(of: head) ?? options.defaultPort
+        if let absoluteURL {
+            head = head.settingHeader("Host", absoluteURL.authority)
+        }
         let url = head.fullURL(scheme: options.scheme)
 
         // 事务记录从请求头解析完成开始。响应、耗时、字节在后面补。
@@ -143,6 +153,7 @@ enum HTTP1Engine {
                                                  sequence: options.sequence,
                                                  request: requestSnapshot)
         if let transactionID {
+            options.onTransactionBegin?(transactionID)
             let connLocal = options.localAddress
             let connRemote = options.remoteAddress
             let connCountry = options.country
@@ -172,6 +183,49 @@ enum HTTP1Engine {
         }
         let requestBodyBuffer = previewBodyLimit.map { BodyCaptureBuffer(limit: $0) }
         let responseBodyBuffer = previewBodyLimit.map { BodyCaptureBuffer(limit: $0) }
+
+        // SNI（defaultHost）与 Host 头不一致说明这条 TLS 连接上的请求被送错了
+        // 目标，继续拨号会把明文请求线索记到错误的站点名下。
+        if options.scheme == "https", let headHostForSNI {
+            let (defaultRawHost, defaultRawPort) =
+                MITMHostList.splitPort(options.defaultHost)
+            let defaultHostOnly = MITMHostList.normalize(defaultRawHost)
+            let defaultIsIPLiteral = IPPrefix.parseIP(defaultHostOnly) != nil
+                || defaultHostOnly.contains(":")
+            if !defaultHostOnly.isEmpty, !defaultIsIPLiteral {
+                var normalizedDefault = defaultHostOnly
+                if let defaultRawPort, defaultRawPort != 443 {
+                    normalizedDefault += ":\(defaultRawPort)"
+                }
+                if headHostForSNI != normalizedDefault {
+                    let reason = "Host 与 SNI 不一致：Host=\(headHostForSNI)，SNI=\(defaultHostOnly)"
+                    options.log(reason)
+                    _ = try? await client.send(Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                    if let transactionID {
+                        options.store?.update(transactionID) { $0.notes.append(reason) }
+                        let reqHeaders = head.headers.map { (name: $0.name, value: $0.value) }
+                        storeHeaders(transactionID: transactionID,
+                                     store: options.store,
+                                     headerStore: options.headerStore,
+                                     request: reqHeaders,
+                                     response: [])
+                        options.store?.storePreview(
+                            transactionID,
+                            requestHeaders: reqHeaders,
+                            responseHeaders: [],
+                            headerPolicy: options.previewHeaderPolicy
+                        )
+                        options.store?.finish(transactionID, response: nil,
+                                              bytesUp: 0, bytesDown: 0,
+                                              error: reason)
+                        storeCapture(transactionID: transactionID, store: options.store,
+                                     capture: options.capture, log: options.log)
+                    }
+                    client.cancel()
+                    return
+                }
+            }
+        }
 
         // 2. HTTP 规则：命中 REJECT 就不建上游连接。
         var egressOverride: String?
@@ -291,6 +345,7 @@ enum HTTP1Engine {
         var responseHeaderRules: [RewriteRule] = []
         var requestBodyRule: RewriteRule?
         var responseBodyRule: RewriteRule?
+        var finalScheme = options.scheme
         if let rewrites = options.rewrites, !rewrites.isEmpty, let requestURL = url {
             let outcome = Self.applyRewrites(rewrites: rewrites, url: requestURL,
                                              head: head, host: host, port: port,
@@ -301,6 +356,9 @@ enum HTTP1Engine {
             responseHeaderRules = outcome.responseHeaders
             requestBodyRule = outcome.requestBody
             responseBodyRule = outcome.responseBody
+            if let rewrittenScheme = outcome.finalScheme {
+                finalScheme = rewrittenScheme
+            }
             if let transactionID, !outcome.notes.isEmpty {
                 // 事务记录要反映**实际发出去**的请求：URL 改写后记录里还是旧 URL
                 // 的话，抓包里看到的和源站收到的不一致，排查会被带偏。
@@ -410,6 +468,7 @@ enum HTTP1Engine {
             var bufferedWireBody: Data? = nil
             var bodyModified = false
             var expectAnswered = false
+            var scriptApplied = false
 
             if shouldBufferReqBody && (isReqChunked || (declaredLen ?? 0) > 0) {
                 if (requestHead.value("Expect") ?? "").lowercased().contains("100-continue") {
@@ -504,6 +563,7 @@ enum HTTP1Engine {
                 }
                 if let updated = await script.processRequestAsync(.init(
                     url: currentURL, method: requestHead.method, headers: headers, body: inputBodyText)) {
+                    scriptApplied = true
                     let mergedHeaders = Self.sanitizeScriptHeaders(
                         original: requestHead.headers, sent: headers, returned: updated.headers)
                     let safeMethod = HTTP1HeadParser.isToken(updated.method) ? updated.method : requestHead.method
@@ -519,8 +579,17 @@ enum HTTP1Engine {
                             newHead = newHead.settingHeader("Host", parsed.authority)
                         }
                         requestHead = newHead
-                        dialHost = parsed.host
-                        dialPort = parsed.port
+                        finalScheme = parsed.scheme
+                        if let scriptHost = requestHead.value("Host")?
+                            .trimmingCharacters(in: .whitespaces), !scriptHost.isEmpty {
+                            let (scriptHostName, scriptHostPort) =
+                                MITMHostList.splitPort(scriptHost)
+                            dialHost = MITMHostList.normalize(scriptHostName)
+                            dialPort = scriptHostPort ?? parsed.port
+                        } else {
+                            dialHost = parsed.host
+                            dialPort = parsed.port
+                        }
                         options.log("MITM 脚本改写请求：\(safeMethod) \(updated.url)")
                     } else {
                         requestHead = HTTP1Request(
@@ -528,6 +597,13 @@ enum HTTP1Engine {
                             version: requestHead.version,
                             headers: mergedHeaders,
                             headLength: requestHead.headLength)
+                        if let scriptHost = requestHead.value("Host")?
+                            .trimmingCharacters(in: .whitespaces), !scriptHost.isEmpty {
+                            let (scriptHostName, scriptHostPort) =
+                                MITMHostList.splitPort(scriptHost)
+                            dialHost = MITMHostList.normalize(scriptHostName)
+                            dialPort = scriptHostPort ?? dialPort
+                        }
                         options.log("MITM 脚本返回的 URL 非法，仅应用安全头改动：\(updated.url)")
                     }
                     if let newBodyText = updated.body, newBodyText != inputBodyText {
@@ -544,13 +620,63 @@ enum HTTP1Engine {
                     .settingHeader("Content-Length", "\(finalBody.count)")
                     .removingHeader("Transfer-Encoding")
                     .removingHeader("Content-Encoding")
+                    .removingHeader("Content-MD5")
+                    .removingHeader("Digest")
                     .removingHeader("Expect")
                 earlyBody = Data()
             } else if let wire = bufferedWireBody {
                 rewrittenRequestBody = wire
+                if scriptApplied {
+                    // 脚本头合并已剥掉 CL/TE；正文未改时按原分帧恢复：
+                    // chunked 的 wire 仍是分块编码，保留 chunked；定长 wire 按实际长度重算。
+                    if isReqChunked {
+                        requestHead = requestHead.settingHeader("Transfer-Encoding", "chunked")
+                    } else {
+                        requestHead = requestHead
+                            .settingHeader("Content-Length", "\(wire.count)")
+                            .removingHeader("Transfer-Encoding")
+                    }
+                }
                 if expectAnswered { requestHead = requestHead.removingHeader("Expect") }
                 earlyBody = Data()
+            } else if scriptApplied {
+                // 流式未缓冲且正文未改：原始字节流仍按原分帧到达，恢复对应头。
+                if isReqChunked {
+                    requestHead = requestHead.settingHeader("Transfer-Encoding", "chunked")
+                } else if let declaredLen {
+                    requestHead = requestHead.settingHeader("Content-Length", "\(declaredLen)")
+                }
             }
+        }
+
+        // URL/请求脚本已应用完。https 引擎改写到 http 目标若继续拨号，会把 TLS
+        // 发往明文端口，直接中止并回 502。
+        if options.scheme == "https", finalScheme == "http" {
+            let reason = "改写后的目标 scheme 为 http，https 引擎拒绝拨号"
+            options.log(reason)
+            _ = try? await client.send(Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+            if let transactionID {
+                options.store?.update(transactionID) { $0.notes.append(reason) }
+                let reqHeaders = requestHead.headers.map { (name: $0.name, value: $0.value) }
+                storeHeaders(transactionID: transactionID,
+                             store: options.store,
+                             headerStore: options.headerStore,
+                             request: reqHeaders,
+                             response: [])
+                options.store?.storePreview(
+                    transactionID,
+                    requestHeaders: reqHeaders,
+                    responseHeaders: [],
+                    headerPolicy: options.previewHeaderPolicy
+                )
+                options.store?.finish(transactionID, response: nil,
+                                      bytesUp: 0, bytesDown: 0,
+                                      error: reason)
+                storeCapture(transactionID: transactionID, store: options.store,
+                             capture: options.capture, log: options.log)
+            }
+            client.cancel()
+            return
         }
 
         // 3. 建上游连接。
@@ -587,15 +713,26 @@ enum HTTP1Engine {
         // 被我们当成「同一条连接的剩余字节」无脑转发。
         let serializedHead = requestHead.serializedWithConnectionClose()
         let requestHeadBytes = UInt64(serializedHead.count)
-        let earlyBodyBytes = UInt64(earlyBody.count)
+        let declaredStreamingLength: Int? = {
+            if requestHead.value("Transfer-Encoding")?.lowercased().contains("chunked") == true {
+                return nil
+            }
+            return requestHead.value("Content-Length").flatMap(Int.init)
+        }()
+        // 同包到的多余字节属于下一请求（或超限正文），只按声明长度转发前缀，
+        // 计数之外的字节绝不向上游发送。
+        let cappedEarlyBody: Data = declaredStreamingLength.map {
+            Data(earlyBody.prefix(max(0, $0)))
+        } ?? earlyBody
+        let earlyBodyBytes = UInt64(cappedEarlyBody.count)
         let requestBytesUp = requestHeadBytes
-        if let requestBodyBuffer, !earlyBody.isEmpty {
-            requestBodyBuffer.append(earlyBody)
+        if let requestBodyBuffer, !cappedEarlyBody.isEmpty {
+            requestBodyBuffer.append(cappedEarlyBody)
         }
         do {
             try await server.send(serializedHead)
-            if !earlyBody.isEmpty {
-                try await server.send(earlyBody)
+            if !cappedEarlyBody.isEmpty {
+                try await server.send(cappedEarlyBody)
             }
         } catch {
             options.log("转发请求失败：\(error)")
@@ -616,8 +753,11 @@ enum HTTP1Engine {
         // 上游要等 body 才回最终响应。先读完响应头再搬 body 会互相卡死
         // （VM 里表现为 POST 300KB 收到 Empty reply）。
         let uploadCounter = ByteCounter()
+        let framingErrorBox = FramingErrorBox()
         // 用 let 快照再进 Task：Swift 6 不允许并发闭包捕获后面还可能被改的 var。
         let finalRequestBody = rewrittenRequestBody
+        let pumpDeclaredLength = declaredStreamingLength
+        let pumpEarlyCount = cappedEarlyBody.count
         let uploadPump = Task { () -> Void in
             if let finalRequestBody {
                 // body 已在建连前读完并替换；不要再读客户端（多余字节属于
@@ -632,16 +772,53 @@ enum HTTP1Engine {
                 await server.closeWrite()
                 return
             }
+            var remaining: Int? = pumpDeclaredLength.map { max(0, $0 - pumpEarlyCount) }
+            var received = pumpEarlyCount
+            var stopped = false
             do {
-                while let data = try await client.receive(64 * 1024) {
-                    try await server.send(data)
-                    uploadCounter.addUp(UInt64(data.count))
-                    requestBodyBuffer?.append(data)
+                while !stopped {
+                    if let remaining, remaining == 0 { break }
+                    let want = remaining.map { min(64 * 1024, $0) } ?? 64 * 1024
+                    guard let data = try await client.receive(want) else {
+                        if let declared = pumpDeclaredLength, received < declared {
+                            framingErrorBox.set("请求体提前结束：声明 \(declared) 字节，实际收到 \(received) 字节")
+                            server.cancel()
+                        }
+                        break
+                    }
+                    if data.isEmpty { continue }
+                    var piece = data
+                    if let remainingCount = remaining {
+                        if data.count > remainingCount {
+                            framingErrorBox.set("请求体超过声明长度：声明 \(pumpDeclaredLength ?? 0) 字节")
+                            piece = Data(data.prefix(remainingCount))
+                        }
+                        received += piece.count
+                        remaining = remainingCount - piece.count
+                    } else {
+                        received += data.count
+                    }
+                    if !piece.isEmpty {
+                        try await server.send(piece)
+                        uploadCounter.addUp(UInt64(piece.count))
+                        requestBodyBuffer?.append(piece)
+                    }
+                    if framingErrorBox.value != nil {
+                        server.cancel()
+                        stopped = true
+                    }
                 }
             } catch {
                 options.log("客户端→上游中断：\(error)")
+                if let declared = pumpDeclaredLength, received < declared {
+                    framingErrorBox.set("请求体中断：声明 \(declared) 字节，实际收到 \(received) 字节")
+                }
             }
-            await server.closeWrite()
+            if framingErrorBox.value != nil {
+                server.cancel()
+            } else {
+                await server.closeWrite()
+            }
         }
 
         let (responseHead, headBytesDown, responseBodyPrefix, bodyHandled)
@@ -657,6 +834,13 @@ enum HTTP1Engine {
 
         if responseHead == nil {
             options.log("上游没有响应（连接被关闭或 TLS 未完成）")
+        }
+        if let responseHead,
+           HTTPBodyDecoder.primaryMIME(from: responseHead.contentType) == "text/event-stream",
+           let transactionID {
+            options.store?.update(transactionID) {
+                $0.notes.append("响应为 text/event-stream，未缓冲正文")
+            }
         }
         if responseHead?.status == 101 {
             requestBodyBuffer?.stop()
@@ -724,7 +908,8 @@ enum HTTP1Engine {
             // 事务字节；只统计 relay 阶段会把「一个包就传完的响应」记成 0。
             options.store?.finish(transactionID, response: snapshot,
                                   bytesUp: requestBytesUp + earlyBodyBytes + bytesUp,
-                                  bytesDown: headBytesDown + bytesDown)
+                                  bytesDown: headBytesDown + bytesDown,
+                                  error: framingErrorBox.value)
             storeHeaders(transactionID: transactionID,
                          store: options.store,
                          headerStore: options.headerStore,
@@ -852,8 +1037,12 @@ enum HTTP1Engine {
                 let isScriptableRespCT = Self.isScriptableBodyContentType(head.contentType)
                 let scriptRespLimit = hasExplicitRespCE ? Self.bodyRewriteLimit : MITMScriptEngine.maxBodyBytes
                 let hasResponseBodySlot = !isHeadRequest && head.status != 204 && head.status != 304 && head.status != 101
+                let isEventStream = HTTPBodyDecoder.primaryMIME(from: head.contentType) == "text/event-stream"
+                if isEventStream, hasRespBodyRule || hasRespScript {
+                    log("响应为 text/event-stream，不缓冲正文，流式透传")
+                }
                 let canBufferResponse: Bool = {
-                    guard hasResponseBodySlot else { return false }
+                    guard hasResponseBodySlot, !isEventStream else { return false }
                     if hasRespBodyRule {
                         return origIsChunked || (origDeclaredLen != nil && origDeclaredLen! >= 0 && origDeclaredLen! <= Self.bodyRewriteLimit)
                     }
@@ -909,6 +1098,7 @@ enum HTTP1Engine {
                             }
                         }
 
+                        var respScriptApplied = false
                         if let script, script.hasResponseScript {
                             var headers: [String: String] = [:]
                             for field in finalHead.headers { headers[field.name] = field.value }
@@ -917,6 +1107,7 @@ enum HTTP1Engine {
                                 : nil
                             if let updated = await script.processResponseAsync(.init(
                                 status: finalHead.status, headers: headers, body: inputBodyText)) {
+                                respScriptApplied = true
                                 let merged = Self.sanitizeScriptHeaders(
                                     original: finalHead.headers, sent: headers, returned: updated.headers)
                                 finalHead = HTTP1ResponseHead(
@@ -955,6 +1146,11 @@ enum HTTP1Engine {
                         }
 
                         // 未改动正文（例如脚本仅改头或原样放行）：已完整读完响应体，原样转发并标记 bodyHandled=true。
+                        if respScriptApplied {
+                            finalHead = Self.restoringResponseFraming(
+                                finalHead, chunked: origIsChunked,
+                                declared: origDeclaredLen, bufferedCount: wireBody.count)
+                        }
                         let headData = finalHead.serialized()
                         do {
                             try await client.send(headData)
@@ -968,11 +1164,13 @@ enum HTTP1Engine {
                         }
                     } else {
                         // 超出上限或流提前结束：脚本仅作用于响应头，剩余字节继续流式透传。
+                        var respScriptApplied = false
                         if let script, script.hasResponseScript {
                             var headers: [String: String] = [:]
                             for field in finalHead.headers { headers[field.name] = field.value }
                             if let updated = await script.processResponseAsync(.init(
                                 status: finalHead.status, headers: headers)) {
+                                respScriptApplied = true
                                 let merged = Self.sanitizeScriptHeaders(
                                     original: finalHead.headers, sent: headers, returned: updated.headers)
                                 finalHead = HTTP1ResponseHead(
@@ -982,6 +1180,11 @@ enum HTTP1Engine {
                                 rewritten = true
                                 log("MITM 脚本改写响应（正文超限仅改头）：status=\(updated.status)")
                             }
+                        }
+                        if respScriptApplied {
+                            finalHead = Self.restoringResponseFraming(
+                                finalHead, chunked: origIsChunked,
+                                declared: origDeclaredLen, bufferedCount: nil)
                         }
                         let headData = finalHead.serialized()
                         do {
@@ -997,11 +1200,13 @@ enum HTTP1Engine {
                     }
                 }
 
+                var respScriptApplied = false
                 if let script, script.hasResponseScript {
                     var headers: [String: String] = [:]
                     for field in finalHead.headers { headers[field.name] = field.value }
                     if let updated = await script.processResponseAsync(.init(
                         status: finalHead.status, headers: headers)) {
+                        respScriptApplied = true
                         let merged = Self.sanitizeScriptHeaders(
                             original: finalHead.headers, sent: headers, returned: updated.headers)
                         finalHead = HTTP1ResponseHead(
@@ -1011,6 +1216,11 @@ enum HTTP1Engine {
                         rewritten = true
                         log("MITM 脚本改写响应：status=\(updated.status)")
                     }
+                }
+                if respScriptApplied {
+                    finalHead = Self.restoringResponseFraming(
+                        finalHead, chunked: origIsChunked,
+                        declared: origDeclaredLen, bufferedCount: nil)
                 }
                 let type = finalHead.contentType ?? "-"
                 let length = finalHead.declaredLength.map(String.init)
@@ -1120,6 +1330,23 @@ enum HTTP1Engine {
         return tokens.contains { mime.contains($0) }
     }
 
+    /// 脚本头合并剥掉了 Content-Length 与 Transfer-Encoding；正文未改且走已缓冲
+    /// 路径时按实际 wire 长度重算 CL，流式路径恢复原分帧头（原始字节仍按原分帧到达）。
+    private static func restoringResponseFraming(
+        _ head: HTTP1ResponseHead, chunked: Bool, declared: Int?, bufferedCount: Int?
+    ) -> HTTP1ResponseHead {
+        if chunked {
+            return head.settingHeader("Transfer-Encoding", "chunked")
+        }
+        if let bufferedCount {
+            return head.settingHeader("Content-Length", "\(bufferedCount)")
+        }
+        if let declared {
+            return head.settingHeader("Content-Length", "\(declared)")
+        }
+        return head
+    }
+
     /// 合并 QuickJS 返回的头字典，保留未改动的多值头（如多条 Set-Cookie）并拦截 CRLF 注入。
     private static func sanitizeScriptHeaders(
         original: [HTTP1Field],
@@ -1134,7 +1361,10 @@ enum HTTP1Engine {
         retLower.reserveCapacity(returned.count)
         for (k, v) in returned {
             guard HTTP1HeadParser.isToken(k), isSafeHeaderValue(v) else { continue }
-            retLower[k.lowercased()] = (k, v)
+            let lower = k.lowercased()
+            // 分帧头由引擎按采纳的正文重新决定，脚本无权设定。
+            if lower == "content-length" || lower == "transfer-encoding" { continue }
+            retLower[lower] = (k, v)
         }
 
         var out: [HTTP1Field] = []
@@ -1143,6 +1373,7 @@ enum HTTP1Engine {
 
         for field in original {
             let lower = field.name.lowercased()
+            if lower == "content-length" || lower == "transfer-encoding" { continue }
             guard let ret = retLower[lower] else { continue }
             if let sentVal = sentLower[lower], ret.value == sentVal {
                 out.append(field)
@@ -1173,6 +1404,8 @@ enum HTTP1Engine {
         var notes: [String]
         /// URL 改写后的 path（含 query）；nil 表示没有改写。
         var rewrittenPath: String?
+        /// URL 改写后的最终 scheme；nil 表示没有 URL 改写。
+        var finalScheme: String? = nil
         var mapLocal: (status: Int, body: Data, contentType: String, headers: [(name: String, value: String)], rule: String)?
     }
 
@@ -1216,11 +1449,13 @@ enum HTTP1Engine {
                 .settingHeader("Host", parsed.authority)
             outcome.dialHost = parsed.host
             outcome.dialPort = parsed.port
+            outcome.finalScheme = parsed.scheme
             outcome.rewrittenPath = parsed.pathAndQuery
             outcome.notes.append("url-rewrite:\(rule.id)")
         }
 
         // 3. 请求头改写
+        var touchedHost = false
         for rule in matched where rule.kind == .requestHeader {
             guard let pair = headerPair(from: rule.replace) else {
                 log("请求头规则 \(rule.id) 的 replace 不是 Name: Value，已跳过")
@@ -1232,7 +1467,22 @@ enum HTTP1Engine {
             outcome.request = pair.value.isEmpty
                 ? outcome.request.removingHeader(pair.name)
                 : outcome.request.settingHeader(pair.name, pair.value)
+            if HTTP1HeadParser.asciiCaseInsensitiveEquals(pair.name, "host") {
+                touchedHost = true
+            }
             outcome.notes.append("header-rewrite:\(rule.id)")
+        }
+        if touchedHost {
+            // Host 被增删后拨号目标以改写后的头列表（删除时以改写后的 URL）为准。
+            if let hostValue = outcome.request.value("Host")?
+                .trimmingCharacters(in: .whitespaces), !hostValue.isEmpty {
+                let (hostName, hostPort) = MITMHostList.splitPort(hostValue)
+                outcome.dialHost = MITMHostList.normalize(hostName)
+                outcome.dialPort = hostPort ?? ParsedURL(currentURL)?.port ?? port
+            } else if let rewrittenURL = ParsedURL(currentURL) {
+                outcome.dialHost = rewrittenURL.host
+                outcome.dialPort = rewrittenURL.port
+            }
         }
 
         outcome.responseHeaders = matched.filter { $0.kind == .responseHeader }
@@ -1248,7 +1498,8 @@ enum HTTP1Engine {
         let name = String(text[..<colon]).trimmingCharacters(in: .whitespaces)
         let value = String(text[text.index(after: colon)...])
             .trimmingCharacters(in: .whitespaces)
-        guard !name.isEmpty else { return nil }
+        guard HTTP1HeadParser.isToken(name) else { return nil }
+        for byte in value.utf8 where byte < 0x20 && byte != 0x09 { return nil }
         return (name, value)
     }
 
@@ -1407,6 +1658,20 @@ enum HTTP1Engine {
         }
     }
 
+    /// 上传泵与主流程之间的分帧错误传递。只记第一条错误。
+    private final class FramingErrorBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var message: String?
+        func set(_ text: String) {
+            lock.lock(); defer { lock.unlock() }
+            if message == nil { message = text }
+        }
+        var value: String? {
+            lock.lock(); defer { lock.unlock() }
+            return message
+        }
+    }
+
     /// 双向字节计数。两个 Task 并发累加，用锁而不是 var。
     private final class ByteCounter: @unchecked Sendable {
         private let lock = NSLock()
@@ -1534,12 +1799,19 @@ extension HTTP1Request {
         out.append(0x20)
         out.append(contentsOf: version.utf8)
         out.append(0x0D); out.append(0x0A)
+        let connectionValues = headers
+            .filter { HTTP1HeadParser.asciiCaseInsensitiveEquals($0.name, "connection") }
+            .map(\.value)
+        var hopByHop = HTTP1HeadParser.hopByHopHeaderNames(
+            connectionValues: connectionValues, isUpgrade: isUpgrade)
+        if isUpgrade {
+            // 升级协商的 Connection/Upgrade 是端到端语义，必须原样发往上游。
+            hopByHop.remove("connection")
+            hopByHop.remove("upgrade")
+        }
         for field in headers {
-            if !isUpgrade {
-                if HTTP1HeadParser.asciiCaseInsensitiveEquals(field.name, "connection")
-                    || HTTP1HeadParser.asciiCaseInsensitiveEquals(field.name, "keep-alive") {
-                    continue
-                }
+            if hopByHop.contains(field.name.lowercased()) {
+                continue
             }
             out.append(contentsOf: field.name.utf8)
             out.append(0x3A); out.append(0x20)

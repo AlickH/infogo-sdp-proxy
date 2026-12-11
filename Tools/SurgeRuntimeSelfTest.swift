@@ -279,9 +279,9 @@ struct SurgeRuntimeSelfTest {
               && parsedMITM.mitm.h2 == true,
               "caP12=\(parsedMITM.mitm.caP12) hosts=\(String(describing: parsedMITM.mitm.hostnames))")
         let reparsedMITM = ProfileSurge.parse(ProfileSurge.serialize(parsedMITM))
-        check("[MITM] ca-p12 序列化往返一致",
-              reparsedMITM.mitm.caPassphrase == parsedMITM.mitm.caPassphrase
-              && reparsedMITM.mitm.caP12 == parsedMITM.mitm.caP12)
+        check("[MITM] 序列化不写出 ca-p12 与口令",
+              reparsedMITM.mitm.caP12.isEmpty && reparsedMITM.mitm.caPassphrase.isEmpty
+              && reparsedMITM.mitm.hostnames == ["*.example.com"])
 
         // 9. [General] takeover-mode 解析、往返与 Surge compatibility-mode 兼容映射
         let compat3 = ProfileSurge.parse("[General]\ncompatibility-mode = 3\n")

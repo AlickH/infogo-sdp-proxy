@@ -1,4 +1,6 @@
 import Foundation
+import Security
+import os
 
 /// MITM / 抓包的全局设置（不属于单份配置档案）。
 ///
@@ -10,6 +12,10 @@ import Foundation
 ///
 /// 主 App 只负责存这两个开关并把它们写进 `ne-config.json`；
 /// 证书生成在 NE、信任安装在主 App（见 `MITMCA`）。
+///
+/// 例外：`caP12`、`caPassphrase` 与 `serverCertificates`（含私钥 `keyPEM`）是密钥
+/// 材料，存本机 Keychain 而非 UserDefaults——UserDefaults 是明文 plist，
+/// 同用户进程与备份恢复都能直接读到，未经本机界面确认的配置文本更不该写入。
 enum MITMSettings {
     /// 自定义服务器证书条目：命中主机名时出示用户自有证书而非 CA 动态签发。
     struct ServerCertificate: Codable, Equatable, Identifiable, Sendable {
@@ -253,6 +259,105 @@ enum MITMSettings {
         static let caPassphrase = "mitm.caPassphrase"
     }
 
+    // MARK: - Keychain（密钥材料）
+
+    /// 密钥材料在 Keychain 中的位置：generic password 条目，自有 service。
+    /// account 与旧 UserDefaults 键同名（caP12 / caPassphrase / serverCerts），
+    /// 便于按条目迁移与排查；NE 侧 CA 私钥用另一 service（`com.alick.sdp.mitm.ca`），互不混用。
+    private static let keychainService = "com.alick.flame.mitm"
+    private static let caP12Account = "caP12"
+    private static let caPassphraseAccount = "caPassphrase"
+    private static let serverCertsAccount = "serverCerts"
+    private static let keychainLog = OSLog(subsystem: "com.alick.flame.mitm", category: "MITMSettings")
+
+    /// 读一条 generic password。条目不存在返回 nil；其他失败记 fault 并返回 nil（日志不含秘密值）。
+    private static func keychainData(account: String) -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = item as? Data else {
+            os_log("MITMSettings Keychain 读取失败 account=%{public}@ status=%d",
+                   log: keychainLog, type: .fault, account, status)
+            return nil
+        }
+        return data
+    }
+
+    /// 写一条 generic password：已有条目更新，没有则新增。
+    /// 返回 false 表示写入失败并已记 fault；调用方须保留旧存储值，不得静默丢弃。
+    private static func keychainSet(_ data: Data, account: String) -> Bool {
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
+        ]
+        var status = SecItemUpdate(base as CFDictionary,
+                                   [kSecValueData as String: data] as CFDictionary)
+        if status == errSecItemNotFound {
+            var add = base
+            add[kSecValueData as String] = data
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            status = SecItemAdd(add as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else {
+            os_log("MITMSettings Keychain 写入失败 account=%{public}@ status=%d",
+                   log: keychainLog, type: .fault, account, status)
+            return false
+        }
+        return true
+    }
+
+    private static func keychainDelete(account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    /// 密钥字符串的读路径：legacy UserDefaults 旧键有值时优先迁入 Keychain 并删旧键、
+    /// 返回旧值——旧键存在即代表该值尚未成功落入 Keychain（首次迁移，或此前写入失败
+    /// 回落保留），此时 Keychain 里的可能是更旧的值，不能优先于它。迁移写入失败时
+    /// 已记 fault，保留旧键并返回旧值。旧键无值时才读 Keychain。
+    private static func secretString(account: String, legacyKey: String) -> String {
+        let legacy = UserDefaults.standard.string(forKey: legacyKey) ?? ""
+        if !legacy.isEmpty {
+            if keychainSet(Data(legacy.utf8), account: account) {
+                UserDefaults.standard.removeObject(forKey: legacyKey)
+            }
+            return legacy
+        }
+        if let data = keychainData(account: account),
+           let value = String(data: data, encoding: .utf8) {
+            return value
+        }
+        return ""
+    }
+
+    /// 密钥字符串的写路径：空值删 Keychain 条目并清旧键；写入失败时回落旧键保留值
+    /// （`keychainSet` 已记 fault），保证下次读取仍能迁移，而不是静默丢弃。
+    private static func saveSecretString(_ value: String, account: String, legacyKey: String) {
+        let defaults = UserDefaults.standard
+        if value.isEmpty {
+            keychainDelete(account: account)
+            defaults.removeObject(forKey: legacyKey)
+            return
+        }
+        if keychainSet(Data(value.utf8), account: account) {
+            defaults.removeObject(forKey: legacyKey)
+        } else {
+            defaults.set(value, forKey: legacyKey)
+        }
+    }
+
     /// 是否启用 HTTPS 解密。默认关闭——解密是侵入性能力，必须显式打开。
     static var isEnabled: Bool {
         UserDefaults.standard.bool(forKey: Key.enabled)
@@ -278,12 +383,24 @@ enum MITMSettings {
     }
 
     /// 用户配置的自定义服务器证书列表（按顺序首条命中生效）。
+    /// 含私钥 `keyPEM`，存 Keychain。旧键有值即代表尚未成功迁入（见 `secretString`
+    /// 的读路径说明），优先迁入并返回旧值；迁移失败已记 fault 并保留旧键。
     static var serverCertificates: [ServerCertificate] {
-        guard let data = UserDefaults.standard.data(forKey: Key.serverCerts),
-              let decoded = try? JSONDecoder().decode([ServerCertificate].self, from: data) else {
-            return []
+        if let legacyData = UserDefaults.standard.data(forKey: Key.serverCerts),
+           let decoded = try? JSONDecoder().decode([ServerCertificate].self, from: legacyData) {
+            if keychainSet(legacyData, account: serverCertsAccount) {
+                UserDefaults.standard.removeObject(forKey: Key.serverCerts)
+            }
+            return decoded
         }
-        return decoded
+        if let data = keychainData(account: serverCertsAccount) {
+            if let decoded = try? JSONDecoder().decode([ServerCertificate].self, from: data) {
+                return decoded
+            }
+            os_log("MITMSettings Keychain 服务器证书解码失败 account=%{public}@",
+                   log: keychainLog, type: .fault, serverCertsAccount)
+        }
+        return []
     }
 
     /// 解密名单的结构化条目（支持单条禁用与删除）。
@@ -377,13 +494,14 @@ enum MITMSettings {
         UserDefaults.standard.string(forKey: Key.upstreamCAPath) ?? ""
     }
 
-    /// 配置 `[MITM]` 自带的 CA PKCS#12（Base64）与口令。非空时由隧道核心自动导入生效。
+    /// CA PKCS#12（Base64）。密钥材料，存 Keychain（见 `secretString` 的迁移语义）；
+    /// 非空时由隧道核心自动导入生效。
     static var caP12: String {
-        UserDefaults.standard.string(forKey: Key.caP12) ?? ""
+        secretString(account: caP12Account, legacyKey: Key.caP12)
     }
 
     static var caPassphrase: String {
-        UserDefaults.standard.string(forKey: Key.caPassphrase) ?? ""
+        secretString(account: caPassphraseAccount, legacyKey: Key.caPassphrase)
     }
 
     /// 解析改写规则。返回 nil 表示没配；返回 (nil, 错误) 表示 JSON 不合法。
@@ -472,12 +590,19 @@ enum MITMSettings {
         defaults.set(h2, forKey: Key.h2)
         defaults.set(autoQUICBlock, forKey: Key.autoQUICBlock)
         defaults.set(maskSensitiveHeaders, forKey: Key.maskSensitiveHeaders)
-        defaults.set(caP12, forKey: Key.caP12)
-        defaults.set(caPassphrase, forKey: Key.caPassphrase)
+        // 密钥材料写 Keychain；写入失败时 `saveSecretString` / 下方分支已记 fault
+        // 并回落旧 UserDefaults 键保留值，不静默丢弃。成功后清旧键，完成迁移。
+        saveSecretString(caP12, account: caP12Account, legacyKey: Key.caP12)
+        saveSecretString(caPassphrase, account: caPassphraseAccount, legacyKey: Key.caPassphrase)
         if serverCertificates.isEmpty {
+            keychainDelete(account: serverCertsAccount)
             defaults.removeObject(forKey: Key.serverCerts)
         } else if let data = try? JSONEncoder().encode(serverCertificates) {
-            defaults.set(data, forKey: Key.serverCerts)
+            if keychainSet(data, account: serverCertsAccount) {
+                defaults.removeObject(forKey: Key.serverCerts)
+            } else {
+                defaults.set(data, forKey: Key.serverCerts)
+            }
         }
     }
 }

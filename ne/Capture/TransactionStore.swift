@@ -14,6 +14,10 @@ import Foundation
 final class TransactionStore: @unchecked Sendable {
     static let shared = TransactionStore()
 
+    /// 是否把正文存进内存预览。关闭时 `storePreview` 只存头，正文置 nil，
+    /// 但原始大小仍照入参记录。
+    var previewBodyEnabled: Bool = false
+
     /// 容量上限。事务比连接多一个数量级（一个页面几十个请求），但内存里
     /// 只留最近这些，够界面翻看即可；完整历史属于抓包会话（落盘）。
     private static let defaultCapacity = 1_000
@@ -165,10 +169,11 @@ final class TransactionStore: @unchecked Sendable {
         let sanitizedReq = Self.sanitizeHeaders(requestHeaders, policy: headerPolicy, redacted: &redactedSet)
         let sanitizedResp = Self.sanitizeHeaders(responseHeaders, policy: headerPolicy, redacted: &redactedSet)
 
+        let bodyEnabled = previewBodyEnabled
         let bodyLimit = previewSingleBodyLimit
-        let reqBodySlice: Data?
+        var reqBodySlice: Data?
         let reqOrig: Int
-        let reqTrunc: Bool
+        var reqTrunc: Bool
         if let rb = requestBody, !rb.isEmpty {
             reqOrig = max(rb.count, requestBodyOriginalSize)
             if rb.count > bodyLimit {
@@ -183,10 +188,14 @@ final class TransactionStore: @unchecked Sendable {
             reqOrig = requestBodyOriginalSize
             reqTrunc = false
         }
+        if !bodyEnabled {
+            reqBodySlice = nil
+            reqTrunc = reqOrig > 0
+        }
 
-        let respBodySlice: Data?
+        var respBodySlice: Data?
         let respOrig: Int
-        let respTrunc: Bool
+        var respTrunc: Bool
         if let sb = responseBody, !sb.isEmpty {
             respOrig = max(sb.count, responseBodyOriginalSize)
             if sb.count > bodyLimit {
@@ -200,6 +209,10 @@ final class TransactionStore: @unchecked Sendable {
             respBodySlice = nil
             respOrig = responseBodyOriginalSize
             respTrunc = false
+        }
+        if !bodyEnabled {
+            respBodySlice = nil
+            respTrunc = respOrig > 0
         }
 
         let headerBytes = sanitizedReq.reduce(0) { $0 + $1.name.utf8.count + $1.value.utf8.count + 4 }
@@ -302,7 +315,7 @@ final class TransactionStore: @unchecked Sendable {
         out.reserveCapacity(fields.count)
         for field in fields {
             let lower = field.name.lowercased()
-            let shouldMask = policy.maskSensitive && policy.sensitiveNames.contains(lower)
+            let shouldMask = policy.maskSensitive && policy.isSensitive(name: field.name)
             let storedValue = shouldMask ? "***" : field.value
             total += field.name.utf8.count + storedValue.utf8.count + 4
             if total > policy.maxBytes { break }
@@ -506,8 +519,8 @@ final class TransactionStore: @unchecked Sendable {
             "scheme": transaction.request.scheme,
             "host": transaction.request.host,
             "port": Int(transaction.request.port),
-            "path": transaction.request.path,
-            "url": transaction.request.url,
+            "path": SensitiveData.maskedURLPath(transaction.request.path),
+            "url": SensitiveData.maskedURLPath(transaction.request.url),
             "startedAt": transaction.startedAt.timeIntervalSince1970,
             "bytesUp": Int(transaction.bytesUp),
             "bytesDown": Int(transaction.bytesDown),
@@ -558,6 +571,7 @@ final class PlainHTTPPreviewTap: @unchecked Sendable {
     private let remoteAddress: String?
     private let country: String?
     private let headerPolicy: HeaderPolicy
+    private let bodyPreviewEnabled: Bool
     private let onHTTPInfo: HTTPInfoCallback
 
     private let lock = NSLock()
@@ -593,6 +607,7 @@ final class PlainHTTPPreviewTap: @unchecked Sendable {
         remoteAddress: String? = nil,
         country: String? = nil,
         headerPolicy: HeaderPolicy = HeaderPolicy(enabled: true, maskSensitive: true),
+        bodyPreviewEnabled: Bool,
         onHTTPInfo: @escaping HTTPInfoCallback
     ) {
         self.store = store
@@ -606,6 +621,7 @@ final class PlainHTTPPreviewTap: @unchecked Sendable {
         self.remoteAddress = remoteAddress
         self.country = country
         self.headerPolicy = headerPolicy
+        self.bodyPreviewEnabled = bodyPreviewEnabled
         self.onHTTPInfo = onHTTPInfo
     }
 
@@ -710,7 +726,7 @@ final class PlainHTTPPreviewTap: @unchecked Sendable {
                     txID,
                     requestHeaders: reqHeaders,
                     responseHeaders: [],
-                    requestBody: reqBodySeen > 0 ? reqBodyBuf : nil,
+                    requestBody: bodyPreviewEnabled && reqBodySeen > 0 ? reqBodyBuf : nil,
                     requestBodyOriginalSize: reqBodySeen,
                     requestContentType: head.value("Content-Type"),
                     requestContentEncoding: head.value("Content-Encoding"),
@@ -843,12 +859,15 @@ final class PlainHTTPPreviewTap: @unchecked Sendable {
             }
         }
         reqBodySeen += slice.count
-        let room = Self.bodyPreviewCap - reqBodyBuf.count
-        if room > 0 && !slice.isEmpty {
-            reqBodyBuf.append(slice.prefix(room))
-        }
-        if reqBodyBuf.count >= Self.bodyPreviewCap {
-            reqDone = true
+        // 正文预览关闭时只计数不缓冲，originalSize 仍按 seen 报告。
+        if bodyPreviewEnabled {
+            let room = Self.bodyPreviewCap - reqBodyBuf.count
+            if room > 0 && !slice.isEmpty {
+                reqBodyBuf.append(slice.prefix(room))
+            }
+            if reqBodyBuf.count >= Self.bodyPreviewCap {
+                reqDone = true
+            }
         }
     }
 
@@ -864,12 +883,14 @@ final class PlainHTTPPreviewTap: @unchecked Sendable {
             }
         }
         respBodySeen += slice.count
-        let room = Self.bodyPreviewCap - respBodyBuf.count
-        if room > 0 && !slice.isEmpty {
-            respBodyBuf.append(slice.prefix(room))
-        }
-        if respBodyBuf.count >= Self.bodyPreviewCap {
-            respDone = true
+        if bodyPreviewEnabled {
+            let room = Self.bodyPreviewCap - respBodyBuf.count
+            if room > 0 && !slice.isEmpty {
+                respBodyBuf.append(slice.prefix(room))
+            }
+            if respBodyBuf.count >= Self.bodyPreviewCap {
+                respDone = true
+            }
         }
     }
 
@@ -880,12 +901,12 @@ final class PlainHTTPPreviewTap: @unchecked Sendable {
             txID,
             requestHeaders: reqHeaders,
             responseHeaders: respHeaders,
-            requestBody: reqBodySeen > 0 ? reqBodyBuf : nil,
+            requestBody: bodyPreviewEnabled && reqBodySeen > 0 ? reqBodyBuf : nil,
             requestBodyOriginalSize: reqBodySeen,
             requestContentType: reqHead.value("Content-Type"),
             requestContentEncoding: reqHead.value("Content-Encoding"),
             requestChunked: reqHead.value("Transfer-Encoding")?.lowercased().contains("chunked") == true,
-            responseBody: respBodySeen > 0 ? respBodyBuf : nil,
+            responseBody: bodyPreviewEnabled && respBodySeen > 0 ? respBodyBuf : nil,
             responseBodyOriginalSize: respBodySeen,
             responseContentType: respHead?.contentType,
             responseContentEncoding: respHead?.value("Content-Encoding"),

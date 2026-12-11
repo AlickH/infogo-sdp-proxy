@@ -1,6 +1,6 @@
 # MITM 与 HTTP 处理：实现设计
 
-> **状态：设计稿，尚未实现。**
+> **状态：已实现。** 本文记录设计依据与实现现状，内容与代码不一致时以代码为准并同步更新本文。
 > 本文定义 NE 内新增的 MITM/HTTP 子系统，以及围绕它的最近请求、抓包、
 > HTTP 重写、`USER-AGENT` / `URL-REGEX` 规则。
 >
@@ -32,8 +32,9 @@
 4. **解析范围、解密范围、记录范围是三件事。** HTTP 引擎范围由明文/force
    host 决定；HTTPS 解密由 MITM host list 决定；最近请求和抓包会话由各自的
    filter 决定。抓包开关不是“请求级开关”。
-5. **上游证书必须校验。** 不提供 `skip-server-cert-verify` 的默认路径，也
-   不因为 MITM 失败就静默降级成不安全连接。
+5. **上游证书必须校验。** `skip-server-cert-verify` 是本机 UI 的显式开关
+   （默认关闭），profile 不得设置该开关，也不得因为 MITM 失败静默降级成
+   不安全连接。
 
 首期范围：
 
@@ -260,6 +261,9 @@ MITM 之后，每条 HTTP 事务都要能回答“这条请求走哪个出口”
 - ECH：DNS 层已处理。解密名单内的域名，HTTPS(65) 查询直接回 NODATA——
   客户端拿不到 ECHConfig 就不会用 ECH，TLS 的 SNI 保持明文。其它 SvcParam
   （h3 提示等）一并丢掉，MITM 本来就会阻断 QUIC。名单外的域名不受影响。
+  解密名单内的域名同时 AAAA 回 NODATA、A 查询分配假 IP（规则判定为
+  REJECT 时除外），使 IPv6 优先栈回落到进隧道的 IPv4 路径，数据面再以
+  域名复核规则决定出口；纯 IPv6、无 A 记录的名单域名会因此无地址可用。
   已经在 DNS 缓存里的旧 ECHConfig 仍会让首次连接走 bypass；`decideInterception`
   的 ECH 透传分支保留，作为兜底。
 - mTLS / 客户端证书：无法代理，bypass。
@@ -281,8 +285,8 @@ MITM 之后，每条 HTTP 事务都要能回答“这条请求走哪个出口”
 
 ### 4.6 安全底线
 
-- 上游证书必须校验；不提供 `skip-server-cert-verify`。
-- CA 私钥进 Keychain（NE 自动生成的 CA；显式 `ca-key-path` 时由用户自行管理文件）；不写日志、不进网络、不导出。证书 PEM 是公开材料，留在共享容器里供用户安装信任。
+- 上游证书必须校验；`skip-server-cert-verify` 仅本机 UI 可显式开启（默认关闭），profile 不可设置。
+- CA 私钥进 Keychain（NE 自动生成的 CA；显式 `ca-key-path` 时由用户自行管理文件）；不写日志、不进网络、不导出。证书 PEM 是公开材料，留在共享容器里供用户安装信任。主 App 侧的 `ca-p12`/`ca-passphrase` 与门服务证书私钥只存主 App Keychain，不写入 profile 导出文本。
 - 抓包 body 默认关闭；开启后脱敏、截断、限容量。
 - CA 未信任时 MITM 关闭并暴露状态，不能假装工作。
 - rewrite/filter 规则加载时校验；非法正则不能静默跳过。
@@ -560,7 +564,7 @@ struct CaptureSession {
 - 主 App 负责安装/信任检查，并把 `caTrusted` 写入共享状态；NE 只读自己的
   Keychain 和这个状态，不自行弹窗或改信任设置。App 不读私钥、也不检查私钥
   文件（私钥只在 NE 的 Keychain 里）；证书文件在就允许安装。
-- CA 未信任：不启用 MITM，流量按原路径透传，UI 明确提示。
+- CA 未信任：不启用 MITM，流量按原路径透传，UI 明确提示。实现以 `mitm.ca-trusted` 为准：主 App 按用户信任域检测结果下发，NE 在未信任时 `isActive=false` 并记 issue。
 - 轮换：新 CA → 清 leaf 缓存 → 提示用户重新信任 → 删除旧信任。
 - 首期 Keychain 软件密钥；Secure Enclave 作为后续加固。
 
@@ -634,7 +638,7 @@ example.com:0        # 所有端口
 - 用户显式开始/结束；默认限额 3 分钟 / 100 请求 / 50 MB（可调）。
 - 默认排除 Apple / iCloud / App Store CDN / Facebook / Instagram / Twitter /
   Dropbox 和裸 IP，避免误伤；可在会话选项里改。
-- 过滤：`httpOnly`、`hideApple`、`hideUDP`、`keywords`、`pattern`、method、
+- 过滤：`hideApple`、`keywords`、`pattern`、method、
   status；区分 in-memory 和 on-disk 两套 filter。
 - body：默认关闭；开启后单 body 上限 4 MiB、总会话上限、截断标记。
 - 会话期间可临时把 capture override host 加入解密范围；会话结束恢复。
@@ -650,8 +654,9 @@ example.com:0        # 所有端口
   LINKTYPE_RAW）；不需要 MITM，与 HTTP 抓包会话相互独立。
 - 抓包页有「开始/停止 pcap」，走 provider message；文件写在共享容器
   `pcap/pcap-<时间>.pcapng`，同秒重复开始加 `-2` 后缀。
-- 数据面只把 EPB 追加到内存缓冲（4 MiB 上限），256 KiB 批量落盘；
-  文件超过 256 MiB 自动停止。缓冲区满时丢新包并计数，不阻塞转发。
+- 数据面只把 EPB 追加到内存缓冲，256 KiB 批量落盘；写队列总字节上限
+  8 MiB，文件超过 256 MiB 自动停止。队列满时丢新包并计数，不阻塞转发。
+  新文件创建时清扫 `pcap/` 目录：删除 7 天外文件，总量超 1 GiB 时最旧优先删除。
 - 能看 QUIC/UDP/TLS 握手；不能看 HTTPS 明文。
 - pcap 看到的是 utun 内地址（可能是假 IP），域名要结合连接记录/DNS 记录还原。
 - 与 HTTP 抓包分开命名，避免用户以为 pcap 里能看到 URL/body。
@@ -842,8 +847,8 @@ URL-REGEX,^https://example\.com/(ad|track),DIRECT
 | ECH | 无法选证书；bypass；后续 DNS 剥离 ECHConfig |
 | mTLS | 无法代理客户端证书；bypass |
 | QUIC/HTTP3 | 对 MITM host 阻断，逼回 TCP；不做 h3 MITM |
-| L3 隧道（WG/TS/ZeroTier/OpenVPN/MASQUE） | 无流接口；连接级 bypass |
-| SOCKS5 入口 | 没有 HTTP 语义；不做 UA/URL 规则 |
+| L3 隧道（WG/TS/ZeroTier/OpenVPN/MASQUE） | 无流接口；连接级 bypass，命中解密名单时记日志标明该连接未解密 |
+| SOCKS5 入口 | TCP 经 SOCKS 成功后桥接裁决，与 CONNECT 同口径进 MITM；UDP ASSOCIATE 按名单阻断 QUIC；不做 UA/URL 规则 |
 | h2-only 客户端（首期） | 用 `MSG_PEEK` 读到 ALPN 后**透传**（不消费字节）——已实现，见 `decideInterception` |
 | 非标准端口 HTTP | 需 `force-http-engine-hosts`；否则按 raw TCP |
 | 裸 IP + 无 SNI | 用 IP SAN 或 bypass；不猜域名 |
@@ -887,9 +892,7 @@ rewrite:
 capture:
   enabled: false
   filter:
-    httpOnly: true
     hideApple: true
-    hideUDP: false
     keywords: ["example.com"]
   limits:
     seconds: 180
@@ -1272,7 +1275,7 @@ VM 里踩到并修掉的产品 bug：
 
 - 不做“全局默认解密”。MITM 按 host list 开启。
 - 不做“抓包开关 = 请求级开关”。两者分离。
-- 不做 `skip-server-cert-verify` 默认路径。
+- 不做跳过上游校验的默认路径（本机显式开关默认关闭，profile 不可设置）。
 - 不破解 certificate pinning。
 - 不做浏览器扩展级的 cosmetic 去广告；透明代理拿不到完整 initiator 上下文。
 - 不把 L3 隧道改造成流式出口。

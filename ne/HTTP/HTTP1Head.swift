@@ -66,6 +66,9 @@ enum HTTP1HeadParser {
             }
             headers.append(HTTP1Field(name: name, value: value))
         }
+        if let reason = validateHeaders(headers) {
+            return .malformed(reason)
+        }
         // Host 是 HTTP/1.1 的必需头（RFC 9112 §3.2）。缺失时不少客户端
         // 仍能工作，但我们拿不到目标域名，无法做域名/URL 规则。这里不拒绝，
         // 交给调用方决定（用连接目标兜底）。
@@ -106,6 +109,9 @@ enum HTTP1HeadParser {
                 return .malformed("响应头格式错误：\(line)")
             }
             headers.append(HTTP1Field(name: name, value: value))
+        }
+        if let reason = validateHeaders(headers) {
+            return .malformed(reason)
         }
         return .response(HTTP1ResponseHead(status: status,
                                            version: String(parts[0]),
@@ -195,6 +201,64 @@ enum HTTP1HeadParser {
         // 字段值两侧的 OWS 要去掉（RFC 9112 §5）。
         value = value.trimmingCharacters(in: .whitespaces)
         return (name, value)
+    }
+
+    /// 请求头与响应头共用的分帧安全校验：重复 Host、重复 Content-Length、
+    /// Content-Length 与 Transfer-Encoding 并存、头值控制字符都会让 body
+    /// 边界产生歧义，必须在解析层直接判畸形，不能靠转发层猜。
+    static func validateHeaders(_ headers: [HTTP1Field]) -> String? {
+        var hostCount = 0
+        var contentLengthCount = 0
+        var hasTransferEncoding = false
+        for field in headers {
+            for byte in field.value.utf8 where byte < 0x20 && byte != 0x09 {
+                return "头值含控制字符：\(field.name)"
+            }
+            if asciiCaseInsensitiveEquals(field.name, "host") {
+                hostCount += 1
+            } else if asciiCaseInsensitiveEquals(field.name, "content-length") {
+                for token in field.value.split(separator: ",", omittingEmptySubsequences: false) {
+                    let trimmed = token.trimmingCharacters(in: .whitespaces)
+                    guard !trimmed.isEmpty,
+                          trimmed.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) else {
+                        return "Content-Length 非法：\(field.value)"
+                    }
+                    contentLengthCount += 1
+                }
+            } else if asciiCaseInsensitiveEquals(field.name, "transfer-encoding") {
+                hasTransferEncoding = true
+            }
+        }
+        if hostCount > 1 { return "重复 Host 头" }
+        if contentLengthCount > 1 { return "重复 Content-Length 头" }
+        if hasTransferEncoding, contentLengthCount > 0 {
+            return "Content-Length 与 Transfer-Encoding 并存"
+        }
+        return nil
+    }
+
+    /// 逐跳头集合：固定集合加上各条 Connection 头列出的 token。
+    /// 升级路径不含 upgrade（该头在升级协商中是端到端语义）；调用方在升级
+    /// 转发时还须保留 connection 本身（Connection: Upgrade）。
+    static func hopByHopHeaderNames(connection: String?, isUpgrade: Bool = false) -> Set<String> {
+        var names: Set<String> = [
+            "connection", "keep-alive", "proxy-connection", "te", "trailer",
+            "transfer-encoding", "proxy-authorization",
+        ]
+        if !isUpgrade { names.insert("upgrade") }
+        if let connection {
+            for rawToken in connection.split(separator: ",", omittingEmptySubsequences: true) {
+                let token = rawToken.trimmingCharacters(in: .whitespaces).lowercased()
+                if isToken(token) { names.insert(token) }
+            }
+        }
+        return names
+    }
+
+    static func hopByHopHeaderNames(connectionValues: [String],
+                                    isUpgrade: Bool = false) -> Set<String> {
+        hopByHopHeaderNames(connection: connectionValues.joined(separator: ", "),
+                            isUpgrade: isUpgrade)
     }
 
     /// RFC 7230 token 字符查找表（128B 静态表，替代每次调用构建 77 元素 Set<Character>）。

@@ -36,6 +36,124 @@ struct HeaderPolicy: Equatable {
         "x-auth-token",
         "api-key",
     ]
+
+    /// 敏感判定：精确集合命中，或小写名包含任一凭证类子串。
+    /// 子串规则覆盖自定义头（如 `X-Auth-Token`、`X-Session-Id`），
+    /// 不必靠枚举清单穷举。
+    func isSensitive(name: String) -> Bool {
+        let lower = name.lowercased()
+        if sensitiveNames.contains(lower) { return true }
+        for needle in Self.sensitiveSubstrings where lower.contains(needle) {
+            return true
+        }
+        return false
+    }
+
+    func isSensitive(_ name: String) -> Bool {
+        isSensitive(name: name)
+    }
+
+    static let sensitiveSubstrings = [
+        "authorization", "cookie", "token", "api-key", "apikey",
+        "secret", "password", "session",
+    ]
+}
+
+/// 抓包落盘的通用脱敏工具：URL 查询里的凭证参数在写盘/导出前统一掩码。
+enum SensitiveData {
+    private static let sensitiveParamSubstrings = [
+        "token", "password", "passwd", "secret", "sign", "signature",
+        "auth", "credential", "session", "api_key", "apikey",
+    ]
+
+    /// 把 URL/path 查询中敏感参数的值换成 `***`。
+    /// 参数顺序、无查询的路径、URL 片段（`#` 后）均原样保留。
+    static func maskedURLPath(_ pathOrURL: String) -> String {
+        var fragment = ""
+        var head = pathOrURL
+        if let hash = pathOrURL.firstIndex(of: "#") {
+            fragment = String(pathOrURL[hash...])
+            head = String(pathOrURL[..<hash])
+        }
+        guard let mark = head.firstIndex(of: "?") else { return pathOrURL }
+        let prefix = String(head[..<mark])
+        let query = String(head[head.index(after: mark)...])
+        guard !query.isEmpty else { return pathOrURL }
+        let pairs = query.split(separator: "&", omittingEmptySubsequences: false)
+            .map { pair -> String in
+                guard let eq = pair.firstIndex(of: "=") else { return String(pair) }
+                let name = String(pair[..<eq])
+                if Self.isSensitiveParam(name) {
+                    return "\(name)=***"
+                }
+                return String(pair)
+            }
+        return "\(prefix)?\(pairs.joined(separator: "&"))\(fragment)"
+    }
+
+    private static func isSensitiveParam(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        if Self.sensitiveParamSubstrings.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        // 参数名被百分号编码时（如 `%74oken`）也要能识别，输出仍用原名。
+        if let decoded = name.removingPercentEncoding?.lowercased(),
+           decoded != lower {
+            return Self.sensitiveParamSubstrings.contains { decoded.contains($0) }
+        }
+        return false
+    }
+}
+
+/// 落盘 key / 会话名的路径穿越校验：只接受本工具自己生成的名字。
+enum CapturePathGuard {
+    /// UUID 格式的 key（与 `^[0-9A-Fa-f]{8}-…$` 等价的逐字符校验）。
+    static func isValidKey(_ key: String) -> Bool {
+        let bytes = Array(key.utf8)
+        guard bytes.count == 36 else { return false }
+        for (index, byte) in bytes.enumerated() {
+            if index == 8 || index == 13 || index == 18 || index == 23 {
+                guard byte == 45 else { return false } // '-'
+            } else {
+                let isHex = (byte >= 48 && byte <= 57)
+                    || (byte >= 65 && byte <= 70)
+                    || (byte >= 97 && byte <= 102)
+                guard isHex else { return false }
+            }
+        }
+        return true
+    }
+
+    /// 会话名 `yyyy-MM-dd-HHmmss` 或带 `-N` 后缀（与
+    /// `^\d{4}-\d{2}-\d{2}-\d{6}(-\d+)?$` 等价）。
+    static func isValidSessionName(_ name: String) -> Bool {
+        let bytes = Array(name.utf8)
+        func isDigit(_ byte: UInt8) -> Bool { byte >= 48 && byte <= 57 }
+        func digits(_ range: Range<Int>) -> Bool {
+            range.allSatisfy { isDigit(bytes[$0]) }
+        }
+        if bytes.count == 17 {
+            return bytes[4] == 45 && bytes[7] == 45 && bytes[10] == 45
+                && digits(0..<4) && digits(5..<7) && digits(8..<10) && digits(11..<17)
+        }
+        guard bytes.count > 18, bytes[4] == 45, bytes[7] == 45, bytes[10] == 45,
+              bytes[17] == 45,
+              digits(0..<4), digits(5..<7), digits(8..<10), digits(11..<17),
+              bytes[18...].allSatisfy(isDigit)
+        else { return false }
+        return true
+    }
+
+    /// `<root>/<key><suffix>` 的 URL；key 不合规或标准化路径逃出 root 时返回 nil。
+    static func fileURL(key: String, root: URL, suffix: String) -> URL? {
+        guard isValidKey(key) else { return nil }
+        let candidate = root.appendingPathComponent("\(key)\(suffix)")
+        let rootPath = root.standardizedFileURL.path
+        let candidatePath = candidate.standardizedFileURL.path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        guard candidatePath.hasPrefix(prefix) else { return nil }
+        return candidate
+    }
 }
 
 /// 一个头字段。名字保留原始大小写（展示用），比较时忽略大小写。
@@ -84,12 +202,12 @@ final class HeaderStore: @unchecked Sendable {
 
     private func ensureDirectory() throws {
         dirLock.lock()
-        if dirReady { dirLock.unlock(); return }
-        dirLock.unlock()
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        dirLock.lock()
+        defer { dirLock.unlock() }
+        if dirReady { return }
+        try FileManager.default.createDirectory(
+            at: root, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
         dirReady = true
-        dirLock.unlock()
     }
 
     var isEnabled: Bool { policy.isEnabled }
@@ -116,8 +234,10 @@ final class HeaderStore: @unchecked Sendable {
             try ensureDirectory()
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
-            try encoder.encode(snapshot)
-                .write(to: root.appendingPathComponent("\(key).json"), options: .atomic)
+            let fileURL = root.appendingPathComponent("\(key).json")
+            try encoder.encode(snapshot).write(to: fileURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                                   ofItemAtPath: fileURL.path)
         } catch {
             return nil
         }
@@ -128,14 +248,13 @@ final class HeaderStore: @unchecked Sendable {
     }
 
     func load(_ ref: HeaderRef) -> StoredHeaders? {
-        guard let data = try? Data(contentsOf: root.appendingPathComponent("\(ref.key).json"))
-        else { return nil }
-        return try? JSONDecoder().decode(StoredHeaders.self, from: data)
+        Self.load(key: ref.key, root: root)
     }
 
-    /// 按 root + key 读取（读侧不需要策略）。
+    /// 按 root + key 读取（读侧不需要策略）。key 不合规时返回 nil。
     static func load(key: String, root: URL) -> StoredHeaders? {
-        guard let data = try? Data(contentsOf: root.appendingPathComponent("\(key).json"))
+        guard let fileURL = CapturePathGuard.fileURL(key: key, root: root, suffix: ".json"),
+              let data = try? Data(contentsOf: fileURL)
         else { return nil }
         return try? JSONDecoder().decode(StoredHeaders.self, from: data)
     }
@@ -151,13 +270,10 @@ final class HeaderStore: @unchecked Sendable {
         for field in fields {
             total += field.name.utf8.count + field.value.utf8.count + 4
             if total > policy.maxBytes { return nil }
-            if policy.maskSensitive {
-                let lowerName = field.name.lowercased()
-                if policy.sensitiveNames.contains(lowerName) {
-                    out.append(HeaderField(name: field.name, value: "***"))
-                    redacted.append(lowerName)
-                    continue
-                }
+            if policy.maskSensitive, policy.isSensitive(name: field.name) {
+                out.append(HeaderField(name: field.name, value: "***"))
+                redacted.append(field.name.lowercased())
+                continue
             }
             out.append(HeaderField(name: field.name, value: field.value))
         }

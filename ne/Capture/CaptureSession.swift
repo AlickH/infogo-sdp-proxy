@@ -108,7 +108,10 @@ final class CaptureRecorder: @unchecked Sendable {
     @discardableResult
     func start(limits: CaptureLimits = CaptureLimits()) throws -> CaptureSessionMeta {
         guard let valid = limits.validated() else { throw CaptureError.invalidLimits }
+        // 先收尾当前活动会话，再把上次崩溃遗留的未结束会话补成 error：
+        // 顺序反过来会把正在写的会话误判为孤儿。
         stop()
+        Self.closeOrphanedSessions(root: root)
         let now = clock()
         // 会话名精确到秒。手动「停止 → 开始」或配置热更新可能在同一秒内
         // 再开一个；直接复用同名目录会把上一次的 meta 覆盖掉，所以这里
@@ -122,11 +125,16 @@ final class CaptureRecorder: @unchecked Sendable {
             dir = root.appendingPathComponent(name, isDirectory: true)
             suffix += 1
         }
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
 
         let session = CaptureSessionMeta(name: name, startedAt: now, limits: valid)
         let data = try Self.encodeMeta(session)
-        try data.write(to: dir.appendingPathComponent("meta.json"), options: .atomic)
+        let metaURL = dir.appendingPathComponent("meta.json")
+        try data.write(to: metaURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                               ofItemAtPath: metaURL.path)
 
         lock.lock()
         meta = session
@@ -160,17 +168,39 @@ final class CaptureRecorder: @unchecked Sendable {
             return .ended(reason)
         }
         sequence += 1
-        let filename = String(format: "%08d.json", sequence)
+        let seq = sequence
+        let filename = String(format: "%08d.json", seq)
         lock.unlock()
 
-        let record = Self.record(transaction, sequence: sequence)
+        let record = Self.record(transaction, sequence: seq)
         var written: UInt64 = 0
         var failed = false
         do {
             let data = try JSONSerialization.data(withJSONObject: record,
                                                   options: [.sortedKeys])
-            try data.write(to: dir.appendingPathComponent(filename), options: .atomic)
-            written = UInt64(data.count)
+            let recordURL = dir.appendingPathComponent(filename)
+            try data.write(to: recordURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                                   ofItemAtPath: recordURL.path)
+            // 会话字节除记录 JSON 外还含正文与头文件：正文以 ref 尺寸为准，
+            // 头文件以实际落盘大小为准（取不到按 0）。
+            var extra: UInt64 = 0
+            if let body = transaction.requestBody {
+                extra += UInt64(max(0, body.size))
+            }
+            if let body = transaction.responseBody {
+                extra += UInt64(max(0, body.size))
+            }
+            if let headers = transaction.headers,
+               let headerURL = CapturePathGuard.fileURL(
+                   key: headers.key,
+                   root: dir.appendingPathComponent("headers", isDirectory: true),
+                   suffix: ".json"),
+               let attrs = try? FileManager.default.attributesOfItem(atPath: headerURL.path),
+               let size = attrs[.size] as? NSNumber {
+                extra += size.uint64Value
+            }
+            written = UInt64(data.count) + extra
         } catch {
             failed = true
         }
@@ -186,11 +216,24 @@ final class CaptureRecorder: @unchecked Sendable {
         }
         meta = updated
         let reason = Self.limitReached(updated)
+        // 每 50 条把计数落盘一次，崩溃后 meta 才不停留在旧值。
+        let shouldFlushMeta = !failed && seq % 50 == 0
+        let metaSnapshot = updated
         lock.unlock()
 
         if let reason {
             finish(reason: reason)
             return .ended(reason)
+        }
+        if shouldFlushMeta {
+            do {
+                let metaURL = dir.appendingPathComponent("meta.json")
+                try Self.encodeMeta(metaSnapshot).write(to: metaURL, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                                       ofItemAtPath: metaURL.path)
+            } catch {
+                NSLog("抓包会话 \(metaSnapshot.name) 的 meta.json 周期写入失败：\(error)")
+            }
         }
         return failed ? .filtered : .recorded
     }
@@ -229,7 +272,10 @@ final class CaptureRecorder: @unchecked Sendable {
         // 看到会话已经结束。
         do {
             let data = try Self.encodeMeta(session)
-            try data.write(to: dir.appendingPathComponent("meta.json"), options: .atomic)
+            let metaURL = dir.appendingPathComponent("meta.json")
+            try data.write(to: metaURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                                   ofItemAtPath: metaURL.path)
         } catch {
             NSLog("抓包会话 \(session.name) 的 meta.json 写入失败：\(error)")
         }
@@ -353,7 +399,7 @@ final class CaptureRecorder: @unchecked Sendable {
             "scheme": transaction.request.scheme,
             "host": transaction.request.host,
             "port": Int(transaction.request.port),
-            "path": transaction.request.path,
+            "path": SensitiveData.maskedURLPath(transaction.request.path),
             "startedAt": Self.formatISO8601(transaction.startedAt),
             "bytesUp": Int(transaction.bytesUp),
             "bytesDown": Int(transaction.bytesDown),
@@ -410,6 +456,8 @@ extension CaptureRecorder {
         decoder.dateDecodingStrategy = .iso8601
         var sessions: [CaptureSessionMeta] = []
         for name in entries {
+            // 会话名只接受本工具生成的时间戳形状，根目录里的其它条目不碰。
+            guard CapturePathGuard.isValidSessionName(name) else { continue }
             let metaURL = root.appendingPathComponent(name).appendingPathComponent("meta.json")
             guard let data = try? Data(contentsOf: metaURL),
                   let meta = try? decoder.decode(CaptureSessionMeta.self, from: data) else {
@@ -418,6 +466,37 @@ extension CaptureRecorder {
             sessions.append(meta)
         }
         return sessions.sorted { $0.startedAt > $1.startedAt }
+    }
+
+    /// 把遗留会话补写结束：`endedAt == nil` 且不在本次运行的活动会话里，
+    /// 只在 `start(limits:)` 开头（已收尾活动会话、新会话未建）调用。
+    /// 结束时间取会话目录内最后一个记录文件的修改时间，没有则用 startedAt。
+    static func closeOrphanedSessions(root: URL, now: Date = Date()) {
+        _ = now // 结束时间以遗留文件为准，不以调用时刻为准。
+        for original in listSessions(root: root) where original.endedAt == nil {
+            guard CapturePathGuard.isValidSessionName(original.name) else { continue }
+            let dir = root.appendingPathComponent(original.name, isDirectory: true)
+            let files = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+            var latest: Date?
+            for name in files where name.hasSuffix(".json") && name != "meta.json" {
+                if let attrs = try? FileManager.default.attributesOfItem(
+                    atPath: dir.appendingPathComponent(name).path),
+                   let mtime = attrs[.modificationDate] as? Date {
+                    latest = max(latest ?? mtime, mtime)
+                }
+            }
+            var meta = original
+            meta.endedAt = latest ?? meta.startedAt
+            meta.endReason = .error
+            do {
+                let metaURL = dir.appendingPathComponent("meta.json")
+                try encodeMeta(meta).write(to: metaURL, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                                       ofItemAtPath: metaURL.path)
+            } catch {
+                NSLog("抓包孤儿会话 \(meta.name) 的 meta.json 补写失败：\(error)")
+            }
+        }
     }
 
     /// 删除超过保留期的会话目录，返回删除数量。

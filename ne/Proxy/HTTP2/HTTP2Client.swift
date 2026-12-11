@@ -124,6 +124,8 @@ final class HTTP2Request: @unchecked Sendable {
     private var onFailure: ((Error) -> Void)?
     private var onFinish: (() -> Void)?
 
+    /// 手动接收窗口：true 时本流 DATA 不自动回补，须由消费方按交付字节回补。
+    let manualReceiveWindow: Bool
     private var sendFinished = false
     private var endStreamQueued = false
     private var closed = false
@@ -134,11 +136,20 @@ final class HTTP2Request: @unchecked Sendable {
     private var maxFrameSize = 16384
 
     init(client: HTTP2Client, streamID: Int, queue: DispatchQueue,
-         initialWindow: Int) {
+         initialWindow: Int, manualReceiveWindow: Bool = false) {
         self.client = client
         self.streamID = streamID
         self.queue = queue
         self.streamSendWindow = initialWindow
+        self.manualReceiveWindow = manualReceiveWindow
+    }
+
+    /// 手动窗口模式下按已交付给上层的字节回补流级与连接级窗口。
+    func acknowledgeConsumed(_ count: Int) {
+        guard manualReceiveWindow, count > 0 else { return }
+        queue.async {
+            self.client?.acknowledgeWindowUpdate(streamID: self.streamID, count: count)
+        }
     }
 
     /// 安装处理器；之前缓存的事件按顺序回放。由传输层在创建后立刻调用。
@@ -326,6 +337,10 @@ final class HTTP2Client: @unchecked Sendable {
     private var ready = false
     private var failed: Error?
     private var closing = false
+    // failed/closing 只在客户队列上写，池 checkout 在其它执行器上读，须经锁读镜像。
+    private let livenessLock = NSLock()
+    private var failedFlag = false
+    private var closedFlag = false
     private var startCompletion: ((Error?) -> Void)?
 
     private var nextStreamID = 1
@@ -338,6 +353,8 @@ final class HTTP2Client: @unchecked Sendable {
     private var decoder = HPACKDecoder()
     private var incoming = Data()
     private var incomingOffset = 0
+    // pending 窗口记账可能在接收队列与客户队列两个上下文写入，须以同一把锁合并。
+    private let windowUpdateLock = NSLock()
     private var pendingWindowUpdates: [Int: Int] = [:]
     private var pendingConnectionWindowUpdate = 0
     private var pendingHeadersBlock: [UInt8] = []
@@ -369,6 +386,7 @@ final class HTTP2Client: @unchecked Sendable {
     private struct PendingRequest {
         let headers: [(String, String)]
         let endStream: Bool
+        let manualReceiveWindow: Bool
         let completion: (Result<HTTP2Request, Error>) -> Void
     }
     private var pendingRequests: [PendingRequest] = []
@@ -398,6 +416,13 @@ final class HTTP2Client: @unchecked Sendable {
 
     var handshakeMilliseconds: Double {
         bridge.handshakeMilliseconds
+    }
+
+    /// 连接已失败或已关闭；供池在任意执行器上同步判断条目是否可复用。
+    var isFailed: Bool {
+        livenessLock.lock()
+        defer { livenessLock.unlock() }
+        return failedFlag || closedFlag
     }
 
     func start(completion: @escaping (Error?) -> Void) {
@@ -465,7 +490,10 @@ final class HTTP2Client: @unchecked Sendable {
 
     /// 普通请求：调用方给完整伪头（:method/:scheme/:authority/:path）与普通头。
     /// `endStream=true` 表示没有请求体；有请求体时后续用 `HTTP2Request.sendBody`。
+    /// `manualReceiveWindow=true` 时本流不自动回补 WINDOW_UPDATE，须由调用方
+    /// 在真正消费字节后调 `HTTP2Request.acknowledgeConsumed(_:)` 回补。
     func openRequest(headers: [(String, String)], endStream: Bool,
+                     manualReceiveWindow: Bool = false,
                      completion: @escaping (Result<HTTP2Request, Error>) -> Void) {
         queue.async {
             if let failed = self.failed {
@@ -479,7 +507,8 @@ final class HTTP2Client: @unchecked Sendable {
                 return
             }
             self.pendingRequests.append(PendingRequest(
-                headers: headers, endStream: endStream, completion: completion))
+                headers: headers, endStream: endStream,
+                manualReceiveWindow: manualReceiveWindow, completion: completion))
             if !self.started { self.start { _ in } }
             self.processPendingRequests()
         }
@@ -494,7 +523,8 @@ final class HTTP2Client: @unchecked Sendable {
             nextStreamID += 2
             let request = HTTP2Request(client: self, streamID: streamID,
                                        queue: queue,
-                                       initialWindow: remoteInitialWindow)
+                                       initialWindow: remoteInitialWindow,
+                                       manualReceiveWindow: open.manualReceiveWindow)
             requests[streamID] = request
             sendHeaders(streamID: streamID, headers: open.headers,
                         endStream: open.endStream)
@@ -787,7 +817,7 @@ final class HTTP2Client: @unchecked Sendable {
         case .data:
             guard let request = requests[streamID] else {
                 if !payload.isEmpty {
-                    pendingConnectionWindowUpdate += payload.count
+                    enqueueConnectionWindowUpdate(payload.count)
                 }
                 return
             }
@@ -807,7 +837,8 @@ final class HTTP2Client: @unchecked Sendable {
             if !data.isEmpty {
                 request.receiveData(data)
             }
-            if !payload.isEmpty {
+            // 手动模式把回补推迟到消费方交付字节，避免窗口被收方缓冲无限透支。
+            if !payload.isEmpty, !request.manualReceiveWindow {
                 updateReceiveWindow(streamID: streamID, count: payload.count)
             }
             if flags & HTTP2Flag.endStream != 0 { request.receiveEndStream() }
@@ -985,19 +1016,43 @@ final class HTTP2Client: @unchecked Sendable {
     }
 
     private func updateReceiveWindow(streamID: Int, count: Int) {
+        enqueueWindowUpdate(streamID: streamID, count: count)
+    }
+
+    /// 流级与连接级必须成对记账：手动模式在消费时调用本方法一次，
+    /// 自动模式在收帧时调用一次，两路互斥，窗口不会重复累加。
+    private func enqueueWindowUpdate(streamID: Int, count: Int) {
         guard count > 0 else { return }
+        windowUpdateLock.lock()
         pendingWindowUpdates[streamID, default: 0] += count
         pendingConnectionWindowUpdate += count
+        windowUpdateLock.unlock()
+    }
+
+    private func enqueueConnectionWindowUpdate(_ count: Int) {
+        guard count > 0 else { return }
+        windowUpdateLock.lock()
+        pendingConnectionWindowUpdate += count
+        windowUpdateLock.unlock()
+    }
+
+    fileprivate func acknowledgeWindowUpdate(streamID: Int, count: Int) {
+        enqueueWindowUpdate(streamID: streamID, count: count)
+        flushPendingWindowUpdates()
     }
 
     private func flushPendingWindowUpdates() {
-        guard pendingConnectionWindowUpdate > 0 || !pendingWindowUpdates.isEmpty,
+        windowUpdateLock.lock()
+        let streamUpdates = pendingWindowUpdates.filter { $0.value > 0 }
+        let connectionUpdate = pendingConnectionWindowUpdate
+        pendingConnectionWindowUpdate = 0
+        pendingWindowUpdates.removeAll(keepingCapacity: true)
+        windowUpdateLock.unlock()
+        guard connectionUpdate > 0 || !streamUpdates.isEmpty,
               !closing, failed == nil else {
-            pendingConnectionWindowUpdate = 0
-            pendingWindowUpdates.removeAll(keepingCapacity: true)
             return
         }
-        let frameCount = (pendingConnectionWindowUpdate > 0 ? 1 : 0) + pendingWindowUpdates.count
+        let frameCount = (connectionUpdate > 0 ? 1 : 0) + streamUpdates.count
         var out = Data(count: frameCount * 13)
         out.withUnsafeMutableBytes { raw in
             guard let dst = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
@@ -1021,15 +1076,13 @@ final class HTTP2Client: @unchecked Sendable {
                 dst[pos + 12] = UInt8(inc & 0xff)
                 pos += 13
             }
-            for (sid, inc) in pendingWindowUpdates where inc > 0 {
+            for (sid, inc) in streamUpdates {
                 writeWU(streamID: sid, increment: inc)
             }
-            if pendingConnectionWindowUpdate > 0 {
-                writeWU(streamID: 0, increment: pendingConnectionWindowUpdate)
+            if connectionUpdate > 0 {
+                writeWU(streamID: 0, increment: connectionUpdate)
             }
         }
-        pendingConnectionWindowUpdate = 0
-        pendingWindowUpdates.removeAll(keepingCapacity: true)
         bridge.write(out) { _ in }
     }
 
@@ -1058,6 +1111,10 @@ final class HTTP2Client: @unchecked Sendable {
         guard failed == nil else { return }
         failed = error
         closing = true
+        livenessLock.lock()
+        failedFlag = true
+        closedFlag = true
+        livenessLock.unlock()
         pingTimer?.cancel()
         pingTimer = nil
         bridge.close()
@@ -1089,6 +1146,10 @@ final class HTTP2Client: @unchecked Sendable {
 
 
     func close() {
+        // 同步标记使随后的 isFailed 读取在队列块执行前也已可见。
+        livenessLock.lock()
+        closedFlag = true
+        livenessLock.unlock()
         queue.async {
             guard !self.closing else { return }
             self.closing = true

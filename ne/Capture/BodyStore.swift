@@ -61,12 +61,12 @@ final class BodyStore: @unchecked Sendable {
 
     private func ensureDirectory() throws {
         lock.lock()
-        if dirReady { lock.unlock(); return }
-        lock.unlock()
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        lock.lock()
+        defer { lock.unlock() }
+        if dirReady { return }
+        try FileManager.default.createDirectory(
+            at: root, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
         dirReady = true
-        lock.unlock()
     }
 
     /// 当前会话已落盘 body 总字节。
@@ -91,57 +91,65 @@ final class BodyStore: @unchecked Sendable {
                originalSize explicitOriginalSize: Int? = nil) -> BodyRef? {
         guard limits.isEnabled else { return nil }
 
+        // 锁内算 allowance 并预留额度：先查后写会让并发调用都以为还有剩余额度。
         lock.lock()
         let remaining = limits.sessionTotal > used ? limits.sessionTotal - used : 0
-        lock.unlock()
-        guard remaining > 0 else { return nil }
-
+        guard remaining > 0 else { lock.unlock(); return nil }
         // 单条上限与会话剩余额度取小：宁可少存，也不超会话总额。
         let allowance = min(UInt64(limits.singleBody), remaining)
         let truncated = UInt64(data.count) > allowance
-        let payload = truncated ? data.prefix(Int(allowance)) : data
+        let payloadCount = truncated ? Int(allowance) : data.count
+        used += UInt64(payloadCount)
+        lock.unlock()
+
         // 调用方可能已经在内存里截断过；此时真实长度由它告知，不能用
         // payload 的长度冒充原始长度。
         let original = max(data.count, explicitOriginalSize ?? data.count)
         let stored = BodyRef(key: UUID().uuidString,
-                                size: payload.count,
+                                size: payloadCount,
                                 originalSize: original,
-                                truncated: truncated || original > payload.count,
+                                truncated: truncated || original > payloadCount,
                                 isText: Self.looksTextual(contentType: contentType),
                                 contentType: contentType,
                                 contentEncoding: contentEncoding)
 
+        let binURL = root.appendingPathComponent("\(stored.key).bin")
+        let jsonURL = root.appendingPathComponent("\(stored.key).json")
         do {
             try ensureDirectory()
-            let binURL = root.appendingPathComponent("\(stored.key).bin")
             if truncated {
-                try Data(payload).write(to: binURL, options: .atomic)
+                try Data(data.prefix(payloadCount)).write(to: binURL, options: .atomic)
             } else {
                 try data.write(to: binURL, options: .atomic)
             }
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                                   ofItemAtPath: binURL.path)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
-            try encoder.encode(stored)
-                .write(to: root.appendingPathComponent("\(stored.key).json"),
-                       options: .atomic)
+            try encoder.encode(stored).write(to: jsonURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                                   ofItemAtPath: jsonURL.path)
         } catch {
+            // .bin 已写而 .json 失败时删 .bin：留下的孤儿文件会占额度且无引用可读。
+            try? FileManager.default.removeItem(at: binURL)
+            lock.lock()
+            used = used >= UInt64(payloadCount) ? used - UInt64(payloadCount) : 0
+            lock.unlock()
             return nil
         }
-
-        lock.lock()
-        used += UInt64(stored.size)
-        lock.unlock()
         return stored
     }
 
     /// 读回 body 字节。
     func load(_ body: BodyRef) throws -> Data {
-        try Data(contentsOf: root.appendingPathComponent("\(body.key).bin"))
+        try Self.load(key: body.key, root: root)
     }
 
-    /// 按 root + key 读取（读侧不需要限额与已用量扫描）。
+    /// 按 root + key 读取（读侧不需要限额与已用量扫描）。key 不合规时抛错。
     static func load(key: String, root: URL) throws -> Data {
-        try Data(contentsOf: root.appendingPathComponent("\(key).bin"))
+        guard let fileURL = CapturePathGuard.fileURL(key: key, root: root, suffix: ".bin")
+        else { throw CocoaError(.fileNoSuchFile) }
+        return try Data(contentsOf: fileURL)
     }
 
     /// 读回文本形态；二进制或解码失败返回 nil。

@@ -45,6 +45,9 @@ final class MITMRuntime: @unchecked Sendable {
     private let skipUpstreamVerify: Bool
     /// 上游信任根（DER）；nil 用系统信任库。
     private let upstreamRootCA: Data?
+    /// 配置了上游信任根但加载失败。失败必须让 MITM 不激活，而不是悄悄
+    /// 改回系统信任——那会让本应限制在内网 CA 的解密范围外泄到公网信任库。
+    private let upstreamCALoadFailed: Bool
     /// NE 实际使用的 CA 证书 PEM 路径（App 读它来引导安装）。
     let caCertificatePath: String?
     private var bodyStore: BodyStore?
@@ -56,8 +59,18 @@ final class MITMRuntime: @unchecked Sendable {
     /// 配置问题，原样交给主 App 展示。
     let issues: [ConfigIssue]
 
-    /// MITM 是否真的能工作。false 时调用方走原路径。
-    var isActive: Bool { tlsServer != nil }
+    /// MITM 是否真的能工作。任一条件不满足都走原路径：
+    /// TLS 服务端没建起来、总开关关、CA 未被信任、解密名单里有非法条目
+    /// （排除项可能失效，宁可不解密）、或配置过上游信任根但加载失败。
+    var isActive: Bool {
+        tlsServer != nil && mitm.enabled && mitm.caTrusted
+            && hostList.invalid.isEmpty && !upstreamCALoadFailed
+    }
+
+    /// 内存正文预览是否开启：抓包会话活动且 bodies 启用。
+    var isBodyPreviewEnabled: Bool {
+        activeCaptureSession != nil && capture.isBodyCaptureEnabled
+    }
 
     // MARK: - 构造
 
@@ -187,20 +200,28 @@ final class MITMRuntime: @unchecked Sendable {
         self.skipUpstreamVerify = skipUpstreamVerify || mitm.skipServerCertVerify
         // 上游信任根：显式信任指定 CA，而不是 skip-verify。
         var rootCA: Data?
+        var upstreamCALoadFailed = false
         if let path = mitm.upstreamCAPath {
             if let pem = try? Data(contentsOf: URL(fileURLWithPath: path)) {
                 var error: NSError?
                 rootCA = MITMTLSCertificateDERFromPEM(pem, &error)
                 if rootCA == nil {
+                    upstreamCALoadFailed = true
                     issues.append(.error("mitm.upstream-ca-path",
                                          "上游信任根加载失败：\(error?.localizedDescription ?? "unknown")"))
                 }
             } else {
+                upstreamCALoadFailed = true
                 issues.append(.error("mitm.upstream-ca-path",
                                      "读取上游信任根失败：\(path)"))
             }
         }
         self.upstreamRootCA = rootCA
+        self.upstreamCALoadFailed = upstreamCALoadFailed
+
+        if mitm.enabled, !mitm.caTrusted {
+            issues.append(.warning("mitm.ca-trusted", "CA 未被信任，MITM 不生效"))
+        }
 
         self.script = MITMScriptEngine(requestSource: mitm.scriptRequest,
                                        responseSource: mitm.scriptResponse,
@@ -213,8 +234,10 @@ final class MITMRuntime: @unchecked Sendable {
             log("MITM 配置问题 \(issues.count) 条："
                 + issues.map(\.description).joined(separator: "；"))
         }
-        log(server != nil ? "MITM 已启用（\(mitm.hostname.count) 条解密规则）"
-                          : "MITM 未启用")
+        log(isActive ? "MITM 已启用（\(mitm.hostname.count) 条解密规则）"
+                     : "MITM 未启用")
+        // 此时还没有活动抓包会话，先同步为关闭；自动开会话时再置真。
+        syncPreviewBodyEnabledLocked()
         if capture.enabled {
             _ = startCaptureSession()
         }
@@ -244,8 +267,12 @@ final class MITMRuntime: @unchecked Sendable {
     func startCaptureSession() -> String? {
         captureLock.lock(); defer { captureLock.unlock() }
         clearCaptureIfEndedLocked()
-        if let activeCaptureName { return activeCaptureName }
+        if let activeCaptureName {
+            syncPreviewBodyEnabledLocked()
+            return activeCaptureName
+        }
         guard let created = makeCaptureSession() else {
+            syncPreviewBodyEnabledLocked()
             log("抓包会话目录创建失败；本次只保留内存记录")
             return nil
         }
@@ -254,6 +281,7 @@ final class MITMRuntime: @unchecked Sendable {
         bodyStore = created.bodyStore
         headerStore = created.headerStore
         activeCaptureName = created.name
+        syncPreviewBodyEnabledLocked()
         log("抓包会话已开始：\(created.name)")
         return created.name
     }
@@ -262,13 +290,17 @@ final class MITMRuntime: @unchecked Sendable {
     @discardableResult
     func stopCaptureSession(reason: CaptureEndReason = .stopped) -> String? {
         captureLock.lock(); defer { captureLock.unlock() }
-        guard let name = activeCaptureName else { return nil }
+        guard let name = activeCaptureName else {
+            syncPreviewBodyEnabledLocked()
+            return nil
+        }
         _ = captureRecorder?.stop(reason: reason)
         captureRecorder = nil
         captureSessionDirectory = nil
         bodyStore = nil
         headerStore = nil
         activeCaptureName = nil
+        syncPreviewBodyEnabledLocked()
         log("抓包会话已结束：\(name)")
         return name
     }
@@ -282,6 +314,16 @@ final class MITMRuntime: @unchecked Sendable {
         bodyStore = nil
         headerStore = nil
         activeCaptureName = nil
+        syncPreviewBodyEnabledLocked()
+    }
+
+    /// 把正文预览开关同步到两处事务存储：本运行时的内存事务列表（MITM
+    /// 解密路径写入）与明文 Tap 共用的 `TransactionStore.shared`。
+    /// 调用方必须已持有 `captureLock`（初始化时对象尚未发布，同样安全）。
+    private func syncPreviewBodyEnabledLocked() {
+        let enabled = activeCaptureName != nil && capture.isBodyCaptureEnabled
+        transactions.previewBodyEnabled = enabled
+        TransactionStore.shared.previewBodyEnabled = enabled
     }
 
     private func makeCaptureSession()
@@ -318,7 +360,7 @@ final class MITMRuntime: @unchecked Sendable {
     /// 请求里的域名），客户端随后发的 SNI 一般与它一致。真正的 SNI 在握手时
     /// 由证书签发回调使用。
     func shouldIntercept(host: String, port: UInt16) -> Bool {
-        guard tlsServer != nil, mitm.enabled else { return false }
+        guard isActive else { return false }
         return hostList.shouldIntercept(host: host, port: port)
     }
 
@@ -342,7 +384,7 @@ final class MITMRuntime: @unchecked Sendable {
     ///   连接建立路径上，等太久会拖慢所有 HTTPS 连接的首字节。
     func decideInterception(clientFD: Int32, host: String, port: UInt16,
                             timeout: TimeInterval = 0.5) -> Decision {
-        guard tlsServer != nil else { return .passthrough("MITM 未启用") }
+        guard isActive else { return .passthrough("MITM 未启用") }
         guard let parsed = Self.peekClientHello(clientFD: clientFD, timeout: timeout) else {
             return .passthrough("未收到 ClientHello")
         }
@@ -380,12 +422,13 @@ final class MITMRuntime: @unchecked Sendable {
 
     /// 用 `MSG_PEEK` 读连接开头的字节并直接返回解析结果，读完不消费。
     ///
-    /// 复用单个 16 KiB 缓冲避免 EAGAIN / 分片重试时重复分配清零，
-    /// 同时消除 `decideInterception` 二次解析 ClientHello 的开销。
+    /// 复用单个与解析器上限对齐（`ClientHelloParser.maxBuffer`）的缓冲，
+    /// 避免 EAGAIN / 分片重试时重复分配清零，也消除缓冲比解析器上限还小
+    /// 时永远等不齐一条大 ClientHello 的死角。
     private static func peekClientHello(clientFD: Int32,
                                         timeout: TimeInterval) -> ClientHelloParser.Result? {
         let deadline = Date().addingTimeInterval(timeout)
-        let bufferSize = 16 * 1024
+        let bufferSize = ClientHelloParser.maxBuffer
         var buffer = [UInt8](repeating: 0, count: bufferSize)
         var lastResult: ClientHelloParser.Result?
         while true {
@@ -431,9 +474,10 @@ final class MITMRuntime: @unchecked Sendable {
                    connectionRule: String? = nil,
                    connectionGroup: String? = nil,
                    connectionPolicy: String? = nil,
+                   poolEgressID: String? = nil,
                    dialUpstream: @escaping @Sendable (String, UInt16,
                                                        String?) async throws -> ProxyStream) async -> Bool {
-        guard let tlsServer else { return false }
+        guard isActive, let tlsServer else { return false }
         let capture = captureSnapshot()
         var previewPolicy = self.capture.headerPolicy
         previewPolicy.enabled = true
@@ -460,6 +504,7 @@ final class MITMRuntime: @unchecked Sendable {
             connectionRule: connectionRule,
             connectionGroup: connectionGroup,
             connectionPolicy: connectionPolicy,
+            poolEgressID: poolEgressID,
             log: { [log] message in log(message) })
         return await MITMInterceptor.run(clientFD: clientFD, context: context)
     }

@@ -351,6 +351,9 @@ final class MergedTunnel: @unchecked Sendable {
             "h2": MITMSettings.isH2Enabled,
             "auto-quic-block": MITMSettings.isAutoQUICBlockEnabled,
             "skip-server-cert-verify": MITMSettings.skipServerCertVerify,
+            // CA 是否已被本机信任：NE 侧据此决定是否真的解密，未信任时不应把流量引到
+            // 一张客户端必然拒绝的证书上。字段缺失（旧配置）时 NE 按 false 处理。
+            "ca-trusted": MITMCA.status().isTrusted,
         ]
         let upstreamCA = MITMSettings.upstreamCAPath.trimmingCharacters(in: .whitespaces)
         if !upstreamCA.isEmpty {

@@ -59,6 +59,7 @@ xcrun swiftc -swift-version 6 -O -suppress-warnings -parse-as-library \
     ne/MITM/ClientHello.swift \
     ne/Merged/Rule/WildcardMatch.swift \
     ne/Merged/Rule/HTTPRuleEngine.swift \
+    ne/Merged/Core/EngineProtocol.swift \
     ne/Merged/Net/RejectResponder.swift \
     ne/HTTP/HTTP1Head.swift \
     ne/HTTP/HTTP1Engine.swift \

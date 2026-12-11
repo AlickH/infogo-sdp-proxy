@@ -1061,6 +1061,13 @@ final class DnsProxy: @unchecked Sendable {
         return predicate?(domain) ?? false
     }
 
+    /// 是否在 MITM 解密名单内（端口无关）。与 ECH 剥离共用同一份谓词：
+    /// 谓词由 `installECHStrip` 以 `shouldInterceptAnyPort` 安装，所以 DNS
+    /// 阶段（没有端口信息）对名单的判定与 TLS 阶段以任意端口一致。
+    private func isMITMListed(_ domain: String) -> Bool {
+        shouldStripECH(domain)
+    }
+
     /// 连续失败次数达到这个值就熔断。
     /// 取值偏小：宁可误熔断（退回系统 DNS，用户还能上网），
     /// 也不要让整机解析长时间不可用。
@@ -1160,6 +1167,7 @@ final class DnsProxy: @unchecked Sendable {
         let decision = decide?(domain, nil) ?? .pass
 
         let forceRealIP = isAlwaysRealIP(domain)
+        let mitmListed = isMITMListed(domain)
 
         if case .ipv4(let ips) = hostHit, let firstIP = ips.first {
             if qtype == 28, let nodata = DnsMessage.noDataResponse(query) {
@@ -1174,7 +1182,8 @@ final class DnsProxy: @unchecked Sendable {
                     completion(null)
                     return true
                 }
-                if decision == .proxy, !forceRealIP, let fake = pool.allocate(domain: domain) {
+                if decision != .reject, (decision == .proxy || mitmListed),
+                   !forceRealIP, let fake = pool.allocate(domain: domain) {
                     pool.setRealIPs(domain: domain, ips: ips)
                     if let fakeResp = DnsMessage.rewriteARecord(query, ip: fake) {
                         Diag.log("dns", "Hosts 命中 \(domain) ⇒ 假IP \(fake) (真实 \(firstIP))")
@@ -1207,6 +1216,15 @@ final class DnsProxy: @unchecked Sendable {
         // 代理域的 HTTPS(65) 记录若原样返回，其中的 ipv4hint/ipv6hint 会让浏览器直接连真实 IP
         // 绕过 fake-IP（且在本地 DNS 污染时拿到错误 IP 导致证书异常），alpn=h3 也会强推 QUIC。
         // 统一回 NODATA，让客户端严格走 A 记录的 fake-IP。
+        // MITM 名单内的 AAAA 直接回 NODATA（decision 为 .pass 亦然，且在
+        // 下方代理域 AAAA 分支之前）：真实 IPv6 会让应用绕过假 IP 与隧道，
+        // 名单内的连接必须走 A 记录的假 IP 进隧道再判出口、再解密。
+        if qtype == 28, mitmListed,
+           let nodata = DnsMessage.noDataResponse(query) {
+            Diag.log("dns", "\(domain) AAAA → NODATA（MITM 解密名单）")
+            completion(nodata)
+            return true
+        }
         if qtype == 28, isIPv6ExplicitlyDisabled,
            let nodata = DnsMessage.noDataResponse(query) {
             Diag.log("dns", "\(domain) AAAA → NODATA（ipv6=false）")
@@ -1237,7 +1255,11 @@ final class DnsProxy: @unchecked Sendable {
                 return true
             }
         }
-        let wantsFake = (qtype == 1) && (decision == .proxy) && !forceRealIP
+        // 名单内的 A 记录即使 decision 为 .pass 也分配假 IP：连接必经隧道，
+        // 由规则引擎在数据面再判出口（与 MITM 解密名单的连接同路）。
+        // .reject 仍由 deliverUpstreamResponse 回 0.0.0.0，这里显式排除。
+        let wantsFake = (qtype == 1) && !forceRealIP && decision != .reject
+            && (decision == .proxy || mitmListed)
         // 直连域名拿到的地址必须是真的：假 IP 段里的地址是不可路由的本机
         // 标记，应用连过去只会进我们自己的 utun，而 DIRECT 无法从隧道里
         // 发出去（这正是「直连超时」的根因）。上游若返回假 IP 段地址

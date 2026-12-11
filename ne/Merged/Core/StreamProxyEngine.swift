@@ -274,11 +274,32 @@ final class StreamProxyEngine: TunnelEngine {
     /// 由 `MergedProvider` 在隧道启动/热更新时注入；它与本地代理入口共用同一份
     /// 配置（见 `LocalProxyServer` 的同类注入），避免 TUN 与系统代理两条入口
     /// 对同一个站点一个解密、一个不解密。
-    var mitmRuntime: MITMRuntime?
+    ///
+    /// 读写都走 `mitmRuntimeLock`：热更新在配置线程写入、hev/lwIP 数据面
+    /// 在连接线程读取，无锁直读会读到一半替换的引用。数据面用
+    /// `mitmRuntimeSnapshot()` 一次取定，快照之后不受热更新影响。
+    private let mitmRuntimeLock = NSLock()
+    private var _mitmRuntime: MITMRuntime?
+    var mitmRuntime: MITMRuntime? {
+        get {
+            mitmRuntimeLock.lock(); defer { mitmRuntimeLock.unlock() }
+            return _mitmRuntime
+        }
+        set {
+            mitmRuntimeLock.lock(); defer { mitmRuntimeLock.unlock() }
+            _mitmRuntime = newValue
+        }
+    }
+
+    func mitmRuntimeSnapshot() -> MITMRuntime? {
+        mitmRuntimeLock.lock(); defer { mitmRuntimeLock.unlock() }
+        return _mitmRuntime
+    }
 
     /// 注入 MITM 运行时。传 nil 关闭。
     func setMITMRuntime(_ runtime: MITMRuntime?) {
-        mitmRuntime = runtime
+        mitmRuntimeLock.lock(); defer { mitmRuntimeLock.unlock() }
+        _mitmRuntime = runtime
     }
 
     /// Smart 策略组透明故障转移解析器：当某个候选节点建连失败或慢握手时，

@@ -705,12 +705,9 @@ public enum ProfileSurge {
             if let tcp = profile.mitm.tcpConnection {
                 mitmLines.append("tcp-connection = \(tcp ? "true" : "false")")
             }
-            if !profile.mitm.caPassphrase.isEmpty {
-                mitmLines.append("ca-passphrase = \(profile.mitm.caPassphrase)")
-            }
-            if !profile.mitm.caP12.isEmpty {
-                mitmLines.append("ca-p12 = \(profile.mitm.caP12)")
-            }
+            // `ca-p12` / `ca-passphrase` 不写出：它们是本机 CA 密钥材料，
+            // 配置文本会落盘、导出与同步（iCloud），明文写出等于把私钥口令
+            // 一并分发；密钥只存本机 Keychain（MITMSettings），不进档案文本。
             sections.append(mitmLines.joined(separator: "\n"))
         }
 

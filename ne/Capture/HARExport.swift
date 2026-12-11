@@ -59,12 +59,12 @@ enum HARExport {
 
     private static func entry(_ detail: CaptureDetail) -> [String: Any] {
         let record = detail.record
-        let url = record.url
+        let url = SensitiveData.maskedURLPath(record.url)
         var request: [String: Any] = [
             "method": record.method,
             "url": url,
             "httpVersion": "HTTP/1.1",
-            "cookies": [],
+            "cookies": requestCookies(detail.headers?.request ?? []),
             "headers": detail.headers?.request.map {
                 ["name": $0.name, "value": $0.value]
             } ?? [],
@@ -81,9 +81,18 @@ enum HARExport {
             let reqMime = record.requestBody?.contentType
                 ?? detail.headers?.requestValue("Content-Type")
                 ?? "application/octet-stream"
+            var postData: [String: Any] = ["mimeType": reqMime]
             if let text = String(data: decReq.data, encoding: .utf8) {
-                request["postData"] = ["mimeType": reqMime, "text": text]
+                postData["text"] = text
+            } else {
+                postData["text"] = decReq.data.base64EncodedString()
+                postData["encoding"] = "base64"
             }
+            if record.requestBody?.truncated == true {
+                postData["_truncated"] = true
+                postData["_originalSize"] = record.requestBody?.originalSize ?? decReq.data.count
+            }
+            request["postData"] = postData
         }
         var content: [String: Any] = [
             "size": record.responseBody?.size ?? 0,
@@ -104,21 +113,26 @@ enum HARExport {
                 content["encoding"] = "base64"
             }
         }
+        if record.responseBody?.truncated == true {
+            content["_truncated"] = true
+            content["_originalSize"] = record.responseBody?.originalSize ?? 0
+        }
+        let redirect = detail.headers?.responseValue("Location") ?? ""
         let response: [String: Any] = [
             "status": record.status ?? 0,
             "statusText": statusText(record.status),
             "httpVersion": "HTTP/1.1",
-            "cookies": [],
+            "cookies": responseCookies(detail.headers?.response ?? []),
             "headers": detail.headers?.response.map {
                 ["name": $0.name, "value": $0.value]
             } ?? [],
             "content": content,
-            "redirectURL": "",
+            "redirectURL": SensitiveData.maskedURLPath(redirect),
             "headersSize": -1,
             "bodySize": record.responseBody?.size ?? 0,
         ]
         let duration = record.durationMs ?? 0
-        let wait = record.ttfbMs ?? 0
+        let wait = record.ttfbMs ?? -1
         var entry: [String: Any] = [
             "startedDateTime": iso8601(record.startedAt, fractional: false),
             "time": duration,
@@ -128,7 +142,7 @@ enum HARExport {
             "timings": [
                 "send": 0,
                 "wait": wait,
-                "receive": max(0, duration - wait),
+                "receive": max(0, duration - max(wait, 0)),
             ],
         ]
         if let rule = record.rule { entry["_rule"] = rule }
@@ -144,7 +158,7 @@ enum HARExport {
     private static func entry(_ transaction: HTTPTransaction,
                               headerLookup: ((HeaderRef) -> StoredHeaders?)?) -> [String: Any] {
         let request = transaction.request
-        let uri = request.url
+        let uri = SensitiveData.maskedURLPath(request.url)
 
         var requestObject: [String: Any] = [
             "method": request.method,
@@ -170,6 +184,7 @@ enum HARExport {
             requestObject["headers"] = stored.request.map {
                 ["name": $0.name, "value": $0.value]
             }
+            requestObject["cookies"] = requestCookies(stored.request)
         }
 
         var responseObject: [String: Any] = [
@@ -188,6 +203,9 @@ enum HARExport {
             responseObject["headers"] = stored.response.map {
                 ["name": $0.name, "value": $0.value]
             }
+            responseObject["cookies"] = responseCookies(stored.response)
+            responseObject["redirectURL"] = SensitiveData.maskedURLPath(
+                stored.responseValue("Location") ?? "")
         }
 
         var entry: [String: Any] = [
@@ -243,18 +261,58 @@ enum HARExport {
         ]
     }
 
+    // MARK: - Cookie
+
+    /// 请求 `Cookie` 头里的每一对 `name=value`。已脱敏的值（`***`）原样保留。
+    private static func requestCookies(_ fields: [HeaderField]) -> [[String: String]] {
+        var out: [[String: String]] = []
+        for field in fields where field.name.lowercased() == "cookie" {
+            for segment in field.value.split(separator: ";") {
+                if let cookie = cookiePair(String(segment)) { out.append(cookie) }
+            }
+        }
+        return out
+    }
+
+    /// 每个 `Set-Cookie` 头只有第一段是 cookie，后面是 Path/HttpOnly 等属性。
+    private static func responseCookies(_ fields: [HeaderField]) -> [[String: String]] {
+        var out: [[String: String]] = []
+        for field in fields where field.name.lowercased() == "set-cookie" {
+            let first = field.value.split(separator: ";", maxSplits: 1).first ?? ""
+            if let cookie = cookiePair(String(first)) { out.append(cookie) }
+        }
+        return out
+    }
+
+    private static func cookiePair(_ segment: String) -> [String: String]? {
+        let trimmed = segment.trimmingCharacters(in: .whitespaces)
+        guard let eq = trimmed.firstIndex(of: "=") else { return nil }
+        let name = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return nil }
+        let value = String(trimmed[trimmed.index(after: eq)...])
+            .trimmingCharacters(in: .whitespaces)
+        return ["name": name, "value": value]
+    }
+
     // MARK: - URL 工具
 
     /// 从完整 URL 里拆 query 参数。HAR 要求的是键值对数组。
     static func queryItems(_ url: String) -> [[String: String]] {
         guard let mark = url.firstIndex(of: "?") else { return [] }
-        let query = url[url.index(after: mark)...]
+        var query = url[url.index(after: mark)...]
+        if let hash = query.firstIndex(of: "#") {
+            query = query[..<hash]
+        }
         return query.split(separator: "&").compactMap { pair in
             let parts = pair.split(separator: "=", maxSplits: 1,
-                                  omittingEmptySubsequences: false)
+                                   omittingEmptySubsequences: false)
             guard let name = parts.first, !name.isEmpty else { return nil }
-            let value = parts.count == 2 ? String(parts[1]) : ""
-            return ["name": String(name), "value": value]
+            let rawName = String(name)
+            let rawValue = parts.count == 2 ? String(parts[1]) : ""
+            return [
+                "name": rawName.removingPercentEncoding ?? rawName,
+                "value": rawValue.removingPercentEncoding ?? rawValue,
+            ]
         }
     }
 

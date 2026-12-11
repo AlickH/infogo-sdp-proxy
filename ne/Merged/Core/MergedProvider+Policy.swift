@@ -643,11 +643,16 @@ extension MergedProvider {
         guard runtime.mitm.enabled else {
             dispatcher.setECHStripPredicate(nil)
             dispatcher.setQUICBlockPredicate(nil)
+            dispatcher.setMITMHostPredicate(nil)
             return
         }
         let hosts = runtime.hostList
+        // DNS 阶段没有端口信息，名单判定走端口无关口径（裸条目/:0/显式端口一致）。
         dispatcher.setECHStripPredicate { host in
-            hosts.shouldIntercept(host: host, port: 443)
+            hosts.shouldInterceptAnyPort(host: host)
+        }
+        dispatcher.setMITMHostPredicate { host in
+            hosts.shouldInterceptAnyPort(host: host)
         }
         if runtime.mitm.autoQUICBlock {
             dispatcher.setQUICBlockPredicate { host, port in

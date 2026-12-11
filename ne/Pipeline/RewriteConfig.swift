@@ -128,6 +128,10 @@ struct RewriteConfig: Equatable {
                 .filter { !$0.isEmpty } ?? []
             let comment = (item["comment"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if kind == .url, replace.lowercased().hasPrefix("http://") {
+                issues.append(.error(path + ".replace",
+                                     "URL 改写目标为 http 绝对 URL；https 引擎命中后回 502"))
+            }
             config.rules.append(RewriteRule(id: id, kind: kind, match: match,
                                             replace: replace, hosts: hosts,
                                             enabled: enabled, statusCode: statusCode,

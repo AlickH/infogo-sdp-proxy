@@ -311,20 +311,12 @@ extension StreamProxyEngine {
             } else {
                 srcIP = src
             }
-            if srcIP.isEmpty || srcIP == "127.0.0.1" || srcIP == "::1"
-                || srcIP.hasPrefix("10.0.0.")
-                || srcIP.hasPrefix("198.18.")
-                || srcIP.hasPrefix("198.19.")
-                || srcIP.hasPrefix("fc00:")
-                || srcIP.hasPrefix("fd") {
-                return false
-            }
-            return true
+            return Self.isExternalLANSource(ip: srcIP)
         }()
         let allowMITMForSource = !isExternalLANSource || LocalProxyServer.shared.currentSettings.mitmExternal
         /// MITM 分支是否已经回过 SOCKS 成功。回过了，透传路径不能再回一次。
         var socksSuccessSent = false
-        if allowMITMForSource, let mitm = mitmRuntime, mitm.shouldIntercept(host: mitmHost, port: port) {
+        if allowMITMForSource, let mitm = mitmRuntimeSnapshot(), mitm.shouldIntercept(host: mitmHost, port: port) {
             // MITM 路径（decideInterception / intercept）期望阻塞 socket
             let flags = fcntl(client, F_GETFL, 0)
             if flags >= 0 { _ = fcntl(client, F_SETFL, flags & ~O_NONBLOCK) }
@@ -394,6 +386,7 @@ extension StreamProxyEngine {
                         localAddress: mitmLocal, remoteAddress: mitmRemote,
                         country: mitmCountry, connectionRule: mitmRule,
                         connectionGroup: mitmGroup, connectionPolicy: mitmPolicy,
+                        poolEgressID: mitmPolicy,
                         dialUpstream: dial)
                     if !ok {
                         Diag.log("mitm", "\(engineName) 接管失败 \(mitmHost):\(port)")
@@ -462,7 +455,9 @@ extension StreamProxyEngine {
                 remoteAddress: directHost,
                 country: reqCountry,
                 initialEvents: directInitialEvents)
-            let maskSensitive = mitmRuntime?.capture.headerPolicy.maskSensitive ?? true
+            let mitmSnap = mitmRuntimeSnapshot()
+            let maskSensitive = mitmSnap?.capture.headerPolicy.maskSensitive ?? true
+            let directBodyPreviewEnabled = mitmSnap?.isBodyPreviewEnabled ?? false
             // MITM 判定阶段可能已经回过 SOCKS 成功；闭包里只能捕获 let。
             let alreadySent = socksSuccessSent
             handedOff = true
@@ -496,6 +491,7 @@ extension StreamProxyEngine {
                         remoteAddress: directHost,
                         country: reqCountry,
                         headerPolicy: HeaderPolicy(enabled: true, maskSensitive: maskSensitive),
+                        bodyPreviewEnabled: directBodyPreviewEnabled,
                         onHTTPInfo: { txID, method, url, status, ct in
                             RequestLog.shared.setHTTPInfo(reqID, transactionID: txID,
                                                           method: method, url: url,
@@ -614,7 +610,9 @@ extension StreamProxyEngine {
             let proxyRemoteAddr = h?.realIP ?? dialHost
             let proxyCountry = Self.countryText(for: proxyRemoteAddr)
             let proxyRule = h?.rule
-            let proxyMaskSensitive = mitmRuntime?.capture.headerPolicy.maskSensitive ?? true
+            let proxyMitmSnap = mitmRuntimeSnapshot()
+            let proxyMaskSensitive = proxyMitmSnap?.capture.headerPolicy.maskSensitive ?? true
+            let proxyBodyPreviewEnabled = proxyMitmSnap?.isBodyPreviewEnabled ?? false
             let proxyGroup = RuleEngine.groupName(fromRule: proxyRule)
             var proxyInitialEvents: [(String, String)] = [
                 ("Connection", "Handled by VIF" + (proxyLocalAddr.map { " · \($0)" } ?? "")),
@@ -686,6 +684,7 @@ extension StreamProxyEngine {
                 let remoteAddress: String?
                 let country: String?
                 let maskSensitive: Bool
+                let bodyPreviewEnabled: Bool
                 let failover: (@Sendable (String, String?, UInt32?, Set<String>) -> String?)?
                 let releaseSlot: @Sendable () -> Void
 
@@ -696,6 +695,7 @@ extension StreamProxyEngine {
                      initialBytes: Data, engineName: String,
                      ruleSource: String?, localAddress: String?,
                      remoteAddress: String?, country: String?, maskSensitive: Bool,
+                     bodyPreviewEnabled: Bool,
                      failover: (@Sendable (String, String?, UInt32?, Set<String>) -> String?)?,
                      releaseSlot: @escaping @Sendable () -> Void) {
                     self.reqID = reqID
@@ -718,6 +718,7 @@ extension StreamProxyEngine {
                     self.remoteAddress = remoteAddress
                     self.country = country
                     self.maskSensitive = maskSensitive
+                    self.bodyPreviewEnabled = bodyPreviewEnabled
                     self.failover = failover
                     self.releaseSlot = releaseSlot
                 }
@@ -869,6 +870,7 @@ extension StreamProxyEngine {
                                 remoteAddress: self.remoteAddress,
                                 country: self.country,
                                 headerPolicy: HeaderPolicy(enabled: true, maskSensitive: self.maskSensitive),
+                                bodyPreviewEnabled: self.bodyPreviewEnabled,
                                 onHTTPInfo: { txID, method, url, status, ct in
                                     RequestLog.shared.setHTTPInfo(reqID, transactionID: txID,
                                                                   method: method, url: url,
@@ -1001,6 +1003,7 @@ extension StreamProxyEngine {
                 ruleSource: proxyRule, localAddress: proxyLocalAddr,
                 remoteAddress: proxyRemoteAddr, country: proxyCountry,
                 maskSensitive: proxyMaskSensitive,
+                bodyPreviewEnabled: proxyBodyPreviewEnabled,
                 failover: failoverFn,
                 releaseSlot: releaseSlot)
             coordinator.launch(policyName: initialPolicy, dialer: native, isPrimary: true)
@@ -1009,6 +1012,20 @@ extension StreamProxyEngine {
 }
 
 private extension StreamProxyEngine {
+    /// 发起方是否属于隧道外局域网（hev 与 lwip-direct 共用的 MITM 来源门控）。
+    /// 本机回环、隧道虚拟段（198.18/198.19）与 ULA 不算外部来源。
+    static func isExternalLANSource(ip: String) -> Bool {
+        if ip.isEmpty || ip == "127.0.0.1" || ip == "::1"
+            || ip.hasPrefix("10.0.0.")
+            || ip.hasPrefix("198.18.")
+            || ip.hasPrefix("198.19.")
+            || ip.hasPrefix("fc00:")
+            || ip.hasPrefix("fd") {
+            return false
+        }
+        return true
+    }
+
     static func isIPLiteral(_ s: String) -> Bool {
         var addr = in_addr()
         return s.withCString { inet_pton(AF_INET, $0, &addr) == 1 }
@@ -1475,6 +1492,179 @@ extension StreamProxyEngine {
         let h = takeFiveTupleHint(srcIP: srcIP, srcPort: srcPort, dstIP: dstIP, dstPort: dstPort)
         let target = h?.domain ?? h?.realIP ?? dstIP
         let connQueue = DispatchQueue(label: "com.alick.flame.lwip.conn.\(stream.connID)", qos: .userInitiated)
+
+        // MITM：与 hev 路径同一判定（名单 + 外部 LAN 来源门控）。
+        // lwip-direct 没有回环 SOCKS5 成功回复这一步——TCP 已在 lwIP
+        // 侧建好，应用直接发 ClientHello，所以桥到 fd 后在 fd 上 peek
+        // 裁决即可，不需要先应答。裁决与拨号都放在本连接的 connQueue 上：
+        // decideInterception 会 poll 等首包（最长 0.5s），在 lwIP 的
+        // accept 回调里直接做会堵住单线程 lwIP 队列。
+        let mitmHost = h?.domain ?? dstIP
+        let allowMITMForSource = !Self.isExternalLANSource(ip: srcIP)
+            || LocalProxyServer.shared.currentSettings.mitmExternal
+        if allowMITMForSource, let mitm = mitmRuntimeSnapshot(),
+           mitm.shouldIntercept(host: mitmHost, port: dstPort) {
+            let policyHint = h?.policy
+            let realIPHint = h?.realIP
+            let ruleHint = h?.rule
+            let netOptions = directNetOptions
+            let engineName = name
+            connQueue.async { [weak self] in
+                guard let self else {
+                    stream.cancel()
+                    releaseSlot()
+                    return
+                }
+                guard let bridge = ProxyStreamFD(stream) else {
+                    Diag.log("mitm", "\(engineName) lwip-direct socketpair 桥创建失败 \(mitmHost):\(dstPort)")
+                    stream.cancel()
+                    releaseSlot()
+                    return
+                }
+                let decision = mitm.decideInterception(clientFD: bridge.fd,
+                                                       host: mitmHost, port: dstPort)
+                if case .passthrough(let reason) = decision {
+                    Diag.log("mitm", "\(engineName) lwip-direct 跳过 \(mitmHost):\(dstPort)：\(reason)")
+                    // 不退桥：peek 没消费字节，fd 上的数据经桥原样搬给流对端；
+                    // 透传就是原拨号逻辑，client 一侧换成 FDByteStream relay。
+                    let clientStream = FDByteStream(fd: bridge.fd)
+                    if policyHint == Self.directPolicy {
+                        let directHost: String
+                        if let real = realIPHint {
+                            directHost = real
+                        } else if dstIP.hasPrefix(FakeIPPool.networkPrefix) || FakeIPPool.isFakeIPv6String(dstIP) {
+                            Diag.log("proxy", "\(engineName) lwip-direct DIRECT 缺少真实 IP（假地址 \(dstIP)）")
+                            bridge.close()
+                            releaseSlot()
+                            return
+                        } else {
+                            directHost = dstIP
+                        }
+                        let reqID = RequestLog.shared.begin(
+                            host: target, port: dstPort, rule: ruleHint,
+                            group: RuleEngine.groupName(fromRule: ruleHint),
+                            policy: Self.directDisplayName, kind: "direct",
+                            localAddress: "\(srcIP):\(srcPort)",
+                            remoteAddress: directHost,
+                            country: Self.countryText(for: directHost))
+                        DirectEgress.dial(host: directHost, port: dstPort, queue: connQueue,
+                                          net: netOptions) { result in
+                            switch result {
+                            case .success(let upstream):
+                                Task {
+                                    await relay(clientStream, ProxyStreamByteStream(upstream))
+                                    bridge.close()
+                                    RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0,
+                                                             error: nil)
+                                    releaseSlot()
+                                }
+                            case .failure(let e):
+                                RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0,
+                                                         error: e.localizedDescription)
+                                bridge.close()
+                                releaseSlot()
+                            }
+                        }
+                        return
+                    }
+                    guard let policyHint,
+                          let native = DialerRegistry.shared.dialer(for: policyHint) else {
+                        let errMsg = "没有原生上游（策略 \(policyHint ?? "nil")）"
+                        let failID = RequestLog.shared.begin(
+                            host: target, port: dstPort,
+                            rule: ruleHint,
+                            group: RuleEngine.groupName(fromRule: ruleHint),
+                            policy: policyHint,
+                            kind: "stream",
+                            localAddress: "\(srcIP):\(srcPort)",
+                            remoteAddress: realIPHint ?? target,
+                            country: Self.countryText(for: realIPHint ?? target))
+                        RequestLog.shared.finish(failID, bytesIn: 0, bytesOut: 0, error: errMsg)
+                        Diag.log("proxy", "\(engineName) lwip-direct 无原生上游（策略 \(policyHint ?? "nil")）")
+                        bridge.close()
+                        releaseSlot()
+                        return
+                    }
+                    let groupName = RuleEngine.groupName(fromRule: ruleHint)
+                    let reqID = RequestLog.shared.begin(
+                        host: target, port: dstPort, rule: ruleHint,
+                        group: groupName, policy: policyHint, kind: "stream",
+                        localAddress: "\(srcIP):\(srcPort)",
+                        remoteAddress: realIPHint ?? target,
+                        country: Self.countryText(for: realIPHint ?? target))
+                    let effectiveTarget = HostsResolver.proxyTargetHost(for: target)
+                    native.connectTimed(host: effectiveTarget, port: dstPort, queue: connQueue,
+                                        timing: { ms in
+                        RequestLog.shared.markProxyReady(reqID, milliseconds: ms)
+                    }) { result in
+                        switch result {
+                        case .success(let upstream):
+                            Task {
+                                await relay(clientStream, ProxyStreamByteStream(upstream))
+                                bridge.close()
+                                RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0,
+                                                         error: nil)
+                                releaseSlot()
+                            }
+                        case .failure(let e):
+                            RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0,
+                                                     error: e.localizedDescription)
+                            bridge.close()
+                            releaseSlot()
+                        }
+                    }
+                    return
+                }
+
+                // 拦截：此后的字节由拦截器消费，失败也不回退透传。
+                // dial 闭包复刻 hev 路径的 DIRECT/原生策略逻辑。
+                Diag.log("mitm", "\(engineName) lwip-direct 接管 \(mitmHost):\(dstPort)")
+                let dial: @Sendable (String, UInt16, String?) async throws -> ProxyStream = {
+                    upstreamHost, upstreamPort, override in
+                    let isDirect = override == "DIRECT"
+                        || (override == nil && policyHint == Self.directPolicy)
+                    if isDirect {
+                        let dialHost = realIPHint ?? upstreamHost
+                        return try await withCheckedThrowingContinuation { continuation in
+                            DirectEgress.dial(host: dialHost, port: upstreamPort,
+                                              queue: .global(), net: netOptions) { result in
+                                continuation.resume(with: result)
+                            }
+                        }
+                    }
+                    let effective = override ?? policyHint
+                    guard let native = DialerRegistry.shared.dialer(for: effective) else {
+                        throw DialerError.transport(
+                            "MITM 上游没有原生实现（策略 \(effective ?? "nil")）")
+                    }
+                    let dialTarget = HostsResolver.proxyTargetHost(for: upstreamHost)
+                    return try await withCheckedThrowingContinuation { continuation in
+                        native.connectTimed(host: dialTarget, port: upstreamPort,
+                                            queue: .global(), timing: { _ in }) { result in
+                            continuation.resume(with: result)
+                        }
+                    }
+                }
+                let mitmCountry = realIPHint.flatMap { Self.countryText(for: $0) }
+                Task {
+                    defer {
+                        bridge.close()
+                        releaseSlot()
+                    }
+                    let ok = await mitm.intercept(
+                        clientFD: bridge.fd, host: mitmHost, port: dstPort,
+                        localAddress: "\(srcIP):\(srcPort)", remoteAddress: realIPHint,
+                        country: mitmCountry, connectionRule: ruleHint,
+                        connectionGroup: RuleEngine.groupName(fromRule: ruleHint),
+                        connectionPolicy: policyHint, poolEgressID: policyHint,
+                        dialUpstream: dial)
+                    if !ok {
+                        Diag.log("mitm", "\(engineName) lwip-direct 接管失败 \(mitmHost):\(dstPort)")
+                    }
+                }
+            }
+            return
+        }
 
         if h?.policy == Self.directPolicy {
             let directHost: String

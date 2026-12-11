@@ -70,6 +70,8 @@ enum MITMInterceptor {
         var connectionRule: String? = nil
         var connectionGroup: String? = nil
         var connectionPolicy: String? = nil
+        /// 调用方解析出的连接级出口策略名；nil 表示未知，与请求级覆盖皆 nil 时跳过连接池。
+        var poolEgressID: String? = nil
         let log: @Sendable (String) -> Void
     }
 
@@ -119,14 +121,19 @@ enum MITMInterceptor {
         let dial = context.dialUpstream
         let skipVerify = context.skipUpstreamVerify
         let enableH2 = context.enableH2
+        let upstreamRootCA = context.upstreamRootCA
+        let poolEgressID = context.poolEgressID
         let log = context.log
         let upstream: HTTP1Engine.UpstreamFactory = { upstreamHost, upstreamPort,
                                                       egressOverride in
-            let poolKey = H2UpstreamPool.Key(
-                host: upstreamHost, port: upstreamPort,
-                policy: egressOverride ?? "",
-                skipVerify: skipVerify,
-                rootCAHash: context.upstreamRootCA?.hashValue ?? 0)
+            // 出口策略皆未知时共池会把请求送到错误出口的连接，此类请求不经池。
+            let poolKey = (egressOverride ?? poolEgressID).map { policy in
+                H2UpstreamPool.Key(
+                    host: upstreamHost, port: upstreamPort,
+                    policy: policy,
+                    skipVerify: skipVerify,
+                    rootCAHash: upstreamRootCA?.base64EncodedString() ?? "")
+            }
 
             /// 把复用/新建的 h2 连接包成引擎的 Stream。
             func makeShim(_ client: HTTP2Client,
@@ -147,62 +154,56 @@ enum MITMInterceptor {
             }
 
             // 池命中就完全跳过 TCP+TLS：这是连续请求不再重握手的关键。
-            if enableH2, let hit = await H2UpstreamPool.shared.checkoutIfPresent(poolKey) {
+            if enableH2, let poolKey,
+               let hit = await H2UpstreamPool.shared.checkoutIfPresent(poolKey) {
                 log("上游 \(upstreamHost):\(upstreamPort) 复用 h2 连接")
                 return makeShim(hit.client, hit.release)
             }
 
-            let base = try await dial(upstreamHost, upstreamPort, egressOverride)
-            let options = BoringTLSOptions()
-            options.serverName = upstreamHost
-            options.skipVerify = skipVerify
-            options.rootCADER = context.upstreamRootCA
-            // 开启 h2 时先问服务端要 h2；关闭 h2 时强制 http/1.1。
-            options.alpn = enableH2 ? ["h2", "http/1.1"] : ["http/1.1"]
-            let tls = try await withCheckedThrowingContinuation {
-                (continuation: CheckedContinuation<BoringTLSStream, Error>) in
-                BoringTLSStream.connect(base: base, options: options,
-                                        queue: .global()) { result in
-                    continuation.resume(with: result)
+            if enableH2, let poolKey {
+                // 建连放进 make：acquire 只在池中无可用连接时调用，并发竞态下
+                // 由 commit 决定留舍，落选连接在 acquire 内关闭，不会成为孤儿。
+                do {
+                    let (client, release) = try await H2UpstreamPool.shared.acquire(poolKey) {
+                        let tls = try await Self.dialUpstreamTLS(
+                            host: upstreamHost, port: upstreamPort,
+                            egressOverride: egressOverride,
+                            rootCA: upstreamRootCA, skipVerify: skipVerify,
+                            enableH2: enableH2, dial: dial)
+                        guard tls.negotiatedALPN == "h2" else {
+                            throw H2NegotiationFallback(tls: tls)
+                        }
+                        return try await Self.startH2UpstreamClient(
+                            tls: tls, host: upstreamHost, port: upstreamPort,
+                            skipVerify: skipVerify,
+                            shardSeed: poolKey.hashValue, pooled: true)
+                    }
+                    log("上游 \(upstreamHost):\(upstreamPort) 协商 h2")
+                    return makeShim(client, release)
+                } catch {
+                    if let fallback = error as? H2NegotiationFallback {
+                        return fallback.tls.asEngineStream()
+                    }
+                    throw error
                 }
             }
+
+            // 策略未知（不入池）或关闭 h2：独立 TLS 流服务本请求，不复用也不登记。
+            let tls = try await Self.dialUpstreamTLS(
+                host: upstreamHost, port: upstreamPort,
+                egressOverride: egressOverride,
+                rootCA: upstreamRootCA, skipVerify: skipVerify,
+                enableH2: enableH2, dial: dial)
             guard tls.negotiatedALPN == "h2" else {
                 return tls.asEngineStream()
             }
-            // h2：同一份 TLS 字节流之上跑 HTTP2Client，再套 h1↔h2 适配。
-            let shard = abs(poolKey.hashValue) & 3
-            let h2Queue = Self.h2UpstreamQueues[shard]
-            let bridge = H2ProxyStreamTLSBridge(queue: h2Queue) { done in
-                done(.success(tls))
-            }
-            let client = HTTP2Client(
-                host: upstreamHost, port: upstreamPort, sni: upstreamHost,
-                privateKeyDER: nil, certificateDER: nil,
-                pinnedServerKeyDER: nil, skipVerify: skipVerify,
-                bridgeFactory: { _ in bridge })
-            do {
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                    client.start { error in
-                        if let error {
-                            continuation.resume(throwing: error)
-                        } else {
-                            continuation.resume()
-                        }
-                    }
-                }
-            } catch {
-                client.close()
-                throw error
-            }
-            client.onFailure = { _ in
-                Task { await H2UpstreamPool.shared.invalidate(client) }
-            }
-            let (shared, release) = try await H2UpstreamPool.shared.acquire(poolKey) {
-                client
-            }
-            log("上游 \(upstreamHost):\(upstreamPort) 协商 h2"
-                + (shared === client ? "" : "（采用池中已有连接）"))
-            return makeShim(shared, release)
+            let client = try await Self.startH2UpstreamClient(
+                tls: tls, host: upstreamHost, port: upstreamPort,
+                skipVerify: skipVerify,
+                shardSeed: (upstreamHost + ":\(upstreamPort)").hashValue,
+                pooled: false)
+            log("上游 \(upstreamHost):\(upstreamPort) 协商 h2（独立连接）")
+            return makeShim(client) { client.close() }
         }
 
         // 4. 两条路径共用同一份引擎配置（规则/改写/抓包/上游）。
@@ -244,6 +245,73 @@ enum MITMInterceptor {
                               upstream: upstream)
         return true
     }
+
+    /// 在已拨号的明文字节流上跑 TLS 客户端握手，返回协商完成的 TLS 流。
+    private static func dialUpstreamTLS(
+        host: String, port: UInt16, egressOverride: String?,
+        rootCA: Data?, skipVerify: Bool, enableH2: Bool,
+        dial: @Sendable (_ host: String, _ port: UInt16,
+                         _ egressOverride: String?) async throws -> ProxyStream
+    ) async throws -> BoringTLSStream {
+        let base = try await dial(host, port, egressOverride)
+        let options = BoringTLSOptions()
+        options.serverName = host
+        options.skipVerify = skipVerify
+        options.rootCADER = rootCA
+        // 开启 h2 时先问服务端要 h2；关闭 h2 时强制 http/1.1。
+        options.alpn = enableH2 ? ["h2", "http/1.1"] : ["http/1.1"]
+        return try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<BoringTLSStream, Error>) in
+            BoringTLSStream.connect(base: base, options: options,
+                                    queue: .global()) { result in
+                continuation.resume(with: result)
+            }
+        }
+    }
+
+    /// 在同一份 TLS 字节流之上跑 HTTP2Client 并等待帧层就绪。
+    private static func startH2UpstreamClient(
+        tls: BoringTLSStream, host: String, port: UInt16,
+        skipVerify: Bool, shardSeed: Int, pooled: Bool
+    ) async throws -> HTTP2Client {
+        let shard = Int(UInt(bitPattern: shardSeed) & 3)
+        let bridge = H2ProxyStreamTLSBridge(queue: h2UpstreamQueues[shard]) { done in
+            done(.success(tls))
+        }
+        let client = HTTP2Client(
+            host: host, port: port, sni: host,
+            privateKeyDER: nil, certificateDER: nil,
+            pinnedServerKeyDER: nil, skipVerify: skipVerify,
+            bridgeFactory: { _ in bridge })
+        if pooled {
+            // onFailure 存回 client 自身，强捕获会成环使连接永不释放，须弱捕获。
+            client.onFailure = { [weak client] _ in
+                guard let client else { return }
+                Task { await H2UpstreamPool.shared.invalidate(client) }
+            }
+        }
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                client.start { error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume()
+                    }
+                }
+            }
+        } catch {
+            client.close()
+            throw error
+        }
+        return client
+    }
+}
+
+/// acquire 的 make 只能产出 h2 连接；协商非 h2 时以此把同一条已握手的
+/// TLS 流交回工厂改走 h1 上游，重拨会让同一请求重复一次完整握手。
+private struct H2NegotiationFallback: Error, Sendable {
+    let tls: BoringTLSStream
 }
 
 /// 跨线程传握手结果（异步队列里写、调用方读）。

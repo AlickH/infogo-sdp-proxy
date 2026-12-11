@@ -100,6 +100,8 @@ final class NWConnectionFD: @unchecked Sendable {
     }
 
     /// 把一块数据完整写进 fd。fd 可能被 MITM 侧设成非阻塞，所以 EAGAIN 要等。
+    /// 写失败时记下丢弃字节数后返回：调用方是连接泵，丢一块意味着这条
+    /// 连接的字节流已断，日志里必须能看出丢了多少。
     private func writeAll(_ data: Data) {
         data.withUnsafeBytes { raw in
             guard var pointer = raw.baseAddress else { return }
@@ -114,10 +116,19 @@ final class NWConnectionFD: @unchecked Sendable {
                 if written < 0, errno == EINTR { continue }
                 if written < 0, errno == EAGAIN || errno == EWOULDBLOCK {
                     var descriptor = pollfd(fd: peerFD, events: Int16(POLLOUT), revents: 0)
-                    if poll(&descriptor, 1, 200) < 0, errno != EINTR { return }
-                    if isClosed { return }
+                    if poll(&descriptor, 1, 200) < 0, errno != EINTR {
+                        NSLog("MITM: NWConnectionFD 写入 fd 失败，丢弃 \(remaining) 字节：%@",
+                              String(cString: strerror(errno)))
+                        return
+                    }
+                    if isClosed {
+                        NSLog("MITM: NWConnectionFD 已关闭，丢弃剩余 \(remaining) 字节")
+                        return
+                    }
                     continue
                 }
+                NSLog("MITM: NWConnectionFD 写入 fd 失败，丢弃 \(remaining) 字节：%@",
+                      String(cString: strerror(errno)))
                 return
             }
         }
@@ -284,5 +295,217 @@ final class FDByteStream: ByteStream, @unchecked Sendable {
         shutdown(fd, SHUT_RDWR)
         // relay 结束时调用：只关这一端，fd 的所有权在桥里。
         if ownsFD { Darwin.close(fd) }
+    }
+}
+
+/// 把任意 `ProxyStream`（如 lwIP 直连交付的 `LwIPTCPStream`）桥到本地
+/// socketpair 的 fd 上，与 `NWConnectionFD` 同一模式，只是客户端侧的
+/// 来源从 `NWConnection` 换成流对象。
+///
+/// 裁决仍需要 fd：`decideInterception` 用 `MSG_PEEK` 读 ClientHello、
+/// `MITMInterceptor` 用 `SSL_set_fd`——两者都不认流对象。于是流→fd 与
+/// fd→流各一个泵：流侧一块写完 fd 才读下一块、fd 侧一块发完才读下一块，
+/// 背压不落内存队列。透传时 fd 上的字节经 `FDByteStream` 原样 relay 给
+/// 上游，peek 不消费任何字节。
+final class ProxyStreamFD: @unchecked Sendable {
+    /// 给 MITM / 裁决用的那一端。
+    let fd: Int32
+    /// socketpair 的另一端：与 `ProxyStream` 之间搬运字节都走这一端。
+    private let peerFD: Int32
+    private let stream: ProxyStream
+    private let lock = NSLock()
+    private var closed = false
+    private let streamPumpQueue = DispatchQueue(label: "mitm.proxystreamfd.stream.pump",
+                                                  qos: .userInitiated)
+    private let fdPumpQueue = DispatchQueue(label: "mitm.proxystreamfd.fd.pump",
+                                              qos: .userInitiated)
+
+    init?(_ stream: ProxyStream) {
+        var fds: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else {
+            NSLog("MITM: ProxyStreamFD socketpair 创建失败：%@",
+                  String(cString: strerror(errno)))
+            return nil
+        }
+        self.fd = fds[0]
+        self.peerFD = fds[1]
+        self.stream = stream
+        streamPumpQueue.async { [weak self] in self?.pumpStreamToFD() }
+        fdPumpQueue.async { [weak self] in self?.pumpFDToStream() }
+    }
+
+    func close() {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        closed = true
+        lock.unlock()
+        shutdown(fd, SHUT_RDWR)
+        shutdown(peerFD, SHUT_RDWR)
+        stream.cancel()
+    }
+
+    deinit {
+        close()
+        Darwin.close(fd)
+        Darwin.close(peerFD)
+    }
+
+    private var isClosed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return closed
+    }
+
+    /// 流 → fd：一次只在途一个 `receive`，写完一块才读下一块。
+    private func pumpStreamToFD() {
+        while !isClosed {
+            final class Box: @unchecked Sendable {
+                var data: Data?
+                var isDone = false
+                var error: Error?
+            }
+            let box = Box()
+            let sem = DispatchSemaphore(value: 0)
+            stream.receive(maximumLength: 64 * 1024) { data, isDone, error in
+                box.data = data
+                box.isDone = isDone
+                box.error = error
+                sem.signal()
+            }
+            sem.wait()
+            if let error = box.error {
+                NSLog("MITM: ProxyStreamFD 流读失败：%@",
+                      (error as NSError).localizedDescription)
+                shutdown(peerFD, SHUT_WR)
+                return
+            }
+            if let data = box.data, !data.isEmpty, !writeAll(data) {
+                return
+            }
+            if box.isDone {
+                shutdown(peerFD, SHUT_WR)
+                return
+            }
+        }
+    }
+
+    /// fd → 流：读一块、用信号量等流侧写完再读下一块（背压）。
+    private func pumpFDToStream() {
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while !isClosed {
+            let count = recv(peerFD, &buffer, buffer.count, 0)
+            if count > 0 {
+                let chunk = buffer.withUnsafeBytes { raw in
+                    Data(bytes: raw.baseAddress!, count: count)
+                }
+                let sem = DispatchSemaphore(value: 0)
+                stream.send(chunk) { error in
+                    if let error {
+                        NSLog("MITM: ProxyStreamFD 写入流失败（丢弃 %lld 字节）：%@",
+                              Int64(chunk.count),
+                              (error as NSError).localizedDescription)
+                    }
+                    sem.signal()
+                }
+                sem.wait()
+                continue
+            }
+            if count == 0 {
+                stream.finishSend()
+                return
+            }
+            if errno == EINTR { continue }
+            if errno == EAGAIN || errno == EWOULDBLOCK {
+                var descriptor = pollfd(fd: peerFD, events: Int16(POLLIN), revents: 0)
+                _ = poll(&descriptor, 1, 200)
+                continue
+            }
+            NSLog("MITM: ProxyStreamFD fd 读失败：%@",
+                  String(cString: strerror(errno)))
+            return
+        }
+    }
+
+    /// 与 `NWConnectionFD.writeAll` 同一口径：写完整块才返回，不是完整写
+    /// 进去就记丢弃字节数并返回 false。
+    private func writeAll(_ data: Data) -> Bool {
+        var ok = true
+        data.withUnsafeBytes { raw in
+            guard var pointer = raw.baseAddress else { return }
+            var remaining = raw.count
+            while remaining > 0 {
+                let written = write(peerFD, pointer, remaining)
+                if written > 0 {
+                    remaining -= written
+                    pointer = pointer.advanced(by: written)
+                    continue
+                }
+                if written < 0, errno == EINTR { continue }
+                if written < 0, errno == EAGAIN || errno == EWOULDBLOCK {
+                    var descriptor = pollfd(fd: peerFD, events: Int16(POLLOUT), revents: 0)
+                    if poll(&descriptor, 1, 200) < 0, errno != EINTR {
+                        NSLog("MITM: ProxyStreamFD 写入 fd 失败，丢弃 \(remaining) 字节：%@",
+                              String(cString: strerror(errno)))
+                        ok = false
+                        return
+                    }
+                    if isClosed {
+                        NSLog("MITM: ProxyStreamFD 已关闭，丢弃剩余 \(remaining) 字节")
+                        ok = false
+                        return
+                    }
+                    continue
+                }
+                NSLog("MITM: ProxyStreamFD 写入 fd 失败，丢弃 \(remaining) 字节：%@",
+                      String(cString: strerror(errno)))
+                ok = false
+                return
+            }
+        }
+        return ok
+    }
+}
+
+/// `ProxyStream` 的 `ByteStream` 适配，给透传路径的 `relay(_:_:)` 用：
+/// lwIP 直连交付的上游是 `ProxyStream`（原生拨号器 / DirectEgress），
+/// 而 fd 一端是 `FDByteStream`。
+final class ProxyStreamByteStream: ByteStream, @unchecked Sendable {
+    private let stream: ProxyStream
+
+    init(_ stream: ProxyStream) {
+        self.stream = stream
+    }
+
+    func send(_ data: Data) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            stream.send(data) { error in
+                if let error {
+                    cont.resume(throwing: error)
+                } else {
+                    cont.resume()
+                }
+            }
+        }
+    }
+
+    func receive(max: Int) async throws -> Data? {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in
+            stream.receive(maximumLength: max) { data, isDone, error in
+                if let error {
+                    cont.resume(throwing: error)
+                } else if isDone {
+                    cont.resume(returning: nil)
+                } else {
+                    cont.resume(returning: data)
+                }
+            }
+        }
+    }
+
+    func closeWrite() async {
+        stream.finishSend()
+    }
+
+    func cancel() {
+        stream.cancel()
     }
 }

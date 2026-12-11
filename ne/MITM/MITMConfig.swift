@@ -49,6 +49,9 @@ struct MITMConfig: Equatable {
     var autoQUICBlock = true
     /// 是否跳过上游服务端证书验证（默认关闭）。
     var skipServerCertVerify = false
+    /// CA 是否已被信任（主 App 写入 `ca-trusted` 表示用户已把 CA 装进信任库）。
+    /// 未被信任时 MITM 不激活：动态签发的叶子证书客户端不会接受。
+    var caTrusted = false
     /// CA 证书 PEM 文件路径（主 App 写入共享容器）。
     var caCertificatePath: String?
     /// CA 私钥 PEM 文件路径。只在 NE 内部使用，不进日志。
@@ -91,6 +94,8 @@ struct MITMConfig: Equatable {
         config.skipServerCertVerify = ConfigValue.bool(raw, "skip-server-cert-verify",
                                                        path: "mitm.skip-server-cert-verify",
                                                        fallback: false, issues: &issues)
+        config.caTrusted = ConfigValue.bool(raw, "ca-trusted", path: "mitm.ca-trusted",
+                                            fallback: false, issues: &issues)
         config.hostname = ConfigValue.stringList(raw, "hostname",
                                                  path: "mitm.hostname", issues: &issues)
         config.caCertificatePath = ConfigValue.string(raw, "ca-cert-path",

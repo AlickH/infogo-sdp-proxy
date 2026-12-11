@@ -177,8 +177,18 @@ extension LocalProxyServer {
                     }
                 }
             }
-            if !hasHost && asciiHasPrefixLower(line, "host:") { hasHost = true }
-            out.append(line)
+            var isHost = false
+            if let colon = line.firstIndex(of: ":") {
+                let fieldName = String(line[..<colon])
+                    .trimmingCharacters(in: .whitespaces).lowercased()
+                isHost = fieldName == "host"
+            }
+            if isHost {
+                hasHost = true
+                out.append("Host: \(authority)")
+            } else {
+                out.append(line)
+            }
         }
         if !hasHost { out.append("Host: \(authority)") }
         return out.joined(separator: "\r\n") + "\r\n\r\n"

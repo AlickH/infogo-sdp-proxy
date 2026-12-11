@@ -66,6 +66,21 @@ struct MITMHostList {
         decision(host: host, port: port)?.excluded == false
     }
 
+    /// 端口无关判定：裸条目、`:0` 与显式端口条目一律按端口无关匹配。
+    ///
+    /// 顺序敏感、首条命中（含排除条目）的语义与 `shouldIntercept` 一致，只是
+    /// 不再过滤端口/DNS 阶段没有端口信息：域名在 DNS 层就要决定是否分配
+    /// 假 IP、是否剥 ECH，端口在 TLS 建连时才知道。
+    func shouldInterceptAnyPort(host: String) -> Bool {
+        let name = Self.normalize(host)
+        for entry in entries {
+            if WildcardMatch.matches(entry.pattern, name, caseSensitive: true) {
+                return !entry.excluded
+            }
+        }
+        return false
+    }
+
     /// 命中的那一条；用于日志。`nil` 表示没有命中任何条目。
     func decision(host: String, port: UInt16) -> Entry? {
         let name = Self.normalize(host)

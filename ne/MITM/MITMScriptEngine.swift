@@ -144,7 +144,8 @@ final class MITMScriptEngine: @unchecked Sendable {
             if returnedBody.utf8.count <= Self.maxBodyBytes {
                 outBody = returnedBody
             } else {
-                log("MITM 脚本 processRequest 返回的 body 超过 512 KiB，忽略正文改动")
+                log("MITM 脚本 processRequest 返回的 body 超过 512 KiB，丢弃该脚本结果")
+                return nil
             }
         }
         return Request(url: url, method: method, headers: normalized, body: outBody)
@@ -166,6 +167,10 @@ final class MITMScriptEngine: @unchecked Sendable {
             log("MITM 脚本 processResponse 返回的对象字段不完整，忽略")
             return nil
         }
+        guard (100...599).contains(status) else {
+            log("MITM 脚本响应 status \(status) 越界，丢弃该脚本结果")
+            return nil
+        }
         var normalized: [String: String] = [:]
         for (key, value) in headers {
             guard let text = value as? String else {
@@ -179,7 +184,8 @@ final class MITMScriptEngine: @unchecked Sendable {
             if returnedBody.utf8.count <= Self.maxBodyBytes {
                 outBody = returnedBody
             } else {
-                log("MITM 脚本 processResponse 返回的 body 超过 512 KiB，忽略正文改动")
+                log("MITM 脚本 processResponse 返回的 body 超过 512 KiB，丢弃该脚本结果")
+                return nil
             }
         }
         return Response(status: status, headers: normalized, body: outBody)

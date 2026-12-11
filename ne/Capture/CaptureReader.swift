@@ -121,6 +121,8 @@ enum CaptureReader {
         decoder.dateDecodingStrategy = .iso8601
         var sessions: [CaptureSessionSummary] = []
         for name in entries {
+            // 会话名只接受时间戳形状，根目录里的其它条目跳过。
+            guard CapturePathGuard.isValidSessionName(name) else { continue }
             let metaURL = root.appendingPathComponent(name).appendingPathComponent("meta.json")
             guard let data = try? Data(contentsOf: metaURL),
                   var summary = try? decoder.decode(CaptureSessionSummary.self, from: data)
@@ -174,17 +176,17 @@ enum CaptureReader {
                        in sessionDirectory: URL,
                        includeBodies: Bool = true) -> CaptureDetail {
         var detail = CaptureDetail(record: record)
-        if let key = record.headersKey {
+        if let key = record.headersKey, CapturePathGuard.isValidKey(key) {
             detail.headers = HeaderStore.load(
                 key: key,
                 root: sessionDirectory.appendingPathComponent("headers"))
         }
         guard includeBodies else { return detail }
         let bodiesRoot = sessionDirectory.appendingPathComponent("bodies")
-        if let meta = record.requestBody {
+        if let meta = record.requestBody, CapturePathGuard.isValidKey(meta.key) {
             detail.requestBody = try? BodyStore.load(key: meta.key, root: bodiesRoot)
         }
-        if let meta = record.responseBody {
+        if let meta = record.responseBody, CapturePathGuard.isValidKey(meta.key) {
             detail.responseBody = try? BodyStore.load(key: meta.key, root: bodiesRoot)
         }
         return detail

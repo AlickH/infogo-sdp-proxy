@@ -504,7 +504,8 @@ final class LocalProxyServer: @unchecked Sendable {
                         initialEvents: localInitialEvents,
                         isLocalProxy: true)
                     backfillRemoteInfoIfNeeded(reqID: reqID, host: req.host, needsResolve: remoteInfo.needsResolve)
-                    let maskSensitive = mitmRuntimeSnapshot()?.capture.headerPolicy.maskSensitive ?? true
+                    let mitmSnap = mitmRuntimeSnapshot()
+                    let maskSensitive = mitmSnap?.capture.headerPolicy.maskSensitive ?? true
                     let httpTap = PlainHTTPPreviewTap(
                         store: TransactionStore.shared,
                         connectionID: reqID,
@@ -514,6 +515,7 @@ final class LocalProxyServer: @unchecked Sendable {
                         group: meta.group,
                         policy: meta.policy,
                         headerPolicy: HeaderPolicy(enabled: true, maskSensitive: maskSensitive),
+                        bodyPreviewEnabled: mitmSnap?.isBodyPreviewEnabled ?? false,
                         onHTTPInfo: { txID, httpMethod, url, status, ct in
                             RequestLog.shared.setHTTPInfo(reqID, transactionID: txID,
                                                           method: httpMethod, url: url,
@@ -603,30 +605,25 @@ final class LocalProxyServer: @unchecked Sendable {
 
                     Diag.log("proxy", "[CONNECT] MITM 接管 \(host):\(port)")
                     let mitmRemoteInfo = initialRemoteAndCountry(host: host, realIP: nil)
-                    nonisolated(unsafe) let opener = self
+                    // 连接池出口标识取规划出的策略名；直连规划没有策略名，传 nil。
+                    // 规划失败（拒绝/需隧道）时也传 nil，真正的拨号由 dial 闭包
+                    // 重新规划并明确失败，不能在这里提前拦掉已回 200 的连接。
+                    var poolEgressID: String?
+                    if let egressPlan = try? await plan(host: host, port: port,
+                                                        userAgent: ua,
+                                                        inType: "HTTP",
+                                                        inPort: inbound.httpPort),
+                       case .stream(let policy, _, _) = egressPlan {
+                        poolEgressID = policy
+                    }
                     let ok = await mitm.intercept(
                         clientFD: bridge.fd, host: host, port: port,
                         localAddress: clientLocalAddr,
                         remoteAddress: mitmRemoteInfo.remote,
                         country: mitmRemoteInfo.country,
-                        dialUpstream: { upstreamHost, upstreamPort, override in
-                            // 请求级规则写 DIRECT 时强制直连（绕过连接级策略）。
-                            if override == "DIRECT" {
-                                return try await opener.directStream(host: upstreamHost,
-                                                                     port: upstreamPort)
-                            }
-                            // 具名策略优先用原生拨号器（与 TUN 路径一致），
-                            // 拿到的就是 ProxyStream，不经过 ByteStream 适配。
-                            if let override,
-                               DialerRegistry.shared.dialer(for: override) != nil {
-                                return try await opener.dialStreamProxy(
-                                    policy: override, host: upstreamHost,
-                                    port: upstreamPort)
-                            }
-                            return try await opener.openUpstreamStream(
-                                host: upstreamHost, port: upstreamPort, userAgent: ua,
-                                inType: "MITM", inPort: inbound.httpPort)
-                        })
+                        poolEgressID: poolEgressID,
+                        dialUpstream: mitmUpstreamDialer(userAgent: ua,
+                                                         inPort: inbound.httpPort))
                     if !ok {
                         Diag.log("proxy", "[CONNECT] MITM 接管失败 \(host):\(port)")
                     }
@@ -903,6 +900,34 @@ enum LocalProxyError: Error, Equatable {
     /// 目标属于隧道类引擎，无法从这条路径接管
     case needsTunnel
     case noDialer
+}
+
+extension LocalProxyServer {
+    /// MITM 上游拨号闭包：HTTP CONNECT 与 SOCKS5 两个入口共用同一份出口逻辑，
+    /// 避免一处改了出口选择、另一处解密后的上游还走旧路径。
+    /// 请求级规则覆盖（override 为具名策略）优先用原生拨号器；
+    /// override == "DIRECT" 强制直连；其余按规则规划走 `openUpstreamStream`。
+    func mitmUpstreamDialer(userAgent: String?, inPort: UInt16)
+        -> @Sendable (String, UInt16, String?) async throws -> ProxyStream {
+        { [weak self] upstreamHost, upstreamPort, override in
+            guard let self else {
+                throw DialerError.transport("本地代理已释放，无法为 MITM 拨号")
+            }
+            if override == "DIRECT" {
+                return try await self.directStream(host: upstreamHost,
+                                                   port: upstreamPort)
+            }
+            if let override,
+               DialerRegistry.shared.dialer(for: override) != nil {
+                return try await self.dialStreamProxy(
+                    policy: override, host: upstreamHost,
+                    port: upstreamPort)
+            }
+            return try await self.openUpstreamStream(
+                host: upstreamHost, port: upstreamPort, userAgent: userAgent,
+                inType: "MITM", inPort: inPort)
+        }
+    }
 }
 
 /// 握手完成后的统一数据面转发：优先解包成原生 `ProxyStream` 走回调驱动的

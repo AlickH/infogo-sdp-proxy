@@ -2,6 +2,33 @@ import Foundation
 import FlameShared
 import NetworkExtension
 
+/// `mitmHostPredicate` 的实例级存储。
+///
+/// Swift 扩展不能声明存储属性，而 `PacketDispatcher.swift`（谓词的既有
+/// 存储属性都在那里）不在本次改动范围里，所以用独立锁保护的登记表按
+/// 实例登记。与 `echStripPredicate` 同样的安装/清除口径：由
+/// `installECHStrip` 在 MITM 运行时创建/热更新时一并下发。
+private final class MITMHostPredicateStore: @unchecked Sendable {
+    static let shared = MITMHostPredicateStore()
+
+    private let lock = NSLock()
+    private var predicates: [ObjectIdentifier: (String) -> Bool] = [:]
+
+    func predicate(for id: ObjectIdentifier) -> ((String) -> Bool)? {
+        lock.lock(); defer { lock.unlock() }
+        return predicates[id]
+    }
+
+    func set(_ predicate: ((String) -> Bool)?, for id: ObjectIdentifier) {
+        lock.lock(); defer { lock.unlock() }
+        if let predicate {
+            predicates[id] = predicate
+        } else {
+            predicates.removeValue(forKey: id)
+        }
+    }
+}
+
 extension PacketDispatcher {
     // MARK: - 搬运
 
@@ -25,6 +52,21 @@ extension PacketDispatcher {
         seq <= Self.logSampleFirst || seq % Self.logSampleEvery == 0
     }
 
+    /// MITM 命中域判定（端口无关）。由 `installECHStrip` 随 ECH 剥离谓词
+    /// 一并安装/清除；未安装时为 nil，泵的 L3 出口日志整体跳过。
+    var mitmHostPredicate: ((String) -> Bool)? {
+        get {
+            MITMHostPredicateStore.shared.predicate(for: ObjectIdentifier(self))
+        }
+        set {
+            MITMHostPredicateStore.shared.set(newValue, for: ObjectIdentifier(self))
+        }
+    }
+
+    func setMITMHostPredicate(_ predicate: ((String) -> Bool)?) {
+        mitmHostPredicate = predicate
+    }
+
     func pump() {
         guard running else { return }
         flow.readPackets { [weak self] packets, _ in
@@ -40,6 +82,7 @@ extension PacketDispatcher {
             let defaultOut = self.defaultOutbound
             let directEngine = self.directEngine
             let quicBlock = self.quicBlockPredicate
+            let mitmHostPred = self.mitmHostPredicate
             let excludeSimple = self.excludeSimpleHostnames
             let hijackDNS = self.hijackDNSFilter
             self.lock.unlock()
@@ -222,6 +265,13 @@ extension PacketDispatcher {
                                              rule: matchedRuleSource6,
                                              realIP: realIP6String)
                     case .tunnel(let engine), .stream(let engine, _):
+                        // L3 透传出口不终结连接，命中 MITM 名单的域名经这里
+                        // 转发等于不解密——显式记一条（采样见 shouldLogPacket）。
+                        if !engine.terminatesFlows, let domain6,
+                           let mitmHostPred, mitmHostPred(domain6),
+                           self.shouldLogPacket(seq) {
+                            Diag.log("mitm", "MITM 命中域 \(domain6) 经 L3 隧道出口 \(engine.name) 转发，该出口不解密")
+                        }
                         let policyName = outbound6.policyName
                         if let tunnelAddr = engine.tunnelSourceAddress6 {
                             if let kernelSrc = IPv6Prefix.source(of: packet)
@@ -476,6 +526,13 @@ extension PacketDispatcher {
                                          realIP: realIPString)
                     continue
                 case .tunnel(let engine), .stream(let engine, _):
+                    // L3 透传出口不终结连接，命中 MITM 名单的域名经这里
+                    // 转发等于不解密——显式记一条（采样见 shouldLogPacket）。
+                    if !engine.terminatesFlows, let domain,
+                       let mitmHostPred, mitmHostPred(domain),
+                       self.shouldLogPacket(seq) {
+                        Diag.log("mitm", "MITM 命中域 \(domain) 经 L3 隧道出口 \(engine.name) 转发，该出口不解密")
+                    }
                     // 三层隧道（WG）做双向地址转换，详见 SourceRewriter 的说明：
                     //   OS → 引擎：源 198.19.0.1 → 10.0.0.3（对端才认）
                     //   引擎 → OS：目的 10.0.0.3 → 198.19.0.1（内核才认，否则回 RST）

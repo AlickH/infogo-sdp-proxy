@@ -194,6 +194,7 @@ final class H2ServerConnection: @unchecked Sendable {
     private var windowEpoch: UInt64 = 0
     private var windowWaiters: [UInt32: CheckedContinuation<Void, Never>] = [:]
     private var closed = false
+    private var peerGoAwayLastStreamID: UInt32?
     private var hpackDecoder = HPACKDecoder()
 
     private static let preface = Data("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".utf8)
@@ -235,6 +236,8 @@ final class H2ServerConnection: @unchecked Sendable {
         var pendingHeaderBlock = Data()
         var pendingHeaderStream: UInt32 = 0
         var pendingHeaderEndStream = false
+        var pendingHeaderMalformed = false
+        var seenAnyFrame = false
         defer {
             let (active, waiters) = stateLock.withH2Lock { () -> ([UInt32: H2ServerStream], [CheckedContinuation<Void, Never>]) in
                 closed = true
@@ -307,20 +310,88 @@ final class H2ServerConnection: @unchecked Sendable {
                 bufferOffset += 9 + length
                 compactBufferIfNeeded()
 
+                if pendingHeaderStream != 0 && type != H2FrameType.continuation {
+                    log("h2 头部块被帧类型 \(type) 打断 stream=\(pendingHeaderStream)，按 PROTOCOL_ERROR 关闭连接")
+                    await write(H2Frame.goAway(lastStreamID: lastStreamIDValue(), code: 0x1))
+                    return false
+                }
+                if !seenAnyFrame {
+                    seenAnyFrame = true
+                    if type != H2FrameType.settings {
+                        log("h2 首帧不是 SETTINGS（type=\(type)），按 PROTOCOL_ERROR 关闭连接")
+                        await write(H2Frame.goAway(lastStreamID: lastStreamIDValue(), code: 0x1))
+                        return false
+                    }
+                }
+
                 switch type {
                 case H2FrameType.settings:
-                    if ((flags & H2Flags.ack)) == 0 {
-                        applyPeerSettings(payload)
+                    if streamID != 0 {
+                        log("h2 SETTINGS 流号非 0（stream=\(streamID)），按 PROTOCOL_ERROR 关闭连接")
+                        await write(H2Frame.goAway(lastStreamID: lastStreamIDValue(), code: 0x1))
+                        return false
+                    }
+                    if ((flags & H2Flags.ack)) != 0 {
+                        if !payload.isEmpty {
+                            log("h2 SETTINGS ACK 带载荷，按 FRAME_SIZE_ERROR 关闭连接")
+                            await write(H2Frame.goAway(lastStreamID: lastStreamIDValue(), code: 0x6))
+                            return false
+                        }
+                    } else {
+                        if payload.count % 6 != 0 {
+                            log("h2 SETTINGS 载荷长度非 6 的倍数，按 FRAME_SIZE_ERROR 关闭连接")
+                            await write(H2Frame.goAway(lastStreamID: lastStreamIDValue(), code: 0x6))
+                            return false
+                        }
+                        guard applyPeerSettings(payload) else {
+                            await write(H2Frame.goAway(lastStreamID: lastStreamIDValue(), code: 0x1))
+                            return false
+                        }
                         await write(H2Frame.make(type: H2FrameType.settings,
                                                  flags: H2Flags.ack,
                                                  streamID: 0, payload: Data()))
                     }
                 case H2FrameType.ping:
+                    if streamID != 0 {
+                        log("h2 PING 流号非 0（stream=\(streamID)），按 PROTOCOL_ERROR 关闭连接")
+                        await write(H2Frame.goAway(lastStreamID: lastStreamIDValue(), code: 0x1))
+                        return false
+                    }
+                    if payload.count != 8 {
+                        log("h2 PING 长度 \(payload.count) 非 8，按 FRAME_SIZE_ERROR 关闭连接")
+                        await write(H2Frame.goAway(lastStreamID: lastStreamIDValue(), code: 0x6))
+                        return false
+                    }
                     if ((flags & H2Flags.ack)) == 0 {
                         await write(H2Frame.pingAck(payload))
                     }
                 case H2FrameType.headers:
+                    if streamID == 0 || streamID % 2 == 0 {
+                        log("h2 HEADERS 流号非法（stream=\(streamID)），按 PROTOCOL_ERROR 关闭连接")
+                        await write(H2Frame.goAway(lastStreamID: lastStreamIDValue(), code: 0x1))
+                        return false
+                    }
                     let parsed = parseHeadersPayload(payload, flags: flags)
+                    if parsed.malformed {
+                        if parsed.endHeaders {
+                            log("h2 HEADERS 填充/优先级结构非法 stream=\(streamID)，RST_STREAM")
+                            if existingStream(streamID) != nil {
+                                await streamFailed(streamID: streamID, code: 0x1)
+                            } else {
+                                await write(H2Frame.rstStream(streamID: streamID, code: 0x1))
+                            }
+                            pendingHeaderStream = 0
+                            pendingHeaderMalformed = false
+                            pendingHeaderBlock.removeAll()
+                        } else {
+                            pendingHeaderStream = streamID
+                            pendingHeaderEndStream = (flags & H2Flags.endStream) != 0
+                            pendingHeaderMalformed = true
+                            pendingHeaderBlock.removeAll()
+                        }
+                        continue
+                    }
+                    pendingHeaderMalformed = false
                     if parsed.block.isEmpty && parsed.endHeaders {
                         pendingHeaderBlock.removeAll()
                     } else {
@@ -334,10 +405,24 @@ final class H2ServerConnection: @unchecked Sendable {
                     await handleHeaders(streamID: streamID,
                                         block: pendingHeaderBlock,
                                         endStream: pendingHeaderEndStream)
+                    pendingHeaderStream = 0
+                    pendingHeaderEndStream = false
                     pendingHeaderBlock.removeAll()
                 case H2FrameType.continuation:
                     guard pendingHeaderStream != 0, streamID == pendingHeaderStream else {
-                        log("h2 忽略意外的 CONTINUATION 帧 stream=\(streamID)")
+                        log("h2 意外的 CONTINUATION 帧 stream=\(streamID)，按 PROTOCOL_ERROR 关闭连接")
+                        await write(H2Frame.goAway(lastStreamID: lastStreamIDValue(), code: 0x1))
+                        return false
+                    }
+                    if pendingHeaderMalformed {
+                        if (flags & H2Flags.endHeaders) != 0 {
+                            let targetStream = pendingHeaderStream
+                            pendingHeaderStream = 0
+                            pendingHeaderEndStream = false
+                            pendingHeaderMalformed = false
+                            pendingHeaderBlock.removeAll()
+                            await write(H2Frame.rstStream(streamID: targetStream, code: 0x1))
+                        }
                         continue
                     }
                     pendingHeaderBlock.append(payload)
@@ -346,38 +431,116 @@ final class H2ServerConnection: @unchecked Sendable {
                         let targetEndStream = pendingHeaderEndStream
                         let fullBlock = pendingHeaderBlock
                         pendingHeaderStream = 0
+                        pendingHeaderEndStream = false
                         pendingHeaderBlock.removeAll()
                         await handleHeaders(streamID: targetStream,
                                             block: fullBlock,
                                             endStream: targetEndStream)
                     }
                 case H2FrameType.data:
+                    if streamID == 0 {
+                        log("h2 DATA 流号为 0，按 PROTOCOL_ERROR 关闭连接")
+                        await write(H2Frame.goAway(lastStreamID: lastStreamIDValue(), code: 0x1))
+                        return false
+                    }
+                    if existingStream(streamID) == nil && streamID > lastStreamIDValue() {
+                        log("h2 DATA 落在 idle 流 stream=\(streamID)，按 PROTOCOL_ERROR 关闭连接")
+                        await write(H2Frame.goAway(lastStreamID: lastStreamIDValue(), code: 0x1))
+                        return false
+                    }
                     await handleData(streamID: streamID, payload: payload,
                                      endStream: (flags & H2Flags.endStream) != 0,
                                      padded: (flags & H2Flags.padded) != 0)
                 case H2FrameType.windowUpdate:
-                    if payload.count >= 4 {
-                        let increment = (UInt32(payload[payload.startIndex]) << 24) & 0x7fffffff
-                            | (UInt32(payload[payload.startIndex + 1]) << 16)
-                            | (UInt32(payload[payload.startIndex + 2]) << 8)
-                            | UInt32(payload[payload.startIndex + 3])
-                        handleWindowUpdate(streamID: streamID, increment: increment)
+                    if payload.count != 4 {
+                        if streamID == 0 {
+                            log("h2 WINDOW_UPDATE 连接级载荷长度非法，按 FRAME_SIZE_ERROR 关闭连接")
+                            await write(H2Frame.goAway(lastStreamID: lastStreamIDValue(), code: 0x6))
+                            return false
+                        }
+                        log("h2 WINDOW_UPDATE 载荷长度非法 stream=\(streamID)，RST_STREAM")
+                        await write(H2Frame.rstStream(streamID: streamID, code: 0x6))
+                        continue
                     }
+                    let increment = (UInt32(payload[payload.startIndex]) << 24) & 0x7fffffff
+                        | (UInt32(payload[payload.startIndex + 1]) << 16)
+                        | (UInt32(payload[payload.startIndex + 2]) << 8)
+                        | UInt32(payload[payload.startIndex + 3])
+                    if streamID != 0, existingStream(streamID) == nil,
+                       streamID > lastStreamIDValue() {
+                        log("h2 WINDOW_UPDATE 落在 idle 流 stream=\(streamID)，按 PROTOCOL_ERROR 关闭连接")
+                        await write(H2Frame.goAway(lastStreamID: lastStreamIDValue(), code: 0x1))
+                        return false
+                    }
+                    if increment == 0 {
+                        if streamID == 0 {
+                            log("h2 WINDOW_UPDATE 增量为 0（连接级），按 PROTOCOL_ERROR 关闭连接")
+                            await write(H2Frame.goAway(lastStreamID: lastStreamIDValue(), code: 0x1))
+                            return false
+                        }
+                        log("h2 WINDOW_UPDATE 增量为 0 stream=\(streamID)，RST_STREAM")
+                        await streamFailed(streamID: streamID, code: 0x1)
+                        continue
+                    }
+                    handleWindowUpdate(streamID: streamID, increment: increment)
                 case H2FrameType.rstStream:
+                    if streamID == 0 {
+                        log("h2 RST_STREAM 流号为 0，按 PROTOCOL_ERROR 关闭连接")
+                        await write(H2Frame.goAway(lastStreamID: lastStreamIDValue(), code: 0x1))
+                        return false
+                    }
+                    if payload.count != 4 {
+                        log("h2 RST_STREAM 载荷长度非法，按 FRAME_SIZE_ERROR 关闭连接")
+                        await write(H2Frame.goAway(lastStreamID: lastStreamIDValue(), code: 0x6))
+                        return false
+                    }
                     if let stream = takeStream(streamID) {
                         log("h2 stream \(streamID) 被客户端 RST")
                         stream.cancel()
                     }
                 case H2FrameType.goAway:
-                    log("h2 客户端 GOAWAY")
-                    return true
+                    guard payload.count >= 8 else {
+                        log("h2 GOAWAY 载荷长度非法，按 FRAME_SIZE_ERROR 关闭连接")
+                        await write(H2Frame.goAway(lastStreamID: lastStreamIDValue(), code: 0x6))
+                        return false
+                    }
+                    let peerLast = (UInt32(payload[payload.startIndex]) << 24) & 0x7fffffff
+                        | (UInt32(payload[payload.startIndex + 1]) << 16)
+                        | (UInt32(payload[payload.startIndex + 2]) << 8)
+                        | UInt32(payload[payload.startIndex + 3])
+                    let exceeding = recordPeerGoAway(peerLast)
+                    log("h2 客户端 GOAWAY lastStreamID=\(peerLast)，超出者 \(exceeding.count) 条按 PROTOCOL_ERROR RST")
+                    for exceededID in exceeding {
+                        await streamFailed(streamID: exceededID, code: 0x1)
+                    }
+                    if streamsAreEmpty() {
+                        return true
+                    }
+                    // 在飞流收尾后由监视任务取消接收以唤醒本循环；接收点前也会复查。
+                    let downstream = client
+                    Task { [weak self] in
+                        while let self, !Task.isCancelled {
+                            if self.streamsAreEmpty() {
+                                downstream.cancel()
+                                break
+                            }
+                            try? await Task.sleep(nanoseconds: 50_000_000)
+                        }
+                    }
                 case H2FrameType.priority:
-                    break
+                    if streamID == 0 {
+                        log("h2 PRIORITY 流号为 0，按 PROTOCOL_ERROR 关闭连接")
+                        await write(H2Frame.goAway(lastStreamID: lastStreamIDValue(), code: 0x1))
+                        return false
+                    }
                 default:
                     log("h2 忽略帧类型 \(type)")
                 }
             }
 
+            if peerGoAwayLastStreamIDValue() != nil, streamsAreEmpty() {
+                return true
+            }
             guard let data = try? await client.receive(64 * 1024) else {
                 return true   // 客户端关闭
             }
@@ -392,7 +555,8 @@ final class H2ServerConnection: @unchecked Sendable {
 
     // MARK: - 设置与窗口
 
-    private func applyPeerSettings(_ payload: Data) {
+    /// 返回 false 表示对端设置违反 RFC 7540 的范围约束，整连接按 PROTOCOL_ERROR 关闭。
+    private func applyPeerSettings(_ payload: Data) -> Bool {
         var offset = payload.startIndex
         var waitersToWake: [CheckedContinuation<Void, Never>] = []
         stateLock.lock()
@@ -405,6 +569,11 @@ final class H2ServerConnection: @unchecked Sendable {
             offset += 6
             switch identifier {
             case H2SettingsID.initialWindowSize:
+                if value > 0x7fff_ffff {
+                    stateLock.unlock()
+                    log("h2 INITIAL_WINDOW_SIZE \(value) 超过 2^31-1，按 PROTOCOL_ERROR 关闭连接")
+                    return false
+                }
                 let delta = Int(value) - Int(peerInitialWindow)
                 peerInitialWindow = Int(value)
                 for stream in streams.values {
@@ -423,6 +592,7 @@ final class H2ServerConnection: @unchecked Sendable {
         }
         stateLock.unlock()
         for continuation in waitersToWake { continuation.resume() }
+        return true
     }
 
     private func handleWindowUpdate(streamID: UInt32, increment: UInt32) {
@@ -448,20 +618,34 @@ final class H2ServerConnection: @unchecked Sendable {
     private struct ParsedHeaders {
         var block: Data
         var endHeaders: Bool
+        var malformed: Bool = false
     }
 
     private func parseHeadersPayload(_ payload: Data, flags: UInt8) -> ParsedHeaders {
+        let endHeaders = (flags & H2Flags.endHeaders) != 0
         var body = payload
-        if (flags & H2Flags.padded) != 0, let padLength = body.first {
-            body = body.dropFirst(1)
-            if Int(padLength) <= body.count {
-                body = body.dropLast(Int(padLength))
+        var padLength = 0
+        if (flags & H2Flags.padded) != 0 {
+            guard let first = body.first else {
+                return ParsedHeaders(block: Data(), endHeaders: endHeaders, malformed: true)
             }
+            padLength = Int(first)
+            body = body.dropFirst(1)
         }
-        if (flags & H2Flags.priority) != 0, body.count >= 5 {
+        // RFC 7540 §6.2：填充长度字节之后先是 5 字节优先级信息，头块在前，填充在尾。
+        if (flags & H2Flags.priority) != 0 {
+            guard body.count >= 5 else {
+                return ParsedHeaders(block: Data(), endHeaders: endHeaders, malformed: true)
+            }
             body = body.dropFirst(5)
         }
-        return ParsedHeaders(block: Data(body), endHeaders: (flags & H2Flags.endHeaders) != 0)
+        if (flags & H2Flags.padded) != 0 {
+            guard padLength <= body.count else {
+                return ParsedHeaders(block: Data(), endHeaders: endHeaders, malformed: true)
+            }
+            if padLength > 0 { body = body.dropLast(padLength) }
+        }
+        return ParsedHeaders(block: Data(body), endHeaders: endHeaders)
     }
 
     private func handleHeaders(streamID: UInt32, block: Data, endStream: Bool) async {
@@ -478,15 +662,73 @@ final class H2ServerConnection: @unchecked Sendable {
             return
         }
 
+        // 伪头重复或头名大写在 h2 中是流级协议错误，整流 RST，不进引擎。
+        var seenPseudo = Set<String>()
+        for (name, _) in fields {
+            if name.utf8.contains(where: { $0 >= 65 && $0 <= 90 }) {
+                log("h2 stream \(streamID) 头名含大写「\(name)」，RST_STREAM")
+                if existingStream(streamID) != nil {
+                    await streamFailed(streamID: streamID, code: 0x1)
+                } else {
+                    await write(H2Frame.rstStream(streamID: streamID, code: 0x1))
+                }
+                return
+            }
+            if name.hasPrefix(":"), !seenPseudo.insert(name).inserted {
+                log("h2 stream \(streamID) 伪头重复「\(name)」，RST_STREAM")
+                if existingStream(streamID) != nil {
+                    await streamFailed(streamID: streamID, code: 0x1)
+                } else {
+                    await write(H2Frame.rstStream(streamID: streamID, code: 0x1))
+                }
+                return
+            }
+        }
+
+        let method = fields.first { $0.0 == ":method" }?.1
+        let hasPath = fields.contains { $0.0 == ":path" }
+        let hasUpgradeHeader = fields.contains {
+            !$0.0.hasPrefix(":") && $0.0.lowercased() == "upgrade"
+        }
+        if hasUpgradeHeader || (method?.uppercased() == "CONNECT" && !hasPath) {
+            log("h2 stream \(streamID) 收到 Upgrade 或无 :path 的 CONNECT，RST_STREAM，不进引擎")
+            if existingStream(streamID) != nil {
+                await streamFailed(streamID: streamID, code: 0x1)
+            } else {
+                await write(H2Frame.rstStream(streamID: streamID, code: 0x1))
+            }
+            return
+        }
+        if peerGoAwayLastStreamIDValue() != nil, existingStream(streamID) == nil {
+            log("h2 stream \(streamID) 在 GOAWAY 后新开，REFUSED_STREAM")
+            await write(H2Frame.rstStream(streamID: streamID, code: 0x7))
+            return
+        }
+
         let stream = streamFor(streamID)
         if stream.isStarted {
-            // 已启动事务后的第二组 HEADERS 是请求 trailers：暂不透传，若带 END_STREAM 则收尾请求体。
+            stream.recordTrailers(fields)
             if endStream {
                 stream.finishRequestBody()
             }
             return
         }
         stream.appendHeaders(fields)
+
+        if endStream {
+            var declaredLength: Int?
+            for (name, value) in fields where name.lowercased() == "content-length" {
+                if let parsed = Int(value.trimmingCharacters(in: .whitespaces)), parsed >= 0 {
+                    declaredLength = parsed
+                    break
+                }
+            }
+            if let declaredLength, declaredLength > 0 {
+                log("h2 stream \(streamID) HEADERS 带 END_STREAM 但 Content-Length=\(declaredLength)，RST_STREAM")
+                await streamFailed(streamID: streamID, code: 0x1)
+                return
+            }
+        }
 
         // h2 的 `Expect: 100-continue`：客户端在等 100 才发 body，必须先回（必须带 END_HEADERS）。
         if !endStream, stream.requestHasExpectContinue() {
@@ -585,6 +827,11 @@ final class H2ServerConnection: @unchecked Sendable {
         var options = pipeline.makeOptions(stream.authority ?? defaultHost,
                                            connectionID, sequence)
         options.streamID = stream.id
+        let transactionStore = options.store
+        let streamForTransaction = stream
+        options.onTransactionBegin = { [weak streamForTransaction] transactionID in
+            streamForTransaction?.setTransaction(id: transactionID, store: transactionStore)
+        }
         // 事务完成（含 502 / 403 / Map Local 仅调用 cancel 的错误路径）后先确保
         // finishResponse 发完 END_STREAM，再标记 finished 并移除流，避免客户端干等超时。
         let decoded = stream
@@ -676,9 +923,30 @@ final class H2ServerConnection: @unchecked Sendable {
                                  streamID: streamID, payload: payload))
     }
 
-    func streamFailed(streamID: UInt32) async {
-        await write(H2Frame.rstStream(streamID: streamID, code: 0x2))
-        _ = takeStream(streamID)
+    func streamFailed(streamID: UInt32, code: UInt32 = 0x2) async {
+        let stream = takeStream(streamID)
+        guard let stream else { return }
+        await write(H2Frame.rstStream(streamID: streamID, code: code))
+        stream.cancel()
+    }
+
+    private func lastStreamIDValue() -> UInt32 {
+        stateLock.withH2Lock { lastStreamID }
+    }
+
+    private func peerGoAwayLastStreamIDValue() -> UInt32? {
+        stateLock.withH2Lock { peerGoAwayLastStreamID }
+    }
+
+    private func streamsAreEmpty() -> Bool {
+        stateLock.withH2Lock { streams.isEmpty }
+    }
+
+    /// 记录对端 GOAWAY 的 lastStreamID；返回超出该 id 的在飞流（按协议错误 RST）。
+    private func recordPeerGoAway(_ last: UInt32) -> [UInt32] {
+        stateLock.lock(); defer { stateLock.unlock() }
+        peerGoAwayLastStreamID = last
+        return streams.keys.filter { $0 > last }
     }
 }
 
@@ -702,6 +970,9 @@ final class H2ServerStream: @unchecked Sendable {
     private var receivedRequestBytes = 0
     private var requestFeeder: H2RequestFeeder?
     private(set) var authority: String?
+    private var transactionID: UUID?
+    private var transactionStore: TransactionStore?
+    private var pendingTrailerNotes: [String] = []
     var sendWindow: Int
 
     /// 响应编码状态（O(1) 读游标 + 阈值压缩，消除 chunked 解帧每块 removeFirst 的 O(N) 搬移）
@@ -736,6 +1007,37 @@ final class H2ServerStream: @unchecked Sendable {
         headers.append(contentsOf: fields)
         if authority == nil {
             authority = fields.first { $0.0 == ":authority" }?.1
+        }
+    }
+
+    func setTransaction(id: UUID, store: TransactionStore?) {
+        let pending: [String] = lock.withH2Lock {
+            transactionID = id
+            transactionStore = store
+            let notes = pendingTrailerNotes
+            pendingTrailerNotes.removeAll()
+            return notes
+        }
+        guard let store, !pending.isEmpty else { return }
+        store.update(id) { $0.notes.append(contentsOf: pending) }
+    }
+
+    /// 请求 trailers 不转发上游，只记入事务 notes（事务未建好时先暂存）。
+    func recordTrailers(_ fields: [(String, String)]) {
+        let trailers = fields.filter { !$0.0.hasPrefix(":") }
+        guard !trailers.isEmpty else { return }
+        let note = "h2 trailers: " + trailers.map { "\($0.0)=\($0.1)" }
+            .joined(separator: "; ")
+        log?("h2 stream \(id) \(note)")
+        let target: (UUID, TransactionStore?)? = lock.withH2Lock {
+            if let transactionID {
+                return (transactionID, transactionStore)
+            }
+            pendingTrailerNotes.append(note)
+            return nil
+        }
+        if let (transactionID, store) = target {
+            store?.update(transactionID) { $0.notes.append(note) }
         }
     }
 
@@ -815,11 +1117,12 @@ final class H2ServerStream: @unchecked Sendable {
             receivedRequestBytes = 0
 
             // 连接相关的头在 h2 → h1 时没有意义，丢掉；`expect` 我们已经在
-            // h2 层自己回过 100，不再透传给上游。
-            let drop: Set<String> = [
-                "connection", "keep-alive", "proxy-connection", "transfer-encoding",
-                "upgrade", "expect", "host", "content-length", "te",
-            ]
+            // h2 层自己回过 100，不再透传给上游。host 与 content-length 在下方
+            // 按 authority 与实际分帧重新写入。
+            var drop = HTTP1HeadParser.hopByHopHeaderNames(
+                connection: headers.first { $0.0.lowercased() == "connection" }?.1,
+                isUpgrade: false)
+            drop.formUnion(["expect", "host", "content-length"])
             var out = "\(method) \(path) HTTP/1.1\r\nHost: \(authority)\r\n"
             for (name, value) in headers where !name.hasPrefix(":") {
                 if drop.contains(name.lowercased()) { continue }
@@ -835,6 +1138,7 @@ final class H2ServerStream: @unchecked Sendable {
 
             let created = H2RequestFeeder(
                 initialHead: Data(out.utf8),
+                idleTimeoutNanoseconds: useChunked ? 30_000_000_000 : 0,
                 onConsume: { [weak conn] bytes in
                     guard let conn else { return }
                     Task { await conn.returnReceiveWindow(streamID: streamID, bytes: bytes) }
@@ -842,6 +1146,10 @@ final class H2ServerStream: @unchecked Sendable {
                 onDiscard: { [weak conn] bytes in
                     guard let conn else { return }
                     Task { await conn.returnConnectionWindow(bytes: bytes) }
+                },
+                onTimeout: { [weak conn] in
+                    guard let conn else { return }
+                    Task { await conn.streamFailed(streamID: streamID, code: 0x2) }
                 }
             )
             requestFeeder = created
@@ -868,16 +1176,19 @@ final class H2ServerStream: @unchecked Sendable {
 
     /// 将下游 H2 DATA 帧流式推入请求队列。返回 false 表示流已结束，调用方需直接归还连接窗口。
     func enqueueRequestData(_ body: Data, flowBytes: Int, endStream: Bool) -> Bool {
-        let (feeder, chunked, shouldEmitEndChunk, isShortEnd, isActive) = lock.withH2Lock {
-            () -> (H2RequestFeeder?, Bool, Bool, Bool, Bool) in
+        let (feeder, chunked, shouldEmitEndChunk, isShortEnd, overLimit, keepCount, isActive) = lock.withH2Lock {
+            () -> (H2RequestFeeder?, Bool, Bool, Bool, Bool, Int, Bool) in
             guard !finished, let feeder = requestFeeder else {
-                return (nil, false, false, false, false)
+                return (nil, false, false, false, false, 0, false)
             }
+            let previousBytes = receivedRequestBytes
             receivedRequestBytes += body.count
             let emitEnd = endStream && requestChunked && !requestBodyEnded
             let shortEnd = endStream && !requestChunked && (declaredRequestLength.map { receivedRequestBytes < $0 } ?? false)
+            let over = declaredRequestLength.map { receivedRequestBytes > $0 } ?? false
+            let keep = declaredRequestLength.map { max(0, $0 - previousBytes) } ?? body.count
             if endStream { requestBodyEnded = true }
-            return (feeder, requestChunked, emitEnd, shortEnd, true)
+            return (feeder, requestChunked, emitEnd, shortEnd, over, keep, true)
         }
         guard isActive, let feeder else { return false }
 
@@ -891,7 +1202,7 @@ final class H2ServerStream: @unchecked Sendable {
                 wire.append(body)
                 wire.append(contentsOf: Self.crlf)
             } else {
-                wire = body
+                wire = Data(body.prefix(keepCount))
             }
         }
         if shouldEmitEndChunk {
@@ -905,11 +1216,19 @@ final class H2ServerStream: @unchecked Sendable {
                 Task { await conn.returnReceiveWindow(streamID: sid, bytes: flowBytes) }
             }
             if isShortEnd { feeder.finish() }
+            if isShortEnd || overLimit { rstForFramingError() }
             return true
         }
         let accepted = feeder.append(wire, flowBytes: flowBytes)
         if isShortEnd { feeder.finish() }
+        if isShortEnd || overLimit { rstForFramingError() }
         return accepted
+    }
+
+    private func rstForFramingError() {
+        guard let conn = connection else { return }
+        let sid = id
+        Task { await conn.streamFailed(streamID: sid, code: 0x1) }
     }
 
     /// 收到带 END_STREAM 的请求 trailers 时补发 chunked 终止块或结束短包。
@@ -926,6 +1245,7 @@ final class H2ServerStream: @unchecked Sendable {
         } else if isShortEnd {
             feeder?.finish()
         }
+        if isShortEnd { rstForFramingError() }
     }
 
     func cancel() {
@@ -1019,11 +1339,14 @@ final class H2ServerStream: @unchecked Sendable {
                         .lowercased().contains("chunked") == true
                 }
                 var fields: [(String, String)] = [(":status", String(head.status))]
+                let responseDrop = HTTP1HeadParser.hopByHopHeaderNames(
+                    connectionValues: head.headers
+                        .filter { HTTP1HeadParser.asciiCaseInsensitiveEquals($0.name, "connection") }
+                        .map(\.value),
+                    isUpgrade: false)
                 for field in head.headers {
                     let name = field.name.lowercased()
-                    if name == "connection" || name == "keep-alive"
-                        || name == "proxy-connection"
-                        || name == "transfer-encoding" || name == "upgrade" {
+                    if responseDrop.contains(name) {
                         continue
                     }
                     // h2 要求头名全小写：上游是 HTTP/1.1，头名保留原大小写，
@@ -1197,15 +1520,32 @@ final class H2RequestFeeder: @unchecked Sendable {
     private var headIndex = 0
     private let lock = NSLock()
     private var finished = false
-    private var waiter: (continuation: CheckedContinuation<Data?, Never>, max: Int)?
+    private var waiter: (id: UUID, continuation: CheckedContinuation<Data?, Never>, max: Int)?
+    private let idleTimeoutNanoseconds: UInt64
     private let onConsume: @Sendable (Int) -> Void
     private let onDiscard: @Sendable (Int) -> Void
+    private let onTimeout: (@Sendable () -> Void)?
+
+    private enum WaitStep {
+        case data(Data, Int)
+        case eof
+        case wait
+    }
+
+    private enum RaceOutcome {
+        case data(Data?, Int)
+        case timeout
+    }
 
     init(initialHead: Data,
+         idleTimeoutNanoseconds: UInt64 = 0,
          onConsume: @escaping @Sendable (Int) -> Void,
-         onDiscard: @escaping @Sendable (Int) -> Void) {
+         onDiscard: @escaping @Sendable (Int) -> Void,
+         onTimeout: (@Sendable () -> Void)? = nil) {
+        self.idleTimeoutNanoseconds = idleTimeoutNanoseconds
         self.onConsume = onConsume
         self.onDiscard = onDiscard
+        self.onTimeout = onTimeout
         if !initialHead.isEmpty {
             self.queue.append(Chunk(data: initialHead, offset: 0, flowBytes: 0))
         }
@@ -1247,12 +1587,7 @@ final class H2RequestFeeder: @unchecked Sendable {
     /// 理解成客户端半关闭，会给上游发 close_notify，响应就没了。h2 的
     /// END_STREAM 只表示请求完整，连接要等响应。所以这里挂起，直到 cancel。
     func next(max: Int) async -> Data? {
-        enum Step {
-            case data(Data, Int)
-            case eof
-            case wait
-        }
-        let step: Step = lock.withH2Lock {
+        let step: WaitStep = lock.withH2Lock {
             if let (out, flow) = popLocked(max: max) {
                 return .data(out, flow)
             }
@@ -1268,14 +1603,58 @@ final class H2RequestFeeder: @unchecked Sendable {
             break
         }
 
+        if idleTimeoutNanoseconds > 0 {
+            let token = UUID()
+            let outcome = await withTaskGroup(of: RaceOutcome.self) { [self] group in
+                group.addTask { [self] in
+                    let waited = await waitForData(token: token, max: max)
+                    return .data(waited.data, waited.flow)
+                }
+                group.addTask { [self] in
+                    try? await Task.sleep(nanoseconds: self.idleTimeoutNanoseconds)
+                    return .timeout
+                }
+                let first = await group.next() ?? .timeout
+                group.cancelAll()
+                if case .timeout = first {
+                    // 必须在组作用域退出前摘掉并唤醒等待者，否则组会等数据子任务收尾。
+                    var orphaned: CheckedContinuation<Data?, Never>?
+                    lock.withH2Lock {
+                        if waiter?.id == token {
+                            orphaned = waiter?.continuation
+                            waiter = nil
+                        }
+                    }
+                    if let orphaned {
+                        orphaned.resume(returning: nil)
+                        onTimeout?()
+                    }
+                }
+                return first
+            }
+            switch outcome {
+            case .data(let data, let flow):
+                if flow > 0 { onConsume(flow) }
+                return data
+            case .timeout:
+                return nil
+            }
+        }
+
+        let waited = await waitForData(token: UUID(), max: max)
+        if waited.flow > 0 { onConsume(waited.flow) }
+        return waited.data
+    }
+
+    private func waitForData(token: UUID, max: Int) async -> (data: Data?, flow: Int) {
         var immediateFlow = 0
         let result = await withCheckedContinuation { (continuation: CheckedContinuation<Data?, Never>) in
-            let immediate: Step = lock.withH2Lock {
+            let immediate: WaitStep = lock.withH2Lock {
                 if let (out, flow) = popLocked(max: max) {
                     return .data(out, flow)
                 }
                 if finished { return .eof }
-                waiter = (continuation, max)
+                waiter = (token, continuation, max)
                 return .wait
             }
             switch immediate {
@@ -1288,8 +1667,7 @@ final class H2RequestFeeder: @unchecked Sendable {
                 break
             }
         }
-        if immediateFlow > 0 { onConsume(immediateFlow) }
-        return result
+        return (result, immediateFlow)
     }
 
     func finish() {

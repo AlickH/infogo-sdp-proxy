@@ -49,7 +49,7 @@ struct H2PoolSelfTest {
         let pool = H2UpstreamPool(idleTimeout: 0.5)
         let key = H2UpstreamPool.Key(host: "127.0.0.1", port: port,
                                      policy: "", skipVerify: true,
-                                     rootCAHash: 0)
+                                     rootCAHash: "")
         let counter = MakeCounter()
 
         func make() async throws -> HTTP2Client {

@@ -7,30 +7,37 @@ import Foundation
 /// 是 fake-IP（198.18.x.x），域名要结合连接记录/DNS 记录还原。
 ///
 /// 性能：数据面只把 EPB 追加到内存缓冲（短锁），由串行队列按 256KB 批量
-/// 落盘；缓冲区超过 4MB 或文件超过 256MB 时丢包并计数——pcap 是旁路，
-/// 不能反过来阻塞转发。
+/// 落盘；缓冲与写队列合计超过 8MiB 或文件超过 256MB 时丢包并计数——pcap
+/// 是旁路，不能反过来阻塞转发。
 final class PcapRecorder: @unchecked Sendable {
     /// LINKTYPE_RAW：链路层载荷直接是 IPv4/IPv6 包。
     static let linkTypeRaw: UInt16 = 101
-    static let maxPendingBytes = 4 * 1024 * 1024
+    static let maxQueuedBytes = 8 * 1024 * 1024
     static let flushThreshold = 256 * 1024
     static let maxFileBytes: UInt64 = 256 * 1024 * 1024
+    static let maxDirectoryBytes: UInt64 = 1 * 1024 * 1024 * 1024
 
     private let lock = NSLock()
     private let writeQueue = DispatchQueue(label: "com.alick.sdp.pcap.write",
                                            qos: .utility)
     private var handle: FileHandle?
     private var pending = Data()
+    /// 已入队但还没写完的字节（锁内增减）；与 pending 一起计入 8MiB 上限。
+    private var queuedBytes = 0
     private var active = true
     private var dropped = 0
     private(set) var fileURL: URL?
 
     /// 创建一个新的 pcapng 文件并写入 SHB + 两个 IDB（in/out）。
     init(directory: URL) throws {
-        try FileManager.default.createDirectory(at: directory,
-                                                withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        Self.sweepDirectory(directory)
         let url = Self.uniqueURL(in: directory)
         FileManager.default.createFile(atPath: url.path, contents: nil)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                               ofItemAtPath: url.path)
         let handle = try FileHandle(forWritingTo: url)
         self.handle = handle
         self.fileURL = url
@@ -41,6 +48,34 @@ final class PcapRecorder: @unchecked Sendable {
         pending = header
     }
 
+    /// init 清扫：7 天外的 .pcapng 删除，总量超 1GiB 时最旧优先删除。
+    /// 在新文件创建之前跑，新文件不会被误扫。
+    private static func sweepDirectory(_ directory: URL) {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        let cutoff = Date().addingTimeInterval(-7 * 86_400)
+        var remaining: [(url: URL, mtime: Date, size: UInt64)] = []
+        for name in names where name.hasSuffix(".pcapng") {
+            let url = directory.appendingPathComponent(name)
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let mtime = attrs[.modificationDate] as? Date
+            else { continue }
+            if mtime < cutoff {
+                try? FileManager.default.removeItem(at: url)
+                continue
+            }
+            let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+            remaining.append((url, mtime, size))
+        }
+        var total = remaining.reduce(UInt64(0)) { $0 + $1.size }
+        guard total > maxDirectoryBytes else { return }
+        for entry in remaining.sorted(by: { $0.mtime < $1.mtime }) {
+            guard total > maxDirectoryBytes else { break }
+            if (try? FileManager.default.removeItem(at: entry.url)) != nil {
+                total -= entry.size
+            }
+        }
+    }
+
     /// 追加一个包。`outbound` 表示 NE → utun（否则 utun → NE）。
     /// 就地写入 `pending` 缓冲，消除每包 2–3 次中间 `Data` / `[UInt8]` 堆分配。
     func append(_ packet: Data, outbound: Bool) {
@@ -48,9 +83,10 @@ final class PcapRecorder: @unchecked Sendable {
         let version = packet[packet.startIndex] >> 4
         guard version == 4 || version == 6 else { return }
         let micros = UInt64(Date().timeIntervalSince1970 * 1_000_000)
+        let epbBytes = packet.count + 32 + ((4 - (packet.count & 3)) & 3)
         lock.lock()
         guard active else { lock.unlock(); return }
-        guard pending.count < Self.maxPendingBytes else {
+        guard queuedBytes + pending.count + epbBytes <= Self.maxQueuedBytes else {
             dropped += 1
             lock.unlock()
             return
@@ -58,13 +94,14 @@ final class PcapRecorder: @unchecked Sendable {
         Self.appendEnhancedPacketBlock(to: &pending, packet: packet,
                                        interface: outbound ? 1 : 0,
                                        micros: micros)
-        var flush = Data()
         if pending.count >= Self.flushThreshold {
-            flush = pending
+            // 交换与入队在同一临界区完成，否则并发 flush 的落盘顺序会颠倒。
+            let flush = pending
             pending.removeAll(keepingCapacity: true)
+            queuedBytes += flush.count
+            writeQueue.async { self.write(flush, counted: true) }
         }
         lock.unlock()
-        if !flush.isEmpty { writeQueue.async { self.write(flush) } }
     }
 
     /// 收尾：刷出剩余缓冲、关闭文件。返回文件名/字节数/丢包数。
@@ -76,7 +113,7 @@ final class PcapRecorder: @unchecked Sendable {
         pending.removeAll()
         lock.unlock()
         writeQueue.sync { [self] in
-            write(rest)
+            write(rest, counted: false)
             handle?.closeFile()
             handle = nil
         }
@@ -100,16 +137,26 @@ final class PcapRecorder: @unchecked Sendable {
 
     private var bytesWritten: UInt64 = 0
 
-    /// 只在 writeQueue 上调用。
-    private func write(_ data: Data) {
+    /// 只在 writeQueue 上调用。`counted` 表示这块入队时计过 queuedBytes，
+    /// 写完（或丢弃）后要在同一计量口径下扣回。
+    private func write(_ data: Data, counted: Bool) {
+        defer {
+            if counted {
+                lock.lock()
+                queuedBytes = max(0, queuedBytes - data.count)
+                lock.unlock()
+            }
+        }
         guard !data.isEmpty, let handle else { return }
+        // 写前预判：超上限就整块丢弃，不写超限部分。
+        if bytesWritten + UInt64(data.count) > Self.maxFileBytes {
+            lock.lock(); active = false; lock.unlock()
+            Diag.log("pcap", "pcap 文件超过 \(Self.maxFileBytes) 字节，自动停止")
+            return
+        }
         do {
             try handle.write(contentsOf: data)
             bytesWritten += UInt64(data.count)
-            if bytesWritten > Self.maxFileBytes {
-                lock.lock(); active = false; lock.unlock()
-                Diag.log("pcap", "pcap 文件超过 \(Self.maxFileBytes) 字节，自动停止")
-            }
         } catch {
             Diag.log("pcap", "写盘失败：\(error.localizedDescription)")
         }

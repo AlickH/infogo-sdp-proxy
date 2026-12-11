@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Darwin
 
 /// UI 与 NE 扩展之间的文件通信（两端都在 App Group 容器里）。
 ///
@@ -66,8 +67,7 @@ public enum SharedStore {
 
     public static func clearRuleHits() {
         guard let url = ruleHitsURL else { return }
-        try? Data("{}".utf8).write(to: url, options: .atomic)
-        secure(url)
+        _ = writeSecurely(Data("{}".utf8), to: url)
     }
 
     // MARK: - 配置（UI 写，NE 读）
@@ -79,12 +79,42 @@ public enum SharedStore {
                                                ofItemAtPath: url.path)
     }
 
+    /// 写同目录 0600 临时文件后 rename 替换目标：目标文件从出现的第一刻
+    /// 就是 0600，不需要「原子写完再 chmod」的权限窗口。
+    private static func writeSecurely(_ data: Data, to url: URL) -> Bool {
+        let tmp = url.deletingLastPathComponent()
+            .appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
+        guard FileManager.default.createFile(
+            atPath: tmp.path, contents: nil,
+            attributes: [.posixPermissions: 0o600]) else { return false }
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forWritingTo: tmp)
+        } catch {
+            try? FileManager.default.removeItem(at: tmp)
+            return false
+        }
+        defer { try? handle.close() }
+        do {
+            try handle.write(contentsOf: data)
+            try? handle.synchronize()
+        } catch {
+            try? FileManager.default.removeItem(at: tmp)
+            return false
+        }
+        secure(tmp)
+        guard rename(tmp.path, url.path) == 0 else {
+            try? FileManager.default.removeItem(at: tmp)
+            return false
+        }
+        return true
+    }
+
     public static func writeConfig(_ payload: [String: Any]) {
         guard let url = configURL,
               let data = try? JSONSerialization.data(withJSONObject: payload,
                                                      options: [.sortedKeys]) else { return }
-        try? data.write(to: url, options: .atomic)
-        secure(url)
+        _ = writeSecurely(data, to: url)
     }
 
     /// 内容不变就不写，避免 App 启动时无条件刷新 mtime，触发 NE 热应用。
@@ -99,13 +129,7 @@ public enum SharedStore {
             return false
         }
         if let old = try? Data(contentsOf: url), old == data { return false }
-        do {
-            try data.write(to: url, options: .atomic)
-            secure(url)
-            return true
-        } catch {
-            return false
-        }
+        return writeSecurely(data, to: url)
     }
 
     /// 给订阅/规则集缓存写 sidecar 元数据：来源、更新时间、字节数、SHA-256。
@@ -121,8 +145,7 @@ public enum SharedStore {
         guard let meta = try? JSONSerialization.data(withJSONObject: payload,
                                                      options: [.sortedKeys]) else { return }
         let url = URL(fileURLWithPath: file.path + ".meta.json")
-        try? meta.write(to: url, options: .atomic)
-        secure(url)
+        _ = writeSecurely(meta, to: url)
     }
 
     public static func readConfig() -> [String: Any]? {
@@ -138,8 +161,7 @@ public enum SharedStore {
     public static func writeState(_ payload: [String: Any]) {
         guard let url = stateURL,
               let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
-        try? data.write(to: url, options: .atomic)
-        secure(url)
+        _ = writeSecurely(data, to: url)
     }
 
     /// 读取扩展写的状态。原子写的 rename 窗口里可能瞬时读失败，重试一次。
@@ -175,14 +197,9 @@ public enum SharedStore {
     @discardableResult
     public static func writeSecrets(_ data: Data) -> Bool {
         guard let url = secretsURL else { return false }
-        do {
-            try data.write(to: url, options: .atomic)
-            secure(url)
-            return true
-        } catch {
-            NSLog("[shared] %@", "写入 secrets.json 失败: \(error.localizedDescription)")
-            return false
-        }
+        if writeSecurely(data, to: url) { return true }
+        NSLog("[shared] %@", "写入 secrets.json 失败")
+        return false
     }
 }
 
@@ -268,8 +285,7 @@ extension SharedStore {
             list = Array(list.suffix(20))
         }
         if let data = try? JSONEncoder().encode(list) {
-            try? data.write(to: url, options: .atomic)
-            secure(url)
+            _ = writeSecurely(data, to: url)
         }
         policySwitchLock.unlock()
 

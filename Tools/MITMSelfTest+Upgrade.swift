@@ -82,6 +82,7 @@ extension MITMSelfTest {
                                      previewMaxEntries: 3,
                                      previewSingleBodyLimit: 16,
                                      previewMaxTotalBytes: 256)
+        store.previewBodyEnabled = true
         let conn = UUID()
         let req1 = HTTPTransaction.Request(method: "POST", scheme: "https", host: "a.test",
                                            port: 443, path: "/1", userAgent: nil, declaredBodyLength: 40)
@@ -121,6 +122,7 @@ extension MITMSelfTest {
                                            previewMaxEntries: 10,
                                            previewSingleBodyLimit: 64,
                                            previewMaxTotalBytes: 100)
+        budgetStore.previewBodyEnabled = true
         let b1 = budgetStore.begin(connectionID: conn, sequence: 0, request: req2)
         let b2 = budgetStore.begin(connectionID: conn, sequence: 1, request: req2)
         let b3 = budgetStore.begin(connectionID: conn, sequence: 2, request: req2)
@@ -284,6 +286,7 @@ extension MITMSelfTest {
 
         // 8. TransactionStore revision / snapshotJSONData / maskSensitive:false / 单条超预算降级
         let revStore = TransactionStore(capacity: 10, previewMaxEntries: 10, previewSingleBodyLimit: 64, previewMaxTotalBytes: 128)
+        revStore.previewBodyEnabled = true
         let conn = UUID()
         let req = HTTPTransaction.Request(method: "GET", scheme: "https", host: "rev.test", port: 443, path: "/", userAgent: nil, declaredBodyLength: nil)
         let tid = revStore.begin(connectionID: conn, sequence: 0, request: req)
@@ -394,7 +397,8 @@ extension MITMSelfTest {
             }
         }
         let tapStore = TransactionStore(capacity: 10, previewMaxEntries: 10, previewSingleBodyLimit: 1024, previewMaxTotalBytes: 65536)
-        let tlsTap = PlainHTTPPreviewTap(store: tapStore, host: "tls.test", port: 443) { _, _, _, _, _ in }
+        tapStore.previewBodyEnabled = true
+        let tlsTap = PlainHTTPPreviewTap(store: tapStore, host: "tls.test", port: 443, bodyPreviewEnabled: true) { _, _, _, _, _ in }
         let tlsKeep = tlsTap.feedClient(Data([0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00]))
         check("PlainHTTPPreviewTap 快速拒绝 TLS ClientHello", !tlsKeep && tlsTap.isAborted && tapStore.totalCount == 0)
 
@@ -410,6 +414,7 @@ extension MITMSelfTest {
             remoteAddress: "1.2.3.4",
             country: "US",
             headerPolicy: HeaderPolicy(enabled: true, maskSensitive: true),
+            bodyPreviewEnabled: true,
             onHTTPInfo: { txID, method, url, status, _ in
                 box.update(txID: txID, method: method, url: url, status: status)
             }

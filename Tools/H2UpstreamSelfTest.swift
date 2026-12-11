@@ -79,7 +79,7 @@ struct H2UpstreamSelfTest {
         print("== 连接池并发压测 ==")
         let pool = H2UpstreamPool(idleTimeout: 0.4)
         let key = H2UpstreamPool.Key(host: "127.0.0.1", port: port,
-                                     policy: "", skipVerify: true, rootCAHash: 0)
+                                     policy: "", skipVerify: true, rootCAHash: "")
 
         let results = await withTaskGroup(of: Bool.self) { group in
             for index in 0..<30 {
