@@ -143,10 +143,13 @@ struct SmartGroupSelfTest {
             .appendingPathComponent("smart-selftest-\(UUID().uuidString).json")
         let saved = store.saveSmartSnapshot(to: tmp, force: true)
         check("快照写入成功", saved)
+        let beforeSaveA = store.smartScore(for: "node-a", site: "youtube.com", asn: 15169, preferASN: false)
         store.forget(engine: "node-a")
         store.loadSmartSnapshot(from: tmp)
+        // 重启后样本需重新探测补齐；补同值探针后评分应与落盘前一致（站点 EWMA/成功率已恢复）。
+        store.reportStreamProbe(policy: "node-a", rtt: 0.12)
         let restoredA = store.smartScore(for: "node-a", site: "youtube.com", asn: 15169, preferASN: false)
-        check("重启加载快照后保留站点优势", restoredA < scoreB, "\(restoredA) vs \(scoreB)")
+        check("重启加载快照后评分恢复一致", abs(restoredA - beforeSaveA) < 0.001, "\(restoredA) vs \(beforeSaveA)")
         try? FileManager.default.removeItem(at: tmp)
 
         // 一键重置清空所有统计与冷却
