@@ -39,8 +39,16 @@ NE（`FlameNE.appex`，Bundle ID `com.alick.flame.tunnel`，App Group `KLU8GF65G
 | 订阅拉取与缓存 | 主 App | NE 启动时网络未就绪 |
 | 登录流程、二维码、UI | 主 App | 需要用户交互 |
 | 日志展示 | 主 App | 只读 NE 落盘的文件 |
+| 系统级操作（进程反查、DHCP/DNS 服务、pf、sysctl） | **FlameHelper** | 沙盒内 App/NE 无权直接执行；Mach XPC 服务，peer 代码签名校验 |
 
 配置文件与缓存是**唯一**的跨进程契约：主 App 写，NE 读。
+
+### 沙盒与 helper 的权限边界
+
+权限来源分为两类，新增功能先归类再选落点：
+
+- **系统级操作归 FlameHelper**：查询其他进程的 socket 归属、修改系统网络参数（sysctl、pf）、提供系统级服务（DHCP、:53 DNS）均超出沙盒内 App/NE 的权限，经 `FlameHelper` 的 Mach XPC 服务执行（`helper/daemon/XPCServer.swift`，连接建立时校验 peer 代码签名与 Hardened Runtime）。现行职责：端口→进程映射（驱动 `PROCESS-NAME`/`PROCESS-PATH` 规则与按应用归因，见 `HelperProcessLookup`）、DHCP 与本地 DNS 服务、pf anchor 与 sysctl 的建立和恢复。新增方法扩展 `FlameHelperXPCProtocol`，沿用 peer 签名校验。
+- **App 自有数据归 App 进程**：`UserDefaults`、Keychain 条目、App Group 共享文件按 App 签名身份隔离。Keychain 条目按创建者签名 ACL 控制，helper 以 root 运行同样无法读取 App 创建的条目。独立进程（命令行工具等）无法直接读取这些数据，与 App 的交互经 `ExternalController` HTTP API 或 App Group 共享文件（`state.json`、`ne-config.json`，由 App 以自身身份写入）完成；CA 导出等密钥操作由 App 进程代行。
 
 ### 配置来源与优先级
 
