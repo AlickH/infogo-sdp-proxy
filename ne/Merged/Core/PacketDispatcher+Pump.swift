@@ -942,7 +942,11 @@ extension PacketDispatcher {
         let nowNs = DispatchTime.now().uptimeNanoseconds
         flowSourceLock.lock(); defer { flowSourceLock.unlock() }
         guard let entry = flowKernelSources[key] else { return nil }
-        flowKernelSources[key] = (entry.src, nowNs)
+        // 活跃时间按 1 秒粒度刷新：回程包每包都走到这里，重新写字典会触发
+        // COW 复制；空闲淘汰是 600 秒粒度，1 秒误差无影响。
+        if nowNs &- entry.lastSeenNs >= 1_000_000_000 {
+            flowKernelSources[key] = (entry.src, nowNs)
+        }
         return entry.src
     }
 
