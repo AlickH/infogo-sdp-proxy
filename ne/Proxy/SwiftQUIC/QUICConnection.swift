@@ -3445,14 +3445,21 @@ final class SwiftQUICConnection: @unchecked Sendable {
             enqueueReliableControl(.maxStreamData(streamID: stream.id,
                                                   maximum: stream.recvLimit))
         }
-        let connWindow = max(configuration.initialMaxData, 1)
-        if localMaxData <= consumedDataTotal || localMaxData - consumedDataTotal <= connWindow / 2 {
-            localMaxData = consumedDataTotal + connWindow
-            enqueueReliableControl(.maxData(localMaxData))
-        }
+        maybeUpdateConnectionFlowControl()
         if !deferSend, (hasPendingReliableControls || hasPendingControlFrames) {
             sendPending()
         }
+    }
+
+    /// 连接级 MAX_DATA：已消费字节推进到窗口一半以下时抬高窗口。
+    /// 本地取消流时丢弃的已接收字节也要计入 consumed，否则窗口只减不增，
+    /// 连接会被对端的发送窗口卡死。
+    private func maybeUpdateConnectionFlowControl() {
+        let connWindow = max(configuration.initialMaxData, 1)
+        guard localMaxData <= consumedDataTotal
+            || localMaxData - consumedDataTotal <= connWindow / 2 else { return }
+        localMaxData = consumedDataTotal + connWindow
+        enqueueReliableControl(.maxData(localMaxData))
     }
 
     private func trimAckedStreamData(_ stream: QUICStreamState) {
@@ -3580,6 +3587,17 @@ final class SwiftQUICConnection: @unchecked Sendable {
         if stream.canReceive, !stream.receiveBuffer.isFinished {
             enqueueReliableControl(.stopSending(streamID: stream.id,
                                                 applicationError: 0))
+        }
+        // 丢弃流里已接收但未读取的字节：这些字节不会再交给应用，按已消费
+        // 计入连接级流控，避免 MAX_DATA 窗口只减不增。RESET_STREAM 已经
+        // 计过 finalSize 时跳过，防止重复计入。
+        if stream.canReceive, stream.resetFinalSize == nil {
+            let received = stream.maxReceivedOffset
+            let consumed = stream.receiveBuffer.readOffset
+            if received > consumed {
+                consumedDataTotal += received - consumed
+                maybeUpdateConnectionFlowControl()
+            }
         }
         if stream.peerInitiated { recyclePeerStream(stream) }
         if let pending = stream.pendingReceive {
@@ -4164,11 +4182,14 @@ final class SwiftQUICConnection: @unchecked Sendable {
             idleDeadline = now + configuration.idleTimeout
         }
         stats.packetsSent += 1
-        if space == .application {
-            congestionControl.onPacketSent(bytes: packetSize, now: now)
-        }
         largestSentPacketNumber[space] = max(largestSentPacketNumber[space] ?? 0, number)
         if ackEliciting {
+            // ACK-only 包不计入拥塞控制：它不消耗 bytesInFlight，也不会进入
+            // sentPackets；若这里无条件 onPacketSent，BBR 的 inflight 会只增
+            // 不减，最终被 cwnd 卡死。
+            if space == .application {
+                congestionControl.onPacketSent(bytes: packetSize, now: now)
+            }
             sentPackets[space]?[number] = QUICSentPacket(
                 number: number, time: now,
                 size: packetSize, frames: frames,

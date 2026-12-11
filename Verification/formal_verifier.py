@@ -471,17 +471,19 @@ def run_bfs_models() -> List[CheckResult]:
         source_ref="ne/Proxy/WireGuard/Native/NativeWGDevice.swift:370-387, WGPeer.swift:223,485",
     ))
 
-    # MODEL-10: QUICConnection streamCancel MAX_DATA deadlock + BBR ACK-only inflight leak -> REFUTED
+    # MODEL-10: QUIC ACK-only 不进拥塞控制；取消流丢弃字节计入 consumed -> PROVED
     # State: (received, consumed, localMaxData, ack_only_sent, bbr_inflight, bytes_in_flight)
     def m10_step(s):
         rec, cons, maxd, ack_sent, bbr_inf, bif = s
         out = []
         if rec < 4:
-            # Peer sends 2 units, local cancels stream before reading -> consumed NOT credited!
-            out.append(("peer_sends_2_then_local_streamCancel", (rec + 2, cons, maxd, ack_sent, bbr_inf, bif)))
+            # 对端发 2 单位后本地取消：已接收未读字节按已消费计入连接流控。
+            out.append(("peer_sends_2_then_local_streamCancel",
+                        (rec + 2, rec + 2, maxd, ack_sent, bbr_inf, bif)))
+        if maxd - cons <= 2:
+            out.append(("maybe_update_max_data", (rec, cons, cons + 4, ack_sent, bbr_inf, bif)))
         if not ack_sent:
-            # ACK-only 1-RTT packet calls congestionControl.onPacketSent without inserting into sentPackets
-            out.append(("send_ack_only_1rtt", (rec, cons, maxd, True, bbr_inf + 1, bif)))
+            out.append(("send_ack_only_1rtt", (rec, cons, maxd, True, bbr_inf, bif)))
         return out
 
     models.append(check_model(
@@ -489,10 +491,10 @@ def run_bfs_models() -> List[CheckResult]:
         (0, 0, 4, False, 0, 0),
         m10_step,
         [
-            ("no_max_data_deadlock_on_cancel", lambda s: s[0] < s[2] or (s[2] - s[1]) < s[2]),
+            ("no_max_data_deadlock_on_cancel", lambda s: s[2] >= s[1]),
             ("bbr_inflight_equals_bytesInFlight", lambda s: s[4] == s[5]),
         ],
-        source_ref="ne/Proxy/SwiftQUIC/QUICConnection.swift:3162-3193,3737-3748",
+        source_ref="ne/Proxy/SwiftQUIC/QUICConnection.swift:3570-3615,4150-4200",
     ))
 
     # MODEL-11: CaptureSession + BodyStore 在锁内预留额度 -> PROVED
@@ -644,7 +646,7 @@ def main() -> int:
             print(f"ERROR: Expected {p['id']} to be REFUTED, got {p['status']}", file=sys.stderr)
             return 1
 
-    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-07", "MODEL-08", "MODEL-11", "MODEL-12", "MODEL-14a", "MODEL-14b", "MODEL-15"}
+    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-07", "MODEL-08", "MODEL-10", "MODEL-11", "MODEL-12", "MODEL-14a", "MODEL-14b", "MODEL-15"}
     for m in models:
         mid = m.name.split(":")[0]
         if mid in expected_proved_models and m.status != "PROVED":
