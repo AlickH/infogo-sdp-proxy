@@ -314,6 +314,7 @@
 | `PerfMetrics` | PROCESS 请求/命中/挂起/超时与组缓存命中/未命中，导出 state.json `perf` | Swift 编译 0 error |
 | 5.2/5.3 | lwip-direct 29/29、SwiftQUIC 全量、smart 45/45、UDP 35/35、握手/驱逐全 PASS；构建 Swift 编译 0 error | 按脚本运行 |
 | `0cd8bc8` | 删除 FakeIP 字符串索引（满池约省 3 MiB）；fakeip.json 持久化 10s→60s | DNS 自检 42/42；Swift 编译 0 error |
+| `writeback metrics` | state.json metrics 增加 writeCalls/writeMergeRatio/writeFailedPackets | Swift 编译 0 error |
 | — | 新建 `docs/NE-PATH-PERF-BASELINE.md` 采集模板（待真机填写） | — |
 
 构建说明：`xcodebuild -scheme FlameNE` 的 Swift 编译阶段通过；本机无可用
