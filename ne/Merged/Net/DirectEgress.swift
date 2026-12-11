@@ -969,6 +969,13 @@ final class DirectUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var closed = false
     private var readSource: DispatchSourceRead?
+    /// 直连 UDP 的发送目标在一条会话内固定；缓存已解析的 sockaddr，避免每包
+    /// 两次 inet_pton（先判断字面量、再真正解析）。按 host+port 失效。
+    private var sendCacheHost: String?
+    private var sendCachePort: UInt16 = 0
+    private var sendCacheValid = false
+    private var sendAddr4 = sockaddr_in()
+    private var sendAddr6 = sockaddr_in6()
 
     var isEndpointIndependent: Bool { true }
 
@@ -1037,30 +1044,59 @@ final class DirectUDPTransport: UDPFlowTransport, @unchecked Sendable {
     }
 
     func send(_ payload: Data, host: String, port: UInt16) -> Error? {
-        guard !isClosed else { return nil }
-        // 直连出口只认 IP 字面量；域名目标（如策略层透传的 SNI）回退建流时地址。
-        let isIPLiteral: Bool = {
+        lock.lock()
+        if closed {
+            lock.unlock()
+            return nil
+        }
+        var failure: Error?
+        if !sendCacheValid || sendCacheHost != host || sendCachePort != port {
+            var resolved = host
             if family == AF_INET6 {
-                var probe = in6_addr()
-                return host.withCString { inet_pton(AF_INET6, $0, &probe) == 1 }
+                var addr6 = sockaddr_in6()
+                addr6.sin6_family = sa_family_t(AF_INET6)
+                addr6.sin6_port = port.bigEndian
+                if resolved.withCString({ inet_pton(AF_INET6, $0, &addr6.sin6_addr) }) != 1 {
+                    // 直连出口只认 IP 字面量；域名目标回退建流时地址。
+                    resolved = boundHost
+                    if resolved.withCString({ inet_pton(AF_INET6, $0, &addr6.sin6_addr) }) != 1 {
+                        failure = DialerError.badConfig("direct UDP 非法 IPv6 目标 \(resolved)")
+                    }
+                }
+                if failure == nil {
+                    addr6.sin6_scope_id = DirectEgress.isLinkLocal(resolved)
+                        ? PhysicalPath.shared.index : 0
+                    sendAddr6 = addr6
+                }
+            } else {
+                var addr4 = sockaddr_in()
+                addr4.sin_family = sa_family_t(AF_INET)
+                addr4.sin_port = port.bigEndian
+                if inet_pton(AF_INET, resolved, &addr4.sin_addr) != 1 {
+                    resolved = boundHost
+                    if inet_pton(AF_INET, resolved, &addr4.sin_addr) != 1 {
+                        failure = DialerError.badConfig("direct UDP 非法 IPv4 目标 \(resolved)")
+                    }
+                }
+                if failure == nil { sendAddr4 = addr4 }
             }
-            var probe = in_addr()
-            return host.withCString { inet_pton(AF_INET, $0, &probe) == 1 }
-        }()
-        let host = isIPLiteral ? host : boundHost
+            if failure == nil {
+                sendCacheHost = host
+                sendCachePort = port
+                sendCacheValid = true
+            }
+        }
+        let addr4 = sendAddr4
+        let addr6 = sendAddr6
+        let useIPv6 = family == AF_INET6
+        lock.unlock()
+        if let failure { return failure }
+
         let sent: Int
-        if family == AF_INET6 {
-            var addr6 = sockaddr_in6()
-            addr6.sin6_family = sa_family_t(AF_INET6)
-            addr6.sin6_port = port.bigEndian
-            guard host.withCString({ inet_pton(AF_INET6, $0, &addr6.sin6_addr) }) == 1 else {
-                return DialerError.badConfig("direct UDP 非法 IPv6 目标 \(host)")
-            }
-            if DirectEgress.isLinkLocal(host) {
-                addr6.sin6_scope_id = PhysicalPath.shared.index
-            }
+        if useIPv6 {
+            var addr = addr6
             sent = payload.withUnsafeBytes { buf in
-                withUnsafePointer(to: &addr6) { p in
+                withUnsafePointer(to: &addr) { p in
                     p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                         Darwin.sendto(fd, buf.baseAddress, buf.count, 0, sa,
                                       socklen_t(MemoryLayout<sockaddr_in6>.size))
@@ -1068,14 +1104,9 @@ final class DirectUDPTransport: UDPFlowTransport, @unchecked Sendable {
                 }
             }
         } else {
-            var addr4 = sockaddr_in()
-            addr4.sin_family = sa_family_t(AF_INET)
-            addr4.sin_port = port.bigEndian
-            guard inet_pton(AF_INET, host, &addr4.sin_addr) == 1 else {
-                return DialerError.badConfig("direct UDP 非法 IPv4 目标 \(host)")
-            }
+            var addr = addr4
             sent = payload.withUnsafeBytes { buf in
-                withUnsafePointer(to: &addr4) { p in
+                withUnsafePointer(to: &addr) { p in
                     p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                         Darwin.sendto(fd, buf.baseAddress, buf.count, 0, sa,
                                       socklen_t(MemoryLayout<sockaddr_in>.size))
