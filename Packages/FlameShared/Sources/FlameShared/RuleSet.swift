@@ -46,31 +46,31 @@ public final class RuleSetIndex: @unchecked Sendable {
     /// 不能进域名索引的规则行（不含策略），如 `IP-CIDR,10.0.0.0/8`。
     public let extras: [String]
 
-    private let bytes: [UInt8]
+    private let data: Data
     private let offsetsStart: Int
     private let lengthsStart: Int
     private let extrasStart: Int
     private let blobStart: Int
 
-    private init?(bytes: [UInt8], mtime: Double, size: UInt64) {
-        guard bytes.count >= Self.headerSize,
-              Array(bytes[0..<6]) == Self.magic,
-              bytes[6] == Self.version,
-              Double(bitPattern: Self.readU64(bytes, 8)) == mtime,
-              Self.readU64(bytes, 16) == size else { return nil }
-        let count = Int(Self.readU32(bytes, 32))
-        let extrasLength = Int(Self.readU32(bytes, 36))
-        let blobLength = Int(Self.readU32(bytes, 40))
+    public init?(data: Data, mtime: Double, size: UInt64) {
+        guard data.count >= Self.headerSize,
+              Array(data[0..<6]) == Self.magic,
+              data[6] == Self.version,
+              Double(bitPattern: Self.readU64(data, 8)) == mtime,
+              Self.readU64(data, 16) == size else { return nil }
+        let count = Int(Self.readU32(data, 32))
+        let extrasLength = Int(Self.readU32(data, 36))
+        let blobLength = Int(Self.readU32(data, 40))
         let kindsStart = Self.headerSize
         let offsetsStart = kindsStart + count
         let lengthsStart = offsetsStart + count * 4
         let extrasStart = lengthsStart + count * 2
         let blobStart = extrasStart + extrasLength
-        guard blobStart >= extrasStart, blobStart + blobLength <= bytes.count else { return nil }
+        guard blobStart >= extrasStart, blobStart + blobLength <= data.count else { return nil }
 
-        self.bytes = bytes
+        self.data = data
         self.count = count
-        self.fingerprint = Self.readU64(bytes, 24)
+        self.fingerprint = Self.readU64(data, 24)
         self.offsetsStart = offsetsStart
         self.lengthsStart = lengthsStart
         self.extrasStart = extrasStart
@@ -78,18 +78,14 @@ public final class RuleSetIndex: @unchecked Sendable {
         if extrasLength == 0 {
             self.extras = []
         } else {
-            let text = String(decoding: bytes[extrasStart..<(extrasStart + extrasLength)],
+            let text = String(decoding: data[extrasStart..<(extrasStart + extrasLength)],
                               as: UTF8.self)
             self.extras = text.split(separator: "\n", omittingEmptySubsequences: true)
                 .map(String.init)
         }
     }
 
-    public convenience init?(data: Data, mtime: Double, size: UInt64) {
-        self.init(bytes: [UInt8](data), mtime: mtime, size: size)
-    }
-
-    public var serialized: [UInt8] { bytes }
+    public var serialized: [UInt8] { Array(data) }
 
     /// 从规则行构建索引。`mtime`/`size` 是规则集缓存文件的，用来判断索引是否过期。
     public static func build(fromLines lines: [String], mtime: Double, size: UInt64) -> RuleSetIndex? {
@@ -160,7 +156,7 @@ public final class RuleSetIndex: @unchecked Sendable {
         for i in 0..<blobLength { hash = (hash ^ UInt64(bytes[blobStart + i])) &* 0x0000_0100_0000_01b3 }
         for b in extraBytes { hash = (hash ^ UInt64(b)) &* 0x0000_0100_0000_01b3 }
         Self.storeU64(&bytes, 24, hash)
-        return RuleSetIndex(bytes: bytes, mtime: mtime, size: size)
+        return RuleSetIndex(data: Data(bytes), mtime: mtime, size: size)
     }
 
     /// `host` 已由调用方归一成小写、无尾点（见 `MatchContext.domain`）。
@@ -190,20 +186,20 @@ public final class RuleSetIndex: @unchecked Sendable {
         }
         var i = low
         while i < count, compare(entry: i, with: domain) == 0 {
-            if bytes[Self.headerSize + i] == kind { return true }
+            if data[Self.headerSize + i] == kind { return true }
             i += 1
         }
         return false
     }
 
     private func compare(entry index: Int, with domain: ArraySlice<UInt8>) -> Int {
-        let start = Int(Self.readU32(bytes, offsetsStart + index * 4))
-        let length = Int(Self.readU16(bytes, lengthsStart + index * 2))
+        let start = Int(Self.readU32(data, offsetsStart + index * 4))
+        let length = Int(Self.readU16(data, lengthsStart + index * 2))
         let shared = min(length, domain.count)
         var k = 0
         var di = domain.startIndex
         while k < shared {
-            let a = bytes[blobStart + start + k]
+            let a = data[blobStart + start + k]
             let b = domain[di]
             if a != b { return a < b ? -1 : 1 }
             k += 1
@@ -224,15 +220,15 @@ public final class RuleSetIndex: @unchecked Sendable {
         return lhs.count < rhs.count ? -1 : 1
     }
 
-    @inline(__always) private static func readU16(_ b: [UInt8], _ o: Int) -> UInt16 {
+    @inline(__always) private static func readU16(_ b: Data, _ o: Int) -> UInt16 {
         UInt16(b[o]) | UInt16(b[o + 1]) << 8
     }
 
-    @inline(__always) private static func readU32(_ b: [UInt8], _ o: Int) -> UInt32 {
+    @inline(__always) private static func readU32(_ b: Data, _ o: Int) -> UInt32 {
         UInt32(b[o]) | UInt32(b[o + 1]) << 8 | UInt32(b[o + 2]) << 16 | UInt32(b[o + 3]) << 24
     }
 
-    @inline(__always) private static func readU64(_ b: [UInt8], _ o: Int) -> UInt64 {
+    @inline(__always) private static func readU64(_ b: Data, _ o: Int) -> UInt64 {
         var v: UInt64 = 0
         for i in 0..<8 { v |= UInt64(b[o + i]) << (8 * i) }
         return v
@@ -366,7 +362,7 @@ public enum RuleSetLoader {
         let mtime = modified.timeIntervalSince1970
         let length = size.uint64Value
         if let indexFile = indexFile(for: source),
-           let data = try? Data(contentsOf: indexFile),
+           let data = try? Data(contentsOf: indexFile, options: .mappedIfSafe),
            let index = RuleSetIndex(data: data, mtime: mtime, size: length) {
             return index
         }
