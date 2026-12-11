@@ -42,6 +42,8 @@
   MODEL-14b 与 IPv6 一样 PROVED。
 - 2026-12-12：DNS 后台刷新与前台 singleflight 共用 inflight 表，前台会加入
   空 waiter 后空等 2 秒超时；后台刷新改用独立集合后形式化 MODEL-07 PROVED。
+- 2026-12-12：Token 检查的 500/428 临时错误会清除之前 21120055 判定的失效
+  标记；改为只有 errCode=0 才清除，MODEL-08 PROVED。
 
 ## 已验证
 
