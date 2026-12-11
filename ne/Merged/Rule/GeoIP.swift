@@ -22,14 +22,58 @@ final class GeoIPStore: @unchecked Sendable {
     private var asnDB: MMDBReader?
     private let lock = NSLock()
 
+    private struct ASInfo {
+        let number: UInt64
+        let org: String?
+    }
+    private struct CountryEntry {
+        var valid = false
+        var generation: UInt64 = 0
+        var ip: UInt32 = 0
+        var code: String? = nil
+    }
+    private struct ASEntry {
+        var valid = false
+        var generation: UInt64 = 0
+        var ip: UInt32 = 0
+        var info: ASInfo? = nil
+    }
+    /// 规则匹配与 Smart 组会反复查同一批 IP；做一个 256 项直接映射缓存，
+    /// 避免每次命中都拿数据库锁并走 MMDB。loadMaxMind 换库时递增 generation
+    /// 并清表，旧结果不会跨库残留。
+    private let cacheLock = NSLock()
+    private var cacheGeneration: UInt64 = 0
+    private var countryCache = [CountryEntry](repeating: CountryEntry(), count: 256)
+    private var asnCache = [ASEntry](repeating: ASEntry(), count: 256)
+
     private init() {}
 
     /// 查询某 IP 属于哪个国家。数据库未就绪时返回 nil。
     ///
     /// 这是 GEOIP 规则与请求记录的严格判定口径：任播地址没有物理所在国时返回 nil。
     func country(of ip: UInt32) -> String? {
+        let slot = Int(ip & 255)
+        cacheLock.lock()
+        let generation = cacheGeneration
+        if countryCache[slot].valid,
+           countryCache[slot].generation == generation,
+           countryCache[slot].ip == ip {
+            let code = countryCache[slot].code
+            cacheLock.unlock()
+            return code
+        }
+        cacheLock.unlock()
+
         lock.lock(); let db = countryDB; lock.unlock()
-        return db?.countryCode(ipv4: ip)
+        let code = db?.countryCode(ipv4: ip)
+
+        cacheLock.lock()
+        if cacheGeneration == generation {
+            countryCache[slot] = CountryEntry(valid: true, generation: generation,
+                                              ip: ip, code: code)
+        }
+        cacheLock.unlock()
+        return code
     }
 
     /// 展示用的国家代码：`country` 缺失时退回 `registered_country`。
@@ -47,8 +91,30 @@ final class GeoIPStore: @unchecked Sendable {
 
     /// ASN 与所属组织。数据库未就绪时返回 nil。
     func autonomousSystem(of ip: UInt32) -> (number: UInt64, org: String?)? {
+        let slot = Int(ip & 255)
+        cacheLock.lock()
+        let generation = cacheGeneration
+        if asnCache[slot].valid,
+           asnCache[slot].generation == generation,
+           asnCache[slot].ip == ip {
+            let info = asnCache[slot].info
+            cacheLock.unlock()
+            guard let info else { return nil }
+            return (number: info.number, org: info.org)
+        }
+        cacheLock.unlock()
+
         lock.lock(); let db = asnDB; lock.unlock()
-        return db?.autonomousSystem(ipv4: ip)
+        let result = db?.autonomousSystem(ipv4: ip)
+        let info = result.map { ASInfo(number: $0.number, org: $0.org) }
+
+        cacheLock.lock()
+        if cacheGeneration == generation {
+            asnCache[slot] = ASEntry(valid: true, generation: generation,
+                                     ip: ip, info: info)
+        }
+        cacheLock.unlock()
+        return result
     }
 
     /// 数据库构建时间，界面用来显示「最后更新」。
@@ -71,6 +137,11 @@ final class GeoIPStore: @unchecked Sendable {
         let hasCountry = countryDB != nil
         let hasASN = asnDB != nil
         lock.unlock()
+        cacheLock.lock()
+        cacheGeneration &+= 1
+        countryCache = [CountryEntry](repeating: CountryEntry(), count: 256)
+        asnCache = [ASEntry](repeating: ASEntry(), count: 256)
+        cacheLock.unlock()
         Diag.log("geoip", "MaxMind: country=\(hasCountry ? "已载入" : "无") "
                  + "asn=\(hasASN ? "已载入" : "无")")
     }
@@ -86,8 +157,7 @@ final class GeoIPStore: @unchecked Sendable {
     }
 
     func contains(_ code: String, ip: UInt32) -> Bool {
-        lock.lock(); let db = countryDB; lock.unlock()
-        guard let db, let actual = db.countryCode(ipv4: ip) else { return false }
+        guard let actual = country(of: ip) else { return false }
         let a = actual.utf8
         let b = code.utf8
         guard a.count == b.count else { return false }
