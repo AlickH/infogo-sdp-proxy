@@ -404,10 +404,7 @@ struct GatewayPane: View {
         var cfg = MergedTunnel.shared.localProxyConfig
         cfg.allowLAN = wantOn
         MergedTunnel.shared.setLocalProxyConfig(cfg)
-        let host = wantOn ? "0.0.0.0" : "127.0.0.1"
         var profile = ProfileStore.shared.profile
-        profile.general.httpListen = "\(host):\(cfg.httpPort)"
-        profile.general.socks5Listen = "\(host):\(cfg.socksPort)"
         profile.general.allowWiFiAccess = wantOn
         _ = ProfileStore.shared.replace(text: ProfileCodec.serialize(profile, matching: ProfileStore.shared.text))
         MergedVPN.shared.applyConfigLive()
@@ -2482,21 +2479,36 @@ private struct GatewayLANProxySettingsSheet: View {
             error = "HTTP 与 SOCKS5 端口不能相同"
             return
         }
+        let existing = MergedTunnel.shared.localProxyConfig
         let trimmedUser = username.trimmingCharacters(in: .whitespaces)
         error = nil
         MergedTunnel.shared.setLocalProxyConfig(.init(
             httpPort: httpPort,
             socksPort: socksPort,
+            httpBindHost: existing.httpBindHost,
+            socksBindHost: existing.socksBindHost,
             allowLAN: allowLAN,
+            restrictedToLAN: existing.restrictedToLAN,
             mitmExternal: mitmExternal,
             username: trimmedUser,
             password: password
         ))
-        let host = allowLAN ? "0.0.0.0" : "127.0.0.1"
         if !profileStore.activeIsSubscription {
             var profile = profileStore.profile
-            profile.general.httpListen = "\(host):\(httpPort)"
-            profile.general.socks5Listen = "\(host):\(socksPort)"
+            if let rawHTTP = profile.general.httpListen,
+               let parsedHTTP = Profile.GeneralSettings.parseListenAddress(rawHTTP) {
+                profile.general.httpListen = "\(parsedHTTP.host):\(httpPort)"
+            } else if httpPort != existing.httpPort {
+                let host = existing.httpBindHost.isEmpty ? "127.0.0.1" : existing.httpBindHost
+                profile.general.httpListen = "\(host):\(httpPort)"
+            }
+            if let rawSOCKS = profile.general.socks5Listen,
+               let parsedSOCKS = Profile.GeneralSettings.parseListenAddress(rawSOCKS) {
+                profile.general.socks5Listen = "\(parsedSOCKS.host):\(socksPort)"
+            } else if socksPort != existing.socksPort {
+                let host = existing.socksBindHost.isEmpty ? "127.0.0.1" : existing.socksBindHost
+                profile.general.socks5Listen = "\(host):\(socksPort)"
+            }
             profile.general.allowWiFiAccess = allowLAN
             profile.general.localProxyUser = trimmedUser
             profile.general.localProxyPassword = password

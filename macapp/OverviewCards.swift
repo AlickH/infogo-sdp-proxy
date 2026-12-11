@@ -1558,10 +1558,7 @@ private struct OverviewLANProxyContent: View {
         var cfg = MergedTunnel.shared.localProxyConfig
         cfg.allowLAN = wantOn
         MergedTunnel.shared.setLocalProxyConfig(cfg)
-        let host = wantOn ? "0.0.0.0" : "127.0.0.1"
         var profile = ProfileStore.shared.profile
-        profile.general.httpListen = "\(host):\(cfg.httpPort)"
-        profile.general.socks5Listen = "\(host):\(cfg.socksPort)"
         profile.general.allowWiFiAccess = wantOn
         _ = ProfileStore.shared.replace(text: ProfileCodec.serialize(profile, matching: ProfileStore.shared.text))
         MergedVPN.shared.applyConfigLive()

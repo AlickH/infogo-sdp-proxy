@@ -75,12 +75,12 @@ struct GeneralPane: View {
                     updateGeneral { $0.setSystemSocksProxy = val }
                 }
                 #endif
+                #if os(iOS)
                 boolRow("允许 Wi-Fi 访问",
                         subtitle: "允许同 Wi-Fi 下的局域网设备接入本机代理端口。",
                         isOn: g.allowWiFiAccess ?? false) { val in
                     updateGeneral { $0.allowWiFiAccess = val }
                 }
-                #if os(iOS)
                 boolRow("允许热点访问",
                         subtitle: "允许连接本机个人热点的设备接入本机代理端口。",
                         isOn: g.allowHotspotAccess ?? false) { val in
@@ -1083,7 +1083,7 @@ private struct GeneralListenDetailPage: View {
                     }
                 ))
                     .disabled(readOnly)
-                if allowLAN || (!bindHost.isEmpty && bindHost != "127.0.0.1" && bindHost != "::1") {
+                if allowLAN {
                     Toggle("仅限局域网访问", isOn: $restrictedToLAN)
                         .disabled(readOnly)
                     LabeledContent("用户名") {
@@ -1149,7 +1149,7 @@ private struct GeneralListenDetailPage: View {
             if let rawListen, let parsed = Profile.GeneralSettings.parseListenAddress(rawListen) {
                 portText = String(parsed.port)
                 bindHost = parsed.host
-                allowLAN = parsed.isWildcard || cfg.allowLAN
+                allowLAN = cfg.allowLAN
             } else {
                 portText = String(isHTTP ? cfg.httpPort : cfg.socksPort)
                 let savedHost = isHTTP ? cfg.httpBindHost : cfg.socksBindHost

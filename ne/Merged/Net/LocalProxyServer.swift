@@ -46,16 +46,25 @@ struct LocalProxySettings: Equatable, Sendable {
 
     var requiresAuth: Bool { !username.isEmpty }
 
+    /// `allowLAN` 作为局域网代理总开关（对齐 mihomo 主从语义）：
+    /// - 关闭时强制回环监听 `127.0.0.1`，忽略自定义绑定地址；
+    /// - 开启时若用户显式指定了非回环网卡 IP 则尊重该地址，否则监听 `0.0.0.0`。
     var effectiveHTTPBindHost: String {
+        guard allowLAN else { return "127.0.0.1" }
         let h = httpBindHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !h.isEmpty { return h == "*" ? "0.0.0.0" : h }
-        return allowLAN ? "0.0.0.0" : "127.0.0.1"
+        if !h.isEmpty, !Self.isLoopbackHost(h) {
+            return h == "*" ? "0.0.0.0" : h
+        }
+        return "0.0.0.0"
     }
 
     var effectiveSOCKSBindHost: String {
+        guard allowLAN else { return "127.0.0.1" }
         let h = socksBindHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !h.isEmpty { return h == "*" ? "0.0.0.0" : h }
-        return allowLAN ? "0.0.0.0" : "127.0.0.1"
+        if !h.isEmpty, !Self.isLoopbackHost(h) {
+            return h == "*" ? "0.0.0.0" : h
+        }
+        return "0.0.0.0"
     }
 
     static func isLoopbackHost(_ raw: String) -> Bool {
@@ -65,8 +74,8 @@ struct LocalProxySettings: Equatable, Sendable {
         return h == "127.0.0.1" || h == "::1" || h == "localhost"
     }
 
-    var httpAllowsLAN: Bool { allowLAN || !Self.isLoopbackHost(effectiveHTTPBindHost) }
-    var socksAllowsLAN: Bool { allowLAN || !Self.isLoopbackHost(effectiveSOCKSBindHost) }
+    var httpAllowsLAN: Bool { allowLAN }
+    var socksAllowsLAN: Bool { allowLAN }
 
     static func parse(_ raw: [String: Any]?) -> (settings: LocalProxySettings,
                                                    issues: [String]) {
