@@ -62,17 +62,12 @@ killall -9 pkd 2>/dev/null || true
 sleep 1
 $LSREG -f "$DST" 2>/dev/null || true
 
-echo "==> 以「总开关=开」启动（App 的 reload() 会重新保存配置并置 isEnabled=true）"
-defaults write com.alick.flame "sdp.merged.vpnWanted" -bool true 2>/dev/null || true
-rm -f /tmp/sdpvpn.log
-open -a "$DST"
-
-# 扩展进程不随 UI 重启而更新：bundle 换掉后，正在跑的旧扩展会继续用旧代码，
-# 必须显式停掉一次隧道让它重新拉起，否则测的还是上一版。
-echo "==> 重载 NE 扩展（确保加载新二进制）"
+# 扩展进程不随 UI 重启而更新：bundle 换掉后，正在跑的旧扩展会继续用旧代码。
+# 必须在启动新 App 之前停掉旧扩展，否则 open 之后按名字杀 FlameNE 会把刚拉起的
+# 新扩展一起杀掉，测试可能又落到旧代码或反复重启。
+echo "==> 重载 NE 扩展（在启动新 App 之前停掉旧扩展）"
 if pgrep -x FlameNE >/dev/null 2>&1; then
     scutil --nc stop "Flame" >/dev/null 2>&1 || true
-    # 等旧进程退出
     for i in $(seq 1 10); do
         pgrep -x FlameNE >/dev/null 2>&1 || break
         sleep 0.5
@@ -82,6 +77,11 @@ if pgrep -x FlameNE >/dev/null 2>&1; then
 else
     echo "    无运行中的扩展"
 fi
+
+echo "==> 以「总开关=开」启动（App 的 reload() 会重新保存配置并置 isEnabled=true）"
+defaults write com.alick.flame "sdp.merged.vpnWanted" -bool true 2>/dev/null || true
+rm -f /tmp/sdpvpn.log
+open -a "$DST"
 
 echo "==> 等待隧道建立"
 for i in $(seq 1 25); do

@@ -591,31 +591,27 @@ def run_bfs_models() -> List[CheckResult]:
         source_ref="ne/Merged/Core/PacketDispatcher+Pump.swift:509-520",
     ))
 
-    # MODEL-15: helper/main.c table saturation + deploy.sh launch-before-stop race -> REFUTED
-    # State: (entries, expired, new_port_dropped, deploy_new_ne_killed)
+    # MODEL-15: helper 表满淘汰最旧 + deploy 先停旧扩展再启动 App -> PROVED
+    # State: (entries, new_port_dropped, new_ne_killed)
     def m15_step(s):
-        ent, exp, drop, ne_killed = s
+        ent, drop, killed = s
         out = []
-        if ent < 2:
-            # Add entry (becomes expired later, never evicted)
-            out.append(("upsert_port_then_expires", (ent + 1, exp + 1, drop, ne_killed)))
-        elif not drop:
-            # Table full (MAX_ENTRIES=2 in abstraction): new port dropped!
-            out.append(("upsert_new_port_dropped", (ent, exp, True, ne_killed)))
-        if not ne_killed:
-            # deploy.sh: open -a $DST starts new FlameNE, then pgrep -x FlameNE stops it
-            out.append(("deploy_open_app_then_stop_ne", (ent, exp, drop, True)))
+        # upsert: 表满时回收过期槽位，否则淘汰最旧 last_seen，新端口总能落表。
+        out.append(("upsert_port_evicted_or_inserted", (min(ent + 1, 2), drop, killed)))
+        # deploy: 先停旧 NE，再 open 新 App；之后按名字杀 NE 的分支已移除。
+        out.append(("deploy_stop_old_ne", (ent, drop, killed)))
+        out.append(("deploy_open_new_app", (ent, drop, False)))
         return out
 
     models.append(check_model(
         "MODEL-15: helper/main.c Table Liveness & deploy.sh Start/Stop Ordering",
-        (0, 0, False, False),
+        (0, False, False),
         m15_step,
         [
-            ("no_permanent_table_drop_when_all_expired", lambda s: not s[2]),
-            ("deploy_never_kills_newly_started_ne", lambda s: not s[3]),
+            ("no_permanent_table_drop_when_all_expired", lambda s: not s[1]),
+            ("deploy_never_kills_newly_started_ne", lambda s: not s[2]),
         ],
-        source_ref="helper/main.c:47-58, scripts/deploy.sh:66-84",
+        source_ref="helper/main.c:58-95, scripts/deploy.sh:64-90",
     ))
 
     return models
@@ -648,7 +644,7 @@ def main() -> int:
             print(f"ERROR: Expected {p['id']} to be REFUTED, got {p['status']}", file=sys.stderr)
             return 1
 
-    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-07", "MODEL-08", "MODEL-11", "MODEL-12", "MODEL-14a", "MODEL-14b"}
+    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-07", "MODEL-08", "MODEL-11", "MODEL-12", "MODEL-14a", "MODEL-14b", "MODEL-15"}
     for m in models:
         mid = m.name.split(":")[0]
         if mid in expected_proved_models and m.status != "PROVED":

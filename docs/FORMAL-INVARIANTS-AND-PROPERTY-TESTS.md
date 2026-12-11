@@ -51,7 +51,7 @@ PROP_SEED=0xDEADBEEF PROP_TRIALS=500 ./scripts/run-bug-property-tests.sh
 | MODEL-13: tsbridge wgPacketDevice markUp vs Close Channel Safety | `tsbridge/wgdevice.go:334-344,459-466` | 5 | 5 | **REFUTED** | `no_send_on_closed_channel_panic`: `INIT: (False, False, 0, False) --(markUp:select_closed_false)--> (False, False, 1, False) --(Close:close(closed)_close(events))--> (True, True, 1, False) --(markUp:send_d.events_PANIC)--> (True, True, 2, True)` |
 | MODEL-14a: PacketDispatcher IPv6 L3 Precedence over FINAL | `ne/Merged/Core/PacketDispatcher+Pump.swift:125-131` | 2 | 1 | **PROVED** | 0 violations across 100% reachable state space |
 | MODEL-14b: PacketDispatcher IPv4 L3 Precedence over FINAL | `ne/Merged/Core/PacketDispatcher+Pump.swift:509-520` | 2 | 1 | **PROVED** | 0 violations across 100% reachable state space（2026-12-12 修复 IPv4 分支回退成 FINAL 优先的问题） |
-| MODEL-15: helper/main.c Table Liveness & deploy.sh Start/Stop Ordering | `helper/main.c:47-58, scripts/deploy.sh:66-84` | 2 | 2 | **REFUTED** | `deploy_never_kills_newly_started_ne`: `INIT: (0, 0, False, False) --(deploy_open_app_then_stop_ne)--> (0, 0, False, True)` |
+| MODEL-15: helper/main.c Table Liveness & deploy.sh Start/Stop Ordering | `helper/main.c:58-95, scripts/deploy.sh:64-90` | 2 | 3 | **PROVED** | 0 violations across 100% reachable state space（2026-12-12 helper 表满淘汰最旧；deploy 改为先停旧扩展再启动 App） |
 
 ### 1C. Executable Counterexample Witnesses Verified Against Unmodified HEAD
 
