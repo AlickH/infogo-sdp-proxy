@@ -213,7 +213,7 @@
   - 1024 条 keep-alive；
   - MITM 解密、半关闭、RST、IPv6；
   - 记录 CPU、首包/建连 p50/p99、footprint、线程数。
-- [ ] 1.2 阶段 B：加 `inputBatch`（pump 按引擎攒批、一次 `queue.async`、队列内循环 `lwip_bridge_input`），与阶段 A 的 current lwip-direct 对比，单独归因批量输入收益。
+- [x] 1.2 阶段 B：加 `inputBatch`（pump 按引擎攒批、一次 `queue.async`、队列内循环 `lwip_bridge_input`），与阶段 A 的 current lwip-direct 对比，单独归因批量输入收益。
 - [ ] 1.3 切换门槛：吞吐 ≥ hev、footprint ≤ hev、1024 并发无泄漏、MITM/半关闭/自检全过；不达标则保留 hev 并记录原因。
 - [ ] 1.4 若切换默认，更新 `docs/ROADMAP-PHASE2-REMEDIATION.md` 的状态与 `tcpStack` 注释；保留配置开关和进程级互斥。
 - [ ] 1.5 回滚：配置 `tcpStack=hev` 立即回退；确认同一进程不混用两种栈。
@@ -292,6 +292,7 @@
 | `f11ea39` | L3 计数器原子化；pinned 16 项直接映射缓存 | Swift 编译通过 |
 | `4a2aa1b` | hev tcp-buffer-size 环境变量覆盖（三档 A/B 用） | Swift 编译通过 |
 | `47c625f` | 本清单进度更新 | — |
+| `P2-1` | lwip-direct 入站按批灌入（SDP_LWIP_INPUT_BATCH 可回退） | Swift 编译通过 |
 
 构建说明：`xcodebuild -scheme FlameNE` 的 Swift 编译阶段通过；本机无可用
 签名身份，最终停在 `Embed FlameHelper` 脚本的 codesign，属环境问题，
