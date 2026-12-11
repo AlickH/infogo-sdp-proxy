@@ -294,8 +294,9 @@ case "probe":
     guard register("exit", "vless", exit, maps: exitMaps()) else { fail("注册 exit 失败") }
     let semaphore = DispatchSemaphore(value: 0)
     let box = EchoResultBox()
-    let started = DialerRegistry.shared.probe(policy: "exit", host: "127.0.0.1",
-                                              port: optUInt16("echo-port")) { ms in
+    let started = DialerRegistry.shared.probe(policy: "exit",
+                                              target: DialerRegistry.ProbeTarget(host: "127.0.0.1",
+                                                                                 port: optUInt16("echo-port"))) { ms in
         box.rtt = ms
         semaphore.signal()
     }

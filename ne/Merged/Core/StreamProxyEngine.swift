@@ -775,9 +775,9 @@ final class StreamProxyEngine: TunnelEngine {
         final class ProbeBatch: @unchecked Sendable {
             let lock = NSLock()
             let policies: [String]
-            let defaultTarget: (host: String, port: Int)
+            let defaultTarget: DialerRegistry.ProbeTarget
             let defaultTimeout: TimeInterval
-            let targetsSnap: [String: (host: String, port: Int)]
+            let targetsSnap: [String: DialerRegistry.ProbeTarget]
             let timeoutsSnap: [String: TimeInterval]
             let expectedSnap: [String: String]
             let completion: (() -> Void)?
@@ -788,9 +788,9 @@ final class StreamProxyEngine: TunnelEngine {
             let maxInFlight = 8
 
             init(policies: [String],
-                 defaultTarget: (host: String, port: Int),
+                 defaultTarget: DialerRegistry.ProbeTarget,
                  defaultTimeout: TimeInterval,
-                 targetsSnap: [String: (host: String, port: Int)],
+                 targetsSnap: [String: DialerRegistry.ProbeTarget],
                  timeoutsSnap: [String: TimeInterval],
                  expectedSnap: [String: String],
                  completion: (() -> Void)?) {
@@ -847,7 +847,7 @@ final class StreamProxyEngine: TunnelEngine {
                 let to = timeoutsSnap[policy] ?? defaultTimeout
                 let expected = expectedSnap[policy] ?? ""
                 let started = DialerRegistry.shared.probe(
-                    policy: policy, host: t.host, port: UInt16(t.port),
+                    policy: policy, target: t,
                     timeout: to,
                     expectedStatus: expected
                 ) { ms in
@@ -922,7 +922,7 @@ final class StreamProxyEngine: TunnelEngine {
 
     /// 探测目标：优先用配置里的 test-host / proxy-test-url，否则用公网 anycast。
     /// 流式代理是「按 host:port 建连」，可以直接访问公网目标。
-    func probeTarget() -> (host: String, port: Int) {
+    func probeTarget() -> DialerRegistry.ProbeTarget {
         handleLock.lock(); defer { handleLock.unlock() }
         for policy in registeredPolicies {
             if let h = probeTargets[policy] { return h }
@@ -931,11 +931,11 @@ final class StreamProxyEngine: TunnelEngine {
     }
 
     /// 默认探测目标与超时（来自 Surge `[General]` `proxy-test-url` / `proxy-test-udp` / `test-timeout`）。
-    var defaultProbeTarget: (host: String, port: Int) = ("www.gstatic.com", 80)
+    var defaultProbeTarget: DialerRegistry.ProbeTarget = DialerRegistry.ProbeTarget.defaultTarget
     var defaultUDPProbeTarget: (hostname: String, serverIP: String) = ("google.com", "1.1.1.1")
     var defaultProbeTimeout: TimeInterval = 5
     /// 每个上游自己的探测目标（来自其配置的 test-host / test-port 或所属组 url）
-    var probeTargets: [String: (host: String, port: Int)] = [:]
+    var probeTargets: [String: DialerRegistry.ProbeTarget] = [:]
     /// 每个上游自己的探测超时（来自所属组显式 `timeout`）
     var probeTimeouts: [String: TimeInterval] = [:]
     /// 每个上游自己的期望 HTTP 状态码（来自所属组 `expected-status`）
@@ -943,11 +943,10 @@ final class StreamProxyEngine: TunnelEngine {
 
     func setDefaultProbeConfig(url: String?, timeout: Int?, udpTarget: String? = nil) {
         handleLock.lock(); defer { handleLock.unlock() }
-        if let url, let parsed = URL(string: url), let host = parsed.host, !host.isEmpty {
-            let port = parsed.port ?? (parsed.scheme?.lowercased() == "http" ? 80 : 443)
-            defaultProbeTarget = (host, port)
+        if let url, let parsed = DialerRegistry.ProbeTarget.fromURLString(url) {
+            defaultProbeTarget = parsed
         } else {
-            defaultProbeTarget = ("www.gstatic.com", 80)
+            defaultProbeTarget = DialerRegistry.ProbeTarget.defaultTarget
         }
         if let udpTarget, let parsedUDP = Profile.GeneralSettings.parseProxyTestUDP(udpTarget) {
             defaultUDPProbeTarget = parsedUDP
@@ -966,9 +965,17 @@ final class StreamProxyEngine: TunnelEngine {
         return defaultUDPProbeTarget
     }
 
-    func setProbeTarget(policy: String, host: String, port: Int) {
+    func setProbeTarget(policy: String, host: String, port: Int,
+                        path: String = "/", useTLS: Bool = false) {
+        guard (1...65535).contains(port), !host.isEmpty else { return }
         handleLock.lock(); defer { handleLock.unlock() }
-        probeTargets[policy] = (host, port)
+        probeTargets[policy] = DialerRegistry.ProbeTarget(
+            host: host, port: UInt16(port), path: path, useTLS: useTLS)
+    }
+
+    func setProbeTarget(policy: String, target: DialerRegistry.ProbeTarget) {
+        handleLock.lock(); defer { handleLock.unlock() }
+        probeTargets[policy] = target
     }
 
     func setProbeTimeout(policy: String, timeout: TimeInterval) {

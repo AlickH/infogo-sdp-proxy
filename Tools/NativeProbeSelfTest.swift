@@ -25,7 +25,8 @@ struct NativeProbeSelfTest {
         let box = Box()
         let sem = DispatchSemaphore(value: 0)
         let started = DialerRegistry.shared.probe(
-            policy: "probe", host: "127.0.0.1", port: 11086
+            policy: "probe",
+            target: DialerRegistry.ProbeTarget(host: "127.0.0.1", port: 11086)
         ) { rtt in
             box.rtt = rtt
             sem.signal()

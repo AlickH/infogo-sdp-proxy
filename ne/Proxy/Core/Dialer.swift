@@ -524,123 +524,246 @@ final class DialerRegistry: @unchecked Sendable {
         return false
     }
 
-    /// 用原生拨号器做真实端到端 HTTP 探测（HEAD /generate_204），验证代理协议握手与落地连通性。
+    /// 探测目标：完整保留配置 URL 的 scheme/host/port/path/query。
+    struct ProbeTarget: Sendable {
+        var host: String
+        var port: UInt16
+        var path: String = "/"
+        var useTLS: Bool = false
+
+        /// 从配置 URL 解析；scheme 非 http/https、无 host 或端口越界时返回 nil。
+        static func fromURL(_ url: URL) -> ProbeTarget? {
+            guard let host = url.host, !host.isEmpty,
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else { return nil }
+            let useTLS = scheme == "https"
+            let portValue = url.port ?? (useTLS ? 443 : 80)
+            guard (1...65535).contains(portValue) else { return nil }
+            let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            var path = components?.percentEncodedPath ?? url.path
+            if path.isEmpty { path = "/" }
+            if let query = components?.percentEncodedQuery, !query.isEmpty {
+                path += "?\(query)"
+            }
+            return ProbeTarget(host: host, port: UInt16(portValue), path: path, useTLS: useTLS)
+        }
+
+        static func fromURLString(_ string: String) -> ProbeTarget? {
+            guard let url = URL(string: string) else { return nil }
+            return fromURL(url)
+        }
+
+        static let defaultTarget = ProbeTarget(host: "www.gstatic.com", port: 80,
+                                               path: "/generate_204", useTLS: false)
+    }
+
+    /// 用原生拨号器做真实端到端 HTTP 探测（HEAD 配置路径），验证代理协议握手与落地连通性。
+    /// unified-delay 开启时与 Surge/mihomo 一致：同连接发两次 HEAD 只测第二轮、剥离握手差异；
+    /// 第二轮失败或服务端不支持 keep-alive 时回退第一轮全程耗时（自拨号开始计）。
     /// 没有该策略返回 false；超时或未收到合法 HTTP 响应回调 nil。
     @discardableResult
-    func probe(policy: String, host: String, port: UInt16,
+    func probe(policy: String, target: ProbeTarget,
                timeout: TimeInterval = 5,
                expectedStatus: String = "",
                completion: @escaping @Sendable (Double?) -> Void) -> Bool {
         guard let dialer = dialer(for: policy) else { return false }
-        // 统一经代理连目标发明文 HTTP 204 探针（含 HY2/TUIC 与链式节点）：
+        // 统一经代理连目标发真实 HTTP 探针（含 HY2/TUIC 与链式节点）：
         // - 消除 HY2/TUIC 等 0-RTT 多路复用协议只测本地开流得到 0-1ms 假延迟；
         // - 消除 TCP 节点只测中转机裸握手、无法验证鉴权与落地连通性的问题。
-        let probeHost = host.isEmpty ? "www.gstatic.com" : host
-        let probePort: UInt16 = (port == 0 || port == 443) ? 80 : port
+        let probeHost = target.host.isEmpty ? "www.gstatic.com" : target.host
+        let probePort: UInt16 = target.port == 0 ? 80 : target.port
+        let reqPath = target.path.hasPrefix("/") ? target.path : "/" + target.path
+        let hostHeader: String = {
+            let h = probeHost.contains(":") ? "[\(probeHost)]" : probeHost
+            let isDefaultPort = target.useTLS ? probePort == 443 : probePort == 80
+            return isDefaultPort ? h : "\(h):\(probePort)"
+        }()
+        let requestData = Data("HEAD \(reqPath) HTTP/1.1\r\nHost: \(hostHeader)\r\n\r\n".utf8)
         let queue = DispatchQueue.global(qos: .userInitiated)
-
-        final class ProbeBox: @unchecked Sendable {
-            private let lock = NSLock()
-            private var done = false
-            private var stream: ProxyStream?
-
-            func attach(_ s: ProxyStream) -> Bool {
-                lock.lock()
-                if done {
-                    lock.unlock()
-                    s.cancel()
-                    return false
-                }
-                stream = s
-                lock.unlock()
-                return true
-            }
-
-            func finish() -> (won: Bool, stream: ProxyStream?) {
-                lock.lock()
-                if done {
-                    lock.unlock()
-                    return (false, nil)
-                }
-                done = true
-                let s = stream
-                stream = nil
-                lock.unlock()
-                return (true, s)
-            }
-        }
-
-        let box = ProbeBox()
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + timeout)
-        timer.setEventHandler {
-            let res = box.finish()
-            guard res.won else { return }
-            res.stream?.cancel()
-            completion(nil)
-        }
-        timer.resume()
-
         let unifiedDelay: Bool = {
             lock.lock(); defer { lock.unlock() }
             return unifiedDelayEnabled
         }()
-        let connectStart = DispatchTime.now()
+
+        let session = ProbeSession(
+            requestData: requestData,
+            expectedStatus: expectedStatus,
+            unifiedDelay: unifiedDelay,
+            completion: completion
+        )
+        session.startTimer(timeout: timeout, queue: queue)
+
         dialer.connect(host: probeHost, port: probePort, queue: queue) { result in
             switch result {
             case .failure:
-                let res = box.finish()
-                guard res.won else { return }
-                timer.cancel()
-                res.stream?.cancel()
-                completion(nil)
+                session.finish(nil)
             case .success(let stream):
-                guard box.attach(stream) else { return }
-                let httpStart = DispatchTime.now()
-                let req = Data("HEAD /generate_204 HTTP/1.1\r\nHost: \(probeHost)\r\nConnection: close\r\n\r\n".utf8)
-                stream.send(req) { sendErr in
-                    if sendErr != nil {
-                        let res = box.finish()
-                        guard res.won else { return }
-                        timer.cancel()
-                        (res.stream ?? stream).cancel()
-                        completion(nil)
-                        return
-                    }
-                    stream.receive(maximumLength: 256) { data, _, recvErr in
-                        let res = box.finish()
-                        guard res.won else { return }
-                        timer.cancel()
-                        (res.stream ?? stream).cancel()
-                        guard recvErr == nil, let data, data.count >= 4,
-                              data[data.startIndex] == 0x48,     // 'H'
-                              data[data.startIndex + 1] == 0x54, // 'T'
-                              data[data.startIndex + 2] == 0x54, // 'T'
-                              data[data.startIndex + 3] == 0x50  // 'P'
-                        else {
-                            completion(nil)
-                            return
-                        }
-                        if !expectedStatus.isEmpty {
-                            let headerStr = String(decoding: data, as: UTF8.self)
-                            let code = headerStr.firstIndex(of: " ").flatMap {
-                                Int(headerStr[headerStr.index(after: $0)...].prefix(3))
-                            }
-                            guard let code,
-                                  Self.matchesExpectedStatus(code, spec: expectedStatus) else {
-                                completion(nil)
-                                return
-                            }
-                        }
-                        let startRef = unifiedDelay ? httpStart : connectStart
-                        let ns = DispatchTime.now().uptimeNanoseconds - startRef.uptimeNanoseconds
-                        let ms = max(1.0, Double(ns) / 1_000_000)
-                        completion(ms)
+                guard session.attach(stream) else { return }
+                guard target.useTLS else {
+                    session.runRound(stream: stream, startRef: session.connectStart,
+                                     isSecondRound: false, firstRoundTotalMs: nil)
+                    return
+                }
+                let elapsed = Double(DispatchTime.now().uptimeNanoseconds
+                    - session.connectStart.uptimeNanoseconds) / 1_000_000_000
+                TLSOverStream.connect(base: stream, serverName: probeHost,
+                                      skipVerify: false, alpn: ["http/1.1"],
+                                      queue: queue,
+                                      timeout: max(0.5, timeout - elapsed)) { tlsResult in
+                    switch tlsResult {
+                    case .failure:
+                        session.finish(nil)
+                    case .success(let tlsStream):
+                        // attach 已存储流：置顶为 TLS 流，超时取消时只取消这一层。
+                        guard session.attach(tlsStream) else { return }
+                        session.runRound(stream: tlsStream, startRef: session.connectStart,
+                                         isSecondRound: false, firstRoundTotalMs: nil)
                     }
                 }
             }
         }
         return true
+    }
+
+    /// 单次探测会话：两轮 HEAD 状态机。回调链单线推进（同时只有一个 receive 在途），终局由 `box` 一次性裁决。
+    final class ProbeSession: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+        private var topStream: ProxyStream?
+        private var timer: DispatchSourceTimer?
+        let connectStart = DispatchTime.now()
+        private let requestData: Data
+        private let expectedStatus: String
+        private let unifiedDelay: Bool
+        private let completion: @Sendable (Double?) -> Void
+
+        init(requestData: Data, expectedStatus: String, unifiedDelay: Bool,
+             completion: @escaping @Sendable (Double?) -> Void) {
+            self.requestData = requestData
+            self.expectedStatus = expectedStatus
+            self.unifiedDelay = unifiedDelay
+            self.completion = completion
+        }
+
+        func startTimer(timeout: TimeInterval, queue: DispatchQueue) {
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + timeout)
+            timer.setEventHandler { self.finish(nil) }
+            lock.lock()
+            self.timer = timer
+            lock.unlock()
+            timer.resume()
+        }
+
+        /// 登记当前顶层流（明文流或 TLS 封装流）；已结束时取消传入流并返回 false。
+        func attach(_ stream: ProxyStream) -> Bool {
+            lock.lock()
+            if done {
+                lock.unlock()
+                stream.cancel()
+                return false
+            }
+            topStream = stream
+            lock.unlock()
+            return true
+        }
+
+        func finish(_ ms: Double?) {
+            lock.lock()
+            if done {
+                lock.unlock()
+                return
+            }
+            done = true
+            let stream = topStream
+            let timer = self.timer
+            topStream = nil
+            self.timer = nil
+            lock.unlock()
+            timer?.cancel()
+            stream?.cancel()
+            completion(ms)
+        }
+
+        private func millisecondsSince(_ start: DispatchTime) -> Double {
+            max(1.0, Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
+        }
+
+        /// 累积读取直到响应头完整（HEAD 无 body，头结束即响应结束）；分片、EOF、上限均有兜底。
+        private func readHeaders(stream: ProxyStream,
+                                 done: @escaping @Sendable (Data?) -> Void) {
+            final class Accumulator: @unchecked Sendable {
+                var data = Data()
+            }
+            let acc = Accumulator()
+            func step() {
+                stream.receive(maximumLength: 1024) { chunk, isDone, err in
+                    if let chunk { acc.data.append(chunk) }
+                    let hasTerminator = acc.data.range(of: Data("\r\n\r\n".utf8)) != nil
+                        || acc.data.range(of: Data("\n\n".utf8)) != nil
+                    if hasTerminator || acc.data.count >= 16384 {
+                        done(acc.data)
+                        return
+                    }
+                    if err != nil || isDone {
+                        done(acc.data.isEmpty ? nil : acc.data)
+                        return
+                    }
+                    step()
+                }
+            }
+            step()
+        }
+
+        func runRound(stream: ProxyStream, startRef: DispatchTime,
+                      isSecondRound: Bool, firstRoundTotalMs: Double?) {
+            stream.send(requestData) { sendErr in
+                guard sendErr == nil else {
+                    self.finish(isSecondRound ? firstRoundTotalMs : nil)
+                    return
+                }
+                self.readHeaders(stream: stream) { headers in
+                    guard let headers else {
+                        self.finish(isSecondRound ? firstRoundTotalMs : nil)
+                        return
+                    }
+                    let headerText = String(decoding: headers, as: UTF8.self)
+                    guard headerText.hasPrefix("HTTP/") else {
+                        self.finish(isSecondRound ? firstRoundTotalMs : nil)
+                        return
+                    }
+                    if !self.expectedStatus.isEmpty {
+                        let code = headerText.firstIndex(of: " ").flatMap {
+                            Int(headerText[headerText.index(after: $0)...].prefix(3))
+                        }
+                        guard let code,
+                              DialerRegistry.matchesExpectedStatus(code, spec: self.expectedStatus) else {
+                            self.finish(nil)
+                            return
+                        }
+                    }
+                    let totalMs = self.millisecondsSince(self.connectStart)
+                    guard self.unifiedDelay else {
+                        self.finish(totalMs)
+                        return
+                    }
+                    if !isSecondRound {
+                        let lower = headerText.lowercased()
+                        let serverWillClose = lower.contains("connection: close")
+                            || (headerText.hasPrefix("HTTP/1.0")
+                                && !lower.contains("connection: keep-alive"))
+                        if serverWillClose {
+                            self.finish(totalMs)
+                            return
+                        }
+                        self.runRound(stream: stream, startRef: DispatchTime.now(),
+                                      isSecondRound: true, firstRoundTotalMs: totalMs)
+                        return
+                    }
+                    self.finish(self.millisecondsSince(startRef))
+                }
+            }
+        }
     }
 
     /// 构造最小 RFC 1035 DNS A 查询报文，供 `proxy-test-udp` 节点 UDP 连通性探测使用。

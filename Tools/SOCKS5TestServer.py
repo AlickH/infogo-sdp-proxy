@@ -73,6 +73,29 @@ def handle(client):
             pass
 
 
+def handle_http(conn):
+    """目标端口的 HTTP 占位端：keep-alive 回答每个 HEAD 请求（204），供两轮测速验证。"""
+    try:
+        buf = b""
+        while True:
+            while b"\r\n\r\n" not in buf:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                buf += chunk
+                if len(buf) > 16384:
+                    return
+            conn.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+            buf = b""
+    except OSError:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
 def hold_target():
     srv = socket.socket()
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -80,7 +103,7 @@ def hold_target():
     srv.listen(16)
     while True:
         conn, _ = srv.accept()
-        threading.Thread(target=lambda c: c.recv(1), args=(conn,), daemon=True).start()
+        threading.Thread(target=handle_http, args=(conn,), daemon=True).start()
 
 
 threading.Thread(target=hold_target, daemon=True).start()

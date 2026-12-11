@@ -124,7 +124,9 @@ extension MergedProvider {
             routes.append(contentsOf: nodeRoutes.routes)
             excludeRoutes.append(contentsOf: nodeRoutes.excludeRoutes)
             if let h = fields["test-host"], let p = Int(fields["test-port"] ?? "443") {
-                engine.setProbeTarget(policy: proxy.name, host: h, port: p)
+                // test-host 无 scheme：保留原有效行为（明文、/generate_204、443 按 80），完整 URL 语义走 test-url。
+                engine.setProbeTarget(policy: proxy.name, host: h,
+                                      port: p == 443 ? 80 : p, path: "/generate_204")
             }
         }
         let changed = engine.syncUpstreams(upstreams)
@@ -148,11 +150,9 @@ extension MergedProvider {
         // StreamProxyEngine，测速时按节点使用（与 mihomo / Surge 语义一致）。
         for g in profile.proxyGroups {
             if !g.testURL.isEmpty,
-               let url = URL(string: g.testURL),
-               let host = url.host, !host.isEmpty {
-                let port = UInt16(url.port ?? (url.scheme == "http" ? 80 : 443))
+               let target = DialerRegistry.ProbeTarget.fromURLString(g.testURL) {
                 for member in g.proxies where streamNodes.contains(where: { $0.name == member }) {
-                    engine.setProbeTarget(policy: member, host: host, port: Int(port))
+                    engine.setProbeTarget(policy: member, target: target)
                 }
             }
             if g.hasExplicitTimeout, g.timeout > 0 {
@@ -170,10 +170,8 @@ extension MergedProvider {
         for proxy in streamNodes {
             if let rawURL = proxy.fields["test-url"]?.trimmingCharacters(in: .whitespaces),
                !rawURL.isEmpty,
-               let url = URL(string: rawURL),
-               let host = url.host, !host.isEmpty {
-                let port = url.port ?? (url.scheme?.lowercased() == "http" ? 80 : 443)
-                engine.setProbeTarget(policy: proxy.name, host: host, port: port)
+               let target = DialerRegistry.ProbeTarget.fromURLString(rawURL) {
+                engine.setProbeTarget(policy: proxy.name, target: target)
             }
             if let rawTimeout = proxy.fields["test-timeout"]?.trimmingCharacters(in: .whitespaces),
                let timeout = Double(rawTimeout), timeout > 0 {

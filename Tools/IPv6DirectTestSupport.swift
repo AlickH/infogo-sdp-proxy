@@ -76,8 +76,18 @@ final class DialerRegistry: @unchecked Sendable {
     func dialer(for policy: String?) -> ProxyDialer? { nil }
     func policies() -> [String] { [] }
     func removeAll() {}
-    func probe(policy: String, host: String, port: UInt16,
-               completion: @escaping (Double?) -> Void) -> Bool { false }
+    struct ProbeTarget: Sendable {
+        var host: String
+        var port: UInt16
+        var path: String = "/"
+        var useTLS: Bool = false
+        static func fromURLString(_ string: String) -> ProbeTarget? { nil }
+        static let defaultTarget = ProbeTarget(host: "www.gstatic.com", port: 80,
+                                               path: "/generate_204", useTLS: false)
+    }
+    func probe(policy: String, target: ProbeTarget, timeout: TimeInterval = 5,
+               expectedStatus: String = "",
+               completion: @escaping @Sendable (Double?) -> Void) -> Bool { false }
 }
 
 /// SDP 专用拨号器的类型替身：StreamProxyEngine 只做 `is SDPDialer` 判定，

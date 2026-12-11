@@ -1541,11 +1541,10 @@ extension MergedProvider: ExternalControllerBackend {
             }
             return
         }
-        let parsed = URL(string: url)
-        let host = (parsed?.host?.isEmpty == false) ? parsed!.host! : "www.gstatic.com"
-        let port = UInt16(parsed?.port ?? (parsed?.scheme?.lowercased() == "https" ? 443 : 80))
-        let started = DialerRegistry.shared.probe(policy: name, host: host, port: port, timeout: timeout) { ms in
-            LatencyStore.shared.report(engine: name, rtt: ms.map { $0 / 1000.0 })
+        let target = DialerRegistry.ProbeTarget.fromURLString(url)
+            ?? DialerRegistry.ProbeTarget.defaultTarget
+        let started = DialerRegistry.shared.probe(policy: name, target: target, timeout: timeout) { ms in
+            LatencyStore.shared.reportStreamProbe(policy: name, rtt: ms.map { $0 / 1000.0 })
             if let ms {
                 completion(.success(Int(ms.rounded())))
             } else {
