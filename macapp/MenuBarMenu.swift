@@ -248,6 +248,8 @@ private final class MenuStayOpenRowView: NSView {
         self.latencyMs = latencyMs
         self.onClick = onClick
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: Self.rowHeight))
+        // 让 AppKit 在菜单被其他更宽条目撑开时，自动把自定义行拉伸到整行宽度。
+        autoresizingMask = [.width]
     }
 
     @available(*, unavailable)
