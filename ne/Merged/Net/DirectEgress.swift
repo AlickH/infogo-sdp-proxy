@@ -655,6 +655,9 @@ final class DirectTCPStream: ProxyStream, @unchecked Sendable {
     private var readSource: DispatchSourceRead?
     private var readResumed = false
     private var pendingReceive: (maxLen: Int, completion: (Data?, Bool, Error?) -> Void)?
+    /// 读缓冲每流常驻 64 KiB：用一次性分配替换每块的分配 + 清零，代价是每流多 64 KiB 常驻。
+    /// 只在 `queue` 上的 `tryRead` 中访问，不跨线程共享；`cancel` 不释放，随实例销毁。
+    private var readBuf = [UInt8](repeating: 0, count: 64 * 1024)
 
     private struct PendingSend {
         let data: Data
@@ -821,10 +824,12 @@ final class DirectTCPStream: ProxyStream, @unchecked Sendable {
         let maxLen = req.maxLen
         lock.unlock()
 
-        var buf = [UInt8](repeating: 0, count: min(maxLen, 65536))
-        let n = Darwin.recv(fd, &buf, buf.count, MSG_DONTWAIT)
+        let capacity = min(maxLen, readBuf.count)
+        let n = readBuf.withUnsafeMutableBytes { raw in
+            Darwin.recv(fd, raw.baseAddress, capacity, MSG_DONTWAIT)
+        }
         if n > 0 {
-            let chunk = Data(buf[0..<n])
+            let chunk = Data(readBuf[0..<n])
             lock.lock()
             let done = pendingReceive
             pendingReceive = nil
