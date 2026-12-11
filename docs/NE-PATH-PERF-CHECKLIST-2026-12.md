@@ -98,7 +98,7 @@
   - 复用现有 19518 端口推送触发扫描，新增按端口查询（`/mapping?port=`）或 helper→NE 的回推通道，避免每次拉全表；
   - 映射带 `sequence/updatedAt`，NE 侧可判断新鲜度；
   - 明确 helper 不可达时的行为，不把“查不到”当成“无进程”。
-- [ ] 1.4 测试：
+- [~] 1.4 测试：
   - 自检：fake helper 的命中、未命中、延迟 50 ms、连接拒绝、返回超大 body、并发 200 个端口；
   - 500 连接/s 风暴下 PROCESS-NAME / PROCESS-PATH 的命中结果与同步版本一致；
   - 首包不重复、不乱序、不重复写 `RequestLog`；
@@ -126,7 +126,7 @@
 - [x] 2.3 load-balance：缓存候选集合与游标；round-robin/sticky 状态仍按原语义更新。
 - [~] 2.4 测试：50/100 成员的 Smart 与 load-balance 各一组；故障切换在 1 s 内生效；选择结果与未缓存版本在稳定状态下一致。
 - [ ] 2.5 验收：50/100 成员组在 1000 连接/s 下，组解析相关 CPU 下降 ≥ 50%，缓存命中率 > 90%；单连接组解析从 O(N) 降为命中 O(1)；无超过 TTL 的陈旧选择。
-- [~] 2.6 风险：健康状态变化到缓存失效之间的窗口；必须显式挂接 `LatencyStore` 更新和组选择变更，不靠 TTL 兜底。
+- [x] 2.6 风险：健康状态变化到缓存失效之间的窗口；必须显式挂接 `LatencyStore` 更新和组选择变更，不靠 TTL 兜底。
 
 ### P0-3 每连接固定税
 
@@ -241,7 +241,7 @@
 **现状**：L3 引擎每个包经过 `l3TrafficLock`、`flowKernelSource`、`TunnelRequestLog.noteOutbound/noteInbound`、`writeback.enqueue`，共 4–5 把锁。见 `ne/Merged/Core/PacketDispatcher.swift:977`、`:1015`、`ne/Merged/Core/PacketDispatcher+Pump.swift:596`、`:812`。
 
 - [x] 4.1 `l3BytesUp/Down` 改批内累加或原子计数器，去掉每包锁。
-- [ ] 4.2 `flowKernelSource` 支持批内快照；无 flow key 的包走批量 fallback。
+- [~] 4.2 `flowKernelSource` 支持批内快照；无 flow key 的包走批量 fallback。
 - [ ] 4.3 `TunnelRequestLog` 字节更新按 N 包/100 ms 提交，FIN/RST 立即结束；`Meta` 保持 autoclosure。
 - [x] 4.4 `PcapSink` 在未抓包时不再每包加锁：停止抓包时把 `pcapSink` 置 nil，或用原子 active 标志。
 - [ ] 4.5 测试：WG/TS 100 MB 上下行、1024 并发；统计锁次数。
@@ -306,17 +306,21 @@
 | `4779658` | 中继/DirectTCP 完成回调同队列快速路径 | A/B 探针 24/24、12/12、20/20；重入压测通过 |
 | `d3c956d` | rulesets vnode 监听 + 30 s 兜底；Diag 显式级别/autoclosure | 监听探针 11/11、Diag 探针 9/9 |
 | `8256878` | TransactionStore 环形表懒分配 | 空表 563.8KiB→0.5KiB；行为对照一致 |
+| `b653510` | 组解析缓存按 LatencyStore healthEpoch 显式失效 | smart 45/45；typecheck 0 error |
+| `0055efb` | flowKernelSource 活跃时间 1 秒粒度刷新 | Swift 编译 0 error |
+| `4ca5245` | PROCESS 异步查询服务自检（fake helper） | 8/8 PASS |
 
 构建说明：`xcodebuild -scheme FlameNE` 的 Swift 编译阶段通过；本机无可用
 签名身份，最终停在 `Embed FlameHelper` 脚本的 codesign，属环境问题，
 不是代码编译错误。真机安装与端到端性能验证未执行（避免在用户休息时
 重启隧道）。
 
-剩余优先项：P0-1.4/1.5 PROCESS 正式自检与验收、P0-2 显式失效与 50/100
-成员基准、P0-3.5、P1-4 三档 A/B、P2-1 lwip-direct 阶段 A A/B、P2-4.2/4.3
-与 4.5 锁统计、P3-1.4、P3-2.6、P3-3.1（评估后需产品决策或额外活跃计数）、
-P3-3.4、第 0 章基线与第 5 章指标/E2E/文档。真机与吞吐/footprint 验收需要
-在用户醒来、可重启隧道后执行；本轮无隧道内 E2E。
+剩余优先项：P0-1.4 的 pump 挂起/回放用例与 1.5 验收、P0-2.4/2.5 50/100
+成员基准、P0-3.5、P1-4 三档 A/B、P2-1 lwip-direct 阶段 A A/B、P2-4.2 批内
+快照、P2-4.3 TunnelRequestLog 批量提交、P2-4.5/4.6 锁统计与验收、P3-1.4、
+P3-2.6、P3-3.1（评估后需产品决策或额外活跃计数）、P3-3.4、第 0 章基线与
+第 5 章指标/E2E/文档。真机与吞吐/footprint 验收需要在用户醒来、可重启
+隧道后执行；本轮无隧道内 E2E。
 
 ## 5. 横切工作
 
