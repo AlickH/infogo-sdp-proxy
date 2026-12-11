@@ -102,7 +102,10 @@ extension PacketDispatcher {
         pendingProcessBatches[key] = [packet]
         pendingProcessBytes += packet.count
         let timer = DispatchWorkItem { [weak self] in
-            self?.resumeProcessFlow(key)
+            guard let self else { return }
+            // 定时器未被 lookup 完成取消，说明是超时回放。
+            PerfMetrics.bumpProcessParkTimeout()
+            self.resumeProcessFlow(key)
         }
         pendingProcessTimers[key] = timer
         pumpQueue.asyncAfter(deadline: .now() + Self.pendingProcessTimeout, execute: timer)
@@ -110,6 +113,7 @@ extension PacketDispatcher {
             guard let self else { return }
             self.pumpQueue.async { self.resumeProcessFlow(key) }
         }
+        PerfMetrics.bumpProcessParked()
         return true
     }
 

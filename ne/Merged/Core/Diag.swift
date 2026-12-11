@@ -1,5 +1,6 @@
 import Foundation
 import os
+import Synchronization
 
 /// 扩展侧的诊断日志。
 ///
@@ -216,6 +217,36 @@ enum Diag {
         } else {
             try? data.write(to: URL(fileURLWithPath: path))
         }
+    }
+}
+
+/// 数据面热点计数：只做 relaxed 原子累加，不参与控制逻辑；由
+/// `publishState` 低频导出到 state.json 的 `perf` 字段，供验收统计
+/// PROCESS 缓存命中率、组解析缓存命中率和挂起超时次数。
+enum PerfMetrics {
+    private static let processRequests = Atomic<UInt64>(0)
+    private static let processCacheHits = Atomic<UInt64>(0)
+    private static let processParked = Atomic<UInt64>(0)
+    private static let processParkTimeouts = Atomic<UInt64>(0)
+    private static let groupCacheHits = Atomic<UInt64>(0)
+    private static let groupCacheMisses = Atomic<UInt64>(0)
+
+    static func bumpProcessRequest() { processRequests.add(1, ordering: .relaxed) }
+    static func bumpProcessCacheHit() { processCacheHits.add(1, ordering: .relaxed) }
+    static func bumpProcessParked() { processParked.add(1, ordering: .relaxed) }
+    static func bumpProcessParkTimeout() { processParkTimeouts.add(1, ordering: .relaxed) }
+    static func bumpGroupCacheHit() { groupCacheHits.add(1, ordering: .relaxed) }
+    static func bumpGroupCacheMiss() { groupCacheMisses.add(1, ordering: .relaxed) }
+
+    static func snapshot() -> [String: Int] {
+        [
+            "processRequests": Int(processRequests.load(ordering: .relaxed)),
+            "processCacheHits": Int(processCacheHits.load(ordering: .relaxed)),
+            "processParked": Int(processParked.load(ordering: .relaxed)),
+            "processParkTimeouts": Int(processParkTimeouts.load(ordering: .relaxed)),
+            "groupCacheHits": Int(groupCacheHits.load(ordering: .relaxed)),
+            "groupCacheMisses": Int(groupCacheMisses.load(ordering: .relaxed)),
+        ]
     }
 }
 

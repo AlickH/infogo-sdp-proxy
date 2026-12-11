@@ -944,6 +944,7 @@ enum HelperProcessLookup {
         let nowNs = DispatchTime.now().uptimeNanoseconds
         lock.lock(); defer { lock.unlock() }
         guard let hit = cache[sourcePort], nowNs &- hit.updatedAtNs < entryTTLNs else { return nil }
+        PerfMetrics.bumpProcessCacheHit()
         return hit.info
     }
 
@@ -962,6 +963,7 @@ enum HelperProcessLookup {
     static func request(sourcePort: UInt16,
                         completion: @escaping @Sendable (ProcessInfo?) -> Void) {
         guard sourcePort > 0 else { completion(nil); return }
+        PerfMetrics.bumpProcessRequest()
         if let hit = cached(sourcePort: sourcePort) {
             completion(hit)
             return
@@ -1012,6 +1014,7 @@ enum HelperProcessLookup {
 
     static func lookup(sourcePort: UInt16) -> ProcessInfo? {
         guard sourcePort > 0 else { return nil }
+        PerfMetrics.bumpProcessRequest()
         let nowNs = DispatchTime.now().uptimeNanoseconds
 
         lock.lock()

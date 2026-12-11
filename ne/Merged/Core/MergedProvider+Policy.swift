@@ -109,7 +109,11 @@ extension MergedProvider {
             defer { lock.unlock() }
             guard let entry = entries[key],
                   entry.healthEpoch == epoch,
-                  now &- entry.storedAt < Self.ttlNs else { return nil }
+                  now &- entry.storedAt < Self.ttlNs else {
+                PerfMetrics.bumpGroupCacheMiss()
+                return nil
+            }
+            PerfMetrics.bumpGroupCacheHit()
             return entry
         }
 
@@ -1393,6 +1397,7 @@ extension MergedProvider {
             "smart": cachedSmartSnapshot,
             "mode": lastRouteMode.rawValue,
             "globalProxy": lastGlobalProxy,
+            "perf": PerfMetrics.snapshot(),
         ]
         SharedStore.writeState(payload)
     }
