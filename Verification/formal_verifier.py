@@ -427,22 +427,27 @@ def run_bfs_models() -> List[CheckResult]:
         source_ref="ne/Merged/Net/DnsProxy.swift:970-1000",
     ))
 
-    # MODEL-08: TokenRefresher expiration state machine -> REFUTED
-    # State: (expired_flag, call_result) call_result: none, err_21120055, err_500, http_428
+    # MODEL-08: TokenRefresher 只有明确成功才清除过期标记 -> PROVED
+    # State: (expired_flag, last_result)
     def m08_step(s):
         exp, res = s
         out = []
         if res == "none":
-            out.append(("refreshOnce_gets_errcode_500", (False, "err_500")))  # L123 calls clearExpired()!
-            out.append(("refreshOnce_gets_http_428", (exp, "http_428")))     # L118 not caught in refreshOnce
+            out.append(("refreshOnce_gets_errcode_500", (exp, "err_500")))
+            out.append(("refreshOnce_gets_http_428", (exp, "http_428")))
+            out.append(("refreshOnce_gets_errcode_0", (False, "ok")))
+            out.append(("refreshOnce_gets_21120055", (True, "expired")))
         return out
 
     models.append(check_model(
         "MODEL-08: TokenRefresher Expiration Preservation",
         (True, "none"),
         m08_step,
-        [("non_zero_error_never_clears_expired", lambda s: s[1] != "err_500" or s[0])],
-        source_ref="ne/Proxy/SDP/TokenRefresher.swift:118-124",
+        [
+            ("non_zero_error_never_clears_expired",
+             lambda s: s[1] not in ("err_500", "http_428") or s[0]),
+        ],
+        source_ref="ne/Proxy/SDP/TokenRefresher.swift:118-130",
     ))
 
     # MODEL-09: WGPeer + NativeWGDevice.indexTable localIndex lifecycle -> REFUTED
@@ -646,7 +651,7 @@ def main() -> int:
             print(f"ERROR: Expected {p['id']} to be REFUTED, got {p['status']}", file=sys.stderr)
             return 1
 
-    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-07", "MODEL-14a", "MODEL-14b"}
+    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-07", "MODEL-08", "MODEL-14a", "MODEL-14b"}
     for m in models:
         mid = m.name.split(":")[0]
         if mid in expected_proved_models and m.status != "PROVED":

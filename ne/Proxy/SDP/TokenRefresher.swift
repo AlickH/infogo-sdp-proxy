@@ -120,6 +120,12 @@ final class TokenRefresher: @unchecked Sendable {
             Diag.log("token", "服务端判定 token 失效，需要重新登录")
             throw RefresherError.tokenExpired
         }
+        // 只有服务端明确接受 token 才清除过期标记；500 等临时错误若也清除，
+        // 会把之前 21120055 判定的失效状态抹掉，后续请求带着无效 token 继续跑。
+        guard res.errCode == "0" else {
+            Diag.log("token", "检查失败 errCode=\(res.errCode)，保留现有过期状态")
+            return
+        }
         SharedToken.clearExpired()
         Diag.log("token", "检查正常")
     }
