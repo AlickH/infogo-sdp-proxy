@@ -495,27 +495,24 @@ def run_bfs_models() -> List[CheckResult]:
         source_ref="ne/Proxy/SwiftQUIC/QUICConnection.swift:3162-3193,3737-3748",
     ))
 
-    # MODEL-11: CaptureSession + BodyStore concurrent quota overshoot -> REFUTED
-    # State: (count, t1_pc, t2_pc) limit=1
+    # MODEL-11: CaptureSession + BodyStore 在锁内预留额度 -> PROVED
+    # State: (committed, in_flight) limit=1
     def m11_step(s):
-        cnt, t1, t2 = s
+        cnt, inflight = s
         out = []
-        if t1 == 0 and cnt < 1:
-            out.append(("T1:check_count<1_unlock", (cnt, 1, t2)))
-        if t2 == 0 and cnt < 1:
-            out.append(("T2:check_count<1_unlock", (cnt, t1, 1)))
-        if t1 == 1:
-            out.append(("T1:write_and_inc", (cnt + 1, 2, t2)))
-        if t2 == 1:
-            out.append(("T2:write_and_inc", (cnt + 1, t1, 2)))
+        if cnt + inflight < 1:
+            out.append(("append_reserves_slot", (cnt, inflight + 1)))
+        if inflight > 0:
+            out.append(("write_success_commits", (cnt + 1, inflight - 1)))
+            out.append(("write_failure_rolls_back", (cnt, inflight - 1)))
         return out
 
     models.append(check_model(
         "MODEL-11: CaptureSession & BodyStore Concurrent Quota Bound",
-        (0, 0, 0),
+        (0, 0),
         m11_step,
-        [("count_never_exceeds_limit_1", lambda s: s[0] <= 1)],
-        source_ref="ne/Capture/CaptureSession.swift:144-195, BodyStore.swift:94-134",
+        [("count_never_exceeds_limit_1", lambda s: s[0] + s[1] <= 1)],
+        source_ref="ne/Capture/CaptureSession.swift:150-230, BodyStore.swift:94-134",
     ))
 
     # MODEL-12: MergedVPN neSaveQueue async saveToPreferences overlap -> REFUTED
@@ -651,7 +648,7 @@ def main() -> int:
             print(f"ERROR: Expected {p['id']} to be REFUTED, got {p['status']}", file=sys.stderr)
             return 1
 
-    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-07", "MODEL-08", "MODEL-14a", "MODEL-14b"}
+    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-07", "MODEL-08", "MODEL-11", "MODEL-14a", "MODEL-14b"}
     for m in models:
         mid = m.name.split(":")[0]
         if mid in expected_proved_models and m.status != "PROVED":

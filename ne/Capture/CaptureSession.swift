@@ -167,8 +167,20 @@ final class CaptureRecorder: @unchecked Sendable {
             finish(reason: reason)
             return .ended(reason)
         }
+        // 请求数限额在写入前**预留**：多个连接并发调用 append 时，如果等
+        // 写盘完成后再加 requestCount，都会通过检查并各自写出文件，实际
+        // 条数可能超过限额。失败的写入在下面回滚这次预留。
+        if session.limits.requests > 0,
+           session.requestCount >= session.limits.requests {
+            meta = session
+            lock.unlock()
+            finish(reason: .requestLimit)
+            return .ended(.requestLimit)
+        }
         sequence += 1
         let seq = sequence
+        session.requestCount += 1
+        meta = session
         let filename = String(format: "%08d.json", seq)
         lock.unlock()
 
@@ -210,8 +222,10 @@ final class CaptureRecorder: @unchecked Sendable {
             lock.unlock()
             return .inactive
         }
-        if !failed {
-            updated.requestCount += 1
+        if failed {
+            // 回滚写入前的请求数预留。
+            updated.requestCount = updated.requestCount > 0 ? updated.requestCount - 1 : 0
+        } else {
             updated.bytes += written
         }
         meta = updated
