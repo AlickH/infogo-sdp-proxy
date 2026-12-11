@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// 各引擎自报的延迟。
 ///
@@ -15,6 +16,13 @@ import Foundation
 /// 那是把「拨号耗时」和「握手耗时」放在一起比。
 final class LatencyStore: @unchecked Sendable {
     static let shared = LatencyStore()
+
+    /// 健康状态版本：失败/恢复/粘性选择变化时递增，供 Smart/load-balance 组解析
+    /// 缓存做显式失效，不必等 1 秒 TTL。成功样本的 EWMA 更新不递增，否则每条
+    /// 连接成功都会清空缓存。
+    private let healthEpoch = Atomic<UInt64>(0)
+    static var healthEpochValue: UInt64 { shared.healthEpoch.load(ordering: .relaxed) }
+    private func bumpHealthEpoch() { healthEpoch.add(1, ordering: .relaxed) }
 
     private var urlTestSelected: [String: String] = [:]
     private var groupHits: [String: Date] = [:]
@@ -215,6 +223,7 @@ final class LatencyStore: @unchecked Sendable {
                        asn: UInt64? = nil,
                        isUDP: Bool = false) {
         guard !engine.isEmpty else { return }
+        bumpHealthEpoch()
         let nowNs = DispatchTime.now().uptimeNanoseconds
         let nowTs = Date().timeIntervalSince1970
         let site = SmartGroupRanking.siteKey(for: host)
@@ -319,8 +328,9 @@ final class LatencyStore: @unchecked Sendable {
         }()
         let site = SmartGroupRanking.siteKey(for: host)
         lock.lock(); defer { lock.unlock() }
+        var recovered = false
         if isUDP {
-            udpFailures.removeValue(forKey: engine)
+            if udpFailures.removeValue(forKey: engine) != nil { recovered = true }
             udpLastSuccess[engine] = now
             Self.applySuccessLocked(to: &udpNodeStats[engine], latencySec: observedSec, nowTs: nowTs)
             if let site {
@@ -334,7 +344,7 @@ final class LatencyStore: @unchecked Sendable {
                 Self.trimIfNeeded(&udpASNStats, limit: Self.maxASNEntries)
             }
         } else {
-            failures.removeValue(forKey: engine)
+            if failures.removeValue(forKey: engine) != nil { recovered = true }
             if displayLatencies[engine] == -1 {
                 displayLatencies.removeValue(forKey: engine)
                 displayLatenciesTs.removeValue(forKey: engine)
@@ -352,6 +362,7 @@ final class LatencyStore: @unchecked Sendable {
                 Self.trimIfNeeded(&asnStats, limit: Self.maxASNEntries)
             }
         }
+        if recovered { bumpHealthEpoch() }
         dirty = true
     }
 
@@ -597,6 +608,7 @@ final class LatencyStore: @unchecked Sendable {
 
     /// 记录 Smart 粘性选中节点与当时评分（带容量上限）。
     func setSmartSelectedMember(_ member: String, score: Double = 0, for key: String) {
+        bumpHealthEpoch()
         let nowTs = Date().timeIntervalSince1970
         lock.lock(); defer { lock.unlock() }
         stickySelections[key] = StickySelection(member: member, score: score, updatedAt: nowTs)
@@ -673,6 +685,7 @@ final class LatencyStore: @unchecked Sendable {
 
     /// 清空全部 Smart 统计、冷却状态与粘性缓存（不清除基础测速探针）。
     func resetSmartStats() {
+        bumpHealthEpoch()
         lock.lock(); defer { lock.unlock() }
         failures.removeAll()
         udpFailures.removeAll()

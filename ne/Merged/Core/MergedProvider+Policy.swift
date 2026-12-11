@@ -93,6 +93,8 @@ extension MergedProvider {
             let outbound: Outbound
             let score: Double?
             let storedAt: UInt64
+            /// 写入时的健康状态版本；失败/恢复/粘性选择变化后旧条目立即失效。
+            let healthEpoch: UInt64
         }
 
         private let lock = NSLock()
@@ -102,20 +104,23 @@ extension MergedProvider {
 
         func lookup(_ key: Key) -> Entry? {
             let now = DispatchTime.now().uptimeNanoseconds
+            let epoch = LatencyStore.healthEpochValue
             lock.lock()
             defer { lock.unlock() }
             guard let entry = entries[key],
+                  entry.healthEpoch == epoch,
                   now &- entry.storedAt < Self.ttlNs else { return nil }
             return entry
         }
 
-        func store(outbound: Outbound, score: Double?, for key: Key) {
+        func store(outbound: Outbound, score: Double?, for key: Key, healthEpoch: UInt64) {
             let now = DispatchTime.now().uptimeNanoseconds
             lock.lock()
             if entries.count > Self.purgeThreshold {
                 entries = entries.filter { now &- $0.value.storedAt < Self.ttlNs }
             }
-            entries[key] = Entry(outbound: outbound, score: score, storedAt: now)
+            entries[key] = Entry(outbound: outbound, score: score, storedAt: now,
+                                 healthEpoch: healthEpoch)
             lock.unlock()
         }
     }
@@ -248,12 +253,16 @@ extension MergedProvider {
             if let cacheKey, let cached = groupResolutionCache.lookup(cacheKey) {
                 return cached.outbound
             }
+            // 解析前取健康版本：解析期间若发生失败/恢复，写入的条目带旧版本，
+            // 下一次命中会立即失效，不会把本次决策当成健康状态之后的结果。
+            let cacheEpoch = cacheKey == nil ? 0 : LatencyStore.healthEpochValue
             var path = visited
             path.insert(key)
             var score: Double?
             guard let out = resolveGroupBody(group, &path, ctx, score: &score) else { return nil }
             if let cacheKey {
-                groupResolutionCache.store(outbound: out, score: score, for: cacheKey)
+                groupResolutionCache.store(outbound: out, score: score, for: cacheKey,
+                                           healthEpoch: cacheEpoch)
             }
             return out
         }
