@@ -71,6 +71,55 @@ extension MergedProvider {
         }
     }
 
+    /// Smart / load-balance 组的解析结果短缓存。
+    ///
+    /// 这两种组的出口按连接上下文变化，RuleEngine 因此把它们排除在 3 秒
+    /// 静态缓存外；但同一秒内的重复解析会反复遍历全部成员并逐个加
+    /// LatencyStore 锁。TTL 1 秒，命中直接返回上次结果，过期后重算。
+    /// 每个 `makeContextResolver` 实例各持一份：规则表重建或组选择变化时
+    /// 解析器会被重新构造，缓存随之丢弃，不需要额外失效。
+    private final class GroupResolutionCache: @unchecked Sendable {
+        struct Key: Hashable {
+            let group: String
+            let proto: String
+            let site: String?
+            let asn: UInt64?
+            let target: String?
+            let strategy: String?
+            let source: UInt32?
+        }
+
+        struct Entry {
+            let outbound: Outbound
+            let score: Double?
+            let storedAt: UInt64
+        }
+
+        private let lock = NSLock()
+        private var entries: [Key: Entry] = [:]
+        private static let ttlNs: UInt64 = 1_000_000_000
+        private static let purgeThreshold = 512
+
+        func lookup(_ key: Key) -> Entry? {
+            let now = DispatchTime.now().uptimeNanoseconds
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = entries[key],
+                  now &- entry.storedAt < Self.ttlNs else { return nil }
+            return entry
+        }
+
+        func store(outbound: Outbound, score: Double?, for key: Key) {
+            let now = DispatchTime.now().uptimeNanoseconds
+            lock.lock()
+            if entries.count > Self.purgeThreshold {
+                entries = entries.filter { now &- $0.value.storedAt < Self.ttlNs }
+            }
+            entries[key] = Entry(outbound: outbound, score: score, storedAt: now)
+            lock.unlock()
+        }
+    }
+
     /// 带连接上下文的策略解析器：支持 smart 组按「主域名 → 目标 ASN → 全局节点」三级评分选点。
     static func makeContextResolver(profile: Profile,
                                     engines: [TunnelEngine],
@@ -101,6 +150,7 @@ extension MergedProvider {
         var smartRRCursor: [String: Int] = [:]
         var lbSticky: [String: (member: String, expiresAt: TimeInterval)] = [:]
         let autoSwitchTracker = AutoSwitchTracker()
+        let groupResolutionCache = GroupResolutionCache()
 
         func fnv1a64(_ s: String) -> UInt64 {
             var hash: UInt64 = 14695981039346656037
@@ -157,6 +207,31 @@ extension MergedProvider {
             }
         }
 
+        func groupResolutionKey(_ group: Profile.ProxyGroup,
+                                _ key: String,
+                                _ ctx: MatchContext?) -> GroupResolutionCache.Key? {
+            let type = group.type.lowercased()
+            guard type == "smart" || type == "load-balance" else { return nil }
+            let isUDP = ctx?.ipProtocol == 17
+            let site = SmartGroupRanking.siteKey(for: ctx?.domain)
+            let targetIP = ctx?.realIP ?? (ctx.flatMap { $0.destination != 0 ? $0.destination : nil })
+            let asn = targetIP.flatMap { GeoIPStore.shared.autonomousSystem(of: $0)?.number }
+            let proto = isUDP ? "udp" : "tcp"
+            if type == "load-balance" {
+                let strategy = group.strategy.lowercased()
+                let target: String = {
+                    if let domain = ctx?.domain, !domain.isEmpty { return domain.lowercased() }
+                    return String(targetIP ?? 0)
+                }()
+                // sticky-sessions 的成员选择还取决于来源地址（见下面的 lbSticky 键）。
+                let source: UInt32? = strategy == "sticky-sessions" ? (ctx?.source ?? 0) : nil
+                return GroupResolutionCache.Key(group: key, proto: proto, site: site, asn: asn,
+                                                target: target, strategy: strategy, source: source)
+            }
+            return GroupResolutionCache.Key(group: key, proto: proto, site: site, asn: asn,
+                                            target: nil, strategy: nil, source: nil)
+        }
+
         func resolveGroup(_ group: Profile.ProxyGroup,
                           _ visited: inout Set<String>,
                           _ ctx: MatchContext?) -> Outbound? {
@@ -166,8 +241,28 @@ extension MergedProvider {
                 return nil
             }
             LatencyStore.shared.recordGroupHit(group.name)
+            // 缓存只用于顶层调用：嵌套调用的结果受 visited 里的祖先链影响，
+            // 命中缓存会改变循环引用的判定。
+            let cacheKey: GroupResolutionCache.Key? = visited.isEmpty
+                ? groupResolutionKey(group, key, ctx) : nil
+            if let cacheKey, let cached = groupResolutionCache.lookup(cacheKey) {
+                return cached.outbound
+            }
             var path = visited
             path.insert(key)
+            var score: Double?
+            guard let out = resolveGroupBody(group, &path, ctx, score: &score) else { return nil }
+            if let cacheKey {
+                groupResolutionCache.store(outbound: out, score: score, for: cacheKey)
+            }
+            return out
+        }
+
+        func resolveGroupBody(_ group: Profile.ProxyGroup,
+                              _ path: inout Set<String>,
+                              _ ctx: MatchContext?,
+                              score: inout Double?) -> Outbound? {
+            let key = group.name.lowercased()
 
             // 用户强制选择优先于任何组类型；强制成员解析失败就明确失败，
             // 不回退到组内其它成员，否则用户看到的选择和实际出口不一致。
@@ -372,6 +467,7 @@ extension MergedProvider {
                         member: chosen.member,
                         reason: "智能轮询 · \(Int(chosen.score * 1000))ms"
                     )
+                    score = chosen.score
                     return chosen.out
                 }
                 let scopeKey = site ?? (asn.map { "as\($0)" } ?? "*")
@@ -406,6 +502,7 @@ extension MergedProvider {
                         candidates: candidates, excluding: chosen.member, now: now),
                        let explored = ranked.first(where: { $0.member == exploreMember }) {
                         Diag.log("rule", "smart「\(group.name)」[\(protoTag)/\(scopeKey)] 探索「\(explored.member)」")
+                        score = explored.score
                         return explored.out
                     }
                 }
@@ -414,6 +511,7 @@ extension MergedProvider {
                     member: chosen.member,
                     reason: "智能选优 · \(Int(chosen.score * 1000))ms"
                 )
+                score = chosen.score
                 return chosen.out
 
             case "url-test":
