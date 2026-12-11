@@ -94,7 +94,7 @@ final class NativeRelay: @unchecked Sendable {
     /// 每次读写 / receive 的块大小
     private static let chunk = 64 * 1024
 
-    private var readBuf = [UInt8](repeating: 0, count: NativeRelay.chunk)
+    private var readBuf = [UInt8](repeating: 0, count: NativeRelay.chunk - 32)
 
     init(fd: Int32, stream: ProxyStream, queue: DispatchQueue,
          isProxy: Bool = true, groupName: String? = nil, policyName: String? = nil,

@@ -5134,7 +5134,7 @@ struct QUICReceiveBuffer {
                 if buf.capacity < len { buf.reserveCapacity(len) }
             } else {
                 buf = [UInt8]()
-                buf.reserveCapacity(max(len, 65536))
+                buf.reserveCapacity(max(len, 65536 - 32))
             }
             buf.append(contentsOf: UnsafeBufferPointer(start: ptr, count: len))
             segments.append((start, buf))
