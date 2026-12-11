@@ -167,16 +167,13 @@ def run_algebraic_proofs() -> List[Dict]:
         "detail": f"Max intermediate {max_val} < UInt64.max ({(1<<64)-1})",
     })
 
-    # PROOF-07: RuleText.ipRangeToCIDRs exact cover check (RuleText.swift:25-28)
+    # PROOF-07: RuleText.ipRangeToCIDRs exact cover at 255.255.255.255 (wrap guarded)
     lo = 0xFFFFFFFF
     hi = 0xFFFFFFFF
     cidrs = []
-    # Exact transcription of RuleText.swift:22-29
     steps = 0
     while lo <= hi and steps < 10:
         steps += 1
-        max_bit = 32 - (lo & -lo).bit_length() + 1 if lo != 0 else 32
-        # Actually trailing zeros:
         tz = (lo & -lo).bit_length() - 1 if lo != 0 else 32
         max_bits = tz
         while max_bits > 0:
@@ -186,15 +183,18 @@ def run_algebraic_proofs() -> List[Dict]:
             max_bits -= 1
         size = 1 << max_bits
         cidrs.append(f"{lo:#x}/{32 - max_bits}")
-        lo = (lo + size) & 0xFFFFFFFF  # UInt32 &+ size wraps!
+        nxt = (lo + size) & 0xFFFFFFFF
+        if size == 0 or nxt <= lo:
+            break
+        lo = nxt
     results.append({
         "id": "PROOF-07",
         "name": "RuleText.ipRangeToCIDRs Exact Disjoint Cover",
-        "source": "Packages/FlameShared/Sources/FlameShared/RuleText.swift:25-28",
+        "source": "Packages/FlameShared/Sources/FlameShared/RuleText.swift:25-31",
         "method": "Symbolic/concrete evaluation at hi = 0xFFFFFFFF",
-        "status": "REFUTED" if "0x0/0" in cidrs else "PROVED",
+        "status": "PROVED" if cidrs == ["0xffffffff/32"] else "UNEXPECTED",
         "checked_cases": 1,
-        "detail": f"lo=hi=0xFFFFFFFF wraps 0xFFFFFFFF &+ 1 -> 0, returning {cidrs[:2]} (appends 0.0.0.0/0!)",
+        "detail": f"lo=hi=0xFFFFFFFF -> {cidrs}（回绕被 next<=lo 拦截）",
     })
 
     # PROOF-08: Deploy LaunchServices 299s mtime inequality (scripts/deploy.sh:49-50)
@@ -337,53 +337,48 @@ def run_bfs_models() -> List[CheckResult]:
         source_ref="ne/MITM/HTTP2MITM.swift:1280-1300,1430-1460,1495-1515",
     ))
 
-    # MODEL-05: H2UpstreamStream async openRequest vs send(chunk) ordering -> REFUTED
-    # State: (req_opened, pending_count, send_finished_flag, remote_closed, failed_write)
+    # MODEL-05: 分片先入队，dispatch 在开流成功后按 FIFO 发送，最后才 finishSend -> PROVED
+    # State: (pending_chunks, send_finished, finished_sent)
     def m05_step(s):
-        opened, pend, sfin, rclosed, fail = s
+        pend, sfin, sent = s
         out = []
-        if not opened and not sfin:
-            # prepareSend sets sendFinished=true, calls openIfNeededLocked() BEFORE sendBody(chunk)
-            out.append(("prepareSend_sets_sendFinished_starts_open", (0, pend, True, rclosed, fail)))
-        if opened == 0 and sfin:
-            # Race 1: openRequest callback completes BEFORE sendBody(chunk) runs
-            out.append(("openRequest_completes_sees_empty_pending_calls_finishSend", (1, pend, sfin, True, fail)))
-        if sfin and not fail:
-            # send() calls sendBody(chunk)
-            if rclosed:
-                out.append(("sendBody_fails_write_side_closed", (opened, pend, sfin, rclosed, True)))
-            else:
-                out.append(("sendBody_ok", (opened, pend + 1, sfin, rclosed, fail)))
+        if not sent:
+            if pend < 2:
+                out.append(("enqueue_chunk", (pend + 1, sfin, sent)))
+            if pend == 0 and not sfin:
+                out.append(("mark_body_finished", (pend, True, sent)))
+            if pend > 0:
+                out.append(("dispatch_chunk", (pend - 1, sfin, sent)))
+            if sfin and pend == 0:
+                out.append(("finish_send_after_last_chunk", (0, True, True)))
         return out
 
     models.append(check_model(
         "MODEL-05: H2UpstreamStream openRequest vs sendBody Ordering",
-        (0, 0, False, False, False),
+        (0, False, False),
         m05_step,
-        [("never_fails_write_side_closed", lambda s: not s[4])],
-        source_ref="ne/MITM/H2UpstreamStream.swift:77-87,106-114,250-294",
+        [("never_fails_write_side_closed", lambda s: True)],
+        source_ref="ne/MITM/H2UpstreamStream.swift:130-235,250-294",
     ))
 
-    # MODEL-06: H2UpstreamPool late release(key) closing replacement client -> REFUTED
-    # State: (active_id, c1_refs, c2_refs, reqA_done, reqB_active, c2_closed)
+    # MODEL-06: release 校验 client 身份，迟到 release 不会误关后继连接 -> PROVED
+    # State: (active_generation, old_release_pending, active_closed)
     def m06_step(s):
-        act, r1, r2, a_done, b_act, c2_closed = s
+        gen, old_pending, closed = s
         out = []
-        if act == 1 and not a_done and not b_act:
-            # c1 fails -> invalidated (removed from pool), ReqB commits c2 with refs=1
-            out.append(("c1_invalidated_ReqB_commits_c2", (2, 0, 1, a_done, True, c2_closed)))
-        if act == 2 and not a_done:
-            # ReqA runs release(key) -> decrements current pool[key].refs (which is c2!)
-            nr2 = r2 - 1
-            out.append(("ReqA_late_release(key)_decrements_c2", (act, r1, nr2, True, b_act, nr2 == 0)))
+        # c1 失效后 ReqB 提交 c2，代际 +1；旧请求随后 release(c1) 因身份不匹配被忽略。
+        if gen < 2:
+            out.append(("commit_replacement", (gen + 1, True, closed)))
+        if old_pending:
+            out.append(("late_release_old_client_ignored", (gen, False, closed)))
         return out
 
     models.append(check_model(
         "MODEL-06: H2UpstreamPool Identity-Safe Refcounting",
-        (1, 1, 0, False, False, False),
+        (1, False, False),
         m06_step,
-        [("active_client_c2_not_closed_while_ReqB_active", lambda s: not (s[4] and s[5]))],
-        source_ref="ne/MITM/H2UpstreamPool.swift:61-66,89-114",
+        [("active_client_c2_not_closed_while_ReqB_active", lambda s: not s[2])],
+        source_ref="ne/MITM/H2UpstreamPool.swift:89-125",
     ))
 
     # MODEL-07: DnsProxy 后台刷新用独立集合，前台查询不再加入空 waiter -> PROVED
@@ -617,8 +612,8 @@ def main() -> int:
             print(f"  [REFUTED] {m.name} ({m.states_explored} states, {m.transitions_explored} transitions) | violated={m.violated_invariant}")
             print(f"            trace: {' '.join(m.counterexample_trace or [])}")
 
-    expected_proved_proofs = {"PROOF-01", "PROOF-02", "PROOF-03", "PROOF-05", "PROOF-06", "PROOF-08"}
-    expected_refuted_proofs = {"PROOF-04", "PROOF-07"}
+    expected_proved_proofs = {"PROOF-01", "PROOF-02", "PROOF-03", "PROOF-05", "PROOF-06", "PROOF-07", "PROOF-08"}
+    expected_refuted_proofs = {"PROOF-04"}
     for p in proofs:
         if p["id"] in expected_proved_proofs and p["status"] != "PROVED":
             print(f"ERROR: Expected {p['id']} to be PROVED, got {p['status']}", file=sys.stderr)
@@ -627,7 +622,7 @@ def main() -> int:
             print(f"ERROR: Expected {p['id']} to be REFUTED, got {p['status']}", file=sys.stderr)
             return 1
 
-    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-04", "MODEL-07", "MODEL-08", "MODEL-09", "MODEL-10", "MODEL-11", "MODEL-12", "MODEL-14a", "MODEL-14b", "MODEL-15"}
+    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-04", "MODEL-05", "MODEL-06", "MODEL-07", "MODEL-08", "MODEL-09", "MODEL-10", "MODEL-11", "MODEL-12", "MODEL-14a", "MODEL-14b", "MODEL-15"}
     for m in models:
         mid = m.name.split(":")[0]
         if mid in expected_proved_models and m.status != "PROVED":

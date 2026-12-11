@@ -288,6 +288,10 @@ struct Suite01Main {
             "rule_text_ip_range_to_cidrs_exact_cover",
             commits: ["eb6cfda"]
         ) { rng, trials in
+            try propAssertEqual(RuleText.ipRangeToCIDRs("255.255.255.255", "255.255.255.255"),
+                                ["255.255.255.255/32"], "single max address")
+            try propAssertEqual(RuleText.ipRangeToCIDRs("0.0.0.0", "255.255.255.255"),
+                                ["0.0.0.0/0"], "full range")
             for _ in 0..<trials {
                 let a = Gen.uint32(&rng, in: 0x0A00_0000...0x0A00_0FFF)
                 let b = Gen.uint32(&rng, in: 0x0A00_0000...0x0A00_0FFF)

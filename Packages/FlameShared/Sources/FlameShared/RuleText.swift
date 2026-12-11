@@ -24,8 +24,11 @@ public enum RuleText {
             }
             let size = UInt32(1) << (32 - bits)
             out.append("\(uintToIPv4(lo))/\(bits)")
-            if size == 0 { break }
-            lo = lo &+ size
+            // hi=255.255.255.255 时最后一块 +1 会回绕到 0，不能继续循环，
+            // 否则会在 /32 之后追加一个错误的 0.0.0.0/0。
+            let next = lo &+ size
+            if size == 0 || next <= lo { break }
+            lo = next
         }
         return out
     }

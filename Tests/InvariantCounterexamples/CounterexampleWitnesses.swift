@@ -37,10 +37,10 @@ struct CounterexampleWitnessesMain {
         print("=== [Executable Counterexample Witnesses Against Unmodified HEAD] ===")
         var ok = true
 
-        // CE-01: RuleText.ipRangeToCIDRs wrap at 255.255.255.255
+        // CE-01: RuleText.ipRangeToCIDRs 不再在 255.255.255.255 回绕出 0.0.0.0/0
         let ce01 = RuleText.ipRangeToCIDRs("255.255.255.255", "255.255.255.255")
         ok = check("CE-01", "RuleText.ipRangeToCIDRs(255.255.255.255) == \(ce01)",
-                   ce01 == ["255.255.255.255/32", "0.0.0.0/0"]) && ok
+                   ce01 == ["255.255.255.255/32"]) && ok
 
         // CE-02: ShareLinkParser hy2:// drops 12 chars instead of 6
         let hy2Link = Data("hy2://pw@example.com:8443#HK".utf8).base64EncodedString()
