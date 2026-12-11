@@ -13,6 +13,7 @@ final class NativeRelay: @unchecked Sendable {
     private let fd: Int32
     private let stream: ProxyStream
     private let queue: DispatchQueue
+    private let callbacks: CallbackDispatcher
 
     private var readSource: DispatchSourceRead?
     private var readSourceActive = false
@@ -39,6 +40,10 @@ final class NativeRelay: @unchecked Sendable {
     private var fdWriteShutdown = false   // 已经对 fd 关过写侧
 
     private var receivePaused = false
+    /// `receive` 调用正在进行（完成回调可能在其内部同步到达）。
+    private var receiving = false
+    /// 完成回调同步到达后又请求收下一块：由 `receive` 的循环继续，而不是递归。
+    private var receiveAgain = false
     private var closed = false
     let id = UUID()
     let startedAt = Date()
@@ -105,6 +110,7 @@ final class NativeRelay: @unchecked Sendable {
         self.fd = fd
         self.stream = stream
         self.queue = queue
+        self.callbacks = CallbackDispatcher(queue: queue)
         self.isProxy = isProxy
         self.groupName = groupName
         self.policyName = policyName
@@ -151,7 +157,9 @@ final class NativeRelay: @unchecked Sendable {
         stream.onFailure = { [weak self] _ in
             self?.queue.async { self?.close() }
         }
-        receive()
+        // 拨号器约定回调在传入的 queue 上，正常会在本队列同步进入；
+        // 这里用快速路径兜住例外，receive 的串行化假设不依赖调用方。
+        callbacks.run { self.receive() }
     }
 
     private var toConnAvailable: Int { toConn.count - toConnOffset }
@@ -309,21 +317,25 @@ final class NativeRelay: @unchecked Sendable {
         inFlightBytes += n
         stream.send(payload) { [weak self] err in
             guard let self else { return }
-            self.queue.async {
-                self.inFlightBytes -= n
-                if err != nil {
-                    self.close()
-                    return
-                }
-                // 先把积压排进上游，再根据水位决定是否恢复 readSource 并继续泵 fd。
-                self.flushToConn()
-                if !self.closed && !self.fdEOF && self.toConnAvailable < Self.highWatermark / 2 {
-                    self.resumeReadSource()
-                    self.pumpFDToConn()
-                }
-                self.maybeFinishSendSide()
+            self.callbacks.run {
+                self.handleSent(length: n, error: err)
             }
         }
+    }
+
+    private func handleSent(length n: Int, error err: Error?) {
+        inFlightBytes -= n
+        if err != nil {
+            close()
+            return
+        }
+        // 先把积压排进上游，再根据水位决定是否恢复 readSource 并继续泵 fd。
+        flushToConn()
+        if !closed && !fdEOF && toConnAvailable < Self.highWatermark / 2 {
+            resumeReadSource()
+            pumpFDToConn()
+        }
+        maybeFinishSendSide()
     }
 
     /// 把积压交给上游。允许多个 send 同时在途，总量受 `maxInFlight` 约束。
@@ -367,64 +379,77 @@ final class NativeRelay: @unchecked Sendable {
 
     private func receive() {
         guard !closed, !receivePaused, !connEOF else { return }
-        stream.receive(maximumLength: Self.chunk) { [weak self] data, isDone, err in
-            guard let self else { return }
-            self.queue.async {
-                guard !self.closed else { return }
-                if err != nil {
-                    self.close()
-                    return
-                }
-                if let data, !data.isEmpty {
-                    self.touchActivity()
-                    self.bytesDown &+= UInt64(data.count)
-                    if !self.firstByteReported {
-                        self.firstByteReported = true
-                        self.cancelNoDataTimer()
-                        self.onFirstByte?()
-                    }
-                    self.onServerPayload?(data)
-                    self.reportTraffic()
-                    if self.toFDAvailable == 0 {
-                        // 直通快路径：无积压时直接 write(fd)，只有未写完的尾部才落入 toFD，省掉 95%+ 的下行拷贝。
-                        let written = data.withUnsafeBytes { ptr -> Int in
-                            guard let base = ptr.baseAddress else { return -1 }
-                            return write(self.fd, base, data.count)
-                        }
-                        if written == data.count {
-                            // 全部一次写完，零拷贝
-                        } else if written > 0 {
-                            self.toFD = data
-                            self.toFDOffset = written
-                            self.enableWriteSource()
-                        } else if written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
-                            self.toFD = data
-                            self.toFDOffset = 0
-                            self.enableWriteSource()
-                        } else {
-                            self.close()
-                            return
-                        }
-                    } else {
-                        self.toFD.append(data)
-                    }
-                }
-                if isDone {
-                    self.connEOF = true
-                    self.armHalfCloseTimerIfNeeded()
-                }
-                if self.toFDAvailable > 0 { self.pumpConnToFD() }
-                if self.connEOF {
-                    // 上游不再发了：积压写完再对 fd 关写侧，让 hev 收到 EOF。
-                    // 反方向（客户端还在上传）继续跑。
-                    self.finishFDWriteIfDrained()
-                    self.maybeClose()
-                } else if self.toFDAvailable >= Self.highWatermark {
-                    self.receivePaused = true
-                } else {
-                    self.receive()
+        if receiving {
+            receiveAgain = true
+            return
+        }
+        receiving = true
+        repeat {
+            receiveAgain = false
+            stream.receive(maximumLength: Self.chunk) { [weak self] data, isDone, err in
+                guard let self else { return }
+                self.callbacks.run {
+                    self.handleReceived(data, isDone: isDone, error: err)
                 }
             }
+        } while receiveAgain && !closed && !receivePaused && !connEOF
+        receiving = false
+    }
+
+    private func handleReceived(_ data: Data?, isDone: Bool, error err: Error?) {
+        guard !closed else { return }
+        if err != nil {
+            close()
+            return
+        }
+        if let data, !data.isEmpty {
+            touchActivity()
+            bytesDown &+= UInt64(data.count)
+            if !firstByteReported {
+                firstByteReported = true
+                cancelNoDataTimer()
+                onFirstByte?()
+            }
+            onServerPayload?(data)
+            reportTraffic()
+            if toFDAvailable == 0 {
+                // 直通快路径：无积压时直接 write(fd)，只有未写完的尾部才落入 toFD，省掉 95%+ 的下行拷贝。
+                let written = data.withUnsafeBytes { ptr -> Int in
+                    guard let base = ptr.baseAddress else { return -1 }
+                    return write(fd, base, data.count)
+                }
+                if written == data.count {
+                    // 全部一次写完，零拷贝
+                } else if written > 0 {
+                    toFD = data
+                    toFDOffset = written
+                    enableWriteSource()
+                } else if written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    toFD = data
+                    toFDOffset = 0
+                    enableWriteSource()
+                } else {
+                    close()
+                    return
+                }
+            } else {
+                toFD.append(data)
+            }
+        }
+        if isDone {
+            connEOF = true
+            armHalfCloseTimerIfNeeded()
+        }
+        if toFDAvailable > 0 { pumpConnToFD() }
+        if connEOF {
+            // 上游不再发了：积压写完再对 fd 关写侧，让 hev 收到 EOF。
+            // 反方向（客户端还在上传）继续跑。
+            finishFDWriteIfDrained()
+            maybeClose()
+        } else if toFDAvailable >= Self.highWatermark {
+            receivePaused = true
+        } else {
+            receive()
         }
     }
 

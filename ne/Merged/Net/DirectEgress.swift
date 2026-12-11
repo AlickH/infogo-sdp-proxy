@@ -646,6 +646,7 @@ enum DirectEgress {
 final class DirectTCPStream: ProxyStream, @unchecked Sendable {
     private let fd: Int32
     private let queue: DispatchQueue
+    private let callbacks: CallbackDispatcher
     private let lock = NSLock()
 
     private var closed = false
@@ -675,6 +676,7 @@ final class DirectTCPStream: ProxyStream, @unchecked Sendable {
     init(fd: Int32, queue: DispatchQueue) {
         self.fd = fd
         self.queue = queue
+        self.callbacks = CallbackDispatcher(queue: queue)
     }
 
     deinit {
@@ -699,7 +701,7 @@ final class DirectTCPStream: ProxyStream, @unchecked Sendable {
 
     func receive(maximumLength: Int, completion: @escaping (Data?, Bool, Error?) -> Void) {
         let maxLen = max(1, maximumLength)
-        queue.async { [weak self] in
+        callbacks.run { [weak self] in
             guard let self else {
                 completion(nil, true, nil)
                 return

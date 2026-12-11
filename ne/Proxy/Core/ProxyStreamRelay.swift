@@ -17,6 +17,10 @@ final class ProxyStreamRelay: @unchecked Sendable {
         var eof = false
         var sendFinished = false
         var receivePaused = false
+        /// `receive` 调用正在进行（完成回调可能在其内部同步到达）。
+        var receiving = false
+        /// 完成回调同步到达后又请求收下一块：由 `pumpReceive` 的循环继续，而不是递归。
+        var receiveAgain = false
 
         init(from: ProxyStream, to: ProxyStream) {
             self.from = from
@@ -29,6 +33,7 @@ final class ProxyStreamRelay: @unchecked Sendable {
     private let ab: Direction
     private let ba: Direction
     private let queue: DispatchQueue
+    private let callbacks: CallbackDispatcher
     private var closed = false
     private var onComplete: (@Sendable () -> Void)?
     private let activityLock = NSLock()
@@ -192,6 +197,7 @@ final class ProxyStreamRelay: @unchecked Sendable {
         self.onServerPayload = onServerPayload
         self.onFinish = onFinish
         self.queue = queue
+        self.callbacks = CallbackDispatcher(queue: queue)
     }
 
     /// 异步等待双向转发结束（两端正常半关闭或任一端出错）。
@@ -275,52 +281,65 @@ final class ProxyStreamRelay: @unchecked Sendable {
 
     private func pumpReceive(_ dir: Direction) {
         guard !closed, !dir.receivePaused, !dir.eof else { return }
-        dir.from.receive(maximumLength: Self.chunk) { [weak self] data, isDone, err in
-            guard let relay = self else { return }
-            relay.queue.async {
-                guard !relay.closed else { return }
-                if err != nil {
-                    relay.close()
-                    return
-                }
-                if let data, !data.isEmpty {
-                    let now = DispatchTime.now().uptimeNanoseconds
-                    relay.activityLock.lock()
-                    relay.lastActivityNs = now
-                    relay.activityLock.unlock()
-                    if dir === relay.ab {
-                        relay.bytesUp &+= UInt64(data.count)
-                        relay.onClientPayload?(data)
-                        if !relay.firstUpSeen {
-                            relay.firstUpSeen = true
-                            relay.armNoDataTimerIfNeeded()
-                        }
-                    } else {
-                        relay.bytesDown &+= UInt64(data.count)
-                        relay.onServerPayload?(data)
-                        if !relay.firstDownSeen {
-                            relay.firstDownSeen = true
-                            relay.cancelNoDataTimer()
-                            let cb = relay.onFirstByte
-                            relay.onFirstByte = nil
-                            cb?()
-                        }
-                    }
-                    relay.sendChunk(data, on: dir)
-                    relay.publishTrafficIfDue(now)
-                }
-                if isDone {
-                    dir.eof = true
-                    relay.maybeFinishDirection(dir)
-                    if !relay.closed && relay.ab.eof != relay.ba.eof {
-                        relay.armHalfCloseTimerIfNeeded()
-                    }
-                } else if dir.inFlight >= Self.maxInFlight {
-                    dir.receivePaused = true
-                } else {
-                    relay.pumpReceive(dir)
+        if dir.receiving {
+            dir.receiveAgain = true
+            return
+        }
+        dir.receiving = true
+        repeat {
+            dir.receiveAgain = false
+            dir.from.receive(maximumLength: Self.chunk) { [weak self] data, isDone, err in
+                guard let relay = self else { return }
+                relay.callbacks.run {
+                    relay.handleReceived(dir, data: data, isDone: isDone, error: err)
                 }
             }
+        } while dir.receiveAgain && !closed && !dir.receivePaused && !dir.eof
+        dir.receiving = false
+    }
+
+    private func handleReceived(_ dir: Direction, data: Data?, isDone: Bool, error: Error?) {
+        guard !closed else { return }
+        if error != nil {
+            close()
+            return
+        }
+        if let data, !data.isEmpty {
+            let now = DispatchTime.now().uptimeNanoseconds
+            activityLock.lock()
+            lastActivityNs = now
+            activityLock.unlock()
+            if dir === ab {
+                bytesUp &+= UInt64(data.count)
+                onClientPayload?(data)
+                if !firstUpSeen {
+                    firstUpSeen = true
+                    armNoDataTimerIfNeeded()
+                }
+            } else {
+                bytesDown &+= UInt64(data.count)
+                onServerPayload?(data)
+                if !firstDownSeen {
+                    firstDownSeen = true
+                    cancelNoDataTimer()
+                    let cb = onFirstByte
+                    onFirstByte = nil
+                    cb?()
+                }
+            }
+            sendChunk(data, on: dir)
+            publishTrafficIfDue(now)
+        }
+        if isDone {
+            dir.eof = true
+            maybeFinishDirection(dir)
+            if !closed && ab.eof != ba.eof {
+                armHalfCloseTimerIfNeeded()
+            }
+        } else if dir.inFlight >= Self.maxInFlight {
+            dir.receivePaused = true
+        } else {
+            pumpReceive(dir)
         }
     }
 
@@ -329,20 +348,24 @@ final class ProxyStreamRelay: @unchecked Sendable {
         dir.inFlight += len
         dir.to.send(data) { [weak self] sendErr in
             guard let relay = self else { return }
-            relay.queue.async {
-                guard !relay.closed else { return }
-                dir.inFlight -= len
-                if sendErr != nil {
-                    relay.close()
-                    return
-                }
-                if dir.receivePaused && !dir.eof && dir.inFlight < Self.maxInFlight / 2 {
-                    dir.receivePaused = false
-                    relay.pumpReceive(dir)
-                }
-                relay.maybeFinishDirection(dir)
+            relay.callbacks.run {
+                relay.handleSent(dir, length: len, error: sendErr)
             }
         }
+    }
+
+    private func handleSent(_ dir: Direction, length len: Int, error sendErr: Error?) {
+        guard !closed else { return }
+        dir.inFlight -= len
+        if sendErr != nil {
+            close()
+            return
+        }
+        if dir.receivePaused && !dir.eof && dir.inFlight < Self.maxInFlight / 2 {
+            dir.receivePaused = false
+            pumpReceive(dir)
+        }
+        maybeFinishDirection(dir)
     }
 
     /// 收包路径上的节流上报：最多每 0.5 秒把新增字节计入进程级累计。

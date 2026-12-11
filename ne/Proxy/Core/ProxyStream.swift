@@ -58,6 +58,32 @@ final class OnceFlag: @unchecked Sendable {
     }
 }
 
+/// 完成回调的「已在目标队列」快速路径。
+///
+/// 用户态协议栈（Network.framework、TLS 记录层、lwIP 桥、直连 socket）的完成
+/// 回调经常已经跑在中继自己的串行队列上；这时再 `queue.async` 只是把工作排到
+/// 本队列尾部，顺序不变，却多一次调度。`run` 在目标队列上直接执行，否则才异步投递。
+///
+/// key 每个实例一份：一个队列会被多条连接共用（拨号队列、hev 的 connQueue），
+/// 共用 key 会把别的实例在同一队列上的执行误判成本队列。
+final class CallbackDispatcher: @unchecked Sendable {
+    private let key = DispatchSpecificKey<UInt8>()
+    private let queue: DispatchQueue
+
+    init(queue: DispatchQueue) {
+        self.queue = queue
+        queue.setSpecific(key: key, value: 1)
+    }
+
+    func run(_ body: @escaping () -> Void) {
+        if DispatchQueue.getSpecific(key: key) != nil {
+            body()
+        } else {
+            queue.async(execute: body)
+        }
+    }
+}
+
 /// 把「握手阶段多读到的字节」塞回流头的包装。
 ///
 /// 为什么需要：CONNECT / SOCKS5 这类握手是「发请求 → 读到响应头」，
