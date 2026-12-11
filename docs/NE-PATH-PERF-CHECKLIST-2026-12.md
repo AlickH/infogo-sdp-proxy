@@ -311,6 +311,7 @@
 | `4ca5245` | PROCESS 异步查询服务自检（fake helper） | 8/8 PASS |
 | `b82cd28` | TunnelRequestLog 首包 meta/begin 移出表锁 | Swift 编译 0 error |
 | `89c87aa` | SOCKS 握手超时改用 asyncAfter，去掉每连接计时源 | 握手自检全 PASS |
+| `PerfMetrics` | PROCESS 请求/命中/挂起/超时与组缓存命中/未命中，导出 state.json `perf` | Swift 编译 0 error |
 
 构建说明：`xcodebuild -scheme FlameNE` 的 Swift 编译阶段通过；本机无可用
 签名身份，最终停在 `Embed FlameHelper` 脚本的 codesign，属环境问题，
@@ -326,7 +327,7 @@ P3-1.4、P3-2.6、P3-3.1（评估后需产品决策或额外活跃计数）、P3
 
 ## 5. 横切工作
 
-- [ ] 5.1 增加临时/常驻指标：pump 回调耗时、PROCESS 查询耗时/命中率、组解析缓存命中率、pinned 锁命中率、UDP PPS、写回合并比；通过现有 `state.json` 或 metrics 通道暴露。
+- [~] 5.1 增加临时/常驻指标：pump 回调耗时、PROCESS 查询耗时/命中率、组解析缓存命中率、pinned 锁命中率、UDP PPS、写回合并比；通过现有 `state.json` 或 metrics 通道暴露。
 - [ ] 5.2 每个阶段跑：`scripts/run-lwip-direct-selftest.sh`、`scripts/run-smart-group-selftest.sh`、`scripts/run-dns-cache-selftest.sh`、相关协议自检；新增自检按仓库约定登记。
 - [ ] 5.3 构建验证：`set -o pipefail && xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Debug -derivedDataPath build/DerivedData OTHER_CODE_SIGN_FLAGS="--timestamp=none" 2>&1 | tail -30`，必须 `BUILD SUCCEEDED`；`FlameNE` target 同步通过。
 - [ ] 5.4 E2E：真机安装 Release 包，跑第 0 章四组负载；记录前后对比表。
