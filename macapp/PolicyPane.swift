@@ -771,7 +771,7 @@ struct PolicyPane: View {
         let globalGroup = syntheticGlobalGroup
         let sections = groupSections(from: visibleGroups, globalGroup: globalGroup)
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 24) {
                 if sections.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
                         TileSectionHeader(title: "代理组", count: 0) {}
