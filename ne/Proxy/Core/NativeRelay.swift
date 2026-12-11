@@ -100,7 +100,14 @@ final class NativeRelay: @unchecked Sendable {
     /// 在途 send 的字节上限（≈ 高延迟链路的一个 BDP，内存有界）
     private static let maxInFlight = 384 * 1024
     /// 每次读写 / receive 的块大小
-    private static let chunk = 64 * 1024
+    /// 单次读/转发块大小。默认 64 KiB；SDP_RELAY_CHUNK 可覆盖（4 KiB–256 KiB），
+    /// 供 P1-4.3 在 1024 并发下对比内存与 CPU 时做 A/B，不改变默认行为。
+    private static let chunk: Int = {
+        let fallback = 64 * 1024
+        guard let raw = Foundation.ProcessInfo.processInfo.environment["SDP_RELAY_CHUNK"],
+              let value = Int(raw) else { return fallback }
+        return max(4 * 1024, min(value, 256 * 1024))
+    }()
 
     private var readBuf = [UInt8](repeating: 0, count: NativeRelay.chunk - 32)
 
