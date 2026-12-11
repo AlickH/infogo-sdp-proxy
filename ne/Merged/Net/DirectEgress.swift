@@ -957,6 +957,9 @@ final class DirectUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private let fd: Int32
     private let family: Int32
     private let isLoopback: Bool
+    /// 建流时的目标地址（创建方传入的真实 IP）：后续包的 targetHost 可能是域名
+    ///（策略层按域名选路），直连 sendto 只认 IP 字面量，非 IP 时回退到它。
+    private let boundHost: String
     private let recvBuf: UnsafeMutablePointer<UInt8>
     private let lock = NSLock()
     private var closed = false
@@ -1020,6 +1023,7 @@ final class DirectUDPTransport: UDPFlowTransport, @unchecked Sendable {
         self.fd = fd
         self.family = family
         self.isLoopback = loopback
+        self.boundHost = host
         self.recvBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: Self.recvBufCapacity)
     }
 
@@ -1029,6 +1033,16 @@ final class DirectUDPTransport: UDPFlowTransport, @unchecked Sendable {
 
     func send(_ payload: Data, host: String, port: UInt16) -> Error? {
         guard !isClosed else { return nil }
+        // 直连出口只认 IP 字面量；域名目标（如策略层透传的 SNI）回退建流时地址。
+        let isIPLiteral: Bool = {
+            if family == AF_INET6 {
+                var probe = in6_addr()
+                return host.withCString { inet_pton(AF_INET6, $0, &probe) == 1 }
+            }
+            var probe = in_addr()
+            return host.withCString { inet_pton(AF_INET, $0, &probe) == 1 }
+        }()
+        let host = isIPLiteral ? host : boundHost
         let sent: Int
         if family == AF_INET6 {
             var addr6 = sockaddr_in6()
