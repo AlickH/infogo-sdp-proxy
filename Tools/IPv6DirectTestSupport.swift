@@ -23,6 +23,10 @@ struct MatchContext {
     var inPort: UInt16? = nil
     var sniffedProtocol: String? = nil
     var realIP: UInt32? = nil
+    var rematchName: String? = nil
+    var specialRules: String? = nil
+    var processName: String? = nil
+    var processPath: String? = nil
 }
 
 struct RoutingRule {
@@ -33,10 +37,15 @@ final class RuleEngine {
     var finalOutbound: Outbound?
     var finalRuleSource: String? { nil }
     var needsResolvedIP: Bool { false }
+    var needsProcess: Bool { false }
     func signature() -> String { "" }
     func matchedRule(for ctx: MatchContext) -> RoutingRule? { nil }
     func outbound(for ctx: MatchContext) -> Outbound? { nil }
+    func finalOutbound(for ctx: MatchContext) -> Outbound? { nil }
     func outbound(for rule: RoutingRule) -> Outbound { .direct }
+    func outbound(for rule: RoutingRule, context: MatchContext) -> Outbound { .direct }
+    static func groupName(fromRule rule: String?) -> String? { nil }
+    private(set) var tunnelIPv4RuleCIDRs: [String] = []
 }
 
 protocol ProxyDialer: AnyObject {
@@ -51,11 +60,13 @@ protocol ProxyDialer: AnyObject {
                       completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void)
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport?
+    var supportsEndpointIndependentUDP: Bool { get }
 }
 
 extension ProxyDialer {
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool { true }
+    var supportsEndpointIndependentUDP: Bool { false }
     func connectTimed(host: String, port: UInt16, queue: DispatchQueue,
                       timing: @escaping @Sendable (Int) -> Void,
                       completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
@@ -107,12 +118,18 @@ final class GeoIPStore: @unchecked Sendable {
     static let shared = GeoIPStore()
     var hasCountryDB: Bool { false }
     func country(of ip: UInt32) -> String? { nil }
+    func displayCountry(of ip: UInt32) -> String? { nil }
+    func autonomousSystem(of ip: UInt32) -> (number: UInt64, org: String?)? { nil }
     func contains(_ code: String, ip: UInt32) -> Bool { false }
 }
 
 /// App Group 存储替身：本自检里只有 DnsProxy 需要 dataDirectory（不落盘）。
 enum SharedStore {
     static var dataDirectory: URL? { nil }
+    static var ruleHitsURL: URL? { nil }
+    static var configURL: URL? { nil }
+    static var stateURL: URL? { nil }
+    static func secure(_ url: URL) {}
 }
 
 
@@ -143,5 +160,111 @@ final class HTTP2TLSStream {
          allowMissingALPN: Bool, queue: DispatchQueue) {}
     func start() {}
     func write(_ data: Data, completion: @escaping (Error?) -> Void) { completion(nil) }
+    func close() {}
+}
+
+// MARK: - StreamProxyEngine/PacketDispatcher 子集依赖的类型替身（自检不走 ICMP/劫持/QUIC 屏蔽路径）
+
+final class TrustTunnelICMPTransport {
+    func send(ipPacket: Data) -> Bool { false }
+    func receive() -> Data? { nil }
+    func close() {}
+}
+
+final class TrustTunnelDialer {
+    func icmpTransport(queue: DispatchQueue) -> TrustTunnelICMPTransport? { nil }
+}
+
+/// StreamProxyEngine 网络切换复位时调用（自检无池状态）。
+extension DialerRegistry {
+    func resetAllPooledConnections() {}
+}
+
+enum TransportLayer {
+    static func closeAllGRPCPools() {}
+}
+
+/// WGStreamDialer 替身：子集只做 `is WGStreamDialer` 类型判定，自检不会实例化。
+final class WGStreamDialer: ProxyDialer {
+    static var types: [String] { [] }
+    init(name: String, config: [String: String], maps: [String: [String: String]]) {}
+    init() { fatalError("自检替身不会被实例化") }
+    func connect(host: String, port: UInt16, queue: DispatchQueue,
+                 completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        completion(.failure(DialerError.transport("自检替身")))
+    }
+}
+
+/// LocalProxyServer 替身：子集只读 currentSettings.mitmExternal（自检无本地代理入口）。
+final class LocalProxyServer: @unchecked Sendable {
+    static let shared = LocalProxyServer()
+
+    struct Settings {
+        var mitmExternal: Bool = false
+    }
+
+    var currentSettings = Settings()
+}
+
+// MARK: - ProxyTransport 的 Reality/QUIC 替身（自检只走 DIRECT，不建 Reality/QUIC 连接）
+
+let RTLErrorDomain = "RTLErrorDomain"
+
+final class RealityTLSStream {
+    init(host: String, port: UInt16, sni: String, publicKey: Data, shortId: Data?,
+         alpn: [String]?, preferHybridKeyShare: Bool) {}
+    func whenReady(_ completion: @escaping (Error?) -> Void) {
+        completion(DialerError.transport("自检替身"))
+    }
+    func cancel() {}
+}
+
+enum QUICCongestionControlKind {
+    case newReno, bbr, brutal
+}
+
+final class SwiftQUICStream: ProxyStream, @unchecked Sendable {
+    var onFailure: ((Error) -> Void)?
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) { completion(nil) }
+    func receive(maximumLength: Int, completion: @escaping (Data?, Bool, Error?) -> Void) {
+        completion(nil, true, nil)
+    }
+    func finishSend() {}
+    func cancel() {}
+}
+
+final class SwiftQUICConnection: @unchecked Sendable {
+    enum State {
+        case idle, connecting, connected, closing, closed
+    }
+
+    struct Configuration {
+        var serverName: String?
+        var alpn: [String]
+        var insecure: Bool = false
+        var idleTimeout: Double = 30
+        var pinnedCertificateSHA256: String?
+        var echConfigList: Data?
+        var clientCertificatePEM: String?
+        var clientPrivateKeyPEM: String?
+        var interfaceName: String = ""
+        var ipVersion: String = "dual"
+        var congestionControl: QUICCongestionControlKind = .newReno
+        var initialMaxData: UInt64 = 4 * 1024 * 1024
+        var initialMaxStreamData: UInt64 = 1024 * 1024
+        var keepAliveInterval: Double = 0
+        var keepAliveMaxIdle: Double = 0
+    }
+
+    private(set) var state: State = .idle
+
+    init(host: String, port: UInt16, configuration: Configuration) {}
+
+    func start(completion: @escaping (Result<Void, Error>) -> Void) {
+        completion(.failure(DialerError.transport("自检替身")))
+    }
+
+    func openStream() -> SwiftQUICStream { SwiftQUICStream() }
+
     func close() {}
 }

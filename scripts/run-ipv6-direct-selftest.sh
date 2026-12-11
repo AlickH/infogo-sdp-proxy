@@ -29,24 +29,37 @@ for f in quickjs.c libregexp.c libunicode.c cutils.c xsum.c sdp_js.c; do
   QJS_OBJS+=("$o")
 done
 
+echo "==> 编译 C 桥"
+C_OBJS=()
+for src in ne/lwip_bridge.c ne/hev_shim.c ne/Proxy/Core/NativeCryptoC.c \
+           Vendor/Zstd/ETZstdShim.c Vendor/Zstd/zstddeclib.c; do
+  o="$D/$(basename "$src" .c).o"
+  clang -O2 -fblocks -D_GNU_SOURCE -Ine -Ithird_party/hev/include -Ithird_party/hev/lib \
+      -IVendor/Zstd -c "$src" -o "$o"
+  C_OBJS+=("$o")
+done
+
+echo "==> 构建 FlameShared 模块"
+swift build --package-path Packages/FlameShared -c release >/dev/null
+FLAMESHARED_MOD="Packages/FlameShared/.build/release"
+
 echo "==> 编译"
 swiftc -O -swift-version 5 -parse-as-library \
   -DBORING_TLS \
   -import-objc-header Tools/IPv6DirectBridge.h \
-  -I"$FW/Headers" -Ine -IVendor/QuickJS -F"$FWDIR" \
+  -I"$FW/Headers" -Ine -Ithird_party/hev/include -IVendor/QuickJS -I"$FLAMESHARED_MOD" -F"$FWDIR" \
   ne/Merged/Core/EngineProtocol.swift ne/Merged/Net/SourceRewriter.swift \
-  Shared/TakeoverMode.swift \
   ne/Merged/Net/RequestLog.swift \
   ne/Merged/Rule/ProtocolSniffer.swift \
   ne/Merged/Rule/RuleHitStore.swift \
   ne/Merged/Net/UDPFlow.swift ne/Merged/Net/DirectEgress.swift \
   ne/Capture/PcapRecorder.swift \
   ne/Merged/Core/StreamProxyEngine.swift ne/Merged/Core/StreamProxyEngine+HevBridge.swift ne/Merged/Core/StreamProxyEngine+UDP.swift ne/Merged/Core/PacketDispatcher.swift ne/Merged/Core/PacketDispatcher+Pump.swift ne/Merged/Core/FlowWriteback.swift \
-  ne/Merged/Core/Diag.swift ne/Merged/Net/DnsProxy.swift \
+  ne/Merged/Core/Diag.swift ne/Merged/Net/HostsResolver.swift ne/Merged/Net/DnsProxy.swift \
   ne/Merged/Net/DnsDoTConnection.swift ne/Merged/Net/DnsMessage.swift \
   ne/Merged/Net/SystemDNS.swift ne/Merged/Net/RejectResponder.swift \
-  ne/Merged/Core/LatencyStore.swift \
-  ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
+  ne/Merged/Core/LatencyStore.swift ne/Merged/Core/TrafficStatsStore.swift \
+  ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift ne/Proxy/Core/ProxyStreamRelay.swift \
   ne/Proxy/Core/NativeRelay.swift \
   ne/Proxy/Core/BoringTLSStream.swift \
   ne/MITM/MITMTLSStream.swift ne/MITM/MITMInterceptor.swift ne/MITM/MITMRuntime.swift \
@@ -54,7 +67,7 @@ swiftc -O -swift-version 5 -parse-as-library \
   ne/MITM/HTTP2MITM.swift ne/MITM/MITMConfig.swift ne/MITM/MITMHostList.swift \
   ne/MITM/ClientHello.swift \
   ne/Merged/Rule/WildcardMatch.swift ne/Merged/Rule/HTTPRuleEngine.swift \
-  ne/HTTP/HTTP1Head.swift ne/HTTP/HTTP1Engine.swift ne/HTTP/HTTPTransaction.swift \
+  ne/HTTP/HTTP1Head.swift ne/HTTP/HTTP1Engine.swift ne/HTTP/HTTPTransaction.swift ne/HTTP/HTTPBodyDecoder.swift \
   ne/Capture/TransactionStore.swift ne/Capture/CaptureFilter.swift \
   ne/Capture/CaptureSession.swift ne/Capture/HARExport.swift \
   ne/Capture/BodyStore.swift ne/Capture/HeaderStore.swift \
@@ -65,7 +78,8 @@ swiftc -O -swift-version 5 -parse-as-library \
   ne/MITM/H2UpstreamStream.swift ne/MITM/H2UpstreamPool.swift \
   ne/Proxy/SwiftQUIC/QUICHuffman.swift \
   Tools/IPv6DirectTestSupport.swift Tools/IPv6DirectSelfTest.swift \
-  "$D/MITMTLSServer.o" "$D/BoringTLS.o" "${QJS_OBJS[@]}" \
+  "$FLAMESHARED_MOD/libFlameShared.a" \
+  "$D/MITMTLSServer.o" "$D/BoringTLS.o" "${QJS_OBJS[@]}" "${C_OBJS[@]}" \
   -framework SDPTransport -lc++ \
   -Xlinker -rpath -Xlinker "$FWDIR" \
   -framework Network -framework NetworkExtension -framework SystemConfiguration \
@@ -75,7 +89,7 @@ swiftc -O -swift-version 5 -parse-as-library \
 
 LOG="$(mktemp -t ipv6-direct-oslog)"
 echo "==> 采集 os_log: ${LOG}"
-log stream --predicate 'subsystem == "com.alick.sdp-proxy.tunnel"' \
+log stream --predicate 'subsystem == "com.alick.flame.tunnel"' \
   --style compact > "$LOG" 2>&1 &
 LOG_PID=$!
 cleanup() { kill "$LOG_PID" >/dev/null 2>&1 || true; }

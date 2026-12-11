@@ -513,6 +513,25 @@ struct IPv6DirectSelfTest {
         }
         print("  TCP echo :\(tcpEcho.port)  UDP echo :\(udpEcho.port)")
 
+        // 本机真实隧道也在用同一段 hev SOCKS 端口（12001 起）：先找空闲端口设游标，避免 bind 撞车。
+        for candidate in UInt16(12001)...UInt16(12900) {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = candidate.bigEndian
+            _ = inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+            let rc = withUnsafePointer(to: &addr) { p in
+                p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            Darwin.close(fd)
+            if rc == 0 {
+                StreamProxyEngine.portCursor = candidate - 1
+                break
+            }
+        }
+
         // 真实分类器 + 真实流式引擎
         let flow = MockFlow()
         let dispatcher = PacketDispatcher(flow: flow)
