@@ -54,8 +54,8 @@ final class StreamProxyEngine: TunnelEngine {
     private var probeGenerations: [String: UInt64] = [:]
     private var probeWaiters: [String: [() -> Void]] = [:]
     private var probeGenerationCounter: UInt64 = 0
-    /// UDP 5-tuple 会话：key = policy|src:port|dst:port
-    var udpFlows: [String: UDPFlow] = [:]
+    /// UDP 会话表：键是数值化的策略 id + 5-tuple（EI 会话不含目标）。
+    var udpFlows: [UDPFlowKey: UDPFlow] = [:]
     let udpLock = NSLock()
     /// ICMP 多路复用 transport（按 policy 懒创建，仅 TrustTunnel 提供）。
     var icmpTransports: [String: TrustTunnelICMPTransport] = [:]
@@ -97,7 +97,7 @@ final class StreamProxyEngine: TunnelEngine {
     static let maxUDPFlows = 256
     #endif
     /// 异步建流中的 UDP 会话表（受 `udpLock` 保护，key 与 `udpFlows` 相同）。
-    var pendingUDP: [String: PendingUDPFlow] = [:]
+    var pendingUDP: [UDPFlowKey: PendingUDPFlow] = [:]
     var droppedPendingUDPPackets = 0
     var rejectedUDPFlows = 0
     var lastUDPOverloadLog = Date.distantPast

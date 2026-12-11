@@ -317,8 +317,84 @@ enum UDPPacket {
     }
 }
 
+/// UDP 地址的数值形式：IPv4 一个 `UInt32`，IPv6 两个 `UInt64`（均按大端解读）。
+enum UDPAddress: Hashable {
+    case ipv4(UInt32)
+    case ipv6(high: UInt64, low: UInt64)
+
+    init(_ bytes: [UInt8]) {
+        switch bytes.count {
+        case 4:
+            var value: UInt32 = 0
+            withUnsafeMutableBytes(of: &value) { $0.copyBytes(from: bytes) }
+            self = .ipv4(UInt32(bigEndian: value))
+        case 16:
+            var high: UInt64 = 0
+            var low: UInt64 = 0
+            withUnsafeMutableBytes(of: &high) { $0.copyBytes(from: bytes[0..<8]) }
+            withUnsafeMutableBytes(of: &low) { $0.copyBytes(from: bytes[8..<16]) }
+            self = .ipv6(high: UInt64(bigEndian: high), low: UInt64(bigEndian: low))
+        default:
+            preconditionFailure("UDP 地址必须是 4 或 16 字节")
+        }
+    }
+
+    /// 文本形式；只用于建流与日志等非每包路径。
+    var string: String {
+        switch self {
+        case .ipv4(let value):
+            return "\(value >> 24 & 0xff).\(value >> 16 & 0xff).\(value >> 8 & 0xff).\(value & 0xff)"
+        case .ipv6(let high, let low):
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(16)
+            var h = high.bigEndian
+            var l = low.bigEndian
+            withUnsafeBytes(of: &h) { bytes.append(contentsOf: $0) }
+            withUnsafeBytes(of: &l) { bytes.append(contentsOf: $0) }
+            return UDPPacket.string(bytes)
+        }
+    }
+}
+
+/// UDP 会话在 `udpFlows` / `pendingUDP` 中的键：策略数值 id、源、目的、EI 标志。
+///
+/// 字符串键每包都要把地址格式化成文本再拼接、哈希；这里每包只做定长字节拷贝。
+/// EI 会话不区分目标，目的地址与端口固定为零值，同一策略下同源端口复用一条会话。
+struct UDPFlowKey: Hashable {
+    let policyID: UInt32
+    let source: UDPAddress
+    let sourcePort: UInt16
+    let destination: UDPAddress
+    let destinationPort: UInt16
+    let isEndpointIndependent: Bool
+
+    init(policyID: UInt32, udp: UDPPacket.Parsed, isEndpointIndependent: Bool) {
+        self.policyID = policyID
+        self.source = UDPAddress(udp.source)
+        self.sourcePort = udp.sourcePort
+        self.isEndpointIndependent = isEndpointIndependent
+        if isEndpointIndependent {
+            self.destination = .ipv4(0)
+            self.destinationPort = 0
+        } else {
+            self.destination = UDPAddress(udp.destination)
+            self.destinationPort = udp.destinationPort
+        }
+    }
+
+    /// 显示用会话标识（与原字符串键格式一致）；建流时构造一次。
+    func displayKey(policy: String) -> String {
+        let sourceText = source.string
+        if isEndpointIndependent {
+            return "\(policy)|\(sourceText):\(sourcePort)"
+        }
+        return "\(policy)|\(sourceText):\(sourcePort)|\(destination.string):\(destinationPort)"
+    }
+}
+
 /// 一个 UDP 会话：Endpoint-Independent（`policy|src:port`）或 5-tuple。
 final class UDPFlow: @unchecked Sendable {
+    /// 显示用会话标识，建流时构造一次；字典键是 `UDPFlowKey`，不要用它查表。
     let key: String
     let isEndpointIndependent: Bool
     let groupName: String?

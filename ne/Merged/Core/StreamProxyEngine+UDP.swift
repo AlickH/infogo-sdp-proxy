@@ -36,6 +36,28 @@ private final class EndpointIndependenceCache: @unchecked Sendable {
 }
 
 extension StreamProxyEngine {
+    /// 策略名 → 稳定数值 id，供 `UDPFlowKey` 使用。
+    ///
+    /// id 只分配、不回收、不复用，旧会话键里的 id 始终指向同一策略，因此
+    /// `DialerRegistry` 的策略注册/移除不需要同步失效。表按进程生命周期常驻，
+    /// 条目数等于出现过的策略名数量。
+    private final class UDPPolicyIDTable: @unchecked Sendable {
+        static let shared = UDPPolicyIDTable()
+
+        private let lock = NSLock()
+        private var ids: [String: UInt32] = [:]
+        private var nextID: UInt32 = 1
+
+        func id(for policy: String) -> UInt32 {
+            lock.lock(); defer { lock.unlock() }
+            if let id = ids[policy] { return id }
+            let id = nextID
+            nextID &+= 1
+            ids[policy] = id
+            return id
+        }
+    }
+
     enum UnsupportedUDPAction: Equatable, Sendable {
         case reject
         case direct(host: String)
@@ -122,13 +144,16 @@ extension StreamProxyEngine {
         return independent
     }
 
-    private func udpTargetHost(policy: String, domain: String?, realIP: String?, destination: String) -> String {
+    /// `destination` 按需求值：只有 domain/realIP 都缺时才需要把目的地址格式化成文本，
+    /// 慢路径每包调用，不能无条件格式化（IPv6 要走 inet_ntop）。
+    private func udpTargetHost(policy: String, domain: String?, realIP: String?,
+                               destination: @autoclosure () -> String) -> String {
         // 直连必须用真实 IP：域名会被系统解析器再查一次，而系统解析器此刻指向我们自己的 DNS 代理。
         // 代理优先用域名，交给代理端解析。
         if policy == Self.directPolicy {
-            return realIP ?? destination
+            return realIP ?? destination()
         }
-        return domain ?? realIP ?? destination
+        return domain ?? realIP ?? destination()
     }
 
     /// UDP 快路径：查表命中直接发送，新流登记 pending 后立即返回，transport 在后台并发建立。
@@ -138,13 +163,11 @@ extension StreamProxyEngine {
                             rule: String? = nil,
                             realIP: String?) {
         guard !stopped else { return }
-        let source = udp.sourceString
-        let destination = udp.destinationString
         let isEI = isEndpointIndependentPolicy(policy, destinationPort: udp.destinationPort)
-        let key = isEI
-            ? "\(policy)|\(source):\(udp.sourcePort)"
-            : "\(policy)|\(source):\(udp.sourcePort)|\(destination):\(udp.destinationPort)"
-        let targetHost = udpTargetHost(policy: policy, domain: domain, realIP: realIP, destination: destination)
+        let key = UDPFlowKey(policyID: UDPPolicyIDTable.shared.id(for: policy),
+                             udp: udp, isEndpointIndependent: isEI)
+        let targetHost = udpTargetHost(policy: policy, domain: domain, realIP: realIP,
+                                       destination: udp.destinationString)
 
         udpLock.lock()
         let timeoutCandidate = udpTimeoutsLocked.timeout(forPort: udp.destinationPort)
@@ -190,7 +213,7 @@ extension StreamProxyEngine {
         }
     }
 
-    private func establishUDP(key: String, firstPacket: Data, firstUDP: UDPPacket.Parsed,
+    private func establishUDP(key: UDPFlowKey, firstPacket: Data, firstUDP: UDPPacket.Parsed,
                               domain: String?, policy: String, rule: String?, realIP: String?) {
         if stopped {
             udpLock.lock()
@@ -200,6 +223,7 @@ extension StreamProxyEngine {
         }
 
         let destination = firstUDP.destinationString
+        let displayKey = key.displayKey(policy: policy)
         let targetHost = udpTargetHost(policy: policy, domain: domain, realIP: realIP, destination: destination)
         let displayHost = domain ?? realIP ?? destination
         let localAddress = firstUDP.isIPv6
@@ -289,7 +313,7 @@ extension StreamProxyEngine {
         let flowIdleTimeout = udpTimeouts.timeout(forPort: firstUDP.destinationPort)
         let fakeAllocator = snapshotFakeIPAllocator()
         guard let created = UDPFlow(
-            key: key, transport: transport, targetHost: targetHost,
+            key: displayKey, transport: transport, targetHost: targetHost,
             targetPort: firstUDP.destinationPort, targetIP: firstUDP.destination,
             clientIP: firstUDP.source, clientPort: firstUDP.sourcePort,
             idleTimeout: flowIdleTimeout,
@@ -362,9 +386,8 @@ extension StreamProxyEngine {
 
         created.start()
         for item in pending?.queued ?? [] {
-            let itemDest = item.udp.destinationString
             let itemHost = udpTargetHost(policy: policy, domain: item.domain,
-                                         realIP: item.realIP, destination: itemDest)
+                                         realIP: item.realIP, destination: item.udp.destinationString)
             let itemTimeout = udpTimeouts.timeout(forPort: item.udp.destinationPort)
             udpLock.lock()
             udpBytesUp &+= UInt64(item.udp.payload.count)
@@ -378,7 +401,7 @@ extension StreamProxyEngine {
                 if effectiveIsProxy {
                     LatencyStore.shared.recordFailure(policy, host: itemHost, asn: targetASN, isUDP: true)
                 }
-                Diag.log("proxy", "UDP 发送失败 \(key): \(error.localizedDescription)")
+                Diag.log("proxy", "UDP 发送失败 \(displayKey): \(error.localizedDescription)")
                 created.close(error: error.localizedDescription)
                 break
             }
