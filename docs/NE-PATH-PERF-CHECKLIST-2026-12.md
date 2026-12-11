@@ -158,7 +158,7 @@
 
 - [x] 1.1 加 8/16 项直接映射缓存：`hash(key) % N`，存 key、outbound、expiry；命中不拿锁。
 - [x] 1.2 未命中再走现有锁；写入时同步更新缓存。
-- [~] 1.3 IPv6 使用 P1-2 的 `PinnedKey6` 后接入同一缓存。
+- [x] 1.3 IPv6 使用 P1-2 的 `PinnedKey6` 后接入同一缓存。
 - [~] 1.4 600 条混合流 + 1024 keep-alive 下统计锁次数与 p99。
 - [~] 1.5 验收：pinned 查询锁命中率 > 95%；过期/TTL 行为不变；无跨流串路由。
 
@@ -166,18 +166,18 @@
 
 **现状**：`flowKey6` 每包 `Array(packet[8..<24])`、两次 `inet_ntop`、字符串字典键；`kernelSource6` 每包拿主锁；`pendingKernelSources6` 每包追加；`rewriteIPv6` 每包 `inet_pton`。见 `ne/Merged/Core/PacketDispatcher.swift:1276`、`:346`、`ne/Merged/Core/PacketDispatcher+Pump.swift:279`、`:281`。
 
-- [ ] 2.1 新增 `IPv6Addr`（两个 `UInt64`）与 `PinnedKey6`；每包只解析一次 IPv6 首部，产出 src/dst/ports/proto。
-- [ ] 2.2 `fakeIPPool.lookup(fakeIPv6:)`、`pinnedOutbound`、`flowKey6`、诊断日志共用同一份解析结果；日志只在采样时转字符串。
-- [ ] 2.3 `kernelSources6` 改为批次快照或 `IPv6Addr` 键；`pendingKernelSources6` 加 last-key 去重（与 IPv4 对齐）。
-- [ ] 2.4 `SourceRewriter.rewriteIPv6` 接受预解析的 `in6_addr`，每批只解析一次隧道地址。
-- [ ] 2.5 测试：IPv6 自检、fake-IPv6、NAT 改写、100 MB 吞吐；核验扩展头拒绝路径不变。
-- [ ] 2.6 验收：IPv6 常开时每包无 `Array`/`String` 分配（采样日志除外）；CPU 与 p99 相对基线下降。
+- [x] 2.1 新增 `IPv6Addr`（两个 `UInt64`）与 `PinnedKey6`；每包只解析一次 IPv6 首部，产出 src/dst/ports/proto。
+- [x] 2.2 `fakeIPPool.lookup(fakeIPv6:)`、`pinnedOutbound`、`flowKey6`、诊断日志共用同一份解析结果；日志只在采样时转字符串。
+- [x] 2.3 `kernelSources6` 改为批次快照或 `IPv6Addr` 键；`pendingKernelSources6` 加 last-key 去重（与 IPv4 对齐）。
+- [x] 2.4 `SourceRewriter.rewriteIPv6` 接受预解析的 `in6_addr`，每批只解析一次隧道地址。
+- [~] 2.5 测试：IPv6 自检、fake-IPv6、NAT 改写、100 MB 吞吐；核验扩展头拒绝路径不变。
+- [~] 2.6 验收：IPv6 常开时每包无 `Array`/`String` 分配（采样日志除外）；CPU 与 p99 相对基线下降。
 
 ### P1-3 UDP 快路径与传输侧批量
 
 **现状**：`deliverUDP` 每包两次地址字符串化（IPv6 走 `inet_ntop`）、字符串插值键、`DialerRegistry` 锁；`UDPFlow.send` 每包 `Date()`、EI 模式每包重建 peer 键；`reportTraffic` 再锁一次；`UDPPacket.parse` 复制 payload。见 `ne/Merged/Core/StreamProxyEngine+UDP.swift:101`、`:103`、`:104`、`ne/Merged/Net/UDPFlow.swift:466`、`:518`、`:498`。
 
-- [ ] 3.1 `UDPFlowKey` 改数值结构：策略稳定 id、源/目的地址（`UInt32` 或 `IPv6Addr`）、端口、EI 标志；字典键不再拼字符串。
+- [x] 3.1 `UDPFlowKey` 改数值结构：策略稳定 id、源/目的地址（`UInt32` 或 `IPv6Addr`）、端口、EI 标志；字典键不再拼字符串。
 - [x] 3.2 策略 → EI 能力缓存，拨号器注册变化时失效；`deliverUDP` 不再每包查 `DialerRegistry`。
 - [x] 3.3 `_lastActivity` 改单调纳秒，按 N 包或 100 ms 采样更新；去掉每包 `Date()`（send、touch、reportTraffic 三处一起改）。
 - [x] 3.4 peer 只在目标变化时登记；`canonicalPeerKey` 预计算或改数值键；512 项上限与淘汰保持。
@@ -232,7 +232,7 @@
 
 - [x] 3.1 维护有序 `streamIDs` 数组，流增删时二分插入/删除；发送只迭代，不排序。
 - [x] 3.2 维护 `canSend` 脏集合或计数器，去掉每包 `streams.values.contains` 全扫。
-- [ ] 3.3 `rxPlaintextBuf`、`txBatchBuf` 懒分配/空闲回收；压峰值而非常态。
+- [x] 3.3 `rxPlaintextBuf`、`txBatchBuf` 懒分配/空闲回收；压峰值而非常态。
 - [~] 3.4 测试：8/32 条流并发下载，CPU/100 MB、PPS、内存。
 - [~] 3.5 验收：多流场景 CPU 下降；单流不回退；重传/流控语义不变。
 
@@ -243,7 +243,7 @@
 - [x] 4.1 `l3BytesUp/Down` 改批内累加或原子计数器，去掉每包锁。
 - [ ] 4.2 `flowKernelSource` 支持批内快照；无 flow key 的包走批量 fallback。
 - [ ] 4.3 `TunnelRequestLog` 字节更新按 N 包/100 ms 提交，FIN/RST 立即结束；`Meta` 保持 autoclosure。
-- [ ] 4.4 `PcapSink` 在未抓包时不再每包加锁：停止抓包时把 `pcapSink` 置 nil，或用原子 active 标志。
+- [x] 4.4 `PcapSink` 在未抓包时不再每包加锁：停止抓包时把 `pcapSink` 置 nil，或用原子 active 标志。
 - [ ] 4.5 测试：WG/TS 100 MB 上下行、1024 并发；统计锁次数。
 - [ ] 4.6 验收：L3 CPU/100 MB 下降；请求记录字节数准确到采样粒度；pcap 功能不变。
 
@@ -261,17 +261,17 @@
 ### P3-2 控制面轮询
 
 - [x] 2.1 `TSEngine`：`handleMessage("status")` 只生成一次 `statusJSON`，把结果传给 `logStatus` 和 `refreshTopologyIfNeeded`；拓扑指纹从同一份对象计算。
-- [ ] 2.2 `publishState` 从 5 s 放宽到 15 s；`liveSnapshot` 按版本号增量，避免持锁构造全部条目。
+- [x] 2.2 `publishState` 从 5 s 放宽到 15 s；`liveSnapshot` 按版本号增量，避免持锁构造全部条目。
 - [ ] 2.3 `refreshRuleTable` 的 rulesets 目录改为 vnode/文件事件监听，2 s 轮询降为 30 s 兜底；不要实现健康指纹重建。
-- [ ] 2.4 `currentTrafficBytes` 改原子累计或每 5 s 采样，不在 1 s 定时器里遍历全部 relay。
-- [ ] 2.5 `sweepFakeFlows` 的全表 filter 改为分批/增量，避免 2 s 一次的全表分配。
+- [x] 2.4 `currentTrafficBytes` 改原子累计或每 5 s 采样，不在 1 s 定时器里遍历全部 relay。
+- [~] 2.5 `sweepFakeFlows` 的全表 filter 改为分批/增量，避免 2 s 一次的全表分配。
 - [ ] 2.6 验收：空闲唤醒次数、CPU、state.json 写入量下降；UI 数据不滞后超过 15 s。
 
 ### P3-3 长尾内存
 
 - [ ] 3.1 FakeIP 池按实际活跃域名数设置分级上限或更积极的空闲淘汰；活跃连接仍不可淘汰。
 - [ ] 3.2 `TransactionStore.shared` 与 `MITMRuntime.transactions` 评估合并或按 MITM 开关懒创建，避免两份 1000 条环形表。
-- [ ] 3.3 GeoIP 国家码在 `MatchContext` 中算一次，或按 IP 做小 LRU；仅影响有 GEOIP 规则的连接。
+- [x] 3.3 GeoIP 国家码在 `MatchContext` 中算一次，或按 IP 做小 LRU；仅影响有 GEOIP 规则的连接。
 - [ ] 3.4 验收：长期运行 footprint 平稳；MITM/请求页功能不变。
 
 ---
@@ -293,6 +293,13 @@
 | `4a2aa1b` | hev tcp-buffer-size 环境变量覆盖（三档 A/B 用） | Swift 编译通过 |
 | `47c625f` | 本清单进度更新 | — |
 | `P2-1` | lwip-direct 入站按批灌入（SDP_LWIP_INPUT_BATCH 可回退） | Swift 编译通过 |
+| `e4d0aea` | pcap 未抓包时 append 只做原子读 | PcapRecorder+Diag typecheck |
+| `fde27e7` | IPv6 分类/NAT 数值化（IPv6Addr、PinnedKey6、数值 fakeIP、批量 rewrite） | typecheck 0 error；1663 项对照 + RouteTable 45/45 |
+| `cbc8d49` | UDP 会话键数值化（UDPFlowKey、策略 id、按需求值目的地址） | typecheck 0 error；HY2 35/35、pending 7/7 |
+| `40fd4d6` | QUIC 收发复用缓冲懒分配 + 空闲 10 s 回收 | QUIC 自检 53/53、丢包变体 44/44、空闲探针通过 |
+| `514ca60` | state.json 15 s、liveSnapshot 增量、relay 累计 O(1)、sweep 10 s | typecheck 0 error；快照结构逐字节一致；relay 断言 17 项 |
+| `99eb200` | DirectUDP 缓存已解析 sockaddr | Swift 编译通过 |
+| `8541f02` | GeoIP 国家码/ASN 256 项直接映射缓存 | 独立 typecheck + Swift 编译通过 |
 
 构建说明：`xcodebuild -scheme FlameNE` 的 Swift 编译阶段通过；本机无可用
 签名身份，最终停在 `Embed FlameHelper` 脚本的 codesign，属环境问题，
@@ -300,10 +307,12 @@
 重启隧道）。
 
 剩余优先项：PROCESS helper 侧按端口查询/回推与正式自检、P0-2 显式失效与
-50/100 成员基准、P0-3.2 RuleHitStore 数值键、P0-3.4 noteHint、P1-2 IPv6
-数值化、P1-3.1 UDP 数值键/3.5 payload/DirectUDP sockaddr、P1-4 三档 A/B、
-P2-1 lwip-direct 批量输入与 A/B、P2-2.2 队列快速路径、P2-3.3 懒分配、
-P2-4.2/4.3/4.4、P3-2.2–2.5 与 P3-3 长尾内存。
+50/100 成员基准、P0-3.2 RuleHitStore 数值键、P0-3.4 noteHint、P1-3.5 UDP
+payload、P1-4 三档 A/B、P2-1 lwip-direct 阶段 A A/B、P2-2.2 队列快速路径、
+P2-4.2/4.3 与 4.5 锁统计、P3-1.1/1.3 Lazy 日志、P3-2.3 ruleset 事件监听、
+P3-3.1 FakeIP 上限/3.2 TransactionStore 合并、P3-2.6 与 P3-3.4 验收、
+第 0 章基线、第 5 章指标/E2E/文档。真机与吞吐/footprint 验收需要在用户
+醒来、可重启隧道后执行。
 
 ## 5. 横切工作
 
