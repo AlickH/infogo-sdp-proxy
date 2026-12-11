@@ -2,6 +2,39 @@ import Foundation
 import FlameShared
 import Network
 
+/// 策略 → 是否支持 UDP Endpoint-Independent Mapping 的缓存。
+///
+/// `DialerRegistry` 的注册/移除入口不在本文件，缓存没有同步失效点；条目按
+/// 5 秒 TTL 过期，注册表变化最迟一个 TTL 后生效。拨号器注册后 EI 能力不变，
+/// TTL 只需覆盖「策略被重新注册/移除」这一窗口。
+private final class EndpointIndependenceCache: @unchecked Sendable {
+    static let shared = EndpointIndependenceCache()
+
+    private static let ttlNanoseconds: UInt64 = 5_000_000_000
+    private static let maxEntries = 512
+
+    private let lock = NSLock()
+    private var entries: [String: (independent: Bool, expiresAt: UInt64)] = [:]
+
+    func value(for policy: String, now: UInt64) -> Bool? {
+        lock.lock(); defer { lock.unlock() }
+        guard let entry = entries[policy], entry.expiresAt > now else {
+            entries.removeValue(forKey: policy)
+            return nil
+        }
+        return entry.independent
+    }
+
+    func store(_ independent: Bool, for policy: String, now: UInt64) {
+        lock.lock()
+        entries[policy] = (independent, now &+ Self.ttlNanoseconds)
+        if entries.count > Self.maxEntries {
+            entries = entries.filter { $0.value.expiresAt > now }
+        }
+        lock.unlock()
+    }
+}
+
 extension StreamProxyEngine {
     enum UnsupportedUDPAction: Equatable, Sendable {
         case reject
@@ -76,10 +109,17 @@ extension StreamProxyEngine {
     }
 
     private func isEndpointIndependentPolicy(_ policy: String, destinationPort: UInt16) -> Bool {
-        // DNS over UDP/53 保持 5-tuple 隔离，不走 EI 合并。
+        // DNS over UDP/53 保持 5-tuple 隔离，不走 EI 合并（不进缓存）。
         guard destinationPort != 53 else { return false }
         if policy == Self.directPolicy { return true }
-        return DialerRegistry.shared.dialer(for: policy)?.supportsEndpointIndependentUDP == true
+        let now = DispatchTime.now().uptimeNanoseconds
+        if let cached = EndpointIndependenceCache.shared.value(for: policy, now: now) {
+            return cached
+        }
+        let dialer = DialerRegistry.shared.dialer(for: policy)
+        let independent = dialer?.supportsEndpointIndependentUDP == true
+        EndpointIndependenceCache.shared.store(independent, for: policy, now: now)
+        return independent
     }
 
     private func udpTargetHost(policy: String, domain: String?, realIP: String?, destination: String) -> String {
@@ -357,10 +397,10 @@ extension StreamProxyEngine {
 
     func sweepUDPFlows() {
         let now = Date()
+        let nowNanoseconds = DispatchTime.now().uptimeNanoseconds
         var stale: [UDPFlow] = []
         udpLock.lock()
-        for (key, flow) in udpFlows
-        where now.timeIntervalSince(flow.lastActivity) > flow.idleTimeout {
+        for (key, flow) in udpFlows where flow.isIdle(at: nowNanoseconds) {
             stale.append(flow)
             udpFlows.removeValue(forKey: key)
         }

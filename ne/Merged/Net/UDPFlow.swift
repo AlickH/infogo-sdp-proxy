@@ -346,18 +346,29 @@ final class UDPFlow: @unchecked Sendable {
     private var txPacketsWithoutReply = 0
     private static let noReplyDatagramThreshold = 6
     private var firstReplyTimer: DispatchWorkItem?
-    private var _lastActivity = Date()
+    /// 单调纳秒；send/touch 按 100 ms 粒度采样写入，避免每包取墙钟。
+    private var _lastActivityNanoseconds = DispatchTime.now().uptimeNanoseconds
+    private static let activitySampleIntervalNanoseconds: UInt64 = 100_000_000
     private var _idleTimeout: TimeInterval
     private var bytesIn: UInt64 = 0
     private var bytesOut: UInt64 = 0
-    private var lastTrafficReportAt: TimeInterval = 0
-    private static let trafficReportInterval: TimeInterval = 0.5
+    private var lastTrafficReportAtNanoseconds: UInt64 = 0
+    private static let trafficReportIntervalNanoseconds: UInt64 = 500_000_000
 
     /// EI 模式下「上游视角地址 → 应用视角目的地址」映射（上限 512 项，LRU 淘汰）。
     private static let maxPeerEntries = 512
     private var peerMap: [String: (ip: [UInt8], port: UInt16, seq: UInt64)] = [:]
     private var peerSeq: UInt64 = 0
     private var _droppedReplies = 0
+
+    /// EI 目标登记参数（含回包映射要用的目的 IP）；与最近一次登记相同就跳过重复登记。
+    private struct PeerRegistration: Equatable {
+        let host: String
+        let port: UInt16
+        let ip: [UInt8]
+    }
+    private var lastTargetPeer: PeerRegistration?
+    private var lastRealIPPeer: PeerRegistration?
 
     private static let pushQueues: [DispatchQueue] = (0..<4).map {
         DispatchQueue(label: "sdp.udp.push.\($0)", qos: .utility)
@@ -371,8 +382,17 @@ final class UDPFlow: @unchecked Sendable {
     }()
 
     var lastActivity: Date {
+        lock.lock()
+        let last = _lastActivityNanoseconds
+        lock.unlock()
+        let idleNanoseconds = DispatchTime.now().uptimeNanoseconds &- last
+        return Date(timeIntervalSinceNow: -Double(idleNanoseconds) / 1_000_000_000)
+    }
+
+    /// 空闲判定与内部时间戳同用单调时钟，避免墙钟跳变影响 sweep。
+    func isIdle(at nowNanoseconds: UInt64) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        return _lastActivity
+        return Double(nowNanoseconds &- _lastActivityNanoseconds) > _idleTimeout * 1_000_000_000
     }
 
     var idleTimeout: TimeInterval {
@@ -463,14 +483,22 @@ final class UDPFlow: @unchecked Sendable {
         var timerToCancel: DispatchWorkItem?
         lock.lock()
         if closed { lock.unlock(); return nil }
-        _lastActivity = Date()
+        markActivityLocked(nowNanoseconds: DispatchTime.now().uptimeNanoseconds)
         if let timeoutCandidate, timeoutCandidate > _idleTimeout {
             _idleTimeout = timeoutCandidate
         }
         if isEndpointIndependent {
-            recordPeerLocked(host: targetHost, port: dstPort, dstIP: dstIP, dstPort: dstPort)
+            let targetPeer = PeerRegistration(host: targetHost, port: dstPort, ip: dstIP)
+            if targetPeer != lastTargetPeer || peerMap.count >= Self.maxPeerEntries {
+                recordPeerLocked(host: targetHost, port: dstPort, dstIP: dstIP, dstPort: dstPort)
+                lastTargetPeer = targetPeer
+            }
             if let realIP, !realIP.isEmpty, realIP != targetHost {
-                recordPeerLocked(host: realIP, port: dstPort, dstIP: dstIP, dstPort: dstPort)
+                let realIPPeer = PeerRegistration(host: realIP, port: dstPort, ip: dstIP)
+                if realIPPeer != lastRealIPPeer || peerMap.count >= Self.maxPeerEntries {
+                    recordPeerLocked(host: realIP, port: dstPort, dstIP: dstIP, dstPort: dstPort)
+                    lastRealIPPeer = realIPPeer
+                }
             }
         }
         if !repliedOnce && onFirstReplyTimeout != nil {
@@ -495,6 +523,13 @@ final class UDPFlow: @unchecked Sendable {
         return err
     }
 
+    private func markActivityLocked(nowNanoseconds: UInt64) {
+        guard nowNanoseconds &- _lastActivityNanoseconds >= Self.activitySampleIntervalNanoseconds else {
+            return
+        }
+        _lastActivityNanoseconds = nowNanoseconds
+    }
+
     private func reportTraffic(inDelta: UInt64, outDelta: UInt64) {
         var callback: ((UInt64, UInt64) -> Void)?
         var snapshotIn: UInt64 = 0
@@ -503,9 +538,9 @@ final class UDPFlow: @unchecked Sendable {
         bytesIn &+= inDelta
         bytesOut &+= outDelta
         if !closed, let cb = onTraffic {
-            let now = Date().timeIntervalSinceReferenceDate
-            if now - lastTrafficReportAt >= Self.trafficReportInterval {
-                lastTrafficReportAt = now
+            let now = DispatchTime.now().uptimeNanoseconds
+            if now &- lastTrafficReportAtNanoseconds >= Self.trafficReportIntervalNanoseconds {
+                lastTrafficReportAtNanoseconds = now
                 callback = cb
                 snapshotIn = bytesIn
                 snapshotOut = bytesOut
@@ -532,7 +567,10 @@ final class UDPFlow: @unchecked Sendable {
     }
 
     private func touch() {
-        lock.lock(); _lastActivity = Date(); lock.unlock()
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        markActivityLocked(nowNanoseconds: now)
+        lock.unlock()
     }
 
     private func receiveLoop() {
