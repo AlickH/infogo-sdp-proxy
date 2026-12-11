@@ -34,6 +34,8 @@ enum UDPPacket {
         let destination: [UInt8]
         let sourcePort: UInt16
         let destinationPort: UInt16
+        /// 复制而非切片：Foundation 的 `Data` 范围下标会复制，真要零拷贝需自己管理整包
+        /// 生命周期；UDP 载荷通常 ≤1500B，复制成本低于生命周期管理复杂度，故保留复制。
         let payload: Data
 
         var isIPv6: Bool { source.count == 16 }
