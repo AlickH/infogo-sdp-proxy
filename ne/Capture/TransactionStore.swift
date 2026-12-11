@@ -53,7 +53,12 @@ final class TransactionStore: @unchecked Sendable {
     private let previewMaxTotalBytes: Int
     private let lock = NSLock()
     /// 固定长度数组，`count` 之前是有效项；淘汰用写指针覆盖。
-    private var ring: [HTTPTransaction?]
+    ///
+    /// 首次 `begin` 才分配：`HTTPTransaction` 内联 552 字节，1000 项固定占
+    /// 约 0.5 MiB。MITM 未启用时的运行时事务表、没有明文 HTTP 预览的共享表
+    /// 都可能整个生命周期不写入，不该为容量预占这份内存。空表时 `count == 0`，
+    /// 所有读取路径都只按 `count` / `index` 取值，不会访问 `ring`。
+    private var ring: [HTTPTransaction?] = []
     private var head = 0        // 最旧一条的位置
     private var count = 0
     /// id → 环形下标。更新状态时不必线性扫描。
@@ -79,8 +84,6 @@ final class TransactionStore: @unchecked Sendable {
         self.previewMaxEntries = max(1, previewMaxEntries)
         self.previewSingleBodyLimit = max(1, previewSingleBodyLimit)
         self.previewMaxTotalBytes = max(1, previewMaxTotalBytes)
-        self.ring = Array(repeating: nil, count: self.capacity)
-        self.index.reserveCapacity(self.capacity)
     }
 
     // MARK: - 写入
@@ -97,6 +100,10 @@ final class TransactionStore: @unchecked Sendable {
                                           response: nil,
                                           startedAt: Date())
         lock.lock(); defer { lock.unlock() }
+        if ring.isEmpty {
+            ring = Array(repeating: nil, count: capacity)
+            index.reserveCapacity(capacity)
+        }
         let slot: Int
         if count < capacity {
             slot = (head + count) % capacity
@@ -387,7 +394,7 @@ final class TransactionStore: @unchecked Sendable {
 
     func reset() {
         lock.lock(); defer { lock.unlock() }
-        ring = Array(repeating: nil, count: capacity)
+        ring = []
         index.removeAll(keepingCapacity: true)
         previews.removeAll(keepingCapacity: true)
         previewOrder.removeAll(keepingCapacity: true)
