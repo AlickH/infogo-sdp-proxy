@@ -1,0 +1,53 @@
+# NE 数据面性能实施状态（2026-12-12）
+
+对照 [`NE-PATH-PERF-CHECKLIST-2026-12.md`](NE-PATH-PERF-CHECKLIST-2026-12.md)
+的离线实施记录。清单仍是唯一验收口径，本文只做交接摘要。
+
+## 代码范围
+
+基线 `bfa7032`（只含清单文档）之后的实现提交覆盖 P0–P3 的绝大部分子项：
+
+- P0：PROCESS 查询异步化（pumpQueue/processBatch/挂起回放）、协议嗅探跳过、
+  RequestLog 事件懒物化、Smart/load-balance 组解析缓存、healthEpoch 显式失效、
+  RuleHitStore/ProtocolSniffer 数值键、hint 数值键。
+- P1：pinned 16 项直接映射缓存、IPv6 分类/NAT 数值化、UDP 键数值化、
+  EI 缓存/单调时钟/peer 去重、Hysteria2 UDP 批量发送、lwip-direct 批量输入、
+  hev/NativeRelay 块大小 A/B 开关、SOCKS 握手计时源精简。
+- P2：DirectTCP 读缓冲复用、QUIC 有序流 id/sendable 集合、QUIC 复用缓冲懒分配、
+  lwip-direct 批量输入、回调同队列快速路径。
+- P3：L3 原子计数、pcap 原子 active、TS 状态单次生成、release 日志默认 info、
+  ruleset vnode 监听、state.json 15 秒、liveSnapshot revision 缓存、
+  relay 流量 O(1) 累计、TransactionStore 懒分配、FakeIP 字符串索引移除。
+- 指标：state.json `perf` 暴露 PROCESS/组缓存/pinned 命中、pump 批耗时、
+  PROCESS 查询耗时；`metrics` 暴露写回合并比与 UDP 包计数。
+
+## 未完成或部分完成
+
+| 项 | 原因 |
+|---|---|
+| 第 0 章四组基线 | 需要真机 Release 包并重启隧道 |
+| P0-1.4 pump 挂起/回放用例、1.5 验收 | 需要可注入的 NEPacketTunnelFlow 或真机 |
+| P0-2.4/2.5 50/100 成员基准 | 需要运行中的组解析路径与压测 |
+| P0-3.5、P1-4/P2-1 各 A/B | 需要同一节点、同一负载的三档/阶段对比 |
+| P2-4.2/4.3 完整批内提交 | 当前只做了首包锁外化/1 秒活跃刷新；完整批量需运行时验证 |
+| P2-4.5/4.6、P3-1.4、P3-2.6、P3-3.4 | 验收/锁统计，需要真机 |
+| P3-3.1 FakeIP 分级上限 | 活跃域名计数不可得，提前淘汰会改 DNS 分配语义，需产品决策 |
+| 5.4 E2E、5.5 最终基线 | 需要真机安装与测量 |
+
+## 已验证
+
+- `xcodebuild -scheme FlameNE`：Swift 编译 **0 error**；最终停在
+  `Embed FlameHelper` 的 codesign（本机无签名身份，环境限制）。
+- `scripts/run-ne-perf-selftests.sh`：十项自检全 PASS（smart 50、PROCESS 8、
+  ProtocolSniffer 4、DNS 42、HY2 UDP 35、pending 7、握手/驱逐/lwip/QUIC 全过）。
+- BugProperty Suite03/04 通过；Suite05 的 WireGuard replay-window 用例失败属
+  未改动代码的既有问题。
+
+## 用户醒来后的步骤
+
+1. 构建 Release 并安装到真机；必要时先确认官方 Tailscale 远程通路可用。
+2. 跑 `scripts/run-ne-perf-selftests.sh` 复核。
+3. 按清单附录 A 采集基线，填写 `docs/NE-PATH-PERF-BASELINE.md`。
+4. 用环境变量做 A/B：`SDP_PROCESS_LOOKUP=sync`、`SDP_HEV_TCP_BUFFER`、
+   `SDP_LWIP_INPUT_BATCH=0`、`SDP_RELAY_CHUNK`；每档至少 3 轮。
+5. 回填清单 0.1/4.2/5.3–5.5，按附录 B 判定；未达标项记录后续工作包。
