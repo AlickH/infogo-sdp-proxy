@@ -508,7 +508,8 @@ final class PacketDispatcher: @unchecked Sendable {
         let upstreams = dnsUpstreams
         let inSeq = inboundSeq
         lock.unlock()
-        let outSeq = UInt64(writeback.stats().totalPackets)
+        let wbStats = writeback.stats()
+        let outSeq = UInt64(wbStats.totalPackets)
         fakeNATLock.lock()
         let natCount = fakeNAT.count
         let flowNatCount = fakeFlowNAT.count
@@ -520,6 +521,10 @@ final class PacketDispatcher: @unchecked Sendable {
             "fakeFlowNATCount": flowNatCount,
             "inboundPackets": inSeq,
             "outboundPackets": outSeq,
+            "writeCalls": wbStats.totalCalls,
+            "writeMergeRatio": wbStats.totalCalls > 0
+                ? Double(wbStats.totalPackets) / Double(wbStats.totalCalls) : 0,
+            "writeFailedPackets": wbStats.failedPackets,
         ]
     }
 
