@@ -748,6 +748,10 @@ final class DnsProxy: @unchecked Sendable {
 
     private let responseCache = DNSResponseCache()
     private var inflight: [String: [(txID: UInt16, rejectFake: Bool, completion: @Sendable (Data?) -> Void)]] = [:]
+    /// 后台刷新单独记在集合里，不能复用 inflight：前台查询看到空的 waiter
+    /// 数组会加入等待，而后台刷新完成只删 inflight、不唤醒 waiter，导致前台
+    /// 查询空等到 2 秒超时并 SERVFAIL。
+    private var backgroundRefreshing: Set<String> = []
     private let inflightLock = NSLock()
     private var inflightMergedCount = 0
     var testUpstreamOverride: ((_ query: Data, _ domain: String, _ completion: @escaping @Sendable (Data?) -> Void) -> Void)?
@@ -969,11 +973,10 @@ final class DnsProxy: @unchecked Sendable {
                                           rejectFakeAnswers: Bool,
                                           overrideServers: [String]?) {
         inflightLock.lock()
-        if inflight[cacheKey] != nil {
+        guard backgroundRefreshing.insert(cacheKey).inserted else {
             inflightLock.unlock()
             return
         }
-        inflight[cacheKey] = []
         inflightLock.unlock()
 
         queryUpstream(query, domain: domain, rejectFakeAnswers: rejectFakeAnswers,
@@ -983,7 +986,7 @@ final class DnsProxy: @unchecked Sendable {
                 self.responseCache.insert(key: cacheKey, response: response)
             }
             self.inflightLock.lock()
-            self.inflight.removeValue(forKey: cacheKey)
+            self.backgroundRefreshing.remove(cacheKey)
             self.inflightLock.unlock()
         }
     }

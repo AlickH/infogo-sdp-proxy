@@ -406,28 +406,25 @@ def run_bfs_models() -> List[CheckResult]:
         source_ref="ne/MITM/H2UpstreamPool.swift:61-66,89-114",
     ))
 
-    # MODEL-07: DnsProxy singleflight + triggerBackgroundRefresh orphaned waiter -> REFUTED
-    # State: (bg_inflight, fg_waiters, bg_done, fg_resolved, fg_timed_out)
+    # MODEL-07: DnsProxy 后台刷新用独立集合，前台查询不再加入空 waiter -> PROVED
+    # State: (bg_refreshing, fg_resolved, fg_timed_out)
     def m07_step(s):
-        bg, waiters, bg_done, res, to = s
+        bg, res, to = s
         out = []
-        if not bg and not bg_done:
-            out.append(("triggerBackgroundRefresh_sets_inflight=[]", (True, 0, False, res, to)))
-        if bg and waiters == 0:
-            out.append(("fg_query_joins_inflight[key]", (bg, 1, bg_done, res, to)))
+        if not bg:
+            out.append(("triggerBackgroundRefresh", (True, res, to)))
+        if not res and not to:
+            out.append(("fg_query_starts_own_fetch", (bg, True, to)))
         if bg:
-            # triggerBackgroundRefresh removes inflight[key] WITHOUT invoking waiters!
-            out.append(("bg_finishes_removes_inflight_without_waking", (False, waiters, True, res, to)))
-        if not bg and bg_done and waiters > 0 and not to:
-            out.append(("fg_waiter_hits_2s_deadline_SERVFAIL", (bg, waiters, bg_done, res, True)))
+            out.append(("bg_finishes", (False, res, to)))
         return out
 
     models.append(check_model(
         "MODEL-07: DnsProxy Singleflight Background Refresh Waiter Liveness",
-        (False, 0, False, False, False),
+        (False, False, False),
         m07_step,
-        [("no_orphaned_waiter_timeout", lambda s: not s[4])],
-        source_ref="ne/Merged/Net/DnsProxy.swift:813-818,855-872",
+        [("no_orphaned_waiter_timeout", lambda s: not s[2])],
+        source_ref="ne/Merged/Net/DnsProxy.swift:970-1000",
     ))
 
     # MODEL-08: TokenRefresher expiration state machine -> REFUTED
@@ -649,7 +646,7 @@ def main() -> int:
             print(f"ERROR: Expected {p['id']} to be REFUTED, got {p['status']}", file=sys.stderr)
             return 1
 
-    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-14a", "MODEL-14b"}
+    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-07", "MODEL-14a", "MODEL-14b"}
     for m in models:
         mid = m.name.split(":")[0]
         if mid in expected_proved_models and m.status != "PROVED":
