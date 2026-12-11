@@ -1557,7 +1557,7 @@ struct OverviewCardLayoutPopover: View {
                         .toggleStyle(.switch)
                         .controlSize(.mini)
                     }
-                    .padding(.vertical, 2)
+                    .frame(height: 20)
                     .listRowInsets(EdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10))
                     .listRowBackground(Color.clear)
                 }
@@ -1569,7 +1569,8 @@ struct OverviewCardLayoutPopover: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
-            .frame(height: min(380, CGFloat(displayed.count) * 34 + 8))
+            .environment(\.defaultMinListRowHeight, 30)
+            .frame(height: min(400, CGFloat(displayed.count) * 30))
             .background(
                 Color.primary.opacity(0.045),
                 in: RoundedRectangle(cornerRadius: 10, style: .continuous)
