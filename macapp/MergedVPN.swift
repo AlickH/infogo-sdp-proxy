@@ -58,8 +58,16 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
 
     private var manager: NETunnelProviderManager?
     /// 所有 saveToPreferences 串行执行：两次并发保存会让后一次基于
-    /// 旧的内存状态覆盖前一次。
+    /// 旧的内存状态覆盖前一次。注意 saveToPreferences 本身是异步的，
+    /// 只把调用放进串行队列并不能串行化完成；这里用 pending 队列等到
+    /// 上一次 save+loadFromPreferences 完成后再启动下一次。
     private let neSaveQueue = DispatchQueue(label: "com.alick.sdp.vpn.save")
+    private struct PendingSave: @unchecked Sendable {
+        let manager: NETunnelProviderManager
+        let completion: (Error?) -> Void
+    }
+    private var pendingSaves: [PendingSave] = []
+    private var saveInFlight = false
     private let logQueue = DispatchQueue(label: "com.alick.sdp.vpn.log", qos: .utility)
     private var onDemandSaveGeneration = 0
     private var wantedSaveGeneration = 0
@@ -310,18 +318,42 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                                  completion: @escaping (Error?) -> Void) {
         nonisolated(unsafe) let target = mgr
         nonisolated(unsafe) let done = completion
-        neSaveQueue.async {
-            target.saveToPreferences { error in
-                guard error == nil else {
-                    DispatchQueue.main.async { done(error) }
-                    return
-                }
-                // 保存后回读，确认系统接受的字段与内存一致；调用方的
-                // completion 会拿到回读错误，而不是盲目假设保存成功。
-                target.loadFromPreferences { loadErr in
-                    DispatchQueue.main.async { done(loadErr) }
-                }
+        neSaveQueue.async { [weak self] in
+            guard let self else {
+                DispatchQueue.main.async { done(nil) }
+                return
             }
+            self.pendingSaves.append(PendingSave(manager: target, completion: done))
+            self.startNextSaveLocked()
+        }
+    }
+
+    /// 只在 neSaveQueue 上调用；上一次 saveToPreferences + 回读完成后才启动下一条。
+    private func startNextSaveLocked() {
+        guard !saveInFlight, !pendingSaves.isEmpty else { return }
+        saveInFlight = true
+        let item = pendingSaves.removeFirst()
+        nonisolated(unsafe) let target = item.manager
+        target.saveToPreferences { [weak self] error in
+            guard let self else { return }
+            if let error {
+                self.finishSave(item, error)
+                return
+            }
+            // 保存后回读，确认系统接受的字段与内存一致；调用方的
+            // completion 会拿到回读错误，而不是盲目假设保存成功。
+            target.loadFromPreferences { [weak self] loadErr in
+                self?.finishSave(item, loadErr)
+            }
+        }
+    }
+
+    private func finishSave(_ item: PendingSave, _ error: Error?) {
+        neSaveQueue.async { [weak self] in
+            guard let self else { return }
+            self.saveInFlight = false
+            DispatchQueue.main.async { item.completion(error) }
+            self.startNextSaveLocked()
         }
     }
 

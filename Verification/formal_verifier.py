@@ -515,25 +515,25 @@ def run_bfs_models() -> List[CheckResult]:
         source_ref="ne/Capture/CaptureSession.swift:150-230, BodyStore.swift:94-134",
     ))
 
-    # MODEL-12: MergedVPN neSaveQueue async saveToPreferences overlap -> REFUTED
-    # State: (inflight_saves, overlap_seen)
+    # MODEL-12: MergedVPN 用 pending 队列串行化异步 saveToPreferences -> PROVED
+    # State: (pending, in_flight)
     def m12_step(s):
-        inf, ov = s
+        pending, inflight = s
         out = []
-        if inf < 2:
-            # neSaveQueue.async dispatches async saveToPreferences and returns immediately
-            ninf = inf + 1
-            out.append(("dispatch_async_saveToPreferences", (ninf, ov or ninf > 1)))
-        if inf > 0:
-            out.append(("saveToPreferences_callback", (inf - 1, ov)))
+        if pending < 2:
+            out.append(("enqueue_save", (pending + 1, inflight)))
+        if inflight == 0 and pending > 0:
+            out.append(("start_next_save", (pending - 1, 1)))
+        if inflight == 1:
+            out.append(("save_and_reload_finishes", (pending, 0)))
         return out
 
     models.append(check_model(
         "MODEL-12: MergedVPN neSaveQueue Async Serialization",
-        (0, False),
+        (0, 0),
         m12_step,
-        [("at_most_one_saveToPreferences_inflight", lambda s: not s[1])],
-        source_ref="macapp/MergedVPN.swift:298-315",
+        [("at_most_one_saveToPreferences_inflight", lambda s: s[1] <= 1)],
+        source_ref="macapp/MergedVPN.swift:330-390",
     ))
 
     # MODEL-13: tsbridge wgPacketDevice.markUp() vs Close() send-on-closed-channel -> REFUTED
@@ -648,7 +648,7 @@ def main() -> int:
             print(f"ERROR: Expected {p['id']} to be REFUTED, got {p['status']}", file=sys.stderr)
             return 1
 
-    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-07", "MODEL-08", "MODEL-11", "MODEL-14a", "MODEL-14b"}
+    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-07", "MODEL-08", "MODEL-11", "MODEL-12", "MODEL-14a", "MODEL-14b"}
     for m in models:
         mid = m.name.split(":")[0]
         if mid in expected_proved_models and m.status != "PROVED":
