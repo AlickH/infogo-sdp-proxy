@@ -304,12 +304,12 @@ final class TSEngine: TunnelEngine {
         // 用状态轮询（App 每 2s 一次）复核一次，变了就重算路由并重建
         // NE 设置。只在启动时读一次会让「后来才出现的 exit node / 路由」
         // 永远不生效。
-        refreshTopologyIfNeeded()
+        refreshTopologyIfNeeded(status: obj)
     }
 
     /// 状态拓扑变化 → 重算 prepare + 通知 MergedProvider 重建设置。
-    private func refreshTopologyIfNeeded() {
-        let status = statusDict()
+    /// 复用 `logStatus` 已经解析出的状态，避免一轮轮询生成两遍 JSON。
+    private func refreshTopologyIfNeeded(status: [String: Any]) {
         let fingerprint = Self.topology(of: status)
         guard !fingerprint.isEmpty, fingerprint != lastTopology else { return }
         let previousRoutes = routes

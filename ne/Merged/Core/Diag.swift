@@ -45,7 +45,12 @@ enum Diag {
     nonisolated(unsafe) private static var flushScheduled = false
     nonisolated(unsafe) private static var wroteSinceSizeCheck = 0
     private static let levelLock = NSLock()
+    #if DEBUG
     nonisolated(unsafe) private static var _minLevel: Level = .verbose
+    #else
+    /// release 默认只落 info 及以上：verbose 的连接级日志在短连接密集时是固定写盘税。
+    nonisolated(unsafe) private static var _minLevel: Level = .info
+    #endif
     nonisolated(unsafe) private static var osLogCache: [String: OSLog] = [:]
 
     static var currentLogLevel: Level {
