@@ -572,8 +572,9 @@ def run_bfs_models() -> List[CheckResult]:
             target = "L3" if has_l3 else ("FINAL" if has_fin else "DIRECT")
             return [("dispatch_v6", (fam, has_l3, has_fin, target))]
         else:
-            # PacketDispatcher+Pump.swift:297-302: FINAL checked BEFORE L3 table!
-            target = "FINAL" if has_fin else ("L3" if has_l3 else "DIRECT")
+            # PacketDispatcher+Pump.swift:509-520: 与 IPv6 一致，L3 引擎路由
+            # 先于 FINAL（8d31a0d 的约定；此前 IPv4 分支回退成 FINAL 优先）。
+            target = "L3" if has_l3 else ("FINAL" if has_fin else "DIRECT")
             return [("dispatch_v4", (fam, has_l3, has_fin, target))]
 
     models.append(check_model(
@@ -588,7 +589,7 @@ def run_bfs_models() -> List[CheckResult]:
         ("v4", True, True, None),
         m14_step,
         [("l3_beats_final", lambda s: s[3] is None or s[3] == "L3")],
-        source_ref="ne/Merged/Core/PacketDispatcher+Pump.swift:297-302",
+        source_ref="ne/Merged/Core/PacketDispatcher+Pump.swift:509-520",
     ))
 
     # MODEL-15: helper/main.c table saturation + deploy.sh launch-before-stop race -> REFUTED
@@ -648,7 +649,7 @@ def main() -> int:
             print(f"ERROR: Expected {p['id']} to be REFUTED, got {p['status']}", file=sys.stderr)
             return 1
 
-    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-14a"}
+    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-14a", "MODEL-14b"}
     for m in models:
         mid = m.name.split(":")[0]
         if mid in expected_proved_models and m.status != "PROVED":

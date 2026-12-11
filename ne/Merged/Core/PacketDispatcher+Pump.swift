@@ -506,15 +506,21 @@ extension PacketDispatcher {
                         processPath: proc4?.path
                     )
                     let matched = rules?.matchedRule(for: ctx)
+                    // 三层职责与 IPv6 分支、8d31a0d 的约定一致：
+                    //   ① 用户规则；② 引擎自带路由；③ FINAL；④ 直连。
+                    // FINAL 不能抢占引擎路由，否则 WG 的 allowedIPs 会被
+                    // FINAL→DIRECT 抢走并写回 flow 形成回环。
                     if let matched, let engine = rules {
                         resolvedOutbound = engine.outbound(for: matched, context: ctx)
                         matchedRuleSource = matched.source
+                    } else if let engine = table?.match(dst)?.engine {
+                        resolvedOutbound = .tunnel(engine)
                     } else if let finalSource = rules?.finalRuleSource,
                               let final = rules?.finalOutbound(for: ctx) {
                         resolvedOutbound = final
                         matchedRuleSource = finalSource
-                    } else if let engine = table?.match(dst)?.engine {
-                        resolvedOutbound = .tunnel(engine)
+                    } else if let final = rules?.finalOutbound {
+                        resolvedOutbound = final
                     } else if let d = defaultOut {
                         resolvedOutbound = d
                     } else {
