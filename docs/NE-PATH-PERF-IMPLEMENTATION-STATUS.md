@@ -56,6 +56,8 @@
   改为 beginHandshake 返回旧索引并在设备侧摘除，MODEL-09 PROVED。
 - 2026-12-12：H2 chunked 终止块先发 END_STREAM 后 finishResponse 又补一次；
   加 endStreamSent 守卫并标记 responseEnded，MODEL-04 PROVED。
+- 2026-12-12：IP-RANGE 在 255.255.255.255 处 UInt32 回绕，额外产出
+  0.0.0.0/0；循环推进加回绕判断，PROOF-07 PROVED。
 
 ## 已验证
 
