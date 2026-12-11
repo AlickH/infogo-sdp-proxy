@@ -3926,6 +3926,14 @@ final class SwiftQUICConnection: @unchecked Sendable {
             nextPacketNumber[space] = number + 1
             let pnLength = QUICPacketCodec.packetNumberLengthForHeader(
                 packetNumber: number, largestAcked: largestAckedPacketNumber[space])
+            // RFC 9001 §5.4.2：短头包头保护采样需要 pnLength + payload + tagLength >= 20；
+            // 单独发 keep-alive PING(1B) 或短控制帧时补 PADDING(0x00) 凑足最小负载。
+            if !write.isPlaintext {
+                let minPayload = max(0, 20 - pnLength - write.tagLength)
+                if writer.count < minPayload {
+                    QUICFrame.padding(minPayload - writer.count).append(to: &writer)
+                }
+            }
             if usePosixFast, 1 + destination.count + pnLength + writer.count + 16 <= txBatchStride {
                 // 零分配批量发送快路径：直接在 txBatchBuf 槽位中组短包头、原地 AEAD 加密、原地加头保护，
                 // 满批（64 包）或循环结束时经 sendmsg_x 一次 syscall 发出。

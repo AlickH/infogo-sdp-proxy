@@ -210,6 +210,10 @@ struct MainWindowView: View {
         }
         .frame(minWidth: 900, minHeight: 560)
         .onAppear {
+            if let raw = MenuBarProcessLauncher.consumePendingSection(),
+               let target = MainSection(rawValue: raw) {
+                selection = target
+            }
             NEStateStore.shared.addObserver()
             OverviewTrafficStore.shared.startObserving(vpnOn: model.vpnOn)
             WiFiName.shared.startMonitoring()
@@ -233,6 +237,13 @@ struct MainWindowView: View {
             OverviewTrafficStore.shared.stopObserving()
             NEStateStore.shared.removeObserver()
             HelperGatewayStore.shared.stopCapabilityMonitoring()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .flameOpenSectionFromMenuBar)) { _ in
+            if let raw = MenuBarProcessLauncher.consumePendingSection(),
+               let target = MainSection(rawValue: raw) {
+                nav.path.removeAll()
+                selection = target
+            }
         }
         .onReceive(model.$vpnOn.removeDuplicates()) { on in
             OverviewTrafficStore.shared.updateVPNState(on)

@@ -1618,7 +1618,8 @@ final class DnsProxy: @unchecked Sendable {
         params.requiredInterface = iface
         let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
         let state = DoHState()
-        conn.stateUpdateHandler = { st in
+        conn.stateUpdateHandler = { [weak conn] st in
+            guard let conn else { return }
             switch st {
             case .ready:
                 state.lock.lock(); if state.sent { state.lock.unlock(); return }
@@ -1738,7 +1739,8 @@ final class DnsProxy: @unchecked Sendable {
         let conn = NWConnection(host: NWEndpoint.Host("223.5.5.5"),
                                 port: 53, using: params)
         state.conn = conn
-        conn.stateUpdateHandler = { st in
+        conn.stateUpdateHandler = { [weak conn] st in
+            guard let conn else { return }
             switch st {
             case .ready:
                 conn.send(content: query, completion: .contentProcessed { error in
@@ -1794,7 +1796,8 @@ final class DnsProxy: @unchecked Sendable {
                                 port: port, using: params)
         let state = DoQStreamState()
         state.conn = conn
-        conn.stateUpdateHandler = { st in
+        conn.stateUpdateHandler = { [weak conn] st in
+            guard let conn else { return }
             switch st {
             case .ready:
                 var framed = Data([UInt8(query.count >> 8), UInt8(query.count & 0xFF)])
@@ -1926,7 +1929,8 @@ final class DnsProxy: @unchecked Sendable {
         }
         timer.resume()
 
-        conn.stateUpdateHandler = { st in
+        conn.stateUpdateHandler = { [weak conn] st in
+            guard let conn else { return }
             switch st {
             case .ready:
                 conn.send(content: query, completion: .contentProcessed { err in
@@ -1988,7 +1992,8 @@ final class DnsProxy: @unchecked Sendable {
         }
         timer.resume()
 
-        conn.stateUpdateHandler = { st in
+        conn.stateUpdateHandler = { [weak conn] st in
+            guard let conn else { return }
             switch st {
             case .ready:
                 var framed = Data([UInt8(query.count >> 8), UInt8(query.count & 0xFF)])

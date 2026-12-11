@@ -515,6 +515,7 @@ final class SDPAppDelegate: NSObject, NSApplicationDelegate {
             { _, _, _, _, _ in
                 Task { @MainActor in
                     SDPAppDelegate.showInDock()
+                    NotificationCenter.default.post(name: .flameOpenSectionFromMenuBar, object: nil)
                 }
             },
             MenuBarAgentApp.activateUINotification as CFString,

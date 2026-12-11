@@ -167,14 +167,22 @@ final class MergedTunnel: @unchecked Sendable {
         loadAllFromDefaultsLocked()
     }
 
-    /// 轻量同步路由模式与全局目标（供菜单栏高频读取，避免重读全部 29 个配置键）。
+    /// 轻量同步菜单栏高频读取的状态（路由模式、全局目标、策略组选择、本地代理监听），避免重读全部配置键。
     func reloadRoutingFromDefaults() {
         let d = UserDefaults.standard
         let mode = RoutingMode.parse(d.string(forKey: Self.routingModeKey))
         let target = (d.string(forKey: Self.globalProxyKey) ?? "").trimmingCharacters(in: .whitespaces)
+        let sels = (d.dictionary(forKey: Self.selectionsKey) as? [String: String]) ?? [:]
+        let httpPort = d.object(forKey: Self.localHTTPPortKey) as? Int ?? 11096
+        let socksPort = d.object(forKey: Self.localSOCKSPortKey) as? Int ?? 11095
+        let allowLAN = d.bool(forKey: Self.localAllowLANKey)
         lock.lock()
         _routingMode = mode
         _globalProxy = target
+        _selections = sels
+        _localHTTPPort = httpPort
+        _localSOCKSPort = socksPort
+        _localAllowLAN = allowLAN
         lock.unlock()
     }
 

@@ -62,6 +62,7 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
     private let txQueue = DispatchQueue(label: "com.alick.flame.easytier.tx", qos: .userInitiated)
     private var tasks: [Task<Void, Never>] = []
     private var loggedDeliveries = 0
+    private var lastPeriodicLogAt = Date.distantPast
 
     var supportsBatchedDeliver: Bool { true }
 
@@ -236,9 +237,19 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
     }
 
     func logStatus(_ reason: String) {
+        if reason == "periodic" {
+            let now = Date()
+            stateLock.lock()
+            let skip = now.timeIntervalSince(lastPeriodicLogAt) < 60
+            if !skip { lastPeriodicLogAt = now }
+            stateLock.unlock()
+            if skip { return }
+        }
         guard let data = engine.runningInfoData(),
               let text = String(data: data, encoding: .utf8) else { return }
-        Diag.log("easytier", "\(reason) \(text)")
+        // 显式按 .info 输出：JSON 内 events 含历史「失败/错误」字样，不能让
+        // inferredLevel 误判为 .error 每轮刷盘。
+        Diag.log(.info, "easytier", "\(reason) \(text)")
     }
 
     /// DNS 接管路径直接问引擎，属于本引擎 zone 的名字就地回答。

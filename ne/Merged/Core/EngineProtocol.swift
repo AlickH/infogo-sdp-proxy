@@ -644,6 +644,14 @@ struct IPv6Prefix: Equatable {
         return (UInt16(packet[42]) << 8) | UInt16(packet[43])
     }
 
+    /// 从裸 IPv6 包里取源端口（TCP/UDP）。与 `destinationPort` 同口径，仅处理无扩展头情形。
+    static func sourcePort(of packet: Data) -> UInt16? {
+        guard packet.count >= 42, (packet[0] >> 4) == 6 else { return nil }
+        let proto = packet[6]
+        guard proto == 6 || proto == 17 else { return nil }
+        return (UInt16(packet[40]) << 8) | UInt16(packet[41])
+    }
+
     /// 源地址（字节 8...23），仅用于诊断日志
     static func source(of packet: Data) -> [UInt8]? {
         guard packet.count >= 40, (packet[0] >> 4) == 6 else { return nil }

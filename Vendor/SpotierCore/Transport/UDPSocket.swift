@@ -129,9 +129,9 @@ final class UDPSocket: @unchecked Sendable {
         source.setEventHandler { [weak self] in
             self?.drain()
         }
-        source.setCancelHandler { [weak self] in
-            guard let self else { return }
-            close(self.fd)
+        let fdValue = fd
+        source.setCancelHandler {
+            close(fdValue)
         }
         readSource = source
         source.resume()

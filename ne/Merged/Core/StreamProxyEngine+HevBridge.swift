@@ -26,6 +26,13 @@ extension StreamProxyEngine {
         socksUser = "u" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
         socksPass = "p" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
 
+        #if os(macOS)
+        let hevTcpBufferSize = 262_144
+        #else
+        // iOS NE 物理内存硬上限约 50 MiB：256 并发流 × 256 KiB = 64 MiB 会直接撞穿 Jetsam，
+        // iOS 下压到 64 KiB（满载 ~16 MiB）兼顾吞吐与内存红线。
+        let hevTcpBufferSize = 65_536
+        #endif
         let yaml = """
         tunnel:
           name: utun0
@@ -43,8 +50,8 @@ extension StreamProxyEngine {
           log-level: warn
           # 8KB 的 TCP buffer 在 100-300ms RTT 链路上会把单流吞吐压到
           # 几百 Kbps；YouTube 预览图/网页并发加载会明显慢于 Surge。
-          # 提到 256KB，避免 lwIP 窗口成为瓶颈。
-          tcp-buffer-size: 262144
+          # macOS 提到 256KB 避免 lwIP 窗口成为瓶颈；iOS 受 50MiB 限制降到 64KB。
+          tcp-buffer-size: \(hevTcpBufferSize)
         """
         let yamlBytes = Array(yaml.utf8)
         running = true

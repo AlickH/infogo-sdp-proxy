@@ -44,7 +44,6 @@ enum GeneralItemKind: String, Hashable, CaseIterable {
     case alwaysRawTCPKeywords
     case interfaceName
     case globalClientFingerprint
-    case findProcessMode
     case logLevel
 }
 

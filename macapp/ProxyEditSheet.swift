@@ -1121,7 +1121,7 @@ struct EasyTierPeersSheet: View {
     }
 }
 
-private struct EasyTierPeerEntry: Identifiable {
+struct EasyTierPeerEntry: Identifiable {
     let id: Int
     let hostname: String
     let ipv4: String
@@ -1185,7 +1185,7 @@ private struct EasyTierPeerEntry: Identifiable {
     }
 }
 
-private struct EasyTierStatusSnapshot {
+struct EasyTierStatusSnapshot {
     let running: Bool
     let localHostname: String
     let localIPv4: String

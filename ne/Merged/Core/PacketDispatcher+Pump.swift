@@ -113,6 +113,9 @@ extension PacketDispatcher {
                     } else {
                         // IPv6 走用户规则：若命中假 IPv6（fdfe:dcba:9876::/64），反查出的 domain
                         // 填进 MatchContext，使 DOMAIN / DOMAIN-SUFFIX / RULE-SET 对 IPv6 生效。
+                        let proc6: HelperProcessLookup.ProcessInfo? = (rules?.needsProcess == true)
+                            ? IPv6Prefix.sourcePort(of: packet).flatMap { HelperProcessLookup.lookup(sourcePort: $0) }
+                            : nil
                         let ctx6 = MatchContext(
                             destination: 0,
                             destination6: dst6,
@@ -120,7 +123,9 @@ extension PacketDispatcher {
                             domain: domain6,
                             ipProtocol: IPv6Prefix.ipProtocol(of: packet),
                             source6: IPv6Prefix.source(of: packet),
-                            inType: "TUN"
+                            inType: "TUN",
+                            processName: proc6?.name,
+                            processPath: proc6?.path
                         )
                         if let matched = rules?.matchedRule(for: ctx6), let engine = rules {
                             outbound6 = engine.outbound(for: matched, context: ctx6)
@@ -298,6 +303,9 @@ extension PacketDispatcher {
                        Profile.GeneralSettings.isSimpleHostname(d) {
                         resolvedOutbound = .direct
                     } else {
+                        let proc4: HelperProcessLookup.ProcessInfo? = (rules?.needsProcess == true)
+                            ? hdr.srcPort.flatMap { HelperProcessLookup.lookup(sourcePort: $0) }
+                            : nil
                         let ctx = MatchContext(
                             destination: dst,
                             port: hdr.dstPort,
@@ -306,7 +314,9 @@ extension PacketDispatcher {
                             source: hdr.src,
                             inType: "TUN",
                             sniffedProtocol: sniff.proto,
-                            realIP: realIP
+                            realIP: realIP,
+                            processName: proc4?.name,
+                            processPath: proc4?.path
                         )
                         let matched = rules?.matchedRule(for: ctx)
                         if let matched, let engine = rules {

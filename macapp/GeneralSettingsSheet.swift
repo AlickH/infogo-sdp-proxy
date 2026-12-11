@@ -280,11 +280,7 @@ struct GeneralPane: View {
                 }
             }
 
-            Section("进程与 GeoIP") {
-                navRow("进程匹配模式",
-                       summary: findProcessModeSummary) {
-                    nav.push(.generalItem(.findProcessMode))
-                }
+            Section("GeoIP") {
                 boolRow("GeoData 模式",
                         subtitle: "使用 .dat 规则库替代 .mmdb，开启后支持 GeoSite 分类匹配。",
                         isOn: g.geodataMode ?? false) { val in
@@ -364,14 +360,6 @@ struct GeneralPane: View {
         case "random": return "随机"
         case "none": return "禁用"
         default: return "默认"
-        }
-    }
-
-    private var findProcessModeSummary: String {
-        switch (g.findProcessMode ?? "strict").lowercased() {
-        case "always": return "始终匹配"
-        case "off": return "关闭"
-        default: return "按需匹配"
         }
     }
 
@@ -743,20 +731,6 @@ struct GeneralItemDetailPage: View {
                     ("none", "禁用", "禁用 TLS 指纹伪装。")
                 ],
                 onSelect: { val in updateGeneral { $0.globalClientFingerprint = val.isEmpty ? nil : val } }
-            )
-        case .findProcessMode:
-            GeneralChoiceDetailPage(
-                title: "进程匹配模式",
-                key: "find-process-mode",
-                footer: "控制 PROCESS-NAME / PROCESS-PATH 规则匹配本地进程的策略。",
-                selection: g.findProcessMode ?? "strict",
-                readOnly: readOnly,
-                options: [
-                    ("strict", "按需匹配（推荐）", "仅在配置存在进程规则或需要时查询进程信息。"),
-                    ("always", "始终匹配", "为每条连接始终查询来源进程。"),
-                    ("off", "关闭", "完全关闭进程匹配以减少系统调用开销。")
-                ],
-                onSelect: { val in updateGeneral { $0.findProcessMode = val } }
             )
         case .logLevel:
             GeneralChoiceDetailPage(

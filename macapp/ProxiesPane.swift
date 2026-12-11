@@ -23,6 +23,7 @@ struct ProxiesPane: View {
     /// 状态轮询把整页重绘并卡住刷新图标动画；改为仅监听 `selfIPs` 变化。
     private let ts = AppModel.shared?.ts
     @State private var tailscaleIP: String? = ProxiesPane.extractTailscaleIP(AppModel.shared?.ts.selfIPs ?? [])
+    @State private var easytierIPs: [String: String] = [:]
     @State private var sdpNeedsRelogin: Bool = ProxiesPane.computeSDPNeedsRelogin()
 
     /// 折叠态按「区块 + 协议档」分别记：只折叠 VPN 那一块，不该把标准代理
@@ -67,9 +68,20 @@ struct ProxiesPane: View {
         .onReceive(sdpReloginPublisher) { needs in
             sdpNeedsRelogin = needs
         }
+        .onReceive(MergedVPN.shared.$on.removeDuplicates()) { isOn in
+            if isOn {
+                refreshEasyTierIPs()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    refreshEasyTierIPs()
+                }
+            } else {
+                if !easytierIPs.isEmpty { easytierIPs = [:] }
+            }
+        }
         .onAppear {
             sdpNeedsRelogin = Self.computeSDPNeedsRelogin()
             refreshProviderNodeCounts()
+            refreshEasyTierIPs()
             if let ts {
                 tailscaleIP = Self.extractTailscaleIP(ts.selfIPs)
                 if store.mergedProxies.contains(where: {
@@ -82,9 +94,11 @@ struct ProxiesPane: View {
         }
         .onChange(of: store.effective.proxies.count) { _, _ in
             refreshProviderNodeCounts()
+            refreshEasyTierIPs()
         }
         .onChange(of: store.activeID) { _, _ in
             refreshProviderNodeCounts()
+            refreshEasyTierIPs()
         }
         .sheet(item: $sheet) { sheet in
             switch sheet {
@@ -526,9 +540,25 @@ struct ProxiesPane: View {
         if (lower == "tailscale" || lower == "ts"), let ip = tailscaleIP {
             return ip
         }
-        // EasyTier 卡片左下角展示首个启动对等节点（和 WireGuard 展示 endpoint 一致）；
-        // 未填 peers 时退回虚拟 IPv4 或网络名。
+        // WireGuard 卡片左下角优先展示本机虚拟 IP（与 Tailscale 保持一致），未填时退回 endpoint。
+        if lower == "wireguard" || lower == "wg" {
+            let rawAddress = p.fields["address"] ?? p.fields["ip"] ?? p.fields["ipv4"] ?? ""
+            if let virtualIP = Self.extractPrimaryIP(from: rawAddress) {
+                return virtualIP
+            }
+            if let endpoint = p.fields["endpoint"], !endpoint.isEmpty { return endpoint }
+            return ""
+        }
+        // EasyTier 卡片左下角优先展示运行时分配的组网虚拟 IP（含 DHCP），
+        // 隧道未连或未拿到时退回配置的 virtual-ipv4 / 网络名 / 首个对等节点。
         if lower == "easytier" || lower == "et" {
+            if let runtimeIP = easytierIPs[p.name], !runtimeIP.isEmpty {
+                return runtimeIP
+            }
+            if let ipv4 = Self.extractPrimaryIP(from: p.fields["virtual-ipv4"] ?? "") {
+                return ipv4
+            }
+            if let net = p.fields["network-name"], !net.isEmpty { return net }
             if let peers = p.fields["peers"] {
                 let firstPeer = peers
                     .split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == " " || $0 == "\t" })
@@ -536,8 +566,6 @@ struct ProxiesPane: View {
                     .first { !$0.isEmpty }
                 if let firstPeer { return firstPeer }
             }
-            if let ipv4 = p.fields["virtual-ipv4"], !ipv4.isEmpty { return ipv4 }
-            if let net = p.fields["network-name"], !net.isEmpty { return net }
             return ""
         }
         if let server = p.fields["server"], let port = p.fields["port"] {
@@ -555,6 +583,46 @@ struct ProxiesPane: View {
     /// 只显示 v4——v6 那一长串会把副标题撑爆。
     private static func extractTailscaleIP(_ ips: [String]) -> String? {
         ips.first { !$0.contains(":") } ?? ips.first
+    }
+
+    /// 从逗号/空白分隔的 IP/CIDR 列表里提取主虚拟 IP（优先 IPv4，去掉 `/掩码` 后缀）。
+    private static func extractPrimaryIP(from raw: String) -> String? {
+        let items = raw
+            .split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == " " || $0 == "\t" })
+            .map { part -> String in
+                let trimmed = String(part).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let slash = trimmed.firstIndex(of: "/") {
+                    return String(trimmed[..<slash])
+                }
+                return trimmed
+            }
+            .filter { !$0.isEmpty }
+        return items.first { !$0.contains(":") } ?? items.first
+    }
+
+    private func refreshEasyTierIPs() {
+        let etNames = store.mergedProxies
+            .filter {
+                let t = $0.type.lowercased()
+                return t == "easytier" || t == "et"
+            }
+            .map(\.name)
+        guard !etNames.isEmpty else {
+            if !easytierIPs.isEmpty { easytierIPs = [:] }
+            return
+        }
+        for name in etNames {
+            MergedTunnel.fetchEasyTierStatus(engineName: name) { data in
+                guard let data,
+                      let snap = EasyTierStatusSnapshot.parse(data),
+                      let ip = Self.extractPrimaryIP(from: snap.localIPv4) else { return }
+                DispatchQueue.main.async {
+                    if easytierIPs[name] != ip {
+                        easytierIPs[name] = ip
+                    }
+                }
+            }
+        }
     }
 
     /// 只能查看、不能在这里改的节点。

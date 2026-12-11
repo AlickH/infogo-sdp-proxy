@@ -533,7 +533,7 @@ struct RulesPane: View {
 /// 规则类型的归类：同一类匹配方式共用一个图标色块，扫一眼就能分出域名、
 /// IP、规则集、端口协议等。类型列仍然写全名，图标只是快捷标识。
 enum RuleTypeCategory {
-    case domain, ip, geo, ruleSet, logic, transport, userAgent, match, other
+    case domain, ip, geo, ruleSet, logic, transport, userAgent, process, match, other
 
     init(_ type: String) {
         switch type.uppercased() {
@@ -551,6 +551,8 @@ enum RuleTypeCategory {
             self = .transport
         case "USER-AGENT":
             self = .userAgent
+        case "PROCESS-NAME", "PROCESS-PATH":
+            self = .process
         case "MATCH", "FINAL":
             self = .match
         default:
@@ -567,6 +569,7 @@ enum RuleTypeCategory {
         case .logic: return "arrow.triangle.branch"
         case .transport: return "cable.connector"
         case .userAgent: return "person.text.rectangle"
+        case .process: return "app.badge"
         case .match: return "flag.checkered"
         case .other: return "questionmark.circle"
         }
@@ -582,6 +585,7 @@ enum RuleTypeCategory {
         case .logic: return (0.47, 0.55, 0.80)
         case .transport: return (0.64, 0.50, 0.80)
         case .userAgent: return (0.91, 0.50, 0.90)
+        case .process: return (0.84, 0.56, 0.86)
         case .match: return (0.01, 0.75, 0.95)
         case .other: return (0.667, 0.05, 0.58)
         }
@@ -815,9 +819,10 @@ struct RuleEditSheet: View {
     var onSave: (RuleDraft) -> Void
     var onCancel: () -> Void
 
+    @ObservedObject private var helperStore = HelperGatewayStore.shared
     @State private var error = ""
 
-    private static let types: [String] = [
+    private static let baseTypes: [String] = [
         "DOMAIN",
         "DOMAIN-SUFFIX",
         "DOMAIN-KEYWORD",
@@ -844,6 +849,24 @@ struct RuleEditSheet: View {
         "MATCH",
     ]
 
+    private static let processTypes: [String] = [
+        "PROCESS-NAME",
+        "PROCESS-PATH",
+    ]
+
+    /// 进程规则仅在 macOS 且 FlameHelper 运行中时展示（编辑既有进程规则时也保留对应选项避免下拉空选）。
+    private var availableTypes: [String] {
+        var list = Self.baseTypes
+        #if os(macOS)
+        let currentUpper = draft.type.uppercased()
+        let showProcess = helperStore.isHelperRunning || Self.processTypes.contains(currentUpper)
+        if showProcess, let idx = list.firstIndex(of: "USER-AGENT") {
+            list.insert(contentsOf: Self.processTypes, at: idx + 1)
+        }
+        #endif
+        return list
+    }
+
     /// PROTOCOL 的合法取值。用下拉选，避免手打错大小写——这套取值是
     /// 大小写敏感的。
     private static let protocols = ["TCP", "UDP", "HTTP", "HTTPS", "QUIC", "STUN", "DNS"]
@@ -861,7 +884,7 @@ struct RuleEditSheet: View {
             Form {
                 Section {
                     Picker("类型", selection: $draft.type) {
-                        ForEach(Self.types, id: \.self) { t in
+                        ForEach(availableTypes, id: \.self) { t in
                             Text(t).tag(t)
                         }
                     }
@@ -974,6 +997,9 @@ struct RuleEditSheet: View {
                      onCancel: onCancel,
                      onConfirm: { save() })
         .frame(width: 460, height: 500)
+        .onAppear {
+            helperStore.pollStatus()
+        }
     }
 
     private var typeHint: String {
@@ -995,6 +1021,8 @@ struct RuleEditSheet: View {
         case "IN-PORT": return "按入站端口匹配（本地代理监听端口；TUN 没有端口）"
         case "PROTOCOL": return "按连接协议匹配，仅 TCP / UDP / DNS"
         case "USER-AGENT": return "按 User-Agent 匹配（大小写敏感，支持 * 和 ?）。仅对走系统代理的流量生效"
+        case "PROCESS-NAME": return "按来源进程名匹配（仅 macOS 生效，大小写不敏感，支持 * 和 ? 通配符，需运行后台服务）"
+        case "PROCESS-PATH": return "按来源进程可执行文件路径匹配（仅 macOS 生效，大小写不敏感，支持 * 和 ? 通配符，需运行后台服务）"
         case "DOMAIN-WILDCARD": return "主机名整串匹配通配符：* 任意多字符、? 单字符、[abc] 字符类"
         case "RULE-SET": return "引用 rule-providers 里的规则集，值填名称或规则集 URL"
         case "AND": return "所有子条件都命中才命中，如 ((DOMAIN-SUFFIX,a.com),(PROTOCOL,TCP))"
@@ -1024,6 +1052,8 @@ struct RuleEditSheet: View {
         case "IN-PORT": return "11095"
         case "PROTOCOL": return "TCP"
         case "USER-AGENT": return "Instagram*"
+        case "PROCESS-NAME": return "curl 或 Google Chrome*"
+        case "PROCESS-PATH": return "/Applications/Safari.app/*"
         case "DOMAIN-WILDCARD": return "api-*.example.com"
         case "RULE-SET": return "规则集名称，或 https://…/rules.yaml"
         case "AND", "OR": return "((DOMAIN-SUFFIX,example.com),(PROTOCOL,TCP))"

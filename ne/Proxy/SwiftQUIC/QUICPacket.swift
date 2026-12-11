@@ -358,6 +358,14 @@ enum QUICPacketCodec {
         }
 
         var payload = frames
+        // RFC 9001 §5.4.2：头保护样本从 pnOffset+4 起取 16 字节，要求
+        // pnLen + payload.count + tagLength >= 20；不足时用 PADDING(0x00) 补齐。
+        if !keys.isPlaintext {
+            let minPayload = max(0, 20 - packetNumberLength - keys.tagLength)
+            if payload.count < minPayload {
+                payload.append(contentsOf: repeatElement(UInt8(0), count: minPayload - payload.count))
+            }
+        }
         func assemble() -> [UInt8] {
             let lengthValue = UInt64(packetNumberLength + payload.count + keys.tagLength)
             var header = base
@@ -415,7 +423,18 @@ enum QUICPacketCodec {
             packet.append(contentsOf: ciphertext)
             return packet
         }
-        let totalCap = headerLen + frames.count + 16
+        // RFC 9001 §5.4.2：短头包（如单独 1 字节 PING 的 PTO 探测包）在 pnLen=1/2 时
+        // pnLen + frames.count + tagLength < 20，头保护采样会越界；不足时补 PADDING(0x00)。
+        let minPayload = max(0, 20 - packetNumberLength - keys.tagLength)
+        let payloadFrames: [UInt8]
+        if frames.count < minPayload {
+            var padded = frames
+            padded.append(contentsOf: repeatElement(UInt8(0), count: minPayload - frames.count))
+            payloadFrames = padded
+        } else {
+            payloadFrames = frames
+        }
+        let totalCap = headerLen + payloadFrames.count + 16
         return [UInt8](unsafeUninitializedCapacity: totalCap) { dst, initializedCount in
             guard let base = dst.baseAddress else { fatalError("QUIC 缓冲区分配失败") }
             base[0] = 0x40 | (keyPhase << 2) | UInt8(packetNumberLength - 1)
@@ -430,7 +449,7 @@ enum QUICPacketCodec {
                 let shift = UInt32((packetNumberLength - 1 - index) * 8)
                 base[pnOffset + index] = UInt8(truncatingIfNeeded: packetNumber >> UInt64(shift))
             }
-            let sealedLen: Int? = frames.withUnsafeBufferPointer { ptBuf in
+            let sealedLen: Int? = payloadFrames.withUnsafeBufferPointer { ptBuf in
                 keys.sealRaw(packetNumber: packetNumber,
                              aad: base, aadLen: headerLen,
                              plaintext: ptBuf.baseAddress, plaintextLen: ptBuf.count,

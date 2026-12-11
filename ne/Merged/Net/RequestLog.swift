@@ -823,3 +823,164 @@ final class RequestLog: @unchecked Sendable {
         rejectDedupe.removeAll(keepingCapacity: true)
     }
 }
+
+/// 供 NE 规则引擎按源端口反查本地进程（`PROCESS-NAME` / `PROCESS-PATH`）。
+///
+/// 仅在 macOS 且规则集实际包含进程规则（`RuleEngine.needsProcess == true`）时调用；
+/// 无进程规则时零开销。未安装或未运行 `FlameHelper` 时自动进入 5 秒退避，不阻塞数据面。
+enum HelperProcessLookup {
+    struct ProcessInfo: Sendable {
+        let name: String
+        let path: String
+    }
+
+    #if os(macOS)
+    private struct CacheEntry {
+        let info: ProcessInfo
+        let updatedAtNs: UInt64
+    }
+
+    private struct MappingPayload: Decodable {
+        struct PortEntry: Decodable {
+            let name: String
+            let path: String
+        }
+        let ports: [String: PortEntry]
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cache: [UInt16: CacheEntry] = [:]
+    nonisolated(unsafe) private static var helperUnavailableUntilNs: UInt64 = 0
+    nonisolated(unsafe) private static var lastFetchNs: UInt64 = 0
+
+    private static let entryTTLNs: UInt64 = 5_000_000_000        // 5s 端口缓存
+    private static let unavailableCooldownNs: UInt64 = 5_000_000_000 // Helper 离线退避 5s
+    private static let minFetchGapNs: UInt64 = 15_000_000        // 15ms 节流
+
+    static func lookup(sourcePort: UInt16) -> ProcessInfo? {
+        guard sourcePort > 0 else { return nil }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+
+        lock.lock()
+        if let hit = cache[sourcePort], nowNs &- hit.updatedAtNs < entryTTLNs {
+            lock.unlock()
+            return hit.info
+        }
+        if nowNs < helperUnavailableUntilNs {
+            lock.unlock()
+            return nil
+        }
+        lock.unlock()
+
+        // 推送源端口触发 FlameHelper 立即扫描（短连接刚建立时最关键）。
+        RequestLog.pushSourcePort(sourcePort)
+
+        if let info = fetchAndLookup(sourcePort: sourcePort, forceFetch: true) {
+            return info
+        }
+        // 新建连接首包可能领先于 FlameHelper 的 netstat 扫描约 10-20ms：
+        // 仅在 Helper 可达时做一次短暂重试（后续包已由 flow 钉住，不再进入规则匹配）。
+        let afterFirstNs = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        let unavailable = afterFirstNs < helperUnavailableUntilNs
+        lock.unlock()
+        guard !unavailable else { return nil }
+
+        usleep(18_000)
+        return fetchAndLookup(sourcePort: sourcePort, forceFetch: true)
+    }
+
+    private static func fetchAndLookup(sourcePort: UInt16, forceFetch: Bool) -> ProcessInfo? {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        if !forceFetch, nowNs &- lastFetchNs < minFetchGapNs {
+            let hit = cache[sourcePort]?.info
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+
+        guard let body = fetchMappingHTTP() else {
+            lock.lock()
+            helperUnavailableUntilNs = DispatchTime.now().uptimeNanoseconds &+ unavailableCooldownNs
+            lock.unlock()
+            return nil
+        }
+
+        guard let payload = try? JSONDecoder().decode(MappingPayload.self, from: body) else {
+            return nil
+        }
+
+        let ts = DispatchTime.now().uptimeNanoseconds
+        var found: ProcessInfo?
+        lock.lock()
+        lastFetchNs = ts
+        if cache.count > 4096 {
+            cache = cache.filter { ts &- $0.value.updatedAtNs < entryTTLNs }
+        }
+        for (portStr, entry) in payload.ports {
+            guard let p = UInt16(portStr), p > 0 else { continue }
+            let info = ProcessInfo(name: entry.name, path: entry.path)
+            cache[p] = CacheEntry(info: info, updatedAtNs: ts)
+            if p == sourcePort {
+                found = info
+            }
+        }
+        lock.unlock()
+        return found
+    }
+
+    private static func fetchMappingHTTP() -> Data? {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        var tv = timeval(tv_sec: 0, tv_usec: 80_000) // 80ms 超时，避免阻塞泵线程
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(19517).bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+
+        let connected = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connected == 0 else { return nil }
+
+        let req = "GET /mapping HTTP/1.1\r\nHost: 127.0.0.1:19517\r\nConnection: close\r\n\r\n"
+        let reqBytes = Array(req.utf8)
+        let sent = reqBytes.withUnsafeBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return -1 }
+            return send(fd, base, raw.count, 0)
+        }
+        guard sent == reqBytes.count else { return nil }
+
+        var response = Data()
+        response.reserveCapacity(16 * 1024)
+        var buf = [UInt8](repeating: 0, count: 8192)
+        while response.count < 4 * 1024 * 1024 {
+            let n = recv(fd, &buf, buf.count, 0)
+            if n > 0 {
+                response.append(contentsOf: buf[0..<n])
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                break
+            }
+        }
+
+        let sep = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        guard let range = response.range(of: sep) else { return nil }
+        return Data(response[range.upperBound...])
+    }
+    #else
+    static func lookup(sourcePort: UInt16) -> ProcessInfo? { nil }
+    #endif
+}

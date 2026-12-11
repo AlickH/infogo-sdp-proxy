@@ -151,6 +151,17 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             // 代理设置要在所有「是否拉起隧道」分支之前同步：隧道已在运行时
             // 走的是「仅显示状态」那条 return，放在后面就永远执行不到。
             self.syncProxySettingsIfNeeded(mgr)
+            // 按需连接关闭时，打开主界面 UI 只同步状态，绝不自动拉起 NE；
+            // NE 是否启动完全由用户手动点开关（或开启按需连接后的系统规则）决定。
+            guard self.onDemand else {
+                if mgr.isOnDemandEnabled {
+                    mgr.isOnDemandEnabled = false
+                    self.savePreferences(mgr) { _ in
+                        self.note("按需连接关闭，暂停残留 OnDemand")
+                    }
+                }
+                return
+            }
             // 若用户开启了「按需连接」，重新启动主 App 时恢复 autoStart 与 OnDemand，
             // 避免上一次「退出并断开」写入 autoStart=false 后导致重启 App 既不自动连接、OnDemand 也一直停用。
             if !self.autoStart && self.onDemand {
@@ -827,13 +838,23 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         note("全局出口 → \(trimmed.isEmpty ? "自动" : trimmed)")
     }
 
-    /// 从另一进程修改后同步最新的出站模式与全局出口。
+    /// 从另一进程修改后同步最新的出站模式、全局出口、按需连接与接管模式。
     func syncRoutingFromTunnel() {
         MergedTunnel.shared.reloadRoutingFromDefaults()
         let mode = MergedTunnel.shared.routingMode
         let gp = MergedTunnel.shared.globalProxy
         if routingMode != mode { routingMode = mode }
         if globalProxy != gp { globalProxy = gp }
+        let d = UserDefaults.standard
+        let od = d.object(forKey: Self.onDemandKey) == nil ? false : d.bool(forKey: Self.onDemandKey)
+        if onDemand != od { onDemand = od }
+        let tm: TakeoverMode
+        if let raw = d.string(forKey: Self.takeoverModeKey) {
+            tm = TakeoverMode.parse(raw)
+        } else {
+            tm = d.bool(forKey: Self.legacyProxyTakeoverKey) ? .proxyFirst : .full
+        }
+        if takeoverMode != tm { takeoverMode = tm }
     }
 
     /// 把 OnDemand 规则写进 manager（不 save，调用方决定何时保存）。

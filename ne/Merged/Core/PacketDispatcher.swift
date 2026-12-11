@@ -1044,7 +1044,8 @@ final class PacketDispatcher: @unchecked Sendable {
         reportedWriteFailed = stats.failedPackets
         if packets > 0 {
             let ratio = calls == 0 ? 0 : Double(packets) / Double(calls)
-            Diag.log("flow", "写回 \(packets) 包 / \(calls) 次调用（合并比 "
+            let level: Diag.Level = failed > 0 ? .error : .verbose
+            Diag.log(level, "flow", "写回 \(packets) 包 / \(calls) 次调用（合并比 "
                     + String(format: "%.1f", ratio) + "）失败 \(failed) 包")
         }
         for (engine, total) in stats.failedByEngine {

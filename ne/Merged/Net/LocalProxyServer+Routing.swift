@@ -296,12 +296,16 @@ extension LocalProxyServer {
 
     func plan(host: String, port: UInt16, userAgent: String?,
                       inType: String? = nil,
-                      inPort: UInt16? = nil) async throws -> UpstreamPlan {
+                      inPort: UInt16? = nil,
+                      sourcePort: UInt16? = nil) async throws -> UpstreamPlan {
         // 1) UA 规则优先：它只有这条路径能判定。
         let (uaRules, engine, matcher, excludeSimple): ([UserAgentRules.Rule]?, RuleEngine?, SkipMatcher, Bool) = {
             lock.lock(); defer { lock.unlock() }
             return (userAgentRules, ruleEngine, skipMatcher, excludeSimpleHostnames)
         }()
+        let proc: HelperProcessLookup.ProcessInfo? = (engine?.needsProcess == true)
+            ? sourcePort.flatMap { HelperProcessLookup.lookup(sourcePort: $0) }
+            : nil
 
         // skip-proxy / directRoutes 与 TUN 路径同一语义：命中后走物理网卡；
         // 但若命中 SDP 企业资源规则，仍由 SDP 接管（避免 `*.cn` 截胡企业域名）。
@@ -311,7 +315,8 @@ extension LocalProxyServer {
                 let probeCtx = MatchContext(destination: ip ?? 0, port: port, domain: host,
                                             ipProtocol: 6, source: 0x7F00_0001,
                                             source6: [UInt8](repeating: 0, count: 15) + [1],
-                                            inType: inType, inPort: inPort, realIP: ip)
+                                            inType: inType, inPort: inPort, realIP: ip,
+                                            processName: proc?.name, processPath: proc?.path)
                 if let matched = engine.matchedRule(for: probeCtx) {
                     let out = engine.outbound(for: matched, context: probeCtx)
                     if case .stream(_, let policy) = out,
@@ -352,7 +357,8 @@ extension LocalProxyServer {
                                       source: 0x7F00_0001,
                                       source6: [UInt8](repeating: 0, count: 15) + [1],
                                       inType: inType, inPort: inPort,
-                                      realIP: literalIP)
+                                      realIP: literalIP,
+                                      processName: proc?.name, processPath: proc?.path)
         guard let engine else { return .direct }
         let (matched, resolved) = await engine.matchedRuleResolvingIP(for: initialCtx) {
             await self.resolvedIP(for: host)
@@ -363,7 +369,8 @@ extension LocalProxyServer {
                                source: 0x7F00_0001,
                                source6: [UInt8](repeating: 0, count: 15) + [1],
                                inType: inType, inPort: inPort,
-                               realIP: ip)
+                               realIP: ip,
+                               processName: proc?.name, processPath: proc?.path)
         guard let matched else {
             // 未命中任何规则 → FINAL（带上下文以支持 smart 组）
             guard let final = engine.finalOutbound(for: ctx) else { return .direct }
@@ -394,14 +401,20 @@ extension LocalProxyServer {
         }
     }
 
+    private static func parsePort(from localAddress: String?) -> UInt16? {
+        guard let localAddress, let colon = localAddress.lastIndex(of: ":") else { return nil }
+        return UInt16(localAddress[localAddress.index(after: colon)...])
+    }
+
     func openUpstreamWithMeta(host: String, port: UInt16,
                               userAgent: String? = nil,
                               inType: String? = nil,
                               inPort: UInt16? = nil,
                               localAddress: String? = nil) async throws -> (stream: ByteStream, isProxy: Bool, group: String?, policy: String?, realIP: UInt32?) {
         do {
+            let srcPort = Self.parsePort(from: localAddress)
             switch try await plan(host: host, port: port, userAgent: userAgent,
-                                  inType: inType, inPort: inPort) {
+                                  inType: inType, inPort: inPort, sourcePort: srcPort) {
             case .direct:
                 return (try await direct(host: host, port: port), false, nil, nil, IPPrefix.parseIP(host))
             case .stream(let policy, let group, let ip):

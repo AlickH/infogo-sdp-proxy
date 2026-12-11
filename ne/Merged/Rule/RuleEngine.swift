@@ -40,6 +40,10 @@ struct MatchContext {
     /// rematch 出站写入的子规则名（mihomo metadata.SpecialRules）。
     /// 非 nil 时，匹配列表切换成顶层 `sub-rules` 里同名的那张表。
     var specialRules: String? = nil
+    /// 来源进程名（仅 macOS + FlameHelper 且规则包含 PROCESS-* 时按需反查）。
+    var processName: String? = nil
+    /// 来源进程完整路径（仅 macOS + FlameHelper 且规则包含 PROCESS-* 时按需反查）。
+    var processPath: String? = nil
 
     /// 供 PROTOCOL 规则使用的协议名。
     var protocolName: String? {
@@ -297,6 +301,10 @@ struct RoutingRule {
         case inType(String)
         /// 入站端口（本地代理监听端口；TUN 没有）。
         case inPort(PortCondition)
+        /// 来源进程名（仅 macOS + FlameHelper 生效；小写模式，支持 `*`/`?` 通配符）。
+        case processName(String)
+        /// 来源进程完整路径（仅 macOS + FlameHelper 生效；小写模式，支持 `*`/`?` 通配符）。
+        case processPath(String)
         /// 逻辑组合：AND/OR/NOT，子条件递归求值。
         case logical(LogicalOp, [Match])
         /// 兜底：永远命中（只能出现在最后）
@@ -324,6 +332,8 @@ struct RoutingRule {
     let noResolve: Bool
     /// 预计算：该规则条件是否依赖目的真实 IP（IP-CIDR / GEOIP / IP-ASN / IP-SUFFIX）。
     let needsIP: Bool
+    /// 预计算：该规则条件是否依赖来源进程信息（PROCESS-NAME / PROCESS-PATH）。
+    let needsProcess: Bool
 
     init(match: Match, outbound: Outbound, source: String, policy: String? = nil,
          rematch: RematchTarget? = nil, noResolve: Bool = false) {
@@ -337,6 +347,7 @@ struct RoutingRule {
         self.rematch = rematch
         self.noResolve = noResolve
         self.needsIP = Self.matchNeedsIP(match)
+        self.needsProcess = Self.matchNeedsProcess(match)
     }
 
     static func matchNeedsIP(_ match: Match) -> Bool {
@@ -345,6 +356,17 @@ struct RoutingRule {
             return true
         case .logical(_, let children):
             return children.contains(where: matchNeedsIP)
+        default:
+            return false
+        }
+    }
+
+    static func matchNeedsProcess(_ match: Match) -> Bool {
+        switch match {
+        case .processName, .processPath:
+            return true
+        case .logical(_, let children):
+            return children.contains(where: matchNeedsProcess)
         default:
             return false
         }
@@ -507,6 +529,26 @@ extension RoutingRule.Match {
             return Self.asciiCaseInsensitiveEquals(actual, want)
         case .inPort(let cond):
             return cond.matches(ctx.inPort)
+        case .processName(let pattern):
+            #if os(macOS)
+            guard let actual = ctx.processName, !actual.isEmpty else { return false }
+            if pattern.contains("*") || pattern.contains("?") {
+                return WildcardMatch.matches(pattern, actual, caseSensitive: false)
+            }
+            return actual.lowercased() == pattern
+            #else
+            return false
+            #endif
+        case .processPath(let pattern):
+            #if os(macOS)
+            guard let actual = ctx.processPath, !actual.isEmpty else { return false }
+            if pattern.contains("*") || pattern.contains("?") {
+                return WildcardMatch.matches(pattern, actual, caseSensitive: false)
+            }
+            return actual.lowercased() == pattern
+            #else
+            return false
+            #endif
         case .logical(let op, let children):
             switch op {
             case .and:
@@ -551,6 +593,8 @@ final class RuleEngine {
         let finalRule: RoutingRule?
         /// 预计算：该列表里是否有需要真实 IP 的规则（IP-CIDR / GEOIP / IP-ASN / IP-SUFFIX）。
         let needsResolvedIP: Bool
+        /// 预计算：该列表里是否有需要来源进程信息的规则（PROCESS-NAME / PROCESS-PATH）。
+        let needsProcess: Bool
         private let segments: [Segment]
 
         var isSubRule: Bool { name != nil }
@@ -562,6 +606,8 @@ final class RuleEngine {
 
             self.needsResolvedIP = rules.contains { $0.needsIP && !$0.noResolve }
                 || (finalRule.map { $0.needsIP && !$0.noResolve } ?? false)
+            self.needsProcess = rules.contains { $0.needsProcess }
+                || (finalRule?.needsProcess ?? false)
             self.segments = Self.compileSegments(rules)
         }
 
@@ -704,6 +750,8 @@ final class RuleEngine {
     /// 规则里是否有需要真实 IP 的类型（IP-CIDR / GEOIP）。
     /// 本地代理入口没有假 IP；只有确实存在这类规则时才值得做一次 DNS。
     let needsResolvedIP: Bool
+    /// 规则里是否有需要来源进程的类型（PROCESS-NAME / PROCESS-PATH，默认仅 macOS 生效）。
+    let needsProcess: Bool
 
     /// 策略名 → 出站。每次命中重新解析，让策略组的成员变化/故障冷却生效。
     private let resolvePolicy: (String) -> Outbound?
@@ -741,6 +789,8 @@ final class RuleEngine {
         self.defaultOutbound = defaultOutbound
         self.needsResolvedIP = main.needsResolvedIP
             || tables.values.contains(where: { $0.needsResolvedIP })
+        self.needsProcess = main.needsProcess
+            || tables.values.contains(where: { $0.needsProcess })
         self.resolvePolicy = resolvePolicy
         self.resolvePolicyWithContext = resolvePolicyWithContext
         self.dynamicPolicies = dynamicPolicies
@@ -1324,6 +1374,14 @@ final class RuleEngine {
                 return nil
             }
             return .inPort(cond)
+        case .processName:
+            let pattern = r.value.trimmingCharacters(in: .whitespaces).lowercased()
+            guard !pattern.isEmpty else { return nil }
+            return .processName(pattern)
+        case .processPath:
+            let pattern = r.value.trimmingCharacters(in: .whitespaces).lowercased()
+            guard !pattern.isEmpty else { return nil }
+            return .processPath(pattern)
         case .rematchName:
             let names = ProfileRule.rematchNames(r.value)
             guard !names.isEmpty else {

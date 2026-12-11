@@ -1838,6 +1838,10 @@ public struct ProfileRule: Equatable, Sendable {
         /// User-Agent。只在**系统代理入口**可用：客户端发 CONNECT 时带的
         /// 明文头。TUN 路径下 HTTPS 是密文，读不到。见 docs/ARCHITECTURE.md。
         case userAgent = "USER-AGENT"
+        /// 进程名匹配（默认仅 macOS + FlameHelper 生效；支持精确名与 `*`/`?` 通配符）。
+        case processName = "PROCESS-NAME"
+        /// 进程可执行文件完整路径匹配（默认仅 macOS + FlameHelper 生效；支持精确路径与 `*`/`?` 通配符）。
+        case processPath = "PROCESS-PATH"
         /// 引用一个规则集。VALUE 是 URL（Surge 风格）或 rule-providers
         /// 里定义的名称（Clash 风格）。
         case ruleSet = "RULE-SET"
