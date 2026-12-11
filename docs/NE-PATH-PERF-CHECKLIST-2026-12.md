@@ -56,7 +56,7 @@
 ### 0.3 硬约束
 
 - [x] 0.3.1 `PacketDispatcher.pump()` 的 `readPackets` 回调中禁止：同步 HTTP、`usleep`、文件 IO、`UserDefaults` 同步读写、同步 DNS、任何可能超过 1 ms 的等待。回调只 `pumpQueue.async` 转交（`PacketDispatcher+Pump.swift:71-80`），分类、规则、日志全在 pumpQueue。
-- [ ] 0.3.2 同一进程只能初始化一份 lwIP 全局状态；`hev` 与 `lwip-direct` 仍由 `processTCPStack` 互斥。
+- [x] 0.3.2 同一进程只能初始化一份 lwIP 全局状态；`hev` 与 `lwip-direct` 仍由 `processTCPStack` 互斥。证据：`ne/lwip_bridge.c:28,271-273` 单次 `lwip_init`；`StreamProxyEngine.swift:1115-1122` 首次选择后锁定 `processTCPStack`。
 - [ ] 0.3.3 新增 `.swift` 文件必须同步 `project.yml` 与 `SDP.xcodeproj`；禁止用 `xcodegen` 覆盖当前工程。
 - [x] 0.3.4 每项改动单独提交；提交信息写“为什么 + 改了什么 + 怎么验证”。本轮 30+ 提交均按此格式，见 4.1/4.2。
 - [ ] 0.3.5 行为变更必须有自检或 E2E 覆盖；性能改动至少给出前后两组基线数据。
@@ -182,10 +182,12 @@
 - [x] 3.3 `_lastActivity` 改单调纳秒，按 N 包或 100 ms 采样更新；去掉每包 `Date()`（send、touch、reportTraffic 三处一起改）。
 - [x] 3.4 peer 只在目标变化时登记；`canonicalPeerKey` 预计算或改数值键；512 项上限与淘汰保持。
 - [x] 3.5 payload：评估改用切片（注意保留整包的生命周期）或小包内联；若保留复制，在注释里写明内存/生命周期理由。
-- [~] 3.6 传输侧：
+- [x] 3.6 传输侧：
   - Hysteria2 `sendUDP` 增加批量接口，一次 `queue.async` 处理一批，减少每包帧 `Data` 分配；
   - `DirectUDPTransport.send` 缓存目标 `sockaddr`，去掉每包两次 `inet_pton`；
   - 回包 `formatAddress` 只在需要时格式化，或预计算回程 IPv4 头。
+
+  实现证据：Hysteria2 `sendUDP` 改为 `pendingUDPDatagrams` 入队 + 单次 drain（`Hysteria2SwiftClient.swift:535-612`）；`DirectUDPTransport.send` 缓存已解析 `sockaddr`（`DirectEgress.swift:974-990`）。
 - [~] 3.7 测试：HY2 UDP 自检、100k PPS、EI peer 变化、IPv6 UDP、Direct UDP。
 - [ ] 3.8 验收：PPS 上限与 CPU/包相对基线下降；EI 语义、回程源地址、丢包计数无回归。
 
