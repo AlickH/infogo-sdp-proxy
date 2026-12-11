@@ -35,14 +35,14 @@
 | 请求编排（Compose） | 新建、cURL 导入、历史复用、批量编辑、响应预览 | 新建发送、从流量复刻生成草稿、复制 cURL 导出；cURL 导入解析与历史列表未实现 | 部分实现 |
 | 过滤器 | 最多 10 个过滤器 AND/OR 组合，维度含 URL/Host/Query/请求头/响应头/请求正文/响应正文/状态码/方法/协议/客户端/IP/GraphQL/颜色/注释/时长/正文大小；保存过滤器 | 落盘过滤为关键词、通配模式、方法、状态码、噪声域名隐藏；会话浏览另有全文搜索；保存过滤器与按头/协议/时长/大小维度未实现 | 部分实现 |
 | 双面板视图 | Split View 双窗格独立过滤与检视 | 无 | 未实现 |
-| 按应用归因 | 按 App/域名查看流量 | 无进程归因（Packet Tunnel 无 PID 来源） | 未实现 |
+| 按应用归因 | 按 App/域名查看流量 | TUN 规则层已有进程名/路径反查（`HelperProcessLookup` 经 FlameHelper 按源端口取进程，仅 PROCESS 规则触发），MITM 事务未透传 | 部分实现 |
 | HAR 导入 | 导入 HAR、Proxyman Log、Charles 文件 | 无（仅导出） | 未实现 |
 | 导出格式 | Proxyman Log、HAR、CSV、Postman Collection | HAR | 部分实现 |
 | MCP/AI 集成 | 内置 MCP 服务，供 AI 助手读取流量、创建规则、重发请求 | 无 MCP 服务。ExternalController 为 Clash 兼容运行时控制 API，面向代理状态 | 未实现 |
 | CLI 工具 | `proxyman-cli` 导入导出规则、开关工具与系统代理、导出日志、管理证书 | 无抓包 CLI | 未实现 |
 | 移动端配套 | iOS/Android 真机与模拟器引导接入、模拟器零配置、自动脚本 | 无 companion 应用；局域网设备可手动指向本地代理并安装 CA，有设备发现列表 | 部分实现 |
 | 命令面板 | ⌘⇧P 命令面板，可固定常用动作 | 无 | 未实现 |
-| 团队共享 | Workspace 团队空间、日志共享、设置同步 | 无（仅 iCloud 配置文件同步） | 未实现（暂缓，见 3.4） |
+| 团队共享 | Workspace 团队空间、日志共享、设置同步 | 无（仅 iCloud 配置文件同步） | 未实现（暂缓，见 3.5） |
 | 检视器解码 | JSON/Tree/Hex/二进制/Protobuf 解码、语法高亮 | JSON/Form/文本/图片/Hex 模式，无 Protobuf/JWT/Tree 视图 | 部分实现 |
 | pcap 原始包捕获 | 无 | TUN 双向 pcapng，8 MiB 写队列、256 MiB 文件上限、目录清扫 | 已实现（本项目独有） |
 | 出站协议与分流 | 抓包目标为远程服务器 | 抓包数据面与 20+ 代理协议共用规则引擎，含进程内 L3 隧道引擎 | 已实现（本项目独有） |
@@ -51,18 +51,50 @@
 
 工作量标注：`S` 单文件小改，`M` 跨 2–3 个模块，`L` 新增子系统或新目标。每项给出落点文件与验收标准，状态默认为未开始。
 
-### 3.1 调试核心（建议优先）
+### 3.1 快速见效项（纯主 App 或局部改动，建议先行）
+
+- [ ] **Diff 对比**
+  - 目标：任选两条流量（可跨会话）对比请求与响应：并排模式按行 diff 头与正文，统一模式按文本 diff。
+  - 落点：纯主 App 侧 `macapp/MITMInspectorView.swift` 新增对比模式，数据来自既有详情接口。
+  - 验收：头增删改、正文差异在两模式下均正确标注；二进制显示摘要信息。
+  - 工作量：`S`。
+
+- [ ] **HTTP/2 trailers 独立展示**
+  - 目标：请求与响应 trailers 在检视器独立分段展示，事务记录字段化（当前仅记 notes）。
+  - 落点：`ne/MITM/HTTP2MITM.swift` trailers 回调写入事务字段；`macapp/MITMInspectorView.swift` 展示。
+  - 验收：带 grpc-status trailers 的响应在检视器可见。
+  - 工作量：`S`。
+
+- [ ] **检视器解码增强（Protobuf/JWT/Tree）**
+  - 目标：正文查看增加 JSON Tree 视图、JWT 三段解码（头/载荷 JSON、签名摘要）、Protobuf 通用 wire-format 树解码；判定只影响展示。
+  - 落点：`macapp/MITMInspectorView.swift` 展示模式扩展；解码逻辑放 `ne/HTTP/HTTPBodyDecoder.swift` 与既有解压/格式化共用。
+  - 验收：标准 JWT 可解出头与载荷；protobuf 样例可展开字段树；无法解码时回落 Hex 模式并提示。
+  - 工作量：`M`。
+
+- [ ] **Composer 增强（cURL 导入与发送历史）**
+  - 目标：粘贴 cURL 命令解析为草稿；发送历史列表可复用并一键重发。WebSocket 客户端并入「WebSocket 帧检查」项验收。
+  - 落点：`macapp/RequestComposerSheet.swift` 新增 cURL 解析（命令分词与参数映射）与历史存储。
+  - 验收：常见 curl 示例导入后方法、URL、头、正文齐全；历史条目一键重发。
+  - 工作量：`M`。
+
+- [ ] **GraphQL operation 匹配**
+  - 目标：从请求正文提取 GraphQL operation name（`application/json`、纯 `application/graphql`、批次数组），事务记录与过滤器、改写规则匹配可按 operation name 进行。
+  - 落点：`ne/Capture/TransactionStore.swift` 事务补 `graphqlOperation` 字段（解析时机为请求正文就绪时）；`ne/Capture/CaptureFilter.swift` 增加维度；改写匹配在 `ne/Pipeline/RewriteConfig.swift`。
+  - 验收：含 `operationName` 的请求在列表可按 operation 筛选；无 operation 的正文不误标。
+  - 工作量：`S`。
+
+### 3.2 调试核心
 
 - [ ] **交互式断点**
   - 目标：命中规则的请求/响应在转发前挂起，界面编辑 URL、头、正文、状态码后放行发送；支持中止；单条断点超时自动放行并记 notes。
-  - 落点：`ne/HTTP/HTTP1Engine.swift` 转发前挂点（请求脚本之后、拨号之前；响应头到达后、回写客户端之前）；挂起等待经 provider message 通道（`ne/Merged/Core/MergedProvider.swift`）；编辑器在 `macapp/MITMInspectorView.swift` 新增断点详情面，规则配置在设置页 MITM 段。
-  - 验收：断点命中后客户端与源站均处于等待状态；界面改写方法、URL、请求头与正文后源站收到改写值；中止时客户端收到关闭；超时自动放行并在事务 notes 标注。
+  - 落点：`ne/HTTP/HTTP1Engine.swift` 转发前挂点（请求脚本之后、拨号之前；响应头到达后、回写客户端之前）；等待通道为 App 请求、NE 响应模型（`sendProviderMessage`），NE 无主动推送通道，实现采用 App 轮询 pending 队列回传决策（复用 `mitm-transactions` sinceRevision 增量模式），或评估 NE→App 流式连接后二选一，默认轮询；NE 侧挂起队列带超时与心跳检测；编辑器在 `macapp/MITMInspectorView.swift` 新增断点详情面，规则配置在设置页 MITM 段。
+  - 验收：断点命中后客户端与源站均处于等待状态；界面改写方法、URL、请求头与正文后源站收到改写值；中止时客户端连接关闭；主 App 退出或崩溃后 NE 在心跳超时内释放全部挂起连接，请求按原样转发；HTTP/2 下单条流挂起不阻塞同连接其他流；隧道停止时全部释放；超时自动放行并在事务 notes 标注。
   - 工作量：`L`。
 
 - [ ] **WebSocket 帧检查**
-  - 目标：升级握手后按帧记录方向、时间、payload 类型与内容；检视器支持帧列表、发送/接收过滤、文本/JSON/Hex 查看；记录受抓包开关与正文限额约束。
-  - 落点：`ne/HTTP/HTTP1Engine.swift` 升级后透传路径（101 分支）增加帧解析旁路；帧存储进 `ne/Capture/TransactionStore.swift` 预览结构；展示在 `macapp/MITMInspectorView.swift`。
-  - 验收：文本帧与二进制帧在检视器逐帧可见且与客户端发送内容一致；抓包关闭时无帧保留；大帧截断标记生效。
+  - 目标：升级握手后按帧记录方向、时间、payload 类型与内容；检视器支持帧列表、发送/接收过滤、文本/JSON/Hex 查看；记录受抓包开关与正文限额约束；Composer 增加 WebSocket 模式（建连、收发文本帧），发出流量进入同一记录。
+  - 落点：`ne/HTTP/HTTP1Engine.swift` 升级后透传路径（101 分支）增加帧解析旁路；帧存储进 `ne/Capture/TransactionStore.swift` 预览结构；展示在 `macapp/MITMInspectorView.swift`；Composer 的 WS 发送在 `macapp/RequestComposerSheet.swift`。
+  - 验收：文本帧与二进制帧在检视器逐帧可见且与客户端发送内容一致；抓包关闭时无帧保留；大帧截断标记生效；Composer WS 回显帧可见。
   - 工作量：`M`。
 
 - [ ] **多维过滤组合与保存过滤器**
@@ -83,31 +115,19 @@
   - 验收：远程内容变化后 mock 响应同步变化；远程不可达时回 502 且不透传真实请求。
   - 工作量：`M`。
 
-- [ ] **GraphQL operation 匹配**
-  - 目标：从请求正文提取 GraphQL operation name（`application/json`、纯 `application/graphql`、批次数组），事务记录与过滤器、改写规则匹配可按 operation name 进行。
-  - 落点：`ne/Capture/TransactionStore.swift` 事务补 `graphqlOperation` 字段（解析时机为请求正文就绪时）；`ne/Capture/CaptureFilter.swift` 增加维度；改写匹配在 `ne/Pipeline/RewriteConfig.swift`。
-  - 验收：含 `operationName` 的请求在列表可按 operation 筛选；无 operation 的正文不误标。
-  - 工作量：`S`。
-
-### 3.2 数据面与工具链
+### 3.3 数据面与工具链
 
 - [ ] **弱网模拟**
-  - 目标：按主机或全局生效的限速、延迟、丢包（TCP 先行，UDP 后行）；预设档位加自定义参数；实时可调、立即生效。
-  - 落点：`ne/HTTP/HTTP1Engine.swift` 双向泵加令牌桶与延迟队列；配置经 `ne-config.json` 下发（`ne/MITM/MITMConfig.swift` 同级新增段）；界面在设置页 MITM 段。
-  - 验收：限速 100 KB/s 时大响应下载速率受限且内容完整；延迟档位下 TTFB 增加量与设定一致；关闭后即时恢复。
+  - 目标：按主机或全局生效的限速、延迟、丢包（TCP 先行，UDP 后行）；预设档位加自定义参数；实时可调、立即生效。作用范围为传输层全部流量（未解密 HTTPS、裸 TCP、UDP 均覆盖）；MITM 解密流经同一传输层同样受限。
+  - 落点：传输层流装饰器（`ProxyStream` 包装，令牌桶加延迟队列）接入 `ne/Proxy/Core/NativeRelay.swift` 与 `ne/Proxy/Core/ProxyStreamRelay.swift` 的流建立点，UDP 走 `UDPFlow` 同一配置；`HTTP1Engine` 不在落点内（仅覆盖已解密 MITM 流量）；配置经 `ne-config.json` 下发，界面在设置页。
+  - 验收：限速 100 KB/s 时未解密 HTTPS 大响应与 MITM 大响应的速率均受限且内容完整；延迟档位下 TTFB 增加量与设定一致；关闭后即时恢复。
   - 工作量：`M`。
 
 - [ ] **反向代理**
-  - 目标：本地端口监听并透明转发至指定远程主机端口，保留 Host 头，流量进入同一 MITM/改写/抓包管线；多条目可独立启停。
-  - 落点：`ne/Merged/Net/LocalProxyServer.swift` 同级新增监听器（复用 `NWConnectionFD` 桥与 `MITMRuntime.decideInterception/intercept`）；配置经 `ne-config.json` 下发。
-  - 验收：客户端直连 `http://localhost:<port>` 无任何代理设置即可完成 HTTPS 请求并被抓包记录；目标端口变更即时生效。
+  - 目标：本地端口监听明文 HTTP 入站并转发至指定远程主机，保留 Host 头，流量进入同一抓包/改写/脚本管线；多条目可独立启停。客户端以 `http://localhost:<port>` 直连，远程为 HTTPS 时由引擎以上游 TLS 连接；`https://localhost:<port>` 入站形态需 MITM 证书代签，列为后续。
+  - 落点：新建明文入站监听器（`ne/Merged/Net/LocalProxyServer.swift` 同级），流直接喂 `HTTP1Engine`（scheme=http，上游工厂对远程目标跑 TLS 客户端并校验主机名）；入站无 TLS ClientHello，`MITMRuntime.decideInterception` 与 `MITMTLSServer` 不参与本路径；配置经 `ne-config.json` 下发。
+  - 验收：客户端不做任何代理设置即可完成对远程 HTTPS 站点的请求并被抓包记录；源站收到的 Host 与请求一致；目标变更即时生效。
   - 工作量：`M`。
-
-- [ ] **Diff 对比**
-  - 目标：任选两条流量（可跨会话）对比请求与响应：并排模式按行 diff 头与正文，统一模式按文本 diff。
-  - 落点：纯主 App 侧 `macapp/MITMInspectorView.swift` 新增对比模式，数据来自既有详情接口。
-  - 验收：头增删改、正文差异在两模式下均正确标注；二进制显示摘要信息。
-  - 工作量：`S`。
 
 - [ ] **脚本片段库与共享状态**
   - 目标：脚本编辑器提供常用片段（改 UA、加签、剥头、状态码改写等）一键插入；提供跨请求共享的对象存储（同运行时内有效，带容量上限声明）。
@@ -115,25 +135,7 @@
   - 验收：插入片段后脚本可直接运行；共享存储在连续两请求间可读到前值；容量超限时脚本报错并记日志。
   - 工作量：`S`。
 
-- [ ] **检视器解码增强（Protobuf/JWT/Tree）**
-  - 目标：正文查看增加 JSON Tree 视图、JWT 三段解码（头/载荷 JSON、签名摘要）、Protobuf 通用 wire-format 树解码；判定只影响展示。
-  - 落点：`macapp/MITMInspectorView.swift` 展示模式扩展；解码逻辑放 `ne/HTTP/HTTPBodyDecoder.swift` 与既有解压/格式化共用。
-  - 验收：标准 JWT 可解出头与载荷；protobuf 样例可展开字段树；无法解码时回落 Hex 模式并提示。
-  - 工作量：`M`。
-
-- [ ] **Composer 增强（cURL 导入、历史、WebSocket 客户端）**
-  - 目标：粘贴 cURL 命令解析为草稿；发送历史列表可复用；WebSocket 模式可建连、收发文本帧，发出流量进入同一抓包记录。
-  - 落点：`macapp/RequestComposerSheet.swift` 新增 cURL 解析（命令分词与参数映射）与历史存储；WS 发送走 `ne/` 既有拨号路径或主 App 网络栈。
-  - 验收：常见 curl 示例导入后方法、URL、头、正文齐全；历史条目一键重发；WS 回显帧可见。
-  - 工作量：`M`。
-
-- [ ] **HTTP/2 trailers 独立展示**
-  - 目标：请求与响应 trailers 在检视器独立分段展示，事务记录字段化（当前仅记 notes）。
-  - 落点：`ne/MITM/HTTP2MITM.swift` trailers 回调写入事务字段；`macapp/MITMInspectorView.swift` 展示。
-  - 验收：带 grpc-status trailers 的响应在检视器可见。
-  - 工作量：`S`。
-
-### 3.3 平台与生态
+### 3.4 平台与生态
 
 - [ ] **MCP 服务**
   - 目标：主 App 以 stdio 方式提供 MCP 服务，工具面含列出流量、读详情、按条件搜索、创建/开关改写与脚本规则；数据源为会话与事务快照接口。
@@ -143,15 +145,15 @@
 
 - [ ] **命令行工具**
   - 目标：导出/导入 MITM 与改写规则、开关 MITM 与系统代理、导出 HAR、查询 CA 状态，退出码可被脚本判定。
-  - 落点：新增 CLI target 或主 App 子命令模式；配置读写复用 `MITMSettings` 与 `ProfileStore`。
-  - 验收：规则导出文件可在另一台机器导入生效；开关命令即时反映到界面状态。
+  - 落点：新增 CLI target。约束：`Flame.app` 开启 App Sandbox，独立 CLI 进程无法读取主 App 沙盒内的 `UserDefaults`（`MITMSettings`）与 App Keychain 条目；数据面经 `ExternalController` HTTP API 或 App Group 共享文件（`SharedStore` 的 `ne-config.json`、`state.json`）读写；CA 导出等密钥操作经 App 进程完成，CLI 只做触发与状态查询。
+  - 验收：CLI 开关 MITM 后界面状态与运行行为同步变化；规则经 App 进程导入后生效；未授权来源调用控制 API 时被拒绝。
   - 工作量：`M`。
 
-- [ ] **按应用归因（调研项）**
-  - 目标：流量列表按发起应用分组。前置条件为系统进程归因通道：macOS 需网络扩展过滤器（`NEFilterDataProvider`）获取流的来源进程，涉及新系统扩展目标与授权设计，单独立项决定取舍。
-  - 落点：新增扩展目标，进程信息经共享容器与 `ne/MITM/` 时间戳关联。
-  - 验收：以系统扩展原型验证主流应用（浏览器、终端工具）进程名获取成功率，并记录不可归因流量的比例。
-  - 工作量：`L`（含调研）。
+- [ ] **按应用归因**
+  - 目标：流量列表按发起应用分组展示，MITM 事务显示来源进程。进程反查通道已经存在：`HelperProcessLookup`（`ne/Merged/Net/RequestLog.swift`）经 FlameHelper 按源端口取进程名与路径，`PacketDispatcher+Pump` 与本地代理路由已在 PROCESS 规则开启时使用。
+  - 落点：复用既有反查，把 `ProcessInfo` 从规则上下文透传至连接 hint 与 `MITMInterceptor.Context`，落入 `HTTPTransaction` 并在最近请求与检视器展示；触发条件由「仅 PROCESS 规则」扩展为「MITM 开启或归因展示开启」；反查保持连接级一次并异步化，避免阻塞数据面泵（既有同步反查调用一并处理）。
+  - 验收：浏览器、终端工具发起的 MITM 事务显示正确进程名与路径；PROCESS 规则命中结果不变；反查失败时字段为空且不阻塞连接。
+  - 工作量：`S`–`M`。
 
 - [ ] **移动设备接入引导**
   - 目标：设置页生成局域网接入二维码（代理地址加 CA 安装地址），真机扫码完成代理与证书配置；模拟器场景提供一键脚本。
@@ -165,9 +167,9 @@
   - 验收：两窗格过滤互不影响；命令面板键盘路径可达开关 MITM、跳会话、导出 HAR。
   - 工作量：`M`。
 
-## 3.4 暂缓项
+## 3.5 暂缓项
 
-- **团队共享**：会话加密分享与团队空间同步暂缓（2026-12-12 决定）。本地文件交换以 HAR 导出/导入（3.1）覆盖，口令加密待实际共享需求出现后单独立项。
+- **团队共享**：会话加密分享与团队空间同步暂缓（2026-12-12 决定）。本地文件交换以 HAR 导出/导入（3.2）覆盖，口令加密待实际共享需求出现后单独立项。
 
 ## 4. 已对齐项复核清单
 
