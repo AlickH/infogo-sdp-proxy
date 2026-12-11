@@ -55,11 +55,19 @@ final class ProxyStreamRelay: @unchecked Sendable {
     private var halfCloseTimer: DispatchWorkItem?
     private(set) var bytesUp: UInt64 = 0
     private(set) var bytesDown: UInt64 = 0
+    /// 已经计入进程级累计的字节数与上次计入的 uptime，只在 relay 队列上读写。
+    private var publishedBytesUp: UInt64 = 0
+    private var publishedBytesDown: UInt64 = 0
+    private var lastTrafficPublishNs: UInt64 = 0
 
     nonisolated(unsafe) private static var active: [ObjectIdentifier: ProxyStreamRelay] = [:]
     private static let activeLock = NSLock()
-    nonisolated(unsafe) private static var completedBytesUp: UInt64 = 0
-    nonisolated(unsafe) private static var completedBytesDown: UInt64 = 0
+    /// 进程级累计流量。中继在收包路径上按 0.5 秒节流把增量计入这里，关闭时补齐剩余部分，
+    /// 于是 `totalTrafficBytes()` 是 O(1) 读取，不再遍历 `active`；不做每 chunk 原子操作。
+    private static let trafficLock = NSLock()
+    nonisolated(unsafe) private static var totalBytesUp: UInt64 = 0
+    nonisolated(unsafe) private static var totalBytesDown: UInt64 = 0
+    private static let trafficPublishIntervalNs: UInt64 = 500_000_000
 
     struct ActiveSnapshot: Sendable {
         let id: String
@@ -89,15 +97,19 @@ final class ProxyStreamRelay: @unchecked Sendable {
     }
 
     static func totalTrafficBytes() -> (up: UInt64, down: UInt64) {
-        activeLock.lock()
-        var up = completedBytesUp
-        var down = completedBytesDown
-        for r in active.values {
-            up &+= r.bytesUp
-            down &+= r.bytesDown
-        }
-        activeLock.unlock()
+        trafficLock.lock()
+        let up = totalBytesUp
+        let down = totalBytesDown
+        trafficLock.unlock()
         return (up, down)
+    }
+
+    private static func addTraffic(up: UInt64, down: UInt64) {
+        guard up > 0 || down > 0 else { return }
+        trafficLock.lock()
+        totalBytesUp &+= up
+        totalBytesDown &+= down
+        trafficLock.unlock()
     }
 
     @discardableResult
@@ -295,6 +307,7 @@ final class ProxyStreamRelay: @unchecked Sendable {
                         }
                     }
                     relay.sendChunk(data, on: dir)
+                    relay.publishTrafficIfDue(now)
                 }
                 if isDone {
                     dir.eof = true
@@ -332,6 +345,23 @@ final class ProxyStreamRelay: @unchecked Sendable {
         }
     }
 
+    /// 收包路径上的节流上报：最多每 0.5 秒把新增字节计入进程级累计。
+    private func publishTrafficIfDue(_ now: UInt64) {
+        guard now &- lastTrafficPublishNs >= Self.trafficPublishIntervalNs else { return }
+        lastTrafficPublishNs = now
+        publishPendingTraffic()
+    }
+
+    /// 把上次计入进程累计之后新增的字节数交出去。
+    private func publishPendingTraffic() {
+        let up = bytesUp &- publishedBytesUp
+        let down = bytesDown &- publishedBytesDown
+        guard up > 0 || down > 0 else { return }
+        publishedBytesUp = bytesUp
+        publishedBytesDown = bytesDown
+        Self.addTraffic(up: up, down: down)
+    }
+
     private func maybeFinishDirection(_ dir: Direction) {
         guard dir.eof, dir.inFlight == 0, !dir.sendFinished, !closed else { return }
         dir.sendFinished = true
@@ -350,9 +380,8 @@ final class ProxyStreamRelay: @unchecked Sendable {
             let finishCB = onFinish
             onFinish = nil
             finishCB?(bytesDown, bytesUp)
+            publishPendingTraffic()
             Self.activeLock.lock()
-            Self.completedBytesUp &+= bytesUp
-            Self.completedBytesDown &+= bytesDown
             Self.active.removeValue(forKey: ObjectIdentifier(self))
             Self.activeLock.unlock()
             a.onFailure = nil
@@ -452,9 +481,8 @@ final class ProxyStreamRelay: @unchecked Sendable {
         let finishCB = onFinish
         onFinish = nil
         finishCB?(bytesDown, bytesUp)
+        publishPendingTraffic()
         Self.activeLock.lock()
-        Self.completedBytesUp &+= bytesUp
-        Self.completedBytesDown &+= bytesDown
         Self.active.removeValue(forKey: ObjectIdentifier(self))
         Self.activeLock.unlock()
         a.onFailure = nil

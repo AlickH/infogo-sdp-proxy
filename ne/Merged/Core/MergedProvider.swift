@@ -471,9 +471,10 @@ final class MergedProvider: NEPacketTunnelProvider {
             }
             let liveBytes = self.currentTrafficBytes()
             TrafficStatsStore.shared.tick(globalUp: liveBytes.up, globalDown: liveBytes.down)
-            // 实时速率与连接数已走内存 IPC（live-metrics），state.json 改为每 5 秒写一次，
+            // 实时速率与连接数已走内存 IPC（live-metrics），state.json 改为每 15 秒写一次，
             // 避免每秒全量序列化 + 原子写盘 + chmod 消耗 CPU 并频繁唤醒主 App 读盘。
-            if self.probeTick == 0 || self.probeTick % 5 == 0 {
+            // state.json 只供诊断面板（NEStateStore 文件事件监听）读取，验收口径允许 15 秒滞后。
+            if self.probeTick == 0 || self.probeTick % 15 == 0 {
                 self.publishState()
             }
             self.probeTick += 1
@@ -497,11 +498,12 @@ final class MergedProvider: NEPacketTunnelProvider {
                     }
                 }
                 self.refreshRuleTable()
-                self.dispatcher?.sweepFakeIPs()
                 // 写回系统失败（writePackets 返回 false）只能在这里看到：
                 // 它发生在分类器里，不在任何引擎的 logStatus 路径上。
                 self.dispatcher?.logWriteFailures()
             }
+            // 流映射与三层隧道记录的回收是全表过滤，降到每 10 秒一次。
+            if self.probeTick % 10 == 0 { self.dispatcher?.sweepFakeIPs() }
             // 延迟探测：每 20 秒一次（这里每 1 秒进来，用计数控制）。
             if self.probeTick % 20 == 0 { self.dispatcher?.probeLatencies() }
             if self.probeTick % 300 == 0,
@@ -1874,6 +1876,8 @@ extension MergedProvider: ExternalControllerBackend {
     }
 
     func currentTrafficBytes() -> (up: UInt64, down: UInt64) {
+        // 四个来源都是进程级累计计数器的 O(1) 读取：中继在收包路径上按 0.5 秒节流增量上报，
+        // 因此这里不遍历活跃中继表，可以在 1 秒诊断定时器里直接调用。
         let a = NativeRelay.totalTrafficBytes()
         let b = ProxyStreamRelay.totalTrafficBytes()
         let c = streamEngine?.udpTrafficBytes() ?? (up: 0, down: 0)

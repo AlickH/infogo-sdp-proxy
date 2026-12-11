@@ -336,6 +336,17 @@ final class RequestLog: @unchecked Sendable {
         var eventsSeed: EventSeed? = nil
         /// 若为局域网网关接入设备（非本机、非 LocalProxy），记录其源 IP 以便同步统计。
         var gatewayClientIP: String? = nil
+        /// Entry 状态版本。任何进入 `liveSnapshot` 字典的字段变化时递增，
+        /// `jsonCache` 据此判断该条目能否复用上次构造的字典。
+        var revision: UInt64 = 0
+    }
+
+    /// 一条 entry 的 `liveSnapshot` 字典缓存：版本与瞬时速率都没变时整条复用。
+    private struct CachedJSON {
+        let revision: UInt64
+        let rateIn: Double?
+        let rateOut: Double?
+        let object: [String: Any]
     }
 
     private let lock = NSLock()
@@ -343,6 +354,8 @@ final class RequestLog: @unchecked Sendable {
     /// 消除满载后每次 `begin` 的 O(N) 数组前移，以及 `updateTraffic`/`finish` 的 O(N) 线性扫描。
     /// 上一次 `liveSnapshot()` 时每条连接的字节数，用来算瞬时速率。
     private var lastSample: [UUID: (at: Date, bytesIn: UInt64, bytesOut: UInt64)] = [:]
+    /// 最近一次 `liveSnapshot()` 构造的条目字典，键与 `lastSample` 同生命周期。
+    private var jsonCache: [UUID: CachedJSON] = [:]
     /// 最近被拒绝的目标 → 时间，用于合并同一目标的重复拒绝记录。
     private var rejectDedupe: [String: Date] = [:]
     private var capacity: Int = RequestLog.defaultLimit
@@ -416,11 +429,16 @@ final class RequestLog: @unchecked Sendable {
     private func insertLocked(_ entry: Entry) {
         if let evicted = ring[ringHead] {
             indexByID.removeValue(forKey: evicted.id)
+            jsonCache.removeValue(forKey: evicted.id)
         }
         ring[ringHead] = entry
         indexByID[entry.id] = ringHead
         ringHead = (ringHead + 1) % capacity
         if ringCount < capacity { ringCount += 1 }
+    }
+
+    private func bumpRevisionLocked(_ i: Int) {
+        ring[i]?.revision &+= 1
     }
 
     /// 被规则拒绝（REJECT / REJECT-TINYGIF / REJECT-DROP / REJECT-NO-DROP）的连接。
@@ -503,6 +521,7 @@ final class RequestLog: @unchecked Sendable {
             let dIn = bytesIn >= entry.bytes.in ? (bytesIn - entry.bytes.in) : 0
             let dOut = bytesOut >= entry.bytes.out ? (bytesOut - entry.bytes.out) : 0
             ring[i]?.bytes = (bytesIn, bytesOut)
+            bumpRevisionLocked(i)
             delta = (dIn > 0 || dOut > 0) ? (Self.statsPolicyName(for: entry), dIn, dOut, entry.gatewayClientIP) : nil
         } else {
             delta = nil
@@ -521,6 +540,7 @@ final class RequestLog: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard let i = indexByID[id] else { return }
         appendEventLocked(i, category: category, message: message, offsetMs: offsetMs)
+        bumpRevisionLocked(i)
     }
 
     private func appendEventLocked(_ i: Int, category: String, message: String, offsetMs: Int? = nil) {
@@ -547,6 +567,7 @@ final class RequestLog: @unchecked Sendable {
         appendEventLocked(i, category: "Socket",
                           message: "Connected to \(targetAddr):\(entry.port) (\(milliseconds) ms)",
                           offsetMs: milliseconds)
+        bumpRevisionLocked(i)
     }
 
     /// 代理连接 + 协议头发送完成。
@@ -557,6 +578,7 @@ final class RequestLog: @unchecked Sendable {
         appendEventLocked(i, category: "Proxy",
                           message: "Proxy handshake completed (\(milliseconds) ms)",
                           offsetMs: milliseconds)
+        bumpRevisionLocked(i)
     }
 
     /// 首字节到达。
@@ -567,6 +589,7 @@ final class RequestLog: @unchecked Sendable {
         appendEventLocked(i, category: "Socket",
                           message: "First response byte received (\(milliseconds) ms)",
                           offsetMs: milliseconds)
+        bumpRevisionLocked(i)
     }
 
     /// 首包特征出现后升级协议名（TCP → HTTPS / HTTP，UDP → QUIC / STUN / DNS）。
@@ -575,6 +598,7 @@ final class RequestLog: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard let i = indexByID[id] else { return }
         ring[i]?.relayID = relayID
+        bumpRevisionLocked(i)
     }
 
     func setProtocol(_ id: UUID, _ proto: String?) {
@@ -582,6 +606,7 @@ final class RequestLog: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard let i = indexByID[id] else { return }
         ring[i]?.proto = proto
+        bumpRevisionLocked(i)
     }
 
     /// 异步解析完真实 IP 后回填远端地址与 GeoIP 国家代码（用于本地代理未预先解析 DNS 的连接）。
@@ -590,6 +615,7 @@ final class RequestLog: @unchecked Sendable {
         guard let i = indexByID[id] else { return }
         if let remoteAddress, !remoteAddress.isEmpty { ring[i]?.remoteAddress = remoteAddress }
         if let country, !country.isEmpty { ring[i]?.country = country }
+        bumpRevisionLocked(i)
     }
 
     /// 补充明文 HTTP 事务摘要与预览引用（供 UI 统一展示详情与请求/响应内容）。
@@ -614,6 +640,7 @@ final class RequestLog: @unchecked Sendable {
             let ct = contentType.map { " (\($0))" } ?? ""
             appendEventLocked(i, category: "HTTP", message: "HTTP \(status)\(ct)")
         }
+        bumpRevisionLocked(i)
     }
 
     /// 更新流量与结束状态。
@@ -635,6 +662,7 @@ final class RequestLog: @unchecked Sendable {
                 appendEventLocked(i, category: "Finish",
                                   message: "Connection completed (↑ \(Self.formatBytes(bytesOut)) · ↓ \(Self.formatBytes(bytesIn)))")
             }
+            bumpRevisionLocked(i)
             delta = (dIn > 0 || dOut > 0) ? (Self.statsPolicyName(for: entry), dIn, dOut) : nil
             gwFinish = entry.gatewayClientIP.map { ($0, dIn, dOut) }
         } else {
@@ -705,6 +733,7 @@ final class RequestLog: @unchecked Sendable {
         ringCount = 0
         indexByID.removeAll(keepingCapacity: true)
         lastSample.removeAll(keepingCapacity: true)
+        jsonCache.removeAll(keepingCapacity: true)
         for entry in newestFirst.prefix(capacity).reversed() {
             insertLocked(entry)
         }
@@ -792,23 +821,42 @@ final class RequestLog: @unchecked Sendable {
         var idx = (ringHead + capacity - 1) % capacity
         for _ in 0..<ringCount {
             if let e = ring[idx] {
-                var d = Self.jsonObject(e)
-                if let prev = lastSample[e.id] {
-                    let dt = now.timeIntervalSince(prev.at)
-                    if dt > 0.05 {
-                        let inBytes = e.bytes.in >= prev.bytesIn ? e.bytes.in - prev.bytesIn : 0
-                        let outBytes = e.bytes.out >= prev.bytesOut ? e.bytes.out - prev.bytesOut : 0
-                        d["rateIn"] = Double(inBytes) / dt
-                        d["rateOut"] = Double(outBytes) / dt
-                    }
-                }
+                let rate = Self.rate(for: e, since: lastSample[e.id], now: now)
+                out.append(Self.jsonObjectCached(e, rate: rate, cache: &jsonCache))
                 fresh[e.id] = (now, e.bytes.in, e.bytes.out)
-                out.append(d)
             }
             idx = (idx + capacity - 1) % capacity
         }
         lastSample = fresh
         return out
+    }
+
+    private static func rate(for e: Entry,
+                             since prev: (at: Date, bytesIn: UInt64, bytesOut: UInt64)?,
+                             now: Date) -> (in: Double, out: Double)? {
+        guard let prev else { return nil }
+        let dt = now.timeIntervalSince(prev.at)
+        guard dt > 0.05 else { return nil }
+        let inBytes = e.bytes.in >= prev.bytesIn ? e.bytes.in - prev.bytesIn : 0
+        let outBytes = e.bytes.out >= prev.bytesOut ? e.bytes.out - prev.bytesOut : 0
+        return (Double(inBytes) / dt, Double(outBytes) / dt)
+    }
+
+    /// 版本与瞬时速率都没变的条目直接复用上次的字典；否则重建并替换缓存。
+    private static func jsonObjectCached(_ e: Entry, rate: (in: Double, out: Double)?,
+                                         cache: inout [UUID: CachedJSON]) -> [String: Any] {
+        if let hit = cache[e.id], hit.revision == e.revision,
+           hit.rateIn == rate?.in, hit.rateOut == rate?.out {
+            return hit.object
+        }
+        var d = Self.jsonObject(e)
+        if let rate {
+            d["rateIn"] = rate.in
+            d["rateOut"] = rate.out
+        }
+        cache[e.id] = CachedJSON(revision: e.revision, rateIn: rate?.in,
+                                 rateOut: rate?.out, object: d)
+        return d
     }
 
     private static func jsonObject(_ e: Entry) -> [String: Any] {
@@ -849,6 +897,7 @@ final class RequestLog: @unchecked Sendable {
         ringCount = 0
         indexByID.removeAll(keepingCapacity: true)
         lastSample.removeAll(keepingCapacity: true)
+        jsonCache.removeAll(keepingCapacity: true)
         rejectDedupe.removeAll(keepingCapacity: true)
     }
 }

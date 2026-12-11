@@ -1327,6 +1327,8 @@ extension MergedProvider {
         reapplySettings()
     }
 
+    /// 周期写入由 `diagTimer` 每 15 秒触发一次。state.json 只服务诊断面板，
+    /// 概览页的速率/连接数走 live-metrics 内存 IPC，不依赖这里的写盘节奏。
     func publishState() {
         var enginesInfo: [[String: Any]] = []
         for e in engines {

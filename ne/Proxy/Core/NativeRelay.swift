@@ -58,6 +58,9 @@ final class NativeRelay: @unchecked Sendable {
     /// 上层频繁加锁，而界面上只需要「这条连接一共用了多少流量」。
     private(set) var bytesDown: UInt64 = 0
     private(set) var bytesUp: UInt64 = 0
+    /// 已经计入进程级累计的字节数，用来算下一次要补交的增量。
+    private var publishedBytesDown: UInt64 = 0
+    private var publishedBytesUp: UInt64 = 0
 
     /// 第一个上行字节到达时回调一次，用于识别连接协议（协议特征只在首包）。
     var onFirstPayload: ((Data) -> Void)?
@@ -511,8 +514,11 @@ final class NativeRelay: @unchecked Sendable {
     // 活跃转发表：Swift 侧没有别的强引用，不持有会立刻被释放
     nonisolated(unsafe) private static var active: [ObjectIdentifier: NativeRelay] = [:]
     private static let activeLock = NSLock()
-    nonisolated(unsafe) private static var completedBytesUp: UInt64 = 0
-    nonisolated(unsafe) private static var completedBytesDown: UInt64 = 0
+    /// 进程级累计流量。中继在 `reportTraffic`（每 0.5 秒节流一次）与关闭时把增量计入这里，
+    /// 于是 `totalTrafficBytes()` 是 O(1) 读取，不再遍历 `active`；收包路径上不增加原子操作。
+    private static let trafficLock = NSLock()
+    nonisolated(unsafe) private static var totalBytesUp: UInt64 = 0
+    nonisolated(unsafe) private static var totalBytesDown: UInt64 = 0
 
     static func activeSnapshots() -> [ActiveSnapshot] {
         activeLock.lock()
@@ -537,15 +543,19 @@ final class NativeRelay: @unchecked Sendable {
     }
 
     static func totalTrafficBytes() -> (up: UInt64, down: UInt64) {
-        activeLock.lock()
-        var up = completedBytesUp
-        var down = completedBytesDown
-        for r in active.values {
-            up &+= r.bytesUp
-            down &+= r.bytesDown
-        }
-        activeLock.unlock()
+        trafficLock.lock()
+        let up = totalBytesUp
+        let down = totalBytesDown
+        trafficLock.unlock()
         return (up, down)
+    }
+
+    private static func addTraffic(up: UInt64, down: UInt64) {
+        guard up > 0 || down > 0 else { return }
+        trafficLock.lock()
+        totalBytesUp &+= up
+        totalBytesDown &+= down
+        trafficLock.unlock()
     }
 
     @discardableResult
@@ -662,7 +672,19 @@ final class NativeRelay: @unchecked Sendable {
         guard now - lastReportedAt >= 0.5 else { return }
         lastReported = total
         lastReportedAt = now
+        publishPendingTraffic()
         onTraffic?(bytesDown, bytesUp)
+    }
+
+    /// 把上次计入进程累计之后新增的字节数交出去。
+    /// 只在已节流的 `reportTraffic` 与 `close` 里调用，收包路径上没有额外开销。
+    private func publishPendingTraffic() {
+        let up = bytesUp &- publishedBytesUp
+        let down = bytesDown &- publishedBytesDown
+        guard up > 0 || down > 0 else { return }
+        publishedBytesUp = bytesUp
+        publishedBytesDown = bytesDown
+        Self.addTraffic(up: up, down: down)
     }
 
     func close() {
@@ -682,11 +704,8 @@ final class NativeRelay: @unchecked Sendable {
         toFD = Data()
         toFDOffset = 0
         readBuf.removeAll(keepingCapacity: false)
+        publishPendingTraffic()
         let down = bytesDown, up = bytesUp
-        Self.activeLock.lock()
-        Self.completedBytesUp &+= up
-        Self.completedBytesDown &+= down
-        Self.activeLock.unlock()
         if let cb = onFinish {
             onFinish = nil
             cb(down, up)
