@@ -94,7 +94,7 @@
   - 结果回来后，在 pump 同一串行上下文按序重跑该 flow 全部 pending 包；重跑期间其他 flow 正常处理；
   - pending 溢出时丢最旧并计数；超时（例如 25 ms）或 helper 不可用时，按“无进程信息”分类并记录降级计数；
   - 同一 flow 只允许一次 pending，避免重复入队。
-- [~] 1.3 helper 侧（与 1.2 配套，代码在 `helper/daemon/ProcessAttribution.swift` 或 `helper/main.c`，以当前打包实现为准）：
+- [x] 1.3 helper 侧（与 1.2 配套，代码在 `helper/daemon/ProcessAttribution.swift` 或 `helper/main.c`，以当前打包实现为准）：
   - 复用现有 19518 端口推送触发扫描，新增按端口查询（`/mapping?port=`）或 helper→NE 的回推通道，避免每次拉全表；
   - 映射带 `sequence/updatedAt`，NE 侧可判断新鲜度；
   - 明确 helper 不可达时的行为，不把“查不到”当成“无进程”。
@@ -137,7 +137,7 @@
   - “Handled by …”“Rule matched …”“Connecting with address …”改为在 `liveSnapshot`/详情读取时生成；
   - `begin` 中不再为每条连接创建 3 个字符串；
   - `pushPortToHelper` 与 `ProcessLookupService` 的去重，只保留一次。
-- [ ] 3.2 RuleHitStore：
+- [x] 3.2 RuleHitStore：
   - IPv4 用 `PinnedKey4` 同构的整数键；IPv6 用 P1-2 的 `PinnedKey6`；
   - 计数只在首次命中时写入，后续按 1 s 粒度 touch，不再每包构造字符串。
 - [x] 3.3 `protocolHint`：
@@ -145,7 +145,7 @@
   - `hit?.domain != nil` 且规则表不需要 `PROTOCOL` 时跳过；
   - 只在 domain 为空或规则需要协议嗅探时调用；
   - key 改数值键。
-- [ ] 3.4 `noteHint`：key 改数值五元组；只在 SYN/非 TCP 包更新；去掉每包字符串插值。
+- [x] 3.4 `noteHint`：key 改数值五元组；只在 SYN/非 TCP 包更新；去掉每包字符串插值。
 - [~] 3.5 验收：1000 新连接/s 下 CPU 相对基线下降；请求页仍能看到事件；规则命中无回归。
 
 ---
@@ -181,7 +181,7 @@
 - [x] 3.2 策略 → EI 能力缓存，拨号器注册变化时失效；`deliverUDP` 不再每包查 `DialerRegistry`。
 - [x] 3.3 `_lastActivity` 改单调纳秒，按 N 包或 100 ms 采样更新；去掉每包 `Date()`（send、touch、reportTraffic 三处一起改）。
 - [x] 3.4 peer 只在目标变化时登记；`canonicalPeerKey` 预计算或改数值键；512 项上限与淘汰保持。
-- [ ] 3.5 payload：评估改用切片（注意保留整包的生命周期）或小包内联；若保留复制，在注释里写明内存/生命周期理由。
+- [x] 3.5 payload：评估改用切片（注意保留整包的生命周期）或小包内联；若保留复制，在注释里写明内存/生命周期理由。
 - [~] 3.6 传输侧：
   - Hysteria2 `sendUDP` 增加批量接口，一次 `queue.async` 处理一批，减少每包帧 `Data` 分配；
   - `DirectUDPTransport.send` 缓存目标 `sockaddr`，去掉每包两次 `inet_pton`；
@@ -223,7 +223,7 @@
 **现状**：`tryRead` 每块 `[UInt8](repeating:0,count:65536)` 再 `Data(buf[0..<n])`；`receive` 每块一次 `queue.async`。见 `ne/Merged/Net/DirectEgress.swift:807`、`:824`。
 
 - [x] 2.1 复用 64 KiB 缓冲（每流一份或小池），去掉每块 memset + 分配；若每流常驻，评估 1024 并发的 64 MB 内存。
-- [ ] 2.2 `receive`/completion 增加“已在目标队列”快速路径，避免多余 `queue.async`；BoringTLSStream、ProxyStreamRelay 同样处理。
+- [x] 2.2 `receive`/completion 增加“已在目标队列”快速路径，避免多余 `queue.async`；BoringTLSStream、ProxyStreamRelay 同样处理。
 - [~] 2.3 验收：DIRECT 100 MB 下行的 CPU 秒相对基线下降；内存不超预算；半关闭/取消路径无回归。
 
 ### P2-3 QUIC 发送方流调度
@@ -253,24 +253,24 @@
 
 ### P3-1 Diag
 
-- [ ] 1.1 热点日志改用显式 `Diag.log(.level, tag, message)`，跳过 `inferredLevel` 的小写化/关键词扫描。
+- [x] 1.1 热点日志改用显式 `Diag.log(.level, tag, message)`，跳过 `inferredLevel` 的小写化/关键词扫描。
 - [x] 1.2 release 默认级别提到 `.info` 或 `.warning`；`verbose` 仅诊断模式开启。
-- [ ] 1.3 调用点用 `@autoclosure` 或先判级别再拼字符串。
+- [x] 1.3 调用点用 `@autoclosure` 或先判级别再拼字符串。
 - [ ] 1.4 验收：连接风暴下 Diag 相关 CPU 下降；日志内容仍可定位问题。
 
 ### P3-2 控制面轮询
 
 - [x] 2.1 `TSEngine`：`handleMessage("status")` 只生成一次 `statusJSON`，把结果传给 `logStatus` 和 `refreshTopologyIfNeeded`；拓扑指纹从同一份对象计算。
 - [x] 2.2 `publishState` 从 5 s 放宽到 15 s；`liveSnapshot` 按版本号增量，避免持锁构造全部条目。
-- [ ] 2.3 `refreshRuleTable` 的 rulesets 目录改为 vnode/文件事件监听，2 s 轮询降为 30 s 兜底；不要实现健康指纹重建。
+- [x] 2.3 `refreshRuleTable` 的 rulesets 目录改为 vnode/文件事件监听，2 s 轮询降为 30 s 兜底；不要实现健康指纹重建。
 - [x] 2.4 `currentTrafficBytes` 改原子累计或每 5 s 采样，不在 1 s 定时器里遍历全部 relay。
 - [~] 2.5 `sweepFakeFlows` 的全表 filter 改为分批/增量，避免 2 s 一次的全表分配。
 - [ ] 2.6 验收：空闲唤醒次数、CPU、state.json 写入量下降；UI 数据不滞后超过 15 s。
 
 ### P3-3 长尾内存
 
-- [ ] 3.1 FakeIP 池按实际活跃域名数设置分级上限或更积极的空闲淘汰；活跃连接仍不可淘汰。
-- [ ] 3.2 `TransactionStore.shared` 与 `MITMRuntime.transactions` 评估合并或按 MITM 开关懒创建，避免两份 1000 条环形表。
+- [~] 3.1 FakeIP 池按实际活跃域名数设置分级上限或更积极的空闲淘汰；活跃连接仍不可淘汰。
+- [~] 3.2 `TransactionStore.shared` 与 `MITMRuntime.transactions` 评估合并或按 MITM 开关懒创建，避免两份 1000 条环形表。
 - [x] 3.3 GeoIP 国家码在 `MatchContext` 中算一次，或按 IP 做小 LRU；仅影响有 GEOIP 规则的连接。
 - [ ] 3.4 验收：长期运行 footprint 平稳；MITM/请求页功能不变。
 
@@ -300,19 +300,23 @@
 | `514ca60` | state.json 15 s、liveSnapshot 增量、relay 累计 O(1)、sweep 10 s | typecheck 0 error；快照结构逐字节一致；relay 断言 17 项 |
 | `99eb200` | DirectUDP 缓存已解析 sockaddr | Swift 编译通过 |
 | `8541f02` | GeoIP 国家码/ASN 256 项直接映射缓存 | 独立 typecheck + Swift 编译通过 |
+| `48459ab` | helper 按端口查询 + 全表 JSON 缓存；NE 冷端口不再拉 98KB | 单端口/全表/404 socketpair 实测 + 解码测试 |
+| `9aa91c9` | UDP payload 保留复制并写明理由（P1-3.5） | 评估记录 |
+| `89fc24f` | RuleHitStore/ProtocolSniffer 数值键；HintKey 数值化 | typecheck 0 error；Probe 12/12、Suite03 6/6 |
+| `4779658` | 中继/DirectTCP 完成回调同队列快速路径 | A/B 探针 24/24、12/12、20/20；重入压测通过 |
+| `d3c956d` | rulesets vnode 监听 + 30 s 兜底；Diag 显式级别/autoclosure | 监听探针 11/11、Diag 探针 9/9 |
+| `8256878` | TransactionStore 环形表懒分配 | 空表 563.8KiB→0.5KiB；行为对照一致 |
 
 构建说明：`xcodebuild -scheme FlameNE` 的 Swift 编译阶段通过；本机无可用
 签名身份，最终停在 `Embed FlameHelper` 脚本的 codesign，属环境问题，
 不是代码编译错误。真机安装与端到端性能验证未执行（避免在用户休息时
 重启隧道）。
 
-剩余优先项：PROCESS helper 侧按端口查询/回推与正式自检、P0-2 显式失效与
-50/100 成员基准、P0-3.2 RuleHitStore 数值键、P0-3.4 noteHint、P1-3.5 UDP
-payload、P1-4 三档 A/B、P2-1 lwip-direct 阶段 A A/B、P2-2.2 队列快速路径、
-P2-4.2/4.3 与 4.5 锁统计、P3-1.1/1.3 Lazy 日志、P3-2.3 ruleset 事件监听、
-P3-3.1 FakeIP 上限/3.2 TransactionStore 合并、P3-2.6 与 P3-3.4 验收、
-第 0 章基线、第 5 章指标/E2E/文档。真机与吞吐/footprint 验收需要在用户
-醒来、可重启隧道后执行。
+剩余优先项：P0-1.4/1.5 PROCESS 正式自检与验收、P0-2 显式失效与 50/100
+成员基准、P0-3.5、P1-4 三档 A/B、P2-1 lwip-direct 阶段 A A/B、P2-4.2/4.3
+与 4.5 锁统计、P3-1.4、P3-2.6、P3-3.1（评估后需产品决策或额外活跃计数）、
+P3-3.4、第 0 章基线与第 5 章指标/E2E/文档。真机与吞吐/footprint 验收需要
+在用户醒来、可重启隧道后执行；本轮无隧道内 E2E。
 
 ## 5. 横切工作
 
