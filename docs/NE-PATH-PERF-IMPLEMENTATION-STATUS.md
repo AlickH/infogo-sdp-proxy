@@ -86,10 +86,19 @@
 
 ## 2026-12-12 睡前最终状态
 
-- 性能清单可离线实施项已全部落地；`scripts/run-ne-perf-selftests.sh` 十项全 PASS。
+- 性能清单可离线实施项已全部落地；`scripts/run-ne-perf-selftests.sh` 十项全 PASS
+  （在 P2-4.3 的 100 ms 刷新与锁计数改动之后重跑）。
 - 形式化审计额外修复 11 个正确性缺陷，`python3 Verification/formal_verifier.py`
   24/24 PROVED、0 REFUTED。
 - FlameNE 全量 Swift 编译 0 error；本机无签名身份，停在 `Embed FlameHelper`
   codesign，属环境限制。
+- P2-4.5 锁次数已导出到 state.json `metrics.writeLockAcquisitions` /
+  `requestLogLockAcquisitions` / `requestLogFlows`。
 - 醒来后可执行：真机 Release 安装 → 第 0 章四组负载基线 → A/B 与验收；
   具体命令见 `docs/NE-PATH-PERF-BASELINE.md` 与清单第 0 章。
+
+## 无法继续自动执行的边界
+
+剩余验收项全部需要真机安装 Release、重启隧道或在隧道内跑吞吐/内存/A/B/E2E；
+用户睡眠期间明确要求不重启/安装隧道，避免切断远程访问。离线实现与自检已
+全部完成，后续步骤需要用户在场。
