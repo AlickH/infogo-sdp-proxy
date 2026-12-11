@@ -76,7 +76,6 @@ final class FakeIPPool: @unchecked Sendable {
     /// 域名 → 假 IP 节点
     private var byDomain: [String: FakeIPNode] = [:]
     /// 假 IP → 假 IP 节点
-    private var byFakeIP: [String: FakeIPNode] = [:]
     /// 网络字节序 IPv4 → 假 IP 节点：供 TUN 热路径零字符串分配反查。
     private var byFakeIPv4: [UInt32: FakeIPNode] = [:]
     private var head: FakeIPNode?
@@ -166,7 +165,7 @@ final class FakeIPPool: @unchecked Sendable {
             return existing.ip
         }
 
-        if byFakeIP.count < Int(poolCapacity) {
+        if byFakeIPv4.count < Int(poolCapacity) {
             let base = Self.baseOffset
             let cap = poolCapacity
             var assignedU32: UInt32?
@@ -189,12 +188,11 @@ final class FakeIPPool: @unchecked Sendable {
                     expires: now.addingTimeInterval(ttl), lastUsedAt: nowTS
                 )
                 byDomain[key] = node
-                byFakeIP[assigned] = node
                 byFakeIPv4[assignedU32] = node
                 insertAtHeadLocked(node)
-                if !warnedUsage, byFakeIP.count * 5 >= Int(poolCapacity) * 4 {
+                if !warnedUsage, byFakeIPv4.count * 5 >= Int(poolCapacity) * 4 {
                     warnedUsage = true
-                    let used = byFakeIP.count
+                    let used = byFakeIPv4.count
                     Diag.log("dns", "假 IP 池用量 \(used)/\(poolCapacity)（≥80%）；池满后将启用 O(1) LRU 淘汰")
                 }
                 markDirtyLocked()
@@ -213,7 +211,6 @@ final class FakeIPPool: @unchecked Sendable {
             }
             // 摘除旧域名映射，复用原 IP 与节点槽位
             byDomain.removeValue(forKey: candidate.domain)
-            byFakeIP.removeValue(forKey: candidate.ip)
             byFakeIPv4.removeValue(forKey: candidate.ipU32)
             removeNodeLocked(candidate)
 
@@ -223,7 +220,6 @@ final class FakeIPPool: @unchecked Sendable {
                 expires: now.addingTimeInterval(ttl), lastUsedAt: nowTS
             )
             byDomain[key] = reused
-            byFakeIP[reused.ip] = reused
             byFakeIPv4[reused.ipU32] = reused
             insertAtHeadLocked(reused)
             evictions += 1
@@ -249,11 +245,9 @@ final class FakeIPPool: @unchecked Sendable {
 
     /// 分类器用：给定目的 IP，返回域名与真实 IP；命中时 O(1) 移至 LRU 头部（锁内不调 Date()）。
     func lookup(fakeIP: String) -> (domain: String, realIPs: [String])? {
-        guard fakeIP.hasPrefix(Self.networkPrefix) else { return nil }
-        lock.lock(); defer { lock.unlock() }
-        guard let node = byFakeIP[fakeIP] else { return nil }
-        moveToHeadLocked(node)
-        return (node.domain, node.realIPs)
+        // 复用数值索引，不再维护字符串 key 的第二份节点表（满池约省 3 MiB）。
+        guard let netOrder = IPPrefix.parseIP(fakeIP) else { return nil }
+        return lookup(fakeIPv4: netOrder).map { ($0.domain, $0.realIPs) }
     }
 
     /// 热路径零分配反查：输入网络字节序 IPv4；非 198.18.0.0/16 直接返回 nil（不加锁、不分配 String、不调 Date()）。
@@ -424,9 +418,9 @@ final class FakeIPPool: @unchecked Sendable {
     private func snapshotEntriesLocked() -> [[String: Any]] {
         // 按链表顺序（head=最新 → tail=最旧）赋予递增顺序，确保重载后保留精确 LRU 序。
         var out: [[String: Any]] = []
-        out.reserveCapacity(byFakeIP.count)
+        out.reserveCapacity(byFakeIPv4.count)
         var node = head
-        var order = Double(byFakeIP.count)
+        var order = Double(byFakeIPv4.count)
         while let cur = node {
             out.append([
                 "domain": cur.domain,
@@ -446,7 +440,9 @@ final class FakeIPPool: @unchecked Sendable {
         dirty = true
         guard !saveScheduled else { return }
         saveScheduled = true
-        saveQueue.asyncAfter(deadline: .now() + 10) { [weak self] in
+        // 满池时整表 JSON 约 12 MiB；10 秒一次的全量重写会持续占用 CPU/磁盘。
+        // 映射只用于 NE 重启后识别客户端缓存的假 IP，60 秒窗口的丢失可接受。
+        saveQueue.asyncAfter(deadline: .now() + 60) { [weak self] in
             guard let self else { return }
             self.lock.lock()
             self.saveScheduled = false
@@ -492,8 +488,8 @@ final class FakeIPPool: @unchecked Sendable {
 
         var loaded = 0
         for item in indexed {
-            if byFakeIP.count >= Int(poolCapacity) {
-                Diag.log("dns", "fake-ip 文件条目超过池容量 \(poolCapacity)，只载入前 \(byFakeIP.count) 条")
+            if byFakeIPv4.count >= Int(poolCapacity) {
+                Diag.log("dns", "fake-ip 文件条目超过池容量 \(poolCapacity)，只载入前 \(byFakeIPv4.count) 条")
                 break
             }
             let e = item.entry
@@ -511,7 +507,6 @@ final class FakeIPPool: @unchecked Sendable {
                 expires: expires, lastUsedAt: lastUsed
             )
             byDomain[domain] = node
-            byFakeIP[fake] = node
             byFakeIPv4[u32] = node
             insertAtHeadLocked(node)
             loaded += 1
@@ -524,7 +519,7 @@ final class FakeIPPool: @unchecked Sendable {
     /// 供日志/诊断
     var count: Int {
         lock.lock(); defer { lock.unlock() }
-        return byFakeIP.count
+        return byFakeIPv4.count
     }
 
     var evictionCount: Int {
