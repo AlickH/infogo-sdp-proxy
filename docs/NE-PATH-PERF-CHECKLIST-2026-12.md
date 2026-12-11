@@ -39,7 +39,7 @@
   - **UDP**：QUIC 持续流 60 s（或 HY2/TUIC 下的 UDP echo），记录 PPS 与丢包；
   - **PROCESS**：同一短连接负载，开/关 PROCESS 规则各一轮。
 - [ ] 0.1.5 固定采样命令与时长（见附录 A），把原始输出保存到 `build/perf-baseline/<date>/`。
-- [ ] 0.1.6 把基线汇总写入 `docs/NE-PATH-PERF-BASELINE.md`（新建），至少包含：CPU 秒/100 MB、首包 p50/p99、建连 p50/p99、footprint dirty、UDP PPS、写回合并比。
+- [~] 0.1.6 把基线汇总写入 `docs/NE-PATH-PERF-BASELINE.md`（新建），至少包含：CPU 秒/100 MB、首包 p50/p99、建连 p50/p99、footprint dirty、UDP PPS、写回合并比。
 
 ### 0.2 指标口径
 
@@ -314,6 +314,7 @@
 | `PerfMetrics` | PROCESS 请求/命中/挂起/超时与组缓存命中/未命中，导出 state.json `perf` | Swift 编译 0 error |
 | 5.2/5.3 | lwip-direct 29/29、SwiftQUIC 全量、smart 45/45、UDP 35/35、握手/驱逐全 PASS；构建 Swift 编译 0 error | 按脚本运行 |
 | `0cd8bc8` | 删除 FakeIP 字符串索引（满池约省 3 MiB）；fakeip.json 持久化 10s→60s | DNS 自检 42/42；Swift 编译 0 error |
+| — | 新建 `docs/NE-PATH-PERF-BASELINE.md` 采集模板（待真机填写） | — |
 
 构建说明：`xcodebuild -scheme FlameNE` 的 Swift 编译阶段通过；本机无可用
 签名身份，最终停在 `Embed FlameHelper` 脚本的 codesign，属环境问题，
@@ -333,7 +334,7 @@ P3-1.4、P3-2.6、P3-3.1（评估后需产品决策或额外活跃计数）、P3
 - [~] 5.2 每个阶段跑：`scripts/run-lwip-direct-selftest.sh`、`scripts/run-smart-group-selftest.sh`、`scripts/run-dns-cache-selftest.sh`、相关协议自检；新增自检按仓库约定登记。
 - [~] 5.3 构建验证：`set -o pipefail && xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Debug -derivedDataPath build/DerivedData OTHER_CODE_SIGN_FLAGS="--timestamp=none" 2>&1 | tail -30`，必须 `BUILD SUCCEEDED`；`FlameNE` target 同步通过。
 - [ ] 5.4 E2E：真机安装 Release 包，跑第 0 章四组负载；记录前后对比表。
-- [ ] 5.5 文档：更新 `docs/NE-PATH-PERF-BASELINE.md` 的最终结果；在 `docs/STATUS.md` 加一行链接（如该文档仍维护）。
+- [~] 5.5 文档：更新 `docs/NE-PATH-PERF-BASELINE.md` 的最终结果；在 `docs/STATUS.md` 加一行链接（如该文档仍维护）。
 
 ### 5.6 范围外
 
