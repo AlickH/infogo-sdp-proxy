@@ -1049,6 +1049,11 @@ final class TunnelRequestLog: @unchecked Sendable {
             lock.unlock()
             return
         }
+        lock.unlock()
+
+        // `noteOutbound` 只在 pumpQueue 上调用，不存在并发创建同一 flow 的
+        // 第二个线程；meta() 的字符串格式化与 RequestLog.begin 放到锁外，
+        // 避免在这张表的锁内再取 RequestLog 锁。
         let m = meta()
         let id = RequestLog.shared.begin(host: m.host, port: m.port, rule: m.rule,
                                          group: m.group, policy: m.policy, kind: "tunnel",
@@ -1056,6 +1061,8 @@ final class TunnelRequestLog: @unchecked Sendable {
                                          localAddress: m.localAddress,
                                          remoteAddress: m.remoteAddress,
                                          country: m.country)
+
+        lock.lock()
         var flow = Flow(id: id, bytesIn: 0, bytesOut: UInt64(bytes), packets: 1,
                         lastSeenNs: now, ended: false)
         if end { finishLocked(&flow) }
