@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 mkdir -p build
 swiftc -O -swift-version 5 -parse-as-library \
   ne/Merged/Net/UDPFlow.swift \
+  ne/Merged/Core/Diag.swift \
   Tools/UDPPendingSelfTest.swift \
   -o build/udp-pending-selftest
 ./build/udp-pending-selftest
