@@ -477,12 +477,27 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private var stats = QUICStats()
     private let qlog: QUICQLog?
     private let debug = ProcessInfo.processInfo.environment["SWIFT_QUIC_DEBUG"] != nil
-    /// 预分配的可复用加解密与批量收发缓冲（仅在内部串行 queue 上访问，消除每包堆分配与单包 syscall）。
     private static let udpBatchSize = 64
-    private let rxPlaintextBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: 65536)
+    private static let rxPlaintextCapacity = 65536
+    /// 业务空闲超过该时长且没有待发/在途业务数据时释放可复用缓冲，下一次真实收发再分配。
+    private static let reusableBufferIdleTimeout = 10.0
+    /// POSIX 批量发送的 64 个槽位；首次真正成批发送时分配。
+    private struct TXBatchBuffers {
+        let data: UnsafeMutablePointer<UInt8>
+        let lens: UnsafeMutablePointer<UInt32>
+    }
     private let txBatchStride: Int
-    private let txBatchBuf: UnsafeMutablePointer<UInt8>
-    private let txBatchLens = UnsafeMutablePointer<UInt32>.allocate(capacity: 64)
+    /// 1-RTT 短头包解密出明文的目标缓冲；首次走 POSIX 快路径接收时分配。
+    private var rxPlaintextBuf: UnsafeMutablePointer<UInt8>?
+    /// 批量发送缓冲；首次把包写进批量槽位时分配。
+    private var txBatch: TXBatchBuffers?
+    /// 有待发的流数据或 DATAGRAM 业务负载。
+    private var hasPendingBusinessSendWork: Bool {
+        !sendableStreamIDs.isEmpty || pendingDatagramsHead < pendingDatagrams.count
+    }
+    /// 空闲回收后暂不重建复用缓冲：业务活动恢复前，收发走不依赖这两个缓冲的通用路径，
+    /// 否则 keep-alive PING/ACK 会在回收后的下一轮立刻重新分配。
+    private var reusableBuffersSuspended = false
     /// 累计已发流字节数（用于连接级流控 O(1) 计算，避免每包遍历所有流求和）。
     private var connectionSentTotal: UInt64 = 0
     /// 批量接收期间有新数据到达、待批次结束时合并投递的流。
@@ -498,7 +513,6 @@ final class SwiftQUICConnection: @unchecked Sendable {
         self.keepAliveInterval = configuration.keepAliveInterval
         let stride = max(2048, configuration.maxDatagramSize + 128)
         self.txBatchStride = stride
-        self.txBatchBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: Self.udpBatchSize * stride)
         self.queue.setSpecific(key: queueKey, value: 1)
     }
 
@@ -512,9 +526,48 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
         pendingRebind?.path.cancel()
         staleRebindPath?.cancel()
-        rxPlaintextBuf.deallocate()
-        txBatchBuf.deallocate()
-        txBatchLens.deallocate()
+        releaseReusableBuffers()
+    }
+
+    // MARK: - 复用缓冲
+
+    private func ensureRXPlaintextBuffer() -> UnsafeMutablePointer<UInt8> {
+        if let buffer = rxPlaintextBuf { return buffer }
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(
+            capacity: Self.rxPlaintextCapacity)
+        rxPlaintextBuf = buffer
+        return buffer
+    }
+
+    private func ensureTXBatchBuffers() -> TXBatchBuffers {
+        if let buffers = txBatch { return buffers }
+        let buffers = TXBatchBuffers(
+            data: UnsafeMutablePointer<UInt8>.allocate(
+                capacity: Self.udpBatchSize * txBatchStride),
+            lens: UnsafeMutablePointer<UInt32>.allocate(capacity: Self.udpBatchSize))
+        txBatch = buffers
+        return buffers
+    }
+
+    /// 释放后指针置 nil；再次使用由 ensure 重新分配。
+    private func releaseReusableBuffers() {
+        rxPlaintextBuf?.deallocate()
+        rxPlaintextBuf = nil
+        if let buffers = txBatch {
+            buffers.data.deallocate()
+            buffers.lens.deallocate()
+            txBatch = nil
+        }
+    }
+
+    /// 业务空闲且没有待发/在途业务数据时释放可复用缓冲；连接再次收发时按需重新分配。
+    private func releaseReusableBuffersIfIdle(now: Double) {
+        guard rxPlaintextBuf != nil || txBatch != nil else { return }
+        guard !hasPendingBusinessSendWork,
+              sentPackets[.application]?.isEmpty ?? true,
+              now - lastBusinessActivityAt >= Self.reusableBufferIdleTimeout else { return }
+        releaseReusableBuffers()
+        reusableBuffersSuspended = true
     }
 
     // MARK: - 公开 API
@@ -2080,10 +2133,11 @@ final class SwiftQUICConnection: @unchecked Sendable {
     }
 
     /// 零拷贝 1-RTT 短包头快速接收路径：直接在 POSIX recv 缓冲上校验 DCID、栈上组 AAD、
-    /// 解密到复用缓冲 `rxPlaintextBuf`，并原地解析 STREAM / ACK / MAX_DATA 等高频帧。
+    /// 解密到复用的明文缓冲，并原地解析 STREAM / ACK / MAX_DATA 等高频帧。
     /// 遇到 Key Update、非主本地 CID 或异常包时返回 false，由调用方无损回退到完整路径。
     private func receiveShortDatagramFast(base: UnsafePointer<UInt8>, count: Int,
                                           from path: QUICPath) -> Bool {
+        guard !reusableBuffersSuspended else { return false }
         guard let readKey = applicationKeys.read, !readKey.isPlaintext else { return false }
         let dcidLen = sourceConnectionID.count
         let pnOffset = 1 + dcidLen
@@ -2103,6 +2157,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         let ctOffset = pnOffset + pnLength
         guard ctOffset + 16 <= count else { return false }
 
+        let plaintextBuf = ensureRXPlaintextBuffer()
         var truncated: UInt64 = 0
         var plainLen: Int?
         var packetNumber: UInt64 = 0
@@ -2131,7 +2186,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 packetNumber: packetNumber,
                 aad: aadBase, aadLen: ctOffset,
                 ciphertext: base.advanced(by: ctOffset), ciphertextLen: count - ctOffset,
-                outPlaintext: rxPlaintextBuf)
+                outPlaintext: plaintextBuf)
         }
         guard let plainLen else { return false }
         guard first & 0x18 == 0 else {
@@ -2148,7 +2203,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             var off = 0
             var ackEliciting = false
             while off < plainLen {
-                let t = rxPlaintextBuf[off]
+                let t = plaintextBuf[off]
                 if t == 0x00 {
                     off += 1
                     continue
@@ -2167,18 +2222,18 @@ final class SwiftQUICConnection: @unchecked Sendable {
         var ackEliciting = false
         while off < plainLen {
             let frameStart = off
-            guard let frameType = Self.readVarintRaw(rxPlaintextBuf, &off, plainLen) else {
+            guard let frameType = Self.readVarintRaw(plaintextBuf, &off, plainLen) else {
                 fail(.protocolViolation("数据包在帧类型处结束"), code: .frameEncodingError)
                 return true
             }
             switch frameType {
             case 0x00:
-                while off < plainLen && rxPlaintextBuf[off] == 0x00 { off += 1 }
+                while off < plainLen && plaintextBuf[off] == 0x00 { off += 1 }
             case 0x01:
                 ackEliciting = true
             case 0x08...0x0f:
                 ackEliciting = true
-                guard let streamID = Self.readVarintRaw(rxPlaintextBuf, &off, plainLen) else {
+                guard let streamID = Self.readVarintRaw(plaintextBuf, &off, plainLen) else {
                     fail(.protocolViolation("STREAM 帧缺少流 ID"), code: .frameEncodingError)
                     return true
                 }
@@ -2187,7 +2242,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 let fin = (frameType & 0x01) != 0
                 let streamOffset: UInt64
                 if hasOffset {
-                    guard let v = Self.readVarintRaw(rxPlaintextBuf, &off, plainLen) else {
+                    guard let v = Self.readVarintRaw(plaintextBuf, &off, plainLen) else {
                         fail(.protocolViolation("STREAM 帧缺少偏移"), code: .frameEncodingError)
                         return true
                     }
@@ -2197,7 +2252,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 }
                 let dataLen: Int
                 if hasLength {
-                    guard let rawLen = Self.readVarintRaw(rxPlaintextBuf, &off, plainLen),
+                    guard let rawLen = Self.readVarintRaw(plaintextBuf, &off, plainLen),
                           rawLen <= UInt64(plainLen - off) else {
                         fail(.protocolViolation("STREAM 帧长度越界"), code: .frameEncodingError)
                         return true
@@ -2211,14 +2266,14 @@ final class SwiftQUICConnection: @unchecked Sendable {
                     return true
                 }
                 handleStreamFrameRaw(id: streamID, offset: streamOffset, fin: fin,
-                                     base: rxPlaintextBuf.advanced(by: off), count: dataLen,
+                                     base: plaintextBuf.advanced(by: off), count: dataLen,
                                      deferDeliver: true)
                 off += dataLen
             case 0x02, 0x03:
-                guard let largest = Self.readVarintRaw(rxPlaintextBuf, &off, plainLen),
-                      let delay = Self.readVarintRaw(rxPlaintextBuf, &off, plainLen),
-                      let rangeCount = Self.readVarintRaw(rxPlaintextBuf, &off, plainLen),
-                      let firstRange = Self.readVarintRaw(rxPlaintextBuf, &off, plainLen),
+                guard let largest = Self.readVarintRaw(plaintextBuf, &off, plainLen),
+                      let delay = Self.readVarintRaw(plaintextBuf, &off, plainLen),
+                      let rangeCount = Self.readVarintRaw(plaintextBuf, &off, plainLen),
+                      let firstRange = Self.readVarintRaw(plaintextBuf, &off, plainLen),
                       firstRange < (1 << 62), rangeCount < 1024, largest >= firstRange else {
                     fail(.protocolViolation("ACK 帧格式非法"), code: .frameEncodingError)
                     return true
@@ -2228,8 +2283,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 ranges.append((largest - firstRange, largest))
                 if rangeCount > 0 {
                     for _ in 0..<rangeCount {
-                        guard let gap = Self.readVarintRaw(rxPlaintextBuf, &off, plainLen),
-                              let length = Self.readVarintRaw(rxPlaintextBuf, &off, plainLen),
+                        guard let gap = Self.readVarintRaw(plaintextBuf, &off, plainLen),
+                              let length = Self.readVarintRaw(plaintextBuf, &off, plainLen),
                               gap < (1 << 62), length < (1 << 62) else {
                             fail(.protocolViolation("ACK 间隙非法"), code: .frameEncodingError)
                             return true
@@ -2244,9 +2299,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
                     }
                 }
                 if frameType == 0x03 {
-                    guard Self.readVarintRaw(rxPlaintextBuf, &off, plainLen) != nil,
-                          Self.readVarintRaw(rxPlaintextBuf, &off, plainLen) != nil,
-                          Self.readVarintRaw(rxPlaintextBuf, &off, plainLen) != nil else {
+                    guard Self.readVarintRaw(plaintextBuf, &off, plainLen) != nil,
+                          Self.readVarintRaw(plaintextBuf, &off, plainLen) != nil,
+                          Self.readVarintRaw(plaintextBuf, &off, plainLen) != nil else {
                         fail(.protocolViolation("ACK ECN 计数截断"), code: .frameEncodingError)
                         return true
                     }
@@ -2255,7 +2310,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                           space: .application, deferTimer: true)
             case 0x10:
                 ackEliciting = true
-                guard let maximum = Self.readVarintRaw(rxPlaintextBuf, &off, plainLen) else {
+                guard let maximum = Self.readVarintRaw(plaintextBuf, &off, plainLen) else {
                     fail(.protocolViolation("MAX_DATA 截断"), code: .frameEncodingError)
                     return true
                 }
@@ -2265,8 +2320,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 }
             case 0x11:
                 ackEliciting = true
-                guard let sid = Self.readVarintRaw(rxPlaintextBuf, &off, plainLen),
-                      let maximum = Self.readVarintRaw(rxPlaintextBuf, &off, plainLen) else {
+                guard let sid = Self.readVarintRaw(plaintextBuf, &off, plainLen),
+                      let maximum = Self.readVarintRaw(plaintextBuf, &off, plainLen) else {
                     fail(.protocolViolation("MAX_STREAM_DATA 截断"), code: .frameEncodingError)
                     return true
                 }
@@ -2279,7 +2334,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 ackEliciting = true
                 let dataLen: Int
                 if frameType == 0x31 {
-                    guard let rawLen = Self.readVarintRaw(rxPlaintextBuf, &off, plainLen),
+                    guard let rawLen = Self.readVarintRaw(plaintextBuf, &off, plainLen),
                           rawLen <= UInt64(plainLen - off) else {
                         fail(.protocolViolation("DATAGRAM 帧长度越界"), code: .frameEncodingError)
                         return true
@@ -2288,11 +2343,11 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 } else {
                     dataLen = plainLen - off
                 }
-                deliverDatagramRaw(base: rxPlaintextBuf.advanced(by: off), count: dataLen)
+                deliverDatagramRaw(base: plaintextBuf.advanced(by: off), count: dataLen)
                 off += dataLen
             default:
                 // 低频控制帧回退通用解析器
-                let slice = Array(UnsafeBufferPointer(start: rxPlaintextBuf.advanced(by: frameStart),
+                let slice = Array(UnsafeBufferPointer(start: plaintextBuf.advanced(by: frameStart),
                                                       count: plainLen - frameStart))
                 var reader = QUICReader(slice)
                 do {
@@ -3439,6 +3494,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     private func noteBusinessActivity() {
         lastBusinessActivityAt = SwiftQUICConnection.now()
+        reusableBuffersSuspended = false
     }
 
     private func shouldSendKeepAlive(now: Double) -> Bool {
@@ -3900,14 +3956,19 @@ final class SwiftQUICConnection: @unchecked Sendable {
         let payloadLimit = max(configuration.maxDatagramSize - 80, 200)
         let posixFastFD: Int32 = activePath.flatMap { ($0.ready && !$0.cancelled && $0.posixFD >= 0) ? $0.posixFD : -1 } ?? -1
         let usePosixFast = posixFastFD >= 0 && configuration.packetTransform == nil && !write.isPlaintext && qlog == nil
+        if reusableBuffersSuspended, hasPendingBusinessSendWork {
+            // 批量 DATAGRAM 入队不经过 noteBusinessActivity，这里按实际待发业务数据恢复复用缓冲。
+            reusableBuffersSuspended = false
+        }
         var sentAnyAckEliciting = false
         var needTimer = false
         var writer = QUICWriter()
         writer.reserveCapacity(payloadLimit + 64)
         var txBatchCount = 0
         func flushTXBatch() {
-            guard txBatchCount > 0 else { return }
-            _ = QUICUDPSendBatch(posixFastFD, txBatchBuf, txBatchStride, txBatchLens, Int32(txBatchCount))
+            guard txBatchCount > 0, let buffers = txBatch else { return }
+            _ = QUICUDPSendBatch(posixFastFD, buffers.data, txBatchStride,
+                                 buffers.lens, Int32(txBatchCount))
             txBatchCount = 0
         }
         while true {
@@ -3997,10 +4058,12 @@ final class SwiftQUICConnection: @unchecked Sendable {
                     QUICFrame.padding(minPayload - writer.count).append(to: &writer)
                 }
             }
-            if usePosixFast, 1 + destination.count + pnLength + writer.count + 16 <= txBatchStride {
-                // 零分配批量发送快路径：直接在 txBatchBuf 槽位中组短包头、原地 AEAD 加密、原地加头保护，
+            if usePosixFast, !reusableBuffersSuspended,
+               1 + destination.count + pnLength + writer.count + 16 <= txBatchStride {
+                // 零分配批量发送快路径：直接在批量缓冲槽位中组短包头、原地 AEAD 加密、原地加头保护，
                 // 满批（64 包）或循环结束时经 sendmsg_x 一次 syscall 发出。
-                let slotPtr = txBatchBuf.advanced(by: txBatchCount * txBatchStride)
+                let buffers = txBatch ?? ensureTXBatchBuffers()
+                let slotPtr = buffers.data.advanced(by: txBatchCount * txBatchStride)
                 let dcidLen = destination.count
                 let pnOffset = 1 + dcidLen
                 let headerLen = pnOffset + pnLength
@@ -4036,7 +4099,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                     slotPtr[pnOffset + index] ^= maskBytes[index]
                 }
                 stats.bytesSent += totalLen
-                txBatchLens[txBatchCount] = UInt32(totalLen)
+                buffers.lens[txBatchCount] = UInt32(totalLen)
                 txBatchCount += 1
                 if txBatchCount >= Self.udpBatchSize {
                     flushTXBatch()
@@ -4463,6 +4526,13 @@ final class SwiftQUICConnection: @unchecked Sendable {
         if let ackDeadline = ackStates[.application]?.ackDeadline {
             deadline = min(deadline, ackDeadline)
         }
+        // 复用缓冲只在业务数据排空时安排回收唤醒；有在途/待发数据时不设该 deadline，
+        // 否则已过去的 deadline 会在每个调度周期把定时器压到 1ms。
+        if (rxPlaintextBuf != nil || txBatch != nil), lastBusinessActivityAt > 0,
+           !hasPendingBusinessSendWork,
+           sentPackets[.application]?.isEmpty ?? true {
+            deadline = min(deadline, lastBusinessActivityAt + Self.reusableBufferIdleTimeout)
+        }
         guard deadline.isFinite else {
             timer?.cancel()
             timer = nil
@@ -4507,6 +4577,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             closeWithError(error, code: .noError, application: connectedOnce)
             return
         }
+        releaseReusableBuffersIfIdle(now: now)
         // RFC 9002 §6.2.1：先触发到期的时间阈值丢包，再检查 PTO。
         var lossDetected = false
         for space in QUICPacketSpace.allCases {
@@ -4821,6 +4892,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
         timer?.cancel()
         timer = nil
         scheduledTimerDeadline = .infinity
+        // 接收快路径可能还在用 rxPlaintextBuf 解析触发本次关闭的数据报，释放排到本轮队列任务之后。
+        queue.async { [weak self] in self?.releaseReusableBuffers() }
         let pending = startCompletion
         startCompletion = nil
         pending?(.failure(error))
