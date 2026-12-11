@@ -208,7 +208,8 @@ final class WGPeer: @unchecked Sendable {
     /// 构造一个新的 Handshake Initiation。
     func beginHandshake(localKey: WGCrypto.KeyPair,
                         localIndex: UInt32,
-                        now: Date = Date()) -> (datagram: Data, endpoint: WGEndpoint)? {
+                        now: Date = Date())
+        -> (datagram: Data, endpoint: WGEndpoint, replacedIndex: UInt32?)? {
         lock.lock()
         defer { lock.unlock() }
         guard let ep = _endpoint else { return nil }
@@ -223,12 +224,13 @@ final class WGPeer: @unchecked Sendable {
                 // SendHandshakeInitiation(isRetry) 的计数联动一致；首次发送不置位。
                 isRetry: handshakeAttempts > 0
             )
+            let replacedIndex = activeHandshake?.localIndex
             activeHandshake = state
             activeHandshakeJitter = Double.random(in: 0...0.333)
             handshakeAttempts += 1
             lastPacketSentAt = now
             _txBytes &+= UInt64(msg.count)
-            return (msg, ep)
+            return (msg, ep, replacedIndex)
         } catch {
             return nil
         }

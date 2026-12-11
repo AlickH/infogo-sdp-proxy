@@ -384,10 +384,22 @@ final class NativeWGDevice: @unchecked Sendable {
         let obf = obfuscator
         lock.unlock()
 
-        guard let (initiation, ep) = peer.beginHandshake(localKey: lk, localIndex: localIdx) else {
+        // 新建握手会覆盖 peer 的 activeHandshake；旧握手的 localIndex 不
+        // 再出现在 allLocalIndices 里，必须在覆盖后显式摘除，否则索引表泄漏。
+        // replacedIndex 在 Peer 锁内取，避免与其它线程的协商交错。
+        guard let result = peer.beginHandshake(localKey: lk, localIndex: localIdx) else {
             lock.lock(); indexTable.removeValue(forKey: localIdx); lock.unlock()
             return
         }
+        if let replacedIndex = result.replacedIndex {
+            lock.lock()
+            if indexTable[replacedIndex] === peer {
+                indexTable.removeValue(forKey: replacedIndex)
+            }
+            lock.unlock()
+        }
+        let initiation = result.datagram
+        let ep = result.endpoint
         if let obf {
             for preamble in obf.makeHandshakePreambles() {
                 transport.send(preamble, to: ep)

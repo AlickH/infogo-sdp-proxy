@@ -450,15 +450,16 @@ def run_bfs_models() -> List[CheckResult]:
         source_ref="ne/Proxy/SDP/TokenRefresher.swift:118-130",
     ))
 
-    # MODEL-09: WGPeer + NativeWGDevice.indexTable localIndex lifecycle -> REFUTED
+    # MODEL-09: 新握手覆盖旧握手时同时摘除旧 localIndex -> PROVED
     # State: (table_size, active_hs_idx, leaked_count)
     def m09_step(s):
         tsize, active, leaked = s
         out = []
-        if tsize < 3:
-            # Concurrent/overlapping initiateHandshake allocates new index without removing previous active_hs_idx
-            new_leaked = leaked + (1 if active is not None else 0)
-            out.append(("initiateHandshake_overwrites_activeHandshake", (tsize + 1, tsize + 1, new_leaked)))
+        if active is None:
+            out.append(("initiateHandshake_inserts", (tsize + 1, tsize + 1, leaked)))
+        else:
+            # 先摘旧索引再插新索引，表大小不变。
+            out.append(("initiateHandshake_replaces", (tsize, tsize + 1, leaked)))
         if active is not None:
             out.append(("handshake_completes_or_clears", (tsize - 1, None, leaked)))
         return out
@@ -468,7 +469,7 @@ def run_bfs_models() -> List[CheckResult]:
         (0, None, 0),
         m09_step,
         [("zero_leaked_indices", lambda s: s[2] == 0)],
-        source_ref="ne/Proxy/WireGuard/Native/NativeWGDevice.swift:370-387, WGPeer.swift:223,485",
+        source_ref="ne/Proxy/WireGuard/Native/NativeWGDevice.swift:380-410, WGPeer.swift:210-240",
     ))
 
     # MODEL-10: QUIC ACK-only 不进拥塞控制；取消流丢弃字节计入 consumed -> PROVED
@@ -646,7 +647,7 @@ def main() -> int:
             print(f"ERROR: Expected {p['id']} to be REFUTED, got {p['status']}", file=sys.stderr)
             return 1
 
-    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-07", "MODEL-08", "MODEL-10", "MODEL-11", "MODEL-12", "MODEL-14a", "MODEL-14b", "MODEL-15"}
+    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-07", "MODEL-08", "MODEL-09", "MODEL-10", "MODEL-11", "MODEL-12", "MODEL-14a", "MODEL-14b", "MODEL-15"}
     for m in models:
         mid = m.name.split(":")[0]
         if mid in expected_proved_models and m.status != "PROVED":
