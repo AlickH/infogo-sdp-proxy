@@ -918,18 +918,15 @@ enum HelperProcessLookup {
         let updatedAtNs: UInt64
     }
 
-    private struct MappingPayload: Decodable {
-        struct PortEntry: Decodable {
-            let name: String
-            let path: String
-        }
-        let ports: [String: PortEntry]
+    private struct PortPayload: Decodable {
+        let port: Int
+        let name: String
+        let path: String
     }
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var cache: [UInt16: CacheEntry] = [:]
     nonisolated(unsafe) private static var helperUnavailableUntilNs: UInt64 = 0
-    nonisolated(unsafe) private static var lastFetchNs: UInt64 = 0
     /// 异步查询队列：HTTP 拉取与 JSON 解码都放在这里，pump 线程只读缓存。
     private static let lookupQueue = DispatchQueue(label: "com.alick.sdp.process-lookup", qos: .utility)
     private typealias ProcessWaiter = @Sendable (ProcessInfo?) -> Void
@@ -938,7 +935,6 @@ enum HelperProcessLookup {
 
     private static let entryTTLNs: UInt64 = 5_000_000_000        // 5s 端口缓存
     private static let unavailableCooldownNs: UInt64 = 5_000_000_000 // Helper 离线退避 5s
-    private static let minFetchGapNs: UInt64 = 15_000_000        // 15ms 节流
 
     /// 同步只读缓存：pump 热路径用。未命中、缓存过期或 helper 离线都返回 nil，不做任何 IO。
     static func cached(sourcePort: UInt16) -> ProcessInfo? {
@@ -983,13 +979,13 @@ enum HelperProcessLookup {
         lock.unlock()
 
         lookupQueue.async {
-            // 前一次拉取可能已把该端口写进缓存，先再查一次，避免重复拉全表。
+            // 前一次拉取可能已把该端口写进缓存，先再查一次，避免重复请求。
             if let hit = cached(sourcePort: sourcePort) {
                 finishRequest(port: sourcePort, info: hit)
                 return
             }
             RequestLog.pushSourcePort(sourcePort)
-            var info = fetchAndLookup(sourcePort: sourcePort, forceFetch: true)
+            var info = fetchPortAndLookup(sourcePort: sourcePort)
             if info == nil {
                 let nowNs = DispatchTime.now().uptimeNanoseconds
                 lock.lock()
@@ -998,7 +994,7 @@ enum HelperProcessLookup {
                 if !unavailable {
                     // 新建连接首包可能领先于 Helper 的扫描；这段等待在后台队列上，不阻塞 pump。
                     usleep(18_000)
-                    info = fetchAndLookup(sourcePort: sourcePort, forceFetch: true)
+                    info = fetchPortAndLookup(sourcePort: sourcePort)
                 }
             }
             finishRequest(port: sourcePort, info: info)
@@ -1030,7 +1026,7 @@ enum HelperProcessLookup {
         // 推送源端口触发 FlameHelper 立即扫描（短连接刚建立时最关键）。
         RequestLog.pushSourcePort(sourcePort)
 
-        if let info = fetchAndLookup(sourcePort: sourcePort, forceFetch: true) {
+        if let info = fetchPortAndLookup(sourcePort: sourcePort) {
             return info
         }
         // 新建连接首包可能领先于 FlameHelper 的 netstat 扫描约 10-20ms：
@@ -1042,50 +1038,34 @@ enum HelperProcessLookup {
         guard !unavailable else { return nil }
 
         usleep(18_000)
-        return fetchAndLookup(sourcePort: sourcePort, forceFetch: true)
+        return fetchPortAndLookup(sourcePort: sourcePort)
     }
 
-    private static func fetchAndLookup(sourcePort: UInt16, forceFetch: Bool) -> ProcessInfo? {
-        let nowNs = DispatchTime.now().uptimeNanoseconds
-        lock.lock()
-        if !forceFetch, nowNs &- lastFetchNs < minFetchGapNs {
-            let hit = cache[sourcePort]?.info
-            lock.unlock()
-            return hit
-        }
-        lock.unlock()
-
-        guard let body = fetchMappingHTTP() else {
+    /// 按源端口查询 Helper。只取一条记录，不再每冷端口拉 98 KiB 全表并解码。
+    private static func fetchPortAndLookup(sourcePort: UInt16) -> ProcessInfo? {
+        guard let body = fetchHelperHTTP(path: "/mapping?port=\(sourcePort)") else {
             lock.lock()
             helperUnavailableUntilNs = DispatchTime.now().uptimeNanoseconds &+ unavailableCooldownNs
             lock.unlock()
             return nil
         }
-
-        guard let payload = try? JSONDecoder().decode(MappingPayload.self, from: body) else {
+        guard let payload = try? JSONDecoder().decode(PortPayload.self, from: body),
+              payload.port == Int(sourcePort),
+              !payload.name.isEmpty else {
             return nil
         }
-
+        let info = ProcessInfo(name: payload.name, path: payload.path)
         let ts = DispatchTime.now().uptimeNanoseconds
-        var found: ProcessInfo?
         lock.lock()
-        lastFetchNs = ts
+        cache[sourcePort] = CacheEntry(info: info, updatedAtNs: ts)
         if cache.count > 4096 {
             cache = cache.filter { ts &- $0.value.updatedAtNs < entryTTLNs }
         }
-        for (portStr, entry) in payload.ports {
-            guard let p = UInt16(portStr), p > 0 else { continue }
-            let info = ProcessInfo(name: entry.name, path: entry.path)
-            cache[p] = CacheEntry(info: info, updatedAtNs: ts)
-            if p == sourcePort {
-                found = info
-            }
-        }
         lock.unlock()
-        return found
+        return info
     }
 
-    private static func fetchMappingHTTP() -> Data? {
+    private static func fetchHelperHTTP(path: String) -> Data? {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
@@ -1107,7 +1087,7 @@ enum HelperProcessLookup {
         }
         guard connected == 0 else { return nil }
 
-        let req = "GET /mapping HTTP/1.1\r\nHost: 127.0.0.1:19517\r\nConnection: close\r\n\r\n"
+        let req = "GET \(path) HTTP/1.1\r\nHost: 127.0.0.1:19517\r\nConnection: close\r\n\r\n"
         let reqBytes = Array(req.utf8)
         let sent = reqBytes.withUnsafeBytes { raw -> Int in
             guard let base = raw.baseAddress else { return -1 }

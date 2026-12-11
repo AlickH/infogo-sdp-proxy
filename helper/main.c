@@ -41,6 +41,9 @@ struct port_entry {
 
 static struct port_entry entries[MAX_ENTRIES];
 static int entry_count = 0;
+/// /mapping 的序列化结果缓存：两次 scan 之间直接复用，避免每个请求重建整表 JSON。
+static int mapping_json_dirty = 1;
+static size_t mapping_json_len = 0;
 static int port_index[65536];
 static int index_initialized = 0;
 
@@ -405,7 +408,46 @@ static void write_all(int fd, const char *buf, size_t len) {
     }
 }
 
-static void serve(int fd, const char *json, size_t len) {
+static void serve_response(int fd, const char *json, size_t len, int status) {
+    char header[256];
+    const char *reason = status == 200 ? "OK" : (status == 404 ? "Not Found" : "Bad Request");
+    int hn = snprintf(header, sizeof(header),
+                      "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\n"
+                      "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                      status, reason, len);
+    if (hn <= 0 || (size_t)hn >= sizeof(header)) return;
+    write_all(fd, header, (size_t)hn);
+    if (len > 0) write_all(fd, json, len);
+}
+
+static size_t build_port_json(char *out, size_t cap, int port, time_t now) {
+    if (!out || cap < 32) return 0;
+    ensure_index();
+    int slot = (port > 0 && port < 65536) ? port_index[port] : -1;
+    if (slot < 0 || now - entries[slot].last_seen > HISTORY_SECONDS) {
+        out[0] = '{';
+        out[1] = '}';
+        out[2] = '\0';
+        return 2;
+    }
+    int head_n = snprintf(out, cap, "{\"updatedAt\":%ld,\"port\":%d,\"pid\":%d,"
+                         "\"lastSeen\":%ld,\"name\":\"",
+                         (long)now, entries[slot].port, entries[slot].pid,
+                         (long)entries[slot].last_seen);
+    if (head_n < 0 || (size_t)head_n >= cap - 3) return 0;
+    size_t used = (size_t)head_n;
+    used = append_json_escaped(out, cap - 3, used, entries[slot].name);
+    used = append_raw(out, cap - 3, used, "\",\"path\":\"", 10);
+    used = append_json_escaped(out, cap - 3, used, entries[slot].path);
+    used = append_raw(out, cap - 3, used, "\"}", 2);
+    if (used >= cap - 3) return 0;
+    out[used] = '\0';
+    return used;
+}
+
+/// 单连接处理：支持 `GET /mapping` 全表与 `GET /mapping?port=NNNN` 单端口查询。
+/// 单端口查询让 NE 在冷端口上只取一条记录，不必每次拉 98 KB 全表。
+static void handle_connection(int fd, char *json, size_t cap, time_t now) {
     struct timeval rtv = { .tv_sec = 1, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
     char request[1024];
@@ -413,20 +455,38 @@ static void serve(int fd, const char *json, size_t len) {
     if (r <= 0) return;
     request[r] = '\0';
 
-    if (strncmp(request, "GET /mapping", 12) != 0 && strncmp(request, "GET / ", 6) != 0) {
-        const char *not_found =
-            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        write_all(fd, not_found, strlen(not_found));
+    if (strncmp(request, "GET ", 4) != 0) {
+        serve_response(fd, NULL, 0, 404);
+        return;
+    }
+    const char *path = request + 4;
+    const char *end = strchr(path, ' ');
+    size_t path_len = end ? (size_t)(end - path) : strlen(path);
+    if (path_len < 8 || strncmp(path, "/mapping", 8) != 0) {
+        serve_response(fd, NULL, 0, 404);
         return;
     }
 
-    char header[256];
-    int hn = snprintf(header, sizeof(header),
-                      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                      "Content-Length: %zu\r\nConnection: close\r\n\r\n", len);
-    if (hn <= 0 || (size_t)hn >= sizeof(header)) return;
-    write_all(fd, header, (size_t)hn);
-    write_all(fd, json, len);
+    const char *query = NULL;
+    for (size_t i = 8; i < path_len; i++) {
+        if (path[i] == '?') { query = path + i; break; }
+    }
+    if (query && strncmp(query, "?port=", 6) == 0) {
+        int port = atoi(query + 6);
+        size_t len = build_port_json(json, cap, port, now);
+        if (len == 0) {
+            serve_response(fd, NULL, 0, 404);
+            return;
+        }
+        serve_response(fd, json, len, 200);
+        return;
+    }
+
+    if (mapping_json_dirty) {
+        mapping_json_len = build_json(json, cap, now);
+        mapping_json_dirty = 0;
+    }
+    serve_response(fd, json, mapping_json_len, 200);
 }
 
 int main(void) {
@@ -479,6 +539,7 @@ int main(void) {
     struct timeval last_push_scan = { 0, 0 };
     int pending_rescan = 0;
     scan(last_scan);
+    mapping_json_dirty = 1;
 
     for (;;) {
         fd_set set;
@@ -519,6 +580,7 @@ int main(void) {
                     last_scan = now;
                     pending_rescan = 0;
                     scan(now);
+                    mapping_json_dirty = 1;
                     elapsed_ms = 0;
                 } else {
                     pending_rescan = 1;
@@ -528,8 +590,7 @@ int main(void) {
         if (ready > 0 && FD_ISSET(listen_fd, &set)) {
             int fd = accept(listen_fd, NULL, NULL);
             if (fd >= 0) {
-                size_t len = build_json(json, 4 * 1024 * 1024, now);
-                serve(fd, json, len);
+                handle_connection(fd, json, 4 * 1024 * 1024, now);
                 close(fd);
             }
         }
@@ -538,6 +599,7 @@ int main(void) {
             last_scan = now;
             pending_rescan = 0;
             scan(now);
+            mapping_json_dirty = 1;
         }
     }
 }
