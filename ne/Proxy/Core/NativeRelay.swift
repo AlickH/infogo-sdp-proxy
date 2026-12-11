@@ -789,7 +789,6 @@ final class InternalSocksHandshake: @unchecked Sendable {
     private var buf = Data()
     private var bufOffset = 0
     private var readSource: DispatchSourceRead?
-    private var timer: DispatchSourceTimer?
     private var finished = false
     private var readBuf = [UInt8](repeating: 0, count: 512)
 
@@ -822,13 +821,11 @@ final class InternalSocksHandshake: @unchecked Sendable {
                 _ = fcntl(self.fd, F_SETFL, flags | O_NONBLOCK)
             }
 
-            let t = DispatchSource.makeTimerSource(queue: self.queue)
-            t.schedule(deadline: .now() + self.timeout)
-            t.setEventHandler { [weak self] in
+            // 每连接两个 DispatchSource 里，超时只需要一次延迟回调，用
+            // asyncAfter 代替 DispatchSourceTimer，少一个内核事件源。
+            self.queue.asyncAfter(deadline: .now() + self.timeout) { [weak self] in
                 self?.fail(HandshakeError.timeout)
             }
-            self.timer = t
-            t.resume()
 
             let rs = DispatchSource.makeReadSource(fileDescriptor: self.fd, queue: self.queue)
             rs.setEventHandler { [weak self] in
@@ -982,8 +979,6 @@ final class InternalSocksHandshake: @unchecked Sendable {
     }
 
     private func cleanupSources() {
-        timer?.cancel()
-        timer = nil
         readSource?.cancel()
         readSource = nil
         Self.activeLock.lock()
