@@ -40,6 +40,8 @@
   路由 → FINAL → 直连」，IPv6 分支正确，IPv4 分支在后续重构中回退成 FINAL
   优先；FINAL→DIRECT 时会抢走 WG/TS 的对端地址并形成包回环。修复后形式化
   MODEL-14b 与 IPv6 一样 PROVED。
+- 2026-12-12：DNS 后台刷新与前台 singleflight 共用 inflight 表，前台会加入
+  空 waiter 后空等 2 秒超时；后台刷新改用独立集合后形式化 MODEL-07 PROVED。
 
 ## 已验证
 
