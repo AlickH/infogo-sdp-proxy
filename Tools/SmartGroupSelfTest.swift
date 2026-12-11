@@ -211,8 +211,24 @@ struct SmartGroupSelfTest {
                                             hitTimestamp: { store.lastGroupHitTimestamp($0) })
         check("lazy 组命中后恢复调度", lazyHitDue.contains("n5"))
 
+        // P0-2.6：组解析缓存的显式失效信号
+        let epoch0 = LatencyStore.healthEpochValue
+        store.recordFailure("node-epoch")
+        check("失败递增 healthEpoch", LatencyStore.healthEpochValue > epoch0)
+        let afterFailure = LatencyStore.healthEpochValue
+        store.recordSuccess("node-epoch")
+        check("失败恢复递增 healthEpoch", LatencyStore.healthEpochValue > afterFailure)
+        let afterRecovery = LatencyStore.healthEpochValue
+        store.recordSuccess("node-epoch")
+        check("普通成功样本不递增 healthEpoch", LatencyStore.healthEpochValue == afterRecovery)
+        store.setSmartSelectedMember("node-epoch", for: "g-epoch")
+        check("粘性选择变化递增 healthEpoch", LatencyStore.healthEpochValue > afterRecovery)
+        store.resetSmartStats()
+        check("resetSmartStats 递增 healthEpoch", LatencyStore.healthEpochValue > afterRecovery)
+
         // 清理，避免污染同进程的其它用例
         store.forget(engine: "node-fail")
+        store.forget(engine: "node-epoch")
         store.forget(engine: "node-backoff")
         store.forget(engine: "node-a")
         store.forget(engine: "node-b")
