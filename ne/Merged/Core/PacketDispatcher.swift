@@ -1,5 +1,6 @@
 import Foundation
 import FlameShared
+import Synchronization
 import NetworkExtension
 
 /// 单条 packet flow 上的「包分类器」。
@@ -38,6 +39,20 @@ final class PacketDispatcher: @unchecked Sendable {
     var pinnedFlows: [RuleHitStore.ConnKey: (outbound: Outbound, expires: Date)] = [:]
     var pinnedFlows4: [PinnedKey4: (outbound: Outbound, expires: Date)] = [:]
     let pinnedLock = NSLock()
+    /// 直接映射的 pinned 查询缓存，只在 pumpQueue 上读写；16 项足够覆盖
+    /// 同一批包里交错的常见 flow，命中时省掉 pinnedLock。
+    struct PinnedCacheEntry4 {
+        let key: PinnedKey4
+        let outbound: Outbound
+        let expires: Date
+    }
+    struct PinnedCacheEntry6 {
+        let key: RuleHitStore.ConnKey
+        let outbound: Outbound
+        let expires: Date
+    }
+    var pinnedCache4: [PinnedCacheEntry4?] = Array(repeating: nil, count: 16)
+    var pinnedCache6: [PinnedCacheEntry6?] = Array(repeating: nil, count: 16)
 
     /// pump 的串行处理队列。`readPackets` 回调、PROCESS 查询结果的回放都在这条
     /// 队列上执行，保证同一 flow 的包不会被并发分类，也让挂起表无需额外加锁。
@@ -164,13 +179,11 @@ final class PacketDispatcher: @unchecked Sendable {
     /// 诊断计数，便于在 App 侧确认包确实流经了分类器
     var inboundCount: UInt64 = 0
     /// L3 透传隧道（WireGuard / Tailscale 等）累计流量字节数。
-    let l3TrafficLock = NSLock()
-    var l3BytesUp: UInt64 = 0
-    var l3BytesDown: UInt64 = 0
+    let l3BytesUp = Atomic<UInt64>(0)
+    let l3BytesDown = Atomic<UInt64>(0)
 
     func l3TrafficBytes() -> (up: UInt64, down: UInt64) {
-        l3TrafficLock.lock(); defer { l3TrafficLock.unlock() }
-        return (l3BytesUp, l3BytesDown)
+        (l3BytesUp.load(ordering: .relaxed), l3BytesDown.load(ordering: .relaxed))
     }
 
     /// 引擎 → 系统的写回合并器（把逐包 `writePackets` 合并成批量调用）。
@@ -993,9 +1006,7 @@ final class PacketDispatcher: @unchecked Sendable {
             let version = (packet.first ?? 0) >> 4
             var restored: Data
             if !terminates {
-                self.l3TrafficLock.lock()
-                self.l3BytesDown &+= UInt64(packet.count)
-                self.l3TrafficLock.unlock()
+                self.l3BytesDown.add(UInt64(packet.count), ordering: .relaxed)
             }
             if terminates {
                 // 终结型引擎（StreamProxyEngine / hev）不经过源地址 NAT 也不经过 fake-IP 改写：
@@ -1307,44 +1318,70 @@ final class PacketDispatcher: @unchecked Sendable {
     }
 
     func pinnedOutbound4(_ key: PinnedKey4, now: Date) -> Outbound? {
+        let slot = key.hashValue & 15
+        if let cached = pinnedCache4[slot], cached.key == key, cached.expires > now {
+            return cached.outbound
+        }
         pinnedLock.lock(); defer { pinnedLock.unlock() }
         guard let flow = pinnedFlows4[key] else { return nil }
         if flow.expires < now { pinnedFlows4.removeValue(forKey: key); return nil }
+        pinnedCache4[slot] = PinnedCacheEntry4(key: key, outbound: flow.outbound, expires: flow.expires)
         return flow.outbound
     }
 
     func rememberFlow4(_ key: PinnedKey4, _ outbound: Outbound, now: Date) {
-        pinnedLock.lock(); defer { pinnedLock.unlock() }
-        if pinnedFlows4[key] == nil {
-            pinnedFlows4[key] = (outbound, now.addingTimeInterval(300))
+        let expires: Date
+        pinnedLock.lock()
+        if let existing = pinnedFlows4[key] {
+            expires = existing.expires
+        } else {
+            expires = now.addingTimeInterval(300)
+            pinnedFlows4[key] = (outbound, expires)
         }
         if pinnedFlows4.count > 20_000 {
             pinnedFlows4 = pinnedFlows4.filter { $0.value.expires > now }
         }
+        pinnedLock.unlock()
+        pinnedCache4[key.hashValue & 15] = PinnedCacheEntry4(key: key, outbound: outbound, expires: expires)
     }
 
     func clearPinnedFlows() {
-        pinnedLock.lock()
-        pinnedFlows.removeAll()
-        pinnedFlows4.removeAll()
-        pinnedLock.unlock()
+        pumpQueue.sync {
+            pinnedLock.lock()
+            pinnedFlows.removeAll()
+            pinnedFlows4.removeAll()
+            pinnedLock.unlock()
+            pinnedCache4 = Array(repeating: nil, count: 16)
+            pinnedCache6 = Array(repeating: nil, count: 16)
+        }
     }
 
     func pinnedOutbound(_ key: RuleHitStore.ConnKey, now: Date = Date()) -> Outbound? {
+        let slot = key.hashValue & 15
+        if let cached = pinnedCache6[slot], cached.key == key, cached.expires > now {
+            return cached.outbound
+        }
         pinnedLock.lock(); defer { pinnedLock.unlock() }
         guard let flow = pinnedFlows[key] else { return nil }
         if flow.expires < now { pinnedFlows.removeValue(forKey: key); return nil }
+        pinnedCache6[slot] = PinnedCacheEntry6(key: key, outbound: flow.outbound, expires: flow.expires)
         return flow.outbound
     }
 
     func rememberFlow(_ key: RuleHitStore.ConnKey, _ outbound: Outbound, now: Date = Date()) {
-        pinnedLock.lock(); defer { pinnedLock.unlock() }
-        if pinnedFlows[key] == nil {
-            pinnedFlows[key] = (outbound, now.addingTimeInterval(300))
+        let expires: Date
+        pinnedLock.lock()
+        if let existing = pinnedFlows[key] {
+            expires = existing.expires
+        } else {
+            expires = now.addingTimeInterval(300)
+            pinnedFlows[key] = (outbound, expires)
         }
         if pinnedFlows.count > 20_000 {
             pinnedFlows = pinnedFlows.filter { $0.value.expires > now }
         }
+        pinnedLock.unlock()
+        pinnedCache6[key.hashValue & 15] = PinnedCacheEntry6(key: key, outbound: outbound, expires: expires)
     }
 
 

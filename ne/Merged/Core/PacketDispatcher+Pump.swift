@@ -760,9 +760,7 @@ extension PacketDispatcher {
             batchEngines[idx].deliverBatch(batchPackets[idx])
         }
         if batchL3Up > 0 {
-            self.l3TrafficLock.lock()
-            self.l3BytesUp &+= batchL3Up
-            self.l3TrafficLock.unlock()
+            self.l3BytesUp.add(batchL3Up, ordering: .relaxed)
         }
         if !replay {
             self.lock.lock()
