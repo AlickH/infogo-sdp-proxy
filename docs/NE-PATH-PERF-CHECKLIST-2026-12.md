@@ -316,6 +316,7 @@
 | `0cd8bc8` | 删除 FakeIP 字符串索引（满池约省 3 MiB）；fakeip.json 持久化 10s→60s | DNS 自检 42/42；Swift 编译 0 error |
 | `writeback metrics` | state.json metrics 增加 writeCalls/writeMergeRatio/writeFailedPackets | Swift 编译 0 error |
 | `pinned metrics` | 批次内累加 pinned 缓存命中/未命中，state.json perf 导出 | Swift 编译 0 error |
+| `timing/UDP metrics` | pump 批耗时、PROCESS 查询耗时、UDP 收发包计数 | Swift 编译 0 error |
 | — | 新建 `docs/NE-PATH-PERF-BASELINE.md` 采集模板（待真机填写） | — |
 
 构建说明：`xcodebuild -scheme FlameNE` 的 Swift 编译阶段通过；本机无可用
@@ -332,7 +333,7 @@ P3-1.4、P3-2.6、P3-3.1（评估后需产品决策或额外活跃计数）、P3
 
 ## 5. 横切工作
 
-- [~] 5.1 增加临时/常驻指标：pump 回调耗时、PROCESS 查询耗时/命中率、组解析缓存命中率、pinned 锁命中率、UDP PPS、写回合并比；通过现有 `state.json` 或 metrics 通道暴露。
+- [x] 5.1 增加临时/常驻指标：pump 回调耗时、PROCESS 查询耗时/命中率、组解析缓存命中率、pinned 锁命中率、UDP PPS、写回合并比；通过现有 `state.json` 或 metrics 通道暴露。
 - [~] 5.2 每个阶段跑：`scripts/run-lwip-direct-selftest.sh`、`scripts/run-smart-group-selftest.sh`、`scripts/run-dns-cache-selftest.sh`、相关协议自检；新增自检按仓库约定登记。
 - [~] 5.3 构建验证：`set -o pipefail && xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Debug -derivedDataPath build/DerivedData OTHER_CODE_SIGN_FLAGS="--timestamp=none" 2>&1 | tail -30`，必须 `BUILD SUCCEEDED`；`FlameNE` target 同步通过。
 - [ ] 5.4 E2E：真机安装 Release 包，跑第 0 章四组负载；记录前后对比表。
