@@ -173,6 +173,7 @@ extension StreamProxyEngine {
         let timeoutCandidate = udpTimeoutsLocked.timeout(forPort: udp.destinationPort)
         if let existing = udpFlows[key] {
             udpBytesUp &+= UInt64(udp.payload.count)
+            udpPacketsUp &+= 1
             udpLock.unlock()
             _ = existing.send(udp.payload, dstIP: udp.destination, dstPort: udp.destinationPort,
                               targetHost: targetHost, realIP: realIP,
@@ -323,6 +324,7 @@ extension StreamProxyEngine {
                 guard let self else { return }
                 self.udpLock.lock()
                 self.udpBytesDown &+= UInt64(reply.count)
+                self.udpPacketsDown &+= 1
                 self.udpLock.unlock()
                 self.outbound?(reply)
             }

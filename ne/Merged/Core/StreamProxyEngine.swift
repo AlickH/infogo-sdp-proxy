@@ -104,6 +104,8 @@ final class StreamProxyEngine: TunnelEngine {
     /// UDP 转发累计字节数（受 `udpLock` 保护，并入整机流量统计）。
     var udpBytesUp: UInt64 = 0
     var udpBytesDown: UInt64 = 0
+    var udpPacketsUp: UInt64 = 0
+    var udpPacketsDown: UInt64 = 0
 
     func udpTrafficBytes() -> (up: UInt64, down: UInt64) {
         udpLock.lock(); defer { udpLock.unlock() }

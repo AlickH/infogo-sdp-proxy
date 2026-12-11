@@ -149,6 +149,7 @@ extension PacketDispatcher {
     private func processBatch(_ packets: [Data],
                               allowParkingProcessLookup: Bool = true,
                               replay: Bool = false) {
+        let batchStartNs = DispatchTime.now().uptimeNanoseconds
         let batchNow = Date()
         var lastPinnedKey4: PinnedKey4?
         var lastPinnedOut4: Outbound?
@@ -788,6 +789,7 @@ extension PacketDispatcher {
             self.inboundCount &+= UInt64(packets.count)
             self.lock.unlock()
         }
+        PerfMetrics.recordPumpBatch(DispatchTime.now().uptimeNanoseconds &- batchStartNs)
     }
 
     /// 把一个包原样写回 packetFlow。

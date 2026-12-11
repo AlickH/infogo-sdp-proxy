@@ -1048,6 +1048,8 @@ enum HelperProcessLookup {
 
     /// 按源端口查询 Helper。只取一条记录，不再每冷端口拉 98 KiB 全表并解码。
     private static func fetchPortAndLookup(sourcePort: UInt16) -> ProcessInfo? {
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        defer { PerfMetrics.recordProcessLookup(DispatchTime.now().uptimeNanoseconds &- startNs) }
         guard let body = fetchHelperHTTP(path: "/mapping?port=\(sourcePort)") else {
             lock.lock()
             helperUnavailableUntilNs = DispatchTime.now().uptimeNanoseconds &+ unavailableCooldownNs

@@ -232,6 +232,10 @@ enum PerfMetrics {
     private static let groupCacheMisses = Atomic<UInt64>(0)
     private static let pinnedCacheHits = Atomic<UInt64>(0)
     private static let pinnedCacheMisses = Atomic<UInt64>(0)
+    private static let pumpBatchCount = Atomic<UInt64>(0)
+    private static let pumpBatchTotalNs = Atomic<UInt64>(0)
+    private static let processLookupCount = Atomic<UInt64>(0)
+    private static let processLookupTotalNs = Atomic<UInt64>(0)
 
     /// pump 批次内用普通整数累加，批次结束只做一次原子累加，避免每包原子操作。
     struct PinnedLookup {
@@ -249,9 +253,21 @@ enum PerfMetrics {
         if lookup.hits > 0 { pinnedCacheHits.add(UInt64(lookup.hits), ordering: .relaxed) }
         if lookup.misses > 0 { pinnedCacheMisses.add(UInt64(lookup.misses), ordering: .relaxed) }
     }
+    static func recordPumpBatch(_ durationNs: UInt64) {
+        pumpBatchCount.add(1, ordering: .relaxed)
+        pumpBatchTotalNs.add(durationNs, ordering: .relaxed)
+    }
+    static func recordProcessLookup(_ durationNs: UInt64) {
+        processLookupCount.add(1, ordering: .relaxed)
+        processLookupTotalNs.add(durationNs, ordering: .relaxed)
+    }
 
-    static func snapshot() -> [String: Int] {
-        [
+    static func snapshot() -> [String: Any] {
+        let pumpN = pumpBatchCount.load(ordering: .relaxed)
+        let pumpTotal = pumpBatchTotalNs.load(ordering: .relaxed)
+        let lookupN = processLookupCount.load(ordering: .relaxed)
+        let lookupTotal = processLookupTotalNs.load(ordering: .relaxed)
+        return [
             "processRequests": Int(processRequests.load(ordering: .relaxed)),
             "processCacheHits": Int(processCacheHits.load(ordering: .relaxed)),
             "processParked": Int(processParked.load(ordering: .relaxed)),
@@ -260,6 +276,8 @@ enum PerfMetrics {
             "groupCacheMisses": Int(groupCacheMisses.load(ordering: .relaxed)),
             "pinnedCacheHits": Int(pinnedCacheHits.load(ordering: .relaxed)),
             "pinnedCacheMisses": Int(pinnedCacheMisses.load(ordering: .relaxed)),
+            "pumpBatchAvgUs": pumpN > 0 ? Double(pumpTotal) / Double(pumpN) / 1000.0 : 0,
+            "processLookupAvgUs": lookupN > 0 ? Double(lookupTotal) / Double(lookupN) / 1000.0 : 0,
         ]
     }
 }

@@ -143,6 +143,8 @@ extension StreamProxyEngine {
         let pendingUDPCount = pendingUDP.count
         let droppedPending = droppedPendingUDPPackets
         let rejectedUDP = rejectedUDPFlows
+        let packetsUp = udpPacketsUp
+        let packetsDown = udpPacketsDown
         udpLock.unlock()
         return ["activeTcpConnections": tcp,
                 "maxTcpConnections": Self.maxConcurrentStreams,
@@ -153,6 +155,8 @@ extension StreamProxyEngine {
                 "droppedPendingUDPPackets": droppedPending,
                 "maxUDPFlows": Self.maxUDPFlows,
                 "rejectedUDPFlows": rejectedUDP,
+                "udpPacketsUp": Int(packetsUp),
+                "udpPacketsDown": Int(packetsDown),
                 "socksPort": socksPort,
                 "tcpStack": tcpStack.rawValue,
                 "lwipActiveConns": tcpStack == .lwipDirect ? Int(LwIPDirectBridge.shared.activeConnections()) : 0]
