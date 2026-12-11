@@ -195,7 +195,7 @@
 
 - [~] 4.1 A/B `tcp-buffer-size`：262144 / 131072 / 65536 三档，测本机 100 MB 上下行、WAN 100 MB 上下行、1024 空闲连接 footprint；节点不能是瓶颈。
 - [ ] 4.2 若吞吐无显著回归，macOS 选 65536 或 131072；把 YAML 注释改成“本机拼接缓冲，不是 WAN 窗口”。
-- [ ] 4.3 `NativeRelay.readBuf`：首次读时懒分配，或降到 16 KiB，或从共享池取；测 1024 并发 CPU 与内存。
+- [~] 4.3 `NativeRelay.readBuf`：首次读时懒分配，或降到 16 KiB，或从共享池取；测 1024 并发 CPU 与内存。
 - [~] 4.4 `InternalSocksHandshake`：评估共享队列/无队列状态机，减少每连接一个 `DispatchQueue` 和两个 `DispatchSource`；测建连 p99。
 - [ ] 4.5 验收：1024 并发 footprint 相对基线下降；吞吐回归 ≤ 3%；握手错误率不升。
 
