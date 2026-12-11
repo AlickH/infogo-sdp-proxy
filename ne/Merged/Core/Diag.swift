@@ -230,6 +230,14 @@ enum PerfMetrics {
     private static let processParkTimeouts = Atomic<UInt64>(0)
     private static let groupCacheHits = Atomic<UInt64>(0)
     private static let groupCacheMisses = Atomic<UInt64>(0)
+    private static let pinnedCacheHits = Atomic<UInt64>(0)
+    private static let pinnedCacheMisses = Atomic<UInt64>(0)
+
+    /// pump 批次内用普通整数累加，批次结束只做一次原子累加，避免每包原子操作。
+    struct PinnedLookup {
+        var hits = 0
+        var misses = 0
+    }
 
     static func bumpProcessRequest() { processRequests.add(1, ordering: .relaxed) }
     static func bumpProcessCacheHit() { processCacheHits.add(1, ordering: .relaxed) }
@@ -237,6 +245,10 @@ enum PerfMetrics {
     static func bumpProcessParkTimeout() { processParkTimeouts.add(1, ordering: .relaxed) }
     static func bumpGroupCacheHit() { groupCacheHits.add(1, ordering: .relaxed) }
     static func bumpGroupCacheMiss() { groupCacheMisses.add(1, ordering: .relaxed) }
+    static func bumpPinnedCache(_ lookup: PinnedLookup) {
+        if lookup.hits > 0 { pinnedCacheHits.add(UInt64(lookup.hits), ordering: .relaxed) }
+        if lookup.misses > 0 { pinnedCacheMisses.add(UInt64(lookup.misses), ordering: .relaxed) }
+    }
 
     static func snapshot() -> [String: Int] {
         [
@@ -246,6 +258,8 @@ enum PerfMetrics {
             "processParkTimeouts": Int(processParkTimeouts.load(ordering: .relaxed)),
             "groupCacheHits": Int(groupCacheHits.load(ordering: .relaxed)),
             "groupCacheMisses": Int(groupCacheMisses.load(ordering: .relaxed)),
+            "pinnedCacheHits": Int(pinnedCacheHits.load(ordering: .relaxed)),
+            "pinnedCacheMisses": Int(pinnedCacheMisses.load(ordering: .relaxed)),
         ]
     }
 }

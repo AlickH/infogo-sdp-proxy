@@ -1320,14 +1320,24 @@ final class PacketDispatcher: @unchecked Sendable {
     }
 
 
-    func pinnedOutbound4(_ key: PinnedKey4, now: Date) -> Outbound? {
+    func pinnedOutbound4(_ key: PinnedKey4, now: Date,
+                         lookup: inout PerfMetrics.PinnedLookup) -> Outbound? {
         let slot = key.hashValue & 15
         if let cached = pinnedCache4[slot], cached.key == key, cached.expires > now {
+            lookup.hits += 1
             return cached.outbound
         }
         pinnedLock.lock(); defer { pinnedLock.unlock() }
-        guard let flow = pinnedFlows4[key] else { return nil }
-        if flow.expires < now { pinnedFlows4.removeValue(forKey: key); return nil }
+        guard let flow = pinnedFlows4[key] else {
+            lookup.misses += 1
+            return nil
+        }
+        if flow.expires < now {
+            pinnedFlows4.removeValue(forKey: key)
+            lookup.misses += 1
+            return nil
+        }
+        lookup.misses += 1
         pinnedCache4[slot] = PinnedCacheEntry4(key: key, outbound: flow.outbound, expires: flow.expires)
         return flow.outbound
     }
@@ -1359,14 +1369,24 @@ final class PacketDispatcher: @unchecked Sendable {
         }
     }
 
-    func pinnedOutbound6(_ key: PinnedKey6, now: Date) -> Outbound? {
+    func pinnedOutbound6(_ key: PinnedKey6, now: Date,
+                         lookup: inout PerfMetrics.PinnedLookup) -> Outbound? {
         let slot = key.hashValue & 15
         if let cached = pinnedCache6[slot], cached.key == key, cached.expires > now {
+            lookup.hits += 1
             return cached.outbound
         }
         pinnedLock.lock(); defer { pinnedLock.unlock() }
-        guard let flow = pinnedFlows6[key] else { return nil }
-        if flow.expires < now { pinnedFlows6.removeValue(forKey: key); return nil }
+        guard let flow = pinnedFlows6[key] else {
+            lookup.misses += 1
+            return nil
+        }
+        if flow.expires < now {
+            pinnedFlows6.removeValue(forKey: key)
+            lookup.misses += 1
+            return nil
+        }
+        lookup.misses += 1
         pinnedCache6[slot] = PinnedCacheEntry6(key: key, outbound: flow.outbound, expires: flow.expires)
         return flow.outbound
     }

@@ -152,6 +152,7 @@ extension PacketDispatcher {
         let batchNow = Date()
         var lastPinnedKey4: PinnedKey4?
         var lastPinnedOut4: Outbound?
+        var pinnedLookup = PerfMetrics.PinnedLookup()
         // 路由表与兜底引擎在两类回调之外只整体替换，这里单次加锁拍取整批快照。
         self.lock.lock()
         let table = self.table
@@ -259,7 +260,7 @@ extension PacketDispatcher {
                     self.appendParkedProcessPacket(.v6(connKey6), packet: packet)
                     continue
                 }
-                if let connKey6, let pinned = self.pinnedOutbound6(connKey6, now: batchNow) {
+                if let connKey6, let pinned = self.pinnedOutbound6(connKey6, now: batchNow, lookup: &pinnedLookup) {
                     outbound6 = pinned
                     wasPinned6 = true
                 } else {
@@ -446,7 +447,7 @@ extension PacketDispatcher {
                 if connKey == lastPinnedKey4, let cached = lastPinnedOut4 {
                     outbound = cached
                     wasPinned = true
-                } else if let pinned = self.pinnedOutbound4(connKey, now: batchNow) {
+                } else if let pinned = self.pinnedOutbound4(connKey, now: batchNow, lookup: &pinnedLookup) {
                     outbound = pinned
                     wasPinned = true
                     lastPinnedKey4 = connKey
@@ -780,6 +781,7 @@ extension PacketDispatcher {
         if batchL3Up > 0 {
             self.l3BytesUp.add(batchL3Up, ordering: .relaxed)
         }
+        PerfMetrics.bumpPinnedCache(pinnedLookup)
         if !replay {
             self.lock.lock()
             if seq > self.inboundSeq { self.inboundSeq = seq }
