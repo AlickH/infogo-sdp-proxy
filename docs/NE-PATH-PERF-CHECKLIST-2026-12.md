@@ -119,7 +119,7 @@
   - value：选中的 `Outbound`、评分、命中时间；
   - TTL 1 s；`LatencyStore` 的样本/失败状态更新、组选择变化、规则表重建时使对应 key 失效；
   - 线程安全，pump 线程只读。
-- [x] 2.2 Smart 快路径：
+- [~] 2.2 Smart 快路径：
   - 缓存命中且粘性成员健康、评分未出现 >30% 骤降时，跳过全量 `for member in members`；
   - 探索分支按“上次探索时间”限频，不在每条连接上重新扫描全部候选；
   - `recordGroupHit` 保留；persistent 组的 `UserDefaults` 写入改为成员变化时，不随每条连接写。
@@ -158,7 +158,7 @@
 
 - [x] 1.1 加 8/16 项直接映射缓存：`hash(key) % N`，存 key、outbound、expiry；命中不拿锁。
 - [x] 1.2 未命中再走现有锁；写入时同步更新缓存。
-- [x] 1.3 IPv6 使用 P1-2 的 `PinnedKey6` 后接入同一缓存。
+- [~] 1.3 IPv6 使用 P1-2 的 `PinnedKey6` 后接入同一缓存。
 - [~] 1.4 600 条混合流 + 1024 keep-alive 下统计锁次数与 p99。
 - [~] 1.5 验收：pinned 查询锁命中率 > 95%；过期/TTL 行为不变；无跨流串路由。
 
@@ -288,15 +288,21 @@
 | `3fad466` | Hysteria2 UDP 突发合并调度 | 本机 sing-box HY2 端到端探针全 PASS |
 | `7b44918` | DirectTCPStream 复用 64 KiB 读缓冲 | Swift 编译通过 |
 | `2cef9d2` | QUIC 有序流 id + sendable 集合，去掉每帧排序/全流扫描 | Swift QUIC 自检全量 + 5% 丢包变体通过 |
+| `2f0a598` | TS 状态只生成一次；release Diag 默认 info | Swift 编译通过 |
+| `f11ea39` | L3 计数器原子化；pinned 16 项直接映射缓存 | Swift 编译通过 |
+| `4a2aa1b` | hev tcp-buffer-size 环境变量覆盖（三档 A/B 用） | Swift 编译通过 |
+| `47c625f` | 本清单进度更新 | — |
 
 构建说明：`xcodebuild -scheme FlameNE` 的 Swift 编译阶段通过；本机无可用
 签名身份，最终停在 `Embed FlameHelper` 脚本的 codesign，属环境问题，
 不是代码编译错误。真机安装与端到端性能验证未执行（避免在用户休息时
 重启隧道）。
 
-剩余优先项：PROCESS helper 侧按端口查询/回推与正式自检、P0-3.2/3.4、
-P1-1 pinned 缓存、P1-2 IPv6 数值化、P1-4 hev 内存、P2-1 lwip-direct
-批量输入、P2-2.2 队列快速路径、P2-3.3 懒分配、P2-4 L3/pcap 锁、P3 控制面。
+剩余优先项：PROCESS helper 侧按端口查询/回推与正式自检、P0-2 显式失效与
+50/100 成员基准、P0-3.2 RuleHitStore 数值键、P0-3.4 noteHint、P1-2 IPv6
+数值化、P1-3.1 UDP 数值键/3.5 payload/DirectUDP sockaddr、P1-4 三档 A/B、
+P2-1 lwip-direct 批量输入与 A/B、P2-2.2 队列快速路径、P2-3.3 懒分配、
+P2-4.2/4.3/4.4、P3-2.2–2.5 与 P3-3 长尾内存。
 
 ## 5. 横切工作
 
