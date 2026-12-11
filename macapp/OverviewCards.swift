@@ -1448,7 +1448,9 @@ struct OverviewLANProxyCard: View {
         OverviewGlassCard(
             title: "局域网代理",
             systemImage: "antenna.radiowaves.left.and.right",
-            gradient: allowLAN ? .teal : .slate
+            gradient: allowLAN ? .teal : .slate,
+            contentHorizontalPadding: 0,
+            contentBottomPadding: 0
         ) {
             OverviewGlassCapsuleButton(title: "网关") {
                 onNavigate?(.gateway)
@@ -1481,8 +1483,8 @@ private struct OverviewLANProxyContent: View {
         let onlineCount = sorted.filter(\.online).count
         let displayed = Array(sorted.prefix(5))
 
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 10) {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(allowLAN ? (lanIP.isEmpty ? "已开启" : lanIP) : "已停用")
                         .font(.title3.weight(.bold))
@@ -1497,60 +1499,54 @@ private struct OverviewLANProxyContent: View {
                         .foregroundStyle(.white.opacity(0.78))
                         .lineLimit(1)
                 }
-                Spacer(minLength: 8)
-                Toggle("", isOn: Binding(
-                    get: { allowLAN },
-                    set: { toggleLANProxy($0) }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .disabled(readOnly)
-            }
 
-            Rectangle()
-                .fill(Color.white.opacity(0.18))
-                .frame(height: 0.5)
+                OverviewGatewayInsetDivider()
 
-            HStack(spacing: 6) {
-                Text("代理设备")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.84))
-                Spacer()
-                Text(onlineCount > 0 ? "\(onlineCount) 在线 / \(sorted.count)" : "\(sorted.count) 台")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.86))
-                    .monospacedDigit()
-            }
-
-            if displayed.isEmpty {
-                Text(allowLAN ? "暂未检测到通过局域网代理连接的设备" : "局域网代理未启用")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.70))
-                    .padding(.vertical, 4)
-            } else {
-                VStack(spacing: 7) {
-                    ForEach(displayed) { client in
-                        let resolved = GatewayPane.resolveExternalDeviceDisplay(forIP: client.ip)
-                        let bytesFmt = OverviewFormat.splitBytes(client.totalBytes)
-                        OverviewGatewayDeviceRow(
-                            symbol: resolved.symbol,
-                            name: resolved.name,
-                            subtitle: resolved.name == client.ip ? (client.protocols.first ?? "HTTP") : client.ip,
-                            online: client.online,
-                            statusText: client.online
-                                ? (client.activeConnections > 0 ? "在线 · \(client.activeConnections)" : "在线")
-                                : "离线",
-                            trailingMetric: client.totalBytes > 0 ? "\(bytesFmt.value)\(bytesFmt.unit)" : nil
-                        )
-                    }
-                    if sorted.count > displayed.count {
-                        Text("还有 \(sorted.count - displayed.count) 台设备，点击右上角查看全部")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.68))
+                if displayed.isEmpty {
+                    Text(allowLAN ? "暂未检测到通过局域网代理连接的设备" : "局域网代理未启用")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.70))
+                        .padding(.vertical, 4)
+                } else {
+                    VStack(spacing: 7) {
+                        ForEach(displayed) { client in
+                            let resolved = GatewayPane.resolveExternalDeviceDisplay(forIP: client.ip)
+                            let bytesFmt = OverviewFormat.splitBytes(client.totalBytes)
+                            OverviewGatewayDeviceRow(
+                                symbol: resolved.symbol,
+                                name: resolved.name,
+                                subtitle: resolved.name == client.ip ? (client.protocols.first ?? "HTTP") : client.ip,
+                                online: client.online,
+                                statusText: client.online
+                                    ? (client.activeConnections > 0 ? "在线 · \(client.activeConnections)" : "在线")
+                                    : "离线",
+                                trailingMetric: client.totalBytes > 0 ? "\(bytesFmt.value)\(bytesFmt.unit)" : nil
+                            )
+                        }
+                        if sorted.count > displayed.count {
+                            Text("还有 \(sorted.count - displayed.count) 台设备，点击右上角查看全部")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.68))
+                        }
                     }
                 }
             }
+            .padding(.horizontal, OverviewCardStyle.contentHorizontalPadding)
+            .padding(.bottom, 12)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.20))
+                .frame(height: 0.5)
+
+            OverviewGatewayServiceFooterBar(
+                onlineCount: onlineCount,
+                totalCount: sorted.count,
+                isOn: Binding(
+                    get: { allowLAN },
+                    set: { toggleLANProxy($0) }
+                ),
+                toggleDisabled: readOnly
+            )
         }
         .onAppear {
             allowLAN = MergedTunnel.shared.localProxyConfig.allowLAN
@@ -1612,7 +1608,9 @@ struct OverviewLANGatewayCard: View {
         OverviewGlassCard(
             title: "局域网网关",
             systemImage: "rectangle.connected.to.line.below",
-            gradient: gradient
+            gradient: gradient,
+            contentHorizontalPadding: 0,
+            contentBottomPadding: 0
         ) {
             OverviewGlassCapsuleButton(title: "网关") {
                 onNavigate?(.gateway)
@@ -1649,8 +1647,8 @@ private struct OverviewLANGatewayContent: View {
         let onlineCount = sorted.filter(\.online).count
         let displayed = Array(sorted.prefix(5))
 
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 10) {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(status.gatewayActive ? (status.lanIP.isEmpty ? "正常代理" : status.lanIP) : "已停用")
                         .font(.title3.weight(.bold))
@@ -1663,8 +1661,49 @@ private struct OverviewLANGatewayContent: View {
                         .foregroundStyle(.white.opacity(0.78))
                         .lineLimit(1)
                 }
-                Spacer(minLength: 8)
-                Toggle("", isOn: Binding(
+
+                OverviewGatewayInsetDivider()
+
+                if displayed.isEmpty {
+                    Text(status.gatewayActive ? "暂未检测到通过网关接入的设备" : "局域网网关未启用")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.70))
+                        .padding(.vertical, 4)
+                } else {
+                    VStack(spacing: 7) {
+                        ForEach(displayed) { client in
+                            let resolved = GatewayPane.resolveExternalDeviceDisplay(forIP: client.ip)
+                            let bytesFmt = OverviewFormat.splitBytes(client.totalBytes)
+                            OverviewGatewayDeviceRow(
+                                symbol: resolved.symbol,
+                                name: resolved.name,
+                                subtitle: resolved.name == client.ip ? (client.protocols.first ?? "网关") : client.ip,
+                                online: client.online,
+                                statusText: client.online
+                                    ? (client.activeConnections > 0 ? "在线 · \(client.activeConnections)" : "在线")
+                                    : "离线",
+                                trailingMetric: client.totalBytes > 0 ? "\(bytesFmt.value)\(bytesFmt.unit)" : nil
+                            )
+                        }
+                        if sorted.count > displayed.count {
+                            Text("还有 \(sorted.count - displayed.count) 台设备，点击右上角查看全部")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.68))
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, OverviewCardStyle.contentHorizontalPadding)
+            .padding(.bottom, 12)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.20))
+                .frame(height: 0.5)
+
+            OverviewGatewayServiceFooterBar(
+                onlineCount: onlineCount,
+                totalCount: sorted.count,
+                isOn: Binding(
                     get: { status.gatewayActive },
                     set: { wantOn in
                         if wantOn {
@@ -1680,56 +1719,9 @@ private struct OverviewLANGatewayContent: View {
                             store.stopGateway()
                         }
                     }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .disabled(store.isApplying)
-            }
-
-            Rectangle()
-                .fill(Color.white.opacity(0.18))
-                .frame(height: 0.5)
-
-            HStack(spacing: 6) {
-                Text("网关接管设备")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.84))
-                Spacer()
-                Text(onlineCount > 0 ? "\(onlineCount) 在线 / \(sorted.count)" : "\(sorted.count) 台")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.86))
-                    .monospacedDigit()
-            }
-
-            if displayed.isEmpty {
-                Text(status.gatewayActive ? "暂未检测到通过网关接入的设备" : "局域网网关未启用")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.70))
-                    .padding(.vertical, 4)
-            } else {
-                VStack(spacing: 7) {
-                    ForEach(displayed) { client in
-                        let resolved = GatewayPane.resolveExternalDeviceDisplay(forIP: client.ip)
-                        let bytesFmt = OverviewFormat.splitBytes(client.totalBytes)
-                        OverviewGatewayDeviceRow(
-                            symbol: resolved.symbol,
-                            name: resolved.name,
-                            subtitle: resolved.name == client.ip ? (client.protocols.first ?? "网关") : client.ip,
-                            online: client.online,
-                            statusText: client.online
-                                ? (client.activeConnections > 0 ? "在线 · \(client.activeConnections)" : "在线")
-                                : "离线",
-                            trailingMetric: client.totalBytes > 0 ? "\(bytesFmt.value)\(bytesFmt.unit)" : nil
-                        )
-                    }
-                    if sorted.count > displayed.count {
-                        Text("还有 \(sorted.count - displayed.count) 台设备，点击右上角查看全部")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.68))
-                    }
-                }
-            }
+                ),
+                toggleDisabled: store.isApplying
+            )
         }
         .onAppear {
             store.addDetailObserver()
@@ -1774,7 +1766,9 @@ struct OverviewDHCPCard: View {
         OverviewGlassCard(
             title: "DHCP 服务",
             systemImage: "wifi.router",
-            gradient: gradient
+            gradient: gradient,
+            contentHorizontalPadding: 0,
+            contentBottomPadding: 0
         ) {
             OverviewGlassCapsuleButton(title: "网关") {
                 onNavigate?(.gateway)
@@ -1832,8 +1826,8 @@ private struct OverviewDHCPContent: View {
         let onlineCount = managed.filter(\.online).count
         let displayed = Array(managed.prefix(5))
 
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 10) {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(modeTitle)
                         .font(.title3.weight(.bold))
@@ -1845,8 +1839,46 @@ private struct OverviewDHCPContent: View {
                         .monospacedDigit()
                         .lineLimit(1)
                 }
-                Spacer(minLength: 8)
-                Toggle("", isOn: Binding(
+
+                OverviewGatewayInsetDivider()
+
+                if displayed.isEmpty {
+                    Text(dhcp.running ? "暂未添加 DHCP 接管设备" : "DHCP 服务未启用")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.70))
+                        .padding(.vertical, 4)
+                } else {
+                    VStack(spacing: 7) {
+                        ForEach(displayed) { dev in
+                            let name = store.displayName(for: dev)
+                            OverviewGatewayDeviceRow(
+                                symbol: GatewayPane.deviceSymbol(for: dev),
+                                name: name,
+                                subtitle: dev.ip.isEmpty ? dev.mac : dev.ip,
+                                online: dev.online,
+                                statusText: dev.online ? (dev.staticBound ? "在线 · 静态" : "在线") : "离线",
+                                trailingMetric: nil
+                            )
+                        }
+                        if managed.count > displayed.count {
+                            Text("还有 \(managed.count - displayed.count) 台设备，点击右上角查看全部")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.68))
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, OverviewCardStyle.contentHorizontalPadding)
+            .padding(.bottom, 12)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.20))
+                .frame(height: 0.5)
+
+            OverviewGatewayServiceFooterBar(
+                onlineCount: onlineCount,
+                totalCount: managed.count,
+                isOn: Binding(
                     get: { dhcp.running },
                     set: { wantOn in
                         if wantOn {
@@ -1869,53 +1901,9 @@ private struct OverviewDHCPContent: View {
                             store.stopDHCP()
                         }
                     }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .disabled(store.isApplying || (!dhcp.running && !status.gatewayActive))
-            }
-
-            Rectangle()
-                .fill(Color.white.opacity(0.18))
-                .frame(height: 0.5)
-
-            HStack(spacing: 6) {
-                Text("DHCP 接管设备")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.84))
-                Spacer()
-                Text(onlineCount > 0 ? "\(onlineCount) 在线 / \(managed.count)" : "\(managed.count) 台")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.86))
-                    .monospacedDigit()
-            }
-
-            if displayed.isEmpty {
-                Text(dhcp.running ? "暂未添加 DHCP 接管设备" : "DHCP 服务未启用")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.70))
-                    .padding(.vertical, 4)
-            } else {
-                VStack(spacing: 7) {
-                    ForEach(displayed) { dev in
-                        let name = store.displayName(for: dev)
-                        OverviewGatewayDeviceRow(
-                            symbol: GatewayPane.deviceSymbol(for: dev),
-                            name: name,
-                            subtitle: dev.ip.isEmpty ? dev.mac : dev.ip,
-                            online: dev.online,
-                            statusText: dev.online ? (dev.staticBound ? "在线 · 静态" : "在线") : "离线",
-                            trailingMetric: nil
-                        )
-                    }
-                    if managed.count > displayed.count {
-                        Text("还有 \(managed.count - displayed.count) 台设备，点击右上角查看全部")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.68))
-                    }
-                }
-            }
+                ),
+                toggleDisabled: store.isApplying || (!dhcp.running && !status.gatewayActive)
+            )
         }
         .onAppear {
             store.addDetailObserver()
@@ -1923,6 +1911,59 @@ private struct OverviewDHCPContent: View {
         .onDisappear {
             store.removeDetailObserver()
         }
+    }
+}
+
+/// 网关类服务卡片内部区块间的不通栏分割线（与网络信息卡片 `sectionDivider` 一致）。
+private struct OverviewGatewayInsetDivider: View {
+    var body: some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.18))
+            .frame(height: 0.5)
+            .padding(.vertical, 10)
+    }
+}
+
+/// 网关类服务卡片底栏：左下角展示接管设备数量，右下角放置启停开关（对齐网络信息与启动卡片底栏样式）。
+private struct OverviewGatewayServiceFooterBar: View {
+    let onlineCount: Int
+    let totalCount: Int
+    @Binding var isOn: Bool
+    let toggleDisabled: Bool
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "laptopcomputer.and.iphone")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                Text("接管设备")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text(onlineCount > 0 ? "\(onlineCount)/\(totalCount)" : "\(totalCount) 台")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.white.opacity(0.18), in: Capsule())
+            }
+
+            Spacer(minLength: 8)
+
+            Toggle("", isOn: $isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(toggleDisabled)
+                .opacity(toggleDisabled ? 0.45 : 1.0)
+        }
+        .frame(minHeight: 20)
+        .padding(.horizontal, OverviewCardStyle.contentHorizontalPadding)
+        .padding(.top, 11)
+        .padding(.bottom, OverviewCardStyle.contentBottomPadding)
     }
 }
 
