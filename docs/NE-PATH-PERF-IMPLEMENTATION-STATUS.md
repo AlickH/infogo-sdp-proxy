@@ -52,6 +52,8 @@
   先停旧扩展再启动，MODEL-15 PROVED（helper 表满淘汰模型一并校正）。
 - 2026-12-12：QUIC ACK-only 包误入拥塞控制造成 BBR inflight 泄漏；取消流丢弃
   的已接收字节未计入 consumed，MAX_DATA 窗口会卡死。修复后 MODEL-10 PROVED。
+- 2026-12-12：WG 新握手覆盖旧握手时未摘除旧 localIndex，indexTable 会泄漏；
+  改为 beginHandshake 返回旧索引并在设备侧摘除，MODEL-09 PROVED。
 
 ## 已验证
 
