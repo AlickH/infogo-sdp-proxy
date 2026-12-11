@@ -159,6 +159,7 @@ extension PacketDispatcher {
         let mitmHostPred = self.mitmHostPredicate
         let excludeSimple = self.excludeSimpleHostnames
         let hijackDNS = self.hijackDNSFilter
+        let icmpForwarding = self.icmpForwardingEnabled
         self.lock.unlock()
         // 同引擎批量投递：一次 readPackets 回调里的包按引擎攒起来，
         // 回调结束前每个引擎投一次，把逐包跨语言调用摊薄。只有 L3 透传
@@ -172,7 +173,9 @@ extension PacketDispatcher {
         var pendingKernelSources: [(String, UInt32)] = []
         var lastKernelSrcEngine = ""
         var lastKernelSrcAddr: UInt32 = 0
-        var pendingKernelSources6: [(String, String)] = []
+        var pendingKernelSources6: [(String, IPv6Addr)] = []
+        var lastKernelSrc6Engine = ""
+        var lastKernelSrc6Addr = IPv6Addr(hi: 0, lo: 0)
         var batchEngines: [TunnelEngine] = []
         var batchPackets: [[Data]] = []
         var batchIndex: [ObjectIdentifier: Int] = [:]
@@ -202,6 +205,22 @@ extension PacketDispatcher {
                 batchPackets.append([packet])
             }
         }
+        // 隧道源地址在批量内只解析一次 inet_pton：同一引擎的 IPv6 包共用一个值。
+        var tunnelSource6Cache: [ObjectIdentifier: IPv6Addr] = [:]
+        func tunnelSource6(for engine: TunnelEngine) -> IPv6Addr? {
+            let id = ObjectIdentifier(engine)
+            if let cached = tunnelSource6Cache[id] { return cached }
+            guard let addr = engine.tunnelSourceAddress6.flatMap(IPv6Addr.parseIP) else {
+                return nil
+            }
+            tunnelSource6Cache[id] = addr
+            return addr
+        }
+        func localAddr6(_ hdr: IPv6HeaderInfo) -> String? {
+            hdr.srcPort.flatMap { sp in
+                sp > 0 ? "\(IPv6Addr.string(hdr.src)):\(sp)" : nil
+            }
+        }
         // 序号在本地累加，整批只写回一次锁：
         // 原来每包一次 lock/unlock，小包高 PPS 时是很实在的开销。
         var seq = self.inboundSeq
@@ -216,23 +235,27 @@ extension PacketDispatcher {
             // PROTOCOL 这类与地址族无关的规则照常匹配；分流顺序与
             // IPv4 的「规则 → 引擎路由 → FINAL」一致。
             if (packet.first ?? 0) >> 4 == 6 {
-                guard let dst6 = IPv6Prefix.destination(of: packet) else { continue }
+                guard let hdr6 = IPv6Prefix.parseHeader(packet) else { continue }
                 if !replay { seq &+= 1 }
-                if IPv6Prefix.ipProtocol(of: packet) == 58 && !self.lock.withLock({ self.icmpForwardingEnabled }) {
-                    continue
-                }
-                let hit6 = self.fakeIPPool.lookup(fakeIPv6: dst6)
+                // ICMPv6 转发开关归主锁保护，与路由表一起在批次开始快照，
+                // 不再逐包加锁。
+                if hdr6.nextHeader == 58 && !icmpForwarding { continue }
+                let hit6 = self.fakeIPPool.lookup(fakeIPv6: hdr6.dst)
                 let domain6 = hit6?.domain
                 let realIP6String = hit6?.realIPs6.first
                 let outbound6: Outbound?
                 var wasPinned6 = false
                 var matchedRuleSource6: String?
-                let connKey6 = self.flowKey6(packet)
+                var connKey6: PinnedKey6?
+                if let sp = hdr6.srcPort, let dp = hdr6.dstPort {
+                    connKey6 = PinnedKey6(src: hdr6.src, dst: hdr6.dst,
+                                          srcPort: sp, dstPort: dp, proto: hdr6.nextHeader)
+                }
                 if let connKey6, self.isProcessFlowParked(.v6(connKey6)) {
                     self.appendParkedProcessPacket(.v6(connKey6), packet: packet)
                     continue
                 }
-                if let connKey6, let pinned = self.pinnedOutbound(connKey6, now: batchNow) {
+                if let connKey6, let pinned = self.pinnedOutbound6(connKey6, now: batchNow) {
                     outbound6 = pinned
                     wasPinned6 = true
                 } else {
@@ -241,25 +264,27 @@ extension PacketDispatcher {
                     if allowParkingProcessLookup,
                        rules?.needsProcess == true,
                        let connKey6,
-                       let sp6 = IPv6Prefix.sourcePort(of: packet),
+                       let sp6 = hdr6.srcPort,
                        self.processLookupMiss(sourcePort: sp6),
                        self.parkProcessFlow(.v6(connKey6), packet: packet, sourcePort: sp6) {
                         continue
                     }
                     let proc6: HelperProcessLookup.ProcessInfo? = (rules?.needsProcess == true)
-                        ? IPv6Prefix.sourcePort(of: packet).flatMap {
+                        ? hdr6.srcPort.flatMap {
                             HelperProcessLookup.usesAsyncLookup
                                 ? HelperProcessLookup.cached(sourcePort: $0)
                                 : HelperProcessLookup.lookup(sourcePort: $0)
                         }
                         : nil
+                    // [UInt8] 形态的源/目的地址只在未钉住的这次匹配上构造：
+                    // 同一条连接后续的包都命中 pinned，不再转换。
                     let ctx6 = MatchContext(
                         destination: 0,
-                        destination6: dst6,
-                        port: IPv6Prefix.destinationPort(of: packet) ?? 0,
+                        destination6: hdr6.dst.bytes,
+                        port: hdr6.dstPort ?? 0,
                         domain: domain6,
-                        ipProtocol: IPv6Prefix.ipProtocol(of: packet),
-                        source6: IPv6Prefix.source(of: packet),
+                        ipProtocol: hdr6.nextHeader,
+                        source6: hdr6.src.bytes,
                         inType: "TUN",
                         processName: proc6?.name,
                         processPath: proc6?.path
@@ -267,7 +292,7 @@ extension PacketDispatcher {
                     if let matched = rules?.matchedRule(for: ctx6), let engine = rules {
                         outbound6 = engine.outbound(for: matched, context: ctx6)
                         matchedRuleSource6 = matched.source
-                    } else if let engine = table6?.match(dst6)?.engine {
+                    } else if let engine = table6?.match(hdr6.dst)?.engine {
                         outbound6 = .tunnel(engine)
                     } else if let finalSource = rules?.finalRuleSource,
                               let final = rules?.finalOutbound(for: ctx6) {
@@ -282,40 +307,34 @@ extension PacketDispatcher {
                     }
                 }
                 if !wasPinned6, let connKey6, let outbound6 {
-                    self.rememberFlow(connKey6, outbound6, now: batchNow)
+                    self.rememberFlow6(connKey6, outbound6, now: batchNow)
                 }
                 if self.shouldLogPacket(seq) {
-                    let src = IPv6Prefix.source(of: packet).map(IPv6Prefix.string) ?? "?"
-                    Diag.log("pump", "#\(seq) \(src) -> "
-                        + "\(IPv6Prefix.string(dst6)) \(packet.count)B -> "
+                    Diag.log("pump", "#\(seq) \(IPv6Addr.string(hdr6.src)) -> "
+                        + "\(IPv6Addr.string(hdr6.dst)) \(packet.count)B -> "
                         + "\(outbound6?.displayName ?? "无出站,丢弃") 域名=\(domain6 ?? "-")")
                 }
                 guard let outbound6 else { continue }
                 // QUIC 阻断：仅对命中 MITM 自动屏蔽名单的域名在此层拦截；
                 // 常规代理域的 QUIC 交由 StreamProxyEngine 按 blockQUICMode 与节点 UDP 能力决定。
-                if IPv6Prefix.ipProtocol(of: packet) == 17,
-                   let dp6 = IPv6Prefix.destinationPort(of: packet),
+                if hdr6.nextHeader == 17,
+                   let dp6 = hdr6.dstPort,
                    let host6 = domain6, let quicBlock, quicBlock(host6, dp6) {
                     if let reply = RejectResponder.response(for: packet) {
                         self.writeToFlow(reply)
                     }
-                    let localAddr6: String? = {
-                        guard let src = IPv6Prefix.source(of: packet), packet.count >= 44 else { return nil }
-                        let sp = (UInt16(packet[packet.startIndex + 40]) << 8) | UInt16(packet[packet.startIndex + 41])
-                        return sp > 0 ? "\(IPv6Prefix.string(src)):\(sp)" : nil
-                    }()
                     Diag.log("quic", "阻断 MITM 命中域 QUICv6 \(host6):\(dp6)")
                     RequestLog.shared.noteBlocked(
                         host: host6, port: dp6,
                         policy: "QUIC-BLOCK", proto: "QUIC",
-                        localAddress: localAddr6,
-                        remoteAddress: IPv6Prefix.string(dst6),
+                        localAddress: localAddr6(hdr6),
+                        remoteAddress: IPv6Addr.string(hdr6.dst),
                         country: TunnelRequestLog.countryCode(for: realIP6String))
                     continue
                 }
                 switch outbound6 {
                 case .reject(let requestedPolicy):
-                    let host6 = domain6 ?? IPv6Prefix.string(dst6)
+                    let host6 = domain6 ?? IPv6Addr.string(hdr6.dst)
                     let effectivePolicy: RejectPolicy
                     if wasPinned6 {
                         effectivePolicy = requestedPolicy
@@ -323,7 +342,7 @@ extension PacketDispatcher {
                         effectivePolicy = RejectAutoDropTracker.shared.effectiveMode(
                             for: requestedPolicy, host: host6)
                         if effectivePolicy != requestedPolicy, let connKey6 {
-                            self.rememberFlow(connKey6, .reject(effectivePolicy), now: batchNow)
+                            self.rememberFlow6(connKey6, .reject(effectivePolicy), now: batchNow)
                         }
                     }
                     // REJECT-DROP（或高频自动升级）静默丢弃；其余立即回 RST / ICMP。
@@ -331,27 +350,22 @@ extension PacketDispatcher {
                        let reply = RejectResponder.response(for: packet) {
                         self.writeToFlow(reply)
                     }
-                    let localAddr6: String? = {
-                        guard let src = IPv6Prefix.source(of: packet), packet.count >= 44 else { return nil }
-                        let sp = (UInt16(packet[packet.startIndex + 40]) << 8) | UInt16(packet[packet.startIndex + 41])
-                        return sp > 0 ? "\(IPv6Prefix.string(src)):\(sp)" : nil
-                    }()
                     RequestLog.shared.noteRejected(
                         host: host6,
-                        port: IPv6Prefix.destinationPort(of: packet) ?? 0,
+                        port: hdr6.dstPort ?? 0,
                         rule: matchedRuleSource6,
                         group: RuleEngine.groupName(fromRule: matchedRuleSource6),
                         policy: effectivePolicy.rawValue,
-                        proto: IPv6Prefix.ipProtocol(of: packet) == 17 ? "UDP" : "TCP",
-                        localAddress: localAddr6,
-                        remoteAddress: IPv6Prefix.string(dst6),
+                        proto: hdr6.nextHeader == 17 ? "UDP" : "TCP",
+                        localAddress: localAddr6(hdr6),
+                        remoteAddress: IPv6Addr.string(hdr6.dst),
                         country: TunnelRequestLog.countryCode(for: realIP6String))
                 case .direct:
                     // 与 IPv4 同理：写回 flow 不是出口。IPv6 直连交给
                     // 共享流式引擎终结后再从物理网卡拨号（DirectEgress）。
                     guard let directEngine else {
                         Diag.log("direct", "无直连出口，丢弃 #\(seq) -> "
-                                 + IPv6Prefix.string(dst6))
+                                 + IPv6Addr.string(hdr6.dst))
                         continue
                     }
                     directEngine.deliver(packet, domain: domain6,
@@ -367,13 +381,13 @@ extension PacketDispatcher {
                         Diag.log("mitm", "MITM 命中域 \(domain6) 经 L3 隧道出口 \(engine.name) 转发，该出口不解密")
                     }
                     let policyName = outbound6.policyName
-                    if let tunnelAddr = engine.tunnelSourceAddress6 {
-                        if let kernelSrc = IPv6Prefix.source(of: packet)
-                            .map(IPv6Prefix.string) {
-                            pendingKernelSources6.append((engine.name, kernelSrc))
+                    if let tunnelAddr6 = tunnelSource6(for: engine) {
+                        if engine.name != lastKernelSrc6Engine || hdr6.src != lastKernelSrc6Addr {
+                            lastKernelSrc6Engine = engine.name
+                            lastKernelSrc6Addr = hdr6.src
+                            pendingKernelSources6.append((engine.name, hdr6.src))
                         }
-                        if let fixed = SourceRewriter.rewriteIPv6(packet,
-                                                                  source: tunnelAddr) {
+                        if let fixed = SourceRewriter.rewriteIPv6(packet, sourceAddress: tunnelAddr6) {
                             deliverTo(engine, fixed, domain: domain6, policy: policyName,
                                       rule: matchedRuleSource6, realIP: realIP6String)
                         } else {

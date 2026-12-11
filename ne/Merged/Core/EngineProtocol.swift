@@ -562,6 +562,85 @@ enum Outbound {
     }
 }
 
+/// 128 位 IPv6 地址：两个 UInt64 分别保存前 8 字节与后 8 字节，按大端解释。
+///
+/// 与 `IPv6Prefix` 的 `[UInt8]` 表示并存：热路径（pinned 流键、假 IP 反查、
+/// 诊断日志）用这个值类型，零数组、零字符串分配；规则前缀匹配仍用
+/// `IPv6Prefix`，因为 trie 要按字节寻址。
+struct IPv6Addr: Hashable {
+    let hi: UInt64
+    let lo: UInt64
+
+    init(hi: UInt64, lo: UInt64) {
+        self.hi = hi
+        self.lo = lo
+    }
+
+    init?(bytes: [UInt8]) {
+        guard bytes.count == 16 else { return nil }
+        var hi: UInt64 = 0
+        var lo: UInt64 = 0
+        for i in 0..<8 {
+            hi = (hi << 8) | UInt64(bytes[i])
+            lo = (lo << 8) | UInt64(bytes[8 + i])
+        }
+        self.hi = hi
+        self.lo = lo
+    }
+
+    /// 第 `index` 个字节（0 为地址最高字节，网络序）。
+    @inline(__always)
+    func byte(_ index: Int) -> UInt8 {
+        if index < 8 { return UInt8(truncatingIfNeeded: hi >> (56 - 8 * index)) }
+        return UInt8(truncatingIfNeeded: lo >> (120 - 8 * index))
+    }
+
+    /// 第 `index` 位（0 为最高位），供前缀树按位匹配。
+    @inline(__always)
+    func bit(_ index: Int) -> Int {
+        if index < 64 { return Int((hi >> (63 - index)) & 1) }
+        return Int((lo >> (63 - (index - 64))) & 1)
+    }
+
+    /// 网络序 16 字节。只在冷路径（构造 MatchContext、日志）上使用。
+    var bytes: [UInt8] {
+        var out = [UInt8](repeating: 0, count: 16)
+        for i in 0..<16 { out[i] = byte(i) }
+        return out
+    }
+
+    static func parseIP(_ s: String) -> IPv6Addr? {
+        var addr = in6_addr()
+        guard s.withCString({ inet_pton(AF_INET6, $0, &addr) }) == 1 else { return nil }
+        return withUnsafeBytes(of: addr) { raw in
+            var hi: UInt64 = 0
+            var lo: UInt64 = 0
+            for i in 0..<8 {
+                hi = (hi << 8) | UInt64(raw[i])
+                lo = (lo << 8) | UInt64(raw[8 + i])
+            }
+            return IPv6Addr(hi: hi, lo: lo)
+        }
+    }
+
+    /// 网络序地址 → 文本（仅用于诊断日志）
+    static func string(_ addr: IPv6Addr) -> String {
+        IPv6Prefix.string(addr.bytes)
+    }
+}
+
+/// 单遍解析出的 IPv6 首部（纯值类型，零堆分配）。
+///
+/// 端口只在下一个头就是 TCP(6)/UDP(17) 且包足够长时给出；扩展头不解析，
+/// 与 `IPv6Prefix.destinationPort` 等既有方法的语义一致。
+struct IPv6HeaderInfo {
+    let src: IPv6Addr
+    let dst: IPv6Addr
+    let nextHeader: UInt8
+    let srcPort: UInt16?
+    let dstPort: UInt16?
+}
+
 /// 一个 IPv6 网段（16 字节网络序 + 前缀长度）。
 ///
 /// 与 `IPPrefix` 分开而不是泛化成一个 128 位结构：IPv4 热路径上的
@@ -663,6 +742,34 @@ struct IPv6Prefix: Equatable {
         guard packet.count >= 40, (packet[0] >> 4) == 6 else { return nil }
         return packet[6]
     }
+
+    /// 单次 `withUnsafeBytes` 读取 IPv6 源/目的地址、下一个头与 L4 端口。
+    ///
+    /// 热路径上替代 `source(of:)/destination(of:)/sourcePort(...)` 的多次解析；
+    /// 扩展头会改变端口偏移，这里与 `destinationPort` 一样不解析，端口给 nil。
+    static func parseHeader(_ packet: Data) -> IPv6HeaderInfo? {
+        packet.withUnsafeBytes { raw in
+            guard raw.count >= 40, (raw[0] >> 4) == 6 else { return nil }
+            let srcHi = UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: 8, as: UInt64.self))
+            let srcLo = UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: 16, as: UInt64.self))
+            let dstHi = UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: 24, as: UInt64.self))
+            let dstLo = UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: 32, as: UInt64.self))
+            let nextHeader = raw[6]
+            var srcPort: UInt16?
+            var dstPort: UInt16?
+            if (nextHeader == 6 || nextHeader == 17), raw.count >= 44 {
+                srcPort = (UInt16(raw[40]) << 8) | UInt16(raw[41])
+                dstPort = (UInt16(raw[42]) << 8) | UInt16(raw[43])
+            }
+            return IPv6HeaderInfo(
+                src: IPv6Addr(hi: srcHi, lo: srcLo),
+                dst: IPv6Addr(hi: dstHi, lo: dstLo),
+                nextHeader: nextHeader,
+                srcPort: srcPort,
+                dstPort: dstPort
+            )
+        }
+    }
 }
 
 /// IPv6 前缀路由表（radix trie，128 层）。
@@ -682,20 +789,23 @@ final class RouteTable6 {
         for (prefix, outbound) in entries { insert(prefix: prefix, outbound: outbound) }
     }
 
-    func match(_ dst: [UInt8]) -> Outbound? {
-        guard dst.count == 16 else { return nil }
+    /// 数值地址版本：热路径上省掉 `[UInt8]` 分配。
+    func match(_ dst: IPv6Addr) -> Outbound? {
         var node: Node? = root
         var best: Outbound?
         var depth = 0
         while let n = node, depth < 128 {
             if let o = n.outbound { best = o }
-            let byte = dst[depth / 8]
-            let bit = (byte >> (7 - depth % 8)) & 1
-            node = bit == 1 ? n.child1 : n.child0
+            node = dst.bit(depth) == 1 ? n.child1 : n.child0
             depth += 1
         }
         if let o = node?.outbound { best = o }
         return best
+    }
+
+    func match(_ dst: [UInt8]) -> Outbound? {
+        guard let addr = IPv6Addr(bytes: dst) else { return nil }
+        return match(addr)
     }
 
     private func insert(prefix: IPv6Prefix, outbound: Outbound) {

@@ -72,12 +72,25 @@ enum SourceRewriter {
 
     /// 改写源地址（OS → 引擎方向，IPv6）。
     static func rewriteIPv6(_ packet: Data, source to: String) -> Data? {
-        replaceIPv6(packet, ipOffset: 8, with: to)
+        guard let addr = IPv6Addr.parseIP(to) else { return nil }
+        return replaceIPv6(packet, ipOffset: 8, with: addr)
+    }
+
+    /// 预解析版本的源地址改写：隧道源地址在批量内只解析一次，热路径上
+    /// 省掉每包 `inet_pton`。
+    static func rewriteIPv6(_ packet: Data, sourceAddress address: IPv6Addr) -> Data? {
+        replaceIPv6(packet, ipOffset: 8, with: address)
     }
 
     /// 改写目的地址（引擎 → OS 方向，IPv6，NAT 还原）。
     static func rewriteIPv6(_ packet: Data, destination to: String) -> Data? {
-        replaceIPv6(packet, ipOffset: 24, with: to)
+        guard let addr = IPv6Addr.parseIP(to) else { return nil }
+        return replaceIPv6(packet, ipOffset: 24, with: addr)
+    }
+
+    /// 预解析版本的目的地址改写（NAT 还原）。
+    static func rewriteIPv6(_ packet: Data, destinationAddress address: IPv6Addr) -> Data? {
+        replaceIPv6(packet, ipOffset: 24, with: address)
     }
 
     /// 把 IP 头里 `[ipFrom, ipTo)` 这 4 字节换成 `address`（网络字节序），
@@ -239,15 +252,16 @@ enum SourceRewriter {
         return UInt16(~sum & 0xFFFF)
     }
 
-    /// 把 IPv6 头里从 `ipOffset` 开始的 16 字节换成 `to`，并更新
+    /// 把 IPv6 头里从 `ipOffset` 开始的 16 字节换成 `target`，并更新
     /// TCP/UDP/ICMPv6 校验和（IPv6 伪首部包含地址）。
-    private static func replaceIPv6(_ packet: Data, ipOffset: Int, with to: String) -> Data? {
+    private static func replaceIPv6(_ packet: Data, ipOffset: Int, with target: IPv6Addr) -> Data? {
         guard packet.count >= 40, packet.count >= ipOffset + 16 else { return nil }
-        guard let target = IPv6Prefix.parseIP(to), target.count == 16 else { return nil }
         let changed: Bool = packet.withUnsafeBytes { raw in
             guard let b = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
             guard (b[0] >> 4) == 6 else { return false }
-            for i in 0..<16 where b[ipOffset + i] != target[i] { return true }
+            for i in 0..<16 {
+                if b[ipOffset + i] != target.byte(i) { return true }
+            }
             return false
         }
         guard changed else { return nil }
@@ -263,7 +277,7 @@ enum SourceRewriter {
             withUnsafeMutableBytes(of: &oldAddr) { dst in
                 for i in 0..<16 {
                     dst[i] = p[ipOffset + i]
-                    p[ipOffset + i] = target[i]
+                    p[ipOffset + i] = target.byte(i)
                 }
             }
             withUnsafeBytes(of: oldAddr) { oldRaw in

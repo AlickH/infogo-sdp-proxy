@@ -17,7 +17,8 @@ final class FakeIPPool: @unchecked Sendable {
     /// 假 IPv6 网段（与 mihomo / sing-box 一致的业界事实标准）。
     static let fakeIPv6CIDR = "fdfe:dcba:9876::/64"
     static let fakeIPv6LocalAddress = "fdfe:dcba:9876::1/64"
-    static let fakeIPv6PrefixBytes: [UInt8] = [0xFD, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x00, 0x00]
+    /// 前 64 位的数值形式，供热路径与 `IPv6Addr` 比较。
+    static let fakeIPv6PrefixHi: UInt64 = 0xFDFE_DCBA_9876_0000
     /// DNS 服务器自己占用的地址，不参与分配
     static let dnsAddress = "198.18.0.2"
     /// 从 198.18.3.0 起分配，避开 .0（网络地址）、.1（网关占位）、
@@ -281,6 +282,11 @@ final class FakeIPPool: @unchecked Sendable {
             && bytes[6] == 0x00 && bytes[7] == 0x00
     }
 
+    @inline(__always)
+    static func isFakeIPv6(_ addr: IPv6Addr) -> Bool {
+        addr.hi == fakeIPv6PrefixHi && (addr.lo >> 32) == 0
+    }
+
     static func isFakeIPv6String(_ s: String) -> Bool {
         guard let bytes = IPv6Prefix.parseIP(s) else { return false }
         return isFakeIPv6(bytes)
@@ -380,6 +386,17 @@ final class FakeIPPool: @unchecked Sendable {
 
     func lookup(fakeIPv6 bytes: [UInt8]) -> (domain: String, realIPs6: [String])? {
         guard let offset = Self.extractFakeIPv6Offset(bytes) else { return nil }
+        return lookup(fakeIPv6Offset: offset)
+    }
+
+    /// 热路径零分配反查：输入数值地址；非 fdfe:dcba:9876::/64 直接返回 nil
+    /// （不加锁、不分配 String/数组）。
+    func lookup(fakeIPv6 addr: IPv6Addr) -> (domain: String, realIPs6: [String])? {
+        guard Self.isFakeIPv6(addr) else { return nil }
+        return lookup(fakeIPv6Offset: UInt32(truncatingIfNeeded: addr.lo))
+    }
+
+    private func lookup(fakeIPv6Offset offset: UInt32) -> (domain: String, realIPs6: [String])? {
         lock.lock(); defer { lock.unlock() }
         guard let node = byOffset6[offset] else { return nil }
         moveToHead6Locked(node)

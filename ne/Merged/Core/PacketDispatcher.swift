@@ -35,9 +35,18 @@ final class PacketDispatcher: @unchecked Sendable {
         let proto: UInt8
     }
 
+    /// IPv6 热路径定长连接键（与 `PinnedKey4` 同构，零 String/数组分配）。
+    struct PinnedKey6: Hashable {
+        let src: IPv6Addr
+        let dst: IPv6Addr
+        let srcPort: UInt16
+        let dstPort: UInt16
+        let proto: UInt8
+    }
+
     /// Surge/mihomo 语义：已建立连接保持创建时的出口；删除节点只影响新连接。
-    var pinnedFlows: [RuleHitStore.ConnKey: (outbound: Outbound, expires: Date)] = [:]
     var pinnedFlows4: [PinnedKey4: (outbound: Outbound, expires: Date)] = [:]
+    var pinnedFlows6: [PinnedKey6: (outbound: Outbound, expires: Date)] = [:]
     let pinnedLock = NSLock()
     /// 直接映射的 pinned 查询缓存，只在 pumpQueue 上读写；16 项足够覆盖
     /// 同一批包里交错的常见 flow，命中时省掉 pinnedLock。
@@ -47,7 +56,7 @@ final class PacketDispatcher: @unchecked Sendable {
         let expires: Date
     }
     struct PinnedCacheEntry6 {
-        let key: RuleHitStore.ConnKey
+        let key: PinnedKey6
         let outbound: Outbound
         let expires: Date
     }
@@ -61,7 +70,7 @@ final class PacketDispatcher: @unchecked Sendable {
     /// 等待 PROCESS 查询结果的 flow。只在 pumpQueue 上访问。
     enum PendingProcessKey: Hashable {
         case v4(PinnedKey4)
-        case v6(RuleHitStore.ConnKey)
+        case v6(PinnedKey6)
     }
     var pendingProcessBatches: [PendingProcessKey: [Data]] = [:]
     var pendingProcessTimers: [PendingProcessKey: DispatchWorkItem] = [:]
@@ -239,10 +248,10 @@ final class PacketDispatcher: @unchecked Sendable {
 
     /// 供 FakeIPPool 满池 LRU 淘汰时跳过当前仍有活跃连接的 Fake-IPv6。
     func isFakeIPv6InUse(_ bytes: [UInt8]) -> Bool {
-        let dst = IPv6Prefix.string(bytes)
+        guard let addr = IPv6Addr(bytes: bytes) else { return false }
         let now = Date()
         pinnedLock.lock()
-        let inPinned = pinnedFlows.contains { $0.key.dst == dst && $0.value.expires > now }
+        let inPinned = pinnedFlows6.contains { $0.key.dst == addr && $0.value.expires > now }
         pinnedLock.unlock()
         return inPinned
     }
@@ -266,14 +275,14 @@ final class PacketDispatcher: @unchecked Sendable {
         if !removedNames.isEmpty {
             pinnedLock.lock()
             let until = Date().addingTimeInterval(30)
-            for (key, flow) in pinnedFlows {
-                if let name = flow.outbound.engine?.name, removedNames.contains(name) {
-                    pinnedFlows[key] = (flow.outbound, until)
-                }
-            }
             for (key, flow) in pinnedFlows4 {
                 if let name = flow.outbound.engine?.name, removedNames.contains(name) {
                     pinnedFlows4[key] = (flow.outbound, until)
+                }
+            }
+            for (key, flow) in pinnedFlows6 {
+                if let name = flow.outbound.engine?.name, removedNames.contains(name) {
+                    pinnedFlows6[key] = (flow.outbound, until)
                 }
             }
             pinnedLock.unlock()
@@ -369,13 +378,13 @@ final class PacketDispatcher: @unchecked Sendable {
     /// 连接的那个地址，还原成别的值会被判定为「不属于任何连接」并回 RST。
     var kernelSources: [String: UInt32] = [:]
     /// IPv6 版的 kernelSources：两个协议族的源地址互不相同。
-    var kernelSources6: [String: String] = [:]
+    var kernelSources6: [String: IPv6Addr] = [:]
 
     func kernelSource(for engine: String) -> UInt32? {
         lock.withLock { kernelSources[engine] }
     }
 
-    func kernelSource6(for engine: String) -> String? {
+    func kernelSource6(for engine: String) -> IPv6Addr? {
         lock.withLock { kernelSources6[engine] }
     }
 
@@ -1015,7 +1024,7 @@ final class PacketDispatcher: @unchecked Sendable {
             } else if version == 6 {
                 // 引擎 → OS：把 NAT 过的目的地址还原成内核认得的隧道地址
                 if let kernelSrc = self.kernelSource6(for: name) {
-                    restored = SourceRewriter.rewriteIPv6(packet, destination: kernelSrc)
+                    restored = SourceRewriter.rewriteIPv6(packet, destinationAddress: kernelSrc)
                         ?? packet
                 } else {
                     restored = packet
@@ -1306,17 +1315,6 @@ final class PacketDispatcher: @unchecked Sendable {
     }
 
 
-    func flowKey6(_ packet: Data) -> RuleHitStore.ConnKey? {
-        guard let src = IPv6Prefix.source(of: packet),
-              let dst = IPv6Prefix.destination(of: packet),
-              let dstPort = IPv6Prefix.destinationPort(of: packet),
-              let proto = IPv6Prefix.ipProtocol(of: packet),
-              packet.count >= 44 else { return nil }
-        let srcPort = (UInt16(packet[40]) << 8) | UInt16(packet[41])
-        return RuleHitStore.ConnKey(src: IPv6Prefix.string(src), srcPort: srcPort,
-                                    dst: IPv6Prefix.string(dst), dstPort: dstPort, proto: proto)
-    }
-
     func pinnedOutbound4(_ key: PinnedKey4, now: Date) -> Outbound? {
         let slot = key.hashValue & 15
         if let cached = pinnedCache4[slot], cached.key == key, cached.expires > now {
@@ -1348,37 +1346,37 @@ final class PacketDispatcher: @unchecked Sendable {
     func clearPinnedFlows() {
         pumpQueue.sync {
             pinnedLock.lock()
-            pinnedFlows.removeAll()
             pinnedFlows4.removeAll()
+            pinnedFlows6.removeAll()
             pinnedLock.unlock()
             pinnedCache4 = Array(repeating: nil, count: 16)
             pinnedCache6 = Array(repeating: nil, count: 16)
         }
     }
 
-    func pinnedOutbound(_ key: RuleHitStore.ConnKey, now: Date = Date()) -> Outbound? {
+    func pinnedOutbound6(_ key: PinnedKey6, now: Date) -> Outbound? {
         let slot = key.hashValue & 15
         if let cached = pinnedCache6[slot], cached.key == key, cached.expires > now {
             return cached.outbound
         }
         pinnedLock.lock(); defer { pinnedLock.unlock() }
-        guard let flow = pinnedFlows[key] else { return nil }
-        if flow.expires < now { pinnedFlows.removeValue(forKey: key); return nil }
+        guard let flow = pinnedFlows6[key] else { return nil }
+        if flow.expires < now { pinnedFlows6.removeValue(forKey: key); return nil }
         pinnedCache6[slot] = PinnedCacheEntry6(key: key, outbound: flow.outbound, expires: flow.expires)
         return flow.outbound
     }
 
-    func rememberFlow(_ key: RuleHitStore.ConnKey, _ outbound: Outbound, now: Date = Date()) {
+    func rememberFlow6(_ key: PinnedKey6, _ outbound: Outbound, now: Date) {
         let expires: Date
         pinnedLock.lock()
-        if let existing = pinnedFlows[key] {
+        if let existing = pinnedFlows6[key] {
             expires = existing.expires
         } else {
             expires = now.addingTimeInterval(300)
-            pinnedFlows[key] = (outbound, expires)
+            pinnedFlows6[key] = (outbound, expires)
         }
-        if pinnedFlows.count > 20_000 {
-            pinnedFlows = pinnedFlows.filter { $0.value.expires > now }
+        if pinnedFlows6.count > 20_000 {
+            pinnedFlows6 = pinnedFlows6.filter { $0.value.expires > now }
         }
         pinnedLock.unlock()
         pinnedCache6[key.hashValue & 15] = PinnedCacheEntry6(key: key, outbound: outbound, expires: expires)
