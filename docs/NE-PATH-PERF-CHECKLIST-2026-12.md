@@ -317,6 +317,7 @@
 | `writeback metrics` | state.json metrics 增加 writeCalls/writeMergeRatio/writeFailedPackets | Swift 编译 0 error |
 | `pinned metrics` | 批次内累加 pinned 缓存命中/未命中，state.json perf 导出 | Swift 编译 0 error |
 | `timing/UDP metrics` | pump 批耗时、PROCESS 查询耗时、UDP 收发包计数 | Swift 编译 0 error |
+| `relay chunk env` | NativeRelay 块大小支持 SDP_RELAY_CHUNK（P1-4.3 A/B 用） | 握手自检 ALL PASS |
 | — | 新建 `docs/NE-PATH-PERF-BASELINE.md` 采集模板（待真机填写） | — |
 
 构建说明：`xcodebuild -scheme FlameNE` 的 Swift 编译阶段通过；本机无可用
