@@ -34,6 +34,13 @@
 | P3-3.1 FakeIP 分级上限 | 活跃域名计数不可得，提前淘汰会改 DNS 分配语义，需产品决策 |
 | 5.4 E2E、5.5 最终基线 | 需要真机安装与测量 |
 
+## 额外修复
+
+- 2026-12-12：IPv4 出站优先级回退已修复。`8d31a0d` 约定「用户规则 → 引擎自带
+  路由 → FINAL → 直连」，IPv6 分支正确，IPv4 分支在后续重构中回退成 FINAL
+  优先；FINAL→DIRECT 时会抢走 WG/TS 的对端地址并形成包回环。修复后形式化
+  MODEL-14b 与 IPv6 一样 PROVED。
+
 ## 已验证
 
 - `xcodebuild -scheme FlameNE`：Swift 编译 **0 error**；最终停在
