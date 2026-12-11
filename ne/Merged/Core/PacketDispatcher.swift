@@ -1296,9 +1296,9 @@ final class PacketDispatcher: @unchecked Sendable {
               let dstPort = header.dstPort else { return (nil, nil) }
 
         let key = RuleHitStore.ConnKey(
-            src: IPPrefix.string(header.src),
+            src: header.src,
             srcPort: srcPort,
-            dst: IPPrefix.string(header.dst),
+            dst: header.dst,
             dstPort: dstPort,
             proto: header.proto
         )
@@ -1389,9 +1389,9 @@ final class PacketDispatcher: @unchecked Sendable {
               let dstPort = header.dstPort else { return }
 
         let key = RuleHitStore.ConnKey(
-            src: IPPrefix.string(header.src),
+            src: header.src,
             srcPort: srcPort,
-            dst: IPPrefix.string(dst),
+            dst: dst,
             dstPort: dstPort,
             proto: header.proto
         )

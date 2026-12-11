@@ -55,10 +55,14 @@ final class RuleHitStore: @unchecked Sendable {
 
     // MARK: - 连接键
 
+    /// 数值化的 IPv4 五元组（地址为网络字节序），`ProtocolSniffer` 与本文件共用。
+    ///
+    /// 地址保持 `IPPrefix.HeaderInfo` 的原始 `UInt32`：pump 与协议嗅探都已经
+    /// 拿到解析结果，构造键不再做地址字符串化。
     struct ConnKey: Hashable {
-        let src: String
+        let src: UInt32
         let srcPort: UInt16
-        let dst: String
+        let dst: UInt32
         let dstPort: UInt16
         let proto: UInt8
     }

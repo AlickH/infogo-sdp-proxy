@@ -269,7 +269,10 @@ struct Suite03Main {
                 try propAssertEqual(ProtocolSniffer.sniffHost(payload: httpReq, isTCP: true), host.lowercased(), "HTTP Host")
 
                 // SYN packets never cache protocol
-                let key = RuleHitStore.ConnKey(src: "198.19.0.1", srcPort: 1000, dst: "1.1.1.1", dstPort: 443, proto: 6)
+                let key = RuleHitStore.ConnKey(src: IPPrefix.parseIP("198.19.0.1")!,
+                                               srcPort: 1000,
+                                               dst: IPPrefix.parseIP("1.1.1.1")!,
+                                               dstPort: 443, proto: 6)
                 let synRes = ProtocolSniffer.shared.identifyInfo(key: key, payload: hello, isTCP: true, isSYN: true)
                 try propAssert(synRes.proto == nil && synRes.host == nil, "SYN must not sniff/cache")
 

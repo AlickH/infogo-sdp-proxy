@@ -172,18 +172,40 @@ final class StreamProxyEngine: TunnelEngine {
         /// 避免高并发时把刚写入的 hint 挤掉。
         let at: Date
     }
-    var domainHints: [String: Hint] = [:]
+    /// `domainHints` 的键：目标地址（数值）+ 端口。
+    ///
+    /// SOCKS 交接点只拿到目标地址与端口，还原不出源端口，所以这里不复用
+    /// `RuleHitStore.ConnKey` 的完整五元组。IPv4 用 `UInt32`、IPv6 用
+    /// `IPv6Addr`，键构造不产生字符串或数组。
+    enum HintKey: Hashable {
+        case ipv4(host: UInt32, port: UInt16)
+        case ipv6(host: IPv6Addr, port: UInt16)
+
+        /// 字符串入口只在建流期使用：SOCKS5 请求里的目标地址（hev 交接）
+        /// 或 lwip-direct 的 accept 参数。域名形态的目标不会命中这张表，
+        /// 与改造前的字符串键行为一致。
+        init?(host: String, port: UInt16) {
+            if host.contains(":") {
+                guard let addr = IPv6Addr.parseIP(host) else { return nil }
+                self = .ipv6(host: addr, port: port)
+            } else {
+                guard let addr = IPPrefix.parseIP(host) else { return nil }
+                self = .ipv4(host: addr, port: port)
+            }
+        }
+    }
+
+    var domainHints: [HintKey: Hint] = [:]
     let hintLock = NSLock()
 
-    func noteHint(host: String, port: UInt16,
-                          domain: String?, policy: String?, rule: String?,
-                          realIP: String?, source: String? = nil) {
+    func noteHint(key: HintKey,
+                  domain: String?, policy: String?, rule: String?,
+                  realIP: String?, source: String? = nil) {
         guard domain != nil || policy != nil else { return }
         hintLock.lock(); defer { hintLock.unlock() }
-        // **合并而不是覆盖**：同一五元组的每个包都会进来一次，但只有拿到
-        // 规则的那一次带 rule。整体覆盖会让后续包的 rule=nil 把已有值冲掉，
-        // 连接层查到 hint 却永远拿不到规则。
-        let key = "\(host):\(port)"
+        // **合并而不是覆盖**：同一连接的建连首包可能进来不止一次（SYN 重传、
+        // PROCESS 挂起回放），但只有拿到规则的那一次带 rule。整体覆盖会让
+        // 后续包的 rule=nil 把已有值冲掉，连接层查到 hint 却永远拿不到规则。
         let prev = domainHints[key]
         let hint = Hint(domain: domain ?? prev?.domain,
                         policy: policy ?? prev?.policy,
@@ -208,8 +230,9 @@ final class StreamProxyEngine: TunnelEngine {
     var fiveTupleHints: [String: Hint] = [:]
 
     func hint(host: String, port: UInt16) -> Hint? {
+        guard let key = HintKey(host: host, port: port) else { return nil }
         hintLock.lock(); defer { hintLock.unlock() }
-        return domainHints["\(host):\(port)"]
+        return domainHints[key]
     }
 
     func noteFiveTupleHint(srcIP: String, srcPort: UInt16, dstIP: String, dstPort: UInt16,
@@ -239,12 +262,13 @@ final class StreamProxyEngine: TunnelEngine {
     }
 
     func takeFiveTupleHint(srcIP: String, srcPort: UInt16, dstIP: String, dstPort: UInt16) -> Hint? {
+        let fallbackKey = HintKey(host: dstIP, port: dstPort)
         hintLock.lock(); defer { hintLock.unlock() }
         let key = "\(srcIP):\(srcPort)|\(dstIP):\(dstPort)"
         if let exact = fiveTupleHints.removeValue(forKey: key) {
             return exact
         }
-        return domainHints["\(dstIP):\(dstPort)"]
+        return fallbackKey.flatMap { domainHints[$0] }
     }
 
     /// DIRECT 出口的网络选项。
@@ -666,38 +690,39 @@ final class StreamProxyEngine: TunnelEngine {
     /// 从 IP 包的目的地址与端口登记域名提示
     func noteHint(packet: Data, domain: String?, policy: String?,
                           rule: String?, realIP: String?) {
-        let host: String
-        let port: UInt16
-        var srcHost: String?
-        var srcPort: UInt16?
+        let key: HintKey
+        let srcHost: String
+        let srcPort: UInt16
+        let dstPort: UInt16
+        var dstHost: String?
         if (packet.first ?? 0) >> 4 == 6 {
-            guard let dst = IPv6Prefix.destination(of: packet),
-                  let p = IPv6Prefix.destinationPort(of: packet) else { return }
-            host = IPv6Prefix.string(dst)
-            port = p
-            if let src = IPv6Prefix.source(of: packet), packet.count >= 44 {
-                srcHost = IPv6Prefix.string(src)
-                srcPort = (UInt16(packet[packet.startIndex + 40]) << 8) | UInt16(packet[packet.startIndex + 41])
+            guard let hdr = IPv6Prefix.parseHeader(packet),
+                  let sp = hdr.srcPort, let dp = hdr.dstPort else { return }
+            key = .ipv6(host: hdr.dst, port: dp)
+            srcHost = IPv6Addr.string(hdr.src)
+            srcPort = sp
+            dstPort = dp
+            if tcpStack == .lwipDirect {
+                dstHost = IPv6Addr.string(hdr.dst)
             }
         } else {
-            guard let dst = IPPrefix.destination(of: packet),
-                  let p = IPPrefix.destinationPort(of: packet) else { return }
-            host = IPPrefix.string(dst)
-            port = p
-            if let src = IPPrefix.source(of: packet),
-               let sp = IPPrefix.sourcePort(of: packet) {
-                srcHost = IPPrefix.string(src)
-                srcPort = sp
+            guard let hdr = IPPrefix.parseHeader(packet),
+                  let sp = hdr.srcPort, let dp = hdr.dstPort else { return }
+            key = .ipv4(host: hdr.dst, port: dp)
+            srcHost = IPPrefix.string(hdr.src)
+            srcPort = sp
+            dstPort = dp
+            if tcpStack == .lwipDirect {
+                dstHost = IPPrefix.string(hdr.dst)
             }
         }
-        if let srcPort, srcPort > 0 {
+        if srcPort > 0 {
             RequestLog.pushSourcePort(srcPort)
         }
-        let source = srcHost.flatMap { host in srcPort.map { "\(host):\($0)" } }
-        noteHint(host: host, port: port, domain: domain, policy: policy,
-                 rule: rule, realIP: realIP, source: source)
-        if tcpStack == .lwipDirect, let srcHost, let srcPort {
-            noteFiveTupleHint(srcIP: srcHost, srcPort: srcPort, dstIP: host, dstPort: port,
+        noteHint(key: key, domain: domain, policy: policy, rule: rule, realIP: realIP,
+                 source: "\(srcHost):\(srcPort)")
+        if tcpStack == .lwipDirect, let dstHost {
+            noteFiveTupleHint(srcIP: srcHost, srcPort: srcPort, dstIP: dstHost, dstPort: dstPort,
                               domain: domain, policy: policy, rule: rule, realIP: realIP)
         }
     }
