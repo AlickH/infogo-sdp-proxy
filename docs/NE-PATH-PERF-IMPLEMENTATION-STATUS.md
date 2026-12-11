@@ -48,6 +48,8 @@
   改为写盘前锁内预留、失败回滚，MODEL-11 PROVED。
 - 2026-12-12：saveToPreferences 的串行队列只串行化调用、未串行化异步完成；
   加 pending 队列，上一次 save+reload 完成后再启动下一次，MODEL-12 PROVED。
+- 2026-12-12：deploy.sh 先启动新 App 再按名字杀 NE，可能误杀新扩展；改为
+  先停旧扩展再启动，MODEL-15 PROVED（helper 表满淘汰模型一并校正）。
 
 ## 已验证
 
