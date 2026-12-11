@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// pcapng 抓包：TUN 上的原始 IP 包，双向。
 ///
@@ -245,6 +246,10 @@ final class PcapRecorder: @unchecked Sendable {
 final class PcapSink: @unchecked Sendable {
     private let lock = NSLock()
     private var recorder: PcapRecorder?
+    /// 未抓包时 append 只做一次原子读，不抢锁。recorder 自身达到文件上限
+    /// 后会把 isActive 置 false，这里仍为 true；那种情况下 append 仍会走
+    /// 一次锁，但这是低频的收尾路径。
+    private let active = Atomic<Bool>(false)
 
     func start(directory: URL) -> String? {
         lock.lock(); defer { lock.unlock() }
@@ -256,6 +261,7 @@ final class PcapSink: @unchecked Sendable {
         _ = recorder?.finish()
         guard let created = try? PcapRecorder(directory: directory) else { return nil }
         recorder = created
+        active.store(true, ordering: .relaxed)
         return created.fileURL?.lastPathComponent
     }
 
@@ -263,6 +269,7 @@ final class PcapSink: @unchecked Sendable {
         lock.lock()
         let current = recorder
         recorder = nil
+        active.store(false, ordering: .relaxed)
         lock.unlock()
         guard let result = current?.finish() else { return (nil, 0, 0) }
         return (result.file?.lastPathComponent, result.bytes, result.dropped)
@@ -274,6 +281,7 @@ final class PcapSink: @unchecked Sendable {
     }
 
     func append(_ packet: Data, outbound: Bool) {
+        guard active.load(ordering: .relaxed) else { return }
         lock.lock()
         let current = recorder
         lock.unlock()
