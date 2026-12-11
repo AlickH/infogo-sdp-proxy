@@ -53,6 +53,7 @@ public final class RuleSetIndex: @unchecked Sendable {
     private let blobStart: Int
 
     public init?(data: Data, mtime: Double, size: UInt64) {
+        let data = data.startIndex == 0 ? data : Data(data)
         guard data.count >= Self.headerSize,
               Array(data[0..<6]) == Self.magic,
               data[6] == Self.version,
