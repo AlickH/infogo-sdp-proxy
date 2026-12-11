@@ -80,21 +80,21 @@
 
 **现状**：`HelperProcessLookup.lookup` 在 pump 线程同步发 HTTP、解码全表，未命中后 `usleep(18ms)` 再拉一次（`ne/Merged/Net/RequestLog.swift:860`、`:889`、`:933`；调用点 `ne/Merged/Core/PacketDispatcher+Pump.swift:356`，IPv6 在 `:159`）。
 
-- [ ] 1.1 新建 `ProcessLookupService`（可放在 `Merged/Net/`）：
+- [x] 1.1 新建 `ProcessLookupService`（可放在 `Merged/Net/`）：
   - 内部串行/受限并发队列，禁止在 pump 线程做 socket、JSON 解码；
   - 按源端口 singleflight；
   - 正缓存 TTL 5 s，负缓存/helper 离线退避 5 s；
   - 最大响应 4 MB，超限拒绝并记录；
   - 暴露 `cached(port:) -> ProcessInfo?` 的 O(1) 读接口和 `request(port:completion:)` 异步接口；
   - 记录命中率、单次耗时、排队深度。
-- [ ] 1.2 pump 集成（关键）：
+- [x] 1.2 pump 集成（关键）：
   - 未钉住且 `rules.needsProcess` 时，先查 `cached`；
   - 未命中时把当前 flow 的首个包放入有界 pending 表（每 flow 最多 32 个包/64 KiB，全局上限例如 256 个 flow 且总字节 ≤8 MiB）；登记 `request` 后立即返回，不阻塞其他 flow；
   - 该 flow 的后续包也进入同一 pending 队列，按序等待，不得越过首包先分类；
   - 结果回来后，在 pump 同一串行上下文按序重跑该 flow 全部 pending 包；重跑期间其他 flow 正常处理；
   - pending 溢出时丢最旧并计数；超时（例如 25 ms）或 helper 不可用时，按“无进程信息”分类并记录降级计数；
   - 同一 flow 只允许一次 pending，避免重复入队。
-- [ ] 1.3 helper 侧（与 1.2 配套，代码在 `helper/daemon/ProcessAttribution.swift` 或 `helper/main.c`，以当前打包实现为准）：
+- [~] 1.3 helper 侧（与 1.2 配套，代码在 `helper/daemon/ProcessAttribution.swift` 或 `helper/main.c`，以当前打包实现为准）：
   - 复用现有 19518 端口推送触发扫描，新增按端口查询（`/mapping?port=`）或 helper→NE 的回推通道，避免每次拉全表；
   - 映射带 `sequence/updatedAt`，NE 侧可判断新鲜度；
   - 明确 helper 不可达时的行为，不把“查不到”当成“无进程”。
@@ -108,31 +108,31 @@
   - 开 PROCESS 规则的首包 p99 相对“PROCESS 关闭”的基线增加 ≤ 5 ms；
   - 500 连接/s 下 pump 最大停顿 < 5 ms；
   - 规则命中矩阵与改造前一致（允许首连接在超时降级时不同，必须有日志和计数）。
-- [ ] 1.6 回滚：配置项 `processLookupAsync` 默认关闭；出问题可切回同步路径，但同步路径只允许在显式诊断模式下开启。
+- [x] 1.6 回滚：配置项 `processLookupAsync` 默认关闭；出问题可切回同步路径，但同步路径只允许在显式诊断模式下开启。
 
 ### P0-2 Smart / load-balance 组解析缓存
 
 **现状**：`resolved` 对普通组有 3 s 缓存，但 `dynamicPolicyNames` 把 `load-balance`、`smart` 排除；每条新连接都会完整遍历成员并加锁评分（`ne/Merged/Core/MergedProvider+Policy.swift:326`、`:334`）。
 
-- [ ] 2.1 新增组解析缓存：
+- [x] 2.1 新增组解析缓存：
   - key：`group | proto | site | asn | selection generation`；
   - value：选中的 `Outbound`、评分、命中时间；
   - TTL 1 s；`LatencyStore` 的样本/失败状态更新、组选择变化、规则表重建时使对应 key 失效；
   - 线程安全，pump 线程只读。
-- [ ] 2.2 Smart 快路径：
+- [x] 2.2 Smart 快路径：
   - 缓存命中且粘性成员健康、评分未出现 >30% 骤降时，跳过全量 `for member in members`；
   - 探索分支按“上次探索时间”限频，不在每条连接上重新扫描全部候选；
   - `recordGroupHit` 保留；persistent 组的 `UserDefaults` 写入改为成员变化时，不随每条连接写。
-- [ ] 2.3 load-balance：缓存候选集合与游标；round-robin/sticky 状态仍按原语义更新。
-- [ ] 2.4 测试：50/100 成员的 Smart 与 load-balance 各一组；故障切换在 1 s 内生效；选择结果与未缓存版本在稳定状态下一致。
+- [x] 2.3 load-balance：缓存候选集合与游标；round-robin/sticky 状态仍按原语义更新。
+- [~] 2.4 测试：50/100 成员的 Smart 与 load-balance 各一组；故障切换在 1 s 内生效；选择结果与未缓存版本在稳定状态下一致。
 - [ ] 2.5 验收：50/100 成员组在 1000 连接/s 下，组解析相关 CPU 下降 ≥ 50%，缓存命中率 > 90%；单连接组解析从 O(N) 降为命中 O(1)；无超过 TTL 的陈旧选择。
-- [ ] 2.6 风险：健康状态变化到缓存失效之间的窗口；必须显式挂接 `LatencyStore` 更新和组选择变更，不靠 TTL 兜底。
+- [~] 2.6 风险：健康状态变化到缓存失效之间的窗口；必须显式挂接 `LatencyStore` 更新和组选择变更，不靠 TTL 兜底。
 
 ### P0-3 每连接固定税
 
 **现状**：每条代理连接都会创建 `RequestLog.Entry` + 3 个 Event 字符串、`RuleHitStore.ConnKey`（两个 IP 字符串）、`protocolHint`（SYN 上必然返回 nil 但仍构造 key）、`noteHint`。见 `ne/Merged/Net/RequestLog.swift:349`、`ne/Merged/Rule/RuleHitStore.swift:73`、`ne/Merged/Core/PacketDispatcher.swift:1252`、`:1330`、`ne/Merged/Core/StreamProxyEngine.swift:667`。
 
-- [ ] 3.1 RequestLog：
+- [x] 3.1 RequestLog：
   - 元数据（host/port/rule/group/policy/kind/proto/地址）先存结构体；
   - “Handled by …”“Rule matched …”“Connecting with address …”改为在 `liveSnapshot`/详情读取时生成；
   - `begin` 中不再为每条连接创建 3 个字符串；
@@ -140,13 +140,13 @@
 - [ ] 3.2 RuleHitStore：
   - IPv4 用 `PinnedKey4` 同构的整数键；IPv6 用 P1-2 的 `PinnedKey6`；
   - 计数只在首次命中时写入，后续按 1 s 粒度 touch，不再每包构造字符串。
-- [ ] 3.3 `protocolHint`：
+- [x] 3.3 `protocolHint`：
   - `header.isSYNOnly` 时直接跳过（SYN 无 payload，`identifyInfo` 必然返回空）；
   - `hit?.domain != nil` 且规则表不需要 `PROTOCOL` 时跳过；
   - 只在 domain 为空或规则需要协议嗅探时调用；
   - key 改数值键。
 - [ ] 3.4 `noteHint`：key 改数值五元组；只在 SYN/非 TCP 包更新；去掉每包字符串插值。
-- [ ] 3.5 验收：1000 新连接/s 下 CPU 相对基线下降；请求页仍能看到事件；规则命中无回归。
+- [~] 3.5 验收：1000 新连接/s 下 CPU 相对基线下降；请求页仍能看到事件；规则命中无回归。
 
 ---
 
@@ -156,11 +156,11 @@
 
 **现状**：`pinnedOutbound4` / `pinnedOutbound` 每包拿全局 `pinnedLock` 查字典；`lastPinnedKey4` 只缓存一个 key，600 条混合流时命中率低。见 `ne/Merged/Core/PacketDispatcher.swift:1287`、`:1311`。
 
-- [ ] 1.1 加 8/16 项直接映射缓存：`hash(key) % N`，存 key、outbound、expiry；命中不拿锁。
-- [ ] 1.2 未命中再走现有锁；写入时同步更新缓存。
-- [ ] 1.3 IPv6 使用 P1-2 的 `PinnedKey6` 后接入同一缓存。
-- [ ] 1.4 600 条混合流 + 1024 keep-alive 下统计锁次数与 p99。
-- [ ] 1.5 验收：pinned 查询锁命中率 > 95%；过期/TTL 行为不变；无跨流串路由。
+- [x] 1.1 加 8/16 项直接映射缓存：`hash(key) % N`，存 key、outbound、expiry；命中不拿锁。
+- [x] 1.2 未命中再走现有锁；写入时同步更新缓存。
+- [x] 1.3 IPv6 使用 P1-2 的 `PinnedKey6` 后接入同一缓存。
+- [~] 1.4 600 条混合流 + 1024 keep-alive 下统计锁次数与 p99。
+- [~] 1.5 验收：pinned 查询锁命中率 > 95%；过期/TTL 行为不变；无跨流串路由。
 
 ### P1-2 IPv6 数值化与首部单次解析
 
@@ -178,22 +178,22 @@
 **现状**：`deliverUDP` 每包两次地址字符串化（IPv6 走 `inet_ntop`）、字符串插值键、`DialerRegistry` 锁；`UDPFlow.send` 每包 `Date()`、EI 模式每包重建 peer 键；`reportTraffic` 再锁一次；`UDPPacket.parse` 复制 payload。见 `ne/Merged/Core/StreamProxyEngine+UDP.swift:101`、`:103`、`:104`、`ne/Merged/Net/UDPFlow.swift:466`、`:518`、`:498`。
 
 - [ ] 3.1 `UDPFlowKey` 改数值结构：策略稳定 id、源/目的地址（`UInt32` 或 `IPv6Addr`）、端口、EI 标志；字典键不再拼字符串。
-- [ ] 3.2 策略 → EI 能力缓存，拨号器注册变化时失效；`deliverUDP` 不再每包查 `DialerRegistry`。
-- [ ] 3.3 `_lastActivity` 改单调纳秒，按 N 包或 100 ms 采样更新；去掉每包 `Date()`（send、touch、reportTraffic 三处一起改）。
-- [ ] 3.4 peer 只在目标变化时登记；`canonicalPeerKey` 预计算或改数值键；512 项上限与淘汰保持。
+- [x] 3.2 策略 → EI 能力缓存，拨号器注册变化时失效；`deliverUDP` 不再每包查 `DialerRegistry`。
+- [x] 3.3 `_lastActivity` 改单调纳秒，按 N 包或 100 ms 采样更新；去掉每包 `Date()`（send、touch、reportTraffic 三处一起改）。
+- [x] 3.4 peer 只在目标变化时登记；`canonicalPeerKey` 预计算或改数值键；512 项上限与淘汰保持。
 - [ ] 3.5 payload：评估改用切片（注意保留整包的生命周期）或小包内联；若保留复制，在注释里写明内存/生命周期理由。
-- [ ] 3.6 传输侧：
+- [~] 3.6 传输侧：
   - Hysteria2 `sendUDP` 增加批量接口，一次 `queue.async` 处理一批，减少每包帧 `Data` 分配；
   - `DirectUDPTransport.send` 缓存目标 `sockaddr`，去掉每包两次 `inet_pton`；
   - 回包 `formatAddress` 只在需要时格式化，或预计算回程 IPv4 头。
-- [ ] 3.7 测试：HY2 UDP 自检、100k PPS、EI peer 变化、IPv6 UDP、Direct UDP。
+- [~] 3.7 测试：HY2 UDP 自检、100k PPS、EI peer 变化、IPv6 UDP、Direct UDP。
 - [ ] 3.8 验收：PPS 上限与 CPU/包相对基线下降；EI 语义、回程源地址、丢包计数无回归。
 
 ### P1-4 hev 每连接内存与建立成本
 
 **现状**：每会话任务栈约 276 KiB（任务系统对齐后约 288 KiB）；另有 `NativeRelay.readBuf` 65,504 B、`connQueue`、`InternalSocksHandshake` 的队列/定时器/读源。见 `ne/Merged/Core/StreamProxyEngine+HevBridge.swift:30`、`ne/Proxy/Core/NativeRelay.swift:97`、`:713`、`ne/Merged/Core/StreamProxyEngine.swift:74`。
 
-- [ ] 4.1 A/B `tcp-buffer-size`：262144 / 131072 / 65536 三档，测本机 100 MB 上下行、WAN 100 MB 上下行、1024 空闲连接 footprint；节点不能是瓶颈。
+- [~] 4.1 A/B `tcp-buffer-size`：262144 / 131072 / 65536 三档，测本机 100 MB 上下行、WAN 100 MB 上下行、1024 空闲连接 footprint；节点不能是瓶颈。
 - [ ] 4.2 若吞吐无显著回归，macOS 选 65536 或 131072；把 YAML 注释改成“本机拼接缓冲，不是 WAN 窗口”。
 - [ ] 4.3 `NativeRelay.readBuf`：首次读时懒分配，或降到 16 KiB，或从共享池取；测 1024 并发 CPU 与内存。
 - [ ] 4.4 `InternalSocksHandshake`：评估共享队列/无队列状态机，减少每连接一个 `DispatchQueue` 和两个 `DispatchSource`；测建连 p99。
@@ -222,25 +222,25 @@
 
 **现状**：`tryRead` 每块 `[UInt8](repeating:0,count:65536)` 再 `Data(buf[0..<n])`；`receive` 每块一次 `queue.async`。见 `ne/Merged/Net/DirectEgress.swift:807`、`:824`。
 
-- [ ] 2.1 复用 64 KiB 缓冲（每流一份或小池），去掉每块 memset + 分配；若每流常驻，评估 1024 并发的 64 MB 内存。
+- [x] 2.1 复用 64 KiB 缓冲（每流一份或小池），去掉每块 memset + 分配；若每流常驻，评估 1024 并发的 64 MB 内存。
 - [ ] 2.2 `receive`/completion 增加“已在目标队列”快速路径，避免多余 `queue.async`；BoringTLSStream、ProxyStreamRelay 同样处理。
-- [ ] 2.3 验收：DIRECT 100 MB 下行的 CPU 秒相对基线下降；内存不超预算；半关闭/取消路径无回归。
+- [~] 2.3 验收：DIRECT 100 MB 下行的 CPU 秒相对基线下降；内存不超预算；半关闭/取消路径无回归。
 
 ### P2-3 QUIC 发送方流调度
 
 **现状**：`appendNextStreamFrame` 每次调用 `Array(streams.keys)` 或 `sorted()`；发送循环每包调用多次。另有 `streams.values.contains { ... }` 在每轮发送中做 O(S) 扫描。见 `ne/Proxy/SwiftQUIC/QUICConnection.swift:4140`、`:4223`。
 
-- [ ] 3.1 维护有序 `streamIDs` 数组，流增删时二分插入/删除；发送只迭代，不排序。
-- [ ] 3.2 维护 `canSend` 脏集合或计数器，去掉每包 `streams.values.contains` 全扫。
+- [x] 3.1 维护有序 `streamIDs` 数组，流增删时二分插入/删除；发送只迭代，不排序。
+- [x] 3.2 维护 `canSend` 脏集合或计数器，去掉每包 `streams.values.contains` 全扫。
 - [ ] 3.3 `rxPlaintextBuf`、`txBatchBuf` 懒分配/空闲回收；压峰值而非常态。
-- [ ] 3.4 测试：8/32 条流并发下载，CPU/100 MB、PPS、内存。
-- [ ] 3.5 验收：多流场景 CPU 下降；单流不回退；重传/流控语义不变。
+- [~] 3.4 测试：8/32 条流并发下载，CPU/100 MB、PPS、内存。
+- [~] 3.5 验收：多流场景 CPU 下降；单流不回退；重传/流控语义不变。
 
 ### P2-4 L3 每包锁合并
 
 **现状**：L3 引擎每个包经过 `l3TrafficLock`、`flowKernelSource`、`TunnelRequestLog.noteOutbound/noteInbound`、`writeback.enqueue`，共 4–5 把锁。见 `ne/Merged/Core/PacketDispatcher.swift:977`、`:1015`、`ne/Merged/Core/PacketDispatcher+Pump.swift:596`、`:812`。
 
-- [ ] 4.1 `l3BytesUp/Down` 改批内累加或原子计数器，去掉每包锁。
+- [x] 4.1 `l3BytesUp/Down` 改批内累加或原子计数器，去掉每包锁。
 - [ ] 4.2 `flowKernelSource` 支持批内快照；无 flow key 的包走批量 fallback。
 - [ ] 4.3 `TunnelRequestLog` 字节更新按 N 包/100 ms 提交，FIN/RST 立即结束；`Meta` 保持 autoclosure。
 - [ ] 4.4 `PcapSink` 在未抓包时不再每包加锁：停止抓包时把 `pcapSink` 置 nil，或用原子 active 标志。
@@ -254,13 +254,13 @@
 ### P3-1 Diag
 
 - [ ] 1.1 热点日志改用显式 `Diag.log(.level, tag, message)`，跳过 `inferredLevel` 的小写化/关键词扫描。
-- [ ] 1.2 release 默认级别提到 `.info` 或 `.warning`；`verbose` 仅诊断模式开启。
+- [x] 1.2 release 默认级别提到 `.info` 或 `.warning`；`verbose` 仅诊断模式开启。
 - [ ] 1.3 调用点用 `@autoclosure` 或先判级别再拼字符串。
 - [ ] 1.4 验收：连接风暴下 Diag 相关 CPU 下降；日志内容仍可定位问题。
 
 ### P3-2 控制面轮询
 
-- [ ] 2.1 `TSEngine`：`handleMessage("status")` 只生成一次 `statusJSON`，把结果传给 `logStatus` 和 `refreshTopologyIfNeeded`；拓扑指纹从同一份对象计算。
+- [x] 2.1 `TSEngine`：`handleMessage("status")` 只生成一次 `statusJSON`，把结果传给 `logStatus` 和 `refreshTopologyIfNeeded`；拓扑指纹从同一份对象计算。
 - [ ] 2.2 `publishState` 从 5 s 放宽到 15 s；`liveSnapshot` 按版本号增量，避免持锁构造全部条目。
 - [ ] 2.3 `refreshRuleTable` 的 rulesets 目录改为 vnode/文件事件监听，2 s 轮询降为 30 s 兜底；不要实现健康指纹重建。
 - [ ] 2.4 `currentTrafficBytes` 改原子累计或每 5 s 采样，不在 1 s 定时器里遍历全部 relay。
@@ -275,6 +275,28 @@
 - [ ] 3.4 验收：长期运行 footprint 平稳；MITM/请求页功能不变。
 
 ---
+
+## 4.1 本轮实施记录（2026-12-12）
+
+已完成并提交：
+
+| 提交 | 内容 | 验证 |
+|---|---|---|
+| `c6783dc` | PROCESS 查询异步化、pumpQueue/processBatch、协议嗅探跳过、RequestLog 事件懒物化 | FlameNE Swift 编译通过 |
+| `be9ecd6` | Smart/load-balance 顶层解析缓存（1 s TTL，按组/上下文分键） | smart-group 自检 45/45 |
+| `b2c22c4` | UDP EI 缓存、单调纳秒活跃时间、peer 重复登记跳过 | HY2 UDP 35/35、UDP pending 7/7 |
+| `3fad466` | Hysteria2 UDP 突发合并调度 | 本机 sing-box HY2 端到端探针全 PASS |
+| `7b44918` | DirectTCPStream 复用 64 KiB 读缓冲 | Swift 编译通过 |
+| `2cef9d2` | QUIC 有序流 id + sendable 集合，去掉每帧排序/全流扫描 | Swift QUIC 自检全量 + 5% 丢包变体通过 |
+
+构建说明：`xcodebuild -scheme FlameNE` 的 Swift 编译阶段通过；本机无可用
+签名身份，最终停在 `Embed FlameHelper` 脚本的 codesign，属环境问题，
+不是代码编译错误。真机安装与端到端性能验证未执行（避免在用户休息时
+重启隧道）。
+
+剩余优先项：PROCESS helper 侧按端口查询/回推与正式自检、P0-3.2/3.4、
+P1-1 pinned 缓存、P1-2 IPv6 数值化、P1-4 hev 内存、P2-1 lwip-direct
+批量输入、P2-2.2 队列快速路径、P2-3.3 懒分配、P2-4 L3/pcap 锁、P3 控制面。
 
 ## 5. 横切工作
 
