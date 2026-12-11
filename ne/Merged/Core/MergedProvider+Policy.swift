@@ -237,7 +237,7 @@ extension MergedProvider {
                           _ ctx: MatchContext?) -> Outbound? {
             let key = group.name.lowercased()
             guard !visited.contains(key) else {
-                Diag.log("rule", "策略组循环引用：\(group.name)")
+                Diag.log(.warning, "rule", "策略组循环引用：\(group.name)")
                 return nil
             }
             LatencyStore.shared.recordGroupHit(group.name)
@@ -269,10 +269,10 @@ extension MergedProvider {
             if let picked = normalizedSelections[key],
                !picked.isEmpty {
                 if let out = resolveMember(picked, &path, ctx) {
-                    Diag.log("rule", "组「\(group.name)」强制 →「\(picked)」")
+                    Diag.log(.notify, "rule", "组「\(group.name)」强制 →「\(picked)」")
                     return out
                 }
-                Diag.log("rule", "组「\(group.name)」强制成员「\(picked)」无法解析")
+                Diag.log(.warning, "rule", "组「\(group.name)」强制成员「\(picked)」无法解析")
                 return nil
             }
 
@@ -298,7 +298,7 @@ extension MergedProvider {
                     if firstResolvable == nil { firstResolvable = (member, out) }
                     if isConfirmedHealthy(out, maxFailedTimes: maxFail) {
                         defaults?.set(member, forKey: persistedKey)
-                        Diag.log("rule", "persistent「\(group.name)」→「\(member)」")
+                        Diag.log(.notify, "rule", "persistent「\(group.name)」→「\(member)」")
                         return out
                     }
                     if notFailingFirst == nil && isNotFailing(out, maxFailedTimes: maxFail) {
@@ -307,7 +307,7 @@ extension MergedProvider {
                 }
                 if let fallbackPick = notFailingFirst {
                     defaults?.set(fallbackPick.0, forKey: persistedKey)
-                    Diag.log("rule", "persistent「\(group.name)」→「\(fallbackPick.0)」")
+                    Diag.log(.notify, "rule", "persistent「\(group.name)」→「\(fallbackPick.0)」")
                     return fallbackPick.1
                 }
                 if let savedCandidate {
@@ -315,10 +315,10 @@ extension MergedProvider {
                 }
                 if let first = firstResolvable {
                     defaults?.set(first.0, forKey: persistedKey)
-                    Diag.log("rule", "persistent「\(group.name)」全部失败，回退「\(first.0)」")
+                    Diag.log(.error, "rule", "persistent「\(group.name)」全部失败，回退「\(first.0)」")
                     return first.1
                 }
-                Diag.log("rule", "persistent「\(group.name)」没有可用成员")
+                Diag.log(.warning, "rule", "persistent「\(group.name)」没有可用成员")
                 return nil
 
             case "load-balance":
@@ -343,7 +343,7 @@ extension MergedProvider {
                     candidates = allResolvable
                 }
                 guard !candidates.isEmpty else {
-                    Diag.log("rule", "load-balance「\(group.name)」没有可用成员")
+                    Diag.log(.warning, "rule", "load-balance「\(group.name)」没有可用成员")
                     return nil
                 }
                 let strat = group.strategy.lowercased()
@@ -378,7 +378,7 @@ extension MergedProvider {
                     lbCursor &+= 1
                     lbLock.unlock()
                 }
-                Diag.log("rule", "load-balance「\(group.name)」→「\(pick.0)」")
+                Diag.log(.notify, "rule", "load-balance「\(group.name)」→「\(pick.0)」")
                 return pick.1
 
             case "fallback":
@@ -396,16 +396,16 @@ extension MergedProvider {
                     }
                 }
                 if let unprobed = notFailingFirst {
-                    Diag.log("rule", "fallback「\(group.name)」切换至未失败成员「\(unprobed.0)」")
+                    Diag.log(.error, "rule", "fallback「\(group.name)」切换至未失败成员「\(unprobed.0)」")
                     autoSwitchTracker.record(group: group, member: unprobed.0, reason: "故障转移")
                     return unprobed.1
                 }
                 if let first = firstResolvable {
-                    Diag.log("rule", "fallback「\(group.name)」全部成员均失败，回退首个可用成员「\(first.0)」")
+                    Diag.log(.error, "rule", "fallback「\(group.name)」全部成员均失败，回退首个可用成员「\(first.0)」")
                     autoSwitchTracker.record(group: group, member: first.0, reason: "故障转移")
                     return first.1
                 }
-                Diag.log("rule", "fallback「\(group.name)」没有可用成员")
+                Diag.log(.warning, "rule", "fallback「\(group.name)」没有可用成员")
                 return nil
 
             case "smart":
@@ -444,10 +444,10 @@ extension MergedProvider {
                 let ranked = confirmedRanked.isEmpty ? unprobedRanked : confirmedRanked
                 guard let best = ranked.min(by: { $0.score < $1.score }) else {
                     if let fallback {
-                        Diag.log("rule", "smart「\(group.name)」没有健康成员，回退「\(fallback.0)」")
+                        Diag.log(.warning, "rule", "smart「\(group.name)」没有健康成员，回退「\(fallback.0)」")
                         return fallback.1
                     }
-                    Diag.log("rule", "smart「\(group.name)」没有可用成员")
+                    Diag.log(.warning, "rule", "smart「\(group.name)」没有可用成员")
                     return nil
                 }
                 let protoTag = isUDP ? "udp" : "tcp"
@@ -461,7 +461,7 @@ extension MergedProvider {
                     smartRRCursor[key] = idx &+ 1
                     lbLock.unlock()
                     let chosen = pool[idx]
-                    Diag.log("rule", "smart-rr「\(group.name)」[\(protoTag)]→「\(chosen.member)」 分数 \(String(format: "%.0f", chosen.score * 1000))ms")
+                    Diag.log(.notify, "rule", "smart-rr「\(group.name)」[\(protoTag)]→「\(chosen.member)」 分数 \(String(format: "%.0f", chosen.score * 1000))ms")
                     autoSwitchTracker.record(
                         group: group,
                         member: chosen.member,
@@ -487,7 +487,7 @@ extension MergedProvider {
                 if sticky?.member != chosen.member {
                     LatencyStore.shared.setSmartSelectedMember(
                         chosen.member, score: chosen.score, for: stickyKey)
-                    Diag.log("rule", "smart「\(group.name)」[\(protoTag)/\(scopeKey)]→「\(chosen.member)」"
+                    Diag.log(.notify, "rule", "smart「\(group.name)」[\(protoTag)/\(scopeKey)]→「\(chosen.member)」"
                              + " 分数 \(String(format: "%.0f", chosen.score * 1000))ms")
                 }
                 // 低比例探索（5%）：对闲置 >30 分钟的健康候选节点做一次真实探测，不覆盖粘性缓存。
@@ -501,7 +501,7 @@ extension MergedProvider {
                     if let exploreMember = SmartGroupRanking.pickExplorationCandidate(
                         candidates: candidates, excluding: chosen.member, now: now),
                        let explored = ranked.first(where: { $0.member == exploreMember }) {
-                        Diag.log("rule", "smart「\(group.name)」[\(protoTag)/\(scopeKey)] 探索「\(explored.member)」")
+                        Diag.log(.notify, "rule", "smart「\(group.name)」[\(protoTag)/\(scopeKey)] 探索「\(explored.member)」")
                         score = explored.score
                         return explored.out
                     }
@@ -533,7 +533,7 @@ extension MergedProvider {
                    let match = resolved.first(where: { $0.policy == pickedPolicy }) {
                     let rtt = LatencyStore.shared.latency(for: pickedPolicy)
                     if let rtt {
-                        Diag.log("rule", "url-test「\(group.name)」→「\(match.member)」RTT \(Int(rtt * 1000))ms")
+                        Diag.log(.notify, "rule", "url-test「\(group.name)」→「\(match.member)」RTT \(Int(rtt * 1000))ms")
                     }
                     let reason = rtt.map { "自动测速 · \(Int($0 * 1000))ms" } ?? "自动测速"
                     autoSwitchTracker.record(group: group, member: match.member, reason: reason)
@@ -543,7 +543,7 @@ extension MergedProvider {
                     autoSwitchTracker.record(group: group, member: first.0, reason: "自动测速")
                     return first.1
                 }
-                Diag.log("rule", "url-test「\(group.name)」没有可用成员")
+                Diag.log(.warning, "rule", "url-test「\(group.name)」没有可用成员")
                 return nil
 
             default: // select
@@ -551,7 +551,7 @@ extension MergedProvider {
                 for member in members {
                     if let out = resolveMember(member, &path, ctx) { return out }
                 }
-                Diag.log("rule", "select「\(group.name)」没有可用成员")
+                Diag.log(.warning, "rule", "select「\(group.name)」没有可用成员")
                 return nil
             }
         }
@@ -682,7 +682,7 @@ extension MergedProvider {
         guard !lines.isEmpty else { return nil }
         if !profile.proxies.isEmpty {
             let names = profile.proxies.map { "\($0.name)(\($0.type))" }.joined(separator: " ")
-            Diag.log("rule", "配置里的代理: \(names)")
+            Diag.log(.notify, "rule", "配置里的代理: \(names)")
         }
         let dynamicPolicies = Self.dynamicPolicyNames(profile: profile)
         return RuleEngine.build(ruleLines: lines, engines: engines,
@@ -1003,7 +1003,7 @@ extension MergedProvider {
         profileCacheLock.unlock()
 
         guard let text = try? String(contentsOf: url, encoding: .utf8) else {
-            Diag.log("merged", "读取 profile.yaml 失败: \(url.path)")
+            Diag.log(.error, "merged", "读取 profile.yaml 失败: \(url.path)")
             return Profile()
         }
         // profile.yaml 只存普通配置：敏感值在同目录 secrets.json，按代理名+
@@ -1018,13 +1018,13 @@ extension MergedProvider {
         // 组展开结果只在配置变化时打一次，便于核对「订阅 + 本地追加」
         for g in p.proxyGroups {
             let fromProviders = g.use.compactMap { p.proxyProviders[$0]?.append }.flatMap { $0 }
-            Diag.log("merged", "组「\(g.name)」成员 \(g.proxies.count) 个"
+            Diag.log(.notify, "merged", "组「\(g.name)」成员 \(g.proxies.count) 个"
                      + (fromProviders.isEmpty ? "" : "，本机追加：\(fromProviders.joined(separator: ","))"))
         }
         profileCacheLock.lock()
         profileCache = (mtime, p)
         profileCacheLock.unlock()
-        Diag.log("merged", "配置解析: 代理 \(raw.proxies.count)→\(p.proxies.count)"
+        Diag.log(.notify, "merged", "配置解析: 代理 \(raw.proxies.count)→\(p.proxies.count)"
                  + " / 订阅源 \(raw.proxyProviders.count)"
                  + " / 组 \(p.proxyGroups.count)（\(withUse) 个引用订阅源）"
                  + " / 规则 \(p.rules.count)")
@@ -1036,14 +1036,15 @@ extension MergedProvider {
     /// 规则表原本是启动时构建的静态快照：fallback 组在那一刻选定成员，
     /// 之后某个成员挂了也不会切换——「故障切换」名不副实。
     ///
-    /// 重建代价很低（规则百来条，RULE-SET 有缓存不会重复下载），
-    /// 2 秒一次对 CPU 毫无压力。只在结论**确实变了**时才替换，
-    /// 避免无谓的锁竞争。
+    /// 触发点：rulesets 目录/缓存文件的 vnode 事件、30 秒兜底轮询、
+    /// `.neProvidersRefreshed` 通知与控制面切组。事件监听、定时器与通知
+    /// 来自不同队列，用 `ruleRefreshLock` 串行化，避免两轮重建并发修改
+    /// 输入指纹与策略组缓存。
     /// 上次规则表构建用的输入指纹。
     ///
-    /// `refreshRuleTable` 每 2 秒调用一次，而一次 `RuleEngine.build` 要展开
-    /// 三万条规则（含通配符正则编译）——无条件重建会把 CPU 打满，表现就是
-    /// VPN 卡死。这里先比输入指纹，没变就完全跳过构建。
+    /// 一次 `RuleEngine.build` 要展开三万条规则（含通配符正则编译）——
+    /// 无条件重建会把 CPU 打满，表现就是 VPN 卡死。这里先比输入指纹，
+    /// 没变就完全跳过构建。
     func ruleInputFingerprint(profile: Profile, cfg: [String: Any]) -> String {
         // 只取影响规则表内容的输入：规则原文、策略组定义、组的手动选择、
         // 引擎名称（引擎路由会变成规则）、子规则表与 rematch 出站
@@ -1110,11 +1111,17 @@ extension MergedProvider {
     }
 
     func refreshRuleTable() {
+        ruleRefreshLock.lock()
+        defer { ruleRefreshLock.unlock() }
+        refreshRuleTableLocked()
+    }
+
+    private func refreshRuleTableLocked() {
         guard let d = dispatcher else { return }
         let engineList = engines
         guard !engineList.isEmpty else { return }
         // 快速路径：profile.yaml、config.json、rulesets 目录的修改时间及引擎数均未变化时，
-        // 直接跳过每 2 秒一次的 config.json 读盘解码、rematch 全表扫描与规则指纹哈希。
+        // 直接跳过每轮 config.json 读盘解码、rematch 全表扫描与规则指纹哈希。
         let quickStamp = quickRuleRefreshStamp(engineList: engineList)
         if !lastRuleInputs.isEmpty && quickStamp == lastRuleRefreshStamp {
             return
@@ -1127,7 +1134,7 @@ extension MergedProvider {
         if let error = Self.rematchConfigError(profile: profile) {
             if lastRematchError != error {
                 lastRematchError = error
-                Diag.log("rule", "规则表重建跳过：rematch 配置无效：\(error)")
+                Diag.log(.error, "rule", "规则表重建跳过：rematch 配置无效：\(error)")
             }
             lastRuleRefreshStamp = quickStamp
             return
@@ -1164,7 +1171,7 @@ extension MergedProvider {
         // 规则集缓存或手动选择（selections）确有变化。不能再只拿
         // rebuilt.signature() 拦截——signature 故意不含 selections，
         // 只改手动选择时 signature 相同，拦截会导致手动切换永远不生效。
-        Diag.log("rule", "规则表更新（配置/组选择变化）")
+        Diag.log(.notify, "rule", "规则表更新（配置/组选择变化）")
         let previousTunnelCIDRs = Set(d.ruleTunnelIPv4CIDRs())
         d.setRuleEngine(rebuilt)
         DnsProxy.setProxiedEncryptedDNSHandler(Self.makeProxiedEncryptedDNSHandler(
@@ -1178,7 +1185,7 @@ extension MergedProvider {
         // `IP-CIDR,...,WG/TS` 规则时，只换规则表不够：内核不会把包送进来。
         // 网段没变就不动网络设置，避免每次改域名规则都重建隧道。
         if Set(d.ruleTunnelIPv4CIDRs()) != previousTunnelCIDRs {
-            Diag.log("rule", "规则里的隧道网段变化 → 重新下发网络设置")
+            Diag.log(.notify, "rule", "规则里的隧道网段变化 → 重新下发网络设置")
             reapplySettings()
         }
         let ua = Self.routingMode(cfg) == .rule
@@ -1274,13 +1281,13 @@ extension MergedProvider {
         setTunnelNetworkSettings(settings) { [weak self] error in
             guard let self else { return }
             if let error {
-                Diag.log("merged", "重下发失败: \(error.localizedDescription)")
+                Diag.log(.error, "merged", "重下发失败: \(error.localizedDescription)")
                 return
             }
             self.appliedFingerprint = fingerprint
             self.runtimeProxyApplied = Self.takeoverMode(cfg).appliesSystemProxy
             self.networkGeneration += 1
-            Diag.log("merged", "重下发完成，DNS 已恢复系统设置")
+            Diag.log(.notify, "merged", "重下发完成，DNS 已恢复系统设置")
         }
     }
 
@@ -1323,7 +1330,7 @@ extension MergedProvider {
         }
         d.setExtraExcludes(excludes)
         resetNetworkState(reason: "path-change", triggerProbe: true)
-        Diag.log("merged", "网络路径变化，重新解析外联排除")
+        Diag.log(.notify, "merged", "网络路径变化，重新解析外联排除")
         reapplySettings()
     }
 
@@ -1415,12 +1422,12 @@ extension MergedProvider {
             }
         }
         if !missingRules.isEmpty {
-            Diag.log("merged", "规则引用缺失策略: " + missingRules
+            Diag.log(.warning, "merged", "规则引用缺失策略: " + missingRules
                 .map { "\($0.key)×\($0.value)" }
                 .sorted().joined(separator: " "))
         }
         if !missingGroupMembers.isEmpty {
-            Diag.log("merged", "策略组引用缺失节点: " + missingGroupMembers
+            Diag.log(.warning, "merged", "策略组引用缺失节点: " + missingGroupMembers
                 .map { "\($0.key)×\($0.value)" }
                 .sorted().joined(separator: " "))
         }
@@ -1452,9 +1459,9 @@ extension MergedProvider {
         guard let cfg = SharedStore.readConfig() else { return }
         guard let json = try? JSONSerialization.data(withJSONObject: cfg),
               let text = String(data: json, encoding: .utf8) else { return }
-        Diag.log("merged", "检测到 config.json 变更，热应用")
+        Diag.log(.notify, "merged", "检测到 config.json 变更，热应用")
         applyConfiguration(text) { result in
-            Diag.log("merged", "热应用结果 \(result)")
+            Diag.log(.notify, "merged", "热应用结果 \(result)")
         }
     }
 
@@ -1507,4 +1514,145 @@ extension MergedProvider {
         return changed
     }
 
+}
+
+/// rulesets 缓存目录的 vnode 事件监听。
+///
+/// 规则集缓存由 App 侧下载写入：原子写（临时文件 + rename）会让缓存目录收到
+/// 目录项变更事件，但原地覆写只触发文件自己的 vnode 事件，所以目录与目录里的
+/// `.txt` 缓存文件都要挂监听；事件合并 0.25 秒后通知一次。
+///
+/// 缓存目录可能被清理或整体替换：目录源收到 delete/rename 后立即重新打开
+/// （`RuleSetLoader.cacheDirectory` 会重建目录）；重新打开失败时由 30 秒兜底
+/// 轮询调用 `refresh()` 重试。`.idx` 与 `.meta.json` 只是缓存元数据，变化不改变
+/// 规则表内容，不监听。
+final class RuleSetCacheWatcher: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.alick.sdp.rulesets.watch", qos: .utility)
+    private let onChange: () -> Void
+    private var stopped = false
+    private var dirSource: DispatchSourceFileSystemObject?
+    private var fileSources: [DispatchSourceFileSystemObject] = []
+    private var debounceWork: DispatchWorkItem?
+    private var unavailableLogged = false
+
+    init(onChange: @escaping () -> Void) {
+        self.onChange = onChange
+    }
+
+    func start() {
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.attachLocked()
+        }
+    }
+
+    /// 重新检查目录与文件：目录被删/替换后重建目录监听，补挂新增的缓存文件。
+    func refresh() {
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.attachLocked()
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.stopped = true
+            self.debounceWork?.cancel()
+            self.debounceWork = nil
+            self.dirSource?.cancel()
+            self.dirSource = nil
+            for source in self.fileSources { source.cancel() }
+            self.fileSources = []
+        }
+    }
+
+    private func attachLocked() {
+        guard let dir = RuleSetLoader.cacheDirectory else {
+            reportUnavailable("App Group 容器不可用")
+            return
+        }
+        if dirSource == nil {
+            let events: DispatchSource.FileSystemEvent = [.write, .delete, .rename, .revoke]
+            if let source = makeSource(path: dir.path, events: events, handler: { [weak self] events in
+                self?.directoryChangedLocked(events)
+            }) {
+                dirSource = source
+                if unavailableLogged {
+                    unavailableLogged = false
+                    Diag.log(.info, "rule", "规则集目录监听已恢复 \(dir.path)")
+                } else {
+                    Diag.log(.info, "rule", "规则集目录监听已启动 \(dir.path)")
+                }
+            } else {
+                reportUnavailable("打开目录失败 path=\(dir.path)")
+                return
+            }
+        }
+        rebuildFileSourcesLocked(dir: dir)
+    }
+
+    private func directoryChangedLocked(_ events: DispatchSource.FileSystemEvent) {
+        if !events.isDisjoint(with: [.delete, .rename, .revoke]) {
+            // 目录没了或换了 vnode：旧目录上的文件监听一并失效，立即重新打开
+            // （cacheDirectory 会重建目录）；重建失败时由 30 秒兜底轮询重试。
+            dirSource?.cancel()
+            dirSource = nil
+            for source in fileSources { source.cancel() }
+            fileSources = []
+            Diag.log(.verbose, "rule", "规则集缓存目录失效，重新建立监听")
+            attachLocked()
+        } else if let dir = RuleSetLoader.cacheDirectory {
+            rebuildFileSourcesLocked(dir: dir)
+        }
+        scheduleChangeLocked()
+    }
+
+    private func rebuildFileSourcesLocked(dir: URL) {
+        for source in fileSources { source.cancel() }
+        fileSources = []
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
+        let events: DispatchSource.FileSystemEvent = [.write, .extend, .delete, .rename, .revoke]
+        for name in names where name.hasSuffix(".txt") {
+            let path = dir.appendingPathComponent(name).path
+            guard let source = makeSource(path: path, events: events, handler: { [weak self] _ in
+                self?.scheduleChangeLocked()
+            }) else { continue }
+            fileSources.append(source)
+        }
+    }
+
+    private func scheduleChangeLocked() {
+        debounceWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.debounceWork = nil
+            self.onChange()
+        }
+        debounceWork = work
+        queue.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    private func reportUnavailable(_ reason: String) {
+        guard !unavailableLogged else { return }
+        unavailableLogged = true
+        Diag.log(.warning, "rule", "规则集目录监听不可用（30 秒兜底轮询继续生效）：\(reason)")
+    }
+
+    private func makeSource(path: String,
+                            events: DispatchSource.FileSystemEvent,
+                            handler: @escaping (DispatchSource.FileSystemEvent) -> Void)
+        -> DispatchSourceFileSystemObject? {
+        let fd = open(path, O_EVTONLY)
+        guard fd >= 0 else { return nil }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd, eventMask: events, queue: queue)
+        source.setEventHandler { [weak source] in
+            guard let source else { return }
+            handler(source.data)
+        }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        return source
+    }
 }

@@ -58,6 +58,12 @@ enum Diag {
         return _minLevel
     }
 
+    /// 级别判断：调用点需要在拼装昂贵字符串前先判级别时使用。
+    static func isLogging(_ level: Level) -> Bool {
+        levelLock.lock(); defer { levelLock.unlock() }
+        return level >= _minLevel
+    }
+
     static func setLogLevel(_ level: Level) {
         levelLock.lock()
         _minLevel = level
@@ -127,7 +133,9 @@ enum Diag {
         log(inferredLevel(tag: tag, message: message), tag, message)
     }
 
-    static func log(_ level: Level, _ tag: String, _ message: String) {
+    /// 显式级别日志。级别低于当前阈值时 `message` 不求值，调用点写在里面的
+    /// 字符串插值也一并跳过——热点路径不需要先拼字符串再被过滤。
+    static func log(_ level: Level, _ tag: String, _ message: @autoclosure () -> String) {
         // 单次加锁同时检查级别、取缓存 OSLog 与流式订阅者。
         levelLock.lock()
         guard level >= _minLevel else {
@@ -145,6 +153,7 @@ enum Diag {
         let streamHandler = _streamHandler
         levelLock.unlock()
 
+        let text = message()
         let osType: OSLogType
         switch level {
         case .error: osType = .error
@@ -152,13 +161,13 @@ enum Diag {
         default: osType = .default
         }
         // 统一日志是异步排队的，先写；它不依赖文件队列。
-        os_log("%{public}@", log: osLog, type: osType, message)
+        os_log("%{public}@", log: osLog, type: osType, text)
         // 自检探针：同步投递一份原文（生产为 nil）。
-        if let sink { sink(tag, message) }
-        if let streamHandler { streamHandler(level, tag, message) }
+        if let sink { sink(tag, text) }
+        if let streamHandler { streamHandler(level, tag, text) }
 
         queue.async {
-            let line = "\(formatter.string(from: Date())) [\(tag)] \(message)\n"
+            let line = "\(formatter.string(from: Date())) [\(tag)] \(text)\n"
             buffer.append(line)
             if buffer.count >= maxBufferedLines {
                 flushLocked()

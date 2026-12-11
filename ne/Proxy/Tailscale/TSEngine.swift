@@ -84,7 +84,7 @@ final class TSEngine: TunnelEngine {
             let cfg = self.stateLock.withLock { self.lastConfig }
             self.prepare(config: cfg)
             let (a4, a6, r) = self.stateLock.withLock { (self.localAddresses, self.localAddresses6, self.routes) }
-            Diag.log("ts", "地址变更 -> 本机地址 \(a4.joined(separator: ",")) v6=\(a6.joined(separator: ",")) routes=\(r.joined(separator: ","))")
+            Diag.log(.info, "ts", "地址变更 -> 本机地址 \(a4.joined(separator: ",")) v6=\(a6.joined(separator: ",")) routes=\(r.joined(separator: ","))")
             // 把新地址/路由交给 MergedProvider 统一重算并下发。
             //
             // 不看传进来的 settings：那是 TSBridgeRuntime 自己按它理解的字段
@@ -219,7 +219,7 @@ final class TSEngine: TunnelEngine {
         lastConfig = config
         let parsed = TSOptions.parse(config: config)
         if let err = parsed.validate() {
-            Diag.log("ts", "热更新选项非法，已忽略: \(err.localizedDescription)")
+            Diag.log(.warning, "ts", "热更新选项非法，已忽略: \(err.localizedDescription)")
             return
         }
         runtime.reconfigure(config)
@@ -234,7 +234,7 @@ final class TSEngine: TunnelEngine {
         // 与 WG 一致：计数器不再为日志专门加锁，采样也放宽
         deliverSeq &+= 1
         if deliverSeq <= 12 || deliverSeq % 2000 == 0 {
-            Diag.log("ts", "deliver #\(deliverSeq) \(packet.count)B")
+            Diag.log(.info, "ts", "deliver #\(deliverSeq) \(packet.count)B")
         }
     }
 
@@ -265,7 +265,7 @@ final class TSEngine: TunnelEngine {
             if runtime.configurePrefs(json: payload) {
                 completion(Data("ok".utf8))
             } else {
-                Diag.log("ts", "运行期改 prefs 失败: invalid json")
+                Diag.log(.error, "ts", "运行期改 prefs 失败: invalid json")
                 completion(Data("error:invalid json".utf8))
             }
         case "ping": completion(Data("pong".utf8))
@@ -278,21 +278,25 @@ final class TSEngine: TunnelEngine {
     private func logStatus(_ data: Data?) {
         guard let data = data,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            Diag.log("ts-status", "无法解析 status")
+            Diag.log(.warning, "ts-status", "无法解析 status")
             return
         }
         let state = obj["backendState"] as? String ?? "?"
         let rx = obj["rxBytes"] as? Int ?? -1
         let tx = obj["txBytes"] as? Int ?? -1
         let peers = obj["peers"] as? [[String: Any]] ?? []
-        let summary = peers.prefix(4).map { p -> String in
-            let ip = p["ip"] as? String ?? "?"
-            let online = (p["online"] as? Bool ?? false) ? "on" : "off"
-            let direct = (p["direct"] as? Bool ?? false) ? "direct" : "relay"
-            let relay = p["relay"] as? String ?? ""
-            return "\(ip)/\(online)/\(direct)\(relay.isEmpty ? "" : ":\(relay)")"
-        }.joined(separator: " ")
-        Diag.log("ts-status", "\(state) rx=\(rx) tx=\(tx) peers=\(peers.count) \(summary)")
+        // summary 只在日志确实落盘时拼：状态每 2 秒轮询一次，级别被压到 info
+        // 以上时不该做这份字符串工作。
+        if Diag.isLogging(.info) {
+            let summary = peers.prefix(4).map { p -> String in
+                let ip = p["ip"] as? String ?? "?"
+                let online = (p["online"] as? Bool ?? false) ? "on" : "off"
+                let direct = (p["direct"] as? Bool ?? false) ? "direct" : "relay"
+                let relay = p["relay"] as? String ?? ""
+                return "\(ip)/\(online)/\(direct)\(relay.isEmpty ? "" : ":\(relay)")"
+            }.joined(separator: " ")
+            Diag.log(.info, "ts-status", "\(state) rx=\(rx) tx=\(tx) peers=\(peers.count) \(summary)")
+        }
         healthLock.lock()
         lastBackendState = state
         // 只收在线的 peer，离线的拨过去只会超时
@@ -314,7 +318,7 @@ final class TSEngine: TunnelEngine {
         guard !fingerprint.isEmpty, fingerprint != lastTopology else { return }
         let previousRoutes = routes
         prepare(config: lastConfig)
-        Diag.log("ts", "拓扑变化 -> 路由 \(previousRoutes.joined(separator: ",")) => \(routes.joined(separator: ",")) exit=\(exitNodeActive) peerRoutes=\(peerRoutes.joined(separator: ",")) prefsError=\(prefsError ?? "-")")
+        Diag.log(.info, "ts", "拓扑变化 -> 路由 \(previousRoutes.joined(separator: ",")) => \(routes.joined(separator: ",")) exit=\(exitNodeActive) peerRoutes=\(peerRoutes.joined(separator: ",")) prefsError=\(prefsError ?? "-")")
         networkChange?()
     }
 
@@ -346,7 +350,7 @@ final class TSEngine: TunnelEngine {
             healthLock.lock()
             let n = lastPeerIPs.count
             healthLock.unlock()
-            Diag.log("latency", "TS 无可用探测目标（在线 peer \(n) 个）")
+            Diag.log(.verbose, "latency", "TS 无可用探测目标（在线 peer \(n) 个）")
             completion(nil); return
         }
 

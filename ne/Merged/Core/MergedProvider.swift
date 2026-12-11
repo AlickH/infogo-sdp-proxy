@@ -31,6 +31,8 @@ final class MergedProvider: NEPacketTunnelProvider {
     var pathMonitor: NWPathMonitor?
     var lastPathKey = ""
     var diagTimer: DispatchSourceTimer?
+    /// rulesets 缓存目录与缓存文件的 vnode 事件监听（规则表重建的事件触发入口）。
+    var ruleSetWatcher: RuleSetCacheWatcher?
     /// 四个定时刷新器（订阅/规则集、SDP token、企业资源表、GeoIP）的共享
     /// 调度器。注册与启停都只走这一个入口；日志标签仍是 provider/policy/
     /// token/geoip，排查时按老关键字过滤即可。
@@ -81,6 +83,9 @@ final class MergedProvider: NEPacketTunnelProvider {
     var lastGlobalProxy: String = ""
     /// 共享流式代理引擎（hev/lwIP 每进程仅单实例）。
     var streamEngine: StreamProxyEngine?
+    /// 规则表重建的串行锁：定时兜底、vnode 事件、providers 通知与控制面都会
+    /// 触发重建，并发进入会同时改指纹与策略组缓存。
+    let ruleRefreshLock = NSLock()
     /// `refreshRuleTable` 输入指纹，未变化时跳过规则重建。
     var lastRuleInputs: String = ""
     /// `refreshRuleTable` 快速时间戳哨兵（profile/config/rulesets mtime + 引擎数），未变时跳过读盘与全量校验。
@@ -115,7 +120,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         guard !diagnosticsInstalled else { return }
         diagnosticsInstalled = true
         atexit {
-            Diag.log("lifecycle", "进程 atexit 退出")
+            Diag.log(.notify, "lifecycle", "进程 atexit 退出")
         }
         // SIGPIPE 不能走“记录后 re-raise”：任何裸 socket 的 EPIPE 都会
         // 把整个 NE 进程杀掉。写入侧改用 SO_NOSIGPIPE（见 RealityTLS），
@@ -135,7 +140,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         }
         // 未捕获异常（Swift/ObjC）会在 abort 前走到这里
         NSSetUncaughtExceptionHandler { ex in
-            Diag.log("lifecycle", "未捕获异常: \(ex.name.rawValue) \(ex.reason ?? "")")
+            Diag.log(.error, "lifecycle", "未捕获异常: \(ex.name.rawValue) \(ex.reason ?? "")")
         }
     }
 
@@ -179,13 +184,13 @@ final class MergedProvider: NEPacketTunnelProvider {
         // rematch / sub-rules 配置写错必须在启动阶段失败：静默丢掉一条规则
         // 会让流量落到下一条（通常是 MATCH/DIRECT），用户看不出没生效。
         if let rematchError = Self.rematchConfigError(profile: profile) {
-            Diag.log("rule", "rematch 配置无效：\(rematchError)")
+            Diag.log(.error, "rule", "rematch 配置无效：\(rematchError)")
             DialerRegistry.shared.removeAll()
             completionHandler(MergedProviderError.invalidRematch(rematchError))
             return
         }
         if let mismatch = DialerRegistry.catalogMismatch() {
-            Diag.log("proxy", mismatch)
+            Diag.log(.warning, "proxy", mismatch)
         }
         let nodeSpecs = Self.resolveNodes(profile: profile, cfg: cfg)
         lastEngineConfigs = [:]
@@ -193,7 +198,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         let initialSelections = (cfg["selections"] as? [String: String]) ?? [:]
         autoGroupMembers = Self.collectAutoGroupMembers(profile: profile, selections: initialSelections)
         autoGroupSpecs = Self.collectAutoGroupSpecs(profile: profile, selections: initialSelections)
-        Diag.log("merged", "启动节点: " + nodeSpecs.map { "\($0.id)/\($0.kind)" }.joined(separator: " ") +
+        Diag.log(.notify, "merged", "启动节点: " + nodeSpecs.map { "\($0.id)/\($0.kind)" }.joined(separator: " ") +
                  " pid=\(getpid())")
         var built = buildEngines(nodeSpecs)
         if let stream = registerStreamProxies(profile: profile, cfg: cfg) {
@@ -203,7 +208,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 链式配置（dialer-proxy / underlying-proxy）写错必须让启动失败并给出
         // 原因：静默跳过那个节点等于「用户以为走了前置，实际直连」。
         if let chainError = Self.chainConfigError(profile: profile) {
-            Diag.log("proxy", chainError)
+            Diag.log(.error, "proxy", chainError)
             DialerRegistry.shared.removeAll()
             completionHandler(MergedProviderError.invalidChain(chainError))
             return
@@ -240,12 +245,12 @@ final class MergedProvider: NEPacketTunnelProvider {
                 .sorted { $0.key < $1.key }
                 .map { "\($0.key)=\(brief($0.value))" }
                 .joined(separator: " ")
-            Diag.log("merged", "引擎 \(engine.name) 配置: \(safe)")
+            Diag.log(.notify, "merged", "引擎 \(engine.name) 配置: \(safe)")
             engine.prepare(config: c)
         }
         // prepare 之后才有 tunnel 地址 / MTU / DNS；流式拨号器必须在这之后注册。
         syncTunnelStreamDialers(engineList)
-        Diag.log("merged", "路由规划 " +
+        Diag.log(.notify, "merged", "路由规划 " +
                  engineList.map { "\($0.name)=\($0.routes.count)/排除\($0.excludeRoutes.count)" }
                      .joined(separator: " "))
 
@@ -277,12 +282,12 @@ final class MergedProvider: NEPacketTunnelProvider {
             extraExcludes.append(cidr)
         }
         if !skipProxy.isEmpty {
-            Diag.log("merged", "skip-proxy " + skipProxy.joined(separator: " "))
+            Diag.log(.notify, "merged", "skip-proxy " + skipProxy.joined(separator: " "))
         }
         if !directRoutes.isEmpty {
-            Diag.log("merged", "直连路由 " + directRoutes.joined(separator: " "))
+            Diag.log(.notify, "merged", "直连路由 " + directRoutes.joined(separator: " "))
         }
-        Diag.log("merged", "外联排除 " + (extraExcludes.isEmpty ? "无" : extraExcludes.joined(separator: " ")))
+        Diag.log(.notify, "merged", "外联排除 " + (extraExcludes.isEmpty ? "无" : extraExcludes.joined(separator: " ")))
 
         let d = PacketDispatcher(flow: packetFlow)
         d.setPcapSink(pcapSink)
@@ -291,7 +296,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 回到引擎自带的那份。这里注入一个「重下发」的入口。
         d.onSettingsDirty = { [weak self] reason in
             guard let self else { return }
-            Diag.log("merged", "重新下发网络设置：\(reason)")
+            Diag.log(.notify, "merged", "重新下发网络设置：\(reason)")
             self.reapplySettings()
         }
         // 不再有「兜底引擎」：未命中任何规则或路由时一律直连。
@@ -334,7 +339,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 完全不同的行为（后者会丢弃所有未命中流量），日志里必须能区分。
         let ruleEngine = Self.buildRuleEngine(cfg: cfg, engines: engineList, stream: streamEngine)
         if ruleEngine == nil {
-            Diag.log("rule", "无用户规则，按引擎路由 + 兜底引擎分发")
+            Diag.log(.notify, "rule", "无用户规则，按引擎路由 + 兜底引擎分发")
         }
         d.setRuleEngine(ruleEngine)
         lastSelections = initialSelections
@@ -367,7 +372,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 .appendingPathComponent("mitm-capture", isDirectory: true),
             caDirectory: SharedStore.dataDirectory?
                 .appendingPathComponent("mitm", isDirectory: true),
-            log: { message in Diag.log("mitm", message) })
+            log: { message in Diag.log(.info, "mitm", message) })
         mitmRuntime = runtime
         lastMITMConfigFingerprint = Self.mitmConfigFingerprint(cfg: cfg, ruleLines: ruleLines)
         streamEngine?.setMITMRuntime(runtime)
@@ -386,7 +391,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             resolveDirect: { [weak d] host in d?.resolveDirectIPv4(host) })
         startPathMonitor()
         let localProxy = LocalProxySettings.parse(cfg["localProxy"] as? [String: Any])
-        for issue in localProxy.issues { Diag.log("proxy", issue) }
+        for issue in localProxy.issues { Diag.log(.warning, "proxy", issue) }
         LocalProxyServer.shared.setLocalProxySettings(localProxy.settings)
         LocalProxyServer.shared.start()
         nonisolated(unsafe) weak var ecWeakSelf = self
@@ -479,8 +484,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             }
             self.probeTick += 1
             if self.probeTick == 1 || self.probeTick % 2 == 0 {
-                // 先更新各引擎的健康状态，再据此重建规则表——顺序不能反，
-                // 否则这一轮重建用的是上一轮的健康结论。
+                // 各引擎的健康状态供 state.json 与组探测使用，每 2 秒刷新一次。
                 for e in self.engines { e.logStatus("periodic") }
                 // 流式上游在这一层探测：按组级 interval / lazy 调度并跨组去重
                 if let streamEngine = self.streamEngine {
@@ -497,10 +501,15 @@ final class MergedProvider: NEPacketTunnelProvider {
                         streamEngine.probeNodes(filtered)
                     }
                 }
-                self.refreshRuleTable()
                 // 写回系统失败（writePackets 返回 false）只能在这里看到：
                 // 它发生在分类器里，不在任何引擎的 logStatus 路径上。
                 self.dispatcher?.logWriteFailures()
+            }
+            // 规则表由 rulesets 目录/缓存文件的 vnode 事件驱动重建（见 RuleSetCacheWatcher），
+            // 这里保留启动首拍一次与 30 秒兜底：监听建不起来或事件丢失时仍能收敛。
+            if self.probeTick == 1 || self.probeTick % 30 == 0 {
+                self.refreshRuleTable()
+                self.ruleSetWatcher?.refresh()
             }
             // 流映射与三层隧道记录的回收是全表过滤，降到每 10 秒一次。
             if self.probeTick % 10 == 0 { self.dispatcher?.sweepFakeIPs() }
@@ -516,6 +525,20 @@ final class MergedProvider: NEPacketTunnelProvider {
             }
         }
         diagTimer?.resume()
+
+        // rulesets 缓存目录/文件的变化走 vnode 事件（App 下载规则集后立即重建规则表），
+        // 30 秒兜底轮询在 diagTimer 里。
+        let watcher = RuleSetCacheWatcher { [weak self] in
+            guard let self else { return }
+            guard self.lifecycleLock.withLock({ !self.isStopped }) else { return }
+            self.refreshRuleTable()
+        }
+        lifecycleLock.lock()
+        let previousWatcher = ruleSetWatcher
+        ruleSetWatcher = watcher
+        lifecycleLock.unlock()
+        previousWatcher?.stop()
+        watcher.start()
 
         // Tailscale 登录后才会拿到真实 100.x 地址，那时引擎会回调这里重建设置
         for engine in engineList {
@@ -538,7 +561,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 return
             }
             if let error = error {
-                Diag.log("merged", "应用网络设置失败: \(error.localizedDescription)")
+                Diag.log(.error, "merged", "应用网络设置失败: \(error.localizedDescription)")
                 completionHandler(error)
                 return
             }
@@ -554,9 +577,9 @@ final class MergedProvider: NEPacketTunnelProvider {
             d.setDNSFallbackPhysical((cfg["dnsFallbackPhysical"] as? Bool) == true)
             d.start(configs: configs) { startError in
                 if let startError = startError {
-                    Diag.log("merged", "引擎启动失败: \(startError.localizedDescription)")
+                    Diag.log(.error, "merged", "引擎启动失败: \(startError.localizedDescription)")
                 } else {
-                    Diag.log("merged", "全部引擎已就绪 " +
+                    Diag.log(.notify, "merged", "全部引擎已就绪 " +
                              engineList.map { "\($0.name)=\($0.routes.count)路由" }
                                  .joined(separator: " "))
                 }
@@ -713,7 +736,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 switch MITMRuntime.regenerateCA(
                     certURL: certURL,
                     legacyKeyURL: legacyKeyURL,
-                    log: { message in Diag.log("mitm", message) }
+                    log: { message in Diag.log(.info, "mitm", message) }
                 ) {
                 case .success:
                     // 热重建 MITMRuntime 让新 CA 立即生效（无需重连隧道）。
@@ -727,7 +750,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                             sessionsRoot: SharedStore.dataDirectory?
                                 .appendingPathComponent("mitm-capture", isDirectory: true),
                             caDirectory: caDir,
-                            log: { message in Diag.log("mitm", message) })
+                            log: { message in Diag.log(.info, "mitm", message) })
                         mitmRuntime = newRuntime
                         lastMITMConfigFingerprint = Self.mitmConfigFingerprint(cfg: cfg, ruleLines: ruleLines)
                         streamEngine?.setMITMRuntime(newRuntime)
@@ -813,7 +836,7 @@ final class MergedProvider: NEPacketTunnelProvider {
 
     func resetNetworkState(reason: String, triggerProbe: Bool = true) {
         guard networkResetDebouncer.shouldTrigger() else {
-            Diag.log("merged", "网络复位去抖跳过（reason=\(reason)）")
+            Diag.log(.verbose, "merged", "网络复位去抖跳过（reason=\(reason)）")
             return
         }
         let counts = streamEngine?.resetForNetworkChange() ?? (0, 0)
@@ -832,7 +855,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         let total = networkResetCount
         networkResetLock.unlock()
 
-        Diag.log("merged", "网络状态复位（reason=\(reason), count=\(total), "
+        Diag.log(.notify, "merged", "网络状态复位（reason=\(reason), count=\(total), "
                  + "tcp=\(counts.0), udp=\(counts.1), l3=\(l3ResetCount)）")
         if triggerProbe {
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) { [weak self] in
@@ -913,7 +936,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 热更新同样先校验：配置写错时保留当前规则表并明确报错，不要把
         // 全表替换成空。
         if let rematchError = Self.rematchConfigError(profile: profile) {
-            Diag.log("rule", "热更新：rematch 配置无效，保留当前规则表：\(rematchError)")
+            Diag.log(.error, "rule", "热更新：rematch 配置无效，保留当前规则表：\(rematchError)")
             completion("error:invalid-rematch")
             return
         }
@@ -941,7 +964,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 // 设备还在用旧 UAPI，表现为“改完配置不生效”。
                 if spec.kind == "wg",
                    !Self.sameConfig(lastEngineConfigs[spec.id], nodeConfig) {
-                    Diag.log("merged", "WG 配置变化，重建 \(spec.id)")
+                    Diag.log(.notify, "merged", "WG 配置变化，重建 \(spec.id)")
                     existing.stop()
                     guard let rebuilt = makeEngine(id: spec.id, kind: spec.kind,
                                                    index: index, fields: spec.fields) else {
@@ -953,7 +976,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 } else if spec.kind == "ts",
                           !Self.sameConfig(lastEngineConfigs[spec.id], nodeConfig) {
                     if Self.tsNeedsRebuild(old: lastEngineConfigs[spec.id], new: nodeConfig) {
-                        Diag.log("merged", "TS 启动级配置变化，重建 \(spec.id)")
+                        Diag.log(.notify, "merged", "TS 启动级配置变化，重建 \(spec.id)")
                         existing.stop()
                         guard let rebuilt = makeEngine(id: spec.id, kind: spec.kind,
                                                        index: index, fields: spec.fields) else {
@@ -963,7 +986,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                         next.append(rebuilt)
                         toStart.append((rebuilt, nodeConfig))
                     } else if let tsEngine = existing as? TSEngine {
-                        Diag.log("merged", "TS 运行期配置变化，热更新 \(spec.id)")
+                        Diag.log(.notify, "merged", "TS 运行期配置变化，热更新 \(spec.id)")
                         tsEngine.reconfigure(config: nodeConfig)
                         next.append(existing)
                     } else {
@@ -1070,16 +1093,16 @@ final class MergedProvider: NEPacketTunnelProvider {
                 let t1 = NativeRelay.cancelAllRelays()
                 let t2 = ProxyStreamRelay.cancelAllRelays()
                 let u = stream?.closeAllUDPFlows() ?? 0
-                Diag.log("merged", "出站模式切换 \(oldRouteMode.rawValue) → \(newRouteMode.rawValue)（断开旧连接 tcp=\(t1 + t2) udp=\(u)）")
+                Diag.log(.notify, "merged", "出站模式切换 \(oldRouteMode.rawValue) → \(newRouteMode.rawValue)（断开旧连接 tcp=\(t1 + t2) udp=\(u)）")
             } else {
-                Diag.log("merged", "出站模式切换 \(oldRouteMode.rawValue) → \(newRouteMode.rawValue)")
+                Diag.log(.notify, "merged", "出站模式切换 \(oldRouteMode.rawValue) → \(newRouteMode.rawValue)")
             }
         } else if disconnectOnPolicyChange, !changedGroups.isEmpty {
             d.clearPinnedFlows()
             let t1 = NativeRelay.cancelRelays(inGroups: changedGroups)
             let t2 = ProxyStreamRelay.cancelRelays(inGroups: changedGroups)
             let u = stream?.closeUDPFlows(inGroups: changedGroups) ?? 0
-            Diag.log("merged", "策略切换断开旧连接 groups=\(changedGroups.sorted().joined(separator: ",")) tcp=\(t1 + t2) udp=\(u)")
+            Diag.log(.notify, "merged", "策略切换断开旧连接 groups=\(changedGroups.sorted().joined(separator: ",")) tcp=\(t1 + t2) udp=\(u)")
         }
         let newFailover = Self.makeSmartFailoverResolver(
             profile: profile, selections: newSelections)
@@ -1099,7 +1122,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                     .appendingPathComponent("mitm-capture", isDirectory: true),
                 caDirectory: SharedStore.dataDirectory?
                     .appendingPathComponent("mitm", isDirectory: true),
-                log: { message in Diag.log("mitm", message) })
+                log: { message in Diag.log(.info, "mitm", message) })
             mitmRuntime = newRuntime
             lastMITMConfigFingerprint = newMITMFP
             stream?.setMITMRuntime(newRuntime)
@@ -1107,7 +1130,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             LocalProxyServer.shared.setMITMRuntime(newRuntime)
         }
         let localProxy = LocalProxySettings.parse(cfg["localProxy"] as? [String: Any])
-        for issue in localProxy.issues { Diag.log("proxy", issue) }
+        for issue in localProxy.issues { Diag.log(.warning, "proxy", issue) }
         LocalProxyServer.shared.setLocalProxySettings(localProxy.settings)
         let quicPolicies = Self.quicBlockPolicies(profile: profile)
         let udpDisabled = Self.udpDisabledPolicies(profile: profile)
@@ -1138,7 +1161,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 移除的引擎不立刻 stop：它可能还在承载已建立的连接。
         // 先摘出路由表/规则表，让新连接不再进来，30 秒后统一释放。
         for engine in removed {
-            Diag.log("merged", "热更新：\(engine.name) 进入排空（30s）")
+            Diag.log(.notify, "merged", "热更新：\(engine.name) 进入排空（30s）")
             drainLock.lock(); drainingEngines.append(engine); drainLock.unlock()
             let target = engine
             nonisolated(unsafe) let drainTarget = target
@@ -1154,6 +1177,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             excludes.append(cidr)
         }
         d.setExtraExcludes(excludes)
+        // 引擎集合到此不再变化；异步回调里只能引用不变的副本。
+        let nextNames = next.map(\.name).joined(separator: ",")
 
         let group = DispatchGroup()
         for (engine, cfg) in toStart {
@@ -1163,7 +1188,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 self?.reapplySettings(configs: engineConfigs)
             }
             engine.start(config: cfg) { err in
-                if let err { Diag.log("merged", "热更新：\(engine.name) 启动失败 \(err.localizedDescription)") }
+                if let err { Diag.log(.error, "merged", "热更新：\(engine.name) 启动失败 \(err.localizedDescription)") }
                 group.leave()
             }
         }
@@ -1182,8 +1207,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             // 整条 utun，把正在传的 WG/TS/TCP 连接一起打断。
             if fingerprint == self.appliedFingerprint {
                 d.startDNS()
-                Diag.log("merged", "热更新完成（网络设置未变）引擎=\(next.map(\.name).joined(separator: ","))")
-                completion("ok:networkUnchanged,engines=\(next.map(\.name).joined(separator: ","))")
+                Diag.log(.notify, "merged", "热更新完成（网络设置未变）引擎=\(nextNames)")
+                completion("ok:networkUnchanged,engines=\(nextNames)")
                 return
             }
             self.setTunnelNetworkSettings(settings) { error in
@@ -1192,7 +1217,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 self.lifecycleLock.unlock()
                 guard !stoppedNow else { completion("error:stopped"); return }
                 if let error {
-                    Diag.log("merged", "热更新：应用网络设置失败 \(error.localizedDescription)")
+                    Diag.log(.error, "merged", "热更新：应用网络设置失败 \(error.localizedDescription)")
                     completion("error:settings")
                     return
                 }
@@ -1200,8 +1225,8 @@ final class MergedProvider: NEPacketTunnelProvider {
                 self.runtimeProxyApplied = Self.takeoverMode(cfg).appliesSystemProxy
                 self.networkGeneration += 1
                 self.dispatcher?.startDNS()
-                Diag.log("merged", "热更新完成 引擎=\(next.map(\.name).joined(separator: ","))")
-                completion("ok:\(next.map(\.name).joined(separator: ","))")
+                Diag.log(.notify, "merged", "热更新完成 引擎=\(nextNames)")
+                completion("ok:\(nextNames)")
             }
         }
     }
@@ -1220,11 +1245,14 @@ final class MergedProvider: NEPacketTunnelProvider {
         configWatchActive = false
         let diag = diagTimer
         diagTimer = nil
+        let watcher = ruleSetWatcher
+        ruleSetWatcher = nil
         let obs = providerRefreshObserver
         providerRefreshObserver = nil
         lifecycleLock.unlock()
 
         diag?.cancel()
+        watcher?.stop()
         if let obs { NotificationCenter.default.removeObserver(obs) }
 
         if let smartURL = SharedStore.dataDirectory?.appendingPathComponent("smart-stats.json") {
@@ -1234,7 +1262,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             RuleHitStore.shared.save(to: hitsURL, force: true)
         }
         dispatcher?.stopDNS()
-        Diag.log("merged", "停止 reason=\(String(describing: reason))")
+        Diag.log(.notify, "merged", "停止 reason=\(String(describing: reason))")
         Diag.flush()
         pathMonitor?.cancel()
         pathMonitor = nil
@@ -1296,7 +1324,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 if seen.insert(cidr).inserted { out.append(cidr) }
             }
         }
-        Diag.log("merged", "外联目标 " + engines.flatMap(\.outboundTargets).joined(separator: " ") +
+        Diag.log(.warning, "merged", "外联目标 " + engines.flatMap(\.outboundTargets).joined(separator: " ") +
                  " -> " + (out.isEmpty ? "解析失败(不排除)" : out.joined(separator: " ")) +
                  (skipped.isEmpty ? "" : "（经其它隧道: \(skipped.joined(separator: ","))）"))
         return out
@@ -1316,18 +1344,18 @@ final class MergedProvider: NEPacketTunnelProvider {
         let cfg = SharedStore.readConfig() ?? [:]
         let fingerprint = networkFingerprint(d, cfg: cfg)
         guard fingerprint != appliedFingerprint else {
-            Diag.log("merged", "网络设置无变化，跳过重建")
+            Diag.log(.verbose, "merged", "网络设置无变化，跳过重建")
             return
         }
         let settings = d.buildSettings(takeover: Self.takeoverMode(cfg))
         applyRuntimeProxy(to: settings, cfg: cfg)
         setTunnelNetworkSettings(settings) { [weak self] error in
             if let error = error {
-                Diag.log("merged", "更新网络设置失败: \(error.localizedDescription)")
+                Diag.log(.error, "merged", "更新网络设置失败: \(error.localizedDescription)")
             } else {
                 self?.appliedFingerprint = fingerprint
                 self?.networkGeneration += 1
-                Diag.log("merged", "网络设置已更新 " +
+                Diag.log(.notify, "merged", "网络设置已更新 " +
                          list.map { "\($0.name)=\($0.addresses.count)地址/\($0.routes.count)路由" }
                              .joined(separator: " "))
             }
@@ -1510,7 +1538,7 @@ extension MergedProvider: ExternalControllerBackend {
             let t1 = NativeRelay.cancelRelays(inGroups: groups)
             let t2 = ProxyStreamRelay.cancelRelays(inGroups: groups)
             let u = streamEngine?.closeUDPFlows(inGroups: groups) ?? 0
-            Diag.log("controller", "切换策略组 \(group) → \(member)（断开旧连接 tcp=\(t1 + t2) udp=\(u)）")
+            Diag.log(.info, "controller", "切换策略组 \(group) → \(member)（断开旧连接 tcp=\(t1 + t2) udp=\(u)）")
         }
         return (204, nil)
     }
