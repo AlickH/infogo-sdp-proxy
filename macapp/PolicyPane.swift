@@ -17,31 +17,17 @@ final class PolicyLatencyCache: ObservableObject {
 
     private init() {}
 
-    func mergeLatencies(_ incoming: [String: Int]) {
-        guard !incoming.isEmpty else { return }
-        var next = latencies
-        var changed = false
-        for (k, v) in incoming where next[k] != v {
-            next[k] = v
-            changed = true
-        }
-        if next.count > 2000 {
-            let validNames = Set(ProfileStore.shared.effective.proxies.map(\.name))
-                .union(ProfileStore.shared.effective.proxyGroups.map(\.name))
-            for k in next.keys where incoming[k] == nil && !validNames.contains(k) {
-                next.removeValue(forKey: k)
-                changed = true
-            }
-        }
-        if changed {
-            latencies = next
+    /// 以 NE 下发的完整快照为准整体替换：过期/被清除的键同步删除，本地不保留残值。
+    func applySnapshot(_ incoming: [String: Int]) {
+        if latencies != incoming {
+            latencies = incoming
         }
     }
 
     func refresh(includeSmart: Bool = true) {
         MergedTunnel.probeLatencies(measure: false) { [weak self] result in
             Task { @MainActor in
-                self?.mergeLatencies(result)
+                self?.applySnapshot(result)
             }
         }
         if includeSmart {
@@ -61,7 +47,7 @@ final class PolicyLatencyCache: ObservableObject {
         probingGroups.insert(group.name)
         MergedTunnel.probeLatencies(measure: true, policies: targets) { result in
             Task { @MainActor in
-                PolicyLatencyCache.shared.mergeLatencies(result)
+                PolicyLatencyCache.shared.applySnapshot(result)
                 if group.type.lowercased() == "smart" {
                     PolicyLatencyCache.shared.refresh(includeSmart: true)
                 }
@@ -97,7 +83,7 @@ final class PolicyLatencyCache: ObservableObject {
         probeAllPollTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
             MergedTunnel.probeLatencies(measure: false) { partial in
                 Task { @MainActor in
-                    PolicyLatencyCache.shared.mergeLatencies(partial)
+                    PolicyLatencyCache.shared.applySnapshot(partial)
                 }
             }
         }
@@ -106,7 +92,7 @@ final class PolicyLatencyCache: ObservableObject {
                 let cache = PolicyLatencyCache.shared
                 cache.probeAllPollTimer?.invalidate()
                 cache.probeAllPollTimer = nil
-                cache.mergeLatencies(result)
+                cache.applySnapshot(result)
                 if hasSmart { cache.refresh(includeSmart: true) }
                 for name in groupNames { cache.probingGroups.remove(name) }
                 cache.isProbingAll = false
@@ -1122,6 +1108,7 @@ struct PolicyGroupSheet: View {
     }
 
     private func probe() {
+        guard !probing else { return }
         let targets = probeTargetPolicies
         let previousLatencies = Dictionary(
             uniqueKeysWithValues: targets.compactMap { name in
@@ -1140,7 +1127,7 @@ struct PolicyGroupSheet: View {
         pollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
             MergedTunnel.probeLatencies(measure: false) { partial in
                 Task { @MainActor in
-                    PolicyLatencyCache.shared.mergeLatencies(partial)
+                    PolicyLatencyCache.shared.applySnapshot(partial)
                     for target in targets where probingPolicies.contains(target) {
                         if let newVal = partial[target] {
                             // 新版 NE 会在开测前清掉展示延迟（clearedSeen 命中）；
@@ -1161,7 +1148,7 @@ struct PolicyGroupSheet: View {
             Task { @MainActor in
                 pollTimer?.invalidate()
                 pollTimer = nil
-                PolicyLatencyCache.shared.mergeLatencies(result)
+                PolicyLatencyCache.shared.applySnapshot(result)
                 if isSmart { loadSmartStats() }
                 probingPolicies.removeAll()
                 probing = false

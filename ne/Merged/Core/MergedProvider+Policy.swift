@@ -183,7 +183,7 @@ extension MergedProvider {
 
             let members = group.proxies.filter { !Profile.isInfoNode($0) }
 
-            let maxFail = group.maxFailedTimes > 0 ? group.maxFailedTimes : 1
+            let maxFail = group.maxFailedTimes > 0 ? group.maxFailedTimes : 2
             switch group.type.lowercased() {
             case "persistent":
                 let persistedKey = "sdp.merged.persistent." + key

@@ -642,13 +642,9 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
 
     private func refreshLatenciesFromTunnel(includeSmart: Bool) {
         MergedTunnel.probeLatencies(measure: false) { [weak self] result in
-            guard let self, !result.isEmpty else { return }
-            var changed = false
-            for (k, v) in result where self.latencies[k] != v {
-                self.latencies[k] = v
-                changed = true
-            }
-            if changed {
+            guard let self else { return }
+            if self.latencies != result {
+                self.latencies = result
                 self.refreshLiveLatencyTags()
             }
         }
@@ -1180,7 +1176,7 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
         let isSmart = group.type.lowercased() == "smart"
         MergedTunnel.probeLatencies(measure: true, policies: targets) { [weak self] result in
             guard let self else { return }
-            for (k, v) in result { self.latencies[k] = v }
+            self.latencies = result
             self.probingGroups.remove(groupName)
             if !self.isProbingAll && self.probingGroups.isEmpty {
                 self.stopProbePolling()
@@ -1213,7 +1209,7 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
         startProbePollingIfNeeded()
         MergedTunnel.probeLatencies(measure: true, policies: targets) { [weak self] result in
             guard let self else { return }
-            for (k, v) in result { self.latencies[k] = v }
+            self.latencies = result
             for name in groupNames { self.probingGroups.remove(name) }
             self.isProbingAll = false
             self.stopProbePolling()

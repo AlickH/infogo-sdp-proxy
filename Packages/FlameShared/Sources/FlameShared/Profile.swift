@@ -1725,7 +1725,7 @@ public struct Profile: Equatable, Sendable {
         public var strategy: String = ""
         /// 健康检查期望 HTTP 状态码（如 `204`、`200/302`、`200-299`）。
         public var expectedStatus: String = ""
-        /// 连续失败达到此次数才判定节点不可用（0 表示默认 1 次）。
+        /// 连续失败达到此次数才判定节点不可用（0 表示默认 2 次）。
         public var maxFailedTimes: Int = 0
         /// 代理组图标（SF Symbol 名称，空串使用默认图标）。
         public var icon: String = ""

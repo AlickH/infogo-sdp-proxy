@@ -97,8 +97,10 @@ final class LatencyStore: @unchecked Sendable {
     }
 
     private var samples: [String: Sample] = [:]
-    /// 最近一次展示用测速结果（毫秒；-1 表示最近一次探测超时/失败），不随 600s 选路过期而清空。
+    /// 最近一次展示用测速结果（毫秒；-1 表示最近一次探测超时/失败），超过选路过期窗口后不再下发。
     private var displayLatencies: [String: Int] = [:]
+    /// 展示结果写入时间（单调时钟纳秒），与 `displayLatencies` 同步维护。
+    private var displayLatenciesTs: [String: UInt64] = [:]
     /// 最近一次拨号失败的节点与分阶段退避状态（单调时钟纳秒），TCP/UDP 独立记录。
     private var failures: [String: FailureState] = [:]
     private var udpFailures: [String: FailureState] = [:]
@@ -120,6 +122,8 @@ final class LatencyStore: @unchecked Sendable {
 
     /// 首次失败冷却期（秒）；连续失败按分阶段指数退避：45s → 120s → 300s → 600s → 1800s。
     static let failureInterval: TimeInterval = 45
+    /// 流式探测连续失败达到该阈值才清除样本并判不可用；单次失败保留旧样本，容忍探测目标抖动。
+    static let streamProbeFailureThreshold = 2
     private static let failureStagesNs: [UInt64] = [
         45_000_000_000,
         120_000_000_000,
@@ -174,26 +178,34 @@ final class LatencyStore: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         samples[engine] = Sample(rtt: rtt, atNs: now)
         displayLatencies[engine] = max(0, Int((rtt * 1000).rounded()))
+        displayLatenciesTs[engine] = now
         failures.removeValue(forKey: engine)
     }
 
-    /// 流式代理探测上报：与 L3 引擎不同，流式节点每次测速都是真实端到端探测；
-    /// 超时（rtt == nil）必须清除旧样本、记录展示超时（-1）并触发失败标记，
-    /// 以便 fallback / url-test / smart / load-balance / persistent 立即感知不可用。
+    /// 流式代理探测上报：与 L3 引擎不同，流式节点每次测速都是真实端到端探测。
+    /// 单次失败保留旧样本与展示值（容忍探测目标抖动），连续失败达到阈值才清除样本、
+    /// 记录展示超时（-1），以便 fallback / url-test / smart / load-balance / persistent 感知不可用。
     func reportStreamProbe(policy: String, rtt: Double?) {
         if let rtt {
             let now = DispatchTime.now().uptimeNanoseconds
             lock.lock(); defer { lock.unlock() }
             samples[policy] = Sample(rtt: rtt, atNs: now)
             displayLatencies[policy] = max(0, Int((rtt * 1000).rounded()))
+            displayLatenciesTs[policy] = now
             failures.removeValue(forKey: policy)
             return
         }
+        recordFailure(policy)
+        let consecutive: Int = {
+            lock.lock(); defer { lock.unlock() }
+            return failures[policy]?.consecutive ?? 1
+        }()
+        guard consecutive >= Self.streamProbeFailureThreshold else { return }
         lock.lock()
         samples.removeValue(forKey: policy)
         displayLatencies[policy] = -1
+        displayLatenciesTs[policy] = DispatchTime.now().uptimeNanoseconds
         lock.unlock()
-        recordFailure(policy)
     }
 
     /// 拨号失败时记一笔，连续失败按分阶段指数拉长冷却期，同时拉低节点与站点/ASN 成功率，
@@ -325,6 +337,7 @@ final class LatencyStore: @unchecked Sendable {
             failures.removeValue(forKey: engine)
             if displayLatencies[engine] == -1 {
                 displayLatencies.removeValue(forKey: engine)
+                displayLatenciesTs.removeValue(forKey: engine)
             }
             lastSuccess[engine] = now
             Self.applySuccessLocked(to: &nodeStats[engine], latencySec: observedSec, nowTs: nowTs)
@@ -455,10 +468,18 @@ final class LatencyStore: @unchecked Sendable {
     }
 
     /// 供 UI 展示的最新测速结果快照（策略名 → 毫秒；-1 表示最近一次探测超时/失败），
-    /// 不随 600s 选路过期而清空。
+    /// 超过选路过期窗口的值不再下发，避免陈旧值冒充新结果。
     func displaySnapshot() -> [String: Int] {
+        let now = DispatchTime.now().uptimeNanoseconds
         lock.lock(); defer { lock.unlock() }
-        return displayLatencies
+        var out: [String: Int] = [:]
+        out.reserveCapacity(displayLatencies.count)
+        for (k, v) in displayLatencies {
+            if let ts = displayLatenciesTs[k], now &- ts <= staleIntervalNsValue {
+                out[k] = v
+            }
+        }
+        return out
     }
 
     /// 手动新一轮测速开始前清空本轮目标的展示延迟（不动选路用 `samples`），
@@ -468,14 +489,16 @@ final class LatencyStore: @unchecked Sendable {
         if let policies {
             for p in policies {
                 displayLatencies.removeValue(forKey: p)
+                displayLatenciesTs.removeValue(forKey: p)
             }
         } else {
             displayLatencies.removeAll(keepingCapacity: true)
+            displayLatenciesTs.removeAll(keepingCapacity: true)
         }
     }
 
     /// 该节点是否在失败冷却期内（连续失败次数需达到 `maxFailedTimes`）。
-    func isFailing(_ engine: String, isUDP: Bool = false, maxFailedTimes: Int = 1) -> Bool {
+    func isFailing(_ engine: String, isUDP: Bool = false, maxFailedTimes: Int = 2) -> Bool {
         let now = DispatchTime.now().uptimeNanoseconds
         lock.lock(); defer { lock.unlock() }
         guard let st = (isUDP ? udpFailures[engine] : failures[engine]) else { return false }
@@ -733,6 +756,8 @@ final class LatencyStore: @unchecked Sendable {
     func forget(engine: String) {
         lock.lock(); defer { lock.unlock() }
         samples.removeValue(forKey: engine)
+        displayLatencies.removeValue(forKey: engine)
+        displayLatenciesTs.removeValue(forKey: engine)
         failures.removeValue(forKey: engine)
         udpFailures.removeValue(forKey: engine)
         lastSuccess.removeValue(forKey: engine)
@@ -1019,7 +1044,7 @@ extension LatencyStore {
 
     /// url-test 策略组选择：过滤 failing 节点，带 tolerance 容差防抖；全 failing 时退回最低 RTT。
     func selectURLTest(group: String, members: [String], toleranceMs: Int = 50,
-                       maxFailedTimes: Int = 1) -> String? {
+                       maxFailedTimes: Int = 2) -> String? {
         guard !members.isEmpty else { return nil }
         let nowNs = DispatchTime.now().uptimeNanoseconds
         lock.lock()

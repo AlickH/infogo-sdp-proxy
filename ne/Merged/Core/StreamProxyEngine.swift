@@ -49,6 +49,11 @@ final class StreamProxyEngine: TunnelEngine {
     /// 没变的不重建——用户改一条规则不该把 160 个上游全部重拨。
     var upstreamFingerprints: [String: String] = [:]
     let handleLock = NSLock()
+    /// 跨批次探测登记（`handleLock` 保护）：策略名 → 在飞探测代次与合并等待者。
+    /// 多批次（定时/手动/复测）同测一个节点时只保留先行者，后来者挂等待者收尾，旧结果不覆盖新结果。
+    private var probeGenerations: [String: UInt64] = [:]
+    private var probeWaiters: [String: [() -> Void]] = [:]
+    private var probeGenerationCounter: UInt64 = 0
     /// UDP 5-tuple 会话：key = policy|src:port|dst:port
     var udpFlows: [String: UDPFlow] = [:]
     let udpLock = NSLock()
@@ -776,8 +781,10 @@ final class StreamProxyEngine: TunnelEngine {
             let timeoutsSnap: [String: TimeInterval]
             let expectedSnap: [String: String]
             let completion: (() -> Void)?
+            weak var owner: StreamProxyEngine?
             var nextIndex = 0
             var inFlight = 0
+            var completionFired = false
             let maxInFlight = 8
 
             init(policies: [String],
@@ -808,10 +815,34 @@ final class StreamProxyEngine: TunnelEngine {
                 }
                 let done = (inFlight == 0 && nextIndex >= policies.count)
                 lock.unlock()
-                if done { completion?() }
+                if done { fireCompletion() }
+            }
+
+            private func fireCompletion() {
+                lock.lock()
+                if completionFired { lock.unlock(); return }
+                completionFired = true
+                lock.unlock()
+                completion?()
             }
 
             private func launch(_ policy: String) {
+                // 跨批合并：同节点已有在飞探测时挂等待者，不重复拨号；其结果即本批结果。
+                let token: UInt64
+                if let owner {
+                    owner.handleLock.lock()
+                    if owner.probeGenerations[policy] != nil {
+                        owner.probeWaiters[policy, default: []].append { self.onOneFinished() }
+                        owner.handleLock.unlock()
+                        return
+                    }
+                    owner.probeGenerationCounter &+= 1
+                    token = owner.probeGenerationCounter
+                    owner.probeGenerations[policy] = token
+                    owner.handleLock.unlock()
+                } else {
+                    token = 0
+                }
                 let t = targetsSnap[policy] ?? defaultTarget
                 let to = timeoutsSnap[policy] ?? defaultTimeout
                 let expected = expectedSnap[policy] ?? ""
@@ -820,13 +851,32 @@ final class StreamProxyEngine: TunnelEngine {
                     timeout: to,
                     expectedStatus: expected
                 ) { ms in
-                    LatencyStore.shared.reportStreamProbe(policy: policy,
-                                                          rtt: ms.map { $0 / 1000.0 })
-                    self.onOneFinished()
+                    self.finishProbe(policy: policy, token: token, ms: ms)
                 }
                 if !started {
-                    onOneFinished()
+                    finishProbe(policy: policy, token: token, ms: nil, report: false)
                 }
+            }
+
+            private func finishProbe(policy: String, token: UInt64, ms: Double?, report: Bool = true) {
+                var waiters: [() -> Void] = []
+                var isCurrent = owner == nil
+                if let owner {
+                    owner.handleLock.lock()
+                    if owner.probeGenerations[policy] == token {
+                        owner.probeGenerations.removeValue(forKey: policy)
+                        waiters = owner.probeWaiters.removeValue(forKey: policy) ?? []
+                        isCurrent = true
+                    }
+                    owner.handleLock.unlock()
+                }
+                if report, isCurrent {
+                    LatencyStore.shared.reportStreamProbe(policy: policy,
+                                                          rtt: ms.map { $0 / 1000.0 })
+                }
+                onOneFinished()
+                // 本批结果已写入 LatencyStore 后再收尾合并批次，其完成快照才能读到该值。
+                waiters.forEach { $0() }
             }
 
             private func onOneFinished() {
@@ -845,7 +895,7 @@ final class StreamProxyEngine: TunnelEngine {
                 if let nextPolicy {
                     launch(nextPolicy)
                 } else if allDone {
-                    completion?()
+                    fireCompletion()
                 }
             }
         }
@@ -859,6 +909,7 @@ final class StreamProxyEngine: TunnelEngine {
             expectedSnap: expectedSnap,
             completion: completion
         )
+        batch.owner = self
         batch.start()
     }
 

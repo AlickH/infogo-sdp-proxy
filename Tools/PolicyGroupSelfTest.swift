@@ -29,13 +29,16 @@ struct PolicyGroupSelfTest {
         let third = store.selectURLTest(group: "Auto", members: ["N1", "N2", "N3"], toleranceMs: 50)
         check(third == "N3", "switches to N3 when 60ms faster (> tolerance 50ms)")
 
-        // 2. Current member failing -> immediate switch regardless of tolerance
+        // 2. Current member failing (2 consecutive, default threshold) -> immediate switch
+        store.recordFailure("N3")
         store.recordFailure("N3")
         let fourth = store.selectURLTest(group: "Auto", members: ["N1", "N2", "N3"], toleranceMs: 50)
         check(fourth == "N1", "failing N3 immediately switches to healthy N1")
 
         // 3. All members failing -> fallback to lowest RTT
         store.recordFailure("N1")
+        store.recordFailure("N1")
+        store.recordFailure("N2")
         store.recordFailure("N2")
         let fifth = store.selectURLTest(group: "Auto", members: ["N1", "N2", "N3"], toleranceMs: 50)
         check(fifth == "N3", "all failing falls back to lowest RTT N3 (40ms)")

@@ -1477,7 +1477,7 @@ struct ProxyGroupEditSheet: View {
                             .frame(width: 60)
                             .multilineTextAlignment(.trailing)
                             .disabled(readOnly)
-                        Text("次（0=默认 1）")
+                        Text("次（0=默认 2）")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }

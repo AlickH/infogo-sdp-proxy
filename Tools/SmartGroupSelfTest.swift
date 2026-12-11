@@ -28,6 +28,7 @@ struct SmartGroupSelfTest {
 
         // 失败冷却：失败后 isFailing，成功后清掉并记录时间
         store.recordFailure("node-fail")
+        store.recordFailure("node-fail")
         check("拨号失败进入冷却", store.isFailing("node-fail"))
         check("失败不产生 lastSuccess", store.lastSuccess(for: "node-fail") == nil)
         store.recordSuccess("node-fail")
@@ -101,7 +102,7 @@ struct SmartGroupSelfTest {
         store.recordSuccess("node-a", connectMs: 35, host: "dns.google", asn: 15169, isUDP: true)
         store.recordFailure("node-b", host: "dns.google", asn: 15169, isUDP: true)
         check("UDP 失败进入独立冷却且不影响 TCP",
-              store.isFailing("node-b", isUDP: true) && !store.isFailing("node-b", isUDP: false))
+              store.isFailing("node-b", isUDP: true, maxFailedTimes: 1) && !store.isFailing("node-b", isUDP: false))
         let udpScoreA = store.smartScore(for: "node-a", site: "google", asn: 15169, preferASN: false, isUDP: true)
         let udpScoreB = store.smartScore(for: "node-b", site: "google", asn: 15169, preferASN: false, isUDP: true)
         check("UDP 独立评分反映 UDP 质量", udpScoreA < udpScoreB, "\(udpScoreA) vs \(udpScoreB)")
@@ -153,14 +154,19 @@ struct SmartGroupSelfTest {
         store.resetSmartStats()
         check("resetSmartStats 清空失败冷却", !store.isFailing("node-reset"))
 
-        // 流式探测超时：清除旧样本、记录展示超时(-1)、标记失败；恢复后清掉失败并更新毫秒
+        // 流式探测：单次失败保留，连续两次失败才清样本/展示-1/判失败；恢复后更新毫秒
         store.reportStreamProbe(policy: "stream-timeout", rtt: 0.050)
         check("流式测速成功写入样本与展示缓存",
               store.latency(for: "stream-timeout") == 0.050
               && store.displaySnapshot()["stream-timeout"] == 50
               && !store.isFailing("stream-timeout"))
         store.reportStreamProbe(policy: "stream-timeout", rtt: nil)
-        check("流式测速超时清除样本、展示为-1并标记失败",
+        check("单次探测失败保留样本与展示值且不判失败",
+              store.latency(for: "stream-timeout") == 0.050
+              && store.displaySnapshot()["stream-timeout"] == 50
+              && !store.isFailing("stream-timeout"))
+        store.reportStreamProbe(policy: "stream-timeout", rtt: nil)
+        check("连续两次探测失败清除样本、展示为-1并标记失败",
               store.latency(for: "stream-timeout") == nil
               && store.displaySnapshot()["stream-timeout"] == -1
               && store.isFailing("stream-timeout"))
@@ -176,7 +182,10 @@ struct SmartGroupSelfTest {
         check("url-test 初始选择更快的 u1",
               store.selectURLTest(group: "G-URL", members: ["u1", "u2"]) == "u1")
         store.reportStreamProbe(policy: "u1", rtt: nil)
-        check("url-test 在 u1 超时后自动切换至 u2",
+        check("url-test 在 u1 单次失败后仍保持 u1",
+              store.selectURLTest(group: "G-URL", members: ["u1", "u2"]) == "u1")
+        store.reportStreamProbe(policy: "u1", rtt: nil)
+        check("url-test 在 u1 连续失败后自动切换至 u2",
               store.selectURLTest(group: "G-URL", members: ["u1", "u2"]) == "u2")
 
         // GroupProbeScheduler 支持 url-test / fallback / smart / load-balance 且遵守 lazy
