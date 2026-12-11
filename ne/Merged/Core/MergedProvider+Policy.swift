@@ -1064,6 +1064,13 @@ extension MergedProvider {
         Diag.log("rule", "规则表更新（配置/组选择变化）")
         let previousTunnelCIDRs = Set(d.ruleTunnelIPv4CIDRs())
         d.setRuleEngine(rebuilt)
+        DnsProxy.setProxiedEncryptedDNSHandler(Self.makeProxiedEncryptedDNSHandler(
+            ruleEngine: rebuilt,
+            routingMode: Self.routingMode(cfg),
+            globalProxy: (cfg["globalProxy"] as? String)?.trimmingCharacters(in: .whitespaces) ?? "",
+            outboundDomains: Self.outboundServerDomains(profile: profile),
+            dnsUpstreams: (cfg["dnsUpstreams"] as? [String]) ?? []
+        ))
         // 标准接管下 utun 的 includedRoutes 里有规则网段。新增/删除一条
         // `IP-CIDR,...,WG/TS` 规则时，只换规则表不够：内核不会把包送进来。
         // 网段没变就不动网络设置，避免每次改域名规则都重建隧道。

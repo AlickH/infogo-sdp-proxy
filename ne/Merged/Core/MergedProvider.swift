@@ -1570,7 +1570,7 @@ extension MergedProvider: ExternalControllerBackend {
     /// 构造加密 DNS 跟随出站模式（`encrypted-dns-follow-outbound-mode`）处理器：
     /// 开启后按当前出站模式（全局/规则）通过 `ProxyDialer` + `BoringTLSStream` 转发 DoH/DoT 查询，
     /// 并对代理服务器自身域名与 DNS 上游主机名严格直连防回环。
-    private static func makeProxiedEncryptedDNSHandler(
+    static func makeProxiedEncryptedDNSHandler(
         ruleEngine: RuleEngine?,
         routingMode: RoutingMode,
         globalProxy: String,
