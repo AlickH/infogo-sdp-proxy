@@ -399,6 +399,11 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     // 流
     private var streams: [UInt64: QUICStreamState] = [:]
+    /// `streams` 的 id 升序视图，与字典同步增删；发送路径按序迭代它，不再逐帧排序。
+    private var orderedStreamIDs: [UInt64] = []
+    /// 当前有可发送数据的流 id（重传、待发字节或未发 FIN 之一）。发送循环用它
+    /// 代替逐包遍历全部流。
+    private var sendableStreamIDs: Set<UInt64> = []
     private var nextLocalStreamID: UInt64 = 0
     /// 客户端发起的单向流从 2 开始（id % 4 == 2）。
     private var nextLocalUniStreamID: UInt64 = 2
@@ -599,7 +604,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             // （例如 TLS 1.3 的服务端客户端证书校验）总是在客户端本地握手
             // 完成之后才到，调用方可能刚好在这个窗口里开流。
             stream.failure = self.closeFailure
-            self.streams[id] = stream
+            self.registerStream(stream)
             self.noteBusinessActivity()
             self.qlog?.event("transport:stream_created", ["stream_id": id])
             return SwiftQUICStream(connection: self, state: stream)
@@ -616,7 +621,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             stream.maxStreamData = self.peerMaxStreamDataForLocalStream(unidirectional: true)
             stream.recvLimit = 0
             stream.failure = self.closeFailure
-            self.streams[id] = stream
+            self.registerStream(stream)
             self.qlog?.event("transport:stream_created", ["stream_id": id,
                                                           "unidirectional": true])
             return SwiftQUICStream(connection: self, state: stream)
@@ -1691,6 +1696,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             stream.retransmitHead = 0
             stream.finSent = false
             stream.streamDataBlockedSentAt = nil
+            updateSendableStream(stream)
         }
         streamsBlockedBidiSentAt = nil
         streamsBlockedUniSentAt = nil
@@ -2476,7 +2482,11 @@ final class SwiftQUICConnection: @unchecked Sendable {
         case .resetStream(let id, _, let finalSize):
             handleResetStream(id: id, finalSize: finalSize)
         case .stopSending(let id, _):
-            if let stream = streams[id] { stream.sendStopped = true; sendPending() }
+            if let stream = streams[id] {
+                stream.sendStopped = true
+                updateSendableStream(stream)
+                sendPending()
+            }
         case .maxData(let maximum):
             if maximum > peerMaxData {
                 peerMaxData = maximum
@@ -2771,6 +2781,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 if length > 0, stream.acked.nextMissing(from: offset) < end {
                     stream.retransmit.append(offset..<end)
                 }
+                updateSendableStream(stream)
             case .control:
                 flowControlDirty = true
             case .reliableControl(let frame):
@@ -3095,6 +3106,56 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     // MARK: - 流
 
+    /// `streams` 新增流必须同时登记到 `orderedStreamIDs` 与 `sendableStreamIDs`。
+    private func registerStream(_ stream: QUICStreamState) {
+        streams[stream.id] = stream
+        orderedStreamIDs.insert(stream.id, at: orderedStreamIndex(stream.id))
+        updateSendableStream(stream)
+    }
+
+    private func unregisterStream(_ stream: QUICStreamState) {
+        streams.removeValue(forKey: stream.id)
+        let index = orderedStreamIndex(stream.id)
+        if index < orderedStreamIDs.count, orderedStreamIDs[index] == stream.id {
+            orderedStreamIDs.remove(at: index)
+        }
+        sendableStreamIDs.remove(stream.id)
+    }
+
+    private func removeAllStreams() {
+        streams.removeAll()
+        orderedStreamIDs.removeAll()
+        sendableStreamIDs.removeAll()
+    }
+
+    /// `orderedStreamIDs` 里第一个 >= id 的下标。
+    private func orderedStreamIndex(_ id: UInt64) -> Int {
+        var low = 0
+        var high = orderedStreamIDs.count
+        while low < high {
+            let mid = (low + high) / 2
+            if orderedStreamIDs[mid] < id {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low
+    }
+
+    /// 流状态变化后刷新 `sendableStreamIDs`。集合谓词与发送循环的
+    /// `hasOutgoingWork` 一致：有重传、待发字节或未发 FIN 的可发送流即计入。
+    private func updateSendableStream(_ stream: QUICStreamState) {
+        let sendable = stream.canSend
+            && (stream.hasRetransmit || stream.sentOffset < stream.sendEndOffset
+                || (stream.finQueued && !stream.finSent))
+        if sendable {
+            sendableStreamIDs.insert(stream.id)
+        } else {
+            sendableStreamIDs.remove(stream.id)
+        }
+    }
+
     private func handleStreamFrame(id: UInt64, offset: UInt64, fin: Bool,
                                    data: [UInt8]) {
         data.withUnsafeBufferPointer { buf in
@@ -3212,7 +3273,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         stream.recvLimit = bidirectional ? localMaxStreamDataBidiRemote
                                          : localMaxStreamDataUni
         stream.maxStreamData = peerSendLimit(for: stream)
-        streams[id] = stream
+        registerStream(stream)
         let handle = SwiftQUICStream(connection: self, state: stream)
         qlog?.event("transport:stream_created", [
             "stream_id": id, "peer_initiated": true,
@@ -3373,7 +3434,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         if stream.peerInitiated {
             closedStreamIDs.insert(stream.id..<(stream.id + 1))
         }
-        streams.removeValue(forKey: stream.id)
+        unregisterStream(stream)
     }
 
     private func noteBusinessActivity() {
@@ -3411,6 +3472,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
         if !data.isEmpty { noteBusinessActivity() }
         stream.sendData.append(contentsOf: data)
+        updateSendableStream(stream)
         completion(nil)
         sendPending()
     }
@@ -3445,6 +3507,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     func streamFinishSend(stream: QUICStreamState) {
         stream.finQueued = true
+        updateSendableStream(stream)
         sendPending()
     }
 
@@ -3475,7 +3538,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         if stream.peerInitiated {
             closedStreamIDs.insert(stream.id..<(stream.id + 1))
         }
-        streams.removeValue(forKey: stream.id)
+        unregisterStream(stream)
         sendPending()
     }
 
@@ -3858,7 +3921,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 || hasPendingControlFrames
                 || flowControlDirty
                 || pendingDatagramsHead < pendingDatagrams.count
-                || streams.values.contains { $0.canSend && ($0.hasRetransmit || $0.sentOffset < $0.sendEndOffset || ($0.finQueued && !$0.finSent)) }
+                || !sendableStreamIDs.isEmpty
             if let ack = ackStates[space]?.frameForSending(
                 now: now, forceIfAny: hasOutgoingWork) {
                 QUICFrame.ack(ack).append(to: &writer)
@@ -4135,13 +4198,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
     ) -> (streamID: UInt64, offset: UInt64, length: Int, fin: Bool)? {
         guard maxBytes > 12 else { return nil }
         let connectionSent = connectionSentTotal
-        let orderedIDs: [UInt64]
-        if streams.count <= 1 {
-            orderedIDs = Array(streams.keys)
-        } else {
-            orderedIDs = streams.keys.sorted()
-        }
-        for id in orderedIDs {
+        for id in orderedStreamIDs {
             guard let stream = streams[id], !stream.cancelled, !stream.sendStopped else {
                 continue
             }
@@ -4163,13 +4220,16 @@ final class SwiftQUICConnection: @unchecked Sendable {
                     continue
                 }
             }
-            if let chunk = retransmitStreamChunk(stream: stream, maxBytes: maxBytes) {
+            let retransmit = retransmitStreamChunk(stream: stream, maxBytes: maxBytes)
+            updateSendableStream(stream)
+            if let chunk = retransmit {
                 QUICFrame.stream(streamID: chunk.streamID, offset: chunk.offset,
                                  fin: chunk.fin, data: chunk.data).append(to: &writer)
                 return (chunk.streamID, chunk.offset, chunk.data.count, chunk.fin)
             }
             if stream.finQueued && !stream.finSent && stream.sentOffset == stream.sendEndOffset {
                 stream.finSent = true
+                updateSendableStream(stream)
                 writer.appendVarint(0x08 | 0x04 | 0x02 | 0x01)
                 writer.appendVarint(id)
                 writer.appendVarint(stream.sentOffset)
@@ -4203,6 +4263,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 stream.finSent = true
                 fin = true
             }
+            updateSendableStream(stream)
             writer.appendVarint(0x08 | 0x04 | 0x02 | (fin ? 0x01 : 0x00))
             writer.appendVarint(id)
             writer.appendVarint(offset)
@@ -4216,13 +4277,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private func nextStreamChunk(maxBytes: Int) -> StreamChunk? {
         guard maxBytes > 12 else { return nil }
         let connectionSent = connectionSentTotal
-        let orderedIDs: [UInt64]
-        if streams.count <= 1 {
-            orderedIDs = Array(streams.keys)
-        } else {
-            orderedIDs = streams.keys.sorted()
-        }
-        for id in orderedIDs {
+        for id in orderedStreamIDs {
             guard let stream = streams[id], !stream.cancelled, !stream.sendStopped else {
                 continue
             }
@@ -4245,11 +4300,14 @@ final class SwiftQUICConnection: @unchecked Sendable {
                     continue
                 }
             }
-            if let chunk = retransmitStreamChunk(stream: stream, maxBytes: maxBytes) {
+            let retransmit = retransmitStreamChunk(stream: stream, maxBytes: maxBytes)
+            updateSendableStream(stream)
+            if let chunk = retransmit {
                 return chunk
             }
             if stream.finQueued && !stream.finSent && stream.sentOffset == stream.sendEndOffset {
                 stream.finSent = true
+                updateSendableStream(stream)
                 return StreamChunk(streamID: id, offset: stream.sentOffset,
                                    data: [], fin: true)
             }
@@ -4281,6 +4339,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 stream.finSent = true
                 fin = true
             }
+            updateSendableStream(stream)
             return StreamChunk(streamID: id, offset: offset, data: data, fin: fin)
         }
         return nil
@@ -4792,7 +4851,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
         staleRebindPath?.cancel()
         staleRebindPath = nil
-        streams.removeAll()
+        removeAllStreams()
         pendingDatagrams.removeAll()
         onStateChange?(.closed)
     }
