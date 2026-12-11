@@ -196,7 +196,7 @@
 - [~] 4.1 A/B `tcp-buffer-size`：262144 / 131072 / 65536 三档，测本机 100 MB 上下行、WAN 100 MB 上下行、1024 空闲连接 footprint；节点不能是瓶颈。
 - [ ] 4.2 若吞吐无显著回归，macOS 选 65536 或 131072；把 YAML 注释改成“本机拼接缓冲，不是 WAN 窗口”。
 - [ ] 4.3 `NativeRelay.readBuf`：首次读时懒分配，或降到 16 KiB，或从共享池取；测 1024 并发 CPU 与内存。
-- [ ] 4.4 `InternalSocksHandshake`：评估共享队列/无队列状态机，减少每连接一个 `DispatchQueue` 和两个 `DispatchSource`；测建连 p99。
+- [~] 4.4 `InternalSocksHandshake`：评估共享队列/无队列状态机，减少每连接一个 `DispatchQueue` 和两个 `DispatchSource`；测建连 p99。
 - [ ] 4.5 验收：1024 并发 footprint 相对基线下降；吞吐回归 ≤ 3%；握手错误率不升。
 
 ---
@@ -242,7 +242,7 @@
 
 - [x] 4.1 `l3BytesUp/Down` 改批内累加或原子计数器，去掉每包锁。
 - [~] 4.2 `flowKernelSource` 支持批内快照；无 flow key 的包走批量 fallback。
-- [ ] 4.3 `TunnelRequestLog` 字节更新按 N 包/100 ms 提交，FIN/RST 立即结束；`Meta` 保持 autoclosure。
+- [~] 4.3 `TunnelRequestLog` 字节更新按 N 包/100 ms 提交，FIN/RST 立即结束；`Meta` 保持 autoclosure。
 - [x] 4.4 `PcapSink` 在未抓包时不再每包加锁：停止抓包时把 `pcapSink` 置 nil，或用原子 active 标志。
 - [ ] 4.5 测试：WG/TS 100 MB 上下行、1024 并发；统计锁次数。
 - [ ] 4.6 验收：L3 CPU/100 MB 下降；请求记录字节数准确到采样粒度；pcap 功能不变。
@@ -309,6 +309,8 @@
 | `b653510` | 组解析缓存按 LatencyStore healthEpoch 显式失效 | smart 45/45；typecheck 0 error |
 | `0055efb` | flowKernelSource 活跃时间 1 秒粒度刷新 | Swift 编译 0 error |
 | `4ca5245` | PROCESS 异步查询服务自检（fake helper） | 8/8 PASS |
+| `b82cd28` | TunnelRequestLog 首包 meta/begin 移出表锁 | Swift 编译 0 error |
+| `89c87aa` | SOCKS 握手超时改用 asyncAfter，去掉每连接计时源 | 握手自检全 PASS |
 
 构建说明：`xcodebuild -scheme FlameNE` 的 Swift 编译阶段通过；本机无可用
 签名身份，最终停在 `Embed FlameHelper` 脚本的 codesign，属环境问题，
@@ -317,10 +319,10 @@
 
 剩余优先项：P0-1.4 的 pump 挂起/回放用例与 1.5 验收、P0-2.4/2.5 50/100
 成员基准、P0-3.5、P1-4 三档 A/B、P2-1 lwip-direct 阶段 A A/B、P2-4.2 批内
-快照、P2-4.3 TunnelRequestLog 批量提交、P2-4.5/4.6 锁统计与验收、P3-1.4、
-P3-2.6、P3-3.1（评估后需产品决策或额外活跃计数）、P3-3.4、第 0 章基线与
-第 5 章指标/E2E/文档。真机与吞吐/footprint 验收需要在用户醒来、可重启
-隧道后执行；本轮无隧道内 E2E。
+快照、P2-4.3 锁内批量提交（已减少首包锁持有）、P2-4.5/4.6 锁统计与验收、
+P3-1.4、P3-2.6、P3-3.1（评估后需产品决策或额外活跃计数）、P3-3.4、第 0 章
+基线与第 5 章指标/E2E/文档。真机与吞吐/footprint 验收需要在用户醒来、
+可重启隧道后执行；本轮无隧道内 E2E。
 
 ## 5. 横切工作
 
