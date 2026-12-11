@@ -575,6 +575,8 @@ protocol Hysteria2StreamHandle: AnyObject, Sendable {
 
 /// 一个 Hysteria2 UDP 会话（DATAGRAM 的 sessionID）。
 protocol Hysteria2UDPHandle: AnyObject, Sendable {
+    /// completion 恰好调用一次：数据报交给 QUIC 层后，或该数据报失败时。
+    /// 实现可以把数据报合并到突发批次后统一发送。
     func send(_ payload: Data, host: String, port: UInt16,
               completion: @escaping (Error?) -> Void)
     func receive() -> (payload: Data, address: String)?
@@ -635,6 +637,11 @@ final class Hysteria2UDPTransport: UDPFlowTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var closed = false
 
+    /// 数据报异步发送失败（待发队列满、会话已关闭、QUIC 层拒绝）的计数。
+    /// 每包都会走完成回调，回调闭包不捕获实例，避免每包一次上下文分配。
+    private static let sendFailureLock = NSLock()
+    nonisolated(unsafe) private static var sendFailureCount: UInt64 = 0
+
     var isEndpointIndependent: Bool { true }
 
     init(session: any Hysteria2UDPHandle) {
@@ -649,8 +656,21 @@ final class Hysteria2UDPTransport: UDPFlowTransport, @unchecked Sendable {
         guard payload.count <= 4096 else {
             return DialerError.badConfig("hysteria2 UDP 载荷 \(payload.count)B 超过协议上限 4096B")
         }
-        session.send(payload, host: host, port: port) { _ in }
+        session.send(payload, host: host, port: port) { error in
+            if let error { Hysteria2UDPTransport.recordSendFailure(error) }
+        }
         return nil
+    }
+
+    /// 失败日志按累计次数取 2 的幂次记录：正常路径不写日志，过载丢弃时
+    /// 日志指数级稀疏，不会让日志本身放大过载。
+    private static func recordSendFailure(_ error: Error) {
+        sendFailureLock.lock()
+        sendFailureCount &+= 1
+        let total = sendFailureCount
+        sendFailureLock.unlock()
+        guard total == 1 || total & (total &- 1) == 0 else { return }
+        HysteriaLog.log("hysteria2 UDP 数据报发送失败（累计 \(total)）：\(error.localizedDescription)")
     }
 
     func receive() -> (payload: Data, address: String)? {

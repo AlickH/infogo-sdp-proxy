@@ -80,6 +80,23 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
     private var sessions: [UInt32: Hysteria2SwiftUDPSession] = [:]
     private var nextSessionID: UInt32
 
+    /// 待发 UDP 数据报：`sendUDP` 只入队，drain 到客户端 queue 后统一构造帧并发送。
+    /// 列表与 `udpDrainScheduled` 由 `udpSendLock` 保护，`sendUDP` 可从任意线程调用。
+    private struct PendingUDPDatagram {
+        let payload: Data
+        let host: String
+        let port: UInt16
+        let sessionID: UInt32
+        let completion: (Error?) -> Void
+    }
+
+    /// 待发列表上限：满后新数据报不入队，按丢弃处理。
+    private static let maxPendingUDPDatagrams = 256
+    private let udpSendLock = NSLock()
+    private var pendingUDPDatagrams: [PendingUDPDatagram] = []
+    private var udpDrainScheduled = false
+    private var droppedUDPDatagrams = 0
+
     init(server: String, port: UInt16, sni: String, insecure: Bool, auth: String,
          downBps: UInt64, upBps: UInt64, obfsType: String, obfsPassword: String,
          geckoMin: Int, geckoMax: Int, portRanges: [ClosedRange<UInt16>],
@@ -513,99 +530,148 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
                         address: address, payload: payload)
     }
 
+    /// 把数据报追加进待发列表；只有列表从空变非空时才在客户端 queue 上安排一次
+    /// drain。高 PPS 下每包只做一次加锁入队，不再每包一次 queue.async。
     fileprivate func sendUDP(_ payload: Data, host: String, port: UInt16,
                              sessionID: UInt32,
                              completion: @escaping (Error?) -> Void) {
-        queue.async {
-            guard let datagrams = self.datagrams else {
-                completion(DialerError.transport("QUIC DATAGRAM 未就绪"))
-                return
-            }
-            let limit = datagrams.maxDatagramSize
-            guard limit > 0 else {
-                completion(DialerError.transport("服务端未启用 QUIC DATAGRAM"))
-                return
-            }
-            // hysteria2 协议对单条 UDP 报文有硬上限：sing-quic 的
-            // hysteria2/internal/protocol.MaxUDPSize = 4096（服务端收发两个方向
-            // 都按它限制）。超过上限的载荷服务端会直接丢弃/关闭会话，客户端
-            // 只会表现为回显超时；这里按协议上限明确报错。
-            guard payload.count <= 4096 else {
-                completion(DialerError.badConfig(
-                    "hysteria2 UDP 载荷 \(payload.count)B 超过协议上限 4096B"))
-                return
-            }
-            let address = Hysteria2SwiftClient.address(host, port)
-            let addrUTF8 = address.utf8
-            let addrCount = addrUTF8.count
-            let addrLenVarintLen = QUICVarint.length(UInt64(addrCount))
-            let headerSize = 8 + addrLenVarintLen + addrCount
-            guard headerSize + 1 <= limit else {
-                completion(DialerError.badConfig("UDP 目标地址过长"))
-                return
-            }
-            let maxPayload = limit - headerSize
-            let fragments = max(1, (payload.count + maxPayload - 1) / maxPayload)
-            guard fragments <= 255 else {
-                completion(DialerError.transport("UDP 载荷过大"))
-                return
-            }
-            let packetID = UInt16.random(in: 1...UInt16.max)
+        udpSendLock.lock()
+        guard pendingUDPDatagrams.count < Hysteria2SwiftClient.maxPendingUDPDatagrams else {
+            droppedUDPDatagrams += 1
+            let dropped = droppedUDPDatagrams
+            udpSendLock.unlock()
+            completion(DialerError.transport(
+                "Hysteria2 UDP 待发队列已满（上限 \(Hysteria2SwiftClient.maxPendingUDPDatagrams)），"
+                + "已丢弃该数据报（累计 \(dropped)）"))
+            return
+        }
+        pendingUDPDatagrams.append(PendingUDPDatagram(payload: payload, host: host,
+                                                      port: port, sessionID: sessionID,
+                                                      completion: completion))
+        let needsDrain = !udpDrainScheduled
+        if needsDrain { udpDrainScheduled = true }
+        udpSendLock.unlock()
+        if needsDrain { queue.async { self.drainUDPDatagrams() } }
+    }
 
-            @inline(__always)
-            func buildFragment(index: Int, start: Int, end: Int) -> Data {
-                let chunkLen = end - start
-                var message = Data(capacity: headerSize + chunkLen)
-                var hdr: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
-                    UInt8((sessionID >> 24) & 0xff),
-                    UInt8((sessionID >> 16) & 0xff),
-                    UInt8((sessionID >> 8) & 0xff),
-                    UInt8(sessionID & 0xff),
-                    UInt8((packetID >> 8) & 0xff),
-                    UInt8(packetID & 0xff),
-                    UInt8(index),
-                    UInt8(fragments)
-                )
-                withUnsafeBytes(of: &hdr) { message.append(contentsOf: $0) }
-                message.append(contentsOf: QUICVarint.encode(UInt64(addrCount)))
-                message.append(contentsOf: addrUTF8)
-                if chunkLen > 0 {
-                    let s = payload.startIndex + start
-                    message.append(payload[s..<(s + chunkLen)])
+    /// 在客户端 queue 上处理一轮待发快照：每条仍按原逻辑构造帧、校验、分片、发送。
+    /// `udpDrainScheduled` 保证同一时刻只有一个 drain；drain 期间新追加的数据报
+    /// 由末尾的下一轮 drain 接走，不会丢，也不会为每包单独 queue.async。
+    private func drainUDPDatagrams() {
+        udpSendLock.lock()
+        let batch = pendingUDPDatagrams
+        pendingUDPDatagrams.removeAll(keepingCapacity: true)
+        udpSendLock.unlock()
+
+        let datagrams = self.datagrams
+        // 对端 DATAGRAM 上限在同一条连接内稳定：整批只读一次，省掉每包一次
+        // cross-queue 同步读取。
+        let limit = datagrams?.maxDatagramSize ?? 0
+        if let datagrams, limit > 0 {
+            for item in batch {
+                sendUDPDatagram(item, over: datagrams, limit: limit)
+            }
+        } else {
+            let message = datagrams == nil
+                ? "QUIC DATAGRAM 未就绪"
+                : "服务端未启用 QUIC DATAGRAM"
+            let error = DialerError.transport(message)
+            for item in batch { item.completion(error) }
+        }
+
+        udpSendLock.lock()
+        let needsNextDrain = !pendingUDPDatagrams.isEmpty
+        if !needsNextDrain { udpDrainScheduled = false }
+        udpSendLock.unlock()
+        if needsNextDrain { queue.async { self.drainUDPDatagrams() } }
+    }
+
+    /// 构造一条 hysteria2 udpMessage（按需分片）交给 QUIC DATAGRAM 层。
+    /// 校验与逐包发送时一致；completion 恰好调用一次。
+    private func sendUDPDatagram(_ item: PendingUDPDatagram,
+                                 over datagrams: SwiftQUICDatagramTransport,
+                                 limit: Int) {
+        let payload = item.payload
+        let sessionID = item.sessionID
+        // hysteria2 协议对单条 UDP 报文有硬上限：sing-quic 的
+        // hysteria2/internal/protocol.MaxUDPSize = 4096（服务端收发两个方向
+        // 都按它限制）。超过上限的载荷服务端会直接丢弃/关闭会话，客户端
+        // 只会表现为回显超时；这里按协议上限明确报错。
+        guard payload.count <= 4096 else {
+            item.completion(DialerError.badConfig(
+                "hysteria2 UDP 载荷 \(payload.count)B 超过协议上限 4096B"))
+            return
+        }
+        let address = Hysteria2SwiftClient.address(item.host, item.port)
+        let addrUTF8 = address.utf8
+        let addrCount = addrUTF8.count
+        let addrLenVarintLen = QUICVarint.length(UInt64(addrCount))
+        let headerSize = 8 + addrLenVarintLen + addrCount
+        guard headerSize + 1 <= limit else {
+            item.completion(DialerError.badConfig("UDP 目标地址过长"))
+            return
+        }
+        let maxPayload = limit - headerSize
+        let fragments = max(1, (payload.count + maxPayload - 1) / maxPayload)
+        guard fragments <= 255 else {
+            item.completion(DialerError.transport("UDP 载荷过大"))
+            return
+        }
+        let packetID = UInt16.random(in: 1...UInt16.max)
+
+        @inline(__always)
+        func buildFragment(index: Int, start: Int, end: Int) -> Data {
+            let chunkLen = end - start
+            var message = Data(capacity: headerSize + chunkLen)
+            var hdr: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+                UInt8((sessionID >> 24) & 0xff),
+                UInt8((sessionID >> 16) & 0xff),
+                UInt8((sessionID >> 8) & 0xff),
+                UInt8(sessionID & 0xff),
+                UInt8((packetID >> 8) & 0xff),
+                UInt8(packetID & 0xff),
+                UInt8(index),
+                UInt8(fragments)
+            )
+            withUnsafeBytes(of: &hdr) { message.append(contentsOf: $0) }
+            message.append(contentsOf: QUICVarint.encode(UInt64(addrCount)))
+            message.append(contentsOf: addrUTF8)
+            if chunkLen > 0 {
+                let s = payload.startIndex + start
+                message.append(payload[s..<(s + chunkLen)])
+            }
+            return message
+        }
+
+        // 单片快速路径（绝大多数 UDP 报文）：省略 NSLock / DispatchGroup 与额外队列切换。
+        if fragments == 1 {
+            let message = buildFragment(index: 0, start: 0, end: payload.count)
+            datagrams.send(message, completion: item.completion)
+            return
+        }
+
+        let errorLock = NSLock()
+        var firstError: Error?
+        let group = DispatchGroup()
+        for index in 0..<fragments {
+            let start = index * maxPayload
+            let end = min(payload.count, start + maxPayload)
+            let message = buildFragment(index: index, start: start, end: end)
+            group.enter()
+            datagrams.send(message) { error in
+                if let error {
+                    errorLock.lock()
+                    if firstError == nil { firstError = error }
+                    errorLock.unlock()
                 }
-                return message
+                group.leave()
             }
-
-            // 单片快速路径（绝大多数 UDP 报文）：省略 NSLock / DispatchGroup 与额外队列切换。
-            if fragments == 1 {
-                let message = buildFragment(index: 0, start: 0, end: payload.count)
-                datagrams.send(message, completion: completion)
-                return
-            }
-
-            let errorLock = NSLock()
-            var firstError: Error?
-            let group = DispatchGroup()
-            for index in 0..<fragments {
-                let start = index * maxPayload
-                let end = min(payload.count, start + maxPayload)
-                let message = buildFragment(index: index, start: start, end: end)
-                group.enter()
-                datagrams.send(message) { error in
-                    if let error {
-                        errorLock.lock()
-                        if firstError == nil { firstError = error }
-                        errorLock.unlock()
-                    }
-                    group.leave()
-                }
-            }
-            group.notify(queue: self.queue) {
-                errorLock.lock()
-                let error = firstError
-                errorLock.unlock()
-                completion(error)
-            }
+        }
+        group.notify(queue: queue) {
+            errorLock.lock()
+            let error = firstError
+            errorLock.unlock()
+            item.completion(error)
         }
     }
 
