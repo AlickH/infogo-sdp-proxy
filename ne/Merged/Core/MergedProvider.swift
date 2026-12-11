@@ -69,7 +69,12 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 测了也不会自动切到最快节点，没必要测；未被任何组引用的节点同理。
     /// 集合在启动时算一次，配置变更后重建。
     var autoGroupMembers: Set<String> = []
-    var autoGroupSpecs: [GroupProbeScheduler.GroupSpec] = []
+    var autoGroupSpecs: [GroupProbeScheduler.GroupSpec] = [] {
+        didSet {
+            let maxInterval = autoGroupSpecs.map { $0.interval > 0 ? $0.interval : 300 }.max() ?? 300
+            LatencyStore.shared.updateStaleWindow(maxGroupIntervalSec: maxInterval)
+        }
+    }
     let groupProbeScheduler = GroupProbeScheduler()
     var lastSelections: [String: String] = [:]
     var lastRouteMode: RoutingMode = .direct
@@ -480,7 +485,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 if let streamEngine = self.streamEngine {
                     let dueNodes = self.groupProbeScheduler.dueNodes(
                         groups: self.autoGroupSpecs,
-                        defaultInterval: 40,
+                        defaultInterval: 300,
                         now: Date(),
                         hitTimestamp: { LatencyStore.shared.lastGroupHitTimestamp($0) }
                     )

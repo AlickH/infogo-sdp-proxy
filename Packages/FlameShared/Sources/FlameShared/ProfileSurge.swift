@@ -1260,7 +1260,10 @@ public enum ProfileSurge {
                 case "url":
                     group.testURL = val
                 case "interval":
-                    if let n = Int(val), n > 0 { group.interval = n }
+                    if let n = Int(val), n > 0 {
+                        group.interval = n
+                        group.hasExplicitInterval = true
+                    }
                 case "timeout":
                     if let n = Int(val), n > 0 {
                         group.timeout = n

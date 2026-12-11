@@ -58,7 +58,11 @@ enum OverviewConnectivityProbe {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         let startedAt = Date()
         do {
-            _ = try await probeSession.data(for: request)
+            let (_, response) = try await probeSession.data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode) else {
+                return 0
+            }
             return max(1, Int(Date().timeIntervalSince(startedAt) * 1000))
         } catch {
             return 0

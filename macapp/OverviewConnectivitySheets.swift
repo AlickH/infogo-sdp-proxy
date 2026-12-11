@@ -287,6 +287,9 @@ private struct OverviewLatencyTargetCard: View {
                         .frame(maxWidth: .infinity, alignment: .center)
                     OverviewLatencyStat(label: "最高", value: item.statistics?.max)
                         .frame(maxWidth: .infinity, alignment: .trailing)
+                    OverviewLatencyStat(label: "成功", value: nil,
+                                        valueText: "\(item.samples.filter { $0 > 0 }.count)/\(item.samples.count)")
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                 }
                 .frame(height: 18)
                 .monospacedDigit()
@@ -367,13 +370,18 @@ private struct OverviewLatencySampleBars: View {
 private struct OverviewLatencyStat: View {
     let label: String
     let value: Int?
+    var valueText: String? = nil
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 2) {
             Text(label)
                 .font(.caption2.weight(.light))
                 .foregroundStyle(.white.opacity(0.70))
-            if let value {
+            if let valueText {
+                Text(valueText)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.white)
+            } else if let value {
                 Text("\(value)")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(.white)

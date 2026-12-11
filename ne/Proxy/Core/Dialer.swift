@@ -623,9 +623,11 @@ final class DialerRegistry: @unchecked Sendable {
                         }
                         if !expectedStatus.isEmpty {
                             let headerStr = String(decoding: data, as: UTF8.self)
-                            if let spaceIdx = headerStr.firstIndex(of: " "),
-                               let code = Int(headerStr[headerStr.index(after: spaceIdx)...].prefix(3)),
-                               !Self.matchesExpectedStatus(code, spec: expectedStatus) {
+                            let code = headerStr.firstIndex(of: " ").flatMap {
+                                Int(headerStr[headerStr.index(after: $0)...].prefix(3))
+                            }
+                            guard let code,
+                                  Self.matchesExpectedStatus(code, spec: expectedStatus) else {
                                 completion(nil)
                                 return
                             }

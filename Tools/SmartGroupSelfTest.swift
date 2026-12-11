@@ -89,6 +89,14 @@ struct SmartGroupSelfTest {
         let scoreB = store.smartScore(for: "node-b", site: "youtube.com", asn: 15169, preferASN: false)
         check("站点级真实延迟优先于全局探针", scoreA < scoreB, "\(scoreA) vs \(scoreB)")
 
+        // 仅探针通过、从未跑真实流量的节点不再吃 neverSucceededPenalty；
+        // 无探针又无成功的节点仍保留罚分。
+        store.reportStreamProbe(policy: "node-probe-only", rtt: 0.05)
+        let probeOnlyScore = store.smartScore(for: "node-probe-only", site: nil, asn: nil, preferASN: false)
+        check("探针通过免除从未成功罚分", probeOnlyScore < 0.10, "\(probeOnlyScore)")
+        let neverAnyScore = store.smartScore(for: "node-never-any", site: nil, asn: nil, preferASN: false)
+        check("无探针无成功仍保留罚分", neverAnyScore > 0.9, "\(neverAnyScore)")
+
         // 快照落盘与加载往返（含 UDP 统计）
         store.recordSuccess("node-a", connectMs: 35, host: "dns.google", asn: 15169, isUDP: true)
         store.recordFailure("node-b", host: "dns.google", asn: 15169, isUDP: true)

@@ -1502,8 +1502,8 @@ final class PacketDispatcher: @unchecked Sendable {
                 let payload = String(text.dropFirst("probe-nodes:".count))
                 let names = (try? JSONDecoder().decode([String].self, from: Data(payload.utf8))) ?? []
                 if names.isEmpty {
-                    LatencyStore.shared.clearDisplayLatencies()
-                    stream.probeAll { completion(stream.latencyJSON().data(using: .utf8)) }
+                    // 显式空列表或解码失败：只回当前快照，不能回退成全量测速。
+                    completion(stream.latencyJSON().data(using: .utf8))
                 } else {
                     LatencyStore.shared.clearDisplayLatencies(for: names)
                     stream.probeAll(autoGroupMembers: Set(names)) {

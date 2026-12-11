@@ -1085,10 +1085,15 @@ final class MergedTunnel: @unchecked Sendable {
         // sendProviderMessage 的回调是 @Sendable，非 Sendable 的 completion
         // 需要显式放行（回调里只解析 JSON 并切回主队列）。
         nonisolated(unsafe) let reply = completion
+        // 显式空列表 = 本组无可测节点，直接返回，不能回退成全量测速。
+        if measure, let policies, policies.isEmpty {
+            DispatchQueue.main.async { reply([:]) }
+            return
+        }
         let body: String
         if !measure {
             body = "latency"
-        } else if let policies, !policies.isEmpty,
+        } else if let policies,
                   let data = try? JSONEncoder().encode(policies),
                   let json = String(data: data, encoding: .utf8) {
             body = "probe-nodes:\(json)"
@@ -1098,7 +1103,9 @@ final class MergedTunnel: @unchecked Sendable {
         withConnectedSession(onDisconnected: {
             DispatchQueue.main.async { reply([:]) }
         }) { session in
-            try? session.sendProviderMessage(Data(body.utf8)) { data in
+            // 测速批次可达分钟级，长超时只兜底发送失败/回调丢失，避免"测速中"状态永久挂起。
+            sendProviderMessageWithTimeout(session, payload: Data(body.utf8),
+                                           timeout: measure ? 900 : 5) { data in
                 var out: [String: Int] = [:]
                 if let data,
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Int] {

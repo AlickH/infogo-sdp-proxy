@@ -128,9 +128,20 @@ final class LatencyStore: @unchecked Sendable {
         1_800_000_000_000,
     ]
 
-    /// 样本超过这个时间就不再可信（网络状况会变；10 分钟以覆盖 interval=300/600 的策略组）
+    /// 样本超过这个时间就不再可信（网络状况会变；下限 600s，随组测速间隔动态放宽，见 `updateStaleWindow`）
     static let staleInterval: TimeInterval = 600
     private static let staleIntervalNs: UInt64 = 600_000_000_000
+    /// 实际生效的过期窗口（纳秒，`lock` 保护；由自动组最大测速间隔推导：`max(600s, 间隔×2)`）。
+    private var staleIntervalNsValue: UInt64 = LatencyStore.staleIntervalNs
+
+    /// 按自动组最大测速间隔放宽选路样本过期窗口，避免间隔大于固定窗口时样本先于下轮探测过期、选优塌陷为首成员。
+    func updateStaleWindow(maxGroupIntervalSec: TimeInterval) {
+        guard maxGroupIntervalSec.isFinite else { return }
+        let clampedSec = min(max(maxGroupIntervalSec * 2, 600), 7 * 24 * 3600)
+        let ns = UInt64(clampedSec * 1_000_000_000)
+        lock.lock(); defer { lock.unlock() }
+        staleIntervalNsValue = ns
+    }
 
     /// 持久化保留期（14 天，对齐 vernesong/mihomo）。
     static let retentionInterval: TimeInterval = 14 * 24 * 3600
@@ -145,7 +156,7 @@ final class LatencyStore: @unchecked Sendable {
         let now = DispatchTime.now().uptimeNanoseconds
         lock.lock(); defer { lock.unlock() }
         guard let s = samples[engine] else { return nil }
-        if now &- s.atNs > Self.staleIntervalNs { return nil }
+        if now &- s.atNs > staleIntervalNsValue { return nil }
         return s.rtt
     }
 
@@ -437,7 +448,7 @@ final class LatencyStore: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         var out: [String: Double] = [:]
         out.reserveCapacity(samples.count)
-        for (k, v) in samples where now &- v.atNs <= Self.staleIntervalNs {
+        for (k, v) in samples where now &- v.atNs <= staleIntervalNsValue {
             out[k] = v.rtt
         }
         return out
@@ -499,7 +510,7 @@ final class LatencyStore: @unchecked Sendable {
         if let ewma = nodeStats[engine]?.ewmaLatency, ewma > 0 {
             return ewma
         }
-        if let s = samples[engine], nowNs &- s.atNs <= Self.staleIntervalNs, s.rtt > 0 {
+        if let s = samples[engine], nowNs &- s.atNs <= staleIntervalNsValue, s.rtt > 0 {
             return s.rtt
         }
         return nil
@@ -516,7 +527,7 @@ final class LatencyStore: @unchecked Sendable {
         let nowNs = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         let probe: Double?
-        if let s = samples[engine], nowNs &- s.atNs <= Self.staleIntervalNs {
+        if let s = samples[engine], nowNs &- s.atNs <= staleIntervalNsValue {
             probe = s.rtt
         } else {
             probe = nil
@@ -592,13 +603,14 @@ final class LatencyStore: @unchecked Sendable {
         let udpNodeCopy = udpNodeStats
         let lastOkCopy = lastSuccess
         let failCopy = failures
+        let staleNsCopy = staleIntervalNsValue
         lock.unlock()
 
         var out: [String: [String: Any]] = [:]
         out.reserveCapacity(names.count)
         for name in names {
             let probe: Double? = samplesCopy[name].flatMap {
-                nowNs &- $0.atNs <= Self.staleIntervalNs ? $0.rtt : nil
+                nowNs &- $0.atNs <= staleNsCopy ? $0.rtt : nil
             }
             let metric = nodeCopy[name]
             let udpMetric = udpNodeCopy[name]
@@ -948,7 +960,9 @@ enum SmartGroupRanking {
                 // 随闲置时间温和衰减，封顶 +0.18s
                 baseLatency += min(0.18, stalePenalty + (age - staleSuccessInterval) / 3600.0 * 0.02)
             }
-        } else {
+        } else if probeLatency == nil {
+            // 有新鲜探针样本即已证明连通，不再按"从未成功"罚分。此处不回写 lastSuccess：
+            // 定时探活会持续刷新活跃时间，架空探索机制的闲置判定。
             baseLatency += neverSucceededPenalty
         }
 
@@ -1013,7 +1027,7 @@ extension LatencyStore {
 
         func rttMs(_ m: String) -> Double? {
             guard let sample = samples[m] else { return nil }
-            guard nowNs >= sample.atNs, (nowNs - sample.atNs) <= Self.staleIntervalNs else { return nil }
+            guard nowNs >= sample.atNs, (nowNs - sample.atNs) <= staleIntervalNsValue else { return nil }
             return sample.rtt * 1000.0
         }
 
@@ -1061,7 +1075,7 @@ final class GroupProbeScheduler: @unchecked Sendable {
     private var lastProbeAt: [String: Date] = [:]
 
     func dueNodes(groups: [GroupSpec],
-                  defaultInterval: TimeInterval = 40,
+                  defaultInterval: TimeInterval = 300,
                   now: Date = Date(),
                   hitTimestamp: (String) -> Date?) -> [String] {
         var seen = Set<String>()
