@@ -27,12 +27,18 @@ extension StreamProxyEngine {
         socksPass = "p" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
 
         #if os(macOS)
-        let hevTcpBufferSize = 262_144
+        let defaultHevTcpBufferSize = 262_144
         #else
         // iOS NE 物理内存硬上限约 50 MiB：256 并发流 × 256 KiB = 64 MiB 会直接撞穿 Jetsam，
         // iOS 下压到 64 KiB（满载 ~16 MiB）兼顾吞吐与内存红线。
-        let hevTcpBufferSize = 65_536
+        let defaultHevTcpBufferSize = 65_536
         #endif
+        // 本机拼接缓冲的三档 A/B（P1-4）不需要重新编译：SDP_HEV_TCP_BUFFER 覆盖。
+        let hevTcpBufferSize = Foundation.ProcessInfo.processInfo
+            .environment["SDP_HEV_TCP_BUFFER"]
+            .flatMap(Int.init)
+            .map { max(4_096, min($0, 4 * 1024 * 1024)) }
+            ?? defaultHevTcpBufferSize
         let yaml = """
         tunnel:
           name: utun0
