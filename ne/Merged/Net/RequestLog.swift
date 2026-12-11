@@ -276,6 +276,16 @@ final class RequestLog: @unchecked Sendable {
         let message: String
     }
 
+    struct EventSeed {
+        let kind: String
+        let localAddress: String?
+        let remoteAddress: String?
+        let host: String
+        let port: UInt16
+        let rule: String?
+        let policy: String?
+    }
+
     struct Entry {
         /// 稳定身份。流量更新要靠它定位，不能从数组下标推断（数组会因
         /// 容量淘汰而整体前移）。
@@ -322,6 +332,8 @@ final class RequestLog: @unchecked Sendable {
         var httpContentType: String? = nil
         /// 连接生命周期事件时间线（按相对耗时递增，供详情页按需拉取）。
         var events: [Event] = []
+        /// 建连时的初始事件模板。详情页没打开时不生成字符串，首次追加/读取时再物化。
+        var eventsSeed: EventSeed? = nil
         /// 若为局域网网关接入设备（非本机、非 LocalProxy），记录其源 IP 以便同步统计。
         var gatewayClientIP: String? = nil
     }
@@ -345,6 +357,24 @@ final class RequestLog: @unchecked Sendable {
 
     // MARK: - 写入
 
+    /// 把建连模板物化成事件列表。只在详情页读取或首次追加事件时调用。
+    private static func seededEvents(_ seed: EventSeed) -> [Event] {
+        var seeded: [Event] = []
+        let connMsg = seed.kind == "tunnel"
+            ? "Handled by L3 Tunnel" + (seed.localAddress.map { " · \($0)" } ?? "")
+            : "Handled by VIF" + (seed.localAddress.map { " · \($0)" } ?? "")
+        seeded.append(Event(offsetMs: 0, category: "Connection", message: connMsg))
+        if let rule = seed.rule, !rule.isEmpty {
+            seeded.append(Event(offsetMs: 0, category: "Rule", message: "Rule matched: \(rule)"))
+        } else if let policy = seed.policy, !policy.isEmpty {
+            seeded.append(Event(offsetMs: 0, category: "Rule", message: "Policy selected: \(policy)"))
+        }
+        let targetAddr = seed.remoteAddress ?? seed.host
+        seeded.append(Event(offsetMs: 0, category: "Socket",
+                            message: "Connecting with address: \(targetAddr):\(seed.port)"))
+        return seeded
+    }
+
     /// 记录一条新连接，返回它的稳定句柄（用于后续 O(1) 更新流量）。
     func begin(host: String, port: UInt16, rule: String?,
                group: String?, policy: String?, kind: String,
@@ -367,19 +397,9 @@ final class RequestLog: @unchecked Sendable {
         if !initialEvents.isEmpty {
             entry.events = initialEvents.prefix(24).map { Event(offsetMs: 0, category: $0.0, message: $0.1) }
         } else {
-            var seeded: [Event] = []
-            let connMsg = kind == "tunnel"
-                ? "Handled by L3 Tunnel" + (localAddress.map { " · \($0)" } ?? "")
-                : "Handled by VIF" + (localAddress.map { " · \($0)" } ?? "")
-            seeded.append(Event(offsetMs: 0, category: "Connection", message: connMsg))
-            if let rule, !rule.isEmpty {
-                seeded.append(Event(offsetMs: 0, category: "Rule", message: "Rule matched: \(rule)"))
-            } else if let policy, !policy.isEmpty {
-                seeded.append(Event(offsetMs: 0, category: "Rule", message: "Policy selected: \(policy)"))
-            }
-            let targetAddr = remoteAddress ?? host
-            seeded.append(Event(offsetMs: 0, category: "Socket", message: "Connecting with address: \(targetAddr):\(port)"))
-            entry.events = seeded
+            entry.eventsSeed = EventSeed(kind: kind, localAddress: localAddress,
+                                         remoteAddress: remoteAddress, host: host, port: port,
+                                         rule: rule, policy: policy)
         }
         lock.lock()
         insertLocked(entry)
@@ -504,12 +524,18 @@ final class RequestLog: @unchecked Sendable {
     }
 
     private func appendEventLocked(_ i: Int, category: String, message: String, offsetMs: Int? = nil) {
-        guard let entry = ring[i], entry.events.count < 24 else { return }
+        guard var entry = ring[i] else { return }
+        if entry.events.isEmpty, let seed = entry.eventsSeed {
+            entry.events = Self.seededEvents(seed)
+            entry.eventsSeed = nil
+        }
+        guard entry.events.count < 24 else { return }
         if let last = entry.events.last, last.category == category, last.message == message {
             return
         }
         let ms = offsetMs ?? max(0, Int(Date().timeIntervalSince(entry.startedAt) * 1000))
-        ring[i]?.events.append(Event(offsetMs: ms, category: category, message: message))
+        entry.events.append(Event(offsetMs: ms, category: category, message: message))
+        ring[i] = entry
     }
 
     /// 代理/直连拨号完成。
@@ -637,7 +663,10 @@ final class RequestLog: @unchecked Sendable {
     func eventsSnapshot(id: UUID) -> [[String: Any]]? {
         lock.lock(); defer { lock.unlock() }
         guard let i = indexByID[id], let entry = ring[i] else { return nil }
-        return entry.events.map { ev in
+        let events = entry.events.isEmpty
+            ? entry.eventsSeed.map(Self.seededEvents) ?? []
+            : entry.events
+        return events.map { ev in
             ["offsetMs": ev.offsetMs, "category": ev.category, "message": ev.message]
         }
     }
@@ -852,10 +881,87 @@ enum HelperProcessLookup {
     nonisolated(unsafe) private static var cache: [UInt16: CacheEntry] = [:]
     nonisolated(unsafe) private static var helperUnavailableUntilNs: UInt64 = 0
     nonisolated(unsafe) private static var lastFetchNs: UInt64 = 0
+    /// 异步查询队列：HTTP 拉取与 JSON 解码都放在这里，pump 线程只读缓存。
+    private static let lookupQueue = DispatchQueue(label: "com.alick.sdp.process-lookup", qos: .utility)
+    private typealias ProcessWaiter = @Sendable (ProcessInfo?) -> Void
+    /// 同一源端口的并发查询合并，避免连接风暴时重复拉全表。
+    nonisolated(unsafe) private static var portWaiters: [UInt16: [ProcessWaiter]] = [:]
 
     private static let entryTTLNs: UInt64 = 5_000_000_000        // 5s 端口缓存
     private static let unavailableCooldownNs: UInt64 = 5_000_000_000 // Helper 离线退避 5s
     private static let minFetchGapNs: UInt64 = 15_000_000        // 15ms 节流
+
+    /// 同步只读缓存：pump 热路径用。未命中、缓存过期或 helper 离线都返回 nil，不做任何 IO。
+    static func cached(sourcePort: UInt16) -> ProcessInfo? {
+        guard sourcePort > 0 else { return nil }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        lock.lock(); defer { lock.unlock() }
+        guard let hit = cache[sourcePort], nowNs &- hit.updatedAtNs < entryTTLNs else { return nil }
+        return hit.info
+    }
+
+    /// PROCESS 查询是否走异步挂起路径。默认开启；设置环境变量
+    /// `SDP_PROCESS_LOOKUP=sync` 可回退到原来的同步查询（仅用于对照排查）。
+    static let usesAsyncLookup: Bool = Foundation.ProcessInfo.processInfo.environment["SDP_PROCESS_LOOKUP"] != "sync"
+
+    /// helper 当前是否可达（离线退避期内返回 false）。pump 据此决定是否值得挂起首包。
+    static var helperAvailable: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return DispatchTime.now().uptimeNanoseconds >= helperUnavailableUntilNs
+    }
+
+    /// 异步查询：缓存命中立即回调；未命中在 lookupQueue 上拉取，回调可在任意线程。
+    /// 同一端口的并发查询合并为一次拉取。
+    static func request(sourcePort: UInt16,
+                        completion: @escaping @Sendable (ProcessInfo?) -> Void) {
+        guard sourcePort > 0 else { completion(nil); return }
+        if let hit = cached(sourcePort: sourcePort) {
+            completion(hit)
+            return
+        }
+        lock.lock()
+        if DispatchTime.now().uptimeNanoseconds < helperUnavailableUntilNs {
+            lock.unlock()
+            completion(nil)
+            return
+        }
+        if portWaiters[sourcePort] != nil {
+            portWaiters[sourcePort]?.append(completion)
+            lock.unlock()
+            return
+        }
+        portWaiters[sourcePort] = [completion]
+        lock.unlock()
+
+        lookupQueue.async {
+            // 前一次拉取可能已把该端口写进缓存，先再查一次，避免重复拉全表。
+            if let hit = cached(sourcePort: sourcePort) {
+                finishRequest(port: sourcePort, info: hit)
+                return
+            }
+            RequestLog.pushSourcePort(sourcePort)
+            var info = fetchAndLookup(sourcePort: sourcePort, forceFetch: true)
+            if info == nil {
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                lock.lock()
+                let unavailable = nowNs < helperUnavailableUntilNs
+                lock.unlock()
+                if !unavailable {
+                    // 新建连接首包可能领先于 Helper 的扫描；这段等待在后台队列上，不阻塞 pump。
+                    usleep(18_000)
+                    info = fetchAndLookup(sourcePort: sourcePort, forceFetch: true)
+                }
+            }
+            finishRequest(port: sourcePort, info: info)
+        }
+    }
+
+    private static func finishRequest(port: UInt16, info: ProcessInfo?) {
+        lock.lock()
+        let waiters = portWaiters.removeValue(forKey: port) ?? []
+        lock.unlock()
+        for waiter in waiters { waiter(info) }
+    }
 
     static func lookup(sourcePort: UInt16) -> ProcessInfo? {
         guard sourcePort > 0 else { return nil }

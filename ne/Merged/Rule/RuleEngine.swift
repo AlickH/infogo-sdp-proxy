@@ -334,6 +334,8 @@ struct RoutingRule {
     let needsIP: Bool
     /// 预计算：该规则条件是否依赖来源进程信息（PROCESS-NAME / PROCESS-PATH）。
     let needsProcess: Bool
+    /// 预计算：该规则条件是否依赖协议嗅探结果（PROTOCOL）。
+    let needsProtocol: Bool
 
     init(match: Match, outbound: Outbound, source: String, policy: String? = nil,
          rematch: RematchTarget? = nil, noResolve: Bool = false) {
@@ -348,6 +350,7 @@ struct RoutingRule {
         self.noResolve = noResolve
         self.needsIP = Self.matchNeedsIP(match)
         self.needsProcess = Self.matchNeedsProcess(match)
+        self.needsProtocol = Self.matchNeedsProtocol(match)
     }
 
     static func matchNeedsIP(_ match: Match) -> Bool {
@@ -367,6 +370,17 @@ struct RoutingRule {
             return true
         case .logical(_, let children):
             return children.contains(where: matchNeedsProcess)
+        default:
+            return false
+        }
+    }
+
+    static func matchNeedsProtocol(_ match: Match) -> Bool {
+        switch match {
+        case .protocol:
+            return true
+        case .logical(_, let children):
+            return children.contains(where: matchNeedsProtocol)
         default:
             return false
         }
@@ -595,6 +609,8 @@ final class RuleEngine {
         let needsResolvedIP: Bool
         /// 预计算：该列表里是否有需要来源进程信息的规则（PROCESS-NAME / PROCESS-PATH）。
         let needsProcess: Bool
+        /// 预计算：该列表里是否有需要协议嗅探的规则（PROTOCOL）。
+        let needsProtocol: Bool
         private let segments: [Segment]
 
         var isSubRule: Bool { name != nil }
@@ -608,6 +624,8 @@ final class RuleEngine {
                 || (finalRule.map { $0.needsIP && !$0.noResolve } ?? false)
             self.needsProcess = rules.contains { $0.needsProcess }
                 || (finalRule?.needsProcess ?? false)
+            self.needsProtocol = rules.contains { $0.needsProtocol }
+                || (finalRule?.needsProtocol ?? false)
             self.segments = Self.compileSegments(rules)
         }
 
@@ -752,6 +770,8 @@ final class RuleEngine {
     let needsResolvedIP: Bool
     /// 规则里是否有需要来源进程的类型（PROCESS-NAME / PROCESS-PATH，默认仅 macOS 生效）。
     let needsProcess: Bool
+    /// 规则里是否有需要协议嗅探的类型（PROTOCOL）。
+    let needsProtocol: Bool
 
     /// 策略名 → 出站。每次命中重新解析，让策略组的成员变化/故障冷却生效。
     private let resolvePolicy: (String) -> Outbound?
@@ -791,6 +811,8 @@ final class RuleEngine {
             || tables.values.contains(where: { $0.needsResolvedIP })
         self.needsProcess = main.needsProcess
             || tables.values.contains(where: { $0.needsProcess })
+        self.needsProtocol = main.needsProtocol
+            || tables.values.contains(where: { $0.needsProtocol })
         self.resolvePolicy = resolvePolicy
         self.resolvePolicyWithContext = resolvePolicyWithContext
         self.dynamicPolicies = dynamicPolicies

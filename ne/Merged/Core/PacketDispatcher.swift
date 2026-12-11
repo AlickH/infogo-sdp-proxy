@@ -39,6 +39,25 @@ final class PacketDispatcher: @unchecked Sendable {
     var pinnedFlows4: [PinnedKey4: (outbound: Outbound, expires: Date)] = [:]
     let pinnedLock = NSLock()
 
+    /// pump 的串行处理队列。`readPackets` 回调、PROCESS 查询结果的回放都在这条
+    /// 队列上执行，保证同一 flow 的包不会被并发分类，也让挂起表无需额外加锁。
+    let pumpQueue = DispatchQueue(label: "com.alick.sdp.pump", qos: .userInitiated)
+
+    /// 等待 PROCESS 查询结果的 flow。只在 pumpQueue 上访问。
+    enum PendingProcessKey: Hashable {
+        case v4(PinnedKey4)
+        case v6(RuleHitStore.ConnKey)
+    }
+    var pendingProcessBatches: [PendingProcessKey: [Data]] = [:]
+    var pendingProcessTimers: [PendingProcessKey: DispatchWorkItem] = [:]
+    var pendingProcessBytes = 0
+    var pendingProcessDropped: UInt64 = 0
+    static let maxPendingProcessFlows = 256
+    static let maxPendingProcessPacketsPerFlow = 32
+    static let maxPendingProcessBytesPerFlow = 64 * 1024
+    static let maxPendingProcessBytes = 8 * 1024 * 1024
+    static let pendingProcessTimeout = DispatchTimeInterval.milliseconds(120)
+
     /// 未按任何前缀命中时的兜底引擎（目前是 SDP 的规则兜底）
 
     /// 用户规则引擎（按顺序首条命中），优先级高于引擎自带路由
@@ -1105,6 +1124,9 @@ final class PacketDispatcher: @unchecked Sendable {
 
     func stop() {
         running = false
+        pumpQueue.async { [weak self] in
+            self?.clearPendingProcessFlows()
+        }
         let list = lock.withLock { engines }
         for e in list { e.stop() }
     }
