@@ -246,7 +246,7 @@
 - [~] 4.2 `flowKernelSource` 支持批内快照；无 flow key 的包走批量 fallback。
 - [~] 4.3 `TunnelRequestLog` 字节更新按 N 包/100 ms 提交，FIN/RST 立即结束；`Meta` 保持 autoclosure。
 - [x] 4.4 `PcapSink` 在未抓包时不再每包加锁：停止抓包时把 `pcapSink` 置 nil，或用原子 active 标志。
-- [ ] 4.5 测试：WG/TS 100 MB 上下行、1024 并发；统计锁次数。
+- [ ] 4.5 测试：WG/TS 100 MB 上下行、1024 并发；统计锁次数。锁次数已导出到 state.json `metrics.writeLockAcquisitions`、`metrics.requestLogLockAcquisitions`、`metrics.requestLogFlows`，真机跑负载后直接取差值。
 - [ ] 4.6 验收：L3 CPU/100 MB 下降；请求记录字节数准确到采样粒度；pcap 功能不变。
 
 ---

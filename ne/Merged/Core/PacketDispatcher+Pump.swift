@@ -1043,10 +1043,13 @@ final class TunnelRequestLog: @unchecked Sendable {
 
     private var flows: [Key: Flow] = [:]
     private let lock = NSLock()
+    /// 统计用：热路径对表锁的获取次数，供 P2-4.5 锁竞争测量。
+    private var lockAcquisitions: UInt64 = 0
 
     func noteOutbound(_ key: Key, bytes: Int, end: Bool, now: UInt64,
                       meta: @autoclosure () -> Meta) {
         lock.lock()
+        lockAcquisitions &+= 1
         if var flow = flows[key] {
             if !flow.ended {
                 flow.bytesOut &+= UInt64(bytes)
@@ -1087,6 +1090,7 @@ final class TunnelRequestLog: @unchecked Sendable {
 
     func noteInbound(_ key: Key, bytes: Int, end: Bool, now: UInt64) {
         lock.lock()
+        lockAcquisitions &+= 1
         guard var flow = flows[key], !flow.ended else {
             lock.unlock()
             return
@@ -1102,6 +1106,12 @@ final class TunnelRequestLog: @unchecked Sendable {
         }
         flows[key] = flow
         lock.unlock()
+    }
+
+    /// 统计快照：锁获取次数与当前表大小。
+    func stats() -> (lockAcquisitions: UInt64, flows: Int) {
+        lock.lock(); defer { lock.unlock() }
+        return (lockAcquisitions, flows.count)
     }
 
     /// 由周期任务调用：结束空闲连接并移除已结束记录。

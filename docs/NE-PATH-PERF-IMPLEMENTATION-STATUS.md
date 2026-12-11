@@ -19,7 +19,9 @@
   ruleset vnode 监听、state.json 15 秒、liveSnapshot revision 缓存、
   relay 流量 O(1) 累计、TransactionStore 懒分配、FakeIP 字符串索引移除。
 - 指标：state.json `perf` 暴露 PROCESS/组缓存/pinned 命中、pump 批耗时、
-  PROCESS 查询耗时；`metrics` 暴露写回合并比与 UDP 包计数。
+  PROCESS 查询耗时；`metrics` 暴露写回合并比、UDP 包计数，以及
+  `writeLockAcquisitions`/`requestLogLockAcquisitions`/`requestLogFlows`
+  （P2-4.5 锁竞争测量）。
 
 ## 未完成或部分完成
 

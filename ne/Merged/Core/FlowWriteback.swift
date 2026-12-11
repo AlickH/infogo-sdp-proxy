@@ -22,6 +22,8 @@ final class FlowWriteback {
         var totalCalls = 0
         var failedPackets = 0
         var failedByEngine: [String: Int] = [:]
+        /// 统计用：入队/写线程对主锁的获取次数，供 P2-4.5 锁竞争测量。
+        var lockAcquisitions = 0
     }
 
     /// 单次 writePackets 的包数上限。
@@ -66,6 +68,7 @@ final class FlowWriteback {
     @discardableResult
     func enqueue(_ packet: Data, af: NSNumber, engine: String) -> Int {
         lock.lock()
+        counters.lockAcquisitions += 1
         pending.append(packet)
         pendingAF.append(af)
         appendEngineRunLocked(engine, count: 1)
@@ -85,6 +88,7 @@ final class FlowWriteback {
     func enqueueBatch(_ packets: [Data], afs: [NSNumber], engine: String) -> Int {
         guard !packets.isEmpty else { return 0 }
         lock.lock()
+        counters.lockAcquisitions += 1
         pending.append(contentsOf: packets)
         pendingAF.append(contentsOf: afs)
         appendEngineRunLocked(engine, count: packets.count)
@@ -116,6 +120,7 @@ final class FlowWriteback {
     private func drain() {
         while true {
             lock.lock()
+            counters.lockAcquisitions += 1
             if pending.isEmpty {
                 scheduled = false
                 lock.unlock()
