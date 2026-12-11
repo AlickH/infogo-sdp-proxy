@@ -1,6 +1,7 @@
 # 构建产物
 dist/
 build/
+Packages/FlameShared/.build/
 SDP.xcodeproj/
 /infogo-sdp-proxy
 *.xcframework

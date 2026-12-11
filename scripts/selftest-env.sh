@@ -28,6 +28,11 @@ for _dir in "$ROOT"/ne/Proxy/*/; do
         SELFTEST_INCLUDES+=("-I${_dir%/}")
     fi
 done
+for _dir in "$ROOT"/Vendor/*/; do
+    if compgen -G "$_dir*.h" > /dev/null; then
+        SELFTEST_INCLUDES+=("-I${_dir%/}")
+    fi
+done
 unset _dir
 
 # 第三方静态库 / framework 位置
@@ -62,21 +67,21 @@ SELFTEST_NE_SOURCES=(
     # SpotierCore 整个模块（NE target 也是整目录纳入）：EasyTier 引擎
     # 依赖 ETWireEngine / MeshEngineConfiguration，只给 ETKCP.swift 不够。
     Vendor/SpotierCore/*/*.swift
-    Shared/NativeProxyTypes.swift
+    Packages/FlameShared/Sources/FlameShared/NativeProxyTypes.swift
     # PacketDispatcher 的 buildSettings 用 TakeoverMode（App/NE 共用定义）。
-    Shared/TakeoverMode.swift
-    Shared/Profile.swift
-    Shared/ProfileYAML.swift
-    Shared/RuleSet.swift
-    Shared/ProxyProviderLoader.swift
-    Shared/RuleText.swift
-    Shared/Streams.swift
-    Shared/SharedToken.swift
-    Shared/SharedStore.swift
-    Shared/DNS.swift
-    Shared/Config.swift
+    Packages/FlameShared/Sources/FlameShared/TakeoverMode.swift
+    Packages/FlameShared/Sources/FlameShared/Profile.swift
+    Packages/FlameShared/Sources/FlameShared/ProfileYAML.swift
+    Packages/FlameShared/Sources/FlameShared/RuleSet.swift
+    Packages/FlameShared/Sources/FlameShared/ProxyProviderLoader.swift
+    Packages/FlameShared/Sources/FlameShared/RuleText.swift
+    # Packages/FlameShared/Sources/FlameShared/Streams.swift 已收归 ne/Proxy/Core/Streams.swift（在 PROXY_SOURCES 中）
+    Packages/FlameShared/Sources/FlameShared/SharedToken.swift
+    Packages/FlameShared/Sources/FlameShared/SharedStore.swift
+    Packages/FlameShared/Sources/FlameShared/DNS.swift
+    Packages/FlameShared/Sources/FlameShared/Config.swift
     macapp/Core/RSA.swift
-    Shared/ApiClient.swift
-    Shared/SessionNum.swift
-    Shared/TLSHTTP.swift
+    Packages/FlameShared/Sources/FlameShared/ApiClient.swift
+    Packages/FlameShared/Sources/FlameShared/SessionNum.swift
+    Packages/FlameShared/Sources/FlameShared/TLSHTTP.swift
 )

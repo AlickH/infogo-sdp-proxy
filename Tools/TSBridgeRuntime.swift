@@ -1,6 +1,7 @@
 import Foundation
 import NetworkExtension
 import Tsbridge
+import FlameShared
 
 /// 调用 `Tsbridge.xcframework` 的 `TailscaleRuntime` 实现，完成
 /// `NEPacketTunnelFlow` ↔ Tailscale 引擎的裸 IP 包双向搬运。

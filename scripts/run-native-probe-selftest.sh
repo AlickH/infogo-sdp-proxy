@@ -24,9 +24,34 @@ for mm in ne/Proxy/SwiftQUIC/QUICTLSBridge.mm ne/Proxy/HTTP2/HTTP2TLS.mm \
     clang++ "${CXXFLAGS[@]}" -c "$mm" -o "$obj"
     PROBE_OBJS+=("$obj")
 done
+for mm in ne/Proxy/VLESS/VLESSHybridKEM.mm; do
+    obj="build/native-probe-$(basename "$mm" .mm).o"
+    clang++ "${CXXFLAGS[@]}" -c "$mm" -o "$obj"
+    PROBE_OBJS+=("$obj")
+done
+for src in Vendor/QuickJS/quickjs.c Vendor/QuickJS/libregexp.c Vendor/QuickJS/libunicode.c \
+           Vendor/QuickJS/cutils.c Vendor/QuickJS/xsum.c Vendor/QuickJS/sdp_js.c \
+           Vendor/Zstd/ETZstdShim.c Vendor/Zstd/zstddeclib.c \
+           ne/lwip_bridge.c ne/hev_shim.c ne/Proxy/Core/NativeCryptoC.c; do
+    obj="build/native-probe-$(basename "$src" .c).o"
+    clang -O2 -fblocks "${SELFTEST_INCLUDES[@]}" -Ithird_party/hev/include -Ithird_party/hev/lib -Ine -c "$src" -o "$obj"
+    PROBE_OBJS+=("$obj")
+done
+# FlameShared 已是独立包（源码 import FlameShared）：先以模块形式构建，主编译只链接产物、不再重复编其源码。
+swift build --package-path Packages/FlameShared -c release >/dev/null
+FLAMESHARED_MOD="Packages/FlameShared/.build/release"
+NE_SOURCES=()
+for _f in "${SELFTEST_NE_SOURCES[@]}"; do
+    case "$_f" in
+        *FlameShared*) ;;
+        *) NE_SOURCES+=("$_f") ;;
+    esac
+done
 if ! swiftc -O -swift-version 5 -parse-as-library -DBORING_TLS \
+    "${SELFTEST_INCLUDES[@]}" -I "$FLAMESHARED_MOD" \
     ${PROXY_SOURCES} \
-    "${SELFTEST_NE_SOURCES[@]}" \
+    "${NE_SOURCES[@]}" \
+    "$FLAMESHARED_MOD/libFlameShared.a" \
     ne/MITM/*.swift ne/HTTP/*.swift ne/Capture/*.swift ne/Pipeline/RewriteConfig.swift \
     Tools/NativeProbeSelfTest.swift \
     "${PROBE_OBJS[@]}" \
