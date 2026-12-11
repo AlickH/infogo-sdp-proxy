@@ -46,6 +46,8 @@
   标记；改为只有 errCode=0 才清除，MODEL-08 PROVED。
 - 2026-12-12：CaptureSession 请求数限额先检查后写盘，并发调用可超限；
   改为写盘前锁内预留、失败回滚，MODEL-11 PROVED。
+- 2026-12-12：saveToPreferences 的串行队列只串行化调用、未串行化异步完成；
+  加 pending 队列，上一次 save+reload 完成后再启动下一次，MODEL-12 PROVED。
 
 ## 已验证
 
