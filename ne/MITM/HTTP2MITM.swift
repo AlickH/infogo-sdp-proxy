@@ -979,6 +979,9 @@ final class H2ServerStream: @unchecked Sendable {
     private var responseBuffer = Data()
     private var responseOffset = 0
     private var responseEnded = false
+    /// 是否已经实际发过 END_STREAM；chunked 终止块与 finishResponse 两条
+    /// 路径都可能触发收尾，必须保证只发一次。
+    private var endStreamSent = false
     private var responseHeadSent = false
     private var responseChunked = false
     private var chunkState = 0        // 0=size 1=data 2=crlf 3=trailers
@@ -1437,6 +1440,9 @@ final class H2ServerStream: @unchecked Sendable {
                         guard await sendChunk(body, final: false) else { return }
                     }
                     if done {
+                        // chunked 终止块已经代表响应结束，后续 finishResponse
+                        // 不应再补一次 END_STREAM。
+                        lock.withH2Lock { responseEnded = true }
                         _ = await sendChunk(Data(), final: true)
                         return
                     }
@@ -1501,6 +1507,12 @@ final class H2ServerStream: @unchecked Sendable {
         }
         if final {
             if isFinished || connection.isClosed { return false }
+            let shouldSend = lock.withH2Lock { () -> Bool in
+                if endStreamSent { return false }
+                endStreamSent = true
+                return true
+            }
+            guard shouldSend else { return true }
             await connection.sendData(streamID: id, payload: Data(), endStream: true)
         }
         return true

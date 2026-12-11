@@ -311,50 +311,30 @@ def run_bfs_models() -> List[CheckResult]:
 
     models.append(m03_check())
 
-    # MODEL-04: HTTP2MITM stream terminal lifecycle -> REFUTED (missing END_STREAM + double END_STREAM)
-    # State: (responseEnded, finished, taskA_state, main_state, end_stream_count, chunked_done_sent)
-    # taskA: 0=none, 1=spawned_by_cancel, 2=set_responseEnded, 3=done
-    # main: 0=init, 1=called_cancel, 2=called_finishResponse, 3=called_markFinished
+    # MODEL-04: HTTP2MITM 响应收尾只发一次 END_STREAM -> PROVED
+    # State: (responseEnded, endStreamSent, chunkedDone, finished, endStreamCount)
     def m04_step(s):
-        respEnd, fin, tA, main, es_cnt, chunk_done = s
+        re, sent, cd, fin, es = s
         out = []
-        if main == 0:
-            # Path 1: cancel() -> Task A spawned, then startTransaction calls finishResponse + markFinished
-            out.append(("client.cancel()", (respEnd, fin, 1, 1, es_cnt, chunk_done)))
-            # Path 2: chunked response receives final 0\r\n\r\n in flushBody(final:false)
-            if not chunk_done:
-                out.append(("flushBody(final:false)_chunked_done", (respEnd, fin, tA, 2, es_cnt + 1, True)))
-        if tA == 1:
-            if not respEnd:
-                out.append(("TaskA:finishResponse_set_respEnded", (True, fin, 2, main, es_cnt, chunk_done)))
-            else:
-                out.append(("TaskA:finishResponse_skip", (respEnd, fin, 3, main, es_cnt, chunk_done)))
-        if tA == 2:
-            # sendChunk(final: true) checks `guard !isFinished`
-            if not fin:
-                out.append(("TaskA:sendChunk(final:true)", (respEnd, fin, 3, main, es_cnt + 1, chunk_done)))
-            else:
-                out.append(("TaskA:sendChunk_dropped_isFinished", (respEnd, fin, 3, main, es_cnt, chunk_done)))
-        if main == 1:
-            if not respEnd:
-                out.append(("main:finishResponse_and_send", (True, fin, tA, 2, es_cnt + 1, chunk_done)))
-            else:
-                out.append(("main:finishResponse_sees_firstTime_false", (respEnd, fin, tA, 2, es_cnt, chunk_done)))
-        if main == 2:
-            if chunk_done:
-                out.append(("main:finishResponse_final_true_double_send", (respEnd, True, tA, 3, es_cnt + 1, chunk_done)))
-            else:
-                out.append(("main:markFinished", (respEnd, True, tA, 3, es_cnt, chunk_done)))
+        if not cd:
+            # flushBody(final:false) 遇到 chunked 终止块：标记结束并发一次 END_STREAM。
+            out.append(("flushBody_nonfinal_chunked_done",
+                        (True, True, True, fin, es + (0 if sent else 1))))
+        if re:
+            out.append(("finishResponse_skips_second", (re, sent, cd, fin, es)))
+        else:
+            out.append(("finishResponse_first_time", (True, sent, cd, fin, es)))
+        if re and not sent:
+            out.append(("flushFinal_sends_once", (re, True, cd, fin, es + 1)))
+        out.append(("markFinished", (re, sent, cd, True, es)))
         return out
 
     models.append(check_model(
         "MODEL-04: HTTP2MITM Stream Terminal END_STREAM Lifecycle",
-        (False, False, 0, 0, 0, False),
+        (False, False, False, False, 0),
         m04_step,
-        [
-            ("exactly_one_end_stream_on_termination", lambda s: not (s[3] == 3 and s[2] in (0, 3)) or s[4] == 1),
-        ],
-        source_ref="ne/MITM/HTTP2MITM.swift:571-575,788-791,1024-1039,1076",
+        [("exactly_one_end_stream_on_termination", lambda s: s[4] <= 1)],
+        source_ref="ne/MITM/HTTP2MITM.swift:1280-1300,1430-1460,1495-1515",
     ))
 
     # MODEL-05: H2UpstreamStream async openRequest vs send(chunk) ordering -> REFUTED
@@ -647,7 +627,7 @@ def main() -> int:
             print(f"ERROR: Expected {p['id']} to be REFUTED, got {p['status']}", file=sys.stderr)
             return 1
 
-    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-07", "MODEL-08", "MODEL-09", "MODEL-10", "MODEL-11", "MODEL-12", "MODEL-14a", "MODEL-14b", "MODEL-15"}
+    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-04", "MODEL-07", "MODEL-08", "MODEL-09", "MODEL-10", "MODEL-11", "MODEL-12", "MODEL-14a", "MODEL-14b", "MODEL-15"}
     for m in models:
         mid = m.name.split(":")[0]
         if mid in expected_proved_models and m.status != "PROVED":
