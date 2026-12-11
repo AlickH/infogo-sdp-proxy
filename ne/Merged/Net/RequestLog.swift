@@ -926,6 +926,8 @@ enum HelperProcessLookup {
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var cache: [UInt16: CacheEntry] = [:]
+    /// 自检注入的 helper 端口；生产为 nil，走固定 19517。
+    nonisolated(unsafe) static var helperPortOverride: UInt16?
     nonisolated(unsafe) private static var helperUnavailableUntilNs: UInt64 = 0
     /// 异步查询队列：HTTP 拉取与 JSON 解码都放在这里，pump 线程只读缓存。
     private static let lookupQueue = DispatchQueue(label: "com.alick.sdp.process-lookup", qos: .utility)
@@ -1074,10 +1076,11 @@ enum HelperProcessLookup {
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
+        let port = helperPortOverride ?? 19517
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = UInt16(19517).bigEndian
+        addr.sin_port = port.bigEndian
         addr.sin_addr.s_addr = inet_addr("127.0.0.1")
 
         let connected = withUnsafePointer(to: &addr) { ptr in
@@ -1087,7 +1090,7 @@ enum HelperProcessLookup {
         }
         guard connected == 0 else { return nil }
 
-        let req = "GET \(path) HTTP/1.1\r\nHost: 127.0.0.1:19517\r\nConnection: close\r\n\r\n"
+        let req = "GET \(path) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: close\r\n\r\n"
         let reqBytes = Array(req.utf8)
         let sent = reqBytes.withUnsafeBytes { raw -> Int in
             guard let base = raw.baseAddress else { return -1 }
