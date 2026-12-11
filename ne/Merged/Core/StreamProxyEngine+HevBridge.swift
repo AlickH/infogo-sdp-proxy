@@ -1359,6 +1359,16 @@ final class LwIPDirectBridge: @unchecked Sendable {
     private var onOutputPacket: (@Sendable (Data) -> Void)?
     private var onAcceptConn: (@Sendable (LwIPTCPStream, String, UInt16, String, UInt16, Bool) -> Void)?
 
+    /// 入站包的突发合并：pump 逐包调 input 时只入队，由 lwIP 串行队列一次灌一批，
+    /// 把每包一次 queue.async 降到每批一次。SDP_LWIP_INPUT_BATCH=0 可回退逐包。
+    private static let inputBatchEnabled =
+        Foundation.ProcessInfo.processInfo.environment["SDP_LWIP_INPUT_BATCH"] != "0"
+    private static let maxPendingInput = 1024
+    private let inputLock = NSLock()
+    private var pendingInput: [Data] = []
+    private var inputDrainScheduled = false
+    private var inputStopped = true
+
     private init() {}
 
     func start(
@@ -1367,6 +1377,11 @@ final class LwIPDirectBridge: @unchecked Sendable {
         onAccept: @escaping @Sendable (LwIPTCPStream, String, UInt16, String, UInt16, Bool) -> Void
     ) {
         queue.async {
+            self.inputLock.lock()
+            self.inputStopped = false
+            self.pendingInput.removeAll(keepingCapacity: true)
+            self.inputDrainScheduled = false
+            self.inputLock.unlock()
             self.onOutputPacket = onOutput
             self.onAcceptConn = onAccept
             let ctx = Unmanaged.passUnretained(self).toOpaque()
@@ -1422,6 +1437,11 @@ final class LwIPDirectBridge: @unchecked Sendable {
 
     func stop() {
         queue.async {
+            self.inputLock.lock()
+            self.inputStopped = true
+            self.pendingInput.removeAll(keepingCapacity: true)
+            self.inputDrainScheduled = false
+            self.inputLock.unlock()
             self.timer?.cancel()
             self.timer = nil
             lwip_bridge_shutdown()
@@ -1434,11 +1454,45 @@ final class LwIPDirectBridge: @unchecked Sendable {
     }
 
     func input(_ packet: Data) {
-        queue.async {
-            packet.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                _ = lwip_bridge_input(base.assumingMemoryBound(to: UInt8.self), raw.count)
+        guard Self.inputBatchEnabled else {
+            queue.async { Self.feed(packet) }
+            return
+        }
+        inputLock.lock()
+        if inputStopped {
+            inputLock.unlock()
+            return
+        }
+        if pendingInput.count < Self.maxPendingInput {
+            pendingInput.append(packet)
+        }
+        let schedule = !inputDrainScheduled
+        if schedule { inputDrainScheduled = true }
+        inputLock.unlock()
+        if schedule {
+            queue.async { self.drainInput() }
+        }
+    }
+
+    private func drainInput() {
+        while true {
+            inputLock.lock()
+            if inputStopped || pendingInput.isEmpty {
+                inputDrainScheduled = false
+                inputLock.unlock()
+                return
             }
+            let batch = pendingInput
+            pendingInput.removeAll(keepingCapacity: true)
+            inputLock.unlock()
+            for packet in batch { Self.feed(packet) }
+        }
+    }
+
+    private static func feed(_ packet: Data) {
+        packet.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            _ = lwip_bridge_input(base.assumingMemoryBound(to: UInt8.self), raw.count)
         }
     }
 
