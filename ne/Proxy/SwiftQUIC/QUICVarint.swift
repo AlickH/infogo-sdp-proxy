@@ -45,7 +45,10 @@ enum QUICTransportError: UInt64 {
 
 /// RFC 9000 §16 的 QUIC varint。
 enum QUICVarint {
+    /// QUIC 可变整数只有 62 个值位；更大的值编码时会与前缀重叠并静默回绕，
+    /// 必须在入口拦截，避免把错误长度/偏移写进线上包。
     static func length(_ value: UInt64) -> Int {
+        precondition(value < (1 << 62), "QUIC varint 值超过 62 位")
         if value < 1 << 6 { return 1 }
         if value < 1 << 14 { return 2 }
         if value < 1 << 30 { return 4 }
@@ -53,6 +56,7 @@ enum QUICVarint {
     }
 
     static func append(_ value: UInt64, to bytes: inout [UInt8]) {
+        precondition(value < (1 << 62), "QUIC varint 值超过 62 位")
         switch length(value) {
         case 1:
             bytes.append(UInt8(value))

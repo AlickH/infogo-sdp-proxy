@@ -13,13 +13,13 @@ package tsbridge
 
 import (
 	"encoding/binary"
-	"sync/atomic"
 	"errors"
 	"fmt"
 	"io"
 	"net/netip"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	wgTun "github.com/metacubex/wireguard-go/tun"
 	tsTun "github.com/tailscale/wireguard-go/tun"
@@ -41,12 +41,13 @@ const (
 // 非导出：wgTun.Device 的 Read 含切片参数、Events 返回 channel，gobind 无法绑定，
 // 因此只通过 bridge.go 里的顶层函数暴露给 Swift。
 type wgPacketDevice struct {
-	in     chan []byte // Swift → Go：待加密发送的包，供 Read 消费
-	out    chan []byte // Go → Swift：已解密的包，供 WgReadOutboundPacket 取出
-	closed chan struct{}
-	events chan wgTun.Event
-	wmu    sync.Mutex
-	once   sync.Once
+	in      chan []byte // Swift → Go：待加密发送的包，供 Read 消费
+	out     chan []byte // Go → Swift：已解密的包，供 WgReadOutboundPacket 取出
+	closed  chan struct{}
+	events  chan wgTun.Event
+	wmu     sync.Mutex
+	eventMu sync.Mutex
+	once    sync.Once
 
 	// 数据面计数（诊断用）。per-device，避免多实例互相污染；
 	// 只用原子操作，不加锁、不进热路径日志。
@@ -332,6 +333,10 @@ func newWgPacketDevice() *wgPacketDevice {
 // markUp 在 IpcSet 成功之后投递上线事件：此时 AmneziaWG 参数已生效，
 // 设备再 Up 时 TUN reader 拿到的 padding 才是配置值。
 func (d *wgPacketDevice) markUp() {
+	// close(events) 与发送必须互斥，否则“检查 closed 之后、发送之前”
+	// 设备被 Close 会 panic: send on closed channel。
+	d.eventMu.Lock()
+	defer d.eventMu.Unlock()
 	select {
 	case <-d.closed:
 		return
@@ -459,8 +464,10 @@ func (d *wgPacketDevice) BatchSize() int             { return wgBatchSize }
 func (d *wgPacketDevice) Close() error {
 	d.once.Do(func() {
 		d.closeNetstack()
+		d.eventMu.Lock()
 		close(d.closed)
 		close(d.events)
+		d.eventMu.Unlock()
 	})
 	return nil
 }

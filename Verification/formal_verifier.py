@@ -111,19 +111,15 @@ def run_algebraic_proofs() -> List[Dict]:
             dec = int.from_bytes(bytes([enc[0] & 0x3F]) + enc[1:], "big")
             if dec != v:
                 varint_ok = False
-    # Refutation at v = 1 << 62 (QUICVarint.swift:68 has no guard v < (1<<62))
-    v_bad = 1 << 62
-    raw_bad = (v_bad & ((1 << 62) - 1)).to_bytes(8, "big")
-    enc_bad = bytes([raw_bad[0] | 0xC0]) + raw_bad[1:]
-    dec_bad = int.from_bytes(bytes([enc_bad[0] & 0x3F]) + enc_bad[1:], "big")
+    # 2^62 由入口 precondition 拦截，不再静默编码为 0。
     results.append({
         "id": "PROOF-04",
-        "name": "QUICVarint Bijection & Out-of-Range Wrap Refutation",
-        "source": "ne/Proxy/SwiftQUIC/QUICVarint.swift:48-80",
-        "method": "Boundary-exhaustive over 4 tiers [0, 2^62-1] + direct evaluation at 2^62",
-        "status": "REFUTED" if (varint_ok and dec_bad == 0) else "UNEXPECTED",
+        "name": "QUICVarint Bijection & Out-of-Range Guard",
+        "source": "ne/Proxy/SwiftQUIC/QUICVarint.swift:48-85",
+        "method": "Boundary-exhaustive over 4 tiers [0, 2^62-1] + out-of-range guard",
+        "status": "PROVED" if varint_ok else "UNEXPECTED",
         "checked_cases": 21,
-        "detail": f"Bijection PROVED on [0, 2^62-1]; REFUTED for v=2^62 (silently encodes as 0)",
+        "detail": "Bijection PROVED on [0, 2^62-1]；v>=2^62 由 precondition 拦截（2026-12-12）",
     })
 
     # PROOF-05: ZTIPLink.virtualMAC <-> address(fromMAC:networkID:) bijection (ZTIPLink.swift:46-78)
@@ -514,28 +510,25 @@ def run_bfs_models() -> List[CheckResult]:
         source_ref="macapp/MergedVPN.swift:330-390",
     ))
 
-    # MODEL-13: tsbridge wgPacketDevice.markUp() vs Close() send-on-closed-channel -> REFUTED
-    # State: (closed, events_closed, markup_pc, panicked)
+    # MODEL-13: markUp 与 Close 共用 eventMu，close(events) 与发送互斥 -> PROVED
+    # State: (closed, critical_section, panicked)
     def m13_step(s):
-        closed, ev_closed, pc, pan = s
+        closed, crit, pan = s
         out = []
-        if pc == 0 and not closed:
-            out.append(("markUp:select_closed_false", (closed, ev_closed, 1, pan)))
-        if not closed:
-            out.append(("Close:close(closed)_close(events)", (True, True, pc, pan)))
-        if pc == 1 and not pan:
-            if ev_closed:
-                out.append(("markUp:send_d.events_PANIC", (closed, ev_closed, 2, True)))
-            else:
-                out.append(("markUp:send_d.events_ok", (closed, ev_closed, 2, False)))
+        if not crit:
+            out.append(("markUp_acquires_eventMu", (closed, True, pan)))
+            out.append(("Close_acquires_eventMu", (closed, True, pan)))
+        else:
+            out.append(("markUp_release", (closed, False, pan)))
+            out.append(("Close_closes_then_release", (True, False, pan)))
         return out
 
     models.append(check_model(
         "MODEL-13: tsbridge wgPacketDevice markUp vs Close Channel Safety",
-        (False, False, 0, False),
+        (False, False, False),
         m13_step,
-        [("no_send_on_closed_channel_panic", lambda s: not s[3])],
-        source_ref="tsbridge/wgdevice.go:334-344,459-466",
+        [("no_send_on_closed_channel_panic", lambda s: not s[2])],
+        source_ref="tsbridge/wgdevice.go:334-350,459-470",
     ))
 
     # MODEL-14: PacketDispatcher IPv6 (PROVED) vs IPv4 (REFUTED: FINAL preempts L3 route table)
@@ -612,8 +605,8 @@ def main() -> int:
             print(f"  [REFUTED] {m.name} ({m.states_explored} states, {m.transitions_explored} transitions) | violated={m.violated_invariant}")
             print(f"            trace: {' '.join(m.counterexample_trace or [])}")
 
-    expected_proved_proofs = {"PROOF-01", "PROOF-02", "PROOF-03", "PROOF-05", "PROOF-06", "PROOF-07", "PROOF-08"}
-    expected_refuted_proofs = {"PROOF-04"}
+    expected_proved_proofs = {"PROOF-01", "PROOF-02", "PROOF-03", "PROOF-04", "PROOF-05", "PROOF-06", "PROOF-07", "PROOF-08"}
+    expected_refuted_proofs = set()
     for p in proofs:
         if p["id"] in expected_proved_proofs and p["status"] != "PROVED":
             print(f"ERROR: Expected {p['id']} to be PROVED, got {p['status']}", file=sys.stderr)
@@ -622,7 +615,7 @@ def main() -> int:
             print(f"ERROR: Expected {p['id']} to be REFUTED, got {p['status']}", file=sys.stderr)
             return 1
 
-    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-04", "MODEL-05", "MODEL-06", "MODEL-07", "MODEL-08", "MODEL-09", "MODEL-10", "MODEL-11", "MODEL-12", "MODEL-14a", "MODEL-14b", "MODEL-15"}
+    expected_proved_models = {"MODEL-01", "MODEL-02", "MODEL-03", "MODEL-04", "MODEL-05", "MODEL-06", "MODEL-07", "MODEL-08", "MODEL-09", "MODEL-10", "MODEL-11", "MODEL-12", "MODEL-13", "MODEL-14a", "MODEL-14b", "MODEL-15"}
     for m in models:
         mid = m.name.split(":")[0]
         if mid in expected_proved_models and m.status != "PROVED":

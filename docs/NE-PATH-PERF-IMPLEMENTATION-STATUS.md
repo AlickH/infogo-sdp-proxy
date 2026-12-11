@@ -58,6 +58,11 @@
   加 endStreamSent 守卫并标记 responseEnded，MODEL-04 PROVED。
 - 2026-12-12：IP-RANGE 在 255.255.255.255 处 UInt32 回绕，额外产出
   0.0.0.0/0；循环推进加回绕判断，PROOF-07 PROVED。
+- 2026-12-12：QUIC varint v>=2^62 静默回绕为 0；入口加 precondition，
+  PROOF-04 PROVED。
+- 2026-12-12：tsbridge markUp 检查 closed 后、发送 events 前 Close 可能关闭
+  channel 导致 panic；markUp 与 Close 共用 eventMu，MODEL-13 PROVED。
+  形式化验证至此 24 项全部 PROVED。
 
 ## 已验证
 
