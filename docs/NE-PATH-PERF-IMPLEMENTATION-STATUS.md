@@ -54,6 +54,8 @@
   的已接收字节未计入 consumed，MAX_DATA 窗口会卡死。修复后 MODEL-10 PROVED。
 - 2026-12-12：WG 新握手覆盖旧握手时未摘除旧 localIndex，indexTable 会泄漏；
   改为 beginHandshake 返回旧索引并在设备侧摘除，MODEL-09 PROVED。
+- 2026-12-12：H2 chunked 终止块先发 END_STREAM 后 finishResponse 又补一次；
+  加 endStreamSent 守卫并标记 responseEnded，MODEL-04 PROVED。
 
 ## 已验证
 
