@@ -50,6 +50,8 @@
   加 pending 队列，上一次 save+reload 完成后再启动下一次，MODEL-12 PROVED。
 - 2026-12-12：deploy.sh 先启动新 App 再按名字杀 NE，可能误杀新扩展；改为
   先停旧扩展再启动，MODEL-15 PROVED（helper 表满淘汰模型一并校正）。
+- 2026-12-12：QUIC ACK-only 包误入拥塞控制造成 BBR inflight 泄漏；取消流丢弃
+  的已接收字节未计入 consumed，MAX_DATA 窗口会卡死。修复后 MODEL-10 PROVED。
 
 ## 已验证
 
