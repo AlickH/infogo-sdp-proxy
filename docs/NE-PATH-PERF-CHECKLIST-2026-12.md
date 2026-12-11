@@ -319,6 +319,7 @@
 | `timing/UDP metrics` | pump 批耗时、PROCESS 查询耗时、UDP 收发包计数 | Swift 编译 0 error |
 | `relay chunk env` | NativeRelay 块大小支持 SDP_RELAY_CHUNK（P1-4.3 A/B 用） | 握手自检 ALL PASS |
 | `healthEpoch test` | smart 自检覆盖失败/恢复/粘性/reset 的缓存失效信号 | smart 50/50 |
+| `selftest runner` | 修复 DNS/ProtocolSniffer/UDP 脚本依赖，新增 10 项汇总 runner | 十项全 PASS |
 | — | 新建 `docs/NE-PATH-PERF-BASELINE.md` 采集模板（待真机填写） | — |
 
 构建说明：`xcodebuild -scheme FlameNE` 的 Swift 编译阶段通过；本机无可用
@@ -336,7 +337,7 @@ P3-1.4、P3-2.6、P3-3.1（评估后需产品决策或额外活跃计数）、P3
 ## 5. 横切工作
 
 - [x] 5.1 增加临时/常驻指标：pump 回调耗时、PROCESS 查询耗时/命中率、组解析缓存命中率、pinned 锁命中率、UDP PPS、写回合并比；通过现有 `state.json` 或 metrics 通道暴露。
-- [~] 5.2 每个阶段跑：`scripts/run-lwip-direct-selftest.sh`、`scripts/run-smart-group-selftest.sh`、`scripts/run-dns-cache-selftest.sh`、相关协议自检；新增自检按仓库约定登记。
+- [x] 5.2 每个阶段跑：`scripts/run-lwip-direct-selftest.sh`、`scripts/run-smart-group-selftest.sh`、`scripts/run-dns-cache-selftest.sh`、相关协议自检；新增自检按仓库约定登记。
 - [~] 5.3 构建验证：`set -o pipefail && xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Debug -derivedDataPath build/DerivedData OTHER_CODE_SIGN_FLAGS="--timestamp=none" 2>&1 | tail -30`，必须 `BUILD SUCCEEDED`；`FlameNE` target 同步通过。
 - [ ] 5.4 E2E：真机安装 Release 包，跑第 0 章四组负载；记录前后对比表。
 - [~] 5.5 文档：更新 `docs/NE-PATH-PERF-BASELINE.md` 的最终结果；在 `docs/STATUS.md` 加一行链接（如该文档仍维护）。
