@@ -1030,6 +1030,7 @@ final class TunnelRequestLog: @unchecked Sendable {
         var bytesOut: UInt64
         var packets: UInt64
         var lastSeenNs: UInt64
+        var lastTrafficUpdateNs: UInt64
         var ended: Bool
     }
 
@@ -1038,8 +1039,10 @@ final class TunnelRequestLog: @unchecked Sendable {
     /// 结束后保留一小段时间，避免「两端各发一个 FIN」时后到的包又新建一条记录。
     private static let endedGraceNs: UInt64 = 2_000_000_000
     private static let maxFlows = 4096
-    /// 长连接每 N 个包才刷一次流量，热路径上少抢 RequestLog 的锁。
+    /// 长连接每 N 个包或 100 ms 刷一次流量，热路径上少抢 RequestLog 的锁；
+    /// 低频长连接靠时间阈值保证界面不会一直显示旧字节数。
     private static let trafficUpdateEvery: UInt64 = 32
+    private static let trafficUpdateIntervalNs: UInt64 = 100_000_000
 
     private var flows: [Key: Flow] = [:]
     private let lock = NSLock()
@@ -1057,9 +1060,8 @@ final class TunnelRequestLog: @unchecked Sendable {
                 flow.lastSeenNs = now
                 if end {
                     finishLocked(&flow)
-                } else if flow.packets % Self.trafficUpdateEvery == 0 {
-                    RequestLog.shared.updateTraffic(flow.id, bytesIn: flow.bytesIn,
-                                                    bytesOut: flow.bytesOut)
+                } else {
+                    maybePublishTrafficLocked(&flow, now: now)
                 }
                 flows[key] = flow
             }
@@ -1081,7 +1083,7 @@ final class TunnelRequestLog: @unchecked Sendable {
 
         lock.lock()
         var flow = Flow(id: id, bytesIn: 0, bytesOut: UInt64(bytes), packets: 1,
-                        lastSeenNs: now, ended: false)
+                        lastSeenNs: now, lastTrafficUpdateNs: now, ended: false)
         if end { finishLocked(&flow) }
         flows[key] = flow
         if flows.count > Self.maxFlows { evictLocked() }
@@ -1100,9 +1102,8 @@ final class TunnelRequestLog: @unchecked Sendable {
         flow.lastSeenNs = now
         if end {
             finishLocked(&flow)
-        } else if flow.packets % Self.trafficUpdateEvery == 0 {
-            RequestLog.shared.updateTraffic(flow.id, bytesIn: flow.bytesIn,
-                                            bytesOut: flow.bytesOut)
+        } else {
+            maybePublishTrafficLocked(&flow, now: now)
         }
         flows[key] = flow
         lock.unlock()
@@ -1129,6 +1130,15 @@ final class TunnelRequestLog: @unchecked Sendable {
             flows.removeValue(forKey: key)
         }
         lock.unlock()
+    }
+
+    private func maybePublishTrafficLocked(_ flow: inout Flow, now: UInt64) {
+        let dueByCount = flow.packets % Self.trafficUpdateEvery == 0
+        let dueByTime = now &- flow.lastTrafficUpdateNs >= Self.trafficUpdateIntervalNs
+        guard dueByCount || dueByTime else { return }
+        flow.lastTrafficUpdateNs = now
+        RequestLog.shared.updateTraffic(flow.id, bytesIn: flow.bytesIn,
+                                        bytesOut: flow.bytesOut)
     }
 
     private func finishLocked(_ flow: inout Flow) {

@@ -244,7 +244,7 @@
 
 - [x] 4.1 `l3BytesUp/Down` 改批内累加或原子计数器，去掉每包锁。
 - [~] 4.2 `flowKernelSource` 支持批内快照；无 flow key 的包走批量 fallback。
-- [~] 4.3 `TunnelRequestLog` 字节更新按 N 包/100 ms 提交，FIN/RST 立即结束；`Meta` 保持 autoclosure。
+- [x] 4.3 `TunnelRequestLog` 字节更新按 N 包/100 ms 提交，FIN/RST 立即结束；`Meta` 保持 autoclosure。实现：`PacketDispatcher+Pump.swift:1044-1145`，每 32 包或距上次 100 ms 才 `updateTraffic`，FIN/RST 走 `finishLocked` 立即结束，`noteOutbound` 的 `meta` 仍是 `@autoclosure`。
 - [x] 4.4 `PcapSink` 在未抓包时不再每包加锁：停止抓包时把 `pcapSink` 置 nil，或用原子 active 标志。
 - [ ] 4.5 测试：WG/TS 100 MB 上下行、1024 并发；统计锁次数。锁次数已导出到 state.json `metrics.writeLockAcquisitions`、`metrics.requestLogLockAcquisitions`、`metrics.requestLogFlows`，真机跑负载后直接取差值。
 - [ ] 4.6 验收：L3 CPU/100 MB 下降；请求记录字节数准确到采样粒度；pcap 功能不变。
