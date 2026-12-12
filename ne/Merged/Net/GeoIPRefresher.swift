@@ -95,16 +95,30 @@ final class GeoIPRefresher: @unchecked Sendable {
         let countryPath = dir.appendingPathComponent("GeoLite2-Country.mmdb").path
         let asnPath = dir.appendingPathComponent("GeoLite2-ASN.mmdb").path
 
-        if !Self.isStale(countryPath) && !Self.isStale(asnPath) {
+        if !Self.isStale(countryPath, minimumBytes: Self.minCountryBytes)
+            && !Self.isStale(asnPath) {
             Diag.log("geoip", "数据未过期，跳过下载")
             return
         }
 
         do {
-            let country = try Self.download(base: base, edition: "GeoLite2-Country")
-            let hasASNURL = !Self.candidateURLs(base: base, edition: "GeoLite2-ASN").isEmpty
+            var sourceBase = base
+            var country = try Self.download(base: base, edition: "GeoLite2-Country")
+            if country.count < Self.minCountryBytes,
+               base != Self.defaultBaseURL {
+                Diag.log(.warning, "geoip", "Country 库仅 \(country.count)B，疑似只含部分国家；"
+                         + "改用默认来源重试：\(Self.defaultBaseURL)")
+                sourceBase = Self.defaultBaseURL
+                country = try Self.download(base: sourceBase, edition: "GeoLite2-Country")
+            }
+            guard country.count >= Self.minCountryBytes else {
+                Diag.log(.error, "geoip", "Country 库仍只有 \(country.count)B，保留旧库；"
+                         + "检查 GeoIP 自定义来源：\(base)")
+                throw GeoIPRefreshError.incompleteCountry(country.count)
+            }
+            let hasASNURL = !Self.candidateURLs(base: sourceBase, edition: "GeoLite2-ASN").isEmpty
             let asnData: Data? = hasASNURL
-                ? try Self.download(base: base, edition: "GeoLite2-ASN")
+                ? try Self.download(base: sourceBase, edition: "GeoLite2-ASN")
                 : nil
             // 两个都成功才落盘：避免出现「Country 换了、ASN 还是旧的」半更新态。
             try country.write(to: URL(fileURLWithPath: countryPath), options: .atomic)
@@ -112,7 +126,7 @@ final class GeoIPRefresher: @unchecked Sendable {
                 try asnData.write(to: URL(fileURLWithPath: asnPath), options: .atomic)
             }
             lock.lock(); lastSuccess = Date(); lastError = nil; lock.unlock()
-            Diag.log("geoip", "更新完成 country=\(country.count)B asn=\(asnData?.count ?? 0)B")
+            Diag.log("geoip", "更新完成 country=\(country.count)B asn=\(asnData?.count ?? 0)B source=\(sourceBase)")
             Self.reload()
         } catch {
             lock.lock(); lastError = error.localizedDescription; lock.unlock()
@@ -120,12 +134,21 @@ final class GeoIPRefresher: @unchecked Sendable {
         }
     }
 
-    /// 文件缺失或超过 `maxAge` 就算过期。
-    private static func isStale(_ path: String) -> Bool {
+    /// 完整 GeoLite2-Country 为数 MB；只含中国的精简库通常只有一百多 KB。
+    /// 低于该阈值视为不可用，避免把完整库覆盖成残缺库。
+    private static let minCountryBytes = 1_000_000
+
+    /// 文件缺失、超过 `maxAge` 或小于最小尺寸就算过期。
+    private static func isStale(_ path: String, minimumBytes: Int = 0) -> Bool {
         let fm = FileManager.default
         guard fm.fileExists(atPath: path),
               let attrs = try? fm.attributesOfItem(atPath: path),
               let mtime = attrs[.modificationDate] as? Date else { return true }
+        if minimumBytes > 0,
+           let size = attrs[.size] as? NSNumber,
+           size.intValue < minimumBytes {
+            return true
+        }
         return Date().timeIntervalSince(mtime) > maxAge
     }
 
@@ -279,6 +302,7 @@ final class GeoIPRefresher: @unchecked Sendable {
 enum GeoIPRefreshError: LocalizedError {
     case badURL(String)
     case notMMDB
+    case incompleteCountry(Int)
     case http(Int)
     case empty
     case gunzipFailed
@@ -287,6 +311,7 @@ enum GeoIPRefreshError: LocalizedError {
         switch self {
         case .badURL(let s): return "GeoIP 地址不可用：\(s)"
         case .notMMDB: return "下载内容不是 MMDB"
+        case .incompleteCountry(let bytes): return "Country 库仅 \(bytes) 字节，疑似不完整"
         case .http(let code): return "下载失败 HTTP \(code)"
         case .empty: return "下载内容为空"
         case .gunzipFailed: return "解压失败"

@@ -88,14 +88,39 @@ private enum RequestDeviceResolver {
         return name == "FlameNE" || name == "FlameHelper" || path.contains("FlameNE.appex")
     }
 
-    static func appDisplayName(for row: RequestRow) -> String? {
+    /// 端口映射是「当前扫描快照」，短连接端口复用后旧请求会被标成后来占用
+    /// 该端口的进程。用 helper 的 lastSeen 与请求起止时间做基本校验：
+    /// - 已结束的行：映射时间明显晚于结束时间，说明端口已被复用，不采用；
+    /// - 进行中的行：映射时间明显早于开始时间，说明还是旧记录，不采用。
+    static func attribution(for row: RequestRow) -> AppAttribution? {
         guard let port = row.localPort,
               let app = AppAttributionStore.shared.ports[port],
               !isRelayProcess(app),
               !app.displayName.isEmpty else {
             return nil
         }
-        return app.displayName
+        if let lastSeen = app.lastSeen {
+            let seen = Double(lastSeen)
+            if row.endedAt > 0 {
+                if seen > row.endedAt + 5 { return nil }
+            } else if seen < row.startedAt - 10 {
+                return nil
+            }
+        }
+        return app
+    }
+
+    static func appDisplayName(for row: RequestRow) -> String? {
+        attribution(for: row)?.displayName
+    }
+
+    /// 请求页自己抓 favicon / 更新检查也会走隧道，这些行属于客户端自身，
+    /// 混进用户请求列表只会显示成 Flame。按 helper 的完整路径识别并排除。
+    static func isClientOwnedRow(_ row: RequestRow) -> Bool {
+        guard let app = attribution(for: row) else { return false }
+        let path = app.path ?? ""
+        return path == "/Applications/Flame.app/Contents/MacOS/Flame"
+            || app.name == "Flame"
     }
 
     static func deviceID(for row: RequestRow, selfLANIPs: Set<String>) -> String {
@@ -1113,7 +1138,8 @@ private struct RequestsTableContainer: View {
     }
 
     private func rebuildBuckets() {
-        let source = store.rows + store.mitmRows
+        let rawSource = store.rows + store.mitmRows
+        let source = rawSource.filter { !RequestDeviceResolver.isClientOwnedRow($0) }
         let helperAvailable = AppAttributionStore.shared.isAvailable
         var activeCount = 0
         var inspectableCount = 0
@@ -2656,6 +2682,9 @@ struct AppAttribution: Decodable, Equatable {
     let bundleID: String?
     let name: String?
     let path: String?
+    /// helper 扫描到该端口归属的最后时间（epoch 秒）。用于判断端口是否已被
+    /// 其它进程复用，避免把历史请求标成后来占用该端口的 App。
+    let lastSeen: Int64?
 
     /// 优先解析最外层 `.app` 名称，让 Electron/子进程（如 `language_server`、`Antigravity Helper`）显示为宿主 App 名。
     var displayName: String {
