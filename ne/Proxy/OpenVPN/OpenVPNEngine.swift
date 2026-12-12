@@ -153,8 +153,8 @@ struct OVPNClientConfiguration {
             if let i = config[key] as? Int { return i != 0 }
             if let s = config[key] as? String {
                 switch s.trimmingCharacters(in: .whitespaces).lowercased() {
-                case "true", "1", "yes": return true
-                case "false", "0", "no": return false
+                case "true", "1", "yes", "on": return true
+                case "false", "0", "no", "off": return false
                 default: return nil
                 }
             }

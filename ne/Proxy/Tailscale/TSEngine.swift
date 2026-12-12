@@ -126,10 +126,14 @@ final class TSEngine: TunnelEngine, TunnelStreamDialerSource {
         }
         guard snapshot.hasReal,
               let raw = snapshot.addrs.first(where: { !$0.contains(":") }) else {
+            stackSlot.stop()
             return nil
         }
         let address = raw.split(separator: "/").first.map(String.init) ?? raw
-        guard !address.isEmpty else { return nil }
+        guard !address.isEmpty else {
+            stackSlot.stop()
+            return nil
+        }
         let rt = runtime
         return stackSlot.get(address: address, dnsServers: snapshot.dns,
                              mtu: snapshot.mtu, allowInbound: snapshot.allow) { [weak rt] pkt in
@@ -179,7 +183,7 @@ final class TSEngine: TunnelEngine, TunnelStreamDialerSource {
             peerRoutes: newPeerRoutes,
             exitNodeActive: newExitNodeActive)
 
-        let newHasRealIPv4 = !ips.isEmpty
+        let newHasRealIPv4 = ips.contains { $0 != "100.64.0.254" }
         let newAllowInbound: Bool = {
             if let b = config["allowInbound"] as? Bool { return b }
             if let s = (config["allowInbound"] as? String)
@@ -465,7 +469,7 @@ enum TailscaleEngineError: LocalizedError {
 /// （引擎本身非 Sendable 且会随热更新重建，盒子随拨号器同生命周期）。
 private final class TSStackBox: @unchecked Sendable {
     private let boxLock = NSLock()
-    private var stored: TSEngine?
+    private weak var stored: TSEngine?
 
     var engine: TSEngine? {
         get {

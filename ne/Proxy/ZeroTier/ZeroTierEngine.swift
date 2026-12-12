@@ -278,6 +278,7 @@ final class ZeroTierEngine: TunnelEngine, TunnelStreamDialerSource {
              mtu: mtu, allow: allowInbound)
         }
         guard snapshot.mode, let address = snapshot.addr, !address.isEmpty else {
+            stackSlot.stop()
             return nil
         }
         let transport = self.transport
@@ -310,7 +311,37 @@ final class ZeroTierEngine: TunnelEngine, TunnelStreamDialerSource {
     }
 
     func probeLatency(completion: @escaping (Double?) -> Void) {
+        // 四层模式：经协议栈 ping 托管路由内目标并回填延迟样本
+        // （分组健康判定对 .stream 成员要求 LatencyStore 样本）。
+        // 与 WG 探测同一语义：立即回调 nil，结果异步写入样本库。
+        guard operatesAsL4Tunnel, let stack = streamStack(),
+              let target = probeTarget() else {
+            completion(nil)
+            return
+        }
+        stack.ping(host: target, timeout: 3) { [name] result in
+            if case .success(let rtt) = result {
+                LatencyStore.shared.report(engine: name, rtt: rtt)
+            }
+        }
         completion(nil)
+    }
+
+    /// 探测目标：托管路由内除本机外的首个地址。
+    private func probeTarget() -> String? {
+        let snapshot = lock.withLock { (routes: routes, managed: managedIPv4) }
+        guard let managed = snapshot.managed else { return nil }
+        for cidr in snapshot.routes where !cidr.contains(":") {
+            guard let prefix = IPPrefix(cidr: cidr) else { continue }
+            var candidate = prefix.address &+ (1 << 24)
+            if IPPrefix.string(candidate) == managed {
+                candidate = prefix.address &+ (2 << 24)
+            }
+            guard prefix.contains(candidate) else { continue }
+            let text = IPPrefix.string(candidate)
+            if text != managed { return text }
+        }
+        return nil
     }
 
     /// 从 `"10.0.0.53"`、`"10.0.0.53:53"` 或 `"10.0.0.53:0"` 提取纯 IPv4 地址；IPv6 返回 nil。
@@ -472,7 +503,7 @@ final class ZeroTierEngine: TunnelEngine, TunnelStreamDialerSource {
 /// 以锁保护的弱引用盒，供拨号器 `@Sendable` 栈提供者读取引擎当前栈。
 private final class ZTStackBox: @unchecked Sendable {
     private let boxLock = NSLock()
-    private var stored: ZeroTierEngine?
+    private weak var stored: ZeroTierEngine?
 
     var engine: ZeroTierEngine? {
         get {

@@ -1534,6 +1534,8 @@ public struct Profile: Equatable, Sendable {
                     .init("dns", "DNS", hint: "服务端未推送时使用", section: "路由"),
                     .init("mtu", "MTU", hint: "1500", section: "路由"),
                     .init("ping", "保活秒数", hint: "通常由服务端 PUSH", section: "路由"),
+                    .init("allow-inbound", "允许组网设备入站", toggle: true, section: "选项",
+                          help: "开启后组网对端主动连接本机虚拟地址时，转送到本机服务（127.0.0.1:<端口>）；默认关闭。"),
                 ]
 
             case "anytls":
@@ -1618,6 +1620,8 @@ public struct Profile: Equatable, Sendable {
                     .init("routes", "静态路由",
                           hint: "可选；默认用服务端 ROUTE_ADVERTISEMENT", section: "路由"),
                     .init("mtu", "MTU", hint: "1280", section: "路由"),
+                    .init("allow-inbound", "允许组网设备入站", toggle: true, section: "选项",
+                          help: "仅 CONNECT-IP 模式生效：对端主动连接本机虚拟地址时转送到本机服务（127.0.0.1:<端口>）；默认关闭。"),
                 ]
 
             default:

@@ -36,7 +36,11 @@ final class EasyTierEngine: TunnelEngine, TunnelStreamDialerSource, @unchecked S
     private(set) var virtualIPv4: String?
     /// 本节点虚拟 IPv6（配置/内核通告）；IPv6 包按版本分发进同一隧道。
     private(set) var virtualIPv6: String?
-    var tunnelSourceAddress: String? { virtualIPv4 }
+    /// 配置值为空（DHCP/缺省）时回退内核当前虚拟地址，避免热 prepare 后丢失。
+    var tunnelSourceAddress: String? {
+        virtualIPv4
+            ?? engine.virtualIPv4?.split(separator: "/").first.map(String.init)
+    }
     var tunnelSourceAddress6: String? { virtualIPv6 }
     /// L3 直通模式下透传原始 IP 包，源地址必须由 dispatcher 改写成虚拟地址；
     /// 四层模式（默认）下不经此路径。
@@ -234,10 +238,16 @@ final class EasyTierEngine: TunnelEngine, TunnelStreamDialerSource, @unchecked S
             (mode: l4Mode, addr: virtualIPv4, dns: dnsServers,
              mtu: mtu, allow: allowInbound)
         }
-        guard snapshot.mode else { return nil }
+        guard snapshot.mode else {
+            stackSlot.stop()
+            return nil
+        }
         let address = snapshot.addr
             ?? engine.virtualIPv4?.split(separator: "/").first.map(String.init)
-        guard let address, !address.isEmpty else { return nil }
+        guard let address, !address.isEmpty else {
+            stackSlot.stop()
+            return nil
+        }
         return stackSlot.get(address: address, dnsServers: snapshot.dns,
                              mtu: snapshot.mtu, allowInbound: snapshot.allow) { [weak self] pkt in
             self?.deliverBatch([pkt])
@@ -475,7 +485,8 @@ final class EasyTierEngine: TunnelEngine, TunnelStreamDialerSource, @unchecked S
         for key in keys {
             if let value = config[key] as? Bool { return value }
             if let value = config[key] as? String, !value.isEmpty {
-                return value.lowercased() == "true"
+                let text = value.trimmingCharacters(in: .whitespaces).lowercased()
+                return ["true", "1", "yes", "on"].contains(text)
             }
         }
         return false
