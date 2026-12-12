@@ -1349,6 +1349,42 @@ extension MergedProvider {
 
     /// 周期写入由 `diagTimer` 每 15 秒触发一次。state.json 只服务诊断面板，
     /// 概览页的速率/连接数走 live-metrics 内存 IPC，不依赖这里的写盘节奏。
+    /// 周期性能摘要：把 data path 的计数器写进 unified log，便于离线复盘。
+    /// 每 10 秒一行，正常运行时开销可忽略；不包含逐包日志。
+    func logPerfSummary() {
+        guard Diag.isLogging(.info), let d = dispatcher else { return }
+        let p = PerfMetrics.snapshot()
+        let m = d.metrics()
+        let e = streamEngine?.metrics() ?? [:]
+        func intValue(_ key: String, _ dict: [String: Any]) -> Int {
+            (dict[key] as? NSNumber)?.intValue ?? 0
+        }
+        func doubleValue(_ key: String, _ dict: [String: Any]) -> Double {
+            (dict[key] as? NSNumber)?.doubleValue ?? 0
+        }
+        let merge = doubleValue("writeMergeRatio", m)
+        Diag.log(.info, "perf", "pumpBatches=\(intValue("pumpBatches", p))"
+            + " pumpAvgUs=\(String(format: "%.1f", doubleValue("pumpBatchAvgUs", p)))"
+            + " processReq=\(intValue("processRequests", p))"
+            + " processHit=\(intValue("processCacheHits", p))"
+            + " processParked=\(intValue("processParked", p))"
+            + " processTimeout=\(intValue("processParkTimeouts", p))"
+            + " groupHit=\(intValue("groupCacheHits", p))"
+            + " groupMiss=\(intValue("groupCacheMisses", p))"
+            + " pinnedHit=\(intValue("pinnedCacheHits", p))"
+            + " pinnedMiss=\(intValue("pinnedCacheMisses", p))"
+            + " tcp=\(intValue("activeTcpConnections", e))"
+            + " udpFlows=\(intValue("activeUDPFlows", e))"
+            + " udpPktsUp=\(intValue("udpPacketsUp", e))"
+            + " udpPktsDown=\(intValue("udpPacketsDown", e))"
+            + " writeCalls=\(intValue("writeCalls", m))"
+            + " writePkts=\(intValue("outboundPackets", m))"
+            + " writeMerge=\(String(format: "%.2f", merge))"
+            + " writeLocks=\(intValue("writeLockAcquisitions", m))"
+            + " reqLogLocks=\(intValue("requestLogLockAcquisitions", m))"
+            + " reqLogFlows=\(intValue("requestLogFlows", m))")
+    }
+
     func publishState() {
         var enginesInfo: [[String: Any]] = []
         for e in engines {

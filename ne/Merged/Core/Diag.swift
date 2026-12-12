@@ -276,7 +276,9 @@ enum PerfMetrics {
             "groupCacheMisses": Int(groupCacheMisses.load(ordering: .relaxed)),
             "pinnedCacheHits": Int(pinnedCacheHits.load(ordering: .relaxed)),
             "pinnedCacheMisses": Int(pinnedCacheMisses.load(ordering: .relaxed)),
+            "pumpBatches": Int(pumpN),
             "pumpBatchAvgUs": pumpN > 0 ? Double(pumpTotal) / Double(pumpN) / 1000.0 : 0,
+            "processLookups": Int(lookupN),
             "processLookupAvgUs": lookupN > 0 ? Double(lookupTotal) / Double(lookupN) / 1000.0 : 0,
         ]
     }

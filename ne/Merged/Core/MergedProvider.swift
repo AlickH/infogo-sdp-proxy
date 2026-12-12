@@ -512,7 +512,10 @@ final class MergedProvider: NEPacketTunnelProvider {
                 self.ruleSetWatcher?.refresh()
             }
             // 流映射与三层隧道记录的回收是全表过滤，降到每 10 秒一次。
-            if self.probeTick % 10 == 0 { self.dispatcher?.sweepFakeIPs() }
+            if self.probeTick % 10 == 0 {
+                self.dispatcher?.sweepFakeIPs()
+                self.logPerfSummary()
+            }
             // 延迟探测：每 20 秒一次（这里每 1 秒进来，用计数控制）。
             if self.probeTick % 20 == 0 { self.dispatcher?.probeLatencies() }
             if self.probeTick % 300 == 0,
