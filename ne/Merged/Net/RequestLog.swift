@@ -299,6 +299,10 @@ final class RequestLog: @unchecked Sendable {
         var remoteAddress: String?
         /// 远端 IP 的国家/地区代码（CN / US …），来自 GeoIP。
         var country: String?
+        /// 建连时按源端口快照的本地进程；建连后 helper 异步回填。
+        var processPid: Int32?
+        var processName: String?
+        var processPath: String?
         /// 命中的规则原文，如 `DOMAIN-SUFFIX,google.com,PROXY`
         let rule: String?
         /// 规则指向的策略组名（规则第三段就是它）
@@ -422,6 +426,7 @@ final class RequestLog: @unchecked Sendable {
         }
         if let localAddress, let port = Self.port(of: localAddress) {
             Self.pushPortToHelper(port)
+            Self.snapshotProcess(id: id, sourcePort: port)
         }
         return id
     }
@@ -494,7 +499,8 @@ final class RequestLog: @unchecked Sendable {
         }
         seeded.append(Event(offsetMs: 0, category: "Finish", message: kind == "block" ? "Blocked (\(policy))" : "Rejected (\(policy))"))
         let gwIP = isLocalProxy ? nil : LANGatewayClientTracker.shared.externalGatewayIP(from: localAddress)
-        insertLocked(Entry(id: UUID(), host: host, port: port,
+        let entryID = UUID()
+        insertLocked(Entry(id: entryID, host: host, port: port,
                            localAddress: localAddress,
                            remoteAddress: remoteAddress, country: country,
                            rule: rule, group: group,
@@ -507,6 +513,7 @@ final class RequestLog: @unchecked Sendable {
         }
         if let localAddress, let port = Self.port(of: localAddress), port > 0 {
             Self.pushPortToHelper(port)
+            Self.snapshotProcess(id: entryID, sourcePort: port)
         }
     }
 
@@ -739,6 +746,32 @@ final class RequestLog: @unchecked Sendable {
         }
     }
 
+    // MARK: - 进程快照
+
+    /// 建连时按源端口向 helper 查一次并写进 entry，界面不再用当前端口反查。
+    /// helper 的 UDP 推送在 `begin` 已发出，这里只做异步读取；失败保持为空，
+    /// 不阻塞数据面，也不影响后续 helper 映射回退。
+    private static func snapshotProcess(id: UUID, sourcePort: UInt16) {
+        guard sourcePort > 0 else { return }
+        if let info = HelperProcessLookup.cached(sourcePort: sourcePort) {
+            RequestLog.shared.applyProcessInfo(id, info: info)
+            return
+        }
+        HelperProcessLookup.request(sourcePort: sourcePort) { info in
+            guard let info else { return }
+            RequestLog.shared.applyProcessInfo(id, info: info)
+        }
+    }
+
+    private func applyProcessInfo(_ id: UUID, info: HelperProcessLookup.ProcessInfo) {
+        lock.lock(); defer { lock.unlock() }
+        guard let i = indexByID[id] else { return }
+        ring[i]?.processPid = info.pid
+        ring[i]?.processName = info.name
+        ring[i]?.processPath = info.path
+        bumpRevisionLocked(i)
+    }
+
     // MARK: - 归属推送
 
     /// 把这个源端口推给 helper，让它在连接还开着的时候立刻定位到进程。
@@ -874,6 +907,9 @@ final class RequestLog: @unchecked Sendable {
         if let v = e.localAddress { d["localAddress"] = v }
         if let v = e.remoteAddress { d["remoteAddress"] = v }
         if let v = e.country { d["country"] = v }
+        if let v = e.processPid { d["processPid"] = Int(v) }
+        if let v = e.processName, !v.isEmpty { d["processName"] = v }
+        if let v = e.processPath, !v.isEmpty { d["processPath"] = v }
         if let rule = e.rule { d["rule"] = rule }
         if let group = e.group { d["group"] = group }
         if let policy = e.policy { d["policy"] = policy }
@@ -908,6 +944,7 @@ final class RequestLog: @unchecked Sendable {
 /// 无进程规则时零开销。未安装或未运行 `FlameHelper` 时自动进入 5 秒退避，不阻塞数据面。
 enum HelperProcessLookup {
     struct ProcessInfo: Sendable {
+        let pid: Int32
         let name: String
         let path: String
     }
@@ -920,6 +957,7 @@ enum HelperProcessLookup {
 
     private struct PortPayload: Decodable {
         let port: Int
+        let pid: Int?
         let name: String
         let path: String
     }
@@ -1077,7 +1115,7 @@ enum HelperProcessLookup {
         } else {
             return nil
         }
-        let info = ProcessInfo(name: payload.name, path: payload.path)
+        let info = ProcessInfo(pid: Int32(payload.pid ?? 0), name: payload.name, path: payload.path)
         let ts = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         cache[sourcePort] = CacheEntry(info: info, updatedAtNs: ts)
@@ -1095,7 +1133,8 @@ enum HelperProcessLookup {
               let entry = ports["\(sourcePort)"] as? [String: Any],
               let name = entry["name"] as? String, !name.isEmpty,
               let port = Int("\(sourcePort)") else { return nil }
-        return PortPayload(port: port, name: name, path: entry["path"] as? String ?? "")
+        return PortPayload(port: port, pid: entry["pid"] as? Int,
+                           name: name, path: entry["path"] as? String ?? "")
     }
 
     private static func fetchHelperHTTP(path: String) -> Data? {

@@ -93,6 +93,16 @@ private enum RequestDeviceResolver {
     /// - 已结束的行：映射时间明显晚于结束时间，说明端口已被复用，不采用；
     /// - 进行中的行：映射时间明显早于开始时间，说明还是旧记录，不采用。
     static func attribution(for row: RequestRow) -> AppAttribution? {
+        if let name = row.processName, !name.isEmpty {
+            let snapshot = AppAttribution(pid: row.processPid.map(Int.init),
+                                          bundleID: nil,
+                                          name: name,
+                                          path: row.processPath,
+                                          lastSeen: nil)
+            if !isRelayProcess(snapshot), !snapshot.displayName.isEmpty {
+                return snapshot
+            }
+        }
         guard let port = row.localPort,
               let app = AppAttributionStore.shared.ports[port],
               !isRelayProcess(app),
@@ -2711,9 +2721,6 @@ struct AppAttribution: Decodable, Equatable {
            let live = Self.runningAppName(pid: pid) {
             return live
         }
-        if rawPath.contains(".xpc/"), rawName.hasPrefix("com.apple.") {
-            return String(rawName.dropFirst("com.apple.".count))
-        }
         if !rawPath.isEmpty, let range = rawPath.range(of: ".app/") {
             let prefix = String(rawPath[..<range.lowerBound])
             if !prefix.contains(".framework/") {
@@ -3464,6 +3471,9 @@ private struct RawRequestRecord: Decodable, Sendable {
     let relayID: String?
     let remoteAddress: String?
     let country: String?
+    let processPid: Int?
+    let processName: String?
+    let processPath: String?
     let proto: String?
     let rateIn: Double?
     let rateOut: Double?
@@ -3886,6 +3896,10 @@ struct RequestRow: Identifiable, Equatable, Sendable {
     let localAddress: String?
     /// 本地端口：用来和 helper 的映射表 join（`localAddress` 的端口部分）。
     let localPort: UInt16?
+    /// NE 建连时按源端口快照的进程；为空时再回退到 helper 当前映射。
+    let processPid: Int32?
+    let processName: String?
+    let processPath: String?
     /// 命中的规则原文
     let rule: String?
     /// 规则指向的策略组
@@ -3997,6 +4011,9 @@ struct RequestRow: Identifiable, Equatable, Sendable {
         self.error = errorText
         self.localAddress = r.localAddress
         self.localPort = Self.port(from: r.localAddress)
+        self.processPid = r.processPid.map { Int32($0) }
+        self.processName = (r.processName?.isEmpty == false) ? r.processName : nil
+        self.processPath = (r.processPath?.isEmpty == false) ? r.processPath : nil
         let rule = r.rule
         self.rule = (rule?.isEmpty ?? true) ? nil : rule
         self.group = group
@@ -4020,6 +4037,7 @@ struct RequestRow: Identifiable, Equatable, Sendable {
             "\(port)",
             self.countryText,
             normalizedCountry ?? "",
+            self.processName ?? "",
             self.remoteText,
             self.policyText,
             self.protoText,
@@ -4096,6 +4114,9 @@ struct RequestRow: Identifiable, Equatable, Sendable {
         self.error = r.error
         self.localAddress = r.localAddress
         self.localPort = Self.port(from: r.localAddress)
+        self.processPid = nil
+        self.processName = nil
+        self.processPath = nil
         self.rule = (r.rule?.isEmpty ?? true) ? nil : r.rule
         self.group = r.group
         self.exit = (r.policy?.isEmpty == false) ? r.policy! : "MITM"
