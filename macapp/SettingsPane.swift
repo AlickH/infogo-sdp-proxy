@@ -1,6 +1,7 @@
 import SwiftUI
 import FlameShared
 import AppKit
+import LocalAuthentication
 
 /// 设置页。
 ///
@@ -1939,14 +1940,22 @@ struct DnsSettingsPage: View {
 
 // MARK: - 密钥库（KeystorePage）
 
-/// Surge 风格的卡片式密钥库页面：统一管理 MITM CA、OpenVPN/TLS 证书、私钥/SSH 密钥与通用口令。
+/// 与代理 / 策略页一致的分组卡片式密钥库页面：
+/// 按类型（MITM CA / 证书 / 私钥 / 通用密钥）分组展示，搜索栏置于工具栏，
+/// 进入时通过系统触控 ID / 面容或登录密码验证身份。
 struct KeystorePage: View {
     let nav: Navigation
     @ObservedObject private var keystore = KeystoreStore.shared
     @ObservedObject private var store = ProfileStore.shared
 
-    @State private var selectedKind: KeystoreKind? = nil
     @State private var searchText = ""
+    @State private var searchOpen = false
+    @State private var foldedSections: Set<String> = []
+    @State private var isUnlocked = false
+    @State private var isAuthenticating = false
+    @State private var hasAttemptedInitialAuth = false
+    @State private var authError: String? = nil
+
     @State private var editorDraft: KeystoreEditorDraft? = nil
     @State private var batchImportDraft: KeystoreBatchImportDraft? = nil
     @State private var showMITMImport = false
@@ -1954,86 +1963,46 @@ struct KeystorePage: View {
     @State private var bannerMessage: String? = nil
     @State private var bannerIsError = false
 
+    private let minimumCardWidth: CGFloat = 210
+
     private var allItems: [KeystoreItem] { keystore.allItems }
 
     private var filteredItems: [KeystoreItem] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return allItems }
         return allItems.filter { item in
-            if let kind = selectedKind, item.kind != kind { return false }
-            if q.isEmpty { return true }
-            return item.name.lowercased().contains(q)
+            item.name.lowercased().contains(q)
                 || item.note.lowercased().contains(q)
                 || item.kind.title.lowercased().contains(q)
                 || item.storage.title.lowercased().contains(q)
         }
     }
 
-    private let columns = [
-        GridItem(.adaptive(minimum: 260, maximum: 420), spacing: 12)
-    ]
+    private var groupedByKind: [(kind: KeystoreKind, items: [KeystoreItem])] {
+        var buckets: [KeystoreKind: [KeystoreItem]] = [:]
+        for item in filteredItems {
+            buckets[item.kind, default: []].append(item)
+        }
+        return KeystoreKind.allCases.compactMap { kind in
+            guard let list = buckets[kind], !list.isEmpty else { return nil }
+            return (kind, list)
+        }
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            filterBar
-            Divider()
-            if let msg = bannerMessage {
-                HStack(spacing: 8) {
-                    Image(systemName: bannerIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                        .foregroundStyle(bannerIsError ? .orange : .green)
-                    Text(msg)
-                        .font(.system(size: 11))
-                        .lineLimit(2)
-                    Spacer()
-                    Button {
-                        bannerMessage = nil
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .background((bannerIsError ? Color.orange : Color.green).opacity(0.1))
-                Divider()
-            }
-
-            if filteredItems.isEmpty {
-                emptyState
+        Group {
+            if isUnlocked {
+                unlockedContent
             } else {
-                ScrollView {
-                    LazyVGrid(columns: columns, spacing: 12) {
-                        ForEach(filteredItems) { item in
-                            KeystoreCardView(
-                                item: item,
-                                canMoveToProfile: !store.activeIsSubscription,
-                                onEdit: {
-                                    editorDraft = KeystoreEditorDraft(existing: item, initial: item)
-                                },
-                                onCopyRef: {
-                                    copyToPasteboard(item.reference)
-                                    showBanner("已复制引用：\(item.reference)")
-                                },
-                                onMoveStorage: { target in
-                                    if let err = keystore.moveStorage(item, to: target) {
-                                        showBanner(err, isError: true)
-                                    } else {
-                                        showBanner("已将「\(item.name)」移动到\(target.title)")
-                                    }
-                                },
-                                onDelete: {
-                                    pendingDelete = item
-                                }
-                            )
-                        }
-                    }
-                    .padding(16)
-                }
+                lockedView
             }
         }
         .navigationTitle("密钥库")
         .navigationBarBackButtonHidden(true)
+        .searchable(text: $searchText,
+                    isPresented: $searchOpen,
+                    placement: .toolbar,
+                    prompt: Text("搜索名称 / 类型 / 备注"))
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 Button {
@@ -2043,31 +2012,48 @@ struct KeystorePage: View {
                 }
                 .help("返回")
             }
-            ToolbarItem(placement: .primaryAction) {
-                Menu {
+            if isUnlocked {
+                ToolbarItem(placement: .automatic) {
                     Button {
-                        editorDraft = KeystoreEditorDraft(
-                            existing: nil,
-                            initial: KeystoreItem(name: "", kind: selectedKind ?? .certificate, storage: .keystore, value: "")
-                        )
+                        isUnlocked = false
+                        authError = nil
                     } label: {
-                        Label("新建密钥 / 证书", systemImage: "square.and.pencil")
+                        Image(systemName: "lock")
                     }
-                    Button {
-                        pickFilesForImport()
-                    } label: {
-                        Label("从文件导入…", systemImage: "doc.badge.plus")
-                    }
-                    Divider()
-                    Button {
-                        showMITMImport = true
-                    } label: {
-                        Label("导入当前 MITM CA", systemImage: "checkmark.shield")
-                    }
-                } label: {
-                    Image(systemName: "plus")
+                    .help("立即锁定密钥库")
                 }
-                .help("添加密钥或证书")
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        Button {
+                            editorDraft = KeystoreEditorDraft(
+                                existing: nil,
+                                initial: KeystoreItem(name: "", kind: .certificate, storage: .keystore, value: "")
+                            )
+                        } label: {
+                            Label("新建密钥 / 证书", systemImage: "square.and.pencil")
+                        }
+                        Button {
+                            pickFilesForImport()
+                        } label: {
+                            Label("从文件导入…", systemImage: "doc.badge.plus")
+                        }
+                        Divider()
+                        Button {
+                            showMITMImport = true
+                        } label: {
+                            Label("导入当前 MITM CA", systemImage: "checkmark.shield")
+                        }
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .help("添加密钥或证书")
+                }
+            }
+        }
+        .onAppear {
+            if !isUnlocked && !hasAttemptedInitialAuth {
+                hasAttemptedInitialAuth = true
+                authenticate()
             }
         }
         .sheet(item: $editorDraft) { draft in
@@ -2108,60 +2094,211 @@ struct KeystorePage: View {
         }
     }
 
-    private var filterBar: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 10) {
-                Picker("类型", selection: $selectedKind) {
-                    Text("全部").tag(KeystoreKind?.none)
-                    ForEach(KeystoreKind.allCases, id: \.self) { kind in
-                        Text(kind.title).tag(KeystoreKind?.some(kind))
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+    // MARK: - 锁定态（触控 ID / 面容 / 系统密码）
 
-                Spacer(minLength: 8)
+    private var lockedView: some View {
+        VStack(spacing: 16) {
+            Spacer()
+            Image(systemName: "lock.shield.fill")
+                .font(.system(size: 42, weight: .light))
+                .foregroundStyle(.secondary)
+            Text("密钥库已锁定")
+                .font(.system(size: 16, weight: .semibold))
+            Text("请使用触控 ID、面容或系统登录密码验证身份，以查看和管理证书与私钥。")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 340)
 
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                    TextField("搜索名称或备注", text: $searchText)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12))
-                        .frame(width: 140)
-                    if !searchText.isEmpty {
-                        Button {
-                            searchText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.2)))
+            if let authError, !authError.isEmpty {
+                Text(authError)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 340)
             }
 
-            HStack(spacing: 12) {
-                Label("本机密钥库 \(keystore.localItems.count)", systemImage: "lock.shield")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                Label("当前配置文件 \(store.profile.keystoreItems.count)", systemImage: "doc.text")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text("节点或 MITM 字段支持填写 keystore:<名称>")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
+            HStack(spacing: 10) {
+                Button {
+                    authenticate()
+                } label: {
+                    if isAuthenticating {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("解锁密钥库", systemImage: "touchid")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isAuthenticating)
+
+                Button("返回") {
+                    nav.back()
+                }
+                .buttonStyle(.bordered)
+            }
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24)
+    }
+
+    private func authenticate() {
+        guard !isAuthenticating else { return }
+        isAuthenticating = true
+        authError = nil
+
+        let context = LAContext()
+        context.localizedFallbackTitle = "使用密码"
+        var error: NSError?
+        let policy: LAPolicy = .deviceOwnerAuthentication
+
+        guard context.canEvaluatePolicy(policy, error: &error) else {
+            isAuthenticating = false
+            authError = error?.localizedDescription ?? "当前设备无法进行身份验证"
+            return
+        }
+
+        context.evaluatePolicy(policy, localizedReason: "验证身份以查看和管理 Flame 密钥库") { success, evalError in
+            DispatchQueue.main.async {
+                isAuthenticating = false
+                if success {
+                    isUnlocked = true
+                    authError = nil
+                } else if let laErr = evalError as? LAError,
+                          laErr.code == .userCancel || laErr.code == .appCancel || laErr.code == .systemCancel {
+                    authError = "已取消验证，点击下方按钮重试。"
+                } else {
+                    authError = evalError?.localizedDescription ?? "身份验证未通过"
+                }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+    }
+
+    // MARK: - 已解锁内容（对齐代理 / 策略页卡片与分组）
+
+    private var unlockedContent: some View {
+        VStack(spacing: 0) {
+            if let msg = bannerMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: bannerIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(bannerIsError ? .orange : .green)
+                    Text(msg)
+                        .font(.system(size: 11))
+                        .lineLimit(2)
+                    Spacer()
+                    Button {
+                        bannerMessage = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, AppPageLayout.horizontalPadding)
+                .padding(.vertical, 8)
+                .background((bannerIsError ? Color.orange : Color.green).opacity(0.1))
+                Divider()
+            }
+
+            if filteredItems.isEmpty {
+                emptyState
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        ForEach(groupedByKind, id: \.kind) { bucket in
+                            let key = "keystore-\(bucket.kind.rawValue)"
+                            let folded = foldedSections.contains(key)
+                            VStack(alignment: .leading, spacing: 12) {
+                                TileSectionHeader(title: bucket.kind.title, count: bucket.items.count) {
+                                    TileFoldButton(folded: folded) {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            if folded { foldedSections.remove(key) } else { foldedSections.insert(key) }
+                                        }
+                                    }
+                                }
+                                TileFlow(minimumCardWidth: minimumCardWidth, folded: folded) {
+                                    ForEach(bucket.items) { item in
+                                        keystoreTileCard(item)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 16)
+                    .padding(.horizontal, AppPageLayout.horizontalPadding)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .scrollClipDisabled()
+            }
+        }
+    }
+
+    private func gradient(for kind: KeystoreKind) -> LinearGradient {
+        switch kind {
+        case .mitmCA: return MetricTileGradient.blue
+        case .certificate: return MetricTileGradient.teal
+        case .privateKey: return MetricTileGradient.orange
+        case .secret: return MetricTileGradient.coral
+        }
+    }
+
+    private func keystoreTileCard(_ item: KeystoreItem) -> some View {
+        MetricTileCard(
+            icon: item.kind.symbol,
+            gradient: gradient(for: item.kind),
+            title: item.name,
+            topTrailing: {
+                MetricTileUnitText(text: item.storage.title)
+            },
+            bottomLeading: {
+                HStack(spacing: 6) {
+                    MetricTileCaptionText(text: item.note.isEmpty ? item.contentSummary : item.note)
+                    if item.storage == .profile {
+                        TileCaptionTag(text: "配置")
+                    }
+                }
+            },
+            bottomTrailing: {
+                TileDisclosureArrow()
+            }
+        )
+        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
+        .onTapGesture {
+            editorDraft = KeystoreEditorDraft(existing: item, initial: item)
+        }
+        .contextMenu {
+            Button("编辑…") {
+                editorDraft = KeystoreEditorDraft(existing: item, initial: item)
+            }
+            Button("复制引用（\(item.reference)）") {
+                copyToPasteboard(item.reference)
+                showBanner("已复制引用：\(item.reference)")
+            }
+            Divider()
+            if item.storage == .keystore {
+                Button("移动到配置文件 [Keystore]") {
+                    if let err = keystore.moveStorage(item, to: .profile) {
+                        showBanner(err, isError: true)
+                    } else {
+                        showBanner("已将「\(item.name)」移动到配置文件")
+                    }
+                }
+                .disabled(store.activeIsSubscription)
+            } else {
+                Button("移动到本机密钥库") {
+                    if let err = keystore.moveStorage(item, to: .keystore) {
+                        showBanner(err, isError: true)
+                    } else {
+                        showBanner("已将「\(item.name)」移动到本机密钥库")
+                    }
+                }
+            }
+            Divider()
+            Button("删除", role: .destructive) {
+                pendingDelete = item
+            }
+        }
     }
 
     private var emptyState: some View {
@@ -2174,7 +2311,7 @@ struct KeystorePage: View {
                 .font(.system(size: 14, weight: .semibold))
             Text(allItems.isEmpty
                  ? "可将 MITM CA、OpenVPN 证书、SSH 私钥或口令以卡片形式保存，并按条目选择保存在本机密钥库或配置文件中。"
-                 : "请尝试调整筛选条件或清空搜索关键词。")
+                 : "请尝试调整工具栏搜索关键词。")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -2259,146 +2396,6 @@ private struct KeystoreEditorDraft: Identifiable {
 private struct KeystoreBatchImportDraft: Identifiable {
     let id = UUID()
     let items: [KeystoreItem]
-}
-
-private struct KeystoreCardView: View {
-    let item: KeystoreItem
-    let canMoveToProfile: Bool
-    let onEdit: () -> Void
-    let onCopyRef: () -> Void
-    let onMoveStorage: (KeystoreStorage) -> Void
-    let onDelete: () -> Void
-
-    private var kindColor: Color {
-        switch item.kind {
-        case .mitmCA: return .blue
-        case .certificate: return .teal
-        case .privateKey: return .orange
-        case .secret: return .purple
-        }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(kindColor.opacity(0.14))
-                        .frame(width: 32, height: 32)
-                    Image(systemName: item.kind.symbol)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(kindColor)
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(item.name)
-                        .font(.system(size: 13, weight: .semibold))
-                        .lineLimit(1)
-                    HStack(spacing: 6) {
-                        Text(item.kind.title)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(kindColor)
-                        Text("·")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.tertiary)
-                        Label(
-                            item.storage.title,
-                            systemImage: item.storage == .keystore ? "lock.shield" : "doc.text"
-                        )
-                        .font(.system(size: 10))
-                        .foregroundStyle(item.storage == .keystore ? Color.blue : Color.green)
-                    }
-                }
-
-                Spacer(minLength: 4)
-
-                Menu {
-                    Button {
-                        onEdit()
-                    } label: {
-                        Label("编辑", systemImage: "pencil")
-                    }
-                    Button {
-                        onCopyRef()
-                    } label: {
-                        Label("复制引用 (\(item.reference))", systemImage: "doc.on.doc")
-                    }
-                    Divider()
-                    if item.storage == .keystore {
-                        Button {
-                            onMoveStorage(.profile)
-                        } label: {
-                            Label("移动到配置文件 [Keystore]", systemImage: "doc.text")
-                        }
-                        .disabled(!canMoveToProfile)
-                    } else {
-                        Button {
-                            onMoveStorage(.keystore)
-                        } label: {
-                            Label("移动到本机密钥库", systemImage: "lock.shield")
-                        }
-                    }
-                    Divider()
-                    Button(role: .destructive) {
-                        onDelete()
-                    } label: {
-                        Label("删除", systemImage: "trash")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.system(size: 14))
-                        .foregroundStyle(.secondary)
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-            }
-
-            Text(item.contentSummary)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-
-            if !item.note.isEmpty {
-                Text(item.note)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-
-            HStack(spacing: 6) {
-                Button {
-                    onCopyRef()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "link")
-                            .font(.system(size: 9))
-                        Text(item.reference)
-                            .font(.system(size: 10, design: .monospaced))
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Color.secondary.opacity(0.1), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .help("点击复制引用占位符")
-
-                Spacer()
-
-                Button("编辑") {
-                    onEdit()
-                }
-                .font(.system(size: 11))
-                .buttonStyle(.link)
-            }
-        }
-        .padding(12)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-        )
-    }
 }
 
 private struct KeystoreEditorSheet: View {
