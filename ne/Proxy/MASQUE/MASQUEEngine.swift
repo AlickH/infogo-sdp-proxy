@@ -12,20 +12,27 @@ import Foundation
 ///     IP 包走请求流的 DATAGRAM capsule。mihomo 的 `network: h2` 同义。
 ///
 /// 地址和路由来自 CONNECT-IP 的 capsule：
-///   - ADDRESS_ASSIGN(0x01) → `addresses`（utun 上的本地地址，IPv4/IPv6）
+///   - ADDRESS_ASSIGN(0x01) → `assignedAddresses`（协议栈的本地地址，IPv4/IPv6）
 ///   - ROUTE_ADVERTISEMENT(0x03) → `routes`（哪些目标进这条隧道；
 ///     IPv6 的区间在 C 层展开成前缀）
 /// 两者都要等隧道建立后才知道，所以拿到后通过 `networkChange` 让
 /// MergedProvider 重新下发 utun 设置（与 OpenVPN 的 PUSH_REPLY 相同）。
-/// PacketDispatcher 把 IPv6 地址/路由写进 NEIPv6Settings。
+/// 四层模式下本引擎恒定 `operatesAsL4Tunnel`：数据面经 `TunnelNetstack`
+/// 终结后由 `MASQUEIPDialer`（即 `TunnelStreamDialer`）统一拨号，不再
+/// 向 utun 挂载 CONNECT-IP 地址。
 ///
 /// IP 包本身**不是** capsule：RFC 9484 §6 规定用 HTTP Datagram，
 /// 载荷 = Context ID(varint，IP 包为 0) + 完整 IP 包。
-final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
+final class MASQUEEngine: TunnelEngine, TunnelStreamDialerSource, @unchecked Sendable {
     let name: String
 
     private(set) var routes: [String] = []
-    private(set) var addresses: [String] = []
+    /// CONNECT-IP 分配的本地地址（仅供协议栈使用，不挂 utun）。
+    private(set) var assignedAddresses: [String] = []
+    /// 四层模式不向 utun 挂载任何地址。
+    var addresses: [String] { [] }
+    var operatesAsL4Tunnel: Bool { true }
+    private let stackSlot = TunnelStackSlot()
     private(set) var dnsServers: [String] = []
     let dnsMatchDomain = ""
     private(set) var mtu = 1280
@@ -35,11 +42,11 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
     var terminatesFlows: Bool { false }
     var tunnelSourceAddress: String? {
         lock.lock(); defer { lock.unlock() }
-        return Self.sourceAddress(from: addresses)
+        return Self.sourceAddress(from: assignedAddresses)
     }
     var tunnelSourceAddress6: String? {
         lock.lock(); defer { lock.unlock() }
-        return Self.sourceAddress6(from: addresses)
+        return Self.sourceAddress6(from: assignedAddresses)
     }
 
     private struct Config {
@@ -57,6 +64,8 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
         let ipv6: String?
         let routes: [String]
         let remoteAddress: String
+        /// `allow-inbound`：对端入站转发到本机服务（默认关闭）。
+        let allowInbound: Bool
         /// QUIC 连接选项（congestion-controller / cwnd）、CONNECT-IP 选项
         /// （mtu / remote-dns-resolve / dns / ip-stack）。解析与校验在
         /// MASQUEOptions 里统一做，准备阶段非法值直接失败。
@@ -113,39 +122,24 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
     private func recomputeLocked() {
         guard let config else {
             routes = []
-            addresses = []
+            assignedAddresses = []
             dnsServers = []
             mtu = 1280
             return
         }
         if hasAddressAssignment {
-            addresses = discoveredAddresses
+            assignedAddresses = discoveredAddresses
         } else {
-            addresses = [config.ipv4, config.ipv6].compactMap { $0 }
+            assignedAddresses = [config.ipv4, config.ipv6].compactMap { $0 }
         }
         if hasRouteAdvertisement {
             routes = discoveredRoutes
         } else {
             routes = config.routes
         }
-        // 本机隧道地址必须有一条回程路由，否则内核会把回包按物理网卡送走
-        // （与 OpenVPN 把 ifconfig 网段补进 routes 的处理同理）。
-        for address in addresses {
-            let host = address.split(separator: "/").first.map(String.init) ?? ""
-            if address.contains(":") {
-                guard let ip = IPv6Prefix.parseIP(host) else { continue }
-                let covered = routes.contains { cidr in
-                    IPv6Prefix(cidr: cidr)?.contains(ip) == true
-                }
-                if !covered { routes.append(address) }
-            } else {
-                guard let ip = IPPrefix.parseIP(host) else { continue }
-                let covered = routes.contains { cidr in
-                    IPPrefix(cidr: cidr)?.contains(ip) == true
-                }
-                if !covered { routes.append(address) }
-            }
-        }
+        // 四层模式下分配地址不挂 utun，不再把本机地址补进 routes：
+        // 自路由会让发往本机的流量经流式拨号器回环，且地址变化会
+        // 频繁触发网络设置重建。
         var seen = Set<String>()
         routes = routes.filter { seen.insert($0).inserted }
         mtu = config.options.mtu ?? 1280
@@ -209,6 +203,7 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
         oldFlow?.failureHandler = nil
         oldFlow?.cancel()
         oldConn?.cancel()
+        stackSlot.stop()
 
         conn.openIP(withURI: parsed.uri) { [weak self] flow, openError in
             guard let self else {
@@ -262,6 +257,7 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
     }
 
     func stop() {
+        stackSlot.stop()
         lock.lock()
         let flow = self.flow
         let conn = self.connection
@@ -516,17 +512,45 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
         networkChange = handler
     }
 
+    /// 四层拨号器（CONNECT-IP 数据面）：经协议栈拨号进入统一四层引擎。
+    func makeStreamDialer() -> ProxyDialer? {
+        return MASQUEIPDialer(name: name) { [weak self] in
+            self?.streamStack()
+        }
+    }
+
+    private func streamStack() -> TunnelNetstack? {
+        lock.lock()
+        let assigned = assignedAddresses
+        let allowInbound = config?.allowInbound ?? false
+        let dns = dnsServers
+        let currentMTU = mtu
+        lock.unlock()
+        guard let raw = assigned.first(where: { !$0.contains(":") }) else {
+            stackSlot.stop()
+            return nil
+        }
+        let address = raw.split(separator: "/").first.map(String.init) ?? raw
+        return stackSlot.get(address: address, dnsServers: dns, mtu: currentMTU,
+                             allowInbound: allowInbound) { [weak self] pkt in
+            self?.deliverBatch([pkt])
+        }
+    }
+
     private func handlePacket(_ packet: Data) {
         lock.lock()
         rxPackets += 1
         rxBytes += UInt64(packet.count)
         lastPacketAt = Date()
-        let handler = outbound
         let mtu = self.mtu
         let pathLimit = flow.map { Int($0.maxPacketSize) } ?? 1200
         let innerMTU = max(576, min(mtu, pathLimit))
         lock.unlock()
-        handler?(Self.clampTCPMSS(packet, mtu: innerMTU))
+        let clamped = Self.clampTCPMSS(packet, mtu: innerMTU)
+        if let stack = streamStack(), stack.handleInboundIPPacket(clamped) {
+            return
+        }
+        // 四层模式：未被协议栈终结的包不写回 utun（CONNECT-IP 地址无接口）。
     }
 
     private func handleConfiguration(addresses: [String], routes: [String],
@@ -541,11 +565,11 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
             discoveredRoutes = routes
             hasRouteAdvertisement = true
         }
-        let oldAddresses = self.addresses
+        let oldAddresses = self.assignedAddresses
         let oldRoutes = self.routes
         recomputeLocked()
-        let changed = oldAddresses != self.addresses || oldRoutes != self.routes
-        let newAddresses = self.addresses
+        let changed = oldAddresses != self.assignedAddresses || oldRoutes != self.routes
+        let newAddresses = self.assignedAddresses
         let newRoutes = self.routes
         let change = networkChange
         lock.unlock()
@@ -569,6 +593,7 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
         flow = nil
         connection = nil
         lock.unlock()
+        stackSlot.stop()
         conn?.cancel()
         Diag.log("masque", "\(name) CONNECT-IP 中断: \(error.localizedDescription)")
     }
@@ -620,7 +645,7 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
     func logStatus(_ reason: String) {
         lock.lock()
         let active = running
-        let addresses = self.addresses
+        let addresses = self.assignedAddresses
         let routes = self.routes
         let rxPackets = self.rxPackets
         let txPackets = self.txPackets
@@ -727,6 +752,11 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
                 + "（congestion-controller/cwnd 不适用）")
         }
 
+        let allowInbound = ["true", "1", "yes", "on"].contains(
+            (text(config["allowInbound"]) ?? text(config["allow-inbound"]) ?? "").lowercased())
+            || (config["allowInbound"] as? Bool) == true
+            || (config["allow-inbound"] as? Bool) == true
+
         return Config(server: server, port: UInt16(port),
                       sni: sni.isEmpty ? server : sni,
                       username: username, password: password,
@@ -735,6 +765,7 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
                       ipv4: ipv4, ipv6: ipv6,
                       routes: routes,
                       remoteAddress: "\(server):\(port)",
+                      allowInbound: allowInbound,
                       options: options)
     }
 
@@ -769,3 +800,7 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
         return nil
     }
 }
+
+/// CONNECT-IP 的四层拨号器名：CONNECT-IP 流量经 `TunnelNetstack` 终结，
+/// 与 `MASQUEDialer`（h3-l4proxy 的 TCP 流式拨号）共用同一注册表入口。
+typealias MASQUEIPDialer = TunnelStreamDialer

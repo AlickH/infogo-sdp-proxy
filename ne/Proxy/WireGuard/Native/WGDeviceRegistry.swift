@@ -10,7 +10,8 @@ final class WGDeviceRegistry: @unchecked Sendable {
     private final class Entry {
         let device: NativeWGDevice
         var netstack: WGNetstack?
-        var outboundHandler: ((Data) -> Void)?
+        /// 返回 true 表示已消费（探测回包等）；false 时继续交给 netstack。
+        var outboundHandler: ((Data) -> Bool)?
 
         init(device: NativeWGDevice) {
             self.device = device
@@ -32,7 +33,9 @@ final class WGDeviceRegistry: @unchecked Sendable {
     }
 
     /// 用 UAPI 字符串启动指定句柄的原生 WireGuard 设备。
-    func start(handle: Int32, uapi: String, mtu: Int = 0, onOutbound: @escaping (Data) -> Void) throws {
+    /// `onOutbound` 先于 netstack 被询问，返回 true 表示已消费该包
+    /// （如延迟探测回包配对）；其余包交给 netstack 终结，未命中的直接丢弃。
+    func start(handle: Int32, uapi: String, mtu: Int = 0, onOutbound: @escaping (Data) -> Bool) throws {
         let parsed = try parseUAPI(uapi)
         let device = try NativeWGDevice(
             privateKeyBytes: parsed.privateKey,
@@ -65,10 +68,13 @@ final class WGDeviceRegistry: @unchecked Sendable {
 
         try device.start { [weak entry] packet in
             guard let entry else { return }
+            if entry.outboundHandler?(packet) == true {
+                return
+            }
             if let ns = entry.netstack, ns.handleInboundIPPacket(packet) {
                 return
             }
-            entry.outboundHandler?(packet)
+            // 四层模式：未被协议栈终结的明文包不写回 utun（虚拟 IP 无接口地址）。
         }
     }
 
@@ -111,26 +117,38 @@ final class WGDeviceRegistry: @unchecked Sendable {
         return dev?.metrics() ?? (0, 0)
     }
 
-    /// 初始化或复用指定设备的 `WGNetstack`（供 `WGStreamDialer` 使用）。
-    func ensureNetstack(handle: Int32, localAddress: String, dnsServers: [String], mtu: Int) throws -> WGNetstack {
+    /// 初始化或复用指定设备的共享协议栈（供流式拨号器使用）。
+    /// 地址、DNS、MTU 或 `allowInbound` 与现存栈不一致时停用旧栈并新建。
+    func ensureNetstack(handle: Int32, localAddress: String, dnsServers: [String],
+                        mtu: Int, allowInbound: Bool = false) throws -> TunnelNetstack {
         lock.lock()
         guard let entry = entries[handle] else {
             lock.unlock()
             throw WGError.invalidConfig("WireGuard 设备 \(handle) 未启动")
         }
-        if let existing = entry.netstack {
+        if let existing = entry.netstack,
+           existing.localIPv4String == localAddress,
+           existing.dnsServers == dnsServers.compactMap(TunnelNetstack.parseIPv4),
+           existing.mtu == max(576, min(mtu, 9000)),
+           existing.allowInbound == allowInbound {
             lock.unlock()
             return existing
         }
+        let old = entry.netstack
+        entry.netstack = nil
         let dev = entry.device
-        guard let ns = WGNetstack(localAddress: localAddress, dnsServers: dnsServers, mtu: mtu, sendIPPacket: { pkt in
+        guard let ns = TunnelNetstack(localAddress: localAddress, dnsServers: dnsServers,
+                                      mtu: mtu, allowInbound: allowInbound,
+                                      sendIPPacket: { pkt in
             dev.deliverInboundIPPacket(pkt)
         }) else {
             lock.unlock()
+            old?.stop()
             throw WGError.invalidConfig("WireGuard netstack 本地地址非法: \(localAddress)")
         }
         entry.netstack = ns
         lock.unlock()
+        old?.stop()
         return ns
     }
 

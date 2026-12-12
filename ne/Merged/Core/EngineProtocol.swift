@@ -262,6 +262,16 @@ protocol TunnelEngine: AnyObject {
     /// 源地址会被对端当成真实来源，必须由分类器改写成该引擎自己的地址，
     /// 否则对端不认、回包全丢。
     var terminatesFlows: Bool { get }
+
+    /// 本引擎是否处于「控制面保留、数据面走统一四层引擎」模式。
+    ///
+    /// 四层模式下引擎不再作为 `PacketDispatcher` 的 L3 分发出口、不向
+    /// `utun` 挂载隧道地址；其 `routes` 在路由表中映射为
+    /// `.stream(共享流式引擎, policy: 引擎名)`，策略解析同样返回 `.stream`，
+    /// 数据经 `makeStreamDialer()` 注册到 `DialerRegistry` 后由
+    /// `StreamProxyEngine` 终结。非四层模式默认 `false`（含 macOS 上
+    /// ZeroTier/EasyTier 的 L3 直通模式）。
+    var operatesAsL4Tunnel: Bool { get }
     /// 不进入隧道的路由（如 127.0.0.1/32）
     var excludeRoutes: [String] { get }
 
@@ -436,6 +446,7 @@ extension TunnelEngine {
     var outboundTargets: [String] { [] }
     /// 默认按「透传原始包」处理：需要分类器改写源地址才算正确
     var terminatesFlows: Bool { false }
+    var operatesAsL4Tunnel: Bool { false }
     var tunnelSourceAddress: String? { nil }
     /// 预解析的 IPv4 隧道地址（主机序，首个八位组在高字节）。
     ///
@@ -478,6 +489,9 @@ func makeIPv6Settings(engines: [TunnelEngine],
         networkPrefixLengths: addresses.map { NSNumber(value: prefixLength($0)) })
     var routes: [NEIPv6Route] = []
     for engine in engines {
+        // 四层协议栈一期只有 IPv4：四层引擎的 IPv6 路由不进 utun 设置，
+        // 与路由表跳过四层引擎 IPv6 条目的策略保持一致。
+        guard !engine.operatesAsL4Tunnel else { continue }
         for cidr in engine.routes where cidr.contains(":") {
             guard let prefix = IPv6Prefix(cidr: cidr) else { continue }
             routes.append(NEIPv6Route(

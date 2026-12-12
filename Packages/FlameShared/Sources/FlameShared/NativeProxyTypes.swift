@@ -69,8 +69,8 @@ public enum NativeProxyTypes {
               hint: "QUIC + JLS：填 server / port / username / password"),
         .init(type: "masque", title: "MASQUE",
               hint: "填 server / port / private-key / public-key；"
-                  + "默认 CONNECT-IP L3（HTTP/3）、network=h2 走 HTTP/2 L3，"
-                  + "h3-l4proxy 走 L4 TCP"),
+                  + "默认 CONNECT-IP（HTTP/3）、network=h2 走 HTTP/2，"
+                  + "h3-l4proxy 走 L4 TCP（均经统一四层引擎）"),
         .init(type: "trusttunnel", title: "TrustTunnel",
               hint: "填 server / port / username / password；"
                   + "默认 HTTP/2 CONNECT；udp: true 开启 UDP；quic=true 走 HTTP/3"),

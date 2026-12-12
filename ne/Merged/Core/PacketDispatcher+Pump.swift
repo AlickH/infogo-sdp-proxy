@@ -300,8 +300,8 @@ extension PacketDispatcher {
                     if let matched = rules?.matchedRule(for: ctx6), let engine = rules {
                         outbound6 = engine.outbound(for: matched, context: ctx6)
                         matchedRuleSource6 = matched.source
-                    } else if let engine = table6?.match(hdr6.dst)?.engine {
-                        outbound6 = .tunnel(engine)
+                    } else if let matched6 = table6?.match(hdr6.dst) {
+                        outbound6 = matched6
                     } else if let finalSource = rules?.finalRuleSource,
                               let final = rules?.finalOutbound(for: ctx6) {
                         outbound6 = final
@@ -515,8 +515,10 @@ extension PacketDispatcher {
                     if let matched, let engine = rules {
                         resolvedOutbound = engine.outbound(for: matched, context: ctx)
                         matchedRuleSource = matched.source
-                    } else if let engine = table?.match(dst)?.engine {
-                        resolvedOutbound = .tunnel(engine)
+                    } else if let tableOutbound = table?.match(dst) {
+                        // 直接取表项出站：四层模式的表项是 .stream(策略名)，
+                        // 经 .engine 再包成 .tunnel 会丢策略名并误走假 IP 还原。
+                        resolvedOutbound = tableOutbound
                     } else if let finalSource = rules?.finalRuleSource,
                               let final = rules?.finalOutbound(for: ctx) {
                         resolvedOutbound = final

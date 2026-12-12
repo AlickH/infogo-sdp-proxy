@@ -38,6 +38,7 @@ final class RuleEngine {
     var finalRuleSource: String? { nil }
     var needsResolvedIP: Bool { false }
     var needsProcess: Bool { false }
+    var needsProtocol: Bool { false }
     func signature() -> String { "" }
     func matchedRule(for ctx: MatchContext) -> RoutingRule? { nil }
     func outbound(for ctx: MatchContext) -> Outbound? { nil }
@@ -184,8 +185,9 @@ enum TransportLayer {
     static func closeAllGRPCPools() {}
 }
 
-/// WGStreamDialer 替身：子集只做 `is WGStreamDialer` 类型判定，自检不会实例化。
-final class WGStreamDialer: ProxyDialer {
+/// TunnelStreamDialer 替身：子集只做 `is TunnelStreamDialer` 类型判定
+/// 与 ICMP 端口签名对齐，自检不会实例化。
+final class TunnelStreamDialer: ProxyDialer {
     static var types: [String] { [] }
     init(name: String, config: [String: String], maps: [String: [String: String]]) {}
     init() { fatalError("自检替身不会被实例化") }
@@ -193,7 +195,13 @@ final class WGStreamDialer: ProxyDialer {
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         completion(.failure(DialerError.transport("自检替身")))
     }
+    func relayICMPEcho(_ packet: Data,
+                       reply: @escaping @Sendable (Data?) -> Void) {
+        reply(nil)
+    }
 }
+
+typealias WGStreamDialer = TunnelStreamDialer
 
 /// LocalProxyServer 替身：子集只读 currentSettings.mitmExternal（自检无本地代理入口）。
 final class LocalProxyServer: @unchecked Sendable {

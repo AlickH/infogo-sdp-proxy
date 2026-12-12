@@ -1,5 +1,12 @@
 import Foundation
 
+/// 能把自身数据面暴露为流式拨号器的隧道引擎（四层模式）。
+/// 独立成协议而非塞进 `TunnelEngine`：`EngineProtocol.swift` 会被不含
+/// `ProxyDialer` 的子集自检单独编译，不能反向依赖拨号器类型。
+protocol TunnelStreamDialerSource: AnyObject {
+    func makeStreamDialer() -> ProxyDialer?
+}
+
 /// 把任意隧道协议的裸 IP 收发口经共享 `TunnelNetstack` 暴露为统一四层拨号器。
 ///
 /// 各协议引擎只负责控制面与加解密：WireGuard 设备、Tailscale 控制面、
@@ -329,5 +336,53 @@ final class TunnelUDPTransport: UDPFlowTransport, @unchecked Sendable {
         queue.append((payload: payload, address: address))
         cond.signal()
         cond.unlock()
+    }
+}
+
+/// 协议栈槽位：引擎的本地隧道地址可能在控制面就绪后才出现、也可能中途
+/// 变化（登录完成、DHCP 重分配、PUSH_REPLY）。按（地址/DNS/MTU/allowInbound）
+/// 为键复用栈，键变化时停用旧栈并新建，入站拦截始终读 `current`。
+final class TunnelStackSlot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stack: TunnelNetstack?
+    private var key = ""
+
+    var current: TunnelNetstack? {
+        lock.lock(); defer { lock.unlock() }
+        return stack
+    }
+
+    func get(address: String?,
+             dnsServers: [String],
+             mtu: Int,
+             allowInbound: Bool,
+             sendIPPacket: @escaping (Data) -> Void) -> TunnelNetstack? {
+        guard let address, !address.isEmpty else { return nil }
+        let newKey = [address, dnsServers.joined(separator: ","),
+                      String(mtu), allowInbound ? "1" : "0"]
+            .joined(separator: "|")
+        lock.lock()
+        if let stack, key == newKey {
+            lock.unlock()
+            return stack
+        }
+        let old = stack
+        let created = TunnelNetstack(
+            localAddress: address, dnsServers: dnsServers, mtu: mtu,
+            allowInbound: allowInbound, sendIPPacket: sendIPPacket)
+        stack = created
+        key = created == nil ? "" : newKey
+        lock.unlock()
+        old?.stop()
+        return created
+    }
+
+    func stop() {
+        lock.lock()
+        let old = stack
+        stack = nil
+        key = ""
+        lock.unlock()
+        old?.stop()
     }
 }

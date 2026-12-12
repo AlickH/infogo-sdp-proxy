@@ -73,7 +73,11 @@ extension MergedProvider {
     func registerStreamProxies(profile: Profile,
                                        cfg: [String: Any]) -> StreamProxyEngine? {
         let streamNodes = profile.proxies.filter { Self.isStreamProxy($0) }
-        guard !streamNodes.isEmpty else {
+        // 四层隧道节点（WG/MASQUE 等）不经 DialerRegistry.register(type:)
+        // 注册，而是以自定义拨号器接入同一个共享流式引擎；仅有此类节点
+        // 时仍需创建引擎承载它们的连接终结与回包写回。
+        let l4TunnelNodes = profile.proxies.filter { Self.isL4TunnelProxy($0) }
+        guard !streamNodes.isEmpty || !l4TunnelNodes.isEmpty else {
             streamEngine = nil
             DialerRegistry.shared.setPolicyResolver(nil)
             return nil
@@ -129,6 +133,14 @@ extension MergedProvider {
                                       port: p == 443 ? 80 : p, path: "/generate_204")
             }
         }
+        // 四层隧道节点声明的显式网段同样要进隧道（其协议路由由引擎本身
+        // 声明并进入 includedRoutes，这里只补 fields/runtime 里的 routes）。
+        for proxy in l4TunnelNodes {
+            let runtime = Self.runtimeConfig(for: proxy, cfg: cfg) ?? [:]
+            let nodeRoutes = Self.streamNodeRoutes(for: proxy, runtime: runtime)
+            routes.append(contentsOf: nodeRoutes.routes)
+            excludeRoutes.append(contentsOf: nodeRoutes.excludeRoutes)
+        }
         let changed = engine.syncUpstreams(upstreams)
         engine.setNodeRoutes(routes: Self.unique(routes),
                              excludeRoutes: Self.unique(excludeRoutes))
@@ -139,9 +151,11 @@ extension MergedProvider {
         Self.installChainResolver(profile: profile, cfg: cfg, engine: engine)
         let registered = engine.registeredPolicies.count
         Diag.log("merged", "流式代理引擎注册 \(registered)/\(streamNodes.count) 个上游"
+                 + (l4TunnelNodes.isEmpty ? ""
+                    : "（另有四层隧道节点 \(l4TunnelNodes.map(\.name).joined(separator: ","))）")
                  + (changed > 0 ? "（重建 \(changed)）" : "（无变化）")
                  + (routes.isEmpty ? "" : "，网段 \(Self.unique(routes).count) 条"))
-        guard registered > 0 else {
+        guard registered > 0 || !l4TunnelNodes.isEmpty else {
             streamEngine = nil
             DialerRegistry.shared.setPolicyResolver(nil)
             return nil
@@ -223,8 +237,10 @@ extension MergedProvider {
     ///
     /// 两类问题：
     /// 1) 流式代理注册阶段被拒（协议没有 connectOver、组不存在等）；
-    /// 2) L3 隧道节点（wg/ts/zt/et/openvpn/masque-L3）配了前置代理——它们
-    ///    没有「按 host:port 建连」的语义，配了只能被忽略，必须明确报错。
+    /// 2) 隧道节点配了前置代理——四层模式节点的加密出口（WG/MASQUE 端点）
+    ///    不经前置拨号，配了只能被忽略，必须明确报错；它们仍可作为其他
+    ///    节点的 `dialer-proxy` 前置（经 DialerRegistry 注册后可被解析）；
+    /// 3) 仍走 L3 直通的节点没有「按 host:port 建连」的语义，同理明确报错。
     static func chainConfigError(profile: Profile) -> String? {
         let rejected = DialerRegistry.shared.chainRejectionsSnapshot()
         if !rejected.isEmpty {
@@ -232,7 +248,32 @@ extension MergedProvider {
                 .map { "「\($0.key)」\($0.value)" }
                 .joined(separator: "；")
         }
-        for proxy in profile.proxies where !Self.isStreamProxy(proxy) {
+        for proxy in profile.proxies where Self.isL4TunnelProxy(proxy) {
+            for key in ["dialer-proxy", "underlying-proxy"] {
+                let value = (proxy.fields[key] ?? "")
+                    .trimmingCharacters(in: .whitespaces)
+                if !value.isEmpty {
+                    return "节点「\(proxy.name)」(\(proxy.type)) 配置了 \(key)=\(value)，"
+                        + "但该隧道节点的加密出口不支持前置拨号"
+                        + "（可作为其他节点的 dialer-proxy 前置）"
+                }
+            }
+        }
+        for group in profile.proxyGroups
+        where !group.dialerProxy.isEmpty || !group.underlyingProxy.isEmpty {
+            let key = !group.dialerProxy.isEmpty ? "dialer-proxy" : "underlying-proxy"
+            let value = !group.dialerProxy.isEmpty ? group.dialerProxy : group.underlyingProxy
+            for member in group.proxies {
+                if let proxy = profile.proxies.first(where: {
+                    $0.name.caseInsensitiveCompare(member) == .orderedSame
+                }), Self.isL4TunnelProxy(proxy) {
+                    return "策略组「\(group.name)」配置了 \(key)=\(value)，"
+                        + "成员「\(proxy.name)」是隧道节点，其加密出口不支持前置拨号"
+                }
+            }
+        }
+        for proxy in profile.proxies
+        where !Self.isStreamProxy(proxy) && !Self.isL4TunnelProxy(proxy) {
             for key in ["dialer-proxy", "underlying-proxy"] {
                 let value = (proxy.fields[key] ?? "")
                     .trimmingCharacters(in: .whitespaces)
@@ -374,6 +415,24 @@ extension MergedProvider {
             || t == "easytier" || t == "et"
             || t == "openvpn" || t == "masque" { return false }
         return engineKind(forType: type) != nil
+    }
+
+    /// 节点是否以「控制面保留、数据面走统一四层引擎」模式接入。
+    ///
+    /// WireGuard 与 MASQUE CONNECT-IP 恒为四层；`h3-l4proxy` 是既有流式
+    /// 代理（`isStreamProxy`），不属于本类。Tailscale/OpenVPN 分阶段切入、
+    /// ZeroTier/EasyTier 默认四层（macOS 可选 L3 直通），分别在其阶段
+    /// 加入本判定并同步引擎侧 `operatesAsL4Tunnel`。
+    static func isL4TunnelProxy(_ proxy: Profile.Proxy) -> Bool {
+        let t = proxy.type.lowercased()
+        switch t {
+        case "wireguard", "wg":
+            return true
+        case "masque":
+            return masqueNetwork(proxy).lowercased() != "h3-l4proxy"
+        default:
+            return false
+        }
     }
 
     /// 节点是否走共享的流式代理引擎（L4 masque 也在这里，但它不是 L3）。
@@ -594,6 +653,10 @@ extension MergedProvider {
             }
             out["addresses"] = addresses
             out["dns"] = list("dns")
+            if let raw = fields["allow-inbound"] ?? fields["allowInbound"] {
+                out["allowInbound"] = ["true", "1", "yes", "on"]
+                    .contains(raw.lowercased())
+            }
             if let v = int("mtu") { out["mtu"] = v }
             if let v = int("keepalive") ?? int("persistent-keepalive") {
                 out["persistentKeepalive"] = v
@@ -628,6 +691,9 @@ extension MergedProvider {
             out["routes"] = list("routes")
             out["dns"] = list("dns")
             if let v = int("mtu") { out["mtu"] = v }
+            if let raw = fields["allow-inbound"] ?? fields["allowInbound"] {
+                out["allowInbound"] = raw
+            }
             if let v = fields["ip-stack"], !v.isEmpty {
                 out["ip-stack"] = v
             } else if let mode = maps["ip-stack"]?["mode"], !mode.isEmpty {

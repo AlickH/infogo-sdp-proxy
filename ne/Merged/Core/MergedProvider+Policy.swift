@@ -152,8 +152,13 @@ extension MergedProvider {
             }
         }
 
-        // 流式上游的名字集合：它们不各自成引擎，统一由 stream 承载
-        let streamNames = Set(profile.proxies.filter { isStreamProxy($0) }.map(\.name))
+        // 流式上游的名字映射（小写键 → 规范名）：它们不各自成引擎，统一由
+        // stream 承载；四层隧道节点同样按策略名经 stream 拨号（链解析走
+        // engines: [] 时靠这张表命中，与完整列表的 byName 小写口径对齐）。
+        let streamNameByLower: [String: String] = Dictionary(
+            uniqueKeysWithValues: profile.proxies.filter {
+                isStreamProxy($0) || isL4TunnelProxy($0)
+            }.map { ($0.name.lowercased(), $0.name) })
         let lbLock = NSLock()
         var lbCursor = 0
         var smartRRCursor: [String: Int] = [:]
@@ -181,9 +186,17 @@ extension MergedProvider {
             let key = raw.lowercased()
             if key == "direct" { return .direct }
             if let rejectPolicy = RejectPolicy.parse(key) { return .reject(rejectPolicy) }
-            if let e = byName[key] { return .tunnel(e) }
-            if streamNames.contains(raw), let st = stream {
-                return .stream(st, policy: raw)
+            if let e = byName[key] {
+                if e.operatesAsL4Tunnel {
+                    // stream 不存在时回退 .tunnel 会落入无回程的坏路径，
+                    // 按无法解析处理，走既有告警路径。
+                    guard let st = stream else { return nil }
+                    return .stream(st, policy: e.name)
+                }
+                return .tunnel(e)
+            }
+            if let canonical = streamNameByLower[key], let st = stream {
+                return .stream(st, policy: canonical)
             }
             guard let group = groups[key] else { return nil }
             return resolveGroup(group, &visited, ctx)
@@ -608,7 +621,9 @@ extension MergedProvider {
             let trimmed = v.trimmingCharacters(in: .whitespaces)
             if !trimmed.isEmpty { normalizedSelections[k.lowercased()] = trimmed }
         }
-        let streamNames = Set(profile.proxies.filter { isStreamProxy($0) }.map(\.name))
+        let streamNames = Set(profile.proxies.filter {
+            isStreamProxy($0) || isL4TunnelProxy($0)
+        }.map { $0.name.lowercased() })
         let smartGroups = groups
         let smartPriorities = priorities
         let forcedMap = normalizedSelections
@@ -622,7 +637,7 @@ extension MergedProvider {
             var best: (member: String, score: Double)?
             for member in group.proxies where !Profile.isInfoNode(member) {
                 guard !excluding.contains(member) else { continue }
-                guard streamNames.contains(member) || DialerRegistry.shared.dialer(for: member) != nil else {
+                guard streamNames.contains(member.lowercased()) || DialerRegistry.shared.dialer(for: member) != nil else {
                     continue
                 }
                 guard !LatencyStore.shared.isFailing(member, isUDP: false) else { continue }
@@ -797,14 +812,18 @@ extension MergedProvider {
                          cidrs: cidrs, domains: domains)
     }
 
-    /// 把有 netstack 的隧道引擎注册成流式拨号器；移除的引擎同步注销。
+    /// 把四层模式隧道引擎注册成流式拨号器；移除的引擎同步注销。
+    /// 拨号器按节点名进注册表后，本机代理端口、MITM、`dialer-proxy`
+    /// 前置解析与 TUN 路径共用同一实现。
     func syncTunnelStreamDialers(_ engines: [TunnelEngine]) {
         var current: Set<String> = []
         for engine in engines {
-            guard let wg = engine as? WGEngine, let dialer = wg.makeStreamDialer()
+            guard engine.operatesAsL4Tunnel,
+                  let source = engine as? TunnelStreamDialerSource,
+                  let dialer = source.makeStreamDialer()
             else { continue }
-            current.insert(wg.name)
-            DialerRegistry.shared.registerCustom(policy: wg.name, dialer: dialer)
+            current.insert(engine.name)
+            DialerRegistry.shared.registerCustom(policy: engine.name, dialer: dialer)
         }
         for name in tunnelDialerNames.subtracting(current) {
             DialerRegistry.shared.unregisterCustom(policy: name)
@@ -857,7 +876,7 @@ extension MergedProvider {
                                          cfg: [String: Any]) -> [String] {
         var seen = Set<String>()
         var lines: [String] = []
-        for proxy in profile.proxies where isStreamProxy(proxy) {
+        for proxy in profile.proxies where isStreamProxy(proxy) || isL4TunnelProxy(proxy) {
             let runtime = runtimeConfig(for: proxy, cfg: cfg) ?? [:]
             if proxy.type.lowercased() == "sdp" {
                 let rules = (cfg["sdp"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []

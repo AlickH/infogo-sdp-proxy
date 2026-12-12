@@ -324,12 +324,24 @@ final class PacketDispatcher: @unchecked Sendable {
 
     static func makeTable(_ engines: [TunnelEngine]) -> RouteTable {
         var entries: [(IPPrefix, Outbound)] = []
+        let streamEngine = engines.first { $0 is StreamProxyEngine }
         for engine in engines {
             // 终结型引擎（共享流式引擎）按连接拨号，不能当 L3 路由的出口：
             // 它的 routes 只表示「这些网段要进隧道」，具体走哪个上游由
             // 规则里的 IP-CIDR（带策略名）决定。写进路由表会退化成
             // .tunnel(stream) 且丢失策略名，选错上游。
             guard !engine.terminatesFlows else { continue }
+            if engine.operatesAsL4Tunnel {
+                // 四层模式：网段仍是路由表项（保证流量进隧道且可被规则覆盖），
+                // 但出口改为共享流式引擎 + 本节点策略名，由其拨号器终结。
+                // 没有流式引擎时不写表项——流量不会被误送进无数据面的引擎。
+                guard let streamEngine else { continue }
+                for cidr in engine.routes {
+                    guard let prefix = IPPrefix(cidr: cidr) else { continue }
+                    entries.append((prefix, .stream(streamEngine, policy: engine.name)))
+                }
+                continue
+            }
             for cidr in engine.routes {
                 guard let prefix = IPPrefix(cidr: cidr) else { continue }
                 entries.append((prefix, .tunnel(engine)))
@@ -342,6 +354,9 @@ final class PacketDispatcher: @unchecked Sendable {
         var entries: [(IPv6Prefix, Outbound)] = []
         for engine in engines {
             guard !engine.terminatesFlows else { continue }
+            // 四层协议栈一期只覆盖 IPv4（见 UNIFIED-L4-ENGINE-PLAN §3.2 注）：
+            // 四层模式引擎的 IPv6 路由不进表，避免把包送进无 IPv6 数据面的拨号器。
+            guard !engine.operatesAsL4Tunnel else { continue }
             for cidr in engine.routes {
                 guard let prefix = IPv6Prefix(cidr: cidr) else { continue }
                 entries.append((prefix, .tunnel(engine)))

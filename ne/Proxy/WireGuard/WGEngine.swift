@@ -16,6 +16,8 @@ struct WGPlan {
     let mtu: Int
     let outboundTargets: [String]
     let keepalive: Int
+    /// 是否允许组网对端入站到本机服务（`allow-inbound`，默认关闭）。
+    let allowInbound: Bool
 }
 
 /// WireGuard 配置错误。所有「不支持/非法」都必须抛这里，不能静默降级。
@@ -34,7 +36,7 @@ enum WGConfigError: LocalizedError, Equatable {
 /// 逻辑来自合并前 WGNE 的 `WGProvider`（该文件已随合并删除），但去掉了 `setTunnelNetworkSettings`
 /// 和 `packetFlow` 的持有——这两件事在合并后由 `PacketDispatcher` 统一负责，
 /// 这里只保留「吃裸包 / 吐裸包」。
-final class WGEngine: TunnelEngine {
+final class WGEngine: TunnelEngine, TunnelStreamDialerSource {
     /// 引擎名。默认 "wg"（单节点行为不变）；多节点时由节点 id 决定，
     /// 规则里就可用该名字指名这条隧道。
     let name: String
@@ -51,16 +53,17 @@ final class WGEngine: TunnelEngine {
     /// 但不挂到 utun 上：那是协议内部的标识，内核不需要知道。
     private(set) var localAddresses: [String] = []
 
-    /// **WG 的地址必须挂到 utun 上。**
-    ///
-    /// 三层隧道的回包（NAS → 我们）目的地址就是 10.0.0.3。若这个地址不在
-    /// 本机任何接口上，内核收到回包后无法投递给应用，只能按路由又送回 utun10，
-    /// 于是包再次进入分类器、再交给 WG 引擎，形成死循环（日志里成片的
-    /// `10.0.0.2 -> 10.0.0.3 -> wg` 就是这个）。
-    ///
-    /// 同时出去的包源地址也必须改写成 10.0.0.3（见 tunnelSourceAddress）：
-    /// 否则 NAS 按源 198.19.0.1 回包，而它那边没有这个地址，根本不会回。
-    var addresses: [String] { localAddresses }
+    /// 四层模式：WG 设备只保留握手/保活控制面，数据面经协议栈终结，
+    /// 内网地址只是协议栈的本地地址，不再挂到 `utun` 上（避免虚拟地址
+    /// 抢占主地址、重载时打断普通连接）。`localAddresses` 仍由 `apply`
+    /// 填充，供协议栈与探测使用。
+    var addresses: [String] { [] }
+
+    /// 恒为四层模式：`PacketDispatcher` 不把本引擎当 L3 出口分发。
+    var operatesAsL4Tunnel: Bool { true }
+
+    /// `allow-inbound` 是否开启（开后对端入站至虚拟地址的连接转本机服务）。
+    private(set) var allowInbound = false
 
     /// 三层隧道：对端按明文包的源 IP 回包，所以必须把它改写成 10.0.0.3。
     ///
@@ -364,7 +367,8 @@ final class WGEngine: TunnelEngine {
 
         return WGPlan(uapi: uapi, routes: routes, addresses: addresses, dns: dns,
                       mtu: mtu, outboundTargets: outboundTargets,
-                      keepalive: keepalive)
+                      keepalive: keepalive,
+                      allowInbound: asBool(config["allowInbound"] ?? config["allow-inbound"]))
     }
 
     // MARK: - AmneziaWG
@@ -497,6 +501,15 @@ final class WGEngine: TunnelEngine {
 
     // MARK: - 校验工具
 
+    static func asBool(_ value: Any?) -> Bool {
+        if let b = value as? Bool { return b }
+        if let n = value as? NSNumber { return n.boolValue }
+        if let s = value as? String {
+            return ["true", "1", "yes", "on"].contains(s.lowercased())
+        }
+        return false
+    }
+
     private static func asInt(_ value: Any) -> Int? {
         if let n = value as? Int { return n }
         if let n = value as? NSNumber { return n.intValue }
@@ -563,17 +576,24 @@ final class WGEngine: TunnelEngine {
         apply(plan)
     }
 
-    /// 用本引擎的隧道地址/MTU/DNS 建一个流式拨号器（共享同一个 WG device 的
-    /// netstack）。地址还没准备好时返回 nil，由调用方跳过注册。
+    /// 四层拨号器：经共享 WG 设备的协议栈拨号（TCP + 双向 UDP + ICMP +
+    /// 可选入站）。地址/DNS/MTU 取注册时刻快照——WG 配置变化时引擎整体
+    /// 重建并重新注册拨号器，快照不会过期。
     func makeStreamDialer() -> ProxyDialer? {
         guard let raw = localAddresses.first(where: { !$0.contains(":") }) else {
             return nil
         }
         let address = raw.split(separator: "/").first.map(String.init) ?? raw
         guard !address.isEmpty else { return nil }
-        return WGStreamDialer(name: name, handle: handle,
-                              localAddress: address,
-                              dnsServers: dnsServers, mtu: mtu)
+        let handle = self.handle
+        let dns = self.dnsServers
+        let engineMTU = self.mtu
+        let allow = self.allowInbound
+        return TunnelStreamDialer(name: name) {
+            try? WGDeviceRegistry.shared.ensureNetstack(
+                handle: handle, localAddress: address,
+                dnsServers: dns, mtu: engineMTU, allowInbound: allow)
+        }
     }
 
     private func apply(_ plan: WGPlan) {
@@ -585,6 +605,7 @@ final class WGEngine: TunnelEngine {
         dnsServers = plan.dns
         mtu = plan.mtu
         outboundTargets = plan.outboundTargets
+        allowInbound = plan.allowInbound
     }
 
     func start(config: [String: Any], completion: @escaping (Error?) -> Void) {
@@ -600,13 +621,18 @@ final class WGEngine: TunnelEngine {
         let runID = beginRun()
         do {
             try WGDeviceRegistry.shared.start(handle: handle, uapi: plan.uapi, mtu: plan.mtu) { [weak self] bytes in
-                guard let self, !self.stopped, self.generation == runID, !bytes.isEmpty else { return }
-                if WGProbe.shared.handleReply(bytes, engine: self.name) { return }
-                self.outbound?(bytes)
+                guard let self, !self.stopped, self.generation == runID, !bytes.isEmpty else { return true }
+                // 仅延迟探测回包在此消费；其余明文包由注册表交给协议栈终结。
+                return WGProbe.shared.handleReply(bytes, engine: self.name)
             }
         } catch {
             completion(error)
             return
+        }
+        // 设备已就绪后主动建栈：对端先入站（allow-inbound 首包、主动 ping）
+        // 在本机任何流量拨出之前也要能被协议栈终结，不能等首个拨号才懒创建。
+        if (makeStreamDialer() as? TunnelStreamDialer)?.stack == nil {
+            Diag.log("wg", "native started 后协议栈创建失败，入站流量将等待首次拨号再建栈")
         }
         Diag.log("wg", "native started peers=\(plan.outboundTargets.count) routes=\(plan.routes.count) "
                 + "mtu=\(plan.mtu) keepalive=\(plan.keepalive) amnezia=\(!plan.uapi.contains("jc=") ? "off" : "on")")

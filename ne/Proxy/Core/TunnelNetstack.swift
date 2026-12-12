@@ -37,7 +37,7 @@ final class TunnelNetstack: @unchecked Sendable {
     private var tcpConns: [UInt16: TunnelTCPConnection] = [:]
     private var udpWaiters: [UInt16: (Data) -> Void] = [:]
     private var udpSessions: [UInt16: TunnelUDPSession] = [:]
-    private var pingWaiters: [TunnelPingKey: (Data) -> Void] = [:]
+    private var pingWaiters: [TunnelPingKey: TunnelPingWaiter] = [:]
     private var inboundTCPBridges: [UInt16: NWConnection] = [:]
     private var inboundUDP: [TunnelInboundUDPKey: TunnelInboundUDPSession] = [:]
     private var timer: DispatchSourceTimer?
@@ -302,7 +302,7 @@ final class TunnelNetstack: @unchecked Sendable {
             let waiter = pingWaiters.removeValue(forKey: key)
             lock.unlock()
             if let waiter {
-                waiter(Data(packet[icmpStart..<packet.endIndex]))
+                waiter.handler(Data(packet[icmpStart..<packet.endIndex]))
             }
             return consumeUnmatchedInbound || waiter != nil
         }
@@ -481,8 +481,9 @@ final class TunnelNetstack: @unchecked Sendable {
             guard once.fire() else { return }
             completion(reply)
         }
+        let waiter = TunnelPingWaiter { reply in finish(reply) }
         lock.lock()
-        pingWaiters[key] = { reply in finish(reply) }
+        pingWaiters[key] = waiter
         lock.unlock()
 
         var msg = icmpRequest
@@ -494,9 +495,12 @@ final class TunnelNetstack: @unchecked Sendable {
         emitIPv4(proto: 1, dstIP: dstIP, payload: msg)
 
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { [weak self] in
-            self?.lock.lock()
-            self?.pingWaiters.removeValue(forKey: key)
-            self?.lock.unlock()
+            guard let self else { finish(nil); return }
+            self.lock.lock()
+            if self.pingWaiters[key] === waiter {
+                self.pingWaiters.removeValue(forKey: key)
+            }
+            self.lock.unlock()
             finish(nil)
         }
     }
@@ -846,6 +850,15 @@ struct TunnelPingKey: Hashable {
     let remoteIPv4: UInt32
     let identifier: UInt16
     let sequence: UInt16
+}
+
+/// 单次 ICMP Echo 等待者：以实例身份区分同三元组的并发等待，
+/// 超时清理只删除自己登记的那一份。
+final class TunnelPingWaiter: @unchecked Sendable {
+    let handler: (Data) -> Void
+    init(handler: @escaping (Data) -> Void) {
+        self.handler = handler
+    }
 }
 
 struct TunnelInboundUDPKey: Hashable {

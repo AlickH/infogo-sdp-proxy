@@ -2,6 +2,13 @@ import Foundation
 import FlameShared
 import Network
 
+/// 把非 Sendable 的出站处理闭包装进 @unchecked Sendable 盒子，
+/// 供 ICMP 中继等跨队列 @Sendable 回调捕获（闭包本身只调用一次回包写回）。
+private final class ICMPRelayOutboundBox: @unchecked Sendable {
+    let handler: ((Data) -> Void)?
+    init(_ handler: ((Data) -> Void)?) { self.handler = handler }
+}
+
 /// 流式代理引擎：HTTP / SOCKS5 / Trojan / VMess / SS / Hysteria2 ……
 ///
 /// **与 WG/TS 的本质区别**：那些是「按网段转发 IP 包」的隧道，这些是
@@ -574,10 +581,21 @@ final class StreamProxyEngine: TunnelEngine {
     func deliver(_ packet: Data, domain: String?, policy: String?,
                  rule: String?, realIP: String?) {
         // ICMP：仅当目标策略的拨号器提供 _icmp 多路复用（TrustTunnel）时接管；
-        // 其余保持既有行为（透传型引擎在各自 deliver 内处理 ICMP）。
+        // 四层隧道拨号器经用户态协议栈做 Echo 中继；其余保持既有行为
+        // （透传型引擎在各自 deliver 内处理 ICMP）。
         if Self.isICMPPacket(packet), let policy, policy != Self.directPolicy,
            let ttDialer = DialerRegistry.shared.dialer(for: policy) as? TrustTunnelDialer {
             deliverICMP(packet, dialer: ttDialer, policy: policy)
+            return
+        }
+        if Self.isICMPPacket(packet), let policy, policy != Self.directPolicy,
+           let tunnelDialer = DialerRegistry.shared.dialer(for: policy) as? TunnelStreamDialer {
+            let outboundBox = ICMPRelayOutboundBox(self.outbound)
+            tunnelDialer.relayICMPEcho(packet) { replyPacket in
+                if let replyPacket {
+                    outboundBox.handler?(replyPacket)
+                }
+            }
             return
         }
         // 有 UDP 能力的上游（HY2 / Trojan 等）按 5-tuple 直接处理，不经过 hev。
@@ -779,13 +797,13 @@ final class StreamProxyEngine: TunnelEngine {
                   completion: (() -> Void)? = nil) {
         let allPolicies = DialerRegistry.shared.policies()
 
-        // 过滤：排除专用隧道（SDP / WG 自定义流式拨号器），避免手动测速或自动探测
+        // 过滤：排除专用隧道（SDP / 隧道四层拨号器），避免手动测速或自动探测
         // 对 L3 隧道发起公网 HTTP 探测（既无意义，也会触发 WG 懒初始化 netstack）。
         func wanted(_ policy: String) -> Bool {
             if Self.probeExcludedTypes.contains(DialerRegistry.shared.type(of: policy)) {
                 return false
             }
-            if DialerRegistry.shared.dialer(for: policy) is WGStreamDialer {
+            if DialerRegistry.shared.dialer(for: policy) is TunnelStreamDialer {
                 return false
             }
             guard let members = autoGroupMembers else { return true }
@@ -797,7 +815,7 @@ final class StreamProxyEngine: TunnelEngine {
 
     func probeSingle(policy: String, completion: (() -> Void)? = nil) {
         guard !Self.probeExcludedTypes.contains(DialerRegistry.shared.type(of: policy)),
-              !(DialerRegistry.shared.dialer(for: policy) is WGStreamDialer) else {
+              !(DialerRegistry.shared.dialer(for: policy) is TunnelStreamDialer) else {
             completion?()
             return
         }
@@ -809,6 +827,11 @@ final class StreamProxyEngine: TunnelEngine {
         var seen = Set<String>()
         var unique: [String] = []
         for p in policies where !p.isEmpty {
+            // 统一排除：周期组探测等旁路入口直接调本函数，四层隧道节点
+            // 对公网探测目标必然超时，不能参与流式节点失败计数。
+            if DialerRegistry.shared.dialer(for: p) is TunnelStreamDialer {
+                continue
+            }
             if seen.insert(p).inserted { unique.append(p) }
         }
         guard !unique.isEmpty else {
