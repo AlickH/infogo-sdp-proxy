@@ -113,6 +113,37 @@ private func startUDPEchoServer() -> UInt16 {
     return port
 }
 
+/// 读到 EOF 后才回一句话的服务：用于半关闭回归（对端 FIN 后仍须回完响应）。
+private func startReadTillEOFThenReplyServer(reply: String) -> UInt16 {
+    let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+    precondition(fd >= 0)
+    var reuse: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+    let port = bindLoopbackPort(fd)
+    listen(fd, 16)
+    Thread {
+        while true {
+            let client = accept(fd, nil, nil)
+            if client < 0 { break }
+            Thread {
+                var buf = [UInt8](repeating: 0, count: 4096)
+                while true {
+                    let n = buf.withUnsafeMutableBytes { raw in
+                        recv(client, raw.baseAddress!, raw.count, 0)
+                    }
+                    if n <= 0 { break }
+                }
+                let out = [UInt8](reply.utf8)
+                _ = out.withUnsafeBytes { raw in
+                    send(client, raw.baseAddress!, out.count, 0)
+                }
+                close(client)
+            }.start()
+        }
+    }.start()
+    return port
+}
+
 private func makePair(localA: String, localB: String,
                       allowInboundB: Bool) -> (TunnelNetstack, TunnelNetstack) {
     final class Holder: @unchecked Sendable { var a: TunnelNetstack?; var b: TunnelNetstack? }
@@ -134,10 +165,14 @@ struct TunnelNetstackSelfTest {
     static func main() {
         let tcpPort = startTCPEchoServer()
         let udpPort = startUDPEchoServer()
-        print("echo tcp=127.0.0.1:\(tcpPort) udp=127.0.0.1:\(udpPort)")
+        let halfClosePort = startReadTillEOFThenReplyServer(reply: "done-response")
+        print("echo tcp=127.0.0.1:\(tcpPort) udp=127.0.0.1:\(udpPort) halfclose=127.0.0.1:\(halfClosePort)")
 
         let (a, b) = makePair(localA: "10.0.0.1", localB: "10.0.0.2", allowInboundB: true)
         testTCP(a: a, bPort: tcpPort)
+        testTCPConcurrentInbound(a: a, bPort: tcpPort)
+        testPassiveWindowScale(echoPort: tcpPort)
+        testHalfClose(a: a, bPort: halfClosePort)
         testUDP(a: a, udpPort: udpPort)
         testICMP(a: a)
         testUDPIDLEExpiry(a: a)
@@ -186,6 +221,172 @@ struct TunnelNetstackSelfTest {
         let text = received.get().flatMap { String(data: $0, encoding: .utf8) } ?? ""
         check(gotEcho && text == "hello-tunnel", "TCP 数据往返（本地 echo 回环）: \(text)")
         conn.finishSend()
+        conn.cancel()
+    }
+
+    private static func dialOrNil(_ a: TunnelNetstack, host: String, port: UInt16) -> TunnelTCPConnection? {
+        let sem = DispatchSemaphore(value: 0)
+        let box = Box<TunnelTCPConnection?>(nil)
+        a.dialTCP(host: host, port: port, timeout: 5) { result in
+            if case .success(let conn) = result {
+                box.set(conn)
+            }
+            sem.signal()
+        }
+        guard sem.wait(timeout: .now() + 6) == .success else { return nil }
+        return box.get()
+    }
+
+    private static func exchangeOnce(_ conn: TunnelTCPConnection, _ message: String) -> String? {
+        let received = Box<Data?>(nil)
+        let sem = DispatchSemaphore(value: 0)
+        func pump() {
+            conn.receive(maximumLength: 65536) { data, isDone, _ in
+                if let data, !data.isEmpty {
+                    received.set(data)
+                    sem.signal()
+                } else if isDone {
+                    sem.signal()
+                }
+            }
+        }
+        pump()
+        conn.send(Data(message.utf8)) { _ in }
+        guard sem.wait(timeout: .now() + 5) == .success else { return nil }
+        return received.get().flatMap { String(data: $0, encoding: .utf8) }
+    }
+
+    /// 回归：同一本地服务端口的并发入站 TCP（第二条 SYN 不能被第一条连接挡住回 RST）。
+    static func testTCPConcurrentInbound(a: TunnelNetstack, bPort: UInt16) {
+        print("=== 同端口并发入站 TCP ===")
+        guard let first = dialOrNil(a, host: "10.0.0.2", port: bPort) else {
+            check(false, "第一条入站连接建立")
+            return
+        }
+        guard let second = dialOrNil(a, host: "10.0.0.2", port: bPort) else {
+            check(false, "第二条同端口入站连接建立（不被第一条占用挡住）")
+            first.cancel()
+            return
+        }
+        check(true, "同一 dstPort 的第二条并发入站连接建立成功")
+        check(exchangeOnce(first, "first-conn") == "first-conn", "第一条并发连接回显")
+        check(exchangeOnce(second, "second-conn") == "second-conn", "第二条并发连接回显")
+        check(exchangeOnce(first, "first-again") == "first-again", "第一条连接在第二条建立后仍可用")
+        first.cancel()
+        second.cancel()
+    }
+
+    /// 回归：被动建连的窗口缩放取自 SYN 选项（WS 只出现在 SYN，第三个 ACK 不带）。
+    /// 对端 ACK 通告 raw window=100、无选项时，正确实现按 100<<7 发完 3000B；
+    /// 错误实现（ACK 时解析得 0）只发出 1460B。
+    static func testPassiveWindowScale(echoPort: UInt16) {
+        print("=== 被动建连 SYN Window Scale ===")
+        let captured = Box<[Data]>([])
+        let solo = TunnelNetstack(
+            localAddress: "10.0.0.2", dnsServers: [], mtu: 1280,
+            sendIPPacket: { pkt in captured.set(captured.get() + [pkt]) })!
+        let conn = TunnelTCPConnection.passive(
+            stack: solo, localIPv4: solo.localIPv4, localPort: 9999,
+            remoteIPv4: be32(10, 0, 0, 1), remotePort: 41000,
+            remoteSeq: 1000, mss: 1240,
+            remoteWindowScale: 7, remoteMSS: 1200)
+        conn.beginPassive()
+        guard let synAck = captured.get().first, synAck.count >= 40 else {
+            check(false, "被动连接发出 SYN-ACK")
+            solo.stop()
+            return
+        }
+        let ihl = Int(synAck[synAck.startIndex] & 0x0F) * 4
+        let synAckSeq = synAck.readBE32(at: ihl + 4)
+        captured.set([])
+
+        var ack = Data()
+        ack.appendBE16(41000)
+        ack.appendBE16(9999)
+        ack.appendBE32(1001)
+        ack.appendBE32(synAckSeq &+ 1)
+        ack.append(0x50)
+        ack.append(0x10)
+        ack.appendBE16(100)
+        ack.appendBE16(0)
+        ack.appendBE16(0)
+        conn.handleSegment(ack)
+
+        conn.send(Data(repeating: 0xAB, count: 3000)) { _ in }
+        var payloadBytes = 0
+        for pkt in captured.get() {
+            let h = Int(pkt[pkt.startIndex] & 0x0F) * 4
+            guard pkt.count >= h + 20 else { continue }
+            let doff = Int((pkt[pkt.startIndex + h + 12] >> 4) & 0x0F) * 4
+            payloadBytes += max(0, pkt.count - h - doff)
+        }
+        check(payloadBytes == 3000,
+              "按 SYN 的 WS=7 计算窗口并一次发完 3000B（实际 \(payloadBytes)B）")
+        conn.cancel()
+        solo.stop()
+
+        // 栈级：带 WS/MSS 选项的 SYN 应触发 SYN-ACK（入站路径解析选项不崩溃且建连）。
+        let captured2 = Box<[Data]>([])
+        let solo2 = TunnelNetstack(
+            localAddress: "10.0.0.2", dnsServers: [], mtu: 1280,
+            allowInbound: true,
+            sendIPPacket: { pkt in captured2.set(captured2.get() + [pkt]) })!
+        var seg = Data()
+        seg.appendBE16(41001)
+        seg.appendBE16(echoPort)
+        seg.appendBE32(2000)
+        seg.appendBE32(0)
+        seg.append(0x70)
+        seg.append(0x02)
+        seg.appendBE16(64240)
+        seg.appendBE16(0)
+        seg.appendBE16(0)
+        seg.append(contentsOf: [0x02, 0x04, 0x04, 0xB0, 0x01, 0x03, 0x03, 0x07])
+        var pkt = Data()
+        pkt.append(0x45); pkt.append(0)
+        pkt.appendBE16(UInt16(20 + seg.count))
+        pkt.appendBE16(1); pkt.appendBE16(0)
+        pkt.append(64); pkt.append(6); pkt.appendBE16(0)
+        pkt.appendBE32(be32(10, 0, 0, 1)); pkt.appendBE32(be32(10, 0, 0, 2))
+        pkt.append(seg)
+        check(solo2.handleInboundIPPacket(pkt), "带 WS/MSS 选项的 SYN 被栈消费")
+        let synAckOut = captured2.get().first
+        let flags: UInt8 = synAckOut.map { out in
+            let h = Int(out[out.startIndex] & 0x0F) * 4
+            return out[out.startIndex + h + 13]
+        } ?? 0
+        check(flags == 0x12, "回 SYN-ACK（flags=0x12，实际 \(String(format: "0x%02x", flags))）")
+        solo2.stop()
+    }
+
+    /// 回归：对端干净半关闭后，本地服务的回包不能被隧道侧的 cancel/RST 截断。
+    static func testHalfClose(a: TunnelNetstack, bPort: UInt16) {
+        print("=== 半关闭后回包完整性 ===")
+        guard let conn = dialOrNil(a, host: "10.0.0.2", port: bPort) else {
+            check(false, "半关闭用例建连")
+            return
+        }
+        let received = Box<Data>(Data())
+        let done = DispatchSemaphore(value: 0)
+        func pump() {
+            conn.receive(maximumLength: 65536) { data, isDone, _ in
+                if let data, !data.isEmpty {
+                    received.set(received.get() + data)
+                }
+                if isDone {
+                    done.signal()
+                } else {
+                    pump()
+                }
+            }
+        }
+        pump()
+        conn.send(Data("request-body".utf8)) { _ in }
+        conn.finishSend()
+        let finished = done.wait(timeout: .now() + 6) == .success
+        let text = String(data: received.get(), encoding: .utf8) ?? ""
+        check(finished && text == "done-response",
+              "对端 FIN 半关闭后服务端回包完整到达: \(text)")
         conn.cancel()
     }
 

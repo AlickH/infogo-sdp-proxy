@@ -186,6 +186,7 @@ final class TSEngine: TunnelEngine, TunnelStreamDialerSource {
         let newHasRealIPv4 = ips.contains { $0 != "100.64.0.254" }
         let newAllowInbound: Bool = {
             if let b = config["allowInbound"] as? Bool { return b }
+            if let b = config["allow-inbound"] as? Bool { return b }
             if let s = (config["allowInbound"] as? String)
                 ?? (config["allow-inbound"] as? String) {
                 return ["true", "1", "yes", "on"].contains(s.lowercased())

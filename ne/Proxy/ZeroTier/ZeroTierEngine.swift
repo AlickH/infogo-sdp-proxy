@@ -126,6 +126,7 @@ final class ZeroTierEngine: TunnelEngine, TunnelStreamDialerSource {
             return false
             #else
             if let b = config["l3Passthrough"] as? Bool { return b }
+            if let b = config["l3-passthrough"] as? Bool { return b }
             if let s = (config["l3Passthrough"] as? String)
                 ?? (config["l3-passthrough"] as? String) {
                 return ["true", "1", "yes", "on"].contains(s.lowercased())
@@ -135,6 +136,7 @@ final class ZeroTierEngine: TunnelEngine, TunnelStreamDialerSource {
         }()
         let newAllowInbound: Bool = {
             if let b = config["allowInbound"] as? Bool { return b }
+            if let b = config["allow-inbound"] as? Bool { return b }
             if let s = (config["allowInbound"] as? String)
                 ?? (config["allow-inbound"] as? String) {
                 return ["true", "1", "yes", "on"].contains(s.lowercased())

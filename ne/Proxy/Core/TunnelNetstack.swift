@@ -34,11 +34,11 @@ final class TunnelNetstack: @unchecked Sendable {
     private let sendIPPacket: (Data) -> Void
     private let lock = NSLock()
     private var nextPort: UInt16 = 49152
-    private var tcpConns: [UInt16: TunnelTCPConnection] = [:]
+    private var tcpConns: [TunnelTCPKey: TunnelTCPConnection] = [:]
     private var udpWaiters: [UInt16: (Data) -> Void] = [:]
     private var udpSessions: [UInt16: TunnelUDPSession] = [:]
     private var pingWaiters: [TunnelPingKey: TunnelPingWaiter] = [:]
-    private var inboundTCPBridges: [UInt16: NWConnection] = [:]
+    private var inboundTCPBridges: [TunnelTCPKey: NWConnection] = [:]
     private var inboundUDP: [TunnelInboundUDPKey: TunnelInboundUDPSession] = [:]
     private var timer: DispatchSourceTimer?
 
@@ -156,18 +156,24 @@ final class TunnelNetstack: @unchecked Sendable {
         let dstPort = packet.readBE16(at: ihl + 2)
         let segment = Data(packet[(base + ihl)..<packet.endIndex])
 
+        let key = TunnelTCPKey(localPort: dstPort, remoteIPv4: srcIP, remotePort: srcPort)
         lock.lock()
-        let conn = tcpConns[dstPort]
+        let conn = tcpConns[key]
         lock.unlock()
-        if let conn, srcIP == conn.remoteIPv4, srcPort == conn.remotePort {
+        if let conn {
             conn.handleSegment(segment)
             return true
         }
 
         let flags = segment.count >= 14 ? segment[segment.startIndex + 13] : 0
         let isSYNOnly = (flags & 0x02) != 0 && (flags & 0x10) == 0
-        if allowInbound, isSYNOnly, inboundPortAllowed(dstPort), conn == nil {
+        if allowInbound, isSYNOnly, inboundPortAllowed(dstPort) {
             let remoteSeq = segment.readBE32(at: 4)
+            let synOptions: Data = {
+                let off = tcpDataOffset(segment)
+                guard off > 20 else { return Data() }
+                return Data(segment[(segment.startIndex + 20)..<(segment.startIndex + off)])
+            }()
             let passive = TunnelTCPConnection.passive(
                 stack: self,
                 localIPv4: localIPv4,
@@ -175,16 +181,19 @@ final class TunnelNetstack: @unchecked Sendable {
                 remoteIPv4: srcIP,
                 remotePort: srcPort,
                 remoteSeq: remoteSeq,
-                mss: mss
+                mss: mss,
+                remoteWindowScale: TunnelTCPConnection.parseWindowScale(in: synOptions),
+                remoteMSS: TunnelTCPConnection.parseMSS(in: synOptions)
             )
             passive.onEstablished = { [weak self, weak passive] in
                 guard let self, let passive else { return }
                 self.startInboundTCPBridge(passive, localPort: dstPort)
             }
             lock.lock()
-            // 端口可能已被并发 SYN 抢占；只接受第一个被动连接。
-            if tcpConns[dstPort] == nil {
-                tcpConns[dstPort] = passive
+            // 同一四元组的重传 SYN 复用已建被动连接；不同源端口的并发
+            // 连接用不同键并行存在（同一服务端口多连接）。
+            if tcpConns[key] == nil {
+                tcpConns[key] = passive
                 lock.unlock()
                 passive.beginPassive()
                 return true
@@ -341,15 +350,18 @@ final class TunnelNetstack: @unchecked Sendable {
             mss: mss
         )
         lock.lock()
-        tcpConns[localPort] = conn
+        tcpConns[TunnelTCPKey(localPort: localPort, remoteIPv4: remoteIP, remotePort: remotePort)] = conn
         lock.unlock()
         conn.connect(timeout: timeout, completion: completion)
     }
 
-    fileprivate func unregisterTCP(localPort: UInt16) {
+    fileprivate func unregisterTCP(_ conn: TunnelTCPConnection) {
+        let key = TunnelTCPKey(localPort: conn.localPort,
+                               remoteIPv4: conn.remoteIPv4,
+                               remotePort: conn.remotePort)
         lock.lock()
-        tcpConns.removeValue(forKey: localPort)
-        let bridge = inboundTCPBridges.removeValue(forKey: localPort)
+        tcpConns.removeValue(forKey: key)
+        let bridge = inboundTCPBridges.removeValue(forKey: key)
         lock.unlock()
         bridge?.cancel()
     }
@@ -513,8 +525,11 @@ final class TunnelNetstack: @unchecked Sendable {
             return
         }
         let nw = NWConnection(host: NWEndpoint.Host("127.0.0.1"), port: port, using: .tcp)
+        let bridgeKey = TunnelTCPKey(localPort: conn.localPort,
+                                     remoteIPv4: conn.remoteIPv4,
+                                     remotePort: conn.remotePort)
         lock.lock()
-        inboundTCPBridges[localPort] = nw
+        inboundTCPBridges[bridgeKey] = nw
         lock.unlock()
         let queue = DispatchQueue(label: "tunnelnetstack.inbound.tcp.\(localPort)", qos: .utility)
         nw.stateUpdateHandler = { [weak self, weak conn] state in
@@ -526,7 +541,7 @@ final class TunnelNetstack: @unchecked Sendable {
             case .failed, .cancelled:
                 conn?.cancel()
                 self?.lock.lock()
-                self?.inboundTCPBridges.removeValue(forKey: localPort)
+                self?.inboundTCPBridges.removeValue(forKey: bridgeKey)
                 self?.lock.unlock()
             default:
                 break
@@ -545,11 +560,16 @@ final class TunnelNetstack: @unchecked Sendable {
                 })
                 return
             }
-            if isDone || error != nil {
-                nw.send(content: nil, contentContext: .defaultMessage,
-                        isComplete: true, completion: .contentProcessed { _ in
-                    conn.cancel()
-                })
+            if error != nil {
+                conn.cancel()
+                return
+            }
+            if isDone {
+                // 干净半关闭：只半关闭本地写端，等本地服务读完 EOF
+                // 写完响应并关闭后，由本地→隧道方向正常 finishSend 收尾；
+                // 此处不能 cancel（会发 RST 截断尚未发完的响应）。
+                nw.send(content: nil, contentContext: .finalMessage,
+                        isComplete: true, completion: .contentProcessed { _ in })
                 return
             }
             self.pumpTunnelTCPToLocal(conn: conn, nw: nw)
@@ -658,7 +678,7 @@ final class TunnelNetstack: @unchecked Sendable {
         for _ in 0..<16000 {
             let p = nextPort
             nextPort = nextPort >= 65000 ? 49152 : nextPort + 1
-            if tcpConns[p] == nil && udpWaiters[p] == nil && udpSessions[p] == nil
+            if !tcpConns.keys.contains(where: { $0.localPort == p }) && udpWaiters[p] == nil && udpSessions[p] == nil
                 && !inboundUDP.keys.contains(where: { $0.localPort == p }) {
                 return p
             }
@@ -861,6 +881,14 @@ final class TunnelPingWaiter: @unchecked Sendable {
     }
 }
 
+/// TCP 连接表键：本地端口 + 对端地址/端口。被动入站按此键并发，
+/// 同一服务端口可同时存在多条来自不同源端口的连接。
+struct TunnelTCPKey: Hashable {
+    let localPort: UInt16
+    let remoteIPv4: UInt32
+    let remotePort: UInt16
+}
+
 struct TunnelInboundUDPKey: Hashable {
     let remoteIPv4: UInt32
     let remotePort: UInt16
@@ -906,6 +934,9 @@ final class TunnelTCPConnection: @unchecked Sendable {
     private var rcvNxt: UInt32 = 0
     private var sndWnd: Int = 65535
     private var sndWScale: UInt8 = 0
+    /// 对端通告的 MSS（SYN/SYN-ACK 选项）；发送分片取 min(本地 mss, peerMSS)。
+    private var peerMSS: Int?
+    private var sendMSS: Int { peerMSS.map { min(mss, $0) } ?? mss }
 
     private var connectCompletion: (@Sendable (Result<TunnelTCPConnection, Error>) -> Void)?
     private var connectDeadline: Date = .distantFuture
@@ -1001,13 +1032,19 @@ final class TunnelTCPConnection: @unchecked Sendable {
     /// 创建一条被动连接（对端 SYN 已到达，尚未回 SYN-ACK）。
     static func passive(stack: TunnelNetstack, localIPv4: UInt32, localPort: UInt16,
                         remoteIPv4: UInt32, remotePort: UInt16,
-                        remoteSeq: UInt32, mss: Int) -> TunnelTCPConnection {
+                        remoteSeq: UInt32, mss: Int,
+                        remoteWindowScale: UInt8 = 0,
+                        remoteMSS: Int? = nil) -> TunnelTCPConnection {
         let conn = TunnelTCPConnection(
             stack: stack, localIPv4: localIPv4, localPort: localPort,
             remoteIPv4: remoteIPv4, remotePort: remotePort, mss: mss)
         conn.lock.lock()
         conn.state = .synReceived
         conn.rcvNxt = remoteSeq &+ 1
+        // Window Scale 只存在于 SYN（RFC 7323）：建连时刻从 SYN 选项保存，
+        // 第 3 个 ACK 不带该选项，不能在那时再解析。
+        conn.sndWScale = remoteWindowScale
+        conn.peerMSS = remoteMSS
         conn.connectDeadline = Date().addingTimeInterval(30)
         conn.lastSynSentAt = Date()
         conn.lock.unlock()
@@ -1109,12 +1146,12 @@ final class TunnelTCPConnection: @unchecked Sendable {
         if shouldReset {
             sendSegment(seq: seq, ack: ack, flags: Self.flagRST | Self.flagACK, window: wnd, payload: Data())
         }
-        stack?.unregisterTCP(localPort: localPort)
+        stack?.unregisterTCP(self)
         cc?(.failure(TunnelNetstackError.invalidConfig("连接已取消")))
         rx?.completion(nil, true, nil)
     }
 
-    fileprivate func handleSegment(_ seg: Data) {
+    func handleSegment(_ seg: Data) {
         guard seg.count >= 20 else { return }
         let seq = seg.readBE32(at: 4)
         let ack = seg.readBE32(at: 8)
@@ -1148,7 +1185,7 @@ final class TunnelTCPConnection: @unchecked Sendable {
             }
             if (flags & Self.flagACK) != 0, ack == sndNxt {
                 sndUna = ack
-                sndWScale = Self.parseWindowScale(in: options)
+                // sndWScale 已在 passive() 时从 SYN 选项保存；ACK 不带 WS 选项。
                 sndWnd = max(1460, rawWnd << Int(sndWScale))
                 state = .established
                 let established = onEstablished
@@ -1184,6 +1221,7 @@ final class TunnelTCPConnection: @unchecked Sendable {
                 sndUna = ack
                 rcvNxt = seq &+ 1
                 sndWScale = Self.parseWindowScale(in: options)
+                peerMSS = Self.parseMSS(in: options)
                 sndWnd = max(1460, rawWnd << Int(sndWScale))
                 state = .established
                 let cc = connectCompletion; connectCompletion = nil
@@ -1230,7 +1268,7 @@ final class TunnelTCPConnection: @unchecked Sendable {
                     }
                     if dupAckCount == 3 {
                         let start = unackedBuffer.startIndex + unackedOffset
-                        let len = min(mss, unackedCount)
+                        let len = min(sendMSS, unackedCount)
                         fastRetransmit = (sndUna, Data(unackedBuffer[start..<(start + len)]))
                         rttMeasureSeq = nil
                     }
@@ -1295,7 +1333,7 @@ final class TunnelTCPConnection: @unchecked Sendable {
                 sendSegment(seq: sendSeq, ack: sendAck, flags: Self.flagACK, window: wnd, payload: Data())
             }
             if closeNow {
-                stack?.unregisterTCP(localPort: localPort)
+                stack?.unregisterTCP(self)
             }
             if let d = rxDeliver {
                 d.0(d.1, d.2, nil)
@@ -1346,7 +1384,7 @@ final class TunnelTCPConnection: @unchecked Sendable {
         case .established:
             if unackedCount > 0, now.timeIntervalSince(lastDataSentAt) >= rto {
                 let start = unackedBuffer.startIndex + unackedOffset
-                let len = min(mss, unackedCount)
+                let len = min(sendMSS, unackedCount)
                 let retransmit = Data(unackedBuffer[start..<(start + len)])
                 let seq = sndUna
                 let ack = rcvNxt
@@ -1367,7 +1405,7 @@ final class TunnelTCPConnection: @unchecked Sendable {
                 pendingSendBuffer.removeAll()
                 pendingSendOffset = 0
                 lock.unlock()
-                stack?.unregisterTCP(localPort: localPort)
+                stack?.unregisterTCP(self)
                 rx?.completion(nil, true, nil)
                 return
             }
@@ -1397,7 +1435,7 @@ final class TunnelTCPConnection: @unchecked Sendable {
         pendingSendOffset = 0
         lock.unlock()
 
-        stack?.unregisterTCP(localPort: localPort)
+        stack?.unregisterTCP(self)
         cc?(.failure(error))
         rx?.completion(nil, true, error)
         fail?(error)
@@ -1412,7 +1450,7 @@ final class TunnelTCPConnection: @unchecked Sendable {
         ])
     }
 
-    private static func parseWindowScale(in options: Data) -> UInt8 {
+    fileprivate static func parseWindowScale(in options: Data) -> UInt8 {
         var i = options.startIndex
         while i < options.endIndex {
             let kind = options[i]
@@ -1427,6 +1465,23 @@ final class TunnelTCPConnection: @unchecked Sendable {
             i += len
         }
         return 0
+    }
+
+    fileprivate static func parseMSS(in options: Data) -> Int? {
+        var i = options.startIndex
+        while i < options.endIndex {
+            let kind = options[i]
+            if kind == 0 { break }
+            if kind == 1 { i += 1; continue }
+            guard i + 1 < options.endIndex else { break }
+            let len = Int(options[i + 1])
+            guard len >= 2, i + len <= options.endIndex else { break }
+            if kind == 2 && len == 4 {
+                return max(536, (Int(options[i + 2]) << 8) | Int(options[i + 3]))
+            }
+            i += len
+        }
+        return nil
     }
 
     private func advertisedRcvWindowLocked() -> UInt16 {
@@ -1464,7 +1519,7 @@ final class TunnelTCPConnection: @unchecked Sendable {
         var chunks: [(UInt32, Data)] = []
         var offset = 0
         while offset < toSendCount {
-            let chunkLen = min(mss, toSendCount - offset)
+            let chunkLen = min(sendMSS, toSendCount - offset)
             let start = pendingSendBuffer.startIndex + pendingSendOffset + offset
             let slice = Data(pendingSendBuffer[start..<(start + chunkLen)])
             chunks.append((sndNxt, slice))
