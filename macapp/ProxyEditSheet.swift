@@ -623,13 +623,13 @@ struct ProxyEditSheet: View {
                 Button {
                     saveFieldToKeystore(f, value: current, storage: .keystore)
                 } label: {
-                    Label("保存到本机密钥库并引用", systemImage: "lock.shield")
+                    Label("保存到密钥库并引用", systemImage: "lock.shield")
                 }
                 if !store.activeIsSubscription {
                     Button {
                         saveFieldToKeystore(f, value: current, storage: .profile)
                     } label: {
-                        Label("保存到配置文件 [Keystore] 并引用", systemImage: "doc.text")
+                        Label("保存到配置文件并引用", systemImage: "doc.text")
                     }
                 }
             }

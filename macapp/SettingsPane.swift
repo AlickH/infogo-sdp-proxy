@@ -94,7 +94,7 @@ struct SettingsPane: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("密钥库").font(.system(size: 12))
                             if localCount + profileCount > 0 {
-                                Text("本机密钥库 \(localCount) · 当前配置 \(profileCount)")
+                                Text("密钥库 \(localCount) · 配置文件 \(profileCount)")
                                     .font(.system(size: 10))
                                     .foregroundStyle(.secondary)
                             }
@@ -2241,7 +2241,7 @@ struct KeystorePage: View {
             }
             Divider()
             if item.storage == .keystore {
-                Button("移动到配置文件 [Keystore]") {
+                Button("移动到配置文件") {
                     if let err = keystore.moveStorage(item, to: .profile) {
                         showBanner(err, isError: true)
                     } else {
@@ -2250,11 +2250,11 @@ struct KeystorePage: View {
                 }
                 .disabled(store.activeIsSubscription)
             } else {
-                Button("移动到本机密钥库") {
+                Button("移动到密钥库") {
                     if let err = keystore.moveStorage(item, to: .keystore) {
                         showBanner(err, isError: true)
                     } else {
-                        showBanner("已将「\(item.name)」移动到本机密钥库")
+                        showBanner("已将「\(item.name)」移动到密钥库")
                     }
                 }
             }
@@ -2274,7 +2274,7 @@ struct KeystorePage: View {
             Text(allItems.isEmpty ? "密钥库为空" : "没有匹配的密钥条目")
                 .font(.system(size: 14, weight: .semibold))
             Text(allItems.isEmpty
-                 ? "可将 MITM CA、OpenVPN 证书、SSH 私钥或口令以卡片形式保存，并按条目选择保存在本机密钥库或配置文件中。"
+                 ? "可将 MITM CA、OpenVPN 证书、SSH 私钥或口令以卡片形式保存，并按条目选择保存在密钥库或配置文件中。"
                  : "请尝试调整工具栏搜索关键词。")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
