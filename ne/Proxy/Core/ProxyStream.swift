@@ -64,8 +64,8 @@ final class OnceFlag: @unchecked Sendable {
 /// 回调经常已经跑在中继自己的串行队列上；这时再 `queue.async` 只是把工作排到
 /// 本队列尾部，顺序不变，却多一次调度。`run` 在目标队列上直接执行，否则才异步投递。
 ///
-/// key 每个实例一份：一个队列会被多条连接共用（拨号队列、hev 的 connQueue），
-/// 共用 key 会把别的实例在同一队列上的执行误判成本队列。
+/// 所有实例共用一个静态 key，值用队列身份区分；共享队列上重复 setSpecific
+/// 是幂等的，不会像每实例一个 key 那样在长生命周期队列上累积键表。
 final class CallbackDispatcher: @unchecked Sendable {
     /// 同一个队列会被多条连接共用；如果每条连接各建一个 DispatchSpecificKey
     /// 并在共享队列上 setSpecific，key 会被队列一直持有，连接多了就是持续增长

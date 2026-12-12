@@ -45,9 +45,11 @@ final class NativeRelay: @unchecked Sendable {
     /// 完成回调同步到达后又请求收下一块：由 `receive` 的循环继续，而不是递归。
     private var receiveAgain = false
     /// 发送侧同样的重入保护：底层 `ProxyStream.send` 可能在同一队列同步完成，
-    /// 同步进入 handleSent → flushToConn/pumpFDToConn 会递归。
+    /// 同步进入 handleSent → flushToConn/pumpFDToConn 会递归。读取与排空
+    /// 合并为一条 drain 循环，用两个待处理标记避免共用标记的死循环/漏排空。
     private var pumpingSend = false
-    private var pumpSendAgain = false
+    private var needPumpFD = false
+    private var needFlush = false
     private var closed = false
     let id = UUID()
     let startedAt = Date()
@@ -238,16 +240,29 @@ final class NativeRelay: @unchecked Sendable {
     // MARK: - fd → conn
 
     private func pumpFDToConn() {
-        if pumpingSend {
-            pumpSendAgain = true
-            return
-        }
+        needPumpFD = true
+        drainSendLoop()
+    }
+
+    /// 读取 fd 与排空 toConn 共用一个重入循环；同步 send completion 只设置
+    /// 待处理标记，由最外层循环继续，不递归。
+    private func drainSendLoop() {
+        guard !pumpingSend else { return }
         pumpingSend = true
-        repeat {
-            pumpSendAgain = false
-            pumpFDToConnBody()
-        } while pumpSendAgain && !closed
-        pumpingSend = false
+        defer { pumpingSend = false }
+        while !closed {
+            if needPumpFD {
+                needPumpFD = false
+                pumpFDToConnBody()
+                continue
+            }
+            if needFlush {
+                needFlush = false
+                flushToConnBody()
+                continue
+            }
+            break
+        }
     }
 
     private func pumpFDToConnBody() {
@@ -302,7 +317,7 @@ final class NativeRelay: @unchecked Sendable {
             }
         }
         // EOF 之后仍要走这里：socket 读完了，但积压还没交给上游。
-        flushToConn()
+        flushToConnBody()
         // 水平触发背压：积压仍达到高水位时必须挂起 DispatchSourceRead，
         // 否则 kqueue 发现 fd 可读会无限高频重入 pumpFDToConn() 打满单核 CPU。
         if !closed && !fdEOF {
@@ -366,16 +381,8 @@ final class NativeRelay: @unchecked Sendable {
     /// fd 已读到 EOF 且积压发完后，对上游发 FIN（半关闭），并不立刻拆整条连接——
     /// 上游还要把响应发回来。
     private func flushToConn() {
-        if pumpingSend {
-            pumpSendAgain = true
-            return
-        }
-        pumpingSend = true
-        repeat {
-            pumpSendAgain = false
-            flushToConnBody()
-        } while pumpSendAgain && !closed
-        pumpingSend = false
+        needFlush = true
+        drainSendLoop()
     }
 
     private func flushToConnBody() {

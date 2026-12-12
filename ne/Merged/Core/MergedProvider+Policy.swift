@@ -1677,7 +1677,7 @@ final class RuleSetCacheWatcher: @unchecked Sendable {
         fileSources = []
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
         let events: DispatchSource.FileSystemEvent = [.write, .extend, .delete, .rename, .revoke]
-        for name in names.prefix(Self.maxFileSources) where name.hasSuffix(".txt") {
+        for name in names.filter({ $0.hasSuffix(".txt") }).prefix(Self.maxFileSources) {
             let path = dir.appendingPathComponent(name).path
             guard let source = makeSource(path: path, events: events, handler: { [weak self] _ in
                 self?.scheduleChangeLocked()

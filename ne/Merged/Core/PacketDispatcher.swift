@@ -293,7 +293,7 @@ final class PacketDispatcher: @unchecked Sendable {
             pinnedLock.unlock()
             // 缓存里的旧条目还带着原来的 300 秒过期时间，不清理会绕开上面
             // 刚收紧到 30 秒的失效策略；用代数失效，避免跨队列 sync。
-            pinnedCacheEpoch.add(1, ordering: .relaxed)
+            pinnedCacheEpoch.add(1, ordering: .releasing)
         }
         return removed
     }
@@ -1335,7 +1335,7 @@ final class PacketDispatcher: @unchecked Sendable {
     func pinnedOutbound4(_ key: PinnedKey4, now: Date,
                          lookup: inout PerfMetrics.PinnedLookup) -> Outbound? {
         let slot = key.hashValue & 15
-        let epoch = pinnedCacheEpoch.load(ordering: .relaxed)
+        let epoch = pinnedCacheEpoch.load(ordering: .acquiring)
         if let cached = pinnedCache4[slot], cached.epoch == epoch,
            cached.key == key, cached.expires > now {
             lookup.hits += 1
@@ -1358,7 +1358,7 @@ final class PacketDispatcher: @unchecked Sendable {
     }
 
     func rememberFlow4(_ key: PinnedKey4, _ outbound: Outbound, now: Date) {
-        let epoch = pinnedCacheEpoch.load(ordering: .relaxed)
+        let epoch = pinnedCacheEpoch.load(ordering: .acquiring)
         let expires: Date
         pinnedLock.lock()
         if let existing = pinnedFlows4[key] {
@@ -1380,13 +1380,13 @@ final class PacketDispatcher: @unchecked Sendable {
         pinnedFlows4.removeAll()
         pinnedFlows6.removeAll()
         pinnedLock.unlock()
-        pinnedCacheEpoch.add(1, ordering: .relaxed)
+        pinnedCacheEpoch.add(1, ordering: .releasing)
     }
 
     func pinnedOutbound6(_ key: PinnedKey6, now: Date,
                          lookup: inout PerfMetrics.PinnedLookup) -> Outbound? {
         let slot = key.hashValue & 15
-        let epoch = pinnedCacheEpoch.load(ordering: .relaxed)
+        let epoch = pinnedCacheEpoch.load(ordering: .acquiring)
         if let cached = pinnedCache6[slot], cached.epoch == epoch,
            cached.key == key, cached.expires > now {
             lookup.hits += 1
@@ -1409,7 +1409,7 @@ final class PacketDispatcher: @unchecked Sendable {
     }
 
     func rememberFlow6(_ key: PinnedKey6, _ outbound: Outbound, now: Date) {
-        let epoch = pinnedCacheEpoch.load(ordering: .relaxed)
+        let epoch = pinnedCacheEpoch.load(ordering: .acquiring)
         let expires: Date
         pinnedLock.lock()
         if let existing = pinnedFlows6[key] {
