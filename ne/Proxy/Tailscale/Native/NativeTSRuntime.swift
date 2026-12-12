@@ -215,7 +215,9 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
             ?? (stateStore?.cachedSelfIPs.first { !$0.contains(":") })
         lock.unlock()
         guard let dev, let selfIP,
-              let stack = WGNetstack(localAddress: selfIP, dnsServers: [], mtu: 1280, sendIPPacket: { pkt in
+              let stack = WGNetstack(localAddress: selfIP, dnsServers: [], mtu: 1280,
+                                     consumeUnmatchedInbound: false,
+                                     sendIPPacket: { pkt in
                   dev.deliverInboundIPPacket(pkt)
               }) else { return nil }
         lock.lock()

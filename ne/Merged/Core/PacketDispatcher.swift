@@ -134,6 +134,13 @@ final class PacketDispatcher: @unchecked Sendable {
     var outboundDomains: Set<String> = []
     /// DNS 代理地址的整数形式，用于热路径比较
     let dnsAddrU32 = IPPrefix.parseIP(FakeIPPool.dnsAddress) ?? 0
+    /// utun 主地址（`198.19.0.1/24`，终结型引擎的接口地址）整数形式。
+    ///
+    /// L3 直通模式下对端可能先入站：本机尚未主动发包时既没有流映射、
+    /// 也没有该引擎的内核源地址记录（`kernelSrc == nil`）。回包目的地址
+    /// 必须还原成内核认得的 utun 地址，否则原始虚拟 IP 被写回 flow 会
+    /// 再次被送进 utun 形成回环——这里以主地址兜底。
+    static let primaryVIFv4: UInt32? = IPPrefix.parseIP("198.19.0.1")
     /// 规则未命中时的默认出站
     var defaultOutbound: Outbound?
 
@@ -1055,7 +1062,7 @@ final class PacketDispatcher: @unchecked Sendable {
             } else {
                 let flowKey = self.flowKey(packet: packet, engineID: engineID, outbound: false)
                 let flowSrc = flowKey.flatMap { self.flowKernelSource($0) }
-                if let kernelSrc = flowSrc ?? self.kernelSource(for: name) {
+                if let kernelSrc = flowSrc ?? self.kernelSource(for: name) ?? Self.primaryVIFv4 {
                     // 预解析地址：每包 inet_pton 实测 56ns，热路径上省掉。
                     restored = SourceRewriter.rewrite(packet, destinationAddress: kernelSrc)
                         ?? packet

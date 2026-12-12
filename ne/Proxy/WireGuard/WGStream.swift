@@ -1,10 +1,10 @@
 import Foundation
 
-/// 一条原生 WG netstack TCP 流（直接包装 `NativeWGTCPConnection`，零 Go / cgo 依赖）。
-final class WGStream: ProxyStream, @unchecked Sendable {
-    private let connection: NativeWGTCPConnection
+/// 一条用户态协议栈 TCP 流（直接包装 `TunnelTCPConnection`，零 Go / cgo 依赖）。
+final class TunnelTCPStream: ProxyStream, @unchecked Sendable {
+    private let connection: TunnelTCPConnection
 
-    init(connection: NativeWGTCPConnection) {
+    init(connection: TunnelTCPConnection) {
         self.connection = connection
     }
 
@@ -34,3 +34,6 @@ final class WGStream: ProxyStream, @unchecked Sendable {
         connection.cancel()
     }
 }
+
+/// 过渡兼容：既有代码仍以旧名引用同一实现。
+typealias WGStream = TunnelTCPStream

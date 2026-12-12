@@ -297,6 +297,8 @@ targets:
       - path: "Vendor/SpotierCore/Protocol/DataPacket.swift"
       - path: "ne/Merged/Core/Diag.swift"
       - path: "ne/Proxy/Core/Dialer.swift"
+      - path: "ne/Proxy/Core/TunnelNetstack.swift"
+      - path: "ne/Proxy/Core/TunnelStreamDialer.swift"
       - path: "ne/Proxy/Core/MKCP.swift"
       - path: "ne/Proxy/Core/Mekya.swift"
       - path: "ne/Proxy/Core/Restls.swift"
