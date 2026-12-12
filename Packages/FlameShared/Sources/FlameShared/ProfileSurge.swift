@@ -12,7 +12,7 @@ public enum ProfileFormat: Equatable {
 public enum ProfileCodec {
     private static let surgeSectionHeaders: Set<String> = [
         "[general]", "[proxy]", "[proxy group]", "[rule]",
-        "[mitm]", "[url rewrite]", "[header rewrite]", "[host]",
+        "[mitm]", "[keystore]", "[url rewrite]", "[header rewrite]", "[host]",
     ]
 
     /// 自动生成的组名。与 Clash 订阅的习惯一致，便于用户对照。
@@ -388,6 +388,16 @@ public enum ProfileSurge {
                 } else {
                     readingMultilineCAP12 = parseMITMLine(trimmed, into: &profile.mitm)
                 }
+            } else if sectionLower == "keystore" {
+                if let item = parseKeystoreLine(trimmed) {
+                    if let idx = profile.keystoreItems.firstIndex(where: {
+                        $0.name.caseInsensitiveCompare(item.name) == .orderedSame
+                    }) {
+                        profile.keystoreItems[idx] = item
+                    } else {
+                        profile.keystoreItems.append(item)
+                    }
+                }
             } else if sectionLower == "host" {
                 if let entry = parseHostLine(trimmed) {
                     if let idx = profile.hosts.firstIndex(where: {
@@ -740,7 +750,7 @@ public enum ProfileSurge {
         }
 
         // 6. [MITM]
-        if profile.mitm.hasMITMSection {
+        if profile.mitm.hasMITMSection || !profile.mitm.caP12.isEmpty || !profile.mitm.caPassphrase.isEmpty {
             var mitmLines = ["[MITM]"]
             if let enabled = profile.mitm.enabled {
                 mitmLines.append("enable = \(enabled ? "true" : "false")")
@@ -770,6 +780,15 @@ public enum ProfileSurge {
                 mitmLines.append("ca-p12 = \(profile.mitm.caP12)")
             }
             sections.append(mitmLines.joined(separator: "\n"))
+        }
+
+        // 6.5 [Keystore]
+        if !profile.keystoreItems.isEmpty {
+            var ksLines = ["[Keystore]"]
+            for item in profile.keystoreItems {
+                ksLines.append(serializeKeystoreLine(item))
+            }
+            sections.append(ksLines.joined(separator: "\n"))
         }
 
         // 7. [URL Rewrite]
@@ -1440,6 +1459,58 @@ public enum ProfileSurge {
         }
 
         return (group, includeAll, includeOtherGroups)
+    }
+
+    /// 解析 `[Keystore]` 单行：`name = type=..., value="...", passphrase="...", note="..."`
+    private static func parseKeystoreLine(_ line: String) -> KeystoreItem? {
+        guard let (rawName, rawRHS) = splitKeyValue(line) else { return nil }
+        let name = rawName.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return nil }
+        let rhs = stripInlineComment(rawRHS)
+        let tokens = splitCommaRespectingQuotes(rhs)
+        var kind: KeystoreKind = .secret
+        var value = ""
+        var passphrase = ""
+        var note = ""
+        for token in tokens {
+            guard let (k, v) = splitKeyValue(token) else { continue }
+            let val = unquote(v)
+            switch k.lowercased() {
+            case "type", "kind":
+                kind = KeystoreKind(rawValue: val.lowercased()) ?? .secret
+            case "value", "data", "content":
+                value = val
+            case "passphrase", "password":
+                passphrase = val
+            case "note", "comment":
+                note = val
+            default:
+                break
+            }
+        }
+        guard !value.isEmpty else { return nil }
+        return KeystoreItem(
+            name: name,
+            kind: kind,
+            storage: .profile,
+            value: value,
+            passphrase: passphrase,
+            note: note
+        )
+    }
+
+    private static func serializeKeystoreLine(_ item: KeystoreItem) -> String {
+        var parts = [
+            "type=\(item.kind.rawValue)",
+            "value=\(quoteIfNeeded(item.value))",
+        ]
+        if !item.passphrase.isEmpty {
+            parts.append("passphrase=\(quoteIfNeeded(item.passphrase))")
+        }
+        if !item.note.isEmpty {
+            parts.append("note=\(quoteIfNeeded(item.note))")
+        }
+        return "\(item.name) = \(parts.joined(separator: ", "))"
     }
 
     /// 解析 `[MITM]` 单行配置；若该行为 `ca-p12 = ...` 则返回 `true`，提示后续行可能为多行 Base64 续行。

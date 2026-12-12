@@ -17,6 +17,7 @@ struct ProxyEditSheet: View {
     var forceRelogin: Bool = false
 
     @ObservedObject var store = ProfileStore.shared
+    @ObservedObject private var keystore = KeystoreStore.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var name: String
@@ -510,10 +511,91 @@ struct ProxyEditSheet: View {
                 }
                 .pickerStyle(.menu)
                 .font(.system(size: 12))
+            } else if f.secret && !readOnly {
+                HStack(spacing: 6) {
+                    TextField(f.label, text: binding(f.key), prompt: Text(placeholder(f)))
+                        .font(.system(size: 12, design: .monospaced))
+                    keystorePickerMenu(for: f)
+                }
             } else {
                 TextField(f.label, text: binding(f.key), prompt: Text(placeholder(f)))
                     .font(.system(size: 12, design: .monospaced))
             }
+        }
+    }
+
+    private func keystorePickerMenu(for f: Profile.Proxy.Field) -> some View {
+        let current = fields[f.key] ?? ""
+        let isRef = KeystoreReference.isReference(current)
+        let items = keystore.allItems
+        return Menu {
+            if !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isRef {
+                Button {
+                    saveFieldToKeystore(f, value: current, storage: .keystore)
+                } label: {
+                    Label("保存到本机密钥库并引用", systemImage: "lock.shield")
+                }
+                if !store.activeIsSubscription {
+                    Button {
+                        saveFieldToKeystore(f, value: current, storage: .profile)
+                    } label: {
+                        Label("保存到配置文件 [Keystore] 并引用", systemImage: "doc.text")
+                    }
+                }
+                Divider()
+            }
+
+            if items.isEmpty {
+                Text("密钥库暂无条目（可在 设置 → 密钥库 中添加）")
+            } else {
+                ForEach(items) { item in
+                    Button {
+                        fields[f.key] = item.reference
+                    } label: {
+                        Text("\(item.name)（\(item.kind.title) · \(item.storage.title)）")
+                    }
+                }
+            }
+
+            if isRef {
+                Divider()
+                Button(role: .destructive) {
+                    fields[f.key] = ""
+                } label: {
+                    Label("清除引用", systemImage: "xmark.circle")
+                }
+            }
+        } label: {
+            Image(systemName: isRef ? "key.fill" : "key")
+                .font(.system(size: 11))
+                .foregroundStyle(isRef ? Color.accentColor : Color.secondary)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help(isRef ? "已引用密钥库条目：\(current)" : "从密钥库选择或将当前内容存入密钥库")
+    }
+
+    private func saveFieldToKeystore(_ f: Profile.Proxy.Field, value: String, storage: KeystoreStorage) {
+        let cleanProxy = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = cleanProxy.isEmpty ? type : cleanProxy
+        let itemName = "\(prefix)-\(f.key)"
+        let kind: KeystoreKind
+        if f.key == "ca" || f.key == "cert" {
+            kind = .certificate
+        } else if f.key.contains("key") || f.key.contains("tls-") {
+            kind = .privateKey
+        } else {
+            kind = .secret
+        }
+        let item = KeystoreItem(
+            name: itemName,
+            kind: kind,
+            storage: storage,
+            value: value.trimmingCharacters(in: .whitespacesAndNewlines),
+            note: "来自节点「\(prefix)」的 \(f.label)"
+        )
+        if KeystoreStore.shared.upsert(item) == nil {
+            fields[f.key] = item.reference
         }
     }
 

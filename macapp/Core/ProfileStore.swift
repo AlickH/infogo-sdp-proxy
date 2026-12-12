@@ -266,11 +266,15 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             externalControllerTLS: g.hasGeneralSection ? (g.httpAPITLS ?? false) : false,
             dnsFallbackSystem: g.hasGeneralSection ? g.dnsFallbackSystem : nil
         )
-        // 同步配置里的 URL 重写规则与显式携带的 `ca-p12`/`ca-passphrase`：
+        // 同步配置里的 URL 重写规则与显式携带的 `ca-p12`/`ca-passphrase`（支持 `keystore:` 引用）：
         // - 配置含非空 `ca-p12` 时同步写入本机 Keychain，确保跨设备导入/同步共用同一张 CA；
         // - 配置未携带 `ca-p12` 时不清空本机已存的 CA 材料。
-        let hasProfileCAP12 = !parsed.mitm.caP12.isEmpty
-            && (parsed.mitm.caP12 != MITMSettings.caP12 || parsed.mitm.caPassphrase != MITMSettings.caPassphrase)
+        let resolvedForMITM = KeystoreResolver.resolve(
+            profile: parsed,
+            localItems: KeystoreStore.loadLocalItemsSync()
+        )
+        let hasProfileCAP12 = !resolvedForMITM.mitm.caP12.isEmpty
+            && (resolvedForMITM.mitm.caP12 != MITMSettings.caP12 || resolvedForMITM.mitm.caPassphrase != MITMSettings.caPassphrase)
         if !parsed.urlRewrites.isEmpty || hasProfileCAP12 {
             var rewriteText = MITMSettings.rewriteText
             if !parsed.urlRewrites.isEmpty {
@@ -290,8 +294,8 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
                     rewriteText = json
                 }
             }
-            let effectiveCAP12 = parsed.mitm.caP12.isEmpty ? MITMSettings.caP12 : parsed.mitm.caP12
-            let effectiveCAPassphrase = parsed.mitm.caP12.isEmpty ? MITMSettings.caPassphrase : parsed.mitm.caPassphrase
+            let effectiveCAP12 = resolvedForMITM.mitm.caP12.isEmpty ? MITMSettings.caP12 : resolvedForMITM.mitm.caP12
+            let effectiveCAPassphrase = resolvedForMITM.mitm.caP12.isEmpty ? MITMSettings.caPassphrase : resolvedForMITM.mitm.caPassphrase
             MITMSettings.save(
                 enabled: MITMSettings.isEnabled,
                 hostnameText: MITMSettings.hostnameText,
@@ -464,6 +468,10 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         // 那已经叠上扩展了，写进去等于把扩展的内容固化进主配置，
         // 之后禁用扩展也删不掉，换了主配置还会带着上一份的扩展规则。
         snapshot.rules = profile.rules
+        snapshot = KeystoreResolver.resolve(
+            profile: snapshot,
+            localItems: KeystoreStore.loadLocalItemsSync()
+        )
         let (clean, secrets) = snapshot.splitSecrets()
         // 先写 secrets 再写 profile.yaml：扩展按 profile.yaml 的 mtime 判断
         // 是否重读，看到新 mtime 时 secrets.json 必然已经就位。反过来写的话
@@ -581,6 +589,40 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 兼容旧调用点：转到 `deleteProxy`，订阅档案会被拒绝（返回 false）。
     func removeLocalProxy(name: String) {
         _ = deleteProxy(name)
+    }
+
+    /// 新增或更新当前配置文件 `[Keystore]` 段中的密钥条目。
+    @discardableResult
+    func upsertKeystoreItem(_ item: KeystoreItem) -> Bool {
+        guard !activeIsSubscription else { return false }
+        lock.lock(); defer { lock.unlock() }
+        var copy = item
+        copy.storage = .profile
+        if let i = profile.keystoreItems.firstIndex(where: {
+            $0.name.caseInsensitiveCompare(copy.name) == .orderedSame
+        }) {
+            profile.keystoreItems[i] = copy
+        } else {
+            profile.keystoreItems.append(copy)
+        }
+        writeBackToProfileFile()
+        return true
+    }
+
+    /// 删除当前配置文件 `[Keystore]` 段中的指定密钥条目。
+    @discardableResult
+    func deleteKeystoreItem(name: String) -> Bool {
+        guard !activeIsSubscription else { return false }
+        lock.lock(); defer { lock.unlock() }
+        profile.keystoreItems.removeAll { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+        writeBackToProfileFile()
+        return true
+    }
+
+    /// 本机 Keychain 密钥库变动后重新解析 `keystore:` 引用并下发给 NE。
+    func refreshResolvedKeystore() {
+        lock.lock(); defer { lock.unlock() }
+        persistMerged()
     }
 
     /// 合并后的规则：扩展的在前（优先级更高），主配置的在后。

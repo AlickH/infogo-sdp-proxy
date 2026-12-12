@@ -1,6 +1,7 @@
 import Foundation
 import Security
 import os
+import FlameShared
 
 /// MITM / 抓包的全局设置（不属于单份配置档案）。
 ///
@@ -603,6 +604,145 @@ enum MITMSettings {
             } else {
                 defaults.set(data, forKey: Key.serverCerts)
             }
+        }
+    }
+}
+
+/// 统一管理「本机密钥库（Keychain）」与「当前配置文件 `[Keystore]` 段」的所有证书与密钥。
+@MainActor
+final class KeystoreStore: ObservableObject {
+    static let shared = KeystoreStore()
+
+    private nonisolated static let keychainService = "com.alick.flame.keystore"
+    private nonisolated static let keychainAccount = "items"
+
+    @Published private(set) var localItems: [KeystoreItem] = []
+
+    private init() {
+        localItems = Self.loadLocalItemsSync()
+    }
+
+    /// 线程安全地从本机 Keychain 读取密钥库条目（供 `ProfileStore.persistMerged` 等后台路径调用）。
+    nonisolated static func loadLocalItemsSync() -> [KeystoreItem] {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data,
+              let decoded = try? JSONDecoder().decode([KeystoreItem].self, from: data) else {
+            return []
+        }
+        return decoded.map { item in
+            var copy = item
+            copy.storage = .keystore
+            return copy
+        }
+    }
+
+    private static func saveLocalItemsSync(_ items: [KeystoreItem]) {
+        let normalized = items.map { item -> KeystoreItem in
+            var copy = item
+            copy.storage = .keystore
+            return copy
+        }
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+        ]
+        if normalized.isEmpty {
+            SecItemDelete(base as CFDictionary)
+            return
+        }
+        guard let data = try? JSONEncoder().encode(normalized) else { return }
+        let status = SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecItemNotFound {
+            var add = base
+            add[kSecValueData as String] = data
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            SecItemAdd(add as CFDictionary, nil)
+        }
+    }
+
+    /// 合并「本机密钥库」与「当前配置文件 `[Keystore]`」的全部条目。
+    var allItems: [KeystoreItem] {
+        let profileItems = ProfileStore.shared.profile.keystoreItems.map { item -> KeystoreItem in
+            var copy = item
+            copy.storage = .profile
+            return copy
+        }
+        return (localItems + profileItems).sorted {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    /// 新增或更新条目；若存储位置发生变化，自动从原位置迁移到新位置。
+    @discardableResult
+    func upsert(_ item: KeystoreItem, replacing oldItem: KeystoreItem? = nil) -> String? {
+        let cleanName = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else { return "名称不能为空" }
+        guard !item.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return "密钥或证书内容不能为空"
+        }
+
+        var updated = item
+        updated.name = cleanName
+        updated.updatedAt = Date()
+
+        if updated.storage == .profile && ProfileStore.shared.activeIsSubscription {
+            return "当前是订阅配置，无法写入配置文件；请选择「保存在密钥库」"
+        }
+
+        if let old = oldItem, (old.storage != updated.storage || old.name.caseInsensitiveCompare(updated.name) != .orderedSame) {
+            removeQuietly(old)
+        }
+
+        switch updated.storage {
+        case .keystore:
+            if let idx = localItems.firstIndex(where: { $0.name.caseInsensitiveCompare(cleanName) == .orderedSame }) {
+                localItems[idx] = updated
+            } else {
+                localItems.append(updated)
+            }
+            Self.saveLocalItemsSync(localItems)
+            ProfileStore.shared.refreshResolvedKeystore()
+            AppModel.shared?.applyProfileChange()
+        case .profile:
+            let ok = ProfileStore.shared.upsertKeystoreItem(updated)
+            if !ok { return "写入当前配置文件失败" }
+            AppModel.shared?.applyProfileChange()
+        }
+        objectWillChange.send()
+        return nil
+    }
+
+    func delete(_ item: KeystoreItem) {
+        removeQuietly(item)
+        ProfileStore.shared.refreshResolvedKeystore()
+        AppModel.shared?.applyProfileChange()
+        objectWillChange.send()
+    }
+
+    @discardableResult
+    func moveStorage(_ item: KeystoreItem, to target: KeystoreStorage) -> String? {
+        guard item.storage != target else { return nil }
+        var moved = item
+        moved.storage = target
+        return upsert(moved, replacing: item)
+    }
+
+    private func removeQuietly(_ item: KeystoreItem) {
+        switch item.storage {
+        case .keystore:
+            localItems.removeAll { $0.name.caseInsensitiveCompare(item.name) == .orderedSame }
+            Self.saveLocalItemsSync(localItems)
+        case .profile:
+            _ = ProfileStore.shared.deleteKeystoreItem(name: item.name)
         }
     }
 }

@@ -606,6 +606,7 @@ public struct Profile: Equatable, Sendable {
     public var general = GeneralSettings()
     public var hosts: [HostEntry] = []
     public var mitm = MITMProfileSettings()
+    public var keystoreItems: [KeystoreItem] = []
     public var urlRewrites: [URLRewriteRule] = []
     public var headerRewrites: [HeaderRewriteRule] = []
     public var proxies: [Proxy] = []

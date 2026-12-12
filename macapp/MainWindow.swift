@@ -172,6 +172,8 @@ struct MainWindowView: View {
                     MITMSettingsPage(nav: nav)
                 case .capture:
                     CapturePane()
+                case .keystore:
+                    KeystorePage(nav: nav)
                 case .generalItem(let kind):
                     GeneralItemDetailPage(kind: kind, nav: nav)
                 }

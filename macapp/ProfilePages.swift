@@ -17,6 +17,8 @@ enum ProfileRoute: Hashable {
     case mitm
     /// 解密抓包：浏览 MITM 落盘会话、导出 HAR。
     case capture
+    /// 密钥库：卡片式管理 MITM / OpenVPN / SSH 等证书与密钥。
+    case keystore
     /// `[General]` 单项二级页面
     case generalItem(GeneralItemKind)
 }

@@ -14,6 +14,7 @@ struct SettingsPane: View {
     @ObservedObject private var icloudSync = ICloudProfileSync.shared
     @ObservedObject private var policyNotifier = PolicySwitchNotifier.shared
     @ObservedObject private var helperStore = HelperGatewayStore.shared
+    @ObservedObject private var keystore = KeystoreStore.shared
     /// 最近请求保留条数：存在 UserDefaults，写进共享配置后由 NE 热应用。
     @State private var requestLimit = RequestsLimit.value
     /// 本机日志级别：应用级偏好，不随配置切换变化。
@@ -79,6 +80,38 @@ struct SettingsPane: View {
                 Text("配置")
             } footer: {
                 Text("每份配置是一套完整的代理、策略组与规则。开启 iCloud Drive 后，完整配置原文将自动同步至「iCloud Drive / Flame」，也可直接在 Finder 中放入或编辑 .conf / .yaml 文件。")
+            }
+
+            Section {
+                Button {
+                    nav.push(.keystore)
+                } label: {
+                    let localCount = keystore.localItems.count
+                    let profileCount = store.profile.keystoreItems.count
+                    HStack(spacing: 12) {
+                        Image(systemName: "key.viewfinder")
+                            .frame(width: 20)
+                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("密钥库").font(.system(size: 12))
+                            Text(localCount + profileCount == 0
+                                 ? "集中管理 MITM CA、OpenVPN、SSH 等证书与密钥"
+                                 : "本机密钥库 \(localCount) · 当前配置 \(profileCount)")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } header: {
+                Text("密钥与证书")
+            } footer: {
+                Text("支持按条目选择保存在本机密钥库（Keychain）或当前配置文件 [Keystore] 段，并在节点与 MITM 中通过 keystore:<名称> 引用。")
             }
 
             Section {
@@ -1901,5 +1934,873 @@ struct DnsSettingsPage: View {
             MergedVPN.shared.applyConfigLive()
         }
         savedSnapshot = currentSnapshot
+    }
+}
+
+// MARK: - 密钥库（KeystorePage）
+
+/// Surge 风格的卡片式密钥库页面：统一管理 MITM CA、OpenVPN/TLS 证书、私钥/SSH 密钥与通用口令。
+struct KeystorePage: View {
+    let nav: Navigation
+    @ObservedObject private var keystore = KeystoreStore.shared
+    @ObservedObject private var store = ProfileStore.shared
+
+    @State private var selectedKind: KeystoreKind? = nil
+    @State private var searchText = ""
+    @State private var editorDraft: KeystoreEditorDraft? = nil
+    @State private var batchImportDraft: KeystoreBatchImportDraft? = nil
+    @State private var showMITMImport = false
+    @State private var pendingDelete: KeystoreItem? = nil
+    @State private var bannerMessage: String? = nil
+    @State private var bannerIsError = false
+
+    private var allItems: [KeystoreItem] { keystore.allItems }
+
+    private var filteredItems: [KeystoreItem] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return allItems.filter { item in
+            if let kind = selectedKind, item.kind != kind { return false }
+            if q.isEmpty { return true }
+            return item.name.lowercased().contains(q)
+                || item.note.lowercased().contains(q)
+                || item.kind.title.lowercased().contains(q)
+                || item.storage.title.lowercased().contains(q)
+        }
+    }
+
+    private let columns = [
+        GridItem(.adaptive(minimum: 260, maximum: 420), spacing: 12)
+    ]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            filterBar
+            Divider()
+            if let msg = bannerMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: bannerIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(bannerIsError ? .orange : .green)
+                    Text(msg)
+                        .font(.system(size: 11))
+                        .lineLimit(2)
+                    Spacer()
+                    Button {
+                        bannerMessage = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background((bannerIsError ? Color.orange : Color.green).opacity(0.1))
+                Divider()
+            }
+
+            if filteredItems.isEmpty {
+                emptyState
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: columns, spacing: 12) {
+                        ForEach(filteredItems) { item in
+                            KeystoreCardView(
+                                item: item,
+                                canMoveToProfile: !store.activeIsSubscription,
+                                onEdit: {
+                                    editorDraft = KeystoreEditorDraft(existing: item, initial: item)
+                                },
+                                onCopyRef: {
+                                    copyToPasteboard(item.reference)
+                                    showBanner("已复制引用：\(item.reference)")
+                                },
+                                onMoveStorage: { target in
+                                    if let err = keystore.moveStorage(item, to: target) {
+                                        showBanner(err, isError: true)
+                                    } else {
+                                        showBanner("已将「\(item.name)」移动到\(target.title)")
+                                    }
+                                },
+                                onDelete: {
+                                    pendingDelete = item
+                                }
+                            )
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+        }
+        .navigationTitle("密钥库")
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    nav.back()
+                } label: {
+                    Image(systemName: "chevron.backward")
+                }
+                .help("返回")
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    Button {
+                        editorDraft = KeystoreEditorDraft(
+                            existing: nil,
+                            initial: KeystoreItem(name: "", kind: selectedKind ?? .certificate, storage: .keystore, value: "")
+                        )
+                    } label: {
+                        Label("新建密钥 / 证书", systemImage: "square.and.pencil")
+                    }
+                    Button {
+                        pickFilesForImport()
+                    } label: {
+                        Label("从文件导入…", systemImage: "doc.badge.plus")
+                    }
+                    Divider()
+                    Button {
+                        showMITMImport = true
+                    } label: {
+                        Label("导入当前 MITM CA", systemImage: "checkmark.shield")
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .help("添加密钥或证书")
+            }
+        }
+        .sheet(item: $editorDraft) { draft in
+            KeystoreEditorSheet(draft: draft) { saved in
+                showBanner("已保存「\(saved.name)」到\(saved.storage.title)")
+            }
+        }
+        .sheet(item: $batchImportDraft) { draft in
+            KeystoreBatchImportSheet(draft: draft) { count, storage in
+                showBanner("已导入 \(count) 条密钥到\(storage.title)")
+            }
+        }
+        .sheet(isPresented: $showMITMImport) {
+            MITMCAImportSheet { saved in
+                showBanner("已导出 MITM CA 并保存到\(saved.storage.title)（\(saved.reference)）")
+            }
+        }
+        .confirmationDialog(
+            "删除「\(pendingDelete?.name ?? "")」？",
+            isPresented: Binding(
+                get: { pendingDelete != nil },
+                set: { if !$0 { pendingDelete = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("删除", role: .destructive) {
+                if let item = pendingDelete {
+                    keystore.delete(item)
+                    showBanner("已删除「\(item.name)」")
+                }
+                pendingDelete = nil
+            }
+            Button("取消", role: .cancel) {
+                pendingDelete = nil
+            }
+        } message: {
+            Text("删除后，配置中引用该条目的 keystore: 占位符将无法解析。")
+        }
+    }
+
+    private var filterBar: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                Picker("类型", selection: $selectedKind) {
+                    Text("全部").tag(KeystoreKind?.none)
+                    ForEach(KeystoreKind.allCases, id: \.self) { kind in
+                        Text(kind.title).tag(KeystoreKind?.some(kind))
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    TextField("搜索名称或备注", text: $searchText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                        .frame(width: 140)
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.2)))
+            }
+
+            HStack(spacing: 12) {
+                Label("本机密钥库 \(keystore.localItems.count)", systemImage: "lock.shield")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                Label("当前配置文件 \(store.profile.keystoreItems.count)", systemImage: "doc.text")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("节点或 MITM 字段支持填写 keystore:<名称>")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 14) {
+            Spacer()
+            Image(systemName: "key.viewfinder")
+                .font(.system(size: 38, weight: .light))
+                .foregroundStyle(.secondary)
+            Text(allItems.isEmpty ? "密钥库为空" : "没有匹配的密钥条目")
+                .font(.system(size: 14, weight: .semibold))
+            Text(allItems.isEmpty
+                 ? "可将 MITM CA、OpenVPN 证书、SSH 私钥或口令以卡片形式保存，并按条目选择保存在本机密钥库或配置文件中。"
+                 : "请尝试调整筛选条件或清空搜索关键词。")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 380)
+
+            if allItems.isEmpty {
+                HStack(spacing: 10) {
+                    Button {
+                        pickFilesForImport()
+                    } label: {
+                        Label("从文件导入…", systemImage: "doc.badge.plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button {
+                        editorDraft = KeystoreEditorDraft(
+                            existing: nil,
+                            initial: KeystoreItem(name: "", kind: .certificate, storage: .keystore, value: "")
+                        )
+                    } label: {
+                        Label("手动编辑添加", systemImage: "square.and.pencil")
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        showMITMImport = true
+                    } label: {
+                        Label("导入当前 MITM CA", systemImage: "checkmark.shield")
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24)
+    }
+
+    private func pickFilesForImport() {
+        let panel = NSOpenPanel()
+        panel.title = "导入证书或密钥文件"
+        panel.message = "支持 .p12 / .pfx / .ovpn / .pem / .crt / .key / SSH 私钥等"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        guard panel.runModal() == .OK else { return }
+
+        var imported: [KeystoreItem] = []
+        for url in panel.urls {
+            guard let data = try? Data(contentsOf: url) else { continue }
+            let items = KeystoreFileImporter.importFile(data: data, fileName: url.lastPathComponent, storage: .keystore)
+            imported.append(contentsOf: items)
+        }
+
+        if imported.isEmpty {
+            showBanner("未从所选文件中解析到有效证书或密钥内容", isError: true)
+        } else if imported.count == 1 {
+            editorDraft = KeystoreEditorDraft(existing: nil, initial: imported[0])
+        } else {
+            batchImportDraft = KeystoreBatchImportDraft(items: imported)
+        }
+    }
+
+    private func showBanner(_ message: String, isError: Bool = false) {
+        bannerMessage = message
+        bannerIsError = isError
+    }
+
+    private func copyToPasteboard(_ text: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+    }
+}
+
+private struct KeystoreEditorDraft: Identifiable {
+    let id = UUID()
+    let existing: KeystoreItem?
+    let initial: KeystoreItem
+}
+
+private struct KeystoreBatchImportDraft: Identifiable {
+    let id = UUID()
+    let items: [KeystoreItem]
+}
+
+private struct KeystoreCardView: View {
+    let item: KeystoreItem
+    let canMoveToProfile: Bool
+    let onEdit: () -> Void
+    let onCopyRef: () -> Void
+    let onMoveStorage: (KeystoreStorage) -> Void
+    let onDelete: () -> Void
+
+    private var kindColor: Color {
+        switch item.kind {
+        case .mitmCA: return .blue
+        case .certificate: return .teal
+        case .privateKey: return .orange
+        case .secret: return .purple
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(kindColor.opacity(0.14))
+                        .frame(width: 32, height: 32)
+                    Image(systemName: item.kind.symbol)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(kindColor)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.name)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(item.kind.title)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(kindColor)
+                        Text("·")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                        Label(
+                            item.storage.title,
+                            systemImage: item.storage == .keystore ? "lock.shield" : "doc.text"
+                        )
+                        .font(.system(size: 10))
+                        .foregroundStyle(item.storage == .keystore ? Color.blue : Color.green)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                Menu {
+                    Button {
+                        onEdit()
+                    } label: {
+                        Label("编辑", systemImage: "pencil")
+                    }
+                    Button {
+                        onCopyRef()
+                    } label: {
+                        Label("复制引用 (\(item.reference))", systemImage: "doc.on.doc")
+                    }
+                    Divider()
+                    if item.storage == .keystore {
+                        Button {
+                            onMoveStorage(.profile)
+                        } label: {
+                            Label("移动到配置文件 [Keystore]", systemImage: "doc.text")
+                        }
+                        .disabled(!canMoveToProfile)
+                    } else {
+                        Button {
+                            onMoveStorage(.keystore)
+                        } label: {
+                            Label("移动到本机密钥库", systemImage: "lock.shield")
+                        }
+                    }
+                    Divider()
+                    Button(role: .destructive) {
+                        onDelete()
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+
+            Text(item.contentSummary)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            if !item.note.isEmpty {
+                Text(item.note)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            HStack(spacing: 6) {
+                Button {
+                    onCopyRef()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "link")
+                            .font(.system(size: 9))
+                        Text(item.reference)
+                            .font(.system(size: 10, design: .monospaced))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.secondary.opacity(0.1), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("点击复制引用占位符")
+
+                Spacer()
+
+                Button("编辑") {
+                    onEdit()
+                }
+                .font(.system(size: 11))
+                .buttonStyle(.link)
+            }
+        }
+        .padding(12)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+}
+
+private struct KeystoreEditorSheet: View {
+    let draft: KeystoreEditorDraft
+    let onSaved: (KeystoreItem) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var store = ProfileStore.shared
+
+    @State private var name: String
+    @State private var kind: KeystoreKind
+    @State private var storage: KeystoreStorage
+    @State private var value: String
+    @State private var passphrase: String
+    @State private var note: String
+    @State private var errorMessage = ""
+
+    init(draft: KeystoreEditorDraft, onSaved: @escaping (KeystoreItem) -> Void) {
+        self.draft = draft
+        self.onSaved = onSaved
+        _name = State(initialValue: draft.initial.name)
+        _kind = State(initialValue: draft.initial.kind)
+        _storage = State(initialValue: draft.initial.storage)
+        _value = State(initialValue: draft.initial.value)
+        _passphrase = State(initialValue: draft.initial.passphrase)
+        _note = State(initialValue: draft.initial.note)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(draft.existing == nil ? "添加密钥 / 证书" : "编辑密钥 / 证书")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                if !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(KeystoreReference.make(name))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.1), in: Capsule())
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+
+            Divider()
+
+            Form {
+                Section("基本信息") {
+                    TextField("名称（如 mitm-ca、ovpn-ca、ssh-main）", text: $name)
+                        .font(.system(size: 12, design: .monospaced))
+                    Picker("类型", selection: $kind) {
+                        ForEach(KeystoreKind.allCases, id: \.self) { k in
+                            Label(k.title, systemImage: k.symbol).tag(k)
+                        }
+                    }
+                    .pickerStyle(.menu)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Picker("保存位置", selection: $storage) {
+                            ForEach(KeystoreStorage.allCases, id: \.self) { s in
+                                Text(s.title).tag(s)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+
+                        Text(storage.detail)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                        if storage == .profile && store.activeIsSubscription {
+                            Text("当前激活的是订阅配置，无法写入配置文件，请改选「密钥库」。")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+
+                Section {
+                    HStack(spacing: 8) {
+                        Button {
+                            loadFromFile()
+                        } label: {
+                            Label("从文件读取…", systemImage: "folder")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            if let str = NSPasteboard.general.string(forType: .string), !str.isEmpty {
+                                value = str
+                            }
+                        } label: {
+                            Label("从剪贴板粘贴", systemImage: "doc.on.clipboard")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Spacer()
+                        Text("\(value.count) 字符")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    TextEditor(text: $value)
+                        .font(.system(size: 11, design: .monospaced))
+                        .frame(minHeight: 150)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(Color.secondary.opacity(0.25))
+                        )
+
+                    if kind.supportsPassphrase {
+                        SecureField("口令 / 密码（可选，如 .p12 或加密 SSH 私钥密码）", text: $passphrase)
+                            .font(.system(size: 12))
+                    }
+
+                    TextField("备注（可选）", text: $note)
+                        .font(.system(size: 12))
+                } header: {
+                    Text(kind == .mitmCA ? "PKCS#12 内容（Base64）" : "证书 / 密钥内容")
+                }
+
+                if !errorMessage.isEmpty {
+                    Text(errorMessage)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                }
+            }
+            .formStyle(.grouped)
+
+            Divider()
+
+            HStack {
+                Button("取消") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("保存") {
+                    save()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(storage == .profile && store.activeIsSubscription)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+        }
+        .frame(width: 540, height: 540)
+    }
+
+    private func loadFromFile() {
+        let panel = NSOpenPanel()
+        panel.title = "选择证书或密钥文件"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url,
+              let data = try? Data(contentsOf: url) else { return }
+        let items = KeystoreFileImporter.importFile(data: data, fileName: url.lastPathComponent, storage: storage)
+        if let first = items.first {
+            if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                name = first.name
+            }
+            kind = first.kind
+            value = first.value
+            if note.isEmpty { note = first.note }
+        }
+    }
+
+    private func save() {
+        let item = KeystoreItem(
+            name: name,
+            kind: kind,
+            storage: storage,
+            value: value.trimmingCharacters(in: .whitespacesAndNewlines),
+            passphrase: kind.supportsPassphrase ? passphrase : "",
+            note: note.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        if let err = KeystoreStore.shared.upsert(item, replacing: draft.existing) {
+            errorMessage = err
+            return
+        }
+        onSaved(item)
+        dismiss()
+    }
+}
+
+private struct KeystoreBatchImportSheet: View {
+    let draft: KeystoreBatchImportDraft
+    let onImported: (Int, KeystoreStorage) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var store = ProfileStore.shared
+    @State private var storage: KeystoreStorage = .keystore
+    @State private var selectedIDs: Set<String>
+    @State private var errorMessage = ""
+
+    init(draft: KeystoreBatchImportDraft, onImported: @escaping (Int, KeystoreStorage) -> Void) {
+        self.draft = draft
+        self.onImported = onImported
+        _selectedIDs = State(initialValue: Set(draft.items.map(\.name)))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("批量导入 \(draft.items.count) 条证书与密钥")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+
+            Divider()
+
+            Form {
+                Section("保存位置") {
+                    Picker("保存到", selection: $storage) {
+                        ForEach(KeystoreStorage.allCases, id: \.self) { s in
+                            Text(s.title).tag(s)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text(storage.detail)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    if storage == .profile && store.activeIsSubscription {
+                        Text("当前激活的是订阅配置，无法写入配置文件，请改选「密钥库」。")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.orange)
+                    }
+                }
+
+                Section("识别到的条目") {
+                    ForEach(draft.items, id: \.name) { item in
+                        Toggle(isOn: Binding(
+                            get: { selectedIDs.contains(item.name) },
+                            set: { checked in
+                                if checked { selectedIDs.insert(item.name) }
+                                else { selectedIDs.remove(item.name) }
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(item.name)
+                                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                    Text(item.kind.title)
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text("\(item.contentSummary) · \(item.note)")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+
+                if !errorMessage.isEmpty {
+                    Text(errorMessage)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                }
+            }
+            .formStyle(.grouped)
+
+            Divider()
+
+            HStack {
+                Button("取消") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("导入所选 (\(selectedIDs.count))") {
+                    importSelected()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(selectedIDs.isEmpty || (storage == .profile && store.activeIsSubscription))
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+        }
+        .frame(width: 500, height: 420)
+    }
+
+    private func importSelected() {
+        var saved = 0
+        for item in draft.items where selectedIDs.contains(item.name) {
+            var copy = item
+            copy.storage = storage
+            if let err = KeystoreStore.shared.upsert(copy) {
+                errorMessage = err
+                return
+            }
+            saved += 1
+        }
+        onImported(saved, storage)
+        dismiss()
+    }
+}
+
+private struct MITMCAImportSheet: View {
+    let onSaved: (KeystoreItem) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var store = ProfileStore.shared
+    @State private var name = "flame-mitm-ca"
+    @State private var storage: KeystoreStorage = .keystore
+    @State private var password = "flame"
+    @State private var note = "Flame MITM 根证书（PKCS#12）"
+    @State private var isExporting = false
+    @State private var errorMessage = ""
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("导入当前 MITM CA 证书")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+
+            Divider()
+
+            Form {
+                Section("导出设置") {
+                    TextField("条目名称", text: $name)
+                        .font(.system(size: 12, design: .monospaced))
+                    SecureField("PKCS#12 保护密码", text: $password)
+                        .font(.system(size: 12))
+                    Picker("保存位置", selection: $storage) {
+                        ForEach(KeystoreStorage.allCases, id: \.self) { s in
+                            Text(s.title).tag(s)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text(storage.detail)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    TextField("备注", text: $note)
+                        .font(.system(size: 12))
+                }
+
+                if !errorMessage.isEmpty {
+                    Text(errorMessage)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                }
+            }
+            .formStyle(.grouped)
+
+            Divider()
+
+            HStack {
+                Button("取消") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button {
+                    exportAndSave()
+                } label: {
+                    if isExporting {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("导出并保存")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isExporting || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty || (storage == .profile && store.activeIsSubscription))
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+        }
+        .frame(width: 440, height: 340)
+    }
+
+    private func exportAndSave() {
+        isExporting = true
+        errorMessage = ""
+        MergedTunnel.exportMITMPKCS12(password: password) { result in
+            DispatchQueue.main.async {
+                isExporting = false
+                switch result {
+                case .success(let data):
+                    let item = KeystoreItem(
+                        name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+                        kind: .mitmCA,
+                        storage: storage,
+                        value: data.base64EncodedString(),
+                        passphrase: password,
+                        note: note.trimmingCharacters(in: .whitespacesAndNewlines)
+                    )
+                    if let err = KeystoreStore.shared.upsert(item) {
+                        errorMessage = err
+                        return
+                    }
+                    onSaved(item)
+                    dismiss()
+                case .failure(let err):
+                    errorMessage = "导出 MITM CA 失败：\(err.localizedDescription)（请先连接隧道并确保已生成 CA）"
+                }
+            }
+        }
     }
 }
