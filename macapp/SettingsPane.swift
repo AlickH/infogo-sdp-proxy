@@ -1960,8 +1960,7 @@ struct KeystorePage: View {
     @State private var batchImportDraft: KeystoreBatchImportDraft? = nil
     @State private var showMITMImport = false
     @State private var pendingDelete: KeystoreItem? = nil
-    @State private var bannerMessage: String? = nil
-    @State private var bannerIsError = false
+    @StateObject private var toastModel = KeystoreToastModel()
 
     private let minimumCardWidth: CGFloat = 210
 
@@ -2055,6 +2054,12 @@ struct KeystorePage: View {
                 hasAttemptedInitialAuth = true
                 authenticate()
             }
+        }
+        .onDisappear {
+            toastModel.cancel()
+        }
+        .overlay(alignment: .top) {
+            KeystoreToastOverlay(model: toastModel)
         }
         .sheet(item: $editorDraft) { draft in
             KeystoreEditorSheet(draft: draft) { saved in
@@ -2177,30 +2182,7 @@ struct KeystorePage: View {
     // MARK: - 已解锁内容（对齐代理 / 策略页卡片与分组）
 
     private var unlockedContent: some View {
-        VStack(spacing: 0) {
-            if let msg = bannerMessage {
-                HStack(spacing: 8) {
-                    Image(systemName: bannerIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                        .foregroundStyle(bannerIsError ? .orange : .green)
-                    Text(msg)
-                        .font(.system(size: 11))
-                        .lineLimit(2)
-                    Spacer()
-                    Button {
-                        bannerMessage = nil
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, AppPageLayout.horizontalPadding)
-                .padding(.vertical, 8)
-                .background((bannerIsError ? Color.orange : Color.green).opacity(0.1))
-                Divider()
-            }
-
+        Group {
             if filteredItems.isEmpty {
                 emptyState
             } else {
@@ -2376,14 +2358,72 @@ struct KeystorePage: View {
     }
 
     private func showBanner(_ message: String, isError: Bool = false) {
-        bannerMessage = message
-        bannerIsError = isError
+        toastModel.show(succeeded: !isError, message: message)
     }
 
     private func copyToPasteboard(_ text: String) {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
+    }
+}
+
+@MainActor
+private final class KeystoreToastModel: ObservableObject {
+    struct Toast: Equatable, Identifiable {
+        let id = UUID()
+        let succeeded: Bool
+        let message: String
+    }
+
+    @Published var toast: Toast?
+    private var dismissWork: DispatchWorkItem?
+
+    func show(succeeded: Bool, message: String) {
+        dismissWork?.cancel()
+        let next = Toast(succeeded: succeeded, message: message)
+        toast = next
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.toast?.id == next.id else { return }
+            self.toast = nil
+        }
+        dismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + (succeeded ? 2.6 : 4.0), execute: work)
+    }
+
+    func cancel() {
+        dismissWork?.cancel()
+        dismissWork = nil
+    }
+}
+
+private struct KeystoreToastOverlay: View {
+    @ObservedObject var model: KeystoreToastModel
+
+    var body: some View {
+        Group {
+            if let toast = model.toast {
+                HStack(spacing: 8) {
+                    Image(systemName: toast.succeeded ? "checkmark.circle.fill" : "xmark.circle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(toast.succeeded ? .green : .red)
+                    Text(toast.message)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .glassEffect(.regular, in: Capsule())
+                .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+                .padding(.top, 10)
+                .padding(.horizontal, 20)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(duration: 0.32, bounce: 0.15), value: model.toast)
+        .allowsHitTesting(false)
     }
 }
 
