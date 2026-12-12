@@ -1075,6 +1075,11 @@ public enum ProfileSurge {
         }
     }
 
+    /// 解析单行 Surge `[Proxy]` 节点定义（用于节点快速导入）。
+    public static func parseSingleProxyLine(_ line: String) -> Profile.Proxy? {
+        parseProxyLine(line)?.proxy
+    }
+
     private static func parseProxyLine(_ line: String) -> (proxy: Profile.Proxy, wgSectionName: String?)? {
         guard let (rawName, rawRHS) = splitKeyValue(line) else { return nil }
         let name = rawName.trimmingCharacters(in: .whitespaces)
@@ -1725,9 +1730,20 @@ public enum ProfileSurge {
         var out: [String] = []
         var buf = ""
         var inQuote: Character?
+        var escaped = false
         var parenDepth = 0
         for ch in s {
             if let q = inQuote {
+                if escaped {
+                    escaped = false
+                    buf.append(ch)
+                    continue
+                }
+                if ch == "\\" && q == "\"" {
+                    escaped = true
+                    buf.append(ch)
+                    continue
+                }
                 if ch == q { inQuote = nil }
                 buf.append(ch)
             } else if ch == "\"" || ch == "'" {
@@ -1753,12 +1769,19 @@ public enum ProfileSurge {
 
     private static func extractInlinePlatformDirective(_ s: String) -> Profile.GeneralSettings.PlatformScope? {
         var inQuote: Character?
+        var escaped = false
         var prevWasSpace = false
         var idx = s.startIndex
         while idx < s.endIndex {
             let ch = s[idx]
             if let q = inQuote {
-                if ch == q { inQuote = nil }
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" && q == "\"" {
+                    escaped = true
+                } else if ch == q {
+                    inQuote = nil
+                }
             } else if ch == "\"" || ch == "'" {
                 inQuote = ch
             } else if prevWasSpace && ch == "#" {
@@ -1773,12 +1796,19 @@ public enum ProfileSurge {
 
     private static func stripInlineComment(_ s: String) -> String {
         var inQuote: Character?
+        var escaped = false
         var prevWasSpace = false
         var idx = s.startIndex
         while idx < s.endIndex {
             let ch = s[idx]
             if let q = inQuote {
-                if ch == q { inQuote = nil }
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" && q == "\"" {
+                    escaped = true
+                } else if ch == q {
+                    inQuote = nil
+                }
             } else if ch == "\"" || ch == "'" {
                 inQuote = ch
             } else if prevWasSpace && (ch == "#" || ch == ";") {
@@ -1808,15 +1838,46 @@ public enum ProfileSurge {
     private static func unquote(_ s: String) -> String {
         let t = s.trimmingCharacters(in: .whitespaces)
         guard t.count >= 2 else { return t }
-        if (t.hasPrefix("\"") && t.hasSuffix("\"")) || (t.hasPrefix("'") && t.hasSuffix("'")) {
+        if t.hasPrefix("'") && t.hasSuffix("'") {
             return String(t.dropFirst().dropLast())
+        }
+        if t.hasPrefix("\"") && t.hasSuffix("\"") {
+            let inner = t.dropFirst().dropLast()
+            var out = ""
+            out.reserveCapacity(inner.count)
+            var escaped = false
+            for ch in inner {
+                if escaped {
+                    escaped = false
+                    switch ch {
+                    case "\\": out.append("\\")
+                    case "\"": out.append("\"")
+                    case "n": out.append("\n")
+                    case "r": out.append("\r")
+                    default:
+                        out.append("\\")
+                        out.append(ch)
+                    }
+                } else if ch == "\\" {
+                    escaped = true
+                } else {
+                    out.append(ch)
+                }
+            }
+            if escaped { out.append("\\") }
+            return out
         }
         return t
     }
 
     private static func quoteIfNeeded(_ s: String) -> String {
-        if s.contains(",") || s.contains(";") || s.contains("=") || s.contains(" ") {
-            let escaped = s.replacingOccurrences(of: "\"", with: "\\\"")
+        if s.contains(",") || s.contains(";") || s.contains("=") || s.contains(" ")
+            || s.contains("\n") || s.contains("\r") || s.contains("\"") || s.contains("\\") {
+            let escaped = s
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+                .replacingOccurrences(of: "\r", with: "\\r")
+                .replacingOccurrences(of: "\n", with: "\\n")
             return "\"\(escaped)\""
         }
         return s

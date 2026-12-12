@@ -91,6 +91,8 @@ struct MainWindowView: View {
     @State private var newProxyType: String?
     /// 是否正在新建代理组（订阅源）
     @State private var showNewProvider = false
+    /// 从链接或配置快速导入节点
+    @State private var showQuickImport = false
     /// 代理页右上角 UDP / QUIC 选项弹窗
     @State private var showProxyOptionsPopover = false
     @StateObject private var nav = Navigation()
@@ -190,6 +192,22 @@ struct MainWindowView: View {
             }
             .sheet(isPresented: $showNewProvider) {
                 ProxyGroupEditSheet(existingName: nil)
+            }
+            .sheet(isPresented: $showQuickImport) {
+                ProxyQuickImportSheet(
+                    onImport: { proxies in
+                        let store = ProfileStore.shared
+                        guard !store.activeIsSubscription else {
+                            return "当前是订阅配置，无法直接写入节点；请先切换到本地配置"
+                        }
+                        for p in proxies {
+                            _ = store.upsertProxy(p)
+                        }
+                        AppModel.shared?.applyProfileChange()
+                        return nil
+                    },
+                    onCancel: { showQuickImport = false }
+                )
             }
             // 调试快照：由 SnapshotTour 驱动页面切换与 sheet 开合
             .onReceive(tour.$section) { target in
@@ -372,6 +390,14 @@ struct MainWindowView: View {
                         DispatchQueue.main.async { showNewProvider = true }
                     } label: {
                         Label("代理组", systemImage: "arrow.down.circle")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .labelStyle(.titleAndIcon)
+                    Divider()
+                    Button {
+                        DispatchQueue.main.async { showQuickImport = true }
+                    } label: {
+                        Label("从链接或配置导入…", systemImage: "square.and.arrow.down")
                             .labelStyle(.titleAndIcon)
                     }
                     .labelStyle(.titleAndIcon)

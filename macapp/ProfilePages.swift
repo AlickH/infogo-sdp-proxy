@@ -89,6 +89,7 @@ struct ProfileListView: View {
     @State private var showRename = false
     @State private var showNew = false
     @State private var showSubscribe = false
+    @State private var showQuickImport = false
     @State private var newName = ""
     @State private var newURL = ""
     @State private var importPreview: ImportPreview?
@@ -140,6 +141,10 @@ struct ProfileListView: View {
                     Button("导入配置", systemImage: "square.and.arrow.down") {
                         importFile()
                     }
+                    Button("从链接或配置导入节点…", systemImage: "doc.badge.plus") {
+                        DispatchQueue.main.async { showQuickImport = true }
+                    }
+                    .disabled(store.activeIsSubscription)
                 } label: {
                     Label("添加", systemImage: "plus")
                 }
@@ -148,6 +153,21 @@ struct ProfileListView: View {
         .sheet(isPresented: $showRename) { renameSheet }
         .sheet(isPresented: $showNew) { newSheet }
         .sheet(isPresented: $showSubscribe) { subscribeSheet }
+        .sheet(isPresented: $showQuickImport) {
+            ProxyQuickImportSheet(
+                onImport: { proxies in
+                    guard !store.activeIsSubscription else {
+                        return "当前是订阅配置，无法直接写入节点；请先切换到本地配置"
+                    }
+                    for p in proxies {
+                        _ = store.upsertProxy(p)
+                    }
+                    model.applyProfileChange()
+                    return nil
+                },
+                onCancel: { showQuickImport = false }
+            )
+        }
     }
 
     /// 一行两个可点区域，职责分开：
@@ -472,6 +492,7 @@ struct ProfileEditorPage: View {
     @State private var savedText = ""
     /// 返回时若存在未保存改动，弹这个确认框。
     @State private var confirmingDiscard = false
+    @State private var showQuickImport = false
 
     private var entry: ProfileEntry? { store.entries.first { $0.id == entryID } }
     /// 可编辑 = 本地档案 **且** 文本里没有订阅标记。
@@ -528,6 +549,16 @@ struct ProfileEditorPage: View {
                     Image(systemName: "chevron.backward")
                 }
                 .help("返回")
+            }
+            if editable {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        showQuickImport = true
+                    } label: {
+                        Label("导入节点", systemImage: "doc.badge.plus")
+                    }
+                    .help("从分享链接、Surge 节点行、.ovpn、WireGuard 或 EasyTier 配置导入节点到当前文本")
+                }
             }
             if editable, !isSurgeFormat {
                 ToolbarItem(placement: .primaryAction) {
@@ -608,6 +639,25 @@ struct ProfileEditorPage: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("返回后这些改动会丢失。")
+        }
+        .sheet(isPresented: $showQuickImport) {
+            ProxyQuickImportSheet(
+                onImport: { proxies in
+                    var profile = ProfileCodec.parse(text)
+                    for p in proxies {
+                        if let i = profile.proxies.firstIndex(where: { $0.name == p.name }) {
+                            profile.proxies[i] = p
+                        } else {
+                            profile.proxies.append(p)
+                        }
+                    }
+                    text = ProfileCodec.serialize(profile, format: .surge)
+                    problems = store.validate(text)
+                    isSurgeFormat = true
+                    return nil
+                },
+                onCancel: { showQuickImport = false }
+            )
         }
     }
 

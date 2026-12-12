@@ -24,17 +24,36 @@ public enum ShareLinkParser {
     /// 解析成节点列表。非分享链接格式返回 nil（由上层继续尝试其它格式）。
     public static func parse(_ text: String) -> [Profile.Proxy]? {
         guard let decoded = decodeBase64(text) else { return nil }
+        return parseDecodedLines(decoded)
+    }
+
+    /// 解析明文单条或多条分享链接（未经过 base64 包装）。
+    public static func parsePlaintext(_ text: String) -> [Profile.Proxy]? {
+        parseDecodedLines(text)
+    }
+
+    /// 解析单条分享链接。
+    public static func parseSingleLine(_ line: String) -> Profile.Proxy? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return parseLink(trimmed)
+    }
+
+    private static func parseDecodedLines(_ text: String) -> [Profile.Proxy]? {
         var proxies: [Profile.Proxy] = []
         var seen = Set<String>()
-        for rawLine in decoded.split(whereSeparator: \.isNewline) {
+        for rawLine in text.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty, let proxy = parseLink(line) else { continue }
             // 机场常塞「剩余流量」「套餐到期」这类同名垃圾节点，重名会互相覆盖。
-            var name = proxy.name
+            let baseName = proxy.name.isEmpty
+                ? (proxy.fields["server"].map { "\(proxy.type)-\($0)" } ?? proxy.type)
+                : proxy.name
+            var name = baseName
             var n = 1
             while seen.contains(name) {
                 n += 1
-                name = "\(proxy.name) (\(n))"
+                name = "\(baseName) (\(n))"
             }
             seen.insert(name)
             var copy = proxy

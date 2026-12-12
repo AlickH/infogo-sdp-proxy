@@ -25,6 +25,7 @@ struct ProxyEditSheet: View {
     @State private var error = ""
     @State private var showWGImport = false
     @State private var showETImport = false
+    @State private var showOVPNImport = false
     @State private var showAdvanced = false
     private let cachedProxyNames: [String]
     private let cachedGroupNames: [String]
@@ -208,6 +209,16 @@ struct ProxyEditSheet: View {
                         .buttonStyle(.bordered)
                         .help("支持 EasyTier 官方 .toml 配置文件或 easytier-core 启动命令；导入会覆盖下方 EasyTier 字段。")
                     }
+                } else if type.lowercased() == "openvpn", !readOnly {
+                    actionRow {
+                        Button {
+                            showOVPNImport = true
+                        } label: {
+                            Label("从 .ovpn 导入", systemImage: "doc.on.clipboard")
+                        }
+                        .buttonStyle(.bordered)
+                        .help("支持 OpenVPN 客户端 .ovpn 文件或全文粘贴（含内联 <ca>/<cert>/<key>/<tls-crypt>）；导入会覆盖下方 OpenVPN 字段。")
+                    }
                 } else if isTailscale, let app = AppModel.shared {
                     TailscaleAuthRow(app: app, ts: app.ts, buildConfig: buildTailscaleConfig)
                         .disabled(readOnly)
@@ -380,6 +391,12 @@ struct ProxyEditSheet: View {
                 onCancel: { showETImport = false }
             )
         }
+        .sheet(isPresented: $showOVPNImport) {
+            OpenVPNImportSheet(
+                onImport: importOpenVPN,
+                onCancel: { showOVPNImport = false }
+            )
+        }
         .sheet(isPresented: $showAdvanced) {
             ProxyAdvancedSheet(
                 fields: $fields,
@@ -419,6 +436,22 @@ struct ProxyEditSheet: View {
         }
         for field in schema { fields.removeValue(forKey: field.key) }
         fields.merge(parsed) { _, new in new }
+        return nil
+    }
+
+    /// 把 `.ovpn` 客户端配置解析进表单；返回非 nil 表示错误。
+    private func importOpenVPN(_ text: String, fileName: String?) -> String? {
+        guard let parsed = OVPNConfigParser.parse(text) else {
+            return "未识别到有效的 OpenVPN 配置（至少需要 remote 服务器地址）"
+        }
+        for field in schema { fields.removeValue(forKey: field.key) }
+        fields.merge(parsed) { _, new in new }
+        if existingName == nil {
+            let defaultTitle = NativeProxyTypes.entry(for: type)?.title ?? type
+            if name.trimmingCharacters(in: .whitespaces).isEmpty || name == defaultTitle {
+                name = OVPNConfigParser.suggestedName(from: text, fileName: fileName)
+            }
+        }
         return nil
     }
 
@@ -1694,352 +1727,233 @@ private struct EasyTierImportSheet: View {
     }
 }
 
-/// 解析 EasyTier 官方 `.toml` 配置、Flame `key = value` 片段或 `easytier-core` 启动命令行。
-private enum EasyTierConfigParser {
-    static func parse(_ raw: String) -> [String: String]? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if looksLikeCLI(trimmed) {
-            return parseCLI(trimmed)
-        }
-        return parseTOML(trimmed)
-    }
+/// OpenVPN 节点编辑页里的 `.ovpn` 导入面板：支持文本粘贴与选择 `.ovpn` 文件。
+private struct OpenVPNImportSheet: View {
+    let onImport: (String, String?) -> String?
+    let onCancel: () -> Void
 
-    private static func looksLikeCLI(_ text: String) -> Bool {
-        let lower = text.lowercased()
-        if lower.hasPrefix("easytier") || lower.contains("easytier-core") { return true }
-        return text.contains("--network-name")
-            || text.contains("--network-secret")
-            || text.contains("--peers")
-            || text.contains("--ipv4")
-            || text.contains(" -p ")
-    }
+    @State private var text = ""
+    @State private var pickedFileName: String?
+    @State private var error = ""
 
-    private static func parseCLI(_ raw: String) -> [String: String]? {
-        let normalized = raw.replacingOccurrences(of: "\\\n", with: " ")
-        let tokens = tokenizeCLI(normalized)
-        var fields: [String: String] = [:]
-        var peers: [String] = []
-        var listeners: [String] = []
-        var mappedListeners: [String] = []
-        var advertisedRoutes: [String] = []
-        var manualRoutes: [String] = []
-        var exitNodes: [String] = []
-        var stunServers: [String] = []
+    private static let placeholder = """
+    client
+    dev tun
+    proto udp
+    remote vpn.example.com 1194
+    <ca>
+    -----BEGIN CERTIFICATE-----
+    ...
+    -----END CERTIFICATE-----
+    </ca>
+    """
 
-        func splitList(_ s: String) -> [String] {
-            s.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("从 .ovpn 导入").font(.system(size: 13, weight: .semibold))
+            Text("粘贴 OpenVPN 客户端 .ovpn 配置全文（支持内联 <ca>/<cert>/<key>/<tls-crypt>），或直接选择 .ovpn 文件")
+                .font(.system(size: 10)).foregroundStyle(.secondary)
 
-        var i = 0
-        while i < tokens.count {
-            var tok = tokens[i]
-            var inlineVal: String?
-            if tok.hasPrefix("--"), let eq = tok.firstIndex(of: "=") {
-                inlineVal = String(tok[tok.index(after: eq)...])
-                tok = String(tok[..<eq])
-            }
-            func nextVal() -> String? {
-                if let inlineVal { return inlineVal }
-                if i + 1 < tokens.count {
-                    i += 1
-                    return tokens[i]
+            TextEditor(text: $text)
+                .font(.system(size: 11, design: .monospaced))
+                .frame(height: 240)
+                .overlay(
+                    Group {
+                        if text.isEmpty {
+                            Text(Self.placeholder)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary.opacity(0.6))
+                                .padding(8)
+                                .allowsHitTesting(false)
+                        }
+                    },
+                    alignment: .topLeading
+                )
+                .overlay(RoundedRectangle(cornerRadius: 6)
+                    .stroke(Color.secondary.opacity(0.25), lineWidth: 1))
+
+            if !error.isEmpty {
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 10)).foregroundStyle(.red)
+                    Text(error).font(.system(size: 10)).foregroundStyle(.red)
+                        .lineLimit(2)
                 }
-                return nil
             }
-            func nextBool() -> String {
-                if let inlineVal { return normalizeBool(inlineVal) }
-                if i + 1 < tokens.count {
-                    let peek = tokens[i + 1].lowercased()
-                    if peek == "true" || peek == "false" || peek == "1" || peek == "0" {
-                        i += 1
-                        return normalizeBool(peek)
+
+            HStack(spacing: 12) {
+                Button("从剪贴板粘贴") {
+                    if let s = NSPasteboard.general.string(forType: .string) {
+                        text = s
+                        pickedFileName = nil
+                        error = ""
                     }
                 }
-                return "true"
+                .buttonStyle(.borderless)
+                Button("选择 .ovpn 文件…") {
+                    pickFile()
+                }
+                .buttonStyle(.borderless)
+                Spacer()
             }
-
-            switch tok {
-            case "--network-name":
-                if let v = nextVal() { fields["network-name"] = v }
-            case "--network-secret":
-                if let v = nextVal() { fields["network-secret"] = v }
-            case "--instance-name", "--hostname":
-                if let v = nextVal() { fields["instance-name"] = v }
-            case "-i", "--ipv4":
-                if let v = nextVal() { fields["virtual-ipv4"] = v }
-            case "-d", "--dhcp":
-                fields["dhcp"] = nextBool()
-            case "-p", "--peers":
-                if let v = nextVal() { peers.append(contentsOf: splitList(v)) }
-            case "-l", "--listeners":
-                if let v = nextVal() { listeners.append(contentsOf: splitList(v)) }
-            case "--mapped-listeners":
-                if let v = nextVal() { mappedListeners.append(contentsOf: splitList(v)) }
-            case "-n", "--proxy-networks":
-                if let v = nextVal() { advertisedRoutes.append(contentsOf: splitList(v)) }
-            case "--manual-routes", "--routes":
-                if let v = nextVal() { manualRoutes.append(contentsOf: splitList(v)) }
-            case "--exit-nodes":
-                if let v = nextVal() { exitNodes.append(contentsOf: splitList(v)) }
-            case "--stun-servers":
-                if let v = nextVal() { stunServers.append(contentsOf: splitList(v)) }
-            case "--mtu":
-                if let v = nextVal() { fields["mtu"] = v }
-            case "--encryption-algorithm":
-                if let v = nextVal() { fields["encryption-algorithm"] = v }
-            case "--disable-encryption":
-                fields["disable-encryption"] = nextBool()
-            case "--private-mode", "--secure-mode":
-                fields["secure-mode"] = nextBool()
-            case "--disable-p2p":
-                fields["disable-p2p"] = nextBool()
-            case "--p2p-only":
-                fields["p2p-only"] = nextBool()
-            case "--disable-udp-hole-punching":
-                fields["disable-udp-hole-punching"] = nextBool()
-            case "--disable-tcp-hole-punching":
-                fields["disable-tcp-hole-punching"] = nextBool()
-            case "--enable-kcp-proxy":
-                fields["enable-kcp-proxy"] = nextBool()
-            case "--disable-kcp-input":
-                fields["disable-kcp-input"] = nextBool()
-            case "--disable-relay-kcp":
-                fields["disable-relay-kcp"] = nextBool()
-            case "--latency-first":
-                fields["latency-first"] = nextBool()
-            case "--accept-dns", "--magic-dns":
-                fields["magic-dns"] = nextBool()
-            case "--tld-dns-zone", "--magic-dns-zone":
-                if let v = nextVal() { fields["magic-dns-zone"] = v }
-            default:
-                break
-            }
-            i += 1
         }
-
-        if !peers.isEmpty { fields["peers"] = peers.joined(separator: ",") }
-        if !listeners.isEmpty { fields["listeners"] = listeners.joined(separator: ",") }
-        if !mappedListeners.isEmpty { fields["mapped-listeners"] = mappedListeners.joined(separator: ",") }
-        if !advertisedRoutes.isEmpty { fields["advertised-routes"] = advertisedRoutes.joined(separator: ",") }
-        if !manualRoutes.isEmpty { fields["routes"] = manualRoutes.joined(separator: ",") }
-        if !exitNodes.isEmpty { fields["exit-nodes"] = exitNodes.joined(separator: ",") }
-        if !stunServers.isEmpty { fields["stun-servers"] = stunServers.joined(separator: ",") }
-
-        return isValidResult(fields) ? fields : nil
+        .padding(16)
+        .sheetChrome(confirmTitle: "导入", onCancel: onCancel, onConfirm: submit)
+        .frame(width: 480, height: 390)
     }
 
-    private static func parseTOML(_ raw: String) -> [String: String]? {
-        var fields: [String: String] = [:]
-        var peers: [String] = []
-        var listeners: [String] = []
-        var mappedListeners: [String] = []
-        var advertisedRoutes: [String] = []
-        var manualRoutes: [String] = []
-        var exitNodes: [String] = []
-        var stunServers: [String] = []
+    private func pickFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.message = "选择 OpenVPN 客户端配置文件（.ovpn / .conf / .txt）"
+        if panel.runModal() == .OK, let url = panel.url,
+           let content = try? String(contentsOf: url, encoding: .utf8) {
+            text = content
+            pickedFileName = url.lastPathComponent
+            error = ""
+        }
+    }
 
-        var section = ""
-        let lines = raw.components(separatedBy: .newlines)
-        var idx = 0
-        while idx < lines.count {
-            let clean = stripTOMLComment(lines[idx]).trimmingCharacters(in: .whitespaces)
-            idx += 1
-            if clean.isEmpty { continue }
+    private func submit() {
+        if let message = onImport(text, pickedFileName) {
+            error = message
+        } else {
+            onCancel()
+        }
+    }
+}
 
-            if clean.hasPrefix("[[") && clean.hasSuffix("]]") {
-                section = String(clean.dropFirst(2).dropLast(2))
-                    .trimmingCharacters(in: .whitespaces).lowercased()
-                continue
+/// 代理页 / 配置页通用的单条或多条节点快速导入面板：
+/// 支持分享链接（vless/hy2/trojan/ss/vmess/tuic/anytls）、Surge `[Proxy]` 行、`.ovpn`、WireGuard `.conf` 与 EasyTier 配置。
+struct ProxyQuickImportSheet: View {
+    let onImport: ([Profile.Proxy]) -> String?
+    let onCancel: () -> Void
+
+    @State private var text = ""
+    @State private var customName = ""
+    @State private var pickedFileName: String?
+    @State private var error = ""
+
+    private static let placeholder = """
+    支持以下任意格式（单条或多条）：
+    • 分享链接：vless://...  hy2://...  trojan://...  ss://...
+    • Surge 节点行：zt = zerotier, network-id=..., allow-inbound=true
+    • OpenVPN：直接粘贴或选择 .ovpn 文件
+    • WireGuard / EasyTier：.conf / .toml / easytier-core 命令
+    """
+
+    private var parsedPreview: [Profile.Proxy] {
+        ProxyLinkImporter.parse(
+            text,
+            defaultName: customName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : customName,
+            fileName: pickedFileName
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("从链接或配置导入").font(.system(size: 13, weight: .semibold))
+            Text("粘贴单条 Surge 节点行、分享链接，或选择 .ovpn / .conf / .toml 配置文件")
+                .font(.system(size: 10)).foregroundStyle(.secondary)
+
+            TextEditor(text: $text)
+                .font(.system(size: 11, design: .monospaced))
+                .frame(height: 210)
+                .overlay(
+                    Group {
+                        if text.isEmpty {
+                            Text(Self.placeholder)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary.opacity(0.6))
+                                .padding(8)
+                                .allowsHitTesting(false)
+                        }
+                    },
+                    alignment: .topLeading
+                )
+                .overlay(RoundedRectangle(cornerRadius: 6)
+                    .stroke(Color.secondary.opacity(0.25), lineWidth: 1))
+
+            HStack(spacing: 8) {
+                Text("节点名称")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                TextField("可选（单节点无名称或需覆盖时生效）", text: $customName)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11))
             }
-            if clean.hasPrefix("[") && clean.hasSuffix("]") {
-                section = String(clean.dropFirst().dropLast())
-                    .trimmingCharacters(in: .whitespaces).lowercased()
-                continue
-            }
-            guard let eq = clean.firstIndex(of: "=") else { continue }
-            let key = String(clean[..<eq]).trimmingCharacters(in: .whitespaces).lowercased()
-            var valueStr = String(clean[clean.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
 
-            // 支持跨行数组 `listeners = [\n  "tcp://...",\n]`
-            if valueStr.hasPrefix("[") && !valueStr.contains("]") {
-                while idx < lines.count {
-                    let cont = stripTOMLComment(lines[idx]).trimmingCharacters(in: .whitespaces)
-                    idx += 1
-                    valueStr += " " + cont
-                    if cont.contains("]") { break }
+            if !parsedPreview.isEmpty {
+                let previewText = parsedPreview.prefix(3)
+                    .map { "\($0.name) (\($0.type))" }
+                    .joined(separator: "、")
+                let suffix = parsedPreview.count > 3 ? " 等 \(parsedPreview.count) 个节点" : ""
+                HStack(spacing: 5) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 10)).foregroundStyle(.green)
+                    Text("已识别 \(parsedPreview.count) 个节点：\(previewText)\(suffix)")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
 
-            if section == "peer" || section == "peers" {
-                if key == "uri" || key == "url" {
-                    let v = unquote(valueStr)
-                    if !v.isEmpty { peers.append(v) }
+            if !error.isEmpty {
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 10)).foregroundStyle(.red)
+                    Text(error).font(.system(size: 10)).foregroundStyle(.red)
+                        .lineLimit(2)
                 }
-                continue
             }
-            if section == "proxy_network" {
-                if key == "cidr" {
-                    let v = unquote(valueStr)
-                    if !v.isEmpty { advertisedRoutes.append(v) }
+
+            HStack(spacing: 12) {
+                Button("从剪贴板粘贴") {
+                    if let s = NSPasteboard.general.string(forType: .string) {
+                        text = s
+                        pickedFileName = nil
+                        error = ""
+                    }
                 }
-                continue
-            }
-
-            switch key {
-            case "network_name", "network-name":
-                fields["network-name"] = unquote(valueStr)
-            case "network_secret", "network-secret":
-                fields["network-secret"] = unquote(valueStr)
-            case "instance_name", "instance-name", "hostname":
-                fields["instance-name"] = unquote(valueStr)
-            case "ipv4", "virtual_ipv4", "virtual-ipv4":
-                fields["virtual-ipv4"] = unquote(valueStr)
-            case "dhcp":
-                fields["dhcp"] = normalizeBool(valueStr)
-            case "peers":
-                peers.append(contentsOf: parseTOMLArrayOrList(valueStr))
-            case "listeners":
-                listeners.append(contentsOf: parseTOMLArrayOrList(valueStr))
-            case "mapped_listeners", "mapped-listeners":
-                mappedListeners.append(contentsOf: parseTOMLArrayOrList(valueStr))
-            case "routes", "manual_routes", "manual-routes":
-                manualRoutes.append(contentsOf: parseTOMLArrayOrList(valueStr))
-            case "advertised_routes", "advertised-routes", "proxy_networks", "proxy-networks":
-                advertisedRoutes.append(contentsOf: parseTOMLArrayOrList(valueStr))
-            case "exit_nodes", "exit-nodes":
-                exitNodes.append(contentsOf: parseTOMLArrayOrList(valueStr))
-            case "stun_servers", "stun-servers":
-                stunServers.append(contentsOf: parseTOMLArrayOrList(valueStr))
-            case "mtu":
-                fields["mtu"] = unquote(valueStr)
-            case "encryption_algorithm", "encryption-algorithm":
-                fields["encryption-algorithm"] = unquote(valueStr)
-            case "disable_encryption", "disable-encryption":
-                fields["disable-encryption"] = normalizeBool(valueStr)
-            case "private_mode", "private-mode", "secure_mode", "secure-mode":
-                fields["secure-mode"] = normalizeBool(valueStr)
-            case "secure_mode_private_key", "secure-mode-private-key":
-                fields["secure-mode-private-key"] = unquote(valueStr)
-            case "trusted_peer_public_keys", "trusted-peer-public-keys":
-                let list = parseTOMLArrayOrList(valueStr)
-                if !list.isEmpty { fields["trusted-peer-public-keys"] = list.joined(separator: ",") }
-            case "latency_first", "latency-first":
-                fields["latency-first"] = normalizeBool(valueStr)
-            case "disable_p2p", "disable-p2p":
-                fields["disable-p2p"] = normalizeBool(valueStr)
-            case "p2p_only", "p2p-only":
-                fields["p2p-only"] = normalizeBool(valueStr)
-            case "disable_udp_hole_punching", "disable-udp-hole-punching":
-                fields["disable-udp-hole-punching"] = normalizeBool(valueStr)
-            case "disable_tcp_hole_punching", "disable-tcp-hole-punching":
-                fields["disable-tcp-hole-punching"] = normalizeBool(valueStr)
-            case "enable_kcp_proxy", "enable-kcp-proxy":
-                fields["enable-kcp-proxy"] = normalizeBool(valueStr)
-            case "disable_kcp_input", "disable-kcp-input":
-                fields["disable-kcp-input"] = normalizeBool(valueStr)
-            case "disable_relay_kcp", "disable-relay-kcp":
-                fields["disable-relay-kcp"] = normalizeBool(valueStr)
-            case "accept_dns", "magic_dns", "magic-dns":
-                fields["magic-dns"] = normalizeBool(valueStr)
-            case "tld_dns_zone", "magic_dns_zone", "magic-dns-zone":
-                fields["magic-dns-zone"] = unquote(valueStr)
-            default:
-                break
+                .buttonStyle(.borderless)
+                Button("选择文件…") {
+                    pickFile()
+                }
+                .buttonStyle(.borderless)
+                Spacer()
             }
         }
-
-        if !peers.isEmpty { fields["peers"] = peers.joined(separator: ",") }
-        if !listeners.isEmpty { fields["listeners"] = listeners.joined(separator: ",") }
-        if !mappedListeners.isEmpty { fields["mapped-listeners"] = mappedListeners.joined(separator: ",") }
-        if !advertisedRoutes.isEmpty { fields["advertised-routes"] = advertisedRoutes.joined(separator: ",") }
-        if !manualRoutes.isEmpty { fields["routes"] = manualRoutes.joined(separator: ",") }
-        if !exitNodes.isEmpty { fields["exit-nodes"] = exitNodes.joined(separator: ",") }
-        if !stunServers.isEmpty { fields["stun-servers"] = stunServers.joined(separator: ",") }
-
-        return isValidResult(fields) ? fields : nil
+        .padding(16)
+        .sheetChrome(confirmTitle: "导入", onCancel: onCancel, onConfirm: submit)
+        .frame(width: 500, height: 430)
     }
 
-    private static func isValidResult(_ fields: [String: String]) -> Bool {
-        let anchors = ["network-name", "peers", "virtual-ipv4", "dhcp", "listeners"]
-        return anchors.contains { !(fields[$0] ?? "").isEmpty }
-    }
-
-    private static func stripTOMLComment(_ line: String) -> String {
-        var inDouble = false
-        var inSingle = false
-        var escaped = false
-        var out = ""
-        for ch in line {
-            if escaped {
-                out.append(ch)
-                escaped = false
-                continue
-            }
-            if ch == "\\" && inDouble {
-                out.append(ch)
-                escaped = true
-                continue
-            }
-            if ch == "\"" && !inSingle { inDouble.toggle() }
-            else if ch == "'" && !inDouble { inSingle.toggle() }
-            else if ch == "#" && !inDouble && !inSingle { break }
-            out.append(ch)
+    private func pickFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.message = "选择节点配置文件（.ovpn / .conf / .toml / .txt）"
+        if panel.runModal() == .OK, let url = panel.url,
+           let content = try? String(contentsOf: url, encoding: .utf8) {
+            text = content
+            pickedFileName = url.lastPathComponent
+            error = ""
         }
-        return out
     }
 
-    private static func unquote(_ s: String) -> String {
-        let t = s.trimmingCharacters(in: .whitespaces)
-        if t.count >= 2 && ((t.hasPrefix("\"") && t.hasSuffix("\"")) || (t.hasPrefix("'") && t.hasSuffix("'"))) {
-            return String(t.dropFirst().dropLast())
+    private func submit() {
+        let proxies = parsedPreview
+        guard !proxies.isEmpty else {
+            error = "未识别到有效的节点链接或配置（支持分享链接、Surge [Proxy] 行、.ovpn、WireGuard .conf 与 EasyTier 配置）"
+            return
         }
-        return t
-    }
-
-    private static func normalizeBool(_ s: String) -> String {
-        let lower = unquote(s).lowercased()
-        if lower == "true" || lower == "1" || lower == "yes" { return "true" }
-        return "false"
-    }
-
-    private static func parseTOMLArrayOrList(_ raw: String) -> [String] {
-        var s = raw.trimmingCharacters(in: .whitespaces)
-        if s.hasPrefix("[") && s.hasSuffix("]") {
-            s = String(s.dropFirst().dropLast())
+        if let message = onImport(proxies) {
+            error = message
+        } else {
+            onCancel()
         }
-        return s.split(separator: ",")
-            .map { unquote(String($0)) }
-            .filter { !$0.isEmpty }
-    }
-
-    private static func tokenizeCLI(_ input: String) -> [String] {
-        var tokens: [String] = []
-        var cur = ""
-        var quote: Character?
-        var escaped = false
-        for ch in input {
-            if escaped {
-                cur.append(ch)
-                escaped = false
-                continue
-            }
-            if ch == "\\" && quote != "'" {
-                escaped = true
-                continue
-            }
-            if let q = quote {
-                if ch == q { quote = nil } else { cur.append(ch) }
-            } else if ch == "\"" || ch == "'" {
-                quote = ch
-            } else if ch.isWhitespace {
-                if !cur.isEmpty { tokens.append(cur); cur = "" }
-            } else {
-                cur.append(ch)
-            }
-        }
-        if !cur.isEmpty { tokens.append(cur) }
-        return tokens
     }
 }
 
