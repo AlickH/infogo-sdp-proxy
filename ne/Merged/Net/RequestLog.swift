@@ -1056,9 +1056,15 @@ enum HelperProcessLookup {
             lock.unlock()
             return nil
         }
-        guard let payload = try? JSONDecoder().decode(PortPayload.self, from: body),
-              payload.port == Int(sourcePort),
-              !payload.name.isEmpty else {
+        let payload: PortPayload
+        if let single = try? JSONDecoder().decode(PortPayload.self, from: body),
+           single.port == Int(sourcePort), !single.name.isEmpty {
+            payload = single
+        } else if let legacy = Self.fullMappingPort(body, sourcePort: sourcePort) {
+            // 旧版 FlameHelper 不解析 query，会整表返回；再解析一次保证升级
+            // 主 App 之后、后台服务尚未更新时 PROCESS 规则仍然可用。
+            payload = legacy
+        } else {
             return nil
         }
         let info = ProcessInfo(name: payload.name, path: payload.path)
@@ -1070,6 +1076,16 @@ enum HelperProcessLookup {
         }
         lock.unlock()
         return info
+    }
+
+    /// 兼容尚未支持 `/mapping?port=` 的后台服务：从整表 JSON 里取一条。
+    private static func fullMappingPort(_ body: Data, sourcePort: UInt16) -> PortPayload? {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let ports = object["ports"] as? [String: Any],
+              let entry = ports["\(sourcePort)"] as? [String: Any],
+              let name = entry["name"] as? String, !name.isEmpty,
+              let port = Int("\(sourcePort)") else { return nil }
+        return PortPayload(port: port, name: name, path: entry["path"] as? String ?? "")
     }
 
     private static func fetchHelperHTTP(path: String) -> Data? {

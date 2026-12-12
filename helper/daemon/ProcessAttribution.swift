@@ -87,6 +87,26 @@ public final class PortAttributionTable: @unchecked Sendable {
         return now - entries[slot].lastSeen > 2
     }
 
+    /// 单端口查询：NE 冷端口只取一条记录，避免每次拉全表。格式与
+    /// `helper/main.c` 的 `build_port_json` 一致；端口不存在或过期返回 `{}`。
+    public func portJSON(port: Int, now: Int64) -> Data {
+        guard port > 0 && port < 65536 else { return Data("{}".utf8) }
+        lock.lock()
+        let slot = portIndex[port]
+        let entry = slot >= 0 ? entries[slot] : nil
+        lock.unlock()
+        guard let entry, now - entry.lastSeen <= Self.historySeconds else {
+            return Data("{}".utf8)
+        }
+        var out = Data()
+        out.append(contentsOf: "{\"updatedAt\":\(now),\"port\":\(entry.port),\"pid\":\(entry.pid),\"lastSeen\":\(entry.lastSeen),\"name\":\"".utf8)
+        Self.appendJSONEscaped(entry.name, to: &out)
+        out.append(contentsOf: "\",\"path\":\"".utf8)
+        Self.appendJSONEscaped(entry.path, to: &out)
+        out.append(contentsOf: "\"}".utf8)
+        return out
+    }
+
     public func buildJSON(now: Int64) -> Data {
         lock.lock()
         let snapshot = entries
@@ -293,6 +313,10 @@ final class ProcessAttributionService: @unchecked Sendable {
 
     func mappingJSON() -> Data {
         table.buildJSON(now: Int64(time(nil)))
+    }
+
+    func portJSON(port: Int) -> Data {
+        table.portJSON(port: port, now: Int64(time(nil)))
     }
 
     private func startPeriodicTimer() {

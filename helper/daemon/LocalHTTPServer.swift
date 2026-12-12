@@ -47,6 +47,7 @@ public enum LocalHTTPValidator {
 final class LocalHTTPServer: @unchecked Sendable {
     struct Handlers {
         let mappingJSON: @Sendable () -> Data
+        let mappingJSONForPort: @Sendable (Int) -> Data
         let statusJSON: @Sendable () -> Data
         let gatewayStatusJSON: @Sendable () -> Data
         let dhcpLeasesJSON: @Sendable () -> Data
@@ -169,7 +170,11 @@ final class LocalHTTPServer: @unchecked Sendable {
         case .allowed(let path):
             switch path {
             case "/mapping", "/":
-                writeResponse(fd: fd, status: "200 OK", body: handlers.mappingJSON())
+                if let port = Self.queryPort(from: reqText) {
+                    writeResponse(fd: fd, status: "200 OK", body: handlers.mappingJSONForPort(port))
+                } else {
+                    writeResponse(fd: fd, status: "200 OK", body: handlers.mappingJSON())
+                }
             case "/status":
                 writeResponse(fd: fd, status: "200 OK", body: handlers.statusJSON())
             case "/gateway/status":
@@ -180,6 +185,20 @@ final class LocalHTTPServer: @unchecked Sendable {
                 writeResponse(fd: fd, status: "404 Not Found", body: Data())
             }
         }
+    }
+
+    /// 从请求行取 `?port=NNNN`；LocalHTTPValidator 只返回去掉 query 的 path，
+    /// 所以这里单独解析原始请求行。
+    private static func queryPort(from rawRequest: String) -> Int? {
+        guard let firstLine = rawRequest.split(separator: "\r\n", maxSplits: 1,
+                                               omittingEmptySubsequences: false).first else {
+            return nil
+        }
+        let parts = firstLine.split(separator: " ", omittingEmptySubsequences: true)
+        guard parts.count >= 2, let q = String(parts[1]).firstIndex(of: "?") else { return nil }
+        let query = String(parts[1])[String(parts[1]).index(after: q)...]
+        guard query.hasPrefix("port=") else { return nil }
+        return Int(query.dropFirst(5))
     }
 
     private static func containsHeaderTerminator(_ bytes: [UInt8]) -> Bool {

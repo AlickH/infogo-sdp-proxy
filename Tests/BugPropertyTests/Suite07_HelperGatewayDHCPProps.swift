@@ -58,6 +58,29 @@ struct Suite07Main {
             try propAssert(evictPorts?[newestKey] != nil, "newest port survives eviction")
         }
 
+        // 1b. 单端口查询：NE 用 /mapping?port=NNNN 只取一条记录
+        runner.property(
+            "helper_swift_single_port_mapping_json",
+            commits: ["per-port-mapping"]
+        ) { _, _ in
+            let table = PortAttributionTable()
+            let now: Int64 = 1_700_000_000
+            table.upsert(port: 23456, pid: 789,
+                         name: "Weird \"App\"\\\\Name",
+                         path: "/Applications/Weird \"App\"/bin/x", now: now)
+            let data = table.portJSON(port: 23456, now: now)
+            let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            try propAssertEqual(obj?["port"] as? Int, 23456, "single port field")
+            try propAssertEqual(obj?["pid"] as? Int, 789, "single pid field")
+            try propAssertEqual(obj?["name"] as? String,
+                                "Weird \"App\"\\\\Name", "single port name escaping")
+            try propAssertEqual(obj?["path"] as? String,
+                                "/Applications/Weird \"App\"/bin/x", "single port path escaping")
+            let missing = table.portJSON(port: 23457, now: now)
+            let missingObj = try JSONSerialization.jsonObject(with: missing) as? [String: Any]
+            try propAssert(missingObj?.isEmpty == true, "missing port returns empty object")
+        }
+
         // 2. NetstatParser: Skywalk IPv4, spaces in name, UDP, IPv6, empty name, fuzz safety
         runner.property(
             "helper_swift_netstat_parser_and_fuzz",

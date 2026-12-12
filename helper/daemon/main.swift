@@ -50,6 +50,9 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
             mappingJSON: { [weak self] in
                 self?.attribution.mappingJSON() ?? Data("{}".utf8)
             },
+            mappingJSONForPort: { [weak self] port in
+                self?.attribution.portJSON(port: port) ?? Data("{}".utf8)
+            },
             statusJSON: { [weak self] in
                 self?.buildStatusJSON() ?? Data("{}".utf8)
             },

@@ -462,7 +462,8 @@ static void handle_connection(int fd, char *json, size_t cap, time_t now) {
     const char *path = request + 4;
     const char *end = strchr(path, ' ');
     size_t path_len = end ? (size_t)(end - path) : strlen(path);
-    if (path_len < 8 || strncmp(path, "/mapping", 8) != 0) {
+    if (path_len < 8 || strncmp(path, "/mapping", 8) != 0
+        || (path_len > 8 && path[8] != '?')) {
         serve_response(fd, NULL, 0, 404);
         return;
     }
