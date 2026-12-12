@@ -128,3 +128,15 @@ FlameNE Swift 编译 0 error。
 **注意：** 当前安装的 App 是 `61c0c44`（含 perf 日志），HEAD 已到 `cba7080`；
 `/Library/Application Support/Flame/FlameHelper` 仍是旧二进制。下次安装
 Release 后需要重装后台服务，单端口快路径才会生效（旧 helper 有回退，不会断功能）。
+
+### 外部复核 P1/P2 处理（2026-12-12）
+
+- P1 NativeRelay 发送侧重入保护：加 pumpingSend/pumpSendAgain 循环，避免
+  同步 send completion 递归。
+- P1 HelperProcessLookup 冷端口重试：usleep(18ms) 改为 lookupQueue.asyncAfter，
+  不再占用串行队列线程。
+- P1 Smart 5% 探索结果：exploration 标记后不写组解析缓存。
+- P2 LwIP 丢包日志移出 inputLock；pinned 缓存改 Atomic 代际失效；
+  RuleSetCacheWatcher 文件 FD 上限 64；超时 work item 先校验 batch 存在。
+
+最新代码提交 `14b426e`；以上改动尚未安装到真机。
