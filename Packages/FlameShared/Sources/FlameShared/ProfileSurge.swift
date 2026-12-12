@@ -242,6 +242,8 @@ public enum ProfileSurge {
         var selfIPv6: String = ""
         var dnsServers: String = ""
         var mtu: String = ""
+        var allowInbound: String = ""
+        var reserved: String = ""
         var peers: [[String: String]] = []
     }
 
@@ -381,6 +383,8 @@ public enum ProfileSurge {
             if !sec.selfIP.isEmpty { p.fields["address"] = sec.selfIP }
             if !sec.dnsServers.isEmpty { p.fields["dns"] = sec.dnsServers }
             if !sec.mtu.isEmpty { p.fields["mtu"] = sec.mtu }
+            if !sec.allowInbound.isEmpty { p.fields["allow-inbound"] = sec.allowInbound }
+            if !sec.reserved.isEmpty { p.fields["reserved"] = sec.reserved }
             if let firstPeer = sec.peers.first {
                 if let pk = firstPeer["public-key"], !pk.isEmpty { p.fields["peerPublicKey"] = pk }
                 if let ep = firstPeer["endpoint"], !ep.isEmpty { p.fields["endpoint"] = ep }
@@ -1198,6 +1202,10 @@ public enum ProfileSurge {
             sec.dnsServers = val
         case "mtu":
             sec.mtu = val
+        case "allow-inbound", "allowinbound":
+            sec.allowInbound = val
+        case "reserved":
+            sec.reserved = val
         case "peer":
             var inner = val.trimmingCharacters(in: .whitespaces)
             if inner.hasPrefix("("), inner.hasSuffix(")") {
@@ -1545,6 +1553,12 @@ public enum ProfileSurge {
         }
         if let mtu = p.fields["mtu"], !mtu.isEmpty {
             lines.append("mtu = \(mtu)")
+        }
+        if let allowInbound = p.fields["allow-inbound"] ?? p.fields["allowInbound"], !allowInbound.isEmpty {
+            lines.append("allow-inbound = \(allowInbound)")
+        }
+        if let reserved = p.fields["reserved"], !reserved.isEmpty {
+            lines.append("reserved = \(reserved)")
         }
         if let peers = p.mapLists["peers"], !peers.isEmpty {
             for peer in peers {
