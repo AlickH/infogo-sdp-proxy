@@ -32,12 +32,11 @@ struct SettingsPane: View {
                         Image(systemName: "doc.on.doc")
                             .frame(width: 20)
                             .foregroundStyle(.secondary)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("配置列表").font(.system(size: 12))
-                            Text("\(store.entries.count) 份 · 当前「\(activeName)」")
-                                .font(.system(size: 10)).foregroundStyle(.secondary)
-                        }
+                        Text("配置列表").font(.system(size: 12))
                         Spacer()
+                        Text("\(store.entries.count) 份 · \(activeName)")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
                         Image(systemName: "chevron.right")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.tertiary)
@@ -54,12 +53,7 @@ struct SettingsPane: View {
                         Image(systemName: "icloud")
                             .frame(width: 20)
                             .foregroundStyle(icloudSync.isEnabled ? Color.accentColor : Color.secondary)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("iCloud Drive 同步配置").font(.system(size: 12))
-                            Text(icloudSync.status.summary)
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
-                        }
+                        Text("iCloud Drive 同步配置").font(.system(size: 12))
                     }
                 }
 
@@ -74,6 +68,9 @@ struct SettingsPane: View {
                         }
                         .disabled(icloudSync.folderURL == nil)
                         Spacer()
+                        Text(icloudSync.status.summary)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
                     }
                     .padding(.leading, 32)
                 }
@@ -91,15 +88,13 @@ struct SettingsPane: View {
                         Image(systemName: "key.viewfinder")
                             .frame(width: 20)
                             .foregroundStyle(.secondary)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("密钥库").font(.system(size: 12))
-                            if localCount + profileCount > 0 {
-                                Text("密钥库 \(localCount) · 配置文件 \(profileCount)")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
+                        Text("密钥库").font(.system(size: 12))
                         Spacer()
+                        if localCount + profileCount > 0 {
+                            Text("密钥库 \(localCount) · 配置文件 \(profileCount)")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
                         Image(systemName: "chevron.right")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.tertiary)
@@ -116,15 +111,15 @@ struct SettingsPane: View {
                         Image(systemName: "key.icloud")
                             .frame(width: 20)
                             .foregroundStyle(keystore.isICloudSyncEnabled ? Color.accentColor : Color.secondary)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("iCloud 钥匙串同步密钥库").font(.system(size: 12))
-                            if let err = keystore.syncErrorMessage, !err.isEmpty {
-                                Text(err)
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.orange)
-                            }
-                        }
+                        Text("iCloud 钥匙串同步密钥库").font(.system(size: 12))
                     }
+                }
+
+                if let err = keystore.syncErrorMessage, !err.isEmpty {
+                    Text(err)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                        .padding(.leading, 32)
                 }
             } header: {
                 Text("密钥与证书")
@@ -195,14 +190,16 @@ struct SettingsPane: View {
                     Text("最近请求保留条数")
                         .font(.system(size: 12))
                     Spacer()
-                    Stepper(value: $requestLimit,
-                            in: RequestsLimit.range,
-                            step: 50) {
+                    HStack(spacing: 6) {
                         Text("\(requestLimit)")
                             .font(.system(size: 12))
                             .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                        Stepper("", value: $requestLimit,
+                                in: RequestsLimit.range,
+                                step: 50)
+                            .labelsHidden()
                     }
-                    .fixedSize()
                 }
             } header: {
                 Text("最近请求")
@@ -230,14 +227,12 @@ struct SettingsPane: View {
                         Image(systemName: helperStore.helperNeedsUpdate ? "exclamationmark.shield.fill" : "bolt.shield")
                             .frame(width: 20)
                             .foregroundStyle(helperStore.helperNeedsUpdate ? Color.orange : (helperStore.isHelperRunning ? Color.green : Color.secondary))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("本地后台服务")
-                                .font(.system(size: 12))
-                            Text(helperServiceSummary)
-                                .font(.system(size: 10))
-                                .foregroundStyle(helperStore.helperNeedsUpdate ? Color.orange : Color.secondary)
-                        }
+                        Text("本地后台服务")
+                            .font(.system(size: 12))
                         Spacer()
+                        Text(helperServiceSummary)
+                            .font(.system(size: 11))
+                            .foregroundStyle(helperStore.helperNeedsUpdate ? Color.orange : Color.secondary)
                         Image(systemName: "chevron.right")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.tertiary)
@@ -247,11 +242,6 @@ struct SettingsPane: View {
                 .buttonStyle(.plain)
             } header: {
                 Text("增强服务")
-            } footer: {
-                Text("用于支持请求来源应用识别、局域网透明旁路由与 DHCP 接管，未安装时不影响核心代理功能。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .formStyle(.grouped)
