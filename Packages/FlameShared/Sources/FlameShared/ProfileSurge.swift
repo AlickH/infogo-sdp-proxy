@@ -1625,6 +1625,11 @@ public enum ProfileSurge {
         var parts: [String] = [p.type]
         var remaining = p.fields
         let typeLower = p.type.lowercased()
+        if typeLower == "sdp" {
+            for runtimeKey in ["routes", "excludeRoutes", "gateways", "mtu", "token", "rules", "directDomains"] {
+                remaining.removeValue(forKey: runtimeKey)
+            }
+        }
 
         if let server = remaining.removeValue(forKey: "server"), !server.isEmpty {
             parts.append(server)

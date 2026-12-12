@@ -1734,9 +1734,13 @@ struct SDPAuthSheet: View {
             .split(separator: ",").first.map(String.init) ?? ""
         var mergedFields = ProfileStore.shared.mergedProxies
             .first(where: { $0.name == nodeName })?.fields ?? [:]
-        mergedFields["gateway"] = gateway
-        mergedFields["serverName"] = app.engine.cfg.serverName
-        mergedFields["token"] = token
+        for runtimeKey in ["routes", "excludeRoutes", "gateways", "mtu", "token", "rules", "directDomains"] {
+            mergedFields.removeValue(forKey: runtimeKey)
+        }
+        if !gateway.isEmpty { mergedFields["gateway"] = gateway }
+        if !app.engine.cfg.serverName.isEmpty {
+            mergedFields["serverName"] = app.engine.cfg.serverName
+        }
         ProfileStore.shared.upsertLocalProxy(
             Profile.Proxy(name: nodeName, type: "sdp", fields: mergedFields))
         MergedTunnel.shared.setNodeConfig(nodeName, config: app.buildNEConfig())

@@ -397,6 +397,24 @@ final class MergedTunnel: @unchecked Sendable {
     }
 
     /// SDP / WG / TS 在 profile.proxies 里的本地节点。
+    /// SDP 节点只把静态标识字段写入配置文件，运行时派生的 routes / excludeRoutes /
+    /// gateways / mtu / token / rules / directDomains 只留在内存与 ne-config.json 下发给扩展。
+    private static func sdpProfileFields(from config: [String: Any]) -> [String: String] {
+        var fields: [String: String] = [:]
+        if let serverName = config["serverName"] as? String, !serverName.isEmpty {
+            fields["serverName"] = serverName
+        }
+        if let gateway = config["gateway"] as? String, !gateway.isEmpty {
+            fields["gateway"] = gateway
+        } else if let gateways = config["gateways"] as? [String], let first = gateways.first, !first.isEmpty {
+            fields["gateway"] = first
+        } else if let gatewaysStr = config["gateways"] as? String,
+                  let first = gatewaysStr.split(separator: ",").first, !first.isEmpty {
+            fields["gateway"] = String(first)
+        }
+        return fields
+    }
+
     /// 引擎只从 profile.proxies 建——运行时配置不能脱离节点存在。
     /// 保留传入的节点名：配置档案里可能叫「SDP」「WG」，不能强行改成小写。
     private static func localProxy(name: String, config: [String: Any]) -> Profile.Proxy? {
@@ -407,11 +425,13 @@ final class MergedTunnel: @unchecked Sendable {
         case "ts": type = "tailscale"
         default: return nil
         }
-        var fields: [String: String] = [:]
-        for (k, v) in config { fields[k] = describe(v) }
-        if type == "sdp", fields["gateway"] == nil,
-           let gw = fields["gateways"]?.split(separator: ",").first {
-            fields["gateway"] = String(gw)
+        let fields: [String: String]
+        if type == "sdp" {
+            fields = sdpProfileFields(from: config)
+        } else {
+            var dict: [String: String] = [:]
+            for (k, v) in config { dict[k] = describe(v) }
+            fields = dict
         }
         return Profile.Proxy(name: name, type: type, fields: fields)
     }
@@ -421,11 +441,13 @@ final class MergedTunnel: @unchecked Sendable {
     func ensureNode(kind: String, type: String, name: String, config: [String: Any]) -> String {
         if let existing = proxyNames(ofType: type).first { return existing }
         let nodeName = name.isEmpty ? kind : name
-        var fields: [String: String] = [:]
-        for (k, v) in config { fields[k] = Self.describe(v) }
-        if kind == "sdp", fields["gateway"] == nil,
-           let gw = fields["gateways"]?.split(separator: ",").first {
-            fields["gateway"] = String(gw)
+        let fields: [String: String]
+        if kind == "sdp" {
+            fields = Self.sdpProfileFields(from: config)
+        } else {
+            var dict: [String: String] = [:]
+            for (k, v) in config { dict[k] = Self.describe(v) }
+            fields = dict
         }
         ProfileStore.shared.upsertLocalProxy(
             Profile.Proxy(name: nodeName, type: type, fields: fields))
