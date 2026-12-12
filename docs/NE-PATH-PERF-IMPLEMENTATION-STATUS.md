@@ -150,3 +150,17 @@ Release 后需要重装后台服务，单端口快路径才会生效（旧 helpe
   `/mapping?port=12345` 返回 `{}`，`/mapping?port=59897` 返回单条
   `lastSeen/name/path/pid/port/updatedAt`；单端口快路径已生效，NE 的
   整表回退保留作为旧 helper 兼容路径。安装 helper 不影响正在运行的隧道。
+
+## 2026-12-12 14:39 内存 A/B
+
+同一配置、同样空闲 30 秒、同一台机器：
+
+| 构建 | phys_footprint | RSS | 备注 |
+|---|---|---|---|
+| 基线 `bfa7032` | 27 MB（peak 31 MB） | 66 MB | 刚重启空闲 |
+| 最新 `3490da0` | 22–27 MB（peak 27 MB） | 69–80 MB | 刚重启空闲；运行一段时间后 32 MB / peak 67 MB |
+
+footprint 没有高于基线；RSS 高约 3–14 MB，但 RSS 含共享库/映射，不能直接当作 NE 私有内存。
+`heap` 里新缓存都很小：RequestLog JSON 缓存约 20 KB、hint 字典 16 KB、
+pinned 字典 16 KB；主要占用仍是 Network/CFNetwork、FakeIP 表和请求记录。
+之前 100 MB 墙钟 A/B 被节点/线路波动淹没，不能据此宣称吞吐优化。
