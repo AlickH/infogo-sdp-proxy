@@ -1219,6 +1219,7 @@ final class ETWireEngine: @unchecked Sendable {
     private func applyConnBitmap(_ bitmap: ETProto.ConnBitmap) {
         let count = bitmap.entries.count
         guard count > 0, bitmap.bitmap.count * 8 >= count * count else { return }
+        let now = Date()
         stateLock.lock()
         for (row, entry) in bitmap.entries.enumerated() {
             guard entry.peerID != 0, entry.peerID != localPeerID else { continue }
@@ -1231,11 +1232,22 @@ final class ETWireEngine: @unchecked Sendable {
                 }
             }
             peerAdjacency[entry.peerID] = neighbors
+            if !neighbors.isEmpty {
+                routes[entry.peerID]?.lastSeen = now
+            }
         }
         stateLock.unlock()
     }
 
     func onPeerCenterMapUpdated() {
+        if let centerMap = peerCenter?.snapshotMap(), !centerMap.isEmpty {
+            let now = Date()
+            stateLock.lock()
+            for (pid, neighbors) in centerMap where !neighbors.isEmpty {
+                routes[pid]?.lastSeen = now
+            }
+            stateLock.unlock()
+        }
         rebuildNextHopTable()
     }
 
@@ -2148,15 +2160,36 @@ final class ETWireEngine: @unchecked Sendable {
     }
 
     private func pruneExpiredRoutes() {
-        let cutoff = Date().addingTimeInterval(-90)
+        let now = Date()
+        let cutoff = now.addingTimeInterval(-90)
+        var removedAny = false
         stateLock.lock()
-        let expired = routes.values.filter {
-            $0.peerID != localPeerID && $0.lastSeen < cutoff && links[$0.peerID] == nil
-        }
-        for route in expired {
-            routes.removeValue(forKey: route.peerID)
+        for (pid, route) in routes where pid != localPeerID {
+            let directlyConnected = links[pid] != nil
+            let reachableViaRelay: Bool = {
+                if let hop = nextHopTable[pid]?.nextHop, links[hop] != nil {
+                    return true
+                }
+                return false
+            }()
+            if directlyConnected || reachableViaRelay {
+                routes[pid]?.lastSeen = now
+                continue
+            }
+            if route.lastSeen < cutoff {
+                routes.removeValue(forKey: pid)
+                peerAdjacency.removeValue(forKey: pid)
+                for linkID in announcedPeers.keys {
+                    announcedPeers[linkID]?.remove(pid)
+                }
+                removedAny = true
+            }
         }
         stateLock.unlock()
+        if removedAny {
+            rebuildNextHopTable()
+            routesChanged?()
+        }
     }
 
     // MARK: - NAT / P2P
