@@ -2234,12 +2234,7 @@ struct KeystorePage: View {
                 MetricTileUnitText(text: item.storage.title)
             },
             bottomLeading: {
-                HStack(spacing: 6) {
-                    MetricTileCaptionText(text: item.note.isEmpty ? item.contentSummary : item.note)
-                    if item.storage == .profile {
-                        TileCaptionTag(text: "配置")
-                    }
-                }
+                MetricTileCaptionText(text: item.note.isEmpty ? item.contentSummary : item.note)
             },
             bottomTrailing: {
                 TileDisclosureArrow()
