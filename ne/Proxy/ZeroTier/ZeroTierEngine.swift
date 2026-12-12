@@ -13,7 +13,10 @@ import NetworkExtension
 /// 路由（ZeroTier 控制面下发的 managed routes）在 `start()` 后才会到达；
 /// 这时 `refreshFromStatus()` 会重新 `prepare` 并通过 `networkChange` 让
 /// MergedProvider 重建设置，把真实网段写进 includedRoutes。
-final class ZeroTierEngine: TunnelEngine {
+///
+/// 数据面默认走统一四层引擎（协议栈终结）；仅 macOS 的 `l3-passthrough`
+/// 开启时恢复原生透传（iOS 编译期恒四层，见 `prepare` 内守卫）。
+final class ZeroTierEngine: TunnelEngine, TunnelStreamDialerSource {
     let name: String
     private let transport: ZeroTierTransport
 
@@ -32,6 +35,14 @@ final class ZeroTierEngine: TunnelEngine {
     /// 本节点 managed IPv4（点分十进制）；分类器用它改写源地址。
     private(set) var managedIPv4: String?
     var tunnelSourceAddress: String? { lock.withLock { managedIPv4 } }
+
+    /// 四层模式（默认）或 L3 直通模式（仅 macOS `l3-passthrough=true`）。
+    /// `prepare` 按当前配置刷新，路由表/注册/数据面闭包均动态读取。
+    private var l4Mode = true
+    var operatesAsL4Tunnel: Bool { lock.withLock { l4Mode } }
+    /// `allow-inbound`：对端入站转本机服务（四层模式生效）。
+    private var allowInbound = false
+    private let stackSlot = TunnelStackSlot()
 
     private var outbound: ((Data) -> Void)?
     private var networkChange: (() -> Void)?
@@ -110,8 +121,31 @@ final class ZeroTierEngine: TunnelEngine {
             }
         }
 
+        let passthrough: Bool = {
+            #if os(iOS)
+            return false
+            #else
+            if let b = config["l3Passthrough"] as? Bool { return b }
+            if let s = (config["l3Passthrough"] as? String)
+                ?? (config["l3-passthrough"] as? String) {
+                return ["true", "1", "yes", "on"].contains(s.lowercased())
+            }
+            return false
+            #endif
+        }()
+        let newAllowInbound: Bool = {
+            if let b = config["allowInbound"] as? Bool { return b }
+            if let s = (config["allowInbound"] as? String)
+                ?? (config["allow-inbound"] as? String) {
+                return ["true", "1", "yes", "on"].contains(s.lowercased())
+            }
+            return false
+        }()
+
         lock.lock()
         lastConfig = config
+        l4Mode = !passthrough
+        allowInbound = newAllowInbound
         managedIPv4 = nextManaged
         routes = merged.sorted()
         dnsServers = nextDNS
@@ -119,6 +153,9 @@ final class ZeroTierEngine: TunnelEngine {
         mtu = nextMTU
         outboundTargets = nextOutbound
         lock.unlock()
+        if passthrough {
+            stackSlot.stop()
+        }
     }
 
     func start(config: [String: Any], completion: @escaping (Error?) -> Void) {
@@ -193,7 +230,14 @@ final class ZeroTierEngine: TunnelEngine {
             self?.refreshFromStatus()
         }
         transport.start(configuration: bridge, packetHandler: { [weak self] packet in
-            self?.outbound?(packet)
+            guard let self else { return }
+            if self.operatesAsL4Tunnel {
+                if let stack = self.streamStack(), stack.handleInboundIPPacket(packet) {
+                    return
+                }
+                return
+            }
+            self.outbound?(packet)
         }, completion: { [weak self] error in
             guard let self else { completion(error); return }
             if error == nil {
@@ -216,7 +260,31 @@ final class ZeroTierEngine: TunnelEngine {
     }
 
     func stop() {
+        stackSlot.stop()
         transport.stop()
+    }
+
+    /// 四层拨号器（默认形态）：地址托管就绪前恒注册、建连时实时读栈。
+    func makeStreamDialer() -> ProxyDialer? {
+        guard operatesAsL4Tunnel else { return nil }
+        let box = ZTStackBox()
+        box.engine = self
+        return TunnelStreamDialer(name: name) { box.engine?.streamStack() }
+    }
+
+    private func streamStack() -> TunnelNetstack? {
+        let snapshot = lock.withLock {
+            (mode: l4Mode, addr: managedIPv4, dns: dnsServers,
+             mtu: mtu, allow: allowInbound)
+        }
+        guard snapshot.mode, let address = snapshot.addr, !address.isEmpty else {
+            return nil
+        }
+        let transport = self.transport
+        return stackSlot.get(address: address, dnsServers: snapshot.dns,
+                             mtu: snapshot.mtu, allowInbound: snapshot.allow) { pkt in
+            _ = transport.deliverInboundPacket(pkt)
+        }
     }
 
     func deliver(_ packet: Data, domain: String?, policy: String?) {
@@ -397,6 +465,22 @@ final class ZeroTierEngine: TunnelEngine {
             case let .invalidOrbit(message):
                 return "ZeroTier orbit 配置非法：\(message)"
             }
+        }
+    }
+}
+
+/// 以锁保护的弱引用盒，供拨号器 `@Sendable` 栈提供者读取引擎当前栈。
+private final class ZTStackBox: @unchecked Sendable {
+    private let boxLock = NSLock()
+    private var stored: ZeroTierEngine?
+
+    var engine: ZeroTierEngine? {
+        get {
+            boxLock.lock(); defer { boxLock.unlock() }
+            return stored
+        }
+        set {
+            boxLock.lock(); stored = newValue; boxLock.unlock()
         }
     }
 }

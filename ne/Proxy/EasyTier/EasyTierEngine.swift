@@ -19,7 +19,7 @@ import NetworkExtension
 ///   - OS → 内核：dispatcher 先把源地址改写成 EasyTier 的虚拟 IPv4，再
 ///     `receivePacket`
 ///   - 内核 → OS：`outboundPackets` → dispatcher 还原成内核认得的源地址
-final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
+final class EasyTierEngine: TunnelEngine, TunnelStreamDialerSource, @unchecked Sendable {
     let name: String
     private let deviceSeed: Data
     private let engine: ETWireEngine
@@ -38,8 +38,17 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
     private(set) var virtualIPv6: String?
     var tunnelSourceAddress: String? { virtualIPv4 }
     var tunnelSourceAddress6: String? { virtualIPv6 }
-    /// 透传原始 IP 包，源地址必须由 dispatcher 改写成虚拟地址。
+    /// L3 直通模式下透传原始 IP 包，源地址必须由 dispatcher 改写成虚拟地址；
+    /// 四层模式（默认）下不经此路径。
     var terminatesFlows: Bool { false }
+
+    /// 四层模式（默认）或 L3 直通模式（仅 macOS `l3-passthrough=true`）。
+    /// `prepareLocked` 按当前配置刷新，路由表/注册/数据面闭包均动态读取。
+    private var l4Mode = true
+    var operatesAsL4Tunnel: Bool { stateLock.withLock { l4Mode } }
+    /// `allow-inbound`：对端入站转本机服务（四层模式生效）。
+    private var allowInbound = false
+    private let stackSlot = TunnelStackSlot()
 
     private var magicDNSEnabled = false
     var magicDNSZones: [String] {
@@ -90,6 +99,9 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
         stateLock.lock()
         prepareLocked(config: config)
         stateLock.unlock()
+        if !operatesAsL4Tunnel {
+            stackSlot.stop()
+        }
     }
 
     private func prepareLocked(config: [String: Any]) {
@@ -97,6 +109,12 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
         virtualIPv4 = Self.hostPart(Self.string(config, "virtualIPv4", "virtual-ipv4", "ipv4"))
         virtualIPv6 = Self.hostPart(Self.string(config, "virtualIPv6", "virtual-ipv6"))
         magicDNSEnabled = Self.bool(config, "magicDNS", "magic-dns", "accept-dns")
+        #if os(iOS)
+        l4Mode = true
+        #else
+        l4Mode = !Self.bool(config, "l3Passthrough", "l3-passthrough")
+        #endif
+        allowInbound = Self.bool(config, "allowInbound", "allow-inbound")
         dnsMatchDomain = Self.string(config, "magicDNSZone", "magic-dns-zone", "tld-dns-zone")
             ?? MeshEngineConfiguration.defaultMagicDNSZone
         dnsServers = magicDNSEnabled ? [MeshEngineConfiguration.magicDNSResolver] : []
@@ -146,7 +164,14 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
 
         let finish = EasyTierCompletion(completion)
         engine.outboundHandler = { [weak self] data in
-            self?.outbound?(data)
+            guard let self else { return }
+            if self.operatesAsL4Tunnel {
+                if let stack = self.streamStack(), stack.handleInboundIPPacket(data) {
+                    return
+                }
+                return
+            }
+            self.outbound?(data)
         }
         engine.routesChanged = { [weak self] in
             guard let self else { return }
@@ -189,10 +214,34 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
     }
 
     func stop() {
+        stackSlot.stop()
         for task in tasks { task.cancel() }
         tasks.removeAll()
         let engine = self.engine
         Task { await engine.stop() }
+    }
+
+    /// 四层拨号器（默认形态）：虚拟地址就绪前恒注册、建连时实时读栈。
+    func makeStreamDialer() -> ProxyDialer? {
+        guard operatesAsL4Tunnel else { return nil }
+        return TunnelStreamDialer(name: name) { [weak self] in
+            self?.streamStack()
+        }
+    }
+
+    private func streamStack() -> TunnelNetstack? {
+        let snapshot = stateLock.withLock {
+            (mode: l4Mode, addr: virtualIPv4, dns: dnsServers,
+             mtu: mtu, allow: allowInbound)
+        }
+        guard snapshot.mode else { return nil }
+        let address = snapshot.addr
+            ?? engine.virtualIPv4?.split(separator: "/").first.map(String.init)
+        guard let address, !address.isEmpty else { return nil }
+        return stackSlot.get(address: address, dnsServers: snapshot.dns,
+                             mtu: snapshot.mtu, allowInbound: snapshot.allow) { [weak self] pkt in
+            self?.deliverBatch([pkt])
+        }
     }
 
     func resetForNetworkChange() {
@@ -374,6 +423,9 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
         if let discoveredIPv4 { virtualIPv4 = discoveredIPv4 }
         runtimeRoutes = discovered
         prepareLocked(config: lastConfig)
+        // prepareLocked 以配置值覆写 virtualIPv4，DHCP/缺省路径下会把
+        // 刚写入的发现值清成 nil——与下方 IPv6 回填对称地恢复。
+        if let discoveredIPv4 { virtualIPv4 = discoveredIPv4 }
         if let discoveredIPv6 { virtualIPv6 = discoveredIPv6 }
         stateLock.unlock()
     }

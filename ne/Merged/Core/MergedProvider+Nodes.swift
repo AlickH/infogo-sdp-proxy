@@ -421,8 +421,8 @@ extension MergedProvider {
     ///
     /// WireGuard / Tailscale / OpenVPN 与 MASQUE CONNECT-IP 恒为四层；
     /// `h3-l4proxy` 是既有流式代理（`isStreamProxy`），不属于本类。
-    /// ZeroTier/EasyTier 默认四层（macOS 可选 L3 直通），在阶段 4 加入
-    /// 本判定并同步引擎侧 `operatesAsL4Tunnel`。
+    /// ZeroTier/EasyTier 默认四层，仅 macOS `l3-passthrough` 时为直通；
+    /// 本判定与引擎侧 `operatesAsL4Tunnel` 同源（见 `l3PassthroughEnabled`）。
     static func isL4TunnelProxy(_ proxy: Profile.Proxy) -> Bool {
         let t = proxy.type.lowercased()
         switch t {
@@ -430,9 +430,23 @@ extension MergedProvider {
             return true
         case "masque":
             return masqueNetwork(proxy).lowercased() != "h3-l4proxy"
+        case "zerotier", "zt", "easytier", "et":
+            return !l3PassthroughEnabled(fields: proxy.fields)
         default:
             return false
         }
+    }
+
+    /// L3 直通（`l3-passthrough`）是否开启：仅 macOS 生效，iOS 编译期恒为 false。
+    /// 本助手是配置解析层强制点；引擎 `prepare` 内另有一道同口径守卫。
+    static func l3PassthroughEnabled(fields: [String: String]) -> Bool {
+        #if os(iOS)
+        return false
+        #else
+        let raw = (fields["l3-passthrough"] ?? fields["l3Passthrough"] ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        return ["true", "1", "yes", "on"].contains(raw)
+        #endif
     }
 
     /// 节点是否走共享的流式代理引擎（L4 masque 也在这里，但它不是 L3）。
@@ -787,6 +801,11 @@ extension MergedProvider {
             if out["magicDNS"] == nil, let raw = fields["accept-dns"] {
                 out["magicDNS"] = raw.lowercased() == "true" || raw == "1"
             }
+            out["l3Passthrough"] = l3PassthroughEnabled(fields: fields)
+            if let raw = fields["allow-inbound"] ?? fields["allowInbound"] {
+                out["allowInbound"] = ["true", "1", "yes", "on"]
+                    .contains(raw.lowercased())
+            }
         case "zt":
             if let v = fields["network"] { out["network"] = v }
             if let v = fields["identity-secret"] ?? fields["identitySecret"] {
@@ -813,6 +832,11 @@ extension MergedProvider {
                 if let raw = fields[hyphen] ?? fields[camel] {
                     out[camel] = raw.lowercased() == "true" || raw == "1"
                 }
+            }
+            out["l3Passthrough"] = l3PassthroughEnabled(fields: fields)
+            if let raw = fields["allow-inbound"] ?? fields["allowInbound"] {
+                out["allowInbound"] = ["true", "1", "yes", "on"]
+                    .contains(raw.lowercased())
             }
             // mihomo ZeroTierOption.Orbit：[[{world,seed}]] 嵌套列表。
             // 块式 YAML 由 mapLists 收集；行内 "world:seed,..." 字符串由引擎解析。

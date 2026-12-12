@@ -1029,6 +1029,8 @@ public struct Profile: Equatable, Sendable {
                     .init("mtu", "MTU", hint: "1420", section: "网络"),
                     .init("keepalive", "保活秒数", hint: "25", section: "选项",
                           help: "每隔多少秒发一次握手；在 NAT 后面时需要。"),
+                    .init("allow-inbound", "允许组网设备入站", toggle: true, section: "选项",
+                          help: "开启后组网对端主动连接本机虚拟地址时，转送到本机服务（127.0.0.1:<端口>）；默认关闭。"),
                     .init("reserved", "Reserved", hint: "1,2,3（可选 3 字节）", section: "选项"),
                 ]
             case "tailscale", "ts":
@@ -1064,6 +1066,8 @@ public struct Profile: Equatable, Sendable {
                     .init("allow-peer-access", "允许对端访问", toggle: true, defaultOn: true,
                           section: "选项",
                           help: "关闭即启用 Shields Up：拒绝其他节点主动入站连接，仅放行本机发起会话的回包。"),
+                    .init("allow-inbound", "允许组网设备入站", toggle: true, section: "选项",
+                          help: "开启后组网对端主动连接本机虚拟地址时，转送到本机服务（127.0.0.1:<端口>）；需同时开启上方「允许对端访问」；默认关闭。"),
                     .init("idle-keepalive", "空闲断开秒数", hint: "0（默认常连）",
                           section: "选项",
                           help: "超过指定秒数无任何收发流量时自动休眠停止；留空或 0 表示保持常连。"),
@@ -1075,7 +1079,7 @@ public struct Profile: Equatable, Sendable {
                     .init("token", "令牌", secret: true, section: "服务器"),
                 ]
             case "zerotier", "zt":
-                return [
+                var f: [Field] = [
                     .init("network", "网络 ID", hint: "16 位十六进制", section: "服务器"),
                     .init("identity-secret", "身份密钥", secret: true, section: "服务器"),
                     .init("orbit", "Moon 节点", hint: "world:seed，可逗号分隔", section: "服务器",
@@ -1099,8 +1103,15 @@ public struct Profile: Equatable, Sendable {
                     .init("tcp-fallback", "TCP 回退", toggle: true, section: "选项",
                           help: "UDP 不通时改用 TCP 443 连 Planet 服务器。"),
                 ]
+                f.append(.init("allow-inbound", "允许组网设备入站", toggle: true, section: "选项",
+                               help: "开启后组网对端主动连接本机虚拟地址时，转送到本机服务（127.0.0.1:<端口>）；默认关闭。"))
+                #if !os(iOS)
+                f.append(.init("l3-passthrough", "L3 直通模式", toggle: true, section: "选项",
+                               help: "开启后保留原生 L3/L2 透传（如局域网广播与对端源 IP），但不支持策略组故障转移、本地代理端口直通与抓包；仅 macOS 有效。"))
+                #endif
+                return f
             case "easytier", "et":
-                return [
+                var f: [Field] = [
                     .init("network-name", "网络名称", section: "身份"),
                     .init("network-secret", "网络密钥", secret: true, section: "身份"),
                     .init("instance-name", "实例名", section: "身份"),
@@ -1151,6 +1162,13 @@ public struct Profile: Equatable, Sendable {
                           help: "按全网延迟选择最优路径，而非默认的最少跳数。"),
                     .init("exit-nodes", "出口节点", hint: "虚拟 IP / 节点名 / Peer ID，可逗号分隔", section: "路由"),
                 ]
+                f.append(.init("allow-inbound", "允许组网设备入站", toggle: true, section: "选项",
+                               help: "开启后组网对端主动连接本机虚拟地址时，转送到本机服务（127.0.0.1:<端口>）；默认关闭。"))
+                #if !os(iOS)
+                f.append(.init("l3-passthrough", "L3 直通模式", toggle: true, section: "选项",
+                               help: "开启后保留原生 L3/L2 透传（如局域网广播与对端源 IP），但不支持策略组故障转移、本地代理端口直通与抓包；仅 macOS 有效。"))
+                #endif
+                return f
 
             // 以下为流式代理，字段直接对应 mihomo 的选项名（见
             // adapter/outbound/*.go 里的 proxy 标签），因此不需要中间映射。
