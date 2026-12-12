@@ -453,6 +453,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         let udpRequests = pendingUDP
         pendingUDP.removeAll()
         for completion in udpRequests { completion(nil, error) }
+        failPendingUDPDatagrams(error)
         for session in sessions.values { session.closeFromClient() }
         sessions.removeAll()
         let conn = connection
@@ -465,6 +466,16 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         conn?.close()
         Hysteria2SwiftLog.log("失败 \(error)")
         invalidated?()
+    }
+
+    /// 连接失败/关闭时把尚未 drain 的 UDP 数据报 completion 全部收尾，
+    /// 否则排队中的数据报会永远没有回调（UDPFlow 的发送等待会泄漏）。
+    private func failPendingUDPDatagrams(_ error: Error) {
+        udpSendLock.lock()
+        let pending = pendingUDPDatagrams
+        pendingUDPDatagrams.removeAll(keepingCapacity: true)
+        udpSendLock.unlock()
+        for item in pending { item.completion(error) }
     }
 
     private func shutdown() {
@@ -485,6 +496,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         let udpRequests = pendingUDP
         pendingUDP.removeAll()
         for completion in udpRequests { completion(nil, error) }
+        failPendingUDPDatagrams(error)
         let conn = connection
         connection = nil
         datagrams = nil
