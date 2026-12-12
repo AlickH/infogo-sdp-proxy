@@ -221,13 +221,20 @@ extension MergedProvider {
                                 _ ctx: MatchContext?) -> GroupResolutionCache.Key? {
             let type = group.type.lowercased()
             guard type == "smart" || type == "load-balance" else { return nil }
+            let strategy = group.strategy.lowercased()
+            // round-robin（含 smart-rr）每次解析都应换成员；缓存会把轮询冻结在
+            // 同一个节点上，直接破坏负载均衡语义。
+            if strategy == "round-robin" { return nil }
+            if type == "load-balance",
+               strategy != "consistent-hashing", strategy != "sticky-sessions" {
+                return nil
+            }
             let isUDP = ctx?.ipProtocol == 17
             let site = SmartGroupRanking.siteKey(for: ctx?.domain)
             let targetIP = ctx?.realIP ?? (ctx.flatMap { $0.destination != 0 ? $0.destination : nil })
             let asn = targetIP.flatMap { GeoIPStore.shared.autonomousSystem(of: $0)?.number }
             let proto = isUDP ? "udp" : "tcp"
             if type == "load-balance" {
-                let strategy = group.strategy.lowercased()
                 let target: String = {
                     if let domain = ctx?.domain, !domain.isEmpty { return domain.lowercased() }
                     return String(targetIP ?? 0)

@@ -67,16 +67,19 @@ final class OnceFlag: @unchecked Sendable {
 /// key 每个实例一份：一个队列会被多条连接共用（拨号队列、hev 的 connQueue），
 /// 共用 key 会把别的实例在同一队列上的执行误判成本队列。
 final class CallbackDispatcher: @unchecked Sendable {
-    private let key = DispatchSpecificKey<UInt8>()
+    /// 同一个队列会被多条连接共用；如果每条连接各建一个 DispatchSpecificKey
+    /// 并在共享队列上 setSpecific，key 会被队列一直持有，连接多了就是持续增长
+    /// 的键表。这里所有 dispatcher 共用一个 key，值用队列身份区分。
+    private static let queueKey = DispatchSpecificKey<ObjectIdentifier>()
     private let queue: DispatchQueue
 
     init(queue: DispatchQueue) {
         self.queue = queue
-        queue.setSpecific(key: key, value: 1)
+        queue.setSpecific(key: Self.queueKey, value: ObjectIdentifier(queue))
     }
 
     func run(_ body: @escaping () -> Void) {
-        if DispatchQueue.getSpecific(key: key) != nil {
+        if DispatchQueue.getSpecific(key: Self.queueKey) == ObjectIdentifier(queue) {
             body()
         } else {
             queue.async(execute: body)
