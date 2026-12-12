@@ -989,19 +989,29 @@ enum HelperProcessLookup {
                 return
             }
             RequestLog.pushSourcePort(sourcePort)
-            var info = fetchPortAndLookup(sourcePort: sourcePort)
-            if info == nil {
-                let nowNs = DispatchTime.now().uptimeNanoseconds
-                lock.lock()
-                let unavailable = nowNs < helperUnavailableUntilNs
-                lock.unlock()
-                if !unavailable {
-                    // 新建连接首包可能领先于 Helper 的扫描；这段等待在后台队列上，不阻塞 pump。
-                    usleep(18_000)
-                    info = fetchPortAndLookup(sourcePort: sourcePort)
-                }
+            if let info = fetchPortAndLookup(sourcePort: sourcePort) {
+                finishRequest(port: sourcePort, info: info)
+                return
             }
-            finishRequest(port: sourcePort, info: info)
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            lock.lock()
+            let unavailable = nowNs < helperUnavailableUntilNs
+            lock.unlock()
+            guard !unavailable else {
+                finishRequest(port: sourcePort, info: nil)
+                return
+            }
+            // 新建连接首包可能领先于 Helper 的扫描。用 asyncAfter 延后重试，
+            // 不在串行 lookupQueue 上 usleep：否则冷端口会互相队头阻塞，
+            // 等待超过 pendingProcessTimeout(120ms) 后批量回退。
+            lookupQueue.asyncAfter(deadline: .now() + .milliseconds(18)) {
+                if let hit = cached(sourcePort: sourcePort) {
+                    finishRequest(port: sourcePort, info: hit)
+                    return
+                }
+                finishRequest(port: sourcePort,
+                              info: fetchPortAndLookup(sourcePort: sourcePort))
+            }
         }
     }
 

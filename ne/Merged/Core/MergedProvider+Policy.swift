@@ -270,8 +270,10 @@ extension MergedProvider {
             var path = visited
             path.insert(key)
             var score: Double?
-            guard let out = resolveGroupBody(group, &path, ctx, score: &score) else { return nil }
-            if let cacheKey {
+            var exploration = false
+            guard let out = resolveGroupBody(group, &path, ctx, score: &score,
+                                             exploration: &exploration) else { return nil }
+            if let cacheKey, !exploration {
                 groupResolutionCache.store(outbound: out, score: score, for: cacheKey,
                                            healthEpoch: cacheEpoch)
             }
@@ -281,7 +283,8 @@ extension MergedProvider {
         func resolveGroupBody(_ group: Profile.ProxyGroup,
                               _ path: inout Set<String>,
                               _ ctx: MatchContext?,
-                              score: inout Double?) -> Outbound? {
+                              score: inout Double?,
+                              exploration: inout Bool) -> Outbound? {
             let key = group.name.lowercased()
 
             // 用户强制选择优先于任何组类型；强制成员解析失败就明确失败，
@@ -523,6 +526,7 @@ extension MergedProvider {
                        let explored = ranked.first(where: { $0.member == exploreMember }) {
                         Diag.log(.notify, "rule", "smart「\(group.name)」[\(protoTag)/\(scopeKey)] 探索「\(explored.member)」")
                         score = explored.score
+                        exploration = true
                         return explored.out
                     }
                 }
@@ -1591,6 +1595,9 @@ final class RuleSetCacheWatcher: @unchecked Sendable {
     private var fileSources: [DispatchSourceFileSystemObject] = []
     private var debounceWork: DispatchWorkItem?
     private var unavailableLogged = false
+    /// 每个 .txt 常驻一个 O_EVTONLY FD；规则集很多时限制数量，超过后依赖
+    /// 目录事件与 30 秒兜底轮询，避免耗尽 NE 进程 FD。
+    private static let maxFileSources = 64
 
     init(onChange: @escaping () -> Void) {
         self.onChange = onChange
@@ -1670,7 +1677,7 @@ final class RuleSetCacheWatcher: @unchecked Sendable {
         fileSources = []
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
         let events: DispatchSource.FileSystemEvent = [.write, .extend, .delete, .rename, .revoke]
-        for name in names where name.hasSuffix(".txt") {
+        for name in names.prefix(Self.maxFileSources) where name.hasSuffix(".txt") {
             let path = dir.appendingPathComponent(name).path
             guard let source = makeSource(path: path, events: events, handler: { [weak self] _ in
                 self?.scheduleChangeLocked()

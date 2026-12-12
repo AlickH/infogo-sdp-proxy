@@ -103,7 +103,9 @@ extension PacketDispatcher {
         pendingProcessBytes += packet.count
         let timer = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            // 定时器未被 lookup 完成取消，说明是超时回放。
+            // cancel() 无法撤销已经入队的 work item；batch 已被 lookup 回放时
+            // 这里直接返回，避免把正常完成误计成超时。
+            guard self.pendingProcessBatches[key] != nil else { return }
             PerfMetrics.bumpProcessParkTimeout()
             self.resumeProcessFlow(key)
         }

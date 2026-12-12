@@ -1469,17 +1469,21 @@ final class LwIPDirectBridge: @unchecked Sendable {
             inputLock.unlock()
             return
         }
+        var droppedToLog = 0
         if pendingInput.count < Self.maxPendingInput {
             pendingInput.append(packet)
         } else {
             droppedInputPackets &+= 1
             if droppedInputPackets % 128 == 1 {
-                Diag.log(.warning, "lwip", "入站批队列满，累计丢弃 \(droppedInputPackets) 个包")
+                droppedToLog = droppedInputPackets
             }
         }
         let schedule = !inputDrainScheduled
         if schedule { inputDrainScheduled = true }
         inputLock.unlock()
+        if droppedToLog > 0 {
+            Diag.log(.warning, "lwip", "入站批队列满，累计丢弃 \(droppedToLog) 个包")
+        }
         if schedule {
             queue.async { self.drainInput() }
         }

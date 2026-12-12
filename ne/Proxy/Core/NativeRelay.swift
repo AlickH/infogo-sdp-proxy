@@ -44,6 +44,10 @@ final class NativeRelay: @unchecked Sendable {
     private var receiving = false
     /// 完成回调同步到达后又请求收下一块：由 `receive` 的循环继续，而不是递归。
     private var receiveAgain = false
+    /// 发送侧同样的重入保护：底层 `ProxyStream.send` 可能在同一队列同步完成，
+    /// 同步进入 handleSent → flushToConn/pumpFDToConn 会递归。
+    private var pumpingSend = false
+    private var pumpSendAgain = false
     private var closed = false
     let id = UUID()
     let startedAt = Date()
@@ -234,6 +238,19 @@ final class NativeRelay: @unchecked Sendable {
     // MARK: - fd → conn
 
     private func pumpFDToConn() {
+        if pumpingSend {
+            pumpSendAgain = true
+            return
+        }
+        pumpingSend = true
+        repeat {
+            pumpSendAgain = false
+            pumpFDToConnBody()
+        } while pumpSendAgain && !closed
+        pumpingSend = false
+    }
+
+    private func pumpFDToConnBody() {
         guard !closed else { return }
         if !fdEOF {
             while toConnAvailable < Self.highWatermark {
@@ -349,6 +366,19 @@ final class NativeRelay: @unchecked Sendable {
     /// fd 已读到 EOF 且积压发完后，对上游发 FIN（半关闭），并不立刻拆整条连接——
     /// 上游还要把响应发回来。
     private func flushToConn() {
+        if pumpingSend {
+            pumpSendAgain = true
+            return
+        }
+        pumpingSend = true
+        repeat {
+            pumpSendAgain = false
+            flushToConnBody()
+        } while pumpSendAgain && !closed
+        pumpingSend = false
+    }
+
+    private func flushToConnBody() {
         guard !closed else { return }
         while toConnAvailable > 0, inFlightBytes < Self.maxInFlight {
             let avail = toConnAvailable
