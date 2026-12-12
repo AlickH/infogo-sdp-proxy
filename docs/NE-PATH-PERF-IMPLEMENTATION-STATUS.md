@@ -102,3 +102,27 @@
 剩余验收项全部需要真机安装 Release、重启隧道或在隧道内跑吞吐/内存/A/B/E2E；
 用户睡眠期间明确要求不重启/安装隧道，避免切断远程访问。离线实现与自检已
 全部完成，后续步骤需要用户在场。
+
+## 2026-12-12 复核发现与修复
+
+逐文件复核 `bfa7032..HEAD` 的性能改造 diff，修复：
+
+- `/mapping?port=` 只加在旧 `helper/main.c`，实际 Swift FlameHelper 没实现；
+  NE 会拿到整表导致 PROCESS 规则失效。已补 Swift helper 单端口分支、NE
+  旧 helper 回退，Suite07 10/10。
+- 组解析缓存把 smart/load-balance 的 round-robin 冻结 1 秒；已对轮询策略绕过。
+- `CallbackDispatcher` 每连接新建 DispatchSpecificKey 挂共享队列，会持续
+  增长；改为全实例共用一个 key。
+- `swapEngines` 后 pinned 直接映射缓存仍按 300 秒命中，绕过 30 秒失效；已清缓存。
+- `DirectTCPStream` 空闲连接常驻 64 KiB 读缓冲；改为首次读时分配。
+- LwIP 入站批队列满时静默丢包；已加计数、warning 与 metrics 字段。
+- H2 chunked 终止帧先置 responseEnded 再发送，并发 finishResponse 可能跳过
+  终止帧；改为先发再标记。
+
+复核后验证：`python3 Verification/formal_verifier.py` 24/24 PROVED；
+`scripts/run-ne-perf-selftests.sh` 十项全 PASS；MITM 199/199、Suite07 10/10；
+FlameNE Swift 编译 0 error。
+
+**注意：** 当前安装的 App 是 `61c0c44`（含 perf 日志），HEAD 已到 `8a3ff7a`；
+`/Library/Application Support/Flame/FlameHelper` 仍是旧二进制。下次安装
+Release 后需要重装后台服务，单端口快路径才会生效（旧 helper 有回退，不会断功能）。
