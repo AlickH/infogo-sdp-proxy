@@ -505,6 +505,8 @@ struct ProxyEditSheet: View {
                 }
                 .pickerStyle(.menu)
                 .font(.system(size: 12))
+            } else if type.lowercased() == "openvpn" && f.key == "data-ciphers" {
+                openVPNDataCiphersControl(f)
             } else if f.toggle {
                 Toggle(f.label, isOn: boolBinding(f))
                     .font(.system(size: 12))
@@ -528,6 +530,76 @@ struct ProxyEditSheet: View {
                     .font(.system(size: 12, design: .monospaced))
             }
         }
+    }
+
+    private static let openVPNDataCipherOptions = [
+        "AES-256-GCM",
+        "CHACHA20-POLY1305",
+        "AES-128-GCM",
+        "AES-192-GCM",
+        "AES-256-CBC",
+        "AES-192-CBC",
+        "AES-128-CBC",
+    ]
+
+    private func selectedOpenVPNDataCiphers() -> [String] {
+        (fields["data-ciphers"] ?? "")
+            .split(separator: ":")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    private func toggleOpenVPNDataCipher(_ cipher: String) {
+        var list = selectedOpenVPNDataCiphers()
+        if let idx = list.firstIndex(where: { $0.caseInsensitiveCompare(cipher) == .orderedSame }) {
+            list.remove(at: idx)
+        } else {
+            list.append(cipher)
+        }
+        fields["data-ciphers"] = list.joined(separator: ":")
+    }
+
+    private func openVPNDataCiphersControl(_ f: Profile.Proxy.Field) -> some View {
+        let selected = selectedOpenVPNDataCiphers()
+        let summary = selected.isEmpty ? "默认" : selected.joined(separator: ":")
+        let extraCustom = selected.filter { cur in
+            !Self.openVPNDataCipherOptions.contains { $0.caseInsensitiveCompare(cur) == .orderedSame }
+        }
+        let allOptions = Self.openVPNDataCipherOptions + extraCustom
+        return LabeledContent(f.label) {
+            Menu {
+                ForEach(allOptions, id: \.self) { cipher in
+                    let isOn = selected.contains { $0.caseInsensitiveCompare(cipher) == .orderedSame }
+                    Button {
+                        toggleOpenVPNDataCipher(cipher)
+                    } label: {
+                        if isOn {
+                            Label(cipher, systemImage: "checkmark")
+                        } else {
+                            Text(cipher)
+                        }
+                    }
+                }
+                Divider()
+                Button("推荐组合（GCM + ChaCha20）") {
+                    fields["data-ciphers"] = "AES-256-GCM:CHACHA20-POLY1305:AES-128-GCM"
+                }
+                if !selected.isEmpty {
+                    Button("恢复默认（清空）") {
+                        fields["data-ciphers"] = ""
+                    }
+                }
+            } label: {
+                Text(summary)
+                    .font(.system(size: 12, design: selected.isEmpty ? .default : .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize(horizontal: false, vertical: true)
+            .disabled(readOnly)
+        }
+        .font(.system(size: 12))
     }
 
     private struct KeystoreCreateTarget: Identifiable {
