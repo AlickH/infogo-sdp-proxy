@@ -8,8 +8,9 @@ import NetworkExtension
 ///
 /// 与独立扩展模式的一处简化：合并后隧道已经因为其它功能而存在，
 /// 因此不再需要「先建占位隧道再升级真实地址」；状态目录里已有登录态，
-/// `addresses` 直接从 TsbridgeStatus() 读真实 100.x 地址。
-final class TSEngine: TunnelEngine {
+/// `addresses` 直接从状态读真实 100.x 地址；四层模式下地址只供协议栈
+/// 使用、不再挂到 utun（见 `operatesAsL4Tunnel`）。
+final class TSEngine: TunnelEngine, TunnelStreamDialerSource {
     /// 引擎名。默认 "ts"（单节点行为不变）；多节点时由节点 id 决定。
     let name: String
     /// Go 侧实例句柄。0 = 默认实例。
@@ -22,8 +23,17 @@ final class TSEngine: TunnelEngine {
     /// 才挂到 utun 上，用于内部 ULA 验证。
     private(set) var localAddresses6: [String] = []
 
-    /// utun 上只挂 TS 的 IPv6 ULA；100.x 仍由 tsnet 内部使用。
-    var addresses: [String] { stateLock.withLock { localAddresses6 } }
+    /// 四层模式：utun 上不挂任何 TS 地址（100.x 与 fd7a ULA 均只供协议栈内部）。
+    var addresses: [String] { [] }
+    var operatesAsL4Tunnel: Bool { true }
+
+    /// 控制面是否已下发真实 IPv4（区别于占位 100.64.0.254）：占位地址建栈
+    /// 发出的包源地址对端不认，必须等真实地址就绪才创建协议栈。
+    private(set) var hasRealIPv4 = false
+    /// `allow-inbound`：对端入站转本机服务（与 TS 的 allow-peer-access 叠加，
+    /// 先经入站过滤再经协议栈转发闸，两道闸同时放行才到本机）。
+    private(set) var allowInbound = false
+    private let stackSlot = TunnelStackSlot()
 
     /// tsnet 只认自己的 100.x 作为明文包源地址：单 utun 上内核只会给应用的
     /// 连接挑 198.19.0.1，tsnet 收到后认为不是发给自己的，直接丢弃。
@@ -105,6 +115,32 @@ final class TSEngine: TunnelEngine {
         self.name = name
         self.handle = handle
         self.runtime = NativeTSRuntime(packetFlow: packetFlow, handle: handle, ownsFlow: false)
+        runtime.l4StackProvider = { [weak self] in self?.streamStack() }
+    }
+
+    /// 当前地址键下的协议栈（无真实地址时返回 nil；地址变化时槽位自动重建）。
+    func streamStack() -> TunnelNetstack? {
+        let snapshot = stateLock.withLock {
+            (hasReal: hasRealIPv4, addrs: localAddresses,
+             dns: dnsServers, mtu: mtu, allow: allowInbound)
+        }
+        guard snapshot.hasReal,
+              let raw = snapshot.addrs.first(where: { !$0.contains(":") }) else {
+            return nil
+        }
+        let address = raw.split(separator: "/").first.map(String.init) ?? raw
+        guard !address.isEmpty else { return nil }
+        let rt = runtime
+        return stackSlot.get(address: address, dnsServers: snapshot.dns,
+                             mtu: snapshot.mtu, allowInbound: snapshot.allow) { [weak rt] pkt in
+            rt?.sendFromStack(pkt)
+        }
+    }
+
+    func makeStreamDialer() -> ProxyDialer? {
+        let box = TSStackBox()
+        box.engine = self
+        return TunnelStreamDialer(name: name) { box.engine?.streamStack() }
     }
 
     /// 只算路由 / 地址 / DNS / MTU，供 dispatcher 在建设置前调用。
@@ -143,6 +179,15 @@ final class TSEngine: TunnelEngine {
             peerRoutes: newPeerRoutes,
             exitNodeActive: newExitNodeActive)
 
+        let newHasRealIPv4 = !ips.isEmpty
+        let newAllowInbound: Bool = {
+            if let b = config["allowInbound"] as? Bool { return b }
+            if let s = (config["allowInbound"] as? String)
+                ?? (config["allow-inbound"] as? String) {
+                return ["true", "1", "yes", "on"].contains(s.lowercased())
+            }
+            return false
+        }()
         let newLocalAddresses = ips.isEmpty ? ["100.64.0.254/32"] : ips.map { $0 + "/32" }
         let newLocalAddresses6 = ips6.map { $0.contains("/") ? $0 : $0 + "/128" }
         let customDNS = ((config["dns"] as? [String]) ?? []).filter { !$0.isEmpty }
@@ -169,6 +214,8 @@ final class TSEngine: TunnelEngine {
         exitNodeActive = newExitNodeActive
         prefsError = newPrefsError
         routes = newRoutes
+        hasRealIPv4 = newHasRealIPv4
+        allowInbound = newAllowInbound
         localAddresses = newLocalAddresses
         localAddresses6 = newLocalAddresses6
         dnsServers = newDNSServers
@@ -227,7 +274,10 @@ final class TSEngine: TunnelEngine {
         networkChange?()
     }
 
-    func stop() { runtime.stop {} }
+    func stop() {
+        stackSlot.stop()
+        runtime.stop {}
+    }
 
     func deliver(_ packet: Data, domain: String?, policy: String?) {
         runtime.deliver(packet)
@@ -407,6 +457,23 @@ enum TailscaleEngineError: LocalizedError {
         switch self {
         case let .optionsFailed(message):
             return "Tailscale 客户端选项（exit-node/accept-routes）未能生效：\(message)"
+        }
+    }
+}
+
+/// 以锁保护的弱引用盒，供拨号器 `@Sendable` 栈提供者读取引擎当前栈
+/// （引擎本身非 Sendable 且会随热更新重建，盒子随拨号器同生命周期）。
+private final class TSStackBox: @unchecked Sendable {
+    private let boxLock = NSLock()
+    private var stored: TSEngine?
+
+    var engine: TSEngine? {
+        get {
+            boxLock.lock(); defer { boxLock.unlock() }
+            return stored
+        }
+        set {
+            boxLock.lock(); stored = newValue; boxLock.unlock()
         }
     }
 }

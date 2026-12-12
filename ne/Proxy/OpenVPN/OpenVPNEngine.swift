@@ -27,6 +27,8 @@ struct OVPNClientConfiguration {
     var routes: [String]
     var addresses: [String]
     var dns: [String]
+    /// `allow-inbound`：对端入站转本机服务（默认关闭）。
+    var allowInbound: Bool = false
     var mtu: Int?
     var ping: Int?
     var pingRestart: Int?
@@ -71,6 +73,7 @@ struct OVPNClientConfiguration {
         "tls-auth", "tlsAuth", "tls-crypt", "tlsCrypt", "tls-crypt-v2", "tlsCryptV2",
         "key-direction", "keyDirection", "username", "password",
         "routes", "addresses", "address", "dns",
+        "allowInbound", "allow-inbound",
         // `tun-mtu` 是 client.ovpn 里的标准写法，语义与本引擎的 `mtu` 相同
         "mtu", "tun-mtu", "tunMTU", "ping", "ping-restart", "pingRestart",
         "reneg-sec", "renegSec",
@@ -445,6 +448,7 @@ struct OVPNClientConfiguration {
                                        tlsCryptV2: tlsCryptV2, keyDirection: keyDirection,
                                        username: username, password: str("password") ?? "",
                                        routes: routes, addresses: addresses, dns: dns,
+                                       allowInbound: bool("allowInbound") ?? bool("allow-inbound") ?? false,
                                        mtu: mtu, ping: ping, pingRestart: pingRestart,
                                        renegSec: renegSec,
                                        compression: compression,
@@ -2303,10 +2307,15 @@ final class OVPNClient: @unchecked Sendable {
 /// 与 WGEngine 同类：把明文 IP 包加密后发往服务端，回包解密后交给
 /// PacketDispatcher。源地址由 dispatcher 改写成 PUSH_REPLY 里的 ifconfig
 /// 地址（三层隧道必须，否则服务端按源地址回包对不上）。
-final class OpenVPNEngine: TunnelEngine, @unchecked Sendable {
+final class OpenVPNEngine: TunnelEngine, TunnelStreamDialerSource, @unchecked Sendable {
     let name: String
     private(set) var routes: [String] = []
-    private(set) var addresses: [String] = []
+    /// PUSH 下发的本地地址（仅供协议栈使用，不挂 utun）。
+    private(set) var assignedAddresses: [String] = []
+    /// 四层模式不向 utun 挂载任何地址。
+    var addresses: [String] { [] }
+    var operatesAsL4Tunnel: Bool { true }
+    private let stackSlot = TunnelStackSlot()
     private(set) var dnsServers: [String] = []
     let dnsMatchDomain = ""
     private(set) var mtu = 1500
@@ -2314,12 +2323,12 @@ final class OpenVPNEngine: TunnelEngine, @unchecked Sendable {
     var terminatesFlows: Bool { false }
 
     var tunnelSourceAddress: String? {
-        guard let first = addresses.first(where: { !$0.contains(":") }) else { return nil }
+        guard let first = assignedAddresses.first(where: { !$0.contains(":") }) else { return nil }
         return first.split(separator: "/").first.map(String.init) ?? first
     }
 
     var tunnelSourceAddress6: String? {
-        guard let first = addresses.first(where: { $0.contains(":") }) else { return nil }
+        guard let first = assignedAddresses.first(where: { $0.contains(":") }) else { return nil }
         return first.split(separator: "/").first.map(String.init) ?? first
     }
 
@@ -2355,7 +2364,7 @@ final class OpenVPNEngine: TunnelEngine, @unchecked Sendable {
     private func recomputeLocked() {
         guard let configuration else {
             routes = []
-            addresses = []
+            assignedAddresses = []
             dnsServers = []
             mtu = 1500
             return
@@ -2380,9 +2389,10 @@ final class OpenVPNEngine: TunnelEngine, @unchecked Sendable {
                 let cidr = "\(ip6)/\(push.ipv6Prefix ?? 64)"
                 if !configured.contains(cidr) { configured.append(cidr) }
             }
-            addresses = configured
-            // 隧道内网段本身也要进分类表：utun 上挂了这个地址后，内核会把
-            // 该网段的包直接送进 utun；若分类器不认识它就会判成 DIRECT 再写回
+            assignedAddresses = configured
+            // 隧道内网段本身也要进分类表（四层模式下路由表项指向
+            // .stream(本节点)）：内核把该网段的包送进 utun 后由分类器
+            // 送进流式引擎；若分类器不认识它就会判成 DIRECT 再写回
             // flow，形成回环（与 WG 的 10.0.0.0/24 同理）。IPv6 同理。
             if let ip = push.localIP, let addr = IPPrefix.parseIP(ip) {
                 let covered = routes.contains { cidr in
@@ -2403,7 +2413,7 @@ final class OpenVPNEngine: TunnelEngine, @unchecked Sendable {
             mtu = max(576, pushedMTU)
         } else {
             routes = configuration.routes
-            addresses = configuration.addresses
+            assignedAddresses = configuration.addresses
             dnsServers = configuration.dns
             mtu = max(576, configuration.mtu ?? 1500)
         }
@@ -2424,7 +2434,13 @@ final class OpenVPNEngine: TunnelEngine, @unchecked Sendable {
             return
         }
         let client = OVPNClient(config: configuration, name: name)
-        client.onPacket = { [weak self] packet in self?.outbound?(packet) }
+        client.onPacket = { [weak self] packet in
+            guard let self else { return }
+            if let stack = self.streamStack(), stack.handleInboundIPPacket(packet) {
+                return
+            }
+            // 四层模式：未被协议栈终结的包不写回 utun（PUSH 地址无接口）。
+        }
         client.onReady = { [weak self] push in
             guard let self else { return }
             Diag.log("openvpn", "\(self.name) PUSH_REPLY local=\(push.localIP ?? "?")/"
@@ -2447,12 +2463,43 @@ final class OpenVPNEngine: TunnelEngine, @unchecked Sendable {
     }
 
     func stop() {
+        stackSlot.stop()
         stateLock.lock()
         let client = self.client
         self.client = nil
         stateLock.unlock()
         client?.stop()
         OVPNProbe.shared.sweep()
+    }
+
+    /// 四层拨号器：经协议栈拨号进入统一四层引擎（地址 PUSH 后才就绪，
+    /// 拨号器恒注册、建连时实时读栈）。
+    func makeStreamDialer() -> ProxyDialer? {
+        return TunnelStreamDialer(name: name) { [weak self] in
+            self?.streamStack()
+        }
+    }
+
+    private func streamStack() -> TunnelNetstack? {
+        stateLock.lock()
+        let assigned = assignedAddresses
+        let dns = dnsServers
+        let currentMTU = mtu
+        let allowInbound = configuration?.allowInbound ?? false
+        stateLock.unlock()
+        guard let raw = assigned.first(where: { !$0.contains(":") }) else {
+            stackSlot.stop()
+            return nil
+        }
+        let address = raw.split(separator: "/").first.map(String.init) ?? raw
+        guard !address.isEmpty else {
+            stackSlot.stop()
+            return nil
+        }
+        return stackSlot.get(address: address, dnsServers: dns, mtu: currentMTU,
+                             allowInbound: allowInbound) { [weak self] pkt in
+            self?.deliver(pkt, domain: nil, policy: nil)
+        }
     }
 
     func deliver(_ packet: Data, domain: String?, policy: String?) {

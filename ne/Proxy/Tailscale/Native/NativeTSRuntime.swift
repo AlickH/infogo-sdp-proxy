@@ -25,6 +25,9 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
     private let inboundFilter = TSInboundFilter(allowPeerAccess: true)
 
     private var outboundHandler: ((Data) -> Void)?
+    /// 四层模式协议栈提供者（由 TSEngine 注入）：明文回包先经栈终结、
+    /// MagicDNS 回复优先喂栈，未被栈消费的包不再写回 utun。
+    var l4StackProvider: (() -> TunnelNetstack?)?
     private var applySettingsRef: ((NEPacketTunnelNetworkSettings, @escaping (Error?) -> Void) -> Void)?
     private var currentConfig: [String: Any] = [:]
 
@@ -78,6 +81,48 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
         dev?.deliverInboundIPPacket(packet)
     }
 
+    /// 四层模式栈的发送路径：与 `deliver` 同源（过滤器登记 + MagicDNS 拦截），
+    /// 但 MagicDNS 同步回复喂回协议栈命中会话，而不是写回 utun。
+    /// 设备每次动态读取，logout 重建设备后自动跟随。
+    func sendFromStack(_ packet: Data) {
+        inboundFilter.recordOutbound(packet)
+        if acceptDNS {
+            switch magicDNS.handleOutboundPacketResult(packet) {
+            case .immediateReply(let reply):
+                emitToStack(reply)
+                return
+            case .forwardedAsync:
+                return
+            case .notMagicDNS:
+                break
+            }
+        }
+        lock.lock()
+        let dev = wgDevice
+        lock.unlock()
+        dev?.deliverInboundIPPacket(packet)
+    }
+
+    /// 协议栈优先消费回复包（MagicDNS 同步/异步回复）；未命中回落原有写回路径。
+    private func emitToStack(_ packet: Data) {
+        if let stack = l4StackProvider?(), stack.handleInboundIPPacket(packet) {
+            return
+        }
+        emitOutbound(packet)
+    }
+
+    /// 设备明文包入口（启动与 logout 重建共用）：探测栈 → 入站过滤 → 四层栈，
+    /// 未被终结的包丢弃（四层模式下虚拟地址没有 utun 接口地址）。
+    private func handlePlaintext(_ plaintext: Data) {
+        if let probe = activeProbeStackSnapshot(), probe.handleInboundIPPacket(plaintext) {
+            return
+        }
+        guard inboundFilter.shouldAllowInbound(plaintext) else { return }
+        if let stack = l4StackProvider?(), stack.handleInboundIPPacket(plaintext) {
+            return
+        }
+    }
+
     func start(configuration: [String: Any],
                applySettings: @escaping (NEPacketTunnelNetworkSettings, @escaping (Error?) -> Void) -> Void,
                completion: @escaping (Error?) -> Void) {
@@ -107,7 +152,7 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
         }
 
         magicDNS.setAsyncReplyHandler { [weak self] reply in
-            self?.emitOutbound(reply)
+            self?.emitToStack(reply)
         }
         let ctrlCfg = makeControlConfig(from: configuration, opts: opts)
         let ctrl = TSControlClient(stateStore: store, config: ctrlCfg)
@@ -138,12 +183,7 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
 
         do {
             try device.start { [weak self] plaintext in
-                guard let self else { return }
-                if let probe = self.activeProbeStackSnapshot(), probe.handleInboundIPPacket(plaintext) {
-                    return
-                }
-                guard self.inboundFilter.shouldAllowInbound(plaintext) else { return }
-                self.emitOutbound(plaintext)
+                self?.handlePlaintext(plaintext)
             }
         } catch {
             completion(error)
@@ -350,12 +390,7 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
         self.wgDevice = newDevice
         lock.unlock()
         try? newDevice.start { [weak self] plaintext in
-            guard let self else { return }
-            if let probe = self.activeProbeStackSnapshot(), probe.handleInboundIPPacket(plaintext) {
-                return
-            }
-            guard self.inboundFilter.shouldAllowInbound(plaintext) else { return }
-            self.emitOutbound(plaintext)
+            self?.handlePlaintext(plaintext)
         }
     }
 

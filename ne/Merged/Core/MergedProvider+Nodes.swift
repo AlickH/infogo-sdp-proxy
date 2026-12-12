@@ -419,14 +419,14 @@ extension MergedProvider {
 
     /// 节点是否以「控制面保留、数据面走统一四层引擎」模式接入。
     ///
-    /// WireGuard 与 MASQUE CONNECT-IP 恒为四层；`h3-l4proxy` 是既有流式
-    /// 代理（`isStreamProxy`），不属于本类。Tailscale/OpenVPN 分阶段切入、
-    /// ZeroTier/EasyTier 默认四层（macOS 可选 L3 直通），分别在其阶段
-    /// 加入本判定并同步引擎侧 `operatesAsL4Tunnel`。
+    /// WireGuard / Tailscale / OpenVPN 与 MASQUE CONNECT-IP 恒为四层；
+    /// `h3-l4proxy` 是既有流式代理（`isStreamProxy`），不属于本类。
+    /// ZeroTier/EasyTier 默认四层（macOS 可选 L3 直通），在阶段 4 加入
+    /// 本判定并同步引擎侧 `operatesAsL4Tunnel`。
     static func isL4TunnelProxy(_ proxy: Profile.Proxy) -> Bool {
         let t = proxy.type.lowercased()
         switch t {
-        case "wireguard", "wg":
+        case "wireguard", "wg", "tailscale", "ts", "openvpn":
             return true
         case "masque":
             return masqueNetwork(proxy).lowercased() != "h3-l4proxy"
@@ -710,6 +710,10 @@ extension MergedProvider {
             out["routes"] = list("routes")
             out["dns"] = list("dns")
             if let v = int("mtu") { out["mtu"] = v }
+            if let raw = fields["allow-inbound"] ?? fields["allowInbound"] {
+                out["allowInbound"] = ["true", "1", "yes", "on"]
+                    .contains(raw.lowercased())
+            }
             if let v = int("idle-keepalive") ?? int("idleKeepalive") { out["idle-keepalive"] = v }
             // Tailscale 全量选项（含高级面板 11 项：DERP Only / 双栈 IPv6 优先 / 允许对端访问 / 通告路由等）
             for (yaml, camel) in [("exit-node", "exitNode"),
@@ -861,6 +865,10 @@ extension MergedProvider {
             out["routes"] = list("routes")
             out["addresses"] = list("address") + list("addresses")
             out["dns"] = list("dns")
+            if let raw = fields["allow-inbound"] ?? fields["allowInbound"] {
+                out["allowInbound"] = ["true", "1", "yes", "on"]
+                    .contains(raw.lowercased())
+            }
         default:
             break
         }
