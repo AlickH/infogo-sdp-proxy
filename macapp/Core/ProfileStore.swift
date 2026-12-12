@@ -266,26 +266,32 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             externalControllerTLS: g.hasGeneralSection ? (g.httpAPITLS ?? false) : false,
             dnsFallbackSystem: g.hasGeneralSection ? g.dnsFallbackSystem : nil
         )
-        // 只有 URL 重写规则同步到 MITMSettings：`[MITM]` 的开关、解密名单、
-        // CA 材料与服务器证书只认本机 UI 的当前值，配置文件不得覆盖，
-        // 无 `[MITM]` 段时也不得清空本机已存的 CA 材料。
-        if !parsed.urlRewrites.isEmpty {
+        // 同步配置里的 URL 重写规则与显式携带的 `ca-p12`/`ca-passphrase`：
+        // - 配置含非空 `ca-p12` 时同步写入本机 Keychain，确保跨设备导入/同步共用同一张 CA；
+        // - 配置未携带 `ca-p12` 时不清空本机已存的 CA 材料。
+        let hasProfileCAP12 = !parsed.mitm.caP12.isEmpty
+            && (parsed.mitm.caP12 != MITMSettings.caP12 || parsed.mitm.caPassphrase != MITMSettings.caPassphrase)
+        if !parsed.urlRewrites.isEmpty || hasProfileCAP12 {
             var rewriteText = MITMSettings.rewriteText
-            let items: [[String: Any]] = parsed.urlRewrites.enumerated().map { idx, rw in
-                var obj: [String: Any] = [
-                    "id": "surge-rw-\(idx + 1)",
-                    "type": rw.mode == "reject" ? "reject" : "url",
-                    "match": rw.pattern,
-                ]
-                if !rw.replacement.isEmpty {
-                    obj["replace"] = rw.replacement
+            if !parsed.urlRewrites.isEmpty {
+                let items: [[String: Any]] = parsed.urlRewrites.enumerated().map { idx, rw in
+                    var obj: [String: Any] = [
+                        "id": "surge-rw-\(idx + 1)",
+                        "type": rw.mode == "reject" ? "reject" : "url",
+                        "match": rw.pattern,
+                    ]
+                    if !rw.replacement.isEmpty {
+                        obj["replace"] = rw.replacement
+                    }
+                    return obj
                 }
-                return obj
+                if let data = try? JSONSerialization.data(withJSONObject: items, options: [.prettyPrinted]),
+                   let json = String(data: data, encoding: .utf8) {
+                    rewriteText = json
+                }
             }
-            if let data = try? JSONSerialization.data(withJSONObject: items, options: [.prettyPrinted]),
-               let json = String(data: data, encoding: .utf8) {
-                rewriteText = json
-            }
+            let effectiveCAP12 = parsed.mitm.caP12.isEmpty ? MITMSettings.caP12 : parsed.mitm.caP12
+            let effectiveCAPassphrase = parsed.mitm.caP12.isEmpty ? MITMSettings.caPassphrase : parsed.mitm.caPassphrase
             MITMSettings.save(
                 enabled: MITMSettings.isEnabled,
                 hostnameText: MITMSettings.hostnameText,
@@ -299,8 +305,8 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
                 autoQUICBlock: MITMSettings.isAutoQUICBlockEnabled,
                 serverCertificates: MITMSettings.serverCertificates,
                 maskSensitiveHeaders: MITMSettings.maskSensitiveHeaders,
-                caP12: MITMSettings.caP12,
-                caPassphrase: MITMSettings.caPassphrase,
+                caP12: effectiveCAP12,
+                caPassphrase: effectiveCAPassphrase,
                 hostnameEntries: MITMSettings.hostnameEntries)
             MergedTunnel.shared.refreshMITMConfig()
         }
@@ -550,6 +556,10 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     ///
     /// 调用方必须已持有 `lock`。
     private func writeBackToProfileFile() {
+        if profile.mitm.hasMITMSection && profile.mitm.caP12.isEmpty && !MITMSettings.caP12.isEmpty {
+            profile.mitm.caP12 = MITMSettings.caP12
+            profile.mitm.caPassphrase = MITMSettings.caPassphrase
+        }
         let body = ProfileCodec.serialize(profile, matching: text)
         text = body
         ProfileCatalog.write(activeID, text: body)
@@ -1129,54 +1139,9 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         return !hasMarker
     }
 
-    /// 导出：写到临时目录，交给调用方弹保存面板
+    /// 导出/编辑器读取配置文本（保留 `[MITM]` 的 `ca-p12` 与 `ca-passphrase`，与 Surge 一致）。
     func exportText(_ id: String) -> String? {
-        let raw = id == activeID ? text : ProfileCatalog.read(id)
-        return raw.map(Self.strippingMITMCredentials)
-    }
-
-    /// 剥离 [MITM] 段的 ca-p12 与 ca-passphrase 两行（含 ca-p12 的 Base64 续行）。
-    /// 续行判定与 ProfileSurge 的解析口径一致：赋值行之后、下一赋值行之前的纯 Base64 行。
-    private static func strippingMITMCredentials(_ text: String) -> String {
-        func isAssignment(_ lower: String, name: String) -> Bool {
-            guard lower.hasPrefix(name) else { return false }
-            return lower.dropFirst(name.count).trimmingCharacters(in: .whitespaces).hasPrefix("=")
-        }
-        func isBase64Continuation(_ trimmed: String) -> Bool {
-            guard !trimmed.isEmpty else { return false }
-            if let eq = trimmed.firstIndex(of: "="),
-               !trimmed[eq...].allSatisfy({ $0 == "=" }) { return false }
-            return trimmed.unicodeScalars.allSatisfy { sc in
-                (sc.value >= 65 && sc.value <= 90) || (sc.value >= 97 && sc.value <= 122)
-                    || (sc.value >= 48 && sc.value <= 57) || sc == "+" || sc == "/" || sc == "="
-            }
-        }
-        var inMITM = false
-        var droppingP12Continuation = false
-        var out: [String] = []
-        for rawLine in text.components(separatedBy: "\n") {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            let lower = trimmed.lowercased()
-            if lower.hasPrefix("[") && lower.contains("]") {
-                inMITM = lower == "[mitm]"
-                droppingP12Continuation = false
-                out.append(rawLine)
-                continue
-            }
-            if inMITM {
-                if droppingP12Continuation {
-                    if isBase64Continuation(trimmed) { continue }
-                    droppingP12Continuation = false
-                }
-                if isAssignment(lower, name: "ca-passphrase") { continue }
-                if isAssignment(lower, name: "ca-p12") {
-                    droppingP12Continuation = true
-                    continue
-                }
-            }
-            out.append(rawLine)
-        }
-        return out.joined(separator: "\n")
+        id == activeID ? text : ProfileCatalog.read(id)
     }
 
     // MARK: - 默认档案

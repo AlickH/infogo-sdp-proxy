@@ -74,6 +74,10 @@ public enum ProfileCodec {
             let lower = line.lowercased()
             if surgeSectionHeaders.contains(lower)
                 || (lower.hasPrefix("[wireguard ") && lower.hasSuffix("]"))
+                || (lower.hasPrefix("[openvpn ") && lower.hasSuffix("]"))
+                || (lower.hasPrefix("[easytier ") && lower.hasSuffix("]"))
+                || (lower.hasPrefix("[zerotier ") && lower.hasSuffix("]"))
+                || (lower.hasPrefix("[tailscale ") && lower.hasSuffix("]"))
                 || (lower.hasPrefix("[sub-rule ") && lower.hasSuffix("]")) {
                 return .surge
             }
@@ -249,11 +253,32 @@ public enum ProfileSurge {
 
     // MARK: - 解析
 
+    private static let vpnSectionTitles: [String: String] = [
+        "openvpn": "OpenVPN",
+        "easytier": "EasyTier",
+        "zerotier": "ZeroTier",
+        "tailscale": "Tailscale",
+    ]
+
+    private static func vpnSectionTypeAndName(from header: String) -> (type: String, name: String)? {
+        let lower = header.lowercased()
+        for type in vpnSectionTitles.keys {
+            let prefix = "\(type) "
+            if lower.hasPrefix(prefix) {
+                let name = String(header.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                if !name.isEmpty { return (type, name) }
+            }
+        }
+        return nil
+    }
+
     public static func parse(_ text: String) -> Profile {
         var profile = Profile()
         var currentSection = ""
         var wgSections: [String: WireGuardSection] = [:]
         var deferredWGProxies: [(index: Int, sectionName: String)] = []
+        var vpnSections: [String: [String: String]] = [:]
+        var deferredVPNProxies: [(index: Int, type: String, sectionName: String)] = []
         var includeAllGroups: Set<Int> = []
         var includeOtherGroupRefs: [(index: Int, refs: [String])] = []
         var seenSubRules: Set<String> = []
@@ -313,8 +338,12 @@ public enum ProfileSurge {
                 if let parsed = parseProxyLine(trimmed) {
                     let idx = profile.proxies.count
                     profile.proxies.append(parsed.proxy)
-                    if let wgSec = parsed.wgSectionName {
-                        deferredWGProxies.append((idx, wgSec))
+                    if let secName = parsed.sectionName {
+                        if parsed.proxy.type == "wireguard" {
+                            deferredWGProxies.append((idx, secName))
+                        } else if vpnSectionTitles[parsed.proxy.type] != nil {
+                            deferredVPNProxies.append((idx, parsed.proxy.type, secName))
+                        }
                     }
                 }
             } else if sectionLower.hasPrefix("wireguard ") {
@@ -325,6 +354,11 @@ public enum ProfileSurge {
                     parseWireGuardSectionLine(trimmed, into: &sec)
                     wgSections[secName.lowercased()] = sec
                 }
+            } else if let vpnSec = vpnSectionTypeAndName(from: currentSection) {
+                let key = "\(vpnSec.type)|\(vpnSec.name.lowercased())"
+                var fields = vpnSections[key] ?? [:]
+                parseVPNSectionLine(trimmed, into: &fields)
+                vpnSections[key] = fields
             } else if sectionLower == "proxy group" {
                 if let parsed = parseProxyGroupLine(trimmed, providers: &profile.proxyProviders) {
                     let idx = profile.proxyGroups.count
@@ -394,6 +428,17 @@ public enum ProfileSurge {
             }
             if sec.peers.count > 1 {
                 p.mapLists["peers"] = sec.peers
+            }
+            profile.proxies[idx] = p
+        }
+
+        // 将 `[OpenVPN/EasyTier/ZeroTier/Tailscale <SectionName>]` 段落合并进对应的 `[Proxy]` 节点
+        for (idx, type, secName) in deferredVPNProxies {
+            let lookupKey = "\(type)|\(secName.lowercased())"
+            guard let secFields = vpnSections[lookupKey], idx < profile.proxies.count else { continue }
+            var p = profile.proxies[idx]
+            for (k, v) in secFields where p.fields[k] == nil {
+                p.fields[k] = v
             }
             profile.proxies[idx] = p
         }
@@ -623,9 +668,9 @@ public enum ProfileSurge {
             sections.append(hostLines.joined(separator: "\n"))
         }
 
-        // 2. [Proxy] & [WireGuard ...]
+        // 2. [Proxy] & [WireGuard / OpenVPN / EasyTier / ZeroTier / Tailscale ...]
         var proxyLines = ["[Proxy]"]
-        var wgBlocks: [String] = []
+        var sectionBlocks: [String] = []
         for p in profile.proxies {
             let typeLower = p.type.lowercased()
             if typeLower == "wireguard" || typeLower == "wg" {
@@ -634,17 +679,26 @@ public enum ProfileSurge {
                 // 只会让下次解析读到一张空表——不如只留一行引用。
                 if Self.hasWireGuardSectionContent(p) {
                     let secName = p.name
-                    proxyLines.append("\(p.name) = wireguard, section-name=\(secName)")
-                    wgBlocks.append(serializeWireGuardSection(name: secName, proxy: p))
+                    proxyLines.append("\(p.name) = wireguard, section-name=\(quoteIfNeeded(secName))")
+                    sectionBlocks.append(serializeWireGuardSection(name: secName, proxy: p))
                 } else {
                     proxyLines.append("\(p.name) = wireguard")
+                }
+            } else if let sectionTitle = vpnSectionTitles[typeLower == "ts" ? "tailscale" : (typeLower == "et" ? "easytier" : typeLower)] {
+                let canonicalType = typeLower == "ts" ? "tailscale" : (typeLower == "et" ? "easytier" : typeLower)
+                if Self.hasVPNSectionContent(p) {
+                    let secName = p.name
+                    proxyLines.append("\(p.name) = \(canonicalType), section-name=\(quoteIfNeeded(secName))")
+                    sectionBlocks.append(serializeVPNSection(title: sectionTitle, name: secName, proxy: p))
+                } else {
+                    proxyLines.append("\(p.name) = \(canonicalType)")
                 }
             } else {
                 proxyLines.append(serializeProxyLine(p))
             }
         }
         sections.append(proxyLines.joined(separator: "\n"))
-        sections.append(contentsOf: wgBlocks)
+        sections.append(contentsOf: sectionBlocks)
 
         // 3. [Proxy Group]
         if !profile.proxyGroups.isEmpty {
@@ -709,9 +763,12 @@ public enum ProfileSurge {
             if let tcp = profile.mitm.tcpConnection {
                 mitmLines.append("tcp-connection = \(tcp ? "true" : "false")")
             }
-            // `ca-p12` / `ca-passphrase` 不写出：它们是本机 CA 密钥材料，
-            // 配置文本会落盘、导出与同步（iCloud），明文写出等于把私钥口令
-            // 一并分发；密钥只存本机 Keychain（MITMSettings），不进档案文本。
+            if !profile.mitm.caPassphrase.isEmpty {
+                mitmLines.append("ca-passphrase = \(profile.mitm.caPassphrase)")
+            }
+            if !profile.mitm.caP12.isEmpty {
+                mitmLines.append("ca-p12 = \(profile.mitm.caP12)")
+            }
             sections.append(mitmLines.joined(separator: "\n"))
         }
 
@@ -1080,7 +1137,7 @@ public enum ProfileSurge {
         parseProxyLine(line)?.proxy
     }
 
-    private static func parseProxyLine(_ line: String) -> (proxy: Profile.Proxy, wgSectionName: String?)? {
+    private static func parseProxyLine(_ line: String) -> (proxy: Profile.Proxy, sectionName: String?)? {
         guard let (rawName, rawRHS) = splitKeyValue(line) else { return nil }
         let name = rawName.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty else { return nil }
@@ -1100,13 +1157,14 @@ public enum ProfileSurge {
         case "shadowsocks", "custom": normalizedType = "ss"
         case "wg": normalizedType = "wireguard"
         case "ts": normalizedType = "tailscale"
+        case "et": normalizedType = "easytier"
         default: normalizedType = rawType
         }
 
         var fields: [String: String] = [:]
         var maps: [String: [String: String]] = [:]
         var positional: [String] = []
-        var wgSectionName: String?
+        var sectionName: String?
 
         for token in tokens.dropFirst() {
             if let (k, v) = splitKeyValue(token) {
@@ -1114,7 +1172,7 @@ public enum ProfileSurge {
                 let val = unquote(v)
                 switch key {
                 case "section-name":
-                    wgSectionName = val
+                    sectionName = val
                 case "encrypt-method":
                     fields["cipher"] = val
                 case "udp-relay":
@@ -1189,7 +1247,16 @@ public enum ProfileSurge {
             fields["uuid"] = u
         }
 
-        return (Profile.Proxy(name: name, type: normalizedType, fields: fields, maps: maps), wgSectionName)
+        return (Profile.Proxy(name: name, type: normalizedType, fields: fields, maps: maps), sectionName)
+    }
+
+    private static func parseVPNSectionLine(_ line: String, into fields: inout [String: String]) {
+        guard let (k, rawV) = splitKeyValue(line) else { return }
+        let key = k.trimmingCharacters(in: .whitespaces)
+        let val = unquote(stripInlineComment(rawV))
+        if !key.isEmpty, !val.isEmpty {
+            fields[key] = val
+        }
     }
 
     private static func parseWireGuardSectionLine(_ line: String, into sec: inout WireGuardSection) {
@@ -1543,6 +1610,19 @@ public enum ProfileSurge {
     /// 该 WireGuard 节点是否有可写入 `[WireGuard …]` 段的字段。
     private static func hasWireGuardSectionContent(_ p: Profile.Proxy) -> Bool {
         !p.fields.isEmpty || !p.mapLists.isEmpty
+    }
+
+    private static func hasVPNSectionContent(_ p: Profile.Proxy) -> Bool {
+        p.fields.values.contains { !$0.isEmpty }
+    }
+
+    private static func serializeVPNSection(title: String, name: String, proxy p: Profile.Proxy) -> String {
+        var lines = ["[\(title) \(name)]"]
+        for key in p.fields.keys.sorted() {
+            guard let val = p.fields[key], !val.isEmpty else { continue }
+            lines.append("\(key) = \(quoteIfNeeded(val))")
+        }
+        return lines.joined(separator: "\n")
     }
 
     private static func serializeWireGuardSection(name: String, proxy p: Profile.Proxy) -> String {
