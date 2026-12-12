@@ -591,7 +591,13 @@ final class PacketDispatcher: @unchecked Sendable {
         // 只在下次冷启动才生效（DoT/DoH 与自定义 DNS 都受影响）。
         dnsProxy?.setUpstreams(upstream)
 
-        var addrs = list.flatMap(\.addresses).filter { !$0.contains(":") }
+        // utun 的 addresses 第 0 项会被内核当作主源地址。终结型引擎的
+        // 198.19.0.1/24 必须先于 WG/Tailnet 的 L3 标识地址（10.0.0.3 等），
+        // 否则全机默认源地址会变成 L3 地址；L3 隧道重载撤掉该地址时，
+        // 绑在它上面的普通连接会被系统一并打断。
+        let primaryAddrs = list.filter { $0.terminatesFlows }.flatMap(\.addresses)
+        let l3Addrs = list.filter { !$0.terminatesFlows }.flatMap(\.addresses)
+        var addrs = (primaryAddrs + l3Addrs).filter { !$0.contains(":") }
         // DNS 地址必须作为**本机地址**挂在 utun 上，否则系统把它标成
         // Not Reachable，永远不会把查询投给这个 resolver。
         //
