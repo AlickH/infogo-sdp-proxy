@@ -28,6 +28,7 @@ struct ProxyEditSheet: View {
     @State private var showETImport = false
     @State private var showOVPNImport = false
     @State private var showAdvanced = false
+    @State private var keystoreCreateTarget: KeystoreCreateTarget? = nil
     private let cachedProxyNames: [String]
     private let cachedGroupNames: [String]
 
@@ -398,6 +399,11 @@ struct ProxyEditSheet: View {
                 onCancel: { showOVPNImport = false }
             )
         }
+        .sheet(item: $keystoreCreateTarget) { target in
+            KeystoreEditorSheet(draft: target.draft) { saved in
+                fields[target.fieldKey] = saved.reference
+            }
+        }
         .sheet(isPresented: $showAdvanced) {
             ProxyAdvancedSheet(
                 fields: $fields,
@@ -524,11 +530,23 @@ struct ProxyEditSheet: View {
         }
     }
 
+    private struct KeystoreCreateTarget: Identifiable {
+        let id = UUID()
+        let fieldKey: String
+        let draft: KeystoreEditorDraft
+    }
+
     private func keystorePickerMenu(for f: Profile.Proxy.Field) -> some View {
         let current = fields[f.key] ?? ""
         let isRef = KeystoreReference.isReference(current)
         let items = keystore.allItems
         return Menu {
+            Button {
+                openKeystoreCreateSheet(for: f, currentValue: isRef ? "" : current)
+            } label: {
+                Label("添加证书…", systemImage: "plus.circle")
+            }
+
             if !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isRef {
                 Button {
                     saveFieldToKeystore(f, value: current, storage: .keystore)
@@ -542,11 +560,12 @@ struct ProxyEditSheet: View {
                         Label("保存到配置文件 [Keystore] 并引用", systemImage: "doc.text")
                     }
                 }
-                Divider()
             }
 
+            Divider()
+
             if items.isEmpty {
-                Text("密钥库暂无条目（可在 设置 → 密钥库 中添加）")
+                Text("密钥库暂无条目")
             } else {
                 ForEach(items) { item in
                     Button {
@@ -572,24 +591,42 @@ struct ProxyEditSheet: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help(isRef ? "已引用密钥库条目：\(current)" : "从密钥库选择或将当前内容存入密钥库")
+        .help(isRef ? "已引用密钥库条目：\(current)" : "从密钥库选择或添加证书 / 密钥")
+    }
+
+    private func inferredKeystoreKind(for fieldKey: String) -> KeystoreKind {
+        if fieldKey == "ca" || fieldKey == "cert" {
+            return .certificate
+        } else if fieldKey.contains("key") || fieldKey.contains("tls-") {
+            return .privateKey
+        } else {
+            return .secret
+        }
+    }
+
+    private func openKeystoreCreateSheet(for f: Profile.Proxy.Field, currentValue: String) {
+        let cleanProxy = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = cleanProxy.isEmpty ? type : cleanProxy
+        let item = KeystoreItem(
+            name: "\(prefix)-\(f.key)",
+            kind: inferredKeystoreKind(for: f.key),
+            storage: .keystore,
+            value: currentValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            note: "来自节点「\(prefix)」的 \(f.label)"
+        )
+        keystoreCreateTarget = KeystoreCreateTarget(
+            fieldKey: f.key,
+            draft: KeystoreEditorDraft(existing: nil, initial: item)
+        )
     }
 
     private func saveFieldToKeystore(_ f: Profile.Proxy.Field, value: String, storage: KeystoreStorage) {
         let cleanProxy = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let prefix = cleanProxy.isEmpty ? type : cleanProxy
         let itemName = "\(prefix)-\(f.key)"
-        let kind: KeystoreKind
-        if f.key == "ca" || f.key == "cert" {
-            kind = .certificate
-        } else if f.key.contains("key") || f.key.contains("tls-") {
-            kind = .privateKey
-        } else {
-            kind = .secret
-        }
         let item = KeystoreItem(
             name: itemName,
-            kind: kind,
+            kind: inferredKeystoreKind(for: f.key),
             storage: storage,
             value: value.trimmingCharacters(in: .whitespacesAndNewlines),
             note: "来自节点「\(prefix)」的 \(f.label)"

@@ -2427,7 +2427,7 @@ private struct KeystoreToastOverlay: View {
     }
 }
 
-private struct KeystoreEditorDraft: Identifiable {
+struct KeystoreEditorDraft: Identifiable {
     let id = UUID()
     let existing: KeystoreItem?
     let initial: KeystoreItem
@@ -2438,7 +2438,7 @@ private struct KeystoreBatchImportDraft: Identifiable {
     let items: [KeystoreItem]
 }
 
-private struct KeystoreEditorSheet: View {
+struct KeystoreEditorSheet: View {
     let draft: KeystoreEditorDraft
     let onSaved: (KeystoreItem) -> Void
 
