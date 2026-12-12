@@ -1461,7 +1461,8 @@ public enum ProfileSurge {
         return (group, includeAll, includeOtherGroups)
     }
 
-    /// 解析 `[Keystore]` 单行：`name = type=..., value="...", passphrase="...", note="..."`
+    /// 解析 `[Keystore]` 单行：`name = type=..., value-base64=..., passphrase="...", note="..."`
+    /// 同时兼容旧版明文/转义 `value="..."` 以及 `mitm-ca` 直接存储的 PKCS#12 Base64（`value=...`）。
     private static func parseKeystoreLine(_ line: String) -> KeystoreItem? {
         guard let (rawName, rawRHS) = splitKeyValue(line) else { return nil }
         let name = rawName.trimmingCharacters(in: .whitespaces)
@@ -1478,6 +1479,12 @@ public enum ProfileSurge {
             switch k.lowercased() {
             case "type", "kind":
                 kind = KeystoreKind(rawValue: val.lowercased()) ?? .secret
+            case "value-base64", "data-base64", "base64":
+                let compact = val.components(separatedBy: .whitespacesAndNewlines).joined()
+                if let decoded = Data(base64Encoded: compact),
+                   let text = String(data: decoded, encoding: .utf8) {
+                    value = text
+                }
             case "value", "data", "content":
                 value = val
             case "passphrase", "password":
@@ -1502,8 +1509,15 @@ public enum ProfileSurge {
     private static func serializeKeystoreLine(_ item: KeystoreItem) -> String {
         var parts = [
             "type=\(item.kind.rawValue)",
-            "value=\(quoteIfNeeded(item.value))",
         ]
+        if item.kind == .mitmCA {
+            // MITM CA (PKCS#12) 本身已是 Base64，与 [MITM] ca-p12 一致，避免二次编码。
+            let compact = item.value.components(separatedBy: .whitespacesAndNewlines).joined()
+            parts.append("value=\(compact)")
+        } else {
+            let encoded = Data(item.value.utf8).base64EncodedString()
+            parts.append("value-base64=\(encoded)")
+        }
         if !item.passphrase.isEmpty {
             parts.append("passphrase=\(quoteIfNeeded(item.passphrase))")
         }
