@@ -159,7 +159,8 @@ extension StreamProxyEngine {
                 "udpPacketsDown": Int(packetsDown),
                 "socksPort": socksPort,
                 "tcpStack": tcpStack.rawValue,
-                "lwipActiveConns": tcpStack == .lwipDirect ? Int(LwIPDirectBridge.shared.activeConnections()) : 0]
+                "lwipActiveConns": tcpStack == .lwipDirect ? Int(LwIPDirectBridge.shared.activeConnections()) : 0,
+                "lwipDroppedInputPackets": tcpStack == .lwipDirect ? LwIPDirectBridge.shared.droppedInputPacketCount() : 0]
     }
 
 
@@ -1372,6 +1373,7 @@ final class LwIPDirectBridge: @unchecked Sendable {
     private var pendingInput: [Data] = []
     private var inputDrainScheduled = false
     private var inputStopped = true
+    private var droppedInputPackets = 0
 
     private init() {}
 
@@ -1469,6 +1471,11 @@ final class LwIPDirectBridge: @unchecked Sendable {
         }
         if pendingInput.count < Self.maxPendingInput {
             pendingInput.append(packet)
+        } else {
+            droppedInputPackets &+= 1
+            if droppedInputPackets % 128 == 1 {
+                Diag.log(.warning, "lwip", "入站批队列满，累计丢弃 \(droppedInputPackets) 个包")
+            }
         }
         let schedule = !inputDrainScheduled
         if schedule { inputDrainScheduled = true }
@@ -1491,6 +1498,11 @@ final class LwIPDirectBridge: @unchecked Sendable {
             inputLock.unlock()
             for packet in batch { Self.feed(packet) }
         }
+    }
+
+    func droppedInputPacketCount() -> Int {
+        inputLock.lock(); defer { inputLock.unlock() }
+        return droppedInputPackets
     }
 
     private static func feed(_ packet: Data) {

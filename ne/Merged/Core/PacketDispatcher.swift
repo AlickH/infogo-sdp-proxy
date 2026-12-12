@@ -286,6 +286,12 @@ final class PacketDispatcher: @unchecked Sendable {
                 }
             }
             pinnedLock.unlock()
+            // 缓存里的旧条目还带着原来的 300 秒过期时间，不清理会绕开上面
+            // 刚收紧到 30 秒的失效策略。
+            pumpQueue.sync {
+                pinnedCache4 = Array(repeating: nil, count: 16)
+                pinnedCache6 = Array(repeating: nil, count: 16)
+            }
         }
         return removed
     }
