@@ -164,3 +164,14 @@ footprint 没有高于基线；RSS 高约 3–14 MB，但 RSS 含共享库/映�
 `heap` 里新缓存都很小：RequestLog JSON 缓存约 20 KB、hint 字典 16 KB、
 pinned 字典 16 KB；主要占用仍是 Network/CFNetwork、FakeIP 表和请求记录。
 之前 100 MB 墙钟 A/B 被节点/线路波动淹没，不能据此宣称吞吐优化。
+
+## 2026-12-12 15:06 请求归属与 GeoIP 修复安装
+
+- 请求页大量 Flame：helper 按端口映射，短连接端口复用会把历史请求标成后来
+  占用端口的进程；同时请求页自身抓 favicon 的请求也走隧道。新 UI 用 helper
+  `lastSeen` 校验请求起止时间，并排除 Flame 自身进程的请求行。
+- 国家/地区只有中国大陆：GeoIP Country 库只有 132,992B（完整约 3.4MB）。
+  新逻辑把 <1MB 的库视为残缺，自动改用默认来源；本次刷新已下载
+  country=3,406,436B、asn=9,082,782B，并重新载入。
+- 安装后 helper 映射表出现 1,368 项，其中 Flame 703 项，主要是请求页 favicon
+  抓取；UI 已过滤，不再显示为业务请求。
