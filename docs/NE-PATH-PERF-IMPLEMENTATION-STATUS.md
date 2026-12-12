@@ -118,11 +118,13 @@
 - LwIP 入站批队列满时静默丢包；已加计数、warning 与 metrics 字段。
 - H2 chunked 终止帧先置 responseEnded 再发送，并发 finishResponse 可能跳过
   终止帧；改为先发再标记。
+- HY2 连接失败/关闭时 pendingUDPDatagrams 没有收尾，排队的 UDP completion
+  永不回调；已在 fail/shutdown 路径清空并回调错误。
 
-复核后验证：`python3 Verification/formal_verifier.py` 24/24 PROVED；
+复核后验证：`python3 Verification/formal_verifier.py` 24/24 PROVED；HY2 UDP 35/35；MITM 199/199；
 `scripts/run-ne-perf-selftests.sh` 十项全 PASS；MITM 199/199、Suite07 10/10；
 FlameNE Swift 编译 0 error。
 
-**注意：** 当前安装的 App 是 `61c0c44`（含 perf 日志），HEAD 已到 `8a3ff7a`；
+**注意：** 当前安装的 App 是 `61c0c44`（含 perf 日志），HEAD 已到 `cba7080`；
 `/Library/Application Support/Flame/FlameHelper` 仍是旧二进制。下次安装
 Release 后需要重装后台服务，单端口快路径才会生效（旧 helper 有回退，不会断功能）。
