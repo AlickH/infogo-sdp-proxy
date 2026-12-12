@@ -2465,7 +2465,7 @@ private struct KeystoreEditorSheet: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        NavigationStack {
             Form {
                 Section {
                     TextField("名称", text: $name, prompt: Text("如 mitm-ca、ovpn-ca、ssh-main"))
@@ -2549,22 +2549,18 @@ private struct KeystoreEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
-
-            Divider()
-
-            HStack {
-                Button("取消") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Spacer()
-                Button("保存") {
-                    save()
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
                 }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(storage == .profile && store.activeIsSubscription)
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        save()
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(storage == .profile && store.activeIsSubscription)
+                }
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
         }
         .frame(width: 520, height: 500)
     }
@@ -2623,7 +2619,7 @@ private struct KeystoreBatchImportSheet: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        NavigationStack {
             Form {
                 Section {
                     Picker("保存位置", selection: $storage) {
@@ -2678,22 +2674,18 @@ private struct KeystoreBatchImportSheet: View {
                 }
             }
             .formStyle(.grouped)
-
-            Divider()
-
-            HStack {
-                Button("取消") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Spacer()
-                Button("导入所选 (\(selectedIDs.count))") {
-                    importSelected()
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
                 }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(selectedIDs.isEmpty || (storage == .profile && store.activeIsSubscription))
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("导入所选 (\(selectedIDs.count))") {
+                        importSelected()
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(selectedIDs.isEmpty || (storage == .profile && store.activeIsSubscription))
+                }
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
         }
         .frame(width: 500, height: 420)
     }
@@ -2727,7 +2719,7 @@ private struct MITMCAImportSheet: View {
     @State private var errorMessage = ""
 
     var body: some View {
-        VStack(spacing: 0) {
+        NavigationStack {
             Form {
                 Section {
                     TextField("名称", text: $name, prompt: Text("如 flame-mitm-ca"))
@@ -2757,27 +2749,24 @@ private struct MITMCAImportSheet: View {
                 }
             }
             .formStyle(.grouped)
-
-            Divider()
-
-            HStack {
-                Button("取消") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Spacer()
-                Button {
-                    exportAndSave()
-                } label: {
-                    if isExporting {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text("导出并保存")
-                    }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(isExporting || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty || (storage == .profile && store.activeIsSubscription))
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        exportAndSave()
+                    } label: {
+                        if isExporting {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("导出并保存")
+                        }
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(isExporting || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty || (storage == .profile && store.activeIsSubscription))
+                }
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
         }
         .frame(width: 440, height: 340)
     }
