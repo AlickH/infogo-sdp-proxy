@@ -471,7 +471,10 @@ final class StreamProxyEngine: TunnelEngine {
     @discardableResult
     func syncUpstreams(_ nodes: [Upstream]) -> Int {
         let wanted = Set(nodes.map(\.policy))
-        for policy in registeredPolicies where !wanted.contains(policy) {
+        // 只清理本引擎管理的流式上游，不能遍历 DialerRegistry.policies()
+        // 误删 MergedProvider 注册的四层隧道自定义拨号器（WG/Tailnet/EasyTier 等）。
+        let existing = handleLock.withLock { Array(upstreamFingerprints.keys) }
+        for policy in existing where !wanted.contains(policy) {
             removeUpstream(policy)
         }
 

@@ -452,6 +452,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 if self.streamEngine != nil {
                     let profile = Self.loadProfile()
                     _ = self.registerStreamProxies(profile: profile, cfg: cfg)
+                    self.syncTunnelStreamDialers(self.engines)
                     self.lastRuleInputs = ""
                     self.lastRuleRefreshStamp = ""
                     self.refreshRuleTable()

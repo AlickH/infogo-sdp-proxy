@@ -197,6 +197,9 @@ final class DialerRegistry: @unchecked Sendable {
 
     private let lock = NSLock()
     private var dialers: [String: ProxyDialer] = [:]
+    /// 由 `registerCustom` 注册的四层隧道流式拨号器集合（WG/Tailnet/EasyTier 等），
+    /// 避免被流式上游热更新（`StreamProxyEngine.syncUpstreams` → `unregister`）误删。
+    private var customPolicies: Set<String> = []
     /// 策略 → 节点服务器地址、类型与是否纯 UDP 传输，供测速直接握手用。
     private var servers: [String: (host: String, port: UInt16, type: String, udpOnly: Bool)] = [:]
     /// 策略名（含策略组名）→ 具体节点的解析器，由 MergedProvider 注入。
@@ -347,6 +350,7 @@ final class DialerRegistry: @unchecked Sendable {
             servers.removeValue(forKey: policy)
         }
         dialers[policy] = d
+        customPolicies.remove(policy)
         rejections.removeValue(forKey: policy)
         chainRejections.removeValue(forKey: policy)
         lock.unlock()
@@ -384,12 +388,14 @@ final class DialerRegistry: @unchecked Sendable {
     func registerCustom(policy: String, dialer: ProxyDialer) {
         lock.lock()
         dialers[policy] = dialer
+        customPolicies.insert(policy)
         lock.unlock()
         Diag.log("proxy", "注册隧道流式拨号器「\(policy)」")
     }
 
     func unregisterCustom(policy: String) {
         lock.lock()
+        customPolicies.remove(policy)
         dialers.removeValue(forKey: policy)
         lock.unlock()
     }
@@ -476,9 +482,12 @@ final class DialerRegistry: @unchecked Sendable {
     }
 
     /// 移除某个策略的原生实现（上游配置变更 / 节点被删除时）。
+    /// 不删除 `registerCustom` 注册的四层隧道拨号器，由 `unregisterCustom` 单独管理。
     func unregister(policy: String) {
         lock.lock()
-        dialers.removeValue(forKey: policy)
+        if !customPolicies.contains(policy) {
+            dialers.removeValue(forKey: policy)
+        }
         servers.removeValue(forKey: policy)
         rejections.removeValue(forKey: policy)
         chainRejections.removeValue(forKey: policy)
@@ -867,6 +876,7 @@ final class DialerRegistry: @unchecked Sendable {
     func removeAll() {
         lock.lock()
         dialers.removeAll()
+        customPolicies.removeAll()
         servers.removeAll()
         rejections.removeAll()
         chainRejections.removeAll()
