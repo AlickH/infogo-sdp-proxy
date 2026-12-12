@@ -140,3 +140,11 @@ Release 后需要重装后台服务，单端口快路径才会生效（旧 helpe
   RuleSetCacheWatcher 文件 FD 上限 64；超时 work item 先校验 batch 存在。
 
 最新代码提交 `14b426e`；以上改动尚未安装到真机。
+
+## 2026-12-12 13:36 安装记录
+
+- 已用 Release 构建安装 `/Applications/Flame.app`（HEAD `3490da0`），NE 重启后
+  Connected；10 MB 实网探针完成，NE CPU 增量约 0.79 s，未出现发送停滞/空转。
+- 后台 `/Library/Application Support/Flame/FlameHelper` 仍是旧二进制，
+  `/mapping?port=` 返回整表；NE 的整表回退生效。要让单端口快路径生效，
+  需要用新安装包重装后台服务（需要管理员权限）。
