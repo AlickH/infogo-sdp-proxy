@@ -1440,10 +1440,11 @@ final class H2ServerStream: @unchecked Sendable {
                         guard await sendChunk(body, final: false) else { return }
                     }
                     if done {
-                        // chunked 终止块已经代表响应结束，后续 finishResponse
-                        // 不应再补一次 END_STREAM。
-                        lock.withH2Lock { responseEnded = true }
+                        // 先真正发出 END_STREAM 再标记 responseEnded：并发进来的
+                        // finishResponse 看到 responseEnded 就会直接返回并可能移除
+                        // 流，提前置位会让这里还没发出的终止帧被跳过。
                         _ = await sendChunk(Data(), final: true)
+                        lock.withH2Lock { responseEnded = true }
                         return
                     }
                     // 没有可发内容：等下一批字节（final 时收尾）。
