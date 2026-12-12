@@ -2426,27 +2426,9 @@ private struct KeystoreEditorSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text(draft.existing == nil ? "添加密钥 / 证书" : "编辑密钥 / 证书")
-                    .font(.system(size: 14, weight: .semibold))
-                Spacer()
-                if !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(KeystoreReference.make(name))
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.1), in: Capsule())
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
-
-            Divider()
-
             Form {
-                Section("基本信息") {
-                    TextField("名称（如 mitm-ca、ovpn-ca、ssh-main）", text: $name)
+                Section {
+                    TextField("名称", text: $name, prompt: Text("如 mitm-ca、ovpn-ca、ssh-main"))
                         .font(.system(size: 12, design: .monospaced))
                     Picker("类型", selection: $kind) {
                         ForEach(KeystoreKind.allCases, id: \.self) { k in
@@ -2455,23 +2437,24 @@ private struct KeystoreEditorSheet: View {
                     }
                     .pickerStyle(.menu)
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        Picker("保存位置", selection: $storage) {
-                            ForEach(KeystoreStorage.allCases, id: \.self) { s in
-                                Text(s.title).tag(s)
-                            }
+                    Picker("保存位置", selection: $storage) {
+                        ForEach(KeystoreStorage.allCases, id: \.self) { s in
+                            Label(s.title, systemImage: s == .keystore ? "lock.shield" : "doc.text").tag(s)
                         }
-                        .pickerStyle(.segmented)
-
+                    }
+                    .pickerStyle(.menu)
+                } header: {
+                    Text("基本信息")
+                } footer: {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(storage.detail)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
                         if storage == .profile && store.activeIsSubscription {
                             Text("当前激活的是订阅配置，无法写入配置文件，请改选「密钥库」。")
-                                .font(.system(size: 10))
                                 .foregroundStyle(.orange)
                         }
                     }
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
                 }
 
                 Section {
@@ -2509,11 +2492,11 @@ private struct KeystoreEditorSheet: View {
                         )
 
                     if kind.supportsPassphrase {
-                        SecureField("口令 / 密码（可选，如 .p12 或加密 SSH 私钥密码）", text: $passphrase)
+                        SecureField("口令", text: $passphrase, prompt: Text("可选，如 .p12 或加密 SSH 私钥密码"))
                             .font(.system(size: 12))
                     }
 
-                    TextField("备注（可选）", text: $note)
+                    TextField("备注", text: $note, prompt: Text("可选"))
                         .font(.system(size: 12))
                 } header: {
                     Text(kind == .mitmCA ? "PKCS#12 内容（Base64）" : "证书 / 密钥内容")
@@ -2543,7 +2526,7 @@ private struct KeystoreEditorSheet: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
         }
-        .frame(width: 540, height: 540)
+        .frame(width: 520, height: 500)
     }
 
     private func loadFromFile() {
@@ -2601,32 +2584,26 @@ private struct KeystoreBatchImportSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("批量导入 \(draft.items.count) 条证书与密钥")
-                    .font(.system(size: 14, weight: .semibold))
-                Spacer()
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
-
-            Divider()
-
             Form {
-                Section("保存位置") {
-                    Picker("保存到", selection: $storage) {
+                Section {
+                    Picker("保存位置", selection: $storage) {
                         ForEach(KeystoreStorage.allCases, id: \.self) { s in
-                            Text(s.title).tag(s)
+                            Label(s.title, systemImage: s == .keystore ? "lock.shield" : "doc.text").tag(s)
                         }
                     }
-                    .pickerStyle(.segmented)
-                    Text(storage.detail)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                    if storage == .profile && store.activeIsSubscription {
-                        Text("当前激活的是订阅配置，无法写入配置文件，请改选「密钥库」。")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.orange)
+                    .pickerStyle(.menu)
+                } header: {
+                    Text("批量导入（\(draft.items.count) 条）")
+                } footer: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(storage.detail)
+                        if storage == .profile && store.activeIsSubscription {
+                            Text("当前激活的是订阅配置，无法写入配置文件，请改选「密钥库」。")
+                                .foregroundStyle(.orange)
+                        }
                     }
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
                 }
 
                 Section("识别到的条目") {
@@ -2711,33 +2688,26 @@ private struct MITMCAImportSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("导入当前 MITM CA 证书")
-                    .font(.system(size: 14, weight: .semibold))
-                Spacer()
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
-
-            Divider()
-
             Form {
-                Section("导出设置") {
-                    TextField("条目名称", text: $name)
+                Section {
+                    TextField("名称", text: $name, prompt: Text("如 flame-mitm-ca"))
                         .font(.system(size: 12, design: .monospaced))
-                    SecureField("PKCS#12 保护密码", text: $password)
+                    SecureField("保护密码", text: $password, prompt: Text("PKCS#12 导出密码"))
                         .font(.system(size: 12))
                     Picker("保存位置", selection: $storage) {
                         ForEach(KeystoreStorage.allCases, id: \.self) { s in
-                            Text(s.title).tag(s)
+                            Label(s.title, systemImage: s == .keystore ? "lock.shield" : "doc.text").tag(s)
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .pickerStyle(.menu)
+                    TextField("备注", text: $note, prompt: Text("可选"))
+                        .font(.system(size: 12))
+                } header: {
+                    Text("导出当前 MITM CA")
+                } footer: {
                     Text(storage.detail)
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                    TextField("备注", text: $note)
-                        .font(.system(size: 12))
                 }
 
                 if !errorMessage.isEmpty {
