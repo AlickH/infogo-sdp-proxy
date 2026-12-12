@@ -707,8 +707,10 @@ final class DnsProxy: @unchecked Sendable {
     /// 所以直连的域名必须返回真实 IP，让它根本不进隧道。
     /// DNS 阶段的处置决定
     enum Decision {
-        /// 分配假 IP，走隧道
+        /// 分配假 IP，走隧道（需查询上游以保留 realIP 供 GEOIP/IP-CIDR/DIRECT 使用）
         case proxy
+        /// 显式命中非 DIRECT 流式代理域名规则：直接分配假 IP，不阻塞等上游真实 DNS
+        case proxyFast
         /// 返回 0.0.0.0，应用直接连不上
         case reject
         /// 返回真实 IP，由数据面按 IP 规则处理
@@ -1183,6 +1185,7 @@ final class DnsProxy: @unchecked Sendable {
 
         let forceRealIP = isAlwaysRealIP(domain)
         let mitmListed = isMITMListed(domain)
+        let isProxyDecision = (decision == .proxy || decision == .proxyFast)
 
         if case .ipv4(let ips) = hostHit, let firstIP = ips.first {
             if qtype == 28, let nodata = DnsMessage.noDataResponse(query) {
@@ -1197,7 +1200,7 @@ final class DnsProxy: @unchecked Sendable {
                     completion(null)
                     return true
                 }
-                if decision != .reject, (decision == .proxy || mitmListed),
+                if decision != .reject, (isProxyDecision || mitmListed),
                    !forceRealIP, let fake = pool.allocate(domain: domain) {
                     pool.setRealIPs(domain: domain, ips: ips)
                     if let fakeResp = DnsMessage.rewriteARecord(query, ip: fake) {
@@ -1246,13 +1249,13 @@ final class DnsProxy: @unchecked Sendable {
             completion(nodata)
             return true
         }
-        if (qtype == 64 || qtype == 65), !isAllowDNSSVCB, decision == .proxy, !forceRealIP,
+        if (qtype == 64 || qtype == 65), !isAllowDNSSVCB, isProxyDecision, !forceRealIP,
            let nodata = DnsMessage.noDataResponse(query) {
             Diag.log("dns", "\(domain) TYPE\(qtype) → NODATA（代理域避免 ipv4hint/ipv6hint 绕过 fake-IP）")
             completion(nodata)
             return true
         }
-        if qtype == 28, decision == .proxy, !forceRealIP {
+        if qtype == 28, isProxyDecision, !forceRealIP {
             if isFakeIPv6Enabled {
                 // 策略性伪造的 AAAA 响应不进入 DNSResponseCache。
                 guard let fake6 = pool.allocateIPv6(domain: domain),
@@ -1270,11 +1273,22 @@ final class DnsProxy: @unchecked Sendable {
                 return true
             }
         }
+        // 显式命中非 DIRECT 流式代理域名规则：直接分配假 IP，不等待上游 DNS（避免国内上游慢/丢包/污染导致首开失败）。
+        if qtype == 1, decision == .proxyFast, !forceRealIP {
+            guard let fake = pool.allocate(domain: domain),
+                  let fakeResp = DnsMessage.rewriteARecord(query, ip: fake) else {
+                completion(nil)
+                return true
+            }
+            Diag.log("dns", "\(domain) ⇒ 假IP \(fake) (直发，跳过上游)")
+            completion(fakeResp)
+            return true
+        }
         // 名单内的 A 记录即使 decision 为 .pass 也分配假 IP：连接必经隧道，
         // 由规则引擎在数据面再判出口（与 MITM 解密名单的连接同路）。
         // .reject 仍由 deliverUpstreamResponse 回 0.0.0.0，这里显式排除。
         let wantsFake = (qtype == 1) && !forceRealIP && decision != .reject
-            && (decision == .proxy || mitmListed)
+            && (isProxyDecision || mitmListed)
         // 直连域名拿到的地址必须是真的：假 IP 段里的地址是不可路由的本机
         // 标记，应用连过去只会进我们自己的 utun，而 DIRECT 无法从隧道里
         // 发出去（这正是「直连超时」的根因）。上游若返回假 IP 段地址

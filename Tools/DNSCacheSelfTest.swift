@@ -314,6 +314,33 @@ struct DNSCacheSelfTest {
               }) == true,
               "P2: makeIPv6Settings(fakeIPv6: true) adds fdfe:dcba:9876::1/64 and fdfe:dcba:9876::/64 route")
 
+        // 9. noDataResponse strips EDNS0 OPT additional section (no trailing extra bytes)
+        var qWithOPT = DnsMessage.buildQuery("google.com", qtype: 65)
+        let qNoOPTLen = qWithOPT.count
+        qWithOPT[10] = 0x00; qWithOPT[11] = 0x01 // ARCOUNT = 1
+        // Append 11-byte EDNS0 OPT record (root name 0x00, type=41, UDP=4096, ext=0, rdlen=0)
+        qWithOPT.append(contentsOf: [0x00, 0x00, 0x29, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        let nodataClean = DnsMessage.noDataResponse(qWithOPT)
+        check(nodataClean != nil && nodataClean!.count == qNoOPTLen && DnsMessage.be16(nodataClean!, 10) == 0,
+              "noDataResponse strips EDNS0 OPT trailing bytes (len=\(nodataClean?.count ?? -1), expected=\(qNoOPTLen))")
+
+        // 10. proxyFast returns FakeIP immediately without querying upstream
+        let fastProxy = DnsProxy(pool: FakeIPPool(capacity: 16, capacity6: 16, fileURL: nil), upstreams: ["1.1.1.1"])
+        fastProxy.decide = { _, _ in .proxyFast }
+        nonisolated(unsafe) var upstreamCalled = false
+        fastProxy.testUpstreamOverride = { _, _, cb in
+            upstreamCalled = true
+            cb(nil)
+        }
+        let qFast = DnsMessage.buildQuery("fast.example.com", qtype: 1)
+        let semFast = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var fastResp: Data?
+        _ = fastProxy.handle(query: qFast) { resp in fastResp = resp; semFast.signal() }
+        _ = semFast.wait(timeout: .now() + 2)
+        let fastAns = fastResp.map { DnsMessage.parseAnswers($0) } ?? []
+        check(!upstreamCalled && fastAns.count == 1 && fastAns[0].ip.hasPrefix("198.18."),
+              "proxyFast returns FakeIP immediately without upstream query (\(fastAns.first?.ip ?? "nil"))")
+
         print("ALL DNS CACHE TESTS PASSED")
     }
 }

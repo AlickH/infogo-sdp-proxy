@@ -371,14 +371,27 @@ extension DnsMessage {
     /// 用于代理域的 AAAA 查询：我们只有 IPv4 fake-IP，不能把真实 IPv6
     /// 交给应用，否则应用会优先走 IPv6、绕过代理或卡在 TUN 里等超时。
     static func noDataResponse(_ query: Data) -> Data? {
-        guard query.count >= 12 else { return nil }
-        var out = Data(query)
-        out[2] = 0x81  // QR=1, RD=1
-        out[3] = 0x80  // RA=1, rcode=0
-        out[6] = 0; out[7] = 0  // ANCOUNT
-        out[8] = 0; out[9] = 0  // NSCOUNT
-        out[10] = 0; out[11] = 0 // ARCOUNT
-        return out
+        query.withUnsafeBytes { raw -> Data? in
+            guard raw.count >= 12 else { return nil }
+            let qdcount = Int(be16Raw(raw, 4))
+            var offset = 12
+            for _ in 0..<qdcount {
+                guard skipNameRaw(raw, &offset), offset + 4 <= raw.count else { return nil }
+                offset += 4
+            }
+            var out = Data(count: offset)
+            out.withUnsafeMutableBytes { dstRaw in
+                guard let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let src = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                memcpy(dst, src, offset)
+                dst[2] = 0x81            // QR=1, RD=1
+                dst[3] = 0x80            // RA=1, rcode=0
+                dst[6] = 0; dst[7] = 0   // ANCOUNT = 0
+                dst[8] = 0; dst[9] = 0   // NSCOUNT = 0
+                dst[10] = 0; dst[11] = 0 // ARCOUNT = 0
+            }
+            return out
+        }
     }
 
     /// 解析首个 Question 的 (name, qtype, qclass)。

@@ -1280,7 +1280,8 @@ final class PacketDispatcher: @unchecked Sendable {
         // 这里只取判定结果，**不计数**：DNS 阶段还没有连接身份
         // （五元组尚未产生），真正的命中在数据面按连接记一次。
         // 两处都记会让同一条连接被算两次。
-        let result = rules.outbound(for: ctx) ?? rules.finalOutbound
+        let matched = rules.matchedRule(for: ctx)
+        let result = matched.map { rules.outbound(for: $0, context: ctx) } ?? rules.finalOutbound
         // skip-proxy 域名仅在未命中专用隧道/SDP 节点时放行，避免 `*.cn` 截胡企业 SDP 域名。
         if isSkipped(domain) {
             let isDedicated: Bool = {
@@ -1298,8 +1299,12 @@ final class PacketDispatcher: @unchecked Sendable {
         }
         Diag.log("dns", "判定 \(domain)：\(result?.displayName ?? "无命中")")
         switch result {
-        case .tunnel, .stream:
+        case .tunnel:
             return .proxy
+        case .stream:
+            // 显式命中域名规则且落入非 DIRECT 流式代理时，数据面直接按域名拨号，
+            // 无需在 DNS 阶段阻塞等待上游真实 IP。
+            return matched != nil ? .proxyFast : .proxy
         case .reject(let mode):
             // REJECT-DROP（或高频自动升级为 DROP 的主机）需要把连接拉进 TUN 后在数据面静默丢弃，
             // 不能在 DNS 层回 0.0.0.0（否则客户端立即收到连接失败并触发激进重试风暴）。
