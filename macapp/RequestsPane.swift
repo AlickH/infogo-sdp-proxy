@@ -2686,16 +2686,41 @@ struct AppAttribution: Decodable, Equatable {
     /// 其它进程复用，避免把历史请求标成后来占用该端口的 App。
     let lastSeen: Int64?
 
+    private nonisolated(unsafe) static let liveNames = NSCache<NSNumber, NSString>()
+
+    /// `Web App.app` 是 Safari Web App 的共享宿主进程，helper 只能看到这个
+    /// 通用可执行文件。真正的 Web App 名称在 `NSRunningApplication` 里，
+    /// 例如 DeepSeek Harness、Gemini。
+    private static func runningAppName(pid: Int) -> String? {
+        let key = NSNumber(value: pid)
+        if let cached = liveNames.object(forKey: key) {
+            return cached.length > 0 ? cached as String : nil
+        }
+        let name = NSRunningApplication(processIdentifier: pid_t(pid))?.localizedName
+        liveNames.setObject((name ?? "") as NSString, forKey: key)
+        return name
+    }
+
     /// 优先解析最外层 `.app` 名称，让 Electron/子进程（如 `language_server`、`Antigravity Helper`）显示为宿主 App 名。
     var displayName: String {
-        if let path, !path.isEmpty, let range = path.range(of: ".app/") {
-            let prefix = String(path[..<range.lowerBound])
+        let rawName = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawPath = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if (rawName == "Web App" || rawPath.contains("/Web App.app/")),
+           let pid,
+           let live = Self.runningAppName(pid: pid) {
+            return live
+        }
+        if rawPath.contains(".xpc/"), rawName.hasPrefix("com.apple.") {
+            return String(rawName.dropFirst("com.apple.".count))
+        }
+        if !rawPath.isEmpty, let range = rawPath.range(of: ".app/") {
+            let prefix = String(rawPath[..<range.lowerBound])
             if !prefix.contains(".framework/") {
                 let bundleName = URL(fileURLWithPath: prefix).lastPathComponent
                 if !bundleName.isEmpty { return bundleName }
             }
         }
-        let rawName = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if rawName.hasPrefix("com.apple.WebKit") { return "WebKit" }
         if !rawName.isEmpty { return rawName }
         let bid = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
