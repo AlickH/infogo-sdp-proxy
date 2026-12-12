@@ -145,6 +145,8 @@ Release 后需要重装后台服务，单端口快路径才会生效（旧 helpe
 
 - 已用 Release 构建安装 `/Applications/Flame.app`（HEAD `3490da0`），NE 重启后
   Connected；10 MB 实网探针完成，NE CPU 增量约 0.79 s，未出现发送停滞/空转。
-- 后台 `/Library/Application Support/Flame/FlameHelper` 仍是旧二进制，
-  `/mapping?port=` 返回整表；NE 的整表回退生效。要让单端口快路径生效，
-  需要用新安装包重装后台服务（需要管理员权限）。
+- 后台 `/Library/Application Support/Flame/FlameHelper` 已用
+  `dist/FlameHelper.pkg` 重装（root:wheel，launchd running）。验证
+  `/mapping?port=12345` 返回 `{}`，`/mapping?port=59897` 返回单条
+  `lastSeen/name/path/pid/port/updatedAt`；单端口快路径已生效，NE 的
+  整表回退保留作为旧 helper 兼容路径。安装 helper 不影响正在运行的隧道。
