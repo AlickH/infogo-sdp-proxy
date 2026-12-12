@@ -109,10 +109,27 @@ struct SettingsPane: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+
+                Toggle(isOn: Binding(
+                    get: { keystore.isICloudSyncEnabled },
+                    set: { keystore.setICloudSyncEnabled($0) }
+                )) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "key.icloud")
+                            .frame(width: 20)
+                            .foregroundStyle(keystore.isICloudSyncEnabled ? Color.accentColor : Color.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("iCloud 钥匙串同步密钥库").font(.system(size: 12))
+                            Text(keystore.syncSubtitle)
+                                .font(.system(size: 10))
+                                .foregroundStyle(keystore.syncErrorMessage != nil ? Color.orange : Color.secondary)
+                        }
+                    }
+                }
             } header: {
                 Text("密钥与证书")
             } footer: {
-                Text("支持按条目选择保存在本机密钥库（Keychain）或当前配置文件 [Keystore] 段，并在节点与 MITM 中通过 keystore:<名称> 引用。")
+                Text("保存在「配置文件」的证书会随 iCloud Drive 同步；保存在「密钥库」的证书可在此开启 iCloud 钥匙串同步，并在节点与 MITM 中通过 keystore:<名称> 引用。")
             }
 
             Section {
@@ -2050,6 +2067,7 @@ struct KeystorePage: View {
             }
         }
         .onAppear {
+            keystore.reloadFromKeychain()
             if !isUnlocked && !hasAttemptedInitialAuth {
                 hasAttemptedInitialAuth = true
                 authenticate()

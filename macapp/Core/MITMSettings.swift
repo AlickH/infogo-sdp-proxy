@@ -615,22 +615,99 @@ final class KeystoreStore: ObservableObject {
 
     private nonisolated static let keychainService = "com.alick.flame.keystore"
     private nonisolated static let keychainAccount = "items"
+    private nonisolated static let syncEnabledKey = "keystore.icloudSyncEnabled"
 
     @Published private(set) var localItems: [KeystoreItem] = []
+    @Published private(set) var isICloudSyncEnabled: Bool = false
+    @Published private(set) var syncErrorMessage: String? = nil
+
+    var syncSubtitle: String {
+        if let err = syncErrorMessage, !err.isEmpty {
+            return err
+        }
+        return isICloudSyncEnabled
+            ? "已开启 · 通过 Apple iCloud 钥匙串在同账号 Mac 间端到端加密同步"
+            : "仅保存在本机钥匙串，开启后通过 iCloud 钥匙串跨设备同步"
+    }
 
     private init() {
+        isICloudSyncEnabled = UserDefaults.standard.bool(forKey: Self.syncEnabledKey)
         localItems = Self.loadLocalItemsSync()
     }
 
-    /// 线程安全地从本机 Keychain 读取密钥库条目（供 `ProfileStore.persistMerged` 等后台路径调用）。
-    nonisolated static func loadLocalItemsSync() -> [KeystoreItem] {
-        let query: [String: Any] = [
+    func reloadFromKeychain() {
+        let fresh = Self.loadLocalItemsSync()
+        if fresh != localItems {
+            localItems = fresh
+            ProfileStore.shared.refreshResolvedKeystore()
+        }
+    }
+
+    func setICloudSyncEnabled(_ enabled: Bool) {
+        syncErrorMessage = nil
+        if enabled {
+            let remote = Self.readItemsSync(synchronizable: true)
+            let merged = Self.mergeItems(local: localItems, remote: remote)
+            let status = Self.saveItemsSync(merged, synchronizable: true)
+            guard status == errSecSuccess else {
+                isICloudSyncEnabled = false
+                UserDefaults.standard.set(false, forKey: Self.syncEnabledKey)
+                syncErrorMessage = "无法写入 iCloud 钥匙串（状态码 \(status)），请确认已在系统设置开启「iCloud 密码与钥匙串」"
+                return
+            }
+            isICloudSyncEnabled = true
+            UserDefaults.standard.set(true, forKey: Self.syncEnabledKey)
+            localItems = merged
+            ProfileStore.shared.refreshResolvedKeystore()
+            AppModel.shared?.applyProfileChange()
+        } else {
+            let status = Self.saveItemsSync(localItems, synchronizable: false)
+            if status == errSecSuccess {
+                Self.deleteItemsSync(synchronizable: true)
+            }
+            isICloudSyncEnabled = false
+            UserDefaults.standard.set(false, forKey: Self.syncEnabledKey)
+            ProfileStore.shared.refreshResolvedKeystore()
+            AppModel.shared?.applyProfileChange()
+        }
+        objectWillChange.send()
+    }
+
+    private nonisolated static func mergeItems(local: [KeystoreItem], remote: [KeystoreItem]) -> [KeystoreItem] {
+        var map: [String: KeystoreItem] = [:]
+        for item in remote {
+            map[item.name.lowercased()] = item
+        }
+        for item in local {
+            let key = item.name.lowercased()
+            if let existing = map[key] {
+                map[key] = item.updatedAt >= existing.updatedAt ? item : existing
+            } else {
+                map[key] = item
+            }
+        }
+        return map.values.sorted {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    private nonisolated static func keychainBaseQuery(synchronizable: Bool) -> [String: Any] {
+        var q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
             kSecAttrAccount as String: keychainAccount,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
         ]
+        if synchronizable {
+            q[kSecUseDataProtectionKeychain as String] = true
+            q[kSecAttrSynchronizable as String] = kCFBooleanTrue
+        }
+        return q
+    }
+
+    private nonisolated static func readItemsSync(synchronizable: Bool) -> [KeystoreItem] {
+        var query = keychainBaseQuery(synchronizable: synchronizable)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         guard status == errSecSuccess, let data = result as? Data,
@@ -644,28 +721,47 @@ final class KeystoreStore: ObservableObject {
         }
     }
 
-    private static func saveLocalItemsSync(_ items: [KeystoreItem]) {
+    @discardableResult
+    private nonisolated static func saveItemsSync(_ items: [KeystoreItem], synchronizable: Bool) -> OSStatus {
         let normalized = items.map { item -> KeystoreItem in
             var copy = item
             copy.storage = .keystore
             return copy
         }
-        let base: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
-        ]
+        let base = keychainBaseQuery(synchronizable: synchronizable)
         if normalized.isEmpty {
-            SecItemDelete(base as CFDictionary)
-            return
+            let del = SecItemDelete(base as CFDictionary)
+            return (del == errSecSuccess || del == errSecItemNotFound) ? errSecSuccess : del
         }
-        guard let data = try? JSONEncoder().encode(normalized) else { return }
-        let status = SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        guard let data = try? JSONEncoder().encode(normalized) else { return errSecParam }
+        var status = SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecItemNotFound {
             var add = base
             add[kSecValueData as String] = data
             add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-            SecItemAdd(add as CFDictionary, nil)
+            status = SecItemAdd(add as CFDictionary, nil)
+        }
+        return status
+    }
+
+    private nonisolated static func deleteItemsSync(synchronizable: Bool) {
+        let base = keychainBaseQuery(synchronizable: synchronizable)
+        SecItemDelete(base as CFDictionary)
+    }
+
+    /// 线程安全地从本机或 iCloud 钥匙串读取密钥库条目（供 `ProfileStore.persistMerged` 等后台路径调用）。
+    nonisolated static func loadLocalItemsSync() -> [KeystoreItem] {
+        let preferSync = UserDefaults.standard.bool(forKey: syncEnabledKey)
+        let primary = readItemsSync(synchronizable: preferSync)
+        if !primary.isEmpty { return primary }
+        return readItemsSync(synchronizable: !preferSync)
+    }
+
+    private static func saveLocalItemsSync(_ items: [KeystoreItem]) {
+        let preferSync = UserDefaults.standard.bool(forKey: syncEnabledKey)
+        let status = saveItemsSync(items, synchronizable: preferSync)
+        if preferSync && status != errSecSuccess {
+            _ = saveItemsSync(items, synchronizable: false)
         }
     }
 
