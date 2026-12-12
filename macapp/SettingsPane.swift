@@ -79,8 +79,6 @@ struct SettingsPane: View {
                 }
             } header: {
                 Text("配置")
-            } footer: {
-                Text("每份配置是一套完整的代理、策略组与规则。开启 iCloud Drive 后，完整配置原文将自动同步至「iCloud Drive / Flame」，也可直接在 Finder 中放入或编辑 .conf / .yaml 文件。")
             }
 
             Section {
@@ -95,11 +93,11 @@ struct SettingsPane: View {
                             .foregroundStyle(.secondary)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("密钥库").font(.system(size: 12))
-                            Text(localCount + profileCount == 0
-                                 ? "集中管理 MITM CA、OpenVPN、SSH 等证书与密钥"
-                                 : "本机密钥库 \(localCount) · 当前配置 \(profileCount)")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
+                            if localCount + profileCount > 0 {
+                                Text("本机密钥库 \(localCount) · 当前配置 \(profileCount)")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         Spacer()
                         Image(systemName: "chevron.right")
@@ -120,16 +118,16 @@ struct SettingsPane: View {
                             .foregroundStyle(keystore.isICloudSyncEnabled ? Color.accentColor : Color.secondary)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("iCloud 钥匙串同步密钥库").font(.system(size: 12))
-                            Text(keystore.syncSubtitle)
-                                .font(.system(size: 10))
-                                .foregroundStyle(keystore.syncErrorMessage != nil ? Color.orange : Color.secondary)
+                            if let err = keystore.syncErrorMessage, !err.isEmpty {
+                                Text(err)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.orange)
+                            }
                         }
                     }
                 }
             } header: {
                 Text("密钥与证书")
-            } footer: {
-                Text("保存在「配置文件」的证书会随 iCloud Drive 同步；保存在「密钥库」的证书可在此开启 iCloud 钥匙串同步，并在节点与 MITM 中通过 keystore:<名称> 引用。")
             }
 
             Section {
@@ -140,13 +138,8 @@ struct SettingsPane: View {
                         Image(systemName: "square.stack.3d.down.right")
                             .frame(width: 20)
                             .foregroundStyle(.secondary)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("解密抓包")
-                                .font(.system(size: 12))
-                            Text("浏览解密的请求、响应头与正文，导出 HAR")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
-                        }
+                        Text("解密抓包")
+                            .font(.system(size: 12))
                         Spacer()
                         Image(systemName: "chevron.right")
                             .font(.system(size: 10, weight: .semibold))
@@ -168,12 +161,7 @@ struct SettingsPane: View {
                         Image(systemName: policyNotifier.isEnabled ? "bell.badge" : "bell")
                             .frame(width: 20)
                             .foregroundStyle(policyNotifier.isEnabled ? Color.accentColor : Color.secondary)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("策略自动切换通知").font(.system(size: 12))
-                            Text("自动测速、故障转移或智能选优切换节点时发送系统通知。")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
-                        }
+                        Text("策略自动切换通知").font(.system(size: 12))
                     }
                 }
 
@@ -194,11 +182,6 @@ struct SettingsPane: View {
                 }
             } header: {
                 Text("通知")
-            } footer: {
-                Text("仅在代理组自动切换节点时触发；可在单个代理组的「选项」中单独关闭。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
             .onAppear {
                 policyNotifier.refreshAuthorizationStatus()
@@ -209,12 +192,8 @@ struct SettingsPane: View {
                     Image(systemName: "list.number")
                         .frame(width: 20)
                         .foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("最近请求保留条数")
-                        Text("超出后覆盖最旧的记录")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    }
+                    Text("最近请求保留条数")
+                        .font(.system(size: 12))
                     Spacer()
                     Stepper(value: $requestLimit,
                             in: RequestsLimit.range,
@@ -227,11 +206,6 @@ struct SettingsPane: View {
                 }
             } header: {
                 Text("最近请求")
-            } footer: {
-                Text("请求记录保存在隧道核心内存里，隧道断开即清空。条数越多，占用的内存越大。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Section {
@@ -246,11 +220,6 @@ struct SettingsPane: View {
                 .pickerStyle(.menu)
             } header: {
                 Text("日志")
-            } footer: {
-                Text("控制本机隧道核心与网络事件日志的详细程度，不随配置切换变化；选择「默认」时跟随当前配置的日志级别。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Section {
@@ -279,7 +248,7 @@ struct SettingsPane: View {
             } header: {
                 Text("增强服务")
             } footer: {
-                Text("可选的本地守护进程，用于支持请求来源应用识别、局域网透明旁路由与 DHCP 接管。未安装时不影响核心代理功能。")
+                Text("用于支持请求来源应用识别、局域网透明旁路由与 DHCP 接管，未安装时不影响核心代理功能。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
