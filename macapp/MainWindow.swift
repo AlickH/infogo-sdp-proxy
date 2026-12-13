@@ -276,14 +276,14 @@ final class MainSplitViewController: NSSplitViewController, NSToolbarDelegate {
             state.isSidebarCollapsed = isCollapsed
         }
 
-        let buttonSize: CGFloat = 34
+        let buttonSize: CGFloat = 38
         let minX = zoomButton.frame.maxX + 10
         let targetX: CGFloat
         if isCollapsed {
             targetX = zoomButton.frame.maxX + 12
         } else {
             let sidebarWidth = splitView.arrangedSubviews.first?.frame.width ?? 210
-            targetX = max(minX, sidebarWidth - buttonSize - 10)
+            targetX = max(minX, sidebarWidth - buttonSize - 8)
         }
         let targetY = round(closeButton.frame.midY - buttonSize / 2)
         let newFrame = NSRect(x: round(targetX), y: targetY, width: buttonSize, height: buttonSize)
@@ -453,17 +453,20 @@ private struct SidebarTitlebarToggleButton: View {
         if #available(macOS 26.0, *) {
             Button(action: action) {
                 Image(systemName: "sidebar.left")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .frame(width: 28, height: 28)
+                    .font(.system(size: 16, weight: .regular))
+                    .foregroundStyle(.primary)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Circle())
             }
-            .buttonStyle(.glass)
-            .buttonBorderShape(.circle)
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: .circle)
+            .frame(width: 36, height: 36)
             .help("显示或隐藏边栏")
         } else {
             Button(action: action) {
                 Image(systemName: "sidebar.left")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .frame(width: 28, height: 28)
+                    .font(.system(size: 16, weight: .regular))
+                    .frame(width: 32, height: 32)
             }
             .buttonStyle(.borderless)
             .help("显示或隐藏边栏")
