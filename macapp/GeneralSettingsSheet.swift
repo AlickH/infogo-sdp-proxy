@@ -186,7 +186,7 @@ struct GeneralPane: View {
             generalToggleCard(
                 icon: "desktopcomputer",
                 gradient: MetricTileGradient.blue,
-                title: "同时设置系统 SOCKS 代理",
+                title: "系统 SOCKS 代理",
                 subtitle: "系统代理模式同步配置 SOCKS",
                 helpText: "系统代理模式下同步配置 macOS 系统 SOCKS 代理，需启用后台增强助手。",
                 isOn: Binding(
