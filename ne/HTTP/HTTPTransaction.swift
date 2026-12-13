@@ -115,6 +115,11 @@ struct HTTPTransaction {
     var processPath: String? = nil
     var processPid: Int32? = nil
 
+    /// WebSocket 帧与重组消息（101 升级后旁路记录）。仅抓包开启时记录；
+    /// 内存预览与落盘会话共用这一份，截断上限见 `WSFrameTap`。
+    var wsFrames: [WSFrameRecord] = []
+    var wsMessages: [WSMessageRecord] = []
+
     /// 请求侧快照。头本身不保留（可能含 Cookie/Token），只保留规则需要和
     /// UI 展示必需的字段，其余按需从抓包会话取。
     struct Request {

@@ -880,6 +880,27 @@ struct CapturePane: View {
                 }
                 .scrollIndicators(.hidden)
             }
+            if respSubTab == .body, let wsFrames = detail.record.wsFrames, !wsFrames.isEmpty {
+                Divider()
+                ScrollView {
+                    MITMWebSocketSectionView(
+                        frames: wsFrames.map {
+                            WSFramePayload(direction: $0.direction, offsetMs: $0.offsetMs,
+                                           opcode: $0.opcode, fin: $0.fin, rsv1: $0.rsv1,
+                                           payloadBase64: $0.payloadBase64,
+                                           payloadSize: $0.payloadSize, truncated: $0.truncated)
+                        },
+                        messages: (detail.record.wsMessages ?? []).map {
+                            WSMessagePayload(direction: $0.direction, offsetMs: $0.offsetMs,
+                                             opcode: $0.opcode, payloadBase64: $0.payloadBase64,
+                                             payloadSize: $0.payloadSize,
+                                             compressed: $0.compressed, truncated: $0.truncated)
+                        }
+                    )
+                    .padding(10)
+                }
+                .frame(maxHeight: 340)
+            }
         }
     }
 

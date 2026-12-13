@@ -2466,6 +2466,33 @@ extension MergedProvider: ExternalControllerBackend {
         if let processName = r.processName { dict["processName"] = processName }
         if let processPath = r.processPath { dict["processPath"] = processPath }
         if let processPid = r.processPid { dict["processPid"] = Int(processPid) }
+        if let frames = r.wsFrames, !frames.isEmpty {
+            dict["wsFrames"] = frames.map { frame in
+                [
+                    "direction": frame.direction,
+                    "offsetMs": frame.offsetMs,
+                    "opcode": frame.opcode,
+                    "fin": frame.fin,
+                    "rsv1": frame.rsv1,
+                    "payloadBase64": frame.payloadBase64,
+                    "payloadSize": frame.payloadSize,
+                    "truncated": frame.truncated,
+                ] as [String: Any]
+            }
+        }
+        if let messages = r.wsMessages, !messages.isEmpty {
+            dict["wsMessages"] = messages.map { message in
+                [
+                    "direction": message.direction,
+                    "offsetMs": message.offsetMs,
+                    "opcode": message.opcode,
+                    "payloadBase64": message.payloadBase64,
+                    "payloadSize": message.payloadSize,
+                    "compressed": message.compressed,
+                    "truncated": message.truncated,
+                ] as [String: Any]
+            }
+        }
         return dict
     }
 

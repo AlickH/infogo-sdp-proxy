@@ -445,6 +445,12 @@ final class CaptureRecorder: @unchecked Sendable {
         if let processPid = transaction.processPid {
             record["processPid"] = Int(processPid)
         }
+        if !transaction.wsFrames.isEmpty {
+            record["wsFrames"] = TransactionStore.wsFrameDicts(transaction.wsFrames)
+        }
+        if !transaction.wsMessages.isEmpty {
+            record["wsMessages"] = TransactionStore.wsMessageDicts(transaction.wsMessages)
+        }
         if let headers = transaction.headers {
             record["headersKey"] = headers.key
             record["headers"] = [

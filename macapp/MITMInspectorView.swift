@@ -2,6 +2,217 @@ import SwiftUI
 import AppKit
 import CryptoKit
 
+/// WebSocket 帧详情（NE 旁路记录回传）。
+struct WSFramePayload: Decodable, Sendable, Identifiable {
+    let direction: String
+    let offsetMs: Int
+    let opcode: Int
+    let fin: Bool?
+    let rsv1: Bool?
+    let payloadBase64: String
+    let payloadSize: Int?
+    let truncated: Bool?
+
+    var id: String { "f-\(direction)-\(offsetMs)-\(opcode)-\(payloadSize ?? 0)" }
+    var data: Data? { Data(base64Encoded: payloadBase64) }
+    var isUp: Bool { direction == "up" }
+}
+
+/// WebSocket 重组消息详情（分片合并后；压缩消息为解压后字节）。
+struct WSMessagePayload: Decodable, Sendable, Identifiable {
+    let direction: String
+    let offsetMs: Int
+    let opcode: Int
+    let payloadBase64: String
+    let payloadSize: Int?
+    let compressed: Bool?
+    let truncated: Bool?
+
+    var id: String { "m-\(direction)-\(offsetMs)-\(opcode)-\(payloadSize ?? 0)" }
+    var data: Data? { Data(base64Encoded: payloadBase64) }
+    var isUp: Bool { direction == "up" }
+}
+
+/// WebSocket 帧/消息列表段：方向过滤、消息/帧切换、选中载荷解码查看。
+struct MITMWebSocketSectionView: View {
+    let frames: [WSFramePayload]
+    let messages: [WSMessagePayload]
+
+    @State private var directionFilter = "全部"
+    @State private var showMessages = true
+    @State private var selectedData: Data?
+    @State private var selectedOpcode = 1
+    @State private var selectedTitle = ""
+
+    private static let directionOptions = ["全部", "发送", "接收"]
+
+    private var visibleFrames: [WSFramePayload] {
+        frames.filter { directionFilter == "全部" || ($0.isUp && directionFilter == "发送") || (!$0.isUp && directionFilter == "接收") }
+    }
+
+    private var visibleMessages: [WSMessagePayload] {
+        messages.filter { directionFilter == "全部" || ($0.isUp && directionFilter == "发送") || (!$0.isUp && directionFilter == "接收") }
+    }
+
+    private func opcodeLabel(_ opcode: Int) -> String {
+        switch opcode {
+        case 0: return "续帧"
+        case 1: return "文本"
+        case 2: return "二进制"
+        case 8: return "关闭"
+        case 9: return "Ping"
+        case 10: return "Pong"
+        default: return "opcode \(opcode)"
+        }
+    }
+
+    private var selectedSnapshot: DecodedHTTPBodySnapshot? {
+        guard let selectedData else { return nil }
+        let formatted = HTTPBodyDecoder.format(
+            selectedData,
+            contentType: selectedOpcode == 1 ? "text/plain; charset=utf-8" : "application/octet-stream"
+        )
+        return DecodedHTTPBodySnapshot(
+            formatted: formatted,
+            originalSize: selectedData.count,
+            truncated: false,
+            contentType: selectedOpcode == 1 ? "text/plain; charset=utf-8" : "application/octet-stream",
+            contentEncoding: nil,
+            previewImage: { if case .image = formatted.kind { return NSImage(data: formatted.decodedData) }; return nil }()
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("WebSocket")
+                    .font(.system(size: 11, weight: .semibold))
+                Text("\(messages.count) 条消息 · \(frames.count) 帧")
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Picker("", selection: $directionFilter) {
+                    ForEach(Self.directionOptions, id: \.self) { option in
+                        Text(option).tag(option)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 150)
+                Picker("", selection: $showMessages) {
+                    Text("消息").tag(true)
+                    Text("帧").tag(false)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 110)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    if showMessages {
+                        if visibleMessages.isEmpty {
+                            Text("没有符合方向条件的消息")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(Array(visibleMessages.enumerated()), id: \.element.id) { index, message in
+                            Button {
+                                selectedData = message.data
+                                selectedOpcode = message.opcode
+                                selectedTitle = "\(message.isUp ? "发送" : "接收") · \(opcodeLabel(message.opcode))消息"
+                            } label: {
+                                rowLabel(directionUp: message.isUp, offsetMs: message.offsetMs,
+                                         title: opcodeLabel(message.opcode),
+                                         size: message.payloadSize ?? message.data?.count ?? 0,
+                                         badges: messageBadges(message))
+                            }
+                            .buttonStyle(.plain)
+                            .listRowBackground(index % 2 == 0 ? Color.clear : Color.primary.opacity(0.04))
+                        }
+                    } else {
+                        if visibleFrames.isEmpty {
+                            Text("没有符合方向条件的帧")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(Array(visibleFrames.enumerated()), id: \.element.id) { index, frame in
+                            Button {
+                                selectedData = frame.data
+                                selectedOpcode = frame.opcode == 0 ? 2 : frame.opcode
+                                selectedTitle = "\(frame.isUp ? "发送" : "接收") · \(opcodeLabel(frame.opcode))帧"
+                            } label: {
+                                rowLabel(directionUp: frame.isUp, offsetMs: frame.offsetMs,
+                                         title: opcodeLabel(frame.opcode) + (frame.fin == false ? "（未结束）" : ""),
+                                         size: frame.payloadSize ?? frame.data?.count ?? 0,
+                                         badges: frameBadges(frame))
+                            }
+                            .buttonStyle(.plain)
+                            .listRowBackground(index % 2 == 0 ? Color.clear : Color.primary.opacity(0.04))
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: 220)
+            if selectedData != nil {
+                MITMDecodedBodySectionView(title: selectedTitle, snapshot: selectedSnapshot)
+            }
+        }
+        .padding(10)
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func messageBadges(_ message: WSMessagePayload) -> [String] {
+        var badges: [String] = []
+        if message.compressed == true { badges.append("deflate") }
+        if message.truncated == true { badges.append("截断") }
+        if let preview = previewText(message.data), !preview.isEmpty {
+            badges.append(preview)
+        }
+        return badges
+    }
+
+    private func frameBadges(_ frame: WSFramePayload) -> [String] {
+        var badges: [String] = []
+        if frame.rsv1 == true { badges.append("RSV1") }
+        if frame.truncated == true { badges.append("截断") }
+        return badges
+    }
+
+    private func previewText(_ data: Data?) -> String? {
+        guard let data, let text = String(data: data.prefix(60), encoding: .utf8) else { return nil }
+        return text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+    }
+
+    private func rowLabel(directionUp: Bool, offsetMs: Int, title: String, size: Int, badges: [String]) -> some View {
+        HStack(spacing: 6) {
+            Text(directionUp ? "↑ 发送" : "↓ 接收")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(directionUp ? Color.accentColor : Color.secondary)
+                .frame(width: 52, alignment: .leading)
+            Text("+\(offsetMs)ms")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .frame(width: 64, alignment: .leading)
+            Text(title)
+                .font(.system(size: 10.5))
+                .lineLimit(1)
+            ForEach(badges, id: \.self) { badge in
+                Text(badge)
+                    .font(.system(size: 9, design: .monospaced))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Color.orange.opacity(0.14), in: Capsule())
+                    .foregroundStyle(.orange)
+            }
+            Spacer()
+            Text(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .binary))
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.secondary)
+        }
+        .contentShape(Rectangle())
+    }
+}
+
 /// 实时 MITM 事务详情（由 NE `mitm-transaction-detail:<uuid>` 返回）。
 struct MITMTransactionDetailPayload: Decodable, Sendable {
     let id: String
@@ -46,6 +257,8 @@ struct MITMTransactionDetailPayload: Decodable, Sendable {
     let responseContentType: String?
     let responseContentEncoding: String?
     let responseChunked: Bool?
+    let wsFrames: [WSFramePayload]?
+    let wsMessages: [WSMessagePayload]?
 
     var fullURL: String {
         if let url, !url.isEmpty { return url }
@@ -756,6 +969,12 @@ struct MITMTransactionInspectorView: View {
                             snapshot: responseBody,
                             onCopyBody: onCopyText
                         )
+                        if let wsFrames = detail.wsFrames, !wsFrames.isEmpty {
+                            MITMWebSocketSectionView(
+                                frames: wsFrames,
+                                messages: detail.wsMessages ?? []
+                            )
+                        }
                         if detail.hasPreview == false {
                             Text("该事务的内存预览已被淘汰（超出最近 200 条或 8 MiB 预算）")
                                 .font(.system(size: 10))
@@ -1903,6 +2122,17 @@ struct RequestDetailInspectorView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .scrollIndicators(.hidden)
+            }
+            if respSubTab == .body, let wsFrames = detail.wsFrames, !wsFrames.isEmpty {
+                Divider()
+                ScrollView {
+                    MITMWebSocketSectionView(
+                        frames: wsFrames,
+                        messages: detail.wsMessages ?? []
+                    )
+                    .padding(10)
+                }
+                .frame(maxHeight: 340)
             }
         }
     }

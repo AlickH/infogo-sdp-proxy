@@ -104,6 +104,10 @@ struct RequestComposerSheet: View {
     @State private var curlImportError: String?
     @State private var showHistory = false
     @StateObject private var historyStore = ComposerHistoryStore.shared
+    @State private var wsMode = false
+    @State private var wsConnected = false
+    @State private var wsTask: URLSessionWebSocketTask?
+    @State private var wsLog: [String] = []
 
     private nonisolated static let maxResponseBytes = 4 * 1024 * 1024
     private static let defaultMethods = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
@@ -174,7 +178,10 @@ struct RequestComposerSheet: View {
                 if sending {
                     Button("取消发送") { cancelActiveRequest() }
                 }
-                Button(sending ? "发送中…" : "发送请求") { sendRequest() }
+                if wsMode, wsConnected {
+                    Button("断开") { disconnectWebSocket() }
+                }
+                Button(sending ? "发送中…" : (wsMode ? (wsConnected ? "发送消息" : "连接") : "发送请求")) { sendRequest() }
                     .keyboardShortcut(.defaultAction)
                     .disabled(sending || urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
@@ -199,15 +206,34 @@ struct RequestComposerSheet: View {
                         .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
                     }
                     HStack(spacing: 8) {
-                        Picker("方法", selection: $method) {
-                            ForEach(availableMethods, id: \.self) { m in
-                                Text(m).tag(m)
-                            }
+                        Picker("", selection: $wsMode) {
+                            Text("HTTP").tag(false)
+                            Text("WebSocket").tag(true)
                         }
                         .labelsHidden()
-                        .frame(width: 96)
+                        .pickerStyle(.segmented)
+                        .frame(width: 150)
+                        .onChange(of: wsMode) { _, _ in
+                            if wsConnected { disconnectWebSocket() }
+                            errorMessage = nil
+                        }
 
-                        TextField("https://example.com/api", text: $urlText)
+                        if wsMode {
+                            Text("WS")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 96, alignment: .center)
+                        } else {
+                            Picker("方法", selection: $method) {
+                                ForEach(availableMethods, id: \.self) { m in
+                                    Text(m).tag(m)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 96)
+                        }
+
+                        TextField("", text: $urlText, prompt: Text(wsMode ? "wss://example.com/ws" : "https://example.com/api"))
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11, design: .monospaced))
                     }
@@ -224,7 +250,7 @@ struct RequestComposerSheet: View {
 
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
-                            Text("请求正文")
+                            Text(wsMode ? "发送消息（文本帧）" : "请求正文")
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundStyle(.secondary)
                             if bodyText.isEmpty, let bin = initialDraft.rawBinaryBody {
@@ -270,33 +296,37 @@ struct RequestComposerSheet: View {
 
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
-                            if let errorMessage {
+                            if wsMode {
+                                wsLogContent
+                            } else if let errorMessage {
                                 Text(errorMessage)
                                     .font(.system(size: 11))
                                     .foregroundStyle(.red)
                                     .textSelection(.enabled)
                             }
-                            if responseStatus == nil && errorMessage == nil && !sending {
-                                Text("点击右上角「发送请求」发起重放")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .center)
-                                    .padding(.top, 40)
-                            }
-                            MITMHeadersSectionView(
-                                title: "响应头",
-                                fields: responseHeaders,
-                                redactedNames: []
-                            )
-                            MITMDecodedBodySectionView(
-                                title: "响应正文",
-                                snapshot: responseBody,
-                                onCopyBody: { text in
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(text, forType: .string)
-                                    copyNotice = "已复制响应正文"
+                            if !wsMode {
+                                if responseStatus == nil && errorMessage == nil && !sending {
+                                    Text("点击右上角「发送请求」发起重放")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                        .frame(maxWidth: .infinity, alignment: .center)
+                                        .padding(.top, 40)
                                 }
-                            )
+                                MITMHeadersSectionView(
+                                    title: "响应头",
+                                    fields: responseHeaders,
+                                    redactedNames: []
+                                )
+                                MITMDecodedBodySectionView(
+                                    title: "响应正文",
+                                    snapshot: responseBody,
+                                    onCopyBody: { text in
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(text, forType: .string)
+                                        copyNotice = "已复制响应正文"
+                                    }
+                                )
+                            }
                         }
                         .padding(14)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -501,6 +531,7 @@ struct RequestComposerSheet: View {
         activeSession?.invalidateAndCancel()
         activeSession = nil
         sending = false
+        disconnectWebSocket()
     }
 
     private func parsedHeaderPairs() -> [(name: String, value: String)] {
@@ -516,7 +547,132 @@ struct RequestComposerSheet: View {
         return out
     }
 
+    private var wsLogContent: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+            }
+            if wsLog.isEmpty {
+                Text(wsConnected ? "已连接，发送消息后回显将显示在这里" : "填写 ws/wss 地址后点击「连接」；正文为要发送的文本帧")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.top, 40)
+            }
+            ForEach(Array(wsLog.enumerated()), id: \.offset) { _, line in
+                Text(line)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func wsTimestamp() -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        return formatter.string(from: Date())
+    }
+
+    private func appendWSLog(_ line: String) {
+        wsLog.append("[\(wsTimestamp())] \(line)")
+        if wsLog.count > 500 {
+            wsLog.removeFirst(wsLog.count - 500)
+        }
+    }
+
+    private func disconnectWebSocket() {
+        wsTask?.cancel(with: .goingAway, reason: nil)
+        wsTask = nil
+        wsConnected = false
+    }
+
+    private func sendWebSocket() {
+        let trimmedURL = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var components = URLComponents(string: trimmedURL),
+              let scheme = components.scheme?.lowercased(),
+              ["ws", "wss", "http", "https"].contains(scheme) else {
+            errorMessage = "URL 无效，请填写 ws:// 或 wss:// 完整地址"
+            return
+        }
+        components.scheme = (scheme == "https" || scheme == "wss") ? "wss" : "ws"
+        guard let url = components.url else {
+            errorMessage = "URL 无效，请填写 ws:// 或 wss:// 完整地址"
+            return
+        }
+        errorMessage = nil
+        let sentHeadersText = headersText
+        let sentBodyText = bodyText
+        if !wsConnected {
+            var req = URLRequest(url: url)
+            for h in parsedHeaderPairs() {
+                let lower = h.name.lowercased()
+                if lower.hasPrefix("sec-websocket") || lower == "host" || lower == "connection" || lower == "upgrade" {
+                    continue
+                }
+                req.addValue(h.value, forHTTPHeaderField: h.name)
+            }
+            let session = URLSession(configuration: .ephemeral)
+            let task = session.webSocketTask(with: req)
+            wsTask = task
+            activeSession = session
+            task.resume()
+            wsConnected = true
+            appendWSLog("已连接 \(trimmedURL)")
+            historyStore.record(method: "WS", url: trimmedURL,
+                                headersText: sentHeadersText, bodyText: sentBodyText,
+                                statusCode: nil, durationMs: nil)
+            receiveNextWSMessage(task)
+        }
+        guard let task = wsTask else { return }
+        let message = sentBodyText
+        task.send(.string(message)) { error in
+            DispatchQueue.main.async {
+                if let error {
+                    errorMessage = "发送失败：\(error.localizedDescription)"
+                    appendWSLog("发送失败：\(error.localizedDescription)")
+                } else {
+                    appendWSLog("↑ 发送 \(message)")
+                }
+            }
+        }
+    }
+
+    private func receiveNextWSMessage(_ task: URLSessionWebSocketTask) {
+        task.receive { result in
+            let wsTask = task
+            DispatchQueue.main.async {
+                guard self.wsTask === wsTask else { return }
+                switch result {
+                case .success(let message):
+                    switch message {
+                    case .string(let text):
+                        appendWSLog("↓ 接收 \(text)")
+                    case .data(let data):
+                        let hex = data.prefix(64).map { String(format: "%02x", $0) }.joined()
+                        appendWSLog("↓ 接收二进制 \(data.count) B \(hex)\(data.count > 64 ? "…" : "")")
+                    @unknown default:
+                        appendWSLog("↓ 接收未知消息")
+                    }
+                    if wsConnected {
+                        receiveNextWSMessage(wsTask)
+                    }
+                case .failure(let error):
+                    wsConnected = false
+                    appendWSLog("连接关闭：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
     private func sendRequest() {
+        if wsMode {
+            sendWebSocket()
+            return
+        }
         let trimmedURL = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmedURL),
               let scheme = url.scheme?.lowercased(),

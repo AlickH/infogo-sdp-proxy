@@ -33,6 +33,9 @@ final class TransactionStore: @unchecked Sendable {
         /// 请求/响应 trailers（已脱敏）。旧调用点不传时为空数组。
         var requestTrailers: [HeaderField] = []
         var responseTrailers: [HeaderField] = []
+        /// WebSocket 帧与消息旁路记录。旧调用点不传时为空数组。
+        var wsFrames: [WSFrameRecord] = []
+        var wsMessages: [WSMessageRecord] = []
         let redactedNames: [String]
         let requestBody: Data?
         let requestBodyOriginalSize: Int
@@ -176,6 +179,8 @@ final class TransactionStore: @unchecked Sendable {
         responseContentType: String? = nil,
         responseContentEncoding: String? = nil,
         responseChunked: Bool = false,
+        wsFrames: [WSFrameRecord] = [],
+        wsMessages: [WSMessageRecord] = [],
         headerPolicy: HeaderPolicy = HeaderPolicy(enabled: true, maskSensitive: true)
     ) {
         var redactedSet: Set<String> = []
@@ -234,13 +239,17 @@ final class TransactionStore: @unchecked Sendable {
             + sanitizedResp.reduce(0) { $0 + $1.name.utf8.count + $1.value.utf8.count + 4 }
             + sanitizedReqTrailers.reduce(0) { $0 + $1.name.utf8.count + $1.value.utf8.count + 4 }
             + sanitizedRespTrailers.reduce(0) { $0 + $1.name.utf8.count + $1.value.utf8.count + 4 }
-        let estimated = headerBytes + (reqBodySlice?.count ?? 0) + (respBodySlice?.count ?? 0)
+        let wsBytes = wsFrames.reduce(0) { $0 + $1.payload.count + 32 }
+            + wsMessages.reduce(0) { $0 + $1.payload.count + 32 }
+        let estimated = headerBytes + (reqBodySlice?.count ?? 0) + (respBodySlice?.count ?? 0) + wsBytes
 
         var entry = PreviewEntry(
             requestHeaders: sanitizedReq,
             responseHeaders: sanitizedResp,
             requestTrailers: sanitizedReqTrailers,
             responseTrailers: sanitizedRespTrailers,
+            wsFrames: wsFrames,
+            wsMessages: wsMessages,
             redactedNames: Array(redactedSet).sorted(),
             requestBody: reqBodySlice,
             requestBodyOriginalSize: reqOrig,
@@ -529,7 +538,17 @@ final class TransactionStore: @unchecked Sendable {
             if let ct = entry.responseContentType { dict["responseContentType"] = ct }
             if let ce = entry.responseContentEncoding { dict["responseContentEncoding"] = ce }
             dict["responseChunked"] = entry.responseChunked
-        } else if !transaction.requestTrailers.isEmpty || !transaction.responseTrailers.isEmpty {
+            if !entry.wsFrames.isEmpty {
+                dict["wsFrames"] = Self.wsFrameDicts(entry.wsFrames)
+            }
+            if !entry.wsMessages.isEmpty {
+                dict["wsMessages"] = Self.wsMessageDicts(entry.wsMessages)
+            }
+        } else if !transaction.wsFrames.isEmpty || !transaction.wsMessages.isEmpty {
+            dict["wsFrames"] = Self.wsFrameDicts(transaction.wsFrames)
+            dict["wsMessages"] = Self.wsMessageDicts(transaction.wsMessages)
+        }
+        if entry == nil, !transaction.requestTrailers.isEmpty || !transaction.responseTrailers.isEmpty {
             // 预览未落时（如响应 trailers 先于引擎收尾到达）直接脱敏事务字段，
             // 避免详情页暂时看不到 trailers。
             var redacted: Set<String> = []
@@ -545,6 +564,35 @@ final class TransactionStore: @unchecked Sendable {
             dict["redactedNames"] = Array(redacted).sorted()
         }
         return dict
+    }
+
+    static func wsFrameDicts(_ frames: [WSFrameRecord]) -> [[String: Any]] {
+        frames.map { frame in
+            [
+                "direction": frame.direction.rawValue,
+                "offsetMs": frame.offsetMs,
+                "opcode": frame.opcode,
+                "fin": frame.fin,
+                "rsv1": frame.rsv1,
+                "payloadBase64": frame.payload.base64EncodedString(),
+                "payloadSize": frame.originalSize,
+                "truncated": frame.truncated,
+            ]
+        }
+    }
+
+    static func wsMessageDicts(_ messages: [WSMessageRecord]) -> [[String: Any]] {
+        messages.map { message in
+            [
+                "direction": message.direction.rawValue,
+                "offsetMs": message.offsetMs,
+                "opcode": message.opcode,
+                "payloadBase64": message.payload.base64EncodedString(),
+                "payloadSize": message.originalSize,
+                "compressed": message.compressed,
+                "truncated": message.truncated,
+            ]
+        }
     }
 
     private static func baseDict(for transaction: HTTPTransaction) -> [String: Any] {

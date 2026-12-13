@@ -883,6 +883,14 @@ enum HTTP1Engine {
         // （VM 里表现为 POST 300KB 收到 Empty reply）。
         let uploadCounter = ByteCounter()
         let framingErrorBox = FramingErrorBox()
+        // WebSocket 升级旁路记录：仅抓包开启时建 tap（抓包关时不保留帧）。
+        let isWebSocketRequest = (requestHead.value("Upgrade")?.lowercased().contains("websocket") == true)
+            && (requestHead.value("Connection")?.lowercased().contains("upgrade") == true)
+        let wsTap: WSFrameTap? = (isWebSocketRequest && options.capture != nil)
+            ? WSFrameTap(startedAt: Date(),
+                         permessageDeflate: requestHead.value("Sec-WebSocket-Extensions")?
+                            .lowercased().contains("permessage-deflate") == true)
+            : nil
         // 用 let 快照再进 Task：Swift 6 不允许并发闭包捕获后面还可能被改的 var。
         let finalRequestBody = rewrittenRequestBody
         let pumpDeclaredLength = declaredStreamingLength
@@ -931,6 +939,7 @@ enum HTTP1Engine {
                         try await server.send(piece)
                         uploadCounter.addUp(UInt64(piece.count))
                         requestBodyBuffer?.append(piece)
+                        if isWebSocketRequest { wsTap?.feed(.up, piece) }
                     }
                     if framingErrorBox.value != nil {
                         server.cancel()
@@ -963,6 +972,7 @@ enum HTTP1Engine {
             onResponseTrailers: { trailers in
                 responseTrailerTap.setCallbackTrailers(trailers)
             },
+            wsTap: wsTap,
             log: options.log)
 
         if responseHead == nil {
@@ -997,6 +1007,7 @@ enum HTTP1Engine {
                 while let data = try await server.receive(64 * 1024) {
                     try await client.send(data)
                     downloadCounter.addDown(UInt64(data.count))
+                    if isWebSocketUpgrade { wsTap?.feed(.down, data) }
                     if !isWebSocketUpgrade {
                         responseBodyBuffer?.append(data)
                         if responseIsChunked {
@@ -1047,6 +1058,16 @@ enum HTTP1Engine {
                     options.store?.update(transactionID) { $0.graphqlOperation = operation }
                 }
             }
+            if let wsTap {
+                let frames = wsTap.frames
+                let messages = wsTap.messages
+                if !frames.isEmpty || !messages.isEmpty {
+                    options.store?.update(transactionID) {
+                        $0.wsFrames = frames
+                        $0.wsMessages = messages
+                    }
+                }
+            }
             let txTrailers = options.store?.transaction(transactionID)
             let reqTrailerTuples = (txTrailers?.requestTrailers ?? []).map { (name: $0.name, value: $0.value) }
             let respTrailerTuples = (txTrailers?.responseTrailers ?? []).map { (name: $0.name, value: $0.value) }
@@ -1067,6 +1088,8 @@ enum HTTP1Engine {
                 responseContentType: responseHead?.contentType,
                 responseContentEncoding: responseHead?.value("Content-Encoding"),
                 responseChunked: responseHead?.isChunked ?? false,
+                wsFrames: wsTap?.frames ?? [],
+                wsMessages: wsTap?.messages ?? [],
                 headerPolicy: options.previewHeaderPolicy
             )
             // 已经先转发出去的请求头/提前到的 body、响应头/同包的 body 也算
@@ -1114,6 +1137,7 @@ enum HTTP1Engine {
         isHeadRequest: Bool = false,
         onFirstByte: @escaping @Sendable () -> Void,
         onResponseTrailers: (@Sendable ([(name: String, value: String)]) -> Void)? = nil,
+        wsTap: WSFrameTap? = nil,
         log: @escaping @Sendable (String) -> Void)
         async -> (head: HTTP1ResponseHead?, bytesDown: UInt64,
                   bodyPrefix: Data, bodyHandled: Bool) {
@@ -1181,6 +1205,9 @@ enum HTTP1Engine {
                 let bodyPrefix: Data = buffer.count > head.headLength
                     ? buffer[buffer.index(buffer.startIndex, offsetBy: head.headLength)...]
                     : Data()
+                if head.status == 101, !bodyPrefix.isEmpty {
+                    wsTap?.feed(.down, bodyPrefix)
+                }
 
                 // 响应头改写：改了头就必须重新编码，不能再转发原始字节。
                 var finalHead = head

@@ -51,6 +51,30 @@ struct CaptureRecord: Codable, Equatable {
     var processName: String? = nil
     var processPath: String? = nil
     var processPid: Int32? = nil
+    /// WebSocket 帧与消息旁路记录。旧会话文件无此键，解码为 nil。
+    var wsFrames: [WSFrameMeta]? = nil
+    var wsMessages: [WSMessageMeta]? = nil
+
+    struct WSFrameMeta: Codable, Equatable {
+        let direction: String
+        let offsetMs: Int
+        let opcode: Int
+        let fin: Bool
+        let rsv1: Bool
+        let payloadBase64: String
+        let payloadSize: Int
+        let truncated: Bool
+    }
+
+    struct WSMessageMeta: Codable, Equatable {
+        let direction: String
+        let offsetMs: Int
+        let opcode: Int
+        let payloadBase64: String
+        let payloadSize: Int
+        let compressed: Bool
+        let truncated: Bool
+    }
 
     struct HeaderMeta: Codable, Equatable {
         let requestCount: Int
