@@ -186,9 +186,7 @@ final class ZTNode: @unchecked Sendable {
 
         loadPersistedWorlds()
         sendHelloToRoots()
-        for entry in orbitSeeds {
-            sendWhois(target: entry.seed)
-        }
+        sendHelloToOrbitSeeds()
         requestNetworkConfigIfNeeded(force: true)
 
         let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
@@ -320,6 +318,7 @@ final class ZTNode: @unchecked Sendable {
         lock.unlock()
         guard alive else { return }
         sendHelloToRoots()
+        sendHelloToOrbitSeeds()
         requestNetworkConfigIfNeeded(force: false)
         if hasConfig {
             sendMulticastLikeToRoots()
@@ -356,6 +355,38 @@ final class ZTNode: @unchecked Sendable {
         }
     }
 
+    /// 向尚未获取 world 定义的 orbitSeeds 发送 HELLO（缺身份时先 WHOIS，无直连端点时经根中继），
+    /// 以便携带 wanted moon 列表触发对端在 OK(HELLO) 中下发 moon 定义。
+    private func sendHelloToOrbitSeeds() {
+        lock.lock()
+        let pending = orbitSeeds.filter { moons[$0.worldID] == nil }
+        guard !pending.isEmpty else {
+            lock.unlock()
+            return
+        }
+        let relayEP = bestRootRelayEndpointLocked()
+        var targets: [(peer: PeerState, endpoint: WGEndpoint)] = []
+        var missing: [ZTAddress] = []
+        var seen = Set<ZTAddress>()
+        for entry in pending {
+            guard seen.insert(entry.seed).inserted else { continue }
+            if let peer = peers[entry.seed] {
+                if let ep = peer.directEndpoint ?? relayEP {
+                    targets.append((peer, ep))
+                }
+            } else {
+                missing.append(entry.seed)
+            }
+        }
+        lock.unlock()
+        for addr in missing {
+            sendWhois(target: addr)
+        }
+        for target in targets {
+            sendHello(to: target.peer, endpoint: target.endpoint)
+        }
+    }
+
     private func requestNetworkConfigIfNeeded(force: Bool) {
         let controllerAddr = ZTAddress.controller(ofNetworkID: networkID)
         lock.lock()
@@ -384,6 +415,12 @@ final class ZTNode: @unchecked Sendable {
         let healthyRoots = rootAddresses.compactMap { peers[$0] }.filter {
             $0.directEndpoint != nil && now.timeIntervalSince($0.lastReceive) < 120
         }
+        // 对齐官方 Topology::getUpstreamPeer：优先选用在线的 Moon 根，再回退到 Planet 根。
+        let planetAddrs = Set(currentPlanet.roots.map { $0.identity.address })
+        let healthyMoons = healthyRoots.filter { !planetAddrs.contains($0.identity.address) }
+        if let fastestMoon = healthyMoons.min(by: { ($0.rtt ?? 10.0) < ($1.rtt ?? 10.0) }) {
+            return fastestMoon.directEndpoint
+        }
         if let fastest = healthyRoots.min(by: { ($0.rtt ?? 10.0) < ($1.rtt ?? 10.0) }) {
             return fastest.directEndpoint
         }
@@ -409,8 +446,8 @@ final class ZTNode: @unchecked Sendable {
         for seed in seeds where curMoons[seed.worldID] == nil {
             wanted.append((seed.worldID, 0))
         }
-        appendBE16(&body, UInt16(wanted.count))
         let moonStart = body.count
+        appendBE16(&body, UInt16(wanted.count))
         for m in wanted {
             body.append(ZTWorldType.moon.rawValue)
             appendBE64(&body, m.id)
@@ -418,11 +455,9 @@ final class ZTNode: @unchecked Sendable {
         }
 
         var pkt = ZTPacket(destination: peer.identity.address, source: identity.address, verb: .hello, payload: body)
-        if wanted.count > 0 {
-            pkt.cryptField(sharedKey: peer.sharedKey,
-                           start: ZTPacket.payloadOffset + moonStart,
-                           length: body.count - moonStart)
-        }
+        pkt.cryptField(sharedKey: peer.sharedKey,
+                       start: ZTPacket.payloadOffset + moonStart,
+                       length: body.count - moonStart)
         if (try? pkt.armor(sharedKey: peer.sharedKey, encrypt: false)) != nil {
             lock.lock()
             pendingHellos[pkt.packetID] = (peer.identity.address, Date())
@@ -1516,11 +1551,17 @@ final class ZTNode: @unchecked Sendable {
                     peers[peerID.address] = PeerState(identity: peerID, sharedKey: sharedKey)
                 }
                 let ctrlPeer = peers[ZTAddress.controller(ofNetworkID: networkID)]
+                let isPendingOrbitSeed = orbitSeeds.contains { $0.seed == peerID.address && moons[$0.worldID] == nil }
+                let seedPeer = isPendingOrbitSeed ? peers[peerID.address] : nil
+                let seedEP = isPendingOrbitSeed ? (seedPeer?.directEndpoint ?? bestRootRelayEndpointLocked()) : nil
                 lock.unlock()
                 if peerID.address == ZTAddress.controller(ofNetworkID: networkID), let ctrlPeer {
                     // 控制器身份刚到达：补验此前因缺身份而暂存的 COM。
                     retryPendingCOMs()
                     sendNetworkConfigRequest(to: ctrlPeer)
+                }
+                if let seedPeer, let seedEP {
+                    sendHello(to: seedPeer, endpoint: seedEP)
                 }
                 // 托管链签名者等任意身份到达都可能解开此前暂存的 cap/tag/coo/revocation。
                 retryPendingCredentials()
