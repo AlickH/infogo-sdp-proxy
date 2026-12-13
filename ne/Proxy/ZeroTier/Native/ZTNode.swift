@@ -226,6 +226,8 @@ final class ZTNode: @unchecked Sendable {
         lock.lock()
         let cfg = config
         let now = Date()
+        let link = ipLink
+        let planetAddrs = Set(currentPlanet.roots.map { $0.identity.address })
         let peerList = peers.values.filter { !$0.isRoot || now.timeIntervalSince($0.lastReceive) < 120 }
         let online = peers.values.contains { $0.isRoot && now.timeIntervalSince($0.lastReceive) < 120 }
         var rootEPs: [String] = []
@@ -238,14 +240,29 @@ final class ZTNode: @unchecked Sendable {
         }
         lock.unlock()
 
+        let peerIPs = link?.knownPeerIPs() ?? [:]
+
         let peersArr: [[String: Any]] = peerList.map { p in
+            let isDirect = p.directEndpoint != nil && now.timeIntervalSince(p.lastReceive) < 60
+            let role: String
+            if p.isRoot {
+                role = planetAddrs.contains(p.identity.address) ? "PLANET" : "MOON"
+            } else {
+                role = "LEAF"
+            }
             var item: [String: Any] = [
                 "address": p.identity.address.description,
-                "role": p.isRoot ? "PLANET" : "LEAF",
-                "direct": p.directEndpoint != nil && now.timeIntervalSince(p.lastReceive) < 60,
+                "role": role,
+                "direct": isDirect,
             ]
             if let rtt = p.rtt {
                 item["latencyMs"] = Int(rtt * 1000)
+            }
+            if let ep = p.directEndpoint, isDirect || p.isRoot {
+                item["endpoint"] = ep.description
+            }
+            if let ips = peerIPs[p.identity.address], !ips.isEmpty {
+                item["ips"] = ips
             }
             return item
         }

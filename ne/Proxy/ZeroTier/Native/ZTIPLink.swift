@@ -141,6 +141,43 @@ final class ZTIPLink: @unchecked Sendable {
         return dstIP
     }
 
+    /// 从 ARP/NDP 缓存反查已通信对等节点的虚拟 IP（基于 ZeroTier 确定性虚拟 MAC 还原节点地址）。
+    func knownPeerIPs() -> [ZTAddress: [String]] {
+        lock.lock()
+        let v4 = arpTable
+        let v6 = ndpTable
+        lock.unlock()
+
+        var result: [ZTAddress: [String]] = [:]
+        for (ip, entry) in v4 {
+            guard let addr = Self.address(fromMAC: entry.mac, networkID: networkID),
+                  addr != localAddress, !addr.isReserved else { continue }
+            let ipStr = "\((ip >> 24) & 0xFF).\((ip >> 16) & 0xFF).\((ip >> 8) & 0xFF).\(ip & 0xFF)"
+            var list = result[addr] ?? []
+            if !list.contains(ipStr) { list.append(ipStr) }
+            result[addr] = list
+        }
+        for (raw6, entry) in v6 where raw6.count == 16 {
+            guard let addr = Self.address(fromMAC: entry.mac, networkID: networkID),
+                  addr != localAddress, !addr.isReserved else { continue }
+            var in6 = in6_addr()
+            _ = withUnsafeMutableBytes(of: &in6) { dst in
+                raw6.copyBytes(to: dst)
+            }
+            var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            if inet_ntop(AF_INET6, &in6, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                let ipStr = String(cString: buf)
+                var list = result[addr] ?? []
+                if !list.contains(ipStr) { list.append(ipStr) }
+                result[addr] = list
+            }
+        }
+        for key in result.keys {
+            result[key]?.sort()
+        }
+        return result
+    }
+
     /// 本机 L3 IP 包 → 封装成以太网帧（若缺 ARP 映射则先发 ARP Request 并排队）。
     func sendIPPacket(_ ipPacket: Data) -> Bool {
         guard !ipPacket.isEmpty else { return false }
