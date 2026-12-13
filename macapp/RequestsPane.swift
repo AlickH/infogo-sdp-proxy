@@ -1369,6 +1369,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                 col.title = spec.title
                 col.minWidth = spec.minWidth
                 col.width = spec.idealWidth
+                col.isHidden = spec.defaultHidden
                 col.resizingMask = [.userResizingMask]
                 if let sortKey = spec.sortKey {
                     col.sortDescriptorPrototype = NSSortDescriptor(key: sortKey, ascending: true)
@@ -1378,7 +1379,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
 
             // 仅主 Tab 持久化列布局，切 Tab 时同步其余表的列宽/显隐，避免 5 份 autosave 互相覆盖。
             if tabScope == .active {
-                tableView.autosaveName = "sdp.requests.nativeTable"
+                tableView.autosaveName = "sdp.requests.nativeTable.v2"
                 tableView.autosaveTableColumns = true
             }
 
@@ -1428,6 +1429,16 @@ private struct RequestsNativeTableView: NSViewRepresentable {
             let minWidth: CGFloat
             let idealWidth: CGFloat
             let sortKey: String?
+            let defaultHidden: Bool
+
+            init(id: String, title: String, minWidth: CGFloat, idealWidth: CGFloat, sortKey: String?, defaultHidden: Bool = false) {
+                self.id = id
+                self.title = title
+                self.minWidth = minWidth
+                self.idealWidth = idealWidth
+                self.sortKey = sortKey
+                self.defaultHidden = defaultHidden
+            }
         }
 
         final class TabState {
@@ -1449,21 +1460,21 @@ private struct RequestsNativeTableView: NSViewRepresentable {
 
         static let columnSpecs: [ColumnSpec] = [
             .init(id: RequestsColumn.target.rawValue, title: "目标", minWidth: 160, idealWidth: 240, sortKey: "target"),
-            .init(id: RequestsColumn.port.rawValue, title: "端口", minWidth: 44, idealWidth: 56, sortKey: "port"),
-            .init(id: "device", title: "来源设备", minWidth: 84, idealWidth: 112, sortKey: nil),
-            .init(id: "app", title: "应用程序", minWidth: 90, idealWidth: 120, sortKey: nil),
-            .init(id: RequestsColumn.remote.rawValue, title: "对端", minWidth: 100, idealWidth: 150, sortKey: "remote"),
-            .init(id: RequestsColumn.country.rawValue, title: "国家/地区", minWidth: 84, idealWidth: 112, sortKey: "country"),
-            .init(id: RequestsColumn.proto.rawValue, title: "协议", minWidth: 64, idealWidth: 96, sortKey: "proto"),
-            .init(id: RequestsColumn.policy.rawValue, title: "策略", minWidth: 80, idealWidth: 140, sortKey: "policy"),
-            .init(id: RequestsColumn.downloadRate.rawValue, title: "下载速率", minWidth: 62, idealWidth: 84, sortKey: "downloadRate"),
-            .init(id: RequestsColumn.uploadRate.rawValue, title: "上传速率", minWidth: 62, idealWidth: 84, sortKey: "uploadRate"),
-            .init(id: RequestsColumn.bytesIn.rawValue, title: "已下载", minWidth: 60, idealWidth: 80, sortKey: "bytesIn"),
-            .init(id: RequestsColumn.bytesOut.rawValue, title: "已上传", minWidth: 60, idealWidth: 80, sortKey: "bytesOut"),
-            .init(id: RequestsColumn.state.rawValue, title: "状态", minWidth: 62, idealWidth: 78, sortKey: "state"),
-            .init(id: RequestsColumn.duration.rawValue, title: "耗时", minWidth: 52, idealWidth: 70, sortKey: "duration"),
-            .init(id: RequestsColumn.startedAt.rawValue, title: "开始时间", minWidth: 64, idealWidth: 76, sortKey: "startedAt"),
-            .init(id: RequestsColumn.endedAt.rawValue, title: "完成时间", minWidth: 64, idealWidth: 76, sortKey: "endedAt"),
+            .init(id: RequestsColumn.state.rawValue, title: "状态", minWidth: 58, idealWidth: 74, sortKey: "state"),
+            .init(id: RequestsColumn.proto.rawValue, title: "协议", minWidth: 56, idealWidth: 72, sortKey: "proto"),
+            .init(id: RequestsColumn.policy.rawValue, title: "策略", minWidth: 72, idealWidth: 98, sortKey: "policy"),
+            .init(id: RequestsColumn.bytesIn.rawValue, title: "已下载", minWidth: 56, idealWidth: 68, sortKey: "bytesIn"),
+            .init(id: RequestsColumn.duration.rawValue, title: "耗时", minWidth: 48, idealWidth: 58, sortKey: "duration"),
+            .init(id: "app", title: "应用程序", minWidth: 80, idealWidth: 98, sortKey: nil),
+            .init(id: RequestsColumn.startedAt.rawValue, title: "开始时间", minWidth: 64, idealWidth: 74, sortKey: "startedAt"),
+            .init(id: RequestsColumn.port.rawValue, title: "端口", minWidth: 44, idealWidth: 52, sortKey: "port", defaultHidden: true),
+            .init(id: "device", title: "来源设备", minWidth: 84, idealWidth: 104, sortKey: nil, defaultHidden: true),
+            .init(id: RequestsColumn.bytesOut.rawValue, title: "已上传", minWidth: 56, idealWidth: 68, sortKey: "bytesOut", defaultHidden: true),
+            .init(id: RequestsColumn.downloadRate.rawValue, title: "下载速率", minWidth: 62, idealWidth: 80, sortKey: "downloadRate", defaultHidden: true),
+            .init(id: RequestsColumn.uploadRate.rawValue, title: "上传速率", minWidth: 62, idealWidth: 80, sortKey: "uploadRate", defaultHidden: true),
+            .init(id: RequestsColumn.remote.rawValue, title: "对端", minWidth: 100, idealWidth: 140, sortKey: "remote", defaultHidden: true),
+            .init(id: RequestsColumn.country.rawValue, title: "国家/地区", minWidth: 80, idealWidth: 104, sortKey: "country", defaultHidden: true),
+            .init(id: RequestsColumn.endedAt.rawValue, title: "完成时间", minWidth: 64, idealWidth: 74, sortKey: "endedAt", defaultHidden: true),
         ]
 
         private static let appColumnExplicitKey = "sdp.requests.appColumnExplicit"
