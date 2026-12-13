@@ -321,11 +321,19 @@ final class TSMagicTransport: WGTransport, @unchecked Sendable {
     }
 
     func peerDirectStatus(nodeKey: Data) -> (direct: Bool, relayCode: String) {
+        let details = peerPathDetails(nodeKey: nodeKey)
+        return (details.direct, details.relayCode)
+    }
+
+    func peerPathDetails(nodeKey: Data) -> (direct: Bool, relayCode: String, endpoint: String?, rttMs: Int?) {
         lock.lock(); defer { lock.unlock() }
         let state = pathStates[nodeKey]
         let regionID = peersByNodeKey[nodeKey]?.homeDERP ?? homeRegionID
         let code = derpMap?.Regions?["\(regionID)"]?.RegionCode ?? (regionID > 0 ? "derp-\(regionID)" : "")
-        return (state?.isDirect ?? false, code)
+        let isDirect = state?.isDirect ?? false
+        let ep = isDirect ? state?.directEndpoint?.description : nil
+        let rttMs = (isDirect ? state?.directRTT : nil).map { Int($0 * 1000) }
+        return (isDirect, code, ep, rttMs)
     }
 
     func start(onReceive: @escaping @Sendable (Data, WGEndpoint) -> Void) throws {

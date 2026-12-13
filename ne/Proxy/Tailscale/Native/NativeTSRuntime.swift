@@ -306,14 +306,25 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
         var totalTx: UInt64 = 0
 
         for (_, p) in nm.peers {
-            let ip = (p.Addresses?.first ?? "").split(separator: "/").first.map(String.init) ?? ""
+            let cleanAddrs = (p.Addresses ?? []).compactMap { raw -> String? in
+                let s = raw.split(separator: "/").first.map(String.init) ?? ""
+                return s.isEmpty ? nil : s
+            }
+            let ip = cleanAddrs.first(where: { !$0.contains(":") }) ?? cleanAddrs.first ?? ""
+            let ipv6 = cleanAddrs.first(where: { $0.contains(":") }) ?? ""
             let name = (p.Name ?? p.Hostinfo?.Hostname ?? ip).trimmingCharacters(in: CharacterSet(charactersIn: "."))
             let pubData = TSControlTypes.rawKeyData(p.Key)
-            let directInfo = pubData.flatMap { transport?.peerDirectStatus(nodeKey: $0) }
+            let directInfo = pubData.flatMap { transport?.peerPathDetails(nodeKey: $0) }
             var isHybridPQ = false
             var wgProtocol = ""
+            var peerRx: UInt64 = 0
+            var peerTx: UInt64 = 0
+            var peerLastHandshake: Int64 = 0
             if let pubData, let wgPeer = dev?.peer(forPublicKey: pubData) {
                 let snap = wgPeer.snapshot()
+                peerRx = snap.rxBytes
+                peerTx = snap.txBytes
+                peerLastHandshake = snap.lastHandshakeUnixSec
                 totalRx &+= snap.rxBytes
                 totalTx &+= snap.txBytes
                 isHybridPQ = snap.isHybrid
@@ -321,10 +332,18 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
                     wgProtocol = snap.isHybrid ? "wg-v1-ts-pqh-v1" : "wg-v1"
                 }
             }
+            var subnetRoutes: [String] = []
             if let pr = p.PrimaryRoutes {
-                for r in pr where !peerRoutes.contains(r) { peerRoutes.append(r) }
+                for r in pr {
+                    if !peerRoutes.contains(r) { peerRoutes.append(r) }
+                    if r != "0.0.0.0/0" && r != "::/0" && !subnetRoutes.contains(r) {
+                        subnetRoutes.append(r)
+                    }
+                }
             }
-            peersArr.append([
+            let isExitActive = (!exitIPs.isEmpty && cleanAddrs.contains(where: { exitIPs.contains($0) }))
+                || (exitID != nil && (p.StableID == exitID || p.ID.map(String.init) == exitID))
+            var peerObj: [String: Any] = [
                 "name": name,
                 "ip": ip,
                 "online": p.Online ?? false,
@@ -332,9 +351,18 @@ final class NativeTSRuntime: TailscaleRuntime, @unchecked Sendable {
                 "os": p.Hostinfo?.OS ?? "",
                 "relay": (directInfo?.direct == true) ? "" : (directInfo?.relayCode ?? ""),
                 "exitNodeOption": p.isExitNodeOption,
+                "exitNodeActive": isExitActive,
                 "protocol": wgProtocol,
                 "hybridPQ": isHybridPQ,
-            ])
+                "rxBytes": Int64(peerRx),
+                "txBytes": Int64(peerTx),
+                "lastHandshake": peerLastHandshake,
+            ]
+            if !ipv6.isEmpty { peerObj["ipv6"] = ipv6 }
+            if !subnetRoutes.isEmpty { peerObj["routes"] = subnetRoutes.sorted() }
+            if let ep = directInfo?.endpoint, !ep.isEmpty { peerObj["endpoint"] = ep }
+            if let rtt = directInfo?.rttMs { peerObj["latencyMs"] = rtt }
+            peersArr.append(peerObj)
         }
 
         var obj: [String: Any] = [

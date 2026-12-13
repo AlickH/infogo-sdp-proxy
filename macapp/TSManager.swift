@@ -75,30 +75,47 @@ struct TSPeer: Decodable, Equatable, Identifiable {
     /// 这个对端可以作为出口节点被选用。官方客户端的「Exit Nodes」菜单
     /// 就是按这个标志筛可选项的。
     var exitNodeOption = false
+    /// 当前是否正作为本机出口节点使用。
+    var exitNodeActive = false
     /// 握手协议标识（如 "wg-v1-ts-pqh-v1" / "wg-v1"）。
     var wgProtocol = ""
     /// 是否正在使用 ML-KEM-768 混合后量子握手会话。
     var hybridPQ = false
+    var ipv6 = ""
+    var routes: [String] = []
+    var endpoint = ""
+    var latencyMs: Int?
+    var rxBytes: Int64 = 0
+    var txBytes: Int64 = 0
+    var lastHandshake: Int64 = 0
 
     init() {}
 
     enum CodingKeys: String, CodingKey {
-        case name, ip, online, direct, os, relay, exitNodeOption
+        case name, ip, ipv6, online, direct, os, relay, exitNodeOption, exitNodeActive
         case wgProtocol = "protocol"
-        case hybridPQ
+        case hybridPQ, routes, endpoint, latencyMs, rxBytes, txBytes, lastHandshake
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         ip = try c.decodeIfPresent(String.self, forKey: .ip) ?? ""
+        ipv6 = try c.decodeIfPresent(String.self, forKey: .ipv6) ?? ""
         online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
         direct = try c.decodeIfPresent(Bool.self, forKey: .direct) ?? false
         os = try c.decodeIfPresent(String.self, forKey: .os) ?? ""
         relay = try c.decodeIfPresent(String.self, forKey: .relay) ?? ""
         exitNodeOption = try c.decodeIfPresent(Bool.self, forKey: .exitNodeOption) ?? false
+        exitNodeActive = try c.decodeIfPresent(Bool.self, forKey: .exitNodeActive) ?? false
         wgProtocol = try c.decodeIfPresent(String.self, forKey: .wgProtocol) ?? ""
         hybridPQ = try c.decodeIfPresent(Bool.self, forKey: .hybridPQ) ?? false
+        routes = try c.decodeIfPresent([String].self, forKey: .routes) ?? []
+        endpoint = try c.decodeIfPresent(String.self, forKey: .endpoint) ?? ""
+        latencyMs = try c.decodeIfPresent(Int.self, forKey: .latencyMs)
+        rxBytes = try c.decodeIfPresent(Int64.self, forKey: .rxBytes) ?? 0
+        txBytes = try c.decodeIfPresent(Int64.self, forKey: .txBytes) ?? 0
+        lastHandshake = try c.decodeIfPresent(Int64.self, forKey: .lastHandshake) ?? 0
     }
 }
 
@@ -148,6 +165,8 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     @Published var tailnet = ""
     @Published var loginURL = ""
     @Published var peers: [TSPeer] = []
+    @Published var rxBytes: Int64 = 0
+    @Published var txBytes: Int64 = 0
 
     private static let decoder = JSONDecoder()
     private let logQueue = DispatchQueue(label: "com.infogo.sdp.ts.log", qos: .utility)
@@ -396,6 +415,8 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         selfIPs = []
         tailnet = ""
         peers = []
+        rxBytes = 0
+        txBytes = 0
         statusText = "未启用"
         log("已清除本地 Tailscale 身份")
     }
@@ -658,6 +679,8 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         tailnet = ""
         loginURL = ""
         peers = []
+        rxBytes = 0
+        txBytes = 0
         lastRuntimeLine = ""
     }
 
@@ -736,6 +759,8 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
             hasStateProfile = true
         }
         if peers != sortedPeers { peers = sortedPeers }
+        if rxBytes != st.rxBytes { rxBytes = st.rxBytes }
+        if txBytes != st.txBytes { txBytes = st.txBytes }
 
         let line = "[NET] backend=\(st.backendState) ip=\(selfIP) peers=\(st.peers.count) online=\(online) direct=\(direct) tailnet=\(st.tailnet)"
         if !onlineIPs.isEmpty, onlineIPs != lastOnlinePeerIPs {
