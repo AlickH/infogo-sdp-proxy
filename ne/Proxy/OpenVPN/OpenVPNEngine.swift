@@ -2608,28 +2608,51 @@ final class OpenVPNEngine: TunnelEngine, TunnelStreamDialerSource, @unchecked Se
     func handleMessage(_ message: Data, completion: @escaping (Data?) -> Void) {
         let command = String(data: message, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard command == "status", let client else {
+        guard command == "status" else {
             completion(nil)
             return
         }
-        let health = client.health()
+        stateLock.lock()
+        let currentClient = client
+        let cfg = configuration
+        let push = discoveredPush
+        let assigned = assignedAddresses
+        let currentRoutes = routes
+        let currentDNS = dnsServers
+        let currentMTU = mtu
+        let cfgErr = configError?.localizedDescription ?? ""
+        stateLock.unlock()
+
+        guard currentClient != nil || cfg != nil else {
+            completion(nil)
+            return
+        }
+        let health = currentClient?.health()
         let payload: [String: Any] = [
             "engine": name,
             "type": "openvpn",
-            "state": health.established ? "connected" : "disconnected",
-            "localIP": health.localIP ?? "",
-            "cipher": health.cipher ?? "",
-            "occ": health.occOptions ?? "",
-            "tlsVersion": health.tlsVersion ?? "",
-            "tlsCipher": health.tlsCipher ?? "",
-            "peerID": health.peerID == OVPN.peerIDUnset ? -1 : Int(health.peerID),
-            "keyID": Int(health.keyID),
-            "outKeyID": Int(health.outKeyID),
-            "rxPackets": health.rxPackets,
-            "txPackets": health.txPackets,
-            "rxBytes": health.rxBytes,
-            "txBytes": health.txBytes,
-            "error": health.lastError ?? "",
+            "state": (health?.established ?? false) ? "connected" : "disconnected",
+            "server": cfg?.remoteAddress ?? "",
+            "proto": cfg?.proto.uppercased() ?? "",
+            "localIP": health?.localIP ?? "",
+            "assigned": assigned,
+            "gateway": push?.gateway ?? push?.remoteIP ?? "",
+            "routes": currentRoutes,
+            "dns": currentDNS,
+            "mtu": currentMTU,
+            "cipher": health?.cipher ?? "",
+            "occ": health?.occOptions ?? "",
+            "tlsVersion": health?.tlsVersion ?? "",
+            "tlsCipher": health?.tlsCipher ?? "",
+            "peerID": (health == nil || health?.peerID == OVPN.peerIDUnset) ? -1 : Int(health!.peerID),
+            "keyID": Int(health?.keyID ?? 0),
+            "outKeyID": Int(health?.outKeyID ?? 0),
+            "rxPackets": health?.rxPackets ?? 0,
+            "txPackets": health?.txPackets ?? 0,
+            "rxBytes": health?.rxBytes ?? 0,
+            "txBytes": health?.txBytes ?? 0,
+            "lastReceive": health.map { Int64($0.lastReceive.timeIntervalSince1970) } ?? Int64(0),
+            "error": health?.lastError ?? cfgErr,
         ]
         completion(try? JSONSerialization.data(withJSONObject: payload))
     }

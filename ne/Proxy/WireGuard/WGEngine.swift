@@ -823,7 +823,90 @@ final class WGEngine: TunnelEngine, TunnelStreamDialerSource {
     func onOutbound(_ handler: @escaping (Data) -> Void) { outbound = handler }
 
     func handleMessage(_ message: Data, completion: @escaping (Data?) -> Void) {
-        completion(WGDeviceRegistry.shared.statusUAPI(handle: handle).data(using: .utf8))
+        let command = String(data: message, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let uapi = WGDeviceRegistry.shared.statusUAPI(handle: handle)
+        if command == "status-json" {
+            let payload: [String: Any] = [
+                "engine": name,
+                "type": "wireguard",
+                "addresses": localAddresses,
+                "routes": routes,
+                "dns": dnsServers,
+                "mtu": mtu,
+                "peers": Self.parsePeersFromUAPI(uapi),
+            ]
+            completion(try? JSONSerialization.data(withJSONObject: payload))
+            return
+        }
+        completion(uapi.data(using: .utf8))
+    }
+
+    private static func hexToBase64(_ hex: String) -> String {
+        let chars = Array(hex)
+        guard chars.count % 2 == 0, !chars.isEmpty else { return hex }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(chars.count / 2)
+        for i in stride(from: 0, to: chars.count, by: 2) {
+            let pair = String(chars[i...(i + 1)])
+            guard let byte = UInt8(pair, radix: 16) else { return hex }
+            bytes.append(byte)
+        }
+        return Data(bytes).base64EncodedString()
+    }
+
+    private static func parsePeersFromUAPI(_ uapi: String) -> [[String: Any]] {
+        guard !uapi.isEmpty else { return [] }
+        var peers: [[String: Any]] = []
+        var current: [String: Any]?
+        var allowedIPs: [String] = []
+
+        func flush() {
+            guard var entry = current else { return }
+            entry["allowedIPs"] = allowedIPs
+            peers.append(entry)
+            current = nil
+            allowedIPs = []
+        }
+
+        for rawLine in uapi.split(separator: "\n") {
+            guard let eq = rawLine.firstIndex(of: "=") else { continue }
+            let key = String(rawLine[..<eq])
+            let val = String(rawLine[rawLine.index(after: eq)...])
+            switch key {
+            case "public_key":
+                flush()
+                current = [
+                    "publicKey": hexToBase64(val),
+                    "hasPresharedKey": false,
+                    "endpoint": "",
+                    "lastHandshake": Int64(0),
+                    "rxBytes": UInt64(0),
+                    "txBytes": UInt64(0),
+                    "keepalive": 0,
+                ]
+            case "preshared_key":
+                if current != nil {
+                    current?["hasPresharedKey"] = !val.isEmpty && val.contains(where: { $0 != "0" })
+                }
+            case "endpoint":
+                if current != nil { current?["endpoint"] = val }
+            case "last_handshake_time_sec":
+                if current != nil, let sec = Int64(val) { current?["lastHandshake"] = sec }
+            case "rx_bytes":
+                if current != nil, let n = UInt64(val) { current?["rxBytes"] = n }
+            case "tx_bytes":
+                if current != nil, let n = UInt64(val) { current?["txBytes"] = n }
+            case "persistent_keepalive_interval":
+                if current != nil, let sec = Int(val) { current?["keepalive"] = sec }
+            case "allowed_ip":
+                if current != nil, !val.isEmpty { allowedIPs.append(val) }
+            default:
+                break
+            }
+        }
+        flush()
+        return peers
     }
 
     /// 把 `key=value` 行（UAPI / WgStatsOn 风格）解析成字典。
