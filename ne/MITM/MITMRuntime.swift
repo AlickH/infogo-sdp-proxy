@@ -72,6 +72,11 @@ final class MITMRuntime: @unchecked Sendable {
         activeCaptureSession != nil && capture.isBodyCaptureEnabled
     }
 
+    /// QuickJS 请求/响应脚本是否处于启用状态。
+    var isScriptActive: Bool {
+        script?.isActive == true
+    }
+
     // MARK: - 构造
 
     /// - Parameters:
@@ -273,14 +278,14 @@ final class MITMRuntime: @unchecked Sendable {
     /// 来自 `ne-config.json` 的 `capture` 段（设置页的抓包开关只决定
     /// 启动时是否自动开，以及在开关里下发哪些 body/header 限额）。
     @discardableResult
-    func startCaptureSession() -> String? {
+    func startCaptureSession(limits: CaptureLimits? = nil) -> String? {
         captureLock.lock(); defer { captureLock.unlock() }
         clearCaptureIfEndedLocked()
         if let activeCaptureName {
             syncPreviewBodyEnabledLocked()
             return activeCaptureName
         }
-        guard let created = makeCaptureSession() else {
+        guard let created = makeCaptureSession(limits: limits ?? capture.limits) else {
             syncPreviewBodyEnabledLocked()
             log("抓包会话目录创建失败；本次只保留内存记录")
             return nil
@@ -295,15 +300,17 @@ final class MITMRuntime: @unchecked Sendable {
         return created.name
     }
 
-    /// 结束当前会话并写最终 meta.json。没有活动会话时是幂等的。
+    /// 结束当前会话并返回会话摘要（会话名、请求数、字节数）。没有活动会话时返回 nil。
     @discardableResult
-    func stopCaptureSession(reason: CaptureEndReason = .stopped) -> String? {
+    func stopCaptureSessionSummary(reason: CaptureEndReason = .stopped)
+        -> (name: String, requestCount: Int, bytes: UInt64)?
+    {
         captureLock.lock(); defer { captureLock.unlock() }
         guard let name = activeCaptureName else {
             syncPreviewBodyEnabledLocked()
             return nil
         }
-        _ = captureRecorder?.stop(reason: reason)
+        let meta = captureRecorder?.stop(reason: reason)
         captureRecorder = nil
         captureSessionDirectory = nil
         bodyStore = nil
@@ -311,7 +318,13 @@ final class MITMRuntime: @unchecked Sendable {
         activeCaptureName = nil
         syncPreviewBodyEnabledLocked()
         log("抓包会话已结束：\(name)")
-        return name
+        return (name, meta?.requestCount ?? 0, meta?.bytes ?? 0)
+    }
+
+    /// 结束当前会话并写最终 meta.json。没有活动会话时是幂等的。
+    @discardableResult
+    func stopCaptureSession(reason: CaptureEndReason = .stopped) -> String? {
+        stopCaptureSessionSummary(reason: reason)?.name
     }
 
     /// 限额到点后 recorder 会自己收尾；把 runtime 侧的引用一起清掉，
@@ -335,7 +348,7 @@ final class MITMRuntime: @unchecked Sendable {
         TransactionStore.shared.previewBodyEnabled = enabled
     }
 
-    private func makeCaptureSession()
+    private func makeCaptureSession(limits: CaptureLimits)
         -> (recorder: CaptureRecorder, directory: URL,
             bodyStore: BodyStore?, headerStore: HeaderStore?, name: String)? {
         guard let sessionsRoot else { return nil }
@@ -343,7 +356,7 @@ final class MITMRuntime: @unchecked Sendable {
         _ = CaptureRecorder.purgeOldSessions(root: sessionsRoot,
                                              keepingDays: capture.retentionDays)
         let recorder = CaptureRecorder(root: sessionsRoot, filter: capture.filter)
-        guard let meta = try? recorder.start(limits: capture.limits) else { return nil }
+        guard let meta = try? recorder.start(limits: limits) else { return nil }
         let dir = sessionsRoot.appendingPathComponent(meta.name)
         let bodies = capture.isBodyCaptureEnabled
             ? BodyStore(root: dir.appendingPathComponent("bodies"),

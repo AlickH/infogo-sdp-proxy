@@ -38,7 +38,7 @@
 | 按应用归因 | 按 App/域名查看流量 | TUN 规则层已有进程名/路径反查（`HelperProcessLookup` 经 FlameHelper 按源端口取进程，仅 PROCESS 规则触发），MITM 事务未透传 | 部分实现 |
 | HAR 导入 | 导入 HAR、Proxyman Log、Charles 文件 | 无（仅导出） | 未实现 |
 | 导出格式 | Proxyman Log、HAR、CSV、Postman Collection | HAR | 部分实现 |
-| MCP/AI 集成 | 内置 MCP 服务，供 AI 助手读取流量、创建规则、重发请求 | 无 MCP 服务。ExternalController 为 Clash 兼容运行时控制 API，面向代理状态 | 未实现 |
+| MCP/AI 集成 | 内置 MCP 服务，供 AI 助手读取流量、创建规则、重发请求 | 独立 stdio MCP 桥接（`Tools/FlameMCP/` → `flame-mcp`）对接 `ExternalController` `/mitm/*` 与 `/pcap/*` 端点（Bearer 鉴权、敏感头脱敏、正文截断、12 个核心工具、tshark/纯 Swift pcap 摘要分析） | 已实现 |
 | CLI 工具 | `proxyman-cli` 导入导出规则、开关工具与系统代理、导出日志、管理证书 | 无抓包 CLI | 未实现 |
 | 移动端配套 | iOS/Android 真机与模拟器引导接入、模拟器零配置、自动脚本 | 无 companion 应用；局域网设备可手动指向本地代理并安装 CA，有设备发现列表 | 部分实现 |
 | 命令面板 | ⌘⇧P 命令面板，可固定常用动作 | 无 | 未实现 |
@@ -137,7 +137,7 @@
 
 ### 3.4 平台与生态
 
-- [ ] **MCP 服务**
+- [x] **MCP 服务**
   - 目标：主 App 以 stdio 方式提供 MCP 服务，工具面含列出流量、读详情、按条件搜索、创建/开关改写与脚本规则；数据源为会话与事务快照接口。
   - 落点：主 App 新增 MCP 入口（独立 executable 或 App 内子命令模式），经既有 provider message 通道读 `MergedProvider` 事务接口。
   - 验收：MCP 客户端可列出最近流量、读取指定详情、新增一条头改写规则并生效。

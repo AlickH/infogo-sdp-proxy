@@ -101,6 +101,69 @@ protocol ExternalControllerBackend: AnyObject {
     func closeAllConnections()
     func closeConnection(id: String) -> Bool
     func currentTrafficBytes() -> (up: UInt64, down: UInt64)
+
+    // MARK: - MITM / Capture / Rewrite / Script / PCAP（MCP 与外部控制面扩展）
+    func getMITMStatus() -> [String: Any]?
+    func getMITMTransactions(query: [String: String]) -> [String: Any]?
+    func getMITMTransactionDetail(id: String, query: [String: String]) -> (status: Int, body: [String: Any])
+    func startMITMCapture(body: [String: Any]) -> (status: Int, body: [String: Any])
+    func stopMITMCapture() -> (status: Int, body: [String: Any])
+    func listMITMSessions() -> [String: Any]?
+    func listMITMSessionRecords(sessionName: String, query: [String: String]) -> (status: Int, body: [String: Any])
+    func getMITMSessionRecordDetail(sessionName: String, seq: Int, query: [String: String]) -> (status: Int, body: [String: Any])
+    func listMITMRewrites() -> [String: Any]?
+    func createMITMRewrite(body: [String: Any]) -> (status: Int, body: [String: Any])
+    func updateMITMRewrite(id: String, body: [String: Any]) -> (status: Int, body: [String: Any])
+    func deleteMITMRewrite(id: String) -> (status: Int, error: String?)
+    func getMITMScripts() -> [String: Any]?
+    func patchMITMScripts(body: [String: Any]) -> (status: Int, body: [String: Any])
+    func getPcapStatus() -> [String: Any]?
+    func startPcap(body: [String: Any]) -> (status: Int, body: [String: Any])
+    func stopPcap() -> (status: Int, body: [String: Any])
+    func listPcapFiles() -> [String: Any]?
+}
+
+extension ExternalControllerBackend {
+    func getMITMStatus() -> [String: Any]? { nil }
+    func getMITMTransactions(query: [String: String]) -> [String: Any]? { nil }
+    func getMITMTransactionDetail(id: String, query: [String: String]) -> (status: Int, body: [String: Any]) {
+        (501, ["message": "MITM control not implemented"])
+    }
+    func startMITMCapture(body: [String: Any]) -> (status: Int, body: [String: Any]) {
+        (501, ["message": "MITM capture control not implemented"])
+    }
+    func stopMITMCapture() -> (status: Int, body: [String: Any]) {
+        (501, ["message": "MITM capture control not implemented"])
+    }
+    func listMITMSessions() -> [String: Any]? { nil }
+    func listMITMSessionRecords(sessionName: String, query: [String: String]) -> (status: Int, body: [String: Any]) {
+        (501, ["message": "MITM sessions not implemented"])
+    }
+    func getMITMSessionRecordDetail(sessionName: String, seq: Int, query: [String: String]) -> (status: Int, body: [String: Any]) {
+        (501, ["message": "MITM session detail not implemented"])
+    }
+    func listMITMRewrites() -> [String: Any]? { nil }
+    func createMITMRewrite(body: [String: Any]) -> (status: Int, body: [String: Any]) {
+        (501, ["message": "MITM rewrite control not implemented"])
+    }
+    func updateMITMRewrite(id: String, body: [String: Any]) -> (status: Int, body: [String: Any]) {
+        (501, ["message": "MITM rewrite control not implemented"])
+    }
+    func deleteMITMRewrite(id: String) -> (status: Int, error: String?) {
+        (501, "MITM rewrite control not implemented")
+    }
+    func getMITMScripts() -> [String: Any]? { nil }
+    func patchMITMScripts(body: [String: Any]) -> (status: Int, body: [String: Any]) {
+        (501, ["message": "MITM script control not implemented"])
+    }
+    func getPcapStatus() -> [String: Any]? { nil }
+    func startPcap(body: [String: Any]) -> (status: Int, body: [String: Any]) {
+        (501, ["message": "PCAP control not implemented"])
+    }
+    func stopPcap() -> (status: Int, body: [String: Any]) {
+        (501, ["message": "PCAP control not implemented"])
+    }
+    func listPcapFiles() -> [String: Any]? { nil }
 }
 
 // MARK: - HTTP/1.1 & WebSocket 路由（纯逻辑，可直接单测）
@@ -111,13 +174,14 @@ struct ExternalHTTPRequest: Sendable {
     let queryItems: [String: String]
     let headers: [String: String] // 小写键
     let body: Data
+    let isLoopbackClient: Bool
 
     var isWebSocketUpgrade: Bool {
         (headers["upgrade"]?.lowercased() == "websocket")
             && (headers["sec-websocket-key"] != nil)
     }
 
-    static func parse(_ raw: Data) -> ExternalHTTPRequest? {
+    static func parse(_ raw: Data, isLoopbackClient: Bool = true) -> ExternalHTTPRequest? {
         let sep = Data([0x0D, 0x0A, 0x0D, 0x0A])
         guard let range = raw.range(of: sep) else { return nil }
         guard let headText = String(data: raw[..<range.lowerBound], encoding: .utf8) else { return nil }
@@ -157,7 +221,8 @@ struct ExternalHTTPRequest: Sendable {
             path: pathPart,
             queryItems: queryItems,
             headers: headers,
-            body: body
+            body: body,
+            isLoopbackClient: isLoopbackClient
         )
     }
 
@@ -221,12 +286,15 @@ struct ExternalHTTPResponse: Sendable {
         switch status {
         case 101: return "Switching Protocols"
         case 200: return "OK"
+        case 201: return "Created"
         case 204: return "No Content"
         case 400: return "Bad Request"
         case 401: return "Unauthorized"
+        case 403: return "Forbidden"
         case 404: return "Not Found"
         case 405: return "Method Not Allowed"
         case 500: return "Internal Server Error"
+        case 501: return "Not Implemented"
         case 504: return "Gateway Timeout"
         default: return "Error"
         }
@@ -509,7 +577,187 @@ final class ExternalControllerRouter: @unchecked Sendable {
             return
         }
 
+        // /mitm/* 与 /pcap/*（写接口默认仅允许回环来源）
+        if path.hasPrefix("/mitm/") || path.hasPrefix("/pcap/") {
+            let isWrite = (req.method == "POST" || req.method == "PATCH" || req.method == "DELETE" || req.method == "PUT")
+            if isWrite && !req.isLoopbackClient {
+                completion(.http(.json(403, ["message": "Write operations on /mitm/* and /pcap/* require loopback client"])))
+                return
+            }
+            if let response = handleMITMAndPcap(req, path: path, backend: backend) {
+                completion(.http(response))
+                return
+            }
+        }
+
         completion(.http(.json(404, ["message": "Not Found"])))
+    }
+
+    private func decodeOptionalJSONBody(_ data: Data) -> [String: Any]? {
+        if data.isEmpty { return [:] }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    private func handleMITMAndPcap(_ req: ExternalHTTPRequest,
+                                   path: String,
+                                   backend: ExternalControllerBackend) -> ExternalHTTPResponse? {
+        // 4.1 状态与 L7 内存事务
+        if path == "/mitm/status" {
+            guard req.method == "GET" else { return .json(405, ["message": "Method Not Allowed"]) }
+            guard let status = backend.getMITMStatus() else {
+                return .json(501, ["message": "MITM control not implemented"])
+            }
+            return .json(200, status)
+        }
+
+        if path == "/mitm/transactions" {
+            guard req.method == "GET" else { return .json(405, ["message": "Method Not Allowed"]) }
+            guard let list = backend.getMITMTransactions(query: req.queryItems) else {
+                return .json(501, ["message": "MITM transactions not implemented"])
+            }
+            return .json(200, list)
+        }
+
+        if path.hasPrefix("/mitm/transactions/") {
+            guard req.method == "GET" else { return .json(405, ["message": "Method Not Allowed"]) }
+            let rawID = String(path.dropFirst("/mitm/transactions/".count))
+            let id = rawID.removingPercentEncoding ?? rawID
+            let res = backend.getMITMTransactionDetail(id: id, query: req.queryItems)
+            return .json(res.status, res.body)
+        }
+
+        // 4.2 L7 落盘抓包会话
+        if path == "/mitm/capture/start" {
+            guard req.method == "POST" else { return .json(405, ["message": "Method Not Allowed"]) }
+            guard let obj = decodeOptionalJSONBody(req.body) else {
+                return .json(400, ["message": "Invalid JSON body"])
+            }
+            let res = backend.startMITMCapture(body: obj)
+            return .json(res.status, res.body)
+        }
+
+        if path == "/mitm/capture/stop" {
+            guard req.method == "POST" else { return .json(405, ["message": "Method Not Allowed"]) }
+            let res = backend.stopMITMCapture()
+            return .json(res.status, res.body)
+        }
+
+        if path == "/mitm/sessions" {
+            guard req.method == "GET" else { return .json(405, ["message": "Method Not Allowed"]) }
+            guard let list = backend.listMITMSessions() else {
+                return .json(501, ["message": "MITM sessions not implemented"])
+            }
+            return .json(200, list)
+        }
+
+        if path.hasPrefix("/mitm/sessions/") {
+            guard req.method == "GET" else { return .json(405, ["message": "Method Not Allowed"]) }
+            let sub = String(path.dropFirst("/mitm/sessions/".count))
+            let parts = sub.split(separator: "/").map { String($0).removingPercentEncoding ?? String($0) }
+            // /mitm/sessions/:name/records
+            if parts.count == 2, parts[1] == "records" {
+                let res = backend.listMITMSessionRecords(sessionName: parts[0], query: req.queryItems)
+                return .json(res.status, res.body)
+            }
+            // /mitm/sessions/:name/records/:seq
+            if parts.count == 3, parts[1] == "records" {
+                guard let seq = Int(parts[2]), seq > 0 else {
+                    return .json(400, ["message": "Invalid record sequence"])
+                }
+                let res = backend.getMITMSessionRecordDetail(sessionName: parts[0], seq: seq, query: req.queryItems)
+                return .json(res.status, res.body)
+            }
+            return .json(404, ["message": "Not Found"])
+        }
+
+        // 4.3 改写规则与脚本控制
+        if path == "/mitm/rewrites" {
+            if req.method == "GET" {
+                guard let list = backend.listMITMRewrites() else {
+                    return .json(501, ["message": "MITM rewrites not implemented"])
+                }
+                return .json(200, list)
+            }
+            if req.method == "POST" {
+                guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
+                    return .json(400, ["message": "Invalid JSON body"])
+                }
+                let res = backend.createMITMRewrite(body: obj)
+                return .json(res.status, res.body)
+            }
+            return .json(405, ["message": "Method Not Allowed"])
+        }
+
+        if path.hasPrefix("/mitm/rewrites/") {
+            let rawID = String(path.dropFirst("/mitm/rewrites/".count))
+            let id = rawID.removingPercentEncoding ?? rawID
+            if req.method == "PATCH" {
+                guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
+                    return .json(400, ["message": "Invalid JSON body"])
+                }
+                let res = backend.updateMITMRewrite(id: id, body: obj)
+                return .json(res.status, res.body)
+            }
+            if req.method == "DELETE" {
+                let res = backend.deleteMITMRewrite(id: id)
+                if let err = res.error {
+                    return .json(res.status, ["message": err])
+                }
+                return .empty(res.status)
+            }
+            return .json(405, ["message": "Method Not Allowed"])
+        }
+
+        if path == "/mitm/scripts" {
+            if req.method == "GET" {
+                guard let scripts = backend.getMITMScripts() else {
+                    return .json(501, ["message": "MITM scripts not implemented"])
+                }
+                return .json(200, scripts)
+            }
+            if req.method == "PATCH" {
+                guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
+                    return .json(400, ["message": "Invalid JSON body"])
+                }
+                let res = backend.patchMITMScripts(body: obj)
+                return .json(res.status, res.body)
+            }
+            return .json(405, ["message": "Method Not Allowed"])
+        }
+
+        // 4.4 L3 原始数据包抓取（PCAP）
+        if path == "/pcap/status" {
+            guard req.method == "GET" else { return .json(405, ["message": "Method Not Allowed"]) }
+            guard let status = backend.getPcapStatus() else {
+                return .json(501, ["message": "PCAP control not implemented"])
+            }
+            return .json(200, status)
+        }
+
+        if path == "/pcap/start" {
+            guard req.method == "POST" else { return .json(405, ["message": "Method Not Allowed"]) }
+            guard let obj = decodeOptionalJSONBody(req.body) else {
+                return .json(400, ["message": "Invalid JSON body"])
+            }
+            let res = backend.startPcap(body: obj)
+            return .json(res.status, res.body)
+        }
+
+        if path == "/pcap/stop" {
+            guard req.method == "POST" else { return .json(405, ["message": "Method Not Allowed"]) }
+            let res = backend.stopPcap()
+            return .json(res.status, res.body)
+        }
+
+        if path == "/pcap/files" {
+            guard req.method == "GET" else { return .json(405, ["message": "Method Not Allowed"]) }
+            guard let files = backend.listPcapFiles() else {
+                return .json(501, ["message": "PCAP control not implemented"])
+            }
+            return .json(200, files)
+        }
+
+        return nil
     }
 }
 
@@ -704,7 +952,8 @@ final class ExternalController: @unchecked Sendable {
     }
 
     private func dispatchParsedRequest(_ raw: Data, on conn: NWConnection) {
-        guard let req = ExternalHTTPRequest.parse(raw) else {
+        let isLoopback = Self.isLoopbackEndpoint(conn.currentPath?.remoteEndpoint ?? conn.endpoint)
+        guard let req = ExternalHTTPRequest.parse(raw, isLoopbackClient: isLoopback) else {
             let bad = ExternalHTTPResponse.json(400, ["message": "Malformed HTTP request"]).serialize()
             conn.send(content: bad, completion: .contentProcessed { _ in conn.cancel() })
             return

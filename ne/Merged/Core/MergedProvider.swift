@@ -1657,6 +1657,873 @@ extension MergedProvider: ExternalControllerBackend {
         }
     }
 
+    // MARK: - MITM / Capture / Rewrite / Script / PCAP（MCP 控制面桥接）
+
+    private static let mcpDefaultMaxBodyBytes = 64 * 1024
+    private static let mcpHardMaxBodyBytes = 256 * 1024
+    private static let mcpBinaryHexPreviewBytes = 256
+
+    private static let mcpDefaultCaptureDuration: TimeInterval = 180
+    private static let mcpHardMaxCaptureDuration: TimeInterval = 600
+    private static let mcpDefaultCaptureBytes: UInt64 = 50 * 1024 * 1024
+    private static let mcpHardMaxCaptureBytes: UInt64 = 256 * 1024 * 1024
+    private static let mcpDefaultCaptureRequests = 500
+    private static let mcpHardMaxCaptureRequests = 2000
+
+    private static let mcpDefaultPcapDuration: TimeInterval = 60
+    private static let mcpHardMaxPcapDuration: TimeInterval = 300
+    private static let mcpDefaultPcapBytes: UInt64 = 64 * 1024 * 1024
+    private static let mcpHardMaxPcapBytes: UInt64 = 256 * 1024 * 1024
+
+    func getMITMStatus() -> [String: Any]? {
+        let runtime = mitmRuntime
+        let pcap = pcapSink.statusSnapshot()
+        let activeSession = runtime?.activeCaptureSession ?? ""
+        return [
+            "mitmEnabled": runtime?.mitm.enabled ?? false,
+            "mitmActive": runtime?.isActive ?? false,
+            "caTrusted": runtime?.mitm.caTrusted ?? false,
+            "hostListCount": runtime?.mitm.hostname.count ?? 0,
+            "captureActive": !activeSession.isEmpty,
+            "captureSession": activeSession,
+            "pcapActive": pcap.active,
+            "pcapFile": pcap.file,
+            "rewriteCount": runtime?.rewrite.rules.count ?? 0,
+            "scriptEnabled": runtime?.isScriptActive ?? false,
+            "issues": (runtime?.issues ?? []).map(\.description),
+        ]
+    }
+
+    func getMITMTransactions(query: [String: String]) -> [String: Any]? {
+        let rawLimit = Int(query["limit"] ?? "") ?? 50
+        let limit = max(1, min(rawLimit, 200))
+        let hostFilter = query["host"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let methodFilter = query["method"]?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let statusFilter = query["status"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let searchFilter = query["search"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let sinceRev = query["since_revision"].flatMap(UInt64.init)
+
+        let hasFilters = !(hostFilter?.isEmpty ?? true)
+            || !(methodFilter?.isEmpty ?? true)
+            || !(statusFilter?.isEmpty ?? true)
+            || !(searchFilter?.isEmpty ?? true)
+
+        var revision: UInt64 = 0
+        if let store = mitmRuntime?.transactions {
+            let probeData = store.snapshotJSONData(limit: 1, sinceRevision: sinceRev)
+            if let probeObj = (try? JSONSerialization.jsonObject(with: probeData)) as? [String: Any] {
+                if let revNum = probeObj["revision"] as? NSNumber {
+                    revision = revNum.uint64Value
+                }
+                if (probeObj["unchanged"] as? Bool) == true && !hasFilters {
+                    return [
+                        "revision": revision,
+                        "total": 0,
+                        "items": [],
+                        "unchanged": true,
+                    ]
+                }
+            }
+        }
+
+        var merged: [[String: Any]] = []
+        var seenIDs = Set<String>()
+        if let mitmItems = mitmRuntime?.transactions.snapshot(limit: 1000) {
+            for item in mitmItems {
+                if let id = item["id"] as? String, seenIDs.insert(id).inserted {
+                    merged.append(item)
+                }
+            }
+        }
+        for item in TransactionStore.shared.snapshot(limit: 1000) {
+            if let id = item["id"] as? String, seenIDs.insert(id).inserted {
+                merged.append(item)
+            }
+        }
+        merged.sort {
+            (($0["startedAt"] as? Double) ?? 0) < (($1["startedAt"] as? Double) ?? 0)
+        }
+
+        let filtered = merged.filter { item in
+            Self.matchesTransactionFilter(
+                host: (item["host"] as? String) ?? "",
+                method: (item["method"] as? String) ?? "",
+                status: item["status"] as? Int,
+                error: item["error"] as? String,
+                url: (item["url"] as? String) ?? "",
+                notes: (item["notes"] as? [String]) ?? [],
+                graphqlOperation: item["graphqlOperation"] as? String,
+                hostFilter: hostFilter,
+                methodFilter: methodFilter,
+                statusFilter: statusFilter,
+                searchFilter: searchFilter
+            )
+        }
+
+        let total = filtered.count
+        let slice = Array(filtered.suffix(limit))
+        return [
+            "revision": revision,
+            "total": total,
+            "items": slice,
+        ]
+    }
+
+    func getMITMTransactionDetail(id: String, query: [String: String]) -> (status: Int, body: [String: Any]) {
+        guard let uuid = UUID(uuidString: id) else {
+            return (400, ["message": "Invalid transaction ID: \(id)"])
+        }
+        let store: TransactionStore
+        var base: [String: Any]
+        if let runtimeStore = mitmRuntime?.transactions, let snap = runtimeStore.detailSnapshot(uuid) {
+            store = runtimeStore
+            base = snap
+        } else if let snap = TransactionStore.shared.detailSnapshot(uuid) {
+            store = TransactionStore.shared
+            base = snap
+        } else {
+            return (404, ["message": "Transaction not found"])
+        }
+
+        let maxBodyBytes = Self.parseMaxBodyBytes(query["max_body_bytes"])
+        let shouldDecode = Self.parseDecodeFlag(query["decode"])
+
+        // 移除原始 base64 字段，改用带截断/解码保护的结构化 requestBody / responseBody。
+        base.removeValue(forKey: "requestBodyBase64")
+        base.removeValue(forKey: "responseBodyBase64")
+
+        if let preview = store.preview(uuid) {
+            base["requestBody"] = Self.formatBodyForController(
+                raw: preview.requestBody,
+                originalSize: preview.requestBodyOriginalSize,
+                originallyTruncated: preview.requestBodyTruncated,
+                contentType: preview.requestContentType,
+                contentEncoding: preview.requestContentEncoding,
+                isChunked: preview.requestChunked,
+                maxBodyBytes: maxBodyBytes,
+                decode: shouldDecode
+            )
+            base["responseBody"] = Self.formatBodyForController(
+                raw: preview.responseBody,
+                originalSize: preview.responseBodyOriginalSize,
+                originallyTruncated: preview.responseBodyTruncated,
+                contentType: preview.responseContentType,
+                contentEncoding: preview.responseContentEncoding,
+                isChunked: preview.responseChunked,
+                maxBodyBytes: maxBodyBytes,
+                decode: shouldDecode
+            )
+        } else {
+            if base["requestHeaders"] == nil { base["requestHeaders"] = [] }
+            if base["responseHeaders"] == nil { base["responseHeaders"] = [] }
+            if base["requestTrailers"] == nil { base["requestTrailers"] = [] }
+            if base["responseTrailers"] == nil { base["responseTrailers"] = [] }
+            if base["redactedNames"] == nil { base["redactedNames"] = [] }
+        }
+        return (200, base)
+    }
+
+    func startMITMCapture(body: [String: Any]) -> (status: Int, body: [String: Any]) {
+        guard let runtime = mitmRuntime else {
+            return (500, ["message": "MITM runtime unavailable"])
+        }
+        let rawDur = (body["max_duration"] as? NSNumber)?.doubleValue
+            ?? (body["maxDuration"] as? NSNumber)?.doubleValue
+            ?? Self.mcpDefaultCaptureDuration
+        let rawBytes = (body["max_bytes"] as? NSNumber)?.uint64Value
+            ?? (body["maxBytes"] as? NSNumber)?.uint64Value
+            ?? Self.mcpDefaultCaptureBytes
+        let rawReqs = (body["max_requests"] as? NSNumber)?.intValue
+            ?? (body["maxRequests"] as? NSNumber)?.intValue
+            ?? Self.mcpDefaultCaptureRequests
+
+        let clampedDuration = max(1, min(rawDur, Self.mcpHardMaxCaptureDuration))
+        let clampedBytes = max(1024, min(rawBytes, Self.mcpHardMaxCaptureBytes))
+        let clampedRequests = max(1, min(rawReqs, Self.mcpHardMaxCaptureRequests))
+
+        let limits = CaptureLimits(
+            seconds: clampedDuration,
+            requests: clampedRequests,
+            bytes: clampedBytes
+        )
+        guard let session = runtime.startCaptureSession(limits: limits) else {
+            return (500, ["message": "Failed to start capture session"])
+        }
+        return (200, [
+            "active": true,
+            "session": session,
+            "limits": [
+                "max_duration": Int(clampedDuration),
+                "max_bytes": Int(clampedBytes),
+                "max_requests": clampedRequests,
+            ],
+        ])
+    }
+
+    func stopMITMCapture() -> (status: Int, body: [String: Any]) {
+        guard let runtime = mitmRuntime else {
+            return (500, ["message": "MITM runtime unavailable"])
+        }
+        if let summary = runtime.stopCaptureSessionSummary() {
+            return (200, [
+                "active": false,
+                "session": summary.name,
+                "requestCount": summary.requestCount,
+                "bytes": Int(summary.bytes),
+            ])
+        }
+        return (200, [
+            "active": false,
+            "session": "",
+            "requestCount": 0,
+            "bytes": 0,
+        ])
+    }
+
+    func listMITMSessions() -> [String: Any]? {
+        guard let root = SharedStore.dataDirectory?
+            .appendingPathComponent("mitm-capture", isDirectory: true) else {
+            return ["sessions": []]
+        }
+        let iso = ISO8601DateFormatter()
+        let sessions = CaptureReader.sessions(root: root).map { s -> [String: Any] in
+            var dict: [String: Any] = [
+                "name": s.name,
+                "startedAt": iso.string(from: s.startedAt),
+                "requestCount": s.requestCount,
+                "bytes": Int(s.bytes),
+                "filteredCount": s.filteredCount,
+            ]
+            if let ended = s.endedAt { dict["endedAt"] = iso.string(from: ended) }
+            if let reason = s.endReason { dict["endReason"] = reason }
+            return dict
+        }
+        return ["sessions": sessions]
+    }
+
+    func listMITMSessionRecords(sessionName: String, query: [String: String]) -> (status: Int, body: [String: Any]) {
+        guard CapturePathGuard.isValidSessionName(sessionName) else {
+            return (400, ["message": "Invalid session name: \(sessionName)"])
+        }
+        guard let root = SharedStore.dataDirectory?
+            .appendingPathComponent("mitm-capture", isDirectory: true) else {
+            return (404, ["message": "Capture root unavailable"])
+        }
+        let dir = CaptureReader.sessionDirectory(root: root, name: sessionName)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else {
+            return (404, ["message": "Session not found: \(sessionName)"])
+        }
+
+        let rawLimit = Int(query["limit"] ?? "") ?? 50
+        let limit = max(1, min(rawLimit, 200))
+        let offset = max(0, Int(query["offset"] ?? "") ?? 0)
+        let hostFilter = query["host"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let methodFilter = query["method"]?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let statusFilter = query["status"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let searchFilter = query["search"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        let all = CaptureReader.records(in: dir)
+        let filtered = all.filter { rec in
+            Self.matchesTransactionFilter(
+                host: rec.host,
+                method: rec.method,
+                status: rec.status,
+                error: rec.error,
+                url: rec.url,
+                notes: rec.notes ?? [],
+                graphqlOperation: rec.graphqlOperation,
+                hostFilter: hostFilter,
+                methodFilter: methodFilter,
+                statusFilter: statusFilter,
+                searchFilter: searchFilter
+            )
+        }
+        let total = filtered.count
+        let page: [CaptureRecord]
+        if offset >= total {
+            page = []
+        } else {
+            page = Array(filtered[offset..<min(total, offset + limit)])
+        }
+        let iso = ISO8601DateFormatter()
+        let items = page.map { Self.encodeCaptureRecord($0, iso: iso) }
+        return (200, [
+            "total": total,
+            "items": items,
+        ])
+    }
+
+    func getMITMSessionRecordDetail(sessionName: String, seq: Int, query: [String: String]) -> (status: Int, body: [String: Any]) {
+        guard CapturePathGuard.isValidSessionName(sessionName) else {
+            return (400, ["message": "Invalid session name: \(sessionName)"])
+        }
+        guard let root = SharedStore.dataDirectory?
+            .appendingPathComponent("mitm-capture", isDirectory: true) else {
+            return (404, ["message": "Capture root unavailable"])
+        }
+        let dir = CaptureReader.sessionDirectory(root: root, name: sessionName)
+        let records = CaptureReader.records(in: dir)
+        guard let record = records.first(where: { $0.sequence == seq }) else {
+            return (404, ["message": "Record #\(seq) not found in session \(sessionName)"])
+        }
+
+        let maxBodyBytes = Self.parseMaxBodyBytes(query["max_body_bytes"])
+        let shouldDecode = Self.parseDecodeFlag(query["decode"])
+        let detail = CaptureReader.detail(of: record, in: dir, includeBodies: true)
+        let iso = ISO8601DateFormatter()
+
+        var headersDict: [String: Any] = [
+            "request": [],
+            "response": [],
+            "requestTrailers": [],
+            "responseTrailers": [],
+            "redactedNames": [],
+        ]
+        if let h = detail.headers {
+            // 始终保证敏感头脱敏，即使磁盘会话未开启脱敏也不通过 MCP 暴露明文凭证。
+            let policy = HeaderPolicy(enabled: true, maskSensitive: true)
+            var redacted = Set(h.redactedNames)
+            let maskFields: ([HeaderField]) -> [[String: Any]] = { fields in
+                fields.map { f in
+                    if policy.isSensitive(name: f.name) {
+                        redacted.insert(f.name.lowercased())
+                        return ["name": f.name, "value": "***"]
+                    }
+                    return ["name": f.name, "value": f.value]
+                }
+            }
+            headersDict = [
+                "request": maskFields(h.request),
+                "response": maskFields(h.response),
+                "requestTrailers": maskFields(h.requestTrailers),
+                "responseTrailers": maskFields(h.responseTrailers),
+                "redactedNames": Array(redacted).sorted(),
+            ]
+        }
+
+        let reqBodyDict = Self.formatBodyForController(
+            raw: detail.requestBody,
+            originalSize: record.requestBody?.originalSize ?? detail.requestBody?.count ?? 0,
+            originallyTruncated: record.requestBody?.truncated ?? false,
+            contentType: record.requestBody?.contentType,
+            contentEncoding: record.requestBody?.contentEncoding,
+            isChunked: false,
+            maxBodyBytes: maxBodyBytes,
+            decode: shouldDecode
+        )
+        let respBodyDict = Self.formatBodyForController(
+            raw: detail.responseBody,
+            originalSize: record.responseBody?.originalSize ?? detail.responseBody?.count ?? 0,
+            originallyTruncated: record.responseBody?.truncated ?? false,
+            contentType: record.responseBody?.contentType ?? record.contentType,
+            contentEncoding: record.responseBody?.contentEncoding,
+            isChunked: record.chunked ?? false,
+            maxBodyBytes: maxBodyBytes,
+            decode: shouldDecode
+        )
+
+        return (200, [
+            "record": Self.encodeCaptureRecord(record, iso: iso),
+            "headers": headersDict,
+            "requestBody": reqBodyDict,
+            "responseBody": respBodyDict,
+        ])
+    }
+
+    func listMITMRewrites() -> [String: Any]? {
+        let cfg = SharedStore.readConfig() ?? [:]
+        let (parsed, _) = RewriteConfig.parse(cfg["rewrite"])
+        let mitmCfg = mitmRuntime?.mitm ?? MITMConfig.parse(cfg["mitm"] as? [String: Any]).config
+        let unreachableIDs = Set(parsed.unreachable(mitm: mitmCfg).map(\.id))
+        let rules = parsed.rules.map { rule in
+            Self.serializeRewriteRule(rule, reachable: !unreachableIDs.contains(rule.id))
+        }
+        return ["rules": rules]
+    }
+
+    func createMITMRewrite(body: [String: Any]) -> (status: Int, body: [String: Any]) {
+        var cfg = SharedStore.readConfig() ?? [:]
+        var rawList = (cfg["rewrite"] as? [[String: Any]]) ?? []
+
+        guard let normalized = Self.normalizeRewriteInput(body, existingID: nil) else {
+            return (400, ["message": "Missing required rewrite fields: kind, match, replace"])
+        }
+        let ruleID = normalized["id"] as! String
+        if rawList.contains(where: { ($0["id"] as? String) == ruleID }) {
+            return (400, ["message": "Rewrite rule id already exists: \(ruleID)"])
+        }
+
+        rawList.append(normalized)
+        let (parsed, issues) = RewriteConfig.parse(rawList)
+        let errors = issues.filter { $0.severity == .error }
+        if !errors.isEmpty {
+            return (400, ["message": errors.map(\.description).joined(separator: "; ")])
+        }
+        guard let created = parsed.rules.first(where: { $0.id == ruleID }) else {
+            return (400, ["message": "Invalid rewrite rule"])
+        }
+
+        cfg["rewrite"] = rawList
+        let runtime = hotReloadMITMFromExternalController(cfg: cfg)
+        let unreachableIDs = Set(runtime.rewrite.unreachable(mitm: runtime.mitm).map(\.id))
+        return (201, Self.serializeRewriteRule(created, reachable: !unreachableIDs.contains(created.id)))
+    }
+
+    func updateMITMRewrite(id: String, body: [String: Any]) -> (status: Int, body: [String: Any]) {
+        var cfg = SharedStore.readConfig() ?? [:]
+        var rawList = (cfg["rewrite"] as? [[String: Any]]) ?? []
+        guard let idx = rawList.firstIndex(where: { ($0["id"] as? String) == id }) else {
+            return (404, ["message": "Rewrite rule not found: \(id)"])
+        }
+
+        var merged = rawList[idx]
+        if let enabled = body["enabled"] as? Bool { merged["enabled"] = enabled }
+        if let kind = (body["kind"] as? String) ?? (body["type"] as? String)
+            ?? ((body["action"] as? [String: Any])?["kind"] as? String)
+            ?? ((body["action"] as? [String: Any])?["type"] as? String) {
+            merged["kind"] = kind
+        }
+        if let match = body["match"] as? String { merged["match"] = match }
+        if let replace = (body["replace"] as? String)
+            ?? ((body["action"] as? [String: Any])?["replace"] as? String) {
+            merged["replace"] = replace
+        }
+        if let hosts = body["hosts"] as? [String] { merged["hosts"] = hosts }
+        if let statusCode = (body["status-code"] as? Int) ?? (body["statusCode"] as? Int) {
+            merged["status-code"] = statusCode
+        }
+        if let respHeaders = (body["response-headers"] as? [String]) ?? (body["responseHeaders"] as? [String]) {
+            merged["response-headers"] = respHeaders
+        }
+        if let comment = (body["comment"] as? String) ?? (body["name"] as? String) {
+            merged["comment"] = comment
+        }
+        if let ops = (body["graphql-operations"] as? [String]) ?? (body["graphqlOperations"] as? [String]) {
+            merged["graphql-operations"] = ops
+        }
+        merged["id"] = id
+
+        rawList[idx] = merged
+        let (parsed, issues) = RewriteConfig.parse(rawList)
+        let errors = issues.filter { $0.severity == .error }
+        if !errors.isEmpty {
+            return (400, ["message": errors.map(\.description).joined(separator: "; ")])
+        }
+        guard let updated = parsed.rules.first(where: { $0.id == id }) else {
+            return (400, ["message": "Invalid rewrite rule update"])
+        }
+
+        cfg["rewrite"] = rawList
+        let runtime = hotReloadMITMFromExternalController(cfg: cfg)
+        let unreachableIDs = Set(runtime.rewrite.unreachable(mitm: runtime.mitm).map(\.id))
+        return (200, Self.serializeRewriteRule(updated, reachable: !unreachableIDs.contains(updated.id)))
+    }
+
+    func deleteMITMRewrite(id: String) -> (status: Int, error: String?) {
+        var cfg = SharedStore.readConfig() ?? [:]
+        var rawList = (cfg["rewrite"] as? [[String: Any]]) ?? []
+        let before = rawList.count
+        rawList.removeAll { ($0["id"] as? String) == id }
+        guard rawList.count < before else {
+            return (404, "Rewrite rule not found: \(id)")
+        }
+        cfg["rewrite"] = rawList
+        _ = hotReloadMITMFromExternalController(cfg: cfg)
+        return (204, nil)
+    }
+
+    func getMITMScripts() -> [String: Any]? {
+        let cfg = SharedStore.readConfig() ?? [:]
+        let mitmDict = (cfg["mitm"] as? [String: Any]) ?? [:]
+        let reqScript = (mitmDict["script-request"] as? String) ?? mitmRuntime?.mitm.scriptRequest ?? ""
+        let respScript = (mitmDict["script-response"] as? String) ?? mitmRuntime?.mitm.scriptResponse ?? ""
+        let enabled = !reqScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !respScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return [
+            "enabled": enabled,
+            "requestScript": reqScript,
+            "responseScript": respScript,
+            "issues": (mitmRuntime?.issues ?? []).map(\.description),
+        ]
+    }
+
+    func patchMITMScripts(body: [String: Any]) -> (status: Int, body: [String: Any]) {
+        var cfg = SharedStore.readConfig() ?? [:]
+        var mitmDict = (cfg["mitm"] as? [String: Any]) ?? [:]
+
+        var reqScript = (mitmDict["script-request"] as? String) ?? ""
+        var respScript = (mitmDict["script-response"] as? String) ?? ""
+
+        if let r = body["requestScript"] as? String { reqScript = r }
+        if let s = body["responseScript"] as? String { respScript = s }
+        if let enabled = body["enabled"] as? Bool, !enabled {
+            reqScript = ""
+            respScript = ""
+        }
+
+        mitmDict["script-request"] = reqScript
+        mitmDict["script-response"] = respScript
+        cfg["mitm"] = mitmDict
+
+        let runtime = hotReloadMITMFromExternalController(cfg: cfg)
+        let active = !reqScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !respScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return (200, [
+            "enabled": active,
+            "requestScript": reqScript,
+            "responseScript": respScript,
+            "issues": runtime.issues.map(\.description),
+        ])
+    }
+
+    func getPcapStatus() -> [String: Any]? {
+        let st = pcapSink.statusSnapshot()
+        var out: [String: Any] = [
+            "active": st.active,
+            "file": st.file,
+            "packets": Int(st.packets),
+            "bytes": Int(st.bytes),
+            "dropped": st.dropped,
+            "startedAt": st.startedAt,
+            "elapsed": st.elapsed,
+            "maxBytes": Int(st.maxBytes),
+            "maxDuration": Int(st.maxDuration),
+        ]
+        if !st.lastStopReason.isEmpty {
+            out["stopReason"] = st.lastStopReason
+        }
+        return out
+    }
+
+    func startPcap(body: [String: Any]) -> (status: Int, body: [String: Any]) {
+        guard let directory = SharedStore.dataDirectory?
+            .appendingPathComponent("pcap", isDirectory: true) else {
+            return (500, ["message": "Shared data directory unavailable"])
+        }
+        let rawDur = (body["max_duration"] as? NSNumber)?.doubleValue
+            ?? (body["maxDuration"] as? NSNumber)?.doubleValue
+            ?? Self.mcpDefaultPcapDuration
+        let rawBytes = (body["max_bytes"] as? NSNumber)?.uint64Value
+            ?? (body["maxBytes"] as? NSNumber)?.uint64Value
+            ?? Self.mcpDefaultPcapBytes
+
+        let clampedDuration = max(1, min(rawDur, Self.mcpHardMaxPcapDuration))
+        let clampedBytes = max(PcapRecorder.minMaxFileBytes, min(rawBytes, Self.mcpHardMaxPcapBytes))
+
+        guard let snap = pcapSink.start(
+            directory: directory,
+            maxFileBytes: clampedBytes,
+            maxDurationSeconds: clampedDuration
+        ) else {
+            return (500, ["message": "Failed to start PCAP recording"])
+        }
+        var out: [String: Any] = [
+            "active": snap.active,
+            "file": snap.file ?? "",
+            "packets": Int(snap.packets),
+            "bytes": Int(snap.bytes),
+            "dropped": snap.dropped,
+            "startedAt": snap.startedAt,
+            "elapsed": snap.elapsed,
+            "maxBytes": Int(snap.maxBytes),
+            "maxDuration": Int(snap.maxDuration),
+        ]
+        if let reason = snap.stopReason { out["stopReason"] = reason }
+        return (200, out)
+    }
+
+    func stopPcap() -> (status: Int, body: [String: Any]) {
+        if let result = pcapSink.stop() {
+            return (200, [
+                "file": result.file?.lastPathComponent ?? "",
+                "path": result.file?.path ?? "",
+                "packets": Int(result.packets),
+                "bytes": Int(result.bytes),
+                "dropped": result.dropped,
+                "duration": result.duration,
+                "stopReason": result.stopReason,
+            ])
+        }
+        return (200, [
+            "file": "",
+            "path": "",
+            "packets": 0,
+            "bytes": 0,
+            "dropped": 0,
+            "duration": 0,
+            "stopReason": "manual",
+        ])
+    }
+
+    func listPcapFiles() -> [String: Any]? {
+        guard let dir = SharedStore.dataDirectory?
+            .appendingPathComponent("pcap", isDirectory: true) else {
+            return ["files": []]
+        }
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        let iso = ISO8601DateFormatter()
+        var entries: [(mtime: Date, dict: [String: Any])] = []
+        for name in names where name.hasSuffix(".pcap") || name.hasSuffix(".pcapng") {
+            let url = dir.appendingPathComponent(name)
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { continue }
+            let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+            let mtime = (attrs[.modificationDate] as? Date) ?? Date.distantPast
+            entries.append((mtime, [
+                "name": name,
+                "path": url.path,
+                "bytes": Int(size),
+                "modifiedAt": iso.string(from: mtime),
+            ]))
+        }
+        entries.sort { $0.mtime > $1.mtime }
+        return ["files": entries.map(\.dict)]
+    }
+
+    // MARK: - MCP 控制面辅助方法
+
+    private func hotReloadMITMFromExternalController(cfg initialCfg: [String: Any]) -> MITMRuntime {
+        var cfg = initialCfg
+        let prevRev = (cfg["mcpConfigRevision"] as? Int) ?? 0
+        cfg["mcpConfigRevision"] = prevRev + 1
+        cfg["mcpConfigUpdatedAt"] = Date().timeIntervalSince1970
+        SharedStore.writeConfig(cfg)
+
+        let profile = Self.loadProfile()
+        let ruleLines = Self.ruleLines(profile: profile, cfg: cfg)
+        let newRuntime = MITMRuntime(
+            cfg: cfg,
+            ruleLines: ruleLines,
+            sessionsRoot: SharedStore.dataDirectory?
+                .appendingPathComponent("mitm-capture", isDirectory: true),
+            caDirectory: SharedStore.dataDirectory?
+                .appendingPathComponent("mitm", isDirectory: true),
+            log: { message in Diag.log(.info, "mitm", message) }
+        )
+        mitmRuntime = newRuntime
+        lastMITMConfigFingerprint = Self.mitmConfigFingerprint(cfg: cfg, ruleLines: ruleLines)
+        streamEngine?.setMITMRuntime(newRuntime)
+        if let d = dispatcher {
+            Self.installECHStrip(runtime: newRuntime, dispatcher: d)
+        }
+        LocalProxyServer.shared.setMITMRuntime(newRuntime)
+        return newRuntime
+    }
+
+    private static func parseMaxBodyBytes(_ raw: String?) -> Int {
+        guard let raw, let val = Int(raw) else { return mcpDefaultMaxBodyBytes }
+        return max(0, min(val, mcpHardMaxBodyBytes))
+    }
+
+    private static func parseDecodeFlag(_ raw: String?) -> Bool {
+        guard let raw else { return true }
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower != "false" && lower != "0" && lower != "no"
+    }
+
+    private static func matchesTransactionFilter(
+        host: String,
+        method: String,
+        status: Int?,
+        error: String?,
+        url: String,
+        notes: [String],
+        graphqlOperation: String?,
+        hostFilter: String?,
+        methodFilter: String?,
+        statusFilter: String?,
+        searchFilter: String?
+    ) -> Bool {
+        if let hf = hostFilter, !hf.isEmpty, !host.lowercased().contains(hf) {
+            return false
+        }
+        if let mf = methodFilter, !mf.isEmpty, method.uppercased() != mf {
+            return false
+        }
+        if let sf = statusFilter, !sf.isEmpty {
+            if sf == "error" || sf == "err" {
+                let isErr = (error != nil && !(error?.isEmpty ?? true)) || ((status ?? 0) >= 400)
+                if !isErr { return false }
+            } else if sf.count == 3, sf.hasSuffix("xx"), let lead = Int(String(sf.prefix(1))) {
+                guard let st = status, (st / 100) == lead else { return false }
+            } else if let exact = Int(sf) {
+                guard status == exact else { return false }
+            }
+        }
+        if let q = searchFilter, !q.isEmpty {
+            let hitURL = url.lowercased().contains(q)
+            let hitHost = host.lowercased().contains(q)
+            let hitNotes = notes.contains { $0.lowercased().contains(q) }
+            let hitOp = (graphqlOperation ?? "").lowercased().contains(q)
+            let hitErr = (error ?? "").lowercased().contains(q)
+            if !(hitURL || hitHost || hitNotes || hitOp || hitErr) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func formatBodyForController(
+        raw: Data?,
+        originalSize: Int,
+        originallyTruncated: Bool,
+        contentType: String?,
+        contentEncoding: String?,
+        isChunked: Bool,
+        maxBodyBytes: Int,
+        decode: Bool
+    ) -> [String: Any] {
+        var out: [String: Any] = [
+            "originalSize": originalSize,
+            "truncated": originallyTruncated,
+            "isText": false,
+            "decoded": decode,
+        ]
+        if let contentType { out["contentType"] = contentType }
+        if let contentEncoding { out["contentEncoding"] = contentEncoding }
+
+        guard let raw, !raw.isEmpty else {
+            out["size"] = 0
+            return out
+        }
+
+        let formatted = HTTPBodyDecoder.format(
+            raw,
+            contentType: contentType,
+            transferEncoding: (decode && isChunked) ? "chunked" : nil,
+            contentEncoding: decode ? contentEncoding : nil,
+            isChunkedHint: decode && isChunked,
+            maxOutputBytes: HTTPBodyDecoder.defaultMaxDecompressedBytes,
+            maxHexBytes: mcpBinaryHexPreviewBytes
+        )
+
+        out["originalSize"] = max(originalSize, formatted.decodedSize)
+        if let note = formatted.note { out["note"] = note }
+
+        if let text = formatted.formattedText ?? formatted.rawText {
+            let truncated = Self.truncateUTF8(text, maxBytes: maxBodyBytes)
+            out["isText"] = true
+            out["size"] = truncated.text.utf8.count
+            out["truncated"] = originallyTruncated || truncated.truncated || formatted.sizeLimitExceeded
+            out["text"] = truncated.text
+        } else {
+            out["isText"] = false
+            out["size"] = formatted.decodedSize
+            out["truncated"] = originallyTruncated || formatted.decodedSize > mcpBinaryHexPreviewBytes || formatted.sizeLimitExceeded
+            out["hexPreview"] = formatted.hexPreview ?? Self.simpleHexPreview(formatted.decodedData, maxBytes: mcpBinaryHexPreviewBytes)
+        }
+        return out
+    }
+
+    private static func truncateUTF8(_ text: String, maxBytes: Int) -> (text: String, truncated: Bool) {
+        let utf8 = text.utf8
+        if utf8.count <= maxBytes {
+            return (text, false)
+        }
+        guard maxBytes > 0 else { return ("", true) }
+        var count = 0
+        var endIdx = text.startIndex
+        for idx in text.indices {
+            let nextIdx = text.index(after: idx)
+            let charBytes = text[idx..<nextIdx].utf8.count
+            if count + charBytes > maxBytes { break }
+            count += charBytes
+            endIdx = nextIdx
+        }
+        return (String(text[..<endIdx]), true)
+    }
+
+    private static func simpleHexPreview(_ data: Data, maxBytes: Int) -> String {
+        let prefix = data.prefix(maxBytes)
+        return prefix.map { String(format: "%02x", $0) }.joined(separator: " ")
+    }
+
+    private static func encodeCaptureRecord(_ r: CaptureRecord, iso: ISO8601DateFormatter) -> [String: Any] {
+        var dict: [String: Any] = [
+            "sequence": r.sequence,
+            "method": r.method,
+            "scheme": r.scheme,
+            "host": r.host,
+            "port": r.port,
+            "path": SensitiveData.maskedURLPath(r.path),
+            "url": SensitiveData.maskedURLPath(r.url),
+            "startedAt": iso.string(from: r.startedAt),
+            "bytesUp": r.bytesUp,
+            "bytesDown": r.bytesDown,
+        ]
+        if let ua = r.userAgent { dict["userAgent"] = ua }
+        if let st = r.status { dict["status"] = st }
+        if let ct = r.contentType { dict["contentType"] = ct }
+        if let cl = r.contentLength { dict["contentLength"] = cl }
+        if let ch = r.chunked { dict["chunked"] = ch }
+        if let dur = r.durationMs { dict["durationMs"] = dur }
+        if let ttfb = r.ttfbMs { dict["ttfbMs"] = ttfb }
+        if let rule = r.rule { dict["rule"] = rule }
+        if let policy = r.policy { dict["policy"] = policy }
+        if let error = r.error { dict["error"] = error }
+        if let notes = r.notes, !notes.isEmpty { dict["notes"] = notes }
+        if let op = r.graphqlOperation { dict["graphqlOperation"] = op }
+        return dict
+    }
+
+    private static func serializeRewriteRule(_ rule: RewriteRule, reachable: Bool) -> [String: Any] {
+        var dict: [String: Any] = [
+            "id": rule.id,
+            "name": rule.comment.isEmpty ? rule.id : rule.comment,
+            "kind": rule.kind.rawValue,
+            "enabled": rule.enabled,
+            "match": rule.match,
+            "replace": rule.replace,
+            "action": [
+                "kind": rule.kind.rawValue,
+                "replace": rule.replace,
+            ],
+            "hosts": rule.hosts,
+            "responseHeaders": rule.responseHeaders,
+            "comment": rule.comment,
+            "graphqlOperations": rule.graphqlOperations,
+            "reachable": reachable,
+        ]
+        if let code = rule.statusCode { dict["statusCode"] = code }
+        return dict
+    }
+
+    private static func normalizeRewriteInput(_ body: [String: Any], existingID: String?) -> [String: Any]? {
+        let actionObj = body["action"] as? [String: Any]
+        guard let kind = (body["kind"] as? String)
+                ?? (body["type"] as? String)
+                ?? (actionObj?["kind"] as? String)
+                ?? (actionObj?["type"] as? String),
+              let match = body["match"] as? String,
+              let replace = (body["replace"] as? String) ?? (actionObj?["replace"] as? String) else {
+            return nil
+        }
+        let id = existingID
+            ?? ((body["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "mcp-\(UUID().uuidString.prefix(8).lowercased())"
+        var out: [String: Any] = [
+            "id": id,
+            "kind": kind,
+            "match": match,
+            "replace": replace,
+            "enabled": (body["enabled"] as? Bool) ?? true,
+        ]
+        if let hosts = body["hosts"] as? [String] { out["hosts"] = hosts }
+        if let statusCode = (body["status-code"] as? Int) ?? (body["statusCode"] as? Int) {
+            out["status-code"] = statusCode
+        }
+        if let respHeaders = (body["response-headers"] as? [String]) ?? (body["responseHeaders"] as? [String]) {
+            out["response-headers"] = respHeaders
+        }
+        if let comment = (body["comment"] as? String) ?? (body["name"] as? String) {
+            out["comment"] = comment
+        }
+        if let ops = (body["graphql-operations"] as? [String]) ?? (body["graphqlOperations"] as? [String]) {
+            out["graphql-operations"] = ops
+        }
+        return out
+    }
+
     /// 复用 MITM CA 为外部控制面（`http-api-tls`）签发覆盖本机与监听地址的服务端证书。
     private func makeExternalControllerTLSIdentity(bindHost: String) -> SecIdentity? {
         guard let runtime = mitmRuntime else { return nil }
