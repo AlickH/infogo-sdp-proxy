@@ -939,7 +939,7 @@ private struct SidebarBrandHeader: View {
 
     private var buttonTint: Color {
         if isTransitioning { return .orange }
-        return vpn.on ? .green : .accentColor
+        return vpn.on ? Color(red: 0.11, green: 0.50, blue: 0.27) : .accentColor
     }
 
     var body: some View {
@@ -959,6 +959,7 @@ private struct SidebarBrandHeader: View {
                             .frame(width: 6, height: 6)
                         Text(buttonTitle)
                             .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
                             .lineLimit(1)
                     }
                     .padding(.horizontal, 4)
