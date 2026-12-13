@@ -18,6 +18,26 @@ struct CapturePane: View {
 
     private typealias StatusFilter = CaptureStatusFilter
 
+    private enum ReqSubTab: String, CaseIterable, Identifiable {
+        case header = "Header"
+        case query = "Query"
+        case body = "Body"
+
+        var id: String { rawValue }
+    }
+
+    private enum RespSubTab: String, CaseIterable, Identifiable {
+        case header = "Header"
+        case body = "Body"
+
+        var id: String { rawValue }
+    }
+
+    private struct CaptureTableRow: Identifiable {
+        let record: CaptureRecord
+        var id: Int { record.sequence }
+    }
+
     private static let methodFilterOptions = ["全部方法", "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
 
     @State private var sessions: [CaptureSessionSummary] = []
@@ -49,6 +69,11 @@ struct CapturePane: View {
     @State private var sessionsGeneration = 0
     @State private var recordsGeneration = 0
     @State private var detailGeneration = 0
+    @State private var inspectorHeight: CGFloat = 280
+    @State private var dragStartHeight: CGFloat? = nil
+    @State private var isHoveringDivider = false
+    @State private var reqSubTab: ReqSubTab = .header
+    @State private var respSubTab: RespSubTab = .body
 
     private static let sessionTimeFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -118,21 +143,26 @@ struct CapturePane: View {
             if sessions.isEmpty {
                 emptyState
             } else {
-                HSplitView {
-                    VStack(spacing: 0) {
-                        if !embeddedInHub {
-                            filterBar
-                            Divider()
-                        } else if fullTextScanning || methodFilter != "全部方法" || statusFilter != .all || fullTextSearch {
-                            activeFilterBanner
-                            Divider()
-                        }
-                        recordList
-                    }
-                    .frame(minWidth: 240, idealWidth: 320, maxWidth: 460)
-                    detailPane
-                        .frame(minWidth: 280, maxWidth: .infinity)
+                if !embeddedInHub {
+                    filterBar
+                    Divider()
+                } else if fullTextScanning {
+                    activeFilterBanner
+                    Divider()
                 }
+
+                recordTable
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if selection != nil {
+                    inspectorResizeHandle
+                    detailInspectorPane
+                        .frame(maxWidth: .infinity)
+                        .frame(height: inspectorHeight)
+                        .clipped()
+                }
+
+                captureStatusBar
             }
         }
         .clipped()
@@ -380,34 +410,84 @@ struct CapturePane: View {
         .onChange(of: fullTextSearch) { _, _ in triggerFullTextSearchIfNeeded() }
     }
 
-    // MARK: - 记录列表
+    // MARK: - 记录表格（与请求页一致的上半区表格式列表）
 
-    private var recordList: some View {
+    private var recordTable: some View {
         let shown = filteredRecords
-        return List(shown, id: \.sequence, selection: $selection) { record in
-            HStack(spacing: 10) {
-                Text(record.status.map(String.init) ?? "-")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(statusColor(record.status))
-                    .frame(width: 32, alignment: .trailing)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("\(record.method) \(record.host)\(record.path)")
-                        .font(.system(size: 11))
+        let rows = shown.map { CaptureTableRow(record: $0) }
+        return Table(rows, selection: $selection) {
+            TableColumn("状态") { row in
+                Text(row.record.status.map(String.init) ?? (row.record.error != nil ? "ERR" : "-"))
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(statusColor(row.record.status))
+            }
+            .width(min: 44, ideal: 52, max: 64)
+
+            TableColumn("方法") { row in
+                Text(row.record.method)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.primary)
+            }
+            .width(min: 48, ideal: 58, max: 72)
+
+            TableColumn("URL") { row in
+                Text("\(row.record.host)\(row.record.path)")
+                    .font(.system(size: 11))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(row.record.url)
+            }
+            .width(min: 200, ideal: 360)
+
+            TableColumn("类型") { row in
+                Text(shortContentType(row.record.contentType))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(row.record.contentType ?? "")
+            }
+            .width(min: 60, ideal: 88, max: 130)
+
+            TableColumn("大小") { row in
+                Text(byteText(row.record.bytesDown))
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .help("上行 \(byteText(row.record.bytesUp)) · 下行 \(byteText(row.record.bytesDown))")
+            }
+            .width(min: 56, ideal: 72, max: 92)
+
+            TableColumn("耗时") { row in
+                Text(row.record.durationMs.map { "\($0)ms" } ?? "-")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .width(min: 50, ideal: 64, max: 80)
+
+            TableColumn("规则") { row in
+                if let err = row.record.error, !err.isEmpty {
+                    Text(err)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.red)
                         .lineLimit(1)
-                        .truncationMode(.middle)
-                    Text(subtitle(record))
-                        .font(.system(size: 9))
+                        .truncationMode(.tail)
+                        .help(err)
+                } else {
+                    Text(row.record.rule ?? "-")
+                        .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
-                Spacer()
-                Text(record.durationMs.map { "\($0)ms" } ?? "-")
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(.secondary)
             }
-            .tag(record.sequence)
-            .contentShape(Rectangle())
-            .contextMenu {
+            .width(min: 68, ideal: 110, max: 160)
+        }
+        .tableStyle(.inset(alternatesRowBackgrounds: true))
+        .onChange(of: selection) { _, _ in loadDetail() }
+        .contextMenu(forSelectionType: Int.self) { items in
+            if let seq = items.first, let record = records.first(where: { $0.sequence == seq }) {
                 Button("复制 URL") { copyText(record.url) }
                 Button("复制响应正文") { copyResponseBody(for: record) }
                 Button("复制为 cURL") { copyAsCURL(for: record) }
@@ -416,7 +496,6 @@ struct CapturePane: View {
                 Button("编辑重发…") { openReplay(for: record, autoSend: false) }
             }
         }
-        .onChange(of: selection) { _, _ in loadDetail() }
         .overlay {
             if shown.isEmpty {
                 Text(records.isEmpty ? "这个会话没有记录" : "没有符合筛选条件的记录")
@@ -426,114 +505,392 @@ struct CapturePane: View {
         }
     }
 
-    private func subtitle(_ record: CaptureRecord) -> String {
-        var parts = ["↗ \(byteText(record.bytesUp))", "↘ \(byteText(record.bytesDown))"]
-        if let rule = record.rule { parts.append(rule) }
-        if let error = record.error { parts.append("错误：\(error)") }
-        return parts.joined(separator: " · ")
+    private func shortContentType(_ raw: String?) -> String {
+        guard let raw, !raw.isEmpty else { return "-" }
+        let mime = raw.split(separator: ";").first.map { String($0).trimmingCharacters(in: .whitespaces) } ?? raw
+        if let slash = mime.firstIndex(of: "/") {
+            let sub = String(mime[mime.index(after: slash)...])
+            if !sub.isEmpty { return sub }
+        }
+        return mime
     }
 
-    // MARK: - 详情
+    // MARK: - 底部详情拖拽分隔条与双栏 Inspector（与请求页一致）
+
+    private var inspectorResizeHandle: some View {
+        ZStack {
+            Capsule()
+                .fill(Color.primary.opacity((isHoveringDivider || dragStartHeight != nil) ? 0.55 : 0.30))
+                .frame(width: 32, height: 3.5)
+        }
+        .frame(height: 10)
+        .frame(maxWidth: .infinity)
+        .background(.quaternary.opacity(0.2))
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
+        }
+        .contentShape(Rectangle())
+        .onHover { inside in
+            if inside && !isHoveringDivider {
+                isHoveringDivider = true
+                NSCursor.resizeUpDown.push()
+            } else if !inside && isHoveringDivider {
+                isHoveringDivider = false
+                NSCursor.pop()
+            }
+        }
+        .onDisappear {
+            if isHoveringDivider {
+                isHoveringDivider = false
+                NSCursor.pop()
+            }
+        }
+        .gesture(
+            DragGesture(coordinateSpace: .global)
+                .onChanged { value in
+                    if dragStartHeight == nil {
+                        dragStartHeight = inspectorHeight
+                    }
+                    let base = dragStartHeight ?? inspectorHeight
+                    inspectorHeight = min(480, max(160, base - value.translation.height))
+                }
+                .onEnded { _ in
+                    dragStartHeight = nil
+                }
+        )
+    }
 
     @ViewBuilder
-    private var detailPane: some View {
+    private var detailInspectorPane: some View {
         if let detail {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    detailHeader(detail)
-                    MITMQuerySectionView(items: queryItems)
-                    MITMHeadersSectionView(
-                        title: "请求头",
-                        fields: detail.headers?.request ?? [],
-                        redactedNames: Set(detail.headers?.redactedNames ?? [])
-                    )
-                    MITMHeadersSectionView(
-                        title: "响应头",
-                        fields: detail.headers?.response ?? [],
-                        redactedNames: Set(detail.headers?.redactedNames ?? [])
-                    )
-                    MITMDecodedBodySectionView(
-                        title: "请求正文",
-                        snapshot: decodedRequestBody,
-                        onCopyBody: copyText
-                    )
-                    MITMDecodedBodySectionView(
-                        title: "响应正文",
-                        snapshot: decodedResponseBody,
-                        onCopyBody: copyText
-                    )
+            VStack(spacing: 0) {
+                detailTopActionBar(detail)
+                Divider()
+                if let error = detail.record.error, !error.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10))
+                        Text(error)
+                            .font(.system(size: 10.5))
+                            .textSelection(.enabled)
+                    }
+                    .foregroundStyle(.red)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.08))
+                    Divider()
                 }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                CaptureInspectorTwoColumnSplit {
+                    requestSplitPane(detail)
+                } right: {
+                    responseSplitPane(detail)
+                }
             }
         } else {
-            Text("选择左侧一条记录查看详情")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("正在加载请求详情…")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    private func detailHeader(_ detail: CaptureDetail) -> some View {
+    private func detailTopActionBar(_ detail: CaptureDetail) -> some View {
         let record = detail.record
-        return VStack(alignment: .leading, spacing: 8) {
-            Text("\(record.method) \(record.url)")
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 6) {
-                Menu("复制") {
-                    Button("复制 URL") { copyText(record.url) }
-                    Button("复制 cURL") { copyAsCURL(detail: detail) }
-                    if let respText = decodedResponseBody?.formatted.formattedText ?? decodedResponseBody?.formatted.rawText {
-                        Button("复制响应正文") { copyText(respText) }
-                    }
+        return HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                badgePill(record.method, color: .accentColor)
+                if let status = record.status {
+                    Text("\(status)")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundStyle(statusColor(status))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(statusColor(status).opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
                 }
-                .controlSize(.small)
-                .fixedSize()
+                Text(record.url)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .help(record.url)
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-                Button("重放") {
+            HStack(spacing: 8) {
+                if let duration = record.durationMs {
+                    Text("\(duration)ms")
+                }
+                if let ttfb = record.ttfbMs {
+                    Text("TTFB \(ttfb)ms")
+                }
+            }
+            .font(.system(size: 10, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: true, vertical: false)
+
+            Menu {
+                Button("复制 URL") { copyText(record.url) }
+                Button("复制 cURL") { copyAsCURL(detail: detail) }
+                if let respText = decodedResponseBody?.formatted.formattedText ?? decodedResponseBody?.formatted.rawText {
+                    Button("复制响应正文") { copyText(respText) }
+                }
+                Divider()
+                Button("重放请求") {
                     composerDraft = makeReplayDraft(detail, autoSend: true)
                 }
-                .controlSize(.small)
-
                 Button("编辑重发") {
                     composerDraft = makeReplayDraft(detail, autoSend: false)
                 }
-                .controlSize(.small)
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.system(size: 12))
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("更多操作")
 
-                Spacer(minLength: 0)
+            Button {
+                selection = nil
+                self.detail = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11))
             }
-            HStack(spacing: 10) {
-                if let status = record.status {
-                    Text("状态 \(status)")
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(statusColor(status))
-                }
-                if let duration = record.durationMs {
-                    Text("耗时 \(duration)ms").font(.system(size: 10))
-                }
-                if let ttfb = record.ttfbMs {
-                    Text("首字节 \(ttfb)ms").font(.system(size: 10))
-                }
-                if let type = record.contentType {
-                    Text(type).font(.system(size: 10))
-                }
-            }
-            .foregroundStyle(.secondary)
-            if let notes = record.notes, !notes.isEmpty {
-                Text(notes.joined(separator: " · "))
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-            }
-            if let error = record.error {
-                Text(error)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.red)
-            }
+            .buttonStyle(.borderless)
+            .fixedSize()
+            .help("关闭详情面板")
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.quaternary.opacity(0.2))
+    }
+
+    private func requestSplitPane(_ detail: CaptureDetail) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text("请求")
+                    .font(.system(size: 11, weight: .semibold))
+                ForEach(ReqSubTab.allCases) { tab in
+                    let label = (tab == .query && !queryItems.isEmpty) ? "Query (\(queryItems.count))" : tab.rawValue
+                    inspectorSubTabButton(label, isActive: reqSubTab == tab) {
+                        reqSubTab = tab
+                    }
+                }
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.quaternary.opacity(0.12))
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    switch reqSubTab {
+                    case .header:
+                        MITMHeadersSectionView(
+                            title: "请求头",
+                            fields: detail.headers?.request ?? [],
+                            redactedNames: Set(detail.headers?.redactedNames ?? [])
+                        )
+                    case .query:
+                        if queryItems.isEmpty {
+                            Text("该请求没有 URL Query 参数")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            MITMQuerySectionView(items: queryItems)
+                        }
+                    case .body:
+                        if decodedRequestBody != nil {
+                            MITMDecodedBodySectionView(
+                                title: "请求正文",
+                                snapshot: decodedRequestBody,
+                                onCopyBody: copyText
+                            )
+                        } else {
+                            Text("该请求没有携带正文")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollIndicators(.hidden)
+        }
+    }
+
+    private func responseSplitPane(_ detail: CaptureDetail) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text("响应")
+                    .font(.system(size: 11, weight: .semibold))
+                ForEach(RespSubTab.allCases) { tab in
+                    inspectorSubTabButton(tab.rawValue, isActive: respSubTab == tab) {
+                        respSubTab = tab
+                    }
+                }
+                Spacer(minLength: 4)
+                if let type = detail.record.contentType, !type.isEmpty {
+                    Text(shortContentType(type))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.quaternary.opacity(0.12))
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    switch respSubTab {
+                    case .header:
+                        MITMHeadersSectionView(
+                            title: "响应头",
+                            fields: detail.headers?.response ?? [],
+                            redactedNames: Set(detail.headers?.redactedNames ?? [])
+                        )
+                    case .body:
+                        if decodedResponseBody != nil {
+                            MITMDecodedBodySectionView(
+                                title: "响应正文",
+                                snapshot: decodedResponseBody,
+                                onCopyBody: copyText
+                            )
+                        } else {
+                            Text("该响应没有携带正文")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollIndicators(.hidden)
+        }
+    }
+
+    private func inspectorSubTabButton(_ title: String, isActive: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 10.5, weight: isActive ? .semibold : .regular))
+                .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(
+                    isActive ? Color.accentColor.opacity(0.14) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 4)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func badgePill(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+            .foregroundStyle(color)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+    }
+
+    // MARK: - 底部状态栏（与请求页 RequestsStatusBarLeaf 一致）
+
+    private var captureStatusBar: some View {
+        let shown = filteredRecords
+        let okCount = records.filter { ($0.status.map { (200..<300).contains($0) }) == true }.count
+        let warnCount = records.filter { ($0.status.map { (400..<600).contains($0) }) == true }.count
+        let errCount = records.filter { $0.error != nil || $0.status == nil }.count
+        let isFiltered = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || methodFilter != "全部方法"
+            || statusFilter != .all
+            || fullTextSearch
+
+        return HStack(spacing: 10) {
+            HStack(spacing: 10) {
+                statusCountItem("2xx", okCount, .green)
+                statusCountItem("4xx/5xx", warnCount, .orange)
+                if errCount > 0 {
+                    statusCountItem("错误", errCount, .red)
+                }
+            }
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+
+            if methodFilter != "全部方法" {
+                filterTagCapsule(methodFilter, tint: .accentColor) {
+                    methodFilter = "全部方法"
+                    toolbarFilter?.methodFilter = "全部方法"
+                }
+            }
+            if statusFilter != .all {
+                filterTagCapsule(statusFilter.rawValue, tint: .teal) {
+                    statusFilter = .all
+                    toolbarFilter?.statusFilter = .all
+                }
+            }
+            if fullTextSearch {
+                filterTagCapsule("全文检索", tint: .purple) {
+                    fullTextSearch = false
+                    fullTextMatches = nil
+                    toolbarFilter?.fullTextSearch = false
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            Text(isFiltered ? "显示 \(shown.count) / 共 \(records.count) 条" : "共 \(records.count) 条")
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(.secondary)
+        }
+        .font(.system(size: 10.5, weight: .medium))
+        .monospacedDigit()
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(.quaternary.opacity(0.25))
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
+        }
+    }
+
+    private func statusCountItem(_ label: String, _ value: Int, _ tint: Color) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(tint).frame(width: 5, height: 5)
+            Text(label).foregroundStyle(.secondary)
+            Text("\(value)")
+        }
+    }
+
+    private func filterTagCapsule(_ title: String, tint: Color, onClear: @escaping () -> Void) -> some View {
+        Button(action: onClear) {
+            HStack(spacing: 4) {
+                Text(title)
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .bold))
+                    .opacity(0.75)
+            }
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.16), in: Capsule())
+            .foregroundStyle(tint)
+        }
+        .buttonStyle(.plain)
+        .help("点击取消「\(title)」筛选")
     }
 
     // MARK: - 空态
@@ -931,7 +1288,7 @@ struct CapturePane: View {
                 if let current = selection, loaded.contains(where: { $0.sequence == current }) {
                     nextSelection = current
                 } else {
-                    nextSelection = loaded.first?.sequence
+                    nextSelection = nil
                 }
                 if selection != nextSelection {
                     selection = nextSelection
@@ -1097,5 +1454,79 @@ struct CapturePane: View {
 
     private func byteText(_ bytes: Int) -> String {
         Self.binaryByteFormatter.string(fromByteCount: Int64(bytes))
+    }
+}
+
+/// 底部详情双栏容器（左：请求 / 右：响应），支持拖拽中线调整左右比例，样式与请求页 Inspector 一致。
+private struct CaptureInspectorTwoColumnSplit<Left: View, Right: View>: View {
+    @ViewBuilder let left: () -> Left
+    @ViewBuilder let right: () -> Right
+
+    @State private var splitRatio: CGFloat = 0.5
+    @State private var dragStartRatio: CGFloat? = nil
+    @State private var isHoveringDivider = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let dividerWidth: CGFloat = 10
+            let available = max(120, geo.size.width - dividerWidth)
+            let minPane = min(180, available * 0.35)
+            let leftWidth = min(max(minPane, available * splitRatio), max(minPane, available - minPane))
+            let rightWidth = max(0, available - leftWidth)
+
+            HStack(spacing: 0) {
+                left()
+                    .frame(width: leftWidth, height: geo.size.height, alignment: .topLeading)
+                    .clipped()
+
+                ZStack {
+                    Capsule()
+                        .fill(Color.primary.opacity((isHoveringDivider || dragStartRatio != nil) ? 0.55 : 0.30))
+                        .frame(width: 3.5, height: 32)
+                }
+                .frame(width: dividerWidth, height: geo.size.height)
+                .background(.bar)
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(Color.primary.opacity(0.08)).frame(width: 0.5)
+                }
+                .overlay(alignment: .trailing) {
+                    Rectangle().fill(Color.primary.opacity(0.08)).frame(width: 0.5)
+                }
+                .contentShape(Rectangle())
+                .onHover { inside in
+                    if inside && !isHoveringDivider {
+                        isHoveringDivider = true
+                        NSCursor.resizeLeftRight.push()
+                    } else if !inside && isHoveringDivider {
+                        isHoveringDivider = false
+                        NSCursor.pop()
+                    }
+                }
+                .onDisappear {
+                    if isHoveringDivider {
+                        isHoveringDivider = false
+                        NSCursor.pop()
+                    }
+                }
+                .gesture(
+                    DragGesture(coordinateSpace: .global)
+                        .onChanged { value in
+                            if dragStartRatio == nil {
+                                dragStartRatio = splitRatio
+                            }
+                            let base = dragStartRatio ?? splitRatio
+                            let deltaRatio = value.translation.width / max(1, available)
+                            splitRatio = min(0.8, max(0.2, base + deltaRatio))
+                        }
+                        .onEnded { _ in
+                            dragStartRatio = nil
+                        }
+                )
+
+                right()
+                    .frame(width: rightWidth, height: geo.size.height, alignment: .topLeading)
+                    .clipped()
+            }
+        }
     }
 }
