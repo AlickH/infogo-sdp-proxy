@@ -59,7 +59,9 @@ struct MITMConfig: Equatable {
     /// 配置 `[MITM]` 自带的 PKCS#12 CA（Base64 编码）与口令。
     var caP12: String = ""
     var caPassphrase: String = ""
-    /// 上游信任根（PEM 文件路径）。上游是内网/自签证书时用它，而不是跳过校验。
+    /// 上游信任根（PEM 原文，优先于路径；由主 App 从密钥库解析后下发）。
+    var upstreamCAPEM: String = ""
+    /// 上游信任根（PEM 文件路径，兼容旧配置与自测）。上游是内网/自签证书时用它，而不是跳过校验。
     var upstreamCAPath: String?
     /// 自定义服务器证书列表（按顺序首条命中生效，且主机名也需在解密名单中）。
     var serverCertificates: [CustomServerCertificate] = []
@@ -110,6 +112,9 @@ struct MITMConfig: Equatable {
         config.caPassphrase = ConfigValue.string(raw, "ca-passphrase",
                                                  path: "mitm.ca-passphrase",
                                                  issues: &issues) ?? ""
+        config.upstreamCAPEM = ConfigValue.string(raw, "upstream-ca-pem",
+                                                  path: "mitm.upstream-ca-pem",
+                                                  issues: &issues) ?? ""
         config.upstreamCAPath = ConfigValue.string(raw, "upstream-ca-path",
                                                    path: "mitm.upstream-ca-path",
                                                    issues: &issues)

@@ -776,9 +776,115 @@ struct MITMSubpageView: View {
     }
 }
 
+/// 复用的密钥库选择菜单（MITM 上游信任根 / 自定义服务器证书共用）。
+private struct MITMKeystorePickerMenu: View {
+    let title: String
+    let currentValue: String
+    let preferredKind: KeystoreKind
+    let defaultName: String
+    let onSelectReference: (String) -> Void
+    let onCreateNew: (KeystoreEditorDraft) -> Void
+    var onClear: (() -> Void)? = nil
+
+    @ObservedObject private var keystore = KeystoreStore.shared
+
+    var body: some View {
+        let all = keystore.allItems
+        let preferred = all.filter { $0.kind == preferredKind }
+        let others = all.filter { $0.kind != preferredKind }
+        let currentRef = KeystoreReference.parseName(currentValue)
+
+        Menu {
+            if !preferred.isEmpty {
+                ForEach(preferred) { item in
+                    Button {
+                        onSelectReference(KeystoreReference.make(item.name))
+                    } label: {
+                        if let currentRef, currentRef.caseInsensitiveCompare(item.name) == .orderedSame {
+                            Label("\(item.name)（\(item.storage.title)）", systemImage: "checkmark")
+                        } else {
+                            Text("\(item.name)（\(item.storage.title)）")
+                        }
+                    }
+                }
+            }
+            if !others.isEmpty {
+                Menu("其他类型条目") {
+                    ForEach(others) { item in
+                        Button {
+                            onSelectReference(KeystoreReference.make(item.name))
+                        } label: {
+                            Text("\(item.name) · \(item.kind.title)")
+                        }
+                    }
+                }
+            }
+            if preferred.isEmpty && others.isEmpty {
+                Text("密钥库暂无条目")
+            }
+            Divider()
+            Button {
+                let draft = KeystoreEditorDraft(
+                    existing: nil,
+                    initial: KeystoreItem(
+                        name: defaultName,
+                        kind: preferredKind,
+                        storage: .keystore,
+                        value: KeystoreReference.isReference(currentValue) ? "" : currentValue
+                    )
+                )
+                onCreateNew(draft)
+            } label: {
+                Label("新建并保存到密钥库…", systemImage: "plus.circle")
+            }
+            if let onClear, !currentValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Divider()
+                Button(role: .destructive) {
+                    onClear()
+                } label: {
+                    Label("清除引用", systemImage: "xmark.circle")
+                }
+            }
+        } label: {
+            Label(title, systemImage: "key.fill")
+                .font(.system(size: 11))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+}
+
+/// 展示已绑定的 `keystore:<name>` 标签，并标示条目是否存在于密钥库中。
+private struct MITMKeystoreRefBadge: View {
+    let reference: String
+    @ObservedObject private var keystore = KeystoreStore.shared
+
+    var body: some View {
+        let name = KeystoreReference.parseName(reference) ?? reference
+        let exists = keystore.resolveValue(reference) != nil
+        HStack(spacing: 4) {
+            Image(systemName: exists ? "key.fill" : "exclamationmark.triangle.fill")
+                .font(.system(size: 10))
+            Text(name)
+                .font(.system(size: 11, design: .monospaced))
+                .lineLimit(1)
+            if !exists {
+                Text("未找到")
+                    .font(.system(size: 9, weight: .medium))
+            }
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background((exists ? Color.accentColor : Color.red).opacity(0.12))
+        .foregroundStyle(exists ? Color.accentColor : Color.red)
+        .clipShape(Capsule())
+    }
+}
+
 /// 二级页：解密范围（主机名单 + 上游信任根），所有修改实时生效。
 private struct MITMScopePage: View {
     @ObservedObject var nav: Navigation
+    @ObservedObject private var keystore = KeystoreStore.shared
 
     @State private var hostEntries = MITMSettings.hostnameEntries
     @State private var upstreamCAPath = MITMSettings.upstreamCAPath
@@ -786,6 +892,8 @@ private struct MITMScopePage: View {
     @State private var editingHostID: String?
     @State private var hostDraft = ""
     @State private var hostDraftError: String?
+    @State private var keystoreEditorDraft: KeystoreEditorDraft?
+    @State private var upstreamCAError: String?
 
     var body: some View {
         Form {
@@ -889,18 +997,66 @@ private struct MITMScopePage: View {
             }
 
             Section {
-                VStack(alignment: .leading, spacing: 4) {
-                    TextField("", text: $upstreamCAPath, prompt: Text("/path/to/upstream-ca.pem"))
-                        .labelsHidden()
-                        .font(.system(size: 11, design: .monospaced))
-                        .onChange(of: upstreamCAPath) { _, newValue in
-                            MITMLiveStore.save(upstreamCAPath: newValue)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        let trimmed = upstreamCAPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmed.isEmpty {
+                            Text("未设置（使用系统默认根证书）")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        } else if KeystoreReference.isReference(trimmed) {
+                            MITMKeystoreRefBadge(reference: trimmed)
+                        } else if trimmed.contains("BEGIN CERTIFICATE") {
+                            Label("已内联 PEM 证书", systemImage: "doc.text")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Label("本地路径：\(trimmed)", systemImage: "folder")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                         }
+
+                        Spacer()
+
+                        MITMKeystorePickerMenu(
+                            title: trimmed.isEmpty ? "从密钥库选择" : "更换",
+                            currentValue: trimmed,
+                            preferredKind: .certificate,
+                            defaultName: "upstream-root-ca",
+                            onSelectReference: { ref in
+                                upstreamCAError = nil
+                                upstreamCAPath = ref
+                                MITMLiveStore.save(upstreamCAPath: ref)
+                            },
+                            onCreateNew: { draft in
+                                upstreamCAError = nil
+                                keystoreEditorDraft = draft
+                            },
+                            onClear: {
+                                upstreamCAError = nil
+                                upstreamCAPath = ""
+                                MITMLiveStore.save(upstreamCAPath: "")
+                            }
+                        )
+
+                        Button("导入文件…") {
+                            importUpstreamCAFileToKeystore()
+                        }
+                        .controlSize(.small)
+                    }
+
+                    if let upstreamCAError {
+                        Text(upstreamCAError)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.red)
+                    }
                 }
             } header: {
-                Text("上游信任根（PEM 文件路径，可留空）")
+                Text("上游信任根")
             } footer: {
-                Text("上游是自签或内网证书时可显式指定信任根，或在上一页开启「跳过服务端证书验证」。")
+                Text("上游使用自签或内网证书时，从密钥库选择额外信任的根证书（CA），无需开启「跳过服务端证书验证」。")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             }
@@ -957,6 +1113,53 @@ private struct MITMScopePage: View {
             .padding(18)
             .frame(width: 400)
         }
+        .sheet(item: $keystoreEditorDraft) { draft in
+            KeystoreEditorSheet(draft: draft) { saved in
+                let ref = KeystoreReference.make(saved.name)
+                upstreamCAError = nil
+                upstreamCAPath = ref
+                MITMLiveStore.save(upstreamCAPath: ref)
+            }
+        }
+    }
+
+    private func importUpstreamCAFileToKeystore() {
+        let panel = NSOpenPanel()
+        panel.title = "选择上游根证书（.pem / .crt / .cer）"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let text = try? String(contentsOf: url, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              text.contains("BEGIN CERTIFICATE") else {
+            upstreamCAError = "所选文件不是有效的 PEM 证书（缺少 BEGIN CERTIFICATE）"
+            return
+        }
+        let stem = url.deletingPathExtension().lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseName = stem.isEmpty ? "upstream-root-ca" : stem
+        var candidate = baseName
+        let existingNames = Set(keystore.allItems.map { $0.name.lowercased() })
+        var suffix = 2
+        while existingNames.contains(candidate.lowercased()) {
+            candidate = "\(baseName)-\(suffix)"
+            suffix += 1
+        }
+        let item = KeystoreItem(
+            name: candidate,
+            kind: .certificate,
+            storage: .keystore,
+            value: text,
+            note: "MITM 上游信任根（导入自 \(url.lastPathComponent)）"
+        )
+        if let err = keystore.upsert(item) {
+            upstreamCAError = err
+            return
+        }
+        let ref = KeystoreReference.make(candidate)
+        upstreamCAError = nil
+        upstreamCAPath = ref
+        MITMLiveStore.save(upstreamCAPath: ref)
     }
 
     private func saveHostDraft() {
@@ -999,7 +1202,10 @@ private struct MITMScopePage: View {
 
 /// 二级页：自定义服务器证书，增删实时生效。
 private struct MITMServerCertsPage: View {
+    private enum CertFieldTarget { case cert, key }
+
     @ObservedObject var nav: Navigation
+    @ObservedObject private var keystore = KeystoreStore.shared
 
     @State private var serverCerts = MITMSettings.serverCertificates
     @State private var showAddServerCert = false
@@ -1007,6 +1213,8 @@ private struct MITMServerCertsPage: View {
     @State private var newCertPEM = ""
     @State private var newKeyPEM = ""
     @State private var newCertError: String?
+    @State private var keystoreEditorDraft: KeystoreEditorDraft?
+    @State private var keystoreEditorTarget: CertFieldTarget?
 
     var body: some View {
         Form {
@@ -1018,9 +1226,21 @@ private struct MITMServerCertsPage: View {
                 } else {
                     ForEach(serverCerts) { cert in
                         HStack(spacing: 8) {
-                            Text(cert.hostname)
-                                .font(.system(size: 12, design: .monospaced))
-                                .lineLimit(1)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(cert.hostname)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .lineLimit(1)
+                                if KeystoreReference.isReference(cert.certPEM) || KeystoreReference.isReference(cert.keyPEM) {
+                                    HStack(spacing: 6) {
+                                        if KeystoreReference.isReference(cert.certPEM) {
+                                            MITMKeystoreRefBadge(reference: cert.certPEM)
+                                        }
+                                        if KeystoreReference.isReference(cert.keyPEM) {
+                                            MITMKeystoreRefBadge(reference: cert.keyPEM)
+                                        }
+                                    }
+                                }
+                            }
                             Spacer()
                             Button {
                                 serverCerts.removeAll { $0.id == cert.id }
@@ -1068,38 +1288,103 @@ private struct MITMServerCertsPage: View {
             serverCerts = MITMSettings.serverCertificates
         }
         .sheet(isPresented: $showAddServerCert) {
+            let hostSlug = newCertHost
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "*", with: "wildcard")
+                .replacingOccurrences(of: ":", with: "-")
             VStack(alignment: .leading, spacing: 10) {
                 Text("添加服务器证书")
                     .font(.headline)
                 TextField("主机名（如 api.example.com 或 *.example.com）", text: $newCertHost)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 11, design: .monospaced))
-                HStack {
-                    Text("证书（PEM）").font(.system(size: 11))
+
+                HStack(spacing: 8) {
+                    Text("证书（PEM）").font(.system(size: 11, weight: .medium))
                     Spacer()
+                    MITMKeystorePickerMenu(
+                        title: "密钥库",
+                        currentValue: newCertPEM,
+                        preferredKind: .certificate,
+                        defaultName: hostSlug.isEmpty ? "server-cert" : "\(hostSlug)-cert",
+                        onSelectReference: { newCertPEM = $0 },
+                        onCreateNew: { draft in
+                            keystoreEditorTarget = .cert
+                            keystoreEditorDraft = draft
+                        },
+                        onClear: KeystoreReference.isReference(newCertPEM) ? { newCertPEM = "" } : nil
+                    )
                     Button("从文件导入…") {
                         if let text = pickPEMFile(title: "选择服务器证书（.crt / .pem）") {
                             newCertPEM = text
                         }
                     }
+                    .controlSize(.small)
                 }
-                TextEditor(text: $newCertPEM)
-                    .font(.system(size: 10, design: .monospaced))
-                    .frame(minHeight: 80)
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
-                HStack {
-                    Text("私钥（PEM）").font(.system(size: 11))
+                if KeystoreReference.isReference(newCertPEM) {
+                    HStack(spacing: 8) {
+                        MITMKeystoreRefBadge(reference: newCertPEM)
+                        Spacer()
+                        Button("改用手动输入") {
+                            newCertPEM = ""
+                        }
+                        .buttonStyle(.link)
+                        .font(.system(size: 11))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(Color.secondary.opacity(0.06))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                } else {
+                    TextEditor(text: $newCertPEM)
+                        .font(.system(size: 10, design: .monospaced))
+                        .frame(minHeight: 80)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
+                }
+
+                HStack(spacing: 8) {
+                    Text("私钥（PEM）").font(.system(size: 11, weight: .medium))
                     Spacer()
+                    MITMKeystorePickerMenu(
+                        title: "密钥库",
+                        currentValue: newKeyPEM,
+                        preferredKind: .privateKey,
+                        defaultName: hostSlug.isEmpty ? "server-key" : "\(hostSlug)-key",
+                        onSelectReference: { newKeyPEM = $0 },
+                        onCreateNew: { draft in
+                            keystoreEditorTarget = .key
+                            keystoreEditorDraft = draft
+                        },
+                        onClear: KeystoreReference.isReference(newKeyPEM) ? { newKeyPEM = "" } : nil
+                    )
                     Button("从文件导入…") {
                         if let text = pickPEMFile(title: "选择服务器私钥（.key / .pem）") {
                             newKeyPEM = text
                         }
                     }
+                    .controlSize(.small)
                 }
-                TextEditor(text: $newKeyPEM)
-                    .font(.system(size: 10, design: .monospaced))
-                    .frame(minHeight: 80)
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
+                if KeystoreReference.isReference(newKeyPEM) {
+                    HStack(spacing: 8) {
+                        MITMKeystoreRefBadge(reference: newKeyPEM)
+                        Spacer()
+                        Button("改用手动输入") {
+                            newKeyPEM = ""
+                        }
+                        .buttonStyle(.link)
+                        .font(.system(size: 11))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(Color.secondary.opacity(0.06))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                } else {
+                    TextEditor(text: $newKeyPEM)
+                        .font(.system(size: 10, design: .monospaced))
+                        .frame(minHeight: 80)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
+                }
+
                 if let newCertError {
                     Text(newCertError)
                         .font(.system(size: 10))
@@ -1113,7 +1398,17 @@ private struct MITMServerCertsPage: View {
                 }
             }
             .padding(18)
-            .frame(width: 480)
+            .frame(width: 500)
+            .sheet(item: $keystoreEditorDraft) { draft in
+                KeystoreEditorSheet(draft: draft) { saved in
+                    let ref = KeystoreReference.make(saved.name)
+                    switch keystoreEditorTarget {
+                    case .cert: newCertPEM = ref
+                    case .key: newKeyPEM = ref
+                    case nil: break
+                    }
+                }
+            }
         }
     }
 
@@ -1134,11 +1429,19 @@ private struct MITMServerCertsPage: View {
             newCertError = "请填写主机名"
             return
         }
-        guard cert.contains("BEGIN CERTIFICATE") else {
+        guard let resolvedCert = keystore.resolveValue(cert)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            newCertError = "密钥库中未找到证书条目：\(KeystoreReference.parseName(cert) ?? cert)"
+            return
+        }
+        guard resolvedCert.contains("BEGIN CERTIFICATE") else {
             newCertError = "证书内容不是有效的 PEM（缺少 BEGIN CERTIFICATE）"
             return
         }
-        guard key.contains("PRIVATE KEY") else {
+        guard let resolvedKey = keystore.resolveValue(key)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            newCertError = "密钥库中未找到私钥条目：\(KeystoreReference.parseName(key) ?? key)"
+            return
+        }
+        guard resolvedKey.contains("PRIVATE KEY") else {
             newCertError = "私钥内容不是有效的 PEM（缺少 PRIVATE KEY）"
             return
         }

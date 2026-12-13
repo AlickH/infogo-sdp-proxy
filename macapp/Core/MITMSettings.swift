@@ -616,6 +616,10 @@ final class KeystoreStore: ObservableObject {
     private nonisolated static let keychainService = "com.alick.flame.keystore"
     private nonisolated static let keychainAccount = "items"
     private nonisolated static let syncEnabledKey = "keystore.icloudSyncEnabled"
+    /// 供 `MergedTunnel.providerConfigurationLocked()` 等非 MainActor 路径同步解析 `keystore:<name>`。
+    private nonisolated static let cacheLock = NSLock()
+    private nonisolated(unsafe) static var cachedValues: [String: String] = [:]
+    private nonisolated(unsafe) static var cacheInitialized = false
 
     @Published private(set) var localItems: [KeystoreItem] = []
     @Published private(set) var isICloudSyncEnabled: Bool = false
@@ -633,14 +637,60 @@ final class KeystoreStore: ObservableObject {
     private init() {
         isICloudSyncEnabled = UserDefaults.standard.bool(forKey: Self.syncEnabledKey)
         localItems = Self.loadLocalItemsSync()
+        syncValueCache()
     }
 
     func reloadFromKeychain() {
         let fresh = Self.loadLocalItemsSync()
         if fresh != localItems {
             localItems = fresh
+            syncValueCache()
             ProfileStore.shared.refreshResolvedKeystore()
         }
+    }
+
+    /// 将当前本机密钥库与配置文件 `[Keystore]` 同步到线程安全缓存。
+    func syncValueCache() {
+        var snapshot: [String: String] = [:]
+        for item in localItems {
+            snapshot[item.name.lowercased()] = item.value
+        }
+        for item in ProfileStore.shared.profile.keystoreItems {
+            snapshot[item.name.lowercased()] = item.value
+        }
+        Self.cacheLock.lock()
+        Self.cachedValues = snapshot
+        Self.cacheInitialized = true
+        Self.cacheLock.unlock()
+    }
+
+    /// 在主线程解析 `keystore:<name>`（非引用原样返回；引用不存在时返回 nil）。
+    func resolveValue(_ raw: String) -> String? {
+        guard let refName = KeystoreReference.parseName(raw) else { return raw }
+        if let profileMatch = ProfileStore.shared.profile.keystoreItems.first(where: {
+            $0.name.caseInsensitiveCompare(refName) == .orderedSame
+        }) {
+            return profileMatch.value
+        }
+        return localItems.first(where: {
+            $0.name.caseInsensitiveCompare(refName) == .orderedSame
+        })?.value
+    }
+
+    /// 线程安全地解析 `keystore:<name>` 引用（供后台组装 NE 配置时调用）。
+    nonisolated static func resolveValueSync(_ raw: String) -> String? {
+        guard let refName = KeystoreReference.parseName(raw) else { return raw }
+        let key = refName.lowercased()
+        cacheLock.lock()
+        let initialized = cacheInitialized
+        let cached = cachedValues[key]
+        cacheLock.unlock()
+        if let cached { return cached }
+        if initialized { return nil }
+        // 主线程尚未初始化 KeystoreStore.shared 时的冷启动兜底：直接读取本机钥匙串。
+        return loadLocalItemsSync().first(where: {
+            $0.name.caseInsensitiveCompare(refName) == .orderedSame
+        })?.value
     }
 
     func setICloudSyncEnabled(_ enabled: Bool) {
@@ -658,6 +708,7 @@ final class KeystoreStore: ObservableObject {
             isICloudSyncEnabled = true
             UserDefaults.standard.set(true, forKey: Self.syncEnabledKey)
             localItems = merged
+            syncValueCache()
             ProfileStore.shared.refreshResolvedKeystore()
             AppModel.shared?.applyProfileChange()
         } else {
@@ -667,6 +718,7 @@ final class KeystoreStore: ObservableObject {
             }
             isICloudSyncEnabled = false
             UserDefaults.standard.set(false, forKey: Self.syncEnabledKey)
+            syncValueCache()
             ProfileStore.shared.refreshResolvedKeystore()
             AppModel.shared?.applyProfileChange()
         }
@@ -806,11 +858,13 @@ final class KeystoreStore: ObservableObject {
                 localItems.append(updated)
             }
             Self.saveLocalItemsSync(localItems)
+            syncValueCache()
             ProfileStore.shared.refreshResolvedKeystore()
             AppModel.shared?.applyProfileChange()
         case .profile:
             let ok = ProfileStore.shared.upsertKeystoreItem(updated)
             if !ok { return "写入当前配置文件失败" }
+            syncValueCache()
             AppModel.shared?.applyProfileChange()
         }
         objectWillChange.send()
@@ -819,6 +873,7 @@ final class KeystoreStore: ObservableObject {
 
     func delete(_ item: KeystoreItem) {
         removeQuietly(item)
+        syncValueCache()
         ProfileStore.shared.refreshResolvedKeystore()
         AppModel.shared?.applyProfileChange()
         objectWillChange.send()

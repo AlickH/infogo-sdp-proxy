@@ -198,10 +198,19 @@ final class MITMRuntime: @unchecked Sendable {
         self.bodyStore = nil
         self.headerStore = nil
         self.skipUpstreamVerify = skipUpstreamVerify || mitm.skipServerCertVerify
-        // 上游信任根：显式信任指定 CA，而不是 skip-verify。
+        // 上游信任根：显式信任指定 CA，而不是 skip-verify。优先使用直接下发的 PEM（密钥库），兼容旧文件路径。
         var rootCA: Data?
         var upstreamCALoadFailed = false
-        if let path = mitm.upstreamCAPath {
+        let upstreamPEM = mitm.upstreamCAPEM.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !upstreamPEM.isEmpty {
+            var error: NSError?
+            rootCA = MITMTLSCertificateDERFromPEM(Data(upstreamPEM.utf8), &error)
+            if rootCA == nil {
+                upstreamCALoadFailed = true
+                issues.append(.error("mitm.upstream-ca-pem",
+                                     "上游信任根加载失败：\(error?.localizedDescription ?? "unknown")"))
+            }
+        } else if let path = mitm.upstreamCAPath {
             if let pem = try? Data(contentsOf: URL(fileURLWithPath: path)) {
                 var error: NSError?
                 rootCA = MITMTLSCertificateDERFromPEM(pem, &error)
