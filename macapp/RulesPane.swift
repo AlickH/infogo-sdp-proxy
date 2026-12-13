@@ -236,11 +236,18 @@ struct RulesPane: View {
 
                 TableColumn("类型") { row in
                     Text(row.type)
-                        .font(.system(size: 11, design: .monospaced))
                         .lineLimit(1)
+                        .appSolidTag(
+                            tint: row.category.tagColor,
+                            font: .system(size: 10, weight: .semibold, design: .monospaced),
+                            cornerRadius: 5,
+                            horizontalPadding: 6,
+                            verticalPadding: 2
+                        )
+                        .saturation(row.isEnabled ? 1 : 0)
                         .opacity(row.isEnabled ? 1 : 0.45)
                 }
-                .width(min: 90, ideal: 112).customizationID(RulesColumn.type.rawValue)
+                .width(min: 96, ideal: 124).customizationID(RulesColumn.type.rawValue)
 
                 TableColumn("策略") { row in
                     Text(row.policy)
@@ -589,6 +596,10 @@ enum RuleTypeCategory {
         case .match: return (0.01, 0.75, 0.95)
         case .other: return (0.667, 0.05, 0.58)
         }
+    }
+
+    var tagColor: Color {
+        Color(hue: swatch.hue, saturation: swatch.saturation, brightness: swatch.brightness)
     }
 }
 
