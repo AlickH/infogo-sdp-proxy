@@ -10,6 +10,7 @@ import FlameShared
 struct GeoIPSettingsPage: View {
     let nav: Navigation
 
+    @ObservedObject private var store = ProfileStore.shared
     @State private var updating = false
     @State private var errorText: String?
     @State private var customURL = GeoIPSource.customURL
@@ -63,6 +64,27 @@ struct GeoIPSettingsPage: View {
                 Text("填 base 地址（如 https://geoip.example.com，会拼成 "
                      + "/GeoLite2-Country.mmdb 与 /GeoLite2-ASN.mmdb，优先取 .gz），"
                      + "或填单个 .mmdb 直链。留空则用 MaxMind 官方 API（需账号凭证）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section {
+                Toggle("GeoData 模式", isOn: Binding(
+                    get: { store.profile.general.geodataMode ?? false },
+                    set: { val in
+                        guard !store.activeIsSubscription else { return }
+                        var profile = store.profile
+                        profile.general.geodataMode = val
+                        _ = store.replace(text: ProfileCodec.serialize(profile, matching: store.text))
+                        MergedVPN.shared.applyConfigLive()
+                    }
+                ))
+                .disabled(store.activeIsSubscription)
+            } header: {
+                Text("规则库格式")
+            } footer: {
+                Text("使用 .dat 规则库替代 .mmdb，开启后支持 GeoSite 分类匹配。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
