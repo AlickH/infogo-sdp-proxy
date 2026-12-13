@@ -1012,20 +1012,7 @@ struct GeneralItemDetailPage: View {
                 }
             )
         case .httpAPI:
-            GeneralTextDetailPage(
-                title: "HTTP API 控制",
-                key: "http-api",
-                placeholder: "secret@127.0.0.1:6171",
-                footer: "用于外部脚本或仪表盘控制接口，格式为 密钥@监听地址:端口（或仅 地址:端口）。",
-                initialValue: g.httpAPI ?? "",
-                readOnly: readOnly,
-                nav: nav,
-                onDismiss: onDismiss,
-                onSave: { val in
-                    updateGeneral { $0.httpAPI = val.isEmpty ? nil : val }
-                    return nil
-                }
-            )
+            GeneralHTTPAPIDetailPage(nav: nav, onDismiss: onDismiss)
         case .proxyTestURL:
             GeneralTextDetailPage(
                 title: "代理测速地址",
@@ -1748,6 +1735,246 @@ private struct GeneralListenDetailPage: View {
         savedRestrictedToLAN = restrictedToLAN
         savedUser = trimmedUser
         savedPass = pass
+        return true
+    }
+}
+
+// MARK: - HTTP API 控制分条目二级页
+
+private struct GeneralHTTPAPIDetailPage: View {
+    @ObservedObject var nav: Navigation
+    var onDismiss: (() -> Void)? = nil
+    @ObservedObject private var store = ProfileStore.shared
+
+    @State private var host = ""
+    @State private var portText = ""
+    @State private var secret = ""
+    @State private var savedHost = ""
+    @State private var savedPortText = ""
+    @State private var savedSecret = ""
+    @State private var error = ""
+    @State private var confirmingDiscard = false
+
+    private var readOnly: Bool { store.activeIsSubscription }
+    private let pageTitle = "HTTP API 控制"
+
+    private var hasUnsavedChanges: Bool {
+        !readOnly && (
+            host.trimmingCharacters(in: .whitespacesAndNewlines) != savedHost ||
+            portText.trimmingCharacters(in: .whitespacesAndNewlines) != savedPortText ||
+            secret.trimmingCharacters(in: .whitespacesAndNewlines) != savedSecret
+        )
+    }
+
+    private var hasAnyValue: Bool {
+        !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+        !portText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+        !secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+        !savedHost.isEmpty || !savedPortText.isEmpty || !savedSecret.isEmpty
+    }
+
+    private func closePage() {
+        if let onDismiss {
+            onDismiss()
+        } else {
+            nav.back()
+        }
+    }
+
+    var body: some View {
+        let form = Form {
+            Section {
+                LabeledContent("监听地址") {
+                    TextField("", text: $host, prompt: Text("127.0.0.1"))
+                        .labelsHidden()
+                        .frame(width: 150)
+                        .multilineTextAlignment(.trailing)
+                        .font(.system(size: 12, design: .monospaced))
+                        .disabled(readOnly)
+                        .onSubmit {
+                            if apply(), onDismiss != nil { closePage() }
+                        }
+                }
+                LabeledContent("端口") {
+                    TextField("", text: $portText, prompt: Text("9090"))
+                        .labelsHidden()
+                        .frame(width: 96)
+                        .multilineTextAlignment(.trailing)
+                        .font(.system(size: 12, design: .monospaced))
+                        .disabled(readOnly)
+                        .onSubmit {
+                            if apply(), onDismiss != nil { closePage() }
+                        }
+                }
+                LabeledContent("密钥") {
+                    TextField("", text: $secret, prompt: Text("可选"))
+                        .labelsHidden()
+                        .frame(width: 180)
+                        .multilineTextAlignment(.trailing)
+                        .font(.system(size: 12, design: .monospaced))
+                        .disabled(readOnly)
+                        .onSubmit {
+                            if apply(), onDismiss != nil { closePage() }
+                        }
+                }
+                if !error.isEmpty {
+                    Text(error)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                }
+            } footer: {
+                HStack(alignment: .top, spacing: 12) {
+                    Text("用于外部脚本、MCP 或仪表盘控制接口。监听地址与端口均留空即关闭，密钥留空则免认证。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    if !readOnly && hasAnyValue {
+                        Button("清除（恢复默认）") {
+                            host = ""
+                            portText = ""
+                            secret = ""
+                            _ = apply()
+                        }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            let parsed = Self.splitHTTPAPI(store.profile.general.httpAPI)
+            host = parsed.host
+            portText = parsed.port
+            secret = parsed.secret
+            savedHost = parsed.host
+            savedPortText = parsed.port
+            savedSecret = parsed.secret
+        }
+        .confirmationDialog("有未保存的改动", isPresented: $confirmingDiscard) {
+            Button(onDismiss != nil ? "保存并关闭" : "保存并返回") {
+                if apply() { closePage() }
+            }
+            Button("丢弃改动", role: .destructive) { closePage() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(onDismiss != nil ? "关闭后这些改动会丢失。" : "返回后这些改动会丢失。")
+        }
+
+        if let onDismiss {
+            form.sheetChrome(
+                confirmTitle: "保存",
+                onCancel: {
+                    if hasUnsavedChanges { confirmingDiscard = true } else { onDismiss() }
+                },
+                cancelTitle: hasUnsavedChanges ? "取消" : "关闭",
+                onConfirm: hasUnsavedChanges ? {
+                    if apply() { onDismiss() }
+                } : nil
+            )
+        } else {
+            form
+                .navigationTitle(hasUnsavedChanges ? "\(pageTitle) •" : pageTitle)
+                .navigationBarBackButtonHidden(true)
+                .toolbar {
+                    ToolbarItem(placement: .navigation) {
+                        Button {
+                            if hasUnsavedChanges { confirmingDiscard = true } else { nav.back() }
+                        } label: {
+                            Image(systemName: "chevron.backward")
+                        }
+                        .help("返回")
+                    }
+                    if !readOnly {
+                        ToolbarItem(placement: .primaryAction) {
+                            Button {
+                                _ = apply()
+                            } label: {
+                                Image(systemName: "checkmark")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Color(nsColor: .controlAccentColor))
+                            .backgroundStyle(.quaternary)
+                            .help(hasUnsavedChanges ? "保存（⌘S）" : "没有未保存的改动")
+                            .disabled(!hasUnsavedChanges)
+                            .keyboardShortcut("s", modifiers: .command)
+                            .opacity(hasUnsavedChanges ? 1 : 0.45)
+                        }
+                    }
+                }
+        }
+    }
+
+    private static func splitHTTPAPI(_ raw: String?) -> (host: String, port: String, secret: String) {
+        let ec = MergedTunnel.parseHTTPAPI(raw)
+        let addr = ec.address
+        guard !addr.isEmpty else { return ("", "", ec.secret) }
+        if addr.hasPrefix("["), let closeBracket = addr.firstIndex(of: "]") {
+            let h = String(addr[addr.index(after: addr.startIndex)..<closeBracket])
+            let after = addr.index(after: closeBracket)
+            if after < addr.endIndex, addr[after] == ":" {
+                let p = String(addr[addr.index(after: after)...])
+                return (h, p, ec.secret)
+            }
+            return (h, "", ec.secret)
+        }
+        if let colon = addr.lastIndex(of: ":") {
+            let h = String(addr[..<colon])
+            let p = String(addr[addr.index(after: colon)...])
+            return (h, p, ec.secret)
+        }
+        return (addr, "", ec.secret)
+    }
+
+    @discardableResult
+    private func apply() -> Bool {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPort = portText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if trimmedHost.isEmpty && trimmedPort.isEmpty {
+            error = ""
+            updateGeneral { $0.httpAPI = nil }
+            host = ""
+            portText = ""
+            secret = ""
+            savedHost = ""
+            savedPortText = ""
+            savedSecret = ""
+            return true
+        }
+
+        if trimmedHost.contains("@") || trimmedHost.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
+            error = "监听地址格式无效"
+            return false
+        }
+        if trimmedSecret.contains("@") {
+            error = "密钥不能包含 @ 字符"
+            return false
+        }
+        guard let port = Int(trimmedPort), (1...65535).contains(port) else {
+            error = "端口必须是 1...65535 的整数"
+            return false
+        }
+
+        let finalHost = trimmedHost.isEmpty ? "127.0.0.1" : trimmedHost
+        let formattedHost = (finalHost.contains(":") && !finalHost.hasPrefix("["))
+            ? "[\(finalHost)]"
+            : finalHost
+        let combined = trimmedSecret.isEmpty
+            ? "\(formattedHost):\(port)"
+            : "\(trimmedSecret)@\(formattedHost):\(port)"
+
+        error = ""
+        updateGeneral { $0.httpAPI = combined }
+        host = finalHost
+        portText = String(port)
+        secret = trimmedSecret
+        savedHost = finalHost
+        savedPortText = String(port)
+        savedSecret = trimmedSecret
         return true
     }
 }
