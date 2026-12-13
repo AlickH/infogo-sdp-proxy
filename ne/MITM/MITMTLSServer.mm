@@ -222,24 +222,29 @@ static bool MITMAddKeyUsage(X509 *cert, unsigned char bits, int unusedBits) {
     return MITMAddRawExtension(cert, NID_key_usage, der, true);
 }
 
-/// 按 RFC 5280 方法 1 算 key identifier：对 subjectPublicKey 的 BIT STRING
-/// 内容取 SHA-1。
-///
-/// 这条不是可选项：OpenSSL 校验链时，叶子证书带 AKI 而 CA 没有 SKI 会直接
-/// 报 `Missing Authority Key Identifier`。SKI/AKI 必须成对出现。
+/// 取证书的 key identifier：
+/// 1. 若证书已带 SubjectKeyIdentifier 扩展（例如用户导入的 Surge / Charles 等外部 CA，
+///    或已落盘的旧 Flame CA），直接原样复用其 SKI 字节，确保叶子证书的 AKI 与 CA 的 SKI
+///    字节级一致（否则 macOS SecTrust / Safari 会直接报 -67610 SubjectKeyID/AuthorityKeyID mismatch）。
+/// 2. 否则按 RFC 5280 §4.2.1.2 方法 1：对 subjectPublicKey BIT STRING 的原始值字节
+///    （不含 ASN.1 tag / length / unused-bits）取 SHA-1。
 static bool MITMKeyIdentifier(X509 *cert, std::vector<unsigned char> &out) {
+    if (ASN1_OCTET_STRING *ski = static_cast<ASN1_OCTET_STRING *>(
+            X509_get_ext_d2i(cert, NID_subject_key_identifier, nullptr, nullptr))) {
+        const unsigned char *data = ASN1_STRING_get0_data(ski);
+        const int length = ASN1_STRING_length(ski);
+        if (data != nullptr && length > 0) {
+            out.assign(data, data + length);
+            ASN1_OCTET_STRING_free(ski);
+            return true;
+        }
+        ASN1_OCTET_STRING_free(ski);
+    }
     ASN1_BIT_STRING *bit = X509_get0_pubkey_bitstr(cert);
-    if (bit == nullptr) { return false; }
-    unsigned char *der = nullptr;
-    int length = i2d_ASN1_BIT_STRING(bit, &der);
-    if (length <= 0 || der == nullptr) { return false; }
+    if (bit == nullptr || bit->data == nullptr || bit->length <= 0) { return false; }
     unsigned char digest[20];
-    unsigned int digestLength = 0;
-    bool ok = SHA1(der, (size_t)length, digest) != nullptr;
-    OPENSSL_free(der);
-    if (!ok) { return false; }
-    digestLength = sizeof(digest);
-    out.assign(digest, digest + digestLength);
+    if (SHA1(bit->data, (size_t)bit->length, digest) == nullptr) { return false; }
+    out.assign(digest, digest + sizeof(digest));
     return true;
 }
 
