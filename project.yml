@@ -120,6 +120,8 @@ targets:
       - path: "macapp/Core/NEStateStore.swift"
       - path: "macapp/Core/MITMCA.swift"
       - path: "macapp/Core/MITMSettings.swift"
+      - path: "macapp/CaptureHubPane.swift"
+      - path: "macapp/PacketCapturePane.swift"
       - path: "macapp/CapturePane.swift"
       - path: "macapp/MITMInspectorView.swift"
       - path: "macapp/RequestComposerSheet.swift"

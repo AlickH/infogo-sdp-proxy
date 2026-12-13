@@ -351,7 +351,7 @@ struct OverviewCapabilitiesCard: View {
                             MergedTunnel.shared.refreshMITMConfig()
                         }
                     ),
-                    onTap: { onOpenRoute?(.capture) }
+                    onTap: { onNavigate?(.capture) }
                 )
                 capabilityDivider
                 capabilityRow(

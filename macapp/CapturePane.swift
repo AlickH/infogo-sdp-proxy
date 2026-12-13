@@ -10,6 +10,9 @@ import AppKit
 /// 复用 `CaptureReader` 的读侧，不重新实现目录格式；头/body 的脱敏发生在
 /// 写入时，所以这里看到的、导出的都是脱敏后的内容。
 struct CapturePane: View {
+    /// 是否嵌入抓包主页「流量」Tab 中（嵌入时由外层统一承载标题栏与「数据包」Tab）。
+    var embeddedInHub: Bool = false
+
     private enum StatusFilter: String, CaseIterable, Identifiable {
         case all = "全部状态"
         case s2xx = "2xx"
@@ -133,11 +136,13 @@ struct CapturePane: View {
                 }
             }
         }
-        .navigationTitle("解密抓包")
+        .navigationTitle(embeddedInHub ? "抓包" : "解密抓包")
         .onAppear {
             reloadSessions()
             refreshCaptureStatus()
-            refreshPcapStatus()
+            if !embeddedInHub {
+                refreshPcapStatus()
+            }
         }
         .onDisappear {
             fullTextTask?.cancel()
@@ -184,9 +189,11 @@ struct CapturePane: View {
             }
             Button(capturing ? "停止抓包" : "开始抓包") { toggleCapture() }
                 .disabled(captureBusy)
-            Button(pcapActive ? "停止录制数据包" : "录制数据包") { togglePcap() }
-                .disabled(pcapBusy)
-                .help("录制原始网络数据包（PCAP），可用 Wireshark 分析")
+            if !embeddedInHub {
+                Button(pcapActive ? "停止录制数据包" : "录制数据包") { togglePcap() }
+                    .disabled(pcapBusy)
+                    .help("录制原始网络数据包（PCAP），可用 Wireshark 分析")
+            }
             Button("刷新") { reloadSessions() }
             Button("打开目录") { openSessionDirectory() }
                 .disabled(sessionDirectory == nil)

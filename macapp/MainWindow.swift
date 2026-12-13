@@ -10,6 +10,8 @@ enum MainSection: String, CaseIterable, Identifiable {
     case general
     case policy
     case requests
+    /// 流量抓包（L7 MITM）与原始数据包抓取（L3 PCAP）。
+    case capture
     case gateway
     case diagnostics
     case logs
@@ -29,6 +31,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .general: return "通用"
         case .policy: return "策略"
         case .requests: return "请求"
+        case .capture: return "抓包"
         case .gateway: return "网关"
         case .diagnostics: return "诊断"
         case .logs: return "日志"
@@ -46,6 +49,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .general: return "switch.2"
         case .policy: return "point.3.connected.trianglepath.dotted"
         case .requests: return "arrow.up.arrow.down.circle"
+        case .capture: return "square.stack.3d.down.right"
         case .gateway: return "rectangle.connected.to.line.below"
         case .diagnostics: return "waveform.path.ecg"
         case .logs: return "text.alignleft"
@@ -68,6 +72,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .rules: return (0.375, 0.74, 0.78)
         case .general: return (0.580, 0.55, 0.90)
         case .requests: return (0.553, 0.78, 0.90)
+        case .capture: return (0.840, 0.62, 0.90)
         case .gateway: return (0.485, 0.78, 0.84)
         case .diagnostics: return (0.009, 0.81, 1.00)
         case .logs: return (0.669, 0.60, 0.84)
@@ -84,7 +89,7 @@ enum MainSection: String, CaseIterable, Identifiable {
 
     static let groups: [SidebarGroup] = [
         SidebarGroup(title: "核心", sections: [.overview, .proxies, .policy, .rules]),
-        SidebarGroup(title: "监控与能力", sections: [.requests, .mitm, .gateway, .addons]),
+        SidebarGroup(title: "监控与能力", sections: [.requests, .capture, .mitm, .gateway, .addons]),
         SidebarGroup(title: "系统", sections: [.diagnostics, .logs, .general, .settings]),
     ]
 
@@ -572,7 +577,7 @@ struct MainDetailView: View {
                 case .mitmSubpage(let sub):
                     MITMSubpageView(subpage: sub, nav: nav)
                 case .capture:
-                    CapturePane()
+                    CaptureHubPane()
                 case .keystore:
                     KeystorePage(nav: nav)
                 case .generalItem(let kind):
@@ -759,12 +764,8 @@ struct MainDetailView: View {
                 .transaction { $0.animation = nil }
             }
 
-        case .requests:
-            // 请求页一秒一次向扩展取实时数据，不需要手动刷新入口。
-            ToolbarItem(placement: .primaryAction) { EmptyView() }
-
-        case .logs:
-            // 日志页可见时自动轻量轮询 sdpne.log，不再需要手动刷新按钮。
+        case .requests, .capture, .logs:
+            // 请求页 / 抓包页 / 日志页由各自子视图或自动轮询管理工具栏。
             ToolbarItem(placement: .primaryAction) { EmptyView() }
 
         case .policy:
@@ -878,6 +879,7 @@ struct MainDetailView: View {
         case .rules: RulesPane()
         case .general: GeneralPane(nav: nav)
         case .requests: RequestsPane()
+        case .capture: CaptureHubPane()
         case .gateway: GatewayPane()
         case .diagnostics: DiagnosticsPane()
         case .policy: PolicyPane(model: model)

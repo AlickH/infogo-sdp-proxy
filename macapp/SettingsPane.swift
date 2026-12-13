@@ -126,28 +126,6 @@ struct SettingsPane: View {
             }
 
             Section {
-                Button {
-                    nav.push(.capture)
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "square.stack.3d.down.right")
-                            .frame(width: 20)
-                            .foregroundStyle(.secondary)
-                        Text("解密抓包")
-                            .font(.system(size: 12))
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            } header: {
-                Text("抓包记录")
-            }
-
-            Section {
                 Toggle(isOn: Binding(
                     get: { policyNotifier.isEnabled },
                     set: { policyNotifier.setEnabled($0) }

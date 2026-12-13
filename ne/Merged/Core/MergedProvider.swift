@@ -645,19 +645,84 @@ final class MergedProvider: NEPacketTunnelProvider {
             case "pcap-start":
                 let directory = SharedStore.dataDirectory?
                     .appendingPathComponent("pcap", isDirectory: true)
-                let name = directory.flatMap { pcapSink.start(directory: $0) } ?? ""
-                completionHandler?(Self.jsonReply(["file": name]))
+                if let dir = directory, let snap = pcapSink.start(directory: dir) {
+                    completionHandler?(Self.jsonReply([
+                        "file": snap.file ?? "",
+                        "startedAt": snap.startedAt,
+                        "maxBytes": Int(snap.maxBytes),
+                        "maxDuration": Int(snap.maxDuration),
+                    ]))
+                } else {
+                    completionHandler?(Self.jsonReply(["file": ""]))
+                }
+                return
+            case let cmd where cmd.hasPrefix("pcap-start:"):
+                let payload = String(cmd.dropFirst("pcap-start:".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                var maxBytes = PcapRecorder.defaultMaxFileBytes
+                var maxDuration = PcapRecorder.defaultMaxDurationSeconds
+                if let data = payload.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    if let n = obj["maxBytes"] as? NSNumber {
+                        maxBytes = n.uint64Value
+                    }
+                    if let d = obj["maxDuration"] as? NSNumber {
+                        maxDuration = d.doubleValue
+                    }
+                }
+                let directory = SharedStore.dataDirectory?
+                    .appendingPathComponent("pcap", isDirectory: true)
+                if let dir = directory,
+                   let snap = pcapSink.start(
+                    directory: dir,
+                    maxFileBytes: maxBytes,
+                    maxDurationSeconds: maxDuration
+                   ) {
+                    completionHandler?(Self.jsonReply([
+                        "file": snap.file ?? "",
+                        "startedAt": snap.startedAt,
+                        "maxBytes": Int(snap.maxBytes),
+                        "maxDuration": Int(snap.maxDuration),
+                    ]))
+                } else {
+                    completionHandler?(Self.jsonReply(["file": ""]))
+                }
                 return
             case "pcap-stop":
-                let result = pcapSink.stop()
-                completionHandler?(Self.jsonReply([
-                    "file": result.file ?? "",
-                    "bytes": Int(result.bytes),
-                    "dropped": result.dropped,
-                ]))
+                if let result = pcapSink.stop() {
+                    completionHandler?(Self.jsonReply([
+                        "file": result.file?.lastPathComponent ?? "",
+                        "bytes": Int(result.bytes),
+                        "packets": Int(result.packets),
+                        "dropped": result.dropped,
+                        "duration": result.duration,
+                        "stopReason": result.stopReason,
+                    ]))
+                } else {
+                    completionHandler?(Self.jsonReply([
+                        "file": "",
+                        "bytes": 0,
+                        "packets": 0,
+                        "dropped": 0,
+                        "duration": 0,
+                        "stopReason": "manual",
+                    ]))
+                }
                 return
             case "pcap-status":
-                completionHandler?(Self.jsonReply(["file": pcapSink.currentFile ?? ""]))
+                let st = pcapSink.statusSnapshot()
+                completionHandler?(Self.jsonReply([
+                    "active": st.active,
+                    "file": st.file,
+                    "packets": Int(st.packets),
+                    "bytes": Int(st.bytes),
+                    "dropped": st.dropped,
+                    "startedAt": st.startedAt,
+                    "elapsed": st.elapsed,
+                    "maxBytes": Int(st.maxBytes),
+                    "maxDuration": Int(st.maxDuration),
+                    "lastStopReason": st.lastStopReason,
+                ]))
                 return
             case "live-metrics":
                 let traffic = currentTrafficBytes()

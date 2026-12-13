@@ -1,7 +1,7 @@
 import Foundation
 
-/// pcapng 写侧自检：结构（SHB/IDB/EPB）、双向 interface、包内容与长度。
-/// 不依赖 tcpdump；解析器按 pcapng 块格式逐块读回。
+/// 标准 `.pcap` 写侧自检：24 字节全局头（0xA1B2C3D4 / v2.4 / LINKTYPE_RAW=101）、
+/// 16 字节包头、IPv4/IPv6 包内容与长度、包数统计、时长上限自动停止。
 @main
 struct PcapSelfTest {
     private static var passed = 0
@@ -45,7 +45,6 @@ struct PcapSelfTest {
         p[0] = 0x60
         p[4] = 0; p[5] = 12          // payload: UDP 8 + 4
         p[6] = 17; p[7] = 64
-        // 源 2001:db8::1 / 目的 2001:db8::2
         p[8] = 0x20; p[9] = 0x01; p[10] = 0x0d; p[11] = 0xb8
         p[23] = 1
         p[24] = 0x20; p[25] = 0x01; p[26] = 0x0d; p[27] = 0xb8
@@ -81,35 +80,39 @@ struct PcapSelfTest {
         guard let url = result.file, let data = try? Data(contentsOf: url) else {
             print("  FAIL  读取 pcap 文件"); exit(1)
         }
-        check("文件存在且非空", data.count > 0, "\(data.count)B")
-        check("SHB 魔数", le32(data, 0) == 0x0A0D_0D0A)
-        check("字节序魔数", le32(data, 8) == 0x1A2B_3C4D)
+        check("扩展名为 .pcap", url.pathExtension == "pcap", url.lastPathComponent)
+        check("文件存在且 >= 24B", data.count >= 24, "\(data.count)B")
+        check("pcap 魔数 0xA1B2C3D4", le32(data, 0) == 0xA1B2_C3D4)
+        check("版本 2.4", le16(data, 4) == 2 && le16(data, 6) == 4)
+        check("LINKTYPE_RAW (101)", le32(data, 20) == 101, "\(le32(data, 20))")
 
-        // 逐块扫描
-        var offset = 0
-        var types: [UInt32] = []
-        var interfaces: [UInt32] = []
+        var offset = 24
         var captured: [Data] = []
-        while offset + 12 <= data.count {
-            let type = le32(data, offset)
-            let length = Int(le32(data, offset + 4))
-            guard length >= 12, offset + length <= data.count else { break }
-            types.append(type)
-            if type == 6 {
-                interfaces.append(le32(data, offset + 8))
-                let capLen = Int(le32(data, offset + 20))
-                captured.append(data.subdata(in: offset + 28..<offset + 28 + capLen))
-            }
-            offset += length
+        while offset + 16 <= data.count {
+            let inclLen = Int(le32(data, offset + 8))
+            let origLen = Int(le32(data, offset + 12))
+            guard inclLen == origLen, offset + 16 + inclLen <= data.count else { break }
+            captured.append(data.subdata(in: offset + 16..<offset + 16 + inclLen))
+            offset += 16 + inclLen
         }
-        check("块类型 SHB/IDB/IDB/EPB/EPB",
-              types == [0x0A0D_0D0A, 1, 1, 6, 6], "\(types)")
-        check("双向 interface: 0/1", interfaces == [0, 1], "\(interfaces)")
+        check("文件末尾对齐", offset == data.count, "\(offset) vs \(data.count)")
         check("IPv4 包内容一致", captured.first == v4)
         check("IPv6 包内容一致", captured.count > 1 && captured[1] == v6)
-        check("短包被忽略（仍只有 2 个 EPB）", captured.count == 2, "\(captured.count)")
-        check("字节数统计", result.bytes == UInt64(data.count),
+        check("短包被忽略（仍只有 2 个包）", captured.count == 2 && result.packets == 2,
+              "captured=\(captured.count), result.packets=\(result.packets)")
+        check("字节数统计一致", result.bytes == UInt64(data.count),
               "\(result.bytes) vs \(data.count)")
+
+        // 时长上限自动停止测试
+        let sink = PcapSink()
+        let started = sink.start(directory: dir, maxFileBytes: 1024 * 1024, maxDurationSeconds: 0.2)
+        check("PcapSink 启动成功", started?.active == true)
+        sink.append(v4, outbound: false)
+        Thread.sleep(forTimeInterval: 0.35)
+        let statusAfter = sink.statusSnapshot()
+        check("时长上限自动停止生效",
+              !statusAfter.active && statusAfter.lastStopReason == "max_duration",
+              "active=\(statusAfter.active), reason=\(statusAfter.lastStopReason)")
 
         print("  \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
