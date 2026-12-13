@@ -159,10 +159,10 @@ enum MenuBarAgentApp {
 /// 与主界面 `PolicyPane` 一致的圆角矩形延迟胶囊配色与绘制工具。
 private enum MenuLatencyPill {
     static func color(for ms: Int) -> NSColor {
-        if ms < 0 { return NSColor(srgbRed: 0.62, green: 0.15, blue: 0.16, alpha: 1) }
-        if ms < 100 { return NSColor(srgbRed: 0.09, green: 0.45, blue: 0.24, alpha: 1) }
-        if ms < 300 { return NSColor(srgbRed: 0.55, green: 0.36, blue: 0.06, alpha: 1) }
-        return NSColor(srgbRed: 0.62, green: 0.15, blue: 0.16, alpha: 1)
+        if ms < 0 { return NSColor(srgbRed: 0.90, green: 0.26, blue: 0.24, alpha: 1) }
+        if ms < 100 { return NSColor(srgbRed: 0.18, green: 0.70, blue: 0.35, alpha: 1) }
+        if ms < 300 { return NSColor(srgbRed: 0.95, green: 0.56, blue: 0.12, alpha: 1) }
+        return NSColor(srgbRed: 0.90, green: 0.26, blue: 0.24, alpha: 1)
     }
 
     static func text(for ms: Int) -> String {

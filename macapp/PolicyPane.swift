@@ -1206,7 +1206,7 @@ struct PolicyGroupSheet: View {
                         text: ms >= 0 ? "\(ms) ms" : "超时",
                         backgroundColor: memberLatencyBadgeTint(ms),
                         monospacedDigits: true,
-                        font: .system(size: 9.5, weight: .medium).monospacedDigit()
+                        font: .system(size: 9.5, weight: .semibold).monospacedDigit()
                     )
                 }
             },
@@ -1254,13 +1254,12 @@ struct PolicyGroupSheet: View {
         }
     }
 
-    /// 延迟角标底色。成员卡是中间调的灰蓝底，浅红字对比度只有约 1.8:1；
-    /// 改成深底＋白字后对比度 ≥ 5:1，慢速/超时也仍然保持红色语义。
+    /// 延迟角标底色：绿 / 橙 / 红三级配色（<100ms 绿，100-299ms 橙，≥300ms 或超时红）。
     private func memberLatencyBadgeTint(_ ms: Int) -> Color {
-        if ms < 0 { return Color(red: 0.62, green: 0.15, blue: 0.16) }
-        if ms < 100 { return Color(red: 0.09, green: 0.45, blue: 0.24) }
-        if ms < 300 { return Color(red: 0.55, green: 0.36, blue: 0.06) }
-        return Color(red: 0.62, green: 0.15, blue: 0.16)
+        if ms < 0 { return Color(red: 0.90, green: 0.26, blue: 0.24) }
+        if ms < 100 { return Color(red: 0.18, green: 0.70, blue: 0.35) }
+        if ms < 300 { return Color(red: 0.95, green: 0.56, blue: 0.12) }
+        return Color(red: 0.90, green: 0.26, blue: 0.24)
     }
 
     private func memberIcon(_ member: String) -> String {

@@ -507,11 +507,10 @@ private struct SidebarSectionsList: View {
     }
 }
 
-/// 侧边栏顶部品牌与连接控制区：左侧 Flame Logo，右侧上下两行（实色胶囊形启动/停止按钮 + 连接时长）。
+/// 侧边栏顶部品牌与连接控制区：左侧 Flame Logo，右侧上下两行（Tint 色液态玻璃胶囊按钮 + 连接时长）。
 /// 独立观察 `MergedVPN.shared`，不牵连外层分栏与内容页重绘。
 private struct SidebarBrandHeader: View {
     @ObservedObject private var vpn = MergedVPN.shared
-    @State private var hovering = false
 
     private var isTransitioning: Bool {
         vpn.statusText == "正在连接…" || vpn.statusText == "正在断开…"
@@ -523,23 +522,19 @@ private struct SidebarBrandHeader: View {
         return vpn.on ? "已启动" : "点击启动"
     }
 
-    private var buttonFill: Color {
-        if isTransitioning { return Color.orange }
-        if vpn.on {
-            return hovering ? Color(red: 0.16, green: 0.72, blue: 0.34) : Color.green
-        }
-        return hovering ? Color.accentColor.opacity(0.88) : Color.accentColor
+    private var buttonTint: Color {
+        if isTransitioning { return .orange }
+        return vpn.on ? .green : .accentColor
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 11) {
+        HStack(alignment: .center, spacing: 10) {
             Image(nsImage: NSApp.applicationIconImage)
                 .resizable()
                 .aspectRatio(contentMode: .fit)
-                .frame(width: 48, height: 48)
-                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .frame(width: 56, height: 56)
 
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
                 Button {
                     vpn.setWanted(!vpn.on)
                 } label: {
@@ -551,15 +546,12 @@ private struct SidebarBrandHeader: View {
                             .font(.system(size: 12, weight: .semibold))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                    .background(buttonFill, in: Capsule())
-                    .shadow(color: buttonFill.opacity(0.32), radius: 4, x: 0, y: 2)
-                    .contentShape(Capsule())
+                    .padding(.horizontal, 4)
                 }
-                .buttonStyle(.plain)
-                .onHover { hovering = $0 }
+                .buttonStyle(.glassProminent)
+                .buttonBorderShape(.capsule)
+                .tint(buttonTint)
+                .controlSize(.regular)
                 .help(vpn.on ? "点击断开 VPN 连接" : "点击启动 VPN 连接")
 
                 SidebarDurationLeaf(
@@ -570,8 +562,8 @@ private struct SidebarBrandHeader: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 12)
-        .padding(.top, 16)
-        .padding(.bottom, 12)
+        .padding(.top, 14)
+        .padding(.bottom, 10)
     }
 }
 
