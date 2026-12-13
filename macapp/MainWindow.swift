@@ -231,9 +231,16 @@ final class MainSplitViewController: NSSplitViewController, NSToolbarDelegate {
         guard let window = view.window else { return }
 
         toolbarKVO = window.observe(\.toolbar, options: [.initial, .new]) { [weak self] _, _ in
-            DispatchQueue.main.async {
-                self?.rebindToolbarNotifications()
-                self?.ensureSidebarToolbarItems()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.rebindToolbarNotifications()
+                    self?.ensureSidebarToolbarItems()
+                }
+            } else {
+                DispatchQueue.main.async {
+                    self?.rebindToolbarNotifications()
+                    self?.ensureSidebarToolbarItems()
+                }
             }
         }
 
@@ -700,7 +707,22 @@ struct MainDetailView: View {
             }
 
         case .settings, .diagnostics, .general, .gateway, .mitm:
-            ToolbarItem(placement: .primaryAction) { EmptyView() }
+            // 用 0×0 不可见占位项保活 SwiftUI HostingToolbar，防止切页时 SwiftUI 把
+            // window.toolbar 瞬间置 nil 再由 KVO 补回，导致标题栏高度跳变 1 帧。
+            if #available(macOS 26.0, *) {
+                ToolbarItem(placement: .primaryAction) {
+                    Color.clear
+                        .frame(width: 0, height: 0)
+                        .accessibilityHidden(true)
+                }
+                .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(placement: .primaryAction) {
+                    Color.clear
+                        .frame(width: 0, height: 0)
+                        .accessibilityHidden(true)
+                }
+            }
         }
     }
 
