@@ -264,24 +264,30 @@ final class MainSplitViewController: NSSplitViewController {
     private func ensureSidebarToolbarItems() {
         guard !isUpdatingToolbarItems, let toolbar = view.window?.toolbar else { return }
         let ids = toolbar.items.map(\.itemIdentifier)
-        if ids.count >= 2,
-           ids[0] == .toggleSidebar,
-           ids[1] == .sidebarTrackingSeparator {
+        if ids.count >= 3,
+           ids[0] == .flexibleSpace,
+           ids[1] == .toggleSidebar,
+           ids[2] == .sidebarTrackingSeparator {
             return
         }
 
         isUpdatingToolbarItems = true
         defer { isUpdatingToolbarItems = false }
 
-        // 先移除可能错位的旧项，再按 [toggleSidebar, sidebarTrackingSeparator] 顺序插到 0、1 位
+        // 先移除可能错位的旧侧边栏项（以及分割线左侧原有的 flexibleSpace），
+        // 再按 [flexibleSpace, toggleSidebar, sidebarTrackingSeparator] 顺序插到 0、1、2 位，
+        // 让侧边栏切换按钮贴紧左右分割线左侧（与原生 NavigationSplitView 一致）。
+        let existingSepIdx = toolbar.items.firstIndex { $0.itemIdentifier == .sidebarTrackingSeparator }
         for idx in toolbar.items.indices.reversed() {
             let id = toolbar.items[idx].itemIdentifier
-            if id == .toggleSidebar || id == .sidebarTrackingSeparator {
+            let isSidebarFlex = (id == .flexibleSpace) && (existingSepIdx.map { idx < $0 } ?? false)
+            if id == .toggleSidebar || id == .sidebarTrackingSeparator || isSidebarFlex {
                 toolbar.removeItem(at: idx)
             }
         }
         toolbar.insertItem(withItemIdentifier: .sidebarTrackingSeparator, at: 0)
         toolbar.insertItem(withItemIdentifier: .toggleSidebar, at: 0)
+        toolbar.insertItem(withItemIdentifier: .flexibleSpace, at: 0)
     }
 }
 
