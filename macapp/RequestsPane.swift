@@ -488,7 +488,13 @@ struct RequestsPane: View {
                     prompt: "搜索目标 / 设备 / 应用 / URL / 策略")
         .toolbar {
             ToolbarItem(placement: .principal) {
-                RequestsScopeSegmentedControl(model: scopeModel)
+                if searchOpen {
+                    // 窄窗口展开搜索栏时，5 段式 NSSegmentedControl 会被压缩进溢出菜单并触发来回震荡，
+                    // 此时自动收拢为紧凑的下拉菜单样式，保证搜索栏、筛选按钮与状态切换互不挤压。
+                    RequestsScopeMenuLeaf(model: scopeModel)
+                } else {
+                    RequestsScopeSegmentedControl(model: scopeModel)
+                }
             }
             ToolbarItem(placement: .primaryAction) {
                 RequestsFilterToolbarLeaf(filterModel: filterModel)
@@ -717,6 +723,21 @@ private struct RequestsStatusBarLeaf: View {
             Text(label).foregroundStyle(.secondary)
             Text("\(value)").foregroundStyle(.primary)
         }
+    }
+}
+
+private struct RequestsScopeMenuLeaf: View {
+    @ObservedObject var model: RequestsScopeModel
+
+    var body: some View {
+        Picker("", selection: $model.scope) {
+            ForEach(RequestsScope.allCases, id: \.self) { scope in
+                Text(scope.rawValue).tag(scope)
+            }
+        }
+        .pickerStyle(.menu)
+        .labelsHidden()
+        .fixedSize()
     }
 }
 
