@@ -931,6 +931,7 @@ struct OverviewNumericText: View, Equatable {
     let color: Color
 
     @Environment(\.fontResolutionContext) private var fontResolutionContext
+    @Environment(\.self) private var environment
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.text == rhs.text && lhs.font == rhs.font && lhs.color == rhs.color
@@ -951,11 +952,11 @@ struct OverviewNumericText: View, Equatable {
 
     var body: some View {
         let resolvedFont = font.monospacedDigit().resolve(in: fontResolutionContext).ctFont as NSFont
-        let resolvedNSColor = NSColor(color).usingColorSpace(.sRGB) ?? NSColor(color)
+        let resolvedColor = color.resolve(in: environment)
         let opaqueColor = NSColor(
-            srgbRed: resolvedNSColor.redComponent,
-            green: resolvedNSColor.greenComponent,
-            blue: resolvedNSColor.blueComponent,
+            srgbRed: CGFloat(resolvedColor.red),
+            green: CGFloat(resolvedColor.green),
+            blue: CGFloat(resolvedColor.blue),
             alpha: 1.0
         )
         Text(Self.layoutPlaceholder(for: text))
@@ -968,7 +969,7 @@ struct OverviewNumericText: View, Equatable {
                     nsFont: resolvedFont,
                     nsColor: opaqueColor
                 )
-                .opacity(Double(resolvedNSColor.alphaComponent))
+                .opacity(Double(resolvedColor.opacity))
                 .allowsHitTesting(false)
             }
     }

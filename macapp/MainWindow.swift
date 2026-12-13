@@ -926,6 +926,8 @@ private struct SidebarSectionsList: View {
 /// 独立观察 `MergedVPN.shared`，不牵连外层分栏与内容页重绘。
 private struct SidebarBrandHeader: View {
     @ObservedObject private var vpn = MergedVPN.shared
+    @State private var buttonWidth: CGFloat = 0
+    @State private var durationWidth: CGFloat = 0
 
     private var isTransitioning: Bool {
         vpn.statusText == "正在连接…" || vpn.statusText == "正在断开…"
@@ -969,10 +971,28 @@ private struct SidebarBrandHeader: View {
                 .tint(buttonTint)
                 .controlSize(.regular)
                 .help(vpn.on ? "点击断开 VPN 连接" : "点击启动 VPN 连接")
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { newWidth in
+                    if abs(newWidth - buttonWidth) > 0.5 {
+                        buttonWidth = newWidth
+                    }
+                }
 
                 SidebarDurationLeaf(
                     vpnOn: vpn.on,
                     fallbackConnectedDate: vpn.connectedDate
+                )
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { newWidth in
+                    if abs(newWidth - durationWidth) > 0.5 {
+                        durationWidth = newWidth
+                    }
+                }
+                .frame(
+                    minWidth: buttonWidth > 0 ? buttonWidth : nil,
+                    alignment: (buttonWidth > 0 && durationWidth > buttonWidth) ? .leading : .center
                 )
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -991,44 +1011,38 @@ private struct SidebarDurationLeaf: View {
 
     var body: some View {
         let startDate = vpnOn ? (traffic.tunnelStartedAt ?? fallbackConnectedDate) : nil
-        Group {
-            if let startDate {
-                SidebarDurationClockText(connectedDate: startDate)
-            } else {
-                Text("00:00:00")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-            }
-        }
-        .padding(.leading, 4)
+        SidebarDurationClockText(connectedDate: startDate)
     }
 }
 
 private struct SidebarDurationClockText: View {
-    let connectedDate: Date
+    let connectedDate: Date?
     @State private var durationText: String = "00:00:00"
 
     var body: some View {
-        Text(durationText)
-            .font(.system(size: 11.5, weight: .medium))
-            .monospacedDigit()
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .onAppear {
-                durationText = Self.formattedDuration(from: connectedDate, to: Date())
+        OverviewNumericText(
+            text: durationText,
+            font: .system(size: 11.5, weight: .medium),
+            color: connectedDate == nil ? .secondary : .primary
+        )
+        .onAppear {
+            durationText = Self.formattedDuration(from: connectedDate, to: Date())
+        }
+        .task(id: connectedDate) {
+            guard let connectedDate else {
+                if durationText != "00:00:00" { durationText = "00:00:00" }
+                return
             }
-            .task(id: connectedDate) {
-                while !Task.isCancelled {
-                    let next = Self.formattedDuration(from: connectedDate, to: Date())
-                    if next != durationText { durationText = next }
-                    try? await Task.sleep(for: .seconds(1))
-                }
+            while !Task.isCancelled {
+                let next = Self.formattedDuration(from: connectedDate, to: Date())
+                if next != durationText { durationText = next }
+                try? await Task.sleep(for: .seconds(1))
             }
+        }
     }
 
-    private static func formattedDuration(from start: Date, to now: Date) -> String {
+    private static func formattedDuration(from start: Date?, to now: Date) -> String {
+        guard let start else { return "00:00:00" }
         let total = max(0, Int(now.timeIntervalSince(start)))
         let hours = total / 3600
         let minutes = (total % 3600) / 60
