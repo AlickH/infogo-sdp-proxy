@@ -453,6 +453,21 @@ final class LocalProxyServer: @unchecked Sendable {
                 let clientLocalAddr = Self.normalizedClientAddress(
                     from: conn.currentPath?.remoteEndpoint ?? conn.endpoint)
 
+                // 轻量 CA 扫码下载：仅局域网代理开启且 mitmExternal 时暴露。
+                // 证书本身公开、不走代理认证（手机浏览器无法带 Proxy-Authorization），
+                // 监听层已按 restrictedToLAN 做来源限制；关闭任一开关即不可见（落回 400）。
+                if (method == "GET" || method == "HEAD"),
+                   target == "/ca.cer" || target.hasPrefix("/ca.cer?"),
+                   inbound.allowLAN, inbound.mitmExternal {
+                    if await serveCACertificate(client: client, method: method) {
+                        conn.cancel()
+                        return
+                    }
+                    try? await client.send(Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                    conn.cancel()
+                    return
+                }
+
                 if !authorizedHTTP(lines) {
                     try? await client.send(Self.proxyAuthRequired)
                     Diag.log("proxy", "[HTTP] 认证失败：\(target)")
@@ -716,6 +731,25 @@ final class LocalProxyServer: @unchecked Sendable {
             return "[\(text)]:\(port.rawValue)"
         }
         return "\(text):\(port.rawValue)"
+    }
+
+    /// 导出 MITM CA 证书（DER）供局域网真机扫码下载安装。无可用 CA 时返回 false。
+    func serveCACertificate(client: SocketStream, method: String) async -> Bool {
+        guard let path = mitmRuntimeSnapshot()?.caCertificatePath,
+              let pem = try? Data(contentsOf: URL(fileURLWithPath: path)), !pem.isEmpty,
+              let der = MITMTLSCertificateDERFromPEM(pem, nil), !der.isEmpty else {
+            return false
+        }
+        let head = "HTTP/1.1 200 OK\r\n"
+            + "Content-Type: application/x-x509-ca-cert\r\n"
+            + "Content-Disposition: attachment; filename=\"flame-ca.cer\"\r\n"
+            + "Content-Length: \(der.count)\r\n"
+            + "Connection: close\r\n\r\n"
+        try? await client.send(Data(head.utf8))
+        if method != "HEAD" {
+            try? await client.send(der)
+        }
+        return true
     }
 
     /// 客户端源端口，供 MITM 事务进程归因与 PROCESS 规则反查。

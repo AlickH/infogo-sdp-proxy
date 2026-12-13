@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import CoreImage
 import Darwin
 import FlameShared
 
@@ -2365,6 +2366,7 @@ private struct GatewayLANProxySettingsSheet: View {
     @State private var password = MergedTunnel.shared.localProxyConfig.password
     @State private var error: String? = nil
     @State private var copiedIP: String? = nil
+    @State private var showCAQR = false
 
     private var readOnly: Bool { profileStore.activeIsSubscription }
 
@@ -2441,6 +2443,15 @@ private struct GatewayLANProxySettingsSheet: View {
                 Section {
                     Toggle("MITM 外部流量", isOn: $mitmExternal)
                         .disabled(readOnly)
+                    if mitmExternal, allowLAN, let firstIP = lanAddresses.first {
+                        Button {
+                            showCAQR = true
+                        } label: {
+                            Label("扫码下载 CA 证书", systemImage: "qrcode")
+                        }
+                        .help("生成二维码，手机扫码后下载并安装 MITM 根证书")
+                        .disabled(readOnly)
+                    }
                 } header: {
                     Text("MITM 选项")
                 } footer: {
@@ -2465,6 +2476,60 @@ private struct GatewayLANProxySettingsSheet: View {
             .padding(14)
         }
         .frame(width: 450, height: 470)
+        .sheet(isPresented: $showCAQR) {
+            caQRContent
+        }
+    }
+
+    private var caDownloadURL: String? {
+        guard let firstIP = lanAddresses.first,
+              let port = Int(httpPortText.trimmingCharacters(in: .whitespaces)),
+              (1024...65535).contains(port) else { return nil }
+        return "http://\(firstIP.ip):\(port)/ca.cer"
+    }
+
+    @ViewBuilder
+    private var caQRContent: some View {
+        VStack(alignment: .center, spacing: 12) {
+            Text("扫码下载 CA 证书")
+                .font(.system(size: 13, weight: .semibold))
+            if let urlText = caDownloadURL, let qrImage = Self.qrImage(for: urlText) {
+                Image(nsImage: qrImage)
+                    .interpolation(.none)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 220, height: 220)
+                Text(urlText)
+                    .font(.system(size: 11, design: .monospaced))
+                    .textSelection(.enabled)
+                Text("用手机扫码下载 flame-ca.cer，安装后在系统设置中信任 Flame 根证书，再将该设备 Wi-Fi 代理指向本机局域网 IP 与端口。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("当前局域网地址不可用，无法生成下载二维码。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            Button("关闭") {
+                showCAQR = false
+            }
+            .keyboardShortcut(.cancelAction)
+        }
+        .padding(20)
+        .frame(width: 320)
+    }
+
+    private static func qrImage(for text: String) -> NSImage? {
+        guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(Data(text.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 12, y: 12))
+        let rep = NSCIImageRep(ciImage: scaled)
+        let image = NSImage(size: rep.size)
+        image.addRepresentation(rep)
+        return image
     }
 
     private func apply() {
