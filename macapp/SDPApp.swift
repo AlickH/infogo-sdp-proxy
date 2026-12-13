@@ -18,14 +18,14 @@ enum FlameEntryPoint {
             || args.contains("--ts-activate")
             || args.contains("--ts-login")
         if isExplicitUIChild {
-            SDPApp.main()
+            FlameUIApp.run()
             return
         }
         if let lockFD = MenuBarProcessLauncher.acquireLock() {
             MenuBarAgentApp.run(lockFD: lockFD, openUIOnLaunch: !args.contains("--menubar"))
         } else if MenuBarProcessLauncher.consumeOpenUIFlag() {
             // 由菜单栏主进程通过 NSWorkspace.openApplication 拉起的主窗口子进程
-            SDPApp.main()
+            FlameUIApp.run()
         } else {
             // 菜单栏常驻进程已在运行：直接发 Darwin 通知唤醒/打开主窗口后退出，绝不重复开窗。
             MenuBarAgentApp.postNotification(MenuBarAgentApp.openUINotification)
@@ -34,31 +34,83 @@ enum FlameEntryPoint {
     }
 }
 
-struct SDPApp: App {
-    @NSApplicationDelegateAdaptor(SDPAppDelegate.self) private var appDelegate
-    @StateObject private var model = AppModel()
+/// 纯 AppKit UI 进程入口：直接托管 `NSWindow` + `NSSplitViewController`，
+/// 不再通过 SwiftUI `WindowGroup` 间接桥接窗口。
+@MainActor
+enum FlameUIApp {
+    private static var strongDelegate: SDPAppDelegate?
 
-    var body: some Scene {
-        mainWindow
+    static func run() {
+        let app = NSApplication.shared
+        let delegate = SDPAppDelegate()
+        strongDelegate = delegate
+        app.delegate = delegate
+        app.mainMenu = buildMainMenu()
+        app.run()
     }
 
-    init() {
-        // 调试快照：锁屏时 screencapture 只能拿到锁屏，需要进程内渲染
-        SnapshotTour.shared.start()
-    }
+    private static func buildMainMenu() -> NSMenu {
+        let mainMenu = NSMenu()
 
-    @SceneBuilder
-    private var mainWindow: some Scene {
-        WindowGroup("Flame", id: "main") {
-            MainWindowView(model: model)
-                .onAppear {
-                    SDPAppDelegate.showInDock()
-                }
-        }
-        .windowToolbarStyle(.unified)
-        .commands {
-            CommandGroup(replacing: .newItem) {}
-        }
+        // 应用菜单
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu(title: "Flame")
+        appMenu.addItem(withTitle: "关于 Flame", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "隐藏 Flame", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = appMenu.addItem(withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出 Flame", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        // 文件菜单（无「新建窗口」Cmd+N，与原 CommandGroup(replacing: .newItem) 一致）
+        let fileMenuItem = NSMenuItem()
+        let fileMenu = NSMenu(title: "文件")
+        fileMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        fileMenuItem.submenu = fileMenu
+        mainMenu.addItem(fileMenuItem)
+
+        // 编辑菜单（保障文本框剪切/拷贝/粘贴/撤销/全选快捷键可用）
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        // 显示菜单（原生侧边栏切换快捷键）
+        let viewMenuItem = NSMenuItem()
+        let viewMenu = NSMenu(title: "显示")
+        let toggleSidebar = viewMenu.addItem(
+            withTitle: "切换侧边栏",
+            action: #selector(NSSplitViewController.toggleSidebar(_:)),
+            keyEquivalent: "s"
+        )
+        toggleSidebar.keyEquivalentModifierMask = [.command, .control]
+        viewMenuItem.submenu = viewMenu
+        mainMenu.addItem(viewMenuItem)
+
+        // 窗口菜单
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(.separator())
+        windowMenu.addItem(withTitle: "前置全部窗口", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+        NSApplication.shared.windowsMenu = windowMenu
+
+        return mainMenu
     }
 }
 
@@ -468,6 +520,8 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 
 final class SDPAppDelegate: NSObject, NSApplicationDelegate {
     private var uiLockFD: Int32?
+    private var model: AppModel?
+    private var mainWindowController: MainWindowController?
 
     @MainActor
     static func showInDock() {
@@ -492,9 +546,17 @@ final class SDPAppDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.setActivationPolicy(.regular)
         HelperGatewayStore.shared.wakeHelperIfInstalled()
+        // 调试快照：锁屏时 screencapture 只能拿到锁屏，需要进程内渲染
+        SnapshotTour.shared.start()
+        // 创建 AppModel 与纯 AppKit 主窗口（NSWindow + NSSplitViewController）
+        let appModel = AppModel()
+        self.model = appModel
+        let controller = MainWindowController(model: appModel)
+        self.mainWindowController = controller
+        controller.showWindow(nil)
         // 启动完成即激活应用，避免主窗口先以非激活态绘制一帧、再在 onAppear 切回激活态
         // 触发 Liquid Glass 工具栏按钮图标的二次过渡动画。
-        NSApp.activate(ignoringOtherApps: true)
+        Self.showInDock()
         // 监听菜单栏常驻进程发出的退出指令（穿透 App Sandbox，保证点菜单栏退出时主界面同步退出）。
         CFNotificationCenterAddObserver(
             CFNotificationCenterGetDarwinNotifyCenter(),

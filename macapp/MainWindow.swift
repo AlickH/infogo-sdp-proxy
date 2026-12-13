@@ -95,11 +95,134 @@ enum MainSection: String, CaseIterable, Identifiable {
     }
 }
 
-/// 主窗口：左侧导航 + 右侧内容（Surge 那种形态）。
+/// 主窗口共享导航状态：由 AppKit `MainSplitViewController` 持有，
+/// 左侧侧边栏与右侧详情区各自通过 `NSHostingController` 独立观察，互不牵连重建。
+@MainActor
+final class MainWindowState: ObservableObject {
+    @Published var selection: MainSection = .overview
+}
+
+/// 主窗口控制器：纯 AppKit `NSWindow` + `NSSplitViewController`，
+/// 由 AppKit 原生接管分栏动画与实时尺寸同步，避免 SwiftUI `NavigationSplitView`
+/// 在窄窗口展开侧边栏时延迟下发 ProposedViewSize 导致卡片先被挤出右边缘再回弹。
+@MainActor
+final class MainWindowController: NSWindowController {
+    let splitViewController: MainSplitViewController
+
+    init(model: AppModel) {
+        let splitVC = MainSplitViewController(model: model)
+        self.splitViewController = splitVC
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1020, height: 680),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Flame"
+        window.minSize = NSSize(width: 900, height: 560)
+        window.toolbarStyle = .unified
+        window.titlebarAppearsTransparent = false
+        window.isReleasedWhenClosed = false
+        window.center()
+        window.setFrameAutosaveName("FlameMainWindow")
+        window.contentViewController = splitVC
+
+        super.init(window: window)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
+/// 主窗口分栏控制器：AppKit 原生 `NSSplitViewController`。
+/// 左侧为侧边栏 `NSHostingController`（关闭 sceneBridgingOptions 避免抢占标题栏），
+/// 右侧为详情区 `NSHostingController`（保留 `.all` 桥接各业务页的 `.navigationTitle` / `.toolbar` / `.searchable`）。
+@MainActor
+final class MainSplitViewController: NSSplitViewController {
+    let state = MainWindowState()
+    private let sidebarHostingVC: NSHostingController<SidebarRootView>
+    private let detailHostingVC: NSHostingController<MainDetailView>
+    private var didSetInitialSidebarWidth = false
+
+    init(model: AppModel) {
+        self.sidebarHostingVC = NSHostingController(rootView: SidebarRootView(state: state))
+        self.detailHostingVC = NSHostingController(rootView: MainDetailView(model: model, state: state))
+        super.init(nibName: nil, bundle: nil)
+
+        // 禁用 NSHostingController 的 intrinsic/minSize 反向约束：
+        // 让 NSSplitView 在侧边栏展开/收起动画的每一帧都直接驱动详情区宽度，
+        // 彻底消除卡片被挤出右边缘再弹回的视觉抖动。
+        sidebarHostingVC.sizingOptions = []
+        sidebarHostingVC.sceneBridgingOptions = []
+
+        detailHostingVC.sizingOptions = []
+        detailHostingVC.sceneBridgingOptions = .all
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+
+        splitView.isVertical = true
+        splitView.dividerStyle = .thin
+        splitView.autosaveName = "FlameMainSplitView"
+
+        let sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarHostingVC)
+        sidebarItem.minimumThickness = 196
+        sidebarItem.maximumThickness = 240
+        sidebarItem.canCollapse = true
+        sidebarItem.canCollapseFromWindowResize = true
+        sidebarItem.collapseBehavior = .preferResizingSiblingsWithFixedSplitView
+        sidebarItem.allowsFullHeightLayout = true
+        sidebarItem.holdingPriority = NSLayoutConstraint.Priority(rawValue: 260)
+
+        let detailItem = NSSplitViewItem(viewController: detailHostingVC)
+        detailItem.minimumThickness = 600
+        detailItem.canCollapse = false
+        detailItem.allowsFullHeightLayout = true
+        detailItem.holdingPriority = .defaultLow
+        detailHostingVC.view.clipsToBounds = true
+
+        addSplitViewItem(sidebarItem)
+        addSplitViewItem(detailItem)
+
+        // 窗口最小宽度为 900，240 + 600 = 840 <= 900，保证所有合法窗口宽度下侧边栏均内联平滑缩放详情区。
+        minimumThicknessForInlineSidebars = 760
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        if !didSetInitialSidebarWidth {
+            didSetInitialSidebarWidth = true
+            let currentWidth = splitView.arrangedSubviews.first?.frame.width ?? 0
+            if currentWidth < 196 || currentWidth > 240 {
+                splitView.setPosition(210, ofDividerAt: 0)
+            }
+        }
+    }
+}
+
+/// 侧边栏根视图：仅观察 `MainWindowState`，与主内容区完全隔离。
+private struct SidebarRootView: View {
+    @ObservedObject var state: MainWindowState
+
+    var body: some View {
+        SidebarSectionsList(selection: $state.selection)
+    }
+}
+
+/// 主窗口右侧内容区（由 AppKit `MainSplitViewController` 托管）。
 /// 不在窗口根部观察 AppModel，避免任意状态变化牵连整个分栏与内容页重建。
-struct MainWindowView: View {
+struct MainDetailView: View {
     let model: AppModel
-    @State private var selection: MainSection = .overview
+    @ObservedObject var state: MainWindowState
     /// 正在新建的代理类型（nil 表示不显示表单）
     @State private var newProxyType: String?
     /// 是否正在新建代理组（订阅源）
@@ -121,12 +244,10 @@ struct MainWindowView: View {
     /// 所以自建一个图标按钮控制展开/收起。
     @State private var logSearchOpen = false
 
+    private var selection: MainSection { state.selection }
+
     var body: some View {
-        NavigationSplitView {
-            SidebarSectionsList(selection: $selection)
-                .navigationSplitViewColumnWidth(min: 196, ideal: 210, max: 240)
-        } detail: {
-            NavigationStack(path: $nav.path) {
+        NavigationStack(path: $nav.path) {
             // 内容区直接挂载在 NavigationStack 根视图上，不再包一层未使用的
             // GeometryReader：避免窗口首次打开时等 GeometryReader 两阶段布局
             // 完成后才把 .toolbar 同步进 NSToolbar，导致按钮内图标晚半拍单独动画。
@@ -134,7 +255,7 @@ struct MainWindowView: View {
                 if selection == .overview {
                     OverviewPane(
                         model: model,
-                        onNavigate: { selection = $0 },
+                        onNavigate: { state.selection = $0 },
                         onOpenRoute: { nav.push($0) }
                     )
                 } else if selection == .logs {
@@ -200,7 +321,7 @@ struct MainWindowView: View {
                 withAnimation(.easeOut(duration: 0.22)) { pageFade = 1 }
             }
             // 切换侧边栏等于换了一个导航语境，之前返回留下的前进历史作废。
-            .onChange(of: selection) { _, _ in nav.clearForward() }
+            .onChange(of: state.selection) { _, _ in nav.clearForward() }
             .sheet(item: Binding(
                 get: { newProxyType.map(ProxyTypeBox.init) },
                 set: { newProxyType = $0?.type }
@@ -228,7 +349,7 @@ struct MainWindowView: View {
             }
             // 调试快照：由 SnapshotTour 驱动页面切换与 sheet 开合
             .onReceive(tour.$section) { target in
-                if let target { selection = target }
+                if let target { state.selection = target }
             }
             .onReceive(tour.$showProfileEditor) { want in
                 if want { nav.push(.editor(ProfileStore.shared.activeID)) }
@@ -240,14 +361,11 @@ struct MainWindowView: View {
                     nav.back()
                 }
             }
-            }
-            .navigationSplitViewColumnWidth(min: 664, ideal: 760)
         }
-        .frame(minWidth: 900, minHeight: 560)
         .onAppear {
             if let raw = MenuBarProcessLauncher.consumePendingSection(),
                let target = MainSection(rawValue: raw) {
-                selection = target
+                state.selection = target
             }
             NEStateStore.shared.addObserver()
             OverviewTrafficStore.shared.startObserving(vpnOn: model.vpnOn)
@@ -277,7 +395,7 @@ struct MainWindowView: View {
             if let raw = MenuBarProcessLauncher.consumePendingSection(),
                let target = MainSection(rawValue: raw) {
                 nav.path.removeAll()
-                selection = target
+                state.selection = target
             }
         }
         .onReceive(model.$vpnOn.removeDuplicates()) { on in
@@ -311,10 +429,18 @@ struct MainWindowView: View {
         var id: String { type }
     }
 
-    /// 概览页内容：不放在 ScrollView 里，才能让开关居中、卡片贴底
     /// 每页专属的右上角按钮：直接放进系统工具栏
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            Button {
+                NSApp.sendAction(#selector(NSSplitViewController.toggleSidebar(_:)), to: nil, from: nil)
+            } label: {
+                Label("切换侧边栏", systemImage: "sidebar.leading")
+            }
+            .help("显示或隐藏侧边栏")
+        }
+
         switch selection {
         case .overview:
             ToolbarItem(placement: .primaryAction) {
