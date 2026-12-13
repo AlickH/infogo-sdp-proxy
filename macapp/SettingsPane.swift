@@ -3,11 +3,34 @@ import FlameShared
 import AppKit
 import LocalAuthentication
 
-/// 设置页。
-///
-/// 目前只有「配置列表」——多份配置档案的入口。以后有更多全局项
-/// （更新、外观等）也放这里，保持「系统设置」那种一列条目的形态。
+/// 设置页：与「通用」「代理」「解密」一致的分组卡片网格，二级页面统一以 Sheet 弹出。
 struct SettingsPane: View {
+    private enum SettingsSheet: Identifiable {
+        case profileEditor(String)
+        case keystore
+        case icloudDrive
+        case icloudKeystore
+        case notifications
+        case requestLimit
+        case logLevel
+        case agentSkill
+        case helperService
+
+        var id: String {
+            switch self {
+            case .profileEditor(let id): return "profileEditor-\(id)"
+            case .keystore: return "keystore"
+            case .icloudDrive: return "icloudDrive"
+            case .icloudKeystore: return "icloudKeystore"
+            case .notifications: return "notifications"
+            case .requestLimit: return "requestLimit"
+            case .logLevel: return "logLevel"
+            case .agentSkill: return "agentSkill"
+            case .helperService: return "helperService"
+            }
+        }
+    }
+
     let model: AppModel
     @ObservedObject var store = ProfileStore.shared
     let nav: Navigation
@@ -16,215 +39,106 @@ struct SettingsPane: View {
     @ObservedObject private var policyNotifier = PolicySwitchNotifier.shared
     @ObservedObject private var helperStore = HelperGatewayStore.shared
     @ObservedObject private var keystore = KeystoreStore.shared
+    @ObservedObject private var skillManager = FlameAgentSkillManager.shared
     /// 最近请求保留条数：存在 UserDefaults，写进共享配置后由 NE 热应用。
     @State private var requestLimit = RequestsLimit.value
     /// 本机日志级别：应用级偏好，不随配置切换变化。
     @State private var logLevel = LogLevelPreference.value
-    @State private var showHelperServiceSheet = false
+    @State private var foldedSections: Set<String> = []
+    @State private var activeSheet: SettingsSheet?
+
+    // 配置新建 / 重命名 / 订阅 / 导入 Sheet 状态
+    @State private var renaming: String?
+    @State private var renameText = ""
+    @State private var showRename = false
+    @State private var showNew = false
+    @State private var showSubscribe = false
+    @State private var showQuickImport = false
+    @State private var newName = ""
+    @State private var newURL = ""
+    @State private var importPreview: ImportPreview?
+
+    private let minimumCardWidth: CGFloat = 210
+
+    private static let updatedAtFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
 
     var body: some View {
-        Form {
-            Section {
-                Button {
-                    nav.push(.list)
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "doc.on.doc")
-                            .frame(width: 20)
-                            .foregroundStyle(.secondary)
-                        Text("配置列表").font(.system(size: 12))
-                        Spacer()
-                        Text("\(store.entries.count) 份 · \(activeName)")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                Toggle(isOn: Binding(
-                    get: { icloudSync.isEnabled },
-                    set: { icloudSync.setEnabled($0) }
-                )) {
-                    HStack(spacing: 12) {
-                        Image(systemName: "icloud")
-                            .frame(width: 20)
-                            .foregroundStyle(icloudSync.isEnabled ? Color.accentColor : Color.secondary)
-                        Text("iCloud Drive 同步配置").font(.system(size: 12))
-                    }
-                }
-
-                if icloudSync.isEnabled {
-                    HStack(spacing: 10) {
-                        Button("立即同步") {
-                            icloudSync.syncNow()
-                        }
-                        .disabled(icloudSync.status == .syncing)
-                        Button("在 Finder 中打开") {
-                            icloudSync.openInFinder()
-                        }
-                        .disabled(icloudSync.folderURL == nil)
-                        Spacer()
-                        Text(icloudSync.status.summary)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.leading, 32)
-                }
-            } header: {
-                Text("配置")
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                profilesSection
+                keystoreAndSyncSection
+                preferencesAndLogSection
+                aiAndHelperSection
             }
-
-            Section {
-                Button {
-                    nav.push(.keystore)
-                } label: {
-                    let localCount = keystore.localItems.count
-                    let profileCount = store.profile.keystoreItems.count
-                    HStack(spacing: 12) {
-                        Image(systemName: "key.viewfinder")
-                            .frame(width: 20)
-                            .foregroundStyle(.secondary)
-                        Text("密钥库").font(.system(size: 12))
-                        Spacer()
-                        if localCount + profileCount > 0 {
-                            Text("密钥库 \(localCount) · 配置文件 \(profileCount)")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                        }
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                Toggle(isOn: Binding(
-                    get: { keystore.isICloudSyncEnabled },
-                    set: { keystore.setICloudSyncEnabled($0) }
-                )) {
-                    HStack(spacing: 12) {
-                        Image(systemName: "key.icloud")
-                            .frame(width: 20)
-                            .foregroundStyle(keystore.isICloudSyncEnabled ? Color.accentColor : Color.secondary)
-                        Text("iCloud 钥匙串同步密钥库").font(.system(size: 12))
-                    }
-                }
-
-                if let err = keystore.syncErrorMessage, !err.isEmpty {
-                    Text(err)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.orange)
-                        .padding(.leading, 32)
-                }
-            } header: {
-                Text("密钥与证书")
-            }
-
-            Section {
-                Toggle(isOn: Binding(
-                    get: { policyNotifier.isEnabled },
-                    set: { policyNotifier.setEnabled($0) }
-                )) {
-                    HStack(spacing: 12) {
-                        Image(systemName: policyNotifier.isEnabled ? "bell.badge" : "bell")
-                            .frame(width: 20)
-                            .foregroundStyle(policyNotifier.isEnabled ? Color.accentColor : Color.secondary)
-                        Text("策略自动切换通知").font(.system(size: 12))
-                    }
-                }
-
-                if policyNotifier.isEnabled && policyNotifier.authorizationStatus == .denied {
-                    HStack(spacing: 8) {
-                        Text("系统通知权限已关闭，请在系统设置中允许 Flame 发送通知。")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.orange)
-                        Spacer()
-                        Button("打开系统通知设置") {
-                            if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
-                                NSWorkspace.shared.open(url)
-                            }
-                        }
-                        .font(.system(size: 11))
-                    }
-                    .padding(.leading, 32)
-                }
-            } header: {
-                Text("通知")
-            }
-            .onAppear {
-                policyNotifier.refreshAuthorizationStatus()
-            }
-
-            Section {
-                HStack(spacing: 12) {
-                    Image(systemName: "list.number")
-                        .frame(width: 20)
-                        .foregroundStyle(.secondary)
-                    Text("最近请求保留条数")
-                        .font(.system(size: 12))
-                    Spacer()
-                    HStack(spacing: 6) {
-                        Text("\(requestLimit)")
-                            .font(.system(size: 12))
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                        Stepper("", value: $requestLimit,
-                                in: RequestsLimit.range,
-                                step: 50)
-                            .labelsHidden()
-                    }
-                }
-            } header: {
-                Text("最近请求")
-            }
-
-            Section {
-                Picker("日志级别", selection: $logLevel) {
-                    Text("默认（跟随配置）").tag("")
-                    Text("详细调试").tag("verbose")
-                    Text("常规信息").tag("info")
-                    Text("重要通知").tag("notify")
-                    Text("警告与错误").tag("warning")
-                    Text("仅错误").tag("error")
-                }
-                .pickerStyle(.menu)
-            } header: {
-                Text("日志")
-            }
-
-            Section {
-                Button {
-                    showHelperServiceSheet = true
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: helperStore.helperNeedsUpdate ? "exclamationmark.shield.fill" : "bolt.shield")
-                            .frame(width: 20)
-                            .foregroundStyle(helperStore.helperNeedsUpdate ? Color.orange : (helperStore.isHelperRunning ? Color.green : Color.secondary))
-                        Text("本地后台服务")
-                            .font(.system(size: 12))
-                        Spacer()
-                        Text(helperServiceSummary)
-                            .font(.system(size: 11))
-                            .foregroundStyle(helperStore.helperNeedsUpdate ? Color.orange : Color.secondary)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            } header: {
-                Text("增强服务")
+            .padding(.vertical, 16)
+            .padding(.horizontal, AppPageLayout.horizontalPadding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scrollClipDisabled()
+        .onAppear {
+            policyNotifier.refreshAuthorizationStatus()
+        }
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .profileEditor(let entryID):
+                ProfileEditorSheet(entryID: entryID, model: model)
+            case .keystore:
+                KeystorePage(nav: nav, onDismiss: { activeSheet = nil })
+                    .frame(width: 680, height: 520)
+            case .icloudDrive:
+                SettingsICloudDriveSheet(onDismiss: { activeSheet = nil })
+                    .frame(width: 460, height: 260)
+            case .icloudKeystore:
+                SettingsICloudKeystoreSheet(onDismiss: { activeSheet = nil })
+                    .frame(width: 460, height: 230)
+            case .notifications:
+                SettingsNotificationsSheet(onDismiss: { activeSheet = nil })
+                    .frame(width: 460, height: 240)
+            case .requestLimit:
+                SettingsRequestLimitSheet(requestLimit: $requestLimit, onDismiss: { activeSheet = nil })
+                    .frame(width: 440, height: 230)
+            case .logLevel:
+                SettingsLogLevelSheet(logLevel: $logLevel, onDismiss: { activeSheet = nil })
+                    .frame(width: 440, height: 340)
+            case .agentSkill:
+                AgentSkillSettingsSheet(onDismiss: { activeSheet = nil })
+                    .frame(width: 560, height: 540)
+            case .helperService:
+                HelperServiceSheet(onClose: { activeSheet = nil })
             }
         }
-        .formStyle(.grouped)
-        .sheet(isPresented: $showHelperServiceSheet) {
-            HelperServiceSheet(onClose: { showHelperServiceSheet = false })
+        .sheet(item: $importPreview) { preview in
+            ImportPreviewSheet(preview: preview) {
+                if let e = store.importProfile(text: preview.original,
+                                               name: preview.name,
+                                               convertedText: preview.result.text) {
+                    store.switchTo(e.id)
+                    model.applyProfileChange()
+                    activeSheet = .profileEditor(e.id)
+                }
+            }
+        }
+        .sheet(isPresented: $showRename) { renameSheet }
+        .sheet(isPresented: $showNew) { newSheet }
+        .sheet(isPresented: $showSubscribe) { subscribeSheet }
+        .sheet(isPresented: $showQuickImport) {
+            ProxyQuickImportSheet(
+                onImport: { proxies in
+                    guard !store.activeIsSubscription else {
+                        return "当前是订阅配置，无法直接写入节点；请先切换到本地配置"
+                    }
+                    for p in proxies {
+                        _ = store.upsertProxy(p)
+                    }
+                    model.applyProfileChange()
+                    return nil
+                },
+                onCancel: { showQuickImport = false }
+            )
         }
         .onChange(of: requestLimit) { _, value in
             RequestsLimit.value = value
@@ -241,18 +155,625 @@ struct SettingsPane: View {
         }
     }
 
-    private var helperServiceSummary: String {
-        if helperStore.helperNeedsUpdate {
-            return "需更新（当前 v\(helperStore.helperVersion)）"
+    // MARK: - 卡片区块
+
+    private func tileSection<Accessory: View, Content: View>(
+        title: String,
+        count: Int?,
+        key: String,
+        @ViewBuilder extraAccessory: @escaping () -> Accessory = { EmptyView() },
+        @ViewBuilder content: @escaping () -> Content
+    ) -> some View {
+        let folded = foldedSections.contains(key)
+        return VStack(alignment: .leading, spacing: 12) {
+            TileSectionHeader(title: title, count: count) {
+                HStack(spacing: 6) {
+                    extraAccessory()
+                    TileFoldButton(folded: folded) {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            if folded { foldedSections.remove(key) } else { foldedSections.insert(key) }
+                        }
+                    }
+                }
+            }
+            TileFlow(minimumCardWidth: minimumCardWidth, folded: folded) {
+                content()
+            }
         }
-        if helperStore.isHelperRunning {
-            return "运行中（v\(helperStore.helperVersion)）"
-        }
-        return "未检测到本地服务"
     }
 
-    private var activeName: String {
-        store.entries.first { $0.id == store.activeID }?.name ?? "默认配置"
+    private var profilesSection: some View {
+        tileSection(
+            title: "配置",
+            count: store.entries.count,
+            key: "profiles",
+            extraAccessory: {
+                Menu {
+                    Button("新建配置", systemImage: "plus") {
+                        newName = ""
+                        showNew = true
+                    }
+                    Button("订阅配置", systemImage: "link") {
+                        newName = ""
+                        newURL = ""
+                        showSubscribe = true
+                    }
+                    Divider()
+                    Button("导入配置", systemImage: "square.and.arrow.down") {
+                        importFile()
+                    }
+                    Button("从链接或配置导入节点…", systemImage: "doc.badge.plus") {
+                        DispatchQueue.main.async { showQuickImport = true }
+                    }
+                    .disabled(store.activeIsSubscription)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 22)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.secondary.opacity(0.12))
+                        )
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("新建或导入配置")
+            }
+        ) {
+            ForEach(store.entries) { e in
+                profileCard(e)
+            }
+        }
+    }
+
+    private func profileCard(_ e: ProfileEntry) -> some View {
+        let isActive = e.id == store.activeID
+        return MetricTileCard(
+            icon: e.mode == .subscription ? "link.circle.fill" : "doc.text.fill",
+            gradient: isActive ? MetricTileGradient.green : MetricTileGradient.slate,
+            title: e.name,
+            topTrailing: {
+                if isActive {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                } else {
+                    MetricTileUnitText(text: e.mode == .subscription ? "订阅 · 切换" : "点击切换")
+                }
+            },
+            bottomLeading: {
+                MetricTileCaptionText(text: profileSubtitle(e, isActive: isActive))
+            },
+            bottomTrailing: {
+                Button {
+                    activeSheet = .profileEditor(e.id)
+                } label: {
+                    HStack(spacing: 2) {
+                        Text(store.canEditAsText(e) ? "编辑" : "查看")
+                            .font(.system(size: 10.5, weight: .medium))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundStyle(.white.opacity(0.9))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.white.opacity(0.16), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(store.canEditAsText(e) ? "编辑配置文本" : "查看配置文本")
+            }
+        )
+        .opacity(isActive ? 1 : 0.78)
+        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
+        .onTapGesture {
+            if isActive {
+                activeSheet = .profileEditor(e.id)
+            } else if store.switchTo(e.id) {
+                model.applyProfileChange()
+            }
+        }
+        .contextMenu {
+            if !isActive {
+                Button("设为当前配置", systemImage: "checkmark.circle") {
+                    if store.switchTo(e.id) { model.applyProfileChange() }
+                }
+            }
+            Button(store.canEditAsText(e) ? "文本模式编辑" : "文本模式查看",
+                   systemImage: store.canEditAsText(e) ? "square.and.pencil" : "eye") {
+                activeSheet = .profileEditor(e.id)
+            }
+            Button("重命名", systemImage: "pencil") {
+                renaming = e.id
+                renameText = e.name
+                showRename = true
+            }
+            Button("创建副本", systemImage: "doc.on.doc") {
+                _ = store.duplicateProfile(e.id)
+            }
+            if e.mode == .subscription {
+                Button("更新订阅", systemImage: "arrow.clockwise") {
+                    store.fetchSubscription(id: e.id) { _ in
+                        DispatchQueue.main.async { model.applyProfileChange() }
+                    }
+                }
+            }
+            Divider()
+            Button("导出配置", systemImage: "square.and.arrow.up") { export(e) }
+            Button("删除", systemImage: "trash", role: .destructive) {
+                store.deleteProfile(e.id)
+                model.applyProfileChange()
+            }
+            .disabled(store.entries.count <= 1)
+        }
+    }
+
+    private func profileSubtitle(_ e: ProfileEntry, isActive: Bool) -> String {
+        var parts: [String] = []
+        if isActive { parts.append("当前生效") }
+        if e.mode == .subscription { parts.append("订阅") }
+        parts.append(Self.updatedAtFormatter.string(from: e.updatedAt))
+        return parts.joined(separator: " · ")
+    }
+
+    private var keystoreAndSyncSection: some View {
+        let localCount = keystore.localItems.count
+        let profileCount = store.profile.keystoreItems.count
+        let totalCount = localCount + profileCount
+        return tileSection(title: "密钥与同步", count: 3, key: "keystore-sync") {
+            settingsNavCard(
+                icon: "key.viewfinder",
+                gradient: MetricTileGradient.blue,
+                title: "密钥库",
+                summary: totalCount > 0 ? "\(totalCount) 项" : "未配置",
+                subtitle: "密钥库 \(localCount) · 配置文件 \(profileCount)"
+            ) {
+                activeSheet = .keystore
+            }
+            settingsNavCard(
+                icon: "icloud",
+                gradient: icloudSync.isEnabled ? MetricTileGradient.green : MetricTileGradient.slate,
+                title: "iCloud Drive 同步",
+                summary: icloudSync.isEnabled ? "已开启" : "未开启",
+                subtitle: icloudSync.isEnabled ? icloudSync.status.summary : "跨设备同步配置档案"
+            ) {
+                activeSheet = .icloudDrive
+            }
+            settingsNavCard(
+                icon: "key.icloud",
+                gradient: keystore.isICloudSyncEnabled ? MetricTileGradient.green : MetricTileGradient.slate,
+                title: "钥匙串同步密钥库",
+                summary: keystore.isICloudSyncEnabled ? "已开启" : "未开启",
+                subtitle: (keystore.syncErrorMessage?.isEmpty == false)
+                    ? (keystore.syncErrorMessage ?? "")
+                    : "通过 iCloud 钥匙串同步证书与私钥"
+            ) {
+                activeSheet = .icloudKeystore
+            }
+        }
+    }
+
+    private var preferencesAndLogSection: some View {
+        tileSection(title: "偏好与日志", count: 3, key: "prefs-log") {
+            let notifColor: LinearGradient = !policyNotifier.isEnabled
+                ? MetricTileGradient.slate
+                : (policyNotifier.authorizationStatus == .denied ? MetricTileGradient.orange : MetricTileGradient.green)
+            let notifSummary = !policyNotifier.isEnabled
+                ? "已关闭"
+                : (policyNotifier.authorizationStatus == .denied ? "无权限" : "已开启")
+            settingsNavCard(
+                icon: policyNotifier.isEnabled ? "bell.badge" : "bell",
+                gradient: notifColor,
+                title: "策略切换通知",
+                summary: notifSummary,
+                subtitle: "策略组自动切换时发送系统通知"
+            ) {
+                activeSheet = .notifications
+            }
+            settingsNavCard(
+                icon: "list.number",
+                gradient: MetricTileGradient.teal,
+                title: "最近请求保留条数",
+                summary: "\(requestLimit) 条",
+                subtitle: "控制最近请求列表与内存上限"
+            ) {
+                activeSheet = .requestLimit
+            }
+            settingsNavCard(
+                icon: "doc.text.magnifyingglass",
+                gradient: MetricTileGradient.orange,
+                title: "日志级别",
+                summary: logLevelSummary(logLevel),
+                subtitle: "本机应用与扩展日志过滤级别"
+            ) {
+                activeSheet = .logLevel
+            }
+        }
+    }
+
+    private var aiAndHelperSection: some View {
+        tileSection(title: "AI 与增强服务", count: 2, key: "ai-helper") {
+            settingsNavCard(
+                icon: "sparkles",
+                gradient: skillManager.installedPaths.isEmpty ? MetricTileGradient.blue : MetricTileGradient.green,
+                title: "AI Agent 集成",
+                summary: skillManager.installedPaths.isEmpty
+                    ? "未安装"
+                    : "已同步 \(skillManager.installedPaths.count) 个",
+                subtitle: "Skill 自动同步与 MCP 服务"
+            ) {
+                activeSheet = .agentSkill
+            }
+            settingsNavCard(
+                icon: helperStore.helperNeedsUpdate ? "exclamationmark.shield.fill" : "bolt.shield",
+                gradient: helperStore.helperNeedsUpdate
+                    ? MetricTileGradient.orange
+                    : (helperStore.isHelperRunning ? MetricTileGradient.green : MetricTileGradient.slate),
+                title: "本地后台服务",
+                summary: helperServiceSummary,
+                subtitle: "守护进程状态、安装与权限管理"
+            ) {
+                activeSheet = .helperService
+            }
+        }
+    }
+
+    private func settingsNavCard(
+        icon: String,
+        gradient: LinearGradient,
+        title: String,
+        summary: String,
+        subtitle: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        MetricTileCard(
+            icon: icon,
+            gradient: gradient,
+            title: title,
+            topTrailing: {
+                MetricTileUnitText(text: summary)
+            },
+            bottomLeading: {
+                MetricTileCaptionText(text: subtitle)
+            },
+            bottomTrailing: {
+                TileDisclosureArrow()
+            }
+        )
+        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
+        .onTapGesture(perform: action)
+    }
+
+    private func logLevelSummary(_ raw: String) -> String {
+        switch raw {
+        case "verbose": return "详细调试"
+        case "info": return "常规信息"
+        case "notify": return "重要通知"
+        case "warning": return "警告与错误"
+        case "error": return "仅错误"
+        default: return "跟随配置"
+        }
+    }
+
+    private var helperServiceSummary: String {
+        if helperStore.helperNeedsUpdate {
+            return "需更新 v\(helperStore.helperVersion)"
+        }
+        if helperStore.isHelperRunning {
+            return "运行中 v\(helperStore.helperVersion)"
+        }
+        return "未运行"
+    }
+
+    // MARK: - 配置新建 / 重命名 / 订阅 / 导入导出
+
+    private var renameSheet: some View {
+        Form {
+            TextField("名称", text: $renameText).font(.system(size: 12))
+        }
+        .formStyle(.grouped)
+        .sheetChrome(
+            confirmTitle: "保存",
+            onCancel: { showRename = false },
+            onConfirm: {
+                if let id = renaming {
+                    store.renameProfile(id, to: renameText)
+                }
+                showRename = false
+            }
+        )
+        .frame(width: 420, height: 200)
+    }
+
+    private var newSheet: some View {
+        Form {
+            TextField("名称", text: $newName).font(.system(size: 12))
+        }
+        .formStyle(.grouped)
+        .sheetChrome(
+            confirmTitle: "创建",
+            onCancel: { showNew = false },
+            onConfirm: {
+                let name = newName.isEmpty ? "新配置" : newName
+                if let e = store.createProfile(name: name) {
+                    if store.switchTo(e.id) { model.applyProfileChange() }
+                    showNew = false
+                    activeSheet = .profileEditor(e.id)
+                } else {
+                    showNew = false
+                }
+            }
+        )
+        .frame(width: 420, height: 200)
+    }
+
+    private var subscribeSheet: some View {
+        Form {
+            Section {
+                TextField("名称", text: $newName).font(.system(size: 12))
+                TextField("订阅链接", text: $newURL)
+                    .font(.system(size: 11, design: .monospaced))
+            } footer: {
+                Text("订阅配置由远端维护，不能直接用文本编辑；要改动请先「创建副本」。")
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .sheetChrome(
+            confirmTitle: "创建",
+            onCancel: { showSubscribe = false },
+            onConfirm: {
+                let name = newName.isEmpty ? "订阅配置" : newName
+                let url = newURL
+                if let e = store.createProfile(name: name, mode: .subscription, url: url) {
+                    store.switchTo(e.id)
+                    model.applyProfileChange()
+                    showSubscribe = false
+                    store.fetchSubscription(id: e.id) { ok in
+                        DispatchQueue.main.async {
+                            model.applyProfileChange()
+                            guard ok,
+                                  let fetched = store.exportText(e.id),
+                                  let raw = store.lastFetchedRaw(for: e.id) else {
+                                activeSheet = .profileEditor(e.id)
+                                return
+                            }
+                            importPreview = ImportPreview(
+                                name: e.name,
+                                original: raw,
+                                result: ProfileImporter.convert(fetched, subscribeURL: url),
+                                isSubscription: true
+                            )
+                        }
+                    }
+                } else {
+                    showSubscribe = false
+                }
+            }
+        )
+        .frame(width: 480, height: 260)
+    }
+
+    private func importFile() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.plainText, .yaml, .data]
+        panel.allowsMultipleSelection = false
+        panel.message = "选择要导入的配置（Surge .conf 或 Clash YAML，导入后将转为 Flame 配置格式）"
+        guard panel.runModal() == .OK, let url = panel.url,
+              let raw = try? String(contentsOf: url, encoding: .utf8) else { return }
+        importPreview = ImportPreview(
+            name: url.deletingPathExtension().lastPathComponent,
+            original: raw,
+            result: ProfileImporter.convert(raw)
+        )
+    }
+
+    private func export(_ e: ProfileEntry) {
+        guard let text = store.exportText(e.id) else { return }
+        let isSurge = ProfileCodec.detectFormat(text) != .yaml
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(e.name).\(isSurge ? "conf" : "yaml")"
+        panel.allowedContentTypes = []
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        try? text.write(to: url, atomically: true, encoding: .utf8)
+    }
+}
+
+// MARK: - 设置二级 Sheet 页面
+
+private struct SettingsICloudDriveSheet: View {
+    let onDismiss: () -> Void
+    @ObservedObject private var icloudSync = ICloudProfileSync.shared
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(isOn: Binding(
+                    get: { icloudSync.isEnabled },
+                    set: { icloudSync.setEnabled($0) }
+                )) {
+                    Text("iCloud Drive 同步配置")
+                        .font(.system(size: 12))
+                }
+                if icloudSync.isEnabled {
+                    LabeledContent("同步状态") {
+                        Text(icloudSync.status.summary)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 10) {
+                        Button("立即同步") {
+                            icloudSync.syncNow()
+                        }
+                        .disabled(icloudSync.status == .syncing)
+                        Button("在 Finder 中打开") {
+                            icloudSync.openInFinder()
+                        }
+                        .disabled(icloudSync.folderURL == nil)
+                        Spacer()
+                    }
+                }
+            } footer: {
+                Text("开启后将配置档案同步到 iCloud Drive，多台 Mac 可共用同一套配置。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+    }
+}
+
+private struct SettingsICloudKeystoreSheet: View {
+    let onDismiss: () -> Void
+    @ObservedObject private var keystore = KeystoreStore.shared
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(isOn: Binding(
+                    get: { keystore.isICloudSyncEnabled },
+                    set: { keystore.setICloudSyncEnabled($0) }
+                )) {
+                    Text("iCloud 钥匙串同步密钥库")
+                        .font(.system(size: 12))
+                }
+                if let err = keystore.syncErrorMessage, !err.isEmpty {
+                    Text(err)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                }
+            } footer: {
+                Text("开启后使用加密的 iCloud 钥匙串在你的设备间同步密钥与证书。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+    }
+}
+
+private struct SettingsNotificationsSheet: View {
+    let onDismiss: () -> Void
+    @ObservedObject private var policyNotifier = PolicySwitchNotifier.shared
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(isOn: Binding(
+                    get: { policyNotifier.isEnabled },
+                    set: { policyNotifier.setEnabled($0) }
+                )) {
+                    Text("策略自动切换通知")
+                        .font(.system(size: 12))
+                }
+                if policyNotifier.isEnabled && policyNotifier.authorizationStatus == .denied {
+                    HStack(spacing: 8) {
+                        Text("系统通知权限已关闭，请在系统设置中允许 Flame 发送通知。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("打开系统设置") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            } footer: {
+                Text("当自动测速或故障转移策略组切换节点时，发送 macOS 系统通知。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            policyNotifier.refreshAuthorizationStatus()
+        }
+        .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+    }
+}
+
+private struct SettingsRequestLimitSheet: View {
+    @Binding var requestLimit: Int
+    let onDismiss: () -> Void
+
+    var body: some View {
+        Form {
+            Section {
+                HStack(spacing: 12) {
+                    Text("最近请求保留条数")
+                        .font(.system(size: 12))
+                    Spacer()
+                    Text("\(requestLimit)")
+                        .font(.system(size: 12))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                    Stepper("", value: $requestLimit, in: RequestsLimit.range, step: 50)
+                        .labelsHidden()
+                }
+            } footer: {
+                Text("调整最近请求列表在内存中保留的最大条数，修改后立即热应用。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+    }
+}
+
+private struct SettingsLogLevelSheet: View {
+    @Binding var logLevel: String
+    let onDismiss: () -> Void
+
+    private let options: [(tag: String, title: String, subtitle: String)] = [
+        ("", "默认（跟随配置）", "使用当前配置中的 loglevel 设置"),
+        ("verbose", "详细调试", "输出完整请求与调试日志"),
+        ("info", "常规信息", "输出常规连接与策略日志"),
+        ("notify", "重要通知", "仅输出关键状态变化"),
+        ("warning", "警告与错误", "仅输出异常警告与错误"),
+        ("error", "仅错误", "仅输出严重错误信息")
+    ]
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(options, id: \.tag) { opt in
+                    Button {
+                        logLevel = opt.tag
+                    } label: {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(opt.title)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.primary)
+                                Text(opt.subtitle)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if logLevel == opt.tag {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            } footer: {
+                Text("应用级偏好设置，不随配置切换变化，修改后立即生效。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
     }
 }
 
@@ -2692,6 +3213,7 @@ private struct DnsPageChromeModifier: ViewModifier {
 /// 进入时通过系统触控 ID / 面容或登录密码验证身份。
 struct KeystorePage: View {
     let nav: Navigation
+    var onDismiss: (() -> Void)? = nil
     @ObservedObject private var keystore = KeystoreStore.shared
     @ObservedObject private var store = ProfileStore.shared
 
@@ -2736,64 +3258,60 @@ struct KeystorePage: View {
     }
 
     var body: some View {
-        Group {
+        let content = Group {
             if isUnlocked {
-                unlockedContent
+                VStack(spacing: 0) {
+                    if onDismiss != nil {
+                        HStack(spacing: 10) {
+                            Text("密钥库")
+                                .font(.system(size: 14, weight: .semibold))
+                            TextField("搜索名称 / 类型 / 备注", text: $searchText)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12))
+                                .frame(maxWidth: 240)
+                            Spacer()
+                            Button {
+                                isUnlocked = false
+                                authError = nil
+                            } label: {
+                                Image(systemName: "lock")
+                            }
+                            .help("立即锁定密钥库")
+                            Menu {
+                                Button {
+                                    editorDraft = KeystoreEditorDraft(
+                                        existing: nil,
+                                        initial: KeystoreItem(name: "", kind: .certificate, storage: .keystore, value: "")
+                                    )
+                                } label: {
+                                    Label("新建密钥 / 证书", systemImage: "square.and.pencil")
+                                }
+                                Button {
+                                    pickFilesForImport()
+                                } label: {
+                                    Label("从文件导入…", systemImage: "doc.badge.plus")
+                                }
+                                Divider()
+                                Button {
+                                    showMITMImport = true
+                                } label: {
+                                    Label("导入当前 MITM CA", systemImage: "checkmark.shield")
+                                }
+                            } label: {
+                                Image(systemName: "plus")
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .help("添加密钥或证书")
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        Divider()
+                    }
+                    unlockedContent
+                }
             } else {
                 lockedView
-            }
-        }
-        .navigationTitle("密钥库")
-        .navigationBarBackButtonHidden(true)
-        .searchable(text: $searchText,
-                    isPresented: $searchOpen,
-                    placement: .toolbar,
-                    prompt: Text("搜索名称 / 类型 / 备注"))
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                Button {
-                    nav.back()
-                } label: {
-                    Image(systemName: "chevron.backward")
-                }
-                .help("返回")
-            }
-            if isUnlocked {
-                ToolbarItem(placement: .automatic) {
-                    Button {
-                        isUnlocked = false
-                        authError = nil
-                    } label: {
-                        Image(systemName: "lock")
-                    }
-                    .help("立即锁定密钥库")
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Menu {
-                        Button {
-                            editorDraft = KeystoreEditorDraft(
-                                existing: nil,
-                                initial: KeystoreItem(name: "", kind: .certificate, storage: .keystore, value: "")
-                            )
-                        } label: {
-                            Label("新建密钥 / 证书", systemImage: "square.and.pencil")
-                        }
-                        Button {
-                            pickFilesForImport()
-                        } label: {
-                            Label("从文件导入…", systemImage: "doc.badge.plus")
-                        }
-                        Divider()
-                        Button {
-                            showMITMImport = true
-                        } label: {
-                            Label("导入当前 MITM CA", systemImage: "checkmark.shield")
-                        }
-                    } label: {
-                        Image(systemName: "plus")
-                    }
-                    .help("添加密钥或证书")
-                }
             }
         }
         .onAppear {
@@ -2845,6 +3363,66 @@ struct KeystorePage: View {
         } message: {
             Text("删除后，配置中引用该条目的 keystore: 占位符将无法解析。")
         }
+
+        if let onDismiss {
+            content
+                .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+        } else {
+            content
+                .navigationTitle("密钥库")
+                .navigationBarBackButtonHidden(true)
+                .searchable(text: $searchText,
+                            isPresented: $searchOpen,
+                            placement: .toolbar,
+                            prompt: Text("搜索名称 / 类型 / 备注"))
+                .toolbar {
+                    ToolbarItem(placement: .navigation) {
+                        Button {
+                            nav.back()
+                        } label: {
+                            Image(systemName: "chevron.backward")
+                        }
+                        .help("返回")
+                    }
+                    if isUnlocked {
+                        ToolbarItem(placement: .automatic) {
+                            Button {
+                                isUnlocked = false
+                                authError = nil
+                            } label: {
+                                Image(systemName: "lock")
+                            }
+                            .help("立即锁定密钥库")
+                        }
+                        ToolbarItem(placement: .primaryAction) {
+                            Menu {
+                                Button {
+                                    editorDraft = KeystoreEditorDraft(
+                                        existing: nil,
+                                        initial: KeystoreItem(name: "", kind: .certificate, storage: .keystore, value: "")
+                                    )
+                                } label: {
+                                    Label("新建密钥 / 证书", systemImage: "square.and.pencil")
+                                }
+                                Button {
+                                    pickFilesForImport()
+                                } label: {
+                                    Label("从文件导入…", systemImage: "doc.badge.plus")
+                                }
+                                Divider()
+                                Button {
+                                    showMITMImport = true
+                                } label: {
+                                    Label("导入当前 MITM CA", systemImage: "checkmark.shield")
+                                }
+                            } label: {
+                                Image(systemName: "plus")
+                            }
+                            .help("添加密钥或证书")
+                        }
+                    }
+                }
+        }
     }
 
     // MARK: - 锁定态（触控 ID / 面容 / 系统密码）
@@ -2884,8 +3462,12 @@ struct KeystorePage: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(isAuthenticating)
 
-                Button("返回") {
-                    nav.back()
+                Button(onDismiss != nil ? "关闭" : "返回") {
+                    if let onDismiss {
+                        onDismiss()
+                    } else {
+                        nav.back()
+                    }
                 }
                 .buttonStyle(.bordered)
             }

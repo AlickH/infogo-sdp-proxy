@@ -137,7 +137,7 @@ struct GeneralPane: View {
                     .frame(width: 520, height: 440)
             case .httpAPI:
                 GeneralHTTPAPIDetailPage(nav: nav, onDismiss: { activeSheet = nil })
-                    .frame(width: 500, height: 480)
+                    .frame(width: 500, height: 370)
             case .dns:
                 DnsSettingsPage(nav: nav, onDismiss: { activeSheet = nil })
                     .frame(width: 560, height: 540)
@@ -1446,7 +1446,6 @@ private struct GeneralHTTPAPIDetailPage: View {
     @ObservedObject var nav: Navigation
     var onDismiss: (() -> Void)? = nil
     @ObservedObject private var store = ProfileStore.shared
-    @ObservedObject private var skillManager = FlameAgentSkillManager.shared
 
     @State private var host = ""
     @State private var portText = ""
@@ -1456,9 +1455,6 @@ private struct GeneralHTTPAPIDetailPage: View {
     @State private var savedSecret = ""
     @State private var error = ""
     @State private var confirmingDiscard = false
-    @State private var showSkillGuide = false
-    @State private var copiedInstallCmd = false
-    @State private var skillFeedback = ""
 
     private var readOnly: Bool { store.activeIsSubscription }
     private let pageTitle = "HTTP API 控制"
@@ -1558,7 +1554,7 @@ private struct GeneralHTTPAPIDetailPage: View {
                     get: { store.profile.general.httpAPITLS ?? false },
                     set: { val in
                         updateGeneral { $0.httpAPITLS = val }
-                        skillManager.syncInstalledRuntimeConfigs(force: true)
+                        FlameAgentSkillManager.shared.syncInstalledRuntimeConfigs(force: true)
                     }
                 ))
                 .disabled(readOnly)
@@ -1584,70 +1580,8 @@ private struct GeneralHTTPAPIDetailPage: View {
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             }
-
-            Section {
-                LabeledContent("已同步目录") {
-                    HStack(spacing: 8) {
-                        Text(skillManager.installedPaths.isEmpty
-                             ? "未安装"
-                             : "已自动同步 \(skillManager.installedPaths.count) 个")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                        Menu("一键安装 Skill…") {
-                            ForEach(FlameAgentSkillManager.presets) { preset in
-                                Button("安装到 \(preset.name)（\(preset.displayPath)）") {
-                                    if let msg = skillManager.installViaOpenPanel(preset: preset) {
-                                        skillFeedback = msg
-                                    }
-                                }
-                            }
-                            Divider()
-                            Button("选择自定义目录…") {
-                                if let msg = skillManager.installViaOpenPanel(preset: nil) {
-                                    skillFeedback = msg
-                                }
-                            }
-                        }
-                        .controlSize(.small)
-                    }
-                }
-                LabeledContent("终端与引导") {
-                    HStack(spacing: 8) {
-                        Button(copiedInstallCmd ? "已复制命令" : "复制一键安装命令") {
-                            let cmd = skillManager.oneLineInstallCommand()
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(cmd, forType: .string)
-                            copiedInstallCmd = true
-                            skillFeedback = "已复制自动检测安装命令，可在终端粘贴运行"
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                                copiedInstallCmd = false
-                            }
-                        }
-                        .controlSize(.small)
-                        Button("安装引导") {
-                            showSkillGuide = true
-                        }
-                        .controlSize(.small)
-                    }
-                }
-                if !skillFeedback.isEmpty {
-                    Text(skillFeedback)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-            } header: {
-                Text("Agent Skill 集成")
-            } footer: {
-                Text("供 Claude Code、Codex、DSH、Cursor、Gemini CLI 等本地命令行 Agent 调用 Flame。通过「一键安装」授权的目录会在端口、密钥或 HTTPS 变更时自动同步，无需重装。")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-            }
         }
         .formStyle(.grouped)
-        .sheet(isPresented: $showSkillGuide) {
-            AgentSkillGuideSheet(onDismiss: { showSkillGuide = false })
-                .frame(width: 520, height: 460)
-        }
         .onAppear {
             let parsed = Self.splitHTTPAPI(store.profile.general.httpAPI)
             host = parsed.host
@@ -1747,7 +1681,7 @@ private struct GeneralHTTPAPIDetailPage: View {
             savedHost = ""
             savedPortText = ""
             savedSecret = ""
-            skillManager.syncInstalledRuntimeConfigs(force: true)
+            FlameAgentSkillManager.shared.syncInstalledRuntimeConfigs(force: true)
             return true
         }
 
@@ -1780,7 +1714,7 @@ private struct GeneralHTTPAPIDetailPage: View {
         savedHost = finalHost
         savedPortText = String(port)
         savedSecret = trimmedSecret
-        skillManager.syncInstalledRuntimeConfigs(force: true)
+        FlameAgentSkillManager.shared.syncInstalledRuntimeConfigs(force: true)
         return true
     }
 }
@@ -3449,44 +3383,95 @@ final class FlameAgentSkillManager: ObservableObject {
     """
 }
 
-// MARK: - Agent Skill 安装引导 Sheet
+// MARK: - AI Agent 集成（Skill / MCP）Sheet
 
-private struct AgentSkillGuideSheet: View {
+struct AgentSkillSettingsSheet: View {
     let onDismiss: () -> Void
     @ObservedObject private var skillManager = FlameAgentSkillManager.shared
-    @State private var copied = false
+    @ObservedObject private var store = ProfileStore.shared
+    @State private var copiedInstallCmd = false
+    @State private var skillFeedback = ""
+
+    private var runtime: FlameAgentSkillManager.RuntimePayload {
+        skillManager.currentRuntimePayload()
+    }
 
     var body: some View {
         Form {
             Section {
-                Text("1. 先在「HTTP API 控制」中配置监听地址与端口（可选密钥）并保存。")
-                    .font(.system(size: 12))
-                Text("2. 点击「一键安装 Skill…」选择目标 Agent 的 skills 目录，Flame 会写入 `flame-control` 并自动实时同步后续的端口、密钥与 HTTPS 变更。")
-                    .font(.system(size: 12))
-                Text("3. 如需一次性安装到本机全部已检测的 Agent，可点击「复制一键安装命令」并在终端粘贴运行。")
-                    .font(.system(size: 12))
-            } header: {
-                Text("快速上手")
-            } footer: {
-                Text("Skill 模板本身不含硬编码端口或密钥，运行时自动读取同步的 runtime.json（权限 0600），也可通过环境变量 FLAME_API_URL / FLAME_API_SECRET 覆盖。")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-            }
-
-            Section {
-                ForEach(FlameAgentSkillManager.presets) { preset in
-                    LabeledContent(preset.name) {
-                        Text(preset.displayPath)
+                if runtime.enabled {
+                    LabeledContent("NE 控制接口") {
+                        Text(runtime.apiURL)
                             .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    LabeledContent("App 控制接口") {
+                        Text(runtime.appAPIURL)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    LabeledContent("鉴权与传输") {
+                        Text("\(runtime.secret.isEmpty ? "免密钥" : "已配置密钥") · \(runtime.tls ? "HTTPS" : "HTTP")")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("当前配置尚未开启 HTTP API 控制，请先前往「通用 → HTTP API 控制」设置监听地址与端口。")
+                            .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
                 }
             } header: {
-                Text("支持的 Agent 目录")
+                Text("当前 API 状态")
             }
 
-            if !skillManager.installedPaths.isEmpty {
-                Section {
+            Section {
+                LabeledContent("一键安装 Skill") {
+                    HStack(spacing: 8) {
+                        Menu("安装到 Agent 目录…") {
+                            ForEach(FlameAgentSkillManager.presets) { preset in
+                                Button("安装到 \(preset.name)（\(preset.displayPath)）") {
+                                    if let msg = skillManager.installViaOpenPanel(preset: preset) {
+                                        skillFeedback = msg
+                                    }
+                                }
+                            }
+                            Divider()
+                            Button("选择自定义目录…") {
+                                if let msg = skillManager.installViaOpenPanel(preset: nil) {
+                                    skillFeedback = msg
+                                }
+                            }
+                        }
+                        .controlSize(.small)
+
+                        Button(copiedInstallCmd ? "已复制命令" : "复制终端命令") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(skillManager.oneLineInstallCommand(), forType: .string)
+                            copiedInstallCmd = true
+                            skillFeedback = "已复制自动检测安装命令，可在终端粘贴运行"
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                                copiedInstallCmd = false
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                if !skillFeedback.isEmpty {
+                    Text(skillFeedback)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+
+                if skillManager.installedPaths.isEmpty {
+                    Text("尚未授权自动同步目录")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                } else {
                     ForEach(skillManager.installedPaths, id: \.self) { path in
                         HStack(spacing: 8) {
                             Text(path)
@@ -3505,30 +3490,45 @@ private struct AgentSkillGuideSheet: View {
                             .help("取消自动同步")
                         }
                     }
-                } header: {
-                    Text("已授权自动同步的目录")
                 }
+            } header: {
+                Text("Agent Skill（命令行 Agent 推荐）")
+            } footer: {
+                Text("适用于 Claude Code、Codex、DSH、Cursor、Gemini CLI 等可运行终端命令的 Agent。通过应用内授权的目录会在切换配置或修改端口/密钥/HTTPS 时自动同步 runtime.json（0600），无需重装。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
             }
 
             Section {
-                HStack {
-                    Text("直接对 Agent 说：「查看 Flame 最近失败的请求」「测速香港组并切到最快节点」「给微信加一条直连规则」")
-                        .font(.system(size: 11))
+                LabeledContent("MCP 二进制") {
+                    Text("~/.local/bin/flame-mcp")
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    Button(copied ? "已复制" : "复制终端命令") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(skillManager.oneLineInstallCommand(), forType: .string)
-                        copied = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
+                }
+                Text("仅不支持本地 Shell 的客户端需要挂载 MCP；支持 Skill 的 Agent 安装上方 `flame-control` Skill 即可直接调用。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            } header: {
+                Text("MCP 服务")
+            }
+
+            Section {
+                Text("直接对 Agent 说：「查看 Flame 最近失败的请求」「测速香港组并切到最快节点」「给微信加一条直连规则」")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                ForEach(FlameAgentSkillManager.presets) { preset in
+                    LabeledContent(preset.name) {
+                        Text(preset.displayPath)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
                     }
-                    .controlSize(.small)
                 }
             } header: {
-                Text("使用示例")
+                Text("使用示例与支持目录")
             }
         }
         .formStyle(.grouped)
         .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+        .id(store.activeID)
     }
 }
