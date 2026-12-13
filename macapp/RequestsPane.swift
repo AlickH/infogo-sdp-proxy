@@ -4111,7 +4111,7 @@ struct RequestRow: Identifiable, Equatable, Sendable {
         self.kindLabel = Self.kindLabel(kind)
         let proto = r.proto ?? ""
         if let m = r.httpMethod, !m.isEmpty {
-            self.protoText = "HTTP · \(m)"
+            self.protoText = proto.uppercased().contains("HTTP") ? proto : "HTTP"
         } else {
             self.protoText = proto.isEmpty ? "—" : proto
         }
@@ -4224,7 +4224,12 @@ struct RequestRow: Identifiable, Equatable, Sendable {
         }
         self.policyText = Self.policyText(policy: r.policy, group: r.group, kind: "stream")
         self.kindLabel = "MITM"
-        self.protoText = "MITM · \(r.method)"
+        if r.streamID != nil {
+            self.protoText = "HTTP/2"
+        } else {
+            let scheme = r.scheme.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            self.protoText = scheme.isEmpty ? "HTTPS" : scheme
+        }
         let averageIn: Double = rawDuration > 0.2 ? Double(bytesIn) / rawDuration : 0
         let averageOut: Double = rawDuration > 0.2 ? Double(bytesOut) / rawDuration : 0
         self.downloadRate = averageIn
