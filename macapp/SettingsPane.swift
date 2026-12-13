@@ -798,6 +798,7 @@ struct MITMSettingsPage: View {
         case serverCerts
         case rewrite(MITMSettings.RewriteCategory)
         case scripts
+        case breakpoints
 
         var id: String {
             switch self {
@@ -806,6 +807,7 @@ struct MITMSettingsPage: View {
             case .serverCerts: return "serverCerts"
             case .rewrite(let cat): return "rewrite-\(cat.rawValue)"
             case .scripts: return "scripts"
+            case .breakpoints: return "breakpoints"
             }
         }
     }
@@ -828,6 +830,7 @@ struct MITMSettingsPage: View {
     @State private var mitmUpstreamCA = MITMSettings.upstreamCAPath
     @State private var mitmServerCerts = MITMSettings.serverCertificates
     @State private var rewriteEntries = MITMSettings.rewriteEntries
+    @State private var breakpointEntries = MITMSettings.breakpointEntries
     @State private var mitmScriptRequest = MITMSettings.scriptRequestText
     @State private var mitmScriptResponse = MITMSettings.scriptResponseText
     @State private var showP12Export = false
@@ -886,6 +889,10 @@ struct MITMSettingsPage: View {
                 MITMScriptsPage(nav: nav, isSheet: true)
                     .sheetChrome(onCancel: { activeSheet = nil }, cancelTitle: "关闭")
                     .frame(width: 600, height: 500)
+            case .breakpoints:
+                MITMBreakpointsPage(nav: nav, isSheet: true)
+                    .sheetChrome(onCancel: { activeSheet = nil }, cancelTitle: "关闭")
+                    .frame(width: 620, height: 480)
             }
         }
         .sheet(isPresented: $showP12Export) { p12ExportSheet }
@@ -1113,6 +1120,25 @@ struct MITMSettingsPage: View {
             }
 
             MetricTileCard(
+                icon: "octagon",
+                gradient: MetricTileGradient.teal,
+                title: "交互式断点",
+                topTrailing: {
+                    MetricTileUnitText(text: countSummary(enabled: breakpointEntries.filter(\.enabled).count,
+                                                          total: breakpointEntries.count,
+                                                          unit: "条"))
+                },
+                bottomLeading: {
+                    MetricTileCaptionText(text: "命中后挂起请求/响应，可编辑放行或中止")
+                },
+                bottomTrailing: {
+                    TileDisclosureArrow()
+                }
+            )
+            .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
+            .onTapGesture { activeSheet = .breakpoints }
+
+            MetricTileCard(
                 icon: "chevron.left.forwardslash.chevron.right",
                 gradient: MetricTileGradient.teal,
                 title: "脚本（QuickJS）",
@@ -1316,6 +1342,7 @@ struct MITMSettingsPage: View {
         mitmCapture = MITMSettings.isCaptureEnabled
         mitmMaskSensitiveHeaders = MITMSettings.maskSensitiveHeaders
         rewriteEntries = MITMSettings.rewriteEntries
+        breakpointEntries = MITMSettings.breakpointEntries
         mitmScriptRequest = MITMSettings.scriptRequestText
         mitmScriptResponse = MITMSettings.scriptResponseText
     }
@@ -2206,6 +2233,118 @@ private struct MITMServerCertsPage: View {
 }
 
 /// 二级页：按分类管理 URL 重写 / Header 重写 / Body 重写 / Mock，增删改与开关实时生效。
+/// 交互式断点规则配置页：行内编辑匹配正则、阶段与超时，改动即时下发。
+private struct MITMBreakpointsPage: View {
+    @ObservedObject var nav: Navigation
+    var isSheet: Bool = false
+
+    @State private var entries = MITMSettings.breakpointEntries
+
+    private func persist() {
+        MITMSettings.setBreakpointEntries(entries)
+        MergedTunnel.shared.refreshMITMConfig()
+    }
+
+    private func stageBinding(_ entry: MITMSettings.BreakpointEntry) -> Binding<String> {
+        Binding(
+            get: {
+                switch (entry.onRequest, entry.onResponse) {
+                case (true, true): return "both"
+                case (false, true): return "response"
+                default: return "request"
+                }
+            },
+            set: { value in
+                guard let idx = entries.firstIndex(where: { $0.id == entry.id }) else { return }
+                entries[idx].onRequest = value == "request" || value == "both"
+                entries[idx].onResponse = value == "response" || value == "both"
+                persist()
+            }
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "octagon")
+                    .foregroundStyle(.orange)
+                Text("交互式断点")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Button("添加规则") {
+                    entries.append(MITMSettings.BreakpointEntry())
+                    persist()
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 11))
+            }
+            Text("命中的请求/响应在转发前挂起：请求页顶部「断点」面板可编辑方法、URL、头、正文或状态码，支持放行与中止。无规则时不挂起任何流量。响应正文超过 4 MiB 时仅可编辑状态码与响应头。")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Divider()
+            if entries.isEmpty {
+                Text("暂无断点规则。点击右上角「添加规则」新建。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach($entries) { $entry in
+                            HStack(spacing: 8) {
+                                Toggle("", isOn: $entry.enabled)
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .controlSize(.small)
+                                    .onChange(of: entry.enabled) { _, _ in persist() }
+                                TextField("", text: $entry.match, prompt: Text("^https://example\\.com/"))
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .onSubmit { persist() }
+                                    .help("匹配完整 URL 的正则")
+                                Picker("", selection: stageBinding(entry)) {
+                                    Text("请求").tag("request")
+                                    Text("响应").tag("response")
+                                    Text("双向").tag("both")
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.segmented)
+                                .frame(width: 150)
+                                .help("挂起阶段")
+                                TextField("", text: Binding(
+                                    get: { String(entry.timeoutSeconds) },
+                                    set: { text in
+                                        entry.timeoutSeconds = Int(text) ?? 45
+                                    }), prompt: Text("45"))
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .frame(width: 52)
+                                    .onSubmit { persist() }
+                                    .help("等待秒数（超时自动放行）")
+                                Text("秒")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                Button {
+                                    entries.removeAll { $0.id == entry.id }
+                                    persist()
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
+                                .help("删除此规则")
+                            }
+                            .padding(8)
+                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                }
+            }
+        }
+        .padding(16)
+    }
+}
+
 private struct MITMRewriteCategoryPage: View {
     let category: MITMSettings.RewriteCategory
     @ObservedObject var nav: Navigation

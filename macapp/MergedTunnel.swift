@@ -405,6 +405,7 @@ final class MergedTunnel: @unchecked Sendable {
         } else {
             out["rewrite"] = []
         }
+        out["breakpoints"] = MITMSettings.breakpointEntries.map { $0.toWireObject() }
         let maskHeaders = MITMSettings.maskSensitiveHeaders
         out["capture"] = [
             "enabled": MITMSettings.isCaptureEnabled,
@@ -1544,6 +1545,66 @@ final class MergedTunnel: @unchecked Sendable {
     }
 
     /// 按需拉取单条实时 MITM 事务详情（脱敏头 + 前 128 KiB body 预览）。
+    /// 拉取当前挂起断点列表（兼作 NE 心跳）。completion 在任意队列回调。
+    static func fetchMITMBreakpoints(completion: @escaping @Sendable (Data?) -> Void) {
+        let payload = Data("mitm-breakpoints".utf8)
+        let send: (NETunnelProviderManager?) -> Void = { mgr in
+            guard let mgr,
+                  let session = mgr.connection as? NETunnelProviderSession,
+                  mgr.connection.status == .connected else {
+                invalidateLiveSessionCache()
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            sendProviderMessageWithTimeout(session, payload: payload, completion: completion)
+        }
+        if let cached = getCachedLiveManager(), cached.connection.status == .connected {
+            send(cached)
+            return
+        }
+        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
+            let found = managers?.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
+                    .providerBundleIdentifier == extensionID
+            })
+            setCachedLiveManager(found)
+            send(found)
+        }
+    }
+
+    /// 回传断点编辑决策。completion 收到 NE 的 {"ok":bool}。
+    static func resolveMITMBreakpoint(decision: BreakpointDecisionPayload,
+                                      completion: @escaping @Sendable (Data?) -> Void) {
+        guard let body = try? JSONEncoder().encode(decision),
+              let bodyText = String(data: body, encoding: .utf8) else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+        let payload = Data("mitm-breakpoint-resolve:\(bodyText)".utf8)
+        let send: (NETunnelProviderManager?) -> Void = { mgr in
+            guard let mgr,
+                  let session = mgr.connection as? NETunnelProviderSession,
+                  mgr.connection.status == .connected else {
+                invalidateLiveSessionCache()
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            sendProviderMessageWithTimeout(session, payload: payload, completion: completion)
+        }
+        if let cached = getCachedLiveManager(), cached.connection.status == .connected {
+            send(cached)
+            return
+        }
+        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
+            let found = managers?.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
+                    .providerBundleIdentifier == extensionID
+            })
+            setCachedLiveManager(found)
+            send(found)
+        }
+    }
+
     static func fetchMITMTransactionDetail(id: String,
                                            completion: @escaping @Sendable (Data?) -> Void) {
         let payload = Data("mitm-transaction-detail:\(id)".utf8)

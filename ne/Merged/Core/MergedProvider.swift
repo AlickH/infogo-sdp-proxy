@@ -837,6 +837,20 @@ final class MergedProvider: NEPacketTunnelProvider {
                 }
                 return
             default:
+                if text == "mitm-breakpoints" {
+                    completionHandler?(Self.jsonReply(Self.mitmBreakpointsReply()))
+                    return
+                }
+                if text.hasPrefix("mitm-breakpoint-resolve:") {
+                    let rawJSON = String(text.dropFirst("mitm-breakpoint-resolve:".count))
+                    var ok = false
+                    if let data = rawJSON.data(using: .utf8),
+                       let decision = try? JSONDecoder().decode(BreakpointDecisionPayload.self, from: data) {
+                        ok = BreakpointCoordinator.shared.resolve(decision)
+                    }
+                    completionHandler?(Self.jsonReply(["ok": ok]))
+                    return
+                }
                 if text.hasPrefix("mitm-transactions:") {
                     let rawRev = String(text.dropFirst("mitm-transactions:".count))
                         .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1320,6 +1334,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         providerRefreshObserver = nil
         lifecycleLock.unlock()
 
+        BreakpointCoordinator.shared.releaseAll()
         diag?.cancel()
         watcher?.stop()
         if let obs { NotificationCenter.default.removeObserver(obs) }
@@ -2131,6 +2146,127 @@ extension MergedProvider: ExternalControllerBackend {
         cfg["rewrite"] = rawList
         _ = hotReloadMITMFromExternalController(cfg: cfg)
         return (204, nil)
+    }
+
+    func listMITMBreakpointRules() -> [String: Any]? {
+        let cfg = SharedStore.readConfig() ?? [:]
+        let (parsed, _) = BreakpointConfig.parse(cfg["breakpoints"])
+        return ["rules": parsed.rules.map(Self.serializeBreakpointRule)]
+    }
+
+    func createMITMBreakpointRule(body: [String: Any]) -> (status: Int, body: [String: Any]) {
+        var cfg = SharedStore.readConfig() ?? [:]
+        var rawList = (cfg["breakpoints"] as? [[String: Any]]) ?? []
+        guard let normalized = Self.normalizeBreakpointInput(body, existingID: nil) else {
+            return (400, ["message": "Missing required breakpoint fields: match"])
+        }
+        let ruleID = normalized["id"] as! String
+        if rawList.contains(where: { ($0["id"] as? String) == ruleID }) {
+            return (400, ["message": "Breakpoint rule id already exists: \(ruleID)"])
+        }
+        rawList.append(normalized)
+        let (parsed, issues) = BreakpointConfig.parse(rawList)
+        let errors = issues.filter { $0.severity == .error }
+        if !errors.isEmpty {
+            return (400, ["message": errors.map(\.description).joined(separator: "; ")])
+        }
+        guard let created = parsed.rules.first(where: { $0.id == ruleID }) else {
+            return (400, ["message": "Invalid breakpoint rule"])
+        }
+        cfg["breakpoints"] = rawList
+        _ = hotReloadMITMFromExternalController(cfg: cfg)
+        return (201, Self.serializeBreakpointRule(created))
+    }
+
+    func deleteMITMBreakpointRule(id: String) -> (status: Int, error: String?) {
+        var cfg = SharedStore.readConfig() ?? [:]
+        var rawList = (cfg["breakpoints"] as? [[String: Any]]) ?? []
+        let before = rawList.count
+        rawList.removeAll { ($0["id"] as? String) == id }
+        guard rawList.count < before else {
+            return (404, "Breakpoint rule not found: \(id)")
+        }
+        cfg["breakpoints"] = rawList
+        _ = hotReloadMITMFromExternalController(cfg: cfg)
+        return (204, nil)
+    }
+
+    func getMITMBreakpoints() -> [String: Any]? {
+        Self.mitmBreakpointsReply()
+    }
+
+    func resolveMITMBreakpoint(id: String, body: [String: Any]) -> (status: Int, body: [String: Any]) {
+        let decision = Self.breakpointDecision(id: id, body: body)
+        let ok = BreakpointCoordinator.shared.resolve(decision)
+        return ok ? (200, ["ok": true]) : (404, ["message": "Breakpoint not found: \(id)"])
+    }
+
+    static func mitmBreakpointsReply() -> [String: Any] {
+        let items = BreakpointCoordinator.shared.pendingList()
+        var itemDicts: [[String: Any]] = []
+        if let data = try? JSONEncoder().encode(items),
+           let parsed = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            itemDicts = parsed
+        }
+        return [
+            "items": itemDicts,
+            "maxConcurrent": BreakpointCoordinator.maxConcurrent,
+            "heartbeatAgeSeconds": BreakpointCoordinator.shared.heartbeatAgeSeconds(),
+        ]
+    }
+
+    static func serializeBreakpointRule(_ rule: BreakpointRule) -> [String: Any] {
+        var dict: [String: Any] = [
+            "id": rule.id,
+            "match": rule.match,
+            "enabled": rule.enabled,
+            "onRequest": rule.onRequest,
+            "onResponse": rule.onResponse,
+            "timeoutSeconds": rule.timeoutSeconds,
+            "comment": rule.comment,
+        ]
+        dict["hosts"] = rule.hosts
+        return dict
+    }
+
+    private static func normalizeBreakpointInput(_ body: [String: Any], existingID: String?) -> [String: Any]? {
+        guard let match = body["match"] as? String, !match.isEmpty else { return nil }
+        let id = existingID
+            ?? ((body["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "bp-\(UUID().uuidString.prefix(8).lowercased())"
+        var out: [String: Any] = [
+            "id": id,
+            "match": match,
+            "enabled": (body["enabled"] as? Bool) ?? true,
+            "on-request": (body["on-request"] as? Bool) ?? (body["onRequest"] as? Bool) ?? true,
+            "on-response": (body["on-response"] as? Bool) ?? (body["onResponse"] as? Bool) ?? false,
+        ]
+        if let hosts = body["hosts"] as? [String] { out["hosts"] = hosts }
+        if let timeout = (body["timeout-seconds"] as? Int) ?? (body["timeoutSeconds"] as? Int) {
+            out["timeout-seconds"] = timeout
+        }
+        if let comment = (body["comment"] as? String) ?? (body["name"] as? String) {
+            out["comment"] = comment
+        }
+        return out
+    }
+
+    static func breakpointDecision(id: String, body: [String: Any]) -> BreakpointDecisionPayload {
+        var headers: [BreakpointHeader]?
+        if let rawHeaders = body["headers"] as? [[String: Any]] {
+            headers = rawHeaders.compactMap { dict in
+                guard let name = dict["name"] as? String else { return nil }
+                return BreakpointHeader(name: name, value: dict["value"] as? String ?? "")
+            }
+        }
+        return BreakpointDecisionPayload(
+            id: id,
+            action: (body["action"] as? String) ?? "pass",
+            method: body["method"] as? String,
+            url: body["url"] as? String,
+            status: (body["status"] as? Int) ?? (body["status-code"] as? Int),
+            headers: headers,
+            bodyBase64: body["bodyBase64"] as? String)
     }
 
     func getMITMScripts() -> [String: Any]? {

@@ -115,6 +115,11 @@ protocol ExternalControllerBackend: AnyObject {
     func createMITMRewrite(body: [String: Any]) -> (status: Int, body: [String: Any])
     func updateMITMRewrite(id: String, body: [String: Any]) -> (status: Int, body: [String: Any])
     func deleteMITMRewrite(id: String) -> (status: Int, error: String?)
+    func listMITMBreakpointRules() -> [String: Any]?
+    func createMITMBreakpointRule(body: [String: Any]) -> (status: Int, body: [String: Any])
+    func deleteMITMBreakpointRule(id: String) -> (status: Int, error: String?)
+    func getMITMBreakpoints() -> [String: Any]?
+    func resolveMITMBreakpoint(id: String, body: [String: Any]) -> (status: Int, body: [String: Any])
     func getMITMScripts() -> [String: Any]?
     func patchMITMScripts(body: [String: Any]) -> (status: Int, body: [String: Any])
     func getPcapStatus() -> [String: Any]?
@@ -151,6 +156,17 @@ extension ExternalControllerBackend {
     }
     func deleteMITMRewrite(id: String) -> (status: Int, error: String?) {
         (501, "MITM rewrite control not implemented")
+    }
+    func listMITMBreakpointRules() -> [String: Any]? { nil }
+    func createMITMBreakpointRule(body: [String: Any]) -> (status: Int, body: [String: Any]) {
+        (501, ["message": "MITM breakpoint control not implemented"])
+    }
+    func deleteMITMBreakpointRule(id: String) -> (status: Int, error: String?) {
+        (501, "MITM breakpoint control not implemented")
+    }
+    func getMITMBreakpoints() -> [String: Any]? { nil }
+    func resolveMITMBreakpoint(id: String, body: [String: Any]) -> (status: Int, body: [String: Any]) {
+        (501, ["message": "MITM breakpoint control not implemented"])
     }
     func getMITMScripts() -> [String: Any]? { nil }
     func patchMITMScripts(body: [String: Any]) -> (status: Int, body: [String: Any]) {
@@ -706,6 +722,54 @@ final class ExternalControllerRouter: @unchecked Sendable {
                 return .empty(res.status)
             }
             return .json(405, ["message": "Method Not Allowed"])
+        }
+
+        if path == "/mitm/breakpoint-rules" {
+            if req.method == "GET" {
+                guard let list = backend.listMITMBreakpointRules() else {
+                    return .json(501, ["message": "MITM breakpoint rules not implemented"])
+                }
+                return .json(200, list)
+            }
+            if req.method == "POST" {
+                guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
+                    return .json(400, ["message": "Invalid JSON body"])
+                }
+                let res = backend.createMITMBreakpointRule(body: obj)
+                return .json(res.status, res.body)
+            }
+            return .json(405, ["message": "Method Not Allowed"])
+        }
+
+        if path.hasPrefix("/mitm/breakpoint-rules/") {
+            let rawID = String(path.dropFirst("/mitm/breakpoint-rules/".count))
+            let id = rawID.removingPercentEncoding ?? rawID
+            if req.method == "DELETE" {
+                let res = backend.deleteMITMBreakpointRule(id: id)
+                if let err = res.error {
+                    return .json(res.status, ["message": err])
+                }
+                return .empty(res.status)
+            }
+            return .json(405, ["message": "Method Not Allowed"])
+        }
+
+        if path == "/mitm/breakpoints" && req.method == "GET" {
+            guard let list = backend.getMITMBreakpoints() else {
+                return .json(501, ["message": "MITM breakpoints not implemented"])
+            }
+            return .json(200, list)
+        }
+
+        if path.hasPrefix("/mitm/breakpoints/") {
+            guard req.method == "POST" else { return .json(405, ["message": "Method Not Allowed"]) }
+            let rawID = String(path.dropFirst("/mitm/breakpoints/".count))
+            let id = rawID.removingPercentEncoding ?? rawID
+            guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
+                return .json(400, ["message": "Invalid JSON body"])
+            }
+            let res = backend.resolveMITMBreakpoint(id: id, body: obj)
+            return .json(res.status, res.body)
         }
 
         if path == "/mitm/scripts" {

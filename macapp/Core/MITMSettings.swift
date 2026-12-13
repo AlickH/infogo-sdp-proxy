@@ -273,6 +273,7 @@ enum MITMSettings {
         static let maskSensitiveHeaders = "mitm.maskSensitiveHeaders"
         static let caP12 = "mitm.caP12"
         static let savedCaptureFilters = "mitm.savedCaptureFilters"
+        static let breakpoints = "mitm.breakpoints"
         static let caPassphrase = "mitm.caPassphrase"
     }
 
@@ -449,6 +450,74 @@ enum MITMSettings {
             .filter(\.enabled)
             .map { $0.pattern.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
+    }
+
+    /// 一条交互式断点规则（结构化编辑，双向映射 wire）。
+    struct BreakpointEntry: Codable, Equatable, Identifiable, Sendable {
+        var id: String = UUID().uuidString
+        var match: String = "^https://example\\.com/"
+        var hosts: [String] = []
+        var enabled: Bool = true
+        var onRequest: Bool = true
+        var onResponse: Bool = false
+        var timeoutSeconds: Int = 45
+        var comment: String = ""
+
+        var stageTitle: String {
+            switch (onRequest, onResponse) {
+            case (true, true): return "请求 + 响应"
+            case (true, false): return "请求"
+            case (false, true): return "响应"
+            case (false, false): return "未启用阶段"
+            }
+        }
+
+        func toWireObject() -> [String: Any] {
+            var obj: [String: Any] = [
+                "id": id,
+                "match": match,
+                "enabled": enabled,
+                "on-request": onRequest,
+                "on-response": onResponse,
+                "timeout-seconds": timeoutSeconds,
+            ]
+            if !hosts.isEmpty { obj["hosts"] = hosts }
+            if !comment.isEmpty { obj["comment"] = comment }
+            return obj
+        }
+
+        static func fromWireObject(_ item: [String: Any]) -> BreakpointEntry? {
+            guard let id = item["id"] as? String, !id.isEmpty,
+                  let match = item["match"] as? String, !match.isEmpty else { return nil }
+            var entry = BreakpointEntry(id: id, match: match)
+            entry.hosts = (item["hosts"] as? [String]) ?? []
+            entry.enabled = (item["enabled"] as? Bool) ?? true
+            entry.onRequest = (item["on-request"] as? Bool) ?? true
+            entry.onResponse = (item["on-response"] as? Bool) ?? false
+            if let timeout = (item["timeout-seconds"] as? Int)
+                ?? (item["timeout-seconds"] as? NSNumber)?.intValue {
+                entry.timeoutSeconds = timeout
+            }
+            entry.comment = (item["comment"] as? String) ?? ""
+            return entry
+        }
+    }
+
+    /// 断点规则列表（UserDefaults JSON，重启保留）。
+    static var breakpointEntries: [BreakpointEntry] {
+        guard let data = UserDefaults.standard.data(forKey: Key.breakpoints),
+              let decoded = try? JSONDecoder().decode([BreakpointEntry].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    static func setBreakpointEntries(_ entries: [BreakpointEntry]) {
+        if let data = try? JSONEncoder().encode(entries) {
+            UserDefaults.standard.set(data, forKey: Key.breakpoints)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Key.breakpoints)
+        }
     }
 
     /// 保存的命名过滤器（抓包页与请求页共用，重启保留）。

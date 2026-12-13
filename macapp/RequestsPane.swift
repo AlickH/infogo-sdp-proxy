@@ -507,6 +507,311 @@ private final class RequestsFilterMenuPresenter: NSObject, ObservableObject {
     }
 }
 
+/// 断点挂起列表轮询：引用计数启停 1 秒定时器，与 NE 的列表拉取兼作心跳。
+@MainActor
+private final class BreakpointStore: ObservableObject {
+    static let shared = BreakpointStore()
+
+    @Published private(set) var pending: [BreakpointPendingInfo] = []
+
+    private var timer: Timer?
+    private var observerCount = 0
+    private var inFlight = false
+
+    private struct Reply: Decodable {
+        let items: [BreakpointPendingInfo]
+    }
+
+    private init() {}
+
+    func acquire() {
+        observerCount += 1
+        guard timer == nil else { return }
+        refresh()
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+    }
+
+    func release() {
+        observerCount = max(0, observerCount - 1)
+        guard observerCount == 0 else { return }
+        timer?.invalidate()
+        timer = nil
+    }
+
+    func refresh() {
+        guard !inFlight else { return }
+        inFlight = true
+        MergedTunnel.fetchMITMBreakpoints { [weak self] data in
+            Task { @MainActor in
+                guard let self else { return }
+                self.inFlight = false
+                guard let data, let reply = try? JSONDecoder().decode(Reply.self, from: data) else { return }
+                if reply.items != self.pending {
+                    self.pending = reply.items
+                }
+            }
+        }
+    }
+
+    func resolve(_ decision: BreakpointDecisionPayload) {
+        MergedTunnel.resolveMITMBreakpoint(decision: decision) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+    }
+}
+
+/// 顶部工具栏断点叶视图：计数徽章 + 挂起列表面板（叶子隔离，不随表格刷新重估）。
+private struct BreakpointToolbarLeaf: View {
+    @ObservedObject private var store = BreakpointStore.shared
+    @State private var showPanel = false
+    @State private var editing: BreakpointPendingInfo?
+
+    var body: some View {
+        Button {
+            showPanel = true
+        } label: {
+            Label(
+                store.pending.isEmpty ? "断点" : "断点 (\(store.pending.count))",
+                systemImage: store.pending.isEmpty ? "pause.circle" : "pause.circle.fill"
+            )
+            .foregroundStyle(store.pending.isEmpty ? Color.primary : Color.orange)
+        }
+        .help(store.pending.isEmpty ? "当前没有挂起的断点" : "\(store.pending.count) 条请求/响应挂起中，点击处理")
+        .onAppear { store.acquire() }
+        .onDisappear { store.release() }
+        .sheet(isPresented: $showPanel) {
+            breakpointPanel
+        }
+        .sheet(item: $editing) { info in
+            BreakpointEditorSheet(info: info)
+        }
+        .transaction { $0.animation = nil }
+    }
+
+    private var breakpointPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("挂起的断点")
+                    .font(.system(size: 13, weight: .semibold))
+                Text("\(store.pending.count)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("关闭") { showPanel = false }
+            }
+            Divider()
+            if store.pending.isEmpty {
+                Text("当前没有挂起的断点。命中规则的请求/响应将在这里出现，可编辑后放行或中止。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(store.pending) { info in
+                            HStack(spacing: 8) {
+                                Text(info.kind == "request" ? "请求" : "响应")
+                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
+                                    .foregroundStyle(.orange)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(info.method.isEmpty ? info.url : "\(info.method) \(info.url)")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Text(info.ruleID)
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if info.headersOnly {
+                                    Text("仅头")
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Button("编辑…") {
+                                    editing = info
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.system(size: 11))
+                            }
+                            .padding(8)
+                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                }
+                .frame(maxHeight: 320)
+            }
+        }
+        .padding(16)
+        .frame(width: 520)
+    }
+}
+
+/// 断点实时编辑器：改方法/URL/状态码/头/正文后放行，或直接中止。
+private struct BreakpointEditorSheet: View {
+    let info: BreakpointPendingInfo
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var method: String
+    @State private var url: String
+    @State private var statusText: String
+    @State private var headerRows: [BreakpointHeaderRow]
+    @State private var bodyText: String
+
+    private struct BreakpointHeaderRow: Identifiable {
+        let id = UUID()
+        var name: String
+        var value: String
+    }
+
+    init(info: BreakpointPendingInfo) {
+        self.info = info
+        _method = State(initialValue: info.method)
+        _url = State(initialValue: info.url)
+        _statusText = State(initialValue: info.status.map(String.init) ?? "")
+        _headerRows = State(initialValue: info.headers.map { BreakpointHeaderRow(name: $0.name, value: $0.value) })
+        let body: String = info.bodyBase64.flatMap { Data(base64Encoded: $0) }
+            .flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        _bodyText = State(initialValue: body)
+    }
+
+    private var isResponse: Bool { info.kind == "response" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text(isResponse ? "响应断点" : "请求断点")
+                    .font(.system(size: 13, weight: .semibold))
+                Text(info.ruleID)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("取消") { dismiss() }
+            }
+            if isResponse {
+                HStack(spacing: 8) {
+                    Text("状态码")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    TextField("", text: $statusText, prompt: Text("200"))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11, design: .monospaced))
+                        .frame(width: 90)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    TextField("方法", text: $method)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11, design: .monospaced))
+                        .frame(width: 110)
+                        .help("请求方法")
+                    TextField("", text: $url, prompt: Text("完整 URL（可改 host/路径）"))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11, design: .monospaced))
+                }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(isResponse ? "响应头" : "请求头")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("加一行") {
+                        headerRows.append(BreakpointHeaderRow(name: "", value: ""))
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 10.5))
+                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach($headerRows) { $row in
+                            HStack(spacing: 6) {
+                                TextField("Name", text: $row.name)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .frame(width: 180)
+                                Text(":")
+                                    .foregroundStyle(.secondary)
+                                TextField("Value", text: $row.value)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                Button {
+                                    headerRows.removeAll { $0.id == row.id }
+                                } label: {
+                                    Image(systemName: "minus.circle")
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 160)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(isResponse ? "响应正文" : "请求正文")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                if info.headersOnly {
+                    Text(info.bodyBase64 == nil
+                         ? "正文超出可编辑上限或为流式响应，本断点仅可编辑状态码与响应头。"
+                         : "仅可编辑状态码与响应头。")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                } else {
+                    TextEditor(text: $bodyText)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .frame(minHeight: 120)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
+                }
+            }
+            HStack(spacing: 10) {
+                Button("中止请求", role: .destructive) {
+                    resolve(action: "abort")
+                }
+                Spacer()
+                Button("原样放行") {
+                    resolve(action: "pass", applyEdits: false)
+                }
+                Button("编辑后放行") {
+                    resolve(action: "pass", applyEdits: true)
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(18)
+        .frame(width: 560)
+    }
+
+    private func resolve(action: String, applyEdits: Bool = true) {
+        var decision = BreakpointDecisionPayload(
+            id: info.id, action: action, method: nil, url: nil,
+            status: nil, headers: nil, bodyBase64: nil)
+        if applyEdits {
+            if !isResponse {
+                decision.method = method.trimmingCharacters(in: .whitespacesAndNewlines)
+                decision.url = url.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                decision.status = Int(statusText.trimmingCharacters(in: .whitespaces))
+            }
+            decision.headers = headerRows.compactMap { row in
+                let name = row.name.trimmingCharacters(in: .whitespaces)
+                guard !name.isEmpty else { return nil }
+                return BreakpointHeader(name: name, value: row.value)
+            }
+            if info.bodyBase64 != nil {
+                decision.bodyBase64 = Data(bodyText.utf8).base64EncodedString()
+            }
+        }
+        BreakpointStore.shared.resolve(decision)
+        dismiss()
+    }
+}
+
 /// 请求页外壳：不观察 RequestsScopeModel / RequestsStore / AppAttributionStore / RequestsSelectionModel，
 /// 切 Tab 与每秒数据刷新均不会触发 .toolbar / .searchable / .navigationTitle 重估，
 /// 彻底避免 SwiftUI 干扰 macOS 26 工具栏 NSSegmentedControl 的液态玻璃滑动动画。
@@ -560,6 +865,9 @@ struct RequestsPane: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 RequestsFilterToolbarLeaf(filterModel: filterModel)
+            }
+            ToolbarItem(placement: .primaryAction) {
+                BreakpointToolbarLeaf()
             }
         }
         .onChange(of: searchOpen) { _, open in

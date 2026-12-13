@@ -81,6 +81,8 @@ enum HTTP1Engine {
         var rewrites: RewriteRuleSet?
         /// MITM 脚本（QuickJS）；nil 表示不跑脚本。
         var script: MITMScriptEngine?
+        /// 交互式断点规则；nil 表示不挂起。
+        var breakpoints: BreakpointRuleSet? = nil
         /// 明文（非 TLS）上游工厂；Map Remote 拉取 http:// 远程 URL 时用，
         /// 与 `upstream`（已跑 TLS 的工厂）共用同一拨号出口。nil 时回退 upstream。
         var plainUpstream: UpstreamFactory? = nil
@@ -549,7 +551,12 @@ enum HTTP1Engine {
             }
             return rewrites.hasOperationScopedMatch(url: requestURL, host: host)
         }()
+        let requestBreakpointRule: BreakpointRule? = {
+            guard let breakpoints = options.breakpoints, let requestURL = url else { return nil }
+            return breakpoints.matchedRequest(url: requestURL, host: host)
+        }()
         let needsReqBodyInspection = (requestBodyRule != nil) || hasReqScript || graphqlProbeWanted
+            || requestBreakpointRule != nil
         if needsReqBodyInspection {
             let reqTE = requestHead.value("Transfer-Encoding")
             let reqCE = requestHead.value("Content-Encoding")
@@ -559,6 +566,9 @@ enum HTTP1Engine {
             let hasExplicitReqCE = !(reqCE ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let scriptReqLimit = hasExplicitReqCE ? Self.bodyRewriteLimit : MITMScriptEngine.maxBodyBytes
             let shouldBufferReqBody: Bool = {
+                if requestBreakpointRule != nil {
+                    return isReqChunked || (declaredLen != nil && declaredLen! >= 0 && declaredLen! <= Self.bodyRewriteLimit)
+                }
                 if requestBodyRule != nil {
                     return isReqChunked || (declaredLen != nil && declaredLen! >= 0 && declaredLen! <= Self.bodyRewriteLimit)
                 }
@@ -778,6 +788,125 @@ enum HTTP1Engine {
             }
         }
 
+        // 交互式断点（请求阶段）：拨号前挂起，等待 App 编辑/放行/中止。
+        if let rule = requestBreakpointRule {
+            let displayBody: Data? = rewrittenRequestBody.map { wire in
+                HTTPBodyDecoder.decodePayload(
+                    wire,
+                    transferEncoding: requestHead.value("Transfer-Encoding"),
+                    contentEncoding: requestHead.value("Content-Encoding"),
+                    maxOutputBytes: Self.bodyRewriteLimit).data
+            }
+            let pendingID = transactionID?.uuidString ?? UUID().uuidString
+            let info = BreakpointPendingInfo(
+                id: pendingID, kind: "request", ruleID: rule.id,
+                url: "\(options.scheme)://\(requestHead.value("Host") ?? dialHost)\(requestHead.target)",
+                method: requestHead.method, status: nil,
+                headers: requestHead.headers.map { BreakpointHeader(name: $0.name, value: $0.value) },
+                bodyBase64: displayBody?.base64EncodedString(),
+                headersOnly: displayBody == nil,
+                startedAt: Date().timeIntervalSince1970)
+            let (release, decision) = await BreakpointCoordinator.shared.suspend(
+                info: info, timeoutSeconds: rule.timeoutSeconds)
+            if let transactionID {
+                switch release {
+                case .timeout:
+                    options.store?.update(transactionID) { $0.notes.append("breakpoint 超时自动放行（\(rule.id)）") }
+                case .heartbeat:
+                    options.store?.update(transactionID) { $0.notes.append("breakpoint 心跳超时自动放行（\(rule.id)）") }
+                case .released:
+                    options.store?.update(transactionID) { $0.notes.append("breakpoint 隧道停止自动放行（\(rule.id)）") }
+                case .overLimit:
+                    options.store?.update(transactionID) { $0.notes.append("breakpoint 并发超限直接放行（\(rule.id)）") }
+                case .decided:
+                    break
+                }
+            }
+            if let decision, decision.action == "abort" {
+                let reason = "breakpoint 用户中止（\(rule.id)）"
+                options.log(reason)
+                if let transactionID {
+                    options.store?.update(transactionID) { $0.notes.append(reason) }
+                    let reqHeaders = requestHead.headers.map { (name: $0.name, value: $0.value) }
+                    storeHeaders(transactionID: transactionID, store: options.store,
+                                 headerStore: options.headerStore,
+                                 request: reqHeaders, response: [])
+                    options.store?.storePreview(
+                        transactionID, requestHeaders: reqHeaders, responseHeaders: [],
+                        headerPolicy: options.previewHeaderPolicy)
+                    options.store?.finish(transactionID, response: nil,
+                                          bytesUp: UInt64(requestHead.headLength),
+                                          bytesDown: 0, error: reason)
+                    storeCapture(transactionID: transactionID, store: options.store,
+                                 capture: options.capture, log: options.log)
+                }
+                client.cancel()
+                return
+            }
+            if let decision, decision.action == "pass" {
+                var edited = false
+                if let newMethod = decision.method,
+                   HTTP1HeadParser.isToken(newMethod), newMethod != requestHead.method {
+                    requestHead = HTTP1Request(
+                        method: newMethod, target: requestHead.target,
+                        version: requestHead.version, headers: requestHead.headers,
+                        headLength: requestHead.headLength)
+                    edited = true
+                }
+                if let newURL = decision.url, let parsed = ParsedURL(newURL) {
+                    requestHead = requestHead
+                        .replacingTarget(parsed.pathAndQuery)
+                        .settingHeader("Host", parsed.authority)
+                    dialHost = parsed.host
+                    dialPort = parsed.port
+                    finalScheme = parsed.scheme
+                    edited = true
+                }
+                if let newHeaders = decision.headers {
+                    let fields = newHeaders.compactMap { header -> HTTP1Field? in
+                        guard HTTP1HeadParser.isToken(header.name),
+                              Self.isSafeHeaderValue(header.value) else { return nil }
+                        return HTTP1Field(name: header.name, value: header.value)
+                    }
+                    requestHead = HTTP1Request(
+                        method: requestHead.method, target: requestHead.target,
+                        version: requestHead.version, headers: fields,
+                        headLength: requestHead.headLength)
+                    if requestHead.value("Host") == nil {
+                        requestHead = requestHead.settingHeader("Host", dialHost)
+                    }
+                    edited = true
+                }
+                if let bodyBase64 = decision.bodyBase64,
+                   rewrittenRequestBody != nil,
+                   let newBody = Data(base64Encoded: bodyBase64) {
+                    rewrittenRequestBody = newBody
+                    requestHead = requestHead
+                        .settingHeader("Content-Length", "\(newBody.count)")
+                        .removingHeader("Transfer-Encoding")
+                        .removingHeader("Content-Encoding")
+                        .removingHeader("Expect")
+                    earlyBody = Data()
+                    edited = true
+                }
+                if edited {
+                    options.log("断点编辑已应用（\(rule.id)）：\(requestHead.method) \(dialHost):\(dialPort)\(requestHead.target)")
+                    if let transactionID {
+                        options.store?.update(transactionID) {
+                            $0.notes.append("breakpoint-edited:\(rule.id)")
+                            $0.request = HTTPTransaction.Request(
+                                method: requestHead.method,
+                                scheme: $0.request.scheme,
+                                host: dialHost, port: dialPort,
+                                path: Self.path(of: requestHead),
+                                userAgent: $0.request.userAgent,
+                                declaredBodyLength: $0.request.declaredBodyLength)
+                        }
+                    }
+                }
+            }
+        }
+
         // URL/请求脚本已应用完。https 引擎改写到 http 目标若继续拨号，会把 TLS
         // 发往明文端口，直接中止并回 502。
         if options.scheme == "https", finalScheme == "http" {
@@ -973,6 +1102,15 @@ enum HTTP1Engine {
                 responseTrailerTap.setCallbackTrailers(trailers)
             },
             wsTap: wsTap,
+            breakpoints: options.breakpoints,
+            breakpointURL: url ?? "",
+            breakpointHost: host,
+            breakpointTransactionID: transactionID?.uuidString,
+            onBreakpointNote: { note in
+                if let transactionID {
+                    options.store?.update(transactionID) { $0.notes.append(note) }
+                }
+            },
             log: options.log)
 
         if responseHead == nil {
@@ -1138,6 +1276,11 @@ enum HTTP1Engine {
         onFirstByte: @escaping @Sendable () -> Void,
         onResponseTrailers: (@Sendable ([(name: String, value: String)]) -> Void)? = nil,
         wsTap: WSFrameTap? = nil,
+        breakpoints: BreakpointRuleSet? = nil,
+        breakpointURL: String = "",
+        breakpointHost: String = "",
+        breakpointTransactionID: String? = nil,
+        onBreakpointNote: (@Sendable (String) -> Void)? = nil,
         log: @escaping @Sendable (String) -> Void)
         async -> (head: HTTP1ResponseHead?, bytesDown: UInt64,
                   bodyPrefix: Data, bodyHandled: Bool) {
@@ -1232,6 +1375,129 @@ enum HTTP1Engine {
                 let isScriptableRespCT = Self.isScriptableBodyContentType(head.contentType)
                 let scriptRespLimit = hasExplicitRespCE ? Self.bodyRewriteLimit : MITMScriptEngine.maxBodyBytes
                 let hasResponseBodySlot = !isHeadRequest && head.status != 204 && head.status != 304 && head.status != 101
+                // 交互式断点（响应阶段）：回写客户端前挂起。
+                // 定长 ≤4 MiB 响应可编辑完整正文；chunked/超限降级为仅编辑状态码与头。
+                if let breakpoints, !breakpointURL.isEmpty, head.status != 101,
+                   let bpRule = breakpoints.matchedResponse(url: breakpointURL, host: breakpointHost) {
+                    let knownLength = head.declaredLength
+                    let fullBodyMode = !origIsChunked && !isHeadRequest
+                        && head.status != 204 && head.status != 304
+                        && knownLength != nil && knownLength! >= 0
+                        && knownLength! <= Self.bodyRewriteLimit
+                    var bpWire: Data?
+                    var bpDisplayBody: Data?
+                    var bpDecodedClean = false
+                    var bpConsumedPrefix: Data?
+                    if fullBodyMode, let declared = knownLength {
+                        let (wire, complete) = await readExactly(
+                            server, count: declared, prefix: bodyPrefix,
+                            label: "断点响应体", log: log)
+                        if complete {
+                            bpWire = wire
+                            let dec = HTTPBodyDecoder.decodePayload(
+                                wire, transferEncoding: origTE, contentEncoding: origCE,
+                                maxOutputBytes: Self.bodyRewriteLimit,
+                                strictDecompression: true)
+                            if dec.decompressionFailed {
+                                bpDisplayBody = wire
+                            } else {
+                                bpDisplayBody = dec.data
+                                bpDecodedClean = true
+                            }
+                        } else {
+                            bpConsumedPrefix = wire
+                            onBreakpointNote?("breakpoint 响应体读取不完整，降级为仅编辑响应头（\(bpRule.id)）")
+                        }
+                    } else if origIsChunked || (knownLength ?? 0) > Self.bodyRewriteLimit {
+                        onBreakpointNote?("breakpoint 响应体降级为仅编辑响应头（\(bpRule.id)）")
+                    }
+                    let headersOnly = bpDisplayBody == nil
+                    let info = BreakpointPendingInfo(
+                        id: breakpointTransactionID ?? UUID().uuidString,
+                        kind: "response", ruleID: bpRule.id,
+                        url: breakpointURL, method: "",
+                        status: finalHead.status,
+                        headers: finalHead.headers.map { BreakpointHeader(name: $0.name, value: $0.value) },
+                        bodyBase64: bpDisplayBody?.base64EncodedString(),
+                        headersOnly: headersOnly,
+                        startedAt: Date().timeIntervalSince1970)
+                    let (release, decision) = await BreakpointCoordinator.shared.suspend(
+                        info: info, timeoutSeconds: bpRule.timeoutSeconds)
+                    switch release {
+                    case .timeout:
+                        onBreakpointNote?("breakpoint 响应超时自动放行（\(bpRule.id)）")
+                    case .heartbeat:
+                        onBreakpointNote?("breakpoint 响应心跳超时自动放行（\(bpRule.id)）")
+                    case .released:
+                        onBreakpointNote?("breakpoint 响应隧道停止自动放行（\(bpRule.id)）")
+                    case .overLimit:
+                        onBreakpointNote?("breakpoint 响应并发超限直接放行（\(bpRule.id)）")
+                    case .decided:
+                        break
+                    }
+                    if let decision, decision.action == "abort" {
+                        onBreakpointNote?("breakpoint 响应用户中止（\(bpRule.id)）")
+                        log("breakpoint 响应中止（\(bpRule.id)）")
+                        return (finalHead, forwardedBytes, Data(), true)
+                    }
+                    var bpEdited = false
+                    if let decision, decision.action == "pass" {
+                        if let newStatus = decision.status,
+                           (100...599).contains(newStatus), newStatus != finalHead.status {
+                            finalHead = HTTP1ResponseHead(
+                                status: newStatus, version: finalHead.version,
+                                headers: finalHead.headers, headLength: finalHead.headLength)
+                            rewritten = true
+                            bpEdited = true
+                        }
+                        if let newHeaders = decision.headers {
+                            let fields = newHeaders.compactMap { header -> HTTP1Field? in
+                                guard HTTP1HeadParser.isToken(header.name),
+                                      Self.isSafeHeaderValue(header.value) else { return nil }
+                                return HTTP1Field(name: header.name, value: header.value)
+                            }
+                            finalHead = HTTP1ResponseHead(
+                                status: finalHead.status, version: finalHead.version,
+                                headers: fields, headLength: finalHead.headLength)
+                            rewritten = true
+                            bpEdited = true
+                        }
+                        if bpEdited {
+                            onBreakpointNote?("breakpoint-response-edited:\(bpRule.id)")
+                        }
+                    }
+                    if let wire = bpWire, let displayBody = bpDisplayBody {
+                        let editedBody: Data? = decision?.bodyBase64.flatMap { Data(base64Encoded: $0) }
+                        let bodyToSend = editedBody ?? displayBody
+                        var sendHead = finalHead
+                        if editedBody != nil || bpDecodedClean {
+                            if bpDecodedClean || editedBody != nil {
+                                sendHead = sendHead
+                                    .removingHeader("Content-Encoding")
+                                    .removingHeader("Transfer-Encoding")
+                            }
+                        }
+                        sendHead = sendHead.settingHeader("Content-Length", "\(bodyToSend.count)")
+                        let headData = sendHead.serialized()
+                        do {
+                            try await client.send(headData + bodyToSend)
+                        } catch {
+                            log("发送断点响应失败：\(error)")
+                        }
+                        return (sendHead, forwardedBytes + UInt64(headData.count + bodyToSend.count), Data(), true)
+                    }
+                    if let consumed = bpConsumedPrefix {
+                        let headData = finalHead.serialized()
+                        do {
+                            try await client.send(headData + consumed)
+                        } catch {
+                            log("发送降级断点响应头失败：\(error)")
+                            return (finalHead, forwardedBytes, Data(), true)
+                        }
+                        return (finalHead, forwardedBytes + UInt64(headData.count + consumed.count), consumed, false)
+                    }
+                    // headersOnly 且未消费正文：继续下方原有流程（finalHead 已就地编辑）。
+                }
                 let isEventStream = HTTPBodyDecoder.primaryMIME(from: head.contentType) == "text/event-stream"
                 if isEventStream, hasRespBodyRule || hasRespScript {
                     log("响应为 text/event-stream，不缓冲正文，流式透传")

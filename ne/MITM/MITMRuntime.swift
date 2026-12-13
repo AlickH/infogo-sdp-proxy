@@ -21,10 +21,12 @@ final class MITMRuntime: @unchecked Sendable {
     let hostList: MITMHostList
     let capture: CaptureConfig
     let rewrite: RewriteConfig
+    let breakpoints: BreakpointConfig
     /// 编译后的 HTTP 规则（UA / URL-REGEX）。
     let httpRules: HTTPRuleEngine.Compiled?
     /// 编译后的改写规则。
     private let rewriteRules: RewriteRuleSet?
+    private let breakpointRules: BreakpointRuleSet?
     /// 最近事务。没有启用抓包也保留，用于「最近请求」列表。
     let transactions = TransactionStore()
 
@@ -98,20 +100,25 @@ final class MITMRuntime: @unchecked Sendable {
         let (mitm, mitmIssues) = MITMConfig.parse(cfg["mitm"] as? [String: Any])
         let (capture, captureIssues) = CaptureConfig.parse(cfg["capture"] as? [String: Any])
         let (rewrite, rewriteIssues) = RewriteConfig.parse(cfg["rewrite"])
+        let (breakpoints, breakpointIssues) = BreakpointConfig.parse(cfg["breakpoints"])
         issues.append(contentsOf: mitmIssues)
         issues.append(contentsOf: captureIssues)
         issues.append(contentsOf: rewriteIssues)
+        issues.append(contentsOf: breakpointIssues)
 
         self.mitm = mitm
         self.hostList = mitm.hostList
         self.capture = capture
         self.rewrite = rewrite
+        self.breakpoints = breakpoints
         self.sessionsRoot = sessionsRoot
 
         let (compiled, ruleErrors) = HTTPRuleEngine.compile(lines: ruleLines)
         self.httpRules = compiled.isEmpty ? nil : compiled
         let compiledRewrites = rewrite.compiled()
         self.rewriteRules = compiledRewrites.isEmpty ? nil : compiledRewrites
+        let compiledBreakpoints = breakpoints.compiled()
+        self.breakpointRules = compiledBreakpoints.isEmpty ? nil : compiledBreakpoints
         for error in ruleErrors {
             issues.append(.error("rules.http", error.description))
         }
@@ -519,6 +526,7 @@ final class MITMRuntime: @unchecked Sendable {
             previewHeaderPolicy: previewPolicy,
             capture: capture.0,
             rewrites: rewriteRules,
+            breakpoints: breakpointRules,
             script: script,
             upstreamRootCA: upstreamRootCA,
             rules: httpRules,

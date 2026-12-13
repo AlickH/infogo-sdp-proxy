@@ -48,6 +48,8 @@ enum MITMInterceptor {
         let capture: CaptureRecorder?
         /// 改写规则；nil 表示不改写。
         let rewrites: RewriteRuleSet?
+        /// 交互式断点规则；nil 表示不挂起。
+        var breakpoints: BreakpointRuleSet? = nil
         /// MITM 脚本；nil 表示不跑。
         let script: MITMScriptEngine?
         /// 上游信任根（DER）。nil 表示用系统信任库。
@@ -241,6 +243,7 @@ enum MITMInterceptor {
                     capture: context.capture,
                     rewrites: context.rewrites,
                     script: context.script,
+                    breakpoints: context.breakpoints,
                     plainUpstream: plainUpstream,
                     log: { message in log("\(sni) \(message)") })
             },

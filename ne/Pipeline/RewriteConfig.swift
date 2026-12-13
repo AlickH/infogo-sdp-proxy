@@ -181,6 +181,168 @@ struct RewriteConfig: Equatable {
     }
 }
 
+/// 一条交互式断点规则：命中 URL 在转发前挂起，等待 App 编辑/放行。
+struct BreakpointRule: Identifiable, Equatable {
+    let id: String
+    /// 匹配完整 URL 的正则。
+    let match: String
+    /// 只对这些 host 生效；空表示全部。
+    let hosts: [String]
+    let enabled: Bool
+    let onRequest: Bool
+    let onResponse: Bool
+    /// 单条断点等待秒数，超时自动放行并记 notes。
+    let timeoutSeconds: Int
+    let comment: String
+
+    init(id: String, match: String, hosts: [String] = [], enabled: Bool = true,
+         onRequest: Bool = true, onResponse: Bool = false,
+         timeoutSeconds: Int = 45, comment: String = "") {
+        self.id = id
+        self.match = match
+        self.hosts = hosts
+        self.enabled = enabled
+        self.onRequest = onRequest
+        self.onResponse = onResponse
+        self.timeoutSeconds = timeoutSeconds
+        self.comment = comment
+    }
+}
+
+/// 断点规则集合（`ne-config.json` 的 `breakpoints` 数组）。
+struct BreakpointConfig: Equatable {
+    var rules: [BreakpointRule] = []
+
+    func compiled() -> BreakpointRuleSet {
+        BreakpointRuleSet(rules: rules)
+    }
+
+    static func parse(_ raw: Any?) -> (config: BreakpointConfig, issues: [ConfigIssue]) {
+        var config = BreakpointConfig()
+        var issues: [ConfigIssue] = []
+        guard let raw else { return (config, issues) }
+        guard let list = raw as? [[String: Any]] else {
+            issues.append(.error("breakpoints", "期望对象数组，得到 \(type(of: raw))；已忽略"))
+            return (config, issues)
+        }
+        var seenIDs = Set<String>()
+        for (index, item) in list.enumerated() {
+            let path = "breakpoints[\(index)]"
+            guard let id = (item["id"] as? String)?.trimmingCharacters(in: .whitespaces),
+                  !id.isEmpty else {
+                issues.append(.error(path + ".id", "缺少 id；已跳过"))
+                continue
+            }
+            guard seenIDs.insert(id).inserted else {
+                issues.append(.error(path + ".id", "id「\(id)」重复；已跳过"))
+                continue
+            }
+            guard let match = item["match"] as? String, !match.isEmpty else {
+                issues.append(.error(path + ".match", "缺少 match 正则；已跳过"))
+                continue
+            }
+            do {
+                _ = try NSRegularExpression(pattern: match)
+            } catch {
+                issues.append(.error(path + ".match",
+                                     "正则无法编译：\(error.localizedDescription)；已跳过"))
+                continue
+            }
+            let hosts = (item["hosts"] as? [String])?
+                .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                .filter { !$0.isEmpty } ?? []
+            let onRequest = (item["on-request"] as? Bool) ?? true
+            let onResponse = (item["on-response"] as? Bool) ?? false
+            guard onRequest || onResponse else {
+                issues.append(.error(path, "on-request 与 on-response 至少启用一项；已跳过"))
+                continue
+            }
+            let rawTimeout = (item["timeout-seconds"] as? Int)
+                ?? (item["timeout-seconds"] as? NSNumber)?.intValue
+                ?? (item["timeout-seconds"] as? String).flatMap(Int.init)
+            let timeout = min(600, max(5, rawTimeout ?? 45))
+            let comment = (item["comment"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            config.rules.append(BreakpointRule(
+                id: id, match: match, hosts: hosts,
+                enabled: (item["enabled"] as? Bool) ?? true,
+                onRequest: onRequest, onResponse: onResponse,
+                timeoutSeconds: timeout, comment: comment))
+        }
+        return (config, issues)
+    }
+}
+
+/// 编译后断点规则集：正则只编译一次，匹配逻辑与改写规则一致。
+struct BreakpointRuleSet {
+    struct Compiled {
+        let rule: BreakpointRule
+        let regex: NSRegularExpression?
+        let exactHosts: Set<String>
+        let suffixHosts: [String]
+        let hasHostFilter: Bool
+    }
+
+    private let items: [Compiled]
+
+    init(rules: [BreakpointRule]) {
+        var compiledItems: [Compiled] = []
+        compiledItems.reserveCapacity(rules.count)
+        for rule in rules {
+            let regex = try? NSRegularExpression(pattern: rule.match)
+            var exact: Set<String> = []
+            var suffixes: [String] = []
+            for pattern in rule.hosts {
+                if pattern.hasPrefix("*.") {
+                    suffixes.append(String(pattern.dropFirst(1)))
+                } else {
+                    exact.insert(pattern)
+                }
+            }
+            compiledItems.append(Compiled(
+                rule: rule, regex: regex, exactHosts: exact,
+                suffixHosts: suffixes, hasHostFilter: !rule.hosts.isEmpty))
+        }
+        self.items = compiledItems
+    }
+
+    var isEmpty: Bool { items.isEmpty }
+
+    /// 命中该 URL/host 且启用了请求阶段的第一条规则。
+    func matchedRequest(url: String, host: String) -> BreakpointRule? {
+        firstMatch(url: url, host: host) { $0.onRequest }
+    }
+
+    /// 命中该 URL/host 且启用了响应阶段的第一条规则。
+    func matchedResponse(url: String, host: String) -> BreakpointRule? {
+        firstMatch(url: url, host: host) { $0.onResponse }
+    }
+
+    private func firstMatch(url: String, host: String,
+                            stage: (BreakpointRule) -> Bool) -> BreakpointRule? {
+        guard !items.isEmpty else { return nil }
+        let lowerHost = host.lowercased()
+        let urlRange = NSRange(location: 0, length: url.utf16.count)
+        for item in items {
+            guard item.rule.enabled, stage(item.rule) else { continue }
+            if item.hasHostFilter {
+                var allowed = item.exactHosts.contains(lowerHost)
+                if !allowed {
+                    for suffix in item.suffixHosts {
+                        if lowerHost.hasSuffix(suffix) { allowed = true; break }
+                    }
+                }
+                guard allowed else { continue }
+            }
+            guard let regex = item.regex else { continue }
+            if regex.firstMatch(in: url, options: [], range: urlRange) != nil {
+                return item.rule
+            }
+        }
+        return nil
+    }
+}
+
 /// 编译后的改写规则集：正则只编译一次。
 struct RewriteRuleSet {
     struct Compiled {
