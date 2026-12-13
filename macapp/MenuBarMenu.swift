@@ -1508,6 +1508,9 @@ final class FlameAppControlServer: @unchecked Sendable {
     }
 
     private func reconcileListener() {
+        Task { @MainActor in
+            FlameAgentSkillManager.shared.syncInstalledRuntimeConfigs()
+        }
         guard let desired = desiredEndpoint() else {
             if listener != nil {
                 listener?.cancel()
