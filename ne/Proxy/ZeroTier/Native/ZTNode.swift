@@ -1098,20 +1098,31 @@ final class ZTNode: @unchecked Sendable {
     }
 
     private func sendMulticastGatherToRoots() {
-        var body = Data(capacity: 8 + 6 + 4 + 4)
+        lock.lock()
+        let comRaw = (config?.comRaw?.isEmpty ?? true) ? nil : config?.comRaw
+        let roots = rootAddresses.compactMap { peers[$0] }
+        let ctrl = peers[ZTAddress.controller(ofNetworkID: networkID)]
+        lock.unlock()
+
+        var body = Data(capacity: 8 + 1 + 6 + 4 + 4 + (comRaw?.count ?? 0))
         appendBE64(&body, networkID)
+        body.append(comRaw != nil ? 0x01 : 0x00) // flags (bit 0 = COM follows)
         body.append(contentsOf: [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
         body.append(Data(count: 4)) // ADI = 0
         var gatherLimit = UInt32(16).bigEndian
         Swift.withUnsafeBytes(of: &gatherLimit) { body.append(contentsOf: $0) }
+        if let comRaw {
+            body.append(comRaw)
+        }
 
-        lock.lock()
-        let roots = rootAddresses.compactMap { peers[$0] }
-        lock.unlock()
-        for r in roots {
-            let pkt = ZTPacket(destination: r.identity.address, source: identity.address,
+        var targets = roots
+        if let ctrl, !targets.contains(where: { $0.identity.address == ctrl.identity.address }) {
+            targets.append(ctrl)
+        }
+        for t in targets {
+            let pkt = ZTPacket(destination: t.identity.address, source: identity.address,
                                verb: .multicastGather, payload: body)
-            sendPacket(pkt, to: r)
+            sendPacket(pkt, to: t)
         }
     }
 
@@ -1194,8 +1205,16 @@ final class ZTNode: @unchecked Sendable {
         }
         lock.unlock()
 
-        guard (try? pkt.dearmor(sharedKey: peer.sharedKey)) != nil,
-              (try? pkt.uncompress()) != nil else { return }
+        let rawCipher = pkt.cipher.rawValue
+        do {
+            try pkt.dearmor(sharedKey: peer.sharedKey)
+            try pkt.uncompress()
+        } catch ZTError.unsupportedCipher {
+            Diag.log("zerotier", "丢弃不支持的加密套件 cipher=\(rawCipher) src=\(srcAddr)")
+            return
+        } catch {
+            return
+        }
 
         // Per-peer 防重放校验（仅在 Poly1305 认证通过后记录 packetID）
         lock.lock()
@@ -1303,17 +1322,38 @@ final class ZTNode: @unchecked Sendable {
             extAckAndReturn()
 
         case .multicastFrame:
-            guard payload.count >= 21 else { return }
+            guard payload.count >= 9 else { return }
             let nwid = readBE64(payload, 0)
             guard nwid == networkID else { return }
+            let mcastFlags = payload[payload.startIndex + 8]
+            var pos = 9
+            if mcastFlags & 0x01 != 0 {
+                guard let (com, consumed) = try? ZTCertificateOfMembership.parse(payload, offset: pos),
+                      consumed > 0 else { return }
+                installCOM(com, raw: Data(payload[(payload.startIndex + pos)..<(payload.startIndex + pos + consumed)]))
+                pos += consumed
+            }
             guard peerAllowedOnNetwork(srcAddr, identity: peer.identity) else {
                 sendNeedCredentials(to: peer, endpoint: srcEP, inReVerb: pkt.verb, packetID: pkt.packetID)
                 return
             }
-            let dstMAC = Data(payload[9..<15])
-            let etherType = readBE16(payload, 19)
-            let ethPayload = Data(payload.dropFirst(21))
-            let srcMAC = ZTIPLink.virtualMAC(networkID: nwid, address: srcAddr)
+            if mcastFlags & 0x02 != 0 {
+                guard payload.count - pos >= 4 else { return }
+                pos += 4 // gatherLimit
+            }
+            var srcMAC = ZTIPLink.virtualMAC(networkID: nwid, address: srcAddr)
+            if mcastFlags & 0x04 != 0 {
+                guard payload.count - pos >= 6 else { return }
+                let sBase = payload.startIndex + pos
+                srcMAC = Data(payload[sBase..<(sBase + 6)])
+                pos += 6
+            }
+            guard payload.count - pos >= 12 else { return }
+            let dBase = payload.startIndex + pos
+            let dstMAC = Data(payload[dBase..<(dBase + 6)])
+            pos += 10 // dstMAC (6) + ADI (4)
+            let etherType = readBE16(payload, pos)
+            let ethPayload = Data(payload.dropFirst(pos + 2))
             let frame = ZTRuleFrame(sourceMAC: srcMAC, destinationMAC: dstMAC, etherType: etherType, payload: ethPayload)
             guard inboundRuleGate(frame: frame, sourceZT: srcAddr) else { return }
             deliverL2ToIPLink(srcMAC: srcMAC, etherType: etherType, payload: ethPayload)

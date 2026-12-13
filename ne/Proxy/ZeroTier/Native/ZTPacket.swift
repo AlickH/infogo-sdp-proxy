@@ -1,3 +1,4 @@
+import CommonCrypto
 import Compression
 import CryptoKit
 import Foundation
@@ -199,10 +200,14 @@ struct ZTPacket: Sendable {
         }
     }
 
-    /// 解封并校验 Poly1305 认证标签。
+    /// 解封并校验认证标签（支持 Poly1305+Salsa20/12 与 AES-GMAC-SIV）。
     mutating func dearmor(sharedKey: Data) throws {
         guard sharedKey.count >= 32, data.count >= Self.minSize else { throw ZTError.invalidPacket }
         let suite = cipher
+        if suite == .aesGMACSIV {
+            try dearmorAESGMACSIV(sharedKey: sharedKey)
+            return
+        }
         guard suite == .c25519Poly1305None || suite == .c25519Poly1305Salsa2012 else {
             throw ZTError.unsupportedCipher
         }
@@ -244,6 +249,191 @@ struct ZTPacket: Sendable {
             }
         }
         guard macOK else { throw ZTError.invalidPacket }
+    }
+
+    // MARK: - AES-GMAC-SIV (CipherSuite = 3)
+
+    /// 从 48 字节共享密钥派生 AES-GMAC-SIV 认证密钥 K0 与加密密钥 K1
+    /// （对齐 ZeroTier SP 800-108 KBKDF / `zerotier-go/internal/ztcrypto/gmac_siv.go`）。
+    private static func deriveGMACSIVKeys(_ sharedKey: Data) -> (k0: Data, k1: Data) {
+        let master = SymmetricKey(data: sharedKey.prefix(48))
+        func derive(_ label: UInt8) -> Data {
+            let msg: [UInt8] = [
+                0x00, 0x00, 0x00, 0x00,
+                0x5A, 0x54, label,
+                0x00, 0x00,
+                0x00, 0x00, 0x01, 0x80,
+            ]
+            let mac = HMAC<SHA384>.authenticationCode(for: msg, using: master)
+            return Data(mac.prefix(32))
+        }
+        return (derive(UInt8(ascii: "0")), derive(UInt8(ascii: "1")))
+    }
+
+    private static func aes256ECB(key: Data, block16: Data, encrypt: Bool) throws -> Data {
+        guard key.count == kCCKeySizeAES256, block16.count == kCCBlockSizeAES128 else {
+            throw ZTError.invalidPacket
+        }
+        var out = Data(count: kCCBlockSizeAES128)
+        var outLen = 0
+        let status: CCCryptorStatus = out.withUnsafeMutableBytes { outBuf in
+            block16.withUnsafeBytes { inBuf in
+                key.withUnsafeBytes { keyBuf in
+                    CCCrypt(
+                        CCOperation(encrypt ? kCCEncrypt : kCCDecrypt),
+                        CCAlgorithm(kCCAlgorithmAES),
+                        CCOptions(kCCOptionECBMode),
+                        keyBuf.baseAddress, kCCKeySizeAES256,
+                        nil,
+                        inBuf.baseAddress, kCCBlockSizeAES128,
+                        outBuf.baseAddress, kCCBlockSizeAES128,
+                        &outLen
+                    )
+                }
+            }
+        }
+        guard status == kCCSuccess, outLen == kCCBlockSizeAES128 else {
+            throw ZTError.invalidPacket
+        }
+        return out
+    }
+
+    private static func aes256CTR(key: Data, iv16: Data, input: Data) throws -> Data {
+        guard key.count == kCCKeySizeAES256, iv16.count == kCCBlockSizeAES128 else {
+            throw ZTError.invalidPacket
+        }
+        if input.isEmpty { return Data() }
+        var cryptor: CCCryptorRef?
+        let createStatus: CCCryptorStatus = key.withUnsafeBytes { keyBuf in
+            iv16.withUnsafeBytes { ivBuf in
+                CCCryptorCreateWithMode(
+                    CCOperation(kCCEncrypt),
+                    CCMode(kCCModeCTR),
+                    CCAlgorithm(kCCAlgorithmAES),
+                    CCPadding(ccNoPadding),
+                    ivBuf.baseAddress,
+                    keyBuf.baseAddress, kCCKeySizeAES256,
+                    nil, 0, 0,
+                    CCModeOptions(kCCModeOptionCTR_BE),
+                    &cryptor
+                )
+            }
+        }
+        guard createStatus == kCCSuccess, let cryptor else {
+            throw ZTError.invalidPacket
+        }
+        defer { CCCryptorRelease(cryptor) }
+
+        var out = Data(count: input.count)
+        var outLen = 0
+        let updateStatus: CCCryptorStatus = out.withUnsafeMutableBytes { outBuf in
+            input.withUnsafeBytes { inBuf in
+                CCCryptorUpdate(
+                    cryptor,
+                    inBuf.baseAddress, input.count,
+                    outBuf.baseAddress, input.count,
+                    &outLen
+                )
+            }
+        }
+        guard updateStatus == kCCSuccess, outLen == input.count else {
+            throw ZTError.invalidPacket
+        }
+        return out
+    }
+
+    private static func gmacSIVFoldedTag(k0: Data, iv8: Data, aad: Data, plaintext: Data) throws -> Data {
+        guard k0.count == 32, iv8.count == 8 else { throw ZTError.invalidPacket }
+        var nonce12 = Data(capacity: 12)
+        nonce12.append(iv8)
+        nonce12.append(contentsOf: [0, 0, 0, 0])
+
+        let paddedAADLen = (aad.count + 15) & ~15
+        var gmacInput = Data(capacity: paddedAADLen + plaintext.count)
+        gmacInput.append(aad)
+        if paddedAADLen > aad.count {
+            gmacInput.append(Data(count: paddedAADLen - aad.count))
+        }
+        gmacInput.append(plaintext)
+
+        let sealed = try AES.GCM.seal(
+            Data(),
+            using: SymmetricKey(data: k0),
+            nonce: AES.GCM.Nonce(data: nonce12),
+            authenticating: gmacInput
+        )
+        let tag = [UInt8](sealed.tag)
+        guard tag.count == 16 else { throw ZTError.invalidPacket }
+        var folded = Data(count: 8)
+        for i in 0..<8 {
+            folded[i] = tag[i] ^ tag[8 + i]
+        }
+        return folded
+    }
+
+    private mutating func dearmorAESGMACSIV(sharedKey: Data) throws {
+        guard sharedKey.count >= 48, data.count >= Self.minSize else {
+            throw ZTError.invalidPacket
+        }
+        let (k0, k1) = Self.deriveGMACSIVKeys(sharedKey)
+        let base = data.startIndex
+
+        var opaque = Data(capacity: 16)
+        opaque.append(data[base..<(base + 8)])
+        opaque.append(data[(base + Self.macOffset)..<(base + Self.verbOffset)])
+
+        let synthetic = try Self.aes256ECB(key: k1, block16: opaque, encrypt: false)
+        var ctr = opaque
+        ctr[12] &= 0x7F
+
+        let ciphertext = Data(data[(base + Self.verbOffset)..<data.endIndex])
+        let plaintext = try Self.aes256CTR(key: k1, iv16: ctr, input: ciphertext)
+
+        var aad = Data(data[(base + Self.destOffset)..<(base + Self.macOffset)])
+        aad[10] &= 0xF8
+
+        let expectedFolded = try Self.gmacSIVFoldedTag(
+            k0: k0,
+            iv8: Data(synthetic[0..<8]),
+            aad: aad,
+            plaintext: plaintext
+        )
+        var diff: UInt8 = 0
+        for i in 0..<8 {
+            diff |= expectedFolded[i] ^ synthetic[8 + i]
+        }
+        guard diff == 0 else { throw ZTError.invalidPacket }
+
+        data.replaceSubrange((base + Self.verbOffset)..<data.endIndex, with: plaintext)
+    }
+
+    /// 使用 AES-GMAC-SIV（cipher=3）封装报文（与 `zerotier-go/packet.go` `armorAESWithKeys` 对齐）。
+    mutating func armorAESGMACSIV(sharedKey: Data) throws {
+        guard sharedKey.count >= 48, data.count >= Self.minSize else {
+            throw ZTError.invalidPacket
+        }
+        cipher = .aesGMACSIV
+        let (k0, k1) = Self.deriveGMACSIVKeys(sharedKey)
+        let base = data.startIndex
+
+        let iv8 = Data(data[base..<(base + 8)])
+        var aad = Data(data[(base + Self.destOffset)..<(base + Self.macOffset)])
+        aad[10] &= 0xF8
+        let plaintext = Data(data[(base + Self.verbOffset)..<data.endIndex])
+
+        let folded = try Self.gmacSIVFoldedTag(k0: k0, iv8: iv8, aad: aad, plaintext: plaintext)
+        var synthetic = Data(capacity: 16)
+        synthetic.append(iv8)
+        synthetic.append(folded)
+
+        let opaque = try Self.aes256ECB(key: k1, block16: synthetic, encrypt: true)
+        var ctr = opaque
+        ctr[12] &= 0x7F
+        let ciphertext = try Self.aes256CTR(key: k1, iv16: ctr, input: plaintext)
+
+        data.replaceSubrange(base..<(base + 8), with: opaque[0..<8])
+        data.replaceSubrange((base + Self.macOffset)..<(base + Self.verbOffset), with: opaque[8..<16])
+        data.replaceSubrange((base + Self.verbOffset)..<data.endIndex, with: ciphertext)
     }
 }
 
