@@ -1498,17 +1498,23 @@ private struct RequestsNativeTableView: NSViewRepresentable {
         }
 
         static let columnSpecs: [ColumnSpec] = [
+            .init(id: RequestsColumn.index.rawValue, title: "#", minWidth: 34, idealWidth: 42, sortKey: nil),
             .init(id: RequestsColumn.target.rawValue, title: "目标", minWidth: 160, idealWidth: 240, sortKey: "target"),
+            .init(id: "app", title: "应用程序", minWidth: 80, idealWidth: 98, sortKey: nil),
+            .init(id: RequestsColumn.method.rawValue, title: "方法", minWidth: 48, idealWidth: 58, sortKey: "method"),
             .init(id: RequestsColumn.state.rawValue, title: "状态", minWidth: 58, idealWidth: 74, sortKey: "state"),
             .init(id: RequestsColumn.proto.rawValue, title: "协议", minWidth: 56, idealWidth: 72, sortKey: "proto"),
             .init(id: RequestsColumn.policy.rawValue, title: "策略", minWidth: 72, idealWidth: 98, sortKey: "policy"),
-            .init(id: RequestsColumn.bytesIn.rawValue, title: "已下载", minWidth: 56, idealWidth: 68, sortKey: "bytesIn"),
-            .init(id: RequestsColumn.duration.rawValue, title: "耗时", minWidth: 48, idealWidth: 58, sortKey: "duration"),
-            .init(id: "app", title: "应用程序", minWidth: 80, idealWidth: 98, sortKey: nil),
             .init(id: RequestsColumn.startedAt.rawValue, title: "开始时间", minWidth: 64, idealWidth: 74, sortKey: "startedAt"),
+            .init(id: RequestsColumn.duration.rawValue, title: "耗时", minWidth: 48, idealWidth: 58, sortKey: "duration"),
+            .init(id: RequestsColumn.bytesOut.rawValue, title: "已上传", minWidth: 56, idealWidth: 68, sortKey: "bytesOut", defaultHidden: true),
+            .init(id: RequestsColumn.bytesIn.rawValue, title: "已下载", minWidth: 56, idealWidth: 68, sortKey: "bytesIn"),
+            .init(id: RequestsColumn.ssl.rawValue, title: "SSL", minWidth: 48, idealWidth: 60, sortKey: "ssl"),
+            .init(id: RequestsColumn.edited.rawValue, title: "已改写", minWidth: 48, idealWidth: 56, sortKey: "edited"),
+            .init(id: RequestsColumn.tools.rawValue, title: "工具", minWidth: 72, idealWidth: 96, sortKey: "tools"),
+            .init(id: RequestsColumn.comment.rawValue, title: "备注", minWidth: 96, idealWidth: 140, sortKey: "comment"),
             .init(id: RequestsColumn.port.rawValue, title: "端口", minWidth: 44, idealWidth: 52, sortKey: "port", defaultHidden: true),
             .init(id: "device", title: "来源设备", minWidth: 84, idealWidth: 104, sortKey: nil, defaultHidden: true),
-            .init(id: RequestsColumn.bytesOut.rawValue, title: "已上传", minWidth: 56, idealWidth: 68, sortKey: "bytesOut", defaultHidden: true),
             .init(id: RequestsColumn.downloadRate.rawValue, title: "下载速率", minWidth: 62, idealWidth: 80, sortKey: "downloadRate", defaultHidden: true),
             .init(id: RequestsColumn.uploadRate.rawValue, title: "上传速率", minWidth: 62, idealWidth: 80, sortKey: "uploadRate", defaultHidden: true),
             .init(id: RequestsColumn.remote.rawValue, title: "对端", minWidth: 100, idealWidth: 140, sortKey: "remote", defaultHidden: true),
@@ -1758,6 +1764,11 @@ private struct RequestsNativeTableView: NSViewRepresentable {
             case \RequestRow.duration: key = "duration"
             case \RequestRow.startedAt: key = "startedAt"
             case \RequestRow.endedAt: key = "endedAt"
+            case \RequestRow.methodText: key = "method"
+            case \RequestRow.sslText: key = "ssl"
+            case \RequestRow.editedText: key = "edited"
+            case \RequestRow.toolsText: key = "tools"
+            case \RequestRow.commentText: key = "comment"
             default: return
             }
             let desc = [NSSortDescriptor(key: key, ascending: first.order == .forward)]
@@ -1864,6 +1875,11 @@ private struct RequestsNativeTableView: NSViewRepresentable {
             case "state": comparator = KeyPathComparator(\RequestRow.state, order: order)
             case "duration": comparator = KeyPathComparator(\RequestRow.duration, order: order)
             case "endedAt": comparator = KeyPathComparator(\RequestRow.endedAt, order: order)
+            case "method": comparator = KeyPathComparator(\RequestRow.methodText, order: order)
+            case "ssl": comparator = KeyPathComparator(\RequestRow.sslText, order: order)
+            case "edited": comparator = KeyPathComparator(\RequestRow.editedText, order: order)
+            case "tools": comparator = KeyPathComparator(\RequestRow.toolsText, order: order)
+            case "comment": comparator = KeyPathComparator(\RequestRow.commentText, order: order)
             default: comparator = KeyPathComparator(\RequestRow.startedAt, order: order)
             }
             onSortChange([comparator])
@@ -1890,6 +1906,12 @@ private struct RequestsNativeTableView: NSViewRepresentable {
             let item = tabRows[row]
 
             switch colID {
+            case RequestsColumn.index.rawValue:
+                let cell = textCell(tableView, id: "cell.numRight", font: Self.digit11, alignment: .right, lineBreak: .byClipping)
+                cell.label.stringValue = String(row + 1)
+                cell.label.textColor = .secondaryLabelColor
+                return cell
+
             case RequestsColumn.target.rawValue:
                 let id = NSUserInterfaceItemIdentifier("cell.target")
                 let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? RequestTargetCellView)
@@ -1998,6 +2020,66 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                 let cell = textCell(tableView, id: "cell.numRight", font: Self.digit11, alignment: .right, lineBreak: .byClipping)
                 cell.label.stringValue = item.endedAtText
                 cell.label.textColor = item.endedAt > 0 ? .labelColor : .tertiaryLabelColor
+                return cell
+
+            case RequestsColumn.method.rawValue:
+                let cell = textCell(tableView, id: "cell.monoLeft", font: Self.mono11, alignment: .left, lineBreak: .byClipping)
+                let m = item.methodText
+                cell.label.stringValue = m
+                switch m {
+                case "GET", "HEAD": cell.label.textColor = .systemBlue
+                case "POST": cell.label.textColor = .systemGreen
+                case "PUT", "PATCH": cell.label.textColor = .systemOrange
+                case "DELETE": cell.label.textColor = .systemRed
+                case "—": cell.label.textColor = .tertiaryLabelColor
+                default: cell.label.textColor = .labelColor
+                }
+                return cell
+
+            case RequestsColumn.ssl.rawValue:
+                let cell = textCell(tableView, id: "cell.textLeft", font: Self.sys11, alignment: .left, lineBreak: .byClipping)
+                let s = item.sslText
+                cell.label.stringValue = s
+                switch s {
+                case "已解密": cell.label.textColor = .systemPurple
+                case "TLS": cell.label.textColor = .systemGreen
+                case "明文": cell.label.textColor = .secondaryLabelColor
+                default: cell.label.textColor = .tertiaryLabelColor
+                }
+                return cell
+
+            case RequestsColumn.edited.rawValue:
+                let cell = textCell(tableView, id: "cell.textLeft", font: Self.sys11, alignment: .left, lineBreak: .byClipping)
+                cell.label.stringValue = item.editedText
+                cell.label.textColor = item.isEdited ? .systemOrange : .tertiaryLabelColor
+                return cell
+
+            case RequestsColumn.tools.rawValue:
+                let cell = textCell(tableView, id: "cell.textLeft", font: Self.sys11, alignment: .left, lineBreak: .byTruncatingTail)
+                let t = item.toolsText
+                cell.label.stringValue = t
+                if t == "—" {
+                    cell.label.textColor = .tertiaryLabelColor
+                } else if item.isMITM || item.isEdited {
+                    cell.label.textColor = .systemPurple
+                } else if item.state == .rejected || item.state == .blocked {
+                    cell.label.textColor = .systemRed
+                } else {
+                    cell.label.textColor = .secondaryLabelColor
+                }
+                return cell
+
+            case RequestsColumn.comment.rawValue:
+                let cell = textCell(tableView, id: "cell.textLeft", font: Self.sys11, alignment: .left, lineBreak: .byTruncatingTail)
+                let c = item.commentText
+                cell.label.stringValue = c
+                if let err = item.error, !err.isEmpty {
+                    cell.label.textColor = .systemRed
+                } else if c != "—" {
+                    cell.label.textColor = .secondaryLabelColor
+                } else {
+                    cell.label.textColor = .tertiaryLabelColor
+                }
                 return cell
 
             default:
@@ -2679,8 +2761,8 @@ enum RequestsLimit {
 /// 列的稳定标识：`TableColumnCustomization` 靠它把用户调整过的顺序/可见性
 /// 对应回具体列，改了名字等于丢配置。
 enum RequestsColumn: String, CaseIterable {
-    case target, port, remote, country, proto, policy, downloadRate, uploadRate, bytesIn, bytesOut,
-         state, duration, startedAt, endedAt
+    case index, target, port, remote, country, proto, policy, downloadRate, uploadRate, bytesIn, bytesOut,
+         state, duration, startedAt, endedAt, method, ssl, edited, tools, comment
 }
 
 /// 请求表格排序状态持久化（按列名 + 升降序存入 UserDefaults）。
@@ -2706,6 +2788,11 @@ private enum RequestSortStorage {
         case "state": return [KeyPathComparator(\RequestRow.state, order: order)]
         case "duration": return [KeyPathComparator(\RequestRow.duration, order: order)]
         case "endedAt": return [KeyPathComparator(\RequestRow.endedAt, order: order)]
+        case "method": return [KeyPathComparator(\RequestRow.methodText, order: order)]
+        case "ssl": return [KeyPathComparator(\RequestRow.sslText, order: order)]
+        case "edited": return [KeyPathComparator(\RequestRow.editedText, order: order)]
+        case "tools": return [KeyPathComparator(\RequestRow.toolsText, order: order)]
+        case "comment": return [KeyPathComparator(\RequestRow.commentText, order: order)]
         default: return [KeyPathComparator(\RequestRow.startedAt, order: order)]
         }
     }
@@ -2727,6 +2814,11 @@ private enum RequestSortStorage {
         case \RequestRow.state: col = "state"
         case \RequestRow.duration: col = "duration"
         case \RequestRow.endedAt: col = "endedAt"
+        case \RequestRow.methodText: col = "method"
+        case \RequestRow.sslText: col = "ssl"
+        case \RequestRow.editedText: col = "edited"
+        case \RequestRow.toolsText: col = "tools"
+        case \RequestRow.commentText: col = "comment"
         default: col = "startedAt"
         }
         UserDefaults.standard.set(col, forKey: columnKey)
@@ -4197,6 +4289,82 @@ struct RequestRow: Identifiable, Equatable, Sendable {
             r.contentType ?? "",
             r.error ?? "",
         ].joined(separator: "\n").lowercased()
+    }
+
+    /// HTTP 方法（独立列文本，缺失时显示 `—`）。
+    var methodText: String {
+        guard let m = method?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty else {
+            return "—"
+        }
+        return m.uppercased()
+    }
+
+    /// SSL / TLS 加密与解密状态。
+    var sslText: String {
+        if isMITM { return "已解密" }
+        let p = protoText.uppercased()
+        if p.contains("HTTPS") || p.contains("TLS") || p.contains("QUIC") || port == 443 {
+            return "TLS"
+        }
+        if p.hasPrefix("HTTP") || port == 80 {
+            return "明文"
+        }
+        return "—"
+    }
+
+    /// 是否触发了改写 / Mock / 脚本修改。
+    var isEdited: Bool {
+        notes.contains { note in
+            let lower = note.lowercased()
+            return lower.contains("改写") || lower.contains("重写") || lower.contains("替换")
+                || lower.contains("脚本") || lower.contains("mock") || lower.contains("rewrite")
+                || lower.contains("script") || lower.contains("断点")
+        }
+    }
+
+    var editedText: String {
+        isEdited ? "已改写" : "—"
+    }
+
+    /// 命中的工具或规则摘要（MITM / 改写 / Mock / 脚本 / 拦截 / 命中规则）。
+    var toolsText: String {
+        var tags: [String] = []
+        if isMITM { tags.append("MITM") }
+        let joinedNotes = notes.joined(separator: " ").lowercased()
+        if joinedNotes.contains("mock") {
+            tags.append("Mock")
+        }
+        if joinedNotes.contains("改写") || joinedNotes.contains("重写") || joinedNotes.contains("rewrite") || joinedNotes.contains("替换") {
+            tags.append("改写")
+        }
+        if joinedNotes.contains("脚本") || joinedNotes.contains("script") {
+            tags.append("脚本")
+        }
+        if state == .rejected || state == .blocked {
+            tags.append("拦截")
+        }
+        if !tags.isEmpty {
+            return tags.joined(separator: " · ")
+        }
+        if let r = rule?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty {
+            return r
+        }
+        return "—"
+    }
+
+    /// 备注与错误说明（优先展示错误信息与事务 notes）。
+    var commentText: String {
+        var parts: [String] = []
+        if let err = error?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
+            parts.append(err)
+        }
+        for n in notes {
+            let trimmed = n.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !parts.contains(trimmed) {
+                parts.append(trimmed)
+            }
+        }
+        return parts.isEmpty ? "—" : parts.joined(separator: "；")
     }
 
     /// 连接对应的 URL：MITM 事务直接返回完整 URL；普通连接按 80/443 拼装。
