@@ -456,6 +456,11 @@ private final class RequestsFilterMenuPresenter: NSObject, ObservableObject {
 struct RequestsPane: View {
     @State private var search = ""
     @State private var searchOpen = false
+    /// 控制工具栏作用域控件是否收拢为下拉菜单：
+    /// 进入搜索时立刻收拢，退出搜索时等系统 NSSearchToolbarItem 收起动画完成（260ms）后再恢复 5 段式，
+    /// 避免收起动画中途 5 段式提前展开撞上未缩完的搜索框而闪烁。
+    @State private var compactScopeToolbar = false
+    @State private var expandScopeTask: Task<Void, Never>?
     @State private var scopeModel = RequestsScopeModel()
     @State private var selection = RequestsSelectionModel()
     @State private var filterModel = RequestsFilterModel()
@@ -488,7 +493,7 @@ struct RequestsPane: View {
                     prompt: "搜索目标 / 设备 / 应用 / URL / 策略")
         .toolbar {
             ToolbarItem(placement: .principal) {
-                if searchOpen {
+                if compactScopeToolbar {
                     // 窄窗口展开搜索栏时，5 段式 NSSegmentedControl 会被压缩进溢出菜单并触发来回震荡，
                     // 此时自动收拢为紧凑的下拉菜单样式，保证搜索栏、筛选按钮与状态切换互不挤压。
                     RequestsScopeMenuLeaf(model: scopeModel)
@@ -501,11 +506,24 @@ struct RequestsPane: View {
             }
         }
         .onChange(of: searchOpen) { _, open in
-            if !open { search = "" }
+            expandScopeTask?.cancel()
+            if open {
+                compactScopeToolbar = true
+            } else {
+                search = ""
+                expandScopeTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(260))
+                    guard !Task.isCancelled, !searchOpen else { return }
+                    compactScopeToolbar = false
+                }
+            }
         }
         .onDisappear {
+            expandScopeTask?.cancel()
+            expandScopeTask = nil
             search = ""
             searchOpen = false
+            compactScopeToolbar = false
             selection.selectedRow = nil
             selection.composerDraft = nil
         }
