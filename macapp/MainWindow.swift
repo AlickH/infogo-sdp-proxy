@@ -150,6 +150,8 @@ final class MainSplitViewController: NSSplitViewController, NSToolbarDelegate {
     private var toolbarKVO: NSKeyValueObservation?
     private var toolbarCancellables = Set<AnyCancellable>()
     private var selectionCancellable: AnyCancellable?
+    private nonisolated(unsafe) var preCommitObserver: CFRunLoopObserver?
+    private var needsSidebarToolbarSync = false
     private var isUpdatingToolbarItems = false
     private lazy var fallbackToolbar: NSToolbar = {
         let tb = NSToolbar(identifier: "FlameFallbackToolbar")
@@ -178,6 +180,12 @@ final class MainSplitViewController: NSSplitViewController, NSToolbarDelegate {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        if let observer = preCommitObserver {
+            CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes)
+        }
     }
 
     override func viewDidLoad() {
@@ -230,27 +238,52 @@ final class MainSplitViewController: NSSplitViewController, NSToolbarDelegate {
     private func installToolbarTracking() {
         guard let window = view.window else { return }
 
+        // 在 CoreAnimation 提交（order = 2_000_000）之前的同一帧末尾同步工具栏项：
+        // SwiftUI HostingToolbar 在切页时会差量移除/插入项，如果在下一个 RunLoop 才补回，
+        // 按钮会先消失 1 帧再弹出并触发 Liquid Glass 图标缩放动画；
+        // 在同一帧 BeforeWaiting(1_999_000) 内禁动画补齐，可做到零闪动、零缩放。
+        if preCommitObserver == nil {
+            let observer = CFRunLoopObserverCreateWithHandler(
+                kCFAllocatorDefault,
+                CFRunLoopActivity.beforeWaiting.rawValue,
+                true,
+                1_999_000
+            ) { [weak self] _, _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.needsSidebarToolbarSync else { return }
+                    self.needsSidebarToolbarSync = false
+                    self.ensureSidebarToolbarItems()
+                }
+            }
+            if let observer {
+                CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+                preCommitObserver = observer
+            }
+        }
+
         toolbarKVO = window.observe(\.toolbar, options: [.initial, .new]) { [weak self] _, _ in
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
                     self?.rebindToolbarNotifications()
-                    self?.ensureSidebarToolbarItems()
+                    self?.scheduleSidebarToolbarSync()
                 }
             } else {
                 DispatchQueue.main.async {
                     self?.rebindToolbarNotifications()
-                    self?.ensureSidebarToolbarItems()
+                    self?.scheduleSidebarToolbarSync()
                 }
             }
         }
 
         selectionCancellable = state.$selection
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                DispatchQueue.main.async {
-                    self?.ensureSidebarToolbarItems()
-                }
+                self?.scheduleSidebarToolbarSync()
             }
+    }
+
+    private func scheduleSidebarToolbarSync() {
+        guard !isUpdatingToolbarItems else { return }
+        needsSidebarToolbarSync = true
     }
 
     private func rebindToolbarNotifications() {
@@ -258,20 +291,14 @@ final class MainSplitViewController: NSSplitViewController, NSToolbarDelegate {
 
         guard let toolbar = view.window?.toolbar else { return }
         NotificationCenter.default.publisher(for: NSToolbar.didRemoveItemNotification, object: toolbar)
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                DispatchQueue.main.async {
-                    self?.ensureSidebarToolbarItems()
-                }
+                self?.scheduleSidebarToolbarSync()
             }
             .store(in: &toolbarCancellables)
 
         NotificationCenter.default.publisher(for: NSToolbar.willAddItemNotification, object: toolbar)
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                DispatchQueue.main.async {
-                    self?.ensureSidebarToolbarItems()
-                }
+                self?.scheduleSidebarToolbarSync()
             }
             .store(in: &toolbarCancellables)
     }
@@ -284,8 +311,15 @@ final class MainSplitViewController: NSSplitViewController, NSToolbarDelegate {
         // 此时挂回兜底的原生 NSToolbar，保持所有页面的统一大标题栏高度与左侧边栏按钮一致。
         if window.toolbar == nil {
             isUpdatingToolbarItems = true
-            window.toolbar = fallbackToolbar
-            window.toolbarStyle = .unified
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0
+                ctx.allowsImplicitAnimation = false
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                defer { CATransaction.commit() }
+                window.toolbar = fallbackToolbar
+                window.toolbarStyle = .unified
+            }
             isUpdatingToolbarItems = false
             return
         }
@@ -302,20 +336,28 @@ final class MainSplitViewController: NSSplitViewController, NSToolbarDelegate {
         isUpdatingToolbarItems = true
         defer { isUpdatingToolbarItems = false }
 
-        // 先移除可能错位的旧侧边栏项（以及分割线左侧原有的 flexibleSpace），
-        // 再按 [flexibleSpace, toggleSidebar, sidebarTrackingSeparator] 顺序插到 0、1、2 位，
-        // 让侧边栏切换按钮贴紧左右分割线左侧（与原生 NavigationSplitView 一致）。
-        let existingSepIdx = toolbar.items.firstIndex { $0.itemIdentifier == .sidebarTrackingSeparator }
-        for idx in toolbar.items.indices.reversed() {
-            let id = toolbar.items[idx].itemIdentifier
-            let isSidebarFlex = (id == .flexibleSpace) && (existingSepIdx.map { idx < $0 } ?? false)
-            if id == .toggleSidebar || id == .sidebarTrackingSeparator || isSidebarFlex {
-                toolbar.removeItem(at: idx)
+        // 全程在无动画事务中完成移除与重插，并立刻触发布局，
+        // 彻底抑制 NSToolbarItem 插入时的 Liquid Glass 图标缩放与位移闪动。
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0
+            ctx.allowsImplicitAnimation = false
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+
+            let existingSepIdx = toolbar.items.firstIndex { $0.itemIdentifier == .sidebarTrackingSeparator }
+            for idx in toolbar.items.indices.reversed() {
+                let id = toolbar.items[idx].itemIdentifier
+                let isSidebarFlex = (id == .flexibleSpace) && (existingSepIdx.map { idx < $0 } ?? false)
+                if id == .toggleSidebar || id == .sidebarTrackingSeparator || isSidebarFlex {
+                    toolbar.removeItem(at: idx)
+                }
             }
+            toolbar.insertItem(withItemIdentifier: .sidebarTrackingSeparator, at: 0)
+            toolbar.insertItem(withItemIdentifier: .toggleSidebar, at: 0)
+            toolbar.insertItem(withItemIdentifier: .flexibleSpace, at: 0)
+            window.contentView?.superview?.layoutSubtreeIfNeeded()
         }
-        toolbar.insertItem(withItemIdentifier: .sidebarTrackingSeparator, at: 0)
-        toolbar.insertItem(withItemIdentifier: .toggleSidebar, at: 0)
-        toolbar.insertItem(withItemIdentifier: .flexibleSpace, at: 0)
     }
 
     // MARK: - NSToolbarDelegate（无 SwiftUI .toolbar 页面的兜底工具栏）
