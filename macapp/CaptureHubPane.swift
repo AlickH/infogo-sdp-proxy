@@ -39,6 +39,13 @@ final class CaptureToolbarFilterModel: ObservableObject {
     @Published var methodFilter: String = "全部方法"
     @Published var statusFilter: CaptureStatusFilter = .all
 
+    /// 顶部工具栏「刷新」按钮点击事件，携带目标 Tab，仅当前页响应。
+    let refreshRequested = PassthroughSubject<CaptureHubTab, Never>()
+
+    func triggerRefresh(for tab: CaptureHubTab) {
+        refreshRequested.send(tab)
+    }
+
     var hasActiveTrafficFilter: Bool {
         methodFilter != "全部方法" || statusFilter != .all || fullTextSearch
     }
@@ -72,6 +79,9 @@ struct CaptureHubPane: View {
             .toolbar {
                 ToolbarItem(placement: .principal) {
                     CaptureHubSegmentedControl(model: tabModel)
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    CaptureRefreshToolbarLeaf(tabModel: tabModel, filterModel: filterModel)
                 }
                 ToolbarItem(placement: .primaryAction) {
                     CaptureFilterToolbarLeaf(tabModel: tabModel, filterModel: filterModel)
@@ -108,6 +118,21 @@ private struct CaptureHubContentLeaf: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// 顶部工具栏刷新按钮：按当前所在 Tab（「流量」或「数据包」）触发对应页面刷新。
+private struct CaptureRefreshToolbarLeaf: View {
+    @ObservedObject var tabModel: CaptureHubTabModel
+    let filterModel: CaptureToolbarFilterModel
+
+    var body: some View {
+        Button {
+            filterModel.triggerRefresh(for: tabModel.tab)
+        } label: {
+            Label("刷新", systemImage: "arrow.clockwise")
+        }
+        .help(tabModel.tab == .traffic ? "刷新流量会话与抓包状态" : "刷新数据包列表与录制状态")
     }
 }
 

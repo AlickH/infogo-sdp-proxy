@@ -141,6 +141,11 @@ struct PacketCapturePane: View {
         .onReceive(toolbarFilter?.$searchText.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { text in
             if searchText != text { searchText = text }
         }
+        .onReceive(toolbarFilter?.refreshRequested.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { target in
+            guard target == .packet else { return }
+            refreshStatus(reloadOnStop: false)
+            reloadSessions()
+        }
         .onDisappear {
             pollTask?.cancel()
             pollTask = nil
@@ -231,14 +236,16 @@ struct PacketCapturePane: View {
                     .truncationMode(.tail)
             }
 
-            Button {
-                refreshStatus(reloadOnStop: false)
-                reloadSessions()
-            } label: {
-                Image(systemName: "arrow.clockwise")
+            if toolbarFilter == nil {
+                Button {
+                    refreshStatus(reloadOnStop: false)
+                    reloadSessions()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .controlSize(.small)
+                .help("刷新数据包列表")
             }
-            .controlSize(.small)
-            .help("刷新数据包列表")
 
             Button {
                 openPcapDirectory()
