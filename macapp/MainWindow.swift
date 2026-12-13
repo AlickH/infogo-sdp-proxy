@@ -905,7 +905,7 @@ private struct SidebarSectionsList: View {
                 .padding(.horizontal, 12)
             List(selection: $selection) {
                 ForEach(MainSection.groups) { group in
-                    Section(group.title) {
+                    Section {
                         ForEach(group.sections) { section in
                             HStack(spacing: 7) {
                                 IconTile(symbol: section.symbol,
@@ -915,12 +915,14 @@ private struct SidebarSectionsList: View {
                             }
                             .tag(section)
                         }
+                    } header: {
+                        Text(group.title)
+                            .padding(.top, group.id == MainSection.groups.first?.id ? 8 : 0)
                     }
                 }
             }
             .listStyle(.sidebar)
             .scrollIndicators(.hidden)
-            .contentMargins(.top, 6, for: .scrollContent)
             .clipped()
         }
     }
