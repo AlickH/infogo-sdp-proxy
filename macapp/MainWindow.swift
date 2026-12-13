@@ -486,6 +486,7 @@ private struct SidebarSectionsList: View {
             Divider()
                 .opacity(0.45)
                 .padding(.horizontal, 12)
+                .padding(.bottom, 8)
             List(selection: $selection) {
                 ForEach(MainSection.groups) { group in
                     Section(group.title) {
@@ -506,7 +507,7 @@ private struct SidebarSectionsList: View {
     }
 }
 
-/// 侧边栏顶部品牌与连接控制区：左侧 Flame Logo，右侧上下两行（胶囊形连接/断开按钮 + 连接时长）。
+/// 侧边栏顶部品牌与连接控制区：左侧 Flame Logo，右侧上下两行（实色胶囊形启动/停止按钮 + 连接时长）。
 /// 独立观察 `MergedVPN.shared`，不牵连外层分栏与内容页重绘。
 private struct SidebarBrandHeader: View {
     @ObservedObject private var vpn = MergedVPN.shared
@@ -519,69 +520,47 @@ private struct SidebarBrandHeader: View {
     private var buttonTitle: String {
         if vpn.statusText == "正在连接…" { return "正在连接…" }
         if vpn.statusText == "正在断开…" { return "正在断开…" }
-        return vpn.on ? "断开连接" : "点击连接"
+        return vpn.on ? "已启动" : "点击启动"
     }
 
-    private var statusDotColor: Color {
-        if isTransitioning { return .orange }
-        return vpn.on ? .green : .secondary.opacity(0.55)
-    }
-
-    private var buttonForeground: Color {
-        if isTransitioning { return .orange }
-        if vpn.on { return hovering ? .red : .primary }
-        return hovering ? .accentColor : .primary
-    }
-
-    private var buttonBackground: Color {
-        if isTransitioning { return Color.orange.opacity(hovering ? 0.22 : 0.14) }
+    private var buttonFill: Color {
+        if isTransitioning { return Color.orange }
         if vpn.on {
-            return hovering ? Color.red.opacity(0.14) : Color.green.opacity(0.14)
+            return hovering ? Color(red: 0.16, green: 0.72, blue: 0.34) : Color.green
         }
-        return Color.accentColor.opacity(hovering ? 0.20 : 0.12)
-    }
-
-    private var buttonBorder: Color {
-        if isTransitioning { return Color.orange.opacity(0.35) }
-        if vpn.on {
-            return hovering ? Color.red.opacity(0.36) : Color.green.opacity(0.32)
-        }
-        return Color.accentColor.opacity(hovering ? 0.40 : 0.26)
+        return hovering ? Color.accentColor.opacity(0.88) : Color.accentColor
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 10) {
+        HStack(alignment: .center, spacing: 11) {
             Image(nsImage: NSApp.applicationIconImage)
                 .resizable()
                 .aspectRatio(contentMode: .fit)
-                .frame(width: 40, height: 40)
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .frame(width: 48, height: 48)
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 5) {
                 Button {
                     vpn.setWanted(!vpn.on)
                 } label: {
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(statusDotColor)
+                            .fill(Color.white.opacity(vpn.on || isTransitioning ? 0.95 : 0.75))
                             .frame(width: 6, height: 6)
                         Text(buttonTitle)
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(buttonForeground)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(buttonBackground, in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(buttonBorder, lineWidth: 0.75)
-                    )
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(buttonFill, in: Capsule())
+                    .shadow(color: buttonFill.opacity(0.32), radius: 4, x: 0, y: 2)
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .onHover { hovering = $0 }
-                .help(vpn.on ? "点击断开 VPN 连接" : "点击连接 VPN")
+                .help(vpn.on ? "点击断开 VPN 连接" : "点击启动 VPN 连接")
 
                 SidebarDurationLeaf(
                     vpnOn: vpn.on,
@@ -591,8 +570,8 @@ private struct SidebarBrandHeader: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 12)
-        .padding(.top, 8)
-        .padding(.bottom, 10)
+        .padding(.top, 16)
+        .padding(.bottom, 12)
     }
 }
 
@@ -604,21 +583,18 @@ private struct SidebarDurationLeaf: View {
 
     var body: some View {
         let startDate = vpnOn ? (traffic.tunnelStartedAt ?? fallbackConnectedDate) : nil
-        HStack(spacing: 4) {
-            Image(systemName: "clock")
-                .font(.system(size: 9.5, weight: .medium))
-                .foregroundStyle(startDate != nil ? .secondary : .tertiary)
+        Group {
             if let startDate {
                 SidebarDurationClockText(connectedDate: startDate)
             } else {
                 Text("00:00:00")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 11.5, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
             }
         }
-        .padding(.leading, 2)
+        .padding(.leading, 4)
     }
 }
 
@@ -628,7 +604,7 @@ private struct SidebarDurationClockText: View {
 
     var body: some View {
         Text(durationText)
-            .font(.system(size: 11, weight: .medium))
+            .font(.system(size: 11.5, weight: .medium))
             .monospacedDigit()
             .foregroundStyle(.secondary)
             .lineLimit(1)
