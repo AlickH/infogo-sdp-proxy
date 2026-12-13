@@ -2415,16 +2415,11 @@ struct DnsSettingsPage: View {
     @State private var deadline = String(MergedTunnel.shared.dnsDeadline)
     @State private var cooldown = String(MergedTunnel.shared.dnsCooldown)
     @State private var fallbackPhysical = MergedTunnel.shared.dnsFallbackPhysical
-    @State private var policyText = MergedTunnel.shared.dnsPolicy.joined(separator: "\n")
+    @State private var policy: [String] = MergedTunnel.shared.dnsPolicy
     @State private var fallback = MergedTunnel.shared.dnsFallbackConfig.servers
     @State private var fallbackGeoIP = MergedTunnel.shared.dnsFallbackConfig.geoip
-    @State private var fallbackDomainsText = MergedTunnel.shared.dnsFallbackConfig.domains
-        .joined(separator: "\n")
-    @State private var fallbackCIDRsText = MergedTunnel.shared.dnsFallbackConfig.cidrs
-        .joined(separator: "\n")
-    @State private var newPlain = ""
-    @State private var newEncrypted = ""
-    @State private var newFallback = ""
+    @State private var fallbackDomains: [String] = MergedTunnel.shared.dnsFallbackConfig.domains
+    @State private var fallbackCIDRs: [String] = MergedTunnel.shared.dnsFallbackConfig.cidrs
     @State private var confirmingDiscard = false
     @State private var savedSnapshot = ""
 
@@ -2436,11 +2431,11 @@ struct DnsSettingsPage: View {
             deadline,
             cooldown,
             String(fallbackPhysical),
-            policyText,
+            policy.joined(separator: "\n"),
             fallback.joined(separator: "\n"),
             String(fallbackGeoIP),
-            fallbackDomainsText,
-            fallbackCIDRsText
+            fallbackDomains.joined(separator: "\n"),
+            fallbackCIDRs.joined(separator: "\n")
         ].joined(separator: "\u{1e}")
     }
 
@@ -2472,160 +2467,81 @@ struct DnsSettingsPage: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Section {
-                if plain.isEmpty {
-                    Text("未配置自定义 DNS")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(plain.indices, id: \.self) { i in
-                    HStack(spacing: 8) {
-                        TextField("", text: Binding(
-                            get: { i < plain.count ? plain[i] : "" },
-                            set: { if i < plain.count { plain[i] = $0 } }),
-                            prompt: Text("223.5.5.5"))
-                            .labelsHidden()
-                        Button {
-                            if i < plain.count { plain.remove(at: i) }
-                        } label: {
-                            Image(systemName: "minus.circle.fill").foregroundStyle(.red)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                HStack(spacing: 8) {
-                    TextField("", text: $newPlain, prompt: Text("增加自定义 DNS…"))
-                        .labelsHidden()
-                        .onSubmit { add(&plain, newPlain); newPlain = "" }
-                    Button("增加") {
-                        add(&plain, newPlain); newPlain = ""
-                    }
-                    .disabled(newPlain.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-            } header: {
-                Text("自定义 DNS 服务器")
-            } footer: {
-                Text("明文 DNS（IP 地址），一行一个。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            GeneralListEditorSection(
+                header: "自定义 DNS 服务器",
+                title: "自定义 DNS 服务器",
+                footer: "明文 DNS（IP 地址），如 223.5.5.5。",
+                placeholder: "如 223.5.5.5",
+                items: plain,
+                readOnly: false,
+                onAdd: { item in plain.append(item) },
+                onRemove: { item in plain.removeAll { $0 == item } }
+            )
+
+            GeneralListEditorSection(
+                header: "加密 DNS",
+                title: "加密 DNS",
+                footer: "支持 tls://（DoT）、https://（DoH）、quic://（DoQ）。配置后传统 DNS 只用于连通性测试和解析服务器域名。",
+                placeholder: "如 https://dns.alidns.com/dns-query",
+                items: encrypted,
+                readOnly: false,
+                onAdd: { item in encrypted.append(item) },
+                onRemove: { item in encrypted.removeAll { $0 == item } }
+            )
+
+            GeneralListEditorSection(
+                header: "域名分流 DNS",
+                title: "域名分流 DNS",
+                footer: "格式：<域名后缀> <上游>，多个上游用逗号分隔，最长后缀优先。命中的域名只问这里列的上游，适合企业内网域名。",
+                placeholder: "如 corp.example.com tls://10.0.0.53",
+                items: policy,
+                readOnly: false,
+                onAdd: { item in policy.append(item) },
+                onRemove: { item in policy.removeAll { $0 == item } }
+            )
+
+            GeneralListEditorSection(
+                header: "备用 DNS / 污染过滤",
+                title: "备用 DNS",
+                footer: "主上游的应答疑似被污染时才请求备用 DNS；备用 DNS 全部失败时会保留主应答。",
+                placeholder: "如 tls://1.1.1.1",
+                items: fallback,
+                readOnly: false,
+                onAdd: { item in fallback.append(item) },
+                onRemove: { item in fallback.removeAll { $0 == item } }
+            )
 
             Section {
-                if encrypted.isEmpty {
-                    Text("未配置加密 DNS")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(encrypted.indices, id: \.self) { i in
-                    HStack(spacing: 8) {
-                        TextField("", text: Binding(
-                            get: { i < encrypted.count ? encrypted[i] : "" },
-                            set: { if i < encrypted.count { encrypted[i] = $0 } }),
-                            prompt: Text("tls://1.1.1.1"))
-                            .labelsHidden()
-                        Button {
-                            if i < encrypted.count { encrypted.remove(at: i) }
-                        } label: {
-                            Image(systemName: "minus.circle.fill").foregroundStyle(.red)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                HStack(spacing: 8) {
-                    TextField("", text: $newEncrypted, prompt: Text("增加加密 DNS…"))
-                        .labelsHidden()
-                        .onSubmit { add(&encrypted, newEncrypted); newEncrypted = "" }
-                    Button("增加") {
-                        add(&encrypted, newEncrypted); newEncrypted = ""
-                    }
-                    .disabled(newEncrypted.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-            } header: {
-                Text("加密 DNS")
-            } footer: {
-                Text("支持 tls://（DoT）、https://（DoH）、quic://（DoQ）。配置后传统 DNS 只用于连通性测试和解析服务器域名。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Section {
-                TextEditor(text: $policyText)
-                    .font(.system(size: 11, design: .monospaced))
-                    .frame(minHeight: 72)
-                    .overlay(RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color.secondary.opacity(0.25)))
-                Text("一行一条：<域名后缀> <上游>，如 corp.example.com tls://10.0.0.53。多个上游用逗号分隔，最长后缀优先；# 开头忽略。")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-            } header: {
-                Text("域名分流 DNS")
-            } footer: {
-                Text("命中的域名只问这里列的上游（不再混用默认列表），适合企业内网域名。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Section {
-                if fallback.isEmpty {
-                    Text("未配置备用 DNS")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(fallback.indices, id: \.self) { i in
-                    HStack(spacing: 8) {
-                        TextField("", text: Binding(
-                            get: { i < fallback.count ? fallback[i] : "" },
-                            set: { if i < fallback.count { fallback[i] = $0 } }),
-                            prompt: Text("tls://1.1.1.1"))
-                            .labelsHidden()
-                        Button {
-                            if i < fallback.count { fallback.remove(at: i) }
-                        } label: {
-                            Image(systemName: "minus.circle.fill").foregroundStyle(.red)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                HStack(spacing: 8) {
-                    TextField("", text: $newFallback, prompt: Text("增加备用 DNS…"))
-                        .labelsHidden()
-                        .onSubmit { add(&fallback, newFallback); newFallback = "" }
-                    Button("增加") {
-                        add(&fallback, newFallback); newFallback = ""
-                    }
-                    .disabled(newFallback.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
                 Toggle("GEOIP 污染检测（应答里出现非 CN 地址时改用备用 DNS）",
                        isOn: $fallbackGeoIP)
-                Text("触发条件（可组合）：上面域名后缀命中、应答 IP 落在下面 CIDR、或 GEOIP 检测到非 CN。")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                TextEditor(text: $fallbackDomainsText)
-                    .font(.system(size: 11, design: .monospaced))
-                    .frame(minHeight: 44)
-                    .overlay(RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color.secondary.opacity(0.25)))
-                Text("触发备用 DNS 的域名后缀，一行一个（可空）")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                TextEditor(text: $fallbackCIDRsText)
-                    .font(.system(size: 11, design: .monospaced))
-                    .frame(minHeight: 44)
-                    .overlay(RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color.secondary.opacity(0.25)))
-                Text("触发备用 DNS 的 IP 网段，一行一个，如 203.0.113.0/24（可空）")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-            } header: {
-                Text("备用 DNS / 污染过滤")
             } footer: {
-                Text("主上游的应答疑似被污染时才请求备用 DNS；备用 DNS 全部失败时会保留主应答。")
-                    .font(.caption)
+                Text("触发条件（可组合）：下方域名后缀命中、应答 IP 落在下方 CIDR、或 GEOIP 检测到非 CN。")
+                    .font(.system(size: 10))
                     .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
+
+            GeneralListEditorSection(
+                header: "触发备用 DNS 的域名后缀",
+                title: "触发备用 DNS 的域名后缀",
+                footer: "命中这些域名后缀时改用备用 DNS 解析（可留空）。",
+                placeholder: "如 google.com",
+                items: fallbackDomains,
+                readOnly: false,
+                onAdd: { item in fallbackDomains.append(item) },
+                onRemove: { item in fallbackDomains.removeAll { $0 == item } }
+            )
+
+            GeneralListEditorSection(
+                header: "触发备用 DNS 的 IP 网段",
+                title: "触发备用 DNS 的 IP 网段",
+                footer: "主上游应答 IP 落在这些网段时改用备用 DNS 解析（可留空）。",
+                placeholder: "如 203.0.113.0/24",
+                items: fallbackCIDRs,
+                readOnly: false,
+                validate: { Profile.GeneralSettings.isValidIPv4CIDR($0) ? nil : "请输入有效的 IPv4 CIDR（如 203.0.113.0/24）" },
+                onAdd: { item in fallbackCIDRs.append(item) },
+                onRemove: { item in fallbackCIDRs.removeAll { $0 == item } }
+            )
 
             Section {
                 LabeledContent("查询超时") {
@@ -2698,12 +2614,6 @@ struct DnsSettingsPage: View {
         }
     }
 
-    private func add(_ list: inout [String], _ value: String) {
-        let v = value.trimmingCharacters(in: .whitespaces)
-        guard !v.isEmpty else { return }
-        list.append(v)
-    }
-
     private func apply() {
         let p = plain.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         let e = encrypted.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
@@ -2711,24 +2621,13 @@ struct DnsSettingsPage: View {
         MergedTunnel.shared.setDNSTiming(deadline: Double(deadline) ?? 2,
                                          cooldown: Double(cooldown) ?? 30)
         MergedTunnel.shared.setDNSFallbackPhysical(fallbackPhysical)
-        let policy = policyText
-            .split(whereSeparator: { $0 == "\n" || $0 == "\r" })
-            .map(String.init)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        MergedTunnel.shared.setDNSPolicy(policy)
-        let lines = { (text: String) -> [String] in
-            text.split(whereSeparator: { $0 == "\n" || $0 == "\r" })
-                .map(String.init)
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
-        }
+        let cleanedPolicy = policy.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        MergedTunnel.shared.setDNSPolicy(cleanedPolicy)
         MergedTunnel.shared.setDNSFallback(.init(
-            servers: fallback.map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty },
+            servers: fallback.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty },
             geoip: fallbackGeoIP,
-            cidrs: lines(fallbackCIDRsText),
-            domains: lines(fallbackDomainsText)))
+            cidrs: fallbackCIDRs.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty },
+            domains: fallbackDomains.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }))
         if !ProfileStore.shared.activeIsSubscription {
             var profile = ProfileStore.shared.profile
             profile.general.dnsServers = (mode == "system") ? [] : p

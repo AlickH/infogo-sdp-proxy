@@ -1716,7 +1716,8 @@ private struct GeneralHTTPAPIDetailPage: View {
 
 // MARK: - 通用可复用内嵌列表区块（供多 Tab / 组合 Sheet 使用）
 
-private struct GeneralListEditorSection: View {
+struct GeneralListEditorSection: View {
+    var header: String? = nil
     let title: String
     let footer: String
     let placeholder: String
@@ -1759,6 +1760,10 @@ private struct GeneralListEditorSection: View {
                 Text(error)
                     .font(.system(size: 11))
                     .foregroundStyle(.red)
+            }
+        } header: {
+            if let header {
+                Text(header)
             }
         } footer: {
             HStack(alignment: .top, spacing: 12) {

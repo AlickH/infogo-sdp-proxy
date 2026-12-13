@@ -903,7 +903,6 @@ private struct SidebarSectionsList: View {
             Divider()
                 .opacity(0.45)
                 .padding(.horizontal, 12)
-                .padding(.bottom, 8)
             List(selection: $selection) {
                 ForEach(MainSection.groups) { group in
                     Section(group.title) {
@@ -920,6 +919,9 @@ private struct SidebarSectionsList: View {
                 }
             }
             .listStyle(.sidebar)
+            .scrollIndicators(.hidden)
+            .contentMargins(.top, 6, for: .scrollContent)
+            .clipped()
         }
     }
 }
