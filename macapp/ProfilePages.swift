@@ -15,12 +15,21 @@ enum ProfileRoute: Hashable {
     case geoip
     /// HTTPS 解密（MITM）二级设置页。
     case mitm
+    /// HTTPS 解密（MITM）细分二级页（解密范围、服务器证书、各类重写/Mock、脚本）。
+    case mitmSubpage(MITMSubpage)
     /// 解密抓包：浏览 MITM 落盘会话、导出 HAR。
     case capture
     /// 密钥库：卡片式管理 MITM / OpenVPN / SSH 等证书与密钥。
     case keystore
     /// `[General]` 单项二级页面
     case generalItem(GeneralItemKind)
+}
+
+enum MITMSubpage: Hashable {
+    case scope
+    case serverCerts
+    case rewrite(MITMSettings.RewriteCategory)
+    case scripts
 }
 
 enum GeneralItemKind: String, Hashable, CaseIterable {

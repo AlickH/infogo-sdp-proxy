@@ -183,6 +183,8 @@ struct MainWindowView: View {
                     GeoIPSettingsPage(nav: nav)
                 case .mitm:
                     MITMSettingsPage(nav: nav)
+                case .mitmSubpage(let sub):
+                    MITMSubpageView(subpage: sub, nav: nav)
                 case .capture:
                     CapturePane()
                 case .keystore:
