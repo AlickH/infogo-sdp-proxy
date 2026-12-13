@@ -22,7 +22,8 @@ import Darwin
 /// ## 边界
 ///
 /// - 不做服务端推送、优先级（收到 PRIORITY 忽略）、h2c；
-/// - 请求 trailers 不支持（收到即忽略并记日志）；
+/// - 请求 trailers 只落事务字段不转发上游；响应 trailers 提取后以 trailing
+///   HEADERS（END_STREAM）补发给下游；
 /// - 每个 stream 各建一条上游连接（不做上游多路复用）。
 enum HTTP2MITM {
     // MARK: - 入口
@@ -852,11 +853,14 @@ final class H2ServerConnection: @unchecked Sendable {
     }
 
     /// 给某个 stream 发响应（HEADERS / DATA），超 peerMaxFrameSize 时拆为 CONTINUATION。
-    func sendResponseHead(streamID: UInt32, headers: [(String, String)]) async {
+    /// `endStream` 只加在首个 HEADERS 帧上（trailing HEADERS 收尾用）。
+    func sendResponseHead(streamID: UInt32, headers: [(String, String)],
+                          endStream: Bool = false) async {
         let block = HPACKEncoder.encode(headers)
         let maxSize = stateLock.withH2Lock { max(16_384, peerMaxFrameSize) }
+        let headFlags: UInt8 = H2Flags.endHeaders | (endStream ? H2Flags.endStream : 0)
         if block.count <= maxSize {
-            await write(H2Frame.make(type: H2FrameType.headers, flags: H2Flags.endHeaders,
+            await write(H2Frame.make(type: H2FrameType.headers, flags: headFlags,
                                      streamID: streamID, payload: block))
             return
         }
@@ -868,7 +872,8 @@ final class H2ServerConnection: @unchecked Sendable {
             let end = min(offset + maxSize, block.endIndex)
             let isLast = end == block.endIndex
             let frameType = first ? H2FrameType.headers : H2FrameType.continuation
-            let flags: UInt8 = isLast ? H2Flags.endHeaders : 0
+            var flags: UInt8 = isLast ? H2Flags.endHeaders : 0
+            if first && endStream { flags |= H2Flags.endStream }
             combined.append(H2Frame.make(type: frameType, flags: flags,
                                          streamID: streamID,
                                          payload: Data(block[offset..<end])))
@@ -973,6 +978,8 @@ final class H2ServerStream: @unchecked Sendable {
     private var transactionID: UUID?
     private var transactionStore: TransactionStore?
     private var pendingTrailerNotes: [String] = []
+    /// 事务建好前暂存的请求 trailers（与 notes 同批回放）。
+    private var pendingRequestTrailers: [HeaderField] = []
     var sendWindow: Int
 
     /// 响应编码状态（O(1) 读游标 + 阈值压缩，消除 chunked 解帧每块 removeFirst 的 O(N) 搬移）
@@ -1014,21 +1021,28 @@ final class H2ServerStream: @unchecked Sendable {
     }
 
     func setTransaction(id: UUID, store: TransactionStore?) {
-        let pending: [String] = lock.withH2Lock {
+        let pending: (notes: [String], trailers: [HeaderField]) = lock.withH2Lock {
             transactionID = id
             transactionStore = store
             let notes = pendingTrailerNotes
+            let trailers = pendingRequestTrailers
             pendingTrailerNotes.removeAll()
-            return notes
+            pendingRequestTrailers.removeAll()
+            return (notes, trailers)
         }
-        guard let store, !pending.isEmpty else { return }
-        store.update(id) { $0.notes.append(contentsOf: pending) }
+        guard let store else { return }
+        guard !pending.notes.isEmpty || !pending.trailers.isEmpty else { return }
+        store.update(id) {
+            $0.notes.append(contentsOf: pending.notes)
+            $0.requestTrailers.append(contentsOf: pending.trailers)
+        }
     }
 
-    /// 请求 trailers 不转发上游，只记入事务 notes（事务未建好时先暂存）。
+    /// 请求 trailers 不转发上游：写事务字段并保留备注（事务未建好时先暂存）。
     func recordTrailers(_ fields: [(String, String)]) {
         let trailers = fields.filter { !$0.0.hasPrefix(":") }
         guard !trailers.isEmpty else { return }
+        let headerFields = trailers.map { HeaderField(name: $0.0, value: $0.1) }
         let note = "h2 trailers: " + trailers.map { "\($0.0)=\($0.1)" }
             .joined(separator: "; ")
         log?("h2 stream \(id) \(note)")
@@ -1037,10 +1051,14 @@ final class H2ServerStream: @unchecked Sendable {
                 return (transactionID, transactionStore)
             }
             pendingTrailerNotes.append(note)
+            pendingRequestTrailers.append(contentsOf: headerFields)
             return nil
         }
         if let (transactionID, store) = target {
-            store?.update(transactionID) { $0.notes.append(note) }
+            store?.update(transactionID) {
+                $0.notes.append(note)
+                $0.requestTrailers.append(contentsOf: headerFields)
+            }
         }
     }
 
@@ -1362,8 +1380,24 @@ final class H2ServerStream: @unchecked Sendable {
         }
     }
 
+    /// trailers 行拆分：`Name: Value`，无冒号的行不是合法字段，跳过。
+    private static func parseTrailerBlock(_ text: String) -> [(String, String)] {
+        var out: [(String, String)] = []
+        for rawLine in text.components(separatedBy: "\r\n") where !rawLine.isEmpty {
+            guard let colon = rawLine.firstIndex(of: ":") else { continue }
+            let name = String(rawLine[rawLine.startIndex..<colon])
+                .trimmingCharacters(in: .whitespaces)
+            let value = String(rawLine[rawLine.index(after: colon)...])
+                .trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty, !name.hasPrefix(":") else { continue }
+            out.append((name, value))
+        }
+        return out
+    }
+
     /// 在持锁状态下从 responseBuffer 里解出 chunked body（O(1) 游标推进，零头部移位）。
-    private func takeChunkedBodyLocked() -> (Data, Bool) {
+    /// 返回 (body, done, trailers)：done 时 trailers 为终止块后的字段行（可能为空）。
+    private func takeChunkedBodyLocked() -> (Data, Bool, [(String, String)]) {
         var out = Data()
         loop: while true {
             let unread = responseBuffer.count - responseOffset
@@ -1382,7 +1416,7 @@ final class H2ServerStream: @unchecked Sendable {
                 guard isPureHex, let size = Int(sizeText, radix: 16), size >= 0 else {
                     chunkState = 3
                     compactResponseLocked()
-                    return (out, true)
+                    return (out, true, [])
                 }
                 responseOffset = responseBuffer.distance(from: responseBuffer.startIndex,
                                                          to: range.upperBound)
@@ -1404,17 +1438,24 @@ final class H2ServerStream: @unchecked Sendable {
                 responseOffset += 2
                 chunkState = 0
             case 3:
-                let slice = responseBuffer[curStart..<responseBuffer.endIndex]
-                if let range = slice.firstRange(of: Self.endOfHeaders) {
-                    responseOffset = responseBuffer.distance(from: responseBuffer.startIndex,
-                                                             to: range.upperBound)
-                    compactResponseLocked()
-                    return (out, true)
-                }
+                // 起始即为空行表示无 trailers，先于 \r\n\r\n 搜索判定，
+                // 避免空终止块之后紧跟的其它缓冲字节被误扫成 trailer 行。
                 if unread >= 2, responseBuffer[curStart] == 13, responseBuffer[curStart + 1] == 10 {
                     responseOffset += 2
                     compactResponseLocked()
-                    return (out, true)
+                    return (out, true, [])
+                }
+                let slice = responseBuffer[curStart..<responseBuffer.endIndex]
+                if let range = slice.firstRange(of: Self.endOfHeaders) {
+                    // range.lowerBound 前是各 trailer 行（每行以 CRLF 结尾，
+                    // 首个 CRLF 与终止空行的 CRLF 构成 \r\n\r\n）。
+                    let trailerText = String(decoding: responseBuffer[curStart..<range.lowerBound],
+                                             as: UTF8.self)
+                    let trailers = Self.parseTrailerBlock(trailerText)
+                    responseOffset = responseBuffer.distance(from: responseBuffer.startIndex,
+                                                             to: range.upperBound)
+                    compactResponseLocked()
+                    return (out, true, trailers)
                 }
                 break loop
             default:
@@ -1422,7 +1463,7 @@ final class H2ServerStream: @unchecked Sendable {
             }
         }
         compactResponseLocked()
-        return (out, false)
+        return (out, false, [])
     }
 
     /// 把已解析头之后的 body 推成 DATA。chunked 时先解帧。
@@ -1435,7 +1476,7 @@ final class H2ServerStream: @unchecked Sendable {
 
             if chunked {
                 while true {
-                    let (body, done) = lock.withH2Lock { self.takeChunkedBodyLocked() }
+                    let (body, done, trailers) = lock.withH2Lock { self.takeChunkedBodyLocked() }
                     if !body.isEmpty {
                         guard await sendChunk(body, final: false) else { return }
                     }
@@ -1443,7 +1484,14 @@ final class H2ServerStream: @unchecked Sendable {
                         // 先真正发出 END_STREAM 再标记 responseEnded：并发进来的
                         // finishResponse 看到 responseEnded 就会直接返回并可能移除
                         // 流，提前置位会让这里还没发出的终止帧被跳过。
-                        _ = await sendChunk(Data(), final: true)
+                        // 有 trailers 时发 trailing HEADERS 收流（gRPC 客户端靠
+                        // 它读 grpc-status）；否则维持空 DATA + END_STREAM。
+                        if trailers.isEmpty {
+                            _ = await sendChunk(Data(), final: true)
+                        } else {
+                            recordResponseTrailers(trailers)
+                            _ = await sendTrailersEndStream(trailers)
+                        }
                         lock.withH2Lock { responseEnded = true }
                         return
                     }
@@ -1485,6 +1533,43 @@ final class H2ServerStream: @unchecked Sendable {
             let hasMore = lock.withH2Lock { responseBuffer.count > responseOffset }
             if !hasMore { return }
         }
+    }
+
+    /// 把响应 trailers 记入事务字段（流已收尾时事务可能已被引擎 finish，仍可更新字段）。
+    private func recordResponseTrailers(_ trailers: [(String, String)]) {
+        let fields = trailers.filter { !$0.0.hasPrefix(":") }
+            .map { HeaderField(name: $0.0, value: $0.1) }
+        guard !fields.isEmpty else { return }
+        let target: (UUID, TransactionStore?)? = lock.withH2Lock {
+            guard let transactionID else { return nil }
+            return (transactionID, transactionStore)
+        }
+        guard let (transactionID, store) = target else { return }
+        store?.update(transactionID) {
+            if $0.responseTrailers.isEmpty {
+                $0.responseTrailers = fields
+            }
+        }
+    }
+
+    /// 以 trailing HEADERS 帧带 END_STREAM 收流。`endStreamSent` 单次不变量
+    /// 与 `sendChunk(final: true)` 共用，先到者生效。
+    private func sendTrailersEndStream(_ trailers: [(String, String)]) async -> Bool {
+        guard let connection, !isFinished, !connection.isClosed else { return false }
+        let shouldSend = lock.withH2Lock { () -> Bool in
+            if endStreamSent { return false }
+            endStreamSent = true
+            return true
+        }
+        guard shouldSend else { return true }
+        let fields = trailers.filter { !$0.0.hasPrefix(":") }
+            .map { ($0.0.lowercased(), $0.1) }
+        guard !fields.isEmpty else {
+            await connection.sendData(streamID: id, payload: Data(), endStream: true)
+            return true
+        }
+        await connection.sendResponseHead(streamID: id, headers: fields, endStream: true)
+        return true
     }
 
     /// 发一块 DATA；受流控时等待 WINDOW_UPDATE。返回 false 表示流或连接已失效。

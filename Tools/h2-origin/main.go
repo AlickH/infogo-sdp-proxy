@@ -43,6 +43,18 @@ func main() {
 		_, _ = io.WriteString(w, "with-trailers")
 		w.Header().Set("X-Trailer", "yes")
 	})
+	mux.HandleFunc("/grpc", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Trailer", "Grpc-Status, Grpc-Message")
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		_, _ = io.WriteString(w, "grpc-body")
+		w.Header().Set("Grpc-Status", "0")
+		w.Header().Set("Grpc-Message", "ok")
+	})
 	mux.HandleFunc("/head", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Origin", "go-h2")
 		w.Header().Set("Content-Length", "9")

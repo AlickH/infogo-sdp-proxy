@@ -435,6 +435,8 @@ enum HTTPBodyDecoder {
         private var buffer = Data()
         private var offset = 0
         private var state: State = .sizeLine
+        /// 终止块后的 trailers（`Name: Value` 逐行解析）。无 `: ` 的行不是合法字段，跳过。
+        private(set) var trailers: [(name: String, value: String)] = []
 
         mutating func feed(_ chunk: Data) -> Status {
             if case .complete = state { return .complete }
@@ -493,6 +495,19 @@ enum HTTPBodyDecoder {
                             state = .complete
                             return .complete
                         }
+                        if let base = bytes.baseAddress {
+                            let line = String(decoding: UnsafeBufferPointer(
+                                start: base.advanced(by: offset), count: crlf - offset), as: UTF8.self)
+                            if let colon = line.firstIndex(of: ":") {
+                                let name = String(line[line.startIndex..<colon])
+                                    .trimmingCharacters(in: .whitespaces)
+                                let value = String(line[line.index(after: colon)...])
+                                    .trimmingCharacters(in: .whitespaces)
+                                if !name.isEmpty {
+                                    trailers.append((name: name, value: value))
+                                }
+                            }
+                        }
                         offset = crlf + 2
                     case .complete:
                         return .complete
@@ -511,6 +526,143 @@ enum HTTPBodyDecoder {
             }
             return status
         }
+    }
+
+    /// 从完整 chunked wire 中提取 trailers；wire 不完整时返回已解析到的部分。
+    static func chunkedTrailers(in wire: Data) -> [(name: String, value: String)] {
+        var parser = ChunkedStreamParser()
+        _ = parser.feed(wire)
+        return parser.trailers
+    }
+
+    // MARK: - GraphQL operation 提取
+
+    /// 纯 `application/graphql` 正文的命名 operation 解析（不走 JSON）。
+    /// 仅认顶层 `query|mutation|subscription` 定义后紧跟的 Name；匿名 operation、
+    /// shorthand `{ ... }`、`fragment` 定义名都不算 operation。
+    static func graphqlOperationName(inQueryText text: String) -> String? {
+        let bytes = [UInt8](text.utf8)
+        var index = 0
+        var braceDepth = 0
+        var parenDepth = 0
+
+        func isNameStart(_ b: UInt8) -> Bool {
+            (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        }
+        func isNameChar(_ b: UInt8) -> Bool {
+            isNameStart(b) || (b >= 48 && b <= 57)
+        }
+        // 跳过空白、逗号（GraphQL 中逗号不显著）与行注释，返回下一个有效字节位置。
+        func skipInsignificant(from start: Int) -> Int {
+            var i = start
+            while i < bytes.count {
+                let b = bytes[i]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x2C {
+                    i += 1
+                } else if b == 0x23 { // '#'
+                    while i < bytes.count && bytes[i] != 0x0A { i += 1 }
+                } else {
+                    break
+                }
+            }
+            return i
+        }
+        func readWord(from start: Int) -> (String, Int)? {
+            var i = start
+            guard i < bytes.count, isNameStart(bytes[i]) else { return nil }
+            let begin = i
+            while i < bytes.count && isNameChar(bytes[i]) { i += 1 }
+            return (String(decoding: bytes[begin..<i], as: UTF8.self), i)
+        }
+        // 跳过字符串字面量（含三引号块字符串），返回引号之后的位置。
+        func skipString(from start: Int) -> Int {
+            var i = start + 1
+            if i + 1 < bytes.count && bytes[i] == 0x22 && bytes[i + 1] == 0x22 {
+                // """ 块字符串：跳到下一个 """
+                i += 2
+                while i + 2 < bytes.count {
+                    if bytes[i] == 0x22 && bytes[i + 1] == 0x22 && bytes[i + 2] == 0x22 {
+                        return i + 3
+                    }
+                    i += 1
+                }
+                return bytes.count
+            }
+            while i < bytes.count {
+                if bytes[i] == 0x5C { i += 2; continue } // 反斜杠转义
+                if bytes[i] == 0x22 { return i + 1 }
+                i += 1
+            }
+            return bytes.count
+        }
+
+        while index < bytes.count {
+            let b = bytes[index]
+            if b == 0x23 { // '#' 行注释：整行跳过，避免注释里的关键字/引号/括号污染解析
+                while index < bytes.count && bytes[index] != 0x0A { index += 1 }
+                continue
+            }
+            if b == 0x22 { // '"'
+                index = skipString(from: index)
+                continue
+            }
+            if b == 0x7B { braceDepth += 1; index += 1; continue } // '{'
+            if b == 0x7D { braceDepth = max(0, braceDepth - 1); index += 1; continue } // '}'
+            if b == 0x28 { parenDepth += 1; index += 1; continue } // '('
+            if b == 0x29 { parenDepth = max(0, parenDepth - 1); index += 1; continue } // ')'
+            if isNameStart(b) {
+                guard let (word, afterWord) = readWord(from: index) else { index += 1; continue }
+                if braceDepth == 0, parenDepth == 0,
+                   word == "query" || word == "mutation" || word == "subscription" {
+                    let nameStart = skipInsignificant(from: afterWord)
+                    if let (name, _) = readWord(from: nameStart) {
+                        return name
+                    }
+                    // 紧跟 '(' / '{' / '@' / '$' 都是匿名 operation，继续扫后续定义。
+                }
+                index = afterWord
+                continue
+            }
+            index += 1
+        }
+        return nil
+    }
+
+    /// 请求正文的 GraphQL operation 名。仅 `application/json`（含 `+json`）与
+    /// 纯 `application/graphql` 才识别，批次数组去重后逗号拼接；其余一律 nil。
+    static func graphqlOperation(body: Data, contentType: String?) -> String? {
+        guard !body.isEmpty, let mime = primaryMIME(from: contentType) else { return nil }
+        if mime == "application/graphql" {
+            guard let text = String(data: body, encoding: .utf8) else { return nil }
+            return graphqlOperationName(inQueryText: text)
+        }
+        guard mime == "application/json" || mime.hasSuffix("+json") || mime == "text/json" else {
+            return nil
+        }
+        guard let object = try? JSONSerialization.jsonObject(with: body) else { return nil }
+        func single(_ dict: [String: Any]) -> String? {
+            if let raw = dict["operationName"] as? String {
+                let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty { return name }
+            }
+            if let query = dict["query"] as? String {
+                return graphqlOperationName(inQueryText: query)
+            }
+            return nil
+        }
+        if let dict = object as? [String: Any] {
+            return single(dict)
+        }
+        if let list = object as? [[String: Any]] {
+            var seen = Set<String>()
+            var names: [String] = []
+            for item in list {
+                guard let name = single(item), !name.isEmpty, seen.insert(name).inserted else { continue }
+                names.append(name)
+            }
+            return names.isEmpty ? nil : names.joined(separator: ",")
+        }
+        return nil
     }
 
     // MARK: - Content-Encoding 解压（gzip / deflate / br）

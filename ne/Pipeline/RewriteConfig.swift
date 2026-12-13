@@ -44,10 +44,14 @@ struct RewriteRule: Identifiable, Equatable {
     let responseHeaders: [String]
     /// 规则注释（仅用于 UI 展示）。
     let comment: String
+    /// GraphQL operation 名限定；空表示不限 operation。
+    /// 非空时仅当请求正文提取的 operation 命中任一项才生效。
+    let graphqlOperations: [String]
 
     init(id: String, kind: Kind, match: String, replace: String,
          hosts: [String], enabled: Bool,
-         statusCode: Int? = nil, responseHeaders: [String] = [], comment: String = "") {
+         statusCode: Int? = nil, responseHeaders: [String] = [], comment: String = "",
+         graphqlOperations: [String] = []) {
         self.id = id
         self.kind = kind
         self.match = match
@@ -57,6 +61,7 @@ struct RewriteRule: Identifiable, Equatable {
         self.statusCode = statusCode
         self.responseHeaders = responseHeaders
         self.comment = comment
+        self.graphqlOperations = graphqlOperations
     }
 }
 
@@ -128,6 +133,19 @@ struct RewriteConfig: Equatable {
                 .filter { !$0.isEmpty } ?? []
             let comment = (item["comment"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            var rawOperations: [String] = []
+            if let list = item["graphql-operations"] as? [String] {
+                rawOperations = list
+            } else if let single = item["graphql-operation"] as? String {
+                rawOperations = [single]
+            } else if let value = item["graphql-operations"] ?? item["graphql-operation"] {
+                issues.append(.error(path + ".graphql-operations",
+                                     "期望字符串数组，得到 \(type(of: value))；已忽略"))
+            }
+            var seenOperations = Set<String>()
+            let graphqlOperations = rawOperations
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && seenOperations.insert($0).inserted }
             if kind == .url, replace.lowercased().hasPrefix("http://") {
                 issues.append(.error(path + ".replace",
                                      "URL 改写目标为 http 绝对 URL；https 引擎命中后回 502"))
@@ -135,7 +153,8 @@ struct RewriteConfig: Equatable {
             config.rules.append(RewriteRule(id: id, kind: kind, match: match,
                                             replace: replace, hosts: hosts,
                                             enabled: enabled, statusCode: statusCode,
-                                            responseHeaders: responseHeaders, comment: comment))
+                                            responseHeaders: responseHeaders, comment: comment,
+                                            graphqlOperations: graphqlOperations))
         }
         return (config, issues)
     }
@@ -209,11 +228,23 @@ struct RewriteRuleSet {
                                               withTemplate: rule.replace)
     }
 
+    /// operation 维度是否命中：规则未限定 operation 时恒真；限定了则正文必须
+    /// 提取出 operation 且任一分量在限定列表内（批次的逗号拼接逐项比对）。
+    static func operationMatches(rule: RewriteRule, operation: String?) -> Bool {
+        guard !rule.graphqlOperations.isEmpty else { return true }
+        guard let operation, !operation.isEmpty else { return false }
+        let allowed = Set(rule.graphqlOperations)
+        return operation.split(separator: ",")
+            .contains { allowed.contains(String($0).trimmingCharacters(in: .whitespaces)) }
+    }
+
     /// 找出对某个 URL/host 生效的规则，按书写顺序。
     ///
     /// 返回多条而不是一条：URL 重写与 header 改写可以同时命中，顺序由调用方
     /// 按 `RewriteRule.Kind` 的固定阶段执行（见 docs/MITM.md 的改写顺序）。
-    func matched(url: String, host: String) -> [RewriteRule] {
+    /// `graphqlOperation` 为 nil 时限定 operation 的规则不命中（正文未就绪阶段）；
+    /// 正文就绪后调用方带 operation 重新匹配。
+    func matched(url: String, host: String, graphqlOperation: String? = nil) -> [RewriteRule] {
         guard !items.isEmpty else { return [] }
         var needsLower = false
         for b in host.utf8 {
@@ -224,6 +255,7 @@ struct RewriteRuleSet {
         var out: [RewriteRule] = []
         for item in items {
             guard item.rule.enabled else { continue }
+            guard Self.operationMatches(rule: item.rule, operation: graphqlOperation) else { continue }
             if item.hasHostFilter {
                 var allowed = item.exactHosts.contains(lowerHost)
                 if !allowed {
@@ -239,5 +271,27 @@ struct RewriteRuleSet {
             }
         }
         return out
+    }
+
+    /// 是否存在 URL/host 命中且限定了 operation 的启用规则。
+    /// 引擎据此决定要不要为了提取 operation 而缓冲请求正文。
+    func hasOperationScopedMatch(url: String, host: String) -> Bool {
+        guard !items.isEmpty else { return false }
+        let lowerHost = host.lowercased()
+        let urlRange = NSRange(location: 0, length: url.utf16.count)
+        for item in items where item.rule.enabled && !item.rule.graphqlOperations.isEmpty {
+            if item.hasHostFilter {
+                var allowed = item.exactHosts.contains(lowerHost)
+                if !allowed {
+                    for suffix in item.suffixHosts {
+                        if lowerHost.hasSuffix(suffix) { allowed = true; break }
+                    }
+                }
+                guard allowed else { continue }
+            }
+            guard let regex = item.regex else { continue }
+            if regex.firstMatch(in: url, options: [], range: urlRange) != nil { return true }
+        }
+        return false
     }
 }

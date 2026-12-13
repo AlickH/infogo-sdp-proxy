@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import CryptoKit
 
 /// 实时 MITM 事务详情（由 NE `mitm-transaction-detail:<uuid>` 返回）。
 struct MITMTransactionDetailPayload: Decodable, Sendable {
@@ -239,10 +240,13 @@ private struct MonospacedReadOnlyTextView: NSViewRepresentable {
     }
 }
 
-/// 共享的解码正文展示组件（JSON / Form / 文本 / 图片 / Hex；使用 AppKit NSTextView 无截断展示并支持 ⌘F 搜索）。
+/// 共享的解码正文展示组件（JSON / Tree / JWT / Protobuf / Form / 文本 / 图片 / Hex；使用 AppKit NSTextView 无截断展示并支持 ⌘F 搜索）。
 struct MITMDecodedBodySectionView: View {
     enum ViewMode: String, CaseIterable, Identifiable {
         case formatted = "格式化"
+        case tree = "Tree"
+        case jwt = "JWT"
+        case protobuf = "Protobuf"
         case raw = "原文"
         case hex = "Hex"
 
@@ -252,6 +256,7 @@ struct MITMDecodedBodySectionView: View {
     let title: String
     let snapshot: DecodedHTTPBodySnapshot?
     let onCopyBody: ((String) -> Void)?
+    let fillAvailableHeight: Bool
 
     @State private var mode: ViewMode = .formatted
     @State private var cachedHex: (id: UUID, text: String)?
@@ -264,10 +269,16 @@ struct MITMDecodedBodySectionView: View {
         return f
     }()
 
-    init(title: String, snapshot: DecodedHTTPBodySnapshot?, onCopyBody: ((String) -> Void)? = nil) {
+    init(
+        title: String,
+        snapshot: DecodedHTTPBodySnapshot?,
+        onCopyBody: ((String) -> Void)? = nil,
+        fillAvailableHeight: Bool = false
+    ) {
         self.title = title
         self.snapshot = snapshot
         self.onCopyBody = onCopyBody
+        self.fillAvailableHeight = fillAvailableHeight
     }
 
     var body: some View {
@@ -277,6 +288,8 @@ struct MITMDecodedBodySectionView: View {
                 HStack(spacing: 6) {
                     Text(title)
                         .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     kindBadge(body.kind)
                     if body.wasChunked {
                         tagBadge("chunked", color: .blue)
@@ -290,22 +303,27 @@ struct MITMDecodedBodySectionView: View {
                     Text(sizeSummary(snapshot))
                         .font(.system(size: 9, design: .monospaced))
                         .foregroundStyle(.secondary)
-                    Spacer()
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
                     if let textToCopy = copyableText(body, snapshotID: snapshot.id), let onCopyBody {
                         Button("复制正文") {
                             onCopyBody(textToCopy)
                         }
                         .buttonStyle(.borderless)
                         .font(.system(size: 10))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     }
                     Picker("", selection: $mode) {
                         ForEach(ViewMode.allCases) { m in
                             Text(m.rawValue).tag(m)
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
                     .labelsHidden()
-                    .frame(width: 150)
+                    .fixedSize()
                 }
 
                 if let note = body.note, !note.isEmpty {
@@ -316,6 +334,7 @@ struct MITMDecodedBodySectionView: View {
 
                 contentView(body, snapshot: snapshot)
             }
+            .frame(maxWidth: .infinity, maxHeight: fillAvailableHeight ? .infinity : nil, alignment: .topLeading)
             .onAppear {
                 prepareAsyncAssetsIfNeeded(for: snapshot)
             }
@@ -344,7 +363,7 @@ struct MITMDecodedBodySectionView: View {
                 }
             }
         }
-        let needsHex = mode == .hex || body.kind == .binary
+        let needsHex = mode == .hex || mode == .jwt || mode == .protobuf || body.kind == .binary
             || (mode == .formatted && (body.formattedText ?? body.rawText) == nil)
         if needsHex, body.hexPreview == nil, cachedHex?.id != snapID {
             hexTask?.cancel()
@@ -394,6 +413,27 @@ struct MITMDecodedBodySectionView: View {
             case .empty:
                 EmptyView()
             }
+        case .tree:
+            if let root = MITMBodyDecoders.parseJSONTree(body.decodedData) {
+                JSONTreeSectionView(nodes: root, fillAvailableHeight: fillAvailableHeight)
+            } else {
+                fallbackNoticeBox("当前正文不是有效的 JSON，无法构建 Tree 视图；已回落至 Hex 模式。")
+                hexView(body, snapshotID: snapshot.id)
+            }
+        case .jwt:
+            if let jwt = MITMBodyDecoders.decodeJWT(from: body.rawText ?? body.formattedText, data: body.decodedData) {
+                JWTDecodedSectionView(jwt: jwt)
+            } else {
+                fallbackNoticeBox("未检测到合法的三段式 JWT（header.payload.signature），已回落至 Hex 模式。")
+                hexView(body, snapshotID: snapshot.id)
+            }
+        case .protobuf:
+            if let fields = MITMBodyDecoders.decodeProtobuf(body.decodedData), !fields.isEmpty {
+                ProtobufTreeSectionView(fields: fields, fillAvailableHeight: fillAvailableHeight)
+            } else {
+                fallbackNoticeBox("无法按 Protobuf wire-format 解析当前正文，已回落至 Hex 模式。")
+                hexView(body, snapshotID: snapshot.id)
+            }
         case .raw:
             if let raw = body.rawText {
                 monospaceTextBox(raw)
@@ -439,11 +479,34 @@ struct MITMDecodedBodySectionView: View {
 
     @ViewBuilder
     private func monospaceTextBox(_ text: String) -> some View {
-        MonospacedReadOnlyTextView(text: text)
-            .frame(maxWidth: .infinity)
-            .frame(height: MonospacedReadOnlyTextView.preferredHeight(for: text))
-            .padding(4)
-            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+        if fillAvailableHeight {
+            MonospacedReadOnlyTextView(text: text)
+                .frame(maxWidth: .infinity, minHeight: 80, maxHeight: .infinity)
+                .padding(4)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+        } else {
+            MonospacedReadOnlyTextView(text: text)
+                .frame(maxWidth: .infinity)
+                .frame(height: MonospacedReadOnlyTextView.preferredHeight(for: text))
+                .padding(4)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+        }
+    }
+
+    @ViewBuilder
+    private func fallbackNoticeBox(_ message: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "info.circle")
+                .font(.system(size: 10))
+                .foregroundStyle(.orange)
+            Text(message)
+                .font(.system(size: 10))
+                .foregroundStyle(.orange)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
     }
 
     @ViewBuilder
@@ -472,10 +535,12 @@ struct MITMDecodedBodySectionView: View {
     private func tagBadge(_ text: String, color: Color) -> some View {
         Text(text)
             .font(.system(size: 9, weight: .medium, design: .monospaced))
+            .lineLimit(1)
             .padding(.horizontal, 5)
             .padding(.vertical, 1)
             .background(color.opacity(0.14), in: Capsule())
             .foregroundStyle(color)
+            .fixedSize(horizontal: true, vertical: false)
     }
 
     private func sizeSummary(_ snapshot: DecodedHTTPBodySnapshot) -> String {
@@ -491,7 +556,17 @@ struct MITMDecodedBodySectionView: View {
 
     private func copyableText(_ body: HTTPBodyDecoder.FormattedBody, snapshotID: UUID) -> String? {
         switch mode {
-        case .formatted: return body.formattedText ?? body.rawText ?? body.hexPreview
+        case .formatted, .tree: return body.formattedText ?? body.rawText ?? body.hexPreview
+        case .jwt:
+            if let jwt = MITMBodyDecoders.decodeJWT(from: body.rawText ?? body.formattedText, data: body.decodedData) {
+                return jwt.copyableSummary
+            }
+            return body.rawText ?? body.hexPreview
+        case .protobuf:
+            if let fields = MITMBodyDecoders.decodeProtobuf(body.decodedData), !fields.isEmpty {
+                return MITMBodyDecoders.renderProtobufText(fields)
+            }
+            return body.hexPreview ?? (cachedHex?.id == snapshotID ? cachedHex?.text : nil)
         case .raw: return body.rawText ?? body.hexPreview
         case .hex:
             return body.hexPreview
@@ -525,6 +600,7 @@ struct MITMTransactionInspectorView: View {
     @State private var noticeTask: Task<Void, Never>?
     @State private var events: [RequestTimelineEvent] = []
     @State private var eventsGeneration = 0
+    @ObservedObject private var diffStore = MITMDiffStore.shared
 
     var body: some View {
         VStack(spacing: 0) {
@@ -595,6 +671,31 @@ struct MITMTransactionInspectorView: View {
                     }
                     .buttonStyle(.borderless)
                     .font(.system(size: 10))
+
+                    Button("设为对比基准") {
+                        let snap = MITMDiffSnapshot.fromLive(
+                            detail: detail,
+                            requestBody: requestBody,
+                            responseBody: responseBody
+                        )
+                        diffStore.setBaseline(snap)
+                        actionNotice = "已设为对比基准"
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 10))
+
+                    if diffStore.baseline != nil {
+                        Button("与基准对比") {
+                            let snap = MITMDiffSnapshot.fromLive(
+                                detail: detail,
+                                requestBody: requestBody,
+                                responseBody: responseBody
+                            )
+                            diffStore.compareWithBaseline(snap)
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.system(size: 10))
+                    }
                 }
                 Button {
                     loadDetail()
@@ -687,6 +788,9 @@ struct MITMTransactionInspectorView: View {
         }
         .sheet(item: $composerDraft) { draft in
             RequestComposerSheet(draft: draft)
+        }
+        .sheet(item: $diffStore.activeComparison) { pair in
+            MITMDiffSheet(initialPair: pair)
         }
     }
 
@@ -994,6 +1098,7 @@ struct RequestDetailInspectorView: View {
     @State private var noticeTask: Task<Void, Never>?
     @State private var events: [RequestTimelineEvent] = []
     @State private var eventsGeneration = 0
+    @ObservedObject private var diffStore = MITMDiffStore.shared
 
     private var copyAddressText: String {
         row.fullURL ?? row.url?.absoluteString ?? "\(row.host):\(row.port)"
@@ -1056,6 +1161,9 @@ struct RequestDetailInspectorView: View {
         .sheet(item: $composerDraft) { draft in
             RequestComposerSheet(draft: draft)
         }
+        .sheet(item: $diffStore.activeComparison) { pair in
+            MITMDiffSheet(initialPair: pair)
+        }
     }
 
     // MARK: - 顶部操作栏
@@ -1111,9 +1219,9 @@ struct RequestDetailInspectorView: View {
                         Text(mode.rawValue).tag(mode)
                     }
                 }
-                .pickerStyle(.segmented)
+                .pickerStyle(.menu)
+                .controlSize(.small)
                 .labelsHidden()
-                .frame(width: 158)
                 .fixedSize()
             }
 
@@ -1153,6 +1261,26 @@ struct RequestDetailInspectorView: View {
                     }
                     Button("编辑重发") {
                         composerDraft = makeReplayDraft(detail, autoSend: false)
+                    }
+                    Divider()
+                    Button("设为对比基准") {
+                        let snap = MITMDiffSnapshot.fromLive(
+                            detail: detail,
+                            requestBody: requestBody,
+                            responseBody: responseBody
+                        )
+                        diffStore.setBaseline(snap)
+                        showNotice("已设为对比基准")
+                    }
+                    if let base = diffStore.baseline {
+                        Button("与基准对比（\(base.shortLabel)）") {
+                            let snap = MITMDiffSnapshot.fromLive(
+                                detail: detail,
+                                requestBody: requestBody,
+                                responseBody: responseBody
+                            )
+                            diffStore.compareWithBaseline(snap)
+                        }
                     }
                 }
                 if row.state == .active, let relayID = row.relayID {
@@ -1651,38 +1779,14 @@ struct RequestDetailInspectorView: View {
             .background(.quaternary.opacity(0.12))
             Divider()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    switch reqSubTab {
-                    case .header:
-                        MITMHeadersSectionView(
-                            title: "请求头",
-                            fields: detail.requestHeaders ?? [],
-                            redactedNames: Set(detail.redactedNames ?? [])
-                        )
-                    case .query:
-                        if queryItems.isEmpty {
-                            Text("该请求没有 URL Query 参数")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                        } else {
-                            MITMQuerySectionView(items: queryItems)
-                        }
-                    case .body:
-                        if let requestBody {
-                            MITMDecodedBodySectionView(
-                                title: "请求正文",
-                                snapshot: requestBody,
-                                onCopyBody: onCopyText
-                            )
-                        } else {
-                            Text("该请求没有携带正文预览")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                        }
-                    case .raw:
-                        rawTextView(rawRequestText(detail))
-                    }
+            if reqSubTab == .body, let requestBody {
+                VStack(alignment: .leading, spacing: 6) {
+                    MITMDecodedBodySectionView(
+                        title: "请求正文",
+                        snapshot: requestBody,
+                        onCopyBody: onCopyText,
+                        fillAvailableHeight: true
+                    )
                     if detail.hasPreview == false {
                         Text("该事务的内存预览已被淘汰（超出最近 200 条或 8 MiB 预算）")
                             .font(.system(size: 10))
@@ -1690,9 +1794,43 @@ struct RequestDetailInspectorView: View {
                     }
                 }
                 .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        switch reqSubTab {
+                        case .header:
+                            MITMHeadersSectionView(
+                                title: "请求头",
+                                fields: detail.requestHeaders ?? [],
+                                redactedNames: Set(detail.redactedNames ?? [])
+                            )
+                        case .query:
+                            if queryItems.isEmpty {
+                                Text("该请求没有 URL Query 参数")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                MITMQuerySectionView(items: queryItems)
+                            }
+                        case .body:
+                            Text("该请求没有携带正文预览")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        case .raw:
+                            rawTextView(rawRequestText(detail))
+                        }
+                        if detail.hasPreview == false {
+                            Text("该事务的内存预览已被淘汰（超出最近 200 条或 8 MiB 预算）")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .scrollIndicators(.hidden)
             }
-            .scrollIndicators(.hidden)
         }
     }
 
@@ -1721,35 +1859,38 @@ struct RequestDetailInspectorView: View {
             .background(.quaternary.opacity(0.12))
             Divider()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    switch respSubTab {
-                    case .header:
-                        MITMHeadersSectionView(
-                            title: "响应头",
-                            fields: detail.responseHeaders ?? [],
-                            redactedNames: Set(detail.redactedNames ?? [])
-                        )
-                    case .body:
-                        if let responseBody {
-                            MITMDecodedBodySectionView(
-                                title: "响应正文",
-                                snapshot: responseBody,
-                                onCopyBody: onCopyText
+            if respSubTab == .body, let responseBody {
+                MITMDecodedBodySectionView(
+                    title: "响应正文",
+                    snapshot: responseBody,
+                    onCopyBody: onCopyText,
+                    fillAvailableHeight: true
+                )
+                .padding(10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        switch respSubTab {
+                        case .header:
+                            MITMHeadersSectionView(
+                                title: "响应头",
+                                fields: detail.responseHeaders ?? [],
+                                redactedNames: Set(detail.redactedNames ?? [])
                             )
-                        } else {
+                        case .body:
                             Text(row.ended ? "该响应没有正文或暂无响应正文预览" : "正在等待服务端响应…")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
+                        case .raw:
+                            rawTextView(rawResponseText(detail))
                         }
-                    case .raw:
-                        rawTextView(rawResponseText(detail))
                     }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .scrollIndicators(.hidden)
             }
-            .scrollIndicators(.hidden)
         }
     }
 
@@ -1976,6 +2117,1176 @@ struct RequestDetailInspectorView: View {
         case 300..<400: return .blue
         case 400..<500: return .orange
         default: return .red
+        }
+    }
+}
+
+// MARK: - 检视器解码增强（JSON Tree / JWT / Protobuf wire-format）
+
+struct JSONTreeNode: Identifiable, Sendable {
+    enum ValueKind: Sendable {
+        case object(count: Int)
+        case array(count: Int)
+        case string(String)
+        case number(String)
+        case bool(Bool)
+        case null
+    }
+
+    let id: String
+    let key: String
+    let kind: ValueKind
+    let children: [JSONTreeNode]?
+}
+
+struct DecodedJWT: Sendable {
+    let rawToken: String
+    let headerJSON: String
+    let payloadJSON: String
+    let timeNotes: [String]
+    let signatureLength: Int
+    let signatureSHA256Prefix: String
+
+    var copyableSummary: String {
+        """
+        === JWT Header ===
+        \(headerJSON)
+
+        === JWT Payload ===
+        \(payloadJSON)
+
+        === JWT Signature ===
+        bytes=\(signatureLength) sha256=\(signatureSHA256Prefix)…
+        """
+    }
+}
+
+struct ProtobufWireField: Identifiable, Sendable {
+    let id: String
+    let fieldNumber: UInt64
+    let wireType: UInt8
+    let typeLabel: String
+    let valueSummary: String
+    let children: [ProtobufWireField]?
+}
+
+enum MITMBodyDecoders {
+    // MARK: JSON Tree
+
+    static func parseJSONTree(_ data: Data) -> [JSONTreeNode]? {
+        guard !data.isEmpty,
+              let obj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+            return nil
+        }
+        return [buildJSONNode(key: "$", value: obj, path: "$", depth: 0)]
+    }
+
+    private static func buildJSONNode(key: String, value: Any, path: String, depth: Int) -> JSONTreeNode {
+        if depth >= 32 {
+            return JSONTreeNode(id: path, key: key, kind: .string("…（超过最大嵌套深度）"), children: nil)
+        }
+        if let dict = value as? [String: Any] {
+            let sortedKeys = dict.keys.sorted()
+            let children = sortedKeys.map { k in
+                buildJSONNode(key: k, value: dict[k] as Any, path: "\(path).\(k)", depth: depth + 1)
+            }
+            return JSONTreeNode(
+                id: path,
+                key: key,
+                kind: .object(count: dict.count),
+                children: children.isEmpty ? nil : children
+            )
+        }
+        if let arr = value as? [Any] {
+            let children = arr.enumerated().map { idx, elem in
+                buildJSONNode(key: "[\(idx)]", value: elem, path: "\(path)[\(idx)]", depth: depth + 1)
+            }
+            return JSONTreeNode(
+                id: path,
+                key: key,
+                kind: .array(count: arr.count),
+                children: children.isEmpty ? nil : children
+            )
+        }
+        if let str = value as? String {
+            return JSONTreeNode(id: path, key: key, kind: .string(str), children: nil)
+        }
+        if let num = value as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return JSONTreeNode(id: path, key: key, kind: .bool(num.boolValue), children: nil)
+            }
+            return JSONTreeNode(id: path, key: key, kind: .number(num.stringValue), children: nil)
+        }
+        return JSONTreeNode(id: path, key: key, kind: .null, children: nil)
+    }
+
+    // MARK: JWT
+
+    static func decodeJWT(from text: String?, data: Data) -> DecodedJWT? {
+        let candidateRaw = text ?? String(data: data, encoding: .utf8)
+        guard let candidateRaw else { return nil }
+        guard let token = extractJWTToken(from: candidateRaw) else { return nil }
+
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              let headerData = base64URLDecode(String(parts[0])),
+              let payloadData = base64URLDecode(String(parts[1])),
+              let headerObj = try? JSONSerialization.jsonObject(with: headerData) as? [String: Any],
+              let payloadObj = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any] else {
+            return nil
+        }
+
+        let headerJSON = prettyJSONString(headerObj) ?? String(decoding: headerData, as: UTF8.self)
+        let payloadJSON = prettyJSONString(payloadObj) ?? String(decoding: payloadData, as: UTF8.self)
+        let sigData = base64URLDecode(String(parts[2])) ?? Data(String(parts[2]).utf8)
+        let digest = SHA256.hash(data: sigData)
+        let shaPrefix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+
+        var notes: [String] = []
+        let df = ISO8601DateFormatter()
+        df.formatOptions = [.withInternetDateTime]
+        df.timeZone = .current
+        for (claim, label) in [("iat", "签发 iat"), ("nbf", "生效 nbf"), ("exp", "过期 exp")] {
+            if let ts = payloadObj[claim] as? Double ?? (payloadObj[claim] as? Int).map(Double.init) {
+                let date = Date(timeIntervalSince1970: ts)
+                let expiredTag = (claim == "exp" && date < Date()) ? "（已过期）" : ""
+                notes.append("\(label)：\(df.string(from: date))\(expiredTag)")
+            }
+        }
+
+        return DecodedJWT(
+            rawToken: token,
+            headerJSON: headerJSON,
+            payloadJSON: payloadJSON,
+            timeNotes: notes,
+            signatureLength: sigData.count,
+            signatureSHA256Prefix: shaPrefix
+        )
+    }
+
+    private static func extractJWTToken(from raw: String) -> String? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.lowercased().hasPrefix("bearer ") {
+            s = String(s.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if s.hasPrefix("\""), s.hasSuffix("\""), s.count >= 2 {
+            s = String(s.dropFirst().dropLast())
+        }
+        if isLikelyJWT(s) { return s }
+        if let regex = try? NSRegularExpression(pattern: "eyJ[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]*"),
+           let match = regex.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
+           let range = Range(match.range, in: s) {
+            return String(s[range])
+        }
+        return nil
+    }
+
+    private static func isLikelyJWT(_ s: String) -> Bool {
+        let parts = s.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3, !parts[0].isEmpty, !parts[1].isEmpty else { return false }
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_=")
+        return parts.allSatisfy { !$0.isEmpty && $0.unicodeScalars.allSatisfy { allowed.contains($0) } }
+    }
+
+    private static func base64URLDecode(_ input: String) -> Data? {
+        var b64 = input
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = b64.count % 4
+        if rem > 0 {
+            b64.append(String(repeating: "=", count: 4 - rem))
+        }
+        return Data(base64Encoded: b64)
+    }
+
+    private static func prettyJSONString(_ obj: Any) -> String? {
+        guard JSONSerialization.isValidJSONObject(obj),
+              let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+              let str = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return str
+    }
+
+    // MARK: Protobuf wire-format
+
+    static func decodeProtobuf(_ data: Data) -> [ProtobufWireField]? {
+        guard !data.isEmpty else { return nil }
+        if data.count >= 5 {
+            let compressed = data[data.startIndex]
+            if compressed == 0 {
+                let len = (Int(data[data.startIndex + 1]) << 24)
+                    | (Int(data[data.startIndex + 2]) << 16)
+                    | (Int(data[data.startIndex + 3]) << 8)
+                    | Int(data[data.startIndex + 4])
+                if len > 0 && 5 + len == data.count {
+                    let payload = data.subdata(in: (data.startIndex + 5)..<data.endIndex)
+                    if let fields = decodeProtobufMessage(payload, pathPrefix: "grpc", depth: 0) {
+                        return fields
+                    }
+                }
+            }
+        }
+        return decodeProtobufMessage(data, pathPrefix: "pb", depth: 0)
+    }
+
+    private static func decodeProtobufMessage(_ data: Data, pathPrefix: String, depth: Int) -> [ProtobufWireField]? {
+        guard !data.isEmpty, depth <= 16 else { return nil }
+        var offset = data.startIndex
+        let end = data.endIndex
+        var fields: [ProtobufWireField] = []
+        var index = 0
+
+        while offset < end {
+            guard let (tag, nextAfterTag) = readVarint(data, from: offset) else { return nil }
+            offset = nextAfterTag
+            let fieldNumber = tag >> 3
+            let wireType = UInt8(tag & 0x07)
+            guard fieldNumber > 0 && fieldNumber <= 536_870_911 else { return nil }
+            let nodeID = "\(pathPrefix).\(index)#\(fieldNumber)"
+            index += 1
+
+            switch wireType {
+            case 0:
+                guard let (val, next) = readVarint(data, from: offset) else { return nil }
+                offset = next
+                let signed = Int64(bitPattern: val)
+                let zigzag = Int64(bitPattern: (val >> 1) ^ (0 &- (val & 1)))
+                var desc = "\(val)"
+                if signed < 0 || zigzag != signed {
+                    desc += " (int64: \(signed), sint64: \(zigzag))"
+                }
+                fields.append(ProtobufWireField(
+                    id: nodeID,
+                    fieldNumber: fieldNumber,
+                    wireType: wireType,
+                    typeLabel: "varint",
+                    valueSummary: desc,
+                    children: nil
+                ))
+
+            case 1:
+                guard offset + 8 <= end else { return nil }
+                var bits: UInt64 = 0
+                for i in 0..<8 {
+                    bits |= UInt64(data[offset + i]) << (UInt64(i) * 8)
+                }
+                offset += 8
+                let dbl = Double(bitPattern: bits)
+                let summary = dbl.isFinite ? "fixed64=\(bits), double=\(dbl)" : "fixed64=\(bits)"
+                fields.append(ProtobufWireField(
+                    id: nodeID,
+                    fieldNumber: fieldNumber,
+                    wireType: wireType,
+                    typeLabel: "fixed64",
+                    valueSummary: summary,
+                    children: nil
+                ))
+
+            case 2:
+                guard let (len64, nextAfterLen) = readVarint(data, from: offset),
+                      len64 <= UInt64(end - nextAfterLen) else {
+                    return nil
+                }
+                let len = Int(len64)
+                let subStart = nextAfterLen
+                let subEnd = subStart + len
+                let subData = data.subdata(in: subStart..<subEnd)
+                offset = subEnd
+
+                if subData.isEmpty {
+                    fields.append(ProtobufWireField(
+                        id: nodeID,
+                        fieldNumber: fieldNumber,
+                        wireType: wireType,
+                        typeLabel: "bytes",
+                        valueSummary: "\"\" (0 B)",
+                        children: nil
+                    ))
+                } else if let str = decodePrintableUTF8(subData) {
+                    fields.append(ProtobufWireField(
+                        id: nodeID,
+                        fieldNumber: fieldNumber,
+                        wireType: wireType,
+                        typeLabel: "string",
+                        valueSummary: "\"\(str)\"",
+                        children: nil
+                    ))
+                } else if depth < 12,
+                          let nested = decodeProtobufMessage(subData, pathPrefix: nodeID, depth: depth + 1),
+                          !nested.isEmpty {
+                    fields.append(ProtobufWireField(
+                        id: nodeID,
+                        fieldNumber: fieldNumber,
+                        wireType: wireType,
+                        typeLabel: "message",
+                        valueSummary: "{\(nested.count) 字段 · \(subData.count) B}",
+                        children: nested
+                    ))
+                } else {
+                    let previewHex = subData.prefix(24).map { String(format: "%02x", $0) }.joined(separator: " ")
+                    let suffix = subData.count > 24 ? " …" : ""
+                    fields.append(ProtobufWireField(
+                        id: nodeID,
+                        fieldNumber: fieldNumber,
+                        wireType: wireType,
+                        typeLabel: "bytes",
+                        valueSummary: "\(subData.count) B [\(previewHex)\(suffix)]",
+                        children: nil
+                    ))
+                }
+
+            case 5:
+                guard offset + 4 <= end else { return nil }
+                var bits: UInt32 = 0
+                for i in 0..<4 {
+                    bits |= UInt32(data[offset + i]) << (UInt32(i) * 8)
+                }
+                offset += 4
+                let flt = Float(bitPattern: bits)
+                let summary = flt.isFinite ? "fixed32=\(bits), float=\(flt)" : "fixed32=\(bits)"
+                fields.append(ProtobufWireField(
+                    id: nodeID,
+                    fieldNumber: fieldNumber,
+                    wireType: wireType,
+                    typeLabel: "fixed32",
+                    valueSummary: summary,
+                    children: nil
+                ))
+
+            default:
+                return nil
+            }
+        }
+        return fields
+    }
+
+    private static func readVarint(_ data: Data, from start: Data.Index) -> (UInt64, Data.Index)? {
+        var result: UInt64 = 0
+        var shift: UInt64 = 0
+        var idx = start
+        while idx < data.endIndex && shift < 64 {
+            let byte = data[idx]
+            result |= UInt64(byte & 0x7f) << shift
+            idx += 1
+            if (byte & 0x80) == 0 {
+                return (result, idx)
+            }
+            shift += 7
+        }
+        return nil
+    }
+
+    private static func decodePrintableUTF8(_ data: Data) -> String? {
+        guard let str = String(data: data, encoding: .utf8) else { return nil }
+        var controlCount = 0
+        for scalar in str.unicodeScalars {
+            let v = scalar.value
+            if v < 0x20 && v != 0x09 && v != 0x0A && v != 0x0D {
+                controlCount += 1
+            } else if v == 0x7F {
+                controlCount += 1
+            }
+        }
+        return controlCount == 0 ? str : nil
+    }
+
+    static func renderProtobufText(_ fields: [ProtobufWireField], indent: Int = 0) -> String {
+        let pad = String(repeating: "  ", count: indent)
+        return fields.map { f in
+            if let children = f.children, !children.isEmpty {
+                let inner = renderProtobufText(children, indent: indent + 1)
+                return "\(pad)#\(f.fieldNumber) (\(f.typeLabel)) {\n\(inner)\n\(pad)}"
+            }
+            return "\(pad)#\(f.fieldNumber) (\(f.typeLabel)): \(f.valueSummary)"
+        }.joined(separator: "\n")
+    }
+}
+
+private struct JSONTreeSectionView: View {
+    let nodes: [JSONTreeNode]
+    var fillAvailableHeight: Bool = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 2) {
+                OutlineGroup(nodes, children: \.children) { node in
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(node.key)
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        nodeValueView(node.kind)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(minHeight: 80, maxHeight: fillAvailableHeight ? .infinity : 380)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    @ViewBuilder
+    private func nodeValueView(_ kind: JSONTreeNode.ValueKind) -> some View {
+        switch kind {
+        case .object(let count):
+            Text("{\(count)}")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.tertiary)
+        case .array(let count):
+            Text("[\(count)]")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.tertiary)
+        case .string(let s):
+            Text("\"\(s)\"")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.green)
+        case .number(let n):
+            Text(n)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.blue)
+        case .bool(let b):
+            Text(b ? "true" : "false")
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(.purple)
+        case .null:
+            Text("null")
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(.orange)
+        }
+    }
+}
+
+private struct JWTDecodedSectionView: View {
+    let jwt: DecodedJWT
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Header")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.blue)
+                Text(jwt.headerJSON)
+                    .font(.system(size: 10, design: .monospaced))
+                    .textSelection(.enabled)
+                    .padding(6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.blue.opacity(0.05), in: RoundedRectangle(cornerRadius: 5))
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Payload")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.purple)
+                Text(jwt.payloadJSON)
+                    .font(.system(size: 10, design: .monospaced))
+                    .textSelection(.enabled)
+                    .padding(6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.purple.opacity(0.05), in: RoundedRectangle(cornerRadius: 5))
+            }
+            if !jwt.timeNotes.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(jwt.timeNotes, id: \.self) { note in
+                        Text(note)
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                Text("Signature")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.teal)
+                Text("\(jwt.signatureLength) B · SHA-256 \(jwt.signatureSHA256Prefix)…")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+    }
+}
+
+private struct ProtobufTreeSectionView: View {
+    let fields: [ProtobufWireField]
+    var fillAvailableHeight: Bool = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 2) {
+                OutlineGroup(fields, children: \.children) { field in
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("#\(field.fieldNumber)")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.indigo)
+                        Text(field.typeLabel)
+                            .font(.system(size: 9, design: .monospaced))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.indigo.opacity(0.12), in: Capsule())
+                            .foregroundStyle(.indigo)
+                        Text(field.valueSummary)
+                            .font(.system(size: 10, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(minHeight: 80, maxHeight: fillAvailableHeight ? .infinity : 380)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+    }
+}
+
+// MARK: - 流量 Diff 对比（跨会话支持并排 / 统一模式）
+
+struct MITMDiffSnapshot: Identifiable, Sendable {
+    enum BodyContent: Equatable, Sendable {
+        case empty
+        case text(String, size: Int, truncated: Bool)
+        case binary(size: Int, contentType: String?, sha256Prefix: String, truncated: Bool)
+    }
+
+    let id: String
+    let sourceLabel: String
+    let method: String
+    let url: String
+    let status: Int?
+    let requestHeaders: [HeaderField]
+    let responseHeaders: [HeaderField]
+    let requestBody: BodyContent
+    let responseBody: BodyContent
+
+    var shortLabel: String {
+        let host = URL(string: url)?.host ?? url
+        let path = URL(string: url)?.path ?? ""
+        let combined = "\(method) \(host)\(path)"
+        return combined.count > 36 ? String(combined.prefix(36)) + "…" : combined
+    }
+
+    static func bodyContent(from snapshot: DecodedHTTPBodySnapshot?) -> BodyContent {
+        guard let snapshot, snapshot.formatted.kind != .empty else { return .empty }
+        let body = snapshot.formatted
+        if let text = body.formattedText ?? body.rawText {
+            return .text(text, size: body.decodedSize, truncated: snapshot.truncated)
+        }
+        let digest = SHA256.hash(data: body.decodedData)
+        let prefix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        return .binary(
+            size: body.decodedSize,
+            contentType: snapshot.contentType,
+            sha256Prefix: prefix,
+            truncated: snapshot.truncated
+        )
+    }
+
+    static func fromLive(
+        detail: MITMTransactionDetailPayload,
+        requestBody: DecodedHTTPBodySnapshot?,
+        responseBody: DecodedHTTPBodySnapshot?
+    ) -> MITMDiffSnapshot {
+        MITMDiffSnapshot(
+            id: detail.id,
+            sourceLabel: "实时请求",
+            method: detail.method,
+            url: detail.fullURL,
+            status: detail.status,
+            requestHeaders: detail.requestHeaders ?? [],
+            responseHeaders: detail.responseHeaders ?? [],
+            requestBody: bodyContent(from: requestBody),
+            responseBody: bodyContent(from: responseBody)
+        )
+    }
+
+    static func fromCapture(
+        sessionID: String,
+        detail: CaptureDetail,
+        requestBody: DecodedHTTPBodySnapshot?,
+        responseBody: DecodedHTTPBodySnapshot?
+    ) -> MITMDiffSnapshot {
+        MITMDiffSnapshot(
+            id: "\(sessionID)#\(detail.record.sequence)",
+            sourceLabel: "会话 \(sessionID.prefix(8))",
+            method: detail.record.method,
+            url: detail.record.url,
+            status: detail.record.status,
+            requestHeaders: detail.headers?.request ?? [],
+            responseHeaders: detail.headers?.response ?? [],
+            requestBody: bodyContent(from: requestBody),
+            responseBody: bodyContent(from: responseBody)
+        )
+    }
+}
+
+struct MITMDiffPair: Identifiable, Sendable {
+    let id = UUID()
+    var left: MITMDiffSnapshot
+    var right: MITMDiffSnapshot
+}
+
+@MainActor
+final class MITMDiffStore: ObservableObject {
+    static let shared = MITMDiffStore()
+
+    @Published var baseline: MITMDiffSnapshot?
+    @Published var activeComparison: MITMDiffPair?
+
+    private init() {}
+
+    func setBaseline(_ snapshot: MITMDiffSnapshot) {
+        baseline = snapshot
+    }
+
+    func compareWithBaseline(_ target: MITMDiffSnapshot) {
+        guard let base = baseline else {
+            baseline = target
+            return
+        }
+        activeComparison = MITMDiffPair(left: base, right: target)
+    }
+
+    func clearBaseline() {
+        baseline = nil
+    }
+}
+
+enum MITMDiffEngine {
+    enum ChangeKind: Equatable, Sendable {
+        case unchanged
+        case added
+        case removed
+        case modified
+    }
+
+    struct HeaderDiffRow: Identifiable, Sendable {
+        let id: String
+        let name: String
+        let leftValue: String?
+        let rightValue: String?
+        let kind: ChangeKind
+    }
+
+    struct SideBySideLine: Identifiable, Sendable {
+        let id: Int
+        let leftLineNumber: Int?
+        let leftText: String?
+        let rightLineNumber: Int?
+        let rightText: String?
+        let kind: ChangeKind
+    }
+
+    static func diffHeaders(left: [HeaderField], right: [HeaderField]) -> [HeaderDiffRow] {
+        var leftBuckets: [String: (display: String, values: [String])] = [:]
+        var rightBuckets: [String: (display: String, values: [String])] = [:]
+        var orderedKeys: [String] = []
+        var seen: Set<String> = []
+
+        for h in left {
+            let k = h.name.lowercased()
+            if seen.insert(k).inserted { orderedKeys.append(k) }
+            var bucket = leftBuckets[k] ?? (h.name, [])
+            bucket.values.append(h.value)
+            leftBuckets[k] = bucket
+        }
+        for h in right {
+            let k = h.name.lowercased()
+            if seen.insert(k).inserted { orderedKeys.append(k) }
+            var bucket = rightBuckets[k] ?? (h.name, [])
+            bucket.values.append(h.value)
+            rightBuckets[k] = bucket
+        }
+
+        var rows: [HeaderDiffRow] = []
+        for k in orderedKeys {
+            let lVals = leftBuckets[k]?.values ?? []
+            let rVals = rightBuckets[k]?.values ?? []
+            let display = leftBuckets[k]?.display ?? rightBuckets[k]?.display ?? k
+            let count = max(lVals.count, rVals.count)
+            for i in 0..<count {
+                let lv = i < lVals.count ? lVals[i] : nil
+                let rv = i < rVals.count ? rVals[i] : nil
+                let kind: ChangeKind
+                switch (lv, rv) {
+                case (let l?, let r?):
+                    kind = (l == r) ? .unchanged : .modified
+                case (_?, nil):
+                    kind = .removed
+                case (nil, _?):
+                    kind = .added
+                case (nil, nil):
+                    kind = .unchanged
+                }
+                rows.append(HeaderDiffRow(
+                    id: "\(k)#\(i)",
+                    name: display,
+                    leftValue: lv,
+                    rightValue: rv,
+                    kind: kind
+                ))
+            }
+        }
+        return rows
+    }
+
+    static func diffLines(leftText: String, rightText: String, maxLines: Int = 1500) -> (sideBySide: [SideBySideLine], unified: String, truncated: Bool) {
+        let allLeft = leftText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let allRight = rightText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let truncated = allLeft.count > maxLines || allRight.count > maxLines
+        let left = truncated ? Array(allLeft.prefix(maxLines)) : allLeft
+        let right = truncated ? Array(allRight.prefix(maxLines)) : allRight
+
+        let diff = right.difference(from: left)
+        var removedIdx: Set<Int> = []
+        var insertedIdx: Set<Int> = []
+        for change in diff {
+            switch change {
+            case .remove(let offset, _, _): removedIdx.insert(offset)
+            case .insert(let offset, _, _): insertedIdx.insert(offset)
+            }
+        }
+
+        var sbs: [SideBySideLine] = []
+        var unifiedLines: [String] = []
+        var li = 0
+        var ri = 0
+        var rowID = 0
+
+        while li < left.count || ri < right.count {
+            if li < left.count && !removedIdx.contains(li) && ri < right.count && !insertedIdx.contains(ri) {
+                sbs.append(SideBySideLine(
+                    id: rowID,
+                    leftLineNumber: li + 1,
+                    leftText: left[li],
+                    rightLineNumber: ri + 1,
+                    rightText: right[ri],
+                    kind: .unchanged
+                ))
+                unifiedLines.append("  \(left[li])")
+                rowID += 1
+                li += 1
+                ri += 1
+                continue
+            }
+
+            var delBatch: [(Int, String)] = []
+            while li < left.count && removedIdx.contains(li) {
+                delBatch.append((li + 1, left[li]))
+                unifiedLines.append("- \(left[li])")
+                li += 1
+            }
+            var insBatch: [(Int, String)] = []
+            while ri < right.count && insertedIdx.contains(ri) {
+                insBatch.append((ri + 1, right[ri]))
+                unifiedLines.append("+ \(right[ri])")
+                ri += 1
+            }
+
+            let pairCount = max(delBatch.count, insBatch.count)
+            for k in 0..<pairCount {
+                let lItem = k < delBatch.count ? delBatch[k] : nil
+                let rItem = k < insBatch.count ? insBatch[k] : nil
+                let kind: ChangeKind
+                switch (lItem, rItem) {
+                case (_?, _?): kind = .modified
+                case (_?, nil): kind = .removed
+                case (nil, _?): kind = .added
+                case (nil, nil): kind = .unchanged
+                }
+                sbs.append(SideBySideLine(
+                    id: rowID,
+                    leftLineNumber: lItem?.0,
+                    leftText: lItem?.1,
+                    rightLineNumber: rItem?.0,
+                    rightText: rItem?.1,
+                    kind: kind
+                ))
+                rowID += 1
+            }
+        }
+
+        return (sbs, unifiedLines.joined(separator: "\n"), truncated)
+    }
+
+    static func buildUnifiedHeaderDiff(_ rows: [HeaderDiffRow], onlyChanges: Bool) -> String {
+        var lines: [String] = []
+        for row in rows {
+            if onlyChanges && row.kind == .unchanged { continue }
+            switch row.kind {
+            case .unchanged:
+                if let v = row.leftValue { lines.append("  \(row.name): \(v)") }
+            case .removed:
+                if let v = row.leftValue { lines.append("- \(row.name): \(v)") }
+            case .added:
+                if let v = row.rightValue { lines.append("+ \(row.name): \(v)") }
+            case .modified:
+                if let lv = row.leftValue { lines.append("- \(row.name): \(lv)") }
+                if let rv = row.rightValue { lines.append("+ \(row.name): \(rv)") }
+            }
+        }
+        return lines.isEmpty ? "（无差异）" : lines.joined(separator: "\n")
+    }
+}
+
+struct MITMDiffSheet: View {
+    private enum DisplayMode: String, CaseIterable, Identifiable {
+        case sideBySide = "并排"
+        case unified = "统一"
+        var id: String { rawValue }
+    }
+
+    private enum Scope: String, CaseIterable, Identifiable {
+        case all = "全部"
+        case request = "请求"
+        case response = "响应"
+        var id: String { rawValue }
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var pair: MITMDiffPair
+    @State private var displayMode: DisplayMode = .sideBySide
+    @State private var scope: Scope = .all
+    @State private var onlyChanges = false
+    @State private var copyNotice: String?
+
+    init(initialPair: MITMDiffPair) {
+        _pair = State(initialValue: initialPair)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text("流量对比")
+                    .font(.system(size: 13, weight: .semibold))
+                Picker("", selection: $displayMode) {
+                    ForEach(DisplayMode.allCases) { m in Text(m.rawValue).tag(m) }
+                }
+                .pickerStyle(.menu)
+                .controlSize(.small)
+                .labelsHidden()
+                .fixedSize()
+
+                Picker("", selection: $scope) {
+                    ForEach(Scope.allCases) { s in Text(s.rawValue).tag(s) }
+                }
+                .pickerStyle(.menu)
+                .controlSize(.small)
+                .labelsHidden()
+                .fixedSize()
+
+                Toggle("仅看差异", isOn: $onlyChanges)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 10.5))
+
+                Spacer()
+
+                if let copyNotice {
+                    Text(copyNotice)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+
+                Button("交换 A/B") {
+                    let oldLeft = pair.left
+                    pair.left = pair.right
+                    pair.right = oldLeft
+                }
+                Button("复制统一 Diff") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(buildFullUnifiedDiff(), forType: .string)
+                    copyNotice = "已复制统一 Diff"
+                }
+                Button("关闭") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            HStack(spacing: 12) {
+                diffEndpointBadge("A", snap: pair.left, color: .red)
+                diffEndpointBadge("B", snap: pair.right, color: .green)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(.quaternary.opacity(0.15))
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if scope == .all || scope == .request {
+                        headerDiffSection(
+                            title: "请求头对比",
+                            rows: MITMDiffEngine.diffHeaders(left: pair.left.requestHeaders, right: pair.right.requestHeaders)
+                        )
+                        bodyDiffSection(title: "请求正文对比", left: pair.left.requestBody, right: pair.right.requestBody)
+                    }
+                    if scope == .all || scope == .response {
+                        headerDiffSection(
+                            title: "响应头对比",
+                            rows: MITMDiffEngine.diffHeaders(left: pair.left.responseHeaders, right: pair.right.responseHeaders)
+                        )
+                        bodyDiffSection(title: "响应正文对比", left: pair.left.responseBody, right: pair.right.responseBody)
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .frame(minWidth: 900, minHeight: 600)
+    }
+
+    private func diffEndpointBadge(_ tag: String, snap: MITMDiffSnapshot, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(tag)
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(color.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
+                    .foregroundStyle(color)
+                Text(snap.sourceLabel)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.secondary)
+                Text(snap.method)
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                if let status = snap.status {
+                    Text("\(status)")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text(snap.url)
+                .font(.system(size: 10, design: .monospaced))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func headerDiffSection(title: String, rows: [MITMDiffEngine.HeaderDiffRow]) -> some View {
+        let visible = onlyChanges ? rows.filter { $0.kind != .unchanged } : rows
+        let changedCount = rows.filter { $0.kind != .unchanged }.count
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                Text(changedCount == 0 ? "完全一致" : "\(changedCount) 处差异")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(changedCount == 0 ? Color.secondary : Color.orange)
+            }
+
+            if visible.isEmpty {
+                Text("（无差异）")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+            } else if displayMode == .unified {
+                let text = MITMDiffEngine.buildUnifiedHeaderDiff(rows, onlyChanges: onlyChanges)
+                MonospacedReadOnlyTextView(text: text)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: MonospacedReadOnlyTextView.preferredHeight(for: text, minHeight: 56, maxHeight: 260))
+                    .padding(4)
+                    .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(visible) { row in
+                        HStack(alignment: .top, spacing: 8) {
+                            Text(row.name)
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 150, alignment: .leading)
+                                .textSelection(.enabled)
+                            Text(row.leftValue ?? "—")
+                                .font(.system(size: 10, design: .monospaced))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 2)
+                                .background(sideColor(row.kind, isLeft: true), in: RoundedRectangle(cornerRadius: 3))
+                                .textSelection(.enabled)
+                            Text(row.rightValue ?? "—")
+                                .font(.system(size: 10, design: .monospaced))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 2)
+                                .background(sideColor(row.kind, isLeft: false), in: RoundedRectangle(cornerRadius: 3))
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func bodyDiffSection(title: String, left: MITMDiffSnapshot.BodyContent, right: MITMDiffSnapshot.BodyContent) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.system(size: 11.5, weight: .semibold))
+            switch (left, right) {
+            case (.empty, .empty):
+                Text("（两侧均无正文）")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+
+            case (.binary, _), (_, .binary):
+                binarySummaryView(left: left, right: right)
+
+            default:
+                let leftStr: String = {
+                    if case .text(let s, _, _) = left { return s }
+                    return ""
+                }()
+                let rightStr: String = {
+                    if case .text(let s, _, _) = right { return s }
+                    return ""
+                }()
+                let computed = MITMDiffEngine.diffLines(leftText: leftStr, rightText: rightStr)
+                let visibleRows = onlyChanges ? computed.sideBySide.filter { $0.kind != .unchanged } : computed.sideBySide
+
+                if computed.truncated {
+                    Text("正文行数超过 1500 行，仅对比前 1500 行")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.orange)
+                }
+
+                if visibleRows.isEmpty {
+                    Text("（正文完全一致）")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+                } else if displayMode == .unified {
+                    let text: String = onlyChanges
+                        ? computed.unified.split(separator: "\n").filter { $0.hasPrefix("+") || $0.hasPrefix("-") }.joined(separator: "\n")
+                        : computed.unified
+                    MonospacedReadOnlyTextView(text: text.isEmpty ? "（无差异）" : text)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: MonospacedReadOnlyTextView.preferredHeight(for: text, minHeight: 80, maxHeight: 360))
+                        .padding(4)
+                        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 1) {
+                            ForEach(visibleRows) { line in
+                                HStack(alignment: .top, spacing: 6) {
+                                    Text(line.leftLineNumber.map(String.init) ?? "")
+                                        .font(.system(size: 9, design: .monospaced))
+                                        .foregroundStyle(.tertiary)
+                                        .frame(width: 30, alignment: .trailing)
+                                    Text(line.leftText ?? "")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.horizontal, 4)
+                                        .background(sideColor(line.kind, isLeft: true))
+                                        .textSelection(.enabled)
+                                    Text(line.rightLineNumber.map(String.init) ?? "")
+                                        .font(.system(size: 9, design: .monospaced))
+                                        .foregroundStyle(.tertiary)
+                                        .frame(width: 30, alignment: .trailing)
+                                    Text(line.rightText ?? "")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.horizontal, 4)
+                                        .background(sideColor(line.kind, isLeft: false))
+                                        .textSelection(.enabled)
+                                }
+                            }
+                        }
+                        .padding(6)
+                    }
+                    .frame(minHeight: 100, maxHeight: 360)
+                    .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+                }
+            }
+        }
+    }
+
+    private func binarySummaryView(left: MITMDiffSnapshot.BodyContent, right: MITMDiffSnapshot.BodyContent) -> some View {
+        let identical = (left == right)
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(identical ? "二进制正文摘要一致" : "二进制正文存在差异")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(identical ? .green : .orange)
+            HStack(spacing: 12) {
+                Text("A：\(describeBody(left))")
+                    .font(.system(size: 10, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text("B：\(describeBody(right))")
+                    .font(.system(size: 10, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func describeBody(_ content: MITMDiffSnapshot.BodyContent) -> String {
+        switch content {
+        case .empty:
+            return "空（0 B）"
+        case .text(_, let size, let truncated):
+            return "文本 · \(size) B\(truncated ? "（已截断）" : "")"
+        case .binary(let size, let ct, let sha, let truncated):
+            let typeText = ct ?? "application/octet-stream"
+            return "二进制（\(typeText)）· \(size) B · SHA-256 \(sha)…\(truncated ? "（已截断）" : "")"
+        }
+    }
+
+    private func sideColor(_ kind: MITMDiffEngine.ChangeKind, isLeft: Bool) -> Color {
+        switch kind {
+        case .unchanged: return .clear
+        case .removed: return isLeft ? Color.red.opacity(0.14) : .clear
+        case .added: return isLeft ? .clear : Color.green.opacity(0.14)
+        case .modified: return isLeft ? Color.red.opacity(0.12) : Color.green.opacity(0.12)
+        }
+    }
+
+    private func buildFullUnifiedDiff() -> String {
+        var sections: [String] = [
+            "--- A (\(pair.left.sourceLabel)): \(pair.left.method) \(pair.left.url)",
+            "+++ B (\(pair.right.sourceLabel)): \(pair.right.method) \(pair.right.url)",
+        ]
+        if scope == .all || scope == .request {
+            let hRows = MITMDiffEngine.diffHeaders(left: pair.left.requestHeaders, right: pair.right.requestHeaders)
+            sections.append("\n@@ Request Headers @@\n" + MITMDiffEngine.buildUnifiedHeaderDiff(hRows, onlyChanges: onlyChanges))
+            sections.append("\n@@ Request Body @@\n" + unifiedBodyText(left: pair.left.requestBody, right: pair.right.requestBody))
+        }
+        if scope == .all || scope == .response {
+            let hRows = MITMDiffEngine.diffHeaders(left: pair.left.responseHeaders, right: pair.right.responseHeaders)
+            sections.append("\n@@ Response Headers @@\n" + MITMDiffEngine.buildUnifiedHeaderDiff(hRows, onlyChanges: onlyChanges))
+            sections.append("\n@@ Response Body @@\n" + unifiedBodyText(left: pair.left.responseBody, right: pair.right.responseBody))
+        }
+        return sections.joined(separator: "\n")
+    }
+
+    private func unifiedBodyText(left: MITMDiffSnapshot.BodyContent, right: MITMDiffSnapshot.BodyContent) -> String {
+        switch (left, right) {
+        case (.empty, .empty): return "（空）"
+        case (.binary, _), (_, .binary):
+            return "A: \(describeBody(left))\nB: \(describeBody(right))"
+        default:
+            let ls = { if case .text(let s, _, _) = left { return s }; return "" }()
+            let rs = { if case .text(let s, _, _) = right { return s }; return "" }()
+            return MITMDiffEngine.diffLines(leftText: ls, rightText: rs).unified
         }
     }
 }

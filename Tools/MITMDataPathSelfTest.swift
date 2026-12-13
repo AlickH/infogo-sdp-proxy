@@ -114,6 +114,11 @@ struct MITMDataPathSelfTest {
                  "match": "^https://spike\\.example\\.com/rewrite-request$",
                  "replace": "inline:REWRITTEN-REQUEST",
                  "hosts": ["spike.example.com"]],
+                ["id": "gql1", "type": "body-request",
+                 "match": "^https://spike\\.example\\.com/graphql$",
+                 "replace": "inline:GQL-REWRITTEN",
+                 "hosts": ["spike.example.com"],
+                 "graphql-operations": ["GetUser"]],
                 ["id": "local1", "type": "map-local",
                  "match": "^https://spike\\.example\\.com/local$",
                  "replace": "inline:LOCAL-OK", "hosts": ["spike.example.com"]],
@@ -191,6 +196,45 @@ struct MITMDataPathSelfTest {
             sem.wait()
             serverResults.append(box.value)
             return client
+        }
+
+        /// POST 指定 Content-Type 与正文（GraphQL/trailers 用例共用）。
+        func serveOnceGraphQL(path: String, body: String, contentType: String,
+                              originPort: UInt16? = nil,
+                              host: String = "spike.example.com") -> [String: Any]? {
+            let sem = DispatchSemaphore(value: 0)
+            let box = ResultBox()
+            DispatchQueue.global().async {
+                defer { sem.signal() }
+                var addr = sockaddr()
+                var length = socklen_t(MemoryLayout<sockaddr>.size)
+                let clientFD = accept(listener.fd, &addr, &length)
+                guard clientFD >= 0 else { return }
+                defer { close(clientFD) }
+                let inner = DispatchSemaphore(value: 0)
+                Task {
+                    let ok = await runtime.intercept(
+                        clientFD: clientFD, host: host, port: 443, poolEgressID: "DIRECT",
+                        dialUpstream: { _, _, _ in
+                            try TestTCPProxyStream.connect(
+                                host: "127.0.0.1",
+                                port: originPort ?? origin.port)
+                        })
+                    box.set(ok)
+                    inner.signal()
+                }
+                inner.wait()
+            }
+            let client = workspace.runGraphQLClient(
+                port: listener.port, trustPath: trustPath,
+                serverName: host, path: path, body: body, contentType: contentType)
+            sem.wait()
+            serverResults.append(box.value)
+            return client
+        }
+
+        func lastTransaction(path: String) -> HTTPTransaction? {
+            runtime.transactions.all().last { $0.request.path == path }
         }
 
         print("== 两段 TLS 全链路 + 改写 ==")
@@ -326,6 +370,73 @@ struct MITMDataPathSelfTest {
               (reqRewrite?["interim"] as? String)?.contains("100 Continue") == true,
               "\(String(describing: reqRewrite?["interim"]))")
 
+        print("== GraphQL operation（h1 POST） ==")
+        let gqlHit = serveOnceGraphQL(
+            path: "/graphql",
+            body: #"{"operationName":"GetUser","query":"query X { a }"}"#,
+            contentType: "application/json")
+        check("GraphQL operation 命中改写规则（GetUser 正文被替换）",
+              (gqlHit?["body"] as? String)?.contains("GQL-REWRITTEN") == true,
+              "\(String(describing: gqlHit?["body"]))")
+        check("事务记录 graphqlOperation=GetUser",
+              lastTransaction(path: "/graphql")?.graphqlOperation == "GetUser",
+              "\(String(describing: lastTransaction(path: "/graphql")?.graphqlOperation))")
+
+        let gqlMiss = serveOnceGraphQL(
+            path: "/graphql",
+            body: #"{"query":"mutation UpdateProfile { update { ok } }"}"#,
+            contentType: "application/json")
+        check("operation 不命中时改写规则不生效（原正文送达源站）",
+              (gqlMiss?["body"] as? String)?.contains("UpdateProfile") == true,
+              "\(String(describing: gqlMiss?["body"]))")
+        check("事务记录 graphqlOperation=UpdateProfile（query 解析）",
+              lastTransaction(path: "/graphql")?.graphqlOperation == "UpdateProfile",
+              "\(String(describing: lastTransaction(path: "/graphql")?.graphqlOperation))")
+
+        _ = serveOnceGraphQL(
+            path: "/gql-text",
+            body: "subscription OnEvent { event { id } }",
+            contentType: "application/graphql")
+        check("纯 application/graphql 提取 subscription",
+              lastTransaction(path: "/gql-text")?.graphqlOperation == "OnEvent",
+              "\(String(describing: lastTransaction(path: "/gql-text")?.graphqlOperation))")
+
+        _ = serveOnceGraphQL(
+            path: "/gql-batch",
+            body: #"[{"operationName":"Alpha"},{"query":"query Beta { b }"},{"operationName":"Alpha"}]"#,
+            contentType: "application/json")
+        check("JSON 批次提取去重拼接",
+              lastTransaction(path: "/gql-batch")?.graphqlOperation == "Alpha,Beta",
+              "\(String(describing: lastTransaction(path: "/gql-batch")?.graphqlOperation))")
+
+        _ = serveOnceGraphQL(
+            path: "/gql-none",
+            body: #"{"hello":"world"}"#,
+            contentType: "application/json")
+        check("非 GraphQL JSON 不误标",
+              lastTransaction(path: "/gql-none")?.graphqlOperation == nil,
+              "\(String(describing: lastTransaction(path: "/gql-none")?.graphqlOperation))")
+
+        _ = serveOnceGraphQL(
+            path: "/gql-plain",
+            body: "query GetUser { user { name } }",
+            contentType: "text/plain")
+        check("text/plain 带 query 字样不误标",
+              lastTransaction(path: "/gql-plain")?.graphqlOperation == nil,
+              "\(String(describing: lastTransaction(path: "/gql-plain")?.graphqlOperation))")
+
+        print("== chunked 响应 trailers（h1 上游） ==")
+        let chunkedResp = serveOnce(path: "/chunked-trailers")
+        check("客户端仍收到原始 chunked 流（含 trailers 行）",
+              (chunkedResp?["body"] as? String)?.contains("X-Resp-Trailer: yes") == true,
+              "\(String(describing: chunkedResp?["body"]))")
+        let chunkedTx = lastTransaction(path: "/chunked-trailers")
+        check("事务记录 responseTrailers",
+              chunkedTx?.responseTrailers.contains {
+                  $0.name.lowercased() == "x-resp-trailer" && $0.value == "yes"
+              } == true,
+              "\(String(describing: chunkedTx?.responseTrailers))")
+
         // BoringTLS 的「自定义上游根」单独验一次：这条路径不走 MITM，
         // 出问题时能直接定位到 TLS 层（VM 验收里它报过 verify context 错误）。
         print("== HTTP/2 下游 ==")
@@ -430,6 +541,37 @@ struct MITMDataPathSelfTest {
             check("上游 h2 响应", false, "无 h2 源站")
         }
 
+        print("== HTTP/2 trailers 全链路 ==")
+        if let h2Origin {
+            let trailersResult = testHTTP2Trailers(
+                runtime: runtime, listener: listener, originPort: h2Origin.port,
+                trustPath: trustPath, host: "spike.example.com")
+            check("下游收到 trailing HEADERS 且含 grpc-status=0",
+                  trailersResult.ok, trailersResult.detail)
+            let grpcTx = lastTransaction(path: "/grpc")
+            check("事务记录请求 trailers",
+                  grpcTx?.requestTrailers.contains {
+                      $0.name == "x-request-trailer" && $0.value == "req-yes"
+                  } == true,
+                  "\(String(describing: grpcTx?.requestTrailers))")
+            check("事务记录响应 trailers（grpc-status）",
+                  grpcTx?.responseTrailers.contains {
+                      $0.name.lowercased() == "grpc-status" && $0.value == "0"
+                  } == true,
+                  "\(String(describing: grpcTx?.responseTrailers))")
+            if let grpcTx {
+                let detail = runtime.transactions.detailSnapshot(grpcTx.id) ?? [:]
+                let respTrailers = detail["responseTrailers"] as? [[String: String]]
+                check("详情 IPC 含 responseTrailers",
+                      respTrailers?.contains {
+                          $0["name"]?.lowercased() == "grpc-status" && $0["value"] == "0"
+                      } == true,
+                      "\(String(describing: detail["responseTrailers"]))")
+            }
+        } else {
+            check("下游收到 trailing HEADERS 且含 grpc-status=0", false, "无 h2 源站")
+        }
+
         print("== 接管裁决（MSG_PEEK，不消费字节） ==")
         testDecision(workspace: workspace, certPath: trustPath, keyPath: keyPEMPath)
         testCABootstrap(workspace: workspace)
@@ -516,6 +658,17 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+        if self.path == '/chunked-trailers':
+            payload = b'chunked-body'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/plain; charset=utf-8')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            crlf = bytes([13, 10])
+            self.wfile.write((b'%x' % len(payload)) + crlf + payload + crlf)
+            self.wfile.write(b'0' + crlf + b'X-Resp-Trailer: yes' + crlf + crlf)
+            self.wfile.flush()
             return
         if self.path == '/stream':
             self.send_response(200)
@@ -712,6 +865,54 @@ print(json.dumps(out))
             process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
             process.arguments = ["python3", "-c", Workspace.postClientScript,
                                  String(port), trustPath, serverName, path, body]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = FileHandle.nullDevice
+            do { try process.run() } catch { return nil }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        }
+
+        /// POST 自定义 Content-Type：发正文后读到 EOF，回显状态/头/正文。
+        static let graphqlClientScript = """
+        import ssl, socket, sys, json
+        port = int(sys.argv[1]); cafile = sys.argv[2]
+        server = sys.argv[3]; path = sys.argv[4]
+        body = sys.argv[5].encode(); ctype = sys.argv[6]
+        out = {}
+        try:
+            ctx = ssl.create_default_context(cafile=cafile)
+            raw = socket.create_connection(('127.0.0.1', port), timeout=15)
+            s = ctx.wrap_socket(raw, server_hostname=server)
+            head = ('POST ' + path + ' HTTP/1.1\\r\\nHost: ' + server
+                    + '\\r\\nContent-Type: ' + ctype
+                    + '\\r\\nContent-Length: ' + str(len(body)) + '\\r\\n\\r\\n')
+            s.sendall(head.encode() + body)
+            chunks = []
+            while True:
+                data = s.recv(8192)
+                if not data: break
+                chunks.append(data)
+            raw_response = b''.join(chunks).decode('utf-8', 'replace')
+            head_part, _, resp_body = raw_response.partition('\\r\\n\\r\\n')
+            out['status'] = int(head_part.split(' ')[1]) if head_part and ' ' in head_part else 0
+            out['body'] = resp_body
+            s.close()
+            out['ok'] = True
+        except Exception as e:
+            out['ok'] = False
+            out['error'] = type(e).__name__ + ': ' + str(e)
+        print(json.dumps(out))
+        """
+
+        func runGraphQLClient(port: UInt16, trustPath: String,
+                              serverName: String, path: String,
+                              body: String, contentType: String) -> [String: Any]? {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = ["python3", "-c", Workspace.graphqlClientScript,
+                                 String(port), trustPath, serverName, path, body, contentType]
             let pipe = Pipe()
             process.standardOutput = pipe
             process.standardError = FileHandle.nullDevice
@@ -958,6 +1159,134 @@ print(json.dumps(out))
             let ok = process.terminationStatus == 0 && body.contains("UPLOAD-OK len=\(byteCount)")
             return (ok, "rc=\(process.terminationStatus) body=\(body.prefix(80)) err=\(errText.prefix(80))")
         }
+    }
+
+    /// h2 下游 trailers 全链路：请求 trailing HEADERS 落事务、响应 grpc trailers
+    /// 经 H2UpstreamStream → HTTP1Engine → HTTP2MITM 以 trailing HEADERS 回到客户端。
+    private static func testHTTP2Trailers(runtime: MITMRuntime, listener: Listener,
+                                          originPort: UInt16, trustPath: String,
+                                          host: String) -> (ok: Bool, detail: String) {
+        let serverServed = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            var addr = sockaddr()
+            var length = socklen_t(MemoryLayout<sockaddr>.size)
+            let clientFD = accept(listener.fd, &addr, &length)
+            guard clientFD >= 0 else { serverServed.signal(); return }
+            defer { close(clientFD) }
+            let inner = DispatchSemaphore(value: 0)
+            Task {
+                _ = await runtime.intercept(clientFD: clientFD, host: host,
+                                            port: 443, poolEgressID: "DIRECT",
+                                            dialUpstream: { _, _, _ in
+                    try TestTCPProxyStream.connect(host: "127.0.0.1", port: originPort)
+                })
+                inner.signal()
+            }
+            inner.wait()
+            serverServed.signal()
+        }
+
+        guard let mitmCA = try? Data(contentsOf: URL(fileURLWithPath: trustPath)),
+              let caDER = MITMTLSCertificateDERFromPEM(mitmCA, nil) else {
+            return (false, "MITM CA 读取失败")
+        }
+        let options = BoringTLSOptions()
+        options.serverName = host
+        options.alpn = ["h2"]
+        options.rootCADER = caDER
+        let connectSem = DispatchSemaphore(value: 0)
+        let streamBox = MITMBoxForTest<BoringTLSStream>()
+        guard let base = try? TestTCPProxyStream.connect(host: "127.0.0.1",
+                                                         port: listener.port) else {
+            return (false, "TCP 连接 listener 失败")
+        }
+        BoringTLSStream.connect(base: base, options: options, queue: .global()) { result in
+            if case .success(let stream) = result { streamBox.value = stream }
+            connectSem.signal()
+        }
+        connectSem.wait()
+        guard let tls = streamBox.value else { return (false, "TLS 握手失败") }
+
+        let engineStream = tls.asEngineStream()
+        let resultBox = MITMBoxForTest<(Bool, String)>()
+        let done = DispatchSemaphore(value: 0)
+        Task.detached {
+            resultBox.value = await h2TrailersExchange(stream: engineStream, host: host,
+                                                       path: "/grpc")
+            done.signal()
+        }
+        done.wait()
+        serverServed.wait()
+        return resultBox.value ?? (false, "h2 trailers 无结果")
+    }
+
+    /// 发请求 HEADERS + trailing HEADERS（END_STREAM），收响应并校验 trailing HEADERS。
+    private static func h2TrailersExchange(stream: HTTP1Engine.Stream, host: String,
+                                           path: String) async -> (Bool, String) {
+        var out = Data("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".utf8)
+        out.append(h2Frame(type: 0x4, flags: 0, stream: 0, payload: Data()))
+        let headers = HPACKEncoder.encode([
+            (":method", "GET"), (":path", path), (":scheme", "https"),
+            (":authority", host),
+        ])
+        out.append(h2Frame(type: 0x1, flags: 0x4, stream: 1, payload: headers))
+        let trailers = HPACKEncoder.encode([("x-request-trailer", "req-yes")])
+        out.append(h2Frame(type: 0x1, flags: 0x5, stream: 1, payload: trailers))
+        do {
+            try await stream.send(out)
+        } catch {
+            return (false, "发送失败：\(error)")
+        }
+
+        var status: String?
+        var body = Data()
+        var trailingFields: [(String, String)] = []
+        var trailingEndStream = false
+        var decoder = HPACKDecoder()
+        var buffer = Data()
+        let deadline = Date().addingTimeInterval(25)
+        while Date() < deadline {
+            guard let data = try? await stream.receive(64 * 1024) else { break }
+            buffer.append(data)
+            while buffer.count >= 9 {
+                let header = [UInt8](buffer.prefix(9))
+                let length = (Int(header[0]) << 16) | (Int(header[1]) << 8) | Int(header[2])
+                guard buffer.count >= 9 + length else { break }
+                let type = header[3]
+                let flags = header[4]
+                let streamID = (UInt32(header[5] & 0x7f) << 24)
+                    | (UInt32(header[6]) << 16) | (UInt32(header[7]) << 8)
+                    | UInt32(header[8])
+                let start = buffer.startIndex + 9
+                let payload = Data(buffer[start..<(start + length)])
+                buffer.removeFirst(9 + length)
+                if type == 0x4 && (flags & 0x1) == 0 {
+                    try? await stream.send(h2Frame(type: 0x4, flags: 0x1, stream: 0,
+                                                   payload: Data()))
+                } else if type == 0x1 && streamID == 1 {
+                    if let fields = try? decoder.decode(payload) {
+                        if status == nil {
+                            status = fields.first { $0.0 == ":status" }?.1
+                        } else {
+                            trailingFields = fields
+                            trailingEndStream = (flags & 0x1) != 0
+                        }
+                    }
+                } else if type == 0x0 && streamID == 1 {
+                    body.append(payload)
+                    if (flags & 0x1) != 0 {
+                        trailingEndStream = false
+                    }
+                }
+                if streamID == 1 && type == 0x1 && trailingEndStream {
+                    let text = String(decoding: body, as: UTF8.self)
+                    let grpcStatus = trailingFields.first { $0.0 == "grpc-status" }?.1
+                    let ok = status == "200" && text == "grpc-body" && grpcStatus == "0"
+                    return (ok, "status=\(status ?? "nil") body=\(text) grpc-status=\(grpcStatus ?? "nil") trailing=\(trailingFields)")
+                }
+            }
+        }
+        return (false, "超时 status=\(status ?? "nil") trailing=\(trailingFields)")
     }
 
     /// 最小 h2 客户端交互：preface → SETTINGS → HEADERS → 读响应。

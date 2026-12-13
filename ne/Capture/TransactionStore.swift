@@ -30,6 +30,9 @@ final class TransactionStore: @unchecked Sendable {
     struct PreviewEntry: Equatable {
         let requestHeaders: [HeaderField]
         let responseHeaders: [HeaderField]
+        /// 请求/响应 trailers（已脱敏）。旧调用点不传时为空数组。
+        var requestTrailers: [HeaderField] = []
+        var responseTrailers: [HeaderField] = []
         let redactedNames: [String]
         let requestBody: Data?
         let requestBodyOriginalSize: Int
@@ -139,10 +142,11 @@ final class TransactionStore: @unchecked Sendable {
         update(id) { if $0.firstByteAt == nil { $0.firstByteAt = now } }
     }
 
-    /// 结束事务。
+    /// 结束事务。`endedAt` 可选，供明文 HTTP 嗅探器在响应体完整接收时提前定格结束时刻，避免把 Keep-Alive 空闲保活计入事务耗时。
     func finish(_ id: UUID, response: HTTPTransaction.Response?,
-                bytesUp: UInt64, bytesDown: UInt64, error: String? = nil) {
-        let now = Date()
+                bytesUp: UInt64, bytesDown: UInt64, error: String? = nil,
+                endedAt: Date? = nil) {
+        let now = endedAt ?? Date()
         update(id) {
             if let response { $0.response = response }
             $0.bytesUp = bytesUp
@@ -160,6 +164,8 @@ final class TransactionStore: @unchecked Sendable {
         _ id: UUID,
         requestHeaders: [(name: String, value: String)],
         responseHeaders: [(name: String, value: String)],
+        requestTrailers: [(name: String, value: String)] = [],
+        responseTrailers: [(name: String, value: String)] = [],
         requestBody: Data? = nil,
         requestBodyOriginalSize: Int = 0,
         requestContentType: String? = nil,
@@ -175,6 +181,8 @@ final class TransactionStore: @unchecked Sendable {
         var redactedSet: Set<String> = []
         let sanitizedReq = Self.sanitizeHeaders(requestHeaders, policy: headerPolicy, redacted: &redactedSet)
         let sanitizedResp = Self.sanitizeHeaders(responseHeaders, policy: headerPolicy, redacted: &redactedSet)
+        let sanitizedReqTrailers = Self.sanitizeHeaders(requestTrailers, policy: headerPolicy, redacted: &redactedSet)
+        let sanitizedRespTrailers = Self.sanitizeHeaders(responseTrailers, policy: headerPolicy, redacted: &redactedSet)
 
         let bodyEnabled = previewBodyEnabled
         let bodyLimit = previewSingleBodyLimit
@@ -224,11 +232,15 @@ final class TransactionStore: @unchecked Sendable {
 
         let headerBytes = sanitizedReq.reduce(0) { $0 + $1.name.utf8.count + $1.value.utf8.count + 4 }
             + sanitizedResp.reduce(0) { $0 + $1.name.utf8.count + $1.value.utf8.count + 4 }
+            + sanitizedReqTrailers.reduce(0) { $0 + $1.name.utf8.count + $1.value.utf8.count + 4 }
+            + sanitizedRespTrailers.reduce(0) { $0 + $1.name.utf8.count + $1.value.utf8.count + 4 }
         let estimated = headerBytes + (reqBodySlice?.count ?? 0) + (respBodySlice?.count ?? 0)
 
         var entry = PreviewEntry(
             requestHeaders: sanitizedReq,
             responseHeaders: sanitizedResp,
+            requestTrailers: sanitizedReqTrailers,
+            responseTrailers: sanitizedRespTrailers,
             redactedNames: Array(redactedSet).sorted(),
             requestBody: reqBodySlice,
             requestBodyOriginalSize: reqOrig,
@@ -259,6 +271,8 @@ final class TransactionStore: @unchecked Sendable {
             entry = PreviewEntry(
                 requestHeaders: sanitizedReq,
                 responseHeaders: sanitizedResp,
+                requestTrailers: sanitizedReqTrailers,
+                responseTrailers: sanitizedRespTrailers,
                 redactedNames: entry.redactedNames,
                 requestBody: nil,
                 requestBodyOriginalSize: reqOrig,
@@ -493,6 +507,8 @@ final class TransactionStore: @unchecked Sendable {
         if let entry {
             dict["requestHeaders"] = entry.requestHeaders.map { ["name": $0.name, "value": $0.value] }
             dict["responseHeaders"] = entry.responseHeaders.map { ["name": $0.name, "value": $0.value] }
+            dict["requestTrailers"] = entry.requestTrailers.map { ["name": $0.name, "value": $0.value] }
+            dict["responseTrailers"] = entry.responseTrailers.map { ["name": $0.name, "value": $0.value] }
             dict["redactedNames"] = entry.redactedNames
             if let rb = entry.requestBody {
                 dict["requestBodyBase64"] = rb.base64EncodedString()
@@ -513,6 +529,20 @@ final class TransactionStore: @unchecked Sendable {
             if let ct = entry.responseContentType { dict["responseContentType"] = ct }
             if let ce = entry.responseContentEncoding { dict["responseContentEncoding"] = ce }
             dict["responseChunked"] = entry.responseChunked
+        } else if !transaction.requestTrailers.isEmpty || !transaction.responseTrailers.isEmpty {
+            // 预览未落时（如响应 trailers 先于引擎收尾到达）直接脱敏事务字段，
+            // 避免详情页暂时看不到 trailers。
+            var redacted: Set<String> = []
+            let policy = HeaderPolicy(enabled: true, maskSensitive: true)
+            let reqT = Self.sanitizeHeaders(
+                transaction.requestTrailers.map { (name: $0.name, value: $0.value) },
+                policy: policy, redacted: &redacted)
+            let respT = Self.sanitizeHeaders(
+                transaction.responseTrailers.map { (name: $0.name, value: $0.value) },
+                policy: policy, redacted: &redacted)
+            dict["requestTrailers"] = reqT.map { ["name": $0.name, "value": $0.value] }
+            dict["responseTrailers"] = respT.map { ["name": $0.name, "value": $0.value] }
+            dict["redactedNames"] = Array(redacted).sorted()
         }
         return dict
     }
@@ -551,6 +581,13 @@ final class TransactionStore: @unchecked Sendable {
             dict["chunked"] = response.isChunked
         }
         if !transaction.notes.isEmpty { dict["notes"] = transaction.notes }
+        if let operation = transaction.graphqlOperation { dict["graphqlOperation"] = operation }
+        if !transaction.requestTrailers.isEmpty {
+            dict["requestTrailerCount"] = transaction.requestTrailers.count
+        }
+        if !transaction.responseTrailers.isEmpty {
+            dict["responseTrailerCount"] = transaction.responseTrailers.count
+        }
         return dict
     }
 }
@@ -597,6 +634,8 @@ final class PlainHTTPPreviewTap: @unchecked Sendable {
     private var respBodyBuf = Data()
     private var respBodySeen = 0
     private var respBodyLimit: Int?
+    /// HTTP 响应体真正收完的时刻（区别于底层 TCP Keep-Alive 断开的时刻）。
+    private var respCompletedAt: Date?
 
     private var transactionID: UUID?
 
@@ -764,6 +803,7 @@ final class PlainHTTPPreviewTap: @unchecked Sendable {
         guard !data.isEmpty else { return true }
         var callbackInfo: (String, String, String, Int, String?)?
         var markFirstByteID: UUID?
+        var earlyFinish: (txID: UUID, response: HTTPTransaction.Response, endedAt: Date)?
         var shouldContinue = true
 
         lock.lock()
@@ -802,8 +842,15 @@ final class PlainHTTPPreviewTap: @unchecked Sendable {
                     if let txID = transactionID {
                         markFirstByteID = txID
                     }
-                    if head.status == 101 || head.declaredLength == 0 {
+                    let isBodylessResponse = head.status == 204
+                        || head.status == 304
+                        || reqHead?.method.uppercased() == "HEAD"
+                        || head.declaredLength == 0
+                    if head.status == 101 || isBodylessResponse {
                         respDone = true
+                        if isBodylessResponse && respCompletedAt == nil {
+                            respCompletedAt = Date()
+                        }
                     } else if !trailing.isEmpty {
                         appendResponseBodyLocked(trailing)
                     }
@@ -811,6 +858,18 @@ final class PlainHTTPPreviewTap: @unchecked Sendable {
                         storePreviewLocked(txID: txID, reqHead: reqHead)
                         let url = reqHead.fullURL(scheme: "http") ?? "http://\(defaultHost)"
                         callbackInfo = (txID.uuidString, reqHead.method, url, head.status, head.contentType)
+                        if let completedAt = respCompletedAt {
+                            earlyFinish = (
+                                txID,
+                                HTTPTransaction.Response(
+                                    status: head.status,
+                                    contentType: head.contentType,
+                                    declaredLength: head.declaredLength,
+                                    isChunked: head.isChunked
+                                ),
+                                completedAt
+                            )
+                        }
                     }
                     shouldContinue = !respDone
                     break parsingLoop
@@ -820,6 +879,18 @@ final class PlainHTTPPreviewTap: @unchecked Sendable {
             appendResponseBodyLocked(data)
             if respDone, let txID = transactionID, let reqHead {
                 storePreviewLocked(txID: txID, reqHead: reqHead)
+                if let completedAt = respCompletedAt, let head = respHead {
+                    earlyFinish = (
+                        txID,
+                        HTTPTransaction.Response(
+                            status: head.status,
+                            contentType: head.contentType,
+                            declaredLength: head.declaredLength,
+                            isChunked: head.isChunked
+                        ),
+                        completedAt
+                    )
+                }
             }
             shouldContinue = !respDone
         }
@@ -827,6 +898,14 @@ final class PlainHTTPPreviewTap: @unchecked Sendable {
 
         if let txID = markFirstByteID {
             store.markFirstByte(txID)
+        }
+        if let ef = earlyFinish {
+            store.update(ef.txID) {
+                $0.response = ef.response
+                if $0.endedAt == nil {
+                    $0.endedAt = ef.endedAt
+                }
+            }
         }
         if let (txStr, method, url, status, ct) = callbackInfo {
             onHTTPInfo(txStr, method, url, status, ct)
@@ -849,9 +928,11 @@ final class PlainHTTPPreviewTap: @unchecked Sendable {
                 isChunked: $0.isChunked
             )
         }
+        let completedAt = respCompletedAt
         lock.unlock()
 
-        store.finish(txID, response: responseSnap, bytesUp: bytesUp, bytesDown: bytesDown, error: error)
+        store.finish(txID, response: responseSnap, bytesUp: bytesUp, bytesDown: bytesDown,
+                     error: error, endedAt: completedAt)
     }
 
     private func appendRequestBodyLocked(_ data: Data) {
@@ -887,6 +968,9 @@ final class PlainHTTPPreviewTap: @unchecked Sendable {
             }
             if respBodySeen + slice.count >= limit {
                 respDone = true
+                if respCompletedAt == nil {
+                    respCompletedAt = Date()
+                }
             }
         }
         respBodySeen += slice.count

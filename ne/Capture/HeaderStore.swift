@@ -168,6 +168,9 @@ struct StoredHeaders: Codable, Equatable {
     var response: [HeaderField]
     /// 被脱敏的字段名（小写）。UI 用它提示「这些头没有展示真实值」。
     var redactedNames: [String]
+    /// 请求/响应 trailers。旧会话文件无此键，解码时按空数组兼容。
+    var requestTrailers: [HeaderField] = []
+    var responseTrailers: [HeaderField] = []
 
     func requestValue(_ name: String) -> String? {
         let lower = name.lowercased()
@@ -177,6 +180,37 @@ struct StoredHeaders: Codable, Equatable {
     func responseValue(_ name: String) -> String? {
         let lower = name.lowercased()
         return response.first { $0.name.lowercased() == lower }?.value
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case request, response, redactedNames, requestTrailers, responseTrailers
+    }
+
+    init(request: [HeaderField], response: [HeaderField], redactedNames: [String],
+         requestTrailers: [HeaderField] = [], responseTrailers: [HeaderField] = []) {
+        self.request = request
+        self.response = response
+        self.redactedNames = redactedNames
+        self.requestTrailers = requestTrailers
+        self.responseTrailers = responseTrailers
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        request = try container.decode([HeaderField].self, forKey: .request)
+        response = try container.decode([HeaderField].self, forKey: .response)
+        redactedNames = try container.decode([String].self, forKey: .redactedNames)
+        requestTrailers = try container.decodeIfPresent([HeaderField].self, forKey: .requestTrailers) ?? []
+        responseTrailers = try container.decodeIfPresent([HeaderField].self, forKey: .responseTrailers) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(request, forKey: .request)
+        try container.encode(response, forKey: .response)
+        try container.encode(redactedNames, forKey: .redactedNames)
+        try container.encode(requestTrailers, forKey: .requestTrailers)
+        try container.encode(responseTrailers, forKey: .responseTrailers)
     }
 }
 
@@ -217,18 +251,25 @@ final class HeaderStore: @unchecked Sendable {
     /// - Parameters:
     ///   - request: 请求头。
     ///   - response: 响应头；还没有响应时传空数组。
+    ///   - requestTrailers / responseTrailers: 两侧 trailers；超限时仅丢弃 trailers，不影响头快照。
     func store(request: [(name: String, value: String)],
-               response: [(name: String, value: String)]) -> HeaderRef? {
+               response: [(name: String, value: String)],
+               requestTrailers: [(name: String, value: String)] = [],
+               responseTrailers: [(name: String, value: String)] = []) -> HeaderRef? {
         guard policy.isEnabled else { return nil }
 
         var redacted: [String] = []
         let requestFields = prepare(request, redacted: &redacted)
         let responseFields = prepare(response, redacted: &redacted)
         guard requestFields != nil, responseFields != nil else { return nil }
+        let requestTrailerFields = prepare(requestTrailers, redacted: &redacted) ?? []
+        let responseTrailerFields = prepare(responseTrailers, redacted: &redacted) ?? []
 
         let snapshot = StoredHeaders(request: requestFields ?? [],
                                      response: responseFields ?? [],
-                                     redactedNames: Array(Set(redacted)).sorted())
+                                     redactedNames: Array(Set(redacted)).sorted(),
+                                     requestTrailers: requestTrailerFields,
+                                     responseTrailers: responseTrailerFields)
         let key = UUID().uuidString
         do {
             try ensureDirectory()
@@ -244,7 +285,9 @@ final class HeaderStore: @unchecked Sendable {
         return HeaderRef(key: key,
                          requestCount: snapshot.request.count,
                          responseCount: snapshot.response.count,
-                         redactedNames: snapshot.redactedNames)
+                         redactedNames: snapshot.redactedNames,
+                         requestTrailerCount: snapshot.requestTrailers.count,
+                         responseTrailerCount: snapshot.responseTrailers.count)
     }
 
     func load(_ ref: HeaderRef) -> StoredHeaders? {

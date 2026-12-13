@@ -433,12 +433,17 @@ final class CaptureRecorder: @unchecked Sendable {
         if !transaction.notes.isEmpty { record["notes"] = transaction.notes }
         // 头与 body 的真实内容在各自的 store 里；记录里只放 key 与元数据，
         // 读回时按 key 去取，避免把大块内容塞进按条读取的记录文件。
+        if let operation = transaction.graphqlOperation {
+            record["graphqlOperation"] = operation
+        }
         if let headers = transaction.headers {
             record["headersKey"] = headers.key
             record["headers"] = [
                 "requestCount": headers.requestCount,
                 "responseCount": headers.responseCount,
                 "redactedNames": headers.redactedNames,
+                "requestTrailerCount": headers.requestTrailerCount,
+                "responseTrailerCount": headers.responseTrailerCount,
             ]
         }
         if let body = transaction.requestBody { record["requestBody"] = Self.bodyRecord(body) }

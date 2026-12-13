@@ -65,6 +65,7 @@ struct CapturePane: View {
     @State private var captureBusy = false
     @State private var pcapActive = false
     @State private var pcapBusy = false
+    @ObservedObject private var diffStore = MITMDiffStore.shared
     @State private var exportingHAR = false
     @State private var sessionsGeneration = 0
     @State private var recordsGeneration = 0
@@ -193,12 +194,23 @@ struct CapturePane: View {
         .onReceive(toolbarFilter?.$statusFilter.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { status in
             if statusFilter != status { statusFilter = status }
         }
+        .onReceive(toolbarFilter?.refreshRequested.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { target in
+            guard target == .traffic else { return }
+            reloadSessions()
+            refreshCaptureStatus()
+            if !embeddedInHub {
+                refreshPcapStatus()
+            }
+        }
         .onDisappear {
             fullTextTask?.cancel()
             fullTextTask = nil
         }
         .sheet(item: $composerDraft) { draft in
             RequestComposerSheet(draft: draft)
+        }
+        .sheet(item: $diffStore.activeComparison) { pair in
+            MITMDiffSheet(initialPair: pair)
         }
         .alert("删除抓包会话？", isPresented: $showDeleteConfirm) {
             Button("取消", role: .cancel) {}
@@ -259,14 +271,16 @@ struct CapturePane: View {
                     .controlSize(.small)
                     .disabled(pcapBusy)
                     .help("录制原始网络数据包（PCAP），可用 Wireshark 分析")
+                Button {
+                    reloadSessions()
+                    refreshCaptureStatus()
+                    refreshPcapStatus()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .controlSize(.small)
+                .help("刷新会话列表")
             }
-            Button {
-                reloadSessions()
-            } label: {
-                Image(systemName: "arrow.clockwise")
-            }
-            .controlSize(.small)
-            .help("刷新会话列表")
 
             Menu {
                 Button {
@@ -649,6 +663,28 @@ struct CapturePane: View {
                 Button("编辑重发") {
                     composerDraft = makeReplayDraft(detail, autoSend: false)
                 }
+                Divider()
+                Button("设为对比基准") {
+                    let snap = MITMDiffSnapshot.fromCapture(
+                        sessionID: sessionName,
+                        detail: detail,
+                        requestBody: decodedRequestBody,
+                        responseBody: decodedResponseBody
+                    )
+                    diffStore.setBaseline(snap)
+                    notice = "已设为对比基准"
+                }
+                if diffStore.baseline != nil {
+                    Button("与基准对比") {
+                        let snap = MITMDiffSnapshot.fromCapture(
+                            sessionID: sessionName,
+                            detail: detail,
+                            requestBody: decodedRequestBody,
+                            responseBody: decodedResponseBody
+                        )
+                        diffStore.compareWithBaseline(snap)
+                    }
+                }
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.system(size: 12))
@@ -691,41 +727,44 @@ struct CapturePane: View {
             .background(.quaternary.opacity(0.12))
             Divider()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    switch reqSubTab {
-                    case .header:
-                        MITMHeadersSectionView(
-                            title: "请求头",
-                            fields: detail.headers?.request ?? [],
-                            redactedNames: Set(detail.headers?.redactedNames ?? [])
-                        )
-                    case .query:
-                        if queryItems.isEmpty {
-                            Text("该请求没有 URL Query 参数")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                        } else {
-                            MITMQuerySectionView(items: queryItems)
-                        }
-                    case .body:
-                        if decodedRequestBody != nil {
-                            MITMDecodedBodySectionView(
-                                title: "请求正文",
-                                snapshot: decodedRequestBody,
-                                onCopyBody: copyText
+            if reqSubTab == .body, let decodedRequestBody {
+                MITMDecodedBodySectionView(
+                    title: "请求正文",
+                    snapshot: decodedRequestBody,
+                    onCopyBody: copyText,
+                    fillAvailableHeight: true
+                )
+                .padding(10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        switch reqSubTab {
+                        case .header:
+                            MITMHeadersSectionView(
+                                title: "请求头",
+                                fields: detail.headers?.request ?? [],
+                                redactedNames: Set(detail.headers?.redactedNames ?? [])
                             )
-                        } else {
+                        case .query:
+                            if queryItems.isEmpty {
+                                Text("该请求没有 URL Query 参数")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                MITMQuerySectionView(items: queryItems)
+                            }
+                        case .body:
                             Text("该请求没有携带正文")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .scrollIndicators(.hidden)
             }
-            .scrollIndicators(.hidden)
         }
     }
 
@@ -752,33 +791,36 @@ struct CapturePane: View {
             .background(.quaternary.opacity(0.12))
             Divider()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    switch respSubTab {
-                    case .header:
-                        MITMHeadersSectionView(
-                            title: "响应头",
-                            fields: detail.headers?.response ?? [],
-                            redactedNames: Set(detail.headers?.redactedNames ?? [])
-                        )
-                    case .body:
-                        if decodedResponseBody != nil {
-                            MITMDecodedBodySectionView(
-                                title: "响应正文",
-                                snapshot: decodedResponseBody,
-                                onCopyBody: copyText
+            if respSubTab == .body, let decodedResponseBody {
+                MITMDecodedBodySectionView(
+                    title: "响应正文",
+                    snapshot: decodedResponseBody,
+                    onCopyBody: copyText,
+                    fillAvailableHeight: true
+                )
+                .padding(10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        switch respSubTab {
+                        case .header:
+                            MITMHeadersSectionView(
+                                title: "响应头",
+                                fields: detail.headers?.response ?? [],
+                                redactedNames: Set(detail.headers?.redactedNames ?? [])
                             )
-                        } else {
+                        case .body:
                             Text("该响应没有携带正文")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .scrollIndicators(.hidden)
             }
-            .scrollIndicators(.hidden)
         }
     }
 
@@ -1174,6 +1216,11 @@ struct CapturePane: View {
             } else {
                 capturing = false
                 activeSessionName = ""
+                // 同步关闭持久化的「启动时自动抓包」开关，避免下次重启/热重载时抓包再次自动打开
+                if MITMSettings.isCaptureEnabled {
+                    MITMSettings.setCaptureEnabled(false)
+                    MergedTunnel.shared.refreshMITMConfig()
+                }
                 reloadSessions()
                 notice = "已停止抓包"
             }

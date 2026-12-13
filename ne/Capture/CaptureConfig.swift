@@ -59,6 +59,12 @@ struct CaptureConfig: Equatable {
                 ConfigValue.stringList(filterRaw, "statuses",
                                        path: "capture.filter.statuses", issues: &issues)
                     .compactMap { Int($0) })
+            config.filter.graphqlOperations = Set(
+                ConfigValue.stringList(filterRaw, "graphql-operations",
+                                       path: "capture.filter.graphql-operations",
+                                       issues: &issues)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty })
             if filterRaw["statuses"] != nil, config.filter.statuses.isEmpty {
                 issues.append(.warning("capture.filter.statuses",
                                        "状态码列表为空或无法解析，等同不限制"))

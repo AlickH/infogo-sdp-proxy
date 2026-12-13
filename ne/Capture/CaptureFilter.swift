@@ -25,6 +25,9 @@ struct CaptureFilter: Equatable {
     var methods: Set<String> = []
     /// 只保留这些状态码；空表示不限制。
     var statuses: Set<Int> = []
+    /// 只保留 GraphQL operation 名命中任一项的事务；空表示不限制。
+    /// 批次事务的 operation 为逗号拼接，任一分量命中即可保留。
+    var graphqlOperations: Set<String> = []
 
     /// 判断一条事务是否应该被记录。
     ///
@@ -42,6 +45,16 @@ struct CaptureFilter: Equatable {
             // 响应还没到的请求不能断言状态，先保留——否则「进行中」列表会
             // 因为状态过滤而空白，用户看不到正在发生的请求。
             if let status = transaction.response?.status, !statuses.contains(status) {
+                return false
+            }
+        }
+        if !graphqlOperations.isEmpty {
+            guard let operation = transaction.graphqlOperation, !operation.isEmpty else {
+                return false
+            }
+            let parts = operation.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.contains(where: { graphqlOperations.contains($0) }) else {
                 return false
             }
         }

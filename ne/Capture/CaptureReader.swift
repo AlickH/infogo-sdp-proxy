@@ -45,11 +45,16 @@ struct CaptureRecord: Codable, Equatable {
     let headers: HeaderMeta?
     let requestBody: BodyMeta?
     let responseBody: BodyMeta?
+    /// GraphQL operation 名。旧会话文件无此键，解码为 nil。
+    var graphqlOperation: String? = nil
 
     struct HeaderMeta: Codable, Equatable {
         let requestCount: Int
         let responseCount: Int
         let redactedNames: [String]
+        /// trailers 条数。旧会话文件无此键，解码为 nil（视为 0）。
+        var requestTrailerCount: Int? = nil
+        var responseTrailerCount: Int? = nil
     }
 
     struct BodyMeta: Codable, Equatable {

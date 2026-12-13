@@ -447,7 +447,14 @@ enum HTTP1Engine {
 
         // 2.6 请求体改写（支持 ≤ 4 MiB 的 chunked 与 gzip/deflate/br 自动解码）与 QuickJS 脚本（文本类 ≤ 512 KiB 开放 ctx.body 读写）。
         let hasReqScript = options.script?.hasRequestScript == true
-        let needsReqBodyInspection = (requestBodyRule != nil) || hasReqScript
+        // 限定 operation 的改写规则要求正文就绪后才能匹配，先算出是否需要为提取而缓冲。
+        let graphqlProbeWanted: Bool = {
+            guard let rewrites = options.rewrites, !rewrites.isEmpty, let requestURL = url else {
+                return false
+            }
+            return rewrites.hasOperationScopedMatch(url: requestURL, host: host)
+        }()
+        let needsReqBodyInspection = (requestBodyRule != nil) || hasReqScript || graphqlProbeWanted
         if needsReqBodyInspection {
             let reqTE = requestHead.value("Transfer-Encoding")
             let reqCE = requestHead.value("Content-Encoding")
@@ -458,6 +465,9 @@ enum HTTP1Engine {
             let scriptReqLimit = hasExplicitReqCE ? Self.bodyRewriteLimit : MITMScriptEngine.maxBodyBytes
             let shouldBufferReqBody: Bool = {
                 if requestBodyRule != nil {
+                    return isReqChunked || (declaredLen != nil && declaredLen! >= 0 && declaredLen! <= Self.bodyRewriteLimit)
+                }
+                if graphqlProbeWanted {
                     return isReqChunked || (declaredLen != nil && declaredLen! >= 0 && declaredLen! <= Self.bodyRewriteLimit)
                 }
                 guard hasReqScript, isScriptableReqCT else { return false }
@@ -476,13 +486,13 @@ enum HTTP1Engine {
                     expectAnswered = true
                 }
                 if isReqChunked {
-                    let readLimit = requestBodyRule != nil ? Self.bodyRewriteLimit : scriptReqLimit
+                    let readLimit = (requestBodyRule != nil || graphqlProbeWanted) ? Self.bodyRewriteLimit : scriptReqLimit
                     let (wire, complete, exceeded) = await readChunked(
                         client, prefix: earlyBody, limit: readLimit,
                         label: "请求体", log: options.log)
                     if complete && !exceeded {
                         bufferedWireBody = wire
-                        if requestBodyRule != nil && !hasReqScript {
+                        if requestBodyRule != nil && !hasReqScript && !graphqlProbeWanted {
                             decodedReqBody = Data()
                         } else {
                             let decoded = HTTPBodyDecoder.decodePayload(
@@ -506,7 +516,7 @@ enum HTTP1Engine {
                         log: options.log)
                     if complete {
                         bufferedWireBody = wire
-                        if requestBodyRule != nil && !hasReqScript {
+                        if requestBodyRule != nil && !hasReqScript && !graphqlProbeWanted {
                             decodedReqBody = Data()
                         } else {
                             let decoded = HTTPBodyDecoder.decodePayload(
@@ -541,6 +551,30 @@ enum HTTP1Engine {
             } else if shouldBufferReqBody, declaredLen == 0 {
                 decodedReqBody = Data()
                 bufferedWireBody = Data()
+            }
+
+            // 正文已解码：先提取 GraphQL operation（原始请求），再按 operation
+            // 重新匹配限定规则，补齐请求体/响应头/响应体三类规则。
+            if let decodedReqBody,
+               let operation = HTTPBodyDecoder.graphqlOperation(
+                   body: decodedReqBody, contentType: requestHead.value("Content-Type")) {
+                if let transactionID {
+                    options.store?.update(transactionID) { $0.graphqlOperation = operation }
+                }
+                if let rewrites = options.rewrites, let requestURL = url {
+                    let opMatched = rewrites.matched(url: requestURL, host: host,
+                                                     graphqlOperation: operation)
+                    if requestBodyRule == nil {
+                        requestBodyRule = opMatched.first { $0.kind == .requestBody && $0.enabled }
+                    }
+                    if responseBodyRule == nil {
+                        responseBodyRule = opMatched.first { $0.kind == .responseBody && $0.enabled }
+                    }
+                    for rule in opMatched where rule.kind == .responseHeader
+                        && !responseHeaderRules.contains(where: { $0.id == rule.id }) {
+                        responseHeaderRules.append(rule)
+                    }
+                }
             }
 
             // 应用 body-request 替换规则
@@ -821,6 +855,7 @@ enum HTTP1Engine {
             }
         }
 
+        let responseTrailerTap = ResponseTrailerTap()
         let (responseHead, headBytesDown, responseBodyPrefix, bodyHandled)
             = await readAndForwardResponseHead(
             client: client, server: server, rewrites: responseHeaderRules,
@@ -829,6 +864,9 @@ enum HTTP1Engine {
             isHeadRequest: requestHead.method.uppercased() == "HEAD",
             onFirstByte: {
                 if let transactionID { options.store?.markFirstByte(transactionID) }
+            },
+            onResponseTrailers: { trailers in
+                responseTrailerTap.setCallbackTrailers(trailers)
             },
             log: options.log)
 
@@ -848,6 +886,11 @@ enum HTTP1Engine {
         } else if let responseBodyBuffer, !responseBodyPrefix.isEmpty {
             responseBodyBuffer.append(responseBodyPrefix)
         }
+        // 流式 chunked 响应：把头同包的正文前缀喂给 trailers 旁路（字节已转发给客户端）。
+        let responseIsChunked = responseHead?.isChunked == true
+        if responseIsChunked, !bodyHandled, !responseBodyPrefix.isEmpty {
+            responseTrailerTap.feed(responseBodyPrefix)
+        }
 
         // 6. 上游→客户端。请求方向由 uploadPump 并行推进。
         // 响应体被替换时头+body 已经全部发出（`bodyHandled`），不能再读上游；
@@ -861,6 +904,9 @@ enum HTTP1Engine {
                     downloadCounter.addDown(UInt64(data.count))
                     if !isWebSocketUpgrade {
                         responseBodyBuffer?.append(data)
+                        if responseIsChunked {
+                            responseTrailerTap.feed(data)
+                        }
                     }
                 }
             } catch {
@@ -887,11 +933,35 @@ enum HTTP1Engine {
             let reqHeaders = requestHead.headers.map { (name: $0.name, value: $0.value) }
             let respHeaders = (responseHead?.headers ?? []).map { (name: $0.name, value: $0.value) }
             let reqChunked = requestHead.value("Transfer-Encoding")?.lowercased().contains("chunked") == true
+            // trailers：旁路解析结果优先；h2 下游可能已先写同批字段，空时沿用事务现有值。
+            let extractedTrailers = responseTrailerTap.trailers
+            if !extractedTrailers.isEmpty {
+                let fields = extractedTrailers.map { HeaderField(name: $0.name, value: $0.value) }
+                options.store?.update(transactionID) { $0.responseTrailers = fields }
+            }
+            // GraphQL：流式路径正文未在转发前缓冲，从预览缓冲兜底提取（落盘过滤前完成）。
+            if options.store?.transaction(transactionID)?.graphqlOperation == nil,
+               let requestBodyBuffer, requestBodyBuffer.bytesSeen > 0 {
+                let decoded = HTTPBodyDecoder.decodePayload(
+                    requestBodyBuffer.data,
+                    transferEncoding: requestHead.value("Transfer-Encoding"),
+                    contentEncoding: requestHead.value("Content-Encoding"),
+                    isChunkedHint: reqChunked, maxOutputBytes: Self.bodyRewriteLimit)
+                if let operation = HTTPBodyDecoder.graphqlOperation(
+                    body: decoded.data, contentType: requestHead.value("Content-Type")) {
+                    options.store?.update(transactionID) { $0.graphqlOperation = operation }
+                }
+            }
+            let txTrailers = options.store?.transaction(transactionID)
+            let reqTrailerTuples = (txTrailers?.requestTrailers ?? []).map { (name: $0.name, value: $0.value) }
+            let respTrailerTuples = (txTrailers?.responseTrailers ?? []).map { (name: $0.name, value: $0.value) }
             // 先写入内存预览再 finish，避免已完成的事务短暂出现 hasPreview == false 竞态。
             options.store?.storePreview(
                 transactionID,
                 requestHeaders: reqHeaders,
                 responseHeaders: respHeaders,
+                requestTrailers: reqTrailerTuples,
+                responseTrailers: respTrailerTuples,
                 requestBody: (requestBodyBuffer?.bytesSeen ?? 0) > 0 ? requestBodyBuffer?.data : nil,
                 requestBodyOriginalSize: requestBodyBuffer?.bytesSeen ?? 0,
                 requestContentType: requestHead.value("Content-Type"),
@@ -914,7 +984,9 @@ enum HTTP1Engine {
                          store: options.store,
                          headerStore: options.headerStore,
                          request: reqHeaders,
-                         response: respHeaders)
+                         response: respHeaders,
+                         requestTrailers: reqTrailerTuples,
+                         responseTrailers: respTrailerTuples)
             storeBodies(transactionID: transactionID,
                         store: options.store,
                         bodyStore: options.bodyStore,
@@ -946,6 +1018,7 @@ enum HTTP1Engine {
         script: MITMScriptEngine? = nil,
         isHeadRequest: Bool = false,
         onFirstByte: @escaping @Sendable () -> Void,
+        onResponseTrailers: (@Sendable ([(name: String, value: String)]) -> Void)? = nil,
         log: @escaping @Sendable (String) -> Void)
         async -> (head: HTTP1ResponseHead?, bytesDown: UInt64,
                   bodyPrefix: Data, bodyHandled: Bool) {
@@ -1070,6 +1143,10 @@ enum HTTP1Engine {
                     }
 
                     if complete && !exceeded {
+                        // 完整缓冲的 chunked wire 里含终止块 trailers，解析一次交给调用方落事务。
+                        if origIsChunked {
+                            onResponseTrailers?(HTTPBodyDecoder.chunkedTrailers(in: wireBody))
+                        }
                         var workingBody = Data()
                         var bodyModified = false
                         var decodeOK = false
@@ -1570,9 +1647,13 @@ enum HTTP1Engine {
                                      store: TransactionStore?,
                                      headerStore: HeaderStore?,
                                      request: [(name: String, value: String)],
-                                     response: [(name: String, value: String)]) {
+                                     response: [(name: String, value: String)],
+                                     requestTrailers: [(name: String, value: String)] = [],
+                                     responseTrailers: [(name: String, value: String)] = []) {
         guard let headerStore, headerStore.isEnabled, let store else { return }
-        guard let ref = headerStore.store(request: request, response: response) else {
+        guard let ref = headerStore.store(request: request, response: response,
+                                          requestTrailers: requestTrailers,
+                                          responseTrailers: responseTrailers) else {
             store.update(transactionID) { $0.notes.append("头未保存（超限或写入失败）") }
             return
         }
@@ -1655,6 +1736,32 @@ enum HTTP1Engine {
         var bytesSeen: Int {
             lock.lock(); defer { lock.unlock() }
             return seen
+        }
+    }
+
+    /// 响应 chunked 字节的旁路解析：字节原样转发，只额外收集终止块后的 trailers。
+    /// 缓冲路径由 `readAndForwardResponseHead` 回调整段 wire 的解析结果，优先于旁路增量解析。
+    private final class ResponseTrailerTap: @unchecked Sendable {
+        private let lock = NSLock()
+        private var parser = HTTPBodyDecoder.ChunkedStreamParser()
+        private var completed = false
+        private var callbackTrailers: [(name: String, value: String)]?
+
+        func feed(_ data: Data) {
+            guard !data.isEmpty else { return }
+            lock.lock(); defer { lock.unlock() }
+            if parser.feed(data) == .complete { completed = true }
+        }
+
+        func setCallbackTrailers(_ trailers: [(name: String, value: String)]) {
+            lock.lock(); defer { lock.unlock() }
+            callbackTrailers = trailers
+        }
+
+        var trailers: [(name: String, value: String)] {
+            lock.lock(); defer { lock.unlock() }
+            if let callbackTrailers { return callbackTrailers }
+            return completed ? parser.trailers : []
         }
     }
 
