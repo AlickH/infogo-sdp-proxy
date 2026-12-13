@@ -2463,6 +2463,9 @@ extension MergedProvider: ExternalControllerBackend {
         if let error = r.error { dict["error"] = error }
         if let notes = r.notes, !notes.isEmpty { dict["notes"] = notes }
         if let op = r.graphqlOperation { dict["graphqlOperation"] = op }
+        if let processName = r.processName { dict["processName"] = processName }
+        if let processPath = r.processPath { dict["processPath"] = processPath }
+        if let processPid = r.processPid { dict["processPid"] = Int(processPid) }
         return dict
     }
 
