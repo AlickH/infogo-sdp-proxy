@@ -102,6 +102,12 @@ struct CapturePane: View {
         capturing && !activeSessionName.isEmpty && activeSessionName == sessionName
     }
 
+    /// 自动刷新任务键：抓包状态、活动会话或当前会话变化时重启轮询；
+    /// 页面离场时 `.task` 自动取消。
+    private var autoRefreshID: String {
+        "\(capturing)|\(activeSessionName)|\(sessionName)"
+    }
+
     private var availableApps: [String] {
         var seen = Set<String>()
         var out: [String] = []
@@ -229,6 +235,14 @@ struct CapturePane: View {
         .onDisappear {
             fullTextTask?.cancel()
             fullTextTask = nil
+        }
+        .task(id: autoRefreshID) {
+            guard capturing, isSelectedSessionActive else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled else { return }
+                autoRefreshTick()
+            }
         }
         .sheet(item: $composerDraft) { draft in
             RequestComposerSheet(draft: draft)
@@ -1232,6 +1246,20 @@ struct CapturePane: View {
     }
 
     // MARK: - 抓包会话启停
+
+    /// 轮询节拍：先同步抓包状态（外部停止时状态键变化会终止本任务），
+    /// 再比对会话目录记录文件数，变化时才全量重读列表。
+    private func autoRefreshTick() {
+        refreshCaptureStatus()
+        guard capturing, isSelectedSessionActive, let dir = sessionDirectory else { return }
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        let recordFileCount = entries.filter { name in
+            name.hasSuffix(".json") && name != "meta.json" && name.first?.isNumber == true
+        }.count
+        if recordFileCount != records.count {
+            loadRecords()
+        }
+    }
 
     private func refreshCaptureStatus() {
         MergedTunnel.captureCommand("capture-status") { text in
