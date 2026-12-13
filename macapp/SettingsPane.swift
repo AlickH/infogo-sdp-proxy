@@ -687,10 +687,6 @@ struct MITMSettingsPage: View {
             }
         )
         .opacity(active ? 1 : 0.72)
-        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
-        .onTapGesture {
-            isOn.wrappedValue.toggle()
-        }
         .help(helpText)
     }
 

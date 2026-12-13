@@ -694,11 +694,6 @@ struct GeneralPane: View {
             }
         )
         .opacity(active ? 1 : 0.72)
-        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
-        .onTapGesture {
-            guard !readOnly else { return }
-            isOn.wrappedValue.toggle()
-        }
         .help(helpText)
     }
 
