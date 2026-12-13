@@ -401,25 +401,21 @@ struct MITMSettingsPage: View {
             case .caCert:
                 caCertificateSheet
             case .scope:
-                NavigationStack {
-                    MITMScopePage(nav: nav, isSheet: true)
-                }
-                .frame(minWidth: 560, minHeight: 460)
+                MITMScopePage(nav: nav, isSheet: true)
+                    .sheetChrome(onCancel: { activeSheet = nil }, cancelTitle: "关闭")
+                    .frame(width: 560, height: 480)
             case .serverCerts:
-                NavigationStack {
-                    MITMServerCertsPage(nav: nav, isSheet: true)
-                }
-                .frame(minWidth: 560, minHeight: 440)
+                MITMServerCertsPage(nav: nav, isSheet: true)
+                    .sheetChrome(onCancel: { activeSheet = nil }, cancelTitle: "关闭")
+                    .frame(width: 560, height: 440)
             case .rewrite(let category):
-                NavigationStack {
-                    MITMRewriteCategoryPage(category: category, nav: nav, isSheet: true)
-                }
-                .frame(minWidth: 580, minHeight: 460)
+                MITMRewriteCategoryPage(category: category, nav: nav, isSheet: true)
+                    .sheetChrome(onCancel: { activeSheet = nil }, cancelTitle: "关闭")
+                    .frame(width: 580, height: 460)
             case .scripts:
-                NavigationStack {
-                    MITMScriptsPage(nav: nav, isSheet: true)
-                }
-                .frame(minWidth: 600, minHeight: 500)
+                MITMScriptsPage(nav: nav, isSheet: true)
+                    .sheetChrome(onCancel: { activeSheet = nil }, cancelTitle: "关闭")
+                    .frame(width: 600, height: 500)
             }
         }
         .sheet(isPresented: $showP12Export) { p12ExportSheet }
@@ -458,13 +454,13 @@ struct MITMSettingsPage: View {
         tileSection(title: "证书与范围", count: 3, key: "cert-scope") {
             MetricTileCard(
                 icon: caStatus.isTrusted ? "checkmark.seal.fill" : "exclamationmark.shield",
-                gradient: caStatus.isTrusted ? MetricTileGradient.green : MetricTileGradient.orange,
+                gradient: MetricTileGradient.green,
                 title: "MITM 根证书",
                 topTrailing: {
-                    MetricTileUnitText(text: caStatus.isTrusted ? "已信任" : "未信任")
+                    MetricTileUnitText(text: caStatus.title)
                 },
                 bottomLeading: {
-                    MetricTileCaptionText(text: caStatus.title)
+                    MetricTileCaptionText(text: "HTTPS 解密根证书与导出")
                 },
                 bottomTrailing: {
                     TileDisclosureArrow()
@@ -502,7 +498,7 @@ struct MITMSettingsPage: View {
 
             MetricTileCard(
                 icon: "scope",
-                gradient: MetricTileGradient.blue,
+                gradient: MetricTileGradient.green,
                 title: "解密范围",
                 topTrailing: {
                     MetricTileUnitText(text: countSummary(enabled: mitmHostEntries.filter(\.enabled).count,
@@ -521,7 +517,7 @@ struct MITMSettingsPage: View {
 
             MetricTileCard(
                 icon: "rosette",
-                gradient: MetricTileGradient.teal,
+                gradient: MetricTileGradient.green,
                 title: "服务器证书",
                 topTrailing: {
                     MetricTileUnitText(text: mitmServerCerts.isEmpty ? "未配置" : "\(mitmServerCerts.count) 项")
@@ -542,7 +538,6 @@ struct MITMSettingsPage: View {
         tileSection(title: "选项", count: 6, key: "options") {
             mitmToggleCard(
                 icon: "lock.shield",
-                onGradient: MetricTileGradient.green,
                 title: "启用 HTTPS 解密",
                 subtitle: "解密名单内 HTTPS 流量",
                 helpText: "开启后对解密范围命中的 HTTPS 连接执行中间人解密。",
@@ -557,7 +552,6 @@ struct MITMSettingsPage: View {
             )
             mitmToggleCard(
                 icon: "bolt.horizontal",
-                onGradient: MetricTileGradient.blue,
                 title: "HTTP/2 解密",
                 subtitle: "高并发下优化 HTTPS 性能",
                 helpText: "使用 HTTP/2 协议进行 HTTPS 解密，可在高并发下优化性能。",
@@ -571,7 +565,6 @@ struct MITMSettingsPage: View {
             )
             mitmToggleCard(
                 icon: "network.slash",
-                onGradient: MetricTileGradient.teal,
                 title: "自动屏蔽 QUIC",
                 subtitle: "回退至 HTTP/2 或 HTTP/1.1",
                 helpText: "当 QUIC 连接（即 HTTP/3）命中解密名单时，自动阻止该连接，使其回退至 HTTP/2 或 HTTP/1.1 以便解密。",
@@ -585,7 +578,6 @@ struct MITMSettingsPage: View {
             )
             mitmToggleCard(
                 icon: "square.stack.3d.down.right",
-                onGradient: MetricTileGradient.blue,
                 title: "落盘保存抓包",
                 subtitle: "保存请求与响应内容到本地",
                 helpText: "落盘保存解密后的 HTTP 请求与响应内容，便于回看与导出。",
@@ -599,7 +591,6 @@ struct MITMSettingsPage: View {
             )
             mitmToggleCard(
                 icon: "eye.slash",
-                onGradient: MetricTileGradient.teal,
                 title: "抓包头脱敏",
                 subtitle: "隐藏敏感凭证请求/响应头",
                 helpText: "默认开启，同时作用于实时请求预览与落盘抓包；关闭后将保留原始明文请求/响应头。",
@@ -613,7 +604,6 @@ struct MITMSettingsPage: View {
             )
             mitmToggleCard(
                 icon: "shield.slash",
-                onGradient: MetricTileGradient.orange,
                 title: "跳过服务端验证",
                 subtitle: "允许自签名或异常上游证书",
                 helpText: "允许连接自签名或证书异常的上游站点，会降低安全性，仅建议调试时开启。",
@@ -634,7 +624,7 @@ struct MITMSettingsPage: View {
                 let rules = rewriteEntries.filter { $0.category == category }
                 MetricTileCard(
                     icon: categoryIcon(category),
-                    gradient: categoryGradient(category),
+                    gradient: MetricTileGradient.teal,
                     title: category.title,
                     topTrailing: {
                         MetricTileUnitText(text: countSummary(enabled: rules.filter(\.enabled).count,
@@ -654,7 +644,7 @@ struct MITMSettingsPage: View {
 
             MetricTileCard(
                 icon: "chevron.left.forwardslash.chevron.right",
-                gradient: MetricTileGradient.coral,
+                gradient: MetricTileGradient.teal,
                 title: "脚本（QuickJS）",
                 topTrailing: {
                     MetricTileUnitText(text: scriptSummary)
@@ -673,7 +663,6 @@ struct MITMSettingsPage: View {
 
     private func mitmToggleCard(
         icon: String,
-        onGradient: LinearGradient,
         title: String,
         subtitle: String,
         helpText: String,
@@ -682,19 +671,19 @@ struct MITMSettingsPage: View {
         let active = isOn.wrappedValue
         return MetricTileCard(
             icon: icon,
-            gradient: active ? onGradient : MetricTileGradient.slate,
+            gradient: active ? MetricTileGradient.blue : MetricTileGradient.slate,
             title: title,
             topTrailing: {
-                MetricTileUnitText(text: active ? "已开启" : "已关闭")
+                Toggle("", isOn: isOn)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
             },
             bottomLeading: {
                 MetricTileCaptionText(text: subtitle)
             },
             bottomTrailing: {
-                Toggle("", isOn: isOn)
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
+                EmptyView()
             }
         )
         .opacity(active ? 1 : 0.72)
@@ -706,82 +695,75 @@ struct MITMSettingsPage: View {
     }
 
     private var caCertificateSheet: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    HStack(spacing: 12) {
-                        Image(systemName: caStatus.isTrusted
-                                ? "checkmark.seal.fill" : "exclamationmark.shield")
-                            .frame(width: 20)
-                            .foregroundStyle(caStatus.isTrusted ? Color.green : Color.orange)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("MITM 根证书")
-                                .font(.system(size: 12))
-                            Text(caStatus.title)
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if caStatus.isTrusted {
-                            Button("移除信任") { removeTrust() }
-                                .disabled(caBusy)
-                        } else {
-                            Button("安装证书") { installCertificate() }
-                                .disabled(caBusy || caStatus == .notGenerated)
-                        }
-                    }
-                    if let caNotice {
-                        Text(caNotice)
+        Form {
+            Section {
+                HStack(spacing: 12) {
+                    Image(systemName: caStatus.isTrusted
+                            ? "checkmark.seal.fill" : "exclamationmark.shield")
+                        .frame(width: 20)
+                        .foregroundStyle(caStatus.isTrusted ? Color.green : Color.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("MITM 根证书")
+                            .font(.system(size: 12))
+                        Text(caStatus.title)
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     }
-                    if let caError {
-                        Text(caError)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.red)
+                    Spacer()
+                    if caStatus.isTrusted {
+                        Button("移除信任") { removeTrust() }
+                            .disabled(caBusy)
+                    } else {
+                        Button("安装证书") { installCertificate() }
+                            .disabled(caBusy || caStatus == .notGenerated)
                     }
-                } header: {
-                    Text("证书状态")
-                } footer: {
-                    Text(caStatus.isTrusted
-                         ? "CA 证书已安装且已被信任，不需要再次进行安装。"
-                         : "只有安装并信任根证书后，解密名单中的 HTTPS 流量才能被解密（用于抓包、URL 改写与 USER-AGENT 规则）。开启 HTTPS 解密并连接隧道后会自动生成根证书。")
+                }
+                if let caNotice {
+                    Text(caNotice)
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                 }
-
-                Section {
-                    HStack(spacing: 10) {
-                        Button(caBusy ? "正在生成…" : (caStatus == .notGenerated ? "生成新的 CA 证书" : "重新生成 CA 证书…")) {
-                            if caStatus == .notGenerated {
-                                generateNewCA()
-                            } else {
-                                showRegenerateConfirm = true
-                            }
-                        }
-                        .disabled(caBusy || p12Busy)
-                        Button("导出 .crt") { exportCRT() }
-                            .disabled(caStatus == .notGenerated)
-                        Button(p12Busy ? "正在导出 .p12…" : "导出 .p12") {
-                            p12Password = ""
-                            showP12Export = true
-                        }
-                        .disabled(caStatus == .notGenerated || p12Busy)
-                        Spacer()
-                    }
-                } header: {
-                    Text("管理与导出")
+                if let caError {
+                    Text(caError)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.red)
                 }
+            } header: {
+                Text("证书状态")
+            } footer: {
+                Text(caStatus.isTrusted
+                     ? "CA 证书已安装且已被信任，不需要再次进行安装。"
+                     : "只有安装并信任根证书后，解密名单中的 HTTPS 流量才能被解密（用于抓包、URL 改写与 USER-AGENT 规则）。开启 HTTPS 解密并连接隧道后会自动生成根证书。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
             }
-            .formStyle(.grouped)
-            .navigationTitle("MITM 根证书")
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { activeSheet = nil }
+
+            Section {
+                HStack(spacing: 10) {
+                    Button(caBusy ? "正在生成…" : (caStatus == .notGenerated ? "生成新的 CA 证书" : "重新生成 CA 证书…")) {
+                        if caStatus == .notGenerated {
+                            generateNewCA()
+                        } else {
+                            showRegenerateConfirm = true
+                        }
+                    }
+                    .disabled(caBusy || p12Busy)
+                    Button("导出 .crt") { exportCRT() }
+                        .disabled(caStatus == .notGenerated)
+                    Button(p12Busy ? "正在导出 .p12…" : "导出 .p12") {
+                        p12Password = ""
+                        showP12Export = true
+                    }
+                    .disabled(caStatus == .notGenerated || p12Busy)
+                    Spacer()
                 }
+            } header: {
+                Text("管理与导出")
             }
         }
-        .frame(minWidth: 500, minHeight: 300)
+        .formStyle(.grouped)
+        .sheetChrome(onCancel: { activeSheet = nil }, cancelTitle: "关闭")
+        .frame(width: 500, height: 320)
         .sheet(isPresented: $showP12Export) { p12ExportSheet }
         .alert("重新生成 CA 证书？", isPresented: $showRegenerateConfirm) {
             Button("取消", role: .cancel) {}
@@ -1152,7 +1134,7 @@ private struct MITMScopePage: View {
         Form {
             Section {
                 if hostEntries.isEmpty {
-                    Text("暂无解密主机，点击右上角「+」添加。")
+                    Text(isSheet ? "暂无解密主机，点击右下角「添加」按钮新增。" : "暂无解密主机，点击右上角「+」添加。")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 } else {
@@ -1241,6 +1223,20 @@ private struct MITMScopePage: View {
                         }
                     }
                 }
+                if isSheet {
+                    HStack {
+                        Spacer()
+                        Button {
+                            editingHostID = nil
+                            hostDraft = ""
+                            hostDraftError = nil
+                            showHostEditor = true
+                        } label: {
+                            Label("添加主机", systemImage: "plus")
+                        }
+                        .controlSize(.small)
+                    }
+                }
             } header: {
                 Text("解密主机")
             } footer: {
@@ -1315,7 +1311,7 @@ private struct MITMScopePage: View {
             }
         }
         .formStyle(.grouped)
-        .navigationTitle("解密范围")
+        .navigationTitle(isSheet ? "" : "解密范围")
         .navigationBarBackButtonHidden(true)
         .toolbar {
             if !isSheet {
@@ -1325,21 +1321,16 @@ private struct MITMScopePage: View {
                     }
                     .help("返回")
                 }
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    editingHostID = nil
-                    hostDraft = ""
-                    hostDraftError = nil
-                    showHostEditor = true
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .help("添加解密主机")
-            }
-            if isSheet {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        editingHostID = nil
+                        hostDraft = ""
+                        hostDraftError = nil
+                        showHostEditor = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .help("添加解密主机")
                 }
             }
         }
@@ -1482,7 +1473,7 @@ private struct MITMServerCertsPage: View {
         Form {
             Section {
                 if serverCerts.isEmpty {
-                    Text("未配置自定义服务器证书，点击右上角「+」添加。")
+                    Text(isSheet ? "未配置自定义服务器证书，点击右下角「添加」按钮新增。" : "未配置自定义服务器证书，点击右上角「+」添加。")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 } else {
@@ -1517,6 +1508,23 @@ private struct MITMServerCertsPage: View {
                         }
                     }
                 }
+                if isSheet {
+                    HStack {
+                        Spacer()
+                        Button {
+                            newCertHost = ""
+                            newCertPEM = ""
+                            newKeyPEM = ""
+                            newCertError = nil
+                            showAddServerCert = true
+                        } label: {
+                            Label("添加证书", systemImage: "plus")
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            } header: {
+                Text("服务器证书")
             } footer: {
                 Text("为匹配的主机名出示你自己的证书，而不是由 CA 签发的证书，例如用于调试固定了证书的应用。使用第一个匹配的条目，且主机名也必须在解密名单中。")
                     .font(.system(size: 10))
@@ -1524,7 +1532,7 @@ private struct MITMServerCertsPage: View {
             }
         }
         .formStyle(.grouped)
-        .navigationTitle("服务器证书")
+        .navigationTitle(isSheet ? "" : "服务器证书")
         .navigationBarBackButtonHidden(true)
         .toolbar {
             if !isSheet {
@@ -1534,22 +1542,17 @@ private struct MITMServerCertsPage: View {
                     }
                     .help("返回")
                 }
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    newCertHost = ""
-                    newCertPEM = ""
-                    newKeyPEM = ""
-                    newCertError = nil
-                    showAddServerCert = true
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .help("添加服务器证书")
-            }
-            if isSheet {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        newCertHost = ""
+                        newCertPEM = ""
+                        newKeyPEM = ""
+                        newCertError = nil
+                        showAddServerCert = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .help("添加服务器证书")
                 }
             }
         }
@@ -1739,7 +1742,7 @@ private struct MITMRewriteCategoryPage: View {
         Form {
             Section {
                 if categoryRules.isEmpty {
-                    Text("暂无\(category.title)规则，点击右上角「+」添加。")
+                    Text(isSheet ? "暂无\(category.title)规则，点击右下角「添加」按钮新增。" : "暂无\(category.title)规则，点击右上角「+」添加。")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 } else {
@@ -1747,6 +1750,25 @@ private struct MITMRewriteCategoryPage: View {
                         rewriteRuleRow(rule)
                     }
                 }
+                if isSheet {
+                    HStack {
+                        Spacer()
+                        Button {
+                            rewriteEditorDraft = MITMSettings.RewriteEntry(
+                                category: category,
+                                direction: category == .body ? .response : .request,
+                                mockDataType: .text,
+                                match: "",
+                                replace: ""
+                            )
+                        } label: {
+                            Label("添加规则", systemImage: "plus")
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            } header: {
+                Text(category.title)
             } footer: {
                 Text(category.footer)
                     .font(.system(size: 10))
@@ -1754,7 +1776,7 @@ private struct MITMRewriteCategoryPage: View {
             }
         }
         .formStyle(.grouped)
-        .navigationTitle(category.title)
+        .navigationTitle(isSheet ? "" : category.title)
         .navigationBarBackButtonHidden(true)
         .toolbar {
             if !isSheet {
@@ -1764,24 +1786,19 @@ private struct MITMRewriteCategoryPage: View {
                     }
                     .help("返回")
                 }
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    rewriteEditorDraft = MITMSettings.RewriteEntry(
-                        category: category,
-                        direction: category == .body ? .response : .request,
-                        mockDataType: .text,
-                        match: "",
-                        replace: ""
-                    )
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .help("添加\(category.title)")
-            }
-            if isSheet {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        rewriteEditorDraft = MITMSettings.RewriteEntry(
+                            category: category,
+                            direction: category == .body ? .response : .request,
+                            mockDataType: .text,
+                            match: "",
+                            replace: ""
+                        )
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .help("添加\(category.title)")
                 }
             }
         }
@@ -1980,7 +1997,7 @@ private struct MITMScriptsPage: View {
             }
         }
         .formStyle(.grouped)
-        .navigationTitle("脚本（QuickJS）")
+        .navigationTitle(isSheet ? "" : "脚本（QuickJS）")
         .navigationBarBackButtonHidden(true)
         .toolbar {
             if !isSheet {
@@ -1989,10 +2006,6 @@ private struct MITMScriptsPage: View {
                         Image(systemName: "chevron.backward")
                     }
                     .help("返回")
-                }
-            } else {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
                 }
             }
         }
