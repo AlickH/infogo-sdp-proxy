@@ -2443,14 +2443,13 @@ private struct GatewayLANProxySettingsSheet: View {
                 Section {
                     Toggle("MITM 外部流量", isOn: $mitmExternal)
                         .disabled(readOnly)
-                    if mitmExternal, allowLAN, let firstIP = lanAddresses.first {
+                    if mitmExternal, allowLAN, !lanAddresses.isEmpty {
                         Button {
                             showCAQR = true
                         } label: {
                             Label("扫码下载 CA 证书", systemImage: "qrcode")
                         }
                         .help("生成二维码，手机扫码后下载并安装 MITM 根证书")
-                        .disabled(readOnly)
                     }
                 } header: {
                     Text("MITM 选项")
@@ -2481,6 +2480,15 @@ private struct GatewayLANProxySettingsSheet: View {
         }
     }
 
+    /// 开关/端口与已保存配置不一致即视为未保存（端点以已保存配置为准）。
+    private var hasUnsavedLANChanges: Bool {
+        let saved = MergedTunnel.shared.localProxyConfig
+        let port = Int(httpPortText.trimmingCharacters(in: .whitespaces))
+        return allowLAN != saved.allowLAN
+            || mitmExternal != saved.mitmExternal
+            || port != saved.httpPort
+    }
+
     private var caDownloadURL: String? {
         guard let firstIP = lanAddresses.first,
               let port = Int(httpPortText.trimmingCharacters(in: .whitespaces)),
@@ -2502,6 +2510,12 @@ private struct GatewayLANProxySettingsSheet: View {
                 Text(urlText)
                     .font(.system(size: 11, design: .monospaced))
                     .textSelection(.enabled)
+                if hasUnsavedLANChanges {
+                    Text("当前开关或端口尚未保存：需先保存局域网代理设置使 /ca.cer 端点生效，保存前扫码的地址不可达。")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Text("用手机扫码下载 flame-ca.cer，安装后在系统设置中信任 Flame 根证书，再将该设备 Wi-Fi 代理指向本机局域网 IP 与端口。")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)

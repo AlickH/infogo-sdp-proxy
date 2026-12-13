@@ -637,6 +637,7 @@ struct MainDetailView: View {
                let target = MainSection(rawValue: raw) {
                 state.selection = target
             }
+            BreakpointStore.shared.acquire()
             NEStateStore.shared.addObserver()
             OverviewTrafficStore.shared.startObserving(vpnOn: model.vpnOn)
             WiFiName.shared.startMonitoring()
@@ -657,6 +658,7 @@ struct MainDetailView: View {
             Text("macOS 把 Wi-Fi 名称当作位置信息，读取当前网络名需要定位权限。权限只用于在本机显示名称，不获取坐标、也不上传。")
         }
         .onDisappear {
+            BreakpointStore.shared.release()
             OverviewTrafficStore.shared.stopObserving()
             NEStateStore.shared.removeObserver()
             HelperGatewayStore.shared.stopCapabilityMonitoring()
@@ -717,6 +719,9 @@ struct MainDetailView: View {
                         .accessibilityHidden(true)
                 }
             }
+        }
+        ToolbarItem(placement: .primaryAction) {
+            BreakpointToolbarLeaf()
         }
         switch selection {
         case .overview:

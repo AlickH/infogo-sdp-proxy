@@ -509,7 +509,7 @@ private final class RequestsFilterMenuPresenter: NSObject, ObservableObject {
 
 /// 断点挂起列表轮询：引用计数启停 1 秒定时器，与 NE 的列表拉取兼作心跳。
 @MainActor
-private final class BreakpointStore: ObservableObject {
+final class BreakpointStore: ObservableObject {
     static let shared = BreakpointStore()
 
     @Published private(set) var pending: [BreakpointPendingInfo] = []
@@ -541,6 +541,8 @@ private final class BreakpointStore: ObservableObject {
     }
 
     func refresh() {
+        // 无启用断点规则且无挂起时不空轮询（1 秒定时器本身仅做本地检查）。
+        guard MITMSettings.breakpointEntries.contains(where: \.enabled) || !pending.isEmpty else { return }
         guard !inFlight else { return }
         inFlight = true
         MergedTunnel.fetchMITMBreakpoints { [weak self] data in
@@ -563,7 +565,7 @@ private final class BreakpointStore: ObservableObject {
 }
 
 /// 顶部工具栏断点叶视图：计数徽章 + 挂起列表面板（叶子隔离，不随表格刷新重估）。
-private struct BreakpointToolbarLeaf: View {
+struct BreakpointToolbarLeaf: View {
     @ObservedObject private var store = BreakpointStore.shared
     @State private var showPanel = false
     @State private var editing: BreakpointPendingInfo?
@@ -865,9 +867,6 @@ struct RequestsPane: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 RequestsFilterToolbarLeaf(filterModel: filterModel)
-            }
-            ToolbarItem(placement: .primaryAction) {
-                BreakpointToolbarLeaf()
             }
         }
         .onChange(of: searchOpen) { _, open in

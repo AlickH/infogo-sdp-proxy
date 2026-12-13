@@ -845,6 +845,7 @@ enum HTTP1Engine {
             }
             if let decision, decision.action == "pass" {
                 var edited = false
+                let originalHost = requestHead.value("Host")
                 if let newMethod = decision.method,
                    HTTP1HeadParser.isToken(newMethod), newMethod != requestHead.method {
                     requestHead = HTTP1Request(
@@ -853,29 +854,41 @@ enum HTTP1Engine {
                         headLength: requestHead.headLength)
                     edited = true
                 }
-                if let newURL = decision.url, let parsed = ParsedURL(newURL) {
-                    requestHead = requestHead
-                        .replacingTarget(parsed.pathAndQuery)
-                        .settingHeader("Host", parsed.authority)
-                    dialHost = parsed.host
-                    dialPort = parsed.port
-                    finalScheme = parsed.scheme
-                    edited = true
-                }
+                var editedHeadersHost: String?
                 if let newHeaders = decision.headers {
                     let fields = newHeaders.compactMap { header -> HTTP1Field? in
                         guard HTTP1HeadParser.isToken(header.name),
                               Self.isSafeHeaderValue(header.value) else { return nil }
                         return HTTP1Field(name: header.name, value: header.value)
                     }
+                    editedHeadersHost = fields.first {
+                        $0.name.caseInsensitiveCompare("Host") == .orderedSame
+                    }?.value
                     requestHead = HTTP1Request(
                         method: requestHead.method, target: requestHead.target,
                         version: requestHead.version, headers: fields,
                         headLength: requestHead.headLength)
-                    if requestHead.value("Host") == nil {
-                        requestHead = requestHead.settingHeader("Host", dialHost)
-                    }
                     edited = true
+                }
+                if let newURL = decision.url, let parsed = ParsedURL(newURL) {
+                    requestHead = requestHead.replacingTarget(parsed.pathAndQuery)
+                    // URL 换主机时同步 Host，除非用户在头表单中显式改写了 Host。
+                    let userRewroteHost = editedHeadersHost != nil
+                        && editedHeadersHost != originalHost
+                    if !userRewroteHost {
+                        requestHead = requestHead.settingHeader("Host", parsed.authority)
+                    }
+                    dialHost = parsed.host
+                    dialPort = parsed.port
+                    finalScheme = parsed.scheme
+                    edited = true
+                }
+                if requestHead.value("Host") == nil {
+                    let defaultPort: UInt16 = finalScheme == "https" ? 443 : 80
+                    let displayHost = dialHost.contains(":") ? "[\(dialHost)]" : dialHost
+                    let authority = dialPort == defaultPort
+                        ? displayHost : "\(displayHost):\(dialPort)"
+                    requestHead = requestHead.settingHeader("Host", authority)
                 }
                 if let bodyBase64 = decision.bodyBase64,
                    rewrittenRequestBody != nil,
@@ -1462,6 +1475,10 @@ enum HTTP1Engine {
                             rewritten = true
                             bpEdited = true
                         }
+                        if decision.bodyBase64 != nil, bpDisplayBody != nil,
+                           decision.bodyBase64.flatMap({ Data(base64Encoded: $0) }) != nil {
+                            bpEdited = true
+                        }
                         if bpEdited {
                             onBreakpointNote?("breakpoint-response-edited:\(bpRule.id)")
                         }
@@ -1484,7 +1501,9 @@ enum HTTP1Engine {
                         } catch {
                             log("发送断点响应失败：\(error)")
                         }
-                        return (sendHead, forwardedBytes + UInt64(headData.count + bodyToSend.count), Data(), true)
+                        // bodyHandled 为真时外层不再读上游；正文经返回的 bodyPrefix
+                        // 回填预览/落盘缓冲，否则响应正文在记录里全空。
+                        return (sendHead, forwardedBytes + UInt64(headData.count + bodyToSend.count), bodyToSend, true)
                     }
                     if let consumed = bpConsumedPrefix {
                         let headData = finalHead.serialized()
