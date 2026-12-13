@@ -1,6 +1,7 @@
 import SwiftUI
 import FlameShared
 import AppKit
+import Combine
 
 /// 主窗口的侧边栏条目。
 enum MainSection: String, CaseIterable, Identifiable {
@@ -146,6 +147,10 @@ final class MainSplitViewController: NSSplitViewController {
     private let sidebarHostingVC: NSHostingController<SidebarRootView>
     private let detailHostingVC: NSHostingController<MainDetailView>
     private var didSetInitialSidebarWidth = false
+    private var toolbarKVO: NSKeyValueObservation?
+    private var toolbarCancellables = Set<AnyCancellable>()
+    private var selectionCancellable: AnyCancellable?
+    private var isUpdatingToolbarItems = false
 
     init(model: AppModel) {
         self.sidebarHostingVC = NSHostingController(rootView: SidebarRootView(state: state))
@@ -205,7 +210,78 @@ final class MainSplitViewController: NSSplitViewController {
             if currentWidth < 196 || currentWidth > 240 {
                 splitView.setPosition(210, ofDividerAt: 0)
             }
+            installToolbarTracking()
         }
+        ensureSidebarToolbarItems()
+    }
+
+    /// 监听窗口 `toolbar` 的创建与项变更：
+    /// 右侧 `detailHostingVC` 会通过 SwiftUI `HostingToolbar` 自动接管 `window.toolbar`，
+    /// 这里确保原生 `.toggleSidebar` 与 `.sidebarTrackingSeparator` 始终钉在最左侧（分割线左边），
+    /// 让侧边栏按钮停靠在系统原生的红绿灯右侧位置，同时完整保留所有业务页的 `.toolbar` / `.searchable`。
+    private func installToolbarTracking() {
+        guard let window = view.window else { return }
+
+        toolbarKVO = window.observe(\.toolbar, options: [.initial, .new]) { [weak self] _, _ in
+            DispatchQueue.main.async {
+                self?.rebindToolbarNotifications()
+                self?.ensureSidebarToolbarItems()
+            }
+        }
+
+        selectionCancellable = state.$selection
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.ensureSidebarToolbarItems()
+                }
+            }
+    }
+
+    private func rebindToolbarNotifications() {
+        toolbarCancellables.removeAll()
+
+        guard let toolbar = view.window?.toolbar else { return }
+        NotificationCenter.default.publisher(for: NSToolbar.didRemoveItemNotification, object: toolbar)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.ensureSidebarToolbarItems()
+                }
+            }
+            .store(in: &toolbarCancellables)
+
+        NotificationCenter.default.publisher(for: NSToolbar.willAddItemNotification, object: toolbar)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.ensureSidebarToolbarItems()
+                }
+            }
+            .store(in: &toolbarCancellables)
+    }
+
+    private func ensureSidebarToolbarItems() {
+        guard !isUpdatingToolbarItems, let toolbar = view.window?.toolbar else { return }
+        let ids = toolbar.items.map(\.itemIdentifier)
+        if ids.count >= 2,
+           ids[0] == .toggleSidebar,
+           ids[1] == .sidebarTrackingSeparator {
+            return
+        }
+
+        isUpdatingToolbarItems = true
+        defer { isUpdatingToolbarItems = false }
+
+        // 先移除可能错位的旧项，再按 [toggleSidebar, sidebarTrackingSeparator] 顺序插到 0、1 位
+        for idx in toolbar.items.indices.reversed() {
+            let id = toolbar.items[idx].itemIdentifier
+            if id == .toggleSidebar || id == .sidebarTrackingSeparator {
+                toolbar.removeItem(at: idx)
+            }
+        }
+        toolbar.insertItem(withItemIdentifier: .sidebarTrackingSeparator, at: 0)
+        toolbar.insertItem(withItemIdentifier: .toggleSidebar, at: 0)
     }
 }
 
@@ -432,15 +508,6 @@ struct MainDetailView: View {
     /// 每页专属的右上角按钮：直接放进系统工具栏
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
-        ToolbarItem(placement: .navigation) {
-            Button {
-                NSApp.sendAction(#selector(NSSplitViewController.toggleSidebar(_:)), to: nil, from: nil)
-            } label: {
-                Label("切换侧边栏", systemImage: "sidebar.leading")
-            }
-            .help("显示或隐藏侧边栏")
-        }
-
         switch selection {
         case .overview:
             ToolbarItem(placement: .primaryAction) {
