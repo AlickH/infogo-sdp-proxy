@@ -622,6 +622,8 @@ final class LocalProxyServer: @unchecked Sendable {
                         remoteAddress: mitmRemoteInfo.remote,
                         country: mitmRemoteInfo.country,
                         poolEgressID: poolEgressID,
+                        sourcePort: Self.sourcePort(
+                            from: conn.currentPath?.remoteEndpoint ?? conn.endpoint),
                         dialUpstream: mitmUpstreamDialer(userAgent: ua,
                                                          inPort: inbound.httpPort))
                     if !ok {
@@ -714,6 +716,12 @@ final class LocalProxyServer: @unchecked Sendable {
             return "[\(text)]:\(port.rawValue)"
         }
         return "\(text):\(port.rawValue)"
+    }
+
+    /// 客户端源端口，供 MITM 事务进程归因与 PROCESS 规则反查。
+    static func sourcePort(from endpoint: NWEndpoint?) -> UInt16? {
+        guard case let .hostPort(_, port)? = endpoint else { return nil }
+        return port.rawValue
     }
 
     /// 从 NWEndpoint 提取非回环客户端 IP；回环或无法解析时返回 nil。

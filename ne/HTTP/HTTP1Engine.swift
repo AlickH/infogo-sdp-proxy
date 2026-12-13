@@ -61,6 +61,10 @@ enum HTTP1Engine {
         var connectionRule: String? = nil
         var connectionGroup: String? = nil
         var connectionPolicy: String? = nil
+        /// 发起进程快照（连接级，建连时反查）；nil 表示未知，不展示归因。
+        var processName: String? = nil
+        var processPath: String? = nil
+        var processPID: Int32? = nil
         /// 最近事务存储；nil 表示不记录（自检里可以只验证转发）。
         var store: TransactionStore?
         /// body 抓取；nil 表示不抓 body。开启后引擎会在内存里缓冲到单条
@@ -160,12 +164,19 @@ enum HTTP1Engine {
             let connRule = options.connectionRule
             let connGroup = options.connectionGroup
             let connPolicy = options.connectionPolicy
+            let connProcessName = options.processName
+            let connProcessPath = options.processPath
+            let connProcessPID = options.processPID
             if connLocal != nil || connRemote != nil || connCountry != nil
-                || connRule != nil || connGroup != nil || connPolicy != nil {
+                || connRule != nil || connGroup != nil || connPolicy != nil
+                || connProcessName != nil {
                 options.store?.update(transactionID) {
                     $0.localAddress = connLocal
                     $0.remoteAddress = connRemote
                     $0.country = connCountry
+                    $0.processName = connProcessName
+                    $0.processPath = connProcessPath
+                    $0.processPid = connProcessPID
                     if $0.rule == nil { $0.rule = connRule }
                     if $0.group == nil { $0.group = connGroup }
                     if $0.policy == nil { $0.policy = connPolicy }

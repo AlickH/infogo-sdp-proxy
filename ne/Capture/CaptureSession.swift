@@ -436,6 +436,15 @@ final class CaptureRecorder: @unchecked Sendable {
         if let operation = transaction.graphqlOperation {
             record["graphqlOperation"] = operation
         }
+        if let processName = transaction.processName {
+            record["processName"] = processName
+        }
+        if let processPath = transaction.processPath {
+            record["processPath"] = processPath
+        }
+        if let processPid = transaction.processPid {
+            record["processPid"] = Int(processPid)
+        }
         if let headers = transaction.headers {
             record["headersKey"] = headers.key
             record["headers"] = [

@@ -38,6 +38,9 @@ final class CaptureToolbarFilterModel: ObservableObject {
     @Published var fullTextSearch: Bool = false
     @Published var methodFilter: String = "全部方法"
     @Published var statusFilter: CaptureStatusFilter = .all
+    @Published var appFilter: String = "全部应用"
+    /// 由 CapturePane 按当前会话记录回填，供筛选菜单列出可选应用。
+    @Published var availableApps: [String] = []
 
     /// 顶部工具栏「刷新」按钮点击事件，携带目标 Tab，仅当前页响应。
     let refreshRequested = PassthroughSubject<CaptureHubTab, Never>()
@@ -47,13 +50,14 @@ final class CaptureToolbarFilterModel: ObservableObject {
     }
 
     var hasActiveTrafficFilter: Bool {
-        methodFilter != "全部方法" || statusFilter != .all || fullTextSearch
+        methodFilter != "全部方法" || statusFilter != .all || fullTextSearch || appFilter != "全部应用"
     }
 
     func clearTrafficFilters() {
         methodFilter = "全部方法"
         statusFilter = .all
         fullTextSearch = false
+        appFilter = "全部应用"
     }
 }
 
@@ -152,6 +156,9 @@ private struct CaptureFilterToolbarLeaf: View {
         if filterModel.fullTextSearch {
             parts.append("全文检索正文")
         }
+        if filterModel.appFilter != "全部应用" {
+            parts.append("应用：\(filterModel.appFilter)")
+        }
         return parts.isEmpty ? "按方法、状态码或正文筛选抓包记录" : "当前筛选：\(parts.joined(separator: " · "))"
     }
 
@@ -198,6 +205,31 @@ private struct CaptureFilterToolbarLeaf: View {
                                 Label(status.rawValue, systemImage: "checkmark")
                             } else {
                                 Text(status.rawValue)
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+
+                Section("应用来源") {
+                    Button {
+                        filterModel.appFilter = "全部应用"
+                    } label: {
+                        if filterModel.appFilter == "全部应用" {
+                            Label("全部应用", systemImage: "checkmark")
+                        } else {
+                            Text("全部应用")
+                        }
+                    }
+                    ForEach(filterModel.availableApps, id: \.self) { app in
+                        Button {
+                            filterModel.appFilter = app
+                        } label: {
+                            if filterModel.appFilter == app {
+                                Label(app, systemImage: "checkmark")
+                            } else {
+                                Text(app)
                             }
                         }
                     }

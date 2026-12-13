@@ -313,9 +313,12 @@ extension LocalProxyServer {
             lock.lock(); defer { lock.unlock() }
             return (userAgentRules, ruleEngine, skipMatcher, excludeSimpleHostnames)
         }()
-        let proc: HelperProcessLookup.ProcessInfo? = (engine?.needsProcess == true)
-            ? sourcePort.flatMap { HelperProcessLookup.lookup(sourcePort: $0) }
-            : nil
+        var proc: HelperProcessLookup.ProcessInfo? = nil
+        if engine?.needsProcess == true, let sourcePort, sourcePort > 0 {
+            proc = HelperProcessLookup.usesAsyncLookup
+                ? await HelperProcessLookup.lookupAsync(sourcePort: sourcePort)
+                : HelperProcessLookup.lookup(sourcePort: sourcePort)
+        }
 
         // skip-proxy / directRoutes 与 TUN 路径同一语义：命中后走物理网卡；
         // 但若命中 SDP 企业资源规则，仍由 SDP 接管（避免 `*.cn` 截胡企业域名）。

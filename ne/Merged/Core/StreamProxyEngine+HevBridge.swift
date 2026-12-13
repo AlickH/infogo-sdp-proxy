@@ -387,6 +387,10 @@ extension StreamProxyEngine {
                 let mitmRule = h?.rule
                 let mitmGroup = RuleEngine.groupName(fromRule: h?.rule)
                 let mitmPolicy = h?.policy
+                let mitmSourcePort = h?.source.flatMap { src -> UInt16? in
+                    guard let colon = src.lastIndex(of: ":") else { return nil }
+                    return UInt16(src[src.index(after: colon)...])
+                }
                 Task { [mitmHost] in
                     defer {
                         close(client)
@@ -398,6 +402,7 @@ extension StreamProxyEngine {
                         country: mitmCountry, connectionRule: mitmRule,
                         connectionGroup: mitmGroup, connectionPolicy: mitmPolicy,
                         poolEgressID: mitmPolicy,
+                        sourcePort: mitmSourcePort,
                         dialUpstream: dial)
                     if !ok {
                         Diag.log("mitm", "\(engineName) 接管失败 \(mitmHost):\(port)")
@@ -1737,6 +1742,7 @@ extension StreamProxyEngine {
                         country: mitmCountry, connectionRule: ruleHint,
                         connectionGroup: RuleEngine.groupName(fromRule: ruleHint),
                         connectionPolicy: policyHint, poolEgressID: policyHint,
+                        sourcePort: srcPort,
                         dialUpstream: dial)
                     if !ok {
                         Diag.log("mitm", "\(engineName) lwip-direct 接管失败 \(mitmHost):\(dstPort)")

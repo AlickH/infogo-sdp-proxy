@@ -53,6 +53,7 @@ struct CapturePane: View {
     @State private var fullTextTask: Task<Void, Never>?
     @State private var methodFilter = "全部方法"
     @State private var statusFilter: StatusFilter = .all
+    @State private var appFilter = "全部应用"
     @State private var selection: Int?
     @State private var detail: CaptureDetail?
     @State private var queryItems: [HTTPBodyDecoder.NameValue] = []
@@ -101,10 +102,23 @@ struct CapturePane: View {
         capturing && !activeSessionName.isEmpty && activeSessionName == sessionName
     }
 
+    private var availableApps: [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for record in records {
+            guard let name = record.processName, !name.isEmpty, seen.insert(name).inserted else { continue }
+            out.append(name)
+        }
+        return out.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
     private var filteredRecords: [CaptureRecord] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return records.filter { record in
             if methodFilter != "全部方法", record.method.uppercased() != methodFilter {
+                return false
+            }
+            if appFilter != "全部应用", record.processName != appFilter {
                 return false
             }
             switch statusFilter {
@@ -123,6 +137,8 @@ struct CapturePane: View {
             if !q.isEmpty {
                 let metaHit = record.url.range(of: q, options: .caseInsensitive) != nil
                     || record.method.range(of: q, options: .caseInsensitive) != nil
+                    || (record.processName?.range(of: q, options: .caseInsensitive) != nil)
+                    || (record.processPath?.range(of: q, options: .caseInsensitive) != nil)
                     || (record.contentType?.range(of: q, options: .caseInsensitive) != nil)
                     || (record.rule?.range(of: q, options: .caseInsensitive) != nil)
                     || (record.error?.range(of: q, options: .caseInsensitive) != nil)
@@ -190,6 +206,14 @@ struct CapturePane: View {
         }
         .onReceive(toolbarFilter?.$methodFilter.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { method in
             if methodFilter != method { methodFilter = method }
+        }
+        .onReceive(toolbarFilter?.$appFilter.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { app in
+            if appFilter != app { appFilter = app }
+        }
+        .onChange(of: availableApps) { _, apps in
+            if let toolbarFilter, toolbarFilter.availableApps != apps {
+                toolbarFilter.availableApps = apps
+            }
         }
         .onReceive(toolbarFilter?.$statusFilter.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { status in
             if statusFilter != status { statusFilter = status }
@@ -416,6 +440,17 @@ struct CapturePane: View {
             }
             .labelsHidden()
             .frame(width: 82)
+            .help("按发起应用筛选")
+
+            Picker("", selection: $appFilter) {
+                Text("全部应用").tag("全部应用")
+                ForEach(availableApps, id: \.self) { app in
+                    Text(app).tag(app)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 110)
+            .help("按发起应用筛选")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
@@ -452,6 +487,16 @@ struct CapturePane: View {
                     .help(row.record.url)
             }
             .width(min: 200, ideal: 360)
+
+            TableColumn("应用") { row in
+                Text(row.record.processName ?? "-")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(row.record.processPath ?? row.record.processName ?? "")
+            }
+            .width(min: 64, ideal: 92, max: 140)
 
             TableColumn("类型") { row in
                 Text(shortContentType(row.record.contentType))

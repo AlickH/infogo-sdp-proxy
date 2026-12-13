@@ -70,6 +70,10 @@ enum MITMInterceptor {
         var connectionRule: String? = nil
         var connectionGroup: String? = nil
         var connectionPolicy: String? = nil
+        /// 发起进程快照；由 MITMRuntime 在拦截前按源端口异步反查后填入。
+        var processName: String? = nil
+        var processPath: String? = nil
+        var processPID: Int32? = nil
         /// 调用方解析出的连接级出口策略名；nil 表示未知，与请求级覆盖皆 nil 时跳过连接池。
         var poolEgressID: String? = nil
         let log: @Sendable (String) -> Void
@@ -222,6 +226,9 @@ enum MITMInterceptor {
                     connectionRule: context.connectionRule,
                     connectionGroup: context.connectionGroup,
                     connectionPolicy: context.connectionPolicy,
+                    processName: context.processName,
+                    processPath: context.processPath,
+                    processPID: context.processPID,
                     store: context.store,
                     bodyStore: context.bodyStore,
                     headerStore: context.headerStore,

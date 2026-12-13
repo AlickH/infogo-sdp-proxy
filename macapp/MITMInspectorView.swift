@@ -23,6 +23,9 @@ struct MITMTransactionDetailPayload: Decodable, Sendable {
     let chunked: Bool?
     let rule: String?
     let policy: String?
+    let processName: String?
+    let processPath: String?
+    let processPid: Int?
     let error: String?
     let notes: [String]?
     let hasPreview: Bool?
@@ -836,6 +839,13 @@ struct MITMTransactionInspectorView: View {
                 Text("规则：\(rule) → \(d.policy ?? "-")")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
+            }
+            if let processName = d.processName, !processName.isEmpty {
+                Text("发起应用：\(processName)\(d.processPid.map { " (pid \($0))" } ?? "")")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .help(d.processPath ?? processName)
+                    .textSelection(.enabled)
             }
             if let notes = d.notes, !notes.isEmpty {
                 Text(notes.joined(separator: " · "))
@@ -1695,6 +1705,9 @@ struct RequestDetailInspectorView: View {
             ("协议", row.protoText),
             ("域名 / 端口", "\(row.host):\(row.port)"),
             row.localAddress.map { ("本地来源", $0) },
+            row.processName.map { name in
+                ("发起应用", row.processPath.map { "\(name)  ·  \($0)" } ?? name)
+            },
             !row.remoteText.isEmpty ? ("对端地址", row.remoteText) : nil,
             row.countryText != "—" ? ("国家 / 地区", [row.flagText, row.countryText].compactMap { $0 }.joined(separator: " ")) : nil,
             ("命中规则", row.rule ?? "—"),

@@ -1057,6 +1057,43 @@ enum HelperProcessLookup {
         }
     }
 
+    /// 异步反查并等待结果，超时返回 nil。供 MITM 拦截前取进程快照与
+    /// 本地代理路由规划使用：helper 不可达时 `request` 立即回 nil，
+    /// 正常命中通常在数十毫秒内返回，不阻塞数据面泵。
+    static func lookupAsync(sourcePort: UInt16, timeoutMilliseconds: Int = 250) async -> ProcessInfo? {
+        guard sourcePort > 0 else { return nil }
+        if let hit = cached(sourcePort: sourcePort) { return hit }
+        let box = LookupRaceBox()
+        return await withCheckedContinuation { (continuation: CheckedContinuation<ProcessInfo?, Never>) in
+            box.continuation = continuation
+            request(sourcePort: sourcePort) { info in
+                box.resume(with: info)
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(max(1, timeoutMilliseconds)) * 1_000_000)
+                box.resume(with: nil)
+            }
+        }
+    }
+
+    private final class LookupRaceBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resumed = false
+        var continuation: CheckedContinuation<ProcessInfo?, Never>?
+
+        func resume(with info: ProcessInfo?) {
+            lock.lock()
+            guard !resumed, let continuation else {
+                lock.unlock()
+                return
+            }
+            resumed = true
+            self.continuation = nil
+            lock.unlock()
+            continuation.resume(returning: info)
+        }
+    }
+
     private static func finishRequest(port: UInt16, info: ProcessInfo?) {
         lock.lock()
         let waiters = portWaiters.removeValue(forKey: port) ?? []
@@ -1194,5 +1231,6 @@ enum HelperProcessLookup {
     }
     #else
     static func lookup(sourcePort: UInt16) -> ProcessInfo? { nil }
+    static func lookupAsync(sourcePort: UInt16, timeoutMilliseconds: Int = 250) async -> ProcessInfo? { nil }
     #endif
 }

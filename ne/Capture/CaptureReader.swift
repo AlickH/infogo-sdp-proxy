@@ -47,6 +47,10 @@ struct CaptureRecord: Codable, Equatable {
     let responseBody: BodyMeta?
     /// GraphQL operation 名。旧会话文件无此键，解码为 nil。
     var graphqlOperation: String? = nil
+    /// 发起进程快照。旧会话文件无此键，解码为 nil。
+    var processName: String? = nil
+    var processPath: String? = nil
+    var processPid: Int32? = nil
 
     struct HeaderMeta: Codable, Equatable {
         let requestCount: Int

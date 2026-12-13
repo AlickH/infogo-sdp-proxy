@@ -173,7 +173,7 @@ private final class RequestsFilterModel: ObservableObject {
     @Published private(set) var helperAvailable: Bool = false
 
     var hasActiveSourceFilter: Bool {
-        selectedDeviceID != nil || (helperAvailable && selectedAppName != nil)
+        selectedDeviceID != nil || selectedAppName != nil
     }
 
     var selectedDeviceOption: RequestDeviceOption? {
@@ -198,9 +198,6 @@ private final class RequestsFilterModel: ObservableObject {
         if self.availableApps != apps { self.availableApps = apps }
         if self.helperAvailable != helperAvailable {
             self.helperAvailable = helperAvailable
-            if !helperAvailable && self.selectedAppName != nil {
-                self.selectedAppName = nil
-            }
         }
     }
 }
@@ -239,7 +236,7 @@ private struct RequestsFilterToolbarLeaf: View {
         if let dev = filterModel.selectedDeviceOption {
             parts.append("设备：\(dev.name)")
         }
-        if filterModel.helperAvailable, let app = filterModel.selectedAppName {
+        if let app = filterModel.selectedAppName {
             parts.append("应用：\(app)")
         }
         return parts.isEmpty ? "按来源设备或应用筛选请求" : "当前筛选：\(parts.joined(separator: " · "))"
@@ -391,7 +388,7 @@ private final class RequestsFilterMenuPresenter: NSObject, ObservableObject {
             ))
         }
 
-        if filterModel.helperAvailable {
+        if filterModel.helperAvailable || !filterModel.availableApps.isEmpty {
             menu.addItem(.separator())
             menu.addItem(NSMenuItem.sectionHeader(title: "应用来源"))
             menu.addItem(makeMenuItem(
@@ -697,7 +694,7 @@ private struct RequestsStatusBarLeaf: View {
                 .buttonStyle(.plain)
                 .help("点击取消按设备「\(dev.name)」筛选")
             }
-            if filterModel.helperAvailable, let appName = filterModel.selectedAppName {
+            if let appName = filterModel.selectedAppName {
                 Button {
                     filterModel.selectedAppName = nil
                 } label: {
@@ -1208,7 +1205,7 @@ private struct RequestsTableContainer: View {
             if devID != RequestDeviceResolver.selfID {
                 externalIPs.insert(devID)
             }
-            if helperAvailable, let appName = RequestDeviceResolver.appDisplayName(for: row) {
+            if let appName = RequestDeviceResolver.appDisplayName(for: row) {
                 appNames.insert(appName)
             }
         }
@@ -1224,7 +1221,7 @@ private struct RequestsTableContainer: View {
         if let selectedID = filterModel.selectedDeviceID, selectedID != RequestDeviceResolver.selfID {
             externalIPs.insert(selectedID)
         }
-        if helperAvailable, let selectedApp = filterModel.selectedAppName {
+        if let selectedApp = filterModel.selectedAppName {
             appNames.insert(selectedApp)
         }
 
@@ -1259,14 +1256,14 @@ private struct RequestsTableContainer: View {
 
         let q = search.trimmingCharacters(in: .whitespaces).lowercased()
         let selectedDeviceID = filterModel.selectedDeviceID
-        let selectedAppName = helperAvailable ? filterModel.selectedAppName : nil
+        let selectedAppName = filterModel.selectedAppName
         let deviceNameByID: [String: String] = Dictionary(uniqueKeysWithValues: deviceOptions.map { ($0.id, $0.name.lowercased()) })
 
         let matched = source.filter { row in
             if onlyInspectableHTTP && !row.hasHTTPDetail { return false }
             let rowDevID = RequestDeviceResolver.deviceID(for: row, selfLANIPs: selfLANIPs)
             if let selectedDeviceID, rowDevID != selectedDeviceID { return false }
-            let rowApp = helperAvailable ? RequestDeviceResolver.appDisplayName(for: row) : nil
+            let rowApp = RequestDeviceResolver.appDisplayName(for: row)
             if let selectedAppName, rowApp != selectedAppName { return false }
             if !q.isEmpty {
                 if row.searchBlob.contains(q) { return true }
@@ -3654,6 +3651,9 @@ private struct RawMITMTransactionRecord: Decodable, Sendable {
     let localAddress: String?
     let remoteAddress: String?
     let country: String?
+    let processName: String?
+    let processPath: String?
+    let processPid: Int?
     let notes: [String]?
     let streamID: Int?
     let error: String?
@@ -4261,9 +4261,9 @@ struct RequestRow: Identifiable, Equatable, Sendable {
         self.error = r.error
         self.localAddress = r.localAddress
         self.localPort = Self.port(from: r.localAddress)
-        self.processPid = nil
-        self.processName = nil
-        self.processPath = nil
+        self.processPid = r.processPid.map { Int32($0) }
+        self.processName = (r.processName?.isEmpty == false) ? r.processName : nil
+        self.processPath = (r.processPath?.isEmpty == false) ? r.processPath : nil
         self.rule = (r.rule?.isEmpty ?? true) ? nil : r.rule
         self.group = r.group
         self.exit = (r.policy?.isEmpty == false) ? r.policy! : "MITM"
@@ -4286,6 +4286,8 @@ struct RequestRow: Identifiable, Equatable, Sendable {
             "\(r.port)",
             self.countryText,
             normalizedCountry ?? "",
+            self.processName ?? "",
+            self.processPath ?? "",
             self.remoteText,
             self.policyText,
             self.protoText,

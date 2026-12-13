@@ -109,6 +109,12 @@ struct HTTPTransaction {
     /// 请求正文就绪时提取；非 GraphQL 正文为 nil。
     var graphqlOperation: String? = nil
 
+    /// 发起进程快照（建连时按源端口经 FlameHelper 反查）。反查失败为 nil，
+    /// 不阻塞连接；界面据此按应用归因，端口复用后快照仍指向原进程。
+    var processName: String? = nil
+    var processPath: String? = nil
+    var processPid: Int32? = nil
+
     /// 请求侧快照。头本身不保留（可能含 Cookie/Token），只保留规则需要和
     /// UI 展示必需的字段，其余按需从抓包会话取。
     struct Request {

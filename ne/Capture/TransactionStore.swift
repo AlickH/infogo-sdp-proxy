@@ -582,6 +582,9 @@ final class TransactionStore: @unchecked Sendable {
         }
         if !transaction.notes.isEmpty { dict["notes"] = transaction.notes }
         if let operation = transaction.graphqlOperation { dict["graphqlOperation"] = operation }
+        if let processName = transaction.processName { dict["processName"] = processName }
+        if let processPath = transaction.processPath { dict["processPath"] = processPath }
+        if let processPid = transaction.processPid { dict["processPid"] = Int(processPid) }
         if !transaction.requestTrailers.isEmpty {
             dict["requestTrailerCount"] = transaction.requestTrailers.count
         }

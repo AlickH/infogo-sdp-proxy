@@ -232,6 +232,8 @@ extension LocalProxyServer {
                         remoteAddress: mitmRemoteInfo.remote,
                         country: mitmRemoteInfo.country,
                         poolEgressID: poolEgressID,
+                        sourcePort: Self.sourcePort(
+                            from: conn.currentPath?.remoteEndpoint ?? conn.endpoint),
                         dialUpstream: mitmUpstreamDialer(userAgent: nil,
                                                          inPort: inboundPort))
                     if !ok {

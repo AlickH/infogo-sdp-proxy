@@ -497,9 +497,14 @@ final class MITMRuntime: @unchecked Sendable {
                    connectionGroup: String? = nil,
                    connectionPolicy: String? = nil,
                    poolEgressID: String? = nil,
+                   sourcePort: UInt16? = nil,
                    dialUpstream: @escaping @Sendable (String, UInt16,
                                                        String?) async throws -> ProxyStream) async -> Bool {
         guard isActive, let tlsServer else { return false }
+        var processInfo: HelperProcessLookup.ProcessInfo? = nil
+        if let sourcePort, sourcePort > 0 {
+            processInfo = await HelperProcessLookup.lookupAsync(sourcePort: sourcePort)
+        }
         let capture = captureSnapshot()
         var previewPolicy = self.capture.headerPolicy
         previewPolicy.enabled = true
@@ -526,6 +531,9 @@ final class MITMRuntime: @unchecked Sendable {
             connectionRule: connectionRule,
             connectionGroup: connectionGroup,
             connectionPolicy: connectionPolicy,
+            processName: processInfo?.name,
+            processPath: processInfo?.path,
+            processPID: processInfo.map { $0.pid },
             poolEgressID: poolEgressID,
             log: { [log] message in log(message) })
         return await MITMInterceptor.run(clientFD: clientFD, context: context)
