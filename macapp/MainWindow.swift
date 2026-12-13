@@ -74,8 +74,21 @@ enum MainSection: String, CaseIterable, Identifiable {
         }
     }
 
+    /// 侧边栏与菜单栏「前往页面」共用的分组结构，保持两处完全对齐。
+    struct SidebarGroup: Identifiable {
+        let title: String
+        let sections: [MainSection]
+        var id: String { title }
+    }
+
+    static let groups: [SidebarGroup] = [
+        SidebarGroup(title: "核心", sections: [.overview, .proxies, .policy, .rules]),
+        SidebarGroup(title: "监控与能力", sections: [.requests, .mitm, .gateway, .addons]),
+        SidebarGroup(title: "系统", sections: [.diagnostics, .logs, .general, .settings]),
+    ]
+
     /// 默认顶层入口（按显示顺序）。`gateway` 常驻显示：未连接 Helper 时展示纯沙盒局域网代理与服务状态，连接后自动点亮透明旁路由与 DHCP。
-    static let topLevel: [MainSection] = [.overview, .proxies, .policy, .rules, .general, .addons, .mitm, .requests, .gateway, .diagnostics, .logs, .settings]
+    static let topLevel: [MainSection] = groups.flatMap(\.sections)
 
     static func visibleTopLevel(showGateway: Bool) -> [MainSection] {
         topLevel
@@ -468,18 +481,175 @@ private struct SidebarSectionsList: View {
     @Binding var selection: MainSection
 
     var body: some View {
-        List(selection: $selection) {
-            ForEach(MainSection.topLevel) { section in
-                HStack(spacing: 7) {
-                    IconTile(symbol: section.symbol,
-                             swatch: section.swatch,
-                             isSelected: selection == section)
-                    Text(section.title)
+        VStack(spacing: 0) {
+            SidebarBrandHeader()
+            Divider()
+                .opacity(0.45)
+                .padding(.horizontal, 12)
+            List(selection: $selection) {
+                ForEach(MainSection.groups) { group in
+                    Section(group.title) {
+                        ForEach(group.sections) { section in
+                            HStack(spacing: 7) {
+                                IconTile(symbol: section.symbol,
+                                         swatch: section.swatch,
+                                         isSelected: selection == section)
+                                Text(section.title)
+                            }
+                            .tag(section)
+                        }
+                    }
                 }
-                .tag(section)
+            }
+            .listStyle(.sidebar)
+        }
+    }
+}
+
+/// 侧边栏顶部品牌与连接控制区：左侧 Flame Logo，右侧上下两行（胶囊形连接/断开按钮 + 连接时长）。
+/// 独立观察 `MergedVPN.shared`，不牵连外层分栏与内容页重绘。
+private struct SidebarBrandHeader: View {
+    @ObservedObject private var vpn = MergedVPN.shared
+    @State private var hovering = false
+
+    private var isTransitioning: Bool {
+        vpn.statusText == "正在连接…" || vpn.statusText == "正在断开…"
+    }
+
+    private var buttonTitle: String {
+        if vpn.statusText == "正在连接…" { return "正在连接…" }
+        if vpn.statusText == "正在断开…" { return "正在断开…" }
+        return vpn.on ? "断开连接" : "点击连接"
+    }
+
+    private var statusDotColor: Color {
+        if isTransitioning { return .orange }
+        return vpn.on ? .green : .secondary.opacity(0.55)
+    }
+
+    private var buttonForeground: Color {
+        if isTransitioning { return .orange }
+        if vpn.on { return hovering ? .red : .primary }
+        return hovering ? .accentColor : .primary
+    }
+
+    private var buttonBackground: Color {
+        if isTransitioning { return Color.orange.opacity(hovering ? 0.22 : 0.14) }
+        if vpn.on {
+            return hovering ? Color.red.opacity(0.14) : Color.green.opacity(0.14)
+        }
+        return Color.accentColor.opacity(hovering ? 0.20 : 0.12)
+    }
+
+    private var buttonBorder: Color {
+        if isTransitioning { return Color.orange.opacity(0.35) }
+        if vpn.on {
+            return hovering ? Color.red.opacity(0.36) : Color.green.opacity(0.32)
+        }
+        return Color.accentColor.opacity(hovering ? 0.40 : 0.26)
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 40, height: 40)
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 4) {
+                Button {
+                    vpn.setWanted(!vpn.on)
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(statusDotColor)
+                            .frame(width: 6, height: 6)
+                        Text(buttonTitle)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(buttonForeground)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(buttonBackground, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(buttonBorder, lineWidth: 0.75)
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering = $0 }
+                .help(vpn.on ? "点击断开 VPN 连接" : "点击连接 VPN")
+
+                SidebarDurationLeaf(
+                    vpnOn: vpn.on,
+                    fallbackConnectedDate: vpn.connectedDate
+                )
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
+    }
+}
+
+/// 独立的侧边栏连接时长叶：1 秒刷新仅更新本行文本，不触发 Logo 或按钮重绘。
+private struct SidebarDurationLeaf: View {
+    let vpnOn: Bool
+    let fallbackConnectedDate: Date?
+    private let traffic = OverviewTrafficStore.shared
+
+    var body: some View {
+        let startDate = vpnOn ? (traffic.tunnelStartedAt ?? fallbackConnectedDate) : nil
+        HStack(spacing: 4) {
+            Image(systemName: "clock")
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(startDate != nil ? .secondary : .tertiary)
+            if let startDate {
+                SidebarDurationClockText(connectedDate: startDate)
+            } else {
+                Text("00:00:00")
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
             }
         }
-        .listStyle(.sidebar)
+        .padding(.leading, 2)
+    }
+}
+
+private struct SidebarDurationClockText: View {
+    let connectedDate: Date
+    @State private var durationText: String = "00:00:00"
+
+    var body: some View {
+        Text(durationText)
+            .font(.system(size: 11, weight: .medium))
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .onAppear {
+                durationText = Self.formattedDuration(from: connectedDate, to: Date())
+            }
+            .task(id: connectedDate) {
+                while !Task.isCancelled {
+                    let next = Self.formattedDuration(from: connectedDate, to: Date())
+                    if next != durationText { durationText = next }
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            }
+    }
+
+    private static func formattedDuration(from start: Date, to now: Date) -> String {
+        let total = max(0, Int(now.timeIntervalSince(start)))
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let seconds = total % 60
+        return String(format: "%02d:%02d:%02d", hours, minutes, seconds)
     }
 }
 

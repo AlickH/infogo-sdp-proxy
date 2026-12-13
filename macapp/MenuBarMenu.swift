@@ -1082,15 +1082,10 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
         menu.addItem(openItem)
 
         let navMenu = NSMenu()
-        let navGroups: [(String, [MainSection])] = [
-            ("核心", [.overview, .proxies, .policy, .rules]),
-            ("监控与能力", [.requests, .mitm, .gateway, .addons]),
-            ("系统", [.diagnostics, .logs, .general, .settings]),
-        ]
-        for (gIdx, (title, sections)) in navGroups.enumerated() {
+        for (gIdx, group) in MainSection.groups.enumerated() {
             if gIdx > 0 { navMenu.addItem(.separator()) }
-            addSectionHeader(title, to: navMenu)
-            for section in sections {
+            addSectionHeader(group.title, to: navMenu)
+            for section in group.sections {
                 let sItem = NSMenuItem(title: section.title, action: #selector(openSection(_:)), keyEquivalent: "")
                 sItem.target = self
                 sItem.representedObject = section.rawValue
