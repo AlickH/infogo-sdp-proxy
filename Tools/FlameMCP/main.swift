@@ -3,9 +3,11 @@ import Foundation
 /// Flame stdio MCP 服务入口（JSON-RPC 2.0 over stdin/stdout，日志仅输出到 stderr）。
 final class FlameMCPServer {
     private let client: FlameAPIClient
+    private let appClient: FlameAPIClient
 
-    init(client: FlameAPIClient) {
+    init(client: FlameAPIClient, appClient: FlameAPIClient) {
         self.client = client
+        self.appClient = appClient
     }
 
     func runLoop() {
@@ -117,6 +119,26 @@ final class FlameMCPServer {
                 output = try handlePcapControl(args)
             case "flame_pcap_analyze":
                 output = try handlePcapAnalyze(args)
+            case "flame_set_mode":
+                output = try handleSetMode(args)
+            case "flame_proxies":
+                output = try handleProxies(args)
+            case "flame_select_proxy":
+                output = try handleSelectProxy(args)
+            case "flame_test_delay":
+                output = try handleTestDelay(args)
+            case "flame_list_rules":
+                output = try handleListRules(args)
+            case "flame_close_connections":
+                output = try handleCloseConnections(args)
+            case "flame_tunnel_control":
+                output = try handleTunnelControl(args)
+            case "flame_profiles":
+                output = try handleProfiles(args)
+            case "flame_manage_rule":
+                output = try handleManageRule(args)
+            case "flame_general_settings":
+                output = try handleGeneralSettings(args)
             default:
                 return MCPProtocol.toolResult(object: ["error": "未知工具：\(name)"], isError: true)
             }
@@ -321,6 +343,157 @@ final class FlameMCPServer {
         throw ToolValidationError("请提供 path（绝对路径）或 file（文件名）参数")
     }
 
+    // MARK: - 整机与代理控制工具处理器
+
+    private func handleSetMode(_ args: [String: Any]) throws -> [String: Any] {
+        var body: [String: Any] = [:]
+        if let mode = stringArg(args, "mode") { body["mode"] = mode }
+        if let logLevel = stringArg(args, "log_level") { body["log-level"] = logLevel }
+        if let takeover = stringArg(args, "takeover") { body["takeover"] = takeover }
+        if let fake6 = boolArg(args, "fake_ip6") { body["fake-ip6"] = fake6 }
+        if body.isEmpty {
+            throw ToolValidationError("请至少提供 mode、log_level、takeover 或 fake_ip6 之一")
+        }
+        _ = try client.patch("/configs", body: body)
+        return try client.get("/configs")
+    }
+
+    private func handleProxies(_ args: [String: Any]) throws -> [String: Any] {
+        if let name = stringArg(args, "name"), !name.isEmpty {
+            let enc = FlameAPIClient.percentEncodePathSegment(name)
+            return try client.get("/proxies/\(enc)")
+        }
+        return try client.get("/proxies")
+    }
+
+    private func handleSelectProxy(_ args: [String: Any]) throws -> [String: Any] {
+        guard let group = stringArg(args, "group"), !group.isEmpty,
+              let member = stringArg(args, "member"), !member.isEmpty else {
+            throw ToolValidationError("缺少必填参数 group 或 member")
+        }
+        let enc = FlameAPIClient.percentEncodePathSegment(group)
+        let (status, _) = try client.put("/proxies/\(enc)", body: ["name": member])
+        return ["ok": true, "group": group, "selected": member, "status": status]
+    }
+
+    private func handleTestDelay(_ args: [String: Any]) throws -> [String: Any] {
+        guard let name = stringArg(args, "name"), !name.isEmpty else {
+            throw ToolValidationError("缺少必填参数 name")
+        }
+        var q: [String: String] = [:]
+        if let url = stringArg(args, "url"), !url.isEmpty { q["url"] = url }
+        if let timeout = intArg(args, "timeout_ms") { q["timeout"] = String(timeout) }
+        if boolArg(args, "udp") == true { q["udp"] = "true" }
+        let enc = FlameAPIClient.percentEncodePathSegment(name)
+        var res = try client.get("/proxies/\(enc)/delay", query: q)
+        res["name"] = name
+        return res
+    }
+
+    private func handleListRules(_ args: [String: Any]) throws -> [String: Any] {
+        let resp = try client.get("/rules")
+        let all = (resp["rules"] as? [[String: Any]]) ?? []
+        let search = stringArg(args, "search")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let limit = max(1, intArg(args, "limit") ?? 100)
+        let filtered: [[String: Any]]
+        if search.isEmpty {
+            filtered = all
+        } else {
+            filtered = all.filter { item in
+                let t = (item["type"] as? String)?.lowercased() ?? ""
+                let p = (item["payload"] as? String)?.lowercased() ?? ""
+                let px = (item["proxy"] as? String)?.lowercased() ?? ""
+                return t.contains(search) || p.contains(search) || px.contains(search)
+            }
+        }
+        return [
+            "total": all.count,
+            "matched": filtered.count,
+            "returned": min(filtered.count, limit),
+            "rules": Array(filtered.prefix(limit)),
+        ]
+    }
+
+    private func handleCloseConnections(_ args: [String: Any]) throws -> [String: Any] {
+        if let id = stringArg(args, "id"), !id.isEmpty {
+            let enc = FlameAPIClient.percentEncodePathSegment(id)
+            let status = try client.delete("/connections/\(enc)")
+            return ["ok": true, "closed_id": id, "status": status]
+        }
+        if boolArg(args, "all") == true {
+            let status = try client.delete("/connections")
+            return ["ok": true, "closed_all": true, "status": status]
+        }
+        throw ToolValidationError("请指定连接 id，或显式传 all: true 断开全部连接")
+    }
+
+    private func handleTunnelControl(_ args: [String: Any]) throws -> [String: Any] {
+        guard let action = stringArg(args, "action")?.lowercased() else {
+            throw ToolValidationError("缺少必填参数 action（status / start / stop / restart）")
+        }
+        if action == "status" {
+            return try appClient.get("/app/tunnel")
+        }
+        return try appClient.post("/app/tunnel", body: ["action": action])
+    }
+
+    private func handleProfiles(_ args: [String: Any]) throws -> [String: Any] {
+        guard let action = stringArg(args, "action")?.lowercased() else {
+            throw ToolValidationError("缺少必填参数 action（list / switch / update_subscription）")
+        }
+        switch action {
+        case "list":
+            return try appClient.get("/app/profiles")
+        case "switch":
+            var body: [String: Any] = [:]
+            if let id = stringArg(args, "id") { body["id"] = id }
+            if let name = stringArg(args, "name") { body["name"] = name }
+            if body.isEmpty {
+                throw ToolValidationError("switch 操作请提供 id 或 name")
+            }
+            return try appClient.post("/app/profiles/switch", body: body)
+        case "update_subscription":
+            var body: [String: Any] = [:]
+            if let id = stringArg(args, "id") { body["id"] = id }
+            if let rp = boolArg(args, "refresh_providers") { body["refresh_providers"] = rp }
+            return try appClient.post("/app/profiles/update-subscription", body: body)
+        default:
+            throw ToolValidationError("不支持的 action：\(action)")
+        }
+    }
+
+    private func handleManageRule(_ args: [String: Any]) throws -> [String: Any] {
+        guard let action = stringArg(args, "action")?.lowercased() else {
+            throw ToolValidationError("缺少必填参数 action（list / add / update / toggle / delete）")
+        }
+        if action == "list" {
+            return try appClient.get("/app/rules")
+        }
+        var body: [String: Any] = ["action": action]
+        if let rule = stringArg(args, "rule") { body["rule"] = rule }
+        if let idx = intArg(args, "index") { body["index"] = idx }
+        if let pos = stringArg(args, "position") { body["position"] = pos }
+        if let en = boolArg(args, "enabled") { body["enabled"] = en }
+        return try appClient.post("/app/rules", body: body)
+    }
+
+    private func handleGeneralSettings(_ args: [String: Any]) throws -> [String: Any] {
+        guard let action = stringArg(args, "action")?.lowercased() else {
+            throw ToolValidationError("缺少必填参数 action（get / update）")
+        }
+        switch action {
+        case "get":
+            return try appClient.get("/app/general")
+        case "update":
+            guard let settings = args["settings"] as? [String: Any], !settings.isEmpty else {
+                throw ToolValidationError("update 操作需要提供非空的 settings 对象")
+            }
+            return try appClient.patch("/app/general", body: settings)
+        default:
+            throw ToolValidationError("不支持的 action：\(action)")
+        }
+    }
+
     // MARK: - 参数读取辅助
 
     private func stringArg(_ args: [String: Any], _ key: String) -> String? {
@@ -353,9 +526,17 @@ private struct ToolValidationError: Error, LocalizedError {
 
 // MARK: - CLI 参数解析与入口
 
-private func parseOptions() -> (apiURL: String, secret: String) {
+private func deriveAppAPIURL(from neURLString: String) -> String {
+    guard let url = URL(string: neURLString), let port = url.port, port > 0, port < 65535 else {
+        return "http://127.0.0.1:9091"
+    }
+    return "http://127.0.0.1:\(port + 1)"
+}
+
+private func parseOptions() -> (apiURL: String, appAPIURL: String, secret: String) {
     let env = ProcessInfo.processInfo.environment
     var apiURL = env["FLAME_API_URL"] ?? "http://127.0.0.1:9090"
+    var appAPIURL = env["FLAME_APP_API_URL"] ?? ""
     var secret = env["FLAME_API_SECRET"] ?? ""
 
     let args = Array(CommandLine.arguments.dropFirst())
@@ -368,6 +549,12 @@ private func parseOptions() -> (apiURL: String, secret: String) {
         } else if arg.hasPrefix("--api-url=") {
             apiURL = String(arg.dropFirst("--api-url=".count))
             i += 1
+        } else if arg == "--app-api-url", i + 1 < args.count {
+            appAPIURL = args[i + 1]
+            i += 2
+        } else if arg.hasPrefix("--app-api-url=") {
+            appAPIURL = String(arg.dropFirst("--app-api-url=".count))
+            i += 1
         } else if arg == "--secret", i + 1 < args.count {
             secret = args[i + 1]
             i += 2
@@ -379,8 +566,8 @@ private func parseOptions() -> (apiURL: String, secret: String) {
             exit(0)
         } else if arg == "--help" || arg == "-h" {
             let usage = """
-            Usage: flame-mcp [--api-url http://127.0.0.1:9090] [--secret <token>]
-            Environment: FLAME_API_URL, FLAME_API_SECRET
+            Usage: flame-mcp [--api-url http://127.0.0.1:9090] [--app-api-url http://127.0.0.1:9091] [--secret <token>]
+            Environment: FLAME_API_URL, FLAME_APP_API_URL, FLAME_API_SECRET
             """
             fputs(usage + "\n", stderr)
             exit(0)
@@ -388,13 +575,17 @@ private func parseOptions() -> (apiURL: String, secret: String) {
             i += 1
         }
     }
-    return (apiURL, secret)
+    if appAPIURL.isEmpty {
+        appAPIURL = deriveAppAPIURL(from: apiURL)
+    }
+    return (apiURL, appAPIURL, secret)
 }
 
 let opts = parseOptions()
 do {
     let client = try FlameAPIClient(apiURLString: opts.apiURL, secret: opts.secret)
-    let server = FlameMCPServer(client: client)
+    let appClient = try FlameAPIClient(apiURLString: opts.appAPIURL, secret: opts.secret, timeoutSeconds: 30)
+    let server = FlameMCPServer(client: client, appClient: appClient)
     server.runLoop()
 } catch {
     fputs("flame-mcp startup error: \(error.localizedDescription)\n", stderr)

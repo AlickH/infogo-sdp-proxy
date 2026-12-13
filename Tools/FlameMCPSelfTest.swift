@@ -515,7 +515,7 @@ struct FlameMCPSelfTest {
             check((pingResp["id"] as? Int) == 2 && pingResp["result"] != nil,
                   "notifications/initialized ignored and ping succeeds")
 
-            // 3. tools/list -> 12 tools with annotations
+            // 3. tools/list -> 22 tools with annotations
             try client.send(["jsonrpc": "2.0", "id": 3, "method": "tools/list"])
             let listResp = try client.readResponse()
             let tools = ((listResp["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
@@ -525,8 +525,11 @@ struct FlameMCPSelfTest {
                 "flame_capture_control", "flame_list_sessions", "flame_search_session",
                 "flame_list_rewrites", "flame_manage_rewrite", "flame_manage_script",
                 "flame_pcap_control", "flame_pcap_analyze",
+                "flame_set_mode", "flame_proxies", "flame_select_proxy", "flame_test_delay",
+                "flame_list_rules", "flame_close_connections",
+                "flame_tunnel_control", "flame_profiles", "flame_manage_rule", "flame_general_settings",
             ]
-            check(tools.count == 12 && toolNames == expected, "tools/list exposes all 12 expected MCP tools")
+            check(tools.count == 22 && toolNames == expected, "tools/list exposes all 22 expected MCP tools")
 
             // 4. flame_status & flame_connections
             let st = try client.callTool(id: 4, name: "flame_status")

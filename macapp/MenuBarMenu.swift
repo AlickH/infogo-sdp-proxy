@@ -3,6 +3,7 @@ import FlameShared
 import Combine
 import Foundation
 import Darwin
+import Network
 
 /// 菜单栏常驻进程与主窗口子进程协调器：
 /// - 主进程（由 LaunchServices / Dock / Finder 启动）持有 `menubar.lock`，常驻菜单栏；
@@ -429,6 +430,8 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
         MergedVPN.shared.restore(allowAutoStart: openUIOnLaunch)
         PolicySwitchNotifier.shared.start()
         HelperGatewayStore.shared.wakeHelperIfInstalled()
+        ProfileStore.shared.load()
+        FlameAppControlServer.shared.start()
 
         if openUIOnLaunch {
             openMainWindow()
@@ -445,6 +448,7 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        FlameAppControlServer.shared.stop()
         flock(lockFD, LOCK_UN)
         close(lockFD)
     }
@@ -1428,5 +1432,634 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
         cachedProfileSig = sig
         cachedProfileSnapshot = result
         return result
+    }
+}
+
+// MARK: - 主 App 本地控制面（供 flame-mcp / 本地脚本控制隧道、Profile、规则与通用设置）
+
+/// 常驻在菜单栏主进程中的仅回环 HTTP 控制面（`127.0.0.1:<externalControllerPort + 1>`）。
+/// 复用与 NE `ExternalController` 相同的 Bearer Secret；即使 VPN 隧道已停止（NE 退出），
+/// 本服务依然存活，从而支持远程启动隧道、切换 Profile、更新订阅、动态改分流规则与通用设置。
+final class FlameAppControlServer: @unchecked Sendable {
+    static let shared = FlameAppControlServer()
+
+    private let queue = DispatchQueue(label: "com.alick.flame.app-control", qos: .utility)
+    private var listener: NWListener?
+    private var boundPort: UInt16 = 0
+    private var currentSecret: String = ""
+    private var started = false
+    private var reloadTimer: DispatchSourceTimer?
+
+    private init() {}
+
+    func start() {
+        queue.async { [weak self] in
+            guard let self, !self.started else { return }
+            self.started = true
+            self.reconcileListener()
+
+            CFNotificationCenterAddObserver(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                Unmanaged.passUnretained(self).toOpaque(),
+                { _, observer, _, _, _ in
+                    guard let observer else { return }
+                    let server = Unmanaged<FlameAppControlServer>.fromOpaque(observer).takeUnretainedValue()
+                    server.queue.async { server.reconcileListener() }
+                },
+                MergedTunnel.routingChangedNotification as CFString,
+                nil,
+                .deliverImmediately
+            )
+
+            let timer = DispatchSource.makeTimerSource(queue: self.queue)
+            timer.schedule(deadline: .now() + 5, repeating: 5)
+            timer.setEventHandler { [weak self] in self?.reconcileListener() }
+            timer.resume()
+            self.reloadTimer = timer
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.reloadTimer?.cancel()
+            self.reloadTimer = nil
+            self.listener?.cancel()
+            self.listener = nil
+            self.boundPort = 0
+            self.started = false
+        }
+    }
+
+    private func desiredEndpoint() -> (port: UInt16, secret: String)? {
+        let cfg = SharedStore.readConfig() ?? [:]
+        let rawAddr = (cfg["externalController"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawSecret = (cfg["externalControllerSecret"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !rawAddr.isEmpty else { return nil }
+        let ec = MergedTunnel.parseHTTPAPI(rawAddr)
+        let addr = ec.address.isEmpty ? rawAddr : ec.address
+        let secret = rawSecret.isEmpty ? ec.secret : rawSecret
+        guard let colon = addr.lastIndex(of: ":"),
+              let nePort = UInt16(addr[addr.index(after: colon)...]),
+              nePort > 0, nePort < 65535 else {
+            return nil
+        }
+        return (nePort &+ 1, secret)
+    }
+
+    private func reconcileListener() {
+        guard let desired = desiredEndpoint() else {
+            if listener != nil {
+                listener?.cancel()
+                listener = nil
+                boundPort = 0
+                currentSecret = ""
+            }
+            return
+        }
+        currentSecret = desired.secret
+        if boundPort == desired.port, listener != nil { return }
+
+        listener?.cancel()
+        listener = nil
+        boundPort = 0
+
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(
+            host: NWEndpoint.Host("127.0.0.1"),
+            port: NWEndpoint.Port(rawValue: desired.port)!
+        )
+        do {
+            let l = try NWListener(using: params)
+            l.newConnectionHandler = { [weak self] conn in
+                self?.handleConnection(conn)
+            }
+            l.stateUpdateHandler = { state in
+                if case .failed(let err) = state {
+                    NSLog("[FlameAppControl] listener failed: %@", err.localizedDescription)
+                }
+            }
+            l.start(queue: queue)
+            listener = l
+            boundPort = desired.port
+            NSLog("[FlameAppControl] listening on 127.0.0.1:%u", desired.port)
+        } catch {
+            NSLog("[FlameAppControl] start error: %@", error.localizedDescription)
+        }
+    }
+
+    private func handleConnection(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        receiveHTTP(conn: conn, buffer: Data())
+    }
+
+    private func receiveHTTP(conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self else { conn.cancel(); return }
+            if error != nil { conn.cancel(); return }
+            var buf = buffer
+            if let data { buf.append(data) }
+            if buf.count > 1_048_576 {
+                self.sendJSON(conn: conn, status: 413, object: ["message": "Payload too large"])
+                return
+            }
+            let sep = Data([13, 10, 13, 10])
+            if let range = buf.range(of: sep) {
+                let headerData = buf[..<range.lowerBound]
+                let bodyStart = range.upperBound
+                let headerStr = String(data: headerData, encoding: .utf8) ?? ""
+                let lines = headerStr.components(separatedBy: "\r\n")
+                var contentLength = 0
+                var headers: [String: String] = [:]
+                for line in lines.dropFirst() {
+                    if let idx = line.firstIndex(of: ":") {
+                        let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
+                        let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
+                        headers[k] = v
+                        if k == "content-length", let n = Int(v) { contentLength = max(0, n) }
+                    }
+                }
+                if buf.count - bodyStart >= contentLength {
+                    let reqLine = lines.first ?? ""
+                    let parts = reqLine.split(separator: " ")
+                    let method = parts.count > 0 ? String(parts[0]).uppercased() : "GET"
+                    let rawTarget = parts.count > 1 ? String(parts[1]) : "/"
+                    let body = contentLength > 0 ? Data(buf[bodyStart..<(bodyStart + contentLength)]) : Data()
+                    self.dispatch(method: method, rawTarget: rawTarget, headers: headers, body: body, conn: conn)
+                    return
+                }
+            }
+            if isComplete {
+                conn.cancel()
+            } else {
+                self.receiveHTTP(conn: conn, buffer: buf)
+            }
+        }
+    }
+
+    private func sendJSON(conn: NWConnection, status: Int, object: Any) {
+        let body = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
+        let reason: String = {
+            switch status {
+            case 200: return "OK"
+            case 204: return "No Content"
+            case 400: return "Bad Request"
+            case 401: return "Unauthorized"
+            case 404: return "Not Found"
+            case 405: return "Method Not Allowed"
+            case 413: return "Payload Too Large"
+            default: return "Error"
+            }
+        }()
+        let head = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        var payload = Data(head.utf8)
+        payload.append(body)
+        conn.send(content: payload, completion: .contentProcessed { _ in
+            conn.cancel()
+        })
+    }
+
+    private func isAuthorized(headers: [String: String], query: [String: String]) -> Bool {
+        let secret = currentSecret
+        if secret.isEmpty { return true }
+        if let auth = headers["authorization"] {
+            if auth == "Bearer \(secret)" || auth == secret { return true }
+        }
+        if query["token"] == secret { return true }
+        return false
+    }
+
+    private func dispatch(method: String,
+                          rawTarget: String,
+                          headers: [String: String],
+                          body: Data,
+                          conn: NWConnection) {
+        let comps = URLComponents(string: "http://127.0.0.1" + rawTarget)
+        let path = comps?.path ?? rawTarget
+        var query: [String: String] = [:]
+        for item in comps?.queryItems ?? [] {
+            query[item.name] = item.value ?? ""
+        }
+        guard isAuthorized(headers: headers, query: query) else {
+            sendJSON(conn: conn, status: 401, object: ["message": "Unauthorized"])
+            return
+        }
+
+        let jsonBody: [String: Any]
+        if body.isEmpty {
+            jsonBody = [:]
+        } else if let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] {
+            jsonBody = obj
+        } else {
+            sendJSON(conn: conn, status: 400, object: ["message": "Invalid JSON body"])
+            return
+        }
+
+        switch (method, path) {
+        case ("GET", "/app/tunnel"):
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let vpn = MergedVPN.shared
+                let idx = ProfileCatalog.loadIndex()
+                let activeID = idx?.activeID ?? ProfileStore.shared.activeID
+                let activeName = idx?.entries.first(where: { $0.id == activeID })?.name ?? ""
+                let iso = ISO8601DateFormatter()
+                var resp: [String: Any] = [
+                    "on": vpn.on,
+                    "status": vpn.statusText,
+                    "routing_mode": vpn.routingMode.rawValue,
+                    "takeover_mode": vpn.takeoverMode.rawValue,
+                    "on_demand": vpn.onDemand,
+                    "active_profile_id": activeID,
+                    "active_profile_name": activeName,
+                ]
+                if let d = vpn.connectedDate { resp["connected_at"] = iso.string(from: d) }
+                self.sendJSON(conn: conn, status: 200, object: resp)
+            }
+
+        case ("POST", "/app/tunnel"):
+            let action = (jsonBody["action"] as? String)?.lowercased() ?? ""
+            guard action == "start" || action == "stop" || action == "restart" else {
+                sendJSON(conn: conn, status: 400, object: ["message": "action 仅支持 start、stop 或 restart"])
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let vpn = MergedVPN.shared
+                switch action {
+                case "start":
+                    vpn.setWanted(true)
+                case "stop":
+                    vpn.setWanted(false)
+                case "restart":
+                    vpn.setWanted(false)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                        MergedVPN.shared.setWanted(true)
+                    }
+                default:
+                    break
+                }
+                self.sendJSON(conn: conn, status: 200, object: [
+                    "ok": true,
+                    "action": action,
+                    "status": vpn.statusText,
+                ])
+            }
+
+        case ("GET", "/app/profiles"):
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let idx = ProfileCatalog.loadIndex()
+                let entries = idx?.entries ?? ProfileStore.shared.entries
+                let activeID = idx?.activeID ?? ProfileStore.shared.activeID
+                let iso = ISO8601DateFormatter()
+                let list: [[String: Any]] = entries.map { e in
+                    [
+                        "id": e.id,
+                        "name": e.name,
+                        "mode": e.mode.rawValue,
+                        "url": e.url,
+                        "updated_at": iso.string(from: e.updatedAt),
+                        "active": e.id == activeID,
+                    ]
+                }
+                self.sendJSON(conn: conn, status: 200, object: [
+                    "active_id": activeID,
+                    "count": list.count,
+                    "profiles": list,
+                ])
+            }
+
+        case ("POST", "/app/profiles/switch"):
+            let reqID = (jsonBody["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let reqName = (jsonBody["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !reqID.isEmpty || !reqName.isEmpty else {
+                sendJSON(conn: conn, status: 400, object: ["message": "请提供目标 Profile 的 id 或 name"])
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let store = ProfileStore.shared
+                store.load()
+                let entries = ProfileCatalog.loadIndex()?.entries ?? store.entries
+                guard let target = entries.first(where: {
+                    (!reqID.isEmpty && $0.id == reqID) ||
+                    (!reqName.isEmpty && $0.name.caseInsensitiveCompare(reqName) == .orderedSame)
+                }) else {
+                    self.sendJSON(conn: conn, status: 404, object: ["message": "未找到匹配的 Profile"])
+                    return
+                }
+                if target.id == store.activeID {
+                    self.sendJSON(conn: conn, status: 200, object: [
+                        "ok": true,
+                        "switched": false,
+                        "active_id": target.id,
+                        "name": target.name,
+                    ])
+                    return
+                }
+                let ok = store.switchTo(target.id)
+                if ok {
+                    self.sendJSON(conn: conn, status: 200, object: [
+                        "ok": true,
+                        "switched": true,
+                        "active_id": target.id,
+                        "name": target.name,
+                    ])
+                } else {
+                    self.sendJSON(conn: conn, status: 400, object: ["message": "切换 Profile 失败（文件不存在或无法读取）"])
+                }
+            }
+
+        case ("POST", "/app/profiles/update-subscription"):
+            let reqID = (jsonBody["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let refreshProviders = (jsonBody["refresh_providers"] as? Bool) ?? true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let store = ProfileStore.shared
+                store.load()
+                let targetID = reqID.isEmpty ? store.activeID : reqID
+                let entries = ProfileCatalog.loadIndex()?.entries ?? store.entries
+                guard let entry = entries.first(where: { $0.id == targetID }) else {
+                    self.sendJSON(conn: conn, status: 404, object: ["message": "未找到 Profile：\(targetID)"])
+                    return
+                }
+                if refreshProviders {
+                    store.refreshProviders()
+                }
+                if entry.mode == .subscription {
+                    store.fetchSubscription(id: entry.id) { ok in
+                        self.sendJSON(conn: conn, status: ok ? 200 : 500, object: [
+                            "ok": ok,
+                            "id": entry.id,
+                            "name": entry.name,
+                            "refreshed_providers": refreshProviders,
+                        ])
+                    }
+                } else {
+                    self.sendJSON(conn: conn, status: 200, object: [
+                        "ok": true,
+                        "id": entry.id,
+                        "name": entry.name,
+                        "note": "该 Profile 为本地配置，已触发外部 proxy-providers 刷新",
+                        "refreshed_providers": refreshProviders,
+                    ])
+                }
+            }
+
+        case ("GET", "/app/rules"):
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let store = ProfileStore.shared
+                store.load()
+                let idx = ProfileCatalog.loadIndex()
+                let activeID = idx?.activeID ?? store.activeID
+                let isSub = idx?.entries.first(where: { $0.id == activeID })?.mode == .subscription
+                let rawText = ProfileCatalog.read(activeID) ?? store.text
+                let parsed = ProfileCodec.parse(rawText)
+                let items: [[String: Any]] = parsed.rules.enumerated().map { (i, line) in
+                    let disabled = line.hasPrefix("#!disabled ")
+                    return [
+                        "index": i,
+                        "rule": disabled ? String(line.dropFirst("#!disabled ".count)) : line,
+                        "raw": line,
+                        "disabled": disabled,
+                    ]
+                }
+                self.sendJSON(conn: conn, status: 200, object: [
+                    "active_profile_id": activeID,
+                    "read_only": isSub,
+                    "count": items.count,
+                    "rules": items,
+                ])
+            }
+
+        case ("POST", "/app/rules"):
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let result = self.handleRuleMutation(jsonBody)
+                self.sendJSON(conn: conn, status: result.status, object: result.body)
+            }
+
+        case ("GET", "/app/general"):
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let store = ProfileStore.shared
+                store.load()
+                let idx = ProfileCatalog.loadIndex()
+                let activeID = idx?.activeID ?? store.activeID
+                let isSub = idx?.entries.first(where: { $0.id == activeID })?.mode == .subscription
+                let rawText = ProfileCatalog.read(activeID) ?? store.text
+                let g = ProfileCodec.parse(rawText).general
+                self.sendJSON(conn: conn, status: 200, object: Self.serializeGeneral(g, activeID: activeID, readOnly: isSub))
+            }
+
+        case ("PATCH", "/app/general"):
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let result = self.handleGeneralPatch(jsonBody)
+                self.sendJSON(conn: conn, status: result.status, object: result.body)
+            }
+
+        default:
+            sendJSON(conn: conn, status: 404, object: ["message": "Not Found"])
+        }
+    }
+
+    @MainActor
+    private func handleRuleMutation(_ body: [String: Any]) -> (status: Int, body: [String: Any]) {
+        let store = ProfileStore.shared
+        store.load()
+        let idx = ProfileCatalog.loadIndex()
+        let activeID = idx?.activeID ?? store.activeID
+        if idx?.entries.first(where: { $0.id == activeID })?.mode == .subscription {
+            return (400, ["message": "当前激活配置为订阅档案，不支持直接修改原文；请先切换到本地配置"])
+        }
+        guard let rawText = ProfileCatalog.read(activeID) else {
+            return (404, ["message": "无法读取当前 Profile 文件"])
+        }
+        var profile = ProfileCodec.parse(rawText)
+        let action = (body["action"] as? String)?.lowercased() ?? ""
+
+        switch action {
+        case "add":
+            guard let rule = (body["rule"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rule.isEmpty else {
+                return (400, ["message": "add 操作缺少必填参数 rule"])
+            }
+            guard ProfileRule.parse(rule) != nil else {
+                return (400, ["message": "无法解析的规则语法：\(rule)"])
+            }
+            let disabled = (body["enabled"] as? Bool) == false
+            let line = disabled ? "#!disabled \(rule)" : rule
+            let insertIndex: Int
+            if let posInt = body["index"] as? Int {
+                insertIndex = max(0, min(posInt, profile.rules.count))
+            } else if let posStr = (body["position"] as? String)?.lowercased(), posStr == "bottom" {
+                // 默认插在 MATCH / FINAL 兜底规则之前，避免新规则不可达
+                if let matchIdx = profile.rules.firstIndex(where: {
+                    let clean = $0.hasPrefix("#!disabled ") ? String($0.dropFirst("#!disabled ".count)) : $0
+                    let upper = clean.uppercased()
+                    return upper.hasPrefix("MATCH,") || upper.hasPrefix("FINAL,")
+                }) {
+                    insertIndex = matchIdx
+                } else {
+                    insertIndex = profile.rules.count
+                }
+            } else {
+                insertIndex = 0
+            }
+            profile.rules.insert(line, at: insertIndex)
+            let updatedText = ProfileCodec.serialize(profile, matching: rawText)
+            store.replace(text: updatedText, profileID: activeID)
+            MergedVPN.shared.applyConfigLive()
+            return (200, ["ok": true, "action": "add", "index": insertIndex, "rule": line, "total": profile.rules.count])
+
+        case "update":
+            guard let i = body["index"] as? Int, i >= 0, i < profile.rules.count else {
+                return (400, ["message": "update 操作需要有效的 index（0..<\(profile.rules.count)）"])
+            }
+            guard let rule = (body["rule"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rule.isEmpty else {
+                return (400, ["message": "update 操作缺少必填参数 rule"])
+            }
+            guard ProfileRule.parse(rule) != nil else {
+                return (400, ["message": "无法解析的规则语法：\(rule)"])
+            }
+            let wasDisabled = profile.rules[i].hasPrefix("#!disabled ")
+            let disabled = (body["enabled"] as? Bool).map { !$0 } ?? wasDisabled
+            let line = disabled ? "#!disabled \(rule)" : rule
+            profile.rules[i] = line
+            let updatedText = ProfileCodec.serialize(profile, matching: rawText)
+            store.replace(text: updatedText, profileID: activeID)
+            MergedVPN.shared.applyConfigLive()
+            return (200, ["ok": true, "action": "update", "index": i, "rule": line, "total": profile.rules.count])
+
+        case "toggle":
+            guard let i = body["index"] as? Int, i >= 0, i < profile.rules.count else {
+                return (400, ["message": "toggle 操作需要有效的 index（0..<\(profile.rules.count)）"])
+            }
+            let current = profile.rules[i]
+            let isDisabled = current.hasPrefix("#!disabled ")
+            let clean = isDisabled ? String(current.dropFirst("#!disabled ".count)) : current
+            let wantEnabled = (body["enabled"] as? Bool) ?? isDisabled
+            let next = wantEnabled ? clean : "#!disabled \(clean)"
+            profile.rules[i] = next
+            let updatedText = ProfileCodec.serialize(profile, matching: rawText)
+            store.replace(text: updatedText, profileID: activeID)
+            MergedVPN.shared.applyConfigLive()
+            return (200, ["ok": true, "action": "toggle", "index": i, "enabled": wantEnabled, "rule": next])
+
+        case "delete":
+            let removed: String
+            let removedIdx: Int
+            if let i = body["index"] as? Int, i >= 0, i < profile.rules.count {
+                removed = profile.rules.remove(at: i)
+                removedIdx = i
+            } else if let targetRule = (body["rule"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !targetRule.isEmpty,
+                      let i = profile.rules.firstIndex(where: {
+                          $0 == targetRule || $0 == "#!disabled \(targetRule)"
+                      }) {
+                removed = profile.rules.remove(at: i)
+                removedIdx = i
+            } else {
+                return (400, ["message": "delete 操作需要提供有效的 index 或匹配的 rule"])
+            }
+            let updatedText = ProfileCodec.serialize(profile, matching: rawText)
+            store.replace(text: updatedText, profileID: activeID)
+            MergedVPN.shared.applyConfigLive()
+            return (200, ["ok": true, "action": "delete", "index": removedIdx, "removed": removed, "total": profile.rules.count])
+
+        default:
+            return (400, ["message": "不支持的 action：\(action)，仅支持 add / update / toggle / delete"])
+        }
+    }
+
+    private static func serializeGeneral(_ g: Profile.GeneralSettings, activeID: String, readOnly: Bool) -> [String: Any] {
+        var out: [String: Any] = [
+            "active_profile_id": activeID,
+            "read_only": readOnly,
+            "dns_server": g.dnsServers,
+            "encrypted_dns_server": g.encryptedDNSServers,
+            "skip_proxy": g.skipProxy,
+            "tun_excluded_routes": g.tunExcludedRoutes,
+            "tun_included_routes": g.tunIncludedRoutes,
+        ]
+        if let v = g.logLevel { out["log_level"] = v }
+        if let v = g.ipv6 { out["ipv6"] = v }
+        if let v = g.ipv6VIF { out["ipv6_vif"] = v }
+        if let v = g.httpListen { out["http_listen"] = v }
+        if let v = g.socks5Listen { out["socks5_listen"] = v }
+        if let v = g.allowWiFiAccess { out["allow_wifi_access"] = v }
+        if let v = g.httpAPI { out["http_api"] = v }
+        if let v = g.httpAPIWebDashboard { out["http_api_web_dashboard"] = v }
+        if let v = g.httpAPITLS { out["http_api_tls"] = v }
+        if let v = g.blockQUICMode { out["block_quic_mode"] = v }
+        if let v = g.proxyTestURL { out["proxy_test_url"] = v }
+        if let v = g.internetTestURL { out["internet_test_url"] = v }
+        if let v = g.testTimeout { out["test_timeout"] = v }
+        if let v = g.takeoverMode { out["takeover_mode"] = v }
+        if let v = g.findProcessMode { out["find_process_mode"] = v }
+        if let v = g.tcpConcurrent { out["tcp_concurrent"] = v }
+        if let v = g.icmpForwarding { out["icmp_forwarding"] = v }
+        if let v = g.interfaceName { out["interface_name"] = v }
+        return out
+    }
+
+    @MainActor
+    private func handleGeneralPatch(_ body: [String: Any]) -> (status: Int, body: [String: Any]) {
+        let store = ProfileStore.shared
+        store.load()
+        let idx = ProfileCatalog.loadIndex()
+        let activeID = idx?.activeID ?? store.activeID
+        if idx?.entries.first(where: { $0.id == activeID })?.mode == .subscription {
+            return (400, ["message": "当前激活配置为订阅档案，不支持直接修改通用设置；请先切换到本地配置"])
+        }
+        guard let rawText = ProfileCatalog.read(activeID) else {
+            return (404, ["message": "无法读取当前 Profile 文件"])
+        }
+        var profile = ProfileCodec.parse(rawText)
+        var changed = false
+
+        if let v = body["log_level"] as? String {
+            guard let norm = Profile.GeneralSettings.normalizeLogLevel(v) else {
+                return (400, ["message": "无效的 log_level：\(v)"])
+            }
+            profile.general.logLevel = norm; changed = true
+        }
+        if let v = body["ipv6"] as? Bool { profile.general.ipv6 = v; changed = true }
+        if let v = body["ipv6_vif"] as? String {
+            guard let norm = Profile.GeneralSettings.normalizeIPv6VIF(v) else {
+                return (400, ["message": "无效的 ipv6_vif：\(v)"])
+            }
+            profile.general.ipv6VIF = norm; changed = true
+        }
+        if let v = body["allow_wifi_access"] as? Bool { profile.general.allowWiFiAccess = v; changed = true }
+        if let v = body["http_api_web_dashboard"] as? Bool { profile.general.httpAPIWebDashboard = v; changed = true }
+        if let v = body["http_api_tls"] as? Bool { profile.general.httpAPITLS = v; changed = true }
+        if let v = body["block_quic_mode"] as? String { profile.general.blockQUICMode = v.isEmpty ? nil : v; changed = true }
+        if let v = body["proxy_test_url"] as? String { profile.general.proxyTestURL = v.isEmpty ? nil : v; changed = true }
+        if let v = body["internet_test_url"] as? String { profile.general.internetTestURL = v.isEmpty ? nil : v; changed = true }
+        if let v = body["test_timeout"] as? Int { profile.general.testTimeout = v; changed = true }
+        if let v = body["takeover_mode"] as? String { profile.general.takeoverMode = v.isEmpty ? nil : v; changed = true }
+        if let v = body["find_process_mode"] as? String { profile.general.findProcessMode = v.isEmpty ? nil : v; changed = true }
+        if let v = body["tcp_concurrent"] as? Bool { profile.general.tcpConcurrent = v; changed = true }
+        if let v = body["icmp_forwarding"] as? Bool { profile.general.icmpForwarding = v; changed = true }
+        if let v = body["interface_name"] as? String { profile.general.interfaceName = v.isEmpty ? nil : v; changed = true }
+        if let v = body["dns_server"] as? [String] { profile.general.dnsServers = v; changed = true }
+        if let v = body["encrypted_dns_server"] as? [String] { profile.general.encryptedDNSServers = v; changed = true }
+        if let v = body["skip_proxy"] as? [String] { profile.general.skipProxy = v; changed = true }
+        if let v = body["tun_excluded_routes"] as? [String] { profile.general.tunExcludedRoutes = v; changed = true }
+        if let v = body["tun_included_routes"] as? [String] { profile.general.tunIncludedRoutes = v; changed = true }
+
+        guard changed else {
+            return (400, ["message": "未提供任何支持的通用设置字段"])
+        }
+        let updatedText = ProfileCodec.serialize(profile, matching: rawText)
+        store.replace(text: updatedText, profileID: activeID)
+        MergedVPN.shared.applyConfigLive()
+        return (200, Self.serializeGeneral(profile.general, activeID: activeID, readOnly: false))
     }
 }

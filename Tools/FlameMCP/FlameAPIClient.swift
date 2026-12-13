@@ -18,7 +18,7 @@ final class FlameAPIClient: @unchecked Sendable {
             case .invalidURL(let s):
                 return "无效的 Flame API 地址：\(s)"
             case .connectionFailed(let detail):
-                return "无法连接 Flame 外部控制 API（\(detail)）。请确认 Flame 已连接代理，并在「设置 → 外部控制 API」中开启监听（默认 127.0.0.1:9090）。"
+                return "无法连接 Flame 外部控制 API（\(detail)）。请确认 Flame 已运行，并在「通用 → HTTP API 控制」中开启监听（默认 127.0.0.1:9090）。"
             case .unauthorized:
                 return "Flame API 鉴权失败（401 Unauthorized）。请检查 --secret 或环境变量 FLAME_API_SECRET 是否与 Flame 设置中的 external-controller secret 一致。"
             case .httpError(let status, let message):
@@ -127,6 +127,11 @@ final class FlameAPIClient: @unchecked Sendable {
     func post(_ path: String, body: [String: Any]? = nil) throws -> [String: Any] {
         let (_, json) = try request(method: "POST", path: path, jsonBody: body)
         return (json as? [String: Any]) ?? [:]
+    }
+
+    func put(_ path: String, body: [String: Any]? = nil) throws -> (status: Int, json: [String: Any]) {
+        let (status, json) = try request(method: "PUT", path: path, jsonBody: body)
+        return (status, (json as? [String: Any]) ?? [:])
     }
 
     func patch(_ path: String, body: [String: Any]) throws -> [String: Any] {

@@ -1,9 +1,9 @@
 import Foundation
 
-/// MCP (Model Context Protocol) JSON-RPC 2.0 协议定义与 12 个核心工具注册表。
+/// MCP (Model Context Protocol) JSON-RPC 2.0 协议定义与 22 个核心工具注册表。
 enum MCPProtocol {
     static let serverName = "flame-mcp"
-    static let serverVersion = "1.0.0"
+    static let serverVersion = "1.1.0"
     static let supportedProtocolVersions = ["2025-03-26", "2024-11-05"]
 
     static func toolDefinitions() -> [[String: Any]] {
@@ -168,6 +168,133 @@ enum MCPProtocol {
                     "force_swift": ["type": "boolean", "description": "可选：强制使用纯 Swift LINKTYPE_RAW 解析器（默认 false）。"],
                 ],
                 required: []
+            ),
+            tool(
+                name: "flame_set_mode",
+                description: "切换 Flame 代理运行模式（rule / global / direct），或修改 NE 运行时参数（log_level、takeover、fake_ip6）。",
+                readOnly: false,
+                destructive: false,
+                idempotent: true,
+                properties: [
+                    "mode": ["type": "string", "enum": ["rule", "global", "direct"], "description": "代理模式：rule（规则）、global（全局）或 direct（直连）。"],
+                    "log_level": ["type": "string", "enum": ["verbose", "info", "notify", "warning", "error"], "description": "可选：运行日志级别。"],
+                    "takeover": ["type": "string", "enum": ["standard", "proxy-first", "full"], "description": "可选：流量接管模式。"],
+                    "fake_ip6": ["type": "boolean", "description": "可选：是否启用 Fake-IPv6。"],
+                ],
+                required: []
+            ),
+            tool(
+                name: "flame_proxies",
+                description: "查看 Flame 所有策略组与代理节点状态（含当前选中节点与延迟历史），或按 name 查询单个策略组/节点。",
+                readOnly: true,
+                destructive: false,
+                idempotent: true,
+                properties: [
+                    "name": ["type": "string", "description": "可选：策略组或节点名称；留空返回全部。"],
+                ],
+                required: []
+            ),
+            tool(
+                name: "flame_select_proxy",
+                description: "切换指定策略组当前选中的出站节点或子策略组。",
+                readOnly: false,
+                destructive: false,
+                idempotent: true,
+                properties: [
+                    "group": ["type": "string", "description": "策略组名称（如 Proxy、GLOBAL）。"],
+                    "member": ["type": "string", "description": "要切换到的目标节点或子策略组名称。"],
+                ],
+                required: ["group", "member"]
+            ),
+            tool(
+                name: "flame_test_delay",
+                description: "对指定代理节点或策略组发起 HTTP 或 UDP 延迟测速，返回往返延迟（ms）。",
+                readOnly: true,
+                destructive: false,
+                idempotent: true,
+                properties: [
+                    "name": ["type": "string", "description": "节点或策略组名称。"],
+                    "url": ["type": "string", "description": "可选：测速地址（默认 http://www.gstatic.com/generate_204）。"],
+                    "timeout_ms": ["type": "integer", "description": "可选：超时毫秒数（500..30000，默认 5000）。"],
+                    "udp": ["type": "boolean", "description": "可选：是否执行 UDP 连通性与延迟测速（默认 false）。"],
+                ],
+                required: ["name"]
+            ),
+            tool(
+                name: "flame_list_rules",
+                description: "查看 Flame NE 当前实际加载生效的分流规则列表（支持关键词过滤与条数限制）。",
+                readOnly: true,
+                destructive: false,
+                idempotent: true,
+                properties: [
+                    "search": ["type": "string", "description": "可选：按规则类型、匹配内容或策略名子串过滤。"],
+                    "limit": ["type": "integer", "description": "可选：最大返回条数（默认 100）。"],
+                ],
+                required: []
+            ),
+            tool(
+                name: "flame_close_connections",
+                description: "主动断开指定连接 ID 或全部活跃连接（用于切换策略/规则后立即断开长连接）。",
+                readOnly: false,
+                destructive: true,
+                idempotent: true,
+                properties: [
+                    "id": ["type": "string", "description": "要断开的单条连接 ID（来自 flame_connections）。"],
+                    "all": ["type": "boolean", "description": "设为 true 时断开全部活跃连接（未传 id 时必须显式传 true）。"],
+                ],
+                required: []
+            ),
+            tool(
+                name: "flame_tunnel_control",
+                description: "查询 VPN 隧道运行状态，或启动、停止、重启 Flame VPN 隧道（经由主 App 常驻控制面，即使隧道已停止也可启动）。",
+                readOnly: false,
+                destructive: false,
+                idempotent: false,
+                properties: [
+                    "action": ["type": "string", "enum": ["status", "start", "stop", "restart"], "description": "操作类型：status（查询）、start（启动）、stop（停止）或 restart（重启）。"],
+                ],
+                required: ["action"]
+            ),
+            tool(
+                name: "flame_profiles",
+                description: "列出所有 Flame 配置档案（Profile）、切换当前激活 Profile，或触发订阅与 proxy-providers 更新。",
+                readOnly: false,
+                destructive: false,
+                idempotent: false,
+                properties: [
+                    "action": ["type": "string", "enum": ["list", "switch", "update_subscription"], "description": "操作类型：list、switch 或 update_subscription。"],
+                    "id": ["type": "string", "description": "可选：目标 Profile ID（switch / update_subscription 使用）。"],
+                    "name": ["type": "string", "description": "可选：目标 Profile 名称（switch 可按名称匹配）。"],
+                    "refresh_providers": ["type": "boolean", "description": "可选：update_subscription 时是否同时刷新外部 proxy-providers（默认 true）。"],
+                ],
+                required: ["action"]
+            ),
+            tool(
+                name: "flame_manage_rule",
+                description: "列出、新增、修改、开关或删除当前激活 Profile 的持久化分流规则（如 PROCESS-NAME,WeChat,DIRECT）并立即热生效。",
+                readOnly: false,
+                destructive: true,
+                idempotent: false,
+                properties: [
+                    "action": ["type": "string", "enum": ["list", "add", "update", "toggle", "delete"], "description": "操作类型：list、add、update、toggle 或 delete。"],
+                    "rule": ["type": "string", "description": "规则文本，如 PROCESS-NAME,WeChat,DIRECT 或 DOMAIN-SUFFIX,openai.com,Proxy（add/update 必填，delete 可按文本匹配）。"],
+                    "index": ["type": "integer", "description": "规则下标（update/toggle 必填，add/delete 可选）。"],
+                    "position": ["type": "string", "enum": ["top", "bottom"], "description": "add 未指定 index 时的插入位置：top（顶部，默认）或 bottom（MATCH 兜底规则之前）。"],
+                    "enabled": ["type": "boolean", "description": "规则启用状态（默认 true；false 时写入 #!disabled 前缀）。"],
+                ],
+                required: ["action"]
+            ),
+            tool(
+                name: "flame_general_settings",
+                description: "查看或修改当前激活 Profile 的 App 通用设置（如 log_level、ipv6、dns_server、skip_proxy、block_quic_mode、takeover_mode 等）并热生效。",
+                readOnly: false,
+                destructive: false,
+                idempotent: true,
+                properties: [
+                    "action": ["type": "string", "enum": ["get", "update"], "description": "操作类型：get（读取当前通用设置）或 update（局部更新）。"],
+                    "settings": ["type": "object", "description": "update 必填：待更新的键值对象，支持 log_level、ipv6、ipv6_vif、allow_wifi_access、http_api_web_dashboard、http_api_tls、block_quic_mode、proxy_test_url、internet_test_url、test_timeout、takeover_mode、find_process_mode、tcp_concurrent、icmp_forwarding、interface_name、dns_server、encrypted_dns_server、skip_proxy、tun_excluded_routes、tun_included_routes。"],
+                ],
+                required: ["action"]
             ),
         ]
     }
