@@ -1,6 +1,7 @@
 import SwiftUI
 import FlameShared
 import AppKit
+import Combine
 
 /// 解密抓包：浏览 MITM 落盘会话、查看单条事务、全文搜索、重放与导出 HAR。
 ///
@@ -10,19 +11,12 @@ import AppKit
 /// 复用 `CaptureReader` 的读侧，不重新实现目录格式；头/body 的脱敏发生在
 /// 写入时，所以这里看到的、导出的都是脱敏后的内容。
 struct CapturePane: View {
-    /// 是否嵌入抓包主页「流量」Tab 中（嵌入时由外层统一承载标题栏与「数据包」Tab）。
+    /// 是否嵌入抓包主页「流量」Tab 中（嵌入时由外层统一承载标题栏、搜索栏与筛选菜单）。
     var embeddedInHub: Bool = false
+    /// 嵌入抓包主页时由外层工具栏传入的共享搜索与筛选模型。
+    var toolbarFilter: CaptureToolbarFilterModel? = nil
 
-    private enum StatusFilter: String, CaseIterable, Identifiable {
-        case all = "全部状态"
-        case s2xx = "2xx"
-        case s3xx = "3xx"
-        case s4xx = "4xx"
-        case s5xx = "5xx"
-        case error = "错误"
-
-        var id: String { rawValue }
-    }
+    private typealias StatusFilter = CaptureStatusFilter
 
     private static let methodFilterOptions = ["全部方法", "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
 
@@ -126,23 +120,48 @@ struct CapturePane: View {
             } else {
                 HSplitView {
                     VStack(spacing: 0) {
-                        filterBar
-                        Divider()
+                        if !embeddedInHub {
+                            filterBar
+                            Divider()
+                        } else if fullTextScanning || methodFilter != "全部方法" || statusFilter != .all || fullTextSearch {
+                            activeFilterBanner
+                            Divider()
+                        }
                         recordList
                     }
-                    .frame(minWidth: 360, idealWidth: 460)
+                    .frame(minWidth: 240, idealWidth: 320, maxWidth: 460)
                     detailPane
-                        .frame(minWidth: 420)
+                        .frame(minWidth: 280, maxWidth: .infinity)
                 }
             }
         }
+        .clipped()
         .navigationTitle(embeddedInHub ? "抓包" : "解密抓包")
         .onAppear {
+            syncFromToolbarFilter()
             reloadSessions()
             refreshCaptureStatus()
             if !embeddedInHub {
                 refreshPcapStatus()
             }
+        }
+        .onReceive(toolbarFilter?.$searchText.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { text in
+            if searchText != text {
+                searchText = text
+                triggerFullTextSearchIfNeeded()
+            }
+        }
+        .onReceive(toolbarFilter?.$fullTextSearch.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { flag in
+            if fullTextSearch != flag {
+                fullTextSearch = flag
+                triggerFullTextSearchIfNeeded()
+            }
+        }
+        .onReceive(toolbarFilter?.$methodFilter.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { method in
+            if methodFilter != method { methodFilter = method }
+        }
+        .onReceive(toolbarFilter?.$statusFilter.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { status in
+            if statusFilter != status { statusFilter = status }
         }
         .onDisappear {
             fullTextTask?.cancel()
@@ -162,13 +181,14 @@ struct CapturePane: View {
     // MARK: - 顶部
 
     private var header: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Picker("会话", selection: $sessionName) {
                 ForEach(sessions) { session in
                     Text(label(for: session)).tag(session.name)
                 }
             }
-            .frame(maxWidth: 300)
+            .labelsHidden()
+            .frame(minWidth: 150, maxWidth: 220)
             .onChange(of: sessionName) { _, _ in
                 fullTextMatches = nil
                 fullTextIndex.removeAll()
@@ -177,33 +197,128 @@ struct CapturePane: View {
 
             if let summary = sessions.first(where: { $0.name == sessionName }) {
                 Text(summaryText(summary))
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            if let notice {
-                Text(notice)
-                    .font(.system(size: 10))
+                    .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
             }
-            Button(capturing ? "停止抓包" : "开始抓包") { toggleCapture() }
-                .disabled(captureBusy)
+            Spacer(minLength: 4)
+            if let notice {
+                Text(notice)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Button {
+                toggleCapture()
+            } label: {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(capturing ? Color.red : Color.secondary.opacity(0.45))
+                        .frame(width: 7, height: 7)
+                    Text(capturing ? "停止抓包" : "开始抓包")
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(capturing ? .red : .accentColor)
+            .controlSize(.small)
+            .disabled(captureBusy)
             if !embeddedInHub {
                 Button(pcapActive ? "停止录制数据包" : "录制数据包") { togglePcap() }
+                    .controlSize(.small)
                     .disabled(pcapBusy)
                     .help("录制原始网络数据包（PCAP），可用 Wireshark 分析")
             }
-            Button("刷新") { reloadSessions() }
-            Button("打开目录") { openSessionDirectory() }
+            Button {
+                reloadSessions()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .controlSize(.small)
+            .help("刷新会话列表")
+
+            Menu {
+                Button {
+                    openSessionDirectory()
+                } label: {
+                    Label("在访达中打开目录", systemImage: "folder")
+                }
                 .disabled(sessionDirectory == nil)
-            Button("删除会话") { showDeleteConfirm = true }
-                .disabled(sessionDirectory == nil || isSelectedSessionActive)
-            Button(exportingHAR ? "导出中…" : "导出 HAR") { exportHAR() }
+
+                Button {
+                    exportHAR()
+                } label: {
+                    Label(exportingHAR ? "正在导出 HAR…" : "导出 HAR…", systemImage: "square.and.arrow.up")
+                }
                 .disabled(records.isEmpty || exportingHAR)
+
+                Divider()
+
+                Button(role: .destructive) {
+                    showDeleteConfirm = true
+                } label: {
+                    Label("删除当前会话", systemImage: "trash")
+                }
+                .disabled(sessionDirectory == nil || isSelectedSessionActive)
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("更多会话操作")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private func syncFromToolbarFilter() {
+        guard let toolbarFilter else { return }
+        searchText = toolbarFilter.searchText
+        fullTextSearch = toolbarFilter.fullTextSearch
+        methodFilter = toolbarFilter.methodFilter
+        statusFilter = toolbarFilter.statusFilter
+    }
+
+    private var activeFilterTags: [String] {
+        var tags: [String] = []
+        if methodFilter != "全部方法" { tags.append(methodFilter) }
+        if statusFilter != .all { tags.append(statusFilter.rawValue) }
+        if fullTextSearch { tags.append("全文检索") }
+        return tags
+    }
+
+    /// 嵌入模式下当工具栏筛选生效或正在全文检索时，在列表顶部展示轻量状态条（可一键清除）。
+    private var activeFilterBanner: some View {
+        HStack(spacing: 6) {
+            if fullTextScanning {
+                ProgressView().controlSize(.mini)
+                Text("正在检索正文…")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            } else {
+                Image(systemName: "line.3.horizontal.decrease.circle.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color.accentColor)
+                Text("筛选：\(activeFilterTags.joined(separator: " · "))")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Button("清除") {
+                toolbarFilter?.clearTrafficFilters()
+                methodFilter = "全部方法"
+                statusFilter = .all
+                fullTextSearch = false
+                fullTextMatches = nil
+            }
+            .buttonStyle(.borderless)
+            .font(.system(size: 10.5))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(.quaternary.opacity(0.18))
     }
 
     // MARK: - 列表筛选栏（含会话内全文搜索）
@@ -361,28 +476,35 @@ struct CapturePane: View {
 
     private func detailHeader(_ detail: CaptureDetail) -> some View {
         let record = detail.record
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top, spacing: 8) {
-                Text("\(record.method) \(record.url)")
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    .textSelection(.enabled)
-                Spacer()
-                Button("复制 URL") { copyText(record.url) }
-                    .font(.system(size: 10))
-                Button("复制 cURL") { copyAsCURL(detail: detail) }
-                    .font(.system(size: 10))
-                if let respText = decodedResponseBody?.formatted.formattedText ?? decodedResponseBody?.formatted.rawText {
-                    Button("复制响应") { copyText(respText) }
-                        .font(.system(size: 10))
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("\(record.method) \(record.url)")
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 6) {
+                Menu("复制") {
+                    Button("复制 URL") { copyText(record.url) }
+                    Button("复制 cURL") { copyAsCURL(detail: detail) }
+                    if let respText = decodedResponseBody?.formatted.formattedText ?? decodedResponseBody?.formatted.rawText {
+                        Button("复制响应正文") { copyText(respText) }
+                    }
                 }
+                .controlSize(.small)
+                .fixedSize()
+
                 Button("重放") {
                     composerDraft = makeReplayDraft(detail, autoSend: true)
                 }
-                .font(.system(size: 10))
+                .controlSize(.small)
+
                 Button("编辑重发") {
                     composerDraft = makeReplayDraft(detail, autoSend: false)
                 }
-                .font(.system(size: 10))
+                .controlSize(.small)
+
+                Spacer(minLength: 0)
             }
             HStack(spacing: 10) {
                 if let status = record.status {

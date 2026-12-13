@@ -1,6 +1,7 @@
 import SwiftUI
 import FlameShared
 import AppKit
+import Combine
 
 /// L3 原始数据包抓取页（参考 Surge「数据包获取」）：
 ///
@@ -9,6 +10,8 @@ import AppKit
 /// 本页通过现有 provider message IPC（`pcap-start` / `pcap-stop` / `pcap-status`）控制启停
 /// 与自动停止上限，并直接读取共享容器中的会话文件进行展示、删除、访达定位或 Wireshark 打开。
 struct PacketCapturePane: View {
+    var toolbarFilter: CaptureToolbarFilterModel? = nil
+
     private enum DurationLimitOption: Int, CaseIterable, Identifiable {
         case oneMinute = 60
         case fiveMinutes = 300
@@ -83,6 +86,7 @@ struct PacketCapturePane: View {
     @State private var status = LiveStatus()
     @State private var busy = false
     @State private var sessions: [SessionItem] = []
+    @State private var searchText: String = ""
     @State private var selectedID: String?
     @State private var pendingDelete: SessionItem?
     @State private var notice: String?
@@ -106,6 +110,12 @@ struct PacketCapturePane: View {
         SharedStore.dataDirectory?.appendingPathComponent("pcap", isDirectory: true)
     }
 
+    private var filteredSessions: [SessionItem] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return sessions }
+        return sessions.filter { $0.name.range(of: q, options: .caseInsensitive) != nil }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             controlHeader
@@ -120,11 +130,16 @@ struct PacketCapturePane: View {
                 sessionTable
             }
         }
+        .clipped()
         .onAppear {
+            searchText = toolbarFilter?.searchText ?? ""
             wiresharkInstalled = Self.findWiresharkURL() != nil
             refreshStatus(reloadOnStop: false)
             reloadSessions()
             startPolling()
+        }
+        .onReceive(toolbarFilter?.$searchText.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { text in
+            if searchText != text { searchText = text }
         }
         .onDisappear {
             pollTask?.cancel()
@@ -151,26 +166,27 @@ struct PacketCapturePane: View {
     // MARK: - 顶部控制栏
 
     private var controlHeader: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Button {
                 toggleCapture()
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Circle()
                         .fill(status.active ? Color.red : Color.secondary.opacity(0.45))
-                        .frame(width: 8, height: 8)
+                        .frame(width: 7, height: 7)
                     Text(status.active ? "停止录制" : "开始录制")
                 }
             }
             .buttonStyle(.borderedProminent)
             .tint(status.active ? .red : .accentColor)
+            .controlSize(.small)
             .disabled(busy)
 
             Divider()
-                .frame(height: 16)
+                .frame(height: 14)
 
-            HStack(spacing: 6) {
-                Text("时长上限")
+            HStack(spacing: 5) {
+                Text("时长")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 Picker("时长上限", selection: $durationLimit) {
@@ -179,15 +195,16 @@ struct PacketCapturePane: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 86)
+                .controlSize(.small)
+                .frame(width: 78)
                 .disabled(status.active || busy)
                 .onChange(of: durationLimit) { _, newValue in
                     UserDefaults.standard.set(newValue.rawValue, forKey: Self.durationLimitKey)
                 }
             }
 
-            HStack(spacing: 6) {
-                Text("体积上限")
+            HStack(spacing: 5) {
+                Text("体积")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 Picker("体积上限", selection: $sizeLimit) {
@@ -196,34 +213,44 @@ struct PacketCapturePane: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 86)
+                .controlSize(.small)
+                .frame(width: 78)
                 .disabled(status.active || busy)
                 .onChange(of: sizeLimit) { _, newValue in
                     UserDefaults.standard.set(newValue.rawValue, forKey: Self.sizeLimitKey)
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
             if let notice {
                 Text(notice)
-                    .font(.system(size: 11))
+                    .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
             }
 
-            Button("刷新") {
+            Button {
                 refreshStatus(reloadOnStop: false)
                 reloadSessions()
+            } label: {
+                Image(systemName: "arrow.clockwise")
             }
+            .controlSize(.small)
+            .help("刷新数据包列表")
 
-            Button("打开目录") {
+            Button {
                 openPcapDirectory()
+            } label: {
+                Image(systemName: "folder")
             }
+            .controlSize(.small)
+            .help("在访达中打开数据包目录")
             .disabled(pcapDirectory == nil)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
     }
 
     // MARK: - 录制中实时状态条
@@ -267,7 +294,7 @@ struct PacketCapturePane: View {
     // MARK: - 会话列表
 
     private var sessionTable: some View {
-        Table(sessions, selection: $selectedID) {
+        Table(filteredSessions, selection: $selectedID) {
             TableColumn("文件") { item in
                 HStack(spacing: 6) {
                     Image(systemName: "doc.zipper")

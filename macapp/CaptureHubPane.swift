@@ -10,6 +10,18 @@ enum CaptureHubTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// 流量抓包状态码筛选档位（工具栏筛选菜单与 `CapturePane` 共用）。
+enum CaptureStatusFilter: String, CaseIterable, Identifiable {
+    case all = "全部状态"
+    case s2xx = "2xx"
+    case s3xx = "3xx"
+    case s4xx = "4xx"
+    case s5xx = "5xx"
+    case error = "错误"
+
+    var id: String { rawValue }
+}
+
 /// 抓包页顶部 Tab 状态：抽成独立模型，避免切 Tab 触发外壳 `.toolbar` / `.navigationTitle` 重估，
 /// 保持 macOS 26 工具栏 `NSSegmentedControl` 的液态玻璃滑块动画流畅（与请求页一致）。
 @MainActor
@@ -17,35 +29,167 @@ final class CaptureHubTabModel: ObservableObject {
     @Published var tab: CaptureHubTab = .traffic
 }
 
-/// 抓包主页面外壳：承载「流量」（L7 HTTP/HTTPS MITM 抓包）与「数据包」（L3 原始 IP `.pcap` 抓包）双 Tab。
+/// 抓包页工具栏共享搜索与筛选状态（供顶部工具栏 `.searchable` / 筛选菜单与「流量」「数据包」子页共用）。
+@MainActor
+final class CaptureToolbarFilterModel: ObservableObject {
+    static let methodOptions = ["全部方法", "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
+
+    @Published var searchText: String = ""
+    @Published var fullTextSearch: Bool = false
+    @Published var methodFilter: String = "全部方法"
+    @Published var statusFilter: CaptureStatusFilter = .all
+
+    var hasActiveTrafficFilter: Bool {
+        methodFilter != "全部方法" || statusFilter != .all || fullTextSearch
+    }
+
+    func clearTrafficFilters() {
+        methodFilter = "全部方法"
+        statusFilter = .all
+        fullTextSearch = false
+    }
+}
+
+/// 抓包主页面外壳：承载「流量」（L7 HTTP/HTTPS MITM 抓包）与「数据包」（L3 原始 IP `.pcap` 抓包）双 Tab，
+/// 并将搜索栏与筛选菜单统一托管到系统顶部工具栏（与请求页样式一致）。
 struct CaptureHubPane: View {
     @State private var tabModel = CaptureHubTabModel()
+    @State private var filterModel = CaptureToolbarFilterModel()
+    @State private var searchText = ""
+    @State private var searchOpen = false
 
     var body: some View {
-        CaptureHubContentLeaf(tabModel: tabModel)
+        CaptureHubContentLeaf(tabModel: tabModel, filterModel: filterModel)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
             .navigationTitle("抓包")
+            .searchable(
+                text: $searchText,
+                isPresented: $searchOpen,
+                placement: .toolbar,
+                prompt: "搜索 URL / 方法 / 状态 / 文件名"
+            )
             .toolbar {
                 ToolbarItem(placement: .principal) {
                     CaptureHubSegmentedControl(model: tabModel)
                 }
+                ToolbarItem(placement: .primaryAction) {
+                    CaptureFilterToolbarLeaf(tabModel: tabModel, filterModel: filterModel)
+                }
+            }
+            .onChange(of: searchText) { _, newValue in
+                filterModel.searchText = newValue
+            }
+            .onChange(of: searchOpen) { _, open in
+                if !open {
+                    searchText = ""
+                    filterModel.searchText = ""
+                }
+            }
+            .onDisappear {
+                searchText = ""
+                searchOpen = false
+                filterModel.searchText = ""
             }
     }
 }
 
 private struct CaptureHubContentLeaf: View {
     @ObservedObject var tabModel: CaptureHubTabModel
+    let filterModel: CaptureToolbarFilterModel
 
     var body: some View {
         Group {
             switch tabModel.tab {
             case .traffic:
-                CapturePane(embeddedInHub: true)
+                CapturePane(embeddedInHub: true, toolbarFilter: filterModel)
             case .packet:
-                PacketCapturePane()
+                PacketCapturePane(toolbarFilter: filterModel)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// 顶部工具栏筛选菜单按钮（与 `RequestsFilterToolbarLeaf` 视觉口径一致）。
+private struct CaptureFilterToolbarLeaf: View {
+    @ObservedObject var tabModel: CaptureHubTabModel
+    @ObservedObject var filterModel: CaptureToolbarFilterModel
+
+    private var helpText: String {
+        var parts: [String] = []
+        if filterModel.methodFilter != "全部方法" {
+            parts.append("方法：\(filterModel.methodFilter)")
+        }
+        if filterModel.statusFilter != .all {
+            parts.append("状态：\(filterModel.statusFilter.rawValue)")
+        }
+        if filterModel.fullTextSearch {
+            parts.append("全文检索正文")
+        }
+        return parts.isEmpty ? "按方法、状态码或正文筛选抓包记录" : "当前筛选：\(parts.joined(separator: " · "))"
+    }
+
+    var body: some View {
+        if tabModel.tab == .traffic {
+            Menu {
+                if filterModel.hasActiveTrafficFilter {
+                    Button {
+                        filterModel.clearTrafficFilters()
+                    } label: {
+                        Label("清除筛选", systemImage: "xmark.circle")
+                    }
+                    Divider()
+                }
+
+                Toggle(isOn: $filterModel.fullTextSearch) {
+                    Label("全文搜索（含请求/响应头与正文）", systemImage: "doc.text.magnifyingglass")
+                }
+
+                Divider()
+
+                Section("HTTP 方法") {
+                    ForEach(CaptureToolbarFilterModel.methodOptions, id: \.self) { method in
+                        Button {
+                            filterModel.methodFilter = method
+                        } label: {
+                            if filterModel.methodFilter == method {
+                                Label(method, systemImage: "checkmark")
+                            } else {
+                                Text(method)
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+
+                Section("状态码") {
+                    ForEach(CaptureStatusFilter.allCases) { status in
+                        Button {
+                            filterModel.statusFilter = status
+                        } label: {
+                            if filterModel.statusFilter == status {
+                                Label(status.rawValue, systemImage: "checkmark")
+                            } else {
+                                Text(status.rawValue)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Label(
+                    "筛选",
+                    systemImage: filterModel.hasActiveTrafficFilter
+                        ? "line.3.horizontal.decrease.circle.fill"
+                        : "line.3.horizontal.decrease.circle"
+                )
+                .foregroundStyle(filterModel.hasActiveTrafficFilter ? Color.accentColor : Color.primary)
+            }
+            .menuIndicator(.hidden)
+            .help(helpText)
+            .transaction { $0.animation = nil }
+        }
     }
 }
 
