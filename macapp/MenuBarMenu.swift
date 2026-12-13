@@ -427,6 +427,10 @@ private final class MenuBarAgentDelegate: NSObject, NSApplicationDelegate, NSMen
             .deliverImmediately
         )
 
+        // 抓包默认不开启：主进程启动时重置持久化的抓包开关，避免上次未关闭的抓包在重启后自动恢复。
+        if MITMSettings.isCaptureEnabled {
+            MITMSettings.setCaptureEnabled(false)
+        }
         MergedVPN.shared.restore(allowAutoStart: openUIOnLaunch)
         PolicySwitchNotifier.shared.start()
         HelperGatewayStore.shared.wakeHelperIfInstalled()

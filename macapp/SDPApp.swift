@@ -545,6 +545,9 @@ final class SDPAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         NSApp.setActivationPolicy(.regular)
+        if CommandLine.arguments.contains("--no-menubar"), MITMSettings.isCaptureEnabled {
+            MITMSettings.setCaptureEnabled(false)
+        }
         HelperGatewayStore.shared.wakeHelperIfInstalled()
         // 调试快照：锁屏时 screencapture 只能拿到锁屏，需要进程内渲染
         SnapshotTour.shared.start()
