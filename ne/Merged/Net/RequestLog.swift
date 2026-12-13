@@ -483,8 +483,13 @@ final class RequestLog: @unchecked Sendable {
                               isLocalProxy: Bool) {
         let now = Date()
         let key = "\(kind)|\(host):\(port)"
-        lock.lock(); defer { lock.unlock() }
-        if let last = rejectDedupe[key], now.timeIntervalSince(last) < 2 { return }
+        let gwIP = isLocalProxy ? nil : LANGatewayClientTracker.shared.externalGatewayIP(from: localAddress)
+        let entryID = UUID()
+        lock.lock()
+        if let last = rejectDedupe[key], now.timeIntervalSince(last) < 2 {
+            lock.unlock()
+            return
+        }
         if rejectDedupe.count > 512 {
             rejectDedupe = rejectDedupe.filter { now.timeIntervalSince($0.value) < 2 }
         }
@@ -498,8 +503,6 @@ final class RequestLog: @unchecked Sendable {
             seeded.append(Event(offsetMs: 0, category: "Rule", message: "Policy selected: \(policy)"))
         }
         seeded.append(Event(offsetMs: 0, category: "Finish", message: kind == "block" ? "Blocked (\(policy))" : "Rejected (\(policy))"))
-        let gwIP = isLocalProxy ? nil : LANGatewayClientTracker.shared.externalGatewayIP(from: localAddress)
-        let entryID = UUID()
         insertLocked(Entry(id: entryID, host: host, port: port,
                            localAddress: localAddress,
                            remoteAddress: remoteAddress, country: country,
@@ -508,6 +511,7 @@ final class RequestLog: @unchecked Sendable {
                            startedAt: now, connectMs: nil, firstByteMs: nil, proxyMs: nil,
                            bytes: (0, 0), endedAt: now, error: nil, events: seeded,
                            gatewayClientIP: gwIP))
+        lock.unlock()
         if let gwIP {
             LANGatewayClientTracker.shared.recordTerminal(ip: gwIP, proto: proto)
         }
