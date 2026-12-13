@@ -45,20 +45,22 @@ final class PacketDispatcher: @unchecked Sendable {
     }
 
     /// Surge/mihomo 语义：已建立连接保持创建时的出口；删除节点只影响新连接。
-    var pinnedFlows4: [PinnedKey4: (outbound: Outbound, expires: Date)] = [:]
-    var pinnedFlows6: [PinnedKey6: (outbound: Outbound, expires: Date)] = [:]
+    var pinnedFlows4: [PinnedKey4: (outbound: Outbound, rule: String?, expires: Date)] = [:]
+    var pinnedFlows6: [PinnedKey6: (outbound: Outbound, rule: String?, expires: Date)] = [:]
     let pinnedLock = NSLock()
     /// 直接映射的 pinned 查询缓存，只在 pumpQueue 上读写；16 项足够覆盖
     /// 同一批包里交错的常见 flow，命中时省掉 pinnedLock。
     struct PinnedCacheEntry4 {
         let key: PinnedKey4
         let outbound: Outbound
+        let rule: String?
         let expires: Date
         let epoch: UInt64
     }
     struct PinnedCacheEntry6 {
         let key: PinnedKey6
         let outbound: Outbound
+        let rule: String?
         let expires: Date
         let epoch: UInt64
     }
@@ -289,12 +291,12 @@ final class PacketDispatcher: @unchecked Sendable {
             let until = Date().addingTimeInterval(30)
             for (key, flow) in pinnedFlows4 {
                 if let name = flow.outbound.engine?.name, removedNames.contains(name) {
-                    pinnedFlows4[key] = (flow.outbound, until)
+                    pinnedFlows4[key] = (flow.outbound, flow.rule, until)
                 }
             }
             for (key, flow) in pinnedFlows6 {
                 if let name = flow.outbound.engine?.name, removedNames.contains(name) {
-                    pinnedFlows6[key] = (flow.outbound, until)
+                    pinnedFlows6[key] = (flow.outbound, flow.rule, until)
                 }
             }
             pinnedLock.unlock()
@@ -1366,13 +1368,13 @@ final class PacketDispatcher: @unchecked Sendable {
 
 
     func pinnedOutbound4(_ key: PinnedKey4, now: Date,
-                         lookup: inout PerfMetrics.PinnedLookup) -> Outbound? {
+                         lookup: inout PerfMetrics.PinnedLookup) -> (outbound: Outbound, rule: String?)? {
         let slot = key.hashValue & 15
         let epoch = pinnedCacheEpoch.load(ordering: .acquiring)
         if let cached = pinnedCache4[slot], cached.epoch == epoch,
            cached.key == key, cached.expires > now {
             lookup.hits += 1
-            return cached.outbound
+            return (cached.outbound, cached.rule)
         }
         pinnedLock.lock(); defer { pinnedLock.unlock() }
         guard let flow = pinnedFlows4[key] else {
@@ -1386,26 +1388,31 @@ final class PacketDispatcher: @unchecked Sendable {
         }
         lookup.misses += 1
         pinnedCache4[slot] = PinnedCacheEntry4(key: key, outbound: flow.outbound,
+                                               rule: flow.rule,
                                                expires: flow.expires, epoch: epoch)
-        return flow.outbound
+        return (flow.outbound, flow.rule)
     }
 
-    func rememberFlow4(_ key: PinnedKey4, _ outbound: Outbound, now: Date) {
+    func rememberFlow4(_ key: PinnedKey4, _ outbound: Outbound, rule: String? = nil, now: Date) {
         let epoch = pinnedCacheEpoch.load(ordering: .acquiring)
         let expires: Date
+        let storedRule: String?
         pinnedLock.lock()
         if let existing = pinnedFlows4[key] {
             expires = existing.expires
+            storedRule = rule ?? existing.rule
+            pinnedFlows4[key] = (outbound, storedRule, expires)
         } else {
             expires = now.addingTimeInterval(300)
-            pinnedFlows4[key] = (outbound, expires)
+            storedRule = rule
+            pinnedFlows4[key] = (outbound, storedRule, expires)
         }
         if pinnedFlows4.count > 20_000 {
             pinnedFlows4 = pinnedFlows4.filter { $0.value.expires > now }
         }
         pinnedLock.unlock()
         pinnedCache4[key.hashValue & 15] = PinnedCacheEntry4(
-            key: key, outbound: outbound, expires: expires, epoch: epoch)
+            key: key, outbound: outbound, rule: storedRule, expires: expires, epoch: epoch)
     }
 
     func clearPinnedFlows() {
@@ -1417,13 +1424,13 @@ final class PacketDispatcher: @unchecked Sendable {
     }
 
     func pinnedOutbound6(_ key: PinnedKey6, now: Date,
-                         lookup: inout PerfMetrics.PinnedLookup) -> Outbound? {
+                         lookup: inout PerfMetrics.PinnedLookup) -> (outbound: Outbound, rule: String?)? {
         let slot = key.hashValue & 15
         let epoch = pinnedCacheEpoch.load(ordering: .acquiring)
         if let cached = pinnedCache6[slot], cached.epoch == epoch,
            cached.key == key, cached.expires > now {
             lookup.hits += 1
-            return cached.outbound
+            return (cached.outbound, cached.rule)
         }
         pinnedLock.lock(); defer { pinnedLock.unlock() }
         guard let flow = pinnedFlows6[key] else {
@@ -1437,26 +1444,31 @@ final class PacketDispatcher: @unchecked Sendable {
         }
         lookup.misses += 1
         pinnedCache6[slot] = PinnedCacheEntry6(key: key, outbound: flow.outbound,
+                                               rule: flow.rule,
                                                expires: flow.expires, epoch: epoch)
-        return flow.outbound
+        return (flow.outbound, flow.rule)
     }
 
-    func rememberFlow6(_ key: PinnedKey6, _ outbound: Outbound, now: Date) {
+    func rememberFlow6(_ key: PinnedKey6, _ outbound: Outbound, rule: String? = nil, now: Date) {
         let epoch = pinnedCacheEpoch.load(ordering: .acquiring)
         let expires: Date
+        let storedRule: String?
         pinnedLock.lock()
         if let existing = pinnedFlows6[key] {
             expires = existing.expires
+            storedRule = rule ?? existing.rule
+            pinnedFlows6[key] = (outbound, storedRule, expires)
         } else {
             expires = now.addingTimeInterval(300)
-            pinnedFlows6[key] = (outbound, expires)
+            storedRule = rule
+            pinnedFlows6[key] = (outbound, storedRule, expires)
         }
         if pinnedFlows6.count > 20_000 {
             pinnedFlows6 = pinnedFlows6.filter { $0.value.expires > now }
         }
         pinnedLock.unlock()
         pinnedCache6[key.hashValue & 15] = PinnedCacheEntry6(
-            key: key, outbound: outbound, expires: expires, epoch: epoch)
+            key: key, outbound: outbound, rule: storedRule, expires: expires, epoch: epoch)
     }
 
 

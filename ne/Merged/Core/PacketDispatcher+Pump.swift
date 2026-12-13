@@ -155,6 +155,7 @@ extension PacketDispatcher {
         let batchNow = Date()
         var lastPinnedKey4: PinnedKey4?
         var lastPinnedOut4: Outbound?
+        var lastPinnedRule4: String?
         var pinnedLookup = PerfMetrics.PinnedLookup()
         // 路由表与兜底引擎在两类回调之外只整体替换，这里单次加锁拍取整批快照。
         self.lock.lock()
@@ -264,7 +265,8 @@ extension PacketDispatcher {
                     continue
                 }
                 if let connKey6, let pinned = self.pinnedOutbound6(connKey6, now: batchNow, lookup: &pinnedLookup) {
-                    outbound6 = pinned
+                    outbound6 = pinned.outbound
+                    matchedRuleSource6 = pinned.rule
                     wasPinned6 = true
                 } else {
                     // IPv6 走用户规则：若命中假 IPv6（fdfe:dcba:9876::/64），反查出的 domain
@@ -315,7 +317,7 @@ extension PacketDispatcher {
                     }
                 }
                 if !wasPinned6, let connKey6, let outbound6 {
-                    self.rememberFlow6(connKey6, outbound6, now: batchNow)
+                    self.rememberFlow6(connKey6, outbound6, rule: matchedRuleSource6, now: batchNow)
                 }
                 if self.shouldLogPacket(seq) {
                     Diag.log("pump", "#\(seq) \(IPv6Addr.string(hdr6.src)) -> "
@@ -350,7 +352,7 @@ extension PacketDispatcher {
                         effectivePolicy = RejectAutoDropTracker.shared.effectiveMode(
                             for: requestedPolicy, host: host6)
                         if effectivePolicy != requestedPolicy, let connKey6 {
-                            self.rememberFlow6(connKey6, .reject(effectivePolicy), now: batchNow)
+                            self.rememberFlow6(connKey6, .reject(effectivePolicy), rule: matchedRuleSource6, now: batchNow)
                         }
                     }
                     // REJECT-DROP（或高频自动升级）静默丢弃；其余立即回 RST / ICMP。
@@ -449,12 +451,15 @@ extension PacketDispatcher {
             if let connKey {
                 if connKey == lastPinnedKey4, let cached = lastPinnedOut4 {
                     outbound = cached
+                    matchedRuleSource = lastPinnedRule4
                     wasPinned = true
                 } else if let pinned = self.pinnedOutbound4(connKey, now: batchNow, lookup: &pinnedLookup) {
-                    outbound = pinned
+                    outbound = pinned.outbound
+                    matchedRuleSource = pinned.rule
                     wasPinned = true
                     lastPinnedKey4 = connKey
-                    lastPinnedOut4 = pinned
+                    lastPinnedOut4 = pinned.outbound
+                    lastPinnedRule4 = pinned.rule
                 } else {
                     outbound = nil
                 }
@@ -538,9 +543,10 @@ extension PacketDispatcher {
                 }
             }
             if !wasPinned, let connKey, let resolvedOutbound {
-                self.rememberFlow4(connKey, resolvedOutbound, now: batchNow)
+                self.rememberFlow4(connKey, resolvedOutbound, rule: matchedRuleSource, now: batchNow)
                 lastPinnedKey4 = connKey
                 lastPinnedOut4 = resolvedOutbound
+                lastPinnedRule4 = matchedRuleSource
             }
 
             if self.shouldLogPacket(seq) {
@@ -634,9 +640,10 @@ extension PacketDispatcher {
                     effectivePolicy = RejectAutoDropTracker.shared.effectiveMode(
                         for: requestedPolicy, host: rejectHost)
                     if effectivePolicy != requestedPolicy, let connKey {
-                        self.rememberFlow4(connKey, .reject(effectivePolicy), now: batchNow)
+                        self.rememberFlow4(connKey, .reject(effectivePolicy), rule: matchedRuleSource, now: batchNow)
                         lastPinnedKey4 = connKey
                         lastPinnedOut4 = .reject(effectivePolicy)
+                        lastPinnedRule4 = matchedRuleSource
                     }
                 }
                 // REJECT-DROP（或高频自动升级）静默丢弃包，缓解客户端激进重试风暴；

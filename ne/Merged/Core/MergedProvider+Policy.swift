@@ -1217,6 +1217,7 @@ extension MergedProvider {
         Diag.log(.notify, "rule", "规则表更新（配置/组选择变化）")
         let previousTunnelCIDRs = Set(d.ruleTunnelIPv4CIDRs())
         d.setRuleEngine(rebuilt)
+        d.clearPinnedFlows()
         DnsProxy.setProxiedEncryptedDNSHandler(Self.makeProxiedEncryptedDNSHandler(
             ruleEngine: rebuilt,
             routingMode: Self.routingMode(cfg),
