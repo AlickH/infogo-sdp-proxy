@@ -142,7 +142,7 @@ final class MainWindowController: NSWindowController {
 /// 左侧为侧边栏 `NSHostingController`（关闭 sceneBridgingOptions 避免抢占标题栏），
 /// 右侧为详情区 `NSHostingController`（保留 `.all` 桥接各业务页的 `.navigationTitle` / `.toolbar` / `.searchable`）。
 @MainActor
-final class MainSplitViewController: NSSplitViewController {
+final class MainSplitViewController: NSSplitViewController, NSToolbarDelegate {
     let state = MainWindowState()
     private let sidebarHostingVC: NSHostingController<SidebarRootView>
     private let detailHostingVC: NSHostingController<MainDetailView>
@@ -151,6 +151,14 @@ final class MainSplitViewController: NSSplitViewController {
     private var toolbarCancellables = Set<AnyCancellable>()
     private var selectionCancellable: AnyCancellable?
     private var isUpdatingToolbarItems = false
+    private lazy var fallbackToolbar: NSToolbar = {
+        let tb = NSToolbar(identifier: "FlameFallbackToolbar")
+        tb.delegate = self
+        tb.displayMode = .iconOnly
+        tb.allowsUserCustomization = false
+        tb.autosavesConfiguration = false
+        return tb
+    }()
 
     init(model: AppModel) {
         self.sidebarHostingVC = NSHostingController(rootView: SidebarRootView(state: state))
@@ -262,7 +270,20 @@ final class MainSplitViewController: NSSplitViewController {
     }
 
     private func ensureSidebarToolbarItems() {
-        guard !isUpdatingToolbarItems, let toolbar = view.window?.toolbar else { return }
+        guard !isUpdatingToolbarItems, let window = view.window else { return }
+
+        // 当当前业务页（如 解密/诊断/通用/设置）没有声明 SwiftUI `.toolbar` 时，
+        // SwiftUI 的 HostingToolbar 会把 `window.toolbar` 置为 nil，导致窗口退化成细标题栏并丢失侧边栏按钮。
+        // 此时挂回兜底的原生 NSToolbar，保持所有页面的统一大标题栏高度与左侧边栏按钮一致。
+        if window.toolbar == nil {
+            isUpdatingToolbarItems = true
+            window.toolbar = fallbackToolbar
+            window.toolbarStyle = .unified
+            isUpdatingToolbarItems = false
+            return
+        }
+
+        guard let toolbar = window.toolbar else { return }
         let ids = toolbar.items.map(\.itemIdentifier)
         if ids.count >= 3,
            ids[0] == .flexibleSpace,
@@ -288,6 +309,31 @@ final class MainSplitViewController: NSSplitViewController {
         toolbar.insertItem(withItemIdentifier: .sidebarTrackingSeparator, at: 0)
         toolbar.insertItem(withItemIdentifier: .toggleSidebar, at: 0)
         toolbar.insertItem(withItemIdentifier: .flexibleSpace, at: 0)
+    }
+
+    // MARK: - NSToolbarDelegate（无 SwiftUI .toolbar 页面的兜底工具栏）
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.flexibleSpace, .toggleSidebar, .sidebarTrackingSeparator]
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.flexibleSpace, .toggleSidebar, .sidebarTrackingSeparator]
+    }
+
+    func toolbar(
+        _ toolbar: NSToolbar,
+        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        if itemIdentifier == .sidebarTrackingSeparator {
+            return NSTrackingSeparatorToolbarItem(
+                identifier: .sidebarTrackingSeparator,
+                splitView: splitView,
+                dividerIndex: 0
+            )
+        }
+        return nil
     }
 }
 
