@@ -65,6 +65,30 @@ struct CaptureConfig: Equatable {
                                        issues: &issues)
                     .map { $0.trimmingCharacters(in: .whitespaces) }
                     .filter { !$0.isEmpty })
+            if let logicRaw = filterRaw["logic"] as? String,
+               let logic = CaptureFilter.Logic(rawValue: logicRaw.lowercased()) {
+                config.filter.logic = logic
+            }
+            config.filter.hostContains = (filterRaw["host-contains"] as? String) ?? ""
+            config.filter.queryContains = (filterRaw["query-contains"] as? String) ?? ""
+            if let schemeRaw = filterRaw["scheme"] as? String, !schemeRaw.isEmpty {
+                config.filter.scheme = schemeRaw.lowercased()
+            }
+            if let classRaw = filterRaw["status-class"] as? String, !classRaw.isEmpty {
+                config.filter.statusClass = classRaw.lowercased()
+            }
+            config.filter.requestHeaderContains =
+                (filterRaw["request-header-contains"] as? String) ?? ""
+            config.filter.responseHeaderContains =
+                (filterRaw["response-header-contains"] as? String) ?? ""
+            config.filter.processNameContains =
+                (filterRaw["process-contains"] as? String) ?? ""
+            config.filter.minDurationMs = Self.optionalInt(filterRaw["min-duration-ms"])
+            config.filter.maxDurationMs = Self.optionalInt(filterRaw["max-duration-ms"])
+            config.filter.minResponseBodyBytes =
+                Self.optionalInt(filterRaw["min-response-body-bytes"])
+            config.filter.maxResponseBodyBytes =
+                Self.optionalInt(filterRaw["max-response-body-bytes"])
             if filterRaw["statuses"] != nil, config.filter.statuses.isEmpty {
                 issues.append(.warning("capture.filter.statuses",
                                        "状态码列表为空或无法解析，等同不限制"))
@@ -184,6 +208,13 @@ struct CaptureConfig: Equatable {
     }
 
     /// 原始配置值是否为负数（与 `ConfigValue.int` 接受的 Int/Double/字符串一致）。
+    private static func optionalInt(_ value: Any?) -> Int? {
+        if let int = value as? Int { return int >= 0 ? int : nil }
+        if let number = value as? NSNumber, number.intValue >= 0 { return number.intValue }
+        if let text = value as? String, let parsed = Int(text), parsed >= 0 { return parsed }
+        return nil
+    }
+
     private static func isNegativeNumber(_ raw: [String: Any], _ key: String) -> Bool {
         guard let value = raw[key] else { return false }
         if let int = value as? Int { return int < 0 }

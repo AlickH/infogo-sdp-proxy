@@ -168,12 +168,15 @@ private final class RequestsFilterModel: ObservableObject {
     @Published var onlyInspectableHTTP = false
     @Published var selectedDeviceID: String? = nil
     @Published var selectedAppName: String? = nil
+    /// 当前应用的保存过滤器表达式（抓包页保存、请求页应用，同一判定口径）。
+    @Published var appliedExpression: CaptureFilter? = nil
+    @Published var appliedSavedFilterName: String? = nil
     @Published private(set) var availableDevices: [RequestDeviceOption] = [RequestDeviceResolver.selfOption]
     @Published private(set) var availableApps: [String] = []
     @Published private(set) var helperAvailable: Bool = false
 
     var hasActiveSourceFilter: Bool {
-        selectedDeviceID != nil || selectedAppName != nil
+        selectedDeviceID != nil || selectedAppName != nil || appliedExpression != nil
     }
 
     var selectedDeviceOption: RequestDeviceOption? {
@@ -187,6 +190,8 @@ private final class RequestsFilterModel: ObservableObject {
     func clearSourceFilters() {
         selectedDeviceID = nil
         selectedAppName = nil
+        appliedExpression = nil
+        appliedSavedFilterName = nil
     }
 
     func updateOptions(
@@ -238,6 +243,9 @@ private struct RequestsFilterToolbarLeaf: View {
         }
         if let app = filterModel.selectedAppName {
             parts.append("应用：\(app)")
+        }
+        if let name = filterModel.appliedSavedFilterName {
+            parts.append("过滤器：\(name)")
         }
         return parts.isEmpty ? "按来源设备或应用筛选请求" : "当前筛选：\(parts.joined(separator: " · "))"
     }
@@ -418,6 +426,36 @@ private final class RequestsFilterMenuPresenter: NSObject, ObservableObject {
             }
         }
 
+        let savedFilters = MITMSettings.savedCaptureFilters
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem.sectionHeader(title: "保存的过滤器"))
+        if savedFilters.isEmpty {
+            let emptyItem = NSMenuItem(title: "暂无（在抓包页筛选栏保存）", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            menu.addItem(emptyItem)
+        } else {
+            for saved in savedFilters {
+                menu.addItem(makeMenuItem(
+                    title: saved.name,
+                    symbol: "line.3.horizontal.decrease.circle",
+                    appearance: appearance,
+                    action: #selector(selectSavedFilter(_:)),
+                    representedObject: saved.id,
+                    selected: filterModel.appliedSavedFilterName == saved.name
+                ))
+            }
+            if filterModel.appliedExpression != nil {
+                menu.addItem(makeMenuItem(
+                    title: "清除已应用过滤器",
+                    symbol: "xmark.circle",
+                    appearance: appearance,
+                    action: #selector(clearSavedFilter(_:)),
+                    representedObject: nil,
+                    selected: false
+                ))
+            }
+        }
+
         let origin = NSPoint(x: 0, y: anchor.bounds.height + 6)
         menu.popUp(positioning: nil, at: origin, in: anchor)
     }
@@ -434,6 +472,28 @@ private final class RequestsFilterMenuPresenter: NSObject, ObservableObject {
         } else {
             filterModel.selectedDeviceID = nil
         }
+    }
+
+    @objc private func selectSavedFilter(_ sender: NSMenuItem) {
+        guard let filterModel = activeFilterModel,
+              let savedID = sender.representedObject as? String,
+              let saved = MITMSettings.savedCaptureFilters.first(where: { $0.id == savedID }) else { return }
+        if filterModel.appliedSavedFilterName == saved.name {
+            filterModel.appliedExpression = nil
+            filterModel.appliedSavedFilterName = nil
+        } else {
+            var expression = saved.filter
+            expression.hideApple = false
+            expression.hideCrashReporters = false
+            filterModel.appliedExpression = expression
+            filterModel.appliedSavedFilterName = saved.name
+        }
+    }
+
+    @objc private func clearSavedFilter(_ sender: NSMenuItem) {
+        guard let filterModel = activeFilterModel else { return }
+        filterModel.appliedExpression = nil
+        filterModel.appliedSavedFilterName = nil
     }
 
     @objc private func selectApp(_ sender: NSMenuItem) {
@@ -1265,6 +1325,24 @@ private struct RequestsTableContainer: View {
             if let selectedDeviceID, rowDevID != selectedDeviceID { return false }
             let rowApp = RequestDeviceResolver.appDisplayName(for: row)
             if let selectedAppName, rowApp != selectedAppName { return false }
+            if let expression = filterModel.appliedExpression {
+                var probe = CaptureFilterProbe()
+                probe.url = row.fullURL ?? row.target
+                probe.host = row.host
+                if let question = probe.url.firstIndex(of: "?") {
+                    probe.query = String(probe.url[probe.url.index(after: question)...])
+                }
+                probe.method = row.method ?? ""
+                if let schemeEnd = probe.url.range(of: "://") {
+                    probe.scheme = String(probe.url[probe.url.startIndex..<schemeEnd.lowerBound])
+                }
+                probe.status = row.statusCode
+                probe.durationMs = row.ended ? Int((row.duration * 1000).rounded()) : nil
+                probe.requestBodySize = Int(clamping: row.bytesOut)
+                probe.responseBodySize = Int(clamping: row.bytesIn)
+                probe.processName = row.processName ?? rowApp
+                if !expression.matches(probe: probe) { return false }
+            }
             if !q.isEmpty {
                 if row.searchBlob.contains(q) { return true }
                 if let devName = deviceNameByID[rowDevID], devName.contains(q) { return true }

@@ -12,7 +12,13 @@ import Foundation
 ///
 /// 默认排除 Apple / iCloud / 崩溃上报这些「噪声但大量」的目标：它们占请求
 /// 数的绝大多数，对排查没有帮助，还会让真正关心的请求被挤掉。用户可以关掉。
-struct CaptureFilter: Equatable {
+struct CaptureFilter: Equatable, Codable {
+    /// 表达式维度的组合方式。噪声隐藏（hideApple 等）始终按 AND 生效，不受此影响。
+    enum Logic: String, Equatable, Codable, Sendable {
+        case and
+        case or
+    }
+
     /// 隐藏 Apple / iCloud / App Store 相关域名。
     var hideApple = true
     /// 隐藏崩溃上报与统计域名。
@@ -28,47 +34,162 @@ struct CaptureFilter: Equatable {
     /// 只保留 GraphQL operation 名命中任一项的事务；空表示不限制。
     /// 批次事务的 operation 为逗号拼接，任一分量命中即可保留。
     var graphqlOperations: Set<String> = []
+    /// 维度组合逻辑，默认 AND。
+    var logic: Logic = .and
+    /// Host 包含（不区分大小写子串）；空表示不限制。
+    var hostContains: String = ""
+    /// Query 串包含（不区分大小写子串）；空表示不限制。
+    var queryContains: String = ""
+    /// 协议（http/https）；nil 表示不限制。
+    var scheme: String?
+    /// 状态码段（2xx/3xx/4xx/5xx）；nil 表示不限制，与 statuses 可叠加。
+    var statusClass: String?
+    /// 请求头行子串（`Name: Value` 拼接后不区分大小写匹配）；空表示不限制。
+    var requestHeaderContains: String = ""
+    /// 响应头行子串；空表示不限制。
+    var responseHeaderContains: String = ""
+    /// 时长下限（毫秒，含端点）；nil 表示不限制。
+    var minDurationMs: Int?
+    /// 时长上限（毫秒，含端点）；nil 表示不限制。
+    var maxDurationMs: Int?
+    /// 响应正文大小下限（字节，含端点）；nil 表示不限制。
+    var minResponseBodyBytes: Int?
+    /// 响应正文大小上限（字节，含端点）；nil 表示不限制。
+    var maxResponseBodyBytes: Int?
+    /// 发起进程名包含（不区分大小写子串）；空表示不限制。
+    var processNameContains: String = ""
 
-    /// 判断一条事务是否应该被记录。
-    ///
-    /// - Parameter transaction: 已填充请求信息的事务（响应可能还没到）。
+    /// 是否设置了任一表达式维度（UI 判断「表达式是否生效」用）。
+    var hasActiveExpression: Bool {
+        !keywords.isEmpty || pattern != nil || !methods.isEmpty || !statuses.isEmpty
+            || !graphqlOperations.isEmpty || !hostContains.isEmpty
+            || !queryContains.isEmpty || scheme != nil || statusClass != nil
+            || !requestHeaderContains.isEmpty || !responseHeaderContains.isEmpty
+            || minDurationMs != nil || maxDurationMs != nil
+            || minResponseBodyBytes != nil || maxResponseBodyBytes != nil
+            || !processNameContains.isEmpty
+    }
+
+    /// 判断一条事务是否应该被记录（不带头信息时头维度放行）。
     func matches(_ transaction: HTTPTransaction) -> Bool {
-        let url = transaction.request.url
+        matches(transaction, headers: nil)
+    }
 
+    /// 判断一条事务是否应该被记录。头维度需要 `headers` 才判定；
+    /// 落盘路径在事务完成阶段传入，界面路径由调用方按可用数据构造探针。
+    func matches(_ transaction: HTTPTransaction, headers: StoredHeaders?) -> Bool {
+        var probe = CaptureFilterProbe()
+        probe.url = transaction.request.url
+        probe.host = transaction.request.host
+        probe.query = Self.query(of: transaction.request.path)
+        probe.method = transaction.request.method
+        probe.scheme = transaction.request.scheme
+        probe.status = transaction.response?.status
+        probe.durationMs = transaction.durationMs
+        probe.requestBodySize = transaction.requestBody?.originalSize
+        probe.responseBodySize = transaction.responseBody?.originalSize
+        probe.graphqlOperation = transaction.graphqlOperation
+        probe.processName = transaction.processName
+        if let headers {
+            probe.requestHeaders = headers.request.map { "\($0.name): \($0.value)" }
+            probe.responseHeaders = headers.response.map { "\($0.name): \($0.value)" }
+        }
+        return matches(probe: probe)
+    }
+
+    /// 探针评估：落盘过滤与 UI 过滤共用同一口径。
+    ///
+    /// 响应未到达（status/duration/bodySize 为 nil）时对应维度放行——进行中
+    /// 的事务不能因响应维度过滤而从列表消失。头维度同理：lines 为 nil 表示
+    /// 调用方没有头数据，放行；空数组表示已加载且无头，不匹配。
+    func matches(probe: CaptureFilterProbe) -> Bool {
+        if hideApple, Self.isAppleHost(probe.host) { return false }
+        if hideCrashReporters, Self.isCrashReporter(probe.host) { return false }
+        var dims: [Bool] = []
+        if !keywords.isEmpty {
+            dims.append(Self.containsAnyKeyword(probe.url, keywords: keywords))
+        }
+        if let pattern {
+            dims.append(WildcardMatch.matches(pattern, probe.url, caseSensitive: false))
+        }
         if !methods.isEmpty {
-            let m = transaction.request.method
-            if !methods.contains(m) && !methods.contains(m.uppercased()) {
-                return false
-            }
+            dims.append(methods.contains(probe.method)
+                || methods.contains(probe.method.uppercased()))
         }
         if !statuses.isEmpty {
-            // 响应还没到的请求不能断言状态，先保留——否则「进行中」列表会
-            // 因为状态过滤而空白，用户看不到正在发生的请求。
-            if let status = transaction.response?.status, !statuses.contains(status) {
-                return false
-            }
+            dims.append(probe.status.map { statuses.contains($0) } ?? true)
+        }
+        if let statusClass, let range = Self.statusClassRange(statusClass) {
+            dims.append(probe.status.map { range.contains($0) } ?? true)
+        }
+        if !hostContains.isEmpty {
+            dims.append(probe.host.lowercased().contains(hostContains.lowercased()))
+        }
+        if !queryContains.isEmpty {
+            dims.append(probe.query.lowercased().contains(queryContains.lowercased()))
+        }
+        if let scheme {
+            dims.append(probe.scheme.lowercased() == scheme.lowercased())
         }
         if !graphqlOperations.isEmpty {
-            guard let operation = transaction.graphqlOperation, !operation.isEmpty else {
-                return false
-            }
-            let parts = operation.split(separator: ",")
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-            guard parts.contains(where: { graphqlOperations.contains($0) }) else {
-                return false
-            }
-        }
-        if hideApple, Self.isAppleHost(transaction.request.host) { return false }
-        if hideCrashReporters, Self.isCrashReporter(transaction.request.host) { return false }
-        if !keywords.isEmpty {
-            guard Self.containsAnyKeyword(url, keywords: keywords) else {
-                return false
+            if let operation = probe.graphqlOperation, !operation.isEmpty {
+                let parts = operation.split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                dims.append(parts.contains(where: { graphqlOperations.contains($0) }))
+            } else {
+                dims.append(false)
             }
         }
-        if let pattern, !WildcardMatch.matches(pattern, url, caseSensitive: false) {
-            return false
+        if !requestHeaderContains.isEmpty {
+            dims.append(Self.headerLinesContain(probe.requestHeaders,
+                                                needle: requestHeaderContains))
         }
-        return true
+        if !responseHeaderContains.isEmpty {
+            dims.append(Self.headerLinesContain(probe.responseHeaders,
+                                                needle: responseHeaderContains))
+        }
+        if let minDurationMs {
+            dims.append(probe.durationMs.map { $0 >= minDurationMs } ?? true)
+        }
+        if let maxDurationMs {
+            dims.append(probe.durationMs.map { $0 <= maxDurationMs } ?? true)
+        }
+        if let minResponseBodyBytes {
+            dims.append(probe.responseBodySize.map { $0 >= minResponseBodyBytes } ?? true)
+        }
+        if let maxResponseBodyBytes {
+            dims.append(probe.responseBodySize.map { $0 <= maxResponseBodyBytes } ?? true)
+        }
+        if !processNameContains.isEmpty {
+            dims.append(probe.processName?.lowercased()
+                .contains(processNameContains.lowercased()) ?? false)
+        }
+        guard !dims.isEmpty else { return true }
+        return logic == .or ? dims.contains(true) : dims.allSatisfy { $0 }
+    }
+
+    private static func query(of path: String) -> String {
+        guard let question = path.firstIndex(of: "?") else { return "" }
+        return String(path[path.index(after: question)...])
+    }
+
+    private static func statusClassRange(_ text: String) -> Range<Int>? {
+        switch text.lowercased().trimmingCharacters(in: .whitespaces) {
+        case "1xx": return 100..<200
+        case "2xx": return 200..<300
+        case "3xx": return 300..<400
+        case "4xx": return 400..<500
+        case "5xx": return 500..<600
+        default: return nil
+        }
+    }
+
+    /// 头行子串匹配：lines 为 nil（无数据）放行；needle 自己先小写化一次。
+    private static func headerLinesContain(_ lines: [String]?,
+                                           needle: String) -> Bool {
+        guard let lines else { return true }
+        let lowered = needle.lowercased()
+        return lines.contains { $0.lowercased().contains(lowered) }
     }
 
     /// 关键词过滤对 URL 生效；这里单独暴露给「输入关键词时实时过滤 UI 列表」。
@@ -227,4 +348,30 @@ struct CaptureFilter: Equatable {
         }
         return false
     }
+}
+
+/// 供 UI 列表（请求行 / 会话记录）构造的归一化过滤输入。
+/// NE 事务、macapp 行模型、落盘记录都投影到这一份，判定口径一致。
+struct CaptureFilterProbe {
+    var url: String = ""
+    var host: String = ""
+    var query: String = ""
+    var method: String = ""
+    var scheme: String = ""
+    var status: Int?
+    var durationMs: Int?
+    var requestBodySize: Int?
+    var responseBodySize: Int?
+    var graphqlOperation: String?
+    var processName: String?
+    /// `Name: Value` 行；nil = 无数据（头维度放行），空数组 = 已加载无头。
+    var requestHeaders: [String]?
+    var responseHeaders: [String]?
+}
+
+/// 一条保存的命名过滤器（UserDefaults 持久化，重启保留）。
+struct SavedCaptureFilter: Codable, Equatable, Identifiable, Sendable {
+    var id: String = UUID().uuidString
+    var name: String
+    var filter: CaptureFilter
 }

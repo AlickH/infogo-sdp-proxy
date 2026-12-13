@@ -54,6 +54,18 @@ struct CapturePane: View {
     @State private var methodFilter = "全部方法"
     @State private var statusFilter: StatusFilter = .all
     @State private var appFilter = "全部应用"
+    @State private var expression: CaptureFilter = {
+        var filter = CaptureFilter()
+        filter.hideApple = false
+        filter.hideCrashReporters = false
+        return filter
+    }()
+    @State private var savedFilters: [SavedCaptureFilter] = []
+    @State private var appliedSavedName = "未应用保存过滤器"
+    @State private var showSaveFilterDialog = false
+    @State private var saveFilterName = ""
+    @State private var headerIndex: [Int: (request: [String], response: [String])] = [:]
+    @State private var headerIndexGeneration = 0
     @State private var selection: Int?
     @State private var detail: CaptureDetail?
     @State private var queryItems: [HTTPBodyDecoder.NameValue] = []
@@ -118,6 +130,90 @@ struct CapturePane: View {
         return out.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
+    /// 界面表达式评估时关闭噪声隐藏（落盘口径由 NE 配置决定，界面只做二次筛选）。
+    private func uiExpression(from filter: CaptureFilter) -> CaptureFilter {
+        var copy = filter
+        copy.hideApple = false
+        copy.hideCrashReporters = false
+        return copy
+    }
+
+    private func probe(for record: CaptureRecord) -> CaptureFilterProbe {
+        var probe = CaptureFilterProbe()
+        probe.url = record.url
+        probe.host = record.host
+        if let question = record.path.firstIndex(of: "?") {
+            probe.query = String(record.path[record.path.index(after: question)...])
+        }
+        probe.method = record.method
+        probe.scheme = record.scheme
+        probe.status = record.status
+        probe.durationMs = record.durationMs
+        probe.requestBodySize = record.requestBody?.originalSize
+        probe.responseBodySize = record.responseBody?.originalSize
+        probe.processName = record.processName
+        if let lines = headerIndex[record.sequence] {
+            probe.requestHeaders = lines.request
+            probe.responseHeaders = lines.response
+        }
+        return probe
+    }
+
+    /// 头维度生效时异步补齐全部记录的头行索引（只读头文件经 detail）。
+    private func loadHeaderIndexIfNeeded() {
+        guard expression.hasActiveExpression,
+              !expression.requestHeaderContains.isEmpty || !expression.responseHeaderContains.isEmpty,
+              let dir = sessionDirectory, !records.isEmpty else { return }
+        let missing = records.filter { headerIndex[$0.sequence] == nil }
+        guard !missing.isEmpty else { return }
+        headerIndexGeneration += 1
+        let gen = headerIndexGeneration
+        let snapshot = missing
+        DispatchQueue.global(qos: .userInitiated).async {
+            var loaded: [Int: (request: [String], response: [String])] = [:]
+            for record in snapshot {
+                let detail = CaptureReader.detail(of: record, in: dir)
+                loaded[record.sequence] = (
+                    detail.headers?.request.map { "\($0.name): \($0.value)" } ?? [],
+                    detail.headers?.response.map { "\($0.name): \($0.value)" } ?? []
+                )
+            }
+            DispatchQueue.main.async {
+                guard gen == headerIndexGeneration else { return }
+                headerIndex.merge(loaded) { _, new in new }
+            }
+        }
+    }
+
+    private func optionalIntBinding(_ keyPath: WritableKeyPath<CaptureFilter, Int?>) -> Binding<String> {
+        Binding(
+            get: { expression[keyPath: keyPath].map(String.init) ?? "" },
+            set: { text in
+                let trimmed = text.trimmingCharacters(in: .whitespaces)
+                expression[keyPath: keyPath] = trimmed.isEmpty ? nil : Int(trimmed)
+            }
+        )
+    }
+
+    private func saveCurrentFilter() {
+        let name = saveFilterName.trimmingCharacters(in: .whitespaces)
+        let finalName = name.isEmpty ? "过滤器 \(savedFilters.count + 1)" : name
+        let entry = SavedCaptureFilter(name: finalName, filter: expression)
+        savedFilters.append(entry)
+        MITMSettings.setSavedCaptureFilters(savedFilters)
+        toolbarFilter?.savedFilters = savedFilters
+        appliedSavedName = finalName
+        saveFilterName = ""
+    }
+
+    private func deleteAppliedSavedFilter() {
+        guard let entry = savedFilters.first(where: { $0.name == appliedSavedName }) else { return }
+        savedFilters.removeAll { $0.id == entry.id }
+        MITMSettings.setSavedCaptureFilters(savedFilters)
+        toolbarFilter?.savedFilters = savedFilters
+        appliedSavedName = "未应用保存过滤器"
+    }
+
     private var filteredRecords: [CaptureRecord] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return records.filter { record in
@@ -125,6 +221,10 @@ struct CapturePane: View {
                 return false
             }
             if appFilter != "全部应用", record.processName != appFilter {
+                return false
+            }
+            if expression.hasActiveExpression,
+               !expression.matches(probe: probe(for: record)) {
                 return false
             }
             switch statusFilter {
@@ -192,6 +292,7 @@ struct CapturePane: View {
         .navigationTitle(embeddedInHub ? "抓包" : "解密抓包")
         .onAppear {
             syncFromToolbarFilter()
+            savedFilters = MITMSettings.savedCaptureFilters
             reloadSessions()
             refreshCaptureStatus()
             if !embeddedInHub {
@@ -216,6 +317,18 @@ struct CapturePane: View {
         .onReceive(toolbarFilter?.$appFilter.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { app in
             if appFilter != app { appFilter = app }
         }
+        .onReceive(toolbarFilter?.$appliedSavedFilter.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { saved in
+            if let saved {
+                expression = uiExpression(from: saved.filter)
+                appliedSavedName = saved.name
+            } else {
+                expression = uiExpression(from: CaptureFilter())
+                appliedSavedName = "未应用保存过滤器"
+            }
+        }
+        .onChange(of: expression.requestHeaderContains) { _, _ in loadHeaderIndexIfNeeded() }
+        .onChange(of: expression.responseHeaderContains) { _, _ in loadHeaderIndexIfNeeded() }
+        .onChange(of: records.count) { _, _ in loadHeaderIndexIfNeeded() }
         .onChange(of: availableApps) { _, apps in
             if let toolbarFilter, toolbarFilter.availableApps != apps {
                 toolbarFilter.availableApps = apps
@@ -246,6 +359,13 @@ struct CapturePane: View {
         }
         .sheet(item: $composerDraft) { draft in
             RequestComposerSheet(draft: draft)
+        }
+        .alert("保存当前过滤器", isPresented: $showSaveFilterDialog) {
+            TextField("过滤器名称", text: $saveFilterName)
+            Button("保存") { saveCurrentFilter() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将当前多维表达式保存为命名过滤器，抓包页与请求页均可应用，重启后保留。")
         }
         .sheet(item: $diffStore.activeComparison) { pair in
             MITMDiffSheet(initialPair: pair)
@@ -403,9 +523,95 @@ struct CapturePane: View {
         .background(.quaternary.opacity(0.18))
     }
 
+    /// 多维表达式编辑行：主机/响应头包含、时长与响应大小区间、AND/OR、保存与应用。
+    private var expressionRow: some View {
+        HStack(spacing: 8) {
+            TextField("主机包含", text: $expression.hostContains)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 10.5, design: .monospaced))
+                .frame(width: 110)
+                .help("按 Host 子串筛选（不区分大小写）")
+            TextField("响应头包含，如 token", text: $expression.responseHeaderContains)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 10.5, design: .monospaced))
+                .frame(width: 170)
+                .help("匹配响应头行（Name: Value）")
+            TextField("时长 ≥ ms", text: optionalIntBinding(\CaptureFilter.minDurationMs))
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 10.5, design: .monospaced))
+                .frame(width: 92)
+                .help("最小耗时（毫秒），留空不限")
+            TextField("大小 ≥ KB", text: Binding(
+                get: { (expression.minResponseBodyBytes ?? 0) > 0 ? String((expression.minResponseBodyBytes ?? 0) / 1024) : "" },
+                set: { text in
+                    let trimmed = text.trimmingCharacters(in: .whitespaces)
+                    expression.minResponseBodyBytes = trimmed.isEmpty ? nil : Int(trimmed).map { $0 * 1024 }
+                }))
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 10.5, design: .monospaced))
+                .frame(width: 86)
+                .help("响应正文最小大小（KB），留空不限")
+            TextField("大小 ≤ KB", text: Binding(
+                get: { (expression.maxResponseBodyBytes ?? 0) > 0 ? String((expression.maxResponseBodyBytes ?? 0) / 1024) : "" },
+                set: { text in
+                    let trimmed = text.trimmingCharacters(in: .whitespaces)
+                    expression.maxResponseBodyBytes = trimmed.isEmpty ? nil : Int(trimmed).map { $0 * 1024 }
+                }))
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 10.5, design: .monospaced))
+                .frame(width: 86)
+                .help("响应正文最大大小（KB），留空不限")
+            Picker("", selection: $expression.logic) {
+                Text("AND").tag(CaptureFilter.Logic.and)
+                Text("OR").tag(CaptureFilter.Logic.or)
+            }
+            .labelsHidden()
+            .frame(width: 74)
+            .help("多维条件组合方式")
+            Picker("", selection: $appliedSavedName) {
+                Text("未应用保存过滤器").tag("未应用保存过滤器")
+                ForEach(savedFilters) { saved in
+                    Text(saved.name).tag(saved.name)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 140)
+            .onChange(of: appliedSavedName) { _, name in
+                if let saved = savedFilters.first(where: { $0.name == name }) {
+                    expression = uiExpression(from: saved.filter)
+                }
+            }
+            .help("应用已保存的过滤器")
+            Button("保存过滤器") {
+                saveFilterName = ""
+                showSaveFilterDialog = true
+            }
+            .buttonStyle(.borderless)
+            .font(.system(size: 10.5))
+            if appliedSavedName != "未应用保存过滤器" {
+                Button {
+                    deleteAppliedSavedFilter()
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .help("删除当前应用的保存过滤器")
+            }
+            if expression.hasActiveExpression {
+                Button("清除表达式") {
+                    expression = uiExpression(from: CaptureFilter())
+                    appliedSavedName = "未应用保存过滤器"
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 10.5))
+            }
+        }
+    }
+
     // MARK: - 列表筛选栏（含会话内全文搜索）
 
     private var filterBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
         HStack(spacing: 8) {
             HStack(spacing: 4) {
                 Image(systemName: "magnifyingglass")
@@ -465,6 +671,8 @@ struct CapturePane: View {
             .labelsHidden()
             .frame(width: 110)
             .help("按发起应用筛选")
+        }
+        expressionRow
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)

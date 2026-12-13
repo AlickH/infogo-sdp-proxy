@@ -285,6 +285,84 @@ struct TrailersGraphQLSelfTest {
               "outcome=\(outcome) records=\(records.map { $0.graphqlOperation ?? "nil" })")
         recorder.stop()
 
+        print("== CaptureFilter 多维表达式 ==")
+        var probe = CaptureFilterProbe()
+        probe.url = "https://api.example.com/users?id=42"
+        probe.host = "api.example.com"
+        probe.query = "id=42"
+        probe.method = "GET"
+        probe.scheme = "https"
+        probe.status = 200
+        probe.durationMs = 1500
+        probe.responseBodySize = 2048
+        probe.requestBodySize = 0
+        probe.processName = "curl"
+        probe.responseHeaders = ["Content-Type: application/json", "Authorization: Bearer token-123"]
+
+        var byResponseHeader = CaptureFilter()
+        byResponseHeader.hideApple = false
+        byResponseHeader.hideCrashReporters = false
+        byResponseHeader.responseHeaderContains = "bearer token"
+        check("按响应头包含命中", byResponseHeader.matches(probe: probe))
+        byResponseHeader.responseHeaderContains = "x-missing"
+        check("按响应头包含未命中排除", !byResponseHeader.matches(probe: probe))
+
+        var byDuration = CaptureFilter()
+        byDuration.hideApple = false
+        byDuration.hideCrashReporters = false
+        byDuration.minDurationMs = 1000
+        check("按时长大于阈值命中", byDuration.matches(probe: probe))
+        byDuration.minDurationMs = 2000
+        check("按时长大于阈值未命中排除", !byDuration.matches(probe: probe))
+
+        var bySize = CaptureFilter()
+        bySize.hideApple = false
+        bySize.hideCrashReporters = false
+        bySize.minResponseBodyBytes = 1024
+        bySize.maxResponseBodyBytes = 4096
+        check("按正文大小区间命中", bySize.matches(probe: probe))
+        bySize.maxResponseBodyBytes = 1024
+        check("按正文大小区间未命中排除", !bySize.matches(probe: probe))
+
+        var orFilter = CaptureFilter()
+        orFilter.hideApple = false
+        orFilter.hideCrashReporters = false
+        orFilter.logic = .or
+        orFilter.hostContains = "other.example.com"
+        orFilter.minDurationMs = 1000
+        check("OR 组合任一维度命中即保留", orFilter.matches(probe: probe))
+        orFilter.minDurationMs = 5000
+        check("OR 组合全未命中排除", !orFilter.matches(probe: probe))
+
+        var byProcess = CaptureFilter()
+        byProcess.hideApple = false
+        byProcess.hideCrashReporters = false
+        byProcess.processNameContains = "CURL"
+        check("按发起应用包含命中", byProcess.matches(probe: probe))
+        byProcess.processNameContains = "safari"
+        check("按发起应用包含未命中排除", !byProcess.matches(probe: probe))
+
+        var byClass = CaptureFilter()
+        byClass.hideApple = false
+        byClass.hideCrashReporters = false
+        byClass.statusClass = "2xx"
+        check("按状态码段命中", byClass.matches(probe: probe))
+        byClass.statusClass = "5xx"
+        check("按状态码段未命中排除", !byClass.matches(probe: probe))
+
+        // 保存过滤器 Codable 往返
+        var savedFilter = CaptureFilter()
+        savedFilter.logic = .or
+        savedFilter.minDurationMs = 1000
+        savedFilter.responseHeaderContains = "token"
+        let saved = SavedCaptureFilter(name: "慢请求", filter: savedFilter)
+        if let data = try? JSONEncoder().encode([saved]),
+           let decoded = try? JSONDecoder().decode([SavedCaptureFilter].self, from: data) {
+            check("保存过滤器往返", decoded.first == saved)
+        } else {
+            check("保存过滤器往返", false)
+        }
+
         print("")
         print(failed == 0 ? "全部通过（\(passed)）" : "失败 \(failed) / 通过 \(passed)")
         exit(failed == 0 ? 0 : 1)

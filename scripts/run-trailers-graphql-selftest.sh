@@ -13,6 +13,7 @@ xcrun swiftc -swift-version 6 -O -suppress-warnings -parse-as-library \
     ne/HTTP/HTTPBodyDecoder.swift \
     ne/HTTP/HTTP1Head.swift \
     ne/HTTP/HTTPTransaction.swift \
+    ne/HTTP/WebSocketFrameTap.swift \
     ne/Capture/TransactionStore.swift \
     ne/Capture/HeaderStore.swift \
     ne/Capture/BodyStore.swift \

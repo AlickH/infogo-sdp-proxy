@@ -132,6 +132,8 @@ targets:
       - path: "ne/Capture/HARExport.swift"
       - path: "ne/Capture/BodyStore.swift"
       - path: "ne/Capture/HeaderStore.swift"
+      - path: "ne/Capture/CaptureFilter.swift"
+      - path: "ne/Merged/Rule/WildcardMatch.swift"
       - path: "macapp/SnapshotTour.swift"
       - path: "macapp/TSManager.swift"
       - path: "macapp/Views.swift"

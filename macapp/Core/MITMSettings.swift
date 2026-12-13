@@ -272,6 +272,7 @@ enum MITMSettings {
         static let serverCerts = "mitm.serverCerts"
         static let maskSensitiveHeaders = "mitm.maskSensitiveHeaders"
         static let caP12 = "mitm.caP12"
+        static let savedCaptureFilters = "mitm.savedCaptureFilters"
         static let caPassphrase = "mitm.caPassphrase"
     }
 
@@ -448,6 +449,23 @@ enum MITMSettings {
             .filter(\.enabled)
             .map { $0.pattern.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
+    }
+
+    /// 保存的命名过滤器（抓包页与请求页共用，重启保留）。
+    static var savedCaptureFilters: [SavedCaptureFilter] {
+        guard let data = UserDefaults.standard.data(forKey: Key.savedCaptureFilters),
+              let decoded = try? JSONDecoder().decode([SavedCaptureFilter].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    static func setSavedCaptureFilters(_ filters: [SavedCaptureFilter]) {
+        if let data = try? JSONEncoder().encode(filters) {
+            UserDefaults.standard.set(data, forKey: Key.savedCaptureFilters)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Key.savedCaptureFilters)
+        }
     }
 
     /// 结构化改写规则列表（由 `rewriteText` JSON 双向解析）。

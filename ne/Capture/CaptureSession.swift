@@ -154,7 +154,16 @@ final class CaptureRecorder: @unchecked Sendable {
             lock.unlock()
             return .inactive
         }
-        if !filter.matches(transaction) {
+        let storedHeaders: StoredHeaders?
+        if (!filter.requestHeaderContains.isEmpty || !filter.responseHeaderContains.isEmpty),
+           let headersRef = transaction.headers {
+            storedHeaders = HeaderStore.load(
+                key: headersRef.key,
+                root: dir.appendingPathComponent("headers", isDirectory: true))
+        } else {
+            storedHeaders = nil
+        }
+        if !filter.matches(transaction, headers: storedHeaders) {
             session.filteredCount += 1
             meta = session
             lock.unlock()

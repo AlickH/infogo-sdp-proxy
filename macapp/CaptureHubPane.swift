@@ -39,6 +39,9 @@ final class CaptureToolbarFilterModel: ObservableObject {
     @Published var methodFilter: String = "全部方法"
     @Published var statusFilter: CaptureStatusFilter = .all
     @Published var appFilter: String = "全部应用"
+    /// 共享的保存过滤器列表（CapturePane 保存时回填）与当前应用项。
+    @Published var savedFilters: [SavedCaptureFilter] = []
+    @Published var appliedSavedFilter: SavedCaptureFilter?
     /// 由 CapturePane 按当前会话记录回填，供筛选菜单列出可选应用。
     @Published var availableApps: [String] = []
 
@@ -50,7 +53,8 @@ final class CaptureToolbarFilterModel: ObservableObject {
     }
 
     var hasActiveTrafficFilter: Bool {
-        methodFilter != "全部方法" || statusFilter != .all || fullTextSearch || appFilter != "全部应用"
+        methodFilter != "全部方法" || statusFilter != .all || fullTextSearch
+            || appFilter != "全部应用" || appliedSavedFilter != nil
     }
 
     func clearTrafficFilters() {
@@ -58,6 +62,7 @@ final class CaptureToolbarFilterModel: ObservableObject {
         statusFilter = .all
         fullTextSearch = false
         appFilter = "全部应用"
+        appliedSavedFilter = nil
     }
 }
 
@@ -104,6 +109,9 @@ struct CaptureHubPane: View {
                 searchText = ""
                 searchOpen = false
                 filterModel.searchText = ""
+            }
+            .onAppear {
+                filterModel.savedFilters = MITMSettings.savedCaptureFilters
             }
     }
 }
@@ -230,6 +238,34 @@ private struct CaptureFilterToolbarLeaf: View {
                                 Label(app, systemImage: "checkmark")
                             } else {
                                 Text(app)
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+
+                Section("保存的过滤器") {
+                    if filterModel.savedFilters.isEmpty {
+                        Text("暂无保存的过滤器（在抓包筛选栏保存）")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(filterModel.savedFilters) { saved in
+                            Button {
+                                filterModel.appliedSavedFilter = saved
+                            } label: {
+                                if filterModel.appliedSavedFilter?.id == saved.id {
+                                    Label(saved.name, systemImage: "checkmark")
+                                } else {
+                                    Text(saved.name)
+                                }
+                            }
+                        }
+                        if filterModel.appliedSavedFilter != nil {
+                            Button {
+                                filterModel.appliedSavedFilter = nil
+                            } label: {
+                                Text("清除已应用过滤器")
                             }
                         }
                     }
