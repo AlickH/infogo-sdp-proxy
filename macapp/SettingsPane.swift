@@ -412,76 +412,87 @@ struct MITMSettingsPage: View {
             }
 
             Section {
-                Toggle("启用 HTTPS 解密", isOn: Binding(
-                    get: { mitmEnabled },
-                    set: { newValue in
-                        mitmEnabled = newValue
-                        MITMLiveStore.save(enabled: newValue)
-                        refreshCAStatusAsync()
-                    }
-                ))
-                VStack(alignment: .leading, spacing: 2) {
-                    Toggle("跳过服务端证书验证", isOn: Binding(
+                mitmToggleRow(
+                    icon: "lock.shield",
+                    title: "启用 HTTPS 解密",
+                    subtitle: nil,
+                    isOn: Binding(
+                        get: { mitmEnabled },
+                        set: { newValue in
+                            mitmEnabled = newValue
+                            MITMLiveStore.save(enabled: newValue)
+                            refreshCAStatusAsync()
+                        }
+                    )
+                )
+                mitmToggleRow(
+                    icon: "shield.slash",
+                    activeColor: .orange,
+                    title: "跳过服务端证书验证",
+                    subtitle: "允许连接自签名或证书异常的上游站点，会降低安全性，仅建议调试时开启。",
+                    isOn: Binding(
                         get: { mitmSkipServerCertVerify },
                         set: { newValue in
                             mitmSkipServerCertVerify = newValue
                             MITMLiveStore.save(skipServerCertVerify: newValue)
                         }
-                    ))
-                    Text("允许连接自签名或证书异常的上游站点，会降低安全性，仅建议调试时开启。")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Toggle("通过 HTTP/2 进行 HTTPS 解密", isOn: Binding(
+                    )
+                )
+                mitmToggleRow(
+                    icon: "bolt.horizontal",
+                    title: "通过 HTTP/2 进行 HTTPS 解密",
+                    subtitle: "使用 HTTP/2 协议进行 HTTPS 解密，可在高并发下优化性能。",
+                    isOn: Binding(
                         get: { mitmH2 },
                         set: { newValue in
                             mitmH2 = newValue
                             MITMLiveStore.save(h2: newValue)
                         }
-                    ))
-                    Text("使用 HTTP/2 协议进行 HTTPS 解密，可在高并发下优化性能。")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Toggle("自动屏蔽 QUIC", isOn: Binding(
+                    )
+                )
+                mitmToggleRow(
+                    icon: "network.slash",
+                    title: "自动屏蔽 QUIC",
+                    subtitle: "当 QUIC 连接（即 HTTP/3）命中解密名单时，自动阻止该连接，使其回退至 HTTP/2 或 HTTP/1.1 以便解密。",
+                    isOn: Binding(
                         get: { mitmAutoQUICBlock },
                         set: { newValue in
                             mitmAutoQUICBlock = newValue
                             MITMLiveStore.save(autoQUICBlock: newValue)
                         }
-                    ))
-                    Text("当 QUIC 连接（即 HTTP/3）命中解密名单时，自动阻止该连接，使其回退至 HTTP/2 或 HTTP/1.1 以便解密。")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-                Toggle("落盘保存请求/响应内容", isOn: Binding(
-                    get: { mitmCapture },
-                    set: { newValue in
-                        mitmCapture = newValue
-                        MITMLiveStore.save(capture: newValue)
-                    }
-                ))
-                VStack(alignment: .leading, spacing: 2) {
-                    Toggle("抓包头脱敏（隐藏敏感凭证头）", isOn: Binding(
+                    )
+                )
+                mitmToggleRow(
+                    icon: "square.stack.3d.down.right",
+                    title: "落盘保存请求/响应内容",
+                    subtitle: nil,
+                    isOn: Binding(
+                        get: { mitmCapture },
+                        set: { newValue in
+                            mitmCapture = newValue
+                            MITMLiveStore.save(capture: newValue)
+                        }
+                    )
+                )
+                mitmToggleRow(
+                    icon: "eye.slash",
+                    title: "抓包头脱敏（隐藏敏感凭证头）",
+                    subtitle: "默认开启，同时作用于实时请求预览与落盘抓包；关闭后将保留原始明文请求/响应头。",
+                    isOn: Binding(
                         get: { mitmMaskSensitiveHeaders },
                         set: { newValue in
                             mitmMaskSensitiveHeaders = newValue
                             MITMLiveStore.save(maskSensitiveHeaders: newValue)
                         }
-                    ))
-                    Text("默认开启，同时作用于实时请求预览与落盘抓包；关闭后将保留原始明文请求/响应头。")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
+                    )
+                )
             } header: {
                 Text("选项")
             }
 
             Section {
                 mitmNavRow(
-                    icon: "globe",
+                    icon: "scope",
                     title: "解密范围",
                     summary: countSummary(enabled: mitmHostEntries.filter(\.enabled).count,
                                           total: mitmHostEntries.count,
@@ -490,7 +501,7 @@ struct MITMSettingsPage: View {
                     nav.push(.mitmSubpage(.scope))
                 }
                 mitmNavRow(
-                    icon: "checkmark.shield",
+                    icon: "rosette",
                     title: "服务器证书",
                     summary: mitmServerCerts.isEmpty ? "未配置" : "\(mitmServerCerts.count) 项"
                 ) {
@@ -549,6 +560,31 @@ struct MITMSettingsPage: View {
         }
     }
 
+    private func mitmToggleRow(
+        icon: String,
+        activeColor: Color = .accentColor,
+        title: String,
+        subtitle: String?,
+        isOn: Binding<Bool>
+    ) -> some View {
+        Toggle(isOn: isOn) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .frame(width: 20)
+                    .foregroundStyle(isOn.wrappedValue ? activeColor : Color.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 12))
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
     private func mitmNavRow(icon: String, title: String, summary: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 12) {
@@ -589,9 +625,9 @@ struct MITMSettingsPage: View {
 
     private func categoryIcon(_ category: MITMSettings.RewriteCategory) -> String {
         switch category {
-        case .url: return "arrow.triangle.branch"
-        case .header: return "list.bullet.rectangle"
-        case .body: return "doc.text"
+        case .url: return "arrow.triangle.swap"
+        case .header: return "rectangle.topthird.inset.filled"
+        case .body: return "rectangle.bottomhalf.inset.filled"
         case .mock: return "sparkles.rectangle.stack"
         }
     }
