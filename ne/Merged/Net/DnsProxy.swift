@@ -1094,7 +1094,8 @@ final class DnsProxy: @unchecked Sendable {
     private var consecutiveFailures = 0
     private let failureLock = NSLock()
     /// 单次查询整体 deadline（秒），由运行配置覆盖。
-    private var queryDeadline: TimeInterval = 2
+    /// 给 UDP 丢包重传（800ms）与冷缓存 CNAME 链留出余量，仍低于 mDNSResponder 的 5s 超时。
+    private var queryDeadline: TimeInterval = 3
     /// 单上游失败后的冷却时长（秒）。
     private var upstreamCooldownSeconds: TimeInterval = 30
     /// 是否允许在没有任何可用上游时回落物理 DNS。默认关闭：
@@ -1539,10 +1540,18 @@ final class DnsProxy: @unchecked Sendable {
             cooldownLock.unlock()
         } else {
             let failures = (upstreamCooldown[server]?.failures ?? 0) + 1
-            let until = Date().addingTimeInterval(upstreamCooldownSeconds)
-            upstreamCooldown[server] = (failures, until)
-            cooldownLock.unlock()
-            Diag.log("dns", "上游 \(server) 失败 \(failures) 次，冷却 \(Int(upstreamCooldownSeconds))s（域名 \(domain)）")
+            // 单次偶发超时/丢包（常见于 Wi-Fi 或热点抖动）不立即进入 30s 冷却，
+            // 避免把两个健康上游同时打入冷却引发连锁断流；连续失败 ≥2 次再冷却。
+            if failures >= 2 {
+                let until = Date().addingTimeInterval(upstreamCooldownSeconds)
+                upstreamCooldown[server] = (failures, until)
+                cooldownLock.unlock()
+                Diag.log("dns", "上游 \(server) 失败 \(failures) 次，冷却 \(Int(upstreamCooldownSeconds))s（域名 \(domain)）")
+            } else {
+                upstreamCooldown[server] = (failures, .distantPast)
+                cooldownLock.unlock()
+                Diag.log("dns", "上游 \(server) 失败 \(failures) 次（域名 \(domain)）")
+            }
         }
     }
 
@@ -1581,17 +1590,35 @@ final class DnsProxy: @unchecked Sendable {
         }
         guard !targets.isEmpty else { completion(nil); return }
 
+        final class PendingCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var remaining: Int
+            init(_ count: Int) { self.remaining = count }
+            func decrementAndIsZero() -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                remaining -= 1
+                return remaining <= 0
+            }
+        }
         let once = Once()
         let timeoutSec = max(1, Int(ceil(queryDeadline)))
+        let pending = PendingCounter(targets.count)
+        let markOneFailed: @Sendable () -> Void = {
+            if pending.decrementAndIsZero(), once.claim() {
+                completion(nil)
+            }
+        }
         for server in targets {
             Self.askAsync(server: server, query: query, timeout: timeoutSec) { data in
                 guard let data else {
                     self.noteUpstream(server, success: false, domain: domain)
+                    markOneFailed()
                     return
                 }
                 self.noteUpstream(server, success: true, domain: domain)
                 if rejectFakeAnswers, Self.containsFakeAddress(data) {
                     Diag.log("dns", "上游 \(server) 对 \(domain) 返回假 IP 段地址，丢弃")
+                    markOneFailed()
                     return
                 }
                 if !policyMatched,
@@ -1606,8 +1633,8 @@ final class DnsProxy: @unchecked Sendable {
                 completion(data)
             }
         }
-        // 所有上游都失败时也要回调一次，否则调用方只能等超时计时器
-        DispatchQueue.global().asyncAfter(deadline: .now() + queryDeadline + 1) {
+        // 兜底：若某个上游回调异常未触发，仍保证最终结束 singleflight
+        DispatchQueue.global().asyncAfter(deadline: .now() + queryDeadline + 0.5) {
             guard once.claim() else { return }
             completion(nil)
         }
@@ -1972,13 +1999,30 @@ final class DnsProxy: @unchecked Sendable {
         let q = DispatchQueue(label: "com.alick.sdp.dns.udp.\(server)", qos: .userInitiated)
         let once = Once()
         let timer = DispatchSource.makeTimerSource(queue: q)
+        let retryTimer = DispatchSource.makeTimerSource(queue: q)
+        let finish: @Sendable (Data?) -> Void = { data in
+            guard once.claim() else { return }
+            timer.cancel()
+            retryTimer.cancel()
+            conn.cancel()
+            completion(data)
+        }
         timer.schedule(deadline: .now() + timeout)
         timer.setEventHandler {
-            guard once.claim() else { return }
-            conn.cancel()
-            completion(nil)
+            finish(nil)
         }
         timer.resume()
+
+        // UDP 53 无传输层重传：在 Wi-Fi/蜂窝热点丢单包时 800ms 后重发一次，
+        // 避免整次查询白等超时并拖死 singleflight 里的重试。
+        // 立即 resume，确保 cancel/deinit 时绝不会释放挂起态的 DispatchSourceTimer。
+        let retryDelay = min(0.8, timeout * 0.4)
+        retryTimer.schedule(deadline: .now() + retryDelay)
+        retryTimer.setEventHandler { [weak conn] in
+            guard let conn, case .ready = conn.state else { return }
+            conn.send(content: query, completion: .contentProcessed { _ in })
+        }
+        retryTimer.resume()
 
         conn.stateUpdateHandler = { [weak conn] st in
             guard let conn else { return }
@@ -1986,32 +2030,27 @@ final class DnsProxy: @unchecked Sendable {
             case .ready:
                 conn.send(content: query, completion: .contentProcessed { err in
                     if err != nil {
-                        guard once.claim() else { return }
-                        timer.cancel()
-                        conn.cancel()
-                        completion(nil)
+                        finish(nil)
                         return
                     }
                     conn.receiveMessage { data, _, _, _ in
-                        guard once.claim() else { return }
-                        timer.cancel()
-                        conn.cancel()
                         guard let data, validResponse(data, query: query) else {
-                            completion(nil)
+                            finish(nil)
                             return
                         }
                         if data[2] & 0x02 != 0 {
+                            guard once.claim() else { return }
+                            timer.cancel()
+                            retryTimer.cancel()
+                            conn.cancel()
                             askTCPAsync(server: server, query: query, timeout: timeout, completion: completion)
                             return
                         }
-                        completion(data)
+                        finish(data)
                     }
                 })
             case .failed, .cancelled:
-                guard once.claim() else { return }
-                timer.cancel()
-                conn.cancel()
-                completion(nil)
+                finish(nil)
             default:
                 break
             }
