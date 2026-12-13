@@ -23,6 +23,10 @@ struct RewriteRule: Identifiable, Equatable {
         case responseBody = "body-response"
         /// 命中后直接返回本地内容，不再请求上游。
         case mapLocal = "map-local"
+        /// 命中后以远程 URL 的响应充当响应（状态码/头可覆盖），不再请求原上游。
+        /// replace 是远程 URL 模板（支持 `$1`）；获取走引擎上游工厂直拨，
+        /// 不经 MITM，也不递归命中改写规则。
+        case mapRemote = "map-remote"
     }
 
     /// 稳定标识，用于日志、UI 开关与命中统计。重复 id 会让「哪条规则生效」
@@ -33,14 +37,16 @@ struct RewriteRule: Identifiable, Equatable {
     let match: String
     /// 替换目标：URL 重写是替换模板（支持 `$1`），header 改写成 `Name: Value`，
     /// **Value 为空（`Name:`）表示删除该头**；map-local 是本地文件路径或
-    /// `inline:` 前缀的内联内容。
+    /// `inline:` 前缀的内联内容；map-remote 是远程 URL 模板（支持 `$1`）。
     let replace: String
     /// 只对这些 host 生效；空表示全部。空 hosts 需要 MITM 覆盖才能生效。
     let hosts: [String]
     let enabled: Bool
-    /// Mock（map-local）自定义状态码，nil 表示默认 200。
+    /// Mock（map-local / map-remote）自定义状态码；map-local 的 nil 表示默认 200，
+    /// map-remote 的 nil 表示沿用远程响应状态码。
     let statusCode: Int?
-    /// Mock（map-local）自定义响应头（每项 `Name: Value`）。
+    /// Mock（map-local / map-remote）自定义响应头（每项 `Name: Value`，
+    /// 空值表示删除该头；map-remote 时覆盖远程响应头）。
     let responseHeaders: [String]
     /// 规则注释（仅用于 UI 展示）。
     let comment: String
@@ -149,6 +155,11 @@ struct RewriteConfig: Equatable {
             if kind == .url, replace.lowercased().hasPrefix("http://") {
                 issues.append(.error(path + ".replace",
                                      "URL 改写目标为 http 绝对 URL；https 引擎命中后回 502"))
+            }
+            if kind == .mapRemote, !replace.contains("://"), !replace.contains("$") {
+                issues.append(.error(path + ".replace",
+                                     "远程 URL 必须是 http(s) 绝对 URL 或含 $引用的模板；已跳过"))
+                continue
             }
             config.rules.append(RewriteRule(id: id, kind: kind, match: match,
                                             replace: replace, hosts: hosts,

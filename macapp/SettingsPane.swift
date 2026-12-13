@@ -2396,6 +2396,11 @@ private struct MITMRewriteCategoryPage: View {
         case .body:
             return rule.direction == .request ? "请求体" : "响应体"
         case .mock:
+            if rule.mockDataType == .remote {
+                return rule.statusCode > 0
+                    ? "\(rule.mockDataType.title) · \(rule.statusCode)"
+                    : "\(rule.mockDataType.title) · 跟随远程状态码"
+            }
             return "\(rule.mockDataType.title) · \(rule.statusCode)"
         }
     }
@@ -2534,7 +2539,7 @@ private struct MITMRewriteEditorSheet: View {
         _replace = State(initialValue: initial.replace)
         _bodyIsFile = State(initialValue: initial.bodyIsFile)
         _hostsText = State(initialValue: initial.hosts.joined(separator: ", "))
-        _statusCodeText = State(initialValue: String(initial.statusCode))
+        _statusCodeText = State(initialValue: initial.statusCode > 0 ? String(initial.statusCode) : "")
         let parsedHeaders: [HeaderRow] = initial.responseHeaders.compactMap { line in
             guard let colon = line.firstIndex(of: ":") else {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -2687,6 +2692,13 @@ private struct MITMRewriteEditorSheet: View {
                             Text("命中后直接返回 1×1 透明 GIF 图像，无需填写正文。")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
+                        case .remote:
+                            TextField("", text: $replace, prompt: Text("远程 URL，支持 $1，如 https://mock.example.com/$1"))
+                                .labelsHidden()
+                                .font(.system(size: 11, design: .monospaced))
+                            Text("命中后以该远程 URL 的响应（状态码、响应头与正文）充当响应，可用下方字段覆盖；获取失败回 502。目标与原请求相同时跳过以防自环。")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
                         }
                     } header: {
                         Text("响应 Body")
@@ -2694,7 +2706,7 @@ private struct MITMRewriteEditorSheet: View {
 
                     Section {
                         LabeledContent("自定义状态码") {
-                            TextField("", text: $statusCodeText, prompt: Text("200"))
+                            TextField("", text: $statusCodeText, prompt: Text(mockDataType == .remote ? "留空跟随远程" : "200"))
                                 .labelsHidden()
                                 .multilineTextAlignment(.trailing)
                                 .frame(width: 72)
@@ -2843,12 +2855,24 @@ private struct MITMRewriteEditorSheet: View {
             }
         case .mock:
             let trimmedStatus = statusCodeText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedStatus.isEmpty {
+            if trimmedStatus.isEmpty {
+                statusCode = mockDataType == .remote ? 0 : 200
+            } else {
                 guard let parsedStatus = Int(trimmedStatus), (100...599).contains(parsedStatus) else {
                     errorMessage = "自定义状态码应为 100–599 之间的整数"
                     return
                 }
                 statusCode = parsedStatus
+            }
+            if mockDataType == .remote {
+                guard !trimmedReplace.isEmpty else {
+                    errorMessage = "请填写远程 URL"
+                    return
+                }
+                guard trimmedReplace.contains("://") || trimmedReplace.contains("$") else {
+                    errorMessage = "远程 URL 必须是 http(s) 绝对 URL 或含 $引用的模板"
+                    return
+                }
             }
             if mockDataType == .file && trimmedReplace.isEmpty {
                 errorMessage = "请选择或新建本地文件"

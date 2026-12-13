@@ -56,7 +56,7 @@ enum MITMSettings {
             case .url: return "使用正则匹配完整 URL 并重定向到新地址，替换目标支持 $1 等捕获组。"
             case .header: return "修改请求头或响应头（Name: Value）；将值留空（Name:）表示删除该头。"
             case .body: return "替换请求体或响应体内容（支持内联文本或本地文件，≤ 4MB）。"
-            case .mock: return "命中后直接返回本地模拟响应（本地文件 / 文本 / Base64 / TinyGif），不再请求上游。"
+            case .mock: return "命中后直接返回模拟响应（本地文件 / 文本 / Base64 / TinyGif / 远程 URL），不再请求原上游；远程获取失败回 502。"
             }
         }
     }
@@ -82,6 +82,7 @@ enum MITMSettings {
         case text
         case base64
         case tinygif
+        case remote
 
         var id: String { rawValue }
 
@@ -91,6 +92,7 @@ enum MITMSettings {
             case .text: return "文本"
             case .base64: return "Base64二进制"
             case .tinygif: return "TinyGif"
+            case .remote: return "远程 URL"
             }
         }
     }
@@ -115,7 +117,7 @@ enum MITMSettings {
             case .url: return "url"
             case .header: return direction == .request ? "header-request" : "header-response"
             case .body: return direction == .request ? "body-request" : "body-response"
-            case .mock: return "map-local"
+            case .mock: return mockDataType == .remote ? "map-remote" : "map-local"
             }
         }
 
@@ -139,6 +141,8 @@ enum MITMSettings {
                     return replace.hasPrefix("base64:") ? replace : "base64:\(replace)"
                 case .tinygif:
                     return "tinygif:"
+                case .remote:
+                    return replace
                 }
             }
         }
@@ -155,7 +159,10 @@ enum MITMSettings {
                 obj["hosts"] = hosts
             }
             if category == .mock {
-                obj["status-code"] = statusCode
+                // remote 的 statusCode 0 表示跟随远程响应，不写覆盖值。
+                if mockDataType != .remote || statusCode > 0 {
+                    obj["status-code"] = statusCode
+                }
                 if !responseHeaders.isEmpty {
                     obj["response-headers"] = responseHeaders
                 }
@@ -235,6 +242,14 @@ enum MITMSettings {
                 return RewriteEntry(id: safeID, category: .mock, mockDataType: dataType,
                                     match: match, replace: payload, hosts: hosts,
                                     statusCode: statusCode, responseHeaders: responseHeaders,
+                                    comment: comment, enabled: enabled)
+            case "map-remote":
+                let remoteStatus = (item["status-code"] as? Int)
+                    ?? (item["status-code"] as? NSNumber)?.intValue
+                    ?? 0
+                return RewriteEntry(id: safeID, category: .mock, mockDataType: .remote,
+                                    match: match, replace: rawReplace, hosts: hosts,
+                                    statusCode: remoteStatus, responseHeaders: responseHeaders,
                                     comment: comment, enabled: enabled)
             default:
                 return nil

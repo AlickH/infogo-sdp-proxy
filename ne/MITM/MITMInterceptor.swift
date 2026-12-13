@@ -210,6 +210,11 @@ enum MITMInterceptor {
             return makeShim(client) { client.close() }
         }
 
+        // Map Remote 拉 http:// 远程目标时走同一拨号出口的明文流（不跑 TLS、不过 MITM）。
+        let plainUpstream: HTTP1Engine.UpstreamFactory = { upstreamHost, upstreamPort, egressOverride in
+            try await dial(upstreamHost, upstreamPort, egressOverride).asEngineStream()
+        }
+
         // 4. 两条路径共用同一份引擎配置（规则/改写/抓包/上游）。
         let pipeline = MITMHTTPPipeline(
             makeOptions: { defaultHost, connectionID, sequence in
@@ -236,6 +241,7 @@ enum MITMInterceptor {
                     capture: context.capture,
                     rewrites: context.rewrites,
                     script: context.script,
+                    plainUpstream: plainUpstream,
                     log: { message in log("\(sni) \(message)") })
             },
             upstream: upstream)

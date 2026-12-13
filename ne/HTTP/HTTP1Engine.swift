@@ -81,6 +81,9 @@ enum HTTP1Engine {
         var rewrites: RewriteRuleSet?
         /// MITM 脚本（QuickJS）；nil 表示不跑脚本。
         var script: MITMScriptEngine?
+        /// 明文（非 TLS）上游工厂；Map Remote 拉取 http:// 远程 URL 时用，
+        /// 与 `upstream`（已跑 TLS 的工厂）共用同一拨号出口。nil 时回退 upstream。
+        var plainUpstream: UpstreamFactory? = nil
         /// 事务建好后回调一次（主要给 h2 下游记 trailers 之类的流级备注用）。
         var onTransactionBegin: (@Sendable (UUID) -> Void)?
         var log: @Sendable (String) -> Void
@@ -438,6 +441,87 @@ enum HTTP1Engine {
                     options.store?.finish(
                         transactionID,
                         response: .init(status: local.status,
+                                        contentType: effectiveContentType,
+                                        declaredLength: body.count, isChunked: false),
+                        bytesUp: UInt64(requestHead.headLength),
+                        bytesDown: UInt64(headData.count + body.count))
+                    storeCapture(transactionID: transactionID, store: options.store,
+                                 capture: options.capture, log: options.log)
+                }
+                client.cancel()
+                return
+            }
+            if let remote = outcome.mapRemote {
+                let fetched = await Self.fetchMapRemote(
+                    url: remote.url, requestURL: requestURL,
+                    userAgent: requestHead.userAgent,
+                    upstream: upstream, plainUpstream: options.plainUpstream,
+                    log: options.log)
+                let status = remote.statusCode ?? fetched?.status ?? 502
+                var respHeaders = fetched?.headers ?? []
+                for override in remote.headers {
+                    respHeaders.removeAll {
+                        $0.name.caseInsensitiveCompare(override.name) == .orderedSame
+                    }
+                    if !override.value.isEmpty {
+                        respHeaders.append((name: override.name, value: override.value))
+                    }
+                }
+                let body = fetched?.body ?? Data("Bad Gateway\n".utf8)
+                if let transactionID {
+                    if fetched == nil {
+                        let reason = "map-remote 获取失败：\(remote.url)"
+                        options.store?.update(transactionID) { $0.notes.append(reason) }
+                        options.log(reason)
+                    }
+                }
+                var headerLines = [
+                    "HTTP/1.1 \(status) \(HTTP1HeadParser.statusText(status))",
+                ]
+                var storedRespHeaders: [(name: String, value: String)] = []
+                if fetched == nil, !respHeaders.contains(where: {
+                    $0.name.caseInsensitiveCompare("Content-Type") == .orderedSame
+                }) {
+                    headerLines.append("Content-Type: text/plain; charset=utf-8")
+                    storedRespHeaders.append((name: "Content-Type", value: "text/plain; charset=utf-8"))
+                }
+                for h in respHeaders {
+                    if h.name.caseInsensitiveCompare("Content-Length") == .orderedSame
+                        || h.name.caseInsensitiveCompare("Connection") == .orderedSame {
+                        continue
+                    }
+                    headerLines.append("\(h.name): \(h.value)")
+                    storedRespHeaders.append((name: h.name, value: h.value))
+                }
+                headerLines.append("Content-Length: \(body.count)")
+                headerLines.append("Connection: close")
+                headerLines.append("")
+                headerLines.append("")
+                storedRespHeaders.append((name: "Content-Length", value: "\(body.count)"))
+                storedRespHeaders.append((name: "Connection", value: "close"))
+                let effectiveContentType = storedRespHeaders.first {
+                    $0.name.caseInsensitiveCompare("Content-Type") == .orderedSame
+                }?.value
+                let headData = Data(headerLines.joined(separator: "\r\n").utf8)
+                try? await client.send(headData + body)
+                if let transactionID {
+                    let reqHeaders = requestHead.headers.map { (name: $0.name, value: $0.value) }
+                    storeHeaders(transactionID: transactionID, store: options.store,
+                                 headerStore: options.headerStore,
+                                 request: reqHeaders,
+                                 response: storedRespHeaders)
+                    options.store?.storePreview(
+                        transactionID,
+                        requestHeaders: reqHeaders,
+                        responseHeaders: storedRespHeaders,
+                        responseBody: body,
+                        responseBodyOriginalSize: body.count,
+                        responseContentType: effectiveContentType,
+                        headerPolicy: options.previewHeaderPolicy
+                    )
+                    options.store?.finish(
+                        transactionID,
+                        response: .init(status: status,
                                         contentType: effectiveContentType,
                                         declaredLength: body.count, isChunked: false),
                         bytesUp: UInt64(requestHead.headLength),
@@ -1495,6 +1579,8 @@ enum HTTP1Engine {
         /// URL 改写后的最终 scheme；nil 表示没有 URL 改写。
         var finalScheme: String? = nil
         var mapLocal: (status: Int, body: Data, contentType: String, headers: [(name: String, value: String)], rule: String)?
+        /// Map Remote 命中：已按模板展开的远程 URL，状态码/头覆盖取自规则。
+        var mapRemote: (url: String, statusCode: Int?, headers: [(name: String, value: String)], rule: String)?
     }
 
     /// 按固定阶段应用改写：Map Local → URL → 请求头。
@@ -1506,7 +1592,8 @@ enum HTTP1Engine {
                               log: @escaping @Sendable (String) -> Void) -> RewriteOutcome {
         var outcome = RewriteOutcome(request: head, dialHost: host, dialPort: port,
                                      responseHeaders: [], requestBody: nil,
-                                     responseBody: nil, notes: [], mapLocal: nil)
+                                     responseBody: nil, notes: [], mapLocal: nil,
+                                     mapRemote: nil)
         let matched = rewrites.matched(url: url, host: host)
 
         // 1. Map Local
@@ -1520,6 +1607,20 @@ enum HTTP1Engine {
                                 contentType: payload.contentType,
                                 headers: customHeaders, rule: rule.id)
             outcome.notes.append("map-local:\(rule.id)")
+            return outcome
+        }
+
+        // 1b. Map Remote：与 Map Local 同级，命中即不再请求原上游。
+        for rule in matched where rule.kind == .mapRemote {
+            guard let resolved = rewrites.replacing(rule, in: url),
+                  ParsedURL(resolved) != nil else {
+                log("Map Remote 规则 \(rule.id) 未产生合法远程 URL（\(rule.replace)），已跳过")
+                continue
+            }
+            let customHeaders = rule.responseHeaders.compactMap { headerPair(from: $0) }
+            outcome.mapRemote = (url: resolved, statusCode: rule.statusCode,
+                                 headers: customHeaders, rule: rule.id)
+            outcome.notes.append("map-remote:\(rule.id)")
             return outcome
         }
 
@@ -1589,6 +1690,194 @@ enum HTTP1Engine {
         guard HTTP1HeadParser.isToken(name) else { return nil }
         for byte in value.utf8 where byte < 0x20 && byte != 0x09 { return nil }
         return (name, value)
+    }
+
+    /// Map Remote 远程内容上限（缓冲后整体回给客户端；超出回 502）。
+    static let mapRemoteBodyLimit = 16 * 1024 * 1024
+
+    /// 拉取远程 URL 并解析完整响应（头 + 解码后的正文）。
+    ///
+    /// 走 `upstream` 工厂直拨（明文经 `plainUpstream`），不经 MITM 拦截层、
+    /// 也不再进入引擎，不存在递归命中 Map Remote 的路径；目标与原请求
+    /// 完全相同时直接失败，避免以原请求内容充当伪造响应自环。
+    /// 失败返回 nil，调用方回 502 并记 notes。远程响应原样透传重定向等状态码。
+    private static func fetchMapRemote(url urlString: String, requestURL: String,
+                                       userAgent: String?,
+                                       upstream: UpstreamFactory,
+                                       plainUpstream: UpstreamFactory?,
+                                       log: @escaping @Sendable (String) -> Void) async
+        -> (status: Int, headers: [(name: String, value: String)], body: Data)? {
+        if let fetched = await fetchMapRemoteOnce(url: urlString, requestURL: requestURL,
+                                                  userAgent: userAgent, upstream: upstream,
+                                                  plainUpstream: plainUpstream,
+                                                  egressOverride: nil, log: log) {
+            return fetched
+        }
+        // 远程目标指向本机回环/内网地址时经代理出口不可达，直连重试一次。
+        log("Map Remote 经连接出口获取失败，直连重试：\(urlString)")
+        return await fetchMapRemoteOnce(url: urlString, requestURL: requestURL,
+                                        userAgent: userAgent, upstream: upstream,
+                                        plainUpstream: plainUpstream,
+                                        egressOverride: "DIRECT", log: log)
+    }
+
+    private static func fetchMapRemoteOnce(url urlString: String, requestURL: String,
+                                           userAgent: String?,
+                                           upstream: UpstreamFactory,
+                                           plainUpstream: UpstreamFactory?,
+                                           egressOverride: String?,
+                                           log: @escaping @Sendable (String) -> Void) async
+        -> (status: Int, headers: [(name: String, value: String)], body: Data)? {
+        guard let parsed = ParsedURL(urlString) else {
+            log("Map Remote 目标不是合法 http(s) URL：\(urlString)")
+            return nil
+        }
+        if let original = ParsedURL(requestURL),
+           original.host == parsed.host, original.port == parsed.port,
+           original.pathAndQuery == parsed.pathAndQuery {
+            log("Map Remote 目标与原请求相同，已跳过以防自环：\(urlString)")
+            return nil
+        }
+        let stream: Stream
+        do {
+            if parsed.scheme == "https" {
+                stream = try await upstream(parsed.host, parsed.port, egressOverride)
+            } else if let plainUpstream {
+                stream = try await plainUpstream(parsed.host, parsed.port, egressOverride)
+            } else {
+                stream = try await upstream(parsed.host, parsed.port, egressOverride)
+            }
+        } catch {
+            log("Map Remote 拨号失败 \(parsed.authority)：\(error)")
+            return nil
+        }
+        defer { stream.cancel() }
+        let requestText = [
+            "GET \(parsed.pathAndQuery) HTTP/1.1",
+            "Host: \(parsed.authority)",
+            "User-Agent: \(userAgent ?? "Flame MapRemote")",
+            "Accept: */*",
+            "Connection: close",
+            "",
+            "",
+        ].joined(separator: "\r\n")
+        do {
+            try await stream.send(Data(requestText.utf8))
+        } catch {
+            log("Map Remote 发送请求失败：\(error)")
+            return nil
+        }
+        var buffer = Data()
+        var remoteHead: HTTP1ResponseHead?
+        while remoteHead == nil {
+            switch HTTP1HeadParser.parseResponseHead(buffer) {
+            case .needMore:
+                do {
+                    guard let chunk = try await stream.receive(16 * 1024), !chunk.isEmpty else {
+                        log("Map Remote 远程响应头未完整到达")
+                        return nil
+                    }
+                    buffer.append(chunk)
+                    if buffer.count > 64 * 1024 {
+                        log("Map Remote 响应头过大")
+                        return nil
+                    }
+                } catch {
+                    log("Map Remote 读取响应头失败：\(error)")
+                    return nil
+                }
+            case .malformed(let reason):
+                log("Map Remote 响应头非法：\(reason)")
+                return nil
+            case .response(let head):
+                if (100..<200).contains(head.status), head.status != 101 {
+                    buffer.removeFirst(head.headLength)
+                    continue
+                }
+                remoteHead = head
+            }
+        }
+        guard let head = remoteHead else { return nil }
+        let bodyPrefix = buffer.count > head.headLength
+            ? Data(buffer[buffer.index(buffer.startIndex, offsetBy: head.headLength)...])
+            : Data()
+        let transferEncoding = head.value("Transfer-Encoding")
+        let contentEncoding = head.value("Content-Encoding")
+        let isChunked = transferEncoding?.lowercased().contains("chunked") == true
+        let body: Data
+        if head.status == 204 || head.status == 304 {
+            body = Data()
+        } else if isChunked {
+            let (wire, complete, exceeded) = await readChunked(
+                stream, prefix: bodyPrefix, limit: Self.mapRemoteBodyLimit,
+                label: "Map Remote 响应体", log: log)
+            guard complete, !exceeded else {
+                log("Map Remote chunked 响应体不完整或超限")
+                return nil
+            }
+            let decoded = HTTPBodyDecoder.decodePayload(
+                wire, transferEncoding: transferEncoding, contentEncoding: contentEncoding,
+                isChunkedHint: true, maxOutputBytes: Self.mapRemoteBodyLimit,
+                strictDecompression: true)
+            guard !decoded.decompressionFailed, !decoded.decompressionIncomplete,
+                  !decoded.sizeLimitExceeded, decoded.chunkedComplete else {
+                log("Map Remote 响应体解码失败")
+                return nil
+            }
+            body = decoded.data
+        } else if let declared = head.value("Content-Length").flatMap(Int.init) {
+            guard declared >= 0, declared <= Self.mapRemoteBodyLimit else {
+                log("Map Remote 响应体超限（\(declared) 字节）")
+                return nil
+            }
+            let (wire, complete) = await readExactly(
+                stream, count: declared, prefix: bodyPrefix,
+                label: "Map Remote 响应体", log: log)
+            guard complete else {
+                log("Map Remote 响应体不完整")
+                return nil
+            }
+            let decoded = HTTPBodyDecoder.decodePayload(
+                wire, transferEncoding: transferEncoding, contentEncoding: contentEncoding,
+                isChunkedHint: false, maxOutputBytes: Self.mapRemoteBodyLimit,
+                strictDecompression: true)
+            guard !decoded.decompressionFailed, !decoded.decompressionIncomplete,
+                  !decoded.sizeLimitExceeded else {
+                log("Map Remote 响应体解码失败")
+                return nil
+            }
+            body = decoded.data
+        } else {
+            var wire = bodyPrefix
+            while true {
+                do {
+                    guard let chunk = try await stream.receive(64 * 1024), !chunk.isEmpty else { break }
+                    wire.append(chunk)
+                    if wire.count > Self.mapRemoteBodyLimit {
+                        log("Map Remote 响应体超限")
+                        return nil
+                    }
+                } catch {
+                    log("Map Remote 读取响应体失败：\(error)")
+                    return nil
+                }
+            }
+            let decoded = HTTPBodyDecoder.decodePayload(
+                wire, transferEncoding: transferEncoding, contentEncoding: contentEncoding,
+                isChunkedHint: false, maxOutputBytes: Self.mapRemoteBodyLimit,
+                strictDecompression: true)
+            guard !decoded.decompressionFailed, !decoded.decompressionIncomplete,
+                  !decoded.sizeLimitExceeded else {
+                log("Map Remote 响应体解码失败")
+                return nil
+            }
+            body = decoded.data
+        }
+        let stripped: Set<String> = ["content-length", "connection", "transfer-encoding", "content-encoding"]
+        let headers = head.headers.compactMap { field -> (name: String, value: String)? in
+            stripped.contains(field.name.lowercased()) ? nil : (field.name, field.value)
+        }
+        return (head.status, headers, body)
     }
 
     /// Map Local 的内容：支持 `tinygif:`、`base64:`、`inline:` 与 `file:` / 本地路径。

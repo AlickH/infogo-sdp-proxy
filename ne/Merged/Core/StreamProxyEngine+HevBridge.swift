@@ -357,8 +357,11 @@ extension StreamProxyEngine {
                         || (override == nil && policy == Self.directPolicy)
                     if isDirect {
                         // DIRECT 必须用真实 IP：域名会走系统解析器，而它指向
-                        // 我们自己的 DNS 代理，会再绕回 utun。
-                        let dialHost = realIP ?? upstreamHost
+                        // 我们自己的 DNS 代理，会再绕回 utun。仅当拨号目标仍是
+                        // 原连接主机时才用其真实 IP 还原假 IP；跨主机目标
+                        // （URL 改写 / Map Remote）用目标自身经 DirectEgress 解析。
+                        let dialHost = (upstreamHost.caseInsensitiveCompare(mitmHost) == .orderedSame
+                            ? realIP : nil) ?? upstreamHost
                         return try await withCheckedThrowingContinuation { continuation in
                             DirectEgress.dial(host: dialHost, port: upstreamPort,
                                               queue: .global(), net: net) { result in
@@ -1709,7 +1712,8 @@ extension StreamProxyEngine {
                     let isDirect = override == "DIRECT"
                         || (override == nil && policyHint == Self.directPolicy)
                     if isDirect {
-                        let dialHost = realIPHint ?? upstreamHost
+                        let dialHost = (upstreamHost.caseInsensitiveCompare(mitmHost) == .orderedSame
+                            ? realIPHint : nil) ?? upstreamHost
                         return try await withCheckedThrowingContinuation { continuation in
                             DirectEgress.dial(host: dialHost, port: upstreamPort,
                                               queue: .global(), net: netOptions) { result in
