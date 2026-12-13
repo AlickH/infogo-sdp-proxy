@@ -74,7 +74,7 @@ struct MITMHostList {
     func shouldInterceptAnyPort(host: String) -> Bool {
         let name = Self.normalize(host)
         for entry in entries {
-            if WildcardMatch.matches(entry.pattern, name, caseSensitive: true) {
+            if Self.patternMatches(entry.pattern, host: name) {
                 return !entry.excluded
             }
         }
@@ -90,17 +90,32 @@ struct MITMHostList {
                 // 非标准端口上如果也按 443 处理，会把一堆本不该解密的
                 // 自定义协议当成 HTTPS。
                 if port != 443 { continue }
-                if WildcardMatch.matches(entry.pattern, name, caseSensitive: true) {
+                if Self.patternMatches(entry.pattern, host: name) {
                     return entry
                 }
                 continue
             }
             if entryPort != 0, entryPort != port { continue }
-            if WildcardMatch.matches(entry.pattern, name, caseSensitive: true) {
+            if Self.patternMatches(entry.pattern, host: name) {
                 return entry
             }
         }
         return nil
+    }
+
+    /// 主机名通配匹配：支持 `*` / `?`，同时按 Surge MITM 习惯让 `*.example.com`
+    /// 一并匹配根域名 `example.com`（不会误匹配 `evil-example.com`）。
+    private static func patternMatches(_ pattern: String, host: String) -> Bool {
+        if WildcardMatch.matches(pattern, host, caseSensitive: true) {
+            return true
+        }
+        if pattern.hasPrefix("*."), pattern.count > 2 {
+            let apex = String(pattern.dropFirst(2))
+            if WildcardMatch.matches(apex, host, caseSensitive: true) {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - 解析

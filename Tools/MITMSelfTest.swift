@@ -138,6 +138,12 @@ struct MITMSelfTest {
               !list.shouldIntercept(host: "plain.example.org", port: 8443))
         check("通配符命中子域",
               list.shouldIntercept(host: "a.b.example.com", port: 443))
+        check("通配符 *.example.com 同步命中根域",
+              list.shouldIntercept(host: "example.com", port: 443))
+        check("通配符 *.example.com 不误匹配后缀相近域",
+              !list.shouldIntercept(host: "notexample.com", port: 443))
+        check("排除通配符 -*.apple.com 同步排除根域",
+              !list.shouldIntercept(host: "apple.com", port: 443))
         check("显式端口命中",
               list.shouldIntercept(host: "portonly.example.io", port: 8443))
         check("显式端口不命中 443",
