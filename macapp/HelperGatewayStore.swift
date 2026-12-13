@@ -32,6 +32,10 @@ final class HelperGatewayStore: ObservableObject {
         isHelperRunning && features.contains("dhcp")
     }
 
+    var supportsWebProxy: Bool {
+        isHelperRunning && features.contains("web-proxy")
+    }
+
     /// 后台运行的 FlameHelper 版本低于主 App 期望版本时为 true，用于提示用户更新本地后台服务。
     var helperNeedsUpdate: Bool {
         isHelperRunning && helperVersion < FlameHelperConstants.helperBuildVersion
@@ -148,6 +152,7 @@ final class HelperGatewayStore: ObservableObject {
                     guard let self else { return }
                     self.statusInFlight = false
                     if let decoded {
+                        let prevWebProxy = self.supportsWebProxy
                         self.consecutiveStatusFailures = 0
                         if !self.isHelperRunning { self.isHelperRunning = true }
                         if self.helperVersion != decoded.version { self.helperVersion = decoded.version }
@@ -156,12 +161,16 @@ final class HelperGatewayStore: ObservableObject {
                         if self.features != nextFeatures { self.features = nextFeatures }
                         if self.gatewayRunning != decoded.gatewayRunning { self.gatewayRunning = decoded.gatewayRunning }
                         if self.dhcpRunning != decoded.dhcpRunning { self.dhcpRunning = decoded.dhcpRunning }
+                        if self.supportsWebProxy != prevWebProxy {
+                            MergedVPN.shared.syncSystemWebProxy()
+                        }
                         if self.detailObserverCount > 0 || decoded.dhcpRunning || decoded.gatewayRunning {
                             self.pollDetails()
                         }
                     } else {
                         self.consecutiveStatusFailures += 1
                         if self.consecutiveStatusFailures >= Self.failureThreshold {
+                            let prevWebProxy = self.supportsWebProxy
                             if self.isHelperRunning { self.isHelperRunning = false }
                             if self.helperPID != 0 { self.helperPID = 0 }
                             if !self.features.isEmpty { self.features = [] }
@@ -170,6 +179,9 @@ final class HelperGatewayStore: ObservableObject {
                             if self.gatewayStatus != GatewayStatusPayload() { self.gatewayStatus = GatewayStatusPayload() }
                             if self.dhcpLeases != DHCPLeasesPayload() { self.dhcpLeases = DHCPLeasesPayload() }
                             if !self.deviceByIP.isEmpty { self.deviceByIP = [:] }
+                            if self.supportsWebProxy != prevWebProxy {
+                                MergedVPN.shared.syncSystemWebProxy()
+                            }
                         }
                     }
                 }
@@ -247,6 +259,7 @@ final class HelperGatewayStore: ObservableObject {
         case setDevicePolicy(mac: String, allowed: Bool, staticIP: String?)
         case rescanDevices
         case setSystemSocksProxy(enabled: Bool, host: String, port: Int)
+        case setSystemWebProxy(enabled: Bool, host: String, port: Int, bypassDomains: [String])
     }
 
     private final class XPCOnceGuard: @unchecked Sendable {
@@ -325,12 +338,21 @@ final class HelperGatewayStore: ObservableObject {
             proxy.setSystemSocksProxy(enabled: enabled, host: host, port: port) { ok, err in
                 finish(.success((ok, err)))
             }
+        case .setSystemWebProxy(let enabled, let host, let port, let bypassDomains):
+            proxy.setSystemWebProxy(enabled: enabled, host: host, port: port, bypassDomains: bypassDomains) { ok, err in
+                finish(.success((ok, err)))
+            }
         }
     }
 
     /// 通过 Mach XPC 让 FlameHelper 设置或关闭 macOS 系统 SOCKS 代理（需已安装并更新后台服务）。
     func setSystemSocksProxy(enabled: Bool, host: String, port: Int) {
         Self.performXPC(.setSystemSocksProxy(enabled: enabled, host: host, port: port)) { _ in }
+    }
+
+    /// 通过 Mach XPC 让 FlameHelper 设置或关闭 macOS 系统 HTTP/HTTPS 代理，与 NE 隧道解耦以支持无感热切换。
+    func setSystemWebProxy(enabled: Bool, host: String, port: Int, bypassDomains: [String]) {
+        Self.performXPC(.setSystemWebProxy(enabled: enabled, host: host, port: port, bypassDomains: bypassDomains)) { _ in }
     }
 
     /// 通过 Mach XPC 按需拉起已安装的 FlameHelper 守护进程；未安装时静默忽略。

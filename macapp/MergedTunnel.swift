@@ -37,6 +37,7 @@ final class MergedTunnel: @unchecked Sendable {
     /// 取代旧的布尔 `sdp.merged.proxyTakeover`——布尔无法表达「默认路由
     /// 全接管」这一档。旧键仍会被读取并迁移（见 `takeoverMode`）。
     private static let takeoverModeKey = "sdp.merged.takeoverMode"
+    private static let helperManagesWebProxyKey = "sdp.merged.helperManagesWebProxy"
     /// 旧键，仅用于迁移。
     private static let legacyProxyTakeoverKey = "sdp.merged.proxyTakeover"
     /// 出站路由模式：rule / global / direct。
@@ -89,6 +90,7 @@ final class MergedTunnel: @unchecked Sendable {
     private var _userSkipProxy: [String]
     private var _selections: [String: String]
     private var _takeoverMode: TakeoverMode
+    private var _helperManagesWebProxy: Bool
     private var _routingMode: RoutingMode
     private var _globalProxy: String
     private var _dnsMode: String
@@ -128,6 +130,7 @@ final class MergedTunnel: @unchecked Sendable {
         _userSkipProxy = []
         _selections = [:]
         _takeoverMode = .full
+        _helperManagesWebProxy = false
         _routingMode = .rule
         _globalProxy = ""
         _dnsMode = "system"
@@ -243,6 +246,7 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_skipProxy, forKey: Self.skipProxyKey)
         d.set(_userSkipProxy, forKey: Self.userSkipProxyKey)
         d.set(_selections, forKey: Self.selectionsKey)
+        _helperManagesWebProxy = d.bool(forKey: Self.helperManagesWebProxyKey)
         d.set(_takeoverMode.rawValue, forKey: Self.takeoverModeKey)
         d.set(_routingMode.rawValue, forKey: Self.routingModeKey)
         d.set(_globalProxy, forKey: Self.globalProxyKey)
@@ -304,6 +308,7 @@ final class MergedTunnel: @unchecked Sendable {
         out["requestLogLimit"] = RequestsLimit.value
         out["selections"] = _selections
         out["takeoverMode"] = _takeoverMode.configValue
+        out["helperManagesWebProxy"] = _helperManagesWebProxy
         out["mode"] = _routingMode.configValue
         if !_globalProxy.isEmpty { out["globalProxy"] = _globalProxy }
         out["dnsMode"] = _dnsMode
@@ -355,9 +360,21 @@ final class MergedTunnel: @unchecked Sendable {
             // 一张客户端必然拒绝的证书上。字段缺失（旧配置）时 NE 按 false 处理。
             "ca-trusted": MITMCA.status().isTrusted,
         ]
-        let upstreamCA = MITMSettings.upstreamCAPath.trimmingCharacters(in: .whitespaces)
+        let upstreamCA = MITMSettings.upstreamCAPath.trimmingCharacters(in: .whitespacesAndNewlines)
         if !upstreamCA.isEmpty {
-            mitmPayload["upstream-ca-path"] = upstreamCA
+            if KeystoreReference.isReference(upstreamCA) {
+                if let resolved = KeystoreStore.resolveValueSync(upstreamCA)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !resolved.isEmpty {
+                    mitmPayload["upstream-ca-pem"] = resolved
+                } else {
+                    mitmPayload["upstream-ca-pem"] = "INVALID_KEYSTORE_REFERENCE(\(upstreamCA))"
+                }
+            } else if upstreamCA.contains("BEGIN CERTIFICATE") {
+                mitmPayload["upstream-ca-pem"] = upstreamCA
+            } else {
+                mitmPayload["upstream-ca-path"] = upstreamCA
+            }
         }
         let caP12 = MITMSettings.caP12.trimmingCharacters(in: .whitespacesAndNewlines)
         if !caP12.isEmpty {
@@ -366,8 +383,12 @@ final class MergedTunnel: @unchecked Sendable {
         }
         let serverCerts = MITMSettings.serverCertificates
         if !serverCerts.isEmpty {
-            mitmPayload["server-certs"] = serverCerts.map {
-                ["hostname": $0.hostname, "cert-pem": $0.certPEM, "key-pem": $0.keyPEM]
+            mitmPayload["server-certs"] = serverCerts.map { item in
+                let certPEM = KeystoreStore.resolveValueSync(item.certPEM)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let keyPEM = KeystoreStore.resolveValueSync(item.keyPEM)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return ["hostname": item.hostname, "cert-pem": certPEM, "key-pem": keyPEM]
             }
         }
         let scriptRequest = MITMSettings.scriptRequestText
@@ -529,6 +550,33 @@ final class MergedTunnel: @unchecked Sendable {
     var selections: [String: String] {
         lock.lock(); defer { lock.unlock() }
         return _selections
+    }
+
+    /// 改名时同步迁移选择记录：组名是键、成员名是值，两侧都要改。
+    func renameSelectionReference(from oldName: String, to newName: String) {
+        guard oldName != newName else { return }
+        lock.lock(); defer { lock.unlock() }
+        var changed = false
+        if let member = _selections.removeValue(forKey: oldName) {
+            _selections[newName] = member == oldName ? newName : member
+            changed = true
+        }
+        for group in Array(_selections.keys) where _selections[group] == oldName {
+            _selections[group] = newName
+            changed = true
+        }
+        if changed { persistLocked() }
+    }
+
+    /// 删除时清掉指向该名字的选择记录（自身的键与其他组选中的成员值）。
+    func clearSelectionReferences(to name: String) {
+        lock.lock(); defer { lock.unlock() }
+        var changed = _selections.removeValue(forKey: name) != nil
+        for group in Array(_selections.keys) where _selections[group] == name {
+            _selections.removeValue(forKey: group)
+            changed = true
+        }
+        if changed { persistLocked() }
     }
 
     /// 跳过代理的地址/网段（相当于 Surge 的 skip-proxy）
@@ -1032,6 +1080,19 @@ final class MergedTunnel: @unchecked Sendable {
         persistLocked()
     }
 
+    var helperManagesWebProxy: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _helperManagesWebProxy
+    }
+
+    func setHelperManagesWebProxy(_ enabled: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        guard _helperManagesWebProxy != enabled else { return }
+        _helperManagesWebProxy = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.helperManagesWebProxyKey)
+        persistLocked()
+    }
+
     var routingMode: RoutingMode {
         lock.lock(); defer { lock.unlock() }
         return _routingMode
@@ -1404,10 +1465,32 @@ final class MergedTunnel: @unchecked Sendable {
         }
     }
 
-    /// 按需拉取指定 EasyTier 引擎的运行时状态 JSON（本机信息、路由表与直连链路）。
     static func fetchEasyTierStatus(engineName: String,
                                     completion: @escaping @Sendable (Data?) -> Void) {
-        let payload = Data("\(engineName):status".utf8)
+        fetchEngineStatus(engineName: engineName, completion: completion)
+    }
+
+    static func fetchZeroTierStatus(engineName: String,
+                                    completion: @escaping @Sendable (Data?) -> Void) {
+        fetchEngineStatus(engineName: engineName, completion: completion)
+    }
+
+    static func fetchWireGuardStatus(engineName: String,
+                                     completion: @escaping @Sendable (Data?) -> Void) {
+        fetchEngineStatus(engineName: engineName, command: "status-json", completion: completion)
+    }
+
+    static func fetchOpenVPNStatus(engineName: String,
+                                   completion: @escaping @Sendable (Data?) -> Void) {
+        fetchEngineStatus(engineName: engineName, completion: completion)
+    }
+
+    /// 按需拉取指定引擎的运行时状态（发 `<引擎名>:<command>`，由 PacketDispatcher
+    /// 按名分发到对应引擎的 handleMessage）。
+    static func fetchEngineStatus(engineName: String,
+                                  command: String = "status",
+                                  completion: @escaping @Sendable (Data?) -> Void) {
+        let payload = Data("\(engineName):\(command)".utf8)
         let send: (NETunnelProviderManager?) -> Void = { mgr in
             guard let mgr,
                   let session = mgr.connection as? NETunnelProviderSession,

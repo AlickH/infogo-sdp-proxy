@@ -8,7 +8,7 @@ public enum FlameHelperConstants {
     public static let pushPort: UInt16 = 19518
     public static let pfAnchorName = "com.apple/com.alick.flame.gateway"
     /// 每次更新 FlameHelper 守护进程行为或规则时递增，用于主 App 与增强助手检测后台进程是否待更新。
-    public static let helperBuildVersion = 10
+    public static let helperBuildVersion = 11
     public static let teamID = "KLU8GF65GP"
     public static let allowedBundleIDs: Set<String> = [
         "com.alick.flame",
@@ -29,6 +29,7 @@ public protocol FlameHelperXPCProtocol {
     func setDevicePolicy(mac: String, allowed: Bool, staticIP: String?, reply: @escaping (Bool, String?) -> Void)
     func rescanDevices(_ reply: @escaping (Bool, String?) -> Void)
     func setSystemSocksProxy(enabled: Bool, host: String, port: Int, reply: @escaping (Bool, String?) -> Void)
+    func setSystemWebProxy(enabled: Bool, host: String, port: Int, bypassDomains: [String], reply: @escaping (Bool, String?) -> Void)
 }
 
 public struct HelperStatusPayload: Codable, Equatable, Sendable {

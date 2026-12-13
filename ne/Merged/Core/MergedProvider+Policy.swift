@@ -1254,9 +1254,17 @@ extension MergedProvider {
         return (cfg["proxyTakeover"] as? Bool) == true ? .proxyFirst : .full
     }
 
+    /// 是否应由 NE 自身在 `NEPacketTunnelNetworkSettings.proxySettings` 里下发系统代理。
+    /// 当 FlameHelper 已接管系统 HTTP/HTTPS 代理（`helperManagesWebProxy == true`）时返回 false，
+    /// 避免与 Helper 双写，并让「全局接管 ↔ 系统代理优先」切换无需重建 NE 网络设置或重启隧道。
+    static func appliesNESystemProxy(_ cfg: [String: Any]) -> Bool {
+        guard Self.takeoverMode(cfg).appliesSystemProxy else { return false }
+        return (cfg["helperManagesWebProxy"] as? Bool) != true
+    }
+
     func applyRuntimeProxy(to settings: NEPacketTunnelNetworkSettings,
                                    cfg: [String: Any]) {
-        let enabled = Self.takeoverMode(cfg).appliesSystemProxy
+        let enabled = Self.appliesNESystemProxy(cfg)
         let proxy = NEProxySettings()
         if enabled {
             // 本地 listener 同时绑 127.0.0.1 和 ::1；优先写 IPv4，兼容只认
@@ -1307,7 +1315,8 @@ extension MergedProvider {
     /// 都不下发系统代理，但路由完全不同，只比对布尔会把两者当成没变化。
     func networkFingerprint(_ d: PacketDispatcher, cfg: [String: Any]) -> String {
         let takeover = Self.takeoverMode(cfg)
-        return d.settingsFingerprint() + "|mode:\(takeover.configValue)"
+        let neProxy = Self.appliesNESystemProxy(cfg)
+        return d.settingsFingerprint() + "|route:\(takeover.installsDefaultRoute)|neProxy:\(neProxy)"
     }
 
     /// 重新计算并下发网络设置（用于 DNS 熔断后恢复系统 DNS）。
@@ -1328,7 +1337,7 @@ extension MergedProvider {
                 return
             }
             self.appliedFingerprint = fingerprint
-            self.runtimeProxyApplied = Self.takeoverMode(cfg).appliesSystemProxy
+            self.runtimeProxyApplied = Self.appliesNESystemProxy(cfg)
             self.networkGeneration += 1
             Diag.log(.notify, "merged", "重下发完成，DNS 已恢复系统设置")
         }

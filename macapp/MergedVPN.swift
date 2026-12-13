@@ -450,6 +450,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         if on != connected {
             on = connected
             note("状态 → on=\(connected) (\(text)) NEVPNStatus=\(status.rawValue)")
+            syncSystemWebProxy()
             syncSystemSocksProxy()
         }
         if status == .connected {
@@ -676,11 +677,53 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     /// **完全不碰 NE**。
     func applyConfigLive(completion: (() -> Void)? = nil) {
         SharedStore.writeConfig(MergedTunnel.shared.providerConfiguration())
+        syncSystemWebProxy()
         syncSystemSocksProxy()
         completion?()
     }
 
     private var lastSyncedSystemSocksKey = "0"
+    private var lastSyncedSystemWebKey = "0"
+
+    /// 根据接管模式、隧道状态与 FlameHelper 能力，
+    /// 优先通过 FlameHelper 直接开关 macOS 系统 HTTP/HTTPS 代理，与 NE 隧道解耦实现无感切换。
+    func syncSystemWebProxy() {
+        #if os(macOS)
+        Task { @MainActor in
+            let helperReady = HelperGatewayStore.shared.supportsWebProxy
+            MergedTunnel.shared.setHelperManagesWebProxy(helperReady)
+            guard helperReady else {
+                lastSyncedSystemWebKey = "0"
+                return
+            }
+            let enabled = on && takeoverMode.appliesSystemProxy
+            let port = MergedTunnel.shared.localProxyConfig.httpPort
+            let bypass = buildSystemProxyBypassDomains()
+            let key = enabled ? "1:127.0.0.1:\(port):\(bypass.joined(separator: ","))" : "0"
+            guard key != lastSyncedSystemWebKey else { return }
+            lastSyncedSystemWebKey = key
+            HelperGatewayStore.shared.setSystemWebProxy(
+                enabled: enabled,
+                host: "127.0.0.1",
+                port: port,
+                bypassDomains: bypass
+            )
+        }
+        #endif
+    }
+
+    private func buildSystemProxyBypassDomains() -> [String] {
+        var list = ["localhost", "127.0.0.1", "::1", "*.local", "*.ts.net"]
+        let skip = ProfileStore.shared.profile.general.skipProxy
+        for raw in skip {
+            let entry = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !entry.isEmpty else { continue }
+            if !list.contains(entry) {
+                list.append(entry)
+            }
+        }
+        return list
+    }
 
     /// 根据接管模式、隧道状态与配置中的 `set-system-socks-proxy`，
     /// 通过 FlameHelper 同步系统 SOCKS 代理（仅 macOS 系统代理模式下生效）。
@@ -836,16 +879,16 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         proxyRestartToken += 1
         UserDefaults.standard.set(mode.rawValue, forKey: Self.takeoverModeKey)
         MergedTunnel.shared.setTakeoverMode(mode)
+        syncSystemWebProxy()
         syncSystemSocksProxy()
         note("接管模式 → \(mode.title)（运行时下发）")
-        // macOS 不会在同一个 tunnel session 里撤销已经生效的系统代理：
-        // setTunnelNetworkSettings 传 disabled settings 后 scutil 仍保留旧值，
-        // 必须先 stop 再 start 才会清掉。
-        //
-        // 只有「从下发代理变成不下发代理」才需要重启；`standard → full`
-        // 虽然换了一整套路由，但系统代理本来就没开，热下发即可生效。
+        // 当 FlameHelper 未提供 web-proxy 能力时，HTTP/HTTPS 系统代理仍由 NE 的
+        // proxySettings 下发；macOS 不会在同一个 tunnel session 里撤销已生效的
+        // NE proxySettings，必须先 stop 再 start 才会清掉。
+        // 若 FlameHelper 已接管系统代理（supportsWebProxy == true），则完全热切换、不重启 NE。
         let nowSystemProxy = mode.appliesSystemProxy
-        if wasSystemProxy && !nowSystemProxy, let mgr = manager,
+        let neManagedProxy = !MergedTunnel.shared.helperManagesWebProxy
+        if neManagedProxy && wasSystemProxy && !nowSystemProxy, let mgr = manager,
            mgr.connection.status == .connected || mgr.connection.status == .connecting {
             let token = proxyRestartToken
             note("关闭系统代理：重启隧道一次以撤销")

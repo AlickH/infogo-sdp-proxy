@@ -570,7 +570,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 return
             }
             self.appliedFingerprint = fingerprint
-            self.runtimeProxyApplied = Self.takeoverMode(cfg).appliesSystemProxy
+            self.runtimeProxyApplied = Self.appliesNESystemProxy(cfg)
             self.networkGeneration += 1
             // 网络设置已应用，198.18.0.2 挂在 utun 上，此时才能 bind:53
             d.startDNS()
@@ -1226,7 +1226,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                     return
                 }
                 self.appliedFingerprint = fingerprint
-                self.runtimeProxyApplied = Self.takeoverMode(cfg).appliesSystemProxy
+                self.runtimeProxyApplied = Self.appliesNESystemProxy(cfg)
                 self.networkGeneration += 1
                 self.dispatcher?.startDNS()
                 Diag.log(.notify, "merged", "热更新完成 引擎=\(nextNames)")

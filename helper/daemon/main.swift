@@ -10,6 +10,7 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     private let discovery = LANDeviceDiscoveryService()
     private lazy var dhcp = DHCPServer(discovery: discovery)
     private let socksProxy = SystemSocksProxyController()
+    private let webProxy = SystemWebProxyController()
     private let watchdog = GatewayWatchdog()
     private var httpServer: LocalHTTPServer?
     private var xpcServer: XPCServer?
@@ -43,6 +44,7 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
             self.lanDNS.setDegraded(wdState.shouldDegrade, directUpstreams: upstreams)
             self.dhcp.setPaused(wdState.shouldDegrade)
             self.socksProxy.setDegraded(wdState.shouldDegrade)
+            self.webProxy.setDegraded(wdState.shouldDegrade)
         }
         watchdog.start()
 
@@ -107,6 +109,7 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
         httpServer?.stop()
         watchdog.stop()
         socksProxy.clearAll()
+        webProxy.clearAll()
         dhcp.stop(syncPersist: true)
         lanDNS.stop()
         _ = gateway.stop()
@@ -129,7 +132,7 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
         let payload = HelperStatusPayload(
             version: FlameHelperConstants.helperBuildVersion,
             pid: getpid(),
-            features: ["attribution", "gateway", "dhcp", "socks-proxy"],
+            features: ["attribution", "gateway", "dhcp", "socks-proxy", "web-proxy"],
             gatewayRunning: gateway.isGatewayActive,
             dhcpRunning: dhcp.running,
             binaryHash: selfBinaryHash
@@ -318,6 +321,10 @@ final class HelperDaemon: HelperControlHandler, @unchecked Sendable {
     func setSystemSocksProxy(enabled: Bool, host: String, port: Int) -> (Bool, String?) {
         socksProxy.setProxy(enabled: enabled, host: host, port: port)
     }
+
+    func setSystemWebProxy(enabled: Bool, host: String, port: Int, bypassDomains: [String]) -> (Bool, String?) {
+        webProxy.setProxy(enabled: enabled, host: host, port: port, bypassDomains: bypassDomains)
+    }
 }
 
 /// 通过 `/usr/sbin/networksetup` 管理系统级 SOCKS 代理（绕过 Apple `NEProxySettings` 无 SOCKS 字段的限制）。
@@ -433,6 +440,37 @@ final class SystemSocksProxyController: @unchecked Sendable {
 
     @discardableResult
     private func runNetworkSetup(_ args: [String]) -> Int32 {
+        Self.execNetworkSetup(args)
+    }
+
+    static func listActiveNetworkServices() -> [String] {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
+        proc.arguments = ["-listallnetworkservices"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {
+            return []
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        guard let text = String(data: data, encoding: .utf8) else { return [] }
+        let lines = text.components(separatedBy: .newlines)
+        var result: [String] = []
+        for (idx, raw) in lines.enumerated() {
+            if idx == 0 && raw.contains("*") { continue }
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("*") { continue }
+            result.append(line)
+        }
+        return result
+    }
+
+    @discardableResult
+    static func execNetworkSetup(_ args: [String]) -> Int32 {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
         proc.arguments = args
@@ -445,6 +483,107 @@ final class SystemSocksProxyController: @unchecked Sendable {
         } catch {
             return -1
         }
+    }
+}
+
+/// 通过 `/usr/sbin/networksetup` 直接管理系统级 HTTP/HTTPS 代理，与 NE 隧道解耦。
+/// 在「全局接管」与「系统代理优先」之间切换时不再需要重启 NE 隧道；
+/// 当 NE 看门狗检测到隧道异常/休眠或守护进程退出时自动关闭，避免残留无效系统代理。
+final class SystemWebProxyController: @unchecked Sendable {
+    private let lock = NSLock()
+    private var desiredEnabled = false
+    private var desiredHost = "127.0.0.1"
+    private var desiredPort = 0
+    private var desiredBypass: [String] = []
+    private var isApplied = false
+    private var isDegraded = false
+    private var appliedServices: [String] = []
+
+    func setProxy(enabled: Bool, host: String, port: Int, bypassDomains: [String]) -> (Bool, String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if enabled {
+            guard !cleanHost.isEmpty, (1...65535).contains(port) else {
+                return (false, "无效的 HTTP/HTTPS 代理地址或端口")
+            }
+            desiredEnabled = true
+            desiredHost = cleanHost
+            desiredPort = port
+            desiredBypass = bypassDomains
+            if isDegraded {
+                return (true, nil)
+            }
+            return applyLocked(host: cleanHost, port: port, bypassDomains: bypassDomains)
+        } else {
+            desiredEnabled = false
+            clearLocked()
+            return (true, nil)
+        }
+    }
+
+    func setDegraded(_ degraded: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard degraded != isDegraded else { return }
+        isDegraded = degraded
+        if degraded {
+            if isApplied {
+                clearLocked()
+            }
+        } else if desiredEnabled, !isApplied, (1...65535).contains(desiredPort) {
+            _ = applyLocked(host: desiredHost, port: desiredPort, bypassDomains: desiredBypass)
+        }
+    }
+
+    func clearAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        desiredEnabled = false
+        if isApplied || !appliedServices.isEmpty {
+            clearLocked()
+        }
+    }
+
+    private func applyLocked(host: String, port: Int, bypassDomains: [String]) -> (Bool, String?) {
+        let services = SystemSocksProxyController.listActiveNetworkServices()
+        guard !services.isEmpty else {
+            return (false, "未找到可用的网络服务接口")
+        }
+        var succeeded: [String] = []
+        let cleanBypass = bypassDomains
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        for svc in services {
+            let webOK = SystemSocksProxyController.execNetworkSetup(["-setwebproxy", svc, host, "\(port)"]) == 0
+                && SystemSocksProxyController.execNetworkSetup(["-setwebproxystate", svc, "on"]) == 0
+            let secOK = SystemSocksProxyController.execNetworkSetup(["-setsecurewebproxy", svc, host, "\(port)"]) == 0
+                && SystemSocksProxyController.execNetworkSetup(["-setsecurewebproxystate", svc, "on"]) == 0
+            if webOK && secOK {
+                if !cleanBypass.isEmpty {
+                    _ = SystemSocksProxyController.execNetworkSetup(["-setproxybypassdomains", svc] + cleanBypass)
+                }
+                succeeded.append(svc)
+            }
+        }
+        if succeeded.isEmpty {
+            return (false, "设置系统 HTTP/HTTPS 代理失败")
+        }
+        appliedServices = succeeded
+        isApplied = true
+        return (true, nil)
+    }
+
+    private func clearLocked() {
+        let targets = appliedServices.isEmpty
+            ? SystemSocksProxyController.listActiveNetworkServices()
+            : appliedServices
+        for svc in targets {
+            _ = SystemSocksProxyController.execNetworkSetup(["-setwebproxystate", svc, "off"])
+            _ = SystemSocksProxyController.execNetworkSetup(["-setsecurewebproxystate", svc, "off"])
+        }
+        appliedServices = []
+        isApplied = false
     }
 }
 

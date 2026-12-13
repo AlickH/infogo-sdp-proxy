@@ -14,6 +14,7 @@ protocol HelperControlHandler: AnyObject, Sendable {
     func setDevicePolicy(mac: String, allowed: Bool, staticIP: String?) -> (Bool, String?)
     func rescanDevices() -> (Bool, String?)
     func setSystemSocksProxy(enabled: Bool, host: String, port: Int) -> (Bool, String?)
+    func setSystemWebProxy(enabled: Bool, host: String, port: Int, bypassDomains: [String]) -> (Bool, String?)
 }
 
 final class XPCServer: NSObject, NSXPCListenerDelegate, FlameHelperXPCProtocol, @unchecked Sendable {
@@ -194,6 +195,15 @@ final class XPCServer: NSObject, NSXPCListenerDelegate, FlameHelperXPCProtocol, 
             return
         }
         let (ok, err) = handler.setSystemSocksProxy(enabled: enabled, host: host, port: port)
+        reply(ok, err)
+    }
+
+    func setSystemWebProxy(enabled: Bool, host: String, port: Int, bypassDomains: [String], reply: @escaping (Bool, String?) -> Void) {
+        guard let handler else {
+            reply(false, "helper not ready")
+            return
+        }
+        let (ok, err) = handler.setSystemWebProxy(enabled: enabled, host: host, port: port, bypassDomains: bypassDomains)
         reply(ok, err)
     }
 }
