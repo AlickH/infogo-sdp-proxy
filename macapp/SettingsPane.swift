@@ -2434,6 +2434,7 @@ private struct MITMRewriteEditorSheet: View {
 /// 逗号分隔的 TextField 里；超时/冷却也用独立的 LabeledContent。
 struct DnsSettingsPage: View {
     @ObservedObject var nav: Navigation
+    var onDismiss: (() -> Void)? = nil
     @State private var mode = MergedTunnel.shared.dnsMode
     @State private var plain: [String] = MergedTunnel.shared.dnsServers
     @State private var encrypted: [String] = MergedTunnel.shared.dnsEncryptedServers
@@ -2686,46 +2687,40 @@ struct DnsSettingsPage: View {
             }
         }
         .formStyle(.grouped)
-        .navigationTitle(hasUnsavedChanges ? "DNS •" : "DNS")
-        .navigationBarBackButtonHidden(true)
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                Button {
-                    if hasUnsavedChanges { confirmingDiscard = true } else { nav.back() }
-                } label: {
-                    Image(systemName: "chevron.backward")
-                }
-                .help("返回")
+        .modifier(DnsPageChromeModifier(
+            isSheet: onDismiss != nil,
+            hasUnsavedChanges: hasUnsavedChanges,
+            canApply: canApply,
+            onBackOrCancel: {
+                if hasUnsavedChanges { confirmingDiscard = true } else { closePage() }
+            },
+            onApply: {
+                apply()
+                if onDismiss != nil { closePage() }
             }
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    apply()
-                } label: {
-                    Image(systemName: "checkmark")
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(Color(nsColor: .controlAccentColor))
-                .backgroundStyle(.quaternary)
-                .help(canApply ? "应用 DNS 设置（⌘S）" : "没有未保存的改动")
-                .disabled(!canApply)
-                .keyboardShortcut("s", modifiers: .command)
-                .opacity(canApply ? 1 : 0.45)
-            }
-        }
+        ))
         .onAppear {
             if savedSnapshot.isEmpty {
                 savedSnapshot = currentSnapshot
             }
         }
         .confirmationDialog("有未保存的改动", isPresented: $confirmingDiscard) {
-            Button("保存并返回") {
+            Button(onDismiss != nil ? "保存并关闭" : "保存并返回") {
                 apply()
-                nav.back()
+                closePage()
             }
-            Button("丢弃改动", role: .destructive) { nav.back() }
+            Button("丢弃改动", role: .destructive) { closePage() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("返回后这些改动会丢失。")
+            Text(onDismiss != nil ? "关闭后这些改动会丢失。" : "返回后这些改动会丢失。")
+        }
+    }
+
+    private func closePage() {
+        if let onDismiss {
+            onDismiss()
+        } else {
+            nav.back()
         }
     }
 
@@ -2771,6 +2766,49 @@ struct DnsSettingsPage: View {
             MergedVPN.shared.applyConfigLive()
         }
         savedSnapshot = currentSnapshot
+    }
+}
+
+private struct DnsPageChromeModifier: ViewModifier {
+    let isSheet: Bool
+    let hasUnsavedChanges: Bool
+    let canApply: Bool
+    let onBackOrCancel: () -> Void
+    let onApply: () -> Void
+
+    func body(content: Content) -> some View {
+        if isSheet {
+            content.sheetChrome(
+                confirmTitle: "保存",
+                onCancel: onBackOrCancel,
+                cancelTitle: hasUnsavedChanges ? "取消" : "关闭",
+                onConfirm: canApply ? onApply : nil
+            )
+        } else {
+            content
+                .navigationTitle(hasUnsavedChanges ? "DNS •" : "DNS")
+                .navigationBarBackButtonHidden(true)
+                .toolbar {
+                    ToolbarItem(placement: .navigation) {
+                        Button(action: onBackOrCancel) {
+                            Image(systemName: "chevron.backward")
+                        }
+                        .help("返回")
+                    }
+                    ToolbarItem(placement: .primaryAction) {
+                        Button(action: onApply) {
+                            Image(systemName: "checkmark")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color(nsColor: .controlAccentColor))
+                        .backgroundStyle(.quaternary)
+                        .help(canApply ? "应用 DNS 设置（⌘S）" : "没有未保存的改动")
+                        .disabled(!canApply)
+                        .keyboardShortcut("s", modifiers: .command)
+                        .opacity(canApply ? 1 : 0.45)
+                    }
+                }
+        }
     }
 }
 

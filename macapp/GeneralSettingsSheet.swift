@@ -13,288 +13,767 @@ private func updateGeneral(_ mutate: (inout Profile.GeneralSettings) -> Void) {
     MergedVPN.shared.applyConfigLive()
 }
 
-/// 侧边栏「通用」一级页：每一行一一对应配置 `[General]` 中的一个配置项。
-/// 纯布尔项直接以开关呈现，其余项（列表、单选、端口/URL/数值等）点击进入二级页面编辑。
+/// 侧边栏「通用」一级页：采用与代理/解密页一致的分组 `MetricTileCard` 网格 + Sheet 二级编辑页。
+/// 纯布尔项在卡片右上角直接提供开关，其余项（列表、单选、端口/URL/数值等）点击弹出 Sheet 编辑。
 struct GeneralPane: View {
+    private enum GeneralSheet: Identifiable {
+        case item(GeneralItemKind)
+        case dns
+        case geoip
+
+        var id: String {
+            switch self {
+            case .item(let kind): return "item-\(kind)"
+            case .dns: return "dns"
+            case .geoip: return "geoip"
+            }
+        }
+    }
+
     @ObservedObject var store = ProfileStore.shared
     let nav: Navigation
     @ObservedObject private var vpn = MergedVPN.shared
     @State private var geoIPLastUpdated = ""
+    @State private var foldedSections: Set<String> = []
+    @State private var activeSheet: GeneralSheet?
+
+    private let minimumCardWidth: CGFloat = 210
 
     private var g: Profile.GeneralSettings { store.profile.general }
     private var readOnly: Bool { store.activeIsSubscription }
 
     var body: some View {
-        Form {
-            if readOnly {
-                Section {
-                    Text("当前为订阅配置，仅支持查看；如需修改，请切换到本地配置。")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Section {
-                Picker("接管模式", selection: Binding(
-                    get: { vpn.takeoverMode },
-                    set: { mode in
-                        vpn.setTakeoverMode(mode)
-                        updateGeneral { $0.takeoverMode = mode.rawValue }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                if readOnly {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Text("当前为订阅配置，仅支持查看；如需修改，请切换到本地配置。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
                     }
-                )) {
-                    ForEach(TakeoverMode.allCases, id: \.self) { mode in
-                        Text(mode.title).tag(mode)
-                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: AppCornerRadius.card, style: .continuous)
+                            .fill(Color.secondary.opacity(0.1))
+                    )
                 }
-                .pickerStyle(.menu)
-            } header: {
-                Text("接管模式")
-            } footer: {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(vpn.takeoverMode.explanation)
-                    if let caveat = vpn.takeoverMode.caveat {
-                        Text(caveat)
-                    }
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            }
 
-            Section("网络与代理监听") {
-                navRow("HTTP 代理监听", summary: httpListenSummary) {
-                    nav.push(.generalItem(.httpListen))
-                }
-                navRow("SOCKS5 代理监听", summary: socks5ListenSummary) {
-                    nav.push(.generalItem(.socks5Listen))
-                }
-                #if os(macOS)
-                boolRow("同时设置系统 SOCKS 代理",
-                        subtitle: "系统代理模式下同步配置 macOS 系统 SOCKS 代理，需启用后台增强助手。",
-                        isOn: g.setSystemSocksProxy ?? false) { val in
-                    updateGeneral { $0.setSystemSocksProxy = val }
-                }
-                #endif
-                #if os(iOS)
-                boolRow("允许 Wi-Fi 访问",
-                        subtitle: "允许同 Wi-Fi 下的局域网设备接入本机代理端口。",
-                        isOn: g.allowWiFiAccess ?? false) { val in
-                    updateGeneral { $0.allowWiFiAccess = val }
-                }
-                boolRow("允许热点访问",
-                        subtitle: "允许连接本机个人热点的设备接入本机代理端口。",
-                        isOn: g.allowHotspotAccess ?? false) { val in
-                    updateGeneral { $0.allowHotspotAccess = val }
-                }
-                #endif
-                navRow("跳过代理", summary: "\(g.skipProxy.count) 条") {
-                    nav.push(.generalItem(.skipProxy))
-                }
-                navRow("TUN 排除路由", summary: "\(g.tunExcludedRoutes.count) 条") {
-                    nav.push(.generalItem(.tunExcludedRoutes))
-                }
-                navRow("TUN 包含路由", summary: "\(g.tunIncludedRoutes.count) 条") {
-                    nav.push(.generalItem(.tunIncludedRoutes))
-                }
-                navRow("HTTP API 控制", summary: (g.httpAPI?.isEmpty == false) ? g.httpAPI! : "未开启") {
-                    nav.push(.generalItem(.httpAPI))
-                }
-                boolRow("HTTP API Web 控制台",
-                        subtitle: "通过浏览器访问内置控制面板，需先启用 HTTP API 控制。",
-                        isOn: g.httpAPIWebDashboard ?? false) { val in
-                    updateGeneral { $0.httpAPIWebDashboard = val }
-                }
-                boolRow("HTTP API 启用 HTTPS",
-                        subtitle: "复用本机 MITM 根证书为控制面签发 TLS 证书，访问时需使用 https://。",
-                        isOn: g.httpAPITLS ?? false) { val in
-                    updateGeneral { $0.httpAPITLS = val }
-                }
-                if (g.httpAPIWebDashboard ?? false), let url = webDashboardURL {
-                    Button {
-                        NSWorkspace.shared.open(url)
-                    } label: {
-                        HStack {
-                            Label("在浏览器中打开 Web 控制台", systemImage: "safari")
-                                .font(.system(size: 12))
-                            Spacer()
-                            Text(url.absoluteString)
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
+                takeoverSection
+                networkAndListenSection
+                dnsAndHostSection
+                speedTestSection
+                ipv6AndMultiNetSection
+                protocolSection
+                geoIPSection
             }
-
-            Section("DNS 与主机名") {
-                navRow("上游 DNS 服务器", summary: dnsSummary) {
-                    nav.push(.dns)
-                }
-                navRow("加密 DNS 服务器", summary: "\(g.encryptedDNSServers.count) 条") {
-                    nav.push(.generalItem(.encryptedDNSServers))
-                }
-                boolRow("DNS 回退系统",
-                        subtitle: "自定义/加密 DNS 全部解析失败时，自动回退到系统物理 DNS。",
-                        isOn: g.dnsFallbackSystem ?? MergedTunnel.shared.dnsFallbackPhysical) { val in
-                    MergedTunnel.shared.setDNSFallbackPhysical(val)
-                    updateGeneral { $0.dnsFallbackSystem = val }
-                }
-                navRow("总是返回真实 IP", summary: "\(g.alwaysRealIP.count) 条") {
-                    nav.push(.generalItem(.alwaysRealIP))
-                }
-                navRow("劫持 DNS", summary: "\(g.hijackDNS.count) 条") {
-                    nav.push(.generalItem(.hijackDNS))
-                }
-                boolRow("直连局域网短主机名",
-                        subtitle: "不含点号的主机名（如 nas、printer）不经过代理。",
-                        isOn: g.excludeSimpleHostnames ?? false) { val in
-                    updateGeneral { $0.excludeSimpleHostnames = val }
-                }
-                boolRow("代理使用本地 Host 映射",
-                        subtitle: "走代理时优先采用本地 /etc/hosts 解析出的 IP 连接目标。",
-                        isOn: g.useLocalHostItemForProxy ?? false) { val in
-                    updateGeneral { $0.useLocalHostItemForProxy = val }
-                }
-                boolRow("读取 /etc/hosts",
-                        subtitle: "解析域名时自动读取系统 /etc/hosts 中的映射记录。",
-                        isOn: g.readEtcHosts ?? false) { val in
-                    updateGeneral { $0.readEtcHosts = val }
-                }
-                boolRow("允许 DNS SVCB/HTTPS 查询",
-                        subtitle: "放行 TYPE 64/65 记录；默认屏蔽以防止浏览器通过 ipv4hint 绕过 Fake-IP。",
-                        isOn: g.allowDNSSVCB ?? false) { val in
-                    updateGeneral { $0.allowDNSSVCB = val }
-                }
-                boolRow("加密 DNS 跟随出站模式",
-                        subtitle: "开启后 DoH / DoT 查询按当前出站模式（规则/全局）走代理，代理服务器自身域名仍保持直连。",
-                        isOn: g.encryptedDNSFollowOutboundMode ?? false) { val in
-                    updateGeneral { $0.encryptedDNSFollowOutboundMode = val }
-                }
-                boolRow("加密 DNS 跳过证书校验",
-                        subtitle: "允许连接自签名证书的 DoH / DoT / DoQ 服务器（适用于内网自建加密 DNS）。",
-                        isOn: g.encryptedDNSSkipCertVerification ?? false) { val in
-                    updateGeneral { $0.encryptedDNSSkipCertVerification = val }
-                }
-            }
-
-            Section("测速与连通性") {
-                navRow("代理测速地址",
-                       summary: (g.proxyTestURL?.isEmpty == false) ? g.proxyTestURL! : "默认") {
-                    nav.push(.generalItem(.proxyTestURL))
-                }
-                navRow("UDP 连通性测试",
-                       summary: (g.proxyTestUDP?.isEmpty == false) ? g.proxyTestUDP! : "默认") {
-                    nav.push(.generalItem(.proxyTestUDP))
-                }
-                navRow("互联网连通性测试地址",
-                       summary: (g.internetTestURL?.isEmpty == false) ? g.internetTestURL! : "默认") {
-                    nav.push(.generalItem(.internetTestURL))
-                }
-                navRow("测速超时",
-                       summary: g.testTimeout.map { "\($0) 秒" } ?? "默认") {
-                    nav.push(.generalItem(.testTimeout))
-                }
-                boolRow("统一延迟测速",
-                        subtitle: "扣除握手耗时，仅统计端到端往返延迟以更公平地对比节点。",
-                        isOn: g.unifiedDelay ?? true) { val in
-                    updateGeneral { $0.unifiedDelay = val }
-                }
-            }
-
-            Section("IPv6 与多网络") {
-                boolRow("启用 IPv6",
-                        subtitle: "允许解析与转发 IPv6 流量；网络环境无 IPv6 时保持关闭即可。",
-                        isOn: g.ipv6 ?? false) { val in
-                    updateGeneral { $0.ipv6 = val }
-                }
-                navRow("IPv6 虚拟网卡模式",
-                       summary: ipv6VIFSummary) {
-                    nav.push(.generalItem(.ipv6VIF))
-                }
-                #if os(iOS)
-                boolRow("Wi-Fi 助理",
-                        subtitle: "Wi-Fi 信号差或不可用时自动切换至其他可用网络接口。",
-                        isOn: g.wifiAssist ?? false) { val in
-                    updateGeneral { $0.wifiAssist = val }
-                }
-                boolRow("混合网络",
-                        subtitle: "同时通过多个可用网络接口发起连接以提升弱网稳定性。",
-                        isOn: g.allHybrid ?? false) { val in
-                    updateGeneral { $0.allHybrid = val }
-                }
-                #endif
-                boolRow("多 IP 并发连接",
-                        subtitle: "域名解析出多个 IP 时同时尝试建连，择优使用最快响应。",
-                        isOn: g.tcpConcurrent ?? false) { val in
-                    updateGeneral { $0.tcpConcurrent = val }
-                }
-                navRow("TCP 保活间隔",
-                       summary: g.keepAliveInterval.map { "\($0) 秒" } ?? "默认") {
-                    nav.push(.generalItem(.keepAliveInterval))
-                }
-                navRow("默认出站网卡",
-                       summary: (g.interfaceName?.isEmpty == false) ? g.interfaceName! : "自动") {
-                    nav.push(.generalItem(.interfaceName))
-                }
-            }
-
-            Section("UDP、QUIC 与协议") {
-                navRow("UDP 回退行为",
-                       summary: (g.udpPolicyNotSupportedBehaviour?.uppercased() == "DIRECT") ? "直连" : "阻止") {
-                    nav.push(.generalItem(.udpNotSupportedBehaviour))
-                }
-                boolRow("UDP 优先",
-                        subtitle: "高负载时优先调度 UDP 流量，适合游戏与音视频通话。",
-                        isOn: g.udpPriority ?? false) { val in
-                    updateGeneral { $0.udpPriority = val }
-                }
-                navRow("QUIC 屏蔽模式", summary: blockQUICSummary) {
-                    nav.push(.generalItem(.blockQUIC))
-                }
-                boolRow("拒绝连接时返回错误页",
-                        subtitle: "浏览器访问被拒绝的 HTTP 页面时显示拦截提示页，而非直接断开。",
-                        isOn: g.showErrorPageForReject ?? false) { val in
-                    updateGeneral { $0.showErrorPageForReject = val }
-                }
-                navRow("强制 HTTP 引擎域名",
-                       summary: "\(g.forceHTTPEngineHosts.count) 条") {
-                    nav.push(.generalItem(.forceHTTPEngineHosts))
-                }
-                boolRow("增强模式 ICMP 转发",
-                        subtitle: "关闭后将丢弃进入虚拟网卡的 ICMP 数据包（如 ping），用于高隐私场景。",
-                        isOn: g.icmpForwarding ?? true) { val in
-                    updateGeneral { $0.icmpForwarding = val }
-                }
-                navRow("强制原始 TCP 域名",
-                       summary: "\(g.rawTCPHosts.count) 条") {
-                    nav.push(.generalItem(.alwaysRawTCPHosts))
-                }
-                navRow("强制原始 TCP 关键词",
-                       summary: "\(g.rawTCPKeywords.count) 条") {
-                    nav.push(.generalItem(.alwaysRawTCPKeywords))
-                }
-                navRow("全局 TLS 指纹",
-                       summary: fingerprintSummary) {
-                    nav.push(.generalItem(.globalClientFingerprint))
-                }
-            }
-
-            Section("GeoIP") {
-                boolRow("GeoData 模式",
-                        subtitle: "使用 .dat 规则库替代 .mmdb，开启后支持 GeoSite 分类匹配。",
-                        isOn: g.geodataMode ?? false) { val in
-                    updateGeneral { $0.geodataMode = val }
-                }
-                navRow("GeoIP 数据库地址", summary: geoIPSummary) {
-                    nav.push(.geoip)
-                }
-            }
+            .padding(.vertical, 16)
+            .padding(.horizontal, AppPageLayout.horizontalPadding)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .formStyle(.grouped)
+        .scrollClipDisabled()
         .onAppear { refreshGeoIPSummary() }
         .onReceive(NotificationCenter.default.publisher(for: .geoIPUpdated)) { _ in
             refreshGeoIPSummary()
+        }
+        .sheet(item: $activeSheet, onDismiss: { refreshGeoIPSummary() }) { sheet in
+            switch sheet {
+            case .dns:
+                DnsSettingsPage(nav: nav, onDismiss: { activeSheet = nil })
+                    .frame(width: 560, height: 540)
+            case .geoip:
+                GeoIPSettingsPage(nav: nav)
+                    .sheetChrome(onCancel: { activeSheet = nil }, cancelTitle: "关闭")
+                    .frame(width: 520, height: 400)
+            case .item(let kind):
+                GeneralItemDetailPage(kind: kind, nav: nav, onDismiss: { activeSheet = nil })
+                    .frame(width: sheetWidth(for: kind), height: sheetHeight(for: kind))
+            }
+        }
+    }
+
+    // MARK: - 卡片区块
+
+    private func tileSection<Content: View>(
+        title: String,
+        count: Int?,
+        key: String,
+        @ViewBuilder content: @escaping () -> Content
+    ) -> some View {
+        let folded = foldedSections.contains(key)
+        return VStack(alignment: .leading, spacing: 12) {
+            TileSectionHeader(title: title, count: count) {
+                TileFoldButton(folded: folded) {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        if folded { foldedSections.remove(key) } else { foldedSections.insert(key) }
+                    }
+                }
+            }
+            TileFlow(minimumCardWidth: minimumCardWidth, folded: folded) {
+                content()
+            }
+        }
+    }
+
+    private var takeoverSection: some View {
+        tileSection(title: "接管模式", count: TakeoverMode.allCases.count, key: "takeover") {
+            ForEach(TakeoverMode.allCases, id: \.self) { mode in
+                let selected = vpn.takeoverMode == mode
+                let helpText = [mode.explanation, mode.caveat].compactMap { $0 }.joined(separator: "\n")
+                MetricTileCard(
+                    icon: takeoverIcon(mode),
+                    gradient: selected ? MetricTileGradient.green : MetricTileGradient.slate,
+                    title: mode.title,
+                    topTrailing: {
+                        if selected {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.white)
+                        } else {
+                            MetricTileUnitText(text: "点击切换")
+                        }
+                    },
+                    bottomLeading: {
+                        MetricTileCaptionText(text: takeoverSubtitle(mode))
+                    },
+                    bottomTrailing: {
+                        EmptyView()
+                    }
+                )
+                .opacity(selected ? 1 : 0.72)
+                .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
+                .onTapGesture {
+                    guard !readOnly, !selected else { return }
+                    vpn.setTakeoverMode(mode)
+                    updateGeneral { $0.takeoverMode = mode.rawValue }
+                }
+                .help(helpText)
+            }
+        }
+    }
+
+    private var networkAndListenSection: some View {
+        let hasWebDashboard = (g.httpAPIWebDashboard ?? false) && webDashboardURL != nil
+        #if os(macOS)
+        let cardCount = 9 + (hasWebDashboard ? 1 : 0)
+        #else
+        let cardCount = 10 + (hasWebDashboard ? 1 : 0)
+        #endif
+        return tileSection(title: "网络与代理监听", count: cardCount, key: "network-listen") {
+            generalNavCard(
+                icon: "network",
+                gradient: MetricTileGradient.blue,
+                title: "HTTP 代理监听",
+                summary: httpListenSummary,
+                subtitle: "本地 HTTP 监听与认证"
+            ) {
+                activeSheet = .item(.httpListen)
+            }
+            generalNavCard(
+                icon: "point.topleft.down.to.point.bottomright.curvepath",
+                gradient: MetricTileGradient.blue,
+                title: "SOCKS5 代理监听",
+                summary: socks5ListenSummary,
+                subtitle: "本地 SOCKS5 监听与认证"
+            ) {
+                activeSheet = .item(.socks5Listen)
+            }
+            #if os(macOS)
+            generalToggleCard(
+                icon: "desktopcomputer",
+                gradient: MetricTileGradient.blue,
+                title: "同时设置系统 SOCKS 代理",
+                subtitle: "系统代理模式同步配置 SOCKS",
+                helpText: "系统代理模式下同步配置 macOS 系统 SOCKS 代理，需启用后台增强助手。",
+                isOn: Binding(
+                    get: { g.setSystemSocksProxy ?? false },
+                    set: { val in updateGeneral { $0.setSystemSocksProxy = val } }
+                )
+            )
+            #endif
+            #if os(iOS)
+            generalToggleCard(
+                icon: "wifi.router",
+                gradient: MetricTileGradient.blue,
+                title: "允许 Wi-Fi 访问",
+                subtitle: "局域网设备接入本机代理端口",
+                helpText: "允许同 Wi-Fi 下的局域网设备接入本机代理端口。",
+                isOn: Binding(
+                    get: { g.allowWiFiAccess ?? false },
+                    set: { val in updateGeneral { $0.allowWiFiAccess = val } }
+                )
+            )
+            generalToggleCard(
+                icon: "personalhotspot",
+                gradient: MetricTileGradient.blue,
+                title: "允许热点访问",
+                subtitle: "热点设备接入本机代理端口",
+                helpText: "允许连接本机个人热点的设备接入本机代理端口。",
+                isOn: Binding(
+                    get: { g.allowHotspotAccess ?? false },
+                    set: { val in updateGeneral { $0.allowHotspotAccess = val } }
+                )
+            )
+            #endif
+            generalNavCard(
+                icon: "arrow.uturn.forward",
+                gradient: MetricTileGradient.blue,
+                title: "跳过代理",
+                summary: listCountSummary(g.skipProxy.count),
+                subtitle: "直连物理网卡的网段与域名"
+            ) {
+                activeSheet = .item(.skipProxy)
+            }
+            generalNavCard(
+                icon: "minus.circle",
+                gradient: MetricTileGradient.blue,
+                title: "TUN 排除路由",
+                summary: listCountSummary(g.tunExcludedRoutes.count),
+                subtitle: "不进虚拟网卡的 IPv4 CIDR"
+            ) {
+                activeSheet = .item(.tunExcludedRoutes)
+            }
+            generalNavCard(
+                icon: "plus.circle",
+                gradient: MetricTileGradient.blue,
+                title: "TUN 包含路由",
+                summary: listCountSummary(g.tunIncludedRoutes.count),
+                subtitle: "强制虚拟网卡接管的 CIDR"
+            ) {
+                activeSheet = .item(.tunIncludedRoutes)
+            }
+            generalNavCard(
+                icon: "terminal",
+                gradient: MetricTileGradient.blue,
+                title: "HTTP API 控制",
+                summary: (g.httpAPI?.isEmpty == false) ? g.httpAPI! : "未开启",
+                subtitle: "外部脚本与控制面监听地址"
+            ) {
+                activeSheet = .item(.httpAPI)
+            }
+            generalToggleCard(
+                icon: "safari",
+                gradient: MetricTileGradient.blue,
+                title: "HTTP API Web 控制台",
+                subtitle: "通过浏览器访问内置控制面板",
+                helpText: "通过浏览器访问内置控制面板，需先启用 HTTP API 控制。",
+                isOn: Binding(
+                    get: { g.httpAPIWebDashboard ?? false },
+                    set: { val in updateGeneral { $0.httpAPIWebDashboard = val } }
+                )
+            )
+            generalToggleCard(
+                icon: "lock.rectangle",
+                gradient: MetricTileGradient.blue,
+                title: "HTTP API 启用 HTTPS",
+                subtitle: "复用 MITM 根证书签发 TLS",
+                helpText: "复用本机 MITM 根证书为控制面签发 TLS 证书，访问时需使用 https://。",
+                isOn: Binding(
+                    get: { g.httpAPITLS ?? false },
+                    set: { val in updateGeneral { $0.httpAPITLS = val } }
+                )
+            )
+            if (g.httpAPIWebDashboard ?? false), let url = webDashboardURL {
+                generalNavCard(
+                    icon: "arrow.up.right.square",
+                    gradient: MetricTileGradient.blue,
+                    title: "打开 Web 控制台",
+                    summary: "浏览器",
+                    subtitle: url.absoluteString
+                ) {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+    }
+
+    private var dnsAndHostSection: some View {
+        tileSection(title: "DNS 与主机名", count: 11, key: "dns-hosts") {
+            generalNavCard(
+                icon: "server.rack",
+                gradient: MetricTileGradient.teal,
+                title: "上游 DNS 服务器",
+                summary: dnsSummary,
+                subtitle: "DNS 模式、上游与回落策略"
+            ) {
+                activeSheet = .dns
+            }
+            generalNavCard(
+                icon: "lock.icloud",
+                gradient: MetricTileGradient.teal,
+                title: "加密 DNS 服务器",
+                summary: listCountSummary(g.encryptedDNSServers.count),
+                subtitle: "DoH / DoT / DoQ 加密上游"
+            ) {
+                activeSheet = .item(.encryptedDNSServers)
+            }
+            generalToggleCard(
+                icon: "arrow.counterclockwise.circle",
+                gradient: MetricTileGradient.teal,
+                title: "DNS 回退系统",
+                subtitle: "自定义 DNS 失败时回退系统",
+                helpText: "自定义/加密 DNS 全部解析失败时，自动回退到系统物理 DNS。",
+                isOn: Binding(
+                    get: { g.dnsFallbackSystem ?? MergedTunnel.shared.dnsFallbackPhysical },
+                    set: { val in
+                        MergedTunnel.shared.setDNSFallbackPhysical(val)
+                        updateGeneral { $0.dnsFallbackSystem = val }
+                    }
+                )
+            )
+            generalNavCard(
+                icon: "mappin.and.ellipse",
+                gradient: MetricTileGradient.teal,
+                title: "总是返回真实 IP",
+                summary: listCountSummary(g.alwaysRealIP.count),
+                subtitle: "Fake-IP 下跳过虚地址的域名"
+            ) {
+                activeSheet = .item(.alwaysRealIP)
+            }
+            generalNavCard(
+                icon: "arrow.triangle.branch",
+                gradient: MetricTileGradient.teal,
+                title: "劫持 DNS",
+                summary: listCountSummary(g.hijackDNS.count),
+                subtitle: "拦截指定 DNS 请求至内置解析"
+            ) {
+                activeSheet = .item(.hijackDNS)
+            }
+            generalToggleCard(
+                icon: "house",
+                gradient: MetricTileGradient.teal,
+                title: "直连局域网短主机名",
+                subtitle: "无点号主机名不经过代理",
+                helpText: "不含点号的主机名（如 nas、printer）不经过代理。",
+                isOn: Binding(
+                    get: { g.excludeSimpleHostnames ?? false },
+                    set: { val in updateGeneral { $0.excludeSimpleHostnames = val } }
+                )
+            )
+            generalToggleCard(
+                icon: "list.bullet.rectangle",
+                gradient: MetricTileGradient.teal,
+                title: "代理使用本地 Host 映射",
+                subtitle: "代理优先采用 /etc/hosts IP",
+                helpText: "走代理时优先采用本地 /etc/hosts 解析出的 IP 连接目标。",
+                isOn: Binding(
+                    get: { g.useLocalHostItemForProxy ?? false },
+                    set: { val in updateGeneral { $0.useLocalHostItemForProxy = val } }
+                )
+            )
+            generalToggleCard(
+                icon: "doc.text",
+                gradient: MetricTileGradient.teal,
+                title: "读取 /etc/hosts",
+                subtitle: "域名解析自动读取系统 hosts",
+                helpText: "解析域名时自动读取系统 /etc/hosts 中的映射记录。",
+                isOn: Binding(
+                    get: { g.readEtcHosts ?? false },
+                    set: { val in updateGeneral { $0.readEtcHosts = val } }
+                )
+            )
+            generalToggleCard(
+                icon: "checkmark.shield",
+                gradient: MetricTileGradient.teal,
+                title: "允许 DNS SVCB/HTTPS 查询",
+                subtitle: "放行 TYPE 64/65 解析记录",
+                helpText: "放行 TYPE 64/65 记录；默认屏蔽以防止浏览器通过 ipv4hint 绕过 Fake-IP。",
+                isOn: Binding(
+                    get: { g.allowDNSSVCB ?? false },
+                    set: { val in updateGeneral { $0.allowDNSSVCB = val } }
+                )
+            )
+            generalToggleCard(
+                icon: "arrow.triangle.turn.up.right.diamond",
+                gradient: MetricTileGradient.teal,
+                title: "加密 DNS 跟随出站模式",
+                subtitle: "DoH/DoT 按规则或全局走代理",
+                helpText: "开启后 DoH / DoT 查询按当前出站模式（规则/全局）走代理，代理服务器自身域名仍保持直连。",
+                isOn: Binding(
+                    get: { g.encryptedDNSFollowOutboundMode ?? false },
+                    set: { val in updateGeneral { $0.encryptedDNSFollowOutboundMode = val } }
+                )
+            )
+            generalToggleCard(
+                icon: "exclamationmark.triangle",
+                gradient: MetricTileGradient.teal,
+                title: "加密 DNS 跳过证书校验",
+                subtitle: "允许自签名证书的加密 DNS",
+                helpText: "允许连接自签名证书的 DoH / DoT / DoQ 服务器（适用于内网自建加密 DNS）。",
+                isOn: Binding(
+                    get: { g.encryptedDNSSkipCertVerification ?? false },
+                    set: { val in updateGeneral { $0.encryptedDNSSkipCertVerification = val } }
+                )
+            )
+        }
+    }
+
+    private var speedTestSection: some View {
+        tileSection(title: "测速与连通性", count: 5, key: "speed-test") {
+            generalNavCard(
+                icon: "speedometer",
+                gradient: MetricTileGradient.orange,
+                title: "代理测速地址",
+                summary: (g.proxyTestURL?.isEmpty == false) ? g.proxyTestURL! : "默认",
+                subtitle: "全局默认节点测速 URL"
+            ) {
+                activeSheet = .item(.proxyTestURL)
+            }
+            generalNavCard(
+                icon: "waveform.path.ecg",
+                gradient: MetricTileGradient.orange,
+                title: "UDP 连通性测试",
+                summary: (g.proxyTestUDP?.isEmpty == false) ? g.proxyTestUDP! : "默认",
+                subtitle: "检测 UDP 转发的 DNS 探测"
+            ) {
+                activeSheet = .item(.proxyTestUDP)
+            }
+            generalNavCard(
+                icon: "wifi",
+                gradient: MetricTileGradient.orange,
+                title: "互联网连通性测试",
+                summary: (g.internetTestURL?.isEmpty == false) ? g.internetTestURL! : "默认",
+                subtitle: "直连检测互联网可达性 URL"
+            ) {
+                activeSheet = .item(.internetTestURL)
+            }
+            generalNavCard(
+                icon: "timer",
+                gradient: MetricTileGradient.orange,
+                title: "测速超时",
+                summary: g.testTimeout.map { "\($0) 秒" } ?? "默认",
+                subtitle: "全局测速等待超时时间"
+            ) {
+                activeSheet = .item(.testTimeout)
+            }
+            generalToggleCard(
+                icon: "gauge.with.dots.needle.67percent",
+                gradient: MetricTileGradient.orange,
+                title: "统一延迟测速",
+                subtitle: "扣除握手耗时对比往返延迟",
+                helpText: "扣除握手耗时，仅统计端到端往返延迟以更公平地对比节点。",
+                isOn: Binding(
+                    get: { g.unifiedDelay ?? true },
+                    set: { val in updateGeneral { $0.unifiedDelay = val } }
+                )
+            )
+        }
+    }
+
+    private var ipv6AndMultiNetSection: some View {
+        #if os(iOS)
+        let cardCount = 7
+        #else
+        let cardCount = 5
+        #endif
+        return tileSection(title: "IPv6 与多网络", count: cardCount, key: "ipv6-multinet") {
+            generalToggleCard(
+                icon: "6.circle",
+                gradient: MetricTileGradient.blue,
+                title: "启用 IPv6",
+                subtitle: "允许解析与转发 IPv6 流量",
+                helpText: "允许解析与转发 IPv6 流量；网络环境无 IPv6 时保持关闭即可。",
+                isOn: Binding(
+                    get: { g.ipv6 ?? false },
+                    set: { val in updateGeneral { $0.ipv6 = val } }
+                )
+            )
+            generalNavCard(
+                icon: "rectangle.connected.to.line.below",
+                gradient: MetricTileGradient.blue,
+                title: "IPv6 虚拟网卡模式",
+                summary: ipv6VIFSummary,
+                subtitle: "控制 VIF 接管 IPv6 路由"
+            ) {
+                activeSheet = .item(.ipv6VIF)
+            }
+            #if os(iOS)
+            generalToggleCard(
+                icon: "antenna.radiowaves.left.and.right",
+                gradient: MetricTileGradient.blue,
+                title: "Wi-Fi 助理",
+                subtitle: "弱网时自动切换可用网络接口",
+                helpText: "Wi-Fi 信号差或不可用时自动切换至其他可用网络接口。",
+                isOn: Binding(
+                    get: { g.wifiAssist ?? false },
+                    set: { val in updateGeneral { $0.wifiAssist = val } }
+                )
+            )
+            generalToggleCard(
+                icon: "arrow.triangle.2.circlepath",
+                gradient: MetricTileGradient.blue,
+                title: "混合网络",
+                subtitle: "多网络接口并发提升弱网稳定",
+                helpText: "同时通过多个可用网络接口发起连接以提升弱网稳定性。",
+                isOn: Binding(
+                    get: { g.allHybrid ?? false },
+                    set: { val in updateGeneral { $0.allHybrid = val } }
+                )
+            )
+            #endif
+            generalToggleCard(
+                icon: "arrow.triangle.merge",
+                gradient: MetricTileGradient.blue,
+                title: "多 IP 并发连接",
+                subtitle: "多 IP 同时建连择优使用",
+                helpText: "域名解析出多个 IP 时同时尝试建连，择优使用最快响应。",
+                isOn: Binding(
+                    get: { g.tcpConcurrent ?? false },
+                    set: { val in updateGeneral { $0.tcpConcurrent = val } }
+                )
+            )
+            generalNavCard(
+                icon: "heart.text.square",
+                gradient: MetricTileGradient.blue,
+                title: "TCP 保活间隔",
+                summary: g.keepAliveInterval.map { "\($0) 秒" } ?? "默认",
+                subtitle: "定期发送 TCP Keep-Alive"
+            ) {
+                activeSheet = .item(.keepAliveInterval)
+            }
+            generalNavCard(
+                icon: "cable.connector",
+                gradient: MetricTileGradient.blue,
+                title: "默认出站网卡",
+                summary: (g.interfaceName?.isEmpty == false) ? g.interfaceName! : "自动",
+                subtitle: "指定全局默认绑定的物理网卡"
+            ) {
+                activeSheet = .item(.interfaceName)
+            }
+        }
+    }
+
+    private var protocolSection: some View {
+        tileSection(title: "UDP、QUIC 与协议", count: 9, key: "udp-quic-proto") {
+            generalNavCard(
+                icon: "arrow.uturn.backward.circle",
+                gradient: MetricTileGradient.coral,
+                title: "UDP 回退行为",
+                summary: (g.udpPolicyNotSupportedBehaviour?.uppercased() == "DIRECT") ? "直连" : "阻止",
+                subtitle: "节点不支持 UDP 时的处理"
+            ) {
+                activeSheet = .item(.udpNotSupportedBehaviour)
+            }
+            generalToggleCard(
+                icon: "bolt.circle",
+                gradient: MetricTileGradient.coral,
+                title: "UDP 优先",
+                subtitle: "高负载时优先调度 UDP 流量",
+                helpText: "高负载时优先调度 UDP 流量，适合游戏与音视频通话。",
+                isOn: Binding(
+                    get: { g.udpPriority ?? false },
+                    set: { val in updateGeneral { $0.udpPriority = val } }
+                )
+            )
+            generalNavCard(
+                icon: "hand.raised",
+                gradient: MetricTileGradient.coral,
+                title: "QUIC 屏蔽模式",
+                summary: blockQUICSummary,
+                subtitle: "控制 UDP 443 QUIC 流量策略"
+            ) {
+                activeSheet = .item(.blockQUIC)
+            }
+            generalToggleCard(
+                icon: "exclamationmark.bubble",
+                gradient: MetricTileGradient.coral,
+                title: "拒绝连接返回错误页",
+                subtitle: "拦截 HTTP 时显示错误提示页",
+                helpText: "浏览器访问被拒绝的 HTTP 页面时显示拦截提示页，而非直接断开。",
+                isOn: Binding(
+                    get: { g.showErrorPageForReject ?? false },
+                    set: { val in updateGeneral { $0.showErrorPageForReject = val } }
+                )
+            )
+            generalNavCard(
+                icon: "cpu",
+                gradient: MetricTileGradient.coral,
+                title: "强制 HTTP 引擎域名",
+                summary: listCountSummary(g.forceHTTPEngineHosts.count),
+                subtitle: "强制交由 HTTP 引擎处理"
+            ) {
+                activeSheet = .item(.forceHTTPEngineHosts)
+            }
+            generalToggleCard(
+                icon: "dot.radiowaves.left.and.right",
+                gradient: MetricTileGradient.coral,
+                title: "增强模式 ICMP 转发",
+                subtitle: "控制虚拟网卡 ICMP 数据包",
+                helpText: "关闭后将丢弃进入虚拟网卡的 ICMP 数据包（如 ping），用于高隐私场景。",
+                isOn: Binding(
+                    get: { g.icmpForwarding ?? true },
+                    set: { val in updateGeneral { $0.icmpForwarding = val } }
+                )
+            )
+            generalNavCard(
+                icon: "line.3.horizontal.decrease.circle",
+                gradient: MetricTileGradient.coral,
+                title: "强制原始 TCP 域名",
+                summary: listCountSummary(g.rawTCPHosts.count),
+                subtitle: "跳过嗅探保持原始 TCP 透传"
+            ) {
+                activeSheet = .item(.alwaysRawTCPHosts)
+            }
+            generalNavCard(
+                icon: "text.magnifyingglass",
+                gradient: MetricTileGradient.coral,
+                title: "强制原始 TCP 关键词",
+                summary: listCountSummary(g.rawTCPKeywords.count),
+                subtitle: "按关键词保持原始 TCP 透传"
+            ) {
+                activeSheet = .item(.alwaysRawTCPKeywords)
+            }
+            generalNavCard(
+                icon: "touchid",
+                gradient: MetricTileGradient.coral,
+                title: "全局 TLS 指纹",
+                summary: fingerprintSummary,
+                subtitle: "默认出站 ClientHello 指纹"
+            ) {
+                activeSheet = .item(.globalClientFingerprint)
+            }
+        }
+    }
+
+    private var geoIPSection: some View {
+        tileSection(title: "GeoIP", count: 2, key: "geoip") {
+            generalToggleCard(
+                icon: "map",
+                gradient: MetricTileGradient.green,
+                title: "GeoData 模式",
+                subtitle: "使用 .dat 规则库支持 GeoSite",
+                helpText: "使用 .dat 规则库替代 .mmdb，开启后支持 GeoSite 分类匹配。",
+                isOn: Binding(
+                    get: { g.geodataMode ?? false },
+                    set: { val in updateGeneral { $0.geodataMode = val } }
+                )
+            )
+            generalNavCard(
+                icon: "globe.asia.australia",
+                gradient: MetricTileGradient.green,
+                title: "GeoIP 数据库地址",
+                summary: geoIPSummary,
+                subtitle: "数据源、自动更新与立即更新"
+            ) {
+                activeSheet = .geoip
+            }
+        }
+    }
+
+    // MARK: - 卡片模板与辅助
+
+    private func generalToggleCard(
+        icon: String,
+        gradient: LinearGradient,
+        title: String,
+        subtitle: String,
+        helpText: String,
+        isOn: Binding<Bool>
+    ) -> some View {
+        let active = isOn.wrappedValue
+        return MetricTileCard(
+            icon: icon,
+            gradient: active ? gradient : MetricTileGradient.slate,
+            title: title,
+            topTrailing: {
+                Toggle("", isOn: isOn)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .disabled(readOnly)
+            },
+            bottomLeading: {
+                MetricTileCaptionText(text: subtitle)
+            },
+            bottomTrailing: {
+                EmptyView()
+            }
+        )
+        .opacity(active ? 1 : 0.72)
+        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
+        .onTapGesture {
+            guard !readOnly else { return }
+            isOn.wrappedValue.toggle()
+        }
+        .help(helpText)
+    }
+
+    private func generalNavCard(
+        icon: String,
+        gradient: LinearGradient,
+        title: String,
+        summary: String,
+        subtitle: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        MetricTileCard(
+            icon: icon,
+            gradient: gradient,
+            title: title,
+            topTrailing: {
+                MetricTileUnitText(text: summary)
+            },
+            bottomLeading: {
+                MetricTileCaptionText(text: subtitle)
+            },
+            bottomTrailing: {
+                TileDisclosureArrow()
+            }
+        )
+        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.tile, style: .continuous))
+        .onTapGesture(perform: action)
+    }
+
+    private func listCountSummary(_ count: Int) -> String {
+        count == 0 ? "未配置" : "\(count) 条"
+    }
+
+    private func takeoverIcon(_ mode: TakeoverMode) -> String {
+        switch mode {
+        case .full: return "shield.checkered"
+        case .proxyFirst: return "macwindow.on.rectangle"
+        case .standard: return "point.3.connected.trianglepath.dotted"
+        }
+    }
+
+    private func takeoverSubtitle(_ mode: TakeoverMode) -> String {
+        switch mode {
+        case .full: return "TUN 全流量接管，默认推荐"
+        case .proxyFirst: return "系统代理叠加 TUN 兜底"
+        case .standard: return "非默认路由，仅接管必要网段"
+        }
+    }
+
+    private func sheetWidth(for kind: GeneralItemKind) -> CGFloat {
+        switch kind {
+        case .skipProxy, .tunExcludedRoutes, .tunIncludedRoutes,
+             .encryptedDNSServers, .alwaysRealIP, .hijackDNS,
+             .forceHTTPEngineHosts, .alwaysRawTCPHosts, .alwaysRawTCPKeywords:
+            return 520
+        default:
+            return 480
+        }
+    }
+
+    private func sheetHeight(for kind: GeneralItemKind) -> CGFloat {
+        switch kind {
+        case .skipProxy, .tunExcludedRoutes, .tunIncludedRoutes,
+             .encryptedDNSServers, .alwaysRealIP, .hijackDNS,
+             .forceHTTPEngineHosts, .alwaysRawTCPHosts, .alwaysRawTCPKeywords:
+            return 400
+        case .httpListen, .socks5Listen:
+            return 340
+        case .globalClientFingerprint:
+            return 460
+        case .ipv6VIF, .udpNotSupportedBehaviour, .blockQUIC, .logLevel:
+            return 320
+        case .interfaceName, .httpAPI, .proxyTestURL, .proxyTestUDP,
+             .internetTestURL, .testTimeout, .keepAliveInterval:
+            return 240
         }
     }
 
@@ -305,39 +784,6 @@ struct GeneralPane: View {
                 geoIPLastUpdated = text
             }
         }
-    }
-
-    private func boolRow(_ title: String, subtitle: String, isOn: Bool,
-                         onChange: @escaping (Bool) -> Void) -> some View {
-        Toggle(isOn: Binding(get: { isOn }, set: onChange)) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 12))
-                Text(subtitle)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .disabled(readOnly)
-    }
-
-    private func navRow(_ title: String, summary: String,
-                        action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Text(title).font(.system(size: 12))
-                Spacer(minLength: 8)
-                Text(summary)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
     }
 
     private var ipv6VIFSummary: String {
@@ -432,6 +878,7 @@ struct GeneralPane: View {
 struct GeneralItemDetailPage: View {
     let kind: GeneralItemKind
     @ObservedObject var nav: Navigation
+    var onDismiss: (() -> Void)? = nil
     @ObservedObject private var store = ProfileStore.shared
 
     private var g: Profile.GeneralSettings { store.profile.general }
@@ -440,9 +887,9 @@ struct GeneralItemDetailPage: View {
     var body: some View {
         switch kind {
         case .httpListen:
-            GeneralListenDetailPage(isHTTP: true, nav: nav)
+            GeneralListenDetailPage(isHTTP: true, nav: nav, onDismiss: onDismiss)
         case .socks5Listen:
-            GeneralListenDetailPage(isHTTP: false, nav: nav)
+            GeneralListenDetailPage(isHTTP: false, nav: nav, onDismiss: onDismiss)
         case .skipProxy:
             GeneralListDetailPage(
                 title: "跳过代理",
@@ -451,6 +898,7 @@ struct GeneralItemDetailPage: View {
                 placeholder: "如 192.168.0.0/16 或 *.local",
                 items: g.skipProxy,
                 readOnly: readOnly,
+                onDismiss: onDismiss,
                 onAdd: { item in updateGeneral { $0.skipProxy.append(item) } },
                 onRemove: { item in updateGeneral { $0.skipProxy.removeAll { $0 == item } } }
             )
@@ -462,6 +910,7 @@ struct GeneralItemDetailPage: View {
                 placeholder: "如 10.0.0.0/8",
                 items: g.tunExcludedRoutes,
                 readOnly: readOnly,
+                onDismiss: onDismiss,
                 validate: { Profile.GeneralSettings.isValidIPv4CIDR($0) ? nil : "请输入有效的 IPv4 CIDR（如 10.0.0.0/8）" },
                 onAdd: { item in updateGeneral { $0.tunExcludedRoutes.append(item) } },
                 onRemove: { item in updateGeneral { $0.tunExcludedRoutes.removeAll { $0 == item } } }
@@ -474,6 +923,7 @@ struct GeneralItemDetailPage: View {
                 placeholder: "如 192.168.1.0/24",
                 items: g.tunIncludedRoutes,
                 readOnly: readOnly,
+                onDismiss: onDismiss,
                 validate: { Profile.GeneralSettings.isValidIPv4CIDR($0) ? nil : "请输入有效的 IPv4 CIDR（如 192.168.1.0/24）" },
                 onAdd: { item in updateGeneral { $0.tunIncludedRoutes.append(item) } },
                 onRemove: { item in updateGeneral { $0.tunIncludedRoutes.removeAll { $0 == item } } }
@@ -486,6 +936,7 @@ struct GeneralItemDetailPage: View {
                 placeholder: "如 https://dns.alidns.com/dns-query",
                 items: g.encryptedDNSServers,
                 readOnly: readOnly,
+                onDismiss: onDismiss,
                 onAdd: { item in updateGeneral { $0.encryptedDNSServers.append(item) } },
                 onRemove: { item in updateGeneral { $0.encryptedDNSServers.removeAll { $0 == item } } }
             )
@@ -497,6 +948,7 @@ struct GeneralItemDetailPage: View {
                 placeholder: "如 *.apple.com",
                 items: g.alwaysRealIP,
                 readOnly: readOnly,
+                onDismiss: onDismiss,
                 onAdd: { item in updateGeneral { $0.alwaysRealIP.append(item) } },
                 onRemove: { item in updateGeneral { $0.alwaysRealIP.removeAll { $0 == item } } }
             )
@@ -508,6 +960,7 @@ struct GeneralItemDetailPage: View {
                 placeholder: "如 8.8.8.8:53 或 *:53",
                 items: g.hijackDNS,
                 readOnly: readOnly,
+                onDismiss: onDismiss,
                 validate: { Profile.GeneralSettings.isValidHijackDNSEntry($0) ? nil : "格式应为 IP、* 或 IP:端口（如 *:53）" },
                 onAdd: { item in updateGeneral { $0.hijackDNS.append(item) } },
                 onRemove: { item in updateGeneral { $0.hijackDNS.removeAll { $0 == item } } }
@@ -520,6 +973,7 @@ struct GeneralItemDetailPage: View {
                 placeholder: "如 *.example.com:8080",
                 items: g.forceHTTPEngineHosts,
                 readOnly: readOnly,
+                onDismiss: onDismiss,
                 onAdd: { item in updateGeneral { $0.forceHTTPEngineHosts.append(item) } },
                 onRemove: { item in updateGeneral { $0.forceHTTPEngineHosts.removeAll { $0 == item } } }
             )
@@ -531,6 +985,7 @@ struct GeneralItemDetailPage: View {
                 placeholder: "如 *.internal.corp",
                 items: g.rawTCPHosts,
                 readOnly: readOnly,
+                onDismiss: onDismiss,
                 onAdd: { item in updateGeneral { $0.rawTCPHosts.append(item) } },
                 onRemove: { item in updateGeneral { $0.rawTCPHosts.removeAll { $0 == item } } }
             )
@@ -542,6 +997,7 @@ struct GeneralItemDetailPage: View {
                 placeholder: "如 internal 或 ssh",
                 items: g.rawTCPKeywords,
                 readOnly: readOnly,
+                onDismiss: onDismiss,
                 onAdd: { item in updateGeneral { $0.rawTCPKeywords.append(item) } },
                 onRemove: { item in updateGeneral { $0.rawTCPKeywords.removeAll { $0 == item } } }
             )
@@ -554,6 +1010,7 @@ struct GeneralItemDetailPage: View {
                 initialValue: g.interfaceName ?? "",
                 readOnly: readOnly,
                 nav: nav,
+                onDismiss: onDismiss,
                 onSave: { val in
                     updateGeneral { $0.interfaceName = val.isEmpty ? nil : val }
                     return nil
@@ -568,6 +1025,7 @@ struct GeneralItemDetailPage: View {
                 initialValue: g.httpAPI ?? "",
                 readOnly: readOnly,
                 nav: nav,
+                onDismiss: onDismiss,
                 onSave: { val in
                     updateGeneral { $0.httpAPI = val.isEmpty ? nil : val }
                     return nil
@@ -582,6 +1040,7 @@ struct GeneralItemDetailPage: View {
                 initialValue: g.proxyTestURL ?? "",
                 readOnly: readOnly,
                 nav: nav,
+                onDismiss: onDismiss,
                 onSave: { val in
                     if !val.isEmpty && !Profile.GeneralSettings.isValidHTTPURL(val) {
                         return "请输入有效的 http:// 或 https:// 地址"
@@ -599,6 +1058,7 @@ struct GeneralItemDetailPage: View {
                 initialValue: g.proxyTestUDP ?? "",
                 readOnly: readOnly,
                 nav: nav,
+                onDismiss: onDismiss,
                 onSave: { val in
                     if !val.isEmpty && Profile.GeneralSettings.parseProxyTestUDP(val) == nil {
                         return "格式应为 域名@IPv4（例如 google.com@1.1.1.1）"
@@ -616,6 +1076,7 @@ struct GeneralItemDetailPage: View {
                 initialValue: g.internetTestURL ?? "",
                 readOnly: readOnly,
                 nav: nav,
+                onDismiss: onDismiss,
                 onSave: { val in
                     if !val.isEmpty && !Profile.GeneralSettings.isValidHTTPURL(val) {
                         return "请输入有效的 http:// 或 https:// 地址"
@@ -633,6 +1094,7 @@ struct GeneralItemDetailPage: View {
                 initialValue: g.testTimeout.map(String.init) ?? "",
                 readOnly: readOnly,
                 nav: nav,
+                onDismiss: onDismiss,
                 onSave: { val in
                     if val.isEmpty {
                         updateGeneral { $0.testTimeout = nil }
@@ -654,6 +1116,7 @@ struct GeneralItemDetailPage: View {
                 initialValue: g.keepAliveInterval.map(String.init) ?? "",
                 readOnly: readOnly,
                 nav: nav,
+                onDismiss: onDismiss,
                 onSave: { val in
                     if val.isEmpty {
                         updateGeneral { $0.keepAliveInterval = nil }
@@ -673,6 +1136,7 @@ struct GeneralItemDetailPage: View {
                 footer: "控制虚拟网卡（VIF）如何接管系统 IPv6 路由。",
                 selection: g.ipv6VIF ?? "",
                 readOnly: readOnly,
+                onDismiss: onDismiss,
                 options: [
                     ("", "默认", "未显式指定，由运行环境决定。"),
                     ("disabled", "禁用", "禁用虚拟网卡的 IPv6 接管。"),
@@ -688,6 +1152,7 @@ struct GeneralItemDetailPage: View {
                 footer: "当所选代理节点不支持 UDP 转发时如何处理 UDP 流量。",
                 selection: (g.udpPolicyNotSupportedBehaviour ?? "REJECT").uppercased() == "DIRECT" ? "DIRECT" : "REJECT",
                 readOnly: readOnly,
+                onDismiss: onDismiss,
                 options: [
                     ("REJECT", "阻止", "直接拒绝不支持的 UDP 转发请求，避免真实 IP 泄漏。"),
                     ("DIRECT", "直连", "回退为走物理网卡直连发送。")
@@ -704,6 +1169,7 @@ struct GeneralItemDetailPage: View {
                     return ["per-policy", "all-proxy", "all", "always-allow"].contains(raw) ? raw : "per-policy"
                 }(),
                 readOnly: readOnly,
+                onDismiss: onDismiss,
                 options: [
                     ("per-policy", "按代理设置", "仅对开启屏蔽 QUIC 的代理节点生效。"),
                     ("all-proxy", "所有代理", "所有走代理的流量一律屏蔽 QUIC。"),
@@ -719,6 +1185,7 @@ struct GeneralItemDetailPage: View {
                 footer: "为支持 TLS 指纹伪装的出站协议提供全局默认 ClientHello 指纹。",
                 selection: g.globalClientFingerprint ?? "",
                 readOnly: readOnly,
+                onDismiss: onDismiss,
                 options: [
                     ("", "默认", "使用节点自身配置，不全局覆盖。"),
                     ("chrome", "Chrome", "模拟 Chrome 浏览器 TLS 指纹。"),
@@ -739,6 +1206,7 @@ struct GeneralItemDetailPage: View {
                 footer: "控制核心引擎与网络事件日志的详细程度。",
                 selection: g.logLevel ?? "",
                 readOnly: readOnly,
+                onDismiss: onDismiss,
                 options: [
                     ("", "默认", "由运行环境默认级别决定。"),
                     ("verbose", "详细调试", "输出最详细的调试诊断信息。"),
@@ -762,6 +1230,7 @@ private struct GeneralListDetailPage: View {
     let placeholder: String
     let items: [String]
     let readOnly: Bool
+    var onDismiss: (() -> Void)? = nil
     var validate: ((String) -> String?)? = nil
     let onAdd: (String) -> Void
     let onRemove: (String) -> Void
@@ -771,7 +1240,7 @@ private struct GeneralListDetailPage: View {
     @State private var error = ""
 
     var body: some View {
-        Form {
+        let form = Form {
             Section {
                 if items.isEmpty {
                     Text("暂无条目")
@@ -801,8 +1270,6 @@ private struct GeneralListDetailPage: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.red)
                 }
-            } header: {
-                Text(title)
             } footer: {
                 HStack(alignment: .top, spacing: 12) {
                     Text(footer)
@@ -824,13 +1291,18 @@ private struct GeneralListDetailPage: View {
             }
         }
         .formStyle(.grouped)
-        .navigationTitle(title)
         .alert("添加\(title)", isPresented: $showAddAlert) {
             TextField(placeholder, text: $draft)
             Button("取消", role: .cancel) {}
             Button("添加") { commit() }
         } message: {
             Text(footer)
+        }
+
+        if let onDismiss {
+            form.sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+        } else {
+            form.navigationTitle(title)
         }
     }
 
@@ -858,11 +1330,12 @@ private struct GeneralChoiceDetailPage: View {
     let footer: String
     let selection: String
     let readOnly: Bool
+    var onDismiss: (() -> Void)? = nil
     let options: [(value: String, title: String, subtitle: String)]
     let onSelect: (String) -> Void
 
     var body: some View {
-        Form {
+        let form = Form {
             Section {
                 ForEach(options, id: \.value) { opt in
                     Button {
@@ -890,8 +1363,6 @@ private struct GeneralChoiceDetailPage: View {
                     .buttonStyle(.plain)
                     .disabled(readOnly)
                 }
-            } header: {
-                Text(title)
             } footer: {
                 Text(footer)
                     .font(.system(size: 10))
@@ -899,7 +1370,12 @@ private struct GeneralChoiceDetailPage: View {
             }
         }
         .formStyle(.grouped)
-        .navigationTitle(title)
+
+        if let onDismiss {
+            form.sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
+        } else {
+            form.navigationTitle(title)
+        }
     }
 }
 
@@ -913,6 +1389,7 @@ private struct GeneralTextDetailPage: View {
     let initialValue: String
     let readOnly: Bool
     @ObservedObject var nav: Navigation
+    var onDismiss: (() -> Void)? = nil
     let onSave: (String) -> String?
 
     @State private var text = ""
@@ -924,21 +1401,31 @@ private struct GeneralTextDetailPage: View {
         !readOnly && text.trimmingCharacters(in: .whitespacesAndNewlines) != savedValue.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private func closePage() {
+        if let onDismiss {
+            onDismiss()
+        } else {
+            nav.back()
+        }
+    }
+
     var body: some View {
-        Form {
+        let form = Form {
             Section {
                 TextField("", text: $text, prompt: Text(placeholder))
                     .labelsHidden()
                     .font(.system(size: 12, design: .monospaced))
                     .disabled(readOnly)
-                    .onSubmit { _ = commit(text) }
+                    .onSubmit {
+                        if commit(text), onDismiss != nil {
+                            closePage()
+                        }
+                    }
                 if !error.isEmpty {
                     Text(error)
                         .font(.system(size: 11))
                         .foregroundStyle(.red)
                 }
-            } header: {
-                Text(title)
             } footer: {
                 Text(footer)
                     .font(.system(size: 10))
@@ -956,46 +1443,61 @@ private struct GeneralTextDetailPage: View {
             }
         }
         .formStyle(.grouped)
-        .navigationTitle(hasUnsavedChanges ? "\(title) •" : title)
-        .navigationBarBackButtonHidden(true)
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                Button {
-                    if hasUnsavedChanges { confirmingDiscard = true } else { nav.back() }
-                } label: {
-                    Image(systemName: "chevron.backward")
-                }
-                .help("返回")
-            }
-            if !readOnly {
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        _ = commit(text)
-                    } label: {
-                        Image(systemName: "checkmark")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color(nsColor: .controlAccentColor))
-                    .backgroundStyle(.quaternary)
-                    .help(hasUnsavedChanges ? "保存（⌘S）" : "没有未保存的改动")
-                    .disabled(!hasUnsavedChanges)
-                    .keyboardShortcut("s", modifiers: .command)
-                    .opacity(hasUnsavedChanges ? 1 : 0.45)
-                }
-            }
-        }
         .onAppear {
             text = initialValue
             savedValue = initialValue
         }
         .confirmationDialog("有未保存的改动", isPresented: $confirmingDiscard) {
-            Button("保存并返回") {
-                if commit(text) { nav.back() }
+            Button(onDismiss != nil ? "保存并关闭" : "保存并返回") {
+                if commit(text) { closePage() }
             }
-            Button("丢弃改动", role: .destructive) { nav.back() }
+            Button("丢弃改动", role: .destructive) { closePage() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("返回后这些改动会丢失。")
+            Text(onDismiss != nil ? "关闭后这些改动会丢失。" : "返回后这些改动会丢失。")
+        }
+
+        if let onDismiss {
+            form.sheetChrome(
+                confirmTitle: "保存",
+                onCancel: {
+                    if hasUnsavedChanges { confirmingDiscard = true } else { onDismiss() }
+                },
+                cancelTitle: hasUnsavedChanges ? "取消" : "关闭",
+                onConfirm: hasUnsavedChanges ? {
+                    if commit(text) { onDismiss() }
+                } : nil
+            )
+        } else {
+            form
+                .navigationTitle(hasUnsavedChanges ? "\(title) •" : title)
+                .navigationBarBackButtonHidden(true)
+                .toolbar {
+                    ToolbarItem(placement: .navigation) {
+                        Button {
+                            if hasUnsavedChanges { confirmingDiscard = true } else { nav.back() }
+                        } label: {
+                            Image(systemName: "chevron.backward")
+                        }
+                        .help("返回")
+                    }
+                    if !readOnly {
+                        ToolbarItem(placement: .primaryAction) {
+                            Button {
+                                _ = commit(text)
+                            } label: {
+                                Image(systemName: "checkmark")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Color(nsColor: .controlAccentColor))
+                            .backgroundStyle(.quaternary)
+                            .help(hasUnsavedChanges ? "保存（⌘S）" : "没有未保存的改动")
+                            .disabled(!hasUnsavedChanges)
+                            .keyboardShortcut("s", modifiers: .command)
+                            .opacity(hasUnsavedChanges ? 1 : 0.45)
+                        }
+                    }
+                }
         }
     }
 
@@ -1019,6 +1521,7 @@ private struct GeneralTextDetailPage: View {
 private struct GeneralListenDetailPage: View {
     let isHTTP: Bool
     @ObservedObject var nav: Navigation
+    var onDismiss: (() -> Void)? = nil
     @ObservedObject private var store = ProfileStore.shared
 
     @State private var portText = ""
@@ -1049,8 +1552,16 @@ private struct GeneralListenDetailPage: View {
         )
     }
 
+    private func closePage() {
+        if let onDismiss {
+            onDismiss()
+        } else {
+            nav.back()
+        }
+    }
+
     var body: some View {
-        Form {
+        let form = Form {
             Section {
                 LabeledContent("监听地址") {
                     TextField("", text: $bindHost, prompt: Text(allowLAN ? "0.0.0.0" : "127.0.0.1"))
@@ -1059,7 +1570,9 @@ private struct GeneralListenDetailPage: View {
                         .multilineTextAlignment(.trailing)
                         .font(.system(size: 12, design: .monospaced))
                         .disabled(readOnly)
-                        .onSubmit { _ = apply() }
+                        .onSubmit {
+                            if apply(), onDismiss != nil { closePage() }
+                        }
                 }
                 LabeledContent(isHTTP ? "HTTP 端口" : "SOCKS5 端口") {
                     TextField("", text: $portText, prompt: Text(isHTTP ? "11096" : "11095"))
@@ -1068,7 +1581,9 @@ private struct GeneralListenDetailPage: View {
                         .multilineTextAlignment(.trailing)
                         .font(.system(size: 12, design: .monospaced))
                         .disabled(readOnly)
-                        .onSubmit { _ = apply() }
+                        .onSubmit {
+                            if apply(), onDismiss != nil { closePage() }
+                        }
                 }
                 Toggle("允许局域网连接", isOn: Binding(
                     get: { allowLAN },
@@ -1106,8 +1621,6 @@ private struct GeneralListenDetailPage: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.red)
                 }
-            } header: {
-                Text(pageTitle)
             } footer: {
                 Text("系统代理指向本机 HTTP 端口。允许局域网连接时用户名与密码为可选项，留空则免认证连接。")
                     .font(.system(size: 10))
@@ -1115,34 +1628,6 @@ private struct GeneralListenDetailPage: View {
             }
         }
         .formStyle(.grouped)
-        .navigationTitle(hasUnsavedChanges ? "\(pageTitle) •" : pageTitle)
-        .navigationBarBackButtonHidden(true)
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                Button {
-                    if hasUnsavedChanges { confirmingDiscard = true } else { nav.back() }
-                } label: {
-                    Image(systemName: "chevron.backward")
-                }
-                .help("返回")
-            }
-            if !readOnly {
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        _ = apply()
-                    } label: {
-                        Image(systemName: "checkmark")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color(nsColor: .controlAccentColor))
-                    .backgroundStyle(.quaternary)
-                    .help(hasUnsavedChanges ? "应用设置（⌘S）" : "没有未保存的改动")
-                    .disabled(!hasUnsavedChanges)
-                    .keyboardShortcut("s", modifiers: .command)
-                    .opacity(hasUnsavedChanges ? 1 : 0.45)
-                }
-            }
-        }
         .onAppear {
             let cfg = MergedTunnel.shared.localProxyConfig
             let rawListen = isHTTP ? store.profile.general.httpListen : store.profile.general.socks5Listen
@@ -1167,13 +1652,56 @@ private struct GeneralListenDetailPage: View {
             savedPass = pass
         }
         .confirmationDialog("有未保存的改动", isPresented: $confirmingDiscard) {
-            Button("保存并返回") {
-                if apply() { nav.back() }
+            Button(onDismiss != nil ? "保存并关闭" : "保存并返回") {
+                if apply() { closePage() }
             }
-            Button("丢弃改动", role: .destructive) { nav.back() }
+            Button("丢弃改动", role: .destructive) { closePage() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("返回后这些改动会丢失。")
+            Text(onDismiss != nil ? "关闭后这些改动会丢失。" : "返回后这些改动会丢失。")
+        }
+
+        if let onDismiss {
+            form.sheetChrome(
+                confirmTitle: "保存",
+                onCancel: {
+                    if hasUnsavedChanges { confirmingDiscard = true } else { onDismiss() }
+                },
+                cancelTitle: hasUnsavedChanges ? "取消" : "关闭",
+                onConfirm: hasUnsavedChanges ? {
+                    if apply() { onDismiss() }
+                } : nil
+            )
+        } else {
+            form
+                .navigationTitle(hasUnsavedChanges ? "\(pageTitle) •" : pageTitle)
+                .navigationBarBackButtonHidden(true)
+                .toolbar {
+                    ToolbarItem(placement: .navigation) {
+                        Button {
+                            if hasUnsavedChanges { confirmingDiscard = true } else { nav.back() }
+                        } label: {
+                            Image(systemName: "chevron.backward")
+                        }
+                        .help("返回")
+                    }
+                    if !readOnly {
+                        ToolbarItem(placement: .primaryAction) {
+                            Button {
+                                _ = apply()
+                            } label: {
+                                Image(systemName: "checkmark")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Color(nsColor: .controlAccentColor))
+                            .backgroundStyle(.quaternary)
+                            .help(hasUnsavedChanges ? "应用设置（⌘S）" : "没有未保存的改动")
+                            .disabled(!hasUnsavedChanges)
+                            .keyboardShortcut("s", modifiers: .command)
+                            .opacity(hasUnsavedChanges ? 1 : 0.45)
+                        }
+                    }
+                }
         }
     }
 
