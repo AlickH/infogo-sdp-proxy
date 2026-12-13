@@ -165,6 +165,11 @@ enum MITMCA {
         guard process.terminationStatus == 0 else {
             let message = String(data: errData, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if message.localizedCaseInsensitiveContains("canceled by the user")
+                || message.localizedCaseInsensitiveContains("user canceled")
+                || message.contains("-60006") {
+                throw MITMCAError.userCanceled
+            }
             throw MITMCAError.commandFailed(process.terminationStatus,
                                             message.isEmpty ? "security 命令失败" : message)
         }
@@ -175,6 +180,7 @@ enum MITMCAError: LocalizedError {
     case notGenerated
     case notEffective
     case stillTrusted
+    case userCanceled
     case commandFailed(Int32, String)
 
     var errorDescription: String? {
@@ -185,6 +191,8 @@ enum MITMCAError: LocalizedError {
             return "已执行安装命令，但证书仍未进入信任域。请检查系统弹窗是否被取消。"
         case .stillTrusted:
             return "已执行移除命令，但证书仍在信任域。请检查系统弹窗是否被取消。"
+        case .userCanceled:
+            return nil
         case .commandFailed(let code, let message):
             return "security 命令失败（\(code)）：\(message)"
         }
