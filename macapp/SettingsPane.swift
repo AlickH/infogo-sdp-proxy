@@ -8,9 +8,6 @@ struct SettingsPane: View {
     private enum SettingsSheet: Identifiable {
         case profileEditor(String)
         case keystore
-        case icloudDrive
-        case icloudKeystore
-        case notifications
         case requestLimit
         case logLevel
         case agentSkill
@@ -20,9 +17,6 @@ struct SettingsPane: View {
             switch self {
             case .profileEditor(let id): return "profileEditor-\(id)"
             case .keystore: return "keystore"
-            case .icloudDrive: return "icloudDrive"
-            case .icloudKeystore: return "icloudKeystore"
-            case .notifications: return "notifications"
             case .requestLimit: return "requestLimit"
             case .logLevel: return "logLevel"
             case .agentSkill: return "agentSkill"
@@ -89,15 +83,6 @@ struct SettingsPane: View {
             case .keystore:
                 KeystorePage(nav: nav, onDismiss: { activeSheet = nil })
                     .frame(width: 680, height: 520)
-            case .icloudDrive:
-                SettingsICloudDriveSheet(onDismiss: { activeSheet = nil })
-                    .frame(width: 460, height: 260)
-            case .icloudKeystore:
-                SettingsICloudKeystoreSheet(onDismiss: { activeSheet = nil })
-                    .frame(width: 460, height: 230)
-            case .notifications:
-                SettingsNotificationsSheet(onDismiss: { activeSheet = nil })
-                    .frame(width: 460, height: 240)
             case .requestLimit:
                 SettingsRequestLimitSheet(requestLimit: $requestLimit, onDismiss: { activeSheet = nil })
                     .frame(width: 440, height: 230)
@@ -331,46 +316,147 @@ struct SettingsPane: View {
             ) {
                 activeSheet = .keystore
             }
-            settingsNavCard(
+            MetricTileCard(
                 icon: "icloud",
                 gradient: icloudSync.isEnabled ? MetricTileGradient.green : MetricTileGradient.slate,
                 title: "iCloud Drive 同步",
-                summary: icloudSync.isEnabled ? "已开启" : "未开启",
-                subtitle: icloudSync.isEnabled ? icloudSync.status.summary : "跨设备同步配置档案"
-            ) {
-                activeSheet = .icloudDrive
+                topTrailing: {
+                    Toggle("", isOn: Binding(
+                        get: { icloudSync.isEnabled },
+                        set: { icloudSync.setEnabled($0) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                },
+                bottomLeading: {
+                    MetricTileCaptionText(text: icloudSync.isEnabled ? icloudSync.status.summary : "跨设备同步配置档案")
+                },
+                bottomTrailing: {
+                    if icloudSync.isEnabled {
+                        HStack(spacing: 4) {
+                            Button {
+                                icloudSync.syncNow()
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .frame(width: 20, height: 18)
+                                    .background(Color.white.opacity(0.16), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(icloudSync.status == .syncing)
+                            .help("立即同步")
+
+                            if icloudSync.folderURL != nil {
+                                Button {
+                                    icloudSync.openInFinder()
+                                } label: {
+                                    Image(systemName: "folder")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.92))
+                                        .frame(width: 20, height: 18)
+                                        .background(Color.white.opacity(0.16), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .help("在 Finder 中打开")
+                            }
+                        }
+                    } else {
+                        EmptyView()
+                    }
+                }
+            )
+            .opacity(icloudSync.isEnabled ? 1 : 0.72)
+            .contextMenu {
+                if icloudSync.isEnabled {
+                    Button("立即同步", systemImage: "arrow.clockwise") {
+                        icloudSync.syncNow()
+                    }
+                    .disabled(icloudSync.status == .syncing)
+                    Button("在 Finder 中打开", systemImage: "folder") {
+                        icloudSync.openInFinder()
+                    }
+                    .disabled(icloudSync.folderURL == nil)
+                }
             }
-            settingsNavCard(
+
+            MetricTileCard(
                 icon: "key.icloud",
                 gradient: keystore.isICloudSyncEnabled ? MetricTileGradient.green : MetricTileGradient.slate,
                 title: "钥匙串同步密钥库",
-                summary: keystore.isICloudSyncEnabled ? "已开启" : "未开启",
-                subtitle: (keystore.syncErrorMessage?.isEmpty == false)
-                    ? (keystore.syncErrorMessage ?? "")
-                    : "通过 iCloud 钥匙串同步证书与私钥"
-            ) {
-                activeSheet = .icloudKeystore
-            }
+                topTrailing: {
+                    Toggle("", isOn: Binding(
+                        get: { keystore.isICloudSyncEnabled },
+                        set: { keystore.setICloudSyncEnabled($0) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                },
+                bottomLeading: {
+                    MetricTileCaptionText(
+                        text: (keystore.syncErrorMessage?.isEmpty == false)
+                            ? (keystore.syncErrorMessage ?? "")
+                            : "通过 iCloud 钥匙串同步证书与私钥"
+                    )
+                },
+                bottomTrailing: {
+                    EmptyView()
+                }
+            )
+            .opacity(keystore.isICloudSyncEnabled ? 1 : 0.72)
         }
     }
 
     private var preferencesAndLogSection: some View {
         tileSection(title: "偏好与日志", count: 3, key: "prefs-log") {
+            let notifDenied = policyNotifier.isEnabled && policyNotifier.authorizationStatus == .denied
             let notifColor: LinearGradient = !policyNotifier.isEnabled
                 ? MetricTileGradient.slate
-                : (policyNotifier.authorizationStatus == .denied ? MetricTileGradient.orange : MetricTileGradient.green)
-            let notifSummary = !policyNotifier.isEnabled
-                ? "已关闭"
-                : (policyNotifier.authorizationStatus == .denied ? "无权限" : "已开启")
-            settingsNavCard(
+                : (notifDenied ? MetricTileGradient.orange : MetricTileGradient.green)
+            MetricTileCard(
                 icon: policyNotifier.isEnabled ? "bell.badge" : "bell",
                 gradient: notifColor,
                 title: "策略切换通知",
-                summary: notifSummary,
-                subtitle: "策略组自动切换时发送系统通知"
-            ) {
-                activeSheet = .notifications
-            }
+                topTrailing: {
+                    Toggle("", isOn: Binding(
+                        get: { policyNotifier.isEnabled },
+                        set: { policyNotifier.setEnabled($0) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                },
+                bottomLeading: {
+                    MetricTileCaptionText(
+                        text: notifDenied
+                            ? "系统通知权限已关闭"
+                            : "策略组自动切换时发送系统通知"
+                    )
+                },
+                bottomTrailing: {
+                    if notifDenied {
+                        Button {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        } label: {
+                            Text("去设置")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.95))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.white.opacity(0.2), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("打开系统通知设置")
+                    } else {
+                        EmptyView()
+                    }
+                }
+            )
+            .opacity(policyNotifier.isEnabled ? 1 : 0.72)
             settingsNavCard(
                 icon: "list.number",
                 gradient: MetricTileGradient.teal,
@@ -581,121 +667,6 @@ struct SettingsPane: View {
 }
 
 // MARK: - 设置二级 Sheet 页面
-
-private struct SettingsICloudDriveSheet: View {
-    let onDismiss: () -> Void
-    @ObservedObject private var icloudSync = ICloudProfileSync.shared
-
-    var body: some View {
-        Form {
-            Section {
-                Toggle(isOn: Binding(
-                    get: { icloudSync.isEnabled },
-                    set: { icloudSync.setEnabled($0) }
-                )) {
-                    Text("iCloud Drive 同步配置")
-                        .font(.system(size: 12))
-                }
-                if icloudSync.isEnabled {
-                    LabeledContent("同步状态") {
-                        Text(icloudSync.status.summary)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack(spacing: 10) {
-                        Button("立即同步") {
-                            icloudSync.syncNow()
-                        }
-                        .disabled(icloudSync.status == .syncing)
-                        Button("在 Finder 中打开") {
-                            icloudSync.openInFinder()
-                        }
-                        .disabled(icloudSync.folderURL == nil)
-                        Spacer()
-                    }
-                }
-            } footer: {
-                Text("开启后将配置档案同步到 iCloud Drive，多台 Mac 可共用同一套配置。")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .formStyle(.grouped)
-        .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
-    }
-}
-
-private struct SettingsICloudKeystoreSheet: View {
-    let onDismiss: () -> Void
-    @ObservedObject private var keystore = KeystoreStore.shared
-
-    var body: some View {
-        Form {
-            Section {
-                Toggle(isOn: Binding(
-                    get: { keystore.isICloudSyncEnabled },
-                    set: { keystore.setICloudSyncEnabled($0) }
-                )) {
-                    Text("iCloud 钥匙串同步密钥库")
-                        .font(.system(size: 12))
-                }
-                if let err = keystore.syncErrorMessage, !err.isEmpty {
-                    Text(err)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.orange)
-                }
-            } footer: {
-                Text("开启后使用加密的 iCloud 钥匙串在你的设备间同步密钥与证书。")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .formStyle(.grouped)
-        .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
-    }
-}
-
-private struct SettingsNotificationsSheet: View {
-    let onDismiss: () -> Void
-    @ObservedObject private var policyNotifier = PolicySwitchNotifier.shared
-
-    var body: some View {
-        Form {
-            Section {
-                Toggle(isOn: Binding(
-                    get: { policyNotifier.isEnabled },
-                    set: { policyNotifier.setEnabled($0) }
-                )) {
-                    Text("策略自动切换通知")
-                        .font(.system(size: 12))
-                }
-                if policyNotifier.isEnabled && policyNotifier.authorizationStatus == .denied {
-                    HStack(spacing: 8) {
-                        Text("系统通知权限已关闭，请在系统设置中允许 Flame 发送通知。")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.orange)
-                        Spacer()
-                        Button("打开系统设置") {
-                            if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
-                                NSWorkspace.shared.open(url)
-                            }
-                        }
-                        .controlSize(.small)
-                    }
-                }
-            } footer: {
-                Text("当自动测速或故障转移策略组切换节点时，发送 macOS 系统通知。")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .formStyle(.grouped)
-        .onAppear {
-            policyNotifier.refreshAuthorizationStatus()
-        }
-        .sheetChrome(onCancel: onDismiss, cancelTitle: "关闭")
-    }
-}
 
 private struct SettingsRequestLimitSheet: View {
     @Binding var requestLimit: Int
