@@ -1,5 +1,6 @@
 #include "HelperShims.h"
 
+#include <arpa/inet.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -8,8 +9,10 @@
 #include <net/bpf.h>
 #include <net/if.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/proc_info.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -170,6 +173,79 @@ int flame_proc_script_name(pid_t pid, char *buf, size_t buf_size) {
     if (!chosen || chosen[0] == '\0') return 0;
     strlcpy(buf, chosen, buf_size);
     return (int)strlen(buf);
+}
+
+int flame_scan_libproc_sockets(flame_port_pid_t *out_items, int max_items, pid_t skip_pid) {
+    if (!out_items || max_items <= 0) return 0;
+
+    int pid_count_est = proc_listallpids(NULL, 0);
+    if (pid_count_est <= 0) return 0;
+
+    int pid_cap = pid_count_est + 256;
+    if (pid_cap > 32768) pid_cap = 32768;
+    pid_t *pids = (pid_t *)malloc((size_t)pid_cap * sizeof(pid_t));
+    if (!pids) return 0;
+
+    int pid_count = proc_listallpids(pids, pid_cap * (int)sizeof(pid_t));
+    if (pid_count <= 0) {
+        free(pids);
+        return 0;
+    }
+
+    size_t fd_buf_cap = 32768;
+    struct proc_fdinfo *fd_buf = (struct proc_fdinfo *)malloc(fd_buf_cap);
+    if (!fd_buf) {
+        free(pids);
+        return 0;
+    }
+
+    int written = 0;
+    for (int i = 0; i < pid_count && written < max_items; i++) {
+        pid_t pid = pids[i];
+        if (pid <= 1 || pid == skip_pid) continue;
+
+        int fdsz = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+        if (fdsz <= 0) continue;
+        if ((size_t)fdsz > fd_buf_cap) {
+            size_t next_cap = (size_t)fdsz + 4096;
+            if (next_cap > 4 * 1024 * 1024) continue;
+            struct proc_fdinfo *grown = (struct proc_fdinfo *)realloc(fd_buf, next_cap);
+            if (!grown) continue;
+            fd_buf = grown;
+            fd_buf_cap = next_cap;
+        }
+
+        int got = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fd_buf, (int)fd_buf_cap);
+        if (got <= 0) continue;
+
+        int nfds = got / (int)sizeof(struct proc_fdinfo);
+        for (int j = 0; j < nfds && written < max_items; j++) {
+            if (fd_buf[j].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
+
+            struct socket_fdinfo si;
+            int s = proc_pidfdinfo(pid, fd_buf[j].proc_fd, PROC_PIDFDSOCKETINFO, &si, (int)sizeof(si));
+            if (s != (int)sizeof(si)) continue;
+
+            int fam = si.psi.soi_family;
+            if (fam != AF_INET && fam != AF_INET6) continue;
+
+            uint16_t lport = 0;
+            if (si.psi.soi_kind == SOCKINFO_TCP) {
+                lport = ntohs((uint16_t)si.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport);
+            } else if (si.psi.soi_kind == SOCKINFO_IN) {
+                lport = ntohs((uint16_t)si.psi.soi_proto.pri_in.insi_lport);
+            }
+            if (lport == 0) continue;
+
+            out_items[written].port = lport;
+            out_items[written].pid = pid;
+            written++;
+        }
+    }
+
+    free(fd_buf);
+    free(pids);
+    return written;
 }
 
 int flame_sysctl_get_int(const char *name, int *out_val) {

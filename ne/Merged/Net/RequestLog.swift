@@ -814,12 +814,22 @@ final class RequestLog: @unchecked Sendable {
                 return
             }
             guard allowLazyBackfill else { return }
-            // 启动瞬间或并发高峰时 Helper 扫描可能滞后；对存活连接 350ms 后补查一次。
+            // 启动瞬间或并发高峰时 Helper 扫描可能滞后；对存活连接 350ms 后补查一次，
+            // 若仍未命中则在 1500ms 后做最后一次轻量补查（已命中或已写出的条目零开销跳过）。
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(350)) {
                 guard RequestLog.shared.needsProcessBackfill(id) else { return }
                 HelperProcessLookup.request(sourcePort: sourcePort) { lateInfo in
-                    guard let lateInfo else { return }
-                    RequestLog.shared.applyProcessInfo(id, info: lateInfo)
+                    if let lateInfo {
+                        RequestLog.shared.applyProcessInfo(id, info: lateInfo)
+                        return
+                    }
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(1150)) {
+                        guard RequestLog.shared.needsProcessBackfill(id) else { return }
+                        HelperProcessLookup.request(sourcePort: sourcePort) { finalInfo in
+                            guard let finalInfo else { return }
+                            RequestLog.shared.applyProcessInfo(id, info: finalInfo)
+                        }
+                    }
                 }
             }
         }
@@ -1042,6 +1052,7 @@ enum HelperProcessLookup {
     /// 自检注入的 helper 端口；生产为 nil，走固定 19517。
     nonisolated(unsafe) static var helperPortOverride: UInt16?
     nonisolated(unsafe) private static var helperUnavailableUntilNs: UInt64 = 0
+    nonisolated(unsafe) private static var consecutiveFailures: Int = 0
     /// 异步查询队列：HTTP 拉取与 JSON 解码都放在这里，pump 线程只读缓存。
     private static let lookupQueue = DispatchQueue(label: "com.alick.flame.process-lookup", qos: .utility)
     private typealias ProcessWaiter = @Sendable (ProcessInfo?) -> Void
@@ -1049,7 +1060,8 @@ enum HelperProcessLookup {
     nonisolated(unsafe) private static var portWaiters: [UInt16: [ProcessWaiter]] = [:]
 
     private static let entryTTLNs: UInt64 = 5_000_000_000        // 5s 端口缓存
-    private static let unavailableCooldownNs: UInt64 = 5_000_000_000 // Helper 离线退避 5s
+    private static let shortCooldownNs: UInt64 = 500_000_000     // 连续失败 2-3 次短退避 500ms
+    private static let unavailableCooldownNs: UInt64 = 5_000_000_000 // 连续失败 >=4 次退避 5s
 
     /// 同步只读缓存：pump 热路径用。未命中、缓存过期或 helper 离线都返回 nil，不做任何 IO。
     static func cached(sourcePort: UInt16) -> ProcessInfo? {
@@ -1290,10 +1302,20 @@ enum HelperProcessLookup {
         defer { PerfMetrics.recordProcessLookup(DispatchTime.now().uptimeNanoseconds &- startNs) }
         guard let body = fetchHelperHTTP(path: "/mapping?port=\(sourcePort)") else {
             lock.lock()
-            helperUnavailableUntilNs = DispatchTime.now().uptimeNanoseconds &+ unavailableCooldownNs
+            consecutiveFailures &+= 1
+            let failures = consecutiveFailures
+            if failures >= 4 {
+                helperUnavailableUntilNs = DispatchTime.now().uptimeNanoseconds &+ unavailableCooldownNs
+            } else if failures >= 2 {
+                helperUnavailableUntilNs = DispatchTime.now().uptimeNanoseconds &+ shortCooldownNs
+            }
             lock.unlock()
             return nil
         }
+        lock.lock()
+        consecutiveFailures = 0
+        helperUnavailableUntilNs = 0
+        lock.unlock()
         let payload: PortPayload
         if let single = try? JSONDecoder().decode(PortPayload.self, from: body),
            single.port == Int(sourcePort), !single.name.isEmpty {
@@ -1332,7 +1354,7 @@ enum HelperProcessLookup {
         guard fd >= 0 else { return nil }
         defer { close(fd) }
 
-        var tv = timeval(tv_sec: 0, tv_usec: 80_000) // 80ms 超时，避免阻塞泵线程
+        var tv = timeval(tv_sec: 0, tv_usec: 150_000) // 150ms 超时，避免启动突发误判离线
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 

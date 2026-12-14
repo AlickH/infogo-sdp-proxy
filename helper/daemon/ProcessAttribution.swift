@@ -380,7 +380,7 @@ final class ProcessAttributionService: @unchecked Sendable {
     private func drainPushDatagrams() {
         guard pushFD >= 0 else { return }
         let now = Int64(time(nil))
-        var needScan = false
+        var missingPorts: [Int] = []
         var buf = [UInt8](repeating: 0, count: 64)
 
         for _ in 0..<256 {
@@ -391,18 +391,29 @@ final class ProcessAttributionService: @unchecked Sendable {
                let port = Int(str.trimmingCharacters(in: .whitespacesAndNewlines)),
                port > 0 && port < 65536 {
                 if table.needsScan(forPort: port, now: now) {
-                    needScan = true
+                    missingPorts.append(port)
                 }
             }
         }
 
-        guard needScan else { return }
+        guard !missingPorts.isEmpty else { return }
+
+        // 快路径：零 fork/exec 进程内 libproc 扫描（覆盖全部 BSD socket，~5-9ms）。
+        // macOS 27 起 sysctl net.inet.*.pcblist_n 对非 Apple 签名进程仅返回 48B 空表头，
+        // libproc（proc_listallpids + PROC_PIDFDSOCKETINFO）是进程内公开 API 的最优快路径。
+        scanLibproc(now: now)
+
+        // 若推入的端口全部已被 libproc 命中，无需派生 netstat 子进程；
+        // 仅在仍有端口未命中时（Apple Skywalk / Network.framework socket）回退 netstat。
+        let stillMissing = missingPorts.contains { table.needsScan(forPort: $0, now: now) }
+        guard stillMissing else { return }
+
         let nowNs = DispatchTime.now().uptimeNanoseconds
         let elapsedMs = (nowNs &- lastPushScanNs) / 1_000_000
         if elapsedMs >= 5 {
             lastPushScanNs = nowNs
             pendingRescan = false
-            scan(now: now)
+            scanNetstat(now: now)
         } else if !pendingRescan {
             pendingRescan = true
             scheduleDeferredRescan()
@@ -417,13 +428,18 @@ final class ProcessAttributionService: @unchecked Sendable {
             guard let self, self.pendingRescan else { return }
             self.pendingRescan = false
             self.lastPushScanNs = DispatchTime.now().uptimeNanoseconds
-            self.scan(now: Int64(time(nil)))
+            self.scanNetstat(now: Int64(time(nil)))
         }
         timer.resume()
         rescanTimer = timer
     }
 
     private func scan(now: Int64) {
+        scanLibproc(now: now)
+        scanNetstat(now: now)
+    }
+
+    private func scanNetstat(now: Int64) {
         let group = DispatchGroup()
         group.enter()
         scanQueue.async { [weak self] in
@@ -436,6 +452,70 @@ final class ProcessAttributionService: @unchecked Sendable {
             group.leave()
         }
         group.wait()
+    }
+
+    private struct ResolvedProcInfo {
+        let pid: Int
+        let name: String
+        let path: String
+    }
+
+    private func resolveProcessInfo(pid rawPID: pid_t, fallbackName: String = "") -> ResolvedProcInfo? {
+        var pid = rawPID
+        var exe = procPath(for: pid)
+        let effPID = resolveResponsibleAppPID(pid: pid, exe: exe)
+        if effPID != pid {
+            pid = effPID
+            exe = procPath(for: pid)
+        }
+
+        var resolvedName: String
+        if !exe.isEmpty {
+            resolvedName = (exe as NSString).lastPathComponent
+        } else if !fallbackName.isEmpty {
+            resolvedName = fallbackName
+        } else {
+            resolvedName = procName(for: pid)
+        }
+        if Self.isScriptRuntime(resolvedName) {
+            let script = procScriptName(for: pid)
+            if !script.isEmpty {
+                resolvedName = script
+            }
+        }
+
+        if NetstatParser.isRelayName(resolvedName) { return nil }
+        if resolvedName.isEmpty && exe.isEmpty { return nil }
+        return ResolvedProcInfo(pid: Int(pid), name: resolvedName, path: exe)
+    }
+
+    private func scanLibproc(now: Int64) {
+        let selfPID = getpid()
+        let maxItems = 8192
+        var items = [flame_port_pid_t](repeating: flame_port_pid_t(port: 0, pid: 0), count: maxItems)
+        let count = Int(flame_scan_libproc_sockets(&items, Int32(maxItems), selfPID))
+        guard count > 0 else { return }
+
+        var cache: [pid_t: ResolvedProcInfo?] = [:]
+        cache.reserveCapacity(128)
+        for i in 0..<count {
+            let item = items[i]
+            let port = Int(item.port)
+            guard port > 0, port < 65536 else { continue }
+            let rawPID = item.pid
+            guard rawPID > 1, rawPID != selfPID else { continue }
+
+            let info: ResolvedProcInfo?
+            if let cached = cache[rawPID] {
+                info = cached
+            } else {
+                let resolved = resolveProcessInfo(pid: rawPID)
+                cache[rawPID] = resolved
+                info = resolved
+            }
+            guard let info else { continue }
+            table.upsert(port: port, pid: info.pid, name: info.name, path: info.path, now: now)
+        }
     }
 
     private func resolveResponsibleAppPID(pid: pid_t, exe: String) -> pid_t {
@@ -520,6 +600,8 @@ final class ProcessAttributionService: @unchecked Sendable {
             return
         }
         var lineBuf = [CChar](repeating: 0, count: 1024)
+        var pidCache: [pid_t: ResolvedProcInfo?] = [:]
+        pidCache.reserveCapacity(128)
         while fgets(&lineBuf, Int32(lineBuf.count), fp) != nil {
             let line = String(cString: lineBuf)
             guard let parsed = NetstatParser.parseLine(line) else { continue }
@@ -527,32 +609,17 @@ final class ProcessAttributionService: @unchecked Sendable {
                 continue
             }
 
-            var pid = pid_t(parsed.pid)
-            var exe = procPath(for: pid)
-            let effPID = resolveResponsibleAppPID(pid: pid, exe: exe)
-            if effPID != pid {
-                pid = effPID
-                exe = procPath(for: pid)
-            }
-
-            var resolvedName: String
-            if !exe.isEmpty {
-                resolvedName = (exe as NSString).lastPathComponent
-            } else if !parsed.name.isEmpty {
-                resolvedName = parsed.name
+            let rawPID = pid_t(parsed.pid)
+            let info: ResolvedProcInfo?
+            if let cached = pidCache[rawPID] {
+                info = cached
             } else {
-                resolvedName = procName(for: pid)
+                let resolved = resolveProcessInfo(pid: rawPID, fallbackName: parsed.name)
+                pidCache[rawPID] = resolved
+                info = resolved
             }
-            if Self.isScriptRuntime(resolvedName) {
-                let script = procScriptName(for: pid)
-                if !script.isEmpty {
-                    resolvedName = script
-                }
-            }
-
-            if NetstatParser.isRelayName(resolvedName) { continue }
-            if resolvedName.isEmpty && exe.isEmpty { continue }
-            table.upsert(port: parsed.port, pid: Int(pid), name: resolvedName, path: exe, now: now)
+            guard let info else { continue }
+            table.upsert(port: parsed.port, pid: info.pid, name: info.name, path: info.path, now: now)
         }
         fclose(fp)
         while waitpid(child, nil, 0) < 0 && errno == EINTR {}

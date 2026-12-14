@@ -4253,7 +4253,10 @@ final class RequestsStore: ObservableObject {
                    cached.bytesIn == (raw.bytesIn ?? 0),
                    cached.bytesOut == (raw.bytesOut ?? 0),
                    cached.httpTransactionID == raw.httpTransactionID,
-                   cached.statusCode == raw.httpStatus {
+                   cached.statusCode == raw.httpStatus,
+                   cached.processName == raw.processName,
+                   cached.processPath == raw.processPath,
+                   cached.processPid == raw.processPid.map(Int32.init) {
                     row = cached
                 } else {
                     row = RequestRow(raw, now: now)
