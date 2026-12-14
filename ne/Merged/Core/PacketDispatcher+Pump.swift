@@ -330,9 +330,6 @@ extension PacketDispatcher {
                 if hdr6.nextHeader == 17,
                    let dp6 = hdr6.dstPort,
                    let host6 = domain6, let quicBlock, quicBlock(host6, dp6) {
-                    if let reply = RejectResponder.response(for: packet) {
-                        self.writeToFlow(reply)
-                    }
                     Diag.log("quic", "阻断 MITM 命中域 QUICv6 \(host6):\(dp6)")
                     RequestLog.shared.noteBlocked(
                         host: host6, port: dp6,
@@ -340,6 +337,11 @@ extension PacketDispatcher {
                         localAddress: localAddr6(hdr6),
                         remoteAddress: IPv6Addr.string(hdr6.dst),
                         country: TunnelRequestLog.countryCode(for: realIP6String))
+                    if let reply = RejectResponder.response(for: packet) {
+                        HelperProcessLookup.deferRejectReply(sourcePort: hdr6.srcPort) { [weak self] in
+                            self?.writeToFlow(reply)
+                        }
+                    }
                     continue
                 }
                 switch outbound6 {
@@ -355,11 +357,6 @@ extension PacketDispatcher {
                             self.rememberFlow6(connKey6, .reject(effectivePolicy), rule: matchedRuleSource6, now: batchNow)
                         }
                     }
-                    // REJECT-DROP（或高频自动升级）静默丢弃；其余立即回 RST / ICMP。
-                    if effectivePolicy != .drop,
-                       let reply = RejectResponder.response(for: packet) {
-                        self.writeToFlow(reply)
-                    }
                     RequestLog.shared.noteRejected(
                         host: host6,
                         port: hdr6.dstPort ?? 0,
@@ -370,6 +367,13 @@ extension PacketDispatcher {
                         localAddress: localAddr6(hdr6),
                         remoteAddress: IPv6Addr.string(hdr6.dst),
                         country: TunnelRequestLog.countryCode(for: realIP6String))
+                    // REJECT-DROP（或高频自动升级）静默丢弃；其余待 Helper 扫出源进程（上限 60ms）后回 RST / ICMP。
+                    if effectivePolicy != .drop,
+                       let reply = RejectResponder.response(for: packet) {
+                        HelperProcessLookup.deferRejectReply(sourcePort: hdr6.srcPort) { [weak self] in
+                            self?.writeToFlow(reply)
+                        }
+                    }
                 case .direct:
                     // 与 IPv4 同理：写回 flow 不是出口。IPv6 直连交给
                     // 共享流式引擎终结后再从物理网卡拨号（DirectEgress）。
@@ -568,15 +572,17 @@ extension PacketDispatcher {
                         dst: dst,
                         rule: ruleSource)
                 }
-                if let reply = RejectResponder.response(for: packet) {
-                    self.writeToFlow(reply)
-                }
                 Diag.log("quic", "阻断 MITM 命中域 QUIC \(host):\(dp)")
                 RequestLog.shared.noteBlocked(
                     host: host, port: dp, policy: "QUIC-BLOCK", proto: "QUIC",
                     localAddress: hdr.srcPort.map { "\(IPPrefix.string(hdr.src)):\($0)" },
                     remoteAddress: IPPrefix.string(dst),
                     country: TunnelRequestLog.countryCode(for: realIPString))
+                if let reply = RejectResponder.response(for: packet) {
+                    HelperProcessLookup.deferRejectReply(sourcePort: hdr.srcPort) { [weak self] in
+                        self?.writeToFlow(reply)
+                    }
+                }
                 continue
             }
 
@@ -656,12 +662,6 @@ extension PacketDispatcher {
                         lastPinnedRule4 = matchedRuleSource
                     }
                 }
-                // REJECT-DROP（或高频自动升级）静默丢弃包，缓解客户端激进重试风暴；
-                // 其余立即回 RST / ICMP，客户端快速断开。
-                if effectivePolicy != .drop,
-                   let reply = RejectResponder.response(for: outgoing) {
-                    self.writeToFlow(reply)
-                }
                 RequestLog.shared.noteRejected(
                     host: rejectHost,
                     port: hdr.dstPort ?? 0,
@@ -672,6 +672,14 @@ extension PacketDispatcher {
                     localAddress: "\(IPPrefix.string(hdr.src)):\(hdr.srcPort ?? 0)",
                     remoteAddress: "\(IPPrefix.string(outgoingDst)):\(hdr.dstPort ?? 0)",
                     country: TunnelRequestLog.countryCode(for: realIPString))
+                // REJECT-DROP（或高频自动升级）静默丢弃包，缓解客户端激进重试风暴；
+                // 其余待 Helper 扫出源进程（上限 60ms）后回 RST / ICMP，避免客户端 socket 先被销毁。
+                if effectivePolicy != .drop,
+                   let reply = RejectResponder.response(for: outgoing) {
+                    HelperProcessLookup.deferRejectReply(sourcePort: hdr.srcPort) { [weak self] in
+                        self?.writeToFlow(reply)
+                    }
+                }
                 continue
             case .direct:
                 // DIRECT = 终结连接后从物理网卡拨号。

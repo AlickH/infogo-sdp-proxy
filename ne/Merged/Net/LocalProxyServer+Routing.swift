@@ -424,8 +424,8 @@ extension LocalProxyServer {
                               inType: String? = nil,
                               inPort: UInt16? = nil,
                               localAddress: String? = nil) async throws -> (stream: ByteStream, isProxy: Bool, group: String?, policy: String?, realIP: UInt32?) {
+        let srcPort = Self.parsePort(from: localAddress)
         do {
-            let srcPort = Self.parsePort(from: localAddress)
             switch try await plan(host: host, port: port, userAgent: userAgent,
                                   inType: inType, inPort: inPort, sourcePort: srcPort) {
             case .direct:
@@ -447,6 +447,9 @@ extension LocalProxyServer {
                                            remoteAddress: rejectedIP ?? host,
                                            country: rejectedIP.flatMap { StreamProxyEngine.countryText(for: $0) },
                                            isLocalProxy: true)
+            if let srcPort, srcPort > 0, HelperProcessLookup.cached(sourcePort: srcPort) == nil {
+                _ = await HelperProcessLookup.lookupAsync(sourcePort: srcPort, timeoutMilliseconds: 60)
+            }
             throw LocalProxyError.rejected(effective)
         }
     }

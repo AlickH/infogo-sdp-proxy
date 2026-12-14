@@ -264,7 +264,7 @@ extension StreamProxyEngine {
             .flatMap { GeoIPStore.shared.autonomousSystem(of: $0)?.number }
         let flowStart = Date()
 
-        func failSetup() {
+        func failSetup(delayReplyForAttribution: Bool = false) {
             if effectiveIsProxy {
                 LatencyStore.shared.recordFailure(policy, host: targetHost, asn: targetASN, isUDP: true)
             }
@@ -272,7 +272,18 @@ extension StreamProxyEngine {
             pendingUDP.removeValue(forKey: key)
             udpLock.unlock()
             if let reply = RejectResponder.response(for: firstPacket) {
-                outbound?(reply)
+                if delayReplyForAttribution {
+                    final class OutboundReplyBox: @unchecked Sendable {
+                        let handler: ((Data) -> Void)?
+                        init(_ handler: ((Data) -> Void)?) { self.handler = handler }
+                    }
+                    let box = OutboundReplyBox(outbound)
+                    HelperProcessLookup.deferRejectReply(sourcePort: firstUDP.sourcePort) {
+                        box.handler?(reply)
+                    }
+                } else {
+                    outbound?(reply)
+                }
             }
         }
 
@@ -286,7 +297,7 @@ extension StreamProxyEngine {
                 country: Self.countryText(for: remoteAddress)
             )
             effectiveIsProxy = false
-            failSetup()
+            failSetup(delayReplyForAttribution: true)
             return
         }
 
@@ -327,7 +338,7 @@ extension StreamProxyEngine {
                 remoteAddress: remoteAddress,
                 country: Self.countryText(for: remoteAddress)
             )
-            failSetup()
+            failSetup(delayReplyForAttribution: true)
             return
         }
         let flowIdleTimeout = udpTimeouts.timeout(forPort: firstUDP.destinationPort)

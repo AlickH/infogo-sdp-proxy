@@ -1106,9 +1106,59 @@ enum HelperProcessLookup {
                     finishRequest(port: sourcePort, info: hit)
                     return
                 }
-                finishRequest(port: sourcePort,
-                              info: fetchPortAndLookup(sourcePort: sourcePort))
+                if let info = fetchPortAndLookup(sourcePort: sourcePort) {
+                    finishRequest(port: sourcePort, info: info)
+                    return
+                }
+                // Helper 节流延迟扫描（5~10ms）叠加 netstat 耗时可能略超 18ms，
+                // 补一次短重试（+25ms），仍远低于 pendingProcessTimeout(120ms)。
+                lookupQueue.asyncAfter(deadline: .now() + .milliseconds(25)) {
+                    if let hit = cached(sourcePort: sourcePort) {
+                        finishRequest(port: sourcePort, info: hit)
+                        return
+                    }
+                    finishRequest(port: sourcePort,
+                                  info: fetchPortAndLookup(sourcePort: sourcePort))
+                }
             }
+        }
+    }
+
+    /// 延迟发送拒绝/阻断回包（TCP RST / ICMP），先留出极短窗口让 FlameHelper
+    /// 在客户端 socket 被 RST 销毁前扫出源端口对应的进程。
+    ///
+    /// 命中缓存、未启用进程归因或 Helper 离线时零延迟立即执行 `send`；
+    /// 否则在拿到进程信息或超时（默认 60ms）时仅执行一次 `send`。
+    static func deferRejectReply(sourcePort: UInt16?,
+                                 timeoutMs: Int = 60,
+                                 send: @escaping @Sendable () -> Void) {
+        guard let port = sourcePort, port > 0,
+              helperAvailable,
+              cached(sourcePort: port) == nil else {
+            send()
+            return
+        }
+        final class OnceBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var fired = false
+            private let send: @Sendable () -> Void
+            init(_ send: @escaping @Sendable () -> Void) { self.send = send }
+            func fire() {
+                lock.lock()
+                if fired { lock.unlock(); return }
+                fired = true
+                lock.unlock()
+                send()
+            }
+        }
+        let once = OnceBox(send)
+        request(sourcePort: port) { _ in
+            once.fire()
+        }
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(
+            deadline: .now() + .milliseconds(max(10, timeoutMs))
+        ) {
+            once.fire()
         }
     }
 
@@ -1309,5 +1359,10 @@ enum HelperProcessLookup {
     #else
     static func lookup(sourcePort: UInt16) -> ProcessInfo? { nil }
     static func lookupAsync(sourcePort: UInt16, timeoutMilliseconds: Int = 250) async -> ProcessInfo? { nil }
+    static func deferRejectReply(sourcePort: UInt16?,
+                                 timeoutMs: Int = 60,
+                                 send: @escaping @Sendable () -> Void) {
+        send()
+    }
     #endif
 }
