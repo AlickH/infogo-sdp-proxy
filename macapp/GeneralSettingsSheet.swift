@@ -131,47 +131,47 @@ struct GeneralPane: View {
             switch sheet {
             case .localProxy:
                 GeneralLocalProxySheet(onDismiss: { activeSheet = nil })
-                    .frame(width: 480, height: 420)
+                    .standardSheetFrame()
             case .routingLists:
                 GeneralRoutingListsSheet(onDismiss: { activeSheet = nil })
-                    .frame(width: 520, height: 440)
+                    .standardSheetFrame()
             case .httpAPI:
                 GeneralHTTPAPIDetailPage(nav: nav, onDismiss: { activeSheet = nil })
-                    .frame(width: 500, height: 370)
+                    .standardSheetFrame()
             case .dns:
                 DnsSettingsPage(nav: nav, onDismiss: { activeSheet = nil })
-                    .frame(width: 560, height: 540)
+                    .standardSheetFrame()
             case .encryptedDNS:
                 GeneralEncryptedDNSSheet(onDismiss: { activeSheet = nil })
-                    .frame(width: 520, height: 440)
+                    .standardSheetFrame()
             case .hostsAndDNS:
                 GeneralHostsAndDNSSheet(onDismiss: { activeSheet = nil })
-                    .frame(width: 480, height: 370)
+                    .standardSheetFrame()
             case .fakeIPAndHijack:
                 GeneralFakeIPAndHijackSheet(onDismiss: { activeSheet = nil })
-                    .frame(width: 520, height: 440)
+                    .standardSheetFrame()
             case .speedTest:
                 GeneralSpeedTestSheet(onDismiss: { activeSheet = nil })
-                    .frame(width: 500, height: 350)
+                    .standardSheetFrame()
             case .ipv6:
                 GeneralIPv6Sheet(onDismiss: { activeSheet = nil })
-                    .frame(width: 460, height: 240)
+                    .standardSheetFrame()
             case .connection:
                 GeneralConnectionSheet(onDismiss: { activeSheet = nil })
-                    .frame(width: 480, height: 300)
+                    .standardSheetFrame()
             case .protocolSettings:
                 GeneralProtocolSheet(onDismiss: { activeSheet = nil })
-                    .frame(width: 480, height: 390)
+                    .standardSheetFrame()
             case .sniffBypass:
                 GeneralSniffBypassSheet(onDismiss: { activeSheet = nil })
-                    .frame(width: 520, height: 440)
+                    .standardSheetFrame()
             case .geoip:
                 GeoIPSettingsPage(nav: nav)
                     .sheetChrome(confirmTitle: "完成", onCancel: { activeSheet = nil }, onConfirm: { activeSheet = nil })
-                    .frame(width: 520, height: 480)
+                    .standardSheetFrame()
             case .item(let kind):
                 GeneralItemDetailPage(kind: kind, nav: nav, onDismiss: { activeSheet = nil })
-                    .frame(width: sheetWidth(for: kind), height: sheetHeight(for: kind))
+                    .standardSheetFrame()
             }
         }
     }
@@ -428,35 +428,6 @@ struct GeneralPane: View {
         case .full: return "TUN 全流量接管，默认推荐"
         case .proxyFirst: return "系统代理叠加 TUN 兜底"
         case .standard: return "非默认路由，仅接管必要网段"
-        }
-    }
-
-    private func sheetWidth(for kind: GeneralItemKind) -> CGFloat {
-        switch kind {
-        case .skipProxy, .tunExcludedRoutes, .tunIncludedRoutes,
-             .encryptedDNSServers, .alwaysRealIP, .hijackDNS,
-             .forceHTTPEngineHosts, .alwaysRawTCPHosts, .alwaysRawTCPKeywords:
-            return 520
-        default:
-            return 480
-        }
-    }
-
-    private func sheetHeight(for kind: GeneralItemKind) -> CGFloat {
-        switch kind {
-        case .skipProxy, .tunExcludedRoutes, .tunIncludedRoutes,
-             .encryptedDNSServers, .alwaysRealIP, .hijackDNS,
-             .forceHTTPEngineHosts, .alwaysRawTCPHosts, .alwaysRawTCPKeywords:
-            return 400
-        case .httpListen, .socks5Listen:
-            return 340
-        case .globalClientFingerprint:
-            return 460
-        case .ipv6VIF, .udpNotSupportedBehaviour, .blockQUIC, .logLevel:
-            return 320
-        case .interfaceName, .httpAPI, .proxyTestURL, .proxyTestUDP,
-             .internetTestURL, .testTimeout, .keepAliveInterval:
-            return 240
         }
     }
 

@@ -1114,7 +1114,7 @@ struct TailnetPeersSheet: View {
         }
         .formStyle(.grouped)
         .sheetChrome(confirmTitle: "完成", onCancel: { dismiss() }, onConfirm: { dismiss() })
-        .frame(width: 560, height: 520)
+        .standardSheetFrame()
         .onAppear {
             ts.refresh()
         }
@@ -1399,7 +1399,7 @@ struct EasyTierPeersSheet: View {
         }
         .formStyle(.grouped)
         .sheetChrome(confirmTitle: "完成", onCancel: { dismiss() }, onConfirm: { dismiss() })
-        .frame(width: 540, height: 500)
+        .standardSheetFrame()
         .onAppear {
             refresh(silent: false)
         }
@@ -1961,7 +1961,7 @@ struct ZeroTierPeersSheet: View {
         }
         .formStyle(.grouped)
         .sheetChrome(confirmTitle: "完成", onCancel: { dismiss() }, onConfirm: { dismiss() })
-        .frame(width: 540, height: 500)
+        .standardSheetFrame()
         .onAppear {
             refresh(silent: false)
         }
@@ -2259,7 +2259,7 @@ struct WireGuardStatusSheet: View {
         }
         .formStyle(.grouped)
         .sheetChrome(confirmTitle: "完成", onCancel: { dismiss() }, onConfirm: { dismiss() })
-        .frame(width: 560, height: 520)
+        .standardSheetFrame()
         .onAppear {
             refresh(silent: false)
         }
@@ -2549,7 +2549,7 @@ struct OpenVPNStatusSheet: View {
         }
         .formStyle(.grouped)
         .sheetChrome(confirmTitle: "完成", onCancel: { dismiss() }, onConfirm: { dismiss() })
-        .frame(width: 560, height: 520)
+        .standardSheetFrame()
         .onAppear {
             refresh(silent: false)
         }
@@ -2946,7 +2946,7 @@ private struct WireGuardImportSheet: View {
         }
         .padding(16)
         .sheetChrome(confirmTitle: "导入", onCancel: onCancel, onConfirm: submit)
-        .frame(width: 480, height: 380)
+        .standardSheetFrame()
     }
 
     private func submit() {
@@ -3029,7 +3029,7 @@ private struct EasyTierImportSheet: View {
         }
         .padding(16)
         .sheetChrome(confirmTitle: "导入", onCancel: onCancel, onConfirm: submit)
-        .frame(width: 480, height: 390)
+        .standardSheetFrame()
     }
 
     private func pickFile() {
@@ -3126,7 +3126,7 @@ private struct OpenVPNImportSheet: View {
         }
         .padding(16)
         .sheetChrome(confirmTitle: "导入", onCancel: onCancel, onConfirm: submit)
-        .frame(width: 480, height: 390)
+        .standardSheetFrame()
     }
 
     private func pickFile() {
@@ -3253,7 +3253,7 @@ struct ProxyQuickImportSheet: View {
         }
         .padding(16)
         .sheetChrome(confirmTitle: "导入", onCancel: onCancel, onConfirm: submit)
-        .frame(width: 500, height: 430)
+        .standardSheetFrame()
     }
 
     private func pickFile() {

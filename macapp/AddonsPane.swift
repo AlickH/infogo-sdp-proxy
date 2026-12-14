@@ -214,7 +214,7 @@ struct AddonsPane: View {
                          store.renameAddon(id, to: renameText)
                          renaming = nil
                      })
-        .frame(width: 400, height: 200)
+        .standardSheetFrame()
     }
 
     /// 卡片上的内容摘要：节点 / 组 / 规则各几条。

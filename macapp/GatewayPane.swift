@@ -1513,8 +1513,7 @@ struct GatewayPane: View {
     // MARK: - 配置与详情 Sheet
 
     private var gatewaySettingsSheet: some View {
-        VStack(spacing: 0) {
-            Form {
+        Form {
                 Section {
                     Toggle(isOn: Binding(
                         get: { status.gatewayActive },
@@ -1626,53 +1625,23 @@ struct GatewayPane: View {
                 }
             }
             .formStyle(.grouped)
-
-            Divider()
-
-            HStack {
-                if !status.lanIP.isEmpty {
-                    Button("复制本机 IP") {
-                        copyToPasteboard(status.lanIP)
+            .sheetChrome(
+                confirmTitle: "完成",
+                onCancel: { activeSheet = nil },
+                onConfirm: { activeSheet = nil },
+                actions: {
+                    if !status.lanIP.isEmpty {
+                        Button("复制本机 IP") {
+                            copyToPasteboard(status.lanIP)
+                        }
                     }
                 }
-                Spacer()
-                Button("完成") {
-                    activeSheet = nil
-                }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-            }
-            .padding(14)
-        }
-        .frame(width: 480, height: 490)
+            )
+            .standardSheetFrame()
     }
 
     private var dhcpSettingsSheet: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text("DHCP 设置")
-                    .font(.headline)
-                Spacer()
-                Button {
-                    showDHCPGuidePopover.toggle()
-                } label: {
-                    Image(systemName: "exclamationmark.circle")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("配置方法与注意事项")
-                .popover(isPresented: $showDHCPGuidePopover, arrowEdge: .bottom) {
-                    dhcpGuidePopoverContent
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 14)
-            .padding(.bottom, 10)
-
-            Divider()
-
-            Form {
+        Form {
                 Section {
                     Toggle(isOn: Binding(
                         get: { dhcp.running },
@@ -1793,35 +1762,29 @@ struct GatewayPane: View {
                 }
             }
             .formStyle(.grouped)
-
-            Divider()
-
-            HStack {
-                Spacer()
-                if dhcp.running {
-                    Button("关闭") {
-                        activeSheet = nil
-                    }
-                    .keyboardShortcut(.cancelAction)
-
-                    Button("应用配置") {
+            .sheetChrome(
+                confirmTitle: dhcp.running ? "应用配置" : "完成",
+                onCancel: { activeSheet = nil },
+                confirmDisabled: dhcp.running && store.isApplying,
+                onConfirm: {
+                    if dhcp.running {
                         applyCurrentDHCPConfig(enabled: true)
-                        activeSheet = nil
                     }
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(store.isApplying)
-                } else {
-                    Button("完成") {
-                        activeSheet = nil
+                    activeSheet = nil
+                },
+                actions: {
+                    Button {
+                        showDHCPGuidePopover.toggle()
+                    } label: {
+                        Image(systemName: "questionmark.circle")
                     }
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
+                    .help("配置方法与注意事项")
+                    .popover(isPresented: $showDHCPGuidePopover, arrowEdge: .bottom) {
+                        dhcpGuidePopoverContent
+                    }
                 }
-            }
-            .padding(14)
-        }
-        .frame(width: 520, height: 600)
+            )
+            .standardSheetFrame()
     }
 
     private var dhcpGuidePopoverContent: some View {
@@ -2335,18 +2298,9 @@ private struct GatewayDeviceDetailSheet: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-
-            Divider()
-
-            HStack {
-                Spacer()
-                Button("完成", action: onClose)
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
-            }
-            .padding(14)
         }
-        .frame(width: 440, height: 420)
+        .sheetChrome(confirmTitle: "完成", onCancel: onClose, onConfirm: onClose)
+        .standardSheetFrame()
     }
 }
 
@@ -2371,8 +2325,7 @@ private struct GatewayLANProxySettingsSheet: View {
     private var readOnly: Bool { profileStore.activeIsSubscription }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Form {
+        Form {
                 Section {
                     Toggle("允许局域网设备连接", isOn: $allowLAN)
                         .disabled(readOnly)
@@ -2458,26 +2411,16 @@ private struct GatewayLANProxySettingsSheet: View {
                 }
             }
             .formStyle(.grouped)
-
-            Divider()
-
-            HStack {
-                Spacer()
-                Button("取消", action: onClose)
-                    .keyboardShortcut(.cancelAction)
-                Button("保存并应用") {
-                    apply()
-                }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-                .disabled(readOnly)
+            .sheetChrome(
+                confirmTitle: "保存并应用",
+                onCancel: onClose,
+                confirmDisabled: readOnly,
+                onConfirm: { apply() }
+            )
+            .standardSheetFrame()
+            .sheet(isPresented: $showCAQR) {
+                caQRContent
             }
-            .padding(14)
-        }
-        .frame(width: 450, height: 470)
-        .sheet(isPresented: $showCAQR) {
-            caQRContent
-        }
     }
 
     /// 开关/端口与已保存配置不一致即视为未保存（端点以已保存配置为准）。
@@ -2498,40 +2441,40 @@ private struct GatewayLANProxySettingsSheet: View {
 
     @ViewBuilder
     private var caQRContent: some View {
-        VStack(alignment: .center, spacing: 12) {
-            Text("扫码下载 CA 证书")
-                .font(.system(size: 13, weight: .semibold))
-            if let urlText = caDownloadURL, let qrImage = Self.qrImage(for: urlText) {
-                Image(nsImage: qrImage)
-                    .interpolation(.none)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 220, height: 220)
-                Text(urlText)
-                    .font(.system(size: 11, design: .monospaced))
-                    .textSelection(.enabled)
-                if hasUnsavedLANChanges {
-                    Text("当前开关或端口尚未保存：需先保存局域网代理设置使 /ca.cer 端点生效，保存前扫码的地址不可达。")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.orange)
+        ScrollView {
+            VStack(alignment: .center, spacing: 12) {
+                Text("扫码下载 CA 证书")
+                    .font(.system(size: 13, weight: .semibold))
+                if let urlText = caDownloadURL, let qrImage = Self.qrImage(for: urlText) {
+                    Image(nsImage: qrImage)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 220, height: 220)
+                    Text(urlText)
+                        .font(.system(size: 11, design: .monospaced))
+                        .textSelection(.enabled)
+                    if hasUnsavedLANChanges {
+                        Text("当前开关或端口尚未保存：需先保存局域网代理设置使 /ca.cer 端点生效，保存前扫码的地址不可达。")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text("用手机扫码下载 flame-ca.cer，安装后在系统设置中信任 Flame 根证书，再将该设备 Wi-Fi 代理指向本机局域网 IP 与端口。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("当前局域网地址不可用，无法生成下载二维码。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                 }
-                Text("用手机扫码下载 flame-ca.cer，安装后在系统设置中信任 Flame 根证书，再将该设备 Wi-Fi 代理指向本机局域网 IP 与端口。")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                Text("当前局域网地址不可用，无法生成下载二维码。")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
             }
-            Button("关闭") {
-                showCAQR = false
-            }
-            .keyboardShortcut(.cancelAction)
+            .frame(maxWidth: .infinity)
+            .padding(20)
         }
-        .padding(20)
-        .frame(width: 320)
+        .sheetChrome(confirmTitle: "完成", onCancel: { showCAQR = false }, onConfirm: { showCAQR = false })
+        .standardSheetFrame()
     }
 
     private static func qrImage(for text: String) -> NSImage? {
@@ -2733,21 +2676,19 @@ private struct GatewayLANProxyClientDetailSheet: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            Divider()
-
-            HStack {
+        }
+        .sheetChrome(
+            confirmTitle: "完成",
+            onCancel: onClose,
+            onConfirm: onClose,
+            actions: {
                 Button("复制 IP") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(ip, forType: .string)
                 }
-                Spacer()
-                Button("完成", action: onClose)
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
             }
-            .padding(14)
-        }
-        .frame(width: 440, height: 500)
+        )
+        .standardSheetFrame()
     }
 
     private var resolvedHostname: String? {
@@ -2930,21 +2871,19 @@ private struct GatewayLANGatewayClientDetailSheet: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            Divider()
-
-            HStack {
+        }
+        .sheetChrome(
+            confirmTitle: "完成",
+            onCancel: onClose,
+            onConfirm: onClose,
+            actions: {
                 Button("复制 IP") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(ip, forType: .string)
                 }
-                Spacer()
-                Button("完成", action: onClose)
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
             }
-            .padding(14)
-        }
-        .frame(width: 440, height: 470)
+        )
+        .standardSheetFrame()
     }
 
     private var resolvedHostname: String? {

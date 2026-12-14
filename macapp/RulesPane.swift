@@ -124,8 +124,8 @@ struct RulesPane: View {
             .formStyle(.grouped)
             .sheetChrome(confirmTitle: "完成",
                          onCancel: { viewing = nil },
-                         cancelTitle: "关闭")
-            .frame(width: 460, height: 260)
+                         onConfirm: { viewing = nil })
+            .standardSheetFrame()
         }
         .sheet(item: $editing) { draft in
             RuleEditSheet(
@@ -1007,7 +1007,7 @@ struct RuleEditSheet: View {
         .sheetChrome(confirmTitle: "保存",
                      onCancel: onCancel,
                      onConfirm: { save() })
-        .frame(width: 460, height: 500)
+        .standardSheetFrame()
         .onAppear {
             helperStore.pollStatus()
         }

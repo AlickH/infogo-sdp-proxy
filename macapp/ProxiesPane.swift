@@ -1039,7 +1039,7 @@ struct ProviderNodesSheet: View {
             .formStyle(.grouped)
         }
         .sheetChrome(onCancel: { dismiss() }, onConfirm: { dismiss() })
-        .frame(width: 560, height: 620)
+        .standardSheetFrame()
     }
 
     private func save() {
@@ -2078,7 +2078,7 @@ private struct IncludeOtherGroupsSheet: View {
         }
         .formStyle(.grouped)
         .sheetChrome(confirmTitle: "完成", onCancel: { dismiss() }, onConfirm: { dismiss() })
-        .frame(width: 380, height: 360)
+        .standardSheetFrame()
     }
 }
 
@@ -2203,7 +2203,7 @@ private struct PolicyPrioritySheet: View {
                 if readOnly { dismiss() } else { commit() }
             }
         )
-        .frame(width: 480, height: 420)
+        .standardSheetFrame()
         .sheet(item: $editingRule) { item in
             PolicyPriorityRuleEditorSheet(
                 initialPattern: item.pattern,
@@ -2355,7 +2355,7 @@ private struct PolicyPriorityRuleEditorSheet: View {
                 if readOnly { dismiss() } else { save() }
             }
         )
-        .frame(width: 460, height: 500)
+        .standardSheetFrame()
         .onAppear {
             pattern = initialPattern
             factorText = initialFactor.isEmpty ? "0.5" : initialFactor
@@ -2451,6 +2451,6 @@ private struct ProviderOverrideSheet: View {
         }
         .formStyle(.grouped)
         .sheetChrome(confirmTitle: "完成", onCancel: { dismiss() }, onConfirm: { dismiss() })
-        .frame(width: 440, height: 360)
+        .standardSheetFrame()
     }
 }

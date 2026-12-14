@@ -39,31 +39,33 @@ struct HelperServiceSheet: View {
     }
 
     var body: some View {
-        VStack(spacing: 12) {
-            heroCard
+        ScrollView {
+            VStack(spacing: 12) {
+                heroCard
 
-            HStack(alignment: .top, spacing: 12) {
-                appRecognitionCard
-                lanDevicesCard
-            }
-            .fixedSize(horizontal: false, vertical: true)
-
-            gatewayCard
-
-            if store.isHelperRunning && store.helperPID > 0 {
-                HStack {
-                    Text("PID \(store.helperPID) · v\(store.helperVersion)")
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                    Spacer()
+                HStack(alignment: .top, spacing: 12) {
+                    appRecognitionCard
+                    lanDevicesCard
                 }
-                .padding(.top, 2)
+                .fixedSize(horizontal: false, vertical: true)
+
+                gatewayCard
+
+                if store.isHelperRunning && store.helperPID > 0 {
+                    HStack {
+                        Text("PID \(store.helperPID) · v\(store.helperVersion)")
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.top, 2)
+                }
             }
+            .padding(16)
         }
-        .padding(16)
         .sheetChrome(confirmTitle: "完成", onCancel: onClose, onConfirm: onClose)
-        .frame(width: 460)
+        .standardSheetFrame()
         .onAppear {
             store.addDetailObserver()
             attribution.addObserver()

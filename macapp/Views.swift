@@ -10,10 +10,17 @@ import SwiftUI
 //   确认  `.confirmationAction`（右侧，回车触发）
 //   其它  `.primaryAction`，多个时用 `Menu` 收起来
 
+/// 全应用标准 Sheet 尺寸（与代理页 / 策略页 / 概览页保持一致）。
+enum AppSheetSize {
+    static let standardWidth: CGFloat = 480
+    static let standardHeight: CGFloat = 460
+}
+
 /// 统一 Sheet 容器组件：所有表单/列表弹窗共用同一套系统 `.toolbar` 框架，外部只传入内容视图与按钮动作。
 struct AppSheetContainer<Content: View, Actions: View>: View {
     let cancelTitle: String
     let confirmTitle: String
+    let confirmDisabled: Bool
     let onCancel: () -> Void
     let onConfirm: (() -> Void)?
     let actions: Actions
@@ -22,6 +29,7 @@ struct AppSheetContainer<Content: View, Actions: View>: View {
     init(
         cancelTitle: String = "取消",
         confirmTitle: String = "完成",
+        confirmDisabled: Bool = false,
         onCancel: @escaping () -> Void,
         onConfirm: (() -> Void)? = nil,
         @ViewBuilder actions: () -> Actions,
@@ -29,6 +37,7 @@ struct AppSheetContainer<Content: View, Actions: View>: View {
     ) {
         self.cancelTitle = cancelTitle
         self.confirmTitle = confirmTitle
+        self.confirmDisabled = confirmDisabled
         self.onCancel = onCancel
         self.onConfirm = onConfirm
         self.actions = actions()
@@ -45,6 +54,7 @@ struct AppSheetContainer<Content: View, Actions: View>: View {
                     ToolbarItem(placement: .confirmationAction) {
                         Button(confirmTitle, action: onConfirm)
                             .keyboardShortcut(.defaultAction)
+                            .disabled(confirmDisabled)
                     }
                 }
                 ToolbarItem(placement: .primaryAction) { actions }
@@ -57,6 +67,7 @@ extension AppSheetContainer where Actions == EmptyView {
     init(
         cancelTitle: String = "取消",
         confirmTitle: String = "完成",
+        confirmDisabled: Bool = false,
         onCancel: @escaping () -> Void,
         onConfirm: (() -> Void)? = nil,
         @ViewBuilder content: () -> Content
@@ -64,6 +75,7 @@ extension AppSheetContainer where Actions == EmptyView {
         self.init(
             cancelTitle: cancelTitle,
             confirmTitle: confirmTitle,
+            confirmDisabled: confirmDisabled,
             onCancel: onCancel,
             onConfirm: onConfirm,
             actions: { EmptyView() },
@@ -77,16 +89,23 @@ extension View {
     func sheetChrome(confirmTitle: String = "完成",
                      onCancel: @escaping () -> Void,
                      cancelTitle: String = "取消",
+                     confirmDisabled: Bool = false,
                      onConfirm: (() -> Void)? = nil,
                      @ViewBuilder actions: () -> some View = { EmptyView() }) -> some View {
         AppSheetContainer(
             cancelTitle: cancelTitle,
             confirmTitle: confirmTitle,
+            confirmDisabled: confirmDisabled,
             onCancel: onCancel,
             onConfirm: onConfirm,
             actions: actions
         ) {
             self
         }
+    }
+
+    /// 统一应用标准 Sheet 尺寸（480 × 460）。
+    func standardSheetFrame() -> some View {
+        frame(width: AppSheetSize.standardWidth, height: AppSheetSize.standardHeight)
     }
 }

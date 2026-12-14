@@ -82,16 +82,16 @@ struct SettingsPane: View {
                 ProfileEditorSheet(entryID: entryID, model: model)
             case .keystore:
                 KeystorePage(nav: nav, onDismiss: { activeSheet = nil })
-                    .frame(width: 680, height: 520)
+                    .standardSheetFrame()
             case .requestLimit:
                 SettingsRequestLimitSheet(requestLimit: $requestLimit, onDismiss: { activeSheet = nil })
-                    .frame(width: 440, height: 230)
+                    .standardSheetFrame()
             case .logLevel:
                 SettingsLogLevelSheet(logLevel: $logLevel, onDismiss: { activeSheet = nil })
-                    .frame(width: 440, height: 340)
+                    .standardSheetFrame()
             case .agentSkill:
                 AgentSkillSettingsSheet(onDismiss: { activeSheet = nil })
-                    .frame(width: 560, height: 540)
+                    .standardSheetFrame()
             case .helperService:
                 HelperServiceSheet(onClose: { activeSheet = nil })
             }
@@ -569,7 +569,7 @@ struct SettingsPane: View {
                 showRename = false
             }
         )
-        .frame(width: 420, height: 200)
+        .standardSheetFrame()
     }
 
     private var newSheet: some View {
@@ -591,7 +591,7 @@ struct SettingsPane: View {
                 }
             }
         )
-        .frame(width: 420, height: 200)
+        .standardSheetFrame()
     }
 
     private var subscribeSheet: some View {
@@ -638,7 +638,7 @@ struct SettingsPane: View {
                 }
             }
         )
-        .frame(width: 480, height: 260)
+        .standardSheetFrame()
     }
 
     private func importFile() {
@@ -876,23 +876,23 @@ struct MITMSettingsPage: View {
             case .scope:
                 MITMScopePage(nav: nav, isSheet: true)
                     .sheetChrome(confirmTitle: "完成", onCancel: { activeSheet = nil }, onConfirm: { activeSheet = nil })
-                    .frame(width: 560, height: 480)
+                    .standardSheetFrame()
             case .serverCerts:
                 MITMServerCertsPage(nav: nav, isSheet: true)
                     .sheetChrome(confirmTitle: "完成", onCancel: { activeSheet = nil }, onConfirm: { activeSheet = nil })
-                    .frame(width: 560, height: 440)
+                    .standardSheetFrame()
             case .rewrite(let category):
                 MITMRewriteCategoryPage(category: category, nav: nav, isSheet: true)
                     .sheetChrome(confirmTitle: "完成", onCancel: { activeSheet = nil }, onConfirm: { activeSheet = nil })
-                    .frame(width: 580, height: 460)
+                    .standardSheetFrame()
             case .scripts:
                 MITMScriptsPage(nav: nav, isSheet: true)
                     .sheetChrome(confirmTitle: "完成", onCancel: { activeSheet = nil }, onConfirm: { activeSheet = nil })
-                    .frame(width: 600, height: 500)
+                    .standardSheetFrame()
             case .breakpoints:
                 MITMBreakpointsPage(nav: nav, isSheet: true)
                     .sheetChrome(confirmTitle: "完成", onCancel: { activeSheet = nil }, onConfirm: { activeSheet = nil })
-                    .frame(width: 620, height: 480)
+                    .standardSheetFrame()
             }
         }
         .sheet(isPresented: $showP12Export) { p12ExportSheet }
@@ -1253,7 +1253,7 @@ struct MITMSettingsPage: View {
         }
         .formStyle(.grouped)
         .sheetChrome(confirmTitle: "完成", onCancel: { activeSheet = nil }, onConfirm: { activeSheet = nil })
-        .frame(width: 500, height: 240)
+        .standardSheetFrame()
         .sheet(isPresented: $showP12Export) { p12ExportSheet }
         .alert("重新生成 CA 证书？", isPresented: $showRegenerateConfirm) {
             Button("取消", role: .cancel) {}
@@ -1414,7 +1414,7 @@ struct MITMSettingsPage: View {
             onCancel: { showP12Export = false },
             onConfirm: { runExportP12() }
         )
-        .frame(width: 440, height: 210)
+        .standardSheetFrame()
     }
 
     /// 请求 NE 生成（或覆盖重新生成）MITM 根证书。
@@ -1876,7 +1876,7 @@ private struct MITMScopePage: View {
                 onCancel: { showHostEditor = false },
                 onConfirm: { saveHostDraft() }
             )
-            .frame(width: 460, height: 230)
+            .standardSheetFrame()
         }
         .sheet(item: $keystoreEditorDraft) { draft in
             KeystoreEditorSheet(draft: draft) { saved in
@@ -2179,7 +2179,7 @@ private struct MITMServerCertsPage: View {
                 onCancel: { showAddServerCert = false },
                 onConfirm: { saveNewServerCert() }
             )
-            .frame(width: 520, height: 480)
+            .standardSheetFrame()
             .sheet(item: $keystoreEditorDraft) { draft in
                 KeystoreEditorSheet(draft: draft) { saved in
                     let ref = KeystoreReference.make(saved.name)
@@ -2293,7 +2293,7 @@ private struct MITMBreakpointsPage: View {
                             }
                             .labelsHidden()
                             .pickerStyle(.segmented)
-                            .frame(width: 146)
+                            .frame(width: 120)
                             .help("挂起阶段")
                             TextField("", text: Binding(
                                 get: { String(entry.timeoutSeconds) },
@@ -2303,7 +2303,7 @@ private struct MITMBreakpointsPage: View {
                                 }), prompt: Text("45"))
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 11, design: .monospaced))
-                                .frame(width: 48)
+                                .frame(width: 44)
                                 .onSubmit { persist() }
                                 .help("等待秒数（超时自动放行）")
                             Text("秒")
@@ -2921,7 +2921,7 @@ private struct MITMRewriteEditorSheet: View {
                 onCancel: { onCancel() },
                 onConfirm: { commit() }
             )
-            .frame(width: 520, height: initial.category == .mock ? 590 : 460)
+            .standardSheetFrame()
     }
 
     private func pickLocalFile() {
@@ -3913,8 +3913,7 @@ struct KeystoreEditorSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Form {
+        Form {
                 Section {
                     TextField("名称", text: $name, prompt: Text("如 mitm-ca、ovpn-ca、ssh-main"))
                         .font(.system(size: 12, design: .monospaced))
@@ -3997,20 +3996,13 @@ struct KeystoreEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        save()
-                    }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(storage == .profile && store.activeIsSubscription)
-                }
-            }
-        }
-        .frame(width: 520, height: 500)
+            .sheetChrome(
+                confirmTitle: "保存",
+                onCancel: { dismiss() },
+                confirmDisabled: storage == .profile && store.activeIsSubscription,
+                onConfirm: { save() }
+            )
+            .standardSheetFrame()
     }
 
     private func loadFromFile() {
@@ -4067,8 +4059,7 @@ private struct KeystoreBatchImportSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Form {
+        Form {
                 Section {
                     Picker("保存位置", selection: $storage) {
                         ForEach(KeystoreStorage.allCases, id: \.self) { s in
@@ -4122,20 +4113,13 @@ private struct KeystoreBatchImportSheet: View {
                 }
             }
             .formStyle(.grouped)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("导入所选 (\(selectedIDs.count))") {
-                        importSelected()
-                    }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(selectedIDs.isEmpty || (storage == .profile && store.activeIsSubscription))
-                }
-            }
-        }
-        .frame(width: 500, height: 420)
+            .sheetChrome(
+                confirmTitle: "导入所选 (\(selectedIDs.count))",
+                onCancel: { dismiss() },
+                confirmDisabled: selectedIDs.isEmpty || (storage == .profile && store.activeIsSubscription),
+                onConfirm: { importSelected() }
+            )
+            .standardSheetFrame()
     }
 
     private func importSelected() {
@@ -4167,8 +4151,7 @@ private struct MITMCAImportSheet: View {
     @State private var errorMessage = ""
 
     var body: some View {
-        NavigationStack {
-            Form {
+        Form {
                 Section {
                     TextField("名称", text: $name, prompt: Text("如 flame-mitm-ca"))
                         .font(.system(size: 12, design: .monospaced))
@@ -4197,26 +4180,13 @@ private struct MITMCAImportSheet: View {
                 }
             }
             .formStyle(.grouped)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        exportAndSave()
-                    } label: {
-                        if isExporting {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Text("导出并保存")
-                        }
-                    }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(isExporting || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty || (storage == .profile && store.activeIsSubscription))
-                }
-            }
-        }
-        .frame(width: 440, height: 340)
+            .sheetChrome(
+                confirmTitle: isExporting ? "导出中…" : "导出并保存",
+                onCancel: { dismiss() },
+                confirmDisabled: isExporting || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty || (storage == .profile && store.activeIsSubscription),
+                onConfirm: { exportAndSave() }
+            )
+            .standardSheetFrame()
     }
 
     private func exportAndSave() {

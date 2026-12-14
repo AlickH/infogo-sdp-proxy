@@ -280,7 +280,7 @@ struct ProfileListView: View {
                          }
                          showRename = false
                      })
-        .frame(width: 420, height: 200)
+        .standardSheetFrame()
     }
 
     private var newSheet: some View {
@@ -300,7 +300,7 @@ struct ProfileListView: View {
                              showNew = false
                          }
                      })
-        .frame(width: 420, height: 200)
+        .standardSheetFrame()
     }
 
     private var subscribeSheet: some View {
@@ -350,7 +350,7 @@ struct ProfileListView: View {
                              showSubscribe = false
                          }
                      })
-        .frame(width: 480, height: 260)
+        .standardSheetFrame()
     }
 
     /// 选文件后先转成本项目样式，再弹预览确认。
