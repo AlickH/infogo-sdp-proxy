@@ -581,8 +581,8 @@ final class BreakpointStore: ObservableObject {
     }
 }
 
-/// 按需挂载全局断点工具栏按钮：仅在启用了断点规则或存在挂起断点时才插入工具栏，
-/// 平时不占工具栏槽位，也不触发 MainDetailView 重绘。
+/// 按需挂载抓包页断点工具栏按钮：仅在启用了断点规则或存在挂起断点时才插入抓包页工具栏，
+/// 平时不占工具栏槽位，也不触发父视图重绘。
 struct BreakpointToolbarModifier: ViewModifier {
     @ObservedObject private var store = BreakpointStore.shared
 
@@ -2685,11 +2685,11 @@ private final class RequestTargetCellView: NSTableCellView {
 
     override func layout() {
         super.layout()
-        let badgeY = floor((bounds.height - 20) / 2)
-        badge.frame = NSRect(x: 2, y: badgeY, width: 20, height: 20)
+        let badgeY = floor((bounds.height - 16) / 2)
+        badge.frame = NSRect(x: 2, y: badgeY, width: 16, height: 16)
         let labelH: CGFloat = 16
         let labelY = floor((bounds.height - labelH) / 2)
-        label.frame = NSRect(x: 28, y: labelY, width: max(0, bounds.width - 30), height: labelH)
+        label.frame = NSRect(x: 24, y: labelY, width: max(0, bounds.width - 26), height: labelH)
     }
 
     @MainActor
@@ -2711,32 +2711,30 @@ private final class RequestTargetCellView: NSTableCellView {
     }
 }
 
-/// 20×20 站点图标：favicon 缩小至 80%（16×16）居中，非透明图取边缘背景色填充，透明图保持透明。
+/// 16×16 站点图标：favicon 100% 铺满展示，底色统一为 `#DFDFDF`。
 private final class FaviconBadgeNSView: NSView {
-    private static let insetImageFrame = NSRect(x: 2, y: 2, width: 16, height: 16)
-    private static let fullImageFrame = NSRect(x: 0, y: 0, width: 20, height: 20)
+    private static let fullImageFrame = NSRect(x: 0, y: 0, width: 16, height: 16)
+    private static let logoBackgroundColor = NSColor(srgbRed: 223.0 / 255.0, green: 223.0 / 255.0, blue: 223.0 / 255.0, alpha: 1.0)
 
-    private let imageView = NSImageView(frame: FaviconBadgeNSView.insetImageFrame)
-    private let symbolView = NSImageView(frame: FaviconBadgeNSView.insetImageFrame)
-    /// 暗色模式下对纯白高亮底图叠加极淡遮罩，统一整列视觉体量、避免纯白块光渗显得偏大。
-    private let dimOverlay = NSView(frame: FaviconBadgeNSView.fullImageFrame)
+    private let imageView = NSImageView(frame: FaviconBadgeNSView.fullImageFrame)
+    private let symbolView = NSImageView(frame: FaviconBadgeNSView.fullImageFrame)
     private var lastEntry: CachedFavicon?
     private var lastInfra = false
 
     private static let globeSymbol: NSImage? = {
-        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        let cfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
         return NSImage(systemSymbolName: "globe", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
     }()
 
     private static let serverSymbol: NSImage? = {
-        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        let cfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
         return NSImage(systemSymbolName: "server.rack", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
     }()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 6
+        layer?.cornerRadius = 4.5
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
 
@@ -2745,14 +2743,15 @@ private final class FaviconBadgeNSView: NSView {
 
         symbolView.imageScaling = .scaleNone
         addSubview(symbolView)
-
-        dimOverlay.wantsLayer = true
-        dimOverlay.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.08).cgColor
-        dimOverlay.isHidden = true
-        addSubview(dimOverlay)
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        imageView.frame = bounds
+        symbolView.frame = bounds
+    }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
@@ -2763,12 +2762,7 @@ private final class FaviconBadgeNSView: NSView {
         lastEntry = entry
         lastInfra = isInfrastructure
         if let entry {
-            let targetFrame = (entry.backgroundNSColor == nil && entry.isFullBleedCard)
-                ? Self.fullImageFrame
-                : Self.insetImageFrame
-            if imageView.frame != targetFrame {
-                imageView.frame = targetFrame
-            }
+            imageView.frame = bounds.isEmpty ? Self.fullImageFrame : bounds
             imageView.image = entry.image
             imageView.isHidden = false
             symbolView.isHidden = true
@@ -2784,28 +2778,12 @@ private final class FaviconBadgeNSView: NSView {
     private func applyColors(entry: CachedFavicon?, isInfrastructure: Bool) {
         let name = effectiveAppearance.name
         let isDark = (name == .darkAqua || name == .vibrantDark || name == .accessibilityHighContrastDarkAqua || name == .accessibilityHighContrastVibrantDark)
-        if let entry {
-            if let bg = entry.backgroundNSColor {
-                layer?.backgroundColor = bg.cgColor
-                layer?.borderColor = (isDark ? NSColor.white : NSColor.black)
-                    .withAlphaComponent(isDark ? 0.14 : 0.10).cgColor
-                layer?.borderWidth = 0.5
-                dimOverlay.isHidden = !(isDark && entry.isBrightBackground)
-            } else if entry.isFullBleedCard {
-                layer?.backgroundColor = nil
-                layer?.borderColor = (isDark ? NSColor.white : NSColor.black)
-                    .withAlphaComponent(isDark ? 0.14 : 0.10).cgColor
-                layer?.borderWidth = 0.5
-                dimOverlay.isHidden = !(isDark && entry.isBrightBackground)
-            } else {
-                layer?.backgroundColor = (isDark ? NSColor(white: 0.17, alpha: 1.0) : NSColor(white: 0.96, alpha: 1.0)).cgColor
-                layer?.borderColor = (isDark ? NSColor.white : NSColor.black)
-                    .withAlphaComponent(isDark ? 0.16 : 0.10).cgColor
-                layer?.borderWidth = 0.5
-                dimOverlay.isHidden = true
-            }
+        if entry != nil {
+            layer?.backgroundColor = Self.logoBackgroundColor.cgColor
+            layer?.borderColor = (isDark ? NSColor.white : NSColor.black)
+                .withAlphaComponent(isDark ? 0.14 : 0.10).cgColor
+            layer?.borderWidth = 0.5
         } else {
-            dimOverlay.isHidden = true
             let bgColor: NSColor
             if isDark {
                 bgColor = NSColor(white: 0.17, alpha: 1.0)
@@ -2834,17 +2812,17 @@ private final class RequestAppCellView: NSTableCellView {
     private var currentBadgeKind: BadgeKind?
 
     private static let daemonSymbol: NSImage? = {
-        let cfg = NSImage.SymbolConfiguration(pointSize: 7.5, weight: .semibold)
+        let cfg = NSImage.SymbolConfiguration(pointSize: 9.0, weight: .semibold)
         return NSImage(systemSymbolName: "cube.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
     }()
 
     private static let cliSymbol: NSImage? = {
-        let cfg = NSImage.SymbolConfiguration(pointSize: 7.5, weight: .bold)
+        let cfg = NSImage.SymbolConfiguration(pointSize: 9.0, weight: .bold)
         return NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
     }()
 
     private static let fallbackSymbol: NSImage? = {
-        let cfg = NSImage.SymbolConfiguration(pointSize: 7.0, weight: .medium)
+        let cfg = NSImage.SymbolConfiguration(pointSize: 8.5, weight: .medium)
         return NSImage(systemSymbolName: "square.grid.2x2.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
     }()
 
@@ -2883,7 +2861,7 @@ private final class RequestAppCellView: NSTableCellView {
 
         iconView.imageScaling = .scaleProportionallyUpOrDown
         badgeView.wantsLayer = true
-        badgeView.layer?.cornerRadius = 2.8
+        badgeView.layer?.cornerRadius = 4.5
         badgeView.layer?.cornerCurve = .continuous
         badgeView.layer?.masksToBounds = true
 
@@ -2903,14 +2881,15 @@ private final class RequestAppCellView: NSTableCellView {
 
     override func layout() {
         super.layout()
-        let iconY = floor((bounds.height - 14) / 2)
-        iconView.frame = NSRect(x: 2, y: iconY, width: 14, height: 14)
-        let badgeY = floor((bounds.height - 12) / 2)
-        badgeView.frame = NSRect(x: 3, y: badgeY, width: 12, height: 12)
+        // macOS .app 图标自带约 10% 透明留边，18×18 的实际视觉主体与 16×16 站点图标/徽章等大。
+        let iconY = floor((bounds.height - 18) / 2)
+        iconView.frame = NSRect(x: 1, y: iconY, width: 18, height: 18)
+        let badgeY = floor((bounds.height - 16) / 2)
+        badgeView.frame = NSRect(x: 2, y: badgeY, width: 16, height: 16)
         badgeSymbolView.frame = badgeView.bounds
         let labelH: CGFloat = 15
         let labelY = floor((bounds.height - labelH) / 2)
-        label.frame = NSRect(x: 22, y: labelY, width: max(0, bounds.width - 24), height: labelH)
+        label.frame = NSRect(x: 24, y: labelY, width: max(0, bounds.width - 26), height: labelH)
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -2966,7 +2945,7 @@ private final class RequestAppCellView: NSTableCellView {
         case .cli: badgeSymbolView.image = Self.cliSymbol ?? Self.fallbackSymbol
         case .fallback: badgeSymbolView.image = Self.fallbackSymbol
         case .lanDevice(let symbolName):
-            let cfg = NSImage.SymbolConfiguration(pointSize: 7.5, weight: .semibold)
+            let cfg = NSImage.SymbolConfiguration(pointSize: 9.0, weight: .semibold)
             badgeSymbolView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
                 .withSymbolConfiguration(cfg) ?? Self.fallbackSymbol
         }

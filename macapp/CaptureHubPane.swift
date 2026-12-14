@@ -99,6 +99,7 @@ struct CaptureHubPane: View {
                     CaptureFilterToolbarLeaf(tabModel: tabModel, filterModel: filterModel)
                 }
             }
+            .modifier(BreakpointToolbarModifier())
             .onChange(of: searchText) { _, newValue in
                 filterModel.searchText = newValue
             }

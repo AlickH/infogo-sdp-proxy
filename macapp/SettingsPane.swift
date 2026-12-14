@@ -2310,7 +2310,7 @@ private struct MITMBreakpointsPage: View {
                 Text("交互式断点")
             } footer: {
                 HStack(alignment: .top, spacing: 12) {
-                    Text("命中的请求/响应在转发前挂起：启用规则后顶部工具栏会出现「断点」面板，可编辑方法、URL、头、正文或状态码并放行或中止。响应正文超过 4 MiB 时仅可编辑状态码与响应头。")
+                    Text("命中的请求/响应在转发前挂起：启用规则后抓包页顶部工具栏会出现「断点」面板，可编辑方法、URL、头、正文或状态码并放行或中止。响应正文超过 4 MiB 时仅可编辑状态码与响应头。")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                     Spacer()

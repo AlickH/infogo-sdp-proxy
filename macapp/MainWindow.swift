@@ -586,7 +586,6 @@ struct MainDetailView: View {
             }
             .toolbarTitleDisplayMode(.inlineLarge)
             .toolbar { toolbarContent }
-            .modifier(BreakpointToolbarModifier())
             .onChange(of: nav.path) {
                 pageFade = 0.55
                 withAnimation(.easeOut(duration: 0.22)) { pageFade = 1 }
@@ -915,6 +914,10 @@ private struct SidebarSectionsList: View {
                                          swatch: section.swatch,
                                          isSelected: selection == section)
                                 Text(section.title)
+                                if section == .capture {
+                                    Spacer(minLength: 4)
+                                    SidebarCaptureBreakpointBadge()
+                                }
                             }
                             .tag(section)
                         }
@@ -927,6 +930,24 @@ private struct SidebarSectionsList: View {
             .listStyle(.sidebar)
             .scrollIndicators(.hidden)
             .clipped()
+        }
+    }
+}
+
+/// 侧边栏「抓包」项断点挂起数量角标（叶子隔离，仅观察 `BreakpointStore`，不触发侧边栏重绘）。
+private struct SidebarCaptureBreakpointBadge: View {
+    @ObservedObject private var store = BreakpointStore.shared
+
+    var body: some View {
+        if !store.pending.isEmpty {
+            Text("\(store.pending.count)")
+                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.white)
+                .padding(.horizontal, 5.5)
+                .padding(.vertical, 1.5)
+                .background(Color.orange, in: Capsule())
+                .help("\(store.pending.count) 条请求/响应正被断点挂起")
         }
     }
 }
