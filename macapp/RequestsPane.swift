@@ -2933,7 +2933,9 @@ private final class RequestAppCellView: NSTableCellView {
     func configure(row: RequestRow) {
         // 优先匹配本机进程归属（先查 helper 实时端口表，未命中时回退 NE 建连时记录的进程信息）。
         if let app = Self.resolvedAttribution(for: row) {
-            if let path = app.path, !path.isEmpty, path.contains(".app/") {
+            if let webAppIcon = app.runningAppIcon() {
+                showIcon(webAppIcon)
+            } else if let path = app.path, !path.isEmpty, path.contains(".app/") {
                 if let icon = AppIconCache.icon(for: path) {
                     showIcon(icon)
                 } else {
@@ -3219,9 +3221,10 @@ struct AppAttribution: Decodable, Equatable {
     let lastSeen: Int64?
 
     private nonisolated(unsafe) static let liveNames = NSCache<NSNumber, NSString>()
+    private nonisolated(unsafe) static let liveIcons = NSCache<NSNumber, NSImage>()
 
     /// `Web App.app` 是 Safari Web App 的共享宿主进程，helper 只能看到这个
-    /// 通用可执行文件。真正的 Web App 名称在 `NSRunningApplication` 里，
+    /// 通用可执行文件。真正的 Web App 名称与图标在 `NSRunningApplication` 里，
     /// 例如 DeepSeek Harness、Gemini。
     private static func runningAppName(pid: Int) -> String? {
         let key = NSNumber(value: pid)
@@ -3231,6 +3234,25 @@ struct AppAttribution: Decodable, Equatable {
         let name = NSRunningApplication(processIdentifier: pid_t(pid))?.localizedName
         liveNames.setObject((name ?? "") as NSString, forKey: key)
         return name
+    }
+
+    var isSafariWebApp: Bool {
+        let rawName = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawPath = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return rawName == "Web App" || rawPath.contains("/Web App.app/")
+    }
+
+    func runningAppIcon() -> NSImage? {
+        guard isSafariWebApp, let pid else { return nil }
+        let key = NSNumber(value: pid)
+        if let cached = Self.liveIcons.object(forKey: key) {
+            return cached
+        }
+        if let icon = NSRunningApplication(processIdentifier: pid_t(pid))?.icon {
+            Self.liveIcons.setObject(icon, forKey: key)
+            return icon
+        }
+        return nil
     }
 
     /// 优先解析最外层 `.app` 名称，让 Electron/子进程（如 `language_server`、`Antigravity Helper`）显示为宿主 App 名。

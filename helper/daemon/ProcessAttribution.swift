@@ -71,10 +71,18 @@ public final class PortAttributionTable: @unchecked Sendable {
             }
             portIndex[port] = slot
         } else {
+            let samePID = (entries[slot].pid == pid)
             entries[slot].pid = pid
             entries[slot].lastSeen = now
-            entries[slot].name = name
-            entries[slot].path = path
+            // 进程刚退出时 proc_pidpath 可能拿不到路径，同 PID 保留此前已解析的 path 与名称
+            if samePID && path.isEmpty && !entries[slot].path.isEmpty {
+                if entries[slot].name.isEmpty {
+                    entries[slot].name = name
+                }
+            } else {
+                entries[slot].name = name
+                entries[slot].path = path
+            }
         }
     }
 
@@ -283,6 +291,7 @@ final class ProcessAttributionService: @unchecked Sendable {
     let table = PortAttributionTable()
 
     private let queue = DispatchQueue(label: "com.alick.flame.helper.attribution", qos: .utility)
+    private let scanQueue = DispatchQueue(label: "com.alick.flame.helper.attribution.scan", qos: .userInitiated, attributes: .concurrent)
     private var scanTimer: DispatchSourceTimer?
     private var rescanTimer: DispatchSourceTimer?
     private var pushFD: Int32 = -1
@@ -415,8 +424,18 @@ final class ProcessAttributionService: @unchecked Sendable {
     }
 
     private func scan(now: Int64) {
-        scanNetstatProto("tcp", now: now)
-        scanNetstatProto("udp", now: now)
+        let group = DispatchGroup()
+        group.enter()
+        scanQueue.async { [weak self] in
+            self?.scanNetstatProto("tcp", now: now)
+            group.leave()
+        }
+        group.enter()
+        scanQueue.async { [weak self] in
+            self?.scanNetstatProto("udp", now: now)
+            group.leave()
+        }
+        group.wait()
     }
 
     private func resolveResponsibleAppPID(pid: pid_t, exe: String) -> pid_t {
@@ -447,6 +466,22 @@ final class ProcessAttributionService: @unchecked Sendable {
     private func procName(for pid: pid_t) -> String {
         var buf = [CChar](repeating: 0, count: 256)
         let n = flame_proc_name(pid, &buf, buf.count)
+        guard n > 0 else { return "" }
+        return String(cString: buf)
+    }
+
+    private static let scriptRuntimes: Set<String> = [
+        "node", "python", "python3", "bun", "deno", "ruby", "perl", "tsx", "ts-node"
+    ]
+
+    private static func isScriptRuntime(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return scriptRuntimes.contains(lower) || lower.hasPrefix("python3.")
+    }
+
+    private func procScriptName(for pid: pid_t) -> String {
+        var buf = [CChar](repeating: 0, count: 256)
+        let n = flame_proc_script_name(pid, &buf, buf.count)
         guard n > 0 else { return "" }
         return String(cString: buf)
     }
@@ -500,13 +535,19 @@ final class ProcessAttributionService: @unchecked Sendable {
                 exe = procPath(for: pid)
             }
 
-            let resolvedName: String
+            var resolvedName: String
             if !exe.isEmpty {
                 resolvedName = (exe as NSString).lastPathComponent
             } else if !parsed.name.isEmpty {
                 resolvedName = parsed.name
             } else {
                 resolvedName = procName(for: pid)
+            }
+            if Self.isScriptRuntime(resolvedName) {
+                let script = procScriptName(for: pid)
+                if !script.isEmpty {
+                    resolvedName = script
+                }
             }
 
             if NetstatParser.isRelayName(resolvedName) { continue }

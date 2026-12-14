@@ -39,6 +39,139 @@ int flame_proc_name(pid_t pid, char *buf, size_t buf_size) {
     return proc_name(pid, buf, (uint32_t)buf_size);
 }
 
+static bool is_generic_script_stem(const char *s) {
+    return strcmp(s, "index") == 0 || strcmp(s, "main") == 0
+        || strcmp(s, "cli") == 0 || strcmp(s, "bin") == 0
+        || strcmp(s, "app") == 0 || strcmp(s, "server") == 0
+        || strcmp(s, "start") == 0 || strcmp(s, "run") == 0;
+}
+
+static bool is_skip_parent_dir(const char *s) {
+    return strcmp(s, "dist") == 0 || strcmp(s, "build") == 0
+        || strcmp(s, "lib") == 0 || strcmp(s, "src") == 0
+        || strcmp(s, "bin") == 0 || strcmp(s, "out") == 0
+        || strcmp(s, "cjs") == 0 || strcmp(s, "esm") == 0
+        || strcmp(s, "node_modules") == 0;
+}
+
+static void strip_script_ext(char *name) {
+    static const char *const exts[] = {
+        ".mjs", ".cjs", ".mts", ".cts", ".js", ".ts", ".py", ".rb", ".sh", ".pl"
+    };
+    size_t len = strlen(name);
+    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
+        size_t elen = strlen(exts[i]);
+        if (len > elen && strcmp(name + len - elen, exts[i]) == 0) {
+            name[len - elen] = '\0';
+            return;
+        }
+    }
+}
+
+int flame_proc_script_name(pid_t pid, char *buf, size_t buf_size) {
+    if (!buf || buf_size == 0 || pid <= 1) return 0;
+    buf[0] = '\0';
+
+    int mib[3] = { CTL_KERN, KERN_PROCARGS2, pid };
+    char raw[8192];
+    size_t size = sizeof(raw);
+    if (sysctl(mib, 3, raw, &size, NULL, 0) != 0 || size < sizeof(int)) {
+        return 0;
+    }
+
+    int argc = 0;
+    memcpy(&argc, raw, sizeof(int));
+    if (argc < 2 || argc > 1024) return 0;
+
+    size_t pos = sizeof(int);
+    // Skip exec_path
+    while (pos < size && raw[pos] != '\0') pos++;
+    while (pos < size && raw[pos] == '\0') pos++;
+    if (pos >= size) return 0;
+
+    // Skip argv[0]
+    while (pos < size && raw[pos] != '\0') pos++;
+    pos++;
+    if (pos >= size) return 0;
+
+    const char *script_arg = NULL;
+    bool next_is_module = false;
+    bool skip_next = false;
+
+    for (int i = 1; i < argc && pos < size; i++) {
+        const char *arg = raw + pos;
+        size_t alen = strnlen(arg, size - pos);
+        pos += alen + 1;
+        if (alen == 0) continue;
+
+        if (skip_next) {
+            skip_next = false;
+            continue;
+        }
+        if (next_is_module) {
+            script_arg = arg;
+            break;
+        }
+        if (arg[0] == '-') {
+            if (strcmp(arg, "-e") == 0 || strcmp(arg, "--eval") == 0
+                || strcmp(arg, "-c") == 0 || strcmp(arg, "-p") == 0
+                || strcmp(arg, "--print") == 0) {
+                return 0;
+            }
+            if (strcmp(arg, "-m") == 0) {
+                next_is_module = true;
+                continue;
+            }
+            if (strcmp(arg, "-r") == 0 || strcmp(arg, "--require") == 0
+                || strcmp(arg, "--import") == 0 || strcmp(arg, "--loader") == 0
+                || strcmp(arg, "-C") == 0 || strcmp(arg, "--conditions") == 0) {
+                skip_next = true;
+                continue;
+            }
+            continue;
+        }
+        script_arg = arg;
+        break;
+    }
+
+    if (!script_arg || script_arg[0] == '\0') return 0;
+
+    char copy[1024];
+    strlcpy(copy, script_arg, sizeof(copy));
+    // Remove trailing slashes
+    size_t clen = strlen(copy);
+    while (clen > 1 && copy[clen - 1] == '/') {
+        copy[--clen] = '\0';
+    }
+
+    char *slash = strrchr(copy, '/');
+    char *base = slash ? (slash + 1) : copy;
+    if (base[0] == '\0') return 0;
+
+    char stem[256];
+    strlcpy(stem, base, sizeof(stem));
+    strip_script_ext(stem);
+
+    const char *chosen = stem;
+    if (is_generic_script_stem(stem) && slash && slash > copy) {
+        *slash = '\0';
+        for (int depth = 0; depth < 3; depth++) {
+            char *p = strrchr(copy, '/');
+            char *dir = p ? (p + 1) : copy;
+            if (dir[0] != '\0' && !is_skip_parent_dir(dir) && dir[0] != '.') {
+                chosen = dir;
+                break;
+            }
+            if (!p || p == copy) break;
+            *p = '\0';
+        }
+    }
+
+    if (!chosen || chosen[0] == '\0') return 0;
+    strlcpy(buf, chosen, buf_size);
+    return (int)strlen(buf);
+}
+
 int flame_sysctl_get_int(const char *name, int *out_val) {
     if (!name || !out_val) return EINVAL;
     size_t len = sizeof(int);

@@ -19,6 +19,7 @@ extern "C" {
 pid_t flame_responsible_pid(pid_t pid);
 int flame_proc_pidpath(pid_t pid, char *buf, size_t buf_size);
 int flame_proc_name(pid_t pid, char *buf, size_t buf_size);
+int flame_proc_script_name(pid_t pid, char *buf, size_t buf_size);
 
 // Sysctl integer get/set (zero shell)
 int flame_sysctl_get_int(const char *name, int *out_val);
