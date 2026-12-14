@@ -2,6 +2,7 @@ import SwiftUI
 import FlameShared
 import AppKit
 import Combine
+import UniformTypeIdentifiers
 
 /// 最近请求：按连接展示「去了哪、依据哪条规则、走了哪个节点」。
 ///
@@ -2253,7 +2254,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
             for rowIdx in visible.location..<(visible.location + visible.length) {
                 guard rowIdx < tab.rows.count else { continue }
                 if let cell = tableView.view(atColumn: colIdx, row: rowIdx, makeIfNecessary: false) as? RequestAppCellView {
-                    cell.configure(localPort: tab.rows[rowIdx].localPort, localIP: tab.rows[rowIdx].localIP)
+                    cell.configure(row: tab.rows[rowIdx])
                 }
             }
         }
@@ -2365,7 +2366,7 @@ private struct RequestsNativeTableView: NSViewRepresentable {
                 let id = NSUserInterfaceItemIdentifier("cell.app")
                 let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? RequestAppCellView)
                     ?? RequestAppCellView(identifier: id)
-                cell.configure(localPort: item.localPort, localIP: item.localIP)
+                cell.configure(row: item)
                 return cell
 
             case RequestsColumn.state.rawValue:
@@ -2803,7 +2804,7 @@ private final class FaviconBadgeNSView: NSView {
 }
 
 private final class RequestAppCellView: NSTableCellView {
-    private enum BadgeKind { case daemon, cli, fallback, lanDevice(String) }
+    private enum BadgeKind { case lanDevice(String) }
 
     private let iconView = NSImageView()
     private let badgeView = NSView()
@@ -2811,42 +2812,13 @@ private final class RequestAppCellView: NSTableCellView {
     private let label = NSTextField(labelWithString: "")
     private var currentBadgeKind: BadgeKind?
 
-    private static let daemonSymbol: NSImage? = {
-        let cfg = NSImage.SymbolConfiguration(pointSize: 9.0, weight: .semibold)
-        return NSImage(systemSymbolName: "cube.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
-    }()
+    /// 系统原生 Unix 可执行文件（黑底绿字 `exec`）图标：所有非 `.app` 进程统一复用，与 `.app` 图标视觉一致。
+    private static let unixExecIcon: NSImage = NSWorkspace.shared.icon(for: .unixExecutable)
 
-    private static let cliSymbol: NSImage? = {
-        let cfg = NSImage.SymbolConfiguration(pointSize: 9.0, weight: .bold)
-        return NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
-    }()
-
-    private static let fallbackSymbol: NSImage? = {
+    private static let fallbackDeviceSymbol: NSImage? = {
         let cfg = NSImage.SymbolConfiguration(pointSize: 8.5, weight: .medium)
-        return NSImage(systemSymbolName: "square.grid.2x2.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        return NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
     }()
-
-    private static func badgeKind(forPath path: String, name: String) -> BadgeKind {
-        if path.hasPrefix("/usr/libexec/")
-            || path.hasPrefix("/usr/sbin/")
-            || path.hasPrefix("/sbin/")
-            || path.hasPrefix("/System/Library/")
-            || path.hasPrefix("/Library/Apple/") {
-            return .daemon
-        }
-        if path.hasPrefix("/usr/bin/")
-            || path.hasPrefix("/bin/")
-            || path.hasPrefix("/opt/homebrew/")
-            || path.hasPrefix("/usr/local/")
-            || path.hasPrefix("/Users/") {
-            return .cli
-        }
-        let lower = name.lowercased()
-        if lower.hasSuffix("d") && !lower.contains(" ") {
-            return .daemon
-        }
-        return .fallback
-    }
 
     private static func isRelayProcess(_ app: AppAttribution) -> Bool {
         let name = app.name ?? ""
@@ -2881,7 +2853,7 @@ private final class RequestAppCellView: NSTableCellView {
 
     override func layout() {
         super.layout()
-        // macOS .app 图标自带约 10% 透明留边，18×18 的实际视觉主体与 16×16 站点图标/徽章等大。
+        // macOS .app / exec 图标自带约 10% 透明留边，18×18 的实际视觉主体与 16×16 站点图标/徽章等大。
         let iconY = floor((bounds.height - 18) / 2)
         iconView.frame = NSRect(x: 1, y: iconY, width: 18, height: 18)
         let badgeY = floor((bounds.height - 16) / 2)
@@ -2902,29 +2874,6 @@ private final class RequestAppCellView: NSTableCellView {
         let name = effectiveAppearance.name
         let isDark = (name == .darkAqua || name == .vibrantDark || name == .accessibilityHighContrastDarkAqua || name == .accessibilityHighContrastVibrantDark)
         switch kind {
-        case .daemon:
-            badgeView.layer?.backgroundColor = (isDark
-                ? NSColor(red: 0.24, green: 0.27, blue: 0.33, alpha: 1.0)
-                : NSColor(red: 0.48, green: 0.52, blue: 0.60, alpha: 1.0)).cgColor
-            badgeView.layer?.borderColor = NSColor.white.withAlphaComponent(isDark ? 0.16 : 0.22).cgColor
-            badgeView.layer?.borderWidth = 0.5
-            badgeSymbolView.contentTintColor = NSColor.white.withAlphaComponent(isDark ? 0.88 : 0.96)
-        case .cli:
-            badgeView.layer?.backgroundColor = (isDark
-                ? NSColor(white: 0.16, alpha: 1.0)
-                : NSColor(white: 0.22, alpha: 1.0)).cgColor
-            badgeView.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
-            badgeView.layer?.borderWidth = 0.5
-            badgeSymbolView.contentTintColor = NSColor.white.withAlphaComponent(0.90)
-        case .fallback:
-            badgeView.layer?.backgroundColor = (isDark
-                ? NSColor(white: 0.22, alpha: 1.0)
-                : NSColor(white: 0.78, alpha: 1.0)).cgColor
-            badgeView.layer?.borderColor = NSColor.white.withAlphaComponent(isDark ? 0.14 : 0.24).cgColor
-            badgeView.layer?.borderWidth = 0.5
-            badgeSymbolView.contentTintColor = isDark
-                ? NSColor.white.withAlphaComponent(0.68)
-                : NSColor.white.withAlphaComponent(0.95)
         case .lanDevice:
             badgeView.layer?.backgroundColor = (isDark
                 ? NSColor(hue: 0.50, saturation: 0.70, brightness: 0.52, alpha: 1.0)
@@ -2935,54 +2884,71 @@ private final class RequestAppCellView: NSTableCellView {
         }
     }
 
+    private func showIcon(_ image: NSImage) {
+        currentBadgeKind = nil
+        badgeView.isHidden = true
+        iconView.isHidden = false
+        iconView.image = image
+        iconView.contentTintColor = nil
+    }
+
     private func showBadge(_ kind: BadgeKind) {
         currentBadgeKind = kind
         iconView.image = nil
         iconView.isHidden = true
         badgeView.isHidden = false
         switch kind {
-        case .daemon: badgeSymbolView.image = Self.daemonSymbol ?? Self.fallbackSymbol
-        case .cli: badgeSymbolView.image = Self.cliSymbol ?? Self.fallbackSymbol
-        case .fallback: badgeSymbolView.image = Self.fallbackSymbol
         case .lanDevice(let symbolName):
             let cfg = NSImage.SymbolConfiguration(pointSize: 9.0, weight: .semibold)
             badgeSymbolView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
-                .withSymbolConfiguration(cfg) ?? Self.fallbackSymbol
+                .withSymbolConfiguration(cfg) ?? Self.fallbackDeviceSymbol
         }
         applyBadgeAppearance()
     }
 
     @MainActor
-    func configure(localPort: UInt16?, localIP: String? = nil) {
-        // 优先匹配本机进程归属（避免本机隧道 IP 如 10.0.0.3 在 10.0.0.0/24 局域网下误判为旁路由设备）
-        if let port = localPort,
-           let app = AppAttributionStore.shared.ports[port],
-           !Self.isRelayProcess(app),
-           !app.displayName.isEmpty {
-            if let path = app.path, !path.isEmpty {
-                if path.contains(".app/") {
-                    if let icon = AppIconCache.icon(for: path) {
-                        currentBadgeKind = nil
-                        badgeView.isHidden = true
-                        iconView.isHidden = false
-                        iconView.image = icon
-                        iconView.contentTintColor = nil
-                    } else {
-                        showBadge(.fallback)
-                        AppIconCache.loadIfNeeded(for: path)
-                    }
+    private static func resolvedAttribution(for row: RequestRow) -> AppAttribution? {
+        if let port = row.localPort,
+           let live = AppAttributionStore.shared.ports[port],
+           !isRelayProcess(live),
+           !live.displayName.isEmpty {
+            return live
+        }
+        if row.processName != nil || row.processPath != nil {
+            let recorded = AppAttribution(
+                pid: row.processPid.map(Int.init),
+                bundleID: nil,
+                name: row.processName,
+                path: row.processPath,
+                lastSeen: nil
+            )
+            if !isRelayProcess(recorded), !recorded.displayName.isEmpty {
+                return recorded
+            }
+        }
+        return nil
+    }
+
+    @MainActor
+    func configure(row: RequestRow) {
+        // 优先匹配本机进程归属（先查 helper 实时端口表，未命中时回退 NE 建连时记录的进程信息）。
+        if let app = Self.resolvedAttribution(for: row) {
+            if let path = app.path, !path.isEmpty, path.contains(".app/") {
+                if let icon = AppIconCache.icon(for: path) {
+                    showIcon(icon)
                 } else {
-                    showBadge(Self.badgeKind(forPath: path, name: app.displayName))
+                    showIcon(Self.unixExecIcon)
+                    AppIconCache.loadIfNeeded(for: path)
                 }
             } else {
-                showBadge(Self.badgeKind(forPath: "", name: app.displayName))
+                showIcon(Self.unixExecIcon)
             }
             label.stringValue = app.displayName
             label.textColor = .labelColor
             return
         }
         // 非本机局域网源 IP：映射为 DHCP 设备名与对应设备图标
-        if let lanDevice = HelperGatewayStore.shared.resolveLANDevice(forIP: localIP) {
+        if let lanDevice = HelperGatewayStore.shared.resolveLANDevice(forIP: row.localIP) {
             showBadge(.lanDevice(lanDevice.symbol))
             label.stringValue = lanDevice.displayName
             label.textColor = .labelColor
